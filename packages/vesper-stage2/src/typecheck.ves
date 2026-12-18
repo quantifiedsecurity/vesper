@@ -2,85 +2,231 @@
 // file and local range) for `@vesper/place-ir-lower::ast::Ast` using
 // `@vesper/check-data` and `@vesper/check-core-typing`.
 
-use @vesper/check-data::util::{take_vector, return_vector, stage2_heap_room};
-use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
-use @vesper/ast::{LATER_TYPE_NAME};
-use @vesper/ast::contracts::{REPR_FIELD, PRIVATE_REPR_FIELD};
-use self::ast_lower::{
-    I128_SIGN_WORD, HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
-};
-use self::region_flow::{builtin_region};
-use self::guards::{guarded_arms_cover, stream_pattern_irrefutable};
-use self::region_signatures::{
-    RegionFault, RegionProblem, has_region, resolve_region_aliases, write_region_fault
-};
-use self::handler_facts::{region_block};
-use self::closure_types::{
-    block_statement, declared_regions, explicit_capabilities, inferred_copy_body,
-    inferred_detfloat_body
-};
+use @vesper/ast::LATER_TYPE_NAME;
+use @vesper/ast::contracts::{PRIVATE_REPR_FIELD, REPR_FIELD};
 use @vesper/check-core-typing::ints::{Lit as IntegerLit, fits as integer_fits, int_unsigned};
-use @vesper/check-core-typing::regions::{type_contains_capability};
-use @vesper/check-regions-seqs::regions::{
-    box_label, region_row, normalize, watermark_label, watermark_type
-};
+use @vesper/check-core-typing::regions::type_contains_capability;
 use @vesper/check-core-typing::relations::{
-    compatible, infer, join_types, refine_annotation, unresolved
+    compatible,
+    infer,
+    join_types,
+    refine_annotation,
+    unresolved,
 };
-use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{
-    CHECKED_INDEX, region_sequence_arity, REGION_SEQ_OP, RESERVE_EXACT, TRY_RESERVE_EXACT,
-    OUT_STORAGE, Names, SEQUENCE_IS_EMPTY, STRUCT_BASE, function_region_name, names_new,
-    region_identity, region_identity_lookup
+    CHECKED_INDEX,
+    Names,
+    OUT_STORAGE,
+    REGION_SEQ_OP,
+    RESERVE_EXACT,
+    SEQUENCE_IS_EMPTY,
+    STRUCT_BASE,
+    TRY_RESERVE_EXACT,
+    function_region_name,
+    names_new,
+    region_identity,
+    region_identity_lookup,
+    region_sequence_arity,
 };
 use @vesper/check-data::types::{
-    EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
-    substitute_row, vars_new, FAIL_NAME, RESULT_NAME, RESULT_ARITY, RESULT_OK_ARG, RESULT_ERROR_ARG,
-    RESULT_OK_CTOR, RESULT_ERROR_CTOR, RESULT_OK_VARIANT, RESULT_ERROR_VARIANT
+    EffNode,
+    FAIL_NAME,
+    RESULT_ARITY,
+    RESULT_ERROR_ARG,
+    RESULT_ERROR_CTOR,
+    RESULT_ERROR_VARIANT,
+    RESULT_NAME,
+    RESULT_OK_ARG,
+    RESULT_OK_CTOR,
+    RESULT_OK_VARIANT,
+    TyKind,
+    TyMode,
+    TyPass,
+    Types,
+    Vars,
+    default_type,
+    substitute,
+    substitute_row,
+    types_new,
+    vars_new,
 };
-use @vesper/check-data::util::{copy_seq, n32, push_decimal, u8_at, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    copy_seq,
+    n32,
+    push_decimal,
+    return_vector,
+    stage2_heap_room,
+    take_vector,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
+};
 use @vesper/check-data::world::{
-    region_sequence_layout, MAX_REGION_ALIGNMENT, Bounds, Known, SpanRow, World, bounds_new,
-    constructor, field_step, known_new, mode_of, world_new
+    Bounds,
+    Known,
+    MAX_REGION_ALIGNMENT,
+    SpanRow,
+    World,
+    bounds_new,
+    constructor,
+    field_step,
+    known_new,
+    mode_of,
+    region_sequence_layout,
+    world_new,
+};
+use @vesper/check-regions-seqs::regions::{
+    box_label,
+    normalize,
+    region_row,
+    watermark_label,
+    watermark_type,
+};
+use @vesper/place-ir-lower::ast::{
+    Ast,
+    BLOCK_STATEMENT_PATTERN_OFFSET,
+    BLOCK_STATEMENT_VALUE_OFFSET,
+    BLOCK_STATEMENT_WORDS,
+    CALL_ARG_VALUE_OFFSET,
+    CALL_ARG_WORDS,
+    Ef,
+    Eop,
+    Ex,
+    FnR,
+    Hd,
+    MATCH_OR_LIMIT,
+    PT_MUTABLE,
+    PathR,
+    Pm,
+    Pt,
+    X_CALL,
+    X_FIELD,
+    call_arg_is_receiver,
+    call_arg_mode_explicit,
+    call_arg_projection_range,
+    handler_parameters,
+    handler_return_input,
+};
+use @vesper/place-ir-lower::ops::{
+    INTO_STREAM,
+    INVALID_STREAM_DISPATCH,
+    OwnedStream,
+    STREAM_NEXT,
+    StreamTarget,
+    generator_arguments_match_bounds,
+    generator_cursor,
+    has_stream_dispatch,
+    is_stream_poll_stub,
+    owned_stream,
+    owned_stream_targets,
+    resolve_seq_call,
+    resolve_tiled,
+    seq_element_pass,
+    stream_effects_available,
+    stream_method,
+    stream_object,
+    stream_object_poll_result,
+    stream_target,
 };
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
-use @vesper/place-ir-lower::ast::{
-    Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ef,
-    Eop, Ex, FnR, Hd, PathR, Pm, Pt, PT_MUTABLE, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS,
-    MATCH_OR_LIMIT, X_CALL, X_FIELD, call_arg_is_receiver, call_arg_mode_explicit,
-    call_arg_projection_range, handler_parameters, handler_return_input
-};
-use @vesper/place-ir-lower::ops::{
-    INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, is_stream_poll_stub, stream_object,
-    stream_object_poll_result, OwnedStream, StreamTarget, generator_arguments_match_bounds,
-    generator_cursor, has_stream_dispatch, owned_stream, owned_stream_targets, resolve_seq_call,
-    resolve_tiled, seq_element_pass, stream_effects_available, stream_method, stream_target
+use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use self::ast_lower::{
+    HANDLER_GROUP_AMBIGUOUS,
+    HANDLER_GROUP_DUPLICATE_LABEL,
+    HANDLER_GROUP_UNKNOWN,
+    I128_SIGN_WORD,
 };
 use self::box_types::{
-    check_box_call, exact_nullary_argument, record_box_coercion, refine_nullary_arguments
+    check_box_call,
+    exact_nullary_argument,
+    record_box_coercion,
+    refine_nullary_arguments,
 };
-use self::passing_modes::{
-    PassingFault, check_primitive_receiver_modes, receiver_mode_matches, write_passing_mode_fault
+use self::closure_types::{
+    block_statement,
+    declared_regions,
+    explicit_capabilities,
+    inferred_copy_body,
+    inferred_detfloat_body,
 };
-use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
-use self::ffi::{OPEN_TYPE};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
-use self::vector_types::{
-    ARRAY_SET_ARGS, array_element, check_array_set, check_vector_call, check_vector_method
+use self::ffi::OPEN_TYPE;
+use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
+use self::guards::{guarded_arms_cover, stream_pattern_irrefutable};
+use self::handler_facts::region_block;
+use self::passing_modes::{
+    PassingFault,
+    check_primitive_receiver_modes,
+    receiver_mode_matches,
+    write_passing_mode_fault,
+};
+use self::region_flow::builtin_region;
+use self::region_signatures::{
+    RegionFault,
+    RegionProblem,
+    has_region,
+    resolve_region_aliases,
+    write_region_fault,
+};
+use self::sugar_policy::{
+    CODEGEN_EFFECT_DENIED,
+    POLICY_BAD_METADATA,
+    POLICY_OK,
+    PolicyFailure,
+    PolicyInputs,
+    PolicySpan,
+    caller_supplied,
+    captured_value_fault,
+    codegen_effect_denied,
+    contains,
+    diagnose_policy_fault,
+    empty_inputs,
+    failure_row,
+    has_codegen_policy_at,
+    has_policy_at,
+    primitive_failure,
+    resolved_place_failure,
+    resolved_span,
+    scoped_effect_failure,
+    unhandled_child,
 };
 use self::tables::{int_fits, int_kind};
 use self::traits::{
-    BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_method,
-    bound_stream_signature, conf_fn, fn_of as find_fn, is_object, mentions_generic, needs_instance,
-    select_conf, select_conf_application, split_last_colon, stub_of, stub_trait, trait_calls_new,
-    trait_index, trait_info_new, captured_argument, prepare_row_captures, has_bound_method
+    BoxCo,
+    GenCall,
+    TraitCall,
+    TraitCallSite,
+    TraitCalls,
+    TraitInfo,
+    bound_method,
+    bound_stream_signature,
+    boxed_trait,
+    captured_argument,
+    conf_fn,
+    fn_of as find_fn,
+    has_bound_method,
+    is_object,
+    mentions_generic,
+    needs_instance,
+    prepare_row_captures,
+    select_conf,
+    select_conf_application,
+    split_last_colon,
+    stub_of,
+    stub_trait,
+    trait_calls_new,
+    trait_index,
+    trait_info_new,
 };
-use self::sugar_policy::{
-    CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
-    caller_supplied, codegen_effect_denied, has_codegen_policy_at, captured_value_fault, contains,
-    diagnose_policy_fault, scoped_effect_failure, empty_inputs, failure_row, has_policy_at,
-    primitive_failure, resolved_place_failure, resolved_span, unhandled_child
+use self::vector_types::{
+    ARRAY_SET_ARGS,
+    array_element,
+    check_array_set,
+    check_vector_call,
+    check_vector_method,
 };
 
 pub const NONE32: u32 = 4294967295;
@@ -255,7 +401,7 @@ const PLACE_SECOND_ARG: u64 = 1;
 
 copy struct ConstantTypeFault {
     start: u64,
-    end: u64
+    end: u64,
 }
 
 enum UpdateError: _ {
@@ -267,13 +413,13 @@ enum UpdateError: _ {
 copy struct UpdateFault {
     kind: u64,
     start: u64,
-    end: u64
+    end: u64,
 }
 
 copy struct GuardFault {
     start: u64,
     end: u64,
-    coverage: bool
+    coverage: bool,
 }
 
 copy struct UnaryFault {
@@ -285,7 +431,7 @@ copy struct UnaryFault {
 copy struct OrPatternFault {
     start: u64,
     end: u64,
-    limit: bool
+    limit: bool,
 }
 
 enum ProjectionError: _ {
@@ -306,12 +452,12 @@ enum ProjectionError: _ {
     SequenceIndex = 14,
     TupleIndex = 15,
     FrozenSequence = 16,
-    LiveSequenceView = 17
+    LiveSequenceView = 17,
 }
 
 copy struct ProjectionFault {
     span: Ex,
-    kind: u8
+    kind: u8,
 }
 
 pub struct Tc {
@@ -539,7 +685,7 @@ fn bind_var(inout tc.{env}: Tc, name: u32, ty: u32) {
         frozen_sequence: false,
         view_owner: NONE64,
         projected_param: NONE64,
-        open: NONE64
+        open: NONE64,
     });
 }
 
@@ -583,8 +729,8 @@ fn open_named(inout tc.{env, lit_open}: Tc, name: u32, pid: u64) {
                             frozen_sequence: b.frozen_sequence,
                             view_owner: b.view_owner,
                             projected_param: b.projected_param,
-                            open: pid
-                        }
+                            open: pid,
+                        },
                     );
                     tc.lit_open.push(pid);
                     return;
@@ -612,8 +758,8 @@ fn open_last(inout tc.{env, lit_open}: Tc, pid: u64) {
                     frozen_sequence: b.frozen_sequence,
                     view_owner: b.view_owner,
                     projected_param: b.projected_param,
-                    open: pid
-                }
+                    open: pid,
+                },
             );
             tc.lit_open.push(pid);
         },
@@ -722,7 +868,7 @@ fn inferred_function_item(inout tc.{types}: Tc, in a: Ast, name: u32, expected: 
         name,
         expected,
         inout types,
-        inout passes
+        inout passes,
     );
     return_vector[u32](inout tc.types.work.ids, sink types);
     return_vector[u8](inout tc.types.work.bytes, sink passes);
@@ -735,7 +881,7 @@ fn inferred_function_item_with_buffers(
     name: u32,
     expected: u32,
     inout types: ChunkSeq[u32],
-    inout passes: ChunkSeq[u8]
+    inout passes: ChunkSeq[u8],
 ) -> u32 {
     let goal = tc.types.node(expected);
     if goal.kind != TyKind::Infer && (goal.kind != TyKind::Fn || tc.types.row(goal.r2).tail == 0) {
@@ -831,7 +977,7 @@ pub fn ctor_info(inout tc.{names, types, world}: Tc, cname: u32, dt: u32) -> (u3
 copy struct RangeFault {
     refutable_binding: bool,
     start: u64,
-    end: u64
+    end: u64,
 }
 
 const PATTERN_FIELD_WORDS: u64 = 2;
@@ -865,7 +1011,7 @@ fn check_irrefutable_range(inout tc.{range_fault}: Tc, in a: Ast, id: u64) {
                 tc.range_fault = Option::Some(RangeFault {
                     refutable_binding: true,
                     start: p.s0,
-                    end: p.s1
+                    end: p.s1,
                 });
             },
             Option::None => {},
@@ -937,7 +1083,7 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
             tc.range_fault = Option::Some(RangeFault {
                 refutable_binding: false,
                 start: p.s0,
-                end: p.s1
+                end: p.s1,
             });
         }
         return;
@@ -1473,7 +1619,7 @@ fn policy_handler_row_with_buffers(
     inout tc.{types, sugar_handler_row}: Tc,
     in a: Ast,
     handler: Hd,
-    inout args: ChunkSeq[u32]
+    inout args: ChunkSeq[u32],
 ) -> u32 {
     let previous = tc.sugar_handler_row;
     let row = tc.types.row(previous);
@@ -1492,7 +1638,7 @@ fn policy_handler_row_with_buffers(
         label: handler.label,
         name: handler.eff_name,
         a: start,
-        n: n32(handler.arg_ty_count)
+        n: n32(handler.arg_ty_count),
     });
     tc.types.mk_row(in effects, in args, 0)
 }
@@ -1500,7 +1646,7 @@ fn policy_handler_row_with_buffers(
 fn region_handler_alias(
     inout tc.{names, region_aliases, types}: Tc,
     label: u32,
-    start: u64
+    start: u64,
 ) -> u32 {
     let cap = region_identity(inout tc.names, start);
     let current = tc.types.row(tc.region_aliases);
@@ -1516,7 +1662,7 @@ fn region_handler_alias(
 
 fn region_function_aliases(
     inout tc.{names, region_aliases, types, region_active, world.k.region}: Tc,
-    f: FnR
+    f: FnR,
 ) {
     if !tc.region_active {
         return;
@@ -1548,7 +1694,7 @@ fn call_type_argument(
     inout tc.{region_active, region_aliases, types, world.k}: Tc,
     in a: Ast,
     call: Ex,
-    index: u64
+    index: u64,
 ) -> u32 {
     let written = n32(u64_at(in a.xs, call.c +% index));
     region_annotation(inout tc, written)
@@ -1564,7 +1710,7 @@ pub const CLOSURE_INFER_MODE: u8 = 3;
 fn observed_region_row(
     inout tc.{types, region_observed, world.k.region}: Tc,
     add_label: u32,
-    remove_label: u32
+    remove_label: u32,
 ) -> u32 {
     let row = tc.types.row(tc.region_observed);
     let mut effects = ChunkSeq::new[EffNode]();
@@ -1601,7 +1747,7 @@ fn observe_sequence_capture(inout tc: Tc, ty: u32) {
 
 fn declared_closure_regions(
     inout tc.{types, region_aliases, world.k.region}: Tc,
-    row_id: u32
+    row_id: u32,
 ) -> u32 {
     declared_regions(inout tc.types, tc.region_aliases, tc.world.k.region, row_id)
 }
@@ -1609,7 +1755,7 @@ fn declared_closure_regions(
 fn observe_region_call(
     inout tc.{region_aliases, region_observed, types, world.k.region, region_closure}: Tc,
     row_id: u32,
-    resolved: bool
+    resolved: bool,
 ) {
     if !tc.region_closure {
         return;
@@ -1637,7 +1783,7 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         e,
         expected,
         inout params,
-        inout passes
+        inout passes,
     );
     return_vector[u32](inout tc.types.work.ids, sink params);
     return_vector[u8](inout tc.types.work.bytes, sink passes);
@@ -1650,7 +1796,7 @@ fn type_region_closure_with_buffers(
     e: Ex,
     expected: u32,
     inout params: ChunkSeq[u32],
-    inout passes: ChunkSeq[u8]
+    inout passes: ChunkSeq[u8],
 ) -> u32 {
     let ordinary_signature = !tc.region_active && tc.types.kind(expected) == TyKind::Fn;
     let signature = tc.types.node(expected);
@@ -1689,7 +1835,7 @@ fn type_region_closure_with_buffers(
             frozen_sequence: false,
             view_owner: NONE64,
             projected_param: NONE64,
-            open: NONE64
+            open: NONE64,
         });
     }
     let result = region_annotation(inout tc, n32(a.x(e.x)));
@@ -1774,7 +1920,7 @@ fn type_region_closure_with_buffers(
                 in passes,
                 result,
                 signature.r2,
-                0
+                0,
             );
         }
         return expected;
@@ -1843,7 +1989,7 @@ fn check_region_access(
     actual_ty: u32,
     ex: Ex,
     method: u32,
-    watermark: bool
+    watermark: bool,
 ) {
     let actual = if watermark {
         watermark_label(in tc.types, tc.world.k, actual_ty)
@@ -1870,7 +2016,7 @@ fn note_region_form(
     inout tc.{region_fault, infer_ty}: Tc,
     problem: RegionProblem,
     name: u32,
-    ex: Ex
+    ex: Ex,
 ) {
     if tc.region_fault.is_none() {
         tc.region_fault = Option::Some(RegionFault {
@@ -1887,7 +2033,7 @@ fn note_region_form(
 fn region_payload_mode(
     in tc.{types, names, sugar_generic_count, sugar_generic_start, world}: Tc,
     in a: Ast,
-    payload: u32
+    payload: u32,
 ) -> u8 {
     let mut bounds = bounds_new();
     for i in 0..tc.sugar_generic_count {
@@ -1971,7 +2117,7 @@ fn storage_type_with_buffers(
     name: u32,
     cap: u32,
     payload: u32,
-    inout args: ChunkSeq[u32]
+    inout args: ChunkSeq[u32],
 ) -> u32 {
     args.push(region_row(inout tc.types, tc.world.k, cap));
     if name != tc.world.k.node_id {
@@ -2010,7 +2156,7 @@ fn check_region_method_with_buffers(
     e: Ex,
     ce: Ex,
     expected: u32,
-    inout parts: ChunkSeq[u32]
+    inout parts: ChunkSeq[u32],
 ) -> Option[u32] {
     if !tc.region_active {
         return Option::None;
@@ -2031,7 +2177,7 @@ fn check_region_method_with_buffers(
                         inout tc,
                         RegionProblem::RegionUnboundReceiver,
                         n32(receiver.a),
-                        ce
+                        ce,
                     );
                     return Option::Some(tc.infer_ty);
                 }
@@ -2068,7 +2214,7 @@ fn check_region_method_with_buffers(
             inout tc,
             RegionProblem::RegionWrongOperationArity(op.param_count, e.n),
             method,
-            e
+            e,
         );
         return Option::Some(tc.infer_ty);
     }
@@ -2196,7 +2342,7 @@ fn check_region_method_with_buffers(
                 in a,
                 call_arg_expr(in a, e, INSERT_VALUE_INDEX),
                 tc.u64_ty,
-                method
+                method,
             );
             storage_type(inout tc, known.region_slice, cap, payload)
         } else if at || arena_op {
@@ -2209,7 +2355,7 @@ fn check_region_method_with_buffers(
                     in a,
                     call_arg_expr(in a, e, INSERT_VALUE_INDEX),
                     payload,
-                    method
+                    method,
                 );
             }
             if key || insert {
@@ -2250,7 +2396,7 @@ fn check_sugar_effect_operation(
     e: Ex,
     ce: Ex,
     context: Option[EffNode],
-    label: u32
+    label: u32,
 ) -> u32 {
     let mut generics = take_vector[u32](inout tc.types.work.ids);
     let mut args = take_vector[u32](inout tc.types.work.ids);
@@ -2264,7 +2410,7 @@ fn check_sugar_effect_operation(
         context,
         label,
         inout generics,
-        inout args
+        inout args,
     );
     return_vector[u32](inout tc.types.work.ids, sink generics);
     return_vector[u32](inout tc.types.work.ids, sink args);
@@ -2281,7 +2427,7 @@ fn check_sugar_effect_operation_with_buffers(
     context: Option[EffNode],
     label: u32,
     inout generics: ChunkSeq[u32],
-    inout args: ChunkSeq[u32]
+    inout args: ChunkSeq[u32],
 ) -> u32 {
     check_sugar_call_access(inout tc, in a, op.param_start, op.param_count, false, e, ce);
     let mut inferred = vars_new();
@@ -2395,7 +2541,7 @@ fn check_labeled_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
         e,
         ce,
         Option::Some(effect),
-        actual_label
+        actual_label,
     ))
 }
 
@@ -2491,7 +2637,7 @@ fn check_sugar_call_row(
         timer_scope
     }: Tc,
     e: Ex,
-    actual: u32
+    actual: u32,
 ) {
     if codegen_effect_denied(in tc.sugar, in tc.names, in tc.types, e.s0, e.s1, actual) {
         note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
@@ -2509,7 +2655,7 @@ fn check_sugar_call_row(
         in tc.sugar,
         site,
         actual,
-        tc.timer_scope
+        tc.timer_scope,
     );
     note_sugar_violation(inout tc, denied);
     if let Option::Some(scope) = tc.pulse_child {
@@ -2520,7 +2666,7 @@ fn check_sugar_call_row(
 fn check_child_effects(
     inout tc.{sugar_violation, sugar, sugar_ambient_row, sugar_handler_row, types}: Tc,
     scope: PolicySpan,
-    actual: u32
+    actual: u32,
 ) {
     if !stream_effects_available(in tc.types, actual, tc.sugar_ambient_row, tc.sugar_handler_row) {
         let fault = unhandled_child(in tc.sugar, scope);
@@ -2548,7 +2694,7 @@ fn check_stream_row(
         world.k.region
     }: Tc,
     e: Ex,
-    effects: u32
+    effects: u32,
 ) {
     if effects == tc.types.empty_row {
         return;
@@ -2561,7 +2707,7 @@ fn check_stream_row(
             in tc.types,
             effects,
             tc.sugar_ambient_row,
-            tc.sugar_handler_row
+            tc.sugar_handler_row,
         )
     {
         note_callable_fault(inout tc, e);
@@ -2584,7 +2730,7 @@ fn has_stream_call_bound(in tc: Tc) -> bool {
 fn require_stream_call_effects(
     inout tc.{callable_fault, sugar_ambient_row, sugar_handler_row, types}: Tc,
     at: Ex,
-    effects: u32
+    effects: u32,
 ) {
     if !stream_effects_available(in tc.types, effects, tc.sugar_ambient_row, tc.sugar_handler_row) {
         note_callable_fault(inout tc, at);
@@ -2611,7 +2757,7 @@ fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u6
             in bounds,
             trait_name,
             application,
-            stub
+            stub,
         );
     }
     if is_own_generic(in tc, in a, receiver) {
@@ -2620,7 +2766,7 @@ fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u6
             tc.cur_fn,
             tc.types.name(receiver),
             NONE32,
-            method
+            method,
         ) {
             Option::Some(found) => found,
             Option::None => return stream_target(NONE32),
@@ -2635,7 +2781,7 @@ fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u6
             in bounds,
             bound.trait_name,
             bound.trait_type,
-            stub
+            stub,
         );
     }
     let conf = select_conf(in tc.tr, inout tc.types, NONE32, method, receiver, start);
@@ -2658,7 +2804,7 @@ fn record_stream_pact(
     receiver: u32,
     target: StreamTarget,
     in member: Str,
-    site: u8
+    site: u8,
 ) {
     if target.name != NONE32 {
         let trait_name = if target.bound_stub {
@@ -2677,7 +2823,7 @@ fn record_stream_pact(
             boxed: stream_object(in tc.names, in tc.types, receiver) != NONE32,
             trait_name,
             stream_bound: target.bound_type,
-            method: tc.names.lookup(in member.as_bytes())
+            method: tc.names.lookup(in member.as_bytes()),
         });
     }
 }
@@ -2719,7 +2865,7 @@ fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[
             source,
             no_target,
             next,
-            in bounds
+            in bounds,
         );
         if direct.is_some() {
             record_stream_pact(
@@ -2728,7 +2874,7 @@ fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[
                 source,
                 next,
                 in STREAM_NEXT,
-                TraitCallSite::StreamNext
+                TraitCallSite::StreamNext,
             );
             return direct;
         }
@@ -2742,7 +2888,7 @@ fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[
         at,
         source,
         no_target,
-        in bounds
+        in bounds,
     );
     if with_inherent_conversion.is_some() {
         return with_inherent_conversion;
@@ -2760,7 +2906,7 @@ fn converted_stream_pact(
     at: Ex,
     source: u32,
     convert: StreamTarget,
-    in bounds: Bounds
+    in bounds: Bounds,
 ) -> Option[OwnedStream] {
     let method = match stream_method(
         in a,
@@ -2771,7 +2917,7 @@ fn converted_stream_pact(
         in INTO_STREAM,
         TyPass::Sink,
         convert,
-        in bounds
+        in bounds,
     ) {
         Option::Some(method) => method,
         Option::None => return Option::None,
@@ -2785,7 +2931,7 @@ fn converted_stream_pact(
         source,
         convert,
         stream_target(NONE32),
-        in bounds
+        in bounds,
     );
     if inherent_next.is_some() {
         record_stream_pact(
@@ -2794,7 +2940,7 @@ fn converted_stream_pact(
             source,
             convert,
             in INTO_STREAM,
-            TraitCallSite::StreamConvert
+            TraitCallSite::StreamConvert,
         );
         return inherent_next;
     }
@@ -2811,7 +2957,7 @@ fn converted_stream_pact(
         source,
         convert,
         next,
-        in bounds
+        in bounds,
     );
     if found.is_some() {
         record_stream_pact(
@@ -2820,7 +2966,7 @@ fn converted_stream_pact(
             source,
             convert,
             in INTO_STREAM,
-            TraitCallSite::StreamConvert
+            TraitCallSite::StreamConvert,
         );
         record_stream_pact(
             inout tc,
@@ -2828,7 +2974,7 @@ fn converted_stream_pact(
             method.result,
             next,
             in STREAM_NEXT,
-            TraitCallSite::StreamNext
+            TraitCallSite::StreamNext,
         );
     }
     found
@@ -2839,7 +2985,7 @@ fn check_sugar_resolved_place(
     in a: Ast,
     site: PolicySpan,
     place: u64,
-    mode: u8
+    mode: u8,
 ) {
     let denied = resolved_place_failure(in tc.sugar, in a, site, place, mode);
     note_sugar_violation(inout tc, denied);
@@ -2852,7 +2998,7 @@ fn check_sugar_call_access(
     param_count: u64,
     recv: bool,
     e: Ex,
-    ce: Ex
+    ce: Ex,
 ) {
     if tc.sugar.policies.regions.is_empty() {
         return;
@@ -2879,7 +3025,7 @@ fn check_sugar_call_access(
                 in a,
                 site,
                 call_arg_expr(in a, e, i),
-                pm.pass
+                pm.pass,
             ),
             Option::None => {},
         }
@@ -3080,7 +3226,7 @@ fn active_region_label(in tc.{types, region_aliases}: Tc, label: u32) -> bool {
 fn check_region_call_row(
     inout tc.{region_active, types, world.k.region, region_aliases, region_fault, infer_ty}: Tc,
     row_id: u32,
-    call: Ex
+    call: Ex,
 ) {
     if !tc.region_active {
         return;
@@ -3113,7 +3259,7 @@ pub fn check_region_erasure(
     inout tc.{region_active, region_aliases, region_fault, infer_ty, types, world.k}: Tc,
     formal: u32,
     actual: u32,
-    at: Ex
+    at: Ex,
 ) {
     if !tc.region_active || actual == NONE32 || formal == NONE32 {
         return;
@@ -3196,7 +3342,7 @@ fn sequence_paths_overlap(
     in a: Ast,
     in fields: ChunkSeq[u32],
     in other: ChunkSeq[u32],
-    suffix: PathR
+    suffix: PathR,
 ) -> bool {
     let other_len = other.len() +% suffix.n;
     let count = if fields.len() < other_len {
@@ -3225,7 +3371,7 @@ fn sequence_view_overlaps(
     shared_arg: bool,
     root: u32,
     in fields: ChunkSeq[u32],
-    inout candidate: ChunkSeq[u32]
+    inout candidate: ChunkSeq[u32],
 ) -> bool {
     candidate.clear();
     if sequence_place(in a, id, true, inout candidate) != root {
@@ -3298,7 +3444,7 @@ fn check_projection_declaration(
     in a: Ast,
     pm: Pm,
     ty: u32,
-    body: Ex
+    body: Ex,
 ) {
     for i in 0..pm.proj_count {
         let path = a.path(a.proj(pm.proj_start +% i));
@@ -3328,7 +3474,7 @@ fn projection_permission(
     in a: Ast,
     root: u32,
     in fields: ChunkSeq[u32],
-    fallback: u8
+    fallback: u8,
 ) -> Option[u8] {
     let pi = projection_param(in tc, root);
     if pi == NONE64 {
@@ -3364,7 +3510,7 @@ fn check_projection_fields(
     root: u32,
     in fields: ChunkSeq[u32],
     pass: u8,
-    span: Ex
+    span: Ex,
 ) {
     match projection_permission(in tc, in a, root, in fields, TyPass::Sink) {
         Option::Some(permission) => {
@@ -3411,7 +3557,7 @@ fn validate_projected_methods(
     inout context: Ctx,
     in a: Ast,
     in methods: Slice[bool],
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
 ) {
     for i in 0..methods.len() {
         if methods.try_get(i).unwrap_or(false) {
@@ -3464,13 +3610,13 @@ copy struct ProjectionLoan {
     start: u64,
     count: u64,
     pass: u8,
-    copied: bool
+    copied: bool,
 }
 
 fn projection_loan_overlap(
     in left: ProjectionLoan,
     in right: ProjectionLoan,
-    in fields: ChunkSeq[u32]
+    in fields: ChunkSeq[u32],
 ) -> bool {
     if left.root != right.root
         || (left.pass == TyPass::In && right.pass == TyPass::In)
@@ -3497,7 +3643,7 @@ fn projected_argument_pass(
     in tc.{types, names, sugar_generic_count, sugar_generic_start, world}: Tc,
     in a: Ast,
     pass: u8,
-    ty: u32
+    ty: u32,
 ) -> u8 {
     if pass != TyPass::Sink || ty == NONE32 || tc.types.kind(ty) == TyKind::Infer {
         return pass;
@@ -3530,7 +3676,7 @@ fn check_projected_call(
     receiver: u64,
     receiver_ty: u32,
     call: Ex,
-    in arg_types: ChunkSeq[u32]
+    in arg_types: ChunkSeq[u32],
 ) {
     if a.projs.is_empty() || tc.projection_fault.is_some() {
         return;
@@ -3599,7 +3745,7 @@ fn check_projected_call(
                             in tc.world,
                             leaf,
                             field,
-                            false
+                            false,
                         );
                     }
                 }
@@ -3648,7 +3794,7 @@ fn conflicting_arguments(in tc: Tc, expected: u32, actual: u32) -> bool {
             if conflicting_arguments(
                 in tc,
                 tc.types.arg(expected, index),
-                tc.types.arg(actual, index)
+                tc.types.arg(actual, index),
             ) {
                 return true;
             }
@@ -3714,7 +3860,7 @@ fn check_text_argument(
     callee: u32,
     expected: u32,
     actual: u32,
-    site: Ex
+    site: Ex,
 ) {
     if !tc.text_fault.is_none() || expected == NONE32 || actual == NONE32 {
         return;
@@ -3791,7 +3937,7 @@ fn check_sequence_view(
     ai: u64,
     pm: Pm,
     wanted: u32,
-    actual: u32
+    actual: u32,
 ) {
     let mut fields = take_vector[u32](inout tc.types.work.ids);
     let mut candidate = take_vector[u32](inout tc.types.work.ids);
@@ -3806,7 +3952,7 @@ fn check_sequence_view(
         wanted,
         actual,
         inout fields,
-        inout candidate
+        inout candidate,
     );
     return_vector[u32](inout tc.types.work.ids, sink fields);
     return_vector[u32](inout tc.types.work.ids, sink candidate);
@@ -3823,7 +3969,7 @@ fn check_sequence_view_with_buffers(
     wanted: u32,
     actual: u32,
     inout fields: ChunkSeq[u32],
-    inout candidate: ChunkSeq[u32]
+    inout candidate: ChunkSeq[u32],
 ) {
     if tc.sequence_view_fault.is_some() || !is_sequence_view(in tc, wanted, actual) {
         return;
@@ -3850,7 +3996,7 @@ fn check_sequence_view_with_buffers(
                 true,
                 root,
                 in fields,
-                inout candidate
+                inout candidate,
             );
         for i in 0..e.n {
             let index = i +% offset;
@@ -3863,7 +4009,7 @@ fn check_sequence_view_with_buffers(
                     call_arg_is_shared(in a, e, i),
                     root,
                     in fields,
-                    inout candidate
+                    inout candidate,
                 ) {
                     overlap = true;
                     break;
@@ -3881,7 +4027,7 @@ fn check_sequence_view_with_buffers(
             tc.sequence_view_fault = Option::Some(SequenceViewFault {
                 problem,
                 start: expr.s0,
-                stop: expr.s1
+                stop: expr.s1,
             });
         },
         Option::None => {},
@@ -3907,7 +4053,7 @@ pub fn record_stream_argument(
     inout tc.{callable_fault, cur_fn, names, tr, trait_calls.cos, types}: Tc,
     formal: u32,
     actual: u32,
-    at: Ex
+    at: Ex,
 ) {
     if !tc.tr.active
         || !is_object(inout tc.names, in tc.types, formal)
@@ -3930,7 +4076,7 @@ pub fn record_stream_argument(
             application,
             method,
             actual,
-            at.s0
+            at.s0,
         )
             == NONE64
     {
@@ -3943,7 +4089,7 @@ pub fn record_stream_argument(
 }
 
 use self::linear::{final_return, scope_declaration};
-use @vesper/check-data::names::{PULSE_SCOPE, PULSE_ARMS, PULSE_TIMEOUT, PULSE_TIMER, PULSE_CANCEL};
+use @vesper/check-data::names::{PULSE_ARMS, PULSE_CANCEL, PULSE_SCOPE, PULSE_TIMEOUT, PULSE_TIMER};
 
 const TIMEOUT_ARGS: u64 = 2;
 const TIMEOUT_TASK: u64 = 1;
@@ -4006,7 +4152,7 @@ fn append_fixed_effects(
     in types: Types,
     id: u32,
     inout effects: ChunkSeq[EffNode],
-    inout params: ChunkSeq[u32]
+    inout params: ChunkSeq[u32],
 ) {
     let row = types.row(id);
     for i in 0..w(row.n) {
@@ -4029,7 +4175,7 @@ fn child_handlers(inout tc.{types, sugar_handler_row}: Tc, task: u32) -> u32 {
 fn child_handlers_with_buffers(
     inout tc.{types, sugar_handler_row}: Tc,
     task: u32,
-    inout params: ChunkSeq[u32]
+    inout params: ChunkSeq[u32],
 ) -> u32 {
     let mut effects = ChunkSeq::new[EffNode]();
     let task_row = tc.types.node(task).r2;
@@ -4044,7 +4190,7 @@ fn supplied_scope(
     inout tc.{sugar, sugar_violation, names, types, u64_ty}: Tc,
     in a: Ast,
     f: FnR,
-    e: Ex
+    e: Ex,
 ) -> bool {
     if e.m != 0 || e.n != f.param_count {
         return false;
@@ -4094,7 +4240,7 @@ fn check_fn_call(
     receiver_ty: u32,
     e: Ex,
     ce: Ex,
-    expected: u32
+    expected: u32,
 ) -> u32 {
     let mut arg_types = take_vector[u32](inout tc.types.work.ids);
     let mut gnames = take_vector[u32](inout tc.types.work.ids);
@@ -4109,7 +4255,7 @@ fn check_fn_call(
         expected,
         inout arg_types,
         inout gnames,
-        inout params
+        inout params,
     );
     return_vector[u32](inout tc.types.work.ids, sink arg_types);
     return_vector[u32](inout tc.types.work.ids, sink gnames);
@@ -4127,7 +4273,7 @@ fn check_fn_call_with_buffers(
     expected: u32,
     inout arg_types: ChunkSeq[u32],
     inout gnames: ChunkSeq[u32],
-    inout params: ChunkSeq[u32]
+    inout params: ChunkSeq[u32],
 ) -> u32 {
     observe_region_call(inout tc, f.effects, false);
     let receiver = if receiver_ty == NONE32 { NONE64 } else { ce.a };
@@ -4147,7 +4293,7 @@ fn check_fn_call_with_buffers(
         f.param_count,
         receiver_ty != NONE32,
         e,
-        ce
+        ce,
     );
     let check_projections = !a.projs.is_empty();
     let check_stream_effects = f.effects != tc.types.empty_row && has_stream_call_bound(in tc);
@@ -4328,7 +4474,7 @@ fn check_fn_call_with_buffers(
                     caller: tc.cur_fn,
                     callee: f.name,
                     v0: g0,
-                    vn
+                    vn,
                 });
             }
         }
@@ -4357,7 +4503,7 @@ fn check_fn_call_with_buffers(
                     in tc.types,
                     e.s0,
                     e.s1,
-                    call_row
+                    call_row,
                 ) {
                     note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
                 }
@@ -4479,7 +4625,7 @@ fn check_argument_projection(
     in a: Ast,
     call: Ex,
     ai: u64,
-    pm: Pm
+    pm: Pm,
 ) {
     if let Option::Some(range) = call_arg_projection_range(call_arg_mode(in a, call, ai)) {
         if tc.projected_args_remaining != 0 {
@@ -4896,7 +5042,7 @@ fn tuple_pat_hint_with_buffers(
     inout tc: Tc,
     in a: Ast,
     pid: u64,
-    inout elems: ChunkSeq[u32]
+    inout elems: ChunkSeq[u32],
 ) -> u32 {
     let p = match a.pts.try_get(pid) {
         Option::Some(v) => v,
@@ -4933,7 +5079,7 @@ fn fill_tuple_hint_with_buffers(
     inout tc.{types}: Tc,
     hinted: u32,
     vt: u32,
-    inout elems: ChunkSeq[u32]
+    inout elems: ChunkSeq[u32],
 ) -> u32 {
     let dv = default_type(inout tc.types, vt);
     if tc.types.kind(dv) != TyKind::Tuple || tc.types.arity(dv) != tc.types.arity(hinted) {
@@ -5007,7 +5153,7 @@ fn join_tuple_arms(
     in bodies: ChunkSeq[u64],
     in tys: ChunkSeq[u32],
     lead: u64,
-    res: u32
+    res: u32,
 ) -> u32 {
     let mut elems = take_vector[u32](inout tc.types.work.ids);
     let checked = join_tuple_arms_with_buffers(
@@ -5017,7 +5163,7 @@ fn join_tuple_arms(
         in tys,
         lead,
         res,
-        inout elems
+        inout elems,
     );
     return_vector[u32](inout tc.types.work.ids, sink elems);
     checked
@@ -5030,7 +5176,7 @@ fn join_tuple_arms_with_buffers(
     in tys: ChunkSeq[u32],
     lead: u64,
     res: u32,
-    inout elems: ChunkSeq[u32]
+    inout elems: ChunkSeq[u32],
 ) -> u32 {
     if tc.types.kind(res) != TyKind::Tuple {
         return res;
@@ -5093,7 +5239,7 @@ fn lit_join_with_buffers(
     eid: u64,
     ty: u32,
     other: u32,
-    inout elems: ChunkSeq[u32]
+    inout elems: ChunkSeq[u32],
 ) -> u32 {
     if is_int_lit_expr(in tc, in a, eid) && is_int_ty(in tc, other) {
         return other;
@@ -5233,7 +5379,7 @@ fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
                                     && passes_binding(
                                         in a,
                                         u64_at(in a.xs, rc.pattern_start),
-                                        rc.body
+                                        rc.body,
                                     ))
                         },
                         Option::None => false,
@@ -5577,7 +5723,7 @@ fn check_generator_frame_field(
     frame_expr: u64,
     field: u64,
     ty: u32,
-    affine: bool
+    affine: bool,
 ) {
     if tc.projection_fault.is_some() {
         return;
@@ -5627,7 +5773,7 @@ fn check_later(
     inout tc.{projection_fault, infer_ty, names, never_ty, types, world.k}: Tc,
     expected: u32,
     actual: u32,
-    at: Ex
+    at: Ex,
 ) {
     if actual != expected
         && actual != tc.never_ty
@@ -5768,7 +5914,7 @@ fn update_field_type(
     inout tc.{names, types, world, infer_ty}: Tc,
     owner: u32,
     field: u32,
-    goal: u32
+    goal: u32,
 ) -> u32 {
     let (adt, variant, vars) = ctor_info(inout tc, owner, goal);
     if adt == NONE32 {
@@ -5787,7 +5933,7 @@ fn check_update_replacements(
     in a: Ast,
     e: Ex,
     owner: u32,
-    ty: u32
+    ty: u32,
 ) {
     let (adt, vi, vars) = ctor_info(inout tc, owner, ty);
     if adt == NONE32 {
@@ -5836,7 +5982,7 @@ fn check_complement(inout tc: Tc, in a: Ast, e: Ex, expected: u32, require_bool:
         tc.unary_fault = Option::Some(UnaryFault {
             start: operand.s0,
             end: operand.s1,
-            require_bool
+            require_bool,
         });
     }
     if require_bool {
@@ -6449,14 +6595,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 in tc.types,
                                 tc.world.k,
                                 sequence_payload(in tc, exp),
-                                sequence_payload(in tc, vt)
+                                sequence_payload(in tc, vt),
                             ))
                     {
                         note_region_form(
                             inout tc,
                             RegionProblem::EffectEscapesHandler,
                             0,
-                            a.ex(val)
+                            a.ex(val),
                         );
                     }
                 }
@@ -6588,7 +6734,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             tc.or_pattern_fault = Option::Some(OrPatternFault {
                 start: e.s0,
                 end: e.s1,
-                limit: true
+                limit: true,
             });
             return tc.infer_ty;
         }
@@ -6628,7 +6774,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     tc.or_pattern_fault = Option::Some(OrPatternFault {
                         start: pattern.s0,
                         end: pattern.s1,
-                        limit: false
+                        limit: false,
                     });
                 }
                 pop_scope(inout tc);
@@ -6650,7 +6796,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     tc.guard_fault = Option::Some(GuardFault {
                         start: condition.s0,
                         end: condition.s1,
-                        coverage: false
+                        coverage: false,
                     });
                 }
                 guard.b
@@ -6791,14 +6937,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             inout tc.names,
                             inout tc.types,
                             in tc.world,
-                            stream.item
+                            stream.item,
                         )
                     {
                         let pat = a.pt(e.a);
                         tc.range_fault = Option::Some(RangeFault {
                             refutable_binding: true,
                             start: pat.s0,
-                            end: pat.s1
+                            end: pat.s1,
                         });
                     }
                     stream.item
@@ -6952,7 +7098,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 inout tc,
                                 in a,
                                 u64_at(in a.xs, rc.pattern_start),
-                                input
+                                input,
                             );
                         }
                         rt = check_owned_expr(inout tc, in a, rc.body, expected);
@@ -6981,7 +7127,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         effect,
                                         op,
                                         state,
-                                        rt
+                                        rt,
                                     );
                                     break;
                                 }
@@ -7001,7 +7147,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     inout tc,
                                     in a,
                                     u64_at(in a.xs, oc.pattern_start +% pi),
-                                    pty
+                                    pty,
                                 );
                             }
                             // Rust unifies the literal a literal handler's operation
@@ -7041,7 +7187,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             inout tc,
                             RegionProblem::EffectEscapesHandler,
                             h.eff_name,
-                            e
+                            e,
                         );
                     }
                 }
@@ -7098,7 +7244,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 inout tc,
                                 in a,
                                 call_arg_expr(in a, e, 0),
-                                tc.infer_ty
+                                tc.infer_ty,
                             );
                             let mut rest = e;
                             rest.b = e.b +% CALL_ARG_WORDS;
@@ -7265,7 +7411,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                             inout tc,
                                             in a,
                                             cname,
-                                            av
+                                            av,
                                         );
                                         if operand_ty != NONE32 {
                                             pt = operand_ty;
@@ -7320,7 +7466,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                             e,
                                             ai,
                                             TyPass::Inout,
-                                            at
+                                            at,
                                         );
                                     } else if consumes && adt == NONE32 {
                                         check_argument_mode(
@@ -7329,7 +7475,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                             e,
                                             ai,
                                             TyPass::Sink,
-                                            at
+                                            at,
                                         );
                                     }
                                     if ai == 0 {
@@ -7342,7 +7488,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                             fty_raw,
                                             at,
                                             in gnames,
-                                            inout vars
+                                            inout vars,
                                         );
                                     }
                                 }
@@ -7451,7 +7597,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             in a,
                             e,
                             bt,
-                            mname
+                            mname,
                         ) {
                             check_receiver_mode(inout tc, ce, TyPass::In);
                             return result;
@@ -7504,7 +7650,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     bt,
                                     e,
                                     ce,
-                                    expected
+                                    expected,
                                 ) {
                                     Option::Some(rt) => return rt,
                                     Option::None => {},
@@ -7522,7 +7668,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     in tc.world,
                                     bt,
                                     mname,
-                                    false
+                                    false,
                                 );
                                 if callable != NONE32 && tc.types.kind(callable) == TyKind::Fn {
                                     if sugar_applies(inout tc, e)
@@ -7534,14 +7680,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                             in a,
                                             callable,
                                             e,
-                                            ce
+                                            ce,
                                         );
                                     }
                                     if has_region(in tc.types, tc.world.k, callable) {
                                         observe_region_call(
                                             inout tc,
                                             tc.types.node(callable).r2,
-                                            true
+                                            true,
                                         );
                                         return check_value_call(inout tc, in a, callable, e, false);
                                     }
@@ -7558,7 +7704,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     in a,
                                     e,
                                     ce,
-                                    array_element(in tc, bt)
+                                    array_element(in tc, bt),
                                 );
                             }
                             if is_op(in tc, mname, in "len") && array_element(in tc, bt) != NONE32 {
@@ -7582,7 +7728,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                                 inout tc,
                                                 RegionProblem::RegionWrongOperationArity(want, e.n),
                                                 mname,
-                                                e
+                                                e,
                                             );
                                         }
                                     },
@@ -7590,7 +7736,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         inout tc,
                                         RegionProblem::RegionUnknownOperation,
                                         mname,
-                                        e
+                                        e,
                                     ),
                                 }
                             }
@@ -7622,7 +7768,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                                 in tc.types,
                                                 tc.world.k,
                                                 sequence_payload(in tc, bt),
-                                                sequence_payload(in tc, at)
+                                                sequence_payload(in tc, at),
                                             ))
                                     {
                                         tc.passing_mode_fault = Option::Some(
@@ -7642,7 +7788,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         ty: at,
                                         mode: TyMode::Copy,
                                         start: site.s0,
-                                        stop: site.s1
+                                        stop: site.s1,
                                     });
                                 }
                                 if chunk || tname == tc.world.k.slice {
@@ -7650,7 +7796,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         in tc.names,
                                         mname,
                                         ai,
-                                        chunk
+                                        chunk,
                                     ) {
                                         check_argument_mode(inout tc, in a, e, ai, pass, at);
                                     }
@@ -7966,7 +8112,7 @@ fn invalid_constant_expr(
     in a: Ast,
     id: u64,
     inout bindings: ChunkSeq[u32],
-    inout edges: ChunkSeq[ConstantEdge]
+    inout edges: ChunkSeq[ConstantEdge],
 ) -> Option[(u64, u64)] {
     if id == NONE64 {
         return Option::None;
@@ -8087,7 +8233,7 @@ fn check_constant_initializers(inout tc: Tc, in a: Ast, inout errors: ChunkSeq[u
         inout offsets,
         inout path,
         inout cursors,
-        inout states
+        inout states,
     );
     return_vector[u32](inout tc.types.work.ids, sink bindings);
     return_vector[u64](inout tc.types.work.words, sink offsets);
@@ -8104,7 +8250,7 @@ fn check_constant_initializers_with_buffers(
     inout offsets: ChunkSeq[u64],
     inout path: ChunkSeq[u64],
     inout cursors: ChunkSeq[u64],
-    inout states: ChunkSeq[u8]
+    inout states: ChunkSeq[u8],
 ) {
     let mut edges = ChunkSeq::new[ConstantEdge]();
     for i in 0..a.fns.len() {
@@ -8118,7 +8264,7 @@ fn check_constant_initializers_with_buffers(
                 report_constant_initializer(
                     inout errors,
                     in "E1541 initializer is not a constant expression at ",
-                    span
+                    span,
                 );
                 return;
             }
@@ -8157,7 +8303,7 @@ fn check_constant_initializers_with_buffers(
                 report_constant_initializer(
                     inout errors,
                     in "E1541 constant has a cyclic initializer at ",
-                    edge.span
+                    edge.span,
                 );
                 return;
             }
@@ -8186,7 +8332,7 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
                     frozen_sequence: false,
                     view_owner: NONE64,
                     projected_param: (f.param_start +% pi),
-                    open: NONE64
+                    open: NONE64,
                 });
             },
             Option::None => {},
@@ -8201,7 +8347,7 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     pop_scope(inout tc);
     let peak = max_u64(
         max_u64(max_u64(tc.lit_open.len(), tc.lit_uses.len()), tc.lit_hints.len()),
-        tc.lit_never.len()
+        tc.lit_never.len(),
     );
     tc.lit_peak = max_u64(tc.lit_peak, peak);
 }
@@ -8215,7 +8361,7 @@ fn undo_fn_run(
     inout tc.{calls, lit_open, lit_uses, pairs, spans}: Tc,
     n_spans: u64,
     n_calls: u64,
-    n_pairs: u64
+    n_pairs: u64,
 ) {
     tc.spans.truncate(n_spans);
     tc.calls.truncate(n_calls);
@@ -8226,7 +8372,7 @@ fn undo_fn_run(
 
 fn undo_trait_calls(
     inout tc.{trait_calls.calls, trait_calls.cos, trait_calls.gcalls, trait_calls.pairs}: Tc,
-    n: (u64, u64, u64, u64)
+    n: (u64, u64, u64, u64),
 ) {
     let (calls, gcalls, pairs, cos) = n;
     tc.trait_calls.calls.truncate(calls);
@@ -8244,7 +8390,7 @@ fn check_fn_with_literal_typing(
     f: FnR,
     n_spans: u64,
     n_calls: u64,
-    n_pairs: u64
+    n_pairs: u64,
 ) {
     tc.lit_open.clear();
     tc.lit_uses.clear();
@@ -8271,7 +8417,7 @@ fn check_fn_with_literal_typing(
         tc.trait_calls.calls.len(),
         tc.trait_calls.gcalls.len(),
         tc.trait_calls.pairs.len(),
-        tc.trait_calls.cos.len()
+        tc.trait_calls.cos.len(),
     );
     check_fn_body(inout tc, in a, f);
     if tc.lit_open.is_empty() || !tc.lit_mismatch {
@@ -8418,7 +8564,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 boxed: r.boxed,
                 trait_name: r.trait_name,
                 stream_bound: r.stream_bound,
-                method: r.method
+                method: r.method,
             });
         }
     }
@@ -8431,7 +8577,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 caller: r.caller,
                 callee: r.callee,
                 v0: r.v0,
-                vn: r.vn
+                vn: r.vn,
             });
         }
     }
@@ -8448,7 +8594,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 caller: r.caller,
                 self_ty: r.self_ty,
                 object: r.object,
-                site: r.site
+                site: r.site,
             });
         }
     }
@@ -8477,7 +8623,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 boxed: r.boxed,
                 trait_name: r.trait_name,
                 stream_bound: r.stream_bound,
-                method: r.method
+                method: r.method,
             });
         }
     }
@@ -8489,7 +8635,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 caller: r.caller,
                 callee: r.callee,
                 v0: r.v0,
-                vn: r.vn
+                vn: r.vn,
             });
         }
     }
@@ -8504,7 +8650,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 caller: r.caller,
                 self_ty: r.self_ty,
                 object: r.object,
-                site: r.site
+                site: r.site,
             });
         }
     }
@@ -8524,7 +8670,7 @@ fn rebuild_tc(
     n_nodes: u64,
     n_rows: u64,
     n_effs: u64,
-    n_tcalls: (u64, u64, u64, u64)
+    n_tcalls: (u64, u64, u64, u64),
 ) -> (Tc, u64) {
     let start = stage2_heap_mark();
     let high = copy_checked_rows(
@@ -8535,7 +8681,7 @@ fn rebuild_tc(
         n_nodes,
         n_rows,
         n_effs,
-        n_tcalls
+        n_tcalls,
     );
     let bytes = stage2_heap_mark() -% start;
     if bytes >= (tc_perm_end -% tc_perm) {
@@ -8550,7 +8696,7 @@ fn rebuild_tc(
         n_nodes,
         n_rows,
         n_effs,
-        n_tcalls
+        n_tcalls,
     );
     let next_perm = stage2_heap_swap(top);
     stage2_heap_reset(m);
@@ -8565,7 +8711,7 @@ fn copy_checked_rows(
     n_nodes: u64,
     n_rows: u64,
     n_effs: u64,
-    n_tcalls: (u64, u64, u64, u64)
+    n_tcalls: (u64, u64, u64, u64),
 ) -> Tc {
     let Tc {
         names: tc_names,
@@ -8768,7 +8914,7 @@ pub fn typecheck_ast(
     sink world: World,
     sink sugar: PolicyInputs,
     rust_literals: bool,
-    inout region_errors: ChunkSeq[u8]
+    inout region_errors: ChunkSeq[u8],
 ) -> (Names, Types, World, ChunkSeq[CallRow], ChunkSeq[Pair], Option[PolicyFailure]) {
     let (n, t, wd, calls, pairs, violation, _tcalls, _tr) = typecheck_ast_traits(
         in a,
@@ -8778,7 +8924,7 @@ pub fn typecheck_ast(
         sink sugar,
         sink trait_info_new(false),
         rust_literals,
-        inout region_errors
+        inout region_errors,
     );
     (n, t, wd, calls, pairs, violation)
 }
@@ -8816,7 +8962,7 @@ pub fn typecheck_ast_traits(
     sink sugar: PolicyInputs,
     sink tr: TraitInfo,
     rust_literals: bool,
-    inout region_errors: ChunkSeq[u8]
+    inout region_errors: ChunkSeq[u8],
 ) -> (
     Names,
     Types,
@@ -8825,7 +8971,7 @@ pub fn typecheck_ast_traits(
     ChunkSeq[Pair],
     Option[PolicyFailure],
     TraitCalls,
-    TraitInfo
+    TraitInfo,
 ) {
     check_handler_groups(in a, inout region_errors);
     let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
@@ -8923,7 +9069,7 @@ pub fn typecheck_ast_traits(
             tc.trait_calls.calls.len(),
             tc.trait_calls.gcalls.len(),
             tc.trait_calls.pairs.len(),
-            tc.trait_calls.cos.len()
+            tc.trait_calls.cos.len(),
         );
         tc.cur_fn = f.name;
         tc.span_floor = n_spans;
@@ -8994,7 +9140,7 @@ pub fn typecheck_ast_traits(
                 n_nodes,
                 n_rows,
                 n_effs,
-                n_tc_rows
+                n_tc_rows,
             );
             let mut mtc = ntc;
             tc_perm = next_perm;
@@ -9072,7 +9218,7 @@ pub fn typecheck_ast_traits(
         types: tc.types,
         world: tc.world,
         tmap: ChunkSeq::new[u32](),
-        nmap: ChunkSeq::new[u32]()
+        nmap: ChunkSeq::new[u32](),
     };
     if let Option::Some(fault) = tc.constant_type_fault {
         region_errors
@@ -9110,7 +9256,7 @@ pub fn typecheck_ast_traits(
         inout context,
         in a,
         in tc.projected_methods.as_slice(),
-        inout region_errors
+        inout region_errors,
     );
     if let Option::Some(fault) = tc.projection_fault {
         let message = if fault.kind == ProjectionError::ReadOnly {
@@ -9251,7 +9397,7 @@ pub fn typecheck_ast_traits(
                     in context.names,
                     context.world.k,
                     problem,
-                    inout region_errors
+                    inout region_errors,
                 );
                 Option::None
             },
@@ -9268,7 +9414,7 @@ pub fn typecheck_ast_traits(
                             inout context,
                             in a,
                             in tc.sugar,
-                            in tc.sugar_checked_calls
+                            in tc.sugar_checked_calls,
                         )
                     };
                     diagnose_policy_fault(in tc.sugar, fault)
@@ -9284,7 +9430,7 @@ pub fn typecheck_ast_traits(
         tc.pairs,
         violation,
         tc.trait_calls,
-        tc.tr
+        tc.tr,
     )
 }
 
@@ -9319,7 +9465,7 @@ fn trait_call(
     recv: u32,
     e: Ex,
     ce: Ex,
-    expected: u32
+    expected: u32,
 ) -> Option[u32] {
     let mut stub = false;
     let mut boxed = false;
@@ -9350,7 +9496,7 @@ fn trait_call(
             tc.cur_fn,
             tc.types.name(recv),
             trait_name,
-            method
+            method,
         ) {
             target = bound_target;
             tname = bound.trait_name;
@@ -9380,7 +9526,7 @@ fn trait_call(
             in bounds,
             tname,
             application,
-            target
+            target,
         );
         if poll.stub_result != NONE32 {
             f.result = poll.stub_result;
@@ -9398,7 +9544,7 @@ fn trait_call(
         boxed,
         trait_name: tname,
         stream_bound: application,
-        method
+        method,
     });
     Option::Some(check_fn_call(inout tc, in a, f, recv, e, ce, expected))
 }

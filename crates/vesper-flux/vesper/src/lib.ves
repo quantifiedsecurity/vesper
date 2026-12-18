@@ -32,48 +32,102 @@ use @vesper/flux-ingestion::kernels::{
     frontier_advance as kernel_frontier_advance,
     frontier_retire as kernel_frontier_retire,
 };
-use self::kernel_error::{frontier_error, zset_error};
-use @vesper/flux-wire::KwErr as WireError;
-use @vesper/flux-records::kafka_wire::decode_records as kw_dec_records;
-use @vesper/flux-records::kafka_wire::encode_records as kw_enc_records;
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::gzip::{gzip_decode, gzip_encode};
+use @vesper/flux-compression::lz4::{decode_frame, encode_frame};
+use @vesper/flux-compression::snappy::{decode_snappy, encode_xerial};
+use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
 use @vesper/flux-records::{batch_frame, batch_head};
-use @vesper/flux-wire::kafka_api::{
-    assignment, parse_assignment, req_add_offsets, req_add_partitions, req_api_versions,
-    req_create_topic, req_delete_records, req_end_txn, req_fetch, req_find_coordinator,
-    req_heartbeat, req_init_producer, req_join_group, req_leave_group, req_list_offsets,
-    req_metadata, req_offset_fetch, req_produce, req_sasl_authenticate, req_sasl_handshake,
-    req_sync_group, req_txn_offset_commit, resp_add_partitions, resp_api_versions, resp_code,
-    resp_create_topic, resp_delete_records, resp_fetch, resp_find_coordinator, resp_header,
-    resp_init_producer, resp_join_group, resp_lead_code, resp_list_offsets, resp_metadata,
-    resp_offset_errors, resp_offset_fetch, resp_produce, resp_sasl_authenticate, resp_sync_group,
-    subscription
+use @vesper/flux-records::kafka_wire::{
+    decode_records as kw_dec_records,
+    encode_records as kw_enc_records,
 };
-use self::util::{affordable, cell, cmp_rows, contains, push_row, word};
-use self::sort::{sort_by_column};
+use @vesper/flux-wire::KwErr as WireError;
+use @vesper/flux-wire::kafka_api::{
+    assignment,
+    parse_assignment,
+    req_add_offsets,
+    req_add_partitions,
+    req_api_versions,
+    req_create_topic,
+    req_delete_records,
+    req_end_txn,
+    req_fetch,
+    req_find_coordinator,
+    req_heartbeat,
+    req_init_producer,
+    req_join_group,
+    req_leave_group,
+    req_list_offsets,
+    req_metadata,
+    req_offset_fetch,
+    req_produce,
+    req_sasl_authenticate,
+    req_sasl_handshake,
+    req_sync_group,
+    req_txn_offset_commit,
+    resp_add_partitions,
+    resp_api_versions,
+    resp_code,
+    resp_create_topic,
+    resp_delete_records,
+    resp_fetch,
+    resp_find_coordinator,
+    resp_header,
+    resp_init_producer,
+    resp_join_group,
+    resp_lead_code,
+    resp_list_offsets,
+    resp_metadata,
+    resp_offset_errors,
+    resp_offset_fetch,
+    resp_produce,
+    resp_sasl_authenticate,
+    resp_sync_group,
+    subscription,
+};
 use self::acc::{ROWS_FULL, SUM_OVERFLOW, acc_finish, acc_insert, acc_new};
 use self::cdc::cdc_decode;
-use self::circuit::{circuit_assemble, circuit_plan};
-use self::log::{frame_bytes, frame_decode, frame_ok, header_bytes};
-use self::image::{identity, image_bytes, image_check, image_head, image_sets};
-use self::spine::{batch_bytes, batch_read, fold_node, manifest_bytes, manifest_nodes, merge_tail};
-use self::wide::{Acc, acc_add, acc_fits, acc_is_zero, acc_value, acc_zero, mul_fits};
-use self::quarry_sink::{
-    sink_check_commit, sink_decode_epoch, sink_decode_output, sink_decode_record, sink_encode_epoch,
-    sink_encode_output, sink_encode_record, sink_scan_row, sink_scan_finish
-};
-use self::validate::{validate_cdc_policy, validate_count_rows, validate_source_offsets};
 use self::cdc_codec::{
-    cluster_bin_of_key, cluster_decode_set, cluster_encode_set, cluster_layout_uniform_bins,
-    cluster_schedule_push_steps, decode_cdc_header, decode_group_record, encode_cdc_header,
-    encode_cdc_value, format_input_metadata, format_progress_metadata, hex_encode, output_plan,
-    parse_input_metadata_bytes, parse_progress_metadata, recover_progress, splitmix64_hash
+    cluster_bin_of_key,
+    cluster_decode_set,
+    cluster_encode_set,
+    cluster_layout_uniform_bins,
+    cluster_schedule_push_steps,
+    decode_cdc_header,
+    decode_group_record,
+    encode_cdc_header,
+    encode_cdc_value,
+    format_input_metadata,
+    format_progress_metadata,
+    hex_encode,
+    output_plan,
+    parse_input_metadata_bytes,
+    parse_progress_metadata,
+    recover_progress,
+    splitmix64_hash,
 };
+use self::circuit::{circuit_assemble, circuit_plan};
 use self::cluster_global::{decode_global_manifest, encode_global_manifest};
-use @vesper/flux-compression::CompressionError;
-use @vesper/flux-compression::snappy::{decode_snappy, encode_xerial};
-use @vesper/flux-compression::lz4::{decode_frame, encode_frame};
-use @vesper/flux-compression::gzip::{gzip_decode, gzip_encode};
-use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
+use self::image::{identity, image_bytes, image_check, image_head, image_sets};
+use self::kernel_error::{frontier_error, zset_error};
+use self::log::{frame_bytes, frame_decode, frame_ok, header_bytes};
+use self::quarry_sink::{
+    sink_check_commit,
+    sink_decode_epoch,
+    sink_decode_output,
+    sink_decode_record,
+    sink_encode_epoch,
+    sink_encode_output,
+    sink_encode_record,
+    sink_scan_finish,
+    sink_scan_row,
+};
+use self::sort::sort_by_column;
+use self::spine::{batch_bytes, batch_read, fold_node, manifest_bytes, manifest_nodes, merge_tail};
+use self::util::{affordable, cell, cmp_rows, contains, push_row, word};
+use self::validate::{validate_cdc_policy, validate_count_rows, validate_source_offsets};
+use self::wide::{Acc, acc_add, acc_fits, acc_is_zero, acc_value, acc_zero, mul_fits};
 
 pub fn kw_zstd_encode(in src: Slice[u8]) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
     zstd_encode(in src)
@@ -97,7 +151,7 @@ pub fn kw_snappy_encode(in src: Slice[u8]) -> ChunkSeq[u8] {
 
 pub fn kw_snappy_decode(
     in src: Slice[u8],
-    limit: u64
+    limit: u64,
 ) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
     decode_snappy(in src, limit)
 }
@@ -116,7 +170,7 @@ pub copy enum ZErr {
     Overflow,
     Product,
     Columns,
-    InputEntries
+    InputEntries,
 }
 
 // `Accumulator::new`: the width must fit the column limit.
@@ -140,7 +194,7 @@ fn union_error(
     in c: Slice[i64],
     nc: u64,
     max_rows: u64,
-    budget: u64
+    budget: u64,
 ) -> ZErr {
     let stride = width +% 1;
     let mut left = budget;
@@ -187,7 +241,7 @@ fn union_error(
 enum Head: _ {
     A = 1,
     B = 2,
-    C = 4
+    C = 4,
 }
 
 fn has_head(pick: u64, head: u64) -> bool {
@@ -205,7 +259,7 @@ pub fn zs_union3(
     nc: u64,
     max_columns: u64,
     max_rows: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[i64] eff [Fail[ZErr]] {
     check_columns(width, max_columns);
     let stride = width +% 1;
@@ -314,7 +368,7 @@ pub fn zs_copy_check(
     n: u64,
     max_columns: u64,
     max_rows: u64,
-    inout budget: u64
+    inout budget: u64,
 ) eff [Fail[ZErr]] {
     check_columns(width, max_columns);
     let stride = width +% 1;
@@ -345,7 +399,7 @@ fn consolidate_core(
     n: u64,
     charge: u64,
     max_rows: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[i64] eff [Fail[ZErr]] {
     handle Fail[FluxZSetError] in {
         kernel_consolidate_core(width, in cells, n, charge, max_rows, inout budget)
@@ -364,7 +418,7 @@ pub fn zs_consolidate(
     n: u64,
     max_columns: u64,
     max_rows: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[i64] eff [Fail[ZErr]] {
     check_columns(width, max_columns);
     consolidate_core(width, in cells, n, width +% 1, max_rows, inout budget)
@@ -392,7 +446,7 @@ pub fn zs_filter(
     value: i64,
     max_columns: u64,
     max_rows: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[i64] eff [Fail[ZErr]] {
     zset{
         keep from in a,
@@ -490,7 +544,7 @@ pub fn zs_map(
     nf: u64,
     max_columns: u64,
     max_rows: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[i64] eff [Fail[ZErr]] {
     let stride = width +% 1;
     zset{
@@ -531,7 +585,7 @@ pub fn zs_join(
     max_columns: u64,
     max_product: u64,
     max_rows: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[i64] eff [Fail[ZErr]] {
     let (product, high) = mul_wide(na, nb);
     if high != 0 {
@@ -617,7 +671,7 @@ pub copy enum FrErr {
     Regression,
     Holds,
     Exhausted,
-    Stale
+    Stale,
 }
 
 pub fn frontier_live_holds(in live: ChunkSeq[u8]) -> u64 {
@@ -630,7 +684,7 @@ pub fn frontier_acquire(
     inout live: ChunkSeq[u8],
     capacity: u64,
     inout watermark: i64,
-    timestamp: i64
+    timestamp: i64,
 ) -> u64 eff [Fail[FrErr]] {
     handle Fail[FluxFrontierError] in {
         kernel_frontier_acquire(
@@ -639,7 +693,7 @@ pub fn frontier_acquire(
             inout live,
             capacity,
             inout watermark,
-            timestamp
+            timestamp,
         )
     } with {
         return slot => slot,
@@ -653,7 +707,7 @@ pub fn frontier_valid(
     in live: ChunkSeq[u8],
     slot: u64,
     generation: u64,
-    timestamp: i64
+    timestamp: i64,
 ) -> bool {
     kernel_frontier_valid(in gens, in holds, in live, slot, generation, timestamp)
 }
@@ -666,7 +720,7 @@ pub fn frontier_advance(
     slot: u64,
     generation: u64,
     timestamp: i64,
-    next: i64
+    next: i64,
 ) -> u64 eff [Fail[FrErr]] {
     handle Fail[FluxFrontierError] in {
         kernel_frontier_advance(
@@ -677,7 +731,7 @@ pub fn frontier_advance(
             slot,
             generation,
             timestamp,
-            next
+            next,
         )
     } with {
         return updated => updated,
@@ -692,7 +746,7 @@ pub fn frontier_retire(
     inout watermark: i64,
     slot: u64,
     generation: u64,
-    timestamp: i64
+    timestamp: i64,
 ) eff [Fail[FrErr]] {
     handle Fail[FluxFrontierError] in {
         kernel_frontier_retire(
@@ -702,7 +756,7 @@ pub fn frontier_retire(
             inout watermark,
             slot,
             generation,
-            timestamp
+            timestamp,
         )
     } with {
         return retired => retired,
@@ -731,7 +785,7 @@ pub struct ZAcc {
     los: ChunkSeq[u64],
     // Open addressing: 0 is empty, otherwise the distinct row's index + 1.
     // Its length is a power of two, at least twice the distinct rows.
-    table: ChunkSeq[u64]
+    table: ChunkSeq[u64],
 }
 
 // `Accumulator::new` for inputs of these widths (the wrapper checks them
@@ -747,7 +801,7 @@ pub fn zacc_add(
     input: u64,
     in row: Slice[i64],
     whi: i64,
-    wlo: u64
+    wlo: u64,
 ) eff [Fail[ZErr]] {
     let status = acc_insert(inout a, input, in row, 0, whi, wlo);
     if status == ROWS_FULL {
@@ -786,7 +840,7 @@ pub copy enum CdcErr {
     GroupOffsetMeta,
     RecordLength,
     OutputProgress,
-    OutputCircuit
+    OutputCircuit,
 }
 
 // Decodes a batch into the accumulator (see cdc.ves for the arguments).
@@ -798,7 +852,7 @@ pub fn cdc_ingest(
     inout next: ChunkSeq[u64],
     max_records: u64,
     inout budget: u64,
-    inout stats: ChunkSeq[i64]
+    inout stats: ChunkSeq[i64],
 ) eff [Fail[CdcErr]] {
     cdc_decode(
         inout a,
@@ -808,7 +862,7 @@ pub fn cdc_ingest(
         inout next,
         max_records,
         inout budget,
-        inout stats
+        inout stats,
     );
 }
 
@@ -822,7 +876,7 @@ pub copy enum LogErr {
     FrameBytes,
     Frame,
     Epoch,
-    Noncanonical
+    Noncanonical,
 }
 
 // The header of a log of inputs of these widths.
@@ -838,7 +892,7 @@ pub fn log_frame(
     in counts: Slice[u64],
     in widths: Slice[u64],
     max_rows: u64,
-    max_frame: u64
+    max_frame: u64,
 ) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[LogErr]] {
     frame_bytes(epoch, schema_at, in cells, in counts, in widths, max_rows, max_frame)
 }
@@ -853,7 +907,7 @@ pub fn log_decode(
     in payload: Slice[u8],
     epoch: u64,
     in widths: Slice[u64],
-    max_rows: u64
+    max_rows: u64,
 ) -> ChunkSeq[i64] eff [Fail[LogErr]] {
     frame_decode(in payload, epoch, in widths, max_rows)
 }
@@ -888,13 +942,13 @@ pub copy enum CpErr {
     ParentTag,
     OffsetCount,
     OffsetRegression,
-    OffsetTickCount
+    OffsetTickCount,
 }
 
 // The execution identity digest of a circuit's flattened words.
 pub fn cp_identity(
     in words: Slice[u64],
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[CpErr]] {
     identity(in words, inout budget)
 }
@@ -908,7 +962,7 @@ pub fn cp_image(
     in counts: Slice[u64],
     in cells: Slice[i64],
     limit: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[CpErr]] {
     image_bytes(in id, ticks, in source, in widths, in counts, in cells, limit, inout budget)
 }
@@ -923,7 +977,7 @@ pub fn cp_head(
     in body: Slice[u8],
     in expected: Slice[u8],
     max_sources: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[u64] eff [Fail[CpErr]] {
     image_head(
         in body,
@@ -931,7 +985,7 @@ pub fn cp_head(
         CpErr::Version,
         in expected,
         max_sources,
-        inout budget
+        inout budget,
     )
 }
 
@@ -944,7 +998,7 @@ pub fn cp_sets(
     max_nodes: u64,
     max_total_rows: u64,
     max_total_cells: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[i64] eff [Fail[CpErr]] {
     image_sets(
         in body,
@@ -954,7 +1008,7 @@ pub fn cp_sets(
         max_nodes,
         max_total_rows,
         max_total_cells,
-        inout budget
+        inout budget,
     )
 }
 
@@ -969,7 +1023,7 @@ pub fn dur_fold_node(
     in sizes: Slice[u64],
     batch_limit: u64,
     row_limit: u64,
-    cell_limit: u64
+    cell_limit: u64,
 ) -> u64 {
     fold_node(in sizes, batch_limit, row_limit, cell_limit)
 }
@@ -981,7 +1035,7 @@ pub fn dur_accumulate(
     inout a: ZAcc,
     in cells: Slice[i64],
     subtract: bool,
-    inout budget: u64
+    inout budget: u64,
 ) eff [Fail[ZErr]] {
     let width = word(in a.widths, 0);
     let stride = width +% 1;
@@ -1023,7 +1077,7 @@ pub fn dur_batch(
     hi: u64,
     count: u64,
     in cells: Slice[i64],
-    limit: u64
+    limit: u64,
 ) -> ChunkSeq[u8] eff [Fail[CpErr]] {
     batch_bytes(in fingerprint, node, width, lo, hi, count, in cells, limit)
 }
@@ -1037,7 +1091,7 @@ pub fn dur_batch_read(
     lo: u64,
     hi: u64,
     rows: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[i64] eff [Fail[CpErr]] {
     batch_read(in blob, in fingerprint, node, width, lo, hi, rows, inout budget)
 }
@@ -1052,7 +1106,7 @@ pub fn dur_manifest(
     in spines: Slice[u64],
     in parent: Slice[u64],
     limit: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[u8] eff [Fail[CpErr]] {
     manifest_bytes(
         in fingerprint,
@@ -1063,7 +1117,7 @@ pub fn dur_manifest(
         in spines,
         in parent,
         limit,
-        inout budget
+        inout budget,
     )
 }
 
@@ -1072,7 +1126,7 @@ pub fn dur_head(
     in body: Slice[u8],
     in expected: Slice[u8],
     max_sources: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[u64] eff [Fail[CpErr]] {
     image_head(
         in body,
@@ -1080,7 +1134,7 @@ pub fn dur_head(
         CpErr::ManifestVersion,
         in expected,
         max_sources,
-        inout budget
+        inout budget,
     )
 }
 
@@ -1096,7 +1150,7 @@ pub fn dur_nodes(
     max_total_cells: u64,
     k0: u64,
     k1: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> ChunkSeq[u64] eff [Fail[CpErr]] {
     manifest_nodes(
         in body,
@@ -1109,7 +1163,7 @@ pub fn dur_nodes(
         max_total_cells,
         k0,
         k1,
-        inout budget
+        inout budget,
     )
 }
 
@@ -1122,7 +1176,7 @@ pub fn kw_decode_records(
     inout cur: Slice[u64],
     inout out_rec: Slice[i64],
     inout out_hdr: Slice[u64],
-    inout out_ctrl: Slice[i64]
+    inout out_ctrl: Slice[i64],
 ) -> u64 {
     kw_dec_records(
         in raw,
@@ -1133,7 +1187,7 @@ pub fn kw_decode_records(
         inout cur,
         inout out_rec,
         inout out_hdr,
-        inout out_ctrl
+        inout out_ctrl,
     )
 }
 
@@ -1145,7 +1199,7 @@ pub fn kw_encode_records(
     in hdr: Slice[i64],
     count: u64,
     base_ts: i64,
-    inout r#out: Slice[u8]
+    inout r#out: Slice[u8],
 ) -> u64 {
     kw_enc_records(in data, in meta, in hdr, count, base_ts, inout r#out)
 }
@@ -1163,8 +1217,8 @@ pub copy enum KwErr {
     Code {
         code: i64,
         at: u64,
-        len: i64
-    }
+        len: i64,
+    },
 }
 
 // Preserve the existing Flux ABI. An imported enum cannot use the
@@ -1181,7 +1235,7 @@ fn kafka_error(error: WireError) -> KwErr {
 pub fn kw_req_api_versions(
     version: i64,
     corr: i64,
-    in cid: Slice[u8]
+    in cid: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_api_versions(version, corr, in cid)
@@ -1195,7 +1249,7 @@ pub fn kw_req_sasl_handshake(
     version: i64,
     corr: i64,
     in cid: Slice[u8],
-    in mech: Slice[u8]
+    in mech: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_sasl_handshake(version, corr, in cid, in mech)
@@ -1209,7 +1263,7 @@ pub fn kw_req_sasl_authenticate(
     version: i64,
     corr: i64,
     in cid: Slice[u8],
-    in msg: Slice[u8]
+    in msg: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_sasl_authenticate(version, corr, in cid, in msg)
@@ -1223,7 +1277,7 @@ pub fn kw_req_metadata(
     version: i64,
     corr: i64,
     in cid: Slice[u8],
-    in topic: Slice[u8]
+    in topic: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_metadata(version, corr, in cid, in topic)
@@ -1238,7 +1292,7 @@ pub fn kw_req_create_topic(
     corr: i64,
     in cid: Slice[u8],
     in topic: Slice[u8],
-    partitions: i64
+    partitions: i64,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_create_topic(version, corr, in cid, in topic, partitions)
@@ -1254,7 +1308,7 @@ pub fn kw_req_delete_records(
     in cid: Slice[u8],
     in topic: Slice[u8],
     partition: i64,
-    offset: i64
+    offset: i64,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_delete_records(version, corr, in cid, in topic, partition, offset)
@@ -1271,7 +1325,7 @@ pub fn kw_req_list_offsets(
     in topic: Slice[u8],
     partition: i64,
     ts: i64,
-    committed: bool
+    committed: bool,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_list_offsets(version, corr, in cid, in topic, partition, ts, committed)
@@ -1289,7 +1343,7 @@ pub fn kw_req_fetch(
     partition: i64,
     offset: i64,
     max_bytes: i64,
-    committed: bool
+    committed: bool,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_fetch(version, corr, in cid, in topic, partition, offset, max_bytes, committed)
@@ -1307,7 +1361,7 @@ pub fn kw_req_produce(
     in txn: Slice[u8],
     in topic: Slice[u8],
     partition: i64,
-    in batch: Slice[u8]
+    in batch: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_produce(version, corr, in cid, has_txn, in txn, in topic, partition, in batch)
@@ -1322,7 +1376,7 @@ pub fn kw_req_find_coordinator(
     corr: i64,
     in cid: Slice[u8],
     in key: Slice[u8],
-    kind: i64
+    kind: i64,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_find_coordinator(version, corr, in cid, in key, kind)
@@ -1338,7 +1392,7 @@ pub fn kw_req_offset_fetch(
     in cid: Slice[u8],
     in group: Slice[u8],
     in topic: Slice[u8],
-    in partitions: Slice[i64]
+    in partitions: Slice[i64],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_offset_fetch(version, corr, in cid, in group, in topic, in partitions)
@@ -1359,7 +1413,7 @@ pub fn kw_req_join_group(
     has_instance: bool,
     in instance: Slice[u8],
     in protocol: Slice[u8],
-    in metadata: Slice[u8]
+    in metadata: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_join_group(
@@ -1373,7 +1427,7 @@ pub fn kw_req_join_group(
             has_instance,
             in instance,
             in protocol,
-            in metadata
+            in metadata,
         )
     } with {
         return value => value,
@@ -1391,7 +1445,7 @@ pub fn kw_req_sync_group(
     has_instance: bool,
     in instance: Slice[u8],
     in data: Slice[u8],
-    in lens: Slice[u64]
+    in lens: Slice[u64],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_sync_group(
@@ -1404,7 +1458,7 @@ pub fn kw_req_sync_group(
             has_instance,
             in instance,
             in data,
-            in lens
+            in lens,
         )
     } with {
         return value => value,
@@ -1420,7 +1474,7 @@ pub fn kw_req_heartbeat(
     generation: i64,
     in member: Slice[u8],
     has_instance: bool,
-    in instance: Slice[u8]
+    in instance: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_heartbeat(
@@ -1431,7 +1485,7 @@ pub fn kw_req_heartbeat(
             generation,
             in member,
             has_instance,
-            in instance
+            in instance,
         )
     } with {
         return value => value,
@@ -1446,7 +1500,7 @@ pub fn kw_req_leave_group(
     in group: Slice[u8],
     in member: Slice[u8],
     has_instance: bool,
-    in instance: Slice[u8]
+    in instance: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_leave_group(version, corr, in cid, in group, in member, has_instance, in instance)
@@ -1462,7 +1516,7 @@ pub fn kw_req_init_producer(
     in cid: Slice[u8],
     has_txn: bool,
     in txn: Slice[u8],
-    timeout_ms: i64
+    timeout_ms: i64,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_init_producer(version, corr, in cid, has_txn, in txn, timeout_ms)
@@ -1480,7 +1534,7 @@ pub fn kw_req_add_partitions(
     pid: i64,
     epoch: i64,
     in topic: Slice[u8],
-    partition: i64
+    partition: i64,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_add_partitions(version, corr, in cid, in txn, pid, epoch, in topic, partition)
@@ -1497,7 +1551,7 @@ pub fn kw_req_add_offsets(
     in txn: Slice[u8],
     pid: i64,
     epoch: i64,
-    in group: Slice[u8]
+    in group: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_add_offsets(version, corr, in cid, in txn, pid, epoch, in group)
@@ -1514,7 +1568,7 @@ pub fn kw_req_end_txn(
     in txn: Slice[u8],
     pid: i64,
     epoch: i64,
-    commit: bool
+    commit: bool,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_end_txn(version, corr, in cid, in txn, pid, epoch, commit)
@@ -1538,7 +1592,7 @@ pub fn kw_req_txn_offset_commit(
     in instance: Slice[u8],
     in data: Slice[u8],
     in lens: Slice[u64],
-    in nums: Slice[i64]
+    in nums: Slice[i64],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         req_txn_offset_commit(
@@ -1555,7 +1609,7 @@ pub fn kw_req_txn_offset_commit(
             in instance,
             in data,
             in lens,
-            in nums
+            in nums,
         )
     } with {
         return value => value,
@@ -1718,7 +1772,7 @@ pub fn kw_resp_offset_errors(in b: Slice[u8], flex: bool) eff [Fail[KwErr]] {
 pub fn kw_subscription(
     in data: Slice[u8],
     in lens: Slice[u64],
-    in parts: Slice[i64]
+    in parts: Slice[i64],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         subscription(in data, in lens, in parts)
@@ -1732,7 +1786,7 @@ pub fn kw_assignment(
     in data: Slice[u8],
     in lens: Slice[u64],
     in counts: Slice[u64],
-    in parts: Slice[i64]
+    in parts: Slice[i64],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         assignment(in data, in lens, in counts, in parts)
@@ -1759,7 +1813,7 @@ pub fn kw_batch_frame(
     max_ts: i64,
     pid: i64,
     epoch: i64,
-    sequence: i64
+    sequence: i64,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     handle Fail[WireError] in {
         batch_frame(in payload, attributes, count, base_ts, max_ts, pid, epoch, sequence)
@@ -1784,7 +1838,7 @@ pub copy enum CircErr {
     PartitionCount,
     PartitionRange,
     Nodes,
-    Depth
+    Depth,
 }
 
 // Differentiates `n` flattened node records (see circuit.ves): the result
@@ -1793,7 +1847,7 @@ pub fn ci_assemble(
     in nodes: Slice[u64],
     n: u64,
     max_nodes: u64,
-    max_depth: u64
+    max_depth: u64,
 ) -> ChunkSeq[u64] eff [Fail[CircErr]] {
     circuit_assemble(in nodes, n, max_nodes, max_depth)
 }
@@ -1806,7 +1860,7 @@ pub fn ci_plan(
     in cols: Slice[u64],
     output: u64,
     max_nodes: u64,
-    max_depth: u64
+    max_depth: u64,
 ) -> ChunkSeq[u64] eff [Fail[CircErr]] {
     circuit_plan(in nodes, n, in inputs, in cols, output, max_nodes, max_depth)
 }
@@ -1828,7 +1882,7 @@ pub copy enum SinkErr {
     MissingRecord,
     FutureOutput,
     WidthMismatch,
-    Overflow
+    Overflow,
 }
 
 // One write per host call keeps the transaction bounded and preserves the
@@ -1836,14 +1890,14 @@ pub copy enum SinkErr {
 pub copy enum SinkWrite {
     Append,
     InsertCommit,
-    ReplaceCommit
+    ReplaceCommit,
 }
 
 pub copy struct SinkCursor {
     pub delta: u64,
     pub offset: u64,
     pub marker: bool,
-    pub finished: bool
+    pub finished: bool,
 }
 
 pub fn sk_begin() -> SinkCursor {
@@ -1853,7 +1907,7 @@ pub fn sk_begin() -> SinkCursor {
 pub copy enum SinkDecision {
     Abort,
     Commit,
-    CommitThenCheckpoint
+    CommitThenCheckpoint,
 }
 
 // Issuing the final write does not mean the database accepted it. The host
@@ -1862,7 +1916,7 @@ pub fn sk_settle(
     in cursor: SinkCursor,
     written: bool,
     checkpoint_every: u64,
-    inout since_checkpoint: u64
+    inout since_checkpoint: u64,
 ) -> SinkDecision {
     if !written || !cursor.finished || checkpoint_every == 0 {
         return SinkDecision::Abort;
@@ -1885,7 +1939,7 @@ pub fn sk_write(
     width: u64,
     in cells: Slice[i64],
     max_value: u64,
-    inout bytes: ChunkSeq[u8]
+    inout bytes: ChunkSeq[u8],
 ) -> SinkWrite eff [Fail[SinkErr]] {
     if cursor.finished || cursor.delta > count {
         Fail::raise(SinkErr::Record);
@@ -1932,7 +1986,7 @@ pub struct SinkScan {
     pub has_record: bool,
     pub record_index: u64,
     pub after_epoch: u64,
-    pub max_epoch: u64
+    pub max_epoch: u64,
 }
 
 pub fn sk_scan_new() -> SinkScan {
@@ -1943,14 +1997,14 @@ pub fn sk_scan_new() -> SinkScan {
         has_record: false,
         record_index: 0,
         after_epoch: 0,
-        max_epoch: 0
+        max_epoch: 0,
     }
 }
 
 pub fn sk_scan_row(
     inout scan: SinkScan,
     in bytes: Slice[u8],
-    max_columns: u64
+    max_columns: u64,
 ) eff [Fail[SinkErr]] {
     sink_scan_row(inout scan, in bytes, max_columns)
 }
@@ -1965,7 +2019,7 @@ pub fn sk_check_commit(
     prev_after: u64,
     in rec_fp: Slice[u8],
     rec_after: u64,
-    in epochs: Slice[u64]
+    in epochs: Slice[u64],
 ) eff [Fail[SinkErr]] {
     sink_check_commit(has_prev, in prev_fp, prev_after, in rec_fp, rec_after, in epochs)
 }
@@ -1974,7 +2028,7 @@ pub fn sk_encode_record(
     in fingerprint: Slice[u8],
     after_epoch: u64,
     workers: u64,
-    in global: Slice[u8]
+    in global: Slice[u8],
 ) -> ChunkSeq[u8] {
     sink_encode_record(in fingerprint, after_epoch, workers, in global)
 }
@@ -1987,7 +2041,7 @@ pub fn sk_encode_output(
     epoch: u64,
     in row: Slice[i64],
     weight: i64,
-    max_value: u64
+    max_value: u64,
 ) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
     sink_encode_output(epoch, in row, weight, max_value)
 }
@@ -2010,7 +2064,7 @@ pub fn sk_decode_output(in b: Slice[u8], max_columns: u64) -> ChunkSeq[i64] eff 
 pub fn cp_count_rows(
     in set_dims: Slice[u64],
     max_total_rows: u64,
-    max_total_cells: u64
+    max_total_cells: u64,
 ) eff [Fail[CpErr]] {
     validate_count_rows(in set_dims, max_total_rows, max_total_cells)
 }
@@ -2019,7 +2073,7 @@ pub fn cp_validate_offsets(
     in first_lsns: Slice[u64],
     in nexts: Slice[u64],
     ticks: u64,
-    max_records: u64
+    max_records: u64,
 ) eff [Fail[CpErr]] {
     validate_source_offsets(in first_lsns, in nexts, ticks, max_records)
 }
@@ -2033,7 +2087,7 @@ pub fn cdc_validate_policy(
     in binding_partitions: Slice[u64],
     max_bindings: u64,
     max_batch_records: u64,
-    max_batch_bytes_limit: u64
+    max_batch_bytes_limit: u64,
 ) eff [Fail[CdcErr]] {
     validate_cdc_policy(
         max_records,
@@ -2044,7 +2098,7 @@ pub fn cdc_validate_policy(
         in binding_partitions,
         max_bindings,
         max_batch_records,
-        max_batch_bytes_limit
+        max_batch_bytes_limit,
     )
 }
 
@@ -2057,7 +2111,7 @@ pub fn cdc_encode_header(
     z_weight: i64,
     partition_id: u64,
     schema_id: u64,
-    flags: u64
+    flags: u64,
 ) -> ChunkSeq[u8] {
     encode_cdc_header(source_lsn, event_ts_ms, z_weight, partition_id, schema_id, flags)
 }
@@ -2085,7 +2139,7 @@ pub fn kf_cdc_value(
     partition_id: u64,
     schema_id: u64,
     flags: u64,
-    in row: Slice[i64]
+    in row: Slice[i64],
 ) -> ChunkSeq[u8] {
     encode_cdc_value(source_lsn, event_ts_ms, z_weight, partition_id, schema_id, flags, in row)
 }
@@ -2095,7 +2149,7 @@ pub fn kf_output_plan(
     width: u64,
     key: u64,
     parts: u64,
-    batch_limit: u64
+    batch_limit: u64,
 ) -> ChunkSeq[u64] eff [Fail[CdcErr]] {
     output_plan(in cells, width, key, parts, batch_limit)
 }
@@ -2114,7 +2168,7 @@ pub fn kf_progress_metadata(epoch: u64, in tag: Slice[u8]) -> ChunkSeq[u8] {
 
 pub fn kf_parse_progress(
     in meta: Slice[u8],
-    expected_tag_hex_len: u64
+    expected_tag_hex_len: u64,
 ) -> (u64, u64, u64) eff [Fail[CdcErr]] {
     parse_progress_metadata(in meta, expected_tag_hex_len)
 }
@@ -2125,7 +2179,7 @@ pub fn kf_recover_progress(
     in ids: Slice[i64],
     in offsets: Slice[i64],
     in ends: Slice[u64],
-    in metadata: Slice[u8]
+    in metadata: Slice[u8],
 ) -> ChunkSeq[u64] eff [Fail[CdcErr]] {
     recover_progress(partitions, in tag, in ids, in offsets, in ends, in metadata)
 }
@@ -2153,7 +2207,7 @@ pub copy enum ClErr {
     GlobalChannelTag,
     GlobalBinOwner,
     GlobalDecisions,
-    TrailingBytes
+    TrailingBytes,
 }
 
 pub fn cl_schedule_push(
@@ -2165,7 +2219,7 @@ pub fn cl_schedule_push(
     m: u64,
     per_step: u64,
     interval: u64,
-    max_workers: u64
+    max_workers: u64,
 ) -> ChunkSeq[u8] eff [Fail[ClErr]] {
     cluster_schedule_push_steps(
         from_workers,
@@ -2176,14 +2230,14 @@ pub fn cl_schedule_push(
         m,
         per_step,
         interval,
-        max_workers
+        max_workers,
     )
 }
 
 pub fn cl_encode_set(
     width: u64,
     in cells: Slice[i64],
-    count: u64
+    count: u64,
 ) -> ChunkSeq[u8] eff [Fail[ClErr]] {
     cluster_encode_set(width, in cells, count)
 }
@@ -2192,7 +2246,7 @@ pub fn cl_decode_set(
     in b: Slice[u8],
     at: u64,
     width: u64,
-    rows_left: u64
+    rows_left: u64,
 ) -> ChunkSeq[i64] eff [Fail[ClErr]] {
     cluster_decode_set(in b, at, width, rows_left)
 }
@@ -2208,7 +2262,7 @@ pub fn cl_encode_global(
     in entry_ch: Slice[u8],
     in owner: Slice[u8],
     channel_workers: u64,
-    in decisions: Slice[u64]
+    in decisions: Slice[u64],
 ) -> ChunkSeq[u8] eff [Fail[ClErr]] {
     encode_global_manifest(
         in base_fp,
@@ -2221,7 +2275,7 @@ pub fn cl_encode_global(
         in entry_ch,
         in owner,
         channel_workers,
-        in decisions
+        in decisions,
     )
 }
 
@@ -2230,7 +2284,7 @@ pub fn cl_decode_global(
     in expected_base_fp: Slice[u8],
     expected_cols: u64,
     max_workers: u64,
-    max_decisions: u64
+    max_decisions: u64,
 ) -> ChunkSeq[u64] eff [Fail[ClErr]] {
     decode_global_manifest(in bytes, in expected_base_fp, expected_cols, max_workers, max_decisions)
 }

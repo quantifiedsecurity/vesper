@@ -32,93 +32,146 @@
 //     sizes of a Rust `Value` and a Rust `Vec<Value>` (the row executor
 //     charges them exactly as the Rust executor did).
 
+use @vesper-std/hash::crc32c::crc32c_table_word as page_crc_table_word_impl;
+use self::btree::{
+    can_collapse_root as btree_can_collapse_root_impl,
+    descend_step as btree_descend_step_impl,
+    internal_sufficient_fill as btree_internal_sufficient_fill_impl,
+    latch_key as btree_latch_key_impl,
+    leaf_sufficient_fill as btree_leaf_sufficient_fill_impl,
+    pages_limit_exceeded as btree_pages_limit_exceeded_impl,
+    prev_leaf_anchor as btree_prev_leaf_anchor_impl,
+    sibling_pair as btree_sibling_pair_impl,
+    tree_depth_exceeded as btree_tree_depth_exceeded_impl,
+};
+use self::ddl::ddl_apply_q;
+use self::entry::{execute_q, set_rows_q};
 use self::gc::{
-    collectable as gc_collectable_impl, ssi_dangerous as store_ssi_dangerous_impl,
-    ssi_prunable as store_ssi_prunable_impl
+    collectable as gc_collectable_impl,
+    ssi_dangerous as store_ssi_dangerous_impl,
+    ssi_prunable as store_ssi_prunable_impl,
+};
+use self::index::{compare as index_compare_impl, prefix as index_prefix_impl};
+use self::internal::{
+    build as internal_build_impl,
+    check as internal_check_impl,
+    child as internal_child_impl,
+    format_page as store_pages_format_impl,
+    insert as internal_insert_impl,
+    key as internal_key_impl,
+    parts as internal_parts_impl,
+    remove as internal_remove_impl,
+    route as internal_route_impl,
+    set_key as internal_set_key_impl,
+};
+use self::leaf::{
+    build as leaf_build_impl,
+    check as leaf_check_impl,
+    compact as leaf_compact_impl,
+    entry_bytes as leaf_entry_bytes_impl,
+    garbage as leaf_garbage_impl,
+    insert as leaf_insert_impl,
+    layout as leaf_layout_impl,
+    max_capacity as leaf_max_capacity_impl,
+    read_entries as leaf_read_entries_impl,
+    read_types as leaf_read_types_impl,
+    remove as leaf_remove_impl,
+    search as leaf_search_impl,
+    split_candidates as leaf_split_candidates_impl,
+    tag_type as leaf_tag_type_impl,
+    type_tag as leaf_type_tag_impl,
+    write_entries as leaf_write_entries_impl,
 };
 use self::limits::{
     db_limits_validate as db_limits_validate_impl,
     device_aligned_request as device_aligned_request_impl,
-    device_splitmix_next as device_splitmix_next_impl, pool_can_evict as pool_can_evict_impl,
-    pool_fix_check as pool_fix_check_impl, pool_install_check as pool_install_check_impl,
+    device_splitmix_next as device_splitmix_next_impl,
+    pool_can_evict as pool_can_evict_impl,
+    pool_fix_check as pool_fix_check_impl,
+    pool_install_check as pool_install_check_impl,
     pool_limits_validate as pool_limits_validate_impl,
     pool_release_check as pool_release_check_impl,
     pool_unpin_dirty_check as pool_unpin_dirty_check_impl,
     pool_validate_pin_key as pool_validate_pin_key_impl,
-    store_limits_validate as store_limits_validate_impl
+    store_limits_validate as store_limits_validate_impl,
 };
 use self::meta::{
-    fsm_decode as fsm_decode_impl, fsm_encode as fsm_encode_impl, meta_decode as meta_decode_impl,
-    meta_encode as meta_encode_impl
+    fsm_decode as fsm_decode_impl,
+    fsm_encode as fsm_encode_impl,
+    meta_decode as meta_decode_impl,
+    meta_encode as meta_encode_impl,
 };
+use self::page::{
+    check_disk_route as page_check_disk_route_impl,
+    crc32c_bytes as page_crc32c_bytes_impl,
+    decode_header as page_decode_header_impl,
+    decode_slotted as page_decode_slotted_impl,
+    diff_ranges as page_diff_ranges_impl,
+    free_bytes as page_free_bytes_impl,
+    hdr_free_offset as page_hdr_free_offset_impl,
+    hdr_kind as page_hdr_kind_impl,
+    hdr_level as page_hdr_level_impl,
+    hdr_lsn as page_hdr_lsn_impl,
+    hdr_set_lsn as page_hdr_set_lsn_impl,
+    hdr_set_sibling as page_hdr_set_sibling_impl,
+    hdr_sibling as page_hdr_sibling_impl,
+    insert as page_insert_impl,
+    new_slotted as page_new_slotted_impl,
+    page_crc32c_table as page_crc32c_impl,
+    read_range as page_read_range_impl,
+    seal_page as page_seal_impl,
+    set_lsn as page_set_lsn_impl,
+    slot_count as page_slot_count_impl,
+    slot_range as page_slot_range_impl,
+    structure_route as page_structure_route_impl,
+    update as page_update_impl,
+    used_bytes as page_used_bytes_impl,
+    validate as page_validate_impl,
+};
+use self::paths::access_paths_q;
+use self::plan::{optimize_q, prepare_q};
 use self::store_log::{
-    header_decode as sl_header_decode, header_encode as sl_header_encode,
-    record_decode as sl_record_decode, record_encode as sl_record_encode
+    header_decode as sl_header_decode,
+    header_encode as sl_header_encode,
+    record_decode as sl_record_decode,
+    record_encode as sl_record_encode,
 };
 use self::util::{ex, lim, raw};
-use self::ddl::{ddl_apply_q};
-use self::plan::{optimize_q, prepare_q};
-use self::entry::{execute_q, set_rows_q};
-use self::btree::{
-    can_collapse_root as btree_can_collapse_root_impl, descend_step as btree_descend_step_impl,
-    internal_sufficient_fill as btree_internal_sufficient_fill_impl,
-    latch_key as btree_latch_key_impl, leaf_sufficient_fill as btree_leaf_sufficient_fill_impl,
-    pages_limit_exceeded as btree_pages_limit_exceeded_impl,
-    prev_leaf_anchor as btree_prev_leaf_anchor_impl, sibling_pair as btree_sibling_pair_impl,
-    tree_depth_exceeded as btree_tree_depth_exceeded_impl
-};
-use self::internal::{
-    build as internal_build_impl, check as internal_check_impl, child as internal_child_impl,
-    format_page as store_pages_format_impl, insert as internal_insert_impl,
-    key as internal_key_impl, parts as internal_parts_impl, remove as internal_remove_impl,
-    route as internal_route_impl, set_key as internal_set_key_impl
-};
-use self::leaf::{
-    build as leaf_build_impl, check as leaf_check_impl, compact as leaf_compact_impl,
-    entry_bytes as leaf_entry_bytes_impl, garbage as leaf_garbage_impl, insert as leaf_insert_impl,
-    layout as leaf_layout_impl, max_capacity as leaf_max_capacity_impl,
-    read_entries as leaf_read_entries_impl, read_types as leaf_read_types_impl,
-    remove as leaf_remove_impl, search as leaf_search_impl,
-    split_candidates as leaf_split_candidates_impl, tag_type as leaf_tag_type_impl,
-    type_tag as leaf_type_tag_impl, write_entries as leaf_write_entries_impl
-};
 use self::vector::{
-    tile_arena_alloc as tile_arena_alloc_impl, tile_cell_coords as tile_cell_coords_impl,
-    tile_cell_kind as tile_cell_kind_impl, tile_hot_index as tile_hot_index_impl,
-    tile_push_slot as tile_push_slot_impl, tile_set_null as tile_set_null_impl,
-    tile_shape as tile_shape_impl, tile_word_cell as tile_word_cell_impl, vaggregate_rows_q,
-    vexecute_q
+    tile_arena_alloc as tile_arena_alloc_impl,
+    tile_cell_coords as tile_cell_coords_impl,
+    tile_cell_kind as tile_cell_kind_impl,
+    tile_hot_index as tile_hot_index_impl,
+    tile_push_slot as tile_push_slot_impl,
+    tile_set_null as tile_set_null_impl,
+    tile_shape as tile_shape_impl,
+    tile_word_cell as tile_word_cell_impl,
+    vaggregate_rows_q,
+    vexecute_q,
 };
-use self::paths::{access_paths_q};
-use @vesper-std/hash::crc32c::{crc32c_table_word as page_crc_table_word_impl};
-use self::page::{
-    check_disk_route as page_check_disk_route_impl, crc32c_bytes as page_crc32c_bytes_impl,
-    decode_header as page_decode_header_impl, decode_slotted as page_decode_slotted_impl,
-    diff_ranges as page_diff_ranges_impl, free_bytes as page_free_bytes_impl,
-    hdr_free_offset as page_hdr_free_offset_impl, hdr_kind as page_hdr_kind_impl,
-    hdr_level as page_hdr_level_impl, hdr_lsn as page_hdr_lsn_impl,
-    hdr_set_lsn as page_hdr_set_lsn_impl, hdr_set_sibling as page_hdr_set_sibling_impl,
-    hdr_sibling as page_hdr_sibling_impl, insert as page_insert_impl,
-    new_slotted as page_new_slotted_impl, page_crc32c_table as page_crc32c_impl,
-    read_range as page_read_range_impl, seal_page as page_seal_impl, set_lsn as page_set_lsn_impl,
-    slot_count as page_slot_count_impl, slot_range as page_slot_range_impl,
-    structure_route as page_structure_route_impl, update as page_update_impl,
-    used_bytes as page_used_bytes_impl, validate as page_validate_impl
-};
-use self::index::{compare as index_compare_impl, prefix as index_prefix_impl};
 use self::wal::{
-    check_append_group as sl_check_append_group_impl, check_reserve as wal_check_reserve_impl,
-    decode as wal_decode_impl, decode_header as wal_decode_header_impl,
-    durable_clr_frame as durable_clr_frame_impl, durable_insert_frame as durable_insert_frame_impl,
-    durable_update_frame as durable_update_frame_impl, encode as wal_encode_impl,
-    encode_header as wal_encode_header_impl, frame_header as wal_frame_header_impl,
-    prepare_append as wal_prepare_append_impl, scan_frames as wal_scan_frames_impl,
+    check_append_group as sl_check_append_group_impl,
+    check_reserve as wal_check_reserve_impl,
+    decode as wal_decode_impl,
+    decode_header as wal_decode_header_impl,
+    durable_clr_frame as durable_clr_frame_impl,
+    durable_insert_frame as durable_insert_frame_impl,
+    durable_update_frame as durable_update_frame_impl,
+    encode as wal_encode_impl,
+    encode_header as wal_encode_header_impl,
+    frame_header as wal_frame_header_impl,
+    prepare_append as wal_prepare_append_impl,
+    scan_frames as wal_scan_frames_impl,
     scan_store_log_frames as sl_read_frames_impl,
     sl_header_slot_offset as sl_header_slot_offset_impl,
-    sl_record_has_page as sl_record_has_page_impl, sl_region_offset as sl_region_offset_impl,
-    sl_region_used as sl_region_used_impl, wal_record_has_page as wal_record_has_page_impl,
-    wal_record_has_txn as wal_record_has_txn_impl, wal_release as wal_release_impl,
-    wal_resume_next_lsn as wal_resume_next_lsn_impl, wal_used as wal_used_impl
+    sl_record_has_page as sl_record_has_page_impl,
+    sl_region_offset as sl_region_offset_impl,
+    sl_region_used as sl_region_used_impl,
+    wal_record_has_page as wal_record_has_page_impl,
+    wal_record_has_txn as wal_record_has_txn_impl,
+    wal_release as wal_release_impl,
+    wal_resume_next_lsn as wal_resume_next_lsn_impl,
+    wal_used as wal_used_impl,
 };
 
 // One SQL token. kind: Word 1 (a, b = pool range of the lowercase word),
@@ -130,7 +183,7 @@ pub copy struct Tok {
     b: u64,
     // For a Word: its reserved keyword id (1 select .. 31 using, in the
     // order of `keyword`), or 0.
-    kw: u64
+    kw: u64,
 }
 
 // One parsed (unchecked) expression. kind: Column 0 (a, b = qualifier range,
@@ -143,7 +196,7 @@ pub copy struct Raw {
     a: u64,
     b: u64,
     c: u64,
-    d: u64
+    d: u64,
 }
 
 // A projection item: `expr` is none for `*`; the alias range has `aoff` none
@@ -151,7 +204,7 @@ pub copy struct Raw {
 pub copy struct Sel {
     expr: u64,
     aoff: u64,
-    alen: u64
+    alen: u64,
 }
 
 // A FROM or JOIN binding (kind is the JoinKind of a join, `on` its raw
@@ -162,7 +215,7 @@ pub copy struct Bind {
     nlen: u64,
     aoff: u64,
     alen: u64,
-    on: u64
+    on: u64,
 }
 
 // A catalog table: name range and its columns `cols[start .. start + n]`.
@@ -170,7 +223,7 @@ pub copy struct CTab {
     noff: u64,
     nlen: u64,
     start: u64,
-    n: u64
+    n: u64,
 }
 
 // A column or parameter definition. `used` marks referenced parameters.
@@ -179,7 +232,7 @@ pub copy struct CCol {
     nlen: u64,
     ty: u64,
     nullable: bool,
-    used: bool
+    used: bool,
 }
 
 // A checked column identity (`BoundColumn`).
@@ -191,13 +244,13 @@ pub copy struct BCol {
     binding: u64,
     slot: u64,
     ty: u64,
-    nullable: bool
+    nullable: bool,
 }
 
 // A pool range.
 pub copy struct Rng {
     off: u64,
-    len: u64
+    len: u64,
 }
 
 // A logical plan node. kind: Scan 0 (a, b = table range, c = binding,
@@ -213,14 +266,14 @@ pub copy struct Node {
     d: u64,
     e: u64,
     f: u64,
-    g: u64
+    g: u64,
 }
 
 // A scan predicate list link: the predicate position in `ex` and the next
 // link (or none).
 pub copy struct Link {
     expr: u64,
-    next: u64
+    next: u64,
 }
 
 // A value: tag and two payload words (see the header). F64 carries its bits
@@ -228,7 +281,7 @@ pub copy struct Link {
 pub copy struct Val {
     t: u64,
     a: u64,
-    b: u64
+    b: u64,
 }
 
 // Access path statistics of one analyzed column (planner).
@@ -243,7 +296,7 @@ pub copy struct Stat {
     // The column's analyzed values, sorted, at `vals[start .. start + n]`
     // with their counts in `counts`.
     start: u64,
-    n: u64
+    n: u64,
 }
 
 // A sargable bound collected for one column during access selection.
@@ -259,7 +312,7 @@ pub copy struct Bound {
     // A bound value is a parameter with no value at planning.
     unknown: bool,
     // Every bound came from an `=` predicate.
-    only_eq: bool
+    only_eq: bool,
 }
 
 // Everything one call needs; returned to Rust as the result handle.
@@ -288,7 +341,7 @@ pub struct Q {
     rows: ChunkSeq[u64],
     work: u64,
     brows: u64,
-    bbytes: u64
+    bbytes: u64,
 }
 
 // The row executor's and the access planner's state, kept out of `Q` so
@@ -300,7 +353,7 @@ pub struct D {
     decls: ChunkSeq[CCol],
     stats: ChunkSeq[Stat],
     vals: ChunkSeq[Val],
-    counts: ChunkSeq[u64]
+    counts: ChunkSeq[u64],
 }
 
 // The vectorized executor's state (vesper/src/vector.ves): the tuple
@@ -318,7 +371,7 @@ pub struct V {
     tri: ChunkSeq[u8],
     sel: ChunkSeq[u8],
     orders: ChunkSeq[u64],
-    norders: u64
+    norders: u64,
 }
 
 // A materialized relation: `n` tuples of `nb` words, each the position in
@@ -327,7 +380,7 @@ pub struct V {
 pub struct Rel {
     t: ChunkSeq[u64],
     n: u64,
-    mask: u64
+    mask: u64,
 }
 
 // An evaluated expression over one batch. k: Scalar 0 (`v`), slot column 1
@@ -338,7 +391,7 @@ pub copy struct Opd {
     k: u64,
     v: Val,
     s: u64,
-    ty: u64
+    ty: u64,
 }
 
 // An aggregate accumulator (`Acc`). kind: Count 0, IntSum 1 (an i128 in
@@ -357,7 +410,7 @@ pub copy struct Acc {
     unsigned: bool,
     max: bool,
     has: bool,
-    best: Val
+    best: Val,
 }
 
 // Hash groups of a relation's join keys: `gid` per row (none for a NULL
@@ -371,7 +424,7 @@ pub struct G {
     start: ChunkSeq[u64],
     members: ChunkSeq[u64],
     table: ChunkSeq[u64],
-    size: u64
+    size: u64,
 }
 
 // The exported API. Each entry point is documented where it is implemented.
@@ -381,7 +434,7 @@ pub fn ddl_apply(
     in text: Slice[u8],
     revision: u64,
     in sql: Slice[u8],
-    in limits: Slice[u64]
+    in limits: Slice[u64],
 ) -> Q {
     ddl_apply_q(in meta, in text, revision, in sql, in limits)
 }
@@ -396,7 +449,7 @@ pub fn prepare(
     in meta: Slice[u64],
     in text: Slice[u8],
     in sql: Slice[u8],
-    in limits: Slice[u64]
+    in limits: Slice[u64],
 ) -> Q {
     prepare_q(in tabs, in cols, in meta, in text, in sql, in limits)
 }
@@ -447,7 +500,7 @@ pub fn db_limits_validate(
     pool_frames: u64,
     max_pages: u64,
     max_wal_bytes: u64,
-    max_active_txns: u64
+    max_active_txns: u64,
 ) -> bool {
     db_limits_validate_impl(pool_frames, max_pages, max_wal_bytes, max_active_txns)
 }
@@ -465,7 +518,7 @@ pub fn pool_validate_pin_key(
     slot_gen: u64,
     frame_present: bool,
     key_page_id: u64,
-    frame_page_id: u64
+    frame_page_id: u64,
 ) -> u64 {
     pool_validate_pin_key_impl(
         key_pool,
@@ -476,7 +529,7 @@ pub fn pool_validate_pin_key(
         slot_gen,
         frame_present,
         key_page_id,
-        frame_page_id
+        frame_page_id,
     )
 }
 
@@ -487,7 +540,7 @@ pub fn pool_unpin_dirty_check(
     pins: u64,
     has_dirty_lsn: bool,
     dirty_lsn: u64,
-    inout first_lsn: Slice[u64]
+    inout first_lsn: Slice[u64],
 ) -> u64 {
     pool_unpin_dirty_check_impl(
         wal_lsn,
@@ -496,7 +549,7 @@ pub fn pool_unpin_dirty_check(
         pins,
         has_dirty_lsn,
         dirty_lsn,
-        inout first_lsn
+        inout first_lsn,
     )
 }
 
@@ -511,7 +564,7 @@ pub fn pool_fix_check(
     pins: u64,
     max_pins: u64,
     next_serial: u64,
-    inout next_out: Slice[u64]
+    inout next_out: Slice[u64],
 ) -> u64 {
     pool_fix_check_impl(
         is_exclusive,
@@ -520,7 +573,7 @@ pub fn pool_fix_check(
         pins,
         max_pins,
         next_serial,
-        inout next_out
+        inout next_out,
     )
 }
 
@@ -528,7 +581,7 @@ pub fn pool_install_check(
     duplicate: bool,
     free_slot_found: bool,
     slot_gen: u64,
-    inout new_gen: Slice[u64]
+    inout new_gen: Slice[u64],
 ) -> u64 {
     pool_install_check_impl(duplicate, free_slot_found, slot_gen, inout new_gen)
 }
@@ -548,7 +601,7 @@ pub fn device_splitmix_next(state: u64, inout out_state: Slice[u64]) -> u64 {
 pub fn gc_collectable(
     in ts: Slice[u64],
     in tomb: Slice[u64],
-    in snaps: Slice[u64]
+    in snaps: Slice[u64],
 ) -> ChunkSeq[u64] {
     gc_collectable_impl(in ts, in tomb, in snaps)
 }
@@ -561,7 +614,7 @@ pub fn store_ssi_prunable(
     visible_ts: u64,
     has_oldest: bool,
     oldest: u64,
-    in done_pairs: Slice[u64]
+    in done_pairs: Slice[u64],
 ) -> ChunkSeq[u64] {
     store_ssi_prunable_impl(visible_ts, has_oldest, oldest, in done_pairs)
 }
@@ -575,7 +628,7 @@ pub fn store_limits_validate(
     max_group_pages: u64,
     checkpoint_step_pages: u64,
     btree_fanout: u64,
-    leaf_max_versions: u64
+    leaf_max_versions: u64,
 ) -> bool {
     store_limits_validate_impl(
         pool_frames,
@@ -586,7 +639,7 @@ pub fn store_limits_validate(
         max_group_pages,
         checkpoint_step_pages,
         btree_fanout,
-        leaf_max_versions
+        leaf_max_versions,
     )
 }
 
@@ -598,7 +651,7 @@ pub fn page_update(
     inout b: Slice[u8],
     slot: u64,
     in record: Slice[u8],
-    inout scratch: Slice[u8]
+    inout scratch: Slice[u8],
 ) -> u64 {
     page_update_impl(inout b, slot, in record, inout scratch)
 }
@@ -611,7 +664,7 @@ pub fn wal_prepare_append(
     seq: u64,
     next_lsn: u64,
     in payload: Slice[u8],
-    inout hdr: Slice[u8]
+    inout hdr: Slice[u8],
 ) -> u64 {
     wal_prepare_append_impl(seq, next_lsn, in payload, inout hdr)
 }
@@ -620,7 +673,7 @@ pub fn sl_check_append_group(
     in payload_lens: Slice[u64],
     region_used: u64,
     region_bytes: u64,
-    next_lsn: u64
+    next_lsn: u64,
 ) -> u64 {
     sl_check_append_group_impl(in payload_lens, region_used, region_bytes, next_lsn)
 }
@@ -642,7 +695,7 @@ pub fn wal_encode(
     slot: u64,
     in b1: Slice[u8],
     in b2: Slice[u8],
-    inout r#out: Slice[u8]
+    inout r#out: Slice[u8],
 ) -> u64 {
     wal_encode_impl(tag, txn, prev, page, undo_next, slot, in b1, in b2, inout r#out)
 }
@@ -668,7 +721,7 @@ pub fn wal_scan_frames(
     start: u64,
     seq: u64,
     expected: u64,
-    inout r#out: Slice[u64]
+    inout r#out: Slice[u64],
 ) -> u64 {
     wal_scan_frames_impl(in file, start, seq, expected, inout r#out)
 }
@@ -732,7 +785,7 @@ pub fn internal_build(
     id: u64,
     lvl: u64,
     in children: Slice[u64],
-    in keys: Slice[u64]
+    in keys: Slice[u64],
 ) {
     internal_build_impl(inout b, id, lvl, in children, in keys)
 }
@@ -747,7 +800,7 @@ pub fn leaf_check(
     in b: Slice[u8],
     inout seen: Slice[u8],
     inout mask: Slice[u64],
-    inout cols: Slice[u64]
+    inout cols: Slice[u64],
 ) -> u64 {
     leaf_check_impl(in b, inout seen, inout mask, inout cols)
 }
@@ -765,7 +818,7 @@ pub fn leaf_compact(
     dir: u64,
     end_off: u64,
     in var_cols: Slice[u64],
-    inout scratch: Slice[u8]
+    inout scratch: Slice[u8],
 ) {
     leaf_compact_impl(inout b, dir, end_off, in var_cols, inout scratch)
 }
@@ -782,7 +835,7 @@ pub fn leaf_remove(
     tomb: u64,
     end_off: u64,
     in cols: Slice[u64],
-    pos: u64
+    pos: u64,
 ) {
     leaf_remove_impl(inout b, dir, used, keys, tomb, end_off, in cols, pos)
 }
@@ -801,7 +854,7 @@ pub fn leaf_insert(
     pos: u64,
     need: u64,
     in flat: Slice[u64],
-    in pool: Slice[u8]
+    in pool: Slice[u8],
 ) -> u64 {
     leaf_insert_impl(
         inout b,
@@ -817,7 +870,7 @@ pub fn leaf_insert(
         pos,
         need,
         in flat,
-        in pool
+        in pool,
     )
 }
 
@@ -830,7 +883,7 @@ pub fn leaf_build(
     var_bytes: u64,
     in flat: Slice[u64],
     in pool: Slice[u8],
-    inout cols: Slice[u64]
+    inout cols: Slice[u64],
 ) -> u64 {
     leaf_build_impl(
         inout b,
@@ -841,7 +894,7 @@ pub fn leaf_build(
         var_bytes,
         in flat,
         in pool,
-        inout cols
+        inout cols,
     )
 }
 
@@ -873,11 +926,7 @@ pub fn store_pages_check_disk_route(in b: Slice[u8], id: u64, inout dst: Slice[u
     page_check_disk_route_impl(in b, id, inout dst)
 }
 
-pub fn page_new_slotted(
-    inout b: Slice[u8],
-    page_id: u64,
-    right_sibling: u64,
-) {
+pub fn page_new_slotted(inout b: Slice[u8], page_id: u64, right_sibling: u64) {
     page_new_slotted_impl(inout b, page_id, right_sibling)
 }
 
@@ -1004,7 +1053,7 @@ pub fn leaf_write_entries(
     in slots: Slice[u64],
     in flat: Slice[u64],
     in pool: Slice[u8],
-    top: u64
+    top: u64,
 ) -> u64 {
     leaf_write_entries_impl(inout b, used, keys, tomb, in cols, in slots, in flat, in pool, top)
 }
@@ -1016,7 +1065,7 @@ pub fn leaf_read_entries(
     tomb: u64,
     in cols: Slice[u64],
     n: u64,
-    inout r#out: Slice[u64]
+    inout r#out: Slice[u64],
 ) {
     leaf_read_entries_impl(in b, dir, keys, tomb, in cols, n, inout r#out)
 }
@@ -1025,7 +1074,7 @@ pub fn store_log_record_encode(
     in meta: Slice[u64],
     in ranges_meta: Slice[u64],
     in data: Slice[u8],
-    inout r#out: Slice[u8]
+    inout r#out: Slice[u8],
 ) {
     sl_record_encode(in meta, in ranges_meta, in data, inout r#out)
 }
@@ -1033,7 +1082,7 @@ pub fn store_log_record_encode(
 pub fn store_log_record_decode(
     in payload: Slice[u8],
     inout out_hdr: Slice[u64],
-    inout out_ranges: Slice[u64]
+    inout out_ranges: Slice[u64],
 ) -> u64 {
     sl_record_decode(in payload, inout out_hdr, inout out_ranges)
 }
@@ -1050,7 +1099,7 @@ pub fn store_log_read_frames(
     in file: Slice[u8],
     gen: u64,
     base: u64,
-    inout r#out: Slice[u64]
+    inout r#out: Slice[u64],
 ) -> u64 {
     sl_read_frames_impl(in file, gen, base, inout r#out)
 }
@@ -1061,7 +1110,7 @@ pub fn meta_encode(
     in tables: Slice[u64],
     in cols: Slice[u64],
     in indexes: Slice[u64],
-    in names: Slice[u8]
+    in names: Slice[u8],
 ) -> u64 {
     meta_encode_impl(inout b, in hdr, in tables, in cols, in indexes, in names)
 }
@@ -1071,7 +1120,7 @@ pub fn meta_decode(
     inout out_hdr: Slice[u64],
     inout out_tables: Slice[u64],
     inout out_cols: Slice[u64],
-    inout out_indexes: Slice[u64]
+    inout out_indexes: Slice[u64],
 ) -> u64 {
     meta_decode_impl(in b, inout out_hdr, inout out_tables, inout out_cols, inout out_indexes)
 }
@@ -1083,7 +1132,7 @@ pub fn fsm_encode(inout b: Slice[u8], in pages: Slice[u64]) {
 pub fn fsm_decode(
     in b: Slice[u8],
     inout out_pages: Slice[u64],
-    inout out_count: Slice[u64]
+    inout out_count: Slice[u64],
 ) -> u64 {
     fsm_decode_impl(in b, inout out_pages, inout out_count)
 }
@@ -1098,7 +1147,7 @@ pub fn index_compare(
     in bytes_a: Slice[u8],
     tag_b: u64,
     word_b: u64,
-    in bytes_b: Slice[u8]
+    in bytes_b: Slice[u8],
 ) -> u64 {
     index_compare_impl(tag_a, word_a, in bytes_a, tag_b, word_b, in bytes_b)
 }
@@ -1106,7 +1155,7 @@ pub fn index_compare(
 pub fn vector_tile_shape(
     in col_tags: Slice[u8],
     inout places_out: Slice[u64],
-    inout counts_out: Slice[u64]
+    inout counts_out: Slice[u64],
 ) {
     tile_shape_impl(in col_tags, inout places_out, inout counts_out)
 }
@@ -1116,7 +1165,7 @@ pub fn vector_tile_cell_coords(
     len: u64,
     col: u64,
     col_count: u64,
-    inout coords: Slice[u64]
+    inout coords: Slice[u64],
 ) -> u64 {
     tile_cell_coords_impl(row, len, col, col_count, inout coords)
 }
@@ -1142,7 +1191,7 @@ pub fn vector_tile_hot_index(
     place_count: u64,
     place_kind: u64,
     place_idx: u64,
-    inout idx_out: Slice[u64]
+    inout idx_out: Slice[u64],
 ) -> bool {
     tile_hot_index_impl(col, place_count, place_kind, place_idx, inout idx_out)
 }

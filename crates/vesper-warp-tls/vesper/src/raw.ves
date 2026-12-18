@@ -3,25 +3,52 @@
 // Queue storage is released on launch. Recovery retains packet metadata
 // for congestion control and loss notification, never the application data.
 use self::mux::{
-    Mux, ConnectionPhase, NO_DEADLINE, mux_raw, mux_timeout, traffic_deadline, mux_send, mux_open,
-    mux_open_prepared, mux_connected, schedule_packet, schedule_unreliable, commit_departure,
-    Departure
-};
-use self::listener::ListenerSlot;
-use self::update::{
-    OneRtt, Prepared, refresh, seal_prepared, seal, KEY_UPDATE_INTERVAL, initiate, permitted, retire
-};
-use self::space::{SpaceError, ack_frame};
-use self::params::{MAX_CID_LEN, VARINT_MAX, MAX_ACK_EXPONENT};
-use self::delivery::{ready, stats, BbrStats};
-use self::recovery::{recovery_bbr, recovery_event, RecoveryError, EVENT_ACKED, EVENT_LOST};
-use self::datagram::recovery_frame_at;
-use @vesper/warp::{
-    FrameErr, FrameW, PktType, AckErr, HdrErr, TimeoutOut, RecErr, RecEvent,
-    frame_stream_header_len, frame_encode_stream_header
+    Mux,
+    ConnectionPhase,
+    NO_DEADLINE,
+    mux_raw,
+    mux_timeout,
+    traffic_deadline,
+    mux_send,
+    mux_open,
+    mux_open_prepared,
+    mux_connected,
+    schedule_packet,
+    schedule_unreliable,
+    commit_departure,
+    Departure,
 };
 use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{
+    AckErr,
+    FrameErr,
+    FrameW,
+    HdrErr,
+    PktType,
+    RecErr,
+    RecEvent,
+    TimeoutOut,
+    frame_encode_stream_header,
+    frame_stream_header_len,
+};
 use @vesper/warp-crypto::{Opened, WcErr};
+use self::datagram::recovery_frame_at;
+use self::delivery::{BbrStats, ready, stats};
+use self::listener::ListenerSlot;
+use self::params::{MAX_ACK_EXPONENT, MAX_CID_LEN, VARINT_MAX};
+use self::recovery::{EVENT_ACKED, EVENT_LOST, RecoveryError, recovery_bbr, recovery_event};
+use self::space::{SpaceError, ack_frame};
+use self::update::{
+    KEY_UPDATE_INTERVAL,
+    OneRtt,
+    Prepared,
+    initiate,
+    permitted,
+    refresh,
+    retire,
+    seal,
+    seal_prepared,
+};
 
 pub copy enum Responder {
     Echo,
@@ -30,7 +57,7 @@ pub copy enum Responder {
 
 copy struct Pending {
     len: u64,
-    reply: bool
+    reply: bool,
 }
 
 pub copy struct RawStats {
@@ -44,7 +71,7 @@ pub copy struct RawStats {
     key_updates: u64,
     parked: u64,
     acked: u64,
-    lost: u64
+    lost: u64,
 }
 
 pub struct RawPath {
@@ -58,7 +85,7 @@ pub struct RawPath {
     queue: ChunkSeq[Pending],
     head: u64,
     queued: u64,
-    payload: ChunkSeq[u8]
+    payload: ChunkSeq[u8],
 }
 
 // Immediate ACKs mirror the raw responder. The peer's ACK delay is
@@ -73,7 +100,7 @@ pub fn raw_new(
     history: u64,
     capacity: u64,
     max_lead_ns: u64,
-    now_ns: u64
+    now_ns: u64,
 ) -> RawPath eff [Fail[SpaceError], Fail[RecoveryError]] {
     if capacity == 0 || capacity > history || widen_u64(local_exponent) > MAX_ACK_EXPONENT {
         Fail::raise(RecoveryError::InvalidRecoveryConfig);
@@ -93,7 +120,7 @@ pub fn raw_new(
         key_updates: 0,
         parked: 0,
         acked: 0,
-        lost: 0
+        lost: 0,
     };
     RawPath {
         owner: Option::None,
@@ -106,7 +133,7 @@ pub fn raw_new(
         queue,
         head: 0,
         queued: 0,
-        payload: zeros(mtu)
+        payload: zeros(mtu),
     }
 }
 
@@ -131,7 +158,7 @@ pub fn raw_set_key_interval(inout raw.{update_interval}: RawPath, packets: u64) 
 // permit a locally initiated update. The peer may rotate first.
 pub fn raw_update_keys(
     inout raw.{report.key_updates, path.life.phase}: RawPath,
-    inout keys.{cipher, sealer, send, send_next, r#state}: OneRtt
+    inout keys.{cipher, sealer, send, send_next, r#state}: OneRtt,
 ) eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
     initiate(inout keys, raw.path.life.phase == ConnectionPhase::Connected);
     raw.report.key_updates = raw.report.key_updates +% 1;
@@ -191,7 +218,7 @@ pub fn raw_encode(
     stream_id: u64,
     offset: u64,
     fin: bool,
-    in data: Slice[u8]
+    in data: Slice[u8],
 ) -> u64 eff [Fail[FrameErr]] {
     if stream_id > VARINT_MAX || data.len() > VARINT_MAX || offset > VARINT_MAX -% data.len() {
         Fail::raise(FrameErr::Encode);
@@ -212,7 +239,7 @@ pub fn raw_offer(
     stream_id: u64,
     offset: u64,
     fin: bool,
-    in data: Slice[u8]
+    in data: Slice[u8],
 ) -> bool eff [Fail[FrameErr]] {
     if raw.queued == raw.queue.len() || raw.path.life.phase != ConnectionPhase::Connected {
         return false;
@@ -235,7 +262,7 @@ pub copy struct RawFrame {
     fin: bool,
     has_length: bool,
     start: u64,
-    end: u64
+    end: u64,
 }
 
 pub fn raw_next(in payload: Slice[u8], cursor: u64) -> Option[RawFrame] eff [Fail[FrameErr]] {
@@ -250,7 +277,7 @@ pub fn raw_next(in payload: Slice[u8], cursor: u64) -> Option[RawFrame] eff [Fai
                     fin,
                     has_length,
                     start: data.start,
-                    end: item.end
+                    end: item.end,
                 });
             },
             _ => at = item.end,
@@ -307,7 +334,7 @@ fn respond(inout raw: RawPath, in payload: Slice[u8], room: bool) eff [Fail[Fram
                     item.stream_id,
                     item.offset,
                     item.fin,
-                    in payload[item.start..at]
+                    in payload[item.start..at],
                 );
                 if n == 0 {
                     too_large = true;
@@ -332,7 +359,7 @@ pub fn raw_open(
     inout keys: OneRtt,
     inout packet: Slice[u8],
     in dcid: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> Opened eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -350,7 +377,7 @@ pub fn receive_raw(
     inout packet: Slice[u8],
     in dcid: Slice[u8],
     now_ns: u64,
-    room: bool
+    room: bool,
 ) -> Opened eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -368,7 +395,7 @@ pub fn raw_open_prepared(
     inout prepared: Prepared,
     inout packet: Slice[u8],
     in dcid: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> Opened eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -386,7 +413,7 @@ pub fn receive_raw_prepared(
     inout packet: Slice[u8],
     in dcid: Slice[u8],
     now_ns: u64,
-    room: bool
+    room: bool,
 ) -> Opened eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -404,7 +431,7 @@ fn receive_frames(
     in keys: OneRtt,
     in packet: Slice[u8],
     info: Opened,
-    room: bool
+    room: bool,
 ) -> Opened eff [Fail[RecoveryError], Fail[FrameErr]] {
     raw.previous_deadline = retirement(in keys);
     if raw.path.life.phase == ConnectionPhase::Connected {
@@ -418,7 +445,7 @@ fn receive_frames(
 pub fn raw_timeout(
     inout raw: RawPath,
     inout keys: OneRtt,
-    now_ns: u64
+    now_ns: u64,
 ) -> TimeoutOut eff [Ffi[Crypto], Fail[RecoveryError]] {
     let result = mux_timeout(inout raw.path, inout keys, now_ns);
     retire(inout keys, now_ns);
@@ -458,7 +485,7 @@ pub fn raw_send(
     inout keys: OneRtt,
     in dcid: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -482,7 +509,7 @@ pub fn raw_send(
         plan.departure.pn,
         inout dst[0..frame.packet_len],
         frame.pn_offset,
-        frame.payload_len
+        frame.payload_len,
     );
     finish_raw(inout raw, plan, size, now_ns);
     size
@@ -506,7 +533,7 @@ pub fn raw_send_prepared(
     inout prepared.{keys, recv_generation, rx, send_block, send_generation, tx}: Prepared,
     in dcid: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -533,7 +560,7 @@ pub fn raw_send_prepared(
         plan.departure.pn,
         inout dst[0..frame.packet_len],
         frame.pn_offset,
-        frame.payload_len
+        frame.payload_len,
     );
     finish_raw(inout raw, plan, size, now_ns);
     size
@@ -542,12 +569,12 @@ pub fn raw_send_prepared(
 copy struct RawPacket {
     departure: Departure,
     data: bool,
-    probe: bool
+    probe: bool,
 }
 
 copy enum SendStep {
     Close,
-    Packet(RawPacket)
+    Packet(RawPacket),
 }
 
 fn prepare_raw(
@@ -565,7 +592,7 @@ fn prepare_raw(
     inout keys: OneRtt,
     in dcid: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> Option[SendStep] eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -598,7 +625,7 @@ fn prepare_raw(
             now_ns,
             raw.exponent,
             true,
-            inout raw.payload.as_slice_mut()
+            inout raw.payload.as_slice_mut(),
         );
         let len = n +% pending.len;
         if len <= raw.path.limit {
@@ -611,7 +638,7 @@ fn prepare_raw(
                 in raw.payload[0..len],
                 0,
                 now_ns,
-                inout dst
+                inout dst,
             ) {
                 let mut departure = plan;
                 departure.ack = n != 0;
@@ -619,7 +646,7 @@ fn prepare_raw(
                 return Option::Some(SendStep::Packet(RawPacket {
                     departure,
                     data: true,
-                    probe: false
+                    probe: false,
                 }));
             }
         } else if pending.reply {
@@ -634,7 +661,7 @@ fn prepare_raw(
         Option::Some(departure) => Option::Some(SendStep::Packet(RawPacket {
             departure,
             data: false,
-            probe: raw.path.probes < probes
+            probe: raw.path.probes < probes,
         })),
         Option::None => Option::None,
     }
@@ -644,7 +671,7 @@ fn finish_raw(
     inout raw.{head, path, queue, queued, report.ack_only, report.parked, report.sent}: RawPath,
     plan: RawPacket,
     size: u64,
-    now_ns: u64
+    now_ns: u64,
 ) eff [Fail[RecoveryError]] {
     commit_departure(inout raw.path, plan.departure, size, now_ns);
     if plan.data {
@@ -663,7 +690,7 @@ fn send_close(
     inout keys: OneRtt,
     in dcid: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[WcErr],
@@ -695,7 +722,7 @@ test {
                         4,
                         1,
                         1000000,
-                        0
+                        0,
                     );
                     // Two STREAMs with overlapping offsets. The final one
                     // omits its length. The echo makes both lengths explicit.

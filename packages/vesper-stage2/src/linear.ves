@@ -23,47 +23,104 @@
 // creation and its lifted body checks their uses in a fresh scope.
 // Opaque handlers can still leave the bindings involved unchecked.
 
-use @vesper/check-data::input::{Ctx};
-use @vesper/check-core-typing::fact_domain::{contains_name, note_written};
 use @vesper/ast::generators::{
-    GENERATOR_SHELL, GENERATOR_YIELD, GENERATOR_DELEGATE, INLINE_GENERATOR_PREFIX
+    GENERATOR_DELEGATE,
+    GENERATOR_SHELL,
+    GENERATOR_YIELD,
+    INLINE_GENERATOR_PREFIX,
 };
+use @vesper/check-core-typing::fact_domain::{contains_name, note_written};
+use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
 use @vesper/check-data::types::{
-    EffNode, FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, RESULT_ARITY, RESULT_ERROR_ARG, TyKind,
-    TyMode, TyPass, Types, substitute
+    EffNode,
+    FAIL_NAME,
+    RESULT_ARITY,
+    RESULT_ERROR_ARG,
+    RESULT_ERROR_CTOR,
+    RESULT_OK_CTOR,
+    TyKind,
+    TyMode,
+    TyPass,
+    Types,
+    substitute,
 };
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
-    Bounds, World, bounds_new, constructor, mode_of, has_linear_region_payload
+    Bounds,
+    World,
+    bounds_new,
+    constructor,
+    has_linear_region_payload,
+    mode_of,
+};
+use @vesper/check-regions-seqs::regions::watermark_label;
+use @vesper/place-ir-lower::ast::{Ast, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Cl, Ef, Ex, FnR, Hd};
+use @vesper/place-ir-lower::lower::{
+    FreeNames,
+    closure_free_names,
+    expression_free_names,
+    expression_nodes,
+    free_names_new,
+    min_u64,
+};
+use @vesper/place-ir-lower::ops::{
+    STREAM_DRAIN,
+    STREAM_NEXT,
+    generator_cursor,
+    is_seq_type,
+    is_slice_type,
+    linear_generator_cursor,
+    owned_stream,
+    resolve_seq_call,
+    stream_item,
+    stream_method,
+    stream_target,
 };
 use @vesper/place-ir::codes::{Lit, Pat};
-use @vesper/place-ir-lower::ast::{Ast, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Cl, Ef, Ex, FnR, Hd};
-use @vesper/place-ir-lower::ops::{
-    STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, is_slice_type,
-    linear_generator_cursor, owned_stream, resolve_seq_call, stream_item, stream_method,
-    stream_target
-};
-use @vesper/place-ir-lower::lower::{
-    FreeNames, closure_free_names, expression_free_names, expression_nodes, free_names_new, min_u64
-};
-use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::cut_transfer::{
-    ArgumentLoan, CutRelation, CutStep, LoanKind, LoanOrder, LoanStep, LoanStepKind, PlaceLink,
-    apply_chain, both_tests, cut_edges, first_conflict, follow_cut, index_link, indexed_step,
-    loan_chain, loan_conflict, loan_field, loan_overlap, match_read_conflict, new_order,
-    push_projection, remaining_arm, sequence_prefix, store_loan
+    ArgumentLoan,
+    CutRelation,
+    CutStep,
+    LoanKind,
+    LoanOrder,
+    LoanStep,
+    LoanStepKind,
+    PlaceLink,
+    apply_chain,
+    both_tests,
+    cut_edges,
+    first_conflict,
+    follow_cut,
+    index_link,
+    indexed_step,
+    loan_chain,
+    loan_conflict,
+    loan_field,
+    loan_overlap,
+    match_read_conflict,
+    new_order,
+    push_projection,
+    remaining_arm,
+    sequence_prefix,
+    store_loan,
 };
-use self::facts::{children};
+use self::facts::children;
 use self::ffi::{EFFECT_PREFIX, name_before};
-use self::handler_facts::{region_block};
-use self::handler_rows::{is_capability_effect};
+use self::handler_facts::region_block;
+use self::handler_rows::is_capability_effect;
 use self::linear_transfer::{
-    FIELD_MODALITY_LINEAR, Own, incompatible_exit, join_states, state_debt, tracked_field, use_whole
+    FIELD_MODALITY_LINEAR,
+    Own,
+    incompatible_exit,
+    join_states,
+    state_debt,
+    tracked_field,
+    use_whole,
 };
-use self::region_flow::{builtin_region};
-use self::region_signatures::{has_region};
-use self::traits::{split_last_colon};
+use self::region_flow::builtin_region;
+use self::region_signatures::has_region;
+use self::traits::split_last_colon;
 use self::typecheck::{effect_with_label, find_eop};
 
 const NONE32: u32 = 4294967295;
@@ -226,21 +283,21 @@ copy struct StreamSite {
     move_source: bool,
     may_abort: bool,
     must_exhaust: bool,
-    effectful: bool
+    effectful: bool,
 }
 
 struct StreamMoves {
     types: ChunkSeq[u32],
     linear_frames: ChunkSeq[u32],
     linear_items: ChunkSeq[u32],
-    sites: ChunkSeq[StreamSite]
+    sites: ChunkSeq[StreamSite],
 }
 
 // A branch comparison between immutable slice cuts. Keep binding indices
 // so that a later binding with the same name cannot inherit its proof.
 copy struct CutOrder {
     lower: u64,
-    upper: u64
+    upper: u64,
 }
 
 struct Lc {
@@ -324,7 +381,7 @@ fn contains_linear_item(
     in items: ChunkSeq[u32],
     ty: u32,
     inout seen: ChunkSeq[u32],
-    depth: u64
+    depth: u64,
 ) -> bool {
     if depth > MAX_TYPE_DEPTH {
         return true;
@@ -429,7 +486,7 @@ fn binding(in lc: Lc, i: u64) -> Lb {
             owned: false,
             state: Own::Unknown,
             s0: 0,
-            s1: 0
+            s1: 0,
         },
     }
 }
@@ -494,7 +551,7 @@ fn move_field(
     ty: u32,
     state: u64,
     in path: ChunkSeq[LoanStep],
-    depth: u64
+    depth: u64,
 ) -> u64 {
     if depth == path.len() {
         return Own::Moved;
@@ -542,7 +599,7 @@ fn walk_record_field(
     in a: Ast,
     id: u64,
     root: u32,
-    take: bool
+    take: bool,
 ) -> bool {
     let i = find(in lc, root);
     if i == NONE64 {
@@ -678,7 +735,7 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         owned,
         state: Own::Live,
         s0,
-        s1
+        s1,
     });
 }
 
@@ -883,7 +940,7 @@ fn moves_affine_spill_field(
     in c.{types, names, world}: Ctx,
     in lc: Lc,
     root: u32,
-    ty: u32
+    ty: u32,
 ) -> bool {
     if lc.affine_spills.is_empty() || ty == NONE32 || root == NONE32 {
         return false;
@@ -912,7 +969,7 @@ fn report_stream_move(inout lc.{fault, func}: Lc, source: Ex) {
             name: n32(source.a),
             s0: source.s0,
             s1: source.s1,
-            func: lc.func
+            func: lc.func,
         };
     }
 }
@@ -1094,7 +1151,7 @@ fn argument_place(
     inout lc: Lc,
     in a: Ast,
     id: u64,
-    inout path: ChunkSeq[LoanStep]
+    inout path: ChunkSeq[LoanStep],
 ) -> u32 {
     let mut links = ChunkSeq::new[PlaceLink]();
     let root = loan_chain(in a.exs, id, NONE64, inout links);
@@ -1180,7 +1237,7 @@ fn join_cuts(
     mark: u64,
     in yes: ChunkSeq[CutOrder],
     yes_returns: bool,
-    no_returns: bool
+    no_returns: bool,
 ) {
     let (known, truth) = remaining_arm(yes_returns, no_returns);
     if known {
@@ -1277,7 +1334,7 @@ fn refine_slice_order(in names: Names, inout lc: Lc, in a: Ast, test: Ex, truth:
     if both_tests(
         names.spells(op, in SHORT_AND.as_bytes()),
         names.spells(op, in SHORT_OR.as_bytes()),
-        truth
+        truth,
     ) {
         refine_slice_order(in names, inout lc, in a, x, truth);
         refine_slice_order(in names, inout lc, in a, y, truth);
@@ -1339,14 +1396,14 @@ fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]
                         in lc.cut_order,
                         slots,
                         left.end_name,
-                        right.start_name
+                        right.start_name,
                     );
                 order
                     .backward = ordered_cuts(
                         in lc.cut_order,
                         slots,
                         right.end_name,
-                        left.start_name
+                        left.start_name,
                     );
             }
         }
@@ -1360,7 +1417,7 @@ fn check_argument_path(
     index: u64,
     in path: ChunkSeq[LoanStep],
     expr: Ex,
-    exclusive: bool
+    exclusive: bool,
 ) {
     check_argument_path_from(inout lc, 0, index, in path, expr, exclusive);
 }
@@ -1371,7 +1428,7 @@ fn check_argument_path_from(
     index: u64,
     in path: ChunkSeq[LoanStep],
     expr: Ex,
-    exclusive: bool
+    exclusive: bool,
 ) {
     if first >= lc.loans.len() {
         return;
@@ -1411,7 +1468,7 @@ fn add_loan(
     index: u64,
     in path: ChunkSeq[LoanStep],
     exclusive: bool,
-    kind: u8
+    kind: u8,
 ) {
     store_loan(inout lc.loan_steps, inout lc.loans, index, in path, exclusive, kind);
 }
@@ -1420,7 +1477,7 @@ fn add_argument_loan(
     inout lc.{loan_steps, loans}: Lc,
     index: u64,
     in path: ChunkSeq[LoanStep],
-    exclusive: bool
+    exclusive: bool,
 ) {
     add_loan(inout lc, index, in path, exclusive, LoanKind::Argument);
 }
@@ -1588,7 +1645,7 @@ fn reserve_call_loan(
     index: u64,
     in path: ChunkSeq[LoanStep],
     expr: Ex,
-    exclusive: bool
+    exclusive: bool,
 ) {
     if !exclusive {
         check_argument_path_from(inout lc, first, index, in path, expr, false);
@@ -1634,7 +1691,7 @@ fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, fir
                 index,
                 in prefix,
                 a.ex(id),
-                pm.pass == TyPass::Inout
+                pm.pass == TyPass::Inout,
             );
         }
         return;
@@ -2485,7 +2542,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             inout lc,
             in a,
             e.a,
-            unpack || (owned && binding_arms) || temporary_cursor || consumes_item
+            unpack || (owned && binding_arms) || temporary_cursor || consumes_item,
         );
         if lc.dead {
             return;
@@ -2578,7 +2635,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             inout lc,
             in a,
             e.b,
-            move_source || (iter.kind != X_NAME && iter.kind != X_FIELD)
+            move_source || (iter.kind != X_NAME && iter.kind != X_FIELD),
         );
         let loan_mark = lc.loans.len();
         let mut sequence_path = ChunkSeq::new[LoanStep]();
@@ -2634,7 +2691,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             inout c,
             inout lc,
             in a,
-            handler
+            handler,
         ) {
             walk_call(inout c, inout lc, in a, call, true);
             return;
@@ -2706,7 +2763,7 @@ fn checked_generator_poll_handler(
     inout c: Ctx,
     inout lc: Lc,
     in a: Ast,
-    handler: Hd
+    handler: Hd,
 ) -> Option[Ex] {
     if lc.linear_frames.is_empty() || handler.label != 0 || handler.has_state {
         return Option::None;
@@ -2753,7 +2810,7 @@ fn checked_generator_poll_handler(
             in STREAM_NEXT,
             TyPass::Inout,
             stream_target(NONE32),
-            in lc.bounds
+            in lc.bounds,
         )
     } else if c.names.spells(member, in STREAM_DRAIN.as_bytes()) {
         stream_method(
@@ -2765,7 +2822,7 @@ fn checked_generator_poll_handler(
             in STREAM_DRAIN,
             TyPass::Sink,
             stream_target(NONE32),
-            in lc.bounds
+            in lc.bounds,
         )
     } else {
         Option::None
@@ -2796,7 +2853,7 @@ fn checked_generator_poll_handler(
             in STREAM_NEXT,
             TyPass::Inout,
             stream_target(NONE32),
-            in lc.bounds
+            in lc.bounds,
         )
     };
     let next = match next {
@@ -2861,7 +2918,7 @@ fn copy_handler_captures(
     in c.{types, names, world}: Ctx,
     inout lc: Lc,
     in a: Ast,
-    handler: Hd
+    handler: Hd,
 ) -> bool {
     for i in 0..handler.op_count {
         let clause = a.clause(add(inc(handler.return_clause), i));
@@ -2869,7 +2926,7 @@ fn copy_handler_captures(
             in a,
             in c.names,
             inout lc.free_names,
-            clause.body
+            clause.body,
         );
         if !known {
             return false;
@@ -2938,7 +2995,7 @@ fn transparent_resumption_handler(
     inout lc: Lc,
     in a: Ast,
     id: u64,
-    handler: Hd
+    handler: Hd,
 ) -> bool {
     if handler.has_state || !tail_resuming_handler(inout c, in a, handler) {
         return false;
@@ -2952,7 +3009,7 @@ fn transparent_resumption_handler(
         0,
         NONE32,
         NONE32,
-        NONE32
+        NONE32,
     ) {
         return false;
     }
@@ -3067,7 +3124,7 @@ fn walk_opaque_handler(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd) {
         in a,
         in c.names,
         inout lc.free_names,
-        handler.body
+        handler.body,
     );
     if known {
         let floor = lc.env.len();
@@ -3131,7 +3188,7 @@ fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: E
         first_clause: first,
         first_local: outer,
         exit_start: start,
-        floor: lc.env.len()
+        floor: lc.env.len(),
     });
     walk(inout c, inout lc, in a, handler.body, true);
     let _ = lc.catches.pop();
@@ -3252,7 +3309,7 @@ fn record_caught_operation(
     in a: Ast,
     effect: u32,
     label: u32,
-    operation: u32
+    operation: u32,
 ) {
     let mut i = lc.catches.len();
     while i > 0 {
@@ -3500,7 +3557,7 @@ fn region_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) -> bool
                         in c.world,
                         b.ty,
                         label,
-                        in lc.bounds
+                        in lc.bounds,
                     )
                     && (first == NONE64
                         || name_before(in c.names, b.name, binding(in lc, first).name))
@@ -3981,7 +4038,7 @@ fn resumptive_function(
     decl: FnR,
     inout checked: ChunkSeq[u32],
     depth: u64,
-    handled_row: u32
+    handled_row: u32,
 ) -> bool {
     if decl.body == NONE64
         || (!resumptive_signature(in c, in a, decl)
@@ -4004,7 +4061,7 @@ fn resumptive_function(
         inc(depth),
         NONE32,
         handled_row,
-        decl.effects
+        decl.effects,
     )
 }
 
@@ -4178,7 +4235,7 @@ fn resumptive_expression(
     depth: u64,
     caught_failure: u32,
     handled_row: u32,
-    ambient_row: u32
+    ambient_row: u32,
 ) -> bool {
     let e = a.ex(id);
     if e.kind == X_CLOSURE {
@@ -4221,7 +4278,7 @@ fn resumptive_expression(
                     a.function(func),
                     inout checked,
                     depth,
-                    handled_row
+                    handled_row,
                 ) {
                     return false;
                 }
@@ -4247,7 +4304,7 @@ fn resumptive_expression(
                 depth,
                 caught_failure,
                 handled_row,
-                ambient_row
+                ambient_row,
             ) {
                 return false;
             }
@@ -4351,7 +4408,7 @@ fn resumptive_callback(
     owner_name: u32,
     symbol: u32,
     ty: u32,
-    arity: u64
+    arity: u64,
 ) -> bool {
     let node = c.types.node(ty);
     if node.kind != TyKind::Fn
@@ -4452,7 +4509,7 @@ fn resumptive_callback(
                 0,
                 NONE32,
                 NONE32,
-                NONE32
+                NONE32,
             ) {
                 return false;
             }
@@ -4480,7 +4537,7 @@ fn resumptive_call(
     callee: Ex,
     name: u32,
     value_type: u32,
-    constructs: bool
+    constructs: bool,
 ) -> bool {
     // Clauses start with their own bindings. An outer parameter can
     // shadow a top-level declaration of the same name.
@@ -4530,7 +4587,7 @@ fn total_stream_call(
     e: Ex,
     callee: Ex,
     name: u32,
-    constructs: bool
+    constructs: bool,
 ) -> bool {
     if constructs {
         return true;
@@ -4897,7 +4954,7 @@ fn walk_loop(
     body: u64,
     may_skip: bool,
     owns_item: bool,
-    must_exhaust: bool
+    must_exhaust: bool,
 ) {
     if lc.dead {
         return;
@@ -4977,7 +5034,7 @@ fn leave_loop(inout lc: Lc, to_exit: bool, at: Ex) {
                             } else {
                                 LinearCode::MovedPlace
                             },
-                            b
+                            b,
                         );
                     }
                 }
@@ -5065,7 +5122,7 @@ fn has_propagation_exit(in a: Ast, id: u64) -> bool {
 fn affine_generator_spills(
     in c.{types, names, world}: Ctx,
     function: u32,
-    in bounds: Bounds
+    in bounds: Bounds,
 ) -> ChunkSeq[u32] {
     let mut spills = ChunkSeq::new[u32]();
     let (owner, member) = split_path(in c.names, function);
@@ -5097,7 +5154,7 @@ fn ownership_context(
     in handles: ChunkSeq[u32],
     region_active: bool,
     track_propagation_exits: bool,
-    in moves: StreamMoves
+    in moves: StreamMoves,
 ) -> Lc {
     let mut bounds = bounds_new();
     for i in 0..func.generic_count {
@@ -5174,7 +5231,7 @@ fn check_fn(
     in handles: ChunkSeq[u32],
     region_active: bool,
     track_propagation_exits: bool,
-    in moves: StreamMoves
+    in moves: StreamMoves,
 ) -> LinearFault {
     let mut lc = ownership_context(
         inout c,
@@ -5183,7 +5240,7 @@ fn check_fn(
         in handles,
         region_active,
         track_propagation_exits,
-        in moves
+        in moves,
     );
     for i in 0..func.param_count {
         let pm = a.param(add(func.param_start, i));
@@ -5240,7 +5297,7 @@ fn walk_owned_closure(inout c: Ctx, inout lc: Lc, in a: Ast, expr: Ex) -> bool {
         types: copy_u32s(in lc.stream_types),
         linear_frames: copy_u32s(in lc.linear_frames),
         linear_items: copy_u32s(in lc.linear_items),
-        sites: copy_seq(in lc.stream_sites)
+        sites: copy_seq(in lc.stream_sites),
     };
     let mut child = ownership_context(
         inout c,
@@ -5249,7 +5306,7 @@ fn walk_owned_closure(inout c: Ctx, inout lc: Lc, in a: Ast, expr: Ex) -> bool {
         in lc.handles,
         lc.region_active,
         has_propagation_exit(in a, expr.c),
-        in moves
+        in moves,
     );
     child.env = captured;
     for i in 0..expr.n {
@@ -5267,7 +5324,7 @@ fn check_propagating_closures(
     inout c: Ctx,
     owner: FnR,
     id: u64,
-    in moves: StreamMoves
+    in moves: StreamMoves,
 ) -> LinearFault {
     let expr = a.ex(id);
     if expr.kind == X_CLOSURE && has_propagation_exit(in a, expr.c) {
@@ -5306,7 +5363,7 @@ fn check_linear_handler(
     inout c: Ctx,
     owner: FnR,
     in moves: StreamMoves,
-    at: Ex
+    at: Ex,
 ) -> LinearFault {
     let handler = a.handler(at.a);
     let effect = a.effect_decl(a.effect_index(handler.eff_name));
@@ -5352,7 +5409,7 @@ fn check_linear_handler(
                 name: operation.name,
                 s0: param.s0,
                 s1: param.s1,
-                func: owner.name
+                func: owner.name,
             };
         }
         let empty = ChunkSeq::new[u32]();
@@ -5373,7 +5430,7 @@ fn check_linear_handler(
             owned: true,
             state: Own::Live,
             s0: param.s0,
-            s1: param.s1
+            s1: param.s1,
         });
         let fault = finish_body(inout c, inout lc, in a, clause.body);
         if fault.code != LinearCode::None {
@@ -5392,7 +5449,7 @@ fn check_linear_handlers(
     inout c: Ctx,
     owner: FnR,
     in moves: StreamMoves,
-    id: u64
+    id: u64,
 ) -> LinearFault {
     let expr = a.ex(id);
     if expr.kind == X_HANDLE {
@@ -5474,7 +5531,7 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
 // source `for` bodies. Verify each named sequence loan in that lexical form.
 pub fn check_generator_sequence_loans(
     in a: Ast,
-    inout c: Ctx
+    inout c: Ctx,
 ) -> (ChunkSeq[SequenceLoop], LinearFault) {
     let mut sites = ChunkSeq::new[SequenceLoop]();
     let marker = c.names.lookup(in GENERATOR_SHELL.as_bytes());
@@ -5486,7 +5543,7 @@ pub fn check_generator_sequence_loans(
         types: ChunkSeq::new[u32](),
         linear_frames: ChunkSeq::new[u32](),
         linear_items: ChunkSeq::new[u32](),
-        sites: ChunkSeq::new[StreamSite]()
+        sites: ChunkSeq::new[StreamSite](),
     };
     for fi in 0..a.fns.len() {
         let func = a.function(fi);
@@ -5539,7 +5596,7 @@ fn remember_linear_components(
     in bounds: Bounds,
     inout items: ChunkSeq[u32],
     inout seen: ChunkSeq[u32],
-    ty: u32
+    ty: u32,
 ) {
     if ty == NONE32
         || has_name(in seen.as_slice(), ty)
@@ -5585,7 +5642,7 @@ fn collect_stream_moves(in a: Ast, inout c: Ctx) -> StreamMoves {
         types: ChunkSeq::new[u32](),
         linear_frames: ChunkSeq::new[u32](),
         linear_items: ChunkSeq::new[u32](),
-        sites: ChunkSeq::new[StreamSite]()
+        sites: ChunkSeq::new[StreamSite](),
     };
     let bounds = bounds_new();
     if c.names.lookup(in GENERATOR_STATE_FIELD.as_bytes()) != NONE32 {
@@ -5611,7 +5668,7 @@ fn collect_stream_moves(in a: Ast, inout c: Ctx) -> StreamMoves {
                     in STREAM_NEXT,
                     TyPass::Inout,
                     stream_target(NONE32),
-                    in bounds
+                    in bounds,
                 ) {
                     let item = stream_item(in c.names, in c.types, next.result);
                     remember_linear_item(inout c, in bounds, inout moves.linear_items, item);
@@ -5635,7 +5692,7 @@ fn collect_stream_moves(in a: Ast, inout c: Ctx) -> StreamMoves {
             inout c.types,
             in c.world,
             loop_,
-            ty
+            ty,
         ) {
             moves.sites.push(StreamSite {
                 id: i,
@@ -5644,7 +5701,7 @@ fn collect_stream_moves(in a: Ast, inout c: Ctx) -> StreamMoves {
                 may_abort: stream.may_abort,
                 must_exhaust: stream.exhaust != NONE32,
                 effectful: stream.convert_effects != c.types.empty_row
-                    || stream.next_effects != c.types.empty_row
+                    || stream.next_effects != c.types.empty_row,
             });
             if stream.move_source && !has_name(in moves.types.as_slice(), ty) {
                 moves.types.push(ty);
@@ -5658,7 +5715,7 @@ fn check_functions(
     in a: Ast,
     inout c: Ctx,
     in handles: ChunkSeq[u32],
-    region_active: bool
+    region_active: bool,
 ) -> LinearFault {
     let moves = collect_stream_moves(in a, inout c);
     let mut has_linear_handler = false;
@@ -5727,7 +5784,7 @@ fn check_functions(
             in handles,
             region_active,
             track_propagation_exits,
-            in moves
+            in moves,
         );
         if fault.code != LinearCode::None {
             return fault;

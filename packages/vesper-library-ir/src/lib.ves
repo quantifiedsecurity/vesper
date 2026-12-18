@@ -25,30 +25,50 @@
 // the program as `put_program` words (names, types, program section),
 // which tests/common/ir_words.rs `decode_program` reads back.
 
-use @vesper/check-data::util::{
-    stage2_heap_limit, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u64_at
-};
+use @vesper/bounds-hoist::pass::{hoist_program, hoist_until};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
-use @vesper/place-ir::{
-    Program, put_names, put_program, put_program_section, put_types, read_program,
-    read_program_sized
+use @vesper/check-data::util::{
+    stage2_heap_limit,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    stage2_heap_swap,
+    u64_at,
 };
 use @vesper/codegen-calls::data::{Calls, put_calls, read_calls};
-use @vesper/ir-opt::view::{type_classes};
-use @vesper/ir-opt::forward::{forward_program_kept};
-use @vesper/ir-opt-policy::screen::{screen_program};
-use @vesper/bounds-hoist::pass::{hoist_program, hoist_until};
-use self::widths::{lower_bit_builtin_calls, refine_wide_tuples};
-use self::tokens::{thread_tokens, thread_tokens_until};
-use self::inline::{
-    ApplyAt, ApplyState, ApplyTables, apply_at_kept, apply_some, apply_start, apply_tables,
-    apply_tables_kept, inline_input_bytes, templates_into, templates_of, inline_input_words,
-    inline_program_observed, inline_program_from_words
+use @vesper/ir-inline::inline_for_program_words;
+use @vesper/ir-opt-policy::screen::screen_program;
+use @vesper/ir-opt::forward::forward_program_kept;
+use @vesper/ir-opt::view::type_classes;
+use @vesper/place-ir::{
+    Program,
+    put_names,
+    put_program,
+    put_program_section,
+    put_types,
+    read_program,
+    read_program_sized,
 };
-use @vesper/ir-inline::{inline_for_program_words};
 use self::drops::{DropStatus, elaborate_drops};
+use self::facts::fact_names;
+use self::inline::{
+    ApplyAt,
+    ApplyState,
+    ApplyTables,
+    apply_at_kept,
+    apply_some,
+    apply_start,
+    apply_tables,
+    apply_tables_kept,
+    inline_input_bytes,
+    inline_input_words,
+    inline_program_from_words,
+    inline_program_observed,
+    templates_into,
+    templates_of,
+};
 use self::reuse::{fip_reuse, reuse_facts};
-use self::facts::{fact_names};
+use self::tokens::{thread_tokens, thread_tokens_until};
+use self::widths::{lower_bit_builtin_calls, refine_wide_tuples};
 
 // `LibraryStage`, in order: each stage includes the ones before it.
 pub enum Stage: _ {
@@ -122,7 +142,7 @@ pub fn library_walk_calls_input(in input: Slice[u8], optimize: bool) -> (u64, Ch
 // section starts (the foreign-call facts, #2751).
 pub fn library_walk_calls_input_rest(
     in input: Slice[u8],
-    optimize: bool
+    optimize: bool,
 ) -> (u64, ChunkSeq[u8], u64) {
     // Only an input too big for the whole pipeline in one heap runs staged:
     // the stages' answers are not always the bytes `Walk::All` ends with.
@@ -158,7 +178,7 @@ fn keep_stage(
     to: u64,
     work: u64,
     live: bool,
-    tight: bool
+    tight: bool,
 ) -> (ChunkSeq[u8], bool) {
     if !live || (bytes.len() +% HOLE_SLACK_BYTES) > (to -% from) {
         return (bytes, false);
@@ -204,7 +224,7 @@ fn library_walk_staged(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
         OPTIMIZE_STAGE_HOLE_FACTOR,
         in input[0..0],
         false,
-        inout unused
+        inout unused,
     );
     if status != Status::Ok {
         return (status, ChunkSeq::new[u8](), rest);
@@ -250,7 +270,7 @@ pub enum Walk: _ {
 pub fn library_walk_segment(
     in input: Slice[u8],
     optimize: bool,
-    segment: u64
+    segment: u64,
 ) -> (u64, ChunkSeq[u8], u64) {
     library_walk_selected(in input, optimize, segment, in input[0..0])
 }
@@ -262,7 +282,7 @@ pub fn library_walk_selected(
     in input: Slice[u8],
     optimize: bool,
     segment: u64,
-    in selected: Slice[u8]
+    in selected: Slice[u8],
 ) -> (u64, ChunkSeq[u8], u64) {
     let mut unused = ChunkSeq::new[u8]();
     library_walk_selected_observed(in input, optimize, segment, in selected, false, inout unused)
@@ -276,7 +296,7 @@ pub fn library_walk_selected_observed(
     segment: u64,
     in selected: Slice[u8],
     observe: bool,
-    inout copies: ChunkSeq[u8]
+    inout copies: ChunkSeq[u8],
 ) -> (u64, ChunkSeq[u8], u64) {
     if observe && (segment != Walk::All || copies.try_get(0).is_some()) {
         return (Status::InlineMismatch, ChunkSeq::new[u8](), 0);
@@ -298,7 +318,7 @@ pub fn library_walk_selected_observed(
         factor,
         in selected,
         observe,
-        inout copies
+        inout copies,
     )
 }
 
@@ -310,7 +330,7 @@ pub fn library_walk_selected_observed(
 pub fn library_walk_optimized(
     in input: Slice[u8],
     optimize: bool,
-    in selected: Slice[u8]
+    in selected: Slice[u8],
 ) -> (u64, ChunkSeq[u8], u64) {
     let mut unused = ChunkSeq::new[u8]();
     library_walk_segment_holed(
@@ -320,7 +340,7 @@ pub fn library_walk_optimized(
         OPTIMIZE_STAGE_HOLE_FACTOR,
         in selected,
         false,
-        inout unused
+        inout unused,
     )
 }
 
@@ -330,7 +350,7 @@ pub fn library_walk_optimized(
 pub fn library_hoist_released(
     in input: Slice[u8],
     optimize: bool,
-    floor: u64
+    floor: u64,
 ) -> (u64, ChunkSeq[u8], u64) {
     if optimize && stage2_heap_mark() != NO_HEAP_MARK {
         return library_hoist_kept(in input, floor);
@@ -347,7 +367,7 @@ fn library_walk_segment_holed(
     factor: u64,
     in selected: Slice[u8],
     observe: bool,
-    inout copies: ChunkSeq[u8]
+    inout copies: ChunkSeq[u8],
 ) -> (u64, ChunkSeq[u8], u64) {
     // The hoisting segment of a compiler-sized program has no room for a
     // hole: its state is kept by copies instead (`library_hoist_kept`).
@@ -414,7 +434,7 @@ fn library_walk_segment_holed(
                 inout calls,
                 hole_start,
                 hole_end,
-                state_words
+                state_words,
             );
             if segment == Walk::Optimize {
                 return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
@@ -432,7 +452,7 @@ fn library_walk_segment_holed(
             Stage::Hoist,
             optimize,
             observe,
-            inout copies
+            inout copies,
         );
         if status != Status::Ok {
             return (status, ChunkSeq::new[u8](), rest);
@@ -465,7 +485,7 @@ fn library_walk_segment_holed(
             inout calls,
             hole_start,
             hole_end,
-            state_words
+            state_words,
         );
         if limit != 0 {
             let compaction = compact(
@@ -474,7 +494,7 @@ fn library_walk_segment_holed(
                 inout calls,
                 hole_start,
                 hole_end,
-                state_words
+                state_words,
             );
             limit = if compaction == Compaction::Done {
                 budget_mark(hole_end)
@@ -496,7 +516,7 @@ fn library_walk_segment_holed(
                 inout calls,
                 hole_start,
                 hole_end,
-                state_words
+                state_words,
             );
             limit = if compaction == Compaction::Done {
                 budget_mark(hole_end)
@@ -534,7 +554,7 @@ fn thread_budgeted(
     inout calls: Calls,
     hole_start: u64,
     hole_end: u64,
-    state_words: u64
+    state_words: u64,
 ) -> u64 {
     let mut limit = budget_mark(hole_end);
     let n = p.fn_count();
@@ -586,7 +606,7 @@ pub fn library_inline_words(in inliner_input: Slice[u8]) -> ChunkSeq[u8] {
 pub fn library_inline_apply(
     in input: Slice[u8],
     optimize: bool,
-    in words_bytes: Slice[u8]
+    in words_bytes: Slice[u8],
 ) -> (u64, ChunkSeq[u8]) {
     let (status, words) = library_inline_apply_words(in input, optimize, in words_bytes);
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -605,7 +625,7 @@ pub fn library_inline_apply(
 pub fn library_inline_apply_words(
     in input: Slice[u8],
     optimize: bool,
-    in words_bytes: Slice[u8]
+    in words_bytes: Slice[u8],
 ) -> (u64, ChunkSeq[u64]) {
     let base = stage2_heap_mark();
     let mut r = Reader { pos: 0 };
@@ -657,7 +677,7 @@ pub fn library_inline_apply_words(
             in tables,
             in at,
             base,
-            non_program_words
+            non_program_words,
         );
         c = kc;
         p = kp;
@@ -866,7 +886,7 @@ fn keep_applied(
     in tables: ApplyTables,
     in at: ApplyAt,
     base: u64,
-    non_program_words: u64
+    non_program_words: u64,
 ) -> (Ctx, Program, Calls, ApplyTables, ApplyAt, u64) {
     let top = stage2_heap_mark();
     let hint = calls_input_hint(in p) +% non_program_words;
@@ -1115,7 +1135,7 @@ fn compact(
     inout calls: Calls,
     hole_start: u64,
     hole_end: u64,
-    state_words: u64
+    state_words: u64,
 ) -> u64 {
     if hole_end == 0 {
         return Compaction::NoHole;
@@ -1161,7 +1181,7 @@ fn run(
     stage: u64,
     optimize: bool,
     observe: bool,
-    inout copies: ChunkSeq[u8]
+    inout copies: ChunkSeq[u8],
 ) -> u64 {
     lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
@@ -1178,7 +1198,7 @@ fn run(
                 stage,
                 optimize,
                 observe,
-                inout copies
+                inout copies,
             );
             if status != Status::Ok {
                 return status;
@@ -1206,7 +1226,7 @@ fn run_optimize(
     inout p: Program,
     in calls: Calls,
     stage: u64,
-    optimize: bool
+    optimize: bool,
 ) -> u64 {
     lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
@@ -1225,7 +1245,7 @@ fn run_inline(
     stage: u64,
     optimize: bool,
     observe: bool,
-    inout copies: ChunkSeq[u8]
+    inout copies: ChunkSeq[u8],
 ) -> u64 {
     if stage >= Stage::Inline
         && optimize
@@ -1236,7 +1256,7 @@ fn run_inline(
             in c.world,
             in calls,
             observe,
-            inout copies
+            inout copies,
         )
     {
         return Status::InlineMismatch;
@@ -1252,7 +1272,7 @@ fn optimize_step(
     inout p: Program,
     in calls: Calls,
     optimize: bool,
-    tokens: bool
+    tokens: bool,
 ) -> u64 {
     let cls = type_classes(in c.types, in c.names);
     let facts = reuse_facts(in p, inout c.names, inout c.types, in c.world, in calls);
@@ -1269,7 +1289,7 @@ fn optimize_step(
                 in c.names,
                 in cls,
                 inout orig,
-                in keep
+                in keep,
             );
             if st != OPT_OK {
                 return widen_u64(st);

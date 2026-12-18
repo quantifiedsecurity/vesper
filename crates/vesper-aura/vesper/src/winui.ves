@@ -1,22 +1,45 @@
 // WinUI 3 projection of Aura's validated retained state. Native hosts use
 // Aura serials as control identities and subscription serials for dispatch.
 use self::apply::{PATCH_WORDS};
-use self::codes::{Event, OpTag, Prop, ValueTag, WidgetKind, MAX_U64, NONE_ID};
+use self::{
+    BackendFault,
+    MProp,
+    Op,
+    Prepared,
+    RSlot,
+    RState,
+    RSub,
+    Reconciler,
+    Recorder,
+    ViewFault,
+    reconciler_adopt,
+    reconciler_new,
+    reconciler_prepare,
+    reconciler_reserve,
+    reconciler_subscription,
+    reconciler_widget,
+    recorder_apply,
+    recorder_assign,
+    recorder_clone,
+    recorder_dispatch,
+    recorder_new,
+};
+use self::codes::{Event, MAX_U64, NONE_ID, OpTag, Prop, ValueTag, WidgetKind};
 use self::plan::{mounted_find, mounted_prop};
 use self::recording::{
-    child_edge, redge, rslot, rsub, rwidget, session_ok, slot_index, sub_index, widget_index,
-    widget_slot
+    child_edge,
+    redge,
+    rslot,
+    rsub,
+    rwidget,
+    session_ok,
+    slot_index,
+    sub_index,
+    widget_index,
+    widget_slot,
 };
-use self::{
-    BackendFault, MProp, Op, Prepared, RSlot, RState, RSub, Recorder, ViewFault, recorder_apply,
-    recorder_assign, recorder_clone, recorder_new
-};
-use self::{
-    Reconciler, reconciler_adopt, reconciler_new, reconciler_prepare, reconciler_reserve,
-    reconciler_subscription, reconciler_widget, recorder_dispatch
-};
+use self::sim::flag_off;
 use self::util::{add, inc, mnode, mprop, tnode};
-use self::sim::{flag_off};
 
 pub use self::backend_faults::{WinUiStageFault};
 
@@ -24,51 +47,51 @@ pub copy enum WinUiChildEdit {
     Insert {
         parent: u64,
         child: u64,
-        index: u64
+        index: u64,
     },
     Remove {
         parent: u64,
         child: u64,
-        index: u64
+        index: u64,
     },
     Move {
         parent: u64,
         child: u64,
         from: u64,
-        to: u64
-    }
+        to: u64,
+    },
 }
 
 pub copy enum WinUiWidgetEdit {
     Create {
         serial: u64,
-        control: WinUiControl
+        control: WinUiControl,
     },
-    Destroy(u64)
+    Destroy(u64),
 }
 
 pub copy enum WinUiSubscriptionEdit {
     Connect(u64),
-    Disconnect(u64)
+    Disconnect(u64),
 }
 
 pub copy enum WinUiPropertyValue {
     TextSlot(u64),
     Scalar(u64),
-    Default
+    Default,
 }
 
 pub copy struct WinUiPropertyEdit {
     widget: u64,
     property: WinUiProperty,
-    value: WinUiPropertyValue
+    value: WinUiPropertyValue,
 }
 
 fn project_slot(
     in published: Recorder,
     in staged: Recorder,
     session: u64,
-    patch: Op
+    patch: Op,
 ) -> Option[WinUiPropertyEdit] {
     let removing = patch.tag == OpTag::UnbindSlot;
     let serial = if patch.tag == OpTag::SetSlot {
@@ -105,7 +128,7 @@ fn project_slot(
 pub fn winui_property_edits(
     in published: Recorder,
     in staged: Recorder,
-    in prepared: Prepared
+    in prepared: Prepared,
 ) -> ChunkSeq[WinUiPropertyEdit] {
     let mut edits = ChunkSeq::new[WinUiPropertyEdit]();
     for i in 0..prepared.ops.len() {
@@ -134,14 +157,14 @@ pub fn winui_property_edits(
                     let old = winui_effectively_enabled(
                         in published,
                         prepared.session,
-                        widget.serial
+                        widget.serial,
                     );
                     let was_enabled = old.unwrap_or(true);
                     if was_enabled != enabled {
                         edits.push(WinUiPropertyEdit {
                             widget: widget.serial,
                             property: WinUiProperty::IsEnabled,
-                            value: WinUiPropertyValue::Scalar(if enabled { 1 } else { 0 })
+                            value: WinUiPropertyValue::Scalar(if enabled { 1 } else { 0 }),
                         });
                     }
                 },
@@ -201,20 +224,20 @@ pub fn winui_child_edits(in prepared: Prepared) -> ChunkSeq[WinUiChildEdit] {
                     edits.push(WinUiChildEdit::Insert {
                         parent: patch.a,
                         child: patch.b,
-                        index: patch.c
+                        index: patch.c,
                     });
                 } else if patch.tag == OpTag::RemoveChild {
                     edits.push(WinUiChildEdit::Remove {
                         parent: patch.a,
                         child: patch.b,
-                        index: patch.c
+                        index: patch.c,
                     });
                 } else if patch.tag == OpTag::MoveChild {
                     edits.push(WinUiChildEdit::Move {
                         parent: patch.a,
                         child: patch.b,
                         from: patch.c,
-                        to: patch.d
+                        to: patch.d,
                     });
                 }
             },
@@ -289,7 +312,7 @@ fn encode_patch(inout words: Slice[u64], start: u64, patch: Op, in prepared: Pre
 
 pub fn winui_stage_prepared(
     in published: Recorder,
-    in prepared: Prepared
+    in prepared: Prepared,
 ) -> Result[Recorder, WinUiStageFault] {
     match prepared.fault {
         Option::Some(fault) => return Result::Err(WinUiStageFault::View(fault)),
@@ -305,7 +328,7 @@ pub fn winui_stage_prepared(
                 if !encode_patch(inout words.as_slice_mut(), i *% PATCH_WORDS, patch, in prepared) {
                     return Result::Err(WinUiStageFault::View(ViewFault::PropertyType {
                         key: tnode(in prepared.tree.nodes, patch.d).key,
-                        property: patch.b
+                        property: patch.b,
                     }));
                 }
             },
@@ -318,7 +341,7 @@ pub fn winui_stage_prepared(
         prepared.base,
         prepared.next,
         in words.as_slice(),
-        in prepared.m.text.as_slice()
+        in prepared.m.text.as_slice(),
     ) {
         Result::Ok(staged) => Result::Ok(staged),
         Result::Err(fault) => Result::Err(WinUiStageFault::Backend(fault)),
@@ -352,7 +375,7 @@ pub fn winui_property_slot(
     in recorder: Recorder,
     session: u64,
     widget: u64,
-    property: u64
+    property: u64,
 ) -> Option[u64] {
     if !session_ok(in recorder.st, session) {
         return Option::None;
@@ -408,7 +431,7 @@ pub fn winui_stage(
     base: u64,
     next: u64,
     in words: Slice[u64],
-    in text: Slice[u8]
+    in text: Slice[u8],
 ) -> Result[Recorder, BackendFault] {
     let mut staged = recorder_clone(in published);
     match recorder_apply(inout staged, session, base, next, in words, in text) {
@@ -421,7 +444,7 @@ pub fn winui_stage(
 // on the UI thread and before delivering any events collected during replay.
 pub fn winui_publish(
     inout published.{has_reject, lim, reject, st}: Recorder,
-    in staged: Recorder
+    in staged: Recorder,
 ) -> Option[BackendFault] {
     if !staged.st.has_session
         || (published.st.has_session && published.st.session != staged.st.session)
@@ -439,7 +462,7 @@ pub copy enum WinUiControl {
     StackPanel,
     TextBlock,
     Button,
-    TextBox
+    TextBox,
 }
 
 pub fn winui_class_name(control: WinUiControl) -> Str {
@@ -460,23 +483,23 @@ pub copy enum WinUiProperty {
     // carry the enabled state through the subtree for its interactive controls.
     SubtreeEnabled,
     Visibility,
-    Width
+    Width,
 }
 
 pub copy enum WinUiEvent {
     Click,
     TextChanged,
-    GotFocus
+    GotFocus,
 }
 
 pub copy struct WinUiSlot {
     source: RSlot,
-    property: WinUiProperty
+    property: WinUiProperty,
 }
 
 pub copy struct WinUiSubscription {
     source: RSub,
-    event: WinUiEvent
+    event: WinUiEvent,
 }
 
 pub fn winui_slot(in recorder: Recorder, session: u64, serial: u64) -> Option[WinUiSlot] {
@@ -500,7 +523,7 @@ pub fn winui_slot(in recorder: Recorder, session: u64, serial: u64) -> Option[Wi
 pub fn winui_subscription(
     in recorder: Recorder,
     session: u64,
-    serial: u64
+    serial: u64,
 ) -> Option[WinUiSubscription] {
     if !session_ok(in recorder.st, session) {
         return Option::None;

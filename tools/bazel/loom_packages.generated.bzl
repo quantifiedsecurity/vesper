@@ -182,6 +182,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-sim-host",
     "packages/vesper-stage1-runner",
     "packages/vesper-stage2",
+    "packages/vesper-stage2-driver",
     "packages/vesper-stage2-native",
     "packages/vesper-std/arena",
     "packages/vesper-std/bytes",

@@ -2,28 +2,67 @@
 // streams. Keep the bytes until acknowledgement, not the sealed packets.
 // A PTO schedules duplicate bytes without declaring originals lost.
 use self::{MAX_FLIGHT, BufferError, packet_sealer};
-use self::packet::{long_packet, PacketInfo};
-use self::sender::{
-    Sender, sender_new, sender_offer, sender_ack, sender_lost, select_range, commit_range
-};
-use self::recovery::{
-    Recovery, RecoveryError, recovery_new, recovery_ack, recovery_event, recovery_sent,
-    recovery_timeout, recovery_discard, recovery_can_send, recovery_confirm, EVENT_ACKED, EVENT_LOST
-};
-use self::space::{
-    INITIAL_INDEX, HANDSHAKE_INDEX, ReceiveSpace, SpaceError, receive_long, ack_frame, ack_sent
-};
-use self::receive::{Receiver, ReceiveError, receiver_packet};
-use self::protection::{protect_for, initial};
-use self::schedule::TrafficKeys;
-use self::params::MIN_UDP_PAYLOAD;
 use @vesper/crypto::{CryptoError, Size, zeros};
 use @vesper/warp::{
-    AckErr, PktType, FrameErr, HdrErr, RecErr, RecvErr, TimeoutOut, Parsed, header_parse,
-    header_write_retry, frame_encode, FrameW, Sp, AckRange
+    AckErr,
+    AckRange,
+    FrameErr,
+    FrameW,
+    HdrErr,
+    Parsed,
+    PktType,
+    RecErr,
+    RecvErr,
+    Sp,
+    TimeoutOut,
+    frame_encode,
+    header_parse,
+    header_write_retry,
 };
 use @vesper/warp-crypto::{
-    Cipher, SealerSt, WcErr, sealer_new, retry_integrity_tag, verify_retry_integrity
+    Cipher,
+    SealerSt,
+    WcErr,
+    retry_integrity_tag,
+    sealer_new,
+    verify_retry_integrity,
+};
+use self::packet::{PacketInfo, long_packet};
+use self::params::MIN_UDP_PAYLOAD;
+use self::protection::{initial, protect_for};
+use self::receive::{ReceiveError, Receiver, receiver_packet};
+use self::recovery::{
+    EVENT_ACKED,
+    EVENT_LOST,
+    Recovery,
+    RecoveryError,
+    recovery_ack,
+    recovery_can_send,
+    recovery_confirm,
+    recovery_discard,
+    recovery_event,
+    recovery_new,
+    recovery_sent,
+    recovery_timeout,
+};
+use self::schedule::TrafficKeys;
+use self::sender::{
+    Sender,
+    commit_range,
+    select_range,
+    sender_ack,
+    sender_lost,
+    sender_new,
+    sender_offer,
+};
+use self::space::{
+    HANDSHAKE_INDEX,
+    INITIAL_INDEX,
+    ReceiveSpace,
+    SpaceError,
+    ack_frame,
+    ack_sent,
+    receive_long,
 };
 
 const WIDTH: u64 = 4;
@@ -39,7 +78,7 @@ copy struct Fragment {
     pn: u64,
     offset: u64,
     len: u64,
-    pending: bool
+    pending: bool,
 }
 
 struct Level {
@@ -50,7 +89,7 @@ struct Level {
     next_pn: u64,
     probes: u8,
     retired: bool,
-    sent: ChunkSeq[Fragment]
+    sent: ChunkSeq[Fragment],
 }
 
 pub struct CryptoPath {
@@ -63,7 +102,7 @@ pub struct CryptoPath {
     client_scid: ChunkSeq[u8],
     retry_scid: ChunkSeq[u8],
     retry_token: ChunkSeq[u8],
-    retried: bool
+    retried: bool,
 }
 
 fn level(space: PktType, history: u64, cipher: Cipher) -> Level eff [Fail[BufferError]] {
@@ -78,7 +117,7 @@ fn level(space: PktType, history: u64, cipher: Cipher) -> Level eff [Fail[Buffer
         next_pn: 0,
         probes: 0,
         retired: false,
-        sent
+        sent,
     }
 }
 
@@ -86,7 +125,7 @@ pub fn crypto_path_new(
     mtu: u64,
     initial_rtt_ns: u64,
     history: u64,
-    server: bool
+    server: bool,
 ) -> CryptoPath eff [Fail[BufferError], Fail[RecoveryError]] {
     crypto_path_with_cipher(mtu, initial_rtt_ns, history, server, Cipher::Aes128Gcm)
 }
@@ -100,7 +139,7 @@ pub fn crypto_path_select(
         handshake.next_pn,
         handshake.retired
     }: CryptoPath,
-    cipher: Cipher
+    cipher: Cipher,
 ) -> bool {
     if path.handshake.next_pn != 0 || path.handshake.retired {
         return false;
@@ -115,7 +154,7 @@ pub fn crypto_path_with_cipher(
     initial_rtt_ns: u64,
     history: u64,
     server: bool,
-    cipher: Cipher
+    cipher: Cipher,
 ) -> CryptoPath eff [Fail[BufferError], Fail[RecoveryError]] {
     if history <= PROBE_RESERVE {
         Fail::raise(RecoveryError::InvalidRecoveryConfig);
@@ -136,7 +175,7 @@ pub fn crypto_path_with_cipher(
         client_scid: ChunkSeq::new[u8](),
         retry_scid: ChunkSeq::new[u8](),
         retry_token: ChunkSeq::new[u8](),
-        retried: false
+        retried: false,
     }
 }
 
@@ -147,7 +186,7 @@ pub fn retry_packet(
     in dcid: Slice[u8],
     in scid: Slice[u8],
     in token: Slice[u8],
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr]] {
     if token.len() > MAX_RETRY_TOKEN || scid.eq(in original_dcid) {
         Fail::raise(HdrErr::WrongForm);
@@ -180,7 +219,7 @@ pub fn crypto_path_retry(
         server
     }: CryptoPath,
     in packet: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> TrafficKeys eff [
     Ffi[Crypto],
     Fail[WcErr],
@@ -219,7 +258,7 @@ pub fn crypto_path_retry(
         0,
         0,
         path.recovery.rtt.smoothed,
-        path.recovery.state.cap
+        path.recovery.state.cap,
     );
     recovery.now_ns = now_ns;
     if path.recovery.bbr.capacity != 0 {
@@ -260,7 +299,7 @@ fn offer(inout tx: Level, in data: Slice[u8]) -> u64 eff [Fail[RecoveryError]] {
 pub fn crypto_path_offer(
     inout path.{handshake, initial, recovery.r#state.has_handshake_keys}: CryptoPath,
     space: PktType,
-    in data: Slice[u8]
+    in data: Slice[u8],
 ) -> u64 eff [Fail[RecoveryError]] {
     match space {
         PktType::Initial => offer(inout path.initial, in data),
@@ -320,7 +359,7 @@ fn apply(inout tx: Level, in rx: Recovery) eff [Fail[RecoveryError]] {
 
 fn dispatch(
     inout path.{handshake, initial, recovery}: CryptoPath,
-    probes: u8
+    probes: u8,
 ) eff [Fail[RecoveryError]] {
     if path.recovery.event_space == INITIAL_INDEX {
         apply(inout path.initial, in path.recovery);
@@ -337,7 +376,7 @@ fn dispatch(
 
 pub fn crypto_path_timeout(
     inout path.{handshake, initial, recovery}: CryptoPath,
-    now_ns: u64
+    now_ns: u64,
 ) -> TimeoutOut eff [Fail[RecoveryError]] {
     let outcome = recovery_timeout(inout path.recovery, now_ns);
     dispatch(inout path, outcome.packets);
@@ -355,7 +394,7 @@ fn check_space(in path: CryptoPath, space: PktType) eff [Fail[RecoveryError]] {
 pub fn crypto_path_discard(
     inout path: CryptoPath,
     space: PktType,
-    now_ns: u64
+    now_ns: u64,
 ) -> u64 eff [Fail[RecoveryError]] {
     check_space(in path, space);
     if space == PktType::Handshake && !path.initial.retired {
@@ -378,7 +417,7 @@ pub fn crypto_path_feedback(
     inout path: CryptoPath,
     space: PktType,
     in payload: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> u64 eff [Fail[RecoveryError]] {
     check_space(in path, space);
     path.peer_seen = true;
@@ -394,7 +433,7 @@ pub fn crypto_path_receive(
     in secret: Slice[u8],
     inout packet: Slice[u8],
     in dcid: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -427,7 +466,7 @@ fn submit(
     now_ns: u64,
     eliciting: bool,
     in_flight: bool,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[RecoveryError]] {
     let pn = tx.next_pn;
     tx.next_pn = pn +% 1;
@@ -438,7 +477,7 @@ fn submit(
         pn,
         inout dst[0..info.packet_len],
         info.pn_offset,
-        info.payload_len
+        info.payload_len,
     );
     recovery_sent(inout rx, tx.space, pn, now_ns, wrapping_u32(n), eliciting, in_flight);
     n
@@ -461,7 +500,7 @@ fn send(
     in scid: Slice[u8],
     in token: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -526,7 +565,7 @@ fn send(
             work.off,
             pad,
             true,
-            inout dst
+            inout dst,
         )
     } else {
         let mut ping = ChunkSeq::new[u8]();
@@ -542,7 +581,7 @@ fn send(
             0,
             pad,
             false,
-            inout dst
+            inout dst,
         )
     };
     let n = submit(inout tx, inout rx, in secret, info, now_ns, true, true, inout dst);
@@ -575,7 +614,7 @@ pub fn crypto_path_send(
     in scid: Slice[u8],
     in token: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -602,7 +641,7 @@ pub fn crypto_path_send(
                 in scid,
                 in token,
                 now_ns,
-                inout dst
+                inout dst,
             );
             if first && n != 0 {
                 path.original_dcid.extend(in dcid);
@@ -618,7 +657,7 @@ pub fn crypto_path_send(
             in scid,
             in token,
             now_ns,
-            inout dst
+            inout dst,
         ),
         _ => Fail::raise(RecoveryError::InvalidRecoverySpace),
     }
@@ -635,13 +674,13 @@ pub fn close_packet(
     code: u64,
     frame_type: u64,
     pad: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[FrameErr], Fail[HdrErr], Fail[WcErr]] {
     let frame = FrameW::ConnectionClose {
         error_code: code,
         has_frame_type: true,
         frame_type,
-        reason: Sp { start: 0, len: 0 }
+        reason: Sp { start: 0, len: 0 },
     };
     let ranges = ChunkSeq::new[AckRange]();
     let mut bytes = zeros(MIN_UDP_PAYLOAD);
@@ -650,7 +689,7 @@ pub fn close_packet(
         frame,
         in "".as_bytes(),
         in "".as_bytes(),
-        in ranges.as_slice()
+        in ranges.as_slice(),
     );
     let pn = tx.next_pn;
     let info = long_packet(
@@ -664,7 +703,7 @@ pub fn close_packet(
         0,
         pad,
         false,
-        inout dst
+        inout dst,
     );
     tx.next_pn = pn +% 1;
     protect_for(
@@ -674,7 +713,7 @@ pub fn close_packet(
         pn,
         inout dst[0..info.packet_len],
         info.pn_offset,
-        info.payload_len
+        info.payload_len,
     )
 }
 
@@ -688,7 +727,7 @@ fn acknowledge(
     in bytes: Slice[u8],
     pad: u64,
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -708,7 +747,7 @@ fn acknowledge(
         0,
         pad,
         false,
-        inout dst
+        inout dst,
     );
     let padded = info.payload_len > bytes.len();
     submit(inout tx, inout rx, in secret, info, now_ns, false, padded, inout dst)
@@ -722,7 +761,7 @@ pub fn crypto_path_ack(
     in scid: Slice[u8],
     in token: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -762,7 +801,7 @@ pub fn crypto_path_ack(
             in bytes[0..n],
             pad,
             now_ns,
-            inout dst
+            inout dst,
         )
     } else {
         acknowledge(
@@ -775,7 +814,7 @@ pub fn crypto_path_ack(
             in bytes[0..n],
             0,
             now_ns,
-            inout dst
+            inout dst,
         )
     };
     ack_sent(inout numbers);

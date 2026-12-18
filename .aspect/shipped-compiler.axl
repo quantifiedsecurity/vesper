@@ -2,9 +2,9 @@
 
 The shipped compiler is the Stage 2-built, Rust-free `vesper`
 (`//:vesper_shipped_compiler`, the E5 flip, #3912), and it finds the CLI tools
-(`vesper highlight` and the rest) beside it. Bazel builds the compiler; the
-tools are the Cargo-built `vesper-tools` binaries, except the ones written in
-Vesper (#6647), which Bazel builds with the compiler. Building the compiler
+(`vesper highlight` and the rest) beside it. Bazel builds the compiler and
+every tool, each a Vesper package (#6647, #7765); no Cargo step is left, because
+`crates/vesper-tools` has no binary any more. Building the compiler
 takes about 48 minutes, so
 `.github/actions/shipped-compiler` restores a build of the same sources from
 the Actions cache and runs this task only on a miss: the first workflow on a
@@ -12,32 +12,26 @@ source revision builds the compiler, the others reuse that build.
 """
 
 load("./lib/bazel_exec.axl", "executable")
-load("./lib/process.axl", "capture", "check", "root_path")
+load("./lib/process.axl", "capture", "root_path")
 
 _COMPILER = "vesper"
 _COMPILER_TARGET = "//:vesper_shipped_compiler"
 _TOOL_PREFIX = "vesper-"
-_TOOLS_PACKAGE = "vesper-tools"
 
 # The tools written in Vesper: Anvil and `_VESPER_TOOLS` in BUILD.bazel. Bazel builds
-# each as `:shipped_tool_<name>`.
-_VESPER_TOOL_NAMES = ["anvil", "attest", "audit", "bench", "cas", "grammar", "highlight", "json", "publish", "replay", "resolve", "sbom", "semver", "shot", "simd", "tee", "top", "traceparent"]
+# each as `:shipped_tool_<name>`. Keep this list equal to theirs: a tool left out
+# is missing from the shipped directory (`fuzz`, `migrate` and `refute` were).
+_VESPER_TOOL_NAMES = ["anvil", "attest", "audit", "bench", "cas", "fuzz", "grammar", "highlight", "json", "migrate", "publish", "refute", "replay", "resolve", "sbom", "semver", "shot", "simd", "tee", "top", "traceparent"]
 _VESPER_TOOL_TARGET = "//:shipped_tool_"
-_DEFAULT_TARGET = "target"
-_PROFILE = "debug"
 
 # The environment the workflow's later steps read: the CLI suites of
 # crates/vesper-cli-tests run $VESPER, the website and the Logos sweep run
 # $VESPER_BIN, and the build scripts of the ported crates compile their Vesper
 # libraries with $VESPER_PORT_COMPILER (vesper_port_harness::COMPILER_ENV).
 _COMPILER_VARIABLES = ["VESPER", "VESPER_BIN", "VESPER_PORT_COMPILER"]
-_PORT_COMPILER = "VESPER_PORT_COMPILER"
 _GITHUB_ENV = "GITHUB_ENV"
 
-def _is_tool(name: str) -> bool:
-    return name.startswith(_TOOL_PREFIX) and "." not in name
-
-def install(ctx: TaskContext, built_compiler: str, built: str, destination: str, vesper_tools: dict[str, str] = {}) -> str:
+def install(ctx: TaskContext, built_compiler: str, destination: str, vesper_tools: dict[str, str] = {}) -> str:
     """Copy the Stage 2-built compiler as `vesper`, and the built tools beside it.
 
     `vesper_tools` maps the name of a tool written in Vesper to its executable.
@@ -45,10 +39,6 @@ def install(ctx: TaskContext, built_compiler: str, built: str, destination: str,
     ctx.std.fs.create_dir_all(destination)
     compiler = destination + "/" + _COMPILER
     ctx.std.fs.copy(built_compiler, compiler)
-    for entry in ctx.std.fs.try_read_dir(built) or []:
-        name = entry.path.rpartition("/")[2]
-        if entry.is_file and _is_tool(name):
-            ctx.std.fs.copy(built + "/" + name, destination + "/" + name)
     for name, path in vesper_tools.items():
         ctx.std.fs.copy(path, destination + "/" + _TOOL_PREFIX + name)
     return compiler
@@ -70,12 +60,8 @@ def _provide(ctx: TaskContext) -> int:
     compiler = destination + "/" + _COMPILER
     if not ctx.std.fs.exists(compiler):
         built_compiler = executable(ctx, root, _COMPILER_TARGET)
-        # The tools link ported crates, whose build scripts need a compiler:
-        # the one just built, not a Rust one.
-        check(ctx, "cargo", ["build", "--locked", "-p", _TOOLS_PACKAGE], root, {_PORT_COMPILER: built_compiler})
-        built = root_path(root, ctx.std.env.var("CARGO_TARGET_DIR") or _DEFAULT_TARGET) + "/" + _PROFILE
         vesper_tools = {name: executable(ctx, root, _VESPER_TOOL_TARGET + name) for name in _VESPER_TOOL_NAMES}
-        install(ctx, built_compiler, built, destination, vesper_tools)
+        install(ctx, built_compiler, destination, vesper_tools)
     checker = destination + "/vesper-receipt-checker.wasm"
     runtime = destination + "/vesper-receipt-runtime"
     if not ctx.std.fs.exists(runtime):

@@ -13,35 +13,59 @@
 // `bench` (the kernel as a shared library, its `--steps` count and `--asm`
 // CLIF listing, tool_facts_bench.ves).
 use @vesper/driver::{Args, args_count, args_new, args_push, eq, parse, parsed_ok};
+use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper-std/process::monotonic_nanos;
+use @vesper/ast::lower::lower_source;
+use @vesper/check-diagnostics::CheckedFields;
+use @vesper/check-lower-input::{checked_all, editor_chroma_facts, editor_hover_of};
+use @vesper/cli-commands::{
+    PrintFailed,
+    arg,
+    byte_at,
+    delegate,
+    fail,
+    io_error_text,
+    json_string,
+    utf8,
+};
 use @vesper/driver-front::{error_word, is_failure, text, world_decls};
-use @vesper/driver-front::check::{check};
+use @vesper/driver-front::check::check;
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/driver-front::host::{
-    HostSession, dh_close, dh_open_args, dh_run_observed, dh_observed, dh_observed_truncated,
-    host_session_new
+    HostSession,
+    dh_close,
+    dh_observed,
+    dh_observed_truncated,
+    dh_open_args,
+    dh_run_observed,
+    host_session_new,
 };
-use @vesper/driver-front::interface::{interface_json};
+use @vesper/driver-front::interface::interface_json;
 use @vesper/driver-front::world::{
-    effect_instances_json, function, has_effects, interface_stream, is_none, param_count, world_of
+    effect_instances_json,
+    function,
+    has_effects,
+    interface_stream,
+    is_none,
+    param_count,
+    world_of,
 };
-use @vesper/cli-commands::{
-    PrintFailed, arg, byte_at, delegate, fail, io_error_text, json_string, utf8
-};
-use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/editor-guard::{
-    GUARD_UNKNOWN, GuardLimits, ast_trip, editor_limits, hard_limits, lexical_trip, trip_message
+    GUARD_UNKNOWN,
+    GuardLimits,
+    ast_trip,
+    editor_limits,
+    hard_limits,
+    lexical_trip,
+    trip_message,
 };
-use @vesper/ast::lower::{lower_source};
-use @vesper/check-lower-input::{checked_all, editor_chroma_facts, editor_hover_of};
-use @vesper/lsp-features::{callout_session};
-use @vesper/loom-calculus::{lock_graph_focus_error};
+use @vesper/loom-calculus::lock_graph_focus_error;
+use @vesper/lsp-features::callout_session;
+use self::frontmatter::starts_with;
+use self::fuzz_serve::fuzz_serve;
+use self::tool_facts_bench::bench_facts;
 use self::tool_facts_doctest::{DoctestOutcome, run_doctest};
-use self::tool_facts_bench::{bench_facts};
-use self::tool_facts_lint::{lint_facts_document};
-use self::fuzz_serve::{fuzz_serve};
-use @vesper-std/fs::{IoError, read_path, write_path};
-use @vesper-std/process::{monotonic_nanos};
-use self::frontmatter::{starts_with};
+use self::tool_facts_lint::lint_facts_document;
 
 // The schema every facts document carries.
 const SCHEMA: Str = "vesper.tool-facts/1";
@@ -268,7 +292,7 @@ enum Facts {
 // interface export under `package`.
 fn publish(
     in source: ChunkSeq[u8],
-    in package: Slice[u8]
+    in package: Slice[u8],
 ) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let source_text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
@@ -295,7 +319,7 @@ fn publish(
         return Facts::FactsDocument(count_document(
             in KIND_PUBLISH,
             in "semantic_errors",
-            wrapping_u64(checked)
+            wrapping_u64(checked),
         ));
     }
     let decls = world_decls(inout s, in source.as_slice(), true);
@@ -351,7 +375,7 @@ fn refusal(in message: Slice[u8]) -> Facts {
 fn top(
     in source: ChunkSeq[u8],
     in entry: Slice[u8],
-    fuel: u64
+    fuel: u64,
 ) -> Facts eff [Ffi[StdFs], Ffi[StdProcess], Ffi[HybridDriver]] {
     let source_text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
@@ -388,7 +412,7 @@ fn top_in_session(
     inout s: HostSession,
     in source: ChunkSeq[u8],
     in words: ChunkSeq[u64],
-    in entry: Slice[u8]
+    in entry: Slice[u8],
 ) -> Facts eff [Ffi[StdFs], Ffi[StdProcess], Ffi[HybridDriver]] {
     let parsed = s.parsed(in words.as_slice(), in source.as_slice());
     if is_failure(parsed) {
@@ -402,7 +426,7 @@ fn top_in_session(
         return Facts::FactsDocument(count_document(
             in KIND_TOP,
             in "semantic_errors",
-            wrapping_u64(checked)
+            wrapping_u64(checked),
         ));
     }
     let decls = world_decls(inout s, in source.as_slice(), true);
@@ -560,7 +584,7 @@ pub fn run_tool_facts(
                 let message = message_of(
                     "--span takes <start>..<end>, not '",
                     in value.as_slice(),
-                    "'"
+                    "'",
                 );
                 return fail(in message.as_slice());
             }
@@ -616,7 +640,7 @@ pub fn run_tool_facts(
             in out_path.as_slice(),
             repetitions,
             has_asm,
-            has_alloc_stats
+            has_alloc_stats,
         ) {
             Option::Some(document) => Facts::FactsDocument(document),
             Option::None => Facts::FactsDeclined,
@@ -987,7 +1011,7 @@ fn put_answer(
     in fields: Slice[u8],
     count: u64,
     start: u64,
-    end: u64
+    end: u64,
 ) -> bool {
     // The smallest span among the diagnostics that start on this token.
     let mut found_any = false;
@@ -1057,7 +1081,7 @@ fn put_callout_answers(
     in source: ChunkSeq[u8],
     in span_starts: ChunkSeq[u64],
     in span_ends: ChunkSeq[u64],
-    inout answers: ChunkSeq[u8]
+    inout answers: ChunkSeq[u8],
 ) -> bool {
     let text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
@@ -1084,7 +1108,7 @@ fn put_callout_answers(
         in h.rows.param_ty,
         in span_starts,
         in span_ends,
-        inout answers
+        inout answers,
     );
     true
 }
@@ -1096,7 +1120,7 @@ fn shot(
     in source: ChunkSeq[u8],
     in span_starts: ChunkSeq[u64],
     in span_ends: ChunkSeq[u64],
-    in doctest_json: Slice[u8]
+    in doctest_json: Slice[u8],
 ) -> Facts {
     let analysis = analyze(in source, in hard_limits());
     let mut chroma_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1118,7 +1142,7 @@ fn shot(
                         in source,
                         in span_starts,
                         in span_ends,
-                        inout answers
+                        inout answers,
                     ) {
                         return Facts::FactsDeclined;
                     }
@@ -1163,7 +1187,7 @@ fn shot(
                                 in hover_fields.as_slice(),
                                 count,
                                 start,
-                                end
+                                end,
                             ) {
                                 answers.extend(in "null".as_bytes());
                             }

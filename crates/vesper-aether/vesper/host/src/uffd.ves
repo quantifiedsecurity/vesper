@@ -3,21 +3,39 @@
 // Eager and recording sessions need only user-mode faults. A live guest
 // requires a userfaultfd opened with kernel fault support.
 use super::{MAX_RAM_MIB, MIB, O_CLOEXEC};
-use super::snapshot::{Load, PAGE, HUGE_BYTES, RW, PRIVATE_ANON};
-use super::trace::{EINTR, MAP_FAILED};
 use super::events::{
-    FaultPhase, FaultSession, NextFault, next_fault, page_target, READABLE, HANGUP, EAGAIN,
-    FaultEvent, wait_faults, read_fault
+    EAGAIN,
+    FaultEvent,
+    FaultPhase,
+    FaultSession,
+    HANGUP,
+    NextFault,
+    READABLE,
+    next_fault,
+    page_target,
+    read_fault,
+    wait_faults,
 };
-use super::hotset::{RUN_WORDS, BATCH_PAGES, page_runs};
-use super::workers::{WORKERS, concurrent_touch, new_stop};
-use super::reader::{FaultReader, start_image_reader, ReaderResult, join_reader, collect_reader};
+use super::hotset::{BATCH_PAGES, RUN_WORDS, page_runs};
+use super::reader::{FaultReader, ReaderResult, collect_reader, join_reader, start_image_reader};
 use super::record::{
-    UffdStats, FaultRecord, WORD_BYTES, ZEROED, RACED, expected, allocate, collect, account,
-    empty_stats, empty_record
+    FaultRecord,
+    RACED,
+    UffdStats,
+    WORD_BYTES,
+    ZEROED,
+    account,
+    allocate,
+    collect,
+    empty_record,
+    empty_stats,
+    expected,
 };
+use super::snapshot::{HUGE_BYTES, Load, PAGE, PRIVATE_ANON, RW};
+use super::trace::{EINTR, MAP_FAILED};
+use super::workers::{WORKERS, concurrent_touch, new_stop};
 
-use super::userfaultfd::{UffdError, ready_uffd, MINOR_SHMEM, EINVAL, ENOSYS};
+use super::userfaultfd::{EINVAL, ENOSYS, MINOR_SHMEM, UffdError, ready_uffd};
 
 const REGISTER: u64 = 0xc020aa00;
 pub const UNREGISTER: u64 = 0x8010aa01;
@@ -44,7 +62,7 @@ pub copy enum Session {
     ReplayGuest,
     ThreadedGuest,
     ThreadedReplay,
-    ThreadedLoad
+    ThreadedLoad,
 }
 
 fn threaded(session: Session) -> bool {
@@ -61,14 +79,14 @@ copy struct ImageReader {
     worker: FaultReader,
     fd: i32,
     image: u64,
-    session: Session
+    session: Session,
 }
 
 pub struct Service {
     pid: i32,
     stop: i32,
     reader: Option[ImageReader],
-    prefetch: UffdStats
+    prefetch: UffdStats,
 }
 
 pub fn inactive() -> Service {
@@ -78,7 +96,7 @@ pub fn inactive() -> Service {
 pub copy enum Restore {
     Direct,
     Minor,
-    Missing
+    Missing,
 }
 
 copy struct Region {
@@ -103,7 +121,7 @@ pub fn uffd_register(
     fd: i32,
     start: u64,
     length: u64,
-    minor: bool
+    minor: bool,
 ) -> Result[bool, u32] eff [Ffi[KvmHost]] {
     let mode = if minor {
         REGISTER_MINOR
@@ -134,7 +152,7 @@ copy enum Resolution {
     Mapped,
     Present,
     RetryPages,
-    Failed(u32)
+    Failed(u32),
 }
 
 pub copy enum UffdAction {
@@ -142,7 +160,7 @@ pub copy enum UffdAction {
     ZeroPage,
     ContinueRange,
     WakeRange,
-    Unregister
+    Unregister,
 }
 
 fn progress(rc: i32, err: u32, mapped: i64, length: u64) -> Result[bool, u32] {
@@ -161,7 +179,7 @@ pub fn uffd_range(
     fd: i32,
     start: u64,
     length: u64,
-    action: UffdAction
+    action: UffdAction,
 ) -> Result[bool, u32] eff [Ffi[KvmHost]] {
     let request = match action {
         UffdAction::CopyFrom(src) => {
@@ -204,7 +222,7 @@ pub copy enum PageResolution {
     Continued,
     Raced,
     ResolveFailed(u32),
-    WakeFailed(u32)
+    WakeFailed(u32),
 }
 
 pub fn valid_range(start: u64, length: u64, granule: u64) -> bool {
@@ -233,7 +251,7 @@ pub fn resolve_page(
     fd: i32,
     dst: u64,
     granule: u64,
-    action: UffdAction
+    action: UffdAction,
 ) -> PageResolution eff [Ffi[KvmHost]] {
     let valid = if action == UffdAction::ZeroPage {
         granule == PAGE && valid_range(dst, granule, granule)
@@ -273,12 +291,12 @@ pub fn valid_session(session: FaultSession, served: u64) -> bool {
 pub copy enum MissingPhase {
     AwaitEvent(FaultPhase),
     AwaitFill(FaultPhase, u64),
-    SessionClosed
+    SessionClosed,
 }
 
 pub copy struct MissingState {
     pub phase: MissingPhase,
-    pub stats: UffdStats
+    pub stats: UffdStats,
 }
 
 pub copy enum MissingStep {
@@ -287,7 +305,7 @@ pub copy enum MissingStep {
     Finished,
     InvalidStep,
     EventError(NextFault),
-    FillError(PageResolution)
+    FillError(PageResolution),
 }
 
 pub fn missing_begin() -> MissingState {
@@ -297,7 +315,7 @@ pub fn missing_begin() -> MissingState {
 pub fn serve_missing(
     session: FaultSession,
     inout state.{phase, stats.copied, stats.faults, stats.raced, stats.zeroed}: MissingState,
-    fill: Option[UffdAction]
+    fill: Option[UffdAction],
 ) -> MissingStep eff [Ffi[KvmHost]] {
     let served = state.stats.faults;
     if session.minor || session.granule != PAGE || !valid_session(session, served) {
@@ -357,14 +375,14 @@ pub copy enum MinorBatch {
     EndSession(u64, u64),
     InvalidSession,
     FaultFailure(NextFault),
-    ContinueFailure(PageResolution)
+    ContinueFailure(PageResolution),
 }
 
 pub fn serve_minor(
     session: FaultSession,
     phase: FaultPhase,
     served: u64,
-    inout order: Slice[u64]
+    inout order: Slice[u64],
 ) -> MinorBatch eff [Ffi[KvmHost]] {
     let capacity = order.len();
     if !session.minor || capacity == 0 || !valid_session(session, served) {
@@ -381,7 +399,7 @@ pub fn serve_minor(
                     session.fd,
                     dst,
                     session.granule,
-                    UffdAction::ContinueRange
+                    UffdAction::ContinueRange,
                 );
                 match outcome {
                     PageResolution::Continued => (),
@@ -411,7 +429,7 @@ fn resolve_fault(
     fd: i32,
     region: Region,
     offset: u64,
-    in zeros: Slice[u8]
+    in zeros: Slice[u8],
 ) -> Option[u64] eff [Ffi[KvmHost]] {
     let src = region.source +% offset;
     let action = if region.mode == Restore::Minor {
@@ -437,7 +455,7 @@ pub fn prefetch_range(
     start: u64,
     length: u64,
     granule: u64,
-    action: UffdAction
+    action: UffdAction,
 ) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
     if !valid_prefetch(start, length, granule, action) {
         return Result::Err(EINVAL);
@@ -473,7 +491,7 @@ fn minor_ranges(
     base: u64,
     capacity: u64,
     granule: u64,
-    in pages: Slice[u64]
+    in pages: Slice[u64],
 ) -> Option[ChunkSeq[u64]] {
     let mask = granule -% 1;
     let limit = capacity / PAGE;
@@ -508,7 +526,7 @@ pub fn prefetch_minor(
     base: u64,
     capacity: u64,
     granule: u64,
-    in pages: Slice[u64]
+    in pages: Slice[u64],
 ) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
     let ranges = match minor_ranges(base, capacity, granule, in pages) {
         Option::Some(ranges) => ranges,
@@ -539,7 +557,7 @@ pub fn prefetch_resident(
     base: u64,
     capacity: u64,
     in table: Slice[u64],
-    in pages: Slice[u64]
+    in pages: Slice[u64],
 ) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
     if !valid_range(base, capacity, PAGE)
         || table.len() != capacity / PAGE
@@ -580,7 +598,7 @@ fn copy_runs(
     base: u64,
     scratch: u64,
     in table: Slice[u64],
-    in runs: Slice[u64]
+    in runs: Slice[u64],
 ) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
     let mut mapped: u64 = 0;
     let mut raced: u64 = 0;
@@ -621,7 +639,7 @@ fn prefetch(
     fd: i32,
     region: Region,
     in runs: Slice[u64],
-    inout stats: UffdStats
+    inout stats: UffdStats,
 ) -> Option[u64] eff [Ffi[KvmHost]] {
     let minor = region.mode == Restore::Minor;
     let size = region.capacity / PAGE;
@@ -664,7 +682,7 @@ fn serve(
     in runs: Slice[u64],
     in order: Slice[u64],
     log: u64,
-    session: Session
+    session: Session,
 ) -> bool eff [Ffi[KvmHost]] {
     let concurrent = session == Session::Concurrent;
     let guest = demand(session);
@@ -754,7 +772,7 @@ fn populate(
     in touches: Slice[u64],
     session: Session,
     inout record: FaultRecord,
-    inout service: Service
+    inout service: Service,
 ) -> Option[bool] eff [Ffi[KvmHost]] {
     let guest = demand(session);
     let recording = session != Session::Populate && !guest;
@@ -841,7 +859,7 @@ fn populate(
             region.mode == Restore::Minor,
             slots,
             region.capacity / PAGE,
-            inout record
+            inout record,
         );
     let _ = KvmHost::munmap(log, slots *% WORD_BYTES);
     Option::Some(ok)
@@ -858,7 +876,7 @@ fn start_thread(
     fd: i32,
     region: Region,
     session: Session,
-    inout service.{reader}: Service
+    inout service.{reader}: Service,
 ) -> bool eff [Ffi[KvmHost]] {
     let stop = match new_stop() {
         Result::Ok(stop) => stop,
@@ -876,7 +894,7 @@ fn start_thread(
         base: region.base,
         capacity: region.capacity,
         granule: PAGE,
-        budget: region.capacity / PAGE
+        budget: region.capacity / PAGE,
     };
     match start_image_reader(job, image) {
         Result::Ok(worker) => {
@@ -896,7 +914,7 @@ fn start_thread(
 pub fn finish_image(
     inout service: Service,
     base: u64,
-    capacity: u64
+    capacity: u64,
 ) -> Option[FaultRecord] eff [Ffi[KvmHost]] {
     let mut record = empty_record();
     record.prefetch = service.prefetch;
@@ -915,7 +933,7 @@ pub fn finish_image(
                                 zeroed,
                                 raced,
                                 continued: if job.image == 0 { count -% raced } else { 0 },
-                                prefetched: 0
+                                prefetched: 0,
                             };
                     }
                     true
@@ -958,7 +976,7 @@ fn start(
     in order: Slice[u64],
     log: u64,
     session: Session,
-    inout service: Service
+    inout service: Service,
 ) -> bool eff [Ffi[KvmHost]] {
     let mut zeros = ChunkSeq::new[u8]();
     zeros.resize(PAGE, 0);
@@ -979,7 +997,7 @@ fn start(
             in runs,
             in order,
             log,
-            session
+            session,
         );
         KvmHost::exit_child(if ok { 0 } else { 1 });
         return false;
@@ -1002,7 +1020,7 @@ fn touch(
     in touches: Slice[u64],
     log: u64,
     concurrent: bool,
-    inout service.{pid, stop}: Service
+    inout service.{pid, stop}: Service,
 ) -> bool eff [Ffi[KvmHost]] {
     if concurrent {
         let ok = concurrent_touch(region.base, in touches);
@@ -1030,7 +1048,7 @@ pub fn restore(
     in touches: Slice[u64],
     session: Session,
     inout record: FaultRecord,
-    inout service: Service
+    inout service: Service,
 ) -> Load eff [Ffi[KvmHost]] {
     if mode == Restore::Direct {
         return Load::Loaded(source, entry);
@@ -1050,7 +1068,7 @@ pub fn restore(
         in touches,
         session,
         inout record,
-        inout service
+        inout service,
     );
     if mode == Restore::Missing && service.reader == Option::None {
         let _ = KvmHost::munmap(source, capacity);
@@ -1129,7 +1147,7 @@ test {
             mode: Restore::Minor,
             source: 0x3000,
             base: 0x3000,
-            capacity: 0x2000
+            capacity: 0x2000,
         };
         valid_page(region, 0x4fff, PAGE)
             && !valid_page(region, 0x3000, PAGE)

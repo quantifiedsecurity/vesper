@@ -6,20 +6,34 @@
 // projection paths only. The paths are in the AST, not in core typing's
 // parameter rows, so `projections_of` reads them by parameter span.
 
-use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{
-    Ast, ArgNode, ParamNode, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH, expr_at, list_at,
-    list_len, none
+    ArgNode,
+    Ast,
+    PROJECTION_BRANCH_PATH,
+    PROJECTION_BRANCH_WORDS,
+    ParamNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
 };
-use @vesper/check-collect::{name_text};
+use @vesper/check-collect::name_text;
 use @vesper/check-core-typing::exprs::{
-    Ck, Ex, actual_arg, checked_mode_at, ex_site, field_path, fn_index
+    Ck,
+    Ex,
+    actual_arg,
+    checked_mode_at,
+    ex_site,
+    field_path,
+    fn_index,
 };
 use @vesper/check-data::types::{TyMode, TyPass};
-use @vesper/check-data::util::{u32_at};
+use @vesper/check-data::util::{return_vector, take_vector, u32_at};
 use self::linear::{method_fn};
-use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/arena::idx_from_raw;
 
+// Between a type and its function in a path.
+const PATH_SEPARATOR: Str = "::";
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 // A selector at or above this is a method symbol offset by it: the receiver
@@ -43,14 +57,14 @@ pub copy struct ProjParam {
     start: u64,
     end: u64,
     first: u64,
-    count: u64
+    count: u64,
 }
 
 // One declared path: `len` field symbols of `Projections.syms` from `at`.
 pub copy struct ProjPath {
     at: u64,
     len: u64,
-    pass: u8
+    pass: u8,
 }
 
 pub struct Projections {
@@ -62,7 +76,7 @@ pub struct Projections {
     valid: bool,
     // When every invalid argument is a known E0308, its typed expression.
     // An unprovable argument invalidates the entire list.
-    mismatches: ChunkSeq[u32]
+    mismatches: ChunkSeq[u32],
 }
 
 // The projections the source declares on its parameters.
@@ -80,8 +94,8 @@ pub fn projections_of(inout ck: Ck, in a: Ast) -> Projections {
                 projection_passes: 0,
                 ty: none(),
                 start: 0,
-                end: 0
-            }
+                end: 0,
+            },
         );
         let count = list_len(in a, p.projections);
         if count == 0 {
@@ -95,14 +109,14 @@ pub fn projections_of(inout ck: Ck, in a: Ast) -> Projections {
                 paths,
                 syms,
                 valid: false,
-                mismatches: ChunkSeq::new[u32]()
+                mismatches: ChunkSeq::new[u32](),
             };
         }
         params.push(ProjParam {
             start: widen_u64(p.start),
             end: widen_u64(p.end),
             first: paths.len(),
-            count
+            count,
         });
         for j in 0..count {
             let path = list_at(in a, p.projections, j);
@@ -124,12 +138,12 @@ pub fn projections_of(inout ck: Ck, in a: Ast) -> Projections {
         paths,
         syms,
         valid: true,
-        mismatches: ChunkSeq::new[u32]()
+        mismatches: ChunkSeq::new[u32](),
     };
     for i in 0..a.args.len() {
         let arg = a.args.get_or(
             idx_from_raw[ArgNode](wrapping_u32(i)),
-            ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+            ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
         );
         if list_len(in a, arg.projections) != 0 {
             let v = expr_at(in a, arg.expr);
@@ -137,7 +151,7 @@ pub fn projections_of(inout ck: Ck, in a: Ast) -> Projections {
                 in ck,
                 widen_u64(v.start),
                 widen_u64(v.end),
-                arg.pass
+                arg.pass,
             );
             if !arg.explicit || place == NONE32 {
                 proj.valid = false;
@@ -259,16 +273,35 @@ pub fn field_chain(in ck: Ck, e: u32, inout chain: ChunkSeq[u32]) -> u32 {
     root
 }
 
+// The function a call's name expression names. An instance of a generic
+// method is called by its full name (`Type::method$mono$..`), which carries
+// the path's qualifier as well. NONE32 when it names none.
+fn callee_fn(in ck: Ck, callee: Ex) -> u32 {
+    let named = fn_index(in ck, callee.x);
+    if named != NONE32 || callee.y == 0 || callee.y == NONE32 {
+        return named;
+    }
+    let mut full = ChunkSeq::new[u8]();
+    ck.ctx.names.write(callee.y -% 1, inout full);
+    full.extend(in PATH_SEPARATOR.as_bytes());
+    ck.ctx.names.write(callee.x, inout full);
+    let name = ck.ctx.names.lookup(in full.as_slice());
+    if name == NONE32 {
+        return NONE32;
+    }
+    fn_index(in ck, name)
+}
+
 // The projections of the parameter an argument `i` of the call `call` binds,
 // as an index of `proj.params`, or NONE64 for an unknown or unprojected one.
 // Only a call of a function by name is followed.
 pub fn argument_projection(in ck: Ck, in proj: Projections, call: u32, i: u64) -> u64 {
     let ex = ck.ex(call);
     let callee = ck.ex(ex.x);
-    if callee.kind != E_NAME || callee.y != 0 || ex_site(in ck, ex.x) != NONE64 {
+    if callee.kind != E_NAME || ex_site(in ck, ex.x) != NONE64 {
         return NONE64;
     }
-    let f = fn_index(in ck, callee.x);
+    let f = callee_fn(in ck, callee);
     if f == NONE32 {
         return NONE64;
     }
@@ -343,7 +376,7 @@ fn argument_matches(
     in a: Ast,
     in proj: Projections,
     arg: ArgNode,
-    pi: u64
+    pi: u64,
 ) -> bool {
     if pi == NONE64 {
         return false;
@@ -426,7 +459,7 @@ fn receiver_selector(in ck: Ck, in proj: Projections, ty: u32, whole: bool, sele
 fn field_parents(
     inout ck: Ck,
     in proj: Projections,
-    inout selectors: ChunkSeq[u64]
+    inout selectors: ChunkSeq[u64],
 ) -> ChunkSeq[u32] {
     let mut callees = take_vector[u8](inout ck.work.bytes);
     let checked = field_parents_with_buffers(in ck, in proj, inout selectors, inout callees);
@@ -438,7 +471,7 @@ fn field_parents_with_buffers(
     in ck: Ck,
     in proj: Projections,
     inout selectors: ChunkSeq[u64],
-    inout callees: ChunkSeq[u8]
+    inout callees: ChunkSeq[u8],
 ) -> ChunkSeq[u32] {
     let mut parents: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..ck.exs.len() {
@@ -485,7 +518,7 @@ fn shared_use(
     in ck: Ck,
     tip: u32,
     inout shared_assignments: ChunkSeq[u32],
-    inout reborrows: ChunkSeq[u32]
+    inout reborrows: ChunkSeq[u32],
 ) -> bool {
     for i in (widen_u64(tip) +% 1)..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
@@ -550,7 +583,7 @@ pub fn projections_sound(
     p: u32,
     inout shared_assignments: ChunkSeq[u32],
     inout reborrows: ChunkSeq[u32],
-    inout outside: ChunkSeq[u32]
+    inout outside: ChunkSeq[u32],
 ) -> bool {
     let param = ck.param(widen_u64(p));
     let pi = projected_at(in proj, param.start, param.end);
@@ -638,8 +671,8 @@ pub fn projections_sound(
                     in proj,
                     param.ty,
                     chain.is_empty(),
-                    selectors.try_get(widen_u64(at)).unwrap_or(NONE64)
-                )
+                    selectors.try_get(widen_u64(at)).unwrap_or(NONE64),
+                ),
             )
         {
             continue;

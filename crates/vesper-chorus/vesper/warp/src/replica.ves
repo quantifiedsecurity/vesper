@@ -2,37 +2,59 @@
 // existing consensus engine owns election, partition, log and invariant
 // decisions. All vote and append payloads pass through typed VCS1 sessions.
 use self::rpc::{Call, transfer, drain};
-use self::mesh::{Mesh, block};
-use self::mail::{Config, MailStatus, MailError};
-use self::monitored::{bind, action, close, fault};
-use self::wire::ConfigError;
-use self::network::NetworkError;
-use self::link::LinkError;
 use @vesper/chorus::{C, parse};
-use @vesper/chorus::session::{Auditor, auditor_new, mon_parsed};
 use @vesper/chorus::replog::{
-    ReplogCore, ReplogCfgErr, replog_validate_cfg, replog_new, replog_partition, replog_start_elect,
-    replog_prep_vote, replog_on_vote_req, replog_on_vote_fault, replog_on_vote_resp,
-    replog_finish_elect, replog_begin_lead, replog_propose_round, replog_prep_append,
-    replog_on_append_req, replog_check_follower, replog_on_append_fault, replog_on_append_resp,
-    replog_converged
+    ReplogCfgErr,
+    ReplogCore,
+    replog_begin_lead,
+    replog_check_follower,
+    replog_converged,
+    replog_finish_elect,
+    replog_new,
+    replog_on_append_fault,
+    replog_on_append_req,
+    replog_on_append_resp,
+    replog_on_vote_fault,
+    replog_on_vote_req,
+    replog_on_vote_resp,
+    replog_partition,
+    replog_prep_append,
+    replog_prep_vote,
+    replog_propose_round,
+    replog_start_elect,
+    replog_validate_cfg,
 };
+use @vesper/chorus::session::{Auditor, auditor_new, mon_parsed};
 use @vesper/chorus::wire::{
-    WireErr, RaftEntry, ack_encode_seq, ack_decode, batch_encode_arena_seq, batch_decode,
-    votereq_encode_seq, votereq_decode, term_encode_seq, term_decode
+    RaftEntry,
+    WireErr,
+    ack_decode,
+    ack_encode_seq,
+    batch_decode,
+    batch_encode_arena_seq,
+    term_decode,
+    term_encode_seq,
+    votereq_decode,
+    votereq_encode_seq,
 };
 use @vesper/crypto::CryptoError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
 use @vesper/warp-crypto::WcErr;
 use @vesper/warp-tls::{BufferError, HandshakeError};
 use @vesper/warp-tls::channel::ChannelError;
 use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
-use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::wire::WireError;
-use @vesper/prism-h3::TransportError;
-use @vesper/prism-h3-warp::streams::WarpError;
+use self::link::LinkError;
+use self::mail::{Config, MailError, MailStatus};
+use self::mesh::{Mesh, block};
+use self::monitored::{action, bind, close, fault};
+use self::network::NetworkError;
+use self::wire::ConfigError;
 
 const VOTE: Str = "roles Candidate, Voter; Candidate -> Voter: RequestVote(VoteReq); Voter -> Candidate { Grant(VoteResp) { } Deny(VoteResp) { } }";
 const APPEND: Str = "roles Leader, Follower; Leader -> Follower: AppendEntries(AppendBatch); Follower: persist; Follower -> Leader { Accept(AppendAck) { } Reject(AppendAck) { } }";
@@ -58,7 +80,7 @@ pub copy enum ReplicaError {
     BadReplicaConfig,
     SessionFailed,
     NoConvergence,
-    FailedInvariant
+    FailedInvariant,
 }
 
 pub copy struct LogOptions {
@@ -68,7 +90,7 @@ pub copy struct LogOptions {
     proposals_per_round: u32,
     partition_per_mille: u32,
     max_batch: u32,
-    max_heal_rounds: u32
+    max_heal_rounds: u32,
 }
 
 pub fn defaults(net: Config) -> LogOptions {
@@ -79,7 +101,7 @@ pub fn defaults(net: Config) -> LogOptions {
         proposals_per_round: 2,
         partition_per_mille: 150,
         max_batch: 32,
-        max_heal_rounds: 200
+        max_heal_rounds: 200,
     }
 }
 
@@ -89,7 +111,7 @@ pub struct LogRun {
     audit: Auditor,
     vote: C,
     append: C,
-    settled: bool
+    settled: bool,
 }
 
 fn require_log(ok: bool, why: ReplicaError) eff [Fail[ReplicaError]] {
@@ -111,12 +133,12 @@ fn start(options: LogOptions) -> LogRun {
             widen_u64(options.net.nodes),
             widen_u64(options.max_batch),
             widen_u64(options.proposals_per_round),
-            widen_u64(options.partition_per_mille)
+            widen_u64(options.partition_per_mille),
         ),
         vote: parse(in VOTE),
         append: parse(in APPEND),
         audit: auditor_new(),
-        settled: false
+        settled: false,
     }
 }
 
@@ -129,7 +151,7 @@ fn apply_partitions(inout mesh: Mesh, inout core: ReplogCore, on: bool) eff [Fai
                 let blocked = core.blocked.try_get(at) == Option::Some(true);
                 require_log(
                     block(inout mesh, wrapping_u32(src), wrapping_u32(dst), blocked),
-                    ReplicaError::BadReplicaConfig
+                    ReplicaError::BadReplicaConfig,
                 );
             }
         }
@@ -143,7 +165,7 @@ fn same(in a: Str, in b: Str) -> bool {
 copy enum VoteState {
     YesVote,
     NoVote,
-    StepDown
+    StepDown,
 }
 
 fn vote(
@@ -151,7 +173,7 @@ fn vote(
     inout run: LogRun,
     c: u64,
     v: u64,
-    term: u64
+    term: u64,
 ) -> VoteState eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -181,7 +203,7 @@ fn vote(
     let call = Call {
         requester: wrapping_u32(c),
         responder: wrapping_u32(v),
-        channel: prep.channel
+        channel: prep.channel,
     };
     let candidate_projection = mon_parsed(inout run.vote, in CANDIDATE);
     let mut candidate = bind(inout run.audit, call.channel, sink candidate_projection);
@@ -201,7 +223,7 @@ fn vote(
         in VOTER,
         in REQUEST,
         in REQUEST_TYPE,
-        in body.as_slice()
+        in body.as_slice(),
     ) {
         Result::Ok(msg) => msg,
         Result::Err(reason) => {
@@ -231,7 +253,7 @@ fn vote(
         in CANDIDATE,
         in label,
         in RESPONSE_TYPE,
-        in body.as_slice()
+        in body.as_slice(),
     );
     let sent = close(inout voter, inout run.audit);
     let reply = match response {
@@ -263,7 +285,7 @@ fn elect(
     inout mesh: Mesh,
     inout run: LogRun,
     c: u64,
-    term: u64
+    term: u64,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -311,7 +333,7 @@ fn append(
     inout mesh: Mesh,
     inout run: LogRun,
     leader: u64,
-    follower: u64
+    follower: u64,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -341,7 +363,7 @@ fn append(
     let call = Call {
         requester: wrapping_u32(leader),
         responder: wrapping_u32(follower),
-        channel: prep.channel
+        channel: prep.channel,
     };
     let left_projection = mon_parsed(inout run.append, in LEADER);
     let mut left = bind(inout run.audit, call.channel, sink left_projection);
@@ -353,7 +375,7 @@ fn append(
         in run.core.log_pool.as_slice(),
         prep.entry_off,
         prep.entry_len,
-        inout body
+        inout body,
     );
     let request = match transfer(
         inout mesh,
@@ -367,7 +389,7 @@ fn append(
         in FOLLOWER,
         in ENTRIES,
         in BATCH_TYPE,
-        in body.as_slice()
+        in body.as_slice(),
     ) {
         Result::Ok(msg) => msg,
         Result::Err(reason) => {
@@ -395,7 +417,7 @@ fn append(
         mesh.net.now_ns,
         follower,
         received.changed,
-        received.committed
+        received.committed,
     );
     let response = transfer(
         inout mesh,
@@ -409,7 +431,7 @@ fn append(
         in LEADER,
         in label,
         in ACK_TYPE,
-        in body.as_slice()
+        in body.as_slice(),
     );
     let sent = close(inout right, inout run.audit);
     let reply = match response {
@@ -435,7 +457,7 @@ fn append(
         prep.header.term,
         prep.sent_last,
         in ack,
-        ok
+        ok,
     );
     result.keep_leading
 }
@@ -444,7 +466,7 @@ fn lead(
     inout mesh: Mesh,
     inout run: LogRun,
     leader: u64,
-    healing: bool
+    healing: bool,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -504,7 +526,7 @@ fn rotate(inout next: u64, nodes: u64) -> u64 {
 
 pub fn replicate(
     inout mesh: Mesh,
-    options: LogOptions
+    options: LogOptions,
 ) -> LogRun eff [
     Ffi[Crypto],
     Fail[CryptoError],

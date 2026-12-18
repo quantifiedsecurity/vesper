@@ -19,82 +19,343 @@
 // that did not halt, only which tokens the recovery consumes, and those
 // paths are transliterated.
 
-use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
-use @vesper/check-data::names::{
-    ARRAY_EXPANSION_LIMIT, ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD,
-    HANDLER_SELECTION, OR_PATTERN, PATTERN_REST, STRUCT_BASE
-};
-use @vesper/check-data::types::{TyPass};
-use self::{
-    Ast, ast_clone_in_heap, ast_with_name_capacity, none, MATCH_INOUT, ListRef, Lit, ExprNode,
-    PatNode, TypeNode, StmtNode, ArgNode, ClauseNode, ParamNode, EffectsNode, EffectNode,
-    GenericNode, FieldNode, ConstantDecl, ITEM_CONSTANT, VariantNode, TypeAliasNode, AdtNode,
-    FnNode, EffectDeclNode, ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode,
-    AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, UseNode, UseNameNode, list_len,
-    list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING, LIT_INT, LIT_BOOL,
-    LIT_UNRESOLVED, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL,
-    TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL,
-    EX_NAME, EX_BLOCK, EX_CALL, EX_BINARY, PAT_CONSTRUCTOR, PAT_RANGE, RANGE_EXCLUSIVE,
-    RANGE_INCLUSIVE, EX_TUPLE, EX_IF, PROJECTION_TYPE_NAME, DYN_TYPE_NAME, STRONG_UPDATE_TYPE_NAME,
-    LATER_TYPE_NAME, CLOCK_BOUND_TYPE_NAME, QUOTIENT_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME,
-    PATTERN_REFINEMENT_TYPE_NAME, ENSURES_TYPE_NAME, WHERE_PREDICATE_NAME,
-    PARAM_INDEX_SELECTOR_NAME, PARAM_INDEX_RANGE_NAME, EXACT_EFFECT_GRADE_NAME,
-    BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR,
-    GHOST_ARG_OPERATOR, GHOST_TYPE_NAME, GHOST_DECL_NAME, GHOST_MEASURE_TYPE_NAME,
-    GHOST_INDEX_BOUND_NAME, GHOST_INDEX_EXPR_NAME, MODE_SPEC_TYPE_NAME, EX_FIELD, EX_UNARY,
-    EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH, ABSENT_CHILD
-};
-use self::text::{float_literal, decode_string};
-use self::{OUT_RECEIVER_MARKER, OUT_STORAGE};
-use self::region_calls::{specialize_regions};
-use self::effect_aliases::{expand_effect_aliases};
-use self::generators::{
-    generator_call_result, generator_inferred_call_result, generator_function, generator_method,
-    generator_yield, inline_generator, single_payload_pattern, GeneratorSource,
-    GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE, EX_STRUCT, capture_constructor_type,
-    EX_ASSIGN, EX_INDEX
-};
 use @vesper-std/arena::{Arena, idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
-use self::generator_graph::{name_at_least};
+use @vesper/check-data::names::{
+    ARRAY_EXPANSION_LIMIT,
+    ARRAY_LENGTH_MARKER,
+    CHECKED_INDEX,
+    CHECKED_INDEX_MUT,
+    HANDLER_HEAD,
+    HANDLER_SELECTION,
+    OR_PATTERN,
+    PATTERN_REST,
+    STRUCT_BASE,
+};
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{
+    WorkVectors,
+    return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    stage2_heap_swap,
+    take_vector,
+    work_vectors,
+};
 use @vesper/front::{P, Tokens};
-use @vesper/front::lex::{
-    lex, lex_raw, max_diagnostics, max_source_bytes, max_tokens, token_end, token_start, token_sym,
-    token_word, trivia_kind
-};
-use @vesper/front::diag::{diags_new, diag_push_limit, oversize_diag};
-use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_start};
-use @vesper/front::parse::{
-    BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, MODE_AFFINE_BIT, MODE_COPY_BIT, MODE_LINEAR_BIT,
-    MUST_INSPECT, TRUSTED_ATTRIBUTE, bracket_member_at, bracket_type_at, dyn_trait_start,
-    value_type_arg, hard_depth, head_word, parse_surface_tokens, parse_template_tokens,
-    parse_test_tokens, parse_tokens, sugar_operator_at, integer_word, integer_wide, operand_end,
-    mode_axis_bit_at, wrapping_place_at, wrapping_update_kind, token_index
-};
-use @vesper/front::lex::{lex_sugar_with_limits};
-use @vesper/front::tree::{Event, NodeKind};
+use @vesper/front::diag::{diag_push_limit, diags_new, oversize_diag};
 use @vesper/front::kinds::{
-    k_upper, k_lower, k_float, k_int, k_string, k_struct, k_enum, k_effect, k_impl, k_fn, k_let,
-    k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_escrow, k_reap, k_self_kw, k_handle,
-    k_state, k_with, k_return, k_match, k_if, k_else, k_true, k_false, k_l_paren, k_r_paren,
-    k_l_brace, k_r_brace, k_l_bracket, k_r_bracket, k_comma, k_semi, k_colon, k_colon_colon, k_dot,
-    k_question, k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq, k_star_eq, k_slash_eq,
-    k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent, k_eq_eq, k_ne, k_lt,
-    k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp,
-    k_caret, k_shl, k_shr, k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add,
-    k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen,
-    k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int,
-    k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out, k_strong_update,
-    k_wrap_add_eq, k_wrap_sub_eq
+    k_affine,
+    k_amp,
+    k_amp_eq,
+    k_and,
+    k_arrow,
+    k_at,
+    k_at_at,
+    k_bang,
+    k_byte,
+    k_byte_string,
+    k_caret,
+    k_caret_eq,
+    k_cast_check,
+    k_cast_saturating,
+    k_cast_widen,
+    k_cast_wrap,
+    k_character,
+    k_coalesce,
+    k_colon,
+    k_colon_colon,
+    k_comma,
+    k_copy,
+    k_dot,
+    k_dot_dot,
+    k_dot_dot_eq,
+    k_eff,
+    k_effect,
+    k_else,
+    k_enum,
+    k_eof,
+    k_eq,
+    k_eq_eq,
+    k_escrow,
+    k_false,
+    k_fat_arrow,
+    k_float,
+    k_fn,
+    k_ge,
+    k_gt,
+    k_handle,
+    k_if,
+    k_impl,
+    k_in,
+    k_inout,
+    k_int,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_le,
+    k_let,
+    k_linear,
+    k_lower,
+    k_lt,
+    k_match,
+    k_minus,
+    k_minus_eq,
+    k_ne,
+    k_or,
+    k_out,
+    k_percent,
+    k_percent_eq,
+    k_pipe,
+    k_pipe_eq,
+    k_plus,
+    k_plus_eq,
+    k_question,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_reap,
+    k_require_some,
+    k_return,
+    k_sat_add,
+    k_sat_mul,
+    k_sat_sub,
+    k_self_kw,
+    k_semi,
+    k_shl,
+    k_shl_eq,
+    k_shr,
+    k_shr_eq,
+    k_sink,
+    k_slash,
+    k_slash_eq,
+    k_star,
+    k_star_eq,
+    k_state,
+    k_string,
+    k_strong_update,
+    k_struct,
+    k_suffixed_float,
+    k_suffixed_int,
+    k_tilde,
+    k_true,
+    k_upper,
+    k_with,
+    k_wrap_add,
+    k_wrap_add_eq,
+    k_wrap_mul,
+    k_wrap_shl,
+    k_wrap_shr,
+    k_wrap_sub,
+    k_wrap_sub_eq,
 };
+use @vesper/front::lex::{
+    lex,
+    lex_raw,
+    lex_sugar_with_limits,
+    max_diagnostics,
+    max_source_bytes,
+    max_tokens,
+    token_end,
+    token_start,
+    token_sym,
+    token_word,
+    trivia_kind,
+};
+use @vesper/front::parse::{
+    BracketType,
+    LINT_ALLOW,
+    LINT_DENY,
+    LINT_WARN,
+    MODE_AFFINE_BIT,
+    MODE_COPY_BIT,
+    MODE_LINEAR_BIT,
+    MUST_INSPECT,
+    TRUSTED_ATTRIBUTE,
+    bracket_member_at,
+    bracket_type_at,
+    dyn_trait_start,
+    hard_depth,
+    head_word,
+    integer_wide,
+    integer_word,
+    mode_axis_bit_at,
+    operand_end,
+    parse_surface_tokens,
+    parse_template_tokens,
+    parse_test_tokens,
+    parse_tokens,
+    sugar_operator_at,
+    token_index,
+    value_type_arg,
+    wrapping_place_at,
+    wrapping_update_kind,
+};
+use @vesper/front::tree::{Event, NodeKind};
+use @vesper/front::util::{byte_string_byte, character_scalar, integer_suffix_start};
 use @vesper/front::words::{
-    w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
-    w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
-    w_continue, w_underscore, w_super, w_const, is_argument_word, w_while, w_from_bits,
-    is_float_kind_word, w_alias, w_derive, derive_bit, w_export, is_cast_target_word, w_mod,
-    w_Region
+    derive_bit,
+    is_argument_word,
+    is_cast_target_word,
+    is_float_kind_word,
+    w_Region,
+    w_alias,
+    w_as,
+    w_break,
+    w_case,
+    w_cold,
+    w_const,
+    w_continue,
+    w_derive,
+    w_dim,
+    w_dyn,
+    w_export,
+    w_fip,
+    w_for,
+    w_from_bits,
+    w_hot,
+    w_loop,
+    w_mod,
+    w_model,
+    w_mut,
+    w_pub,
+    w_region,
+    w_super,
+    w_test,
+    w_test_case,
+    w_tiled,
+    w_trait,
+    w_type,
+    w_underscore,
+    w_use,
+    w_where,
+    w_while,
+    w_wire,
 };
+use self::{
+    ABSENT_CHILD,
+    AdtNode,
+    ArgNode,
+    AssocBindNode,
+    AssocDeclNode,
+    Ast,
+    BOUNDED_EFFECT_GRADE_NAME,
+    BoundNode,
+    CLOCK_BOUND_TYPE_NAME,
+    ClauseNode,
+    ConfNode,
+    ConstantDecl,
+    DYN_TYPE_NAME,
+    ENSURES_TYPE_NAME,
+    EQUALITY_EFFECT_GRADE_NAME,
+    EXACT_EFFECT_GRADE_NAME,
+    EXPLICIT_PASS_BASE,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    EX_UNARY,
+    EffectDeclNode,
+    EffectNode,
+    EffectsNode,
+    ExprNode,
+    FUNCTION_PARAM_TYPE,
+    FUNCTION_PARAM_WORDS,
+    FieldNode,
+    FnNode,
+    GHOST_ARG_OPERATOR,
+    GHOST_DECL_NAME,
+    GHOST_EXPR_OPERATOR,
+    GHOST_INDEX_BOUND_NAME,
+    GHOST_INDEX_EXPR_NAME,
+    GHOST_LET_OPERATOR,
+    GHOST_MEASURE_TYPE_NAME,
+    GHOST_TYPE_NAME,
+    GenericNode,
+    ITEM_CONSTANT,
+    ImplNode,
+    ItemNode,
+    LATER_TYPE_NAME,
+    LIT_BOOL,
+    LIT_BYTE_STRING,
+    LIT_INT,
+    LIT_UNRESOLVED,
+    ListRef,
+    Lit,
+    MATCH_INOUT,
+    MODE_SPEC_TYPE_NAME,
+    ModelUseNode,
+    OUT_RECEIVER_MARKER,
+    OUT_STORAGE,
+    PARAM_INDEX_RANGE_NAME,
+    PARAM_INDEX_SELECTOR_NAME,
+    PATTERN_REFINEMENT_TYPE_NAME,
+    PAT_CONSTRUCTOR,
+    PAT_RANGE,
+    PROJECTION_BRANCH_PATH,
+    PROJECTION_BRANCH_WORDS,
+    PROJECTION_TYPE_NAME,
+    ParamNode,
+    PatNode,
+    QUOTIENT_TYPE_NAME,
+    RANGE_EXCLUSIVE,
+    RANGE_INCLUSIVE,
+    STRONG_UPDATE_TYPE_NAME,
+    SUBSET_REFINEMENT_TYPE_NAME,
+    StmtNode,
+    TYPE_FUNCTION,
+    TYPE_INT_LITERAL,
+    TYPE_NAMED,
+    TYPE_PART_I_EXPR,
+    TYPE_PART_I_PATTERN,
+    TYPE_ROW,
+    TYPE_TUPLE,
+    TraitNode,
+    TraitRefNode,
+    TypeAliasNode,
+    TypeNode,
+    UseNameNode,
+    UseNode,
+    VariantNode,
+    WHERE_PREDICATE_NAME,
+    WhereNode,
+    ast_clone_in_heap,
+    ast_with_name_capacity,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    type_at,
+    type_name,
+};
+use self::effect_aliases::expand_effect_aliases;
+use self::generator_graph::name_at_least;
+use self::generators::{
+    EX_ASSIGN,
+    EX_INDEX,
+    EX_STRUCT,
+    GENERATOR_KEYWORD_NODE,
+    GeneratorSource,
+    INFERRED_TYPE,
+    PAT_BIND,
+    STMT_EXPR,
+    capture_constructor_type,
+    generator_call_result,
+    generator_function,
+    generator_inferred_call_result,
+    generator_method,
+    generator_yield,
+    inline_generator,
+    single_payload_pattern,
+};
+use self::region_calls::specialize_regions;
+use self::text::{decode_string, float_literal};
 
 // Symbols the lowering writes itself.
 pub copy struct Syms {
@@ -118,7 +379,7 @@ pub copy struct Syms {
     brk: u32,
     cont: u32,
     for_: u32,
-    minus: u32
+    minus: u32,
 }
 
 // An `effect alias Name = eff [..];` item: its name, its row and its span.
@@ -126,14 +387,14 @@ pub copy struct EffectAlias {
     name: u32,
     row: u32,
     start: u32,
-    end: u32
+    end: u32,
 }
 
 copy struct ConditionalBinding {
     name: u32,
     temporary: u32,
     start: u64,
-    end: u64
+    end: u64,
 }
 
 pub copy struct ValueBinding {
@@ -141,12 +402,12 @@ pub copy struct ValueBinding {
     borrowed: bool,
     ty: u32,
     mutable: bool,
-    initializer: u32
+    initializer: u32,
 }
 
 pub copy struct GeneratorChild {
     first: u64,
-    end: u64
+    end: u64,
 }
 
 copy enum ConstantLowering {
@@ -213,7 +474,7 @@ pub struct L {
     tests: bool,
     // The first position past the source: synthetic nodes number from here.
     span_base: u64,
-    constant_lowering: ConstantLowering
+    constant_lowering: ConstantLowering,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -434,7 +695,7 @@ pub fn intern_buf(inout l.{ast.names, buf}: L) -> u32 {
 // identifiers must be interned from the original source span.
 copy enum TokenName {
     MappedTokenSymbol(u32),
-    TokenSourceRange(u64, u64)
+    TokenSourceRange(u64, u64),
 }
 
 fn token_name(in tokens: Tokens, in symmap: ChunkSeq[u32], i: u64) -> TokenName {
@@ -516,7 +777,7 @@ fn val_declare(
     ty: u32,
     mutable: bool,
     initializer: u32,
-    borrowed: bool
+    borrowed: bool,
 ) {
     if sym == none() {
         return;
@@ -820,7 +1081,7 @@ fn store_expr(
     end: u64,
     a: u32,
     b: u32,
-    c: u32
+    c: u32,
 ) -> u32 {
     let i = exprs.alloc(ExprNode {
         kind,
@@ -830,7 +1091,7 @@ fn store_expr(
         b,
         c,
         d: ABSENT_CHILD,
-        e: ABSENT_CHILD
+        e: ABSENT_CHILD,
     });
     i.raw()
 }
@@ -844,7 +1105,7 @@ pub fn mk5(
     b: u32,
     c: u32,
     d: u32,
-    e: u32
+    e: u32,
 ) -> u32 {
     let i = l.ast.exprs.alloc(ExprNode { kind, start: n32(start), end: n32(end), a, b, c, d, e });
     i.raw()
@@ -897,7 +1158,7 @@ fn espan_end(in l: L, e: u32) -> u64 {
 pub fn bound_at(in l: L, b: u32) -> BoundNode {
     l.ast.bounds.get_or(
         idx_from_raw[BoundNode](b),
-        BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
+        BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
     )
 }
 
@@ -913,7 +1174,7 @@ pub fn push_bound(
     tr: u32,
     start: u64,
     end: u64,
-    owner: u32
+    owner: u32,
 ) {
     let i = l.ast
         .bounds
@@ -933,8 +1194,8 @@ pub fn fn_at(in l: L, f: u32) -> FnNode {
             effects: none(),
             body: none(),
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     )
 }
 
@@ -1315,7 +1576,7 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                 trait_ref: tr,
                 start: n32(start),
                 end: n32(end),
-                owner: l.s.empty
+                owner: l.s.empty,
             });
             l.pending.push(bound.raw());
             let generic = l.ast.generics.alloc(GenericNode { name, bound: 0, row: false });
@@ -1344,7 +1605,7 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                     trait_ref: tr,
                     start: n32(start),
                     end: n32(end),
-                    owner: l.s.empty
+                    owner: l.s.empty,
                 });
                 l.pending.push(b.raw());
             } else if row {
@@ -1362,7 +1623,7 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                             trait_ref: tr,
                             start: n32(start),
                             end: n32(end),
-                            owner: l.s.empty
+                            owner: l.s.empty,
                         });
                         l.pending.push(b.raw());
                     } else {
@@ -1374,7 +1635,7 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                             let axis = mode_axis_bit_at(
                                 in l.p.src.as_slice(),
                                 in l.p.t,
-                                idx(in l, 0)
+                                idx(in l, 0),
                             );
                             bump(inout l);
                             let end = l.last;
@@ -1384,7 +1645,7 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                                 trait_ref: tr,
                                 start: n32(start),
                                 end: n32(end),
-                                owner: l.s.empty
+                                owner: l.s.empty,
                             });
                             l.pending.push(b.raw());
                         } else {
@@ -1998,7 +2259,7 @@ fn declaration(inout l: L) -> u32 {
             tile_width: tile,
             wire,
             start: n32(start),
-            end: n32(end)
+            end: n32(end),
         });
         if !derive_requests.is_empty() {
             request_derivations(inout l, name, gs, in derive_requests);
@@ -2066,7 +2327,7 @@ fn declaration(inout l: L) -> u32 {
             tile_width: 0,
             wire: false,
             start: n32(start),
-            end: n32(end)
+            end: n32(end),
         });
         item_node(inout l, 1, a.raw())
     } else if k == k_effect() {
@@ -2094,7 +2355,7 @@ fn declaration(inout l: L) -> u32 {
             generics: gs,
             ops,
             start: n32(start),
-            end: n32(end)
+            end: n32(end),
         });
         item_node(inout l, 3, e.raw())
     } else if k == k_fn() {
@@ -2152,7 +2413,7 @@ fn mode_bound_ref(inout l: L, modes: u64, start: u64, end: u64) -> u32 {
 fn record_ghost_decl(
     inout l.{ast.bounds, ast.m_bounds, ast.names, ast.trait_refs}: L,
     name: u32,
-    span: Option[(u64, u64)]
+    span: Option[(u64, u64)],
 ) {
     if let Option::Some((start, end)) = span {
         let marker = l.ast.names.intern(in GHOST_DECL_NAME).id();
@@ -2341,7 +2602,7 @@ fn trait_ref_node(
     name: u32,
     args: u32,
     start: u64,
-    end: u64
+    end: u64,
 ) -> u32 {
     let i = l.ast
         .trait_refs
@@ -2402,7 +2663,7 @@ fn reap_decl(inout l: L, owner: u32, generics: u32) {
         effects: effs,
         body,
         start: n32(start),
-        end: n32(l.last)
+        end: n32(l.last),
     });
     let item = item_node(inout l, FUNCTION_ITEM, f.raw());
     l.extra.push(item);
@@ -2414,7 +2675,7 @@ fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkS
         let id = u32_at(in requests, i);
         let trait_ref = l.ast.trait_refs.get_or(
             idx_from_raw[TraitRefNode](id),
-            TraitRefNode { package: none(), name: 0, args: 0, start: 0, end: 0 }
+            TraitRefNode { package: none(), name: 0, args: 0, start: 0, end: 0 },
         );
         let conformance = l.ast.confs.alloc(ConfNode {
             model: none(),
@@ -2426,7 +2687,7 @@ fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkS
             assoc: 0,
             methods: 0,
             start: trait_ref.start,
-            end: trait_ref.end
+            end: trait_ref.end,
         });
         let item = item_node(inout l, 6, conformance.raw());
         l.extra.push(item);
@@ -2539,7 +2800,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         for i in 0..list_len(in l.ast, wl) {
             let wn = l.ast.wheres.get_or(
                 idx_from_raw[WhereNode](list_at(in l.ast, wl, i)),
-                WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+                WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 },
             );
             let tn = type_name(in l.ast, wn.ty);
             let param = if tn == none() { l.s.empty } else { tn };
@@ -2590,7 +2851,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         effects: effs,
         body,
         start: n32(start),
-        end: n32(end)
+        end: n32(end),
     });
     f.raw()
 }
@@ -2629,7 +2890,7 @@ fn row_names_region(in l: L, list: u32, label: u32) -> bool {
     for i in 0..list_len(in l.ast, list) {
         let e = l.ast.effect_nodes.get_or(
             idx_from_raw[EffectNode](list_at(in l.ast, list, i)),
-            EffectNode { label: none(), name: none(), args: 0 }
+            EffectNode { label: none(), name: none(), args: 0 },
         );
         found = found || (e.label == label && e.name == l.s.region);
     }
@@ -2769,7 +3030,7 @@ pub copy struct IntegerFoldBounds {
     maximum: u64,
     width: u64,
     wrapping: bool,
-    signed: bool
+    signed: bool,
 }
 
 copy struct ConstantOperand {
@@ -2780,7 +3041,7 @@ copy struct ConstantOperand {
     // The 128-bit magnitude's high word and whether the operand is an
     // integer of any width. One-word folding reads neither.
     high: u64,
-    integer: bool
+    integer: bool,
 }
 
 fn no_operand() -> ConstantOperand {
@@ -2790,7 +3051,7 @@ fn no_operand() -> ConstantOperand {
         negative: false,
         value: 0,
         high: 0,
-        integer: false
+        integer: false,
     }
 }
 
@@ -2812,7 +3073,7 @@ fn const_pattern_lit(
     inout l: L,
     declaration: ConstantDecl,
     in ops: ChunkSeq[u32],
-    in known: ChunkSeq[ConstantOperand]
+    in known: ChunkSeq[ConstantOperand],
 ) -> u32 {
     let value = declaration.initializer;
     let literal = const_lit(inout l, value);
@@ -2826,7 +3087,7 @@ fn const_pattern_lit(
             in ops,
             in known,
             untyped_integer_bounds(),
-            none()
+            none(),
         );
         return if ok {
             lit(inout l, LIT_INT, false, folded)
@@ -2909,7 +3170,7 @@ fn wide_literal(inout l.{ast.lits}: L, value: i128) -> u32 {
         LIT_INT,
         negative,
         wrapping_u64(magnitude),
-        wrapping_u64(wrapping_shr_i128(magnitude, WIDE_WORD_BITS))
+        wrapping_u64(wrapping_shr_i128(magnitude, WIDE_WORD_BITS)),
     )
 }
 
@@ -3037,7 +3298,7 @@ fn fold_wide_member(
     e: u32,
     in ops: ChunkSeq[u32],
     in known: ChunkSeq[ConstantOperand],
-    kind: u32
+    kind: u32,
 ) -> Option[i128] {
     let x = expr_at(in ast, e);
     if x.kind == EX_LITERAL {
@@ -3125,7 +3386,7 @@ pub fn integer_fold_bounds_for_width(width: u64, signed: bool) -> IntegerFoldBou
         maximum: wrapping_shr_u64(MAX_U64, wrapping_u32(64 -% value_bits)),
         width,
         wrapping: true,
-        signed
+        signed,
     }
 }
 
@@ -3226,7 +3487,7 @@ fn fold_boolean(
     id: u32,
     in ops: ChunkSeq[u32],
     in known: ChunkSeq[ConstantOperand],
-    kind: u32
+    kind: u32,
 ) -> Option[u64] {
     let node = ex(in l, id);
     if node.kind == EX_LITERAL {
@@ -3256,7 +3517,7 @@ fn fold_boolean(
     if node.kind == EX_BINARY {
         match (
             fold_boolean(in l, node.b, in ops, in known, kind),
-            fold_boolean(in l, node.c, in ops, in known, kind)
+            fold_boolean(in l, node.c, in ops, in known, kind),
         ) {
             (Option::Some(left), Option::Some(right)) =>
                 return fold_boolean_op(fold_operator(in ops, node.a), left, right),
@@ -3273,7 +3534,7 @@ fn fold_member(
     in ops: ChunkSeq[u32],
     in known: ChunkSeq[ConstantOperand],
     bounds: IntegerFoldBounds,
-    kind: u32
+    kind: u32,
 ) -> (bool, u64) {
     let x = expr_at(in ast, e);
     if x.kind == EX_LITERAL {
@@ -3418,7 +3679,7 @@ fn shift_literal_kind(
     id: u32,
     in ops: ChunkSeq[u32],
     in known: Slice[ConstantOperand],
-    named: Option[(IntegerFoldBounds, u32)]
+    named: Option[(IntegerFoldBounds, u32)],
 ) -> Option[(IntegerFoldBounds, u32)] {
     let source = shift_count_type_source(in ast, id, in ops);
     let node = expr_at(in ast, source);
@@ -3455,7 +3716,7 @@ fn fold_shift_amount(
     id: u32,
     in ops: ChunkSeq[u32],
     in known: ChunkSeq[ConstantOperand],
-    enclosing: Option[(IntegerFoldBounds, u32)]
+    enclosing: Option[(IntegerFoldBounds, u32)],
 ) -> (bool, u64) {
     let bare = integer_literal_node(in ast, id);
     if bare != none() {
@@ -3466,7 +3727,7 @@ fn fold_shift_amount(
         return fold_integer_operand(
             lit.neg,
             lit.bits,
-            integer_fold_bounds_for_width(BARE_SHIFT_COUNT_WIDTH, false)
+            integer_fold_bounds_for_width(BARE_SHIFT_COUNT_WIDTH, false),
         );
     }
     let (bounds, kind) = match shift_literal_kind(
@@ -3474,7 +3735,7 @@ fn fold_shift_amount(
         id,
         in ops,
         in known.as_slice(),
-        enclosing
+        enclosing,
     ) {
         Option::Some(value) => value,
         Option::None => return (false, 0),
@@ -3540,7 +3801,7 @@ pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (b
 pub fn fold_integer_operand(
     negative: bool,
     magnitude: u64,
-    bounds: IntegerFoldBounds
+    bounds: IntegerFoldBounds,
 ) -> (bool, u64) {
     if negative {
         (bounds.signed && magnitude <= inc(bounds.maximum), 0 -% magnitude)
@@ -3561,7 +3822,7 @@ pub fn fold_integer_unary(op: u64, value: u64, bounds: IntegerFoldBounds) -> (bo
                 ~value
             } else {
                 value ^ bounds.maximum
-            }
+            },
         );
     }
     if op == FOLD_SUB && (value == 0 || bounds.signed && value != ~bounds.maximum) {
@@ -3604,7 +3865,7 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
                 } else {
                     value
                 }
-            )
+            ),
         );
     }
     let r = if op == FOLD_ADD {
@@ -3723,8 +3984,8 @@ fn value_enum(inout l: L, name: u32) -> u32 {
                     negative: neg,
                     value: mag,
                     high: mag_hi,
-                    integer: true
-                }
+                    integer: true,
+                },
             );
         }
         has_prev = true;
@@ -3834,7 +4095,7 @@ fn params(inout l: L, end: u8) -> u32 {
             projection_passes: projection_modes,
             ty: t,
             start: n32(start),
-            end: n32(last)
+            end: n32(last),
         });
         push(inout l, p.raw());
         if !eat(inout l, k_comma()) {
@@ -4681,7 +4942,7 @@ fn use_item(inout l: L, public: bool) {
         names: names_list,
         public,
         start: n32(start),
-        end: n32(end)
+        end: n32(end),
     });
     l.ast.m_uses.push(u.raw());
 }
@@ -4819,7 +5080,7 @@ fn push_model_use(
     model: u32,
     start: u64,
     scope_start: u64,
-    scope_end: u64
+    scope_end: u64,
 ) {
     let end = l.last;
     let u = l.ast.model_uses.alloc(ModelUseNode {
@@ -4827,7 +5088,7 @@ fn push_model_use(
         start: n32(start),
         end: n32(end),
         scope_start: n32(scope_start),
-        scope_end: n32(scope_end)
+        scope_end: n32(scope_end),
     });
     l.ast.m_model_uses.push(u.raw());
 }
@@ -4918,7 +5179,7 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
         assoc,
         methods,
         start: n32(start),
-        end: n32(end)
+        end: n32(end),
     });
     t.raw()
 }
@@ -4965,7 +5226,7 @@ fn conformance_rest(
     public: bool,
     gs: u32,
     bounds: u32,
-    tr: u32
+    tr: u32,
 ) -> u32 {
     let self_ty = ty(inout l);
     let wm = mark(in l);
@@ -5035,7 +5296,7 @@ fn conformance_rest(
         assoc,
         methods,
         start: n32(start),
-        end: n32(end)
+        end: n32(end),
     });
     c.raw()
 }
@@ -5112,7 +5373,7 @@ pub fn block(inout l: L) -> u32 {
                     widen_u64(initializer.end),
                     op,
                     value,
-                    none()
+                    none(),
                 )
             } else {
                 value
@@ -5132,7 +5393,7 @@ pub fn block(inout l: L) -> u32 {
                     value,
                     fallback,
                     (let_start, let_end),
-                    (else_start, else_end)
+                    (else_start, else_end),
                 )
             } else {
                 (pat, t, value)
@@ -5198,7 +5459,7 @@ pub fn let_stmt(
     pat: u32,
     annotation: u32,
     value: u32,
-    mutable: bool
+    mutable: bool,
 ) -> u32 {
     let node = l.ast.stmts.alloc(StmtNode { kind: 1, pat, ty: annotation, value, mutable });
     node.raw()
@@ -5228,7 +5489,7 @@ fn lower_let_else(
     value: u32,
     failure: u32,
     keyword: (u64, u64),
-    otherwise: (u64, u64)
+    otherwise: (u64, u64),
 ) -> (u32, u32, u32) {
     let (start, let_end) = keyword;
     let (else_start, else_end) = otherwise;
@@ -5419,7 +5680,7 @@ fn while_expr(inout l: L) -> u32 {
         exit,
         (start, keyword_end),
         guard_start,
-        end
+        end,
     );
     mk(inout l, 17, start, end, guard, none(), none())
 }
@@ -5561,7 +5822,7 @@ fn if_expr(inout l: L) -> u32 {
             otherwise,
             (start, keyword_end),
             start,
-            end
+            end,
         );
         break;
     }
@@ -5579,7 +5840,7 @@ fn if_expr(inout l: L) -> u32 {
             result,
             (frame.start, frame.keyword_end),
             frame.start,
-            end
+            end,
         );
     }
     return_vector[PendingConditional](inout l.conditions, sink pending);
@@ -5648,7 +5909,7 @@ fn conditional(
     otherwise: u32,
     keyword: (u64, u64),
     start: u64,
-    end: u64
+    end: u64,
 ) -> u32 {
     if pat == none() {
         return mk(inout l, 13, start, end, value, then, otherwise);
@@ -5788,7 +6049,7 @@ copy struct HandlerHead {
     label: u32,
     name: u32,
     state_pat: u32,
-    state_expr: u32
+    state_expr: u32,
 }
 
 fn handler_head(inout l: L) -> HandlerHead {
@@ -5964,7 +6225,7 @@ fn handle_expr(inout l: L) -> u32 {
                     binder,
                     inc(head.start),
                     head.state_pat != none(),
-                    marker
+                    marker,
                 );
                 let entries = mark(in l);
                 push(inout l, identity);
@@ -5978,7 +6239,7 @@ fn handle_expr(inout l: L) -> u32 {
                     head.state_pat,
                     head.state_expr,
                     body,
-                    inners
+                    inners,
                 );
             }
         }
@@ -5992,7 +6253,7 @@ fn handle_expr(inout l: L) -> u32 {
         first.state_pat,
         first.state_expr,
         body,
-        clauses
+        clauses,
     )
 }
 
@@ -6177,7 +6438,7 @@ copy struct BinaryStep {
     assignment: bool,
     right_expr: bool,
     next_min: u8,
-    node_kind: u8
+    node_kind: u8,
 }
 
 const PRECEDENCE_SCALE: u64 = 2;
@@ -6206,7 +6467,7 @@ fn binary_step(k: u8, custom: u64, min: u8) -> BinaryStep {
         assignment: custom == 0 && k == k_eq(),
         right_expr: right && custom == 0,
         next_min: if option_operator { prec } else { prec +% 1 },
-        node_kind: if right { EX_ASSIGN } else { EX_BINARY }
+        node_kind: if right { EX_ASSIGN } else { EX_BINARY },
     }
 }
 
@@ -6330,7 +6591,7 @@ fn option_fallback(
     fallback: u32,
     op_start: u64,
     op_end: u64,
-    require: bool
+    require: bool,
 ) -> u32 {
     let binder_name = generated_binder(inout l, "$option", op_start);
     let (some, absent) = option_patterns(inout l, binder_name, op_start);
@@ -6604,7 +6865,7 @@ fn args(inout l: L) -> u32 {
             pass: mode,
             explicit: ps >= EXPLICIT_PASS_BASE || projections != 0,
             expr: value,
-            projections
+            projections,
         });
         push(inout l, a.raw());
         if !eat(inout l, k_comma()) {
@@ -7139,7 +7400,7 @@ fn constructor_pattern(inout l: L, start: u64, name: u32) -> u32 {
 
 copy struct LocalDependent {
     row: u32,
-    next: u32
+    next: u32,
 }
 
 fn constant_references(in l: L, expr: u32, inout refs: ChunkSeq[u32]) {
@@ -7185,7 +7446,7 @@ fn operand(in l: L, declaration: ConstantDecl) -> ConstantOperand {
         negative: literal.neg,
         value: literal.bits,
         high: literal.hi,
-        integer: literal.kind == LIT_INT
+        integer: literal.kind == LIT_INT,
     }
 }
 
@@ -7429,7 +7690,7 @@ fn syms_new(inout a.{names}: Ast) -> Syms {
         brk: a.names.intern(in "break").id(),
         cont: a.names.intern(in "continue").id(),
         for_: a.names.intern(in "for").id(),
-        minus: a.names.intern(in "-").id()
+        minus: a.names.intern(in "-").id(),
     }
 }
 
@@ -7459,7 +7720,7 @@ pub fn lower_source_perm(
     in source: Slice[u8],
     inout ast_perm: u64,
     ast_perm_end: u64,
-    defer_constants: bool
+    defer_constants: bool,
 ) -> L {
     let policy = if defer_constants {
         ConstantLowering::ExpandedPackage
@@ -7473,7 +7734,7 @@ pub fn lower_package_source_perm(
     in source: Slice[u8],
     inout ast_perm: u64,
     ast_perm_end: u64,
-    defer_constants: bool
+    defer_constants: bool,
 ) -> L {
     lower_permanent(in source, inout ast_perm, ast_perm_end, package_constants(defer_constants))
 }
@@ -7482,7 +7743,7 @@ fn lower_permanent(
     in source: Slice[u8],
     inout ast_perm: u64,
     ast_perm_end: u64,
-    constant_lowering: ConstantLowering
+    constant_lowering: ConstantLowering,
 ) -> L {
     if ast_perm >= ast_perm_end || (ast_perm_end -% ast_perm) < PARSE_AST_MIN_ROOM {
         return lower_utf8(in source, constant_lowering);
@@ -7558,7 +7819,7 @@ fn lower_permanent(
         s: out_s,
         tests: false,
         span_base: raw.span_base,
-        constant_lowering
+        constant_lowering,
     };
     let ast_after = stage2_heap_mark();
     ast_perm = stage2_heap_swap(s_ast);
@@ -7870,7 +8131,7 @@ test {
         let step = fn_at(in lowered, 1);
         let variant = lowered.ast.variants.get_or(
             idx_from_raw[VariantNode](list_at(in lowered.ast, state.variants, 0)),
-            VariantNode { name: none(), fields: 0, named: false }
+            VariantNode { name: none(), fields: 0, named: false },
         );
         list_len(in lowered.ast, variant.fields) == 3
             && constructor.result != step.result
@@ -7924,7 +8185,7 @@ pub fn lower_package_source_tests(in source: Str, defer_constants: bool) -> L {
 fn lower_core_source(
     in source: Str,
     include_tests: bool,
-    constant_lowering: ConstantLowering
+    constant_lowering: ConstantLowering,
 ) -> L {
     let b = source.as_bytes();
     let mut text = String::new();
@@ -7953,7 +8214,7 @@ fn lower_core_bytes(
     in b: Slice[u8],
     sink text: String,
     include_tests: bool,
-    constant_lowering: ConstantLowering
+    constant_lowering: ConstantLowering,
 ) -> L {
     lower_core_bytes_limited(in b, sink text, include_tests, constant_lowering, max_source_bytes())
 }
@@ -7963,7 +8224,7 @@ fn lower_core_bytes_limited(
     sink text: String,
     include_tests: bool,
     constant_lowering: ConstantLowering,
-    limit: u64
+    limit: u64,
 ) -> L {
     let mut d = diags_new();
     let oversized = b.len() > limit;
@@ -8020,7 +8281,7 @@ fn lower_core_bytes_limited(
         s,
         tests: include_tests,
         span_base,
-        constant_lowering
+        constant_lowering,
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -8055,7 +8316,7 @@ pub fn lower_surface_source_limits(
     in source: Str,
     max_bytes: u64,
     max_tok: u64,
-    include_tests: bool
+    include_tests: bool,
 ) -> L {
     lower_profile_source(in source, false, max_bytes, max_tok, include_tests)
 }
@@ -8065,7 +8326,7 @@ fn lower_profile_source(
     template: bool,
     max_bytes: u64,
     max_tok: u64,
-    include_tests: bool
+    include_tests: bool,
 ) -> L {
     let b = source.as_bytes();
     let mut d = diags_new();
@@ -8140,7 +8401,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         s,
         tests: include_tests,
         span_base,
-        constant_lowering: ConstantLowering::Standalone
+        constant_lowering: ConstantLowering::Standalone,
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -8158,7 +8419,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
     for i in 0..a.exprs.len() {
         let x = a.exprs.get_or(
             idx_from_raw[ExprNode](n32(i)),
-            ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 }
+            ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 },
         );
         if w(x.end) > span_base {
             span_base = w(x.end);
@@ -8205,7 +8466,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         s,
         tests: false,
         span_base,
-        constant_lowering: ConstantLowering::Standalone
+        constant_lowering: ConstantLowering::Standalone,
     }
 }
 

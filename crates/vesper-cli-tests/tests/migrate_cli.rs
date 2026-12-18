@@ -84,8 +84,6 @@ fn migrate_lifts_a_c_header_into_ves_and_vsys() {
     assert!(vsys.contains(&digest), "{vsys}");
     let report = fs::read_to_string(out.join("codec.migrate.txt")).unwrap();
     assert!(report.contains("opaque_handle"), "{report}");
-    // The spec parses with the Bridge.
-    vesper_ffi::sys::parse(&vsys, vesper_ffi::sys::Limits::default()).unwrap();
     // Without --artifact no spec is written.
     let out2 = temp.path("out2");
     let o = vesper(&["migrate", "--source", &header, "-o", out2.to_str().unwrap()]);

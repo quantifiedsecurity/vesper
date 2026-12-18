@@ -3,46 +3,74 @@
 // the exports the Rust crate calls (the port-backed package; the compiler
 // links the Rust seed copy, crates/vesper-chrono/seed).
 use @vesper/chrono-arena::{dirty_shards, is_power_of_two};
-use self::formatter::deformat_into as formatter_deformat_into;
-use self::x86::x86_decode as x86_decode_into;
-use self::ring::{
-    FlightRecorder, RecorderConfig, new_recorder, record_effect, capture_snapshot, retained_len,
-    first_retained_seq, bytes_used
-};
+use @vesper/chrono-bundle::ring::{record_effect_digest, record_obligation_internal};
 use self::bundle::{BundleLimits, default_limits, export_bundle, open_bundle_detail};
-use @vesper/chrono-bundle::ring::record_effect_digest;
+use self::formatter::deformat_into as formatter_deformat_into;
+use self::lineage::{HopKind, hop_from_record, hop_mint, hop_to_record, status as obligation_status};
 use self::redact::{
-    RedactionPolicy, ImageRegion, FieldRule, new_policy, add_pii_field, add_secret_region,
-    add_secret_value
+    FieldRule,
+    ImageRegion,
+    RedactionPolicy,
+    add_pii_field,
+    add_secret_region,
+    add_secret_value,
+    new_policy,
 };
-use self::ring::{mint_obligation, record_inout_write};
-use self::timeline::{
-    ChronoTimelineIndex, InOutWriteEvent, SnapshotEpoch, TimelineQuery, new_index,
-    record_inout_write as index_write, record_snapshot, find_last_writer_before_probed,
-    nearest_snapshot
-};
-use self::lineage::{HopKind, hop_from_record, hop_to_record, hop_mint};
-use @vesper/chrono-bundle::ring::record_obligation_internal;
 use self::replay::{
-    ReplayBundle, ReplaySession, ReplayWindow, from_bundle_detail, plan_replay_window, seek,
-    reverse_watch_inout, query_linear_lineage_into
+    ReplayBundle,
+    ReplaySession,
+    ReplayWindow,
+    from_bundle_detail,
+    plan_replay_window,
+    query_linear_lineage_into,
+    reverse_watch_inout,
+    seek,
+};
+use self::ring::{
+    FlightRecorder,
+    RecorderConfig,
+    bytes_used,
+    capture_snapshot,
+    first_retained_seq,
+    mint_obligation,
+    new_recorder,
+    record_effect,
+    record_inout_write,
+    retained_len,
+};
+use self::timeline::{
+    ChronoTimelineIndex,
+    InOutWriteEvent,
+    SnapshotEpoch,
+    TimelineQuery,
+    find_last_writer_before_probed,
+    nearest_snapshot,
+    new_index,
+    record_inout_write as index_write,
+    record_snapshot,
 };
 use self::wire::TraceCursor;
-use self::lineage::status as obligation_status;
+use self::x86::x86_decode as x86_decode_into;
 
-use self::ipt_flow::{PtFlowError, reconstruct_pt};
+use self::ete::{EteElementAt, EteError, VmidWidth, decode_configured};
 use self::ipt::{PtError, PtPacketAt, decode_packets, decode_packets_from_psb};
-use self::ete::{EteError, EteElementAt, VmidWidth, decode_configured};
+use self::ipt_flow::{PtFlowError, reconstruct_pt};
 
 use self::ete_flow::{
-    A64Flow, Branch, CodeImage, CodeSegment, EteFlowError, FlowLimits, classify,
-    reconstruct as reconstruct_a64
+    A64Flow,
+    Branch,
+    CodeImage,
+    CodeSegment,
+    EteFlowError,
+    FlowLimits,
+    classify,
+    reconstruct as reconstruct_a64,
 };
 
 pub copy struct FlowSummary {
     instructions: u64,
     overflows: u64,
-    stopped_at: Option[u64]
+    stopped_at: Option[u64],
 }
 
 pub fn chrono_timeline() -> ChronoTimelineIndex {
@@ -52,14 +80,14 @@ pub fn chrono_timeline() -> ChronoTimelineIndex {
 pub fn chrono_index_write(
     inout index
         .{has_last_write, last_write_seq, nodes, root, write_count, writes}: ChronoTimelineIndex,
-    write: InOutWriteEvent
+    write: InOutWriteEvent,
 ) -> u32 {
     index_write(inout index, write)
 }
 
 pub fn chrono_index_snapshot(
     inout index.{snapshots}: ChronoTimelineIndex,
-    epoch: SnapshotEpoch
+    epoch: SnapshotEpoch,
 ) -> u32 {
     record_snapshot(inout index, epoch)
 }
@@ -112,7 +140,7 @@ pub fn chrono_reconstruct_ete(
     in bytes: Slice[u8],
     max_instructions: u64,
     max_call_depth: u64,
-    inout branches: ChunkSeq[Branch]
+    inout branches: ChunkSeq[Branch],
 ) -> Result[FlowSummary, EteFlowError] {
     let image = match image_from_segments(in layout, in bytes) {
         Result::Ok(value) => value,
@@ -125,7 +153,7 @@ pub fn chrono_reconstruct_ete(
             Result::Ok(FlowSummary {
                 instructions: data.instructions,
                 overflows: data.overflows,
-                stopped_at: data.stopped_at
+                stopped_at: data.stopped_at,
             })
         },
         Result::Err(error) => Result::Err(error),
@@ -138,7 +166,7 @@ pub fn chrono_reconstruct_pt(
     in bytes: Slice[u8],
     max_instructions: u64,
     max_call_depth: u64,
-    inout branches: ChunkSeq[Branch]
+    inout branches: ChunkSeq[Branch],
 ) -> Result[FlowSummary, PtFlowError] {
     let image = match image_from_segments(in layout, in bytes) {
         Result::Ok(value) => value,
@@ -151,7 +179,7 @@ pub fn chrono_reconstruct_pt(
             Result::Ok(FlowSummary {
                 instructions: data.instructions,
                 overflows: data.overflows,
-                stopped_at: data.stopped_at
+                stopped_at: data.stopped_at,
             })
         },
         Result::Err(error) => Result::Err(error),
@@ -161,7 +189,7 @@ pub fn chrono_reconstruct_pt(
 pub fn chrono_decode_pt(
     in bytes: Slice[u8],
     resync: bool,
-    inout decoded: ChunkSeq[PtPacketAt]
+    inout decoded: ChunkSeq[PtPacketAt],
 ) -> Option[PtError] {
     let outcome = if resync {
         decode_packets_from_psb(in bytes)
@@ -181,7 +209,7 @@ pub fn chrono_decode_ete(
     in bytes: Slice[u8],
     resync: bool,
     width: VmidWidth,
-    inout decoded: ChunkSeq[EteElementAt]
+    inout decoded: ChunkSeq[EteElementAt],
 ) -> Option[EteError] {
     match decode_configured(in bytes, resync, width) {
         Result::Ok(items) => {
@@ -203,7 +231,7 @@ pub fn deformat(
     max_output: u64,
     inout data: Slice[u8],
     inout runs: Slice[u64],
-    inout w: Slice[u64]
+    inout w: Slice[u64],
 ) -> u64 {
     formatter_deformat_into(in bytes, mode, max_output, inout data, inout runs, inout w)
 }
@@ -228,7 +256,7 @@ pub fn chrono_tracked_arena_geometry(
     shard_len: u64,
     page: u64,
     min_shard_len: u64,
-    max_shard_len: u64
+    max_shard_len: u64,
 ) -> u64 {
     if len == 0 || shard_len == 0 || count_ones_u64(shard_len) != 1 {
         return 0;
@@ -251,7 +279,7 @@ pub fn chrono_tracked_arena_dirty(
     shard_count: u64,
     pages_per_shard: u64,
     in pending: Slice[u32],
-    in pages: Slice[u64]
+    in pages: Slice[u64],
 ) -> ChunkSeq[u32] {
     dirty_shards(shard_count, pages_per_shard, in pending, in pages)
 }
@@ -298,7 +326,7 @@ const DELTA_BAD_SHARD: u32 = 4;
 pub copy struct ArenaDeltaCheckResult {
     status: u32,
     expected_epoch: u64,
-    bad_shard: u32
+    bad_shard: u32,
 }
 
 // `TrackedArena::{apply, restore}`: validates delta/keyframe shape, epoch, and shard bounds.
@@ -312,7 +340,7 @@ pub fn chrono_tracked_arena_delta_check(
     delta_epoch: u64,
     is_keyframe: bool,
     require_keyframe: bool,
-    in shard_pairs: Slice[u64]
+    in shard_pairs: Slice[u64],
 ) -> ArenaDeltaCheckResult {
     if require_keyframe && !is_keyframe {
         return ArenaDeltaCheckResult { status: DELTA_NO_KEYFRAME, expected_epoch: 0, bad_shard: 0 };
@@ -321,7 +349,7 @@ pub fn chrono_tracked_arena_delta_check(
         return ArenaDeltaCheckResult {
             status: DELTA_SHAPE_MISMATCH,
             expected_epoch: 0,
-            bad_shard: 0
+            bad_shard: 0,
         };
     }
     if !require_keyframe {
@@ -330,14 +358,14 @@ pub fn chrono_tracked_arena_delta_check(
             return ArenaDeltaCheckResult {
                 status: DELTA_EPOCH_MISMATCH,
                 expected_epoch: expected,
-                bad_shard: 0
+                bad_shard: 0,
             };
         }
         if is_keyframe && delta_epoch == 0 {
             return ArenaDeltaCheckResult {
                 status: DELTA_EPOCH_MISMATCH,
                 expected_epoch: 1,
-                bad_shard: 0
+                bad_shard: 0,
             };
         }
     }
@@ -350,7 +378,7 @@ pub fn chrono_tracked_arena_delta_check(
             return ArenaDeltaCheckResult {
                 status: DELTA_BAD_SHARD,
                 expected_epoch: 0,
-                bad_shard: wrapping_u32(shard_idx)
+                bad_shard: wrapping_u32(shard_idx),
             };
         }
     }
@@ -478,7 +506,7 @@ pub copy enum ProbeDevice {
     IntelPt,
     CoreSight,
     ArmSpeZero,
-    ArmSpe
+    ArmSpe,
 }
 
 pub copy enum ProbeField {
@@ -486,14 +514,14 @@ pub copy enum ProbeField {
     TscFormat,
     TimestampFormat,
     Branch,
-    TsEnable
+    TsEnable,
 }
 
 pub copy struct ProbeState {
     device: ProbeDevice,
     field: ProbeField,
     event_type: u32,
-    config: u64
+    config: u64,
 }
 
 pub copy enum ProbeStep {
@@ -503,7 +531,7 @@ pub copy enum ProbeStep {
     EmptyType,
     InvalidType,
     OverflowType,
-    InvalidFormat
+    InvalidFormat,
 }
 
 fn probe_device(device: ProbeDevice) -> ProbeState {
@@ -577,8 +605,17 @@ pub fn chrono_probe_next(state: ProbeState, present: bool, in text: Slice[u8]) -
 }
 
 use self::checkpoint::{
-    ParkPoint, StackWord, StackShape, ActivationCheckpoint, CheckpointLimits, CheckpointFault,
-    JournalEntry, CANCELLED, decode_checked, encode_checkpoint, slice_copy as checkpoint_frame
+    ActivationCheckpoint,
+    CANCELLED,
+    CheckpointFault,
+    CheckpointLimits,
+    JournalEntry,
+    ParkPoint,
+    StackShape,
+    StackWord,
+    decode_checked,
+    encode_checkpoint,
+    slice_copy as checkpoint_frame,
 };
 
 // The native ABI supports flat slices. The two live frames, stack words,
@@ -588,28 +625,28 @@ pub copy struct CheckpointHeader {
     generation: u64,
     park: ParkPoint,
     anchor: Option[u64],
-    has_image: bool
+    has_image: bool,
 }
 
 pub copy struct JournalHeader {
     park: ParkPoint,
     tag: u8,
     value: u64,
-    len: u64
+    len: u64,
 }
 
 // Keep the authenticated bundle, timeline and obligation chains in the
 // session. Only callback arguments cross the native boundary during replay.
 pub copy enum ReplayOpenFault {
     BundleRejected(u32, u64),
-    IndexRejected(u32)
+    IndexRejected(u32),
 }
 
 pub fn chrono_replay_open(
     in bytes: Slice[u8],
     in key: Slice[u8],
     limits: BundleLimits,
-    inout index_detail: ChunkSeq[u64]
+    inout index_detail: ChunkSeq[u64],
 ) -> ReplaySession eff [Fail[ReplayOpenFault]] {
     let mut detail: u64 = 0;
     let bundle = match open_bundle_detail(in bytes, in key, limits, inout detail) {
@@ -622,7 +659,7 @@ pub fn chrono_replay_open(
         evicted_records: bundle.evicted_records,
         records: bundle.records,
         snapshots: bundle.snapshots,
-        redactions: bundle.redactions
+        redactions: bundle.redactions,
     };
     match from_bundle_detail(sink records, inout index_detail) {
         Result::Ok(session) => session,
@@ -649,7 +686,7 @@ pub fn chrono_replay_reverse(inout session: ReplaySession, place: u64) -> Result
 pub fn chrono_replay_lineage(
     in session: ReplaySession,
     id: u64,
-    capacity: u64
+    capacity: u64,
 ) -> ChunkSeq[u8] eff [Fail[u32]] {
     match query_linear_lineage_into(in session, id, capacity) {
         Result::Ok(bytes) => bytes,
@@ -666,7 +703,7 @@ pub fn chrono_replay_plan(
     in session: ReplaySession,
     seq: u64,
     snapshots: bool,
-    inout image: ChunkSeq[u8]
+    inout image: ChunkSeq[u8],
 ) -> ReplayWindow {
     let plan = plan_replay_window(in session, seq, snapshots);
     // A snapshot restore must run before reporting a gap in retained
@@ -688,7 +725,7 @@ pub copy struct ReplayEvent {
     effect_id: u16,
     op_tag: u16,
     digest: bool,
-    redacted: bool
+    redacted: bool,
 }
 
 const REDACT_RECORD: u8 = 0;
@@ -721,7 +758,7 @@ pub fn chrono_replay_batch(
     in session: ReplaySession,
     start: u64,
     last: u64,
-    inout payload: ChunkSeq[u8]
+    inout payload: ChunkSeq[u8],
 ) -> ChunkSeq[ReplayEvent] {
     let mut events = ChunkSeq::new[ReplayEvent]();
     payload = ChunkSeq::new[u8]();
@@ -747,7 +784,7 @@ pub fn chrono_replay_batch(
                     effect_id: record.effect_id,
                     op_tag: record.op_tag,
                     digest: record.digest,
-                    redacted: record_redacted(in session, seq)
+                    redacted: record_redacted(in session, seq),
                 });
             },
         }
@@ -768,7 +805,7 @@ pub fn chrono_open_epoch(
     limits: BundleLimits,
     epoch: u32,
     inout detail: u64,
-    inout image: ChunkSeq[u8]
+    inout image: ChunkSeq[u8],
 ) -> Result[Option[u64], u32] {
     let bundle = open_bundle_detail(in bytes, in key, limits, inout detail)?;
     let snapshots = bundle.snapshots.as_slice();
@@ -794,7 +831,7 @@ pub fn chrono_checkpoint_decode(
     inout words: ChunkSeq[StackWord],
     inout entries: ChunkSeq[JournalHeader],
     inout frames: ChunkSeq[u8],
-    inout image: ChunkSeq[u8]
+    inout image: ChunkSeq[u8],
 ) -> Result[CheckpointHeader, CheckpointFault] {
     let cp = decode_checked(in bytes, limits)?;
     let journal = cp.journal.as_slice();
@@ -807,7 +844,7 @@ pub fn chrono_checkpoint_decode(
                     park: entry.park,
                     tag: entry.tag,
                     value: entry.value,
-                    len: entry.data.len()
+                    len: entry.data.len(),
                 });
                 for j in 0..entry.data.len() {
                     contents.push(cap_byte_at(in entry.data.as_slice(), j));
@@ -825,7 +862,7 @@ pub fn chrono_checkpoint_decode(
         } else {
             Option::None
         },
-        has_image: cp.has_image
+        has_image: cp.has_image,
     };
     parked = cp.data_at_park;
     data = cp.data;
@@ -844,7 +881,7 @@ pub fn chrono_checkpoint_encode(
     in entries: Slice[JournalHeader],
     in frames: Slice[u8],
     in image: Slice[u8],
-    inout bytes: ChunkSeq[u8]
+    inout bytes: ChunkSeq[u8],
 ) -> bool {
     if parked.len() > CHRONO_U32_MAX
         || data.len() > CHRONO_U32_MAX
@@ -881,7 +918,7 @@ pub fn chrono_checkpoint_encode(
             park: entry.park,
             tag: entry.tag,
             value: entry.value,
-            data: checkpoint_frame(in frames, at, entry.len)
+            data: checkpoint_frame(in frames, at, entry.len),
         });
         at = at +% entry.len;
     }
@@ -898,7 +935,7 @@ pub fn chrono_checkpoint_encode(
         stack: StackShape { anchor, words: saved },
         journal,
         has_image: header.has_image,
-        image: checkpoint_frame(in image, 0, image.len())
+        image: checkpoint_frame(in image, 0, image.len()),
     };
     bytes = encode_checkpoint(in cp);
     true
@@ -910,11 +947,11 @@ pub copy enum RestoreFault {
     Diverged {
         index: u64,
         expected: ParkPoint,
-        found: ParkPoint
+        found: ParkPoint,
     },
     FrameSize {
         expected: u64,
-        found: u64
+        found: u64,
     },
     ParkMismatch,
     GenerationMismatch,
@@ -923,7 +960,7 @@ pub copy enum RestoreFault {
     ShapeMismatch,
     Relocated {
         captured: u64,
-        restored: u64
+        restored: u64,
     },
     AddressUnknown,
 }
@@ -940,7 +977,7 @@ pub fn chrono_verify_journal(
     index: u64,
     entry: JournalHeader,
     found: ParkPoint,
-    data_len: u64
+    data_len: u64,
 ) -> Option[RestoreFault] {
     if !same_park(entry.park, found) {
         return Option::Some(RestoreFault::Diverged { index, expected: entry.park, found });
@@ -981,7 +1018,7 @@ pub fn chrono_verify_rebuilt(
     current: CheckpointHeader,
     in current_frame: Slice[u8],
     current_size: u64,
-    in current_words: Slice[StackWord]
+    in current_words: Slice[StackWord],
 ) -> Option[RestoreFault] {
     if !same_park(saved.park, current.park) {
         return Option::Some(RestoreFault::ParkMismatch);
@@ -1013,7 +1050,7 @@ pub fn chrono_verify_rebuilt(
 pub fn chrono_stack_displacement(
     original: Option[u64],
     rebuilt: Option[u64],
-    fixed: bool
+    fixed: bool,
 ) -> Result[u64, RestoreFault] {
     let unknown: Result[u64, RestoreFault] = if fixed {
         Result::Err(RestoreFault::AddressUnknown)
@@ -1048,7 +1085,7 @@ pub copy struct RecorderStatus {
     retained: u64,
     first_retained: u64,
     evicted: u64,
-    bytes_used: u64
+    bytes_used: u64,
 }
 
 pub fn chrono_recorder_status(in recorder: FlightRecorder) -> RecorderStatus {
@@ -1057,7 +1094,7 @@ pub fn chrono_recorder_status(in recorder: FlightRecorder) -> RecorderStatus {
         retained: retained_len(in recorder),
         first_retained: first_retained_seq(in recorder),
         evicted: recorder.evicted_records,
-        bytes_used: bytes_used(in recorder)
+        bytes_used: bytes_used(in recorder),
     }
 }
 
@@ -1081,7 +1118,7 @@ pub fn chrono_record_effect(
     time_ns: u64,
     effect_id: u16,
     op_tag: u16,
-    in payload: Slice[u8]
+    in payload: Slice[u8],
 ) -> Result[u64, u32] {
     record_effect(inout recorder, fiber, time_ns, effect_id, op_tag, in payload)
 }
@@ -1107,7 +1144,7 @@ pub fn chrono_record_digest(
     time_ns: u64,
     effect: u16,
     tag: u16,
-    in outcome: Slice[u8]
+    in outcome: Slice[u8],
 ) -> Result[u64, u32] {
     record_effect_digest(inout recorder, fiber, time_ns, effect, tag, in outcome)
 }
@@ -1134,7 +1171,7 @@ pub fn chrono_record_snapshot(
             tail
         }: FlightRecorder,
     time_ns: u64,
-    in image: Slice[u8]
+    in image: Slice[u8],
 ) -> Result[u32, u32] {
     capture_snapshot(inout recorder, time_ns, in image)
 }
@@ -1158,7 +1195,7 @@ pub fn chrono_record_write(
     fiber: u64,
     time_ns: u64,
     place: u64,
-    span: u32
+    span: u32,
 ) -> Result[u64, u32] {
     record_inout_write(inout recorder, fiber, time_ns, place, span)
 }
@@ -1183,7 +1220,7 @@ pub fn chrono_mint(
     fiber: u64,
     time_ns: u64,
     span: u32,
-    parent: Option[u64]
+    parent: Option[u64],
 ) -> Result[u64, u32] {
     mint_obligation(inout recorder, fiber, time_ns, span, parent.is_some(), parent.unwrap_or(0))
 }
@@ -1211,7 +1248,7 @@ pub fn chrono_record_hop(
     time_ns: u64,
     id: u64,
     hop: HopKind,
-    span: u32
+    span: u32,
 ) -> Result[u64, u32] {
     if id == 0 || id >= recorder.next_obligation || hop.tag == hop_mint(0).tag {
         return Result::Err(INVALID_HOP);
@@ -1237,7 +1274,7 @@ pub fn chrono_redact_region(inout policy.{regions}: RedactionPolicy, region: Ima
 
 pub fn chrono_redact_value(
     inout policy.{secret_buf, secret_spans}: RedactionPolicy,
-    in value: Slice[u8]
+    in value: Slice[u8],
 ) -> u32 {
     add_secret_value(inout policy, in value)
 }
@@ -1246,7 +1283,7 @@ pub fn chrono_export_recording(
     in recorder: FlightRecorder,
     in policy: RedactionPolicy,
     in metadata: Slice[u8],
-    in key: Slice[u8]
+    in key: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[u32]] {
     match export_bundle(in recorder, in policy, in metadata, in key) {
         Result::Ok(bytes) => bytes,

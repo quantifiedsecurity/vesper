@@ -2,42 +2,63 @@
 // until Finished, so incoming requests cannot reach an application on an
 // unauthenticated connection. No 0-RTT packet numbers are reused.
 use self::{Endpoint, EndpointConfig, scheduled_attach};
+use @vesper/crypto::{CryptoError, Size, zeros};
 use @vesper/prism-h3::TransportError;
-use @vesper/prism-h3::core::{
-    FLUSH_STATUS_OK, FLUSH_STATUS_BLOCKED, FLUSH_STATUS_RESET, FLUSH_STATUS_CLOSED
-};
 use @vesper/prism-h3-warp::local_credit;
 use @vesper/prism-h3-warp::streams::{
-    WarpTransport, WarpError, H3_ALPN, transport, warp_open, warp_finish_checked, warp_scheduled,
-    warp_control, warp_receive, warp_promote, warp_stage
+    H3_ALPN,
+    WarpError,
+    WarpTransport,
+    transport,
+    warp_control,
+    warp_finish_checked,
+    warp_open,
+    warp_promote,
+    warp_receive,
+    warp_scheduled,
+    warp_stage,
 };
+use @vesper/prism-h3::core::{
+    FLUSH_STATUS_BLOCKED,
+    FLUSH_STATUS_CLOSED,
+    FLUSH_STATUS_OK,
+    FLUSH_STATUS_RESET,
+};
+use @vesper/warp::{FrameErr, HdrErr, Parsed, PktType, header_parse};
+use @vesper/warp-crypto::WcErr;
 use @vesper/warp-tls::{
-    QuicTls, Phase, HandshakeError, quic_tls_seal_early, quic_tls_open_early, receive_space_new,
-    recovery_bbr, mux_issue_ticket
+    HandshakeError,
+    Phase,
+    QuicTls,
+    mux_issue_ticket,
+    quic_tls_open_early,
+    quic_tls_seal_early,
+    receive_space_new,
+    recovery_bbr,
 };
-use @vesper/warp-tls::space::{ReceiveSpace, SpaceError, stale_packet};
 use @vesper/warp-tls::channel::{Channel, Progress};
-use @vesper/warp-tls::congestion::{sent, can_send, new_reno};
-use @vesper/warp-tls::recovery::{RecoveryError, recovery_can_send};
+use @vesper/warp-tls::congestion::{can_send, new_reno, sent};
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::mux::mux_adopt_early;
 use @vesper/warp-tls::packet::{LONG_PREFIX, PN_MAX_WIDTH, long_packet};
-use @vesper/warp-tls::path::PROBE_RESERVE;
-use @vesper/warp-tls::resumption::{Ticket, TicketError};
 use @vesper/warp-tls::params::{
-    TransportParameterError, params_decode, MIN_UDP_PAYLOAD, MAX_CID_LEN
+    MAX_CID_LEN,
+    MIN_UDP_PAYLOAD,
+    TransportParameterError,
+    params_decode,
 };
-use @vesper/warp-tls::wire::{WireError, HELLO_RANDOM_AT, RANDOM_LEN};
-use @vesper/warp::{FrameErr, HdrErr, PktType, Parsed, header_parse};
+use @vesper/warp-tls::path::PROBE_RESERVE;
+use @vesper/warp-tls::recovery::{RecoveryError, recovery_can_send};
+use @vesper/warp-tls::resumption::{Ticket, TicketError};
+use @vesper/warp-tls::space::{ReceiveSpace, SpaceError, stale_packet};
+use @vesper/warp-tls::wire::{HELLO_RANDOM_AT, RANDOM_LEN, WireError};
 use @vesper/warp::varint::vi_len_or_zero;
-use @vesper/warp-crypto::WcErr;
-use @vesper/crypto::{CryptoError, Size, zeros};
 
 copy struct Flight {
     offset: u64,
     len: u64,
     sent_ns: u64,
-    wire: u32
+    wire: u32,
 }
 
 pub struct EarlyTransport {
@@ -50,7 +71,7 @@ pub struct EarlyTransport {
     sent: ChunkSeq[Flight],
     payload: ChunkSeq[u8],
     last_ns: u64,
-    in_flight: u64
+    in_flight: u64,
 }
 
 // The ticket must be single-use across all server workers.
@@ -58,7 +79,7 @@ pub fn endpoint_issue_early_ticket(
     inout e.{io.path}: Endpoint,
     in tls: QuicTls,
     now_ms: u64,
-    lifetime_secs: u64
+    lifetime_secs: u64,
 ) -> Ticket eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[TicketError]] {
     mux_issue_ticket(inout e.io.path, in tls, now_ms, lifetime_secs, true)
 }
@@ -87,7 +108,7 @@ pub fn early_start(
     inout c.{early_active, path.server}: Channel,
     in tls: QuicTls,
     in local: Slice[u8],
-    slots: u64
+    slots: u64,
 ) -> EarlyTransport eff [Fail[SpaceError], Fail[TransportParameterError], Fail[WarpError]] {
     let at = HELLO_RANDOM_AT;
     check(
@@ -140,7 +161,7 @@ pub fn early_start(
         sent: ChunkSeq::new[Flight](),
         payload: ChunkSeq::new[u8](),
         last_ns: 0,
-        in_flight: 0
+        in_flight: 0,
     }
 }
 
@@ -161,7 +182,7 @@ pub fn early_open(inout early: EarlyTransport, uni: bool) -> u64 eff [Fail[Trans
 pub fn early_write(
     inout early: EarlyTransport,
     id: u64,
-    in data: Slice[u8]
+    in data: Slice[u8],
 ) -> u64 eff [Fail[TransportError]] {
     client(in early);
     stage(inout early.streams, id, in data, inout early.frames.as_slice_mut())
@@ -177,7 +198,7 @@ pub fn early_send(
     in c: Channel,
     inout tls: QuicTls,
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -231,14 +252,14 @@ pub fn early_send(
         0,
         0,
         false,
-        inout dst
+        inout dst,
     );
     let wire = quic_tls_seal_early(
         inout tls,
         pn,
         inout dst[0..info.packet_len],
         info.pn_offset,
-        info.payload_len
+        info.payload_len,
     );
     let offset = early.payload.len();
     early.payload.extend(in early.frames[0..n]);
@@ -252,7 +273,7 @@ pub fn stage(
     inout streams: WarpTransport,
     id: u64,
     in data: Slice[u8],
-    inout scratch: Slice[u8]
+    inout scratch: Slice[u8],
 ) -> u64 eff [Fail[TransportError]] {
     let w = warp_stage(inout streams, id, in data, inout scratch);
     if w.status == FLUSH_STATUS_BLOCKED {
@@ -277,7 +298,7 @@ pub fn early_receive(
     in c: Channel,
     inout tls: QuicTls,
     inout datagram: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -312,7 +333,7 @@ pub fn early_receive(
                     inout early.numbers,
                     inout datagram[at..end],
                     in c.original.as_slice(),
-                    now_ns
+                    now_ns,
                 )
             } else {
                 quic_tls_open_early(
@@ -320,7 +341,7 @@ pub fn early_receive(
                     inout early.numbers,
                     inout datagram[at..end],
                     in c.source.as_slice(),
-                    now_ns
+                    now_ns,
                 )
             };
             let start = at +% info.header_len;
@@ -360,7 +381,7 @@ pub fn scheduled_attach_early(
     inout early: EarlyTransport,
     in local: Slice[u8],
     config: EndpointConfig,
-    now_ns: u64
+    now_ns: u64,
 ) -> Endpoint eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -406,7 +427,7 @@ pub fn scheduled_attach_early(
                 in early.payload[p.offset..p.offset +% p.len],
                 pn,
                 p.sent_ns,
-                p.wire
+                p.wire,
             );
         }
     }

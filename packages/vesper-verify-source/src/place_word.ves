@@ -1,33 +1,79 @@
 // Interpret scalar word instructions of a checked, isolated function.
 // Each SSA entry holds a little-endian word of checked Boolean circuit wires.
 use @vesper/coma::contract::{INVARIANT_REFUTED, DECREASES_REFUTED, REFUTED, UNKNOWN};
-use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Lit, Pat, Tag, Term};
+use @vesper/cert::bitvec::check_select;
 use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, Tag, Term};
 use @vesper/place-ir-lower::lower::{
-    L, MAX_SCALAR_RECURSIVE_STEPS, VERIFICATION_RECURSION_BOUND, VERIFICATION_RECURSIVE_CUTOFF,
-    SCALAR_RECURSION_STATE_SAMPLES, VERIFICATION_RECURSION_PERIODIC_STATE,
-    verification_handler_state, BOOLEAN_NOT_OPERATOR
+    BOOLEAN_NOT_OPERATOR,
+    L,
+    MAX_SCALAR_RECURSIVE_STEPS,
+    SCALAR_RECURSION_STATE_SAMPLES,
+    VERIFICATION_RECURSION_BOUND,
+    VERIFICATION_RECURSION_PERIODIC_STATE,
+    VERIFICATION_RECURSIVE_CUTOFF,
+    verification_handler_state,
 };
 use @vesper/sundance::bitvec::{Builder, select_word};
-use @vesper/cert::bitvec::check_select;
 use @vesper/sundance::word_proof::{
-    combine, Operator, input_bit, opposite, predicate, word_predicate, conjunction,
-    unsigned_division_on_nonzero
+    Operator,
+    combine,
+    conjunction,
+    input_bit,
+    opposite,
+    predicate,
+    unsigned_division_on_nonzero,
+    word_predicate,
 };
 use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
-use self::word_region::{
-    Action, Scope, Revoked, CheckpointState, BOX_BYTES, BOX_IDENTITY_WORDS, MARK_IDENTITY_WORDS,
-    NO_CHECKPOINT, REGION_WORD_WIDTH, LoopTrace, PrefixCharge, IterationCharge, NestedCharge,
-    RankBound
+use self::word_contract::{
+    BYTE_BITS,
+    DOUBLE_BITS,
+    Goal,
+    HALF_BITS,
+    LEADING_ZEROS_U64,
+    MAX_SOURCE_GATES,
+    SATURATING_ADD,
+    SATURATING_SUB,
+    SINGLE_BITS,
+    TRUNCATE_BYTE,
+    TRUNCATE_HALF,
+    TRUNCATE_SIGNED,
+    TRUNCATE_SIGNED_BYTE,
+    TRUNCATE_SIGNED_HALF,
+    TRUNCATE_UNSIGNED,
+    WIDEN_SIGNED,
+    WIDEN_UNSIGNED,
+    WRAPPING_ADD,
+    WRAPPING_MUL,
+    WRAPPING_SHIFT_LEFT,
+    WRAPPING_SHIFT_RIGHT,
+    WRAPPING_SUB,
+    cast_signed,
+    cast_unsigned,
+    leading_zero_bits,
+    narrow_word_width,
+    signed_power_two_division,
+    signed_type_width,
+    type_width,
+    widened_signed_multiply,
 };
 use self::word_effects::{Bound, Grade};
-use self::word_contract::{
-    type_width, Goal, MAX_SOURCE_GATES, WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL,
-    WRAPPING_SHIFT_LEFT, WRAPPING_SHIFT_RIGHT, SATURATING_ADD, SATURATING_SUB, signed_type_width,
-    BYTE_BITS, HALF_BITS, SINGLE_BITS, DOUBLE_BITS, WIDEN_UNSIGNED, TRUNCATE_UNSIGNED, WIDEN_SIGNED,
-    TRUNCATE_SIGNED, TRUNCATE_SIGNED_BYTE, TRUNCATE_SIGNED_HALF, cast_signed,
-    signed_power_two_division, TRUNCATE_BYTE, TRUNCATE_HALF, cast_unsigned, narrow_word_width,
-    LEADING_ZEROS_U64, leading_zero_bits, widened_signed_multiply
+use self::word_region::{
+    Action,
+    BOX_BYTES,
+    BOX_IDENTITY_WORDS,
+    CheckpointState,
+    IterationCharge,
+    LoopTrace,
+    MARK_IDENTITY_WORDS,
+    NO_CHECKPOINT,
+    NestedCharge,
+    PrefixCharge,
+    REGION_WORD_WIDTH,
+    RankBound,
+    Revoked,
+    Scope,
 };
 
 const PAIR_FACTORS: u64 = 2;
@@ -80,12 +126,12 @@ const DIAMOND_PREDECESSORS: u64 = 2;
 pub copy enum SliceJoins {
     EnableSliceJoins,
     SeparateSlicePaths,
-    UsedSliceJoin
+    UsedSliceJoin,
 }
 
 copy struct HandlerStateLink {
     root: u64,
-    word: u64
+    word: u64,
 }
 
 copy struct RegionIteration {
@@ -93,7 +139,7 @@ copy struct RegionIteration {
     starting_bytes: u64,
     starting_terms: u64,
     nested: Option[RankBound],
-    depth: u64
+    depth: u64,
 }
 
 struct LoopFrame {
@@ -106,14 +152,14 @@ struct LoopFrame {
     handler_links: ChunkSeq[HandlerStateLink],
     rank_negative: u64,
     live_regions: ChunkSeq[Scope],
-    region: Option[RegionIteration]
+    region: Option[RegionIteration],
 }
 
 struct RegionGrowth {
     entry_rank: ChunkSeq[u64],
     prefix: u64,
     backedge_bytes: Option[u64],
-    exact: bool
+    exact: bool,
 }
 
 struct State {
@@ -156,7 +202,7 @@ struct State {
     falsity: u64,
     body_offset: u64,
     projected_body: u64,
-    visits: u64
+    visits: u64,
 }
 
 fn source_position(in state: State, offset: u64) -> u64 {
@@ -251,7 +297,7 @@ fn scalar_call_word(
     in state: State,
     inst: InstRow,
     index: u64,
-    allow_place: bool
+    allow_place: bool,
 ) -> Option[ChunkSeq[u64]] {
     let bits = scalar_call_argument(in l, in state, inst, index, allow_place)?;
     if bits.len() != state.width {
@@ -265,7 +311,7 @@ fn scalar_call_argument(
     in state: State,
     inst: InstRow,
     index: u64,
-    allow_place: bool
+    allow_place: bool,
 ) -> Option[ChunkSeq[u64]] {
     let offset = index *% CALL_ARGUMENT_WORDS;
     let mode = inst.a +% (CALL_ARGUMENT_MODE +% offset);
@@ -335,7 +381,7 @@ fn same_state_sample(in samples: Slice[u64], width: u64, first: u64, second: u64
 
 copy struct RepeatedState {
     entry: u64,
-    repeat: u64
+    repeat: u64,
 }
 
 fn repeated_state(in samples: ChunkSeq[u64], width: u64) -> Option[RepeatedState] {
@@ -364,7 +410,7 @@ fn select_repeated_state(
     in samples: ChunkSeq[u64],
     cycle: RepeatedState,
     width: u64,
-    falsity: u64
+    falsity: u64,
 ) -> Option[ChunkSeq[u64]] {
     // By determinism, a repeated state gives the same remainder of the
     // execution from either sample. For a known rank, reduce it directly.
@@ -404,7 +450,7 @@ fn prove_periodic_state(
     inout g: Builder,
     inout safety: ChunkSeq[Goal],
     inst: InstRow,
-    enabled: u64
+    enabled: u64,
 ) -> Option[bool] {
     if state.signed || !matches_word(in l, widen_u64(inst.ty), state.width, false) {
         return Option::None;
@@ -422,7 +468,7 @@ fn prove_periodic_state(
             in samples,
             cycle,
             state.width,
-            state.falsity
+            state.falsity,
         )?;
         state.keys.push(widen_u64(inst.dest));
         state.words.push(sink selected);
@@ -481,7 +527,7 @@ fn check_recursion_bound(
     inout g: Builder,
     inout safety: ChunkSeq[Goal],
     inst: InstRow,
-    enabled: u64
+    enabled: u64,
 ) -> Option[bool] {
     if !matches_word(in l, widen_u64(inst.ty), state.width, state.signed) {
         return Option::None;
@@ -590,7 +636,7 @@ fn signed_overflow(
     in left: Slice[u64],
     in right: Slice[u64],
     in result: Slice[u64],
-    subtracting: bool
+    subtracting: bool,
 ) -> Option[u64] {
     if left.is_empty() || left.len() != right.len() || left.len() != result.len() {
         return Option::None;
@@ -642,7 +688,7 @@ pub struct ReturnPath {
     pub value: ChunkSeq[u64],
     pub region_bytes: u64,
     pub region_loops: ChunkSeq[u64],
-    pub inductive: bool
+    pub inductive: bool,
 }
 
 pub fn return_paths(
@@ -666,7 +712,7 @@ pub fn return_paths(
     sink loops: ChunkSeq[self::word_loop::Spec],
     grade: Grade,
     inout safety: ChunkSeq[Goal],
-    sink inline_argument: Option[(u32, ChunkSeq[u64])]
+    sink inline_argument: Option[(u32, ChunkSeq[u64])],
 ) -> Option[ChunkSeq[ReturnPath]] {
     let (callee, supplied) = match inline_argument {
         Option::Some((symbol, bits)) => (Option::Some(symbol), bits),
@@ -800,7 +846,7 @@ pub fn return_paths(
         falsity,
         body_offset,
         projected_body,
-        visits: 0
+        visits: 0,
     };
     if path(
         in l,
@@ -811,7 +857,7 @@ pub fn return_paths(
         0,
         opposite(falsity),
         Option::None,
-        Option::None
+        Option::None,
     )
         != Option::Some(true)
         || state.outcomes.is_empty()
@@ -831,7 +877,7 @@ pub fn return_paths(
         in state.region_charges,
         in state.region_prefixes,
         width,
-        falsity
+        falsity,
     ) {
         return Option::None;
     }
@@ -869,7 +915,7 @@ fn signed_leaf_returns(
     in state: State,
     inout g: Builder,
     inout safety: ChunkSeq[Goal],
-    call: InstRow
+    call: InstRow,
 ) -> Option[ChunkSeq[ReturnPath]] {
     // The call can carry an ordering token even when its body is a pure leaf.
     // Check the body before interpreting it against the caller's wires.
@@ -907,13 +953,13 @@ fn signed_leaf_returns(
         sink ChunkSeq::new[self::word_loop::Spec](),
         self::word_effects::no_grade(),
         inout safety,
-        Option::Some((callee, input))
+        Option::Some((callee, input)),
     )
 }
 
 enum LoopStep {
     Backedge(u64, bool),
-    ArbitraryHead(u64, u64)
+    ArbitraryHead(u64, u64),
 }
 
 fn loop_spec(in state: State, header: u64) -> Option[u64] {
@@ -968,7 +1014,7 @@ struct LoopBody {
     live_charge_sites: u64,
     live_rewind: bool,
     early_exit: bool,
-    nested_loop: bool
+    nested_loop: bool,
 }
 
 fn loop_body(
@@ -977,7 +1023,7 @@ fn loop_body(
     header: u64,
     exit_block: u64,
     false_arm: u64,
-    live: Option[Scope]
+    live: Option[Scope],
 ) -> Option[LoopBody] {
     // Each visited block pops one entry and enqueues at most two successors.
     let mut pending = ChunkSeq::new[u64]();
@@ -991,7 +1037,7 @@ fn loop_body(
         live_charge_sites: 0,
         live_rewind: false,
         early_exit: false,
-        nested_loop: false
+        nested_loop: false,
     };
     while depth > 0 {
         depth = depth -% 1;
@@ -1083,7 +1129,7 @@ fn handler_links(
     in l: L,
     in state: State,
     in writes: ChunkSeq[u64],
-    in current: ChunkSeq[u64]
+    in current: ChunkSeq[u64],
 ) -> Option[ChunkSeq[HandlerStateLink]] {
     let mut links = ChunkSeq::new[HandlerStateLink]();
     for root in writes {
@@ -1093,7 +1139,7 @@ fn handler_links(
         if let Option::Some(handler) = ssa(
             in state.roots.as_slice(),
             in state.slots.as_slice(),
-            root
+            root,
         ) {
             if !verification_handler_state(in l.ctx.names, wrapping_u32(root)) {
                 return Option::None;
@@ -1103,7 +1149,7 @@ fn handler_links(
                 if !contains_root(
                     in writes.as_slice(),
                     writes.len(),
-                    state.loop_roots.try_get(i)?
+                    state.loop_roots.try_get(i)?,
                 ) {
                     continue;
                 }
@@ -1126,7 +1172,7 @@ fn rank_positive(
     inout g: Builder,
     in rank: ChunkSeq[u64],
     negative: u64,
-    falsity: u64
+    falsity: u64,
 ) -> Option[u64] {
     let mut zero = ChunkSeq::new[u64]();
     zero.resize(rank.len(), falsity);
@@ -1154,7 +1200,7 @@ fn power_of_two_product_overflow(
     in value: Slice[u64],
     in factor: ChunkSeq[u64],
     signed: bool,
-    falsity: u64
+    falsity: u64,
 ) -> Option[u64] {
     let width = value.len();
     let sign = width -% 1;
@@ -1189,7 +1235,7 @@ fn power_of_two_product_overflow(
 fn natural_rank(
     inout g: Builder,
     sink rank: self::word_loop::Rank,
-    falsity: u64
+    falsity: u64,
 ) -> Option[ChunkSeq[u64]] {
     if rank.negative == falsity {
         return Option::Some(rank.bits);
@@ -1208,7 +1254,7 @@ fn unit_descent(
     in frame: LoopFrame,
     in current: ChunkSeq[u64],
     width: u64,
-    falsity: u64
+    falsity: u64,
 ) -> Option[bool] {
     let next = self::word_loop::measure(inout g, in spec, in current, width, falsity)?;
     let mut one = ChunkSeq::new[u64]();
@@ -1228,7 +1274,7 @@ fn finish_iteration(
     enabled: u64,
     bytes: u64,
     backedge: Option[bool],
-    terminal_return: bool
+    terminal_return: bool,
 ) -> Option[Option[RegionIteration]] {
     let (iteration, spec_index) = match state.loop_frames.try_get(at) {
         Option::Some(frame) => {
@@ -1237,7 +1283,7 @@ fn finish_iteration(
                     in state.regions.as_slice(),
                     in frame.live_regions.as_slice(),
                     at,
-                    backedge != Option::None
+                    backedge != Option::None,
                 )
             {
                 return Option::None;
@@ -1292,7 +1338,7 @@ fn finish_iteration(
                 activation: enabled,
                 positive_rank: positive,
                 start: rank_start,
-                end: rank_end
+                end: rank_end,
             });
         },
         Option::None => return Option::None,
@@ -1304,7 +1350,7 @@ fn preserved_region_frame(
     in current: Slice[Scope],
     in entry: Slice[Scope],
     frame: u64,
-    backedge: bool
+    backedge: bool,
 ) -> bool {
     if current.len() != entry.len() {
         return false;
@@ -1334,7 +1380,7 @@ fn preserved_region_frame(
 fn carry_region_estimate(
     inout loops: ChunkSeq[u64],
     inout terms: ChunkSeq[NestedCharge],
-    region: RegionIteration
+    region: RegionIteration,
 ) -> Option[u64] {
     terms.truncate(region.starting_terms);
     if let Option::Some(rank) = region.nested {
@@ -1370,7 +1416,7 @@ fn inner_region_debit(
     in spec: self::word_loop::Spec,
     in rank: ChunkSeq[u64],
     parent: u64,
-    entry: u64
+    entry: u64,
 ) -> Option[RankBound] {
     if let Option::Some(count) = constant_rank(in rank.as_slice(), state.falsity) {
         if count > MAX_NESTED_REGION_RANK {
@@ -1439,7 +1485,7 @@ fn inner_region_debit(
         opposite(too_large),
         spec.rank_start,
         spec.rank_end,
-        UNKNOWN
+        UNKNOWN,
     ) {
         return Option::None;
     }
@@ -1456,7 +1502,7 @@ fn loop_step(
     block: BlockRow,
     source_header: u64,
     active: Option[u64],
-    entry: u64
+    entry: u64,
 ) -> Option[LoopStep] {
     let mut enabled = entry;
     let spec_index = loop_spec(in state, source_header)?;
@@ -1485,7 +1531,7 @@ fn loop_step(
                     state.bound_index,
                     in current,
                     state.width,
-                    state.falsity
+                    state.falsity,
                 ) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -1497,7 +1543,7 @@ fn loop_step(
                     wire,
                     c.start,
                     c.end,
-                    INVARIANT_REFUTED
+                    INVARIANT_REFUTED,
                 ) {
                     return Option::None;
                 }
@@ -1512,12 +1558,12 @@ fn loop_step(
                             let actual = ssa(
                                 in state.roots.as_slice(),
                                 in state.slots.as_slice(),
-                                link.root
+                                link.root,
                             )?;
                             let expected = head_word(
                                 in current.as_slice(),
                                 link.word,
-                                state.width
+                                state.width,
                             )?;
                             let preserved = predicate(inout g, in actual, in expected, false)?;
                             if !obligation(
@@ -1527,7 +1573,7 @@ fn loop_step(
                                 preserved,
                                 source_header,
                                 spec.rank_end,
-                                INVARIANT_REFUTED
+                                INVARIANT_REFUTED,
                             ) {
                                 return Option::None;
                             }
@@ -1538,7 +1584,7 @@ fn loop_step(
                             in frame.head_words,
                             in current,
                             state.width,
-                            state.falsity
+                            state.falsity,
                         ) {
                             Option::Some(wire) => wire,
                             Option::None => {
@@ -1547,7 +1593,7 @@ fn loop_step(
                                     in spec,
                                     in current,
                                     state.width,
-                                    state.falsity
+                                    state.falsity,
                                 ) {
                                     Option::Some(v) => v,
                                     Option::None => return Option::None,
@@ -1556,7 +1602,7 @@ fn loop_step(
                                     inout g,
                                     in next.bits,
                                     in frame.initial_rank,
-                                    true
+                                    true,
                                 ) {
                                     Option::Some(v) => v,
                                     Option::None => return Option::None,
@@ -1565,7 +1611,7 @@ fn loop_step(
                                 match conjunction(
                                     inout g,
                                     opposite(next.negative),
-                                    opposite(falls)
+                                    opposite(falls),
                                 ) {
                                     Option::Some(v) => opposite(v),
                                     Option::None => return Option::None,
@@ -1579,7 +1625,7 @@ fn loop_step(
                             descends,
                             spec.rank_start,
                             spec.rank_end,
-                            DECREASES_REFUTED
+                            DECREASES_REFUTED,
                         ) {
                             return Option::None;
                         }
@@ -1603,7 +1649,7 @@ fn loop_step(
                                 in frame,
                                 in current,
                                 state.width,
-                                state.falsity
+                                state.falsity,
                             )?;
                         // Backedges have no normal return.
                         return Option::Some(LoopStep::Backedge(active_frame, exact));
@@ -1636,7 +1682,7 @@ fn loop_step(
                     in spec,
                     in current,
                     state.width,
-                    state.falsity
+                    state.falsity,
                 )?;
                 let rank = natural_rank(inout g, sink rank, state.falsity)?;
                 let (nested, depth) = if let Option::Some(parent) = active {
@@ -1654,7 +1700,7 @@ fn loop_step(
                         in spec,
                         in rank,
                         parent,
-                        entry
+                        entry,
                     )?;
                     (Option::Some(debit), parent_region.depth +% 1)
                 } else {
@@ -1667,14 +1713,14 @@ fn loop_step(
                     exact: !body.early_exit,
                     concrete_entry: !state.inductive,
                     entry,
-                    prefix: state.region_bytes
+                    prefix: state.region_bytes,
                 });
                 Option::Some(RegionIteration {
                     charge,
                     starting_bytes: state.region_bytes,
                     starting_terms: state.region_terms.len(),
                     nested,
-                    depth
+                    depth,
                 })
             } else {
                 Option::None
@@ -1727,7 +1773,7 @@ fn loop_step(
                     state.bound_index,
                     in fresh,
                     state.width,
-                    state.falsity
+                    state.falsity,
                 ) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -1742,7 +1788,7 @@ fn loop_step(
                 in spec,
                 in fresh,
                 state.width,
-                state.falsity
+                state.falsity,
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -1753,7 +1799,7 @@ fn loop_step(
                     in spec,
                     in current,
                     state.width,
-                    state.falsity
+                    state.falsity,
                 )?;
                 if entry_rank.negative == state.falsity {
                     // Strictly descending backedges keep each reachable head
@@ -1767,7 +1813,7 @@ fn loop_step(
                 entry_rank: ChunkSeq::new[u64](),
                 prefix: 0,
                 backedge_bytes: Option::None,
-                exact: false
+                exact: false,
             };
             if let Option::Some(scope) = live {
                 if active == Option::None
@@ -1788,7 +1834,7 @@ fn loop_step(
                         in spec,
                         in current,
                         state.width,
-                        state.falsity
+                        state.falsity,
                     )?;
                     if entry_rank.negative != state.falsity {
                         return Option::None;
@@ -1796,17 +1842,17 @@ fn loop_step(
                     let limit_bits = self::word_loop::word(
                         self::word_loop::Operand {
                             from: self::word_loop::Source::Natural,
-                            n: limit
+                            n: limit,
                         },
                         in current,
                         state.width,
-                        state.falsity
+                        state.falsity,
                     )?;
                     let over_capacity = predicate(
                         inout g,
                         in limit_bits,
                         in entry_rank.bits,
-                        true
+                        true,
                     )?;
                     if !obligation(
                         inout g,
@@ -1815,7 +1861,7 @@ fn loop_step(
                         opposite(over_capacity),
                         spec.header,
                         spec.rank_end,
-                        UNKNOWN
+                        UNKNOWN,
                     ) {
                         return Option::None;
                     }
@@ -1828,7 +1874,7 @@ fn loop_step(
                         entry_rank: entry_rank.bits,
                         prefix: scope.used,
                         backedge_bytes: Option::None,
-                        exact: true
+                        exact: true,
                     };
                 }
             }
@@ -1845,7 +1891,7 @@ fn loop_step(
                 rank_negative: rank.negative,
                 initial_rank: rank.bits,
                 live_regions,
-                region
+                region,
             });
             Option::Some(LoopStep::ArbitraryHead(enabled, next))
         },
@@ -1858,7 +1904,7 @@ fn return_value(
     inout g: Builder,
     enabled: u64,
     key: u64,
-    loop_scope: Option[u64]
+    loop_scope: Option[u64],
 ) -> Option[bool] {
     let value = match ssa(in state.keys.as_slice(), in state.words.as_slice(), key) {
         Option::Some(v) => v,
@@ -1872,7 +1918,7 @@ fn record_return(
     inout g: Builder,
     enabled: u64,
     sink value: ChunkSeq[u64],
-    loop_scope: Option[u64]
+    loop_scope: Option[u64],
 ) -> Option[bool] {
     if value.len() != state.result_width || !state.regions.is_empty() {
         return Option::None;
@@ -1895,7 +1941,7 @@ fn record_return(
             enabled,
             bytes,
             Option::None,
-            true
+            true,
         )? {
             bytes = carry_region_estimate(inout loops, inout state.region_terms, region)?;
         }
@@ -1906,7 +1952,7 @@ fn record_return(
         value,
         region_bytes: bytes,
         region_loops: loops,
-        inductive: state.inductive
+        inductive: state.inductive,
     });
     Option::Some(true)
 }
@@ -1925,7 +1971,7 @@ fn region_usage(
     in state: State,
     inout g: Builder,
     scope: Scope,
-    active_loop: Option[u64]
+    active_loop: Option[u64],
 ) -> Option[ChunkSeq[u64]] {
     let at = match scope.growth {
         Option::Some(v) => v,
@@ -1953,7 +1999,7 @@ fn room_after_growth(
     in state: State,
     inout g: Builder,
     scope: Scope,
-    active_loop: Option[u64]
+    active_loop: Option[u64],
 ) -> Option[u64] {
     let at = scope.growth?;
     if !completed_growth(in state, at, active_loop) {
@@ -1974,7 +2020,7 @@ fn room_after_growth(
             // Compare the rank directly without building a word product for a bound.
             let limit = self::word_region::constant_word(
                 region_quotient(remaining, rate)?,
-                state.falsity
+                state.falsity,
             );
             Option::Some(opposite(predicate(inout g, in limit, in growth.entry_rank, true)?))
         },
@@ -1989,7 +2035,7 @@ fn region_call(
     inout safety: ChunkSeq[Goal],
     inst: InstRow,
     enabled: u64,
-    loop_scope: Option[u64]
+    loop_scope: Option[u64],
 ) -> Option[bool] {
     if state.width != REGION_WORD_WIDTH || state.result_width != state.width || state.signed {
         return Option::None;
@@ -2046,7 +2092,7 @@ fn region_call(
                 fits,
                 source_position(in state, widen_u64(inst.s0)),
                 source_position(in state, widen_u64(inst.s1)),
-                if state.inductive { UNKNOWN } else { REFUTED }
+                if state.inductive { UNKNOWN } else { REFUTED },
             ) {
                 return Option::None;
             }
@@ -2099,7 +2145,7 @@ fn region_call(
                 previous: scope.checkpoint,
                 saved_bytes: scope.used,
                 saved_post_growth_bytes: scope.post_growth_bytes,
-                first_after_checkpoint: scope.next_box
+                first_after_checkpoint: scope.next_box,
             });
             scope.checkpoint = state.checkpoints.len();
             bits.push(scope.identity);
@@ -2127,7 +2173,7 @@ fn region_call(
                     state.revoked.push(Revoked {
                         identity: scope.identity,
                         first: saved.first_after_checkpoint,
-                        after: scope.next_box
+                        after: scope.next_box,
                     });
                 }
             }
@@ -2274,7 +2320,7 @@ fn diamond_join(in l: L, f: FnRow, entry: u64, yes: u64, no: u64) -> Option[(u64
 struct ArmEnd {
     result: ChunkSeq[u64],
     roots: ChunkSeq[u64],
-    slots: ChunkSeq[ChunkSeq[u64]]
+    slots: ChunkSeq[ChunkSeq[u64]],
 }
 
 fn diamond_end(
@@ -2287,7 +2333,7 @@ fn diamond_end(
     guard: u64,
     loop_scope: Option[u64],
     join: u64,
-    parameter: u64
+    parameter: u64,
 ) -> Option[ArmEnd] {
     let registers = state.keys.len();
     let locals = state.roots.len();
@@ -2301,7 +2347,7 @@ fn diamond_end(
         arm,
         guard,
         loop_scope,
-        Option::Some(join)
+        Option::Some(join),
     )
         != Option::Some(true)
     {
@@ -2346,7 +2392,7 @@ pub fn checked_word_selection(
     inout g: Builder,
     condition: u64,
     in yes: ChunkSeq[u64],
-    in no: ChunkSeq[u64]
+    in no: ChunkSeq[u64],
 ) -> Option[ChunkSeq[u64]] {
     // Unit arms carry no bits through their join parameter.
     if yes.is_empty() && no.is_empty() {
@@ -2364,7 +2410,7 @@ fn checked_selection(
     condition: u64,
     width: u64,
     in yes: ChunkSeq[u64],
-    in no: ChunkSeq[u64]
+    in no: ChunkSeq[u64],
 ) -> Option[ChunkSeq[u64]] {
     if yes.len() != (width +% 1) || no.len() != yes.len() {
         return checked_word_selection(inout g, condition, in yes, in no);
@@ -2402,7 +2448,7 @@ fn merge_diamond(
     condition: u64,
     parameter: u64,
     in yes: ArmEnd,
-    in no: ArmEnd
+    in no: ArmEnd,
 ) -> Option[bool] {
     for i in 0..(yes.roots.len() +% no.roots.len()) {
         let root = if i < yes.roots.len() {
@@ -2436,7 +2482,7 @@ fn path(
     id: u64,
     input_path: u64,
     enclosing_loop: Option[u64],
-    stop: Option[u64]
+    stop: Option[u64],
 ) -> Option[bool] {
     let mut enabled = input_path;
     let mut loop_scope = enclosing_loop;
@@ -2457,13 +2503,13 @@ fn path(
             enabled,
             bytes,
             Option::None,
-            false
+            false,
         )? {
             state
                 .region_bytes = carry_region_estimate(
                     inout state.region_loops,
                     inout state.region_terms,
-                    region
+                    region,
                 )?;
         }
     }
@@ -2516,7 +2562,7 @@ fn path(
                 in l,
                 inst,
                 in VERIFICATION_RECURSION_PERIODIC_STATE,
-                SCALAR_RECURSION_STATE_SAMPLES +% 1
+                SCALAR_RECURSION_STATE_SAMPLES +% 1,
             ) {
                 if prove_periodic_state(in l, inout state, inout g, inout safety, inst, enabled)
                     != Option::Some(true)
@@ -2572,7 +2618,7 @@ fn path(
                         inout g,
                         guard,
                         sink value,
-                        loop_scope
+                        loop_scope,
                     )?;
                 }
                 if !obligation(
@@ -2582,7 +2628,7 @@ fn path(
                     covered,
                     source_position(in state, widen_u64(inst.s0)),
                     source_position(in state, widen_u64(inst.s1)),
-                    UNKNOWN
+                    UNKNOWN,
                 ) {
                     return Option::None;
                 }
@@ -2594,7 +2640,7 @@ fn path(
                 inout safety,
                 inst,
                 enabled,
-                loop_scope
+                loop_scope,
             )
                 != Option::Some(true)
             {
@@ -2639,7 +2685,7 @@ fn path(
                 block,
                 header,
                 loop_scope,
-                enabled
+                enabled,
             ) {
                 Option::Some(step) => match step {
                     LoopStep::Backedge(at, exact) => {
@@ -2651,7 +2697,7 @@ fn path(
                             enabled,
                             bytes,
                             Option::Some(exact),
-                            false
+                            false,
                         )?;
                         return Option::Some(true);
                     },
@@ -2704,7 +2750,7 @@ fn path(
             let mut option = match ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(at)
+                l.program.op(at),
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -2789,7 +2835,7 @@ fn path(
             let value = match ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(source)
+                l.program.op(source),
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -2822,7 +2868,7 @@ fn path(
             let value = match ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(at)
+                l.program.op(at),
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -2892,7 +2938,7 @@ fn path(
             bits = match ssa(
                 in state.roots.as_slice(),
                 in state.slots.as_slice(),
-                l.program.op(at)
+                l.program.op(at),
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -2957,7 +3003,7 @@ fn path(
                 get,
                 in state.read_values,
                 in state.read_roots,
-                in state.chunk_roots
+                in state.chunk_roots,
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -2976,7 +3022,7 @@ fn path(
                 let index = match ssa(
                     in state.keys.as_slice(),
                     in state.words.as_slice(),
-                    l.program.op(position)
+                    l.program.op(position),
                 ) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -2992,7 +3038,7 @@ fn path(
                     bound,
                     source_position(in state, widen_u64(inst.s0)),
                     source_position(in state, widen_u64(inst.s1)),
-                    REFUTED
+                    REFUTED,
                 ) {
                     return Option::None;
                 }
@@ -3010,7 +3056,7 @@ fn path(
                     inout memory,
                     inout g,
                     parameter,
-                    in index
+                    in index,
                 ) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -3097,7 +3143,7 @@ fn path(
             let input = ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(first)
+                l.program.op(first),
             )?;
             if ty.kind != TyKind::Named
                 || ty.name != l.ctx.world.k.bool_
@@ -3124,7 +3170,7 @@ fn path(
                 bits = ssa(
                     in state.keys.as_slice(),
                     in state.words.as_slice(),
-                    l.program.op(first)
+                    l.program.op(first),
                 )?;
                 if bits.len() != DOUBLE_BITS {
                     return Option::None;
@@ -3153,7 +3199,7 @@ fn path(
             let operand = ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(first)
+                l.program.op(first),
             )?;
             bits = cast_signed(sink operand, output)?;
             state.keys.push(widen_u64(inst.dest));
@@ -3169,7 +3215,7 @@ fn path(
             let operand = ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(first)
+                l.program.op(first),
             )?;
             let output = typed_width(in l, widen_u64(inst.ty));
             let operator = if output == DOUBLE_BITS {
@@ -3203,7 +3249,7 @@ fn path(
             let a = match ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(first)
+                l.program.op(first),
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -3211,7 +3257,7 @@ fn path(
             let b = match ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(second)
+                l.program.op(second),
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -3378,7 +3424,7 @@ fn path(
                         in a.as_slice(),
                         in b,
                         state.signed,
-                        state.falsity
+                        state.falsity,
                     )
                 } else if state.signed {
                     signed_overflow(
@@ -3386,7 +3432,7 @@ fn path(
                         in a.as_slice(),
                         in b.as_slice(),
                         in bits.as_slice(),
-                        subtracting
+                        subtracting,
                     )
                 } else if subtracting {
                     predicate(inout g, in a, in b, true)
@@ -3408,7 +3454,7 @@ fn path(
                     unconditional_wire: opposite(overflow),
                     activation: enabled,
                     start: source_position(in state, widen_u64(inst.s0)),
-                    end: source_position(in state, widen_u64(inst.s1))
+                    end: source_position(in state, widen_u64(inst.s1)),
                 });
             }
         } else {
@@ -3454,7 +3500,7 @@ fn path(
             let bits = match ssa(
                 in state.keys.as_slice(),
                 in state.words.as_slice(),
-                l.program.op(arg)
+                l.program.op(arg),
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -3489,14 +3535,14 @@ fn path(
             target,
             enabled,
             loop_scope,
-            stop
+            stop,
         );
     }
     let (yes, no) = branch_targets(in l, block)?;
     let condition = match ssa(
         in state.keys.as_slice(),
         in state.words.as_slice(),
-        l.program.op(block.ta)
+        l.program.op(block.ta),
     ) {
         Option::Some(v) => if v.len() == 1 {
             v.try_get(0).unwrap_or(0)
@@ -3516,7 +3562,7 @@ fn path(
             target,
             enabled,
             loop_scope,
-            stop
+            stop,
         );
     }
     let yes_path = match conjunction(inout g, enabled, condition) {
@@ -3532,7 +3578,7 @@ fn path(
                             inout g,
                             in frame.initial_rank,
                             frame.rank_negative,
-                            state.falsity
+                            state.falsity,
                         )?;
                         growth.exact = condition == positive;
                     },
@@ -3545,7 +3591,7 @@ fn path(
                                 inout g,
                                 in frame.initial_rank,
                                 frame.rank_negative,
-                                state.falsity
+                                state.falsity,
                             )?;
                             charge.exact = condition == positive;
                         },
@@ -3561,7 +3607,7 @@ fn path(
                             opposite(frame.rank_negative),
                             spec.rank_start,
                             spec.rank_end,
-                            DECREASES_REFUTED
+                            DECREASES_REFUTED,
                         )
                     {
                         return Option::None;
@@ -3598,7 +3644,7 @@ fn path(
                 yes_path,
                 loop_scope,
                 join,
-                parameter
+                parameter,
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -3613,7 +3659,7 @@ fn path(
                 no_path,
                 loop_scope,
                 join,
-                parameter
+                parameter,
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -3633,7 +3679,7 @@ fn path(
                 join,
                 enabled,
                 loop_scope,
-                stop
+                stop,
             );
         }
     }
@@ -3677,7 +3723,7 @@ fn comparison_wire(
     inout g: Builder,
     in a: ChunkSeq[u64],
     in b: ChunkSeq[u64],
-    signed: bool
+    signed: bool,
 ) -> Option[u64] {
     let lt = l.ctx.names.spells(sym, in LESS.as_bytes());
     let ge = l.ctx.names.spells(sym, in AT_LEAST.as_bytes());
@@ -3705,7 +3751,7 @@ fn nonzero_divisor(
     in state: State,
     in bits: ChunkSeq[u64],
     enabled: u64,
-    inst: InstRow
+    inst: InstRow,
 ) -> bool {
     // A canonical true bit establishes a nonzero operand before SAT.
     for bit in bits {
@@ -3727,7 +3773,7 @@ fn nonzero_divisor(
         source_position(in state, widen_u64(inst.s0)),
         source_position(in state, widen_u64(inst.s1)),
         REFUTED,
-        true
+        true,
     )
 }
 
@@ -3738,7 +3784,7 @@ pub fn obligation(
     wire: u64,
     start: u64,
     end: u64,
-    failure: u64
+    failure: u64,
 ) -> bool {
     push_obligation(inout g, inout goals, on_path, wire, start, end, failure, false)
 }
@@ -3751,7 +3797,7 @@ fn push_obligation(
     start: u64,
     end: u64,
     failure: u64,
-    division_fault: bool
+    division_fault: bool,
 ) -> bool {
     let bad = match conjunction(inout g, on_path, opposite(wire)) {
         Option::Some(v) => v,
@@ -3764,7 +3810,7 @@ fn push_obligation(
         unconditional_wire: wire,
         activation: on_path,
         start,
-        end
+        end,
     });
     true
 }

@@ -1,50 +1,127 @@
 // Translates `@vesper/ast::Ast` (from `@vesper/check-names-packages`) and
 // `CollectedProgram` into `@vesper/place-ir-lower::ast::Ast`.
 
-use @vesper/ast::lower::{HANDLER_EXPR_KIND, receiver_marker};
-use @vesper/check-lower-input::rewind::{record_region_spans};
-use @vesper/place-ir-lower::ast::{RegionSpan};
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
-    ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, FnNode, Lit as SurfLit, ParamNode,
-    PatNode, StmtNode, expr_at, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING,
-    LIT_WIDE_INT, MATCH_INOUT, PAT_RANGE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH,
-    EXPLICIT_PASS_BASE
+    ArgNode,
+    Ast as SurfAst,
+    ClauseNode,
+    EXPLICIT_PASS_BASE,
+    EffectNode,
+    ExprNode,
+    FnNode,
+    LIT_BYTE_STRING,
+    LIT_WIDE_INT,
+    Lit as SurfLit,
+    MATCH_INOUT,
+    PAT_RANGE,
+    PROJECTION_BRANCH_PATH,
+    PROJECTION_BRANCH_WORDS,
+    ParamNode,
+    PatNode,
+    StmtNode,
+    expr_at,
+    list_at,
+    list_len,
+    none as ast_none,
+    pat_at,
 };
+use @vesper/ast::lower::{HANDLER_EXPR_KIND, receiver_marker};
 use @vesper/check-data::names::{
-    Names, CHECKED_INDEX, CHECKED_INDEX_MUT, GENERATOR_EXHAUST_METHOD, HANDLER_HEAD,
-    HANDLER_SELECTION, OR_PATTERN, PATTERN_REST, STRUCT_BASE
+    CHECKED_INDEX,
+    CHECKED_INDEX_MUT,
+    GENERATOR_EXHAUST_METHOD,
+    HANDLER_HEAD,
+    HANDLER_SELECTION,
+    Names,
+    OR_PATTERN,
+    PATTERN_REST,
+    STRUCT_BASE,
 };
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
-    Bounds, Generic, SOURCE_OFFSET_BITS, World, bounds_new, constructor, profile_bits, read_mode,
-    scalable_profile, SVE_SLOT, RVV_SLOT, set_by_symbol, vector_lanes
+    Bounds,
+    Generic,
+    RVV_SLOT,
+    SOURCE_OFFSET_BITS,
+    SVE_SLOT,
+    World,
+    bounds_new,
+    constructor,
+    profile_bits,
+    read_mode,
+    scalable_profile,
+    set_by_symbol,
+    vector_lanes,
 };
-use @vesper/check-names-packages::{AssembledModule};
-use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/check-lower-input::rewind::record_region_spans;
+use @vesper/check-names-packages::AssembledModule;
 use @vesper/place-ir-lower::ast::{
-    call_arg_mode_word, call_arg_receiver_word, Ast as IrAst, Cl, Ef, Eop, Ex, FnR, FnSpan, Gn, Hd,
-    PathR, Pm, Pt, append_match_arm, OR_PATTERN_BUDGET, MATCH_OR_LIMIT, MATCH_ROW_WORDS,
-    MATCH_WRITABLE, call_arg_projected_word, hd_lit_tys, projected_path, PT_MUTABLE
+    Ast as IrAst,
+    Cl,
+    Ef,
+    Eop,
+    Ex,
+    FnR,
+    FnSpan,
+    Gn,
+    Hd,
+    MATCH_OR_LIMIT,
+    MATCH_ROW_WORDS,
+    MATCH_WRITABLE,
+    OR_PATTERN_BUDGET,
+    PT_MUTABLE,
+    PathR,
+    Pm,
+    Pt,
+    RegionSpan,
+    append_match_arm,
+    call_arg_mode_word,
+    call_arg_projected_word,
+    call_arg_receiver_word,
+    hd_lit_tys,
+    projected_path,
 };
-use @vesper/place-ir-lower::lower::{wrapping_op};
+use @vesper/place-ir-lower::lower::wrapping_op;
 use @vesper/place-ir-lower::ops::{INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, vector_method};
-use @vesper-std/arena::{idx_from_raw};
-use @vesper-std/intern::{symbol_from_id};
+use @vesper/place-ir::codes::{Lit, Pat};
 use self::collect::{
-    CollectedProgram, ParamInfo, alias_bound, lower_effects, lower_ty, translate_sym
+    CollectedProgram,
+    ParamInfo,
+    alias_bound,
+    lower_effects,
+    lower_ty,
+    translate_sym,
 };
 use self::float_math::{
-    FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, UNARY_FLOAT_ARGUMENTS, math_arity, math_op
+    FloatMath,
+    NEAREST_PREFIX,
+    SATURATING_PREFIX,
+    UNARY_FLOAT_ARGUMENTS,
+    math_arity,
+    math_op,
 };
-use self::rest_borrows::{borrowed_patterns};
 use self::memory_profile::{profile_heap, profile_heap_progress};
+use self::rest_borrows::borrowed_patterns;
 use self::traits::{
-    MonoPlan, ProjectionSite, Rename, TraitCallSite, TraitInfo, find_rename, find_site_rename,
-    inst_at, inst_vars, normalize_associated, projection_owner, split_last_colon, thunk_at
+    MonoPlan,
+    ProjectionSite,
+    Rename,
+    TraitCallSite,
+    TraitInfo,
+    find_rename,
+    find_site_rename,
+    inst_at,
+    inst_vars,
+    normalize_associated,
+    projection_owner,
+    split_last_colon,
+    thunk_at,
 };
 use self::type_aliases::{Aliases, alias_type_or_mark};
-use self::vector_operand::{VECTOR_SHAPE_ARGS, VECTOR_PREDICATED_ARGS};
+use self::vector_operand::{VECTOR_PREDICATED_ARGS, VECTOR_SHAPE_ARGS};
 
 const NONE64: u64 = 18446744073709551615;
 // The first high word outside the positive i128 range.
@@ -114,7 +191,7 @@ fn rest_conceals_linear(
     ty: u32,
     in bounds: Bounds,
     depth: u64,
-    inout remaining: u64
+    inout remaining: u64,
 ) -> bool {
     if remaining == 0 || depth == TYPE_DEPTH_LIMIT {
         return true;
@@ -134,7 +211,7 @@ fn rest_conceals_linear(
                 types.arg(ty, i),
                 in bounds,
                 next,
-                inout remaining
+                inout remaining,
             ) {
                 return true;
             }
@@ -159,7 +236,7 @@ fn rest_conceals_linear(
                 types.arg(ty, i),
                 in bounds,
                 next,
-                inout remaining
+                inout remaining,
             )
         {
             return true;
@@ -178,7 +255,7 @@ fn rest_conceals_linear(
                 field.ty,
                 in component,
                 next,
-                inout remaining
+                inout remaining,
             ) {
                 return true;
             }
@@ -260,7 +337,7 @@ fn expand_pattern_rests(inout lc: LowerCtx) {
                         field.ty,
                         in bounds,
                         0,
-                        inout remaining
+                        inout remaining,
                     )
                 {
                     valid = false;
@@ -366,7 +443,7 @@ fn profile_lanes(
         world.k
     }: LowerCtx,
     profile: u32,
-    elem: u32
+    elem: u32,
 ) -> u32 {
     if scalable_profile(in lc.names, profile)
         && lc.types.name(elem) == lc.world.k.u8_
@@ -470,7 +547,7 @@ fn profile_shape_type(
         world.k
     }: LowerCtx,
     ty: u32,
-    kind: u32
+    kind: u32,
 ) -> u32 {
     if lc.types.arity(ty) != VECTOR_SHAPE_ARGS || lc.types.arity(lc.types.arg(ty, 0)) != 0 {
         lc.traits.invalid_profile = true;
@@ -502,7 +579,7 @@ fn profile_call(
     callee: u64,
     start: u64,
     arity: u64,
-    operands: u64
+    operands: u64,
 ) -> (u64, u64) {
     let mut ce = lc.ir.ex(callee);
     if ce.kind != X_NAME {
@@ -618,7 +695,7 @@ fn inst_ty(inout lc: LowerCtx, ty: u32, mod_idx: u64, start: u32) -> u32 {
         inout lc.types,
         instantiated,
         in lc.alias_bound,
-        inout lc.alias_error
+        inout lc.alias_error,
     );
     let span = wrapping_shl_u64(mod_idx, 32) | w(start);
     let resolved = normalize_associated(
@@ -626,7 +703,7 @@ fn inst_ty(inout lc: LowerCtx, ty: u32, mod_idx: u64, start: u32) -> u32 {
         in lc.names,
         inout lc.types,
         instantiated,
-        ProjectionSite { span, conf: lc.projection_conf }
+        ProjectionSite { span, conf: lc.projection_conf },
     );
     profile_type(inout lc, resolved)
 }
@@ -646,7 +723,7 @@ fn field_receiver(
     inout lc.{caches, names, tmp}: LowerCtx,
     in ast: SurfAst,
     mod_idx: u64,
-    field: ExprNode
+    field: ExprNode,
 ) -> (u32, u64) {
     let receiver = expr_at(in ast, field.a);
     if receiver.kind == SURFACE_UNARY {
@@ -664,7 +741,7 @@ fn field_receiver(
             0
         } else {
             widen_u64(field.c)
-        }
+        },
     )
 }
 
@@ -812,7 +889,7 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
         a: widen_u64(cname),
         b: b0,
         c: widen_u64(p.c),
-        n
+        n,
     });
     idx
 }
@@ -960,7 +1037,7 @@ fn lower_struct_update(
     name: u32,
     s0: u64,
     s1: u64,
-    in pairs: ChunkSeq[u64]
+    in pairs: ChunkSeq[u64],
 ) -> Option[u64] {
     let owner = lc.world.lookup(name);
     if owner == NONE32 {
@@ -1023,7 +1100,7 @@ fn lower_struct_update(
             c: 0,
             n: 0,
             m: 0,
-            x: 0
+            x: 0,
         });
         result_fields.push(w(field));
         result_fields.push(value);
@@ -1038,7 +1115,7 @@ fn lower_struct_update(
         a: w(name),
         b: pat_fields,
         c: 1,
-        n: w(variant.fc)
+        n: w(variant.fc),
     });
     stmts.push(1);
     stmts.push(pattern);
@@ -1056,7 +1133,7 @@ fn lower_struct_update(
         c: 0,
         n: w(variant.fc),
         m: 0,
-        x: 0
+        x: 0,
     });
     let statements = push_xs(inout lc, in stmts.as_slice());
     let fields = push_xs(inout lc, in pairs.as_slice());
@@ -1070,7 +1147,7 @@ fn lower_struct_update(
         c: w(name) +% 1,
         n: explicit +% 1,
         m: base,
-        x: fields
+        x: fields,
     });
     Option::Some(block)
 }
@@ -1094,7 +1171,7 @@ fn lower_clause(
     in ast: SurfAst,
     mod_idx: u64,
     node: ClauseNode,
-    name: u32
+    name: u32,
 ) -> Cl {
     let pn = list_len(in ast, node.pats);
     let mut pats = ChunkSeq::new[u64]();
@@ -1109,7 +1186,7 @@ fn lower_clause(
 fn forwarding_clause(
     inout lc.{ir.exs, ir.pts, ir.pxs, ir.xs, names}: LowerCtx,
     span: u64,
-    stateful: bool
+    stateful: bool,
 ) -> Cl {
     let name = lc.names.intern(in "$handler_return".as_bytes());
     let end = span +% 1;
@@ -1142,7 +1219,7 @@ pub const HANDLER_GROUP_DUPLICATE_LABEL: u64 = 3;
 
 copy struct HandlerClause {
     owner: u64,
-    clause: Cl
+    clause: Cl,
 }
 
 fn effect_declares(in lc: LowerCtx, effect: u32, name: u32) -> bool {
@@ -1268,7 +1345,7 @@ fn lower_handler(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, e: ExprNode)
                 body,
                 ret,
                 in ops.as_slice(),
-                err
+                err,
             );
         }
     }
@@ -1283,7 +1360,7 @@ fn lower_handler_head(
     body: u64,
     return_clause: Cl,
     in ops: Slice[Cl],
-    fault: u64
+    fault: u64,
 ) -> u64 {
     let off = span_off(in lc, mod_idx);
     let s0 = off | w(e.start);
@@ -1309,7 +1386,7 @@ fn lower_handler_head(
                 inout lc.names,
                 inout lc.types,
                 inout cache,
-                inout lc.tmp
+                inout lc.tmp,
             ),
             Option::None => 0,
         };
@@ -1359,7 +1436,7 @@ fn lower_handler_head(
         outgoing: empty_row,
         lit_tys: hd_lit_tys(NONE32, NONE32),
         move_start: 0,
-        move_count: 0
+        move_count: 0,
     });
     let idx = lc.ir.exs.len();
     lc.ir.exs.push(Ex { kind: X_HANDLE, s0, s1, a: hidx, b: 0, c: fault, n: 0, m: 0, x: 0 });
@@ -1470,7 +1547,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         if n > 0
             && lc.names.spells(
                 n32(u64_at(in pairs, pairs.len() -% PATTERN_FIELD_WORDS)),
-                in STRUCT_BASE.as_bytes()
+                in STRUCT_BASE.as_bytes(),
             )
         {
             if let Option::Some(result) = lower_struct_update(inout lc, sname, s0, s1, in pairs) {
@@ -1514,7 +1591,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                                     inout lc.names,
                                     inout lc.types,
                                     inout cache,
-                                    inout lc.tmp
+                                    inout lc.tmp,
                                 ),
                                 Option::None => 0,
                             };
@@ -1568,7 +1645,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             c: 0,
             n,
             m: loan_count,
-            x: loan_start
+            x: loan_start,
         });
         return idx;
     }
@@ -1594,7 +1671,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                         inout lc.names,
                         inout lc.types,
                         inout cache,
-                        inout lc.tmp
+                        inout lc.tmp,
                     ),
                     Option::None => 0,
                 };
@@ -1619,7 +1696,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                             c: 0,
                             n: 0,
                             m: 0,
-                            x: 0
+                            x: 0,
                         });
                         return idx;
                     }
@@ -1642,7 +1719,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                                     c: rhs,
                                     n: 0,
                                     m: 0,
-                                    x: (callee +% 1) | wrapping_shl_u64(pass, SEQ_EQ_PASS_SHIFT)
+                                    x: (callee +% 1) | wrapping_shl_u64(pass, SEQ_EQ_PASS_SHIFT),
                                 });
                                 return idx;
                             }
@@ -1703,7 +1780,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             c: pass,
             n: 0,
             m: 0,
-            x: 0
+            x: 0,
         });
         return idx;
     }
@@ -1723,7 +1800,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                     c: rx.b,
                     n: 0,
                     m: 0,
-                    x: 0
+                    x: 0,
                 });
                 bidx
             } else {
@@ -1819,7 +1896,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             },
             n: arms.len() / MATCH_ROW_WORDS,
             m: 0,
-            x: 0
+            x: 0,
         });
         return idx;
     }
@@ -1848,7 +1925,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 lc.inst,
                 begin,
                 end,
-                TraitCallSite::StreamConvert
+                TraitCallSite::StreamConvert,
             ) {
                 if r.target == NONE32 {
                     dispatch = INVALID_STREAM_DISPATCH;
@@ -1861,7 +1938,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 lc.inst,
                 begin,
                 end,
-                TraitCallSite::StreamNext
+                TraitCallSite::StreamNext,
             ) {
                 if r.target == NONE32 {
                     dispatch = INVALID_STREAM_DISPATCH;
@@ -1880,7 +1957,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             c: body,
             n: convert,
             m: next,
-            x: dispatch
+            x: dispatch,
         });
         return idx;
     }
@@ -1918,7 +1995,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                     projection_passes: 0,
                     ty: ast_none(),
                     start: 0,
-                    end: 0
+                    end: 0,
                 },
             };
             let pname = if pm.name == ast_none() {
@@ -1936,7 +2013,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                         inout lc.names,
                         inout lc.types,
                         inout cache,
-                        inout lc.tmp
+                        inout lc.tmp,
                     ),
                     Option::None => 0,
                 }
@@ -1953,7 +2030,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 proj_count: 0,
                 ty: pty,
                 s0: widen_u64(pm.start),
-                s1: widen_u64(pm.end)
+                s1: widen_u64(pm.end),
             });
         }
         let body = if e.e == ast_none() {
@@ -1974,7 +2051,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                     inout lc.names,
                     inout lc.types,
                     inout cache,
-                    inout lc.tmp
+                    inout lc.tmp,
                 );
                 (result, effects)
             },
@@ -1999,7 +2076,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             c: body,
             n: pn,
             m: 0,
-            x: signature
+            x: signature,
         });
         return idx;
     }
@@ -2033,7 +2110,7 @@ fn lower_thunk(
     pa: u64,
     pn: u64,
     thunk: u32,
-    off: u64
+    off: u64,
 ) -> u64 {
     let th = thunk_at(in lc.mono, widen_u64(thunk) -% 1);
     let mut next = pn;
@@ -2053,7 +2130,7 @@ fn lower_thunk(
             c: 0,
             n: 0,
             m: 0,
-            x: 0
+            x: 0,
         });
         next = next +% 1;
         args.push(call_arg_mode_word(pm.pass, true));
@@ -2069,7 +2146,7 @@ fn lower_thunk(
         c: 0,
         n: 0,
         m: 0,
-        x: 0
+        x: 0,
     });
     next = next +% 1;
     let b0 = if pn == 0 {
@@ -2087,7 +2164,7 @@ fn lower_thunk(
         c: 0,
         n: pn,
         m: 0,
-        x: 0
+        x: 0,
     });
     idx
 }
@@ -2099,7 +2176,7 @@ fn lower_renamed_call(
     e: ExprNode,
     r: Rename,
     s0: u64,
-    s1: u64
+    s1: u64,
 ) -> u64 {
     let ce = match ast.exprs.get(idx_from_raw[ExprNode](e.a)) {
         Option::Some(v) => v,
@@ -2125,7 +2202,7 @@ fn lower_renamed_call(
         c: 0,
         n: 0,
         m: 0,
-        x: 0
+        x: 0,
     });
     let m = if r.inst { 0 } else { list_len(in ast, e.b) };
     let c0 = if m == 0 {
@@ -2140,7 +2217,7 @@ fn lower_renamed_call(
                     inout lc.names,
                     inout lc.types,
                     inout cache,
-                    inout lc.tmp
+                    inout lc.tmp,
                 ),
                 Option::None => 0,
             };
@@ -2199,7 +2276,7 @@ fn last_colon_seg(inout names: Names, sym: u32) -> u32 {
 
 pub fn build_ir_ast(
     sink prog: CollectedProgram,
-    in mods: ChunkSeq[AssembledModule]
+    in mods: ChunkSeq[AssembledModule],
 ) -> (IrAst, Names, Types, World) eff [Ffi[StdFs]] {
     build_ir_ast_for_entry(sink prog, in mods, in "")
 }
@@ -2207,13 +2284,13 @@ pub fn build_ir_ast(
 pub fn build_ir_ast_for_entry(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
-    in entry_name: Str
+    in entry_name: Str,
 ) -> (IrAst, Names, Types, World) eff [Ffi[StdFs]] {
     let (ir, names, types, world, _tr, _alias_error) = build_ir_ast_traits(
         sink prog,
         in mods,
         in entry_name,
-        false
+        false,
     );
     (ir, names, types, world)
 }
@@ -2223,7 +2300,7 @@ fn lower_projected_paths(
     inout lc.{caches, ir.paths, ir.projs, ir.psyms, names, tmp}: LowerCtx,
     in surf: SurfAst,
     mod_idx: u64,
-    pm: ParamNode
+    pm: ParamNode,
 ) -> (u64, u64) {
     let first = lc.ir.projs.len();
     let count = list_len(in surf, pm.projections);
@@ -2244,7 +2321,7 @@ fn add_projection(
     in surf: SurfAst,
     mod_idx: u64,
     leaf: u32,
-    mode: u8
+    mode: u8,
 ) {
     let start = lc.ir.psyms.len();
     let length = list_len(in surf, leaf);
@@ -2261,7 +2338,7 @@ fn lower_argument_mode(
     inout lc.{caches, ir.paths, ir.projs, ir.psyms, ir.xs, names, tmp}: LowerCtx,
     in surf: SurfAst,
     mod_idx: u64,
-    arg: ArgNode
+    arg: ArgNode,
 ) -> u64 {
     if arg.projections == 0 {
         return call_arg_mode_word(arg.pass, arg.explicit);
@@ -2287,14 +2364,14 @@ pub fn build_ir_ast_traits(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
     in entry_name: Str,
-    profile: bool
+    profile: bool,
 ) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
     lower_ir_ast_traits(sink prog, in mods.as_slice(), in entry_name, profile, false)
 }
 
 pub fn build_lint_ir_ast(
     sink prog: CollectedProgram,
-    in mods: ChunkSeq[AssembledModule]
+    in mods: ChunkSeq[AssembledModule],
 ) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
     lower_ir_ast_traits(sink prog, in mods.as_slice(), in "", false, true)
 }
@@ -2304,7 +2381,7 @@ fn lower_ir_ast_traits(
     in mods: Slice[AssembledModule],
     in entry_name: Str,
     profile: bool,
-    symbolic_lanes: bool
+    symbolic_lanes: bool,
 ) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
     let CollectedProgram {
         names: prog_names,
@@ -2336,7 +2413,7 @@ fn lower_ir_ast_traits(
                 record_region_spans(
                     in m.ast,
                     wrapping_shl_u64(i, SOURCE_OFFSET_BITS),
-                    inout region_spans
+                    inout region_spans,
                 );
             }
         }
@@ -2363,7 +2440,7 @@ fn lower_ir_ast_traits(
         eff_by_name: ChunkSeq::new[u32](),
         cls: ChunkSeq::new[Cl](),
         hds: ChunkSeq::new[Hd](),
-        pool_count: 0
+        pool_count: 0,
     };
     let plain = prog_tr.active && !prog_mono.active;
     let mut lc = LowerCtx {
@@ -2386,7 +2463,7 @@ fn lower_ir_ast_traits(
         isa_param: NONE32,
         inst_off: 0,
         symbolic_lanes,
-        plain_methods: plain
+        plain_methods: plain,
     };
     let mut constant_names = ChunkSeq::new[u32]();
     for ci in 0..prog_constants.len() {
@@ -2426,7 +2503,7 @@ fn lower_ir_ast_traits(
                             proj_count: 0,
                             ty: pm.ty,
                             s0: 0,
-                            s1: 0
+                            s1: 0,
                         });
                     },
                     Option::None => {},
@@ -2436,7 +2513,7 @@ fn lower_ir_ast_traits(
                 name: op.name,
                 param_start: pa,
                 param_count: widen_u64(op.pn),
-                result: op.result
+                result: op.result,
             });
         }
         let eidx = lc.ir.effs.len();
@@ -2446,7 +2523,7 @@ fn lower_ir_ast_traits(
             generic_start: ga,
             generic_count: widen_u64(ed.gn),
             op_start: oa,
-            op_count: widen_u64(ed.on)
+            op_count: widen_u64(ed.on),
         });
         set_by_symbol(inout lc.ir.eff_by_name, ed.name, n32(eidx +% 1));
     }
@@ -2500,7 +2577,7 @@ fn lower_ir_ast_traits(
                                     inout lc,
                                     in m.ast,
                                     w(f.mod_idx),
-                                    surface
+                                    surface,
                                 ),
                                 Option::None => (0, 0),
                             },
@@ -2515,7 +2592,7 @@ fn lower_ir_ast_traits(
                         proj_count: count,
                         ty,
                         s0: widen_u64(pm.start),
-                        s1: widen_u64(pm.end)
+                        s1: widen_u64(pm.end),
                     });
                 },
                 Option::None => {},
@@ -2535,7 +2612,7 @@ fn lower_ir_ast_traits(
         let body_id = if f.thunk != 0 {
             let off = wrapping_shl_u64(
                 (mods.len() +% lc.mono.insts.len()) +% widen_u64(f.thunk),
-                32
+                32,
             );
             lower_thunk(inout lc, pa, widen_u64(f.pn), f.thunk, off)
         } else if !has_b {
@@ -2587,7 +2664,7 @@ fn lower_ir_ast_traits(
             cap_count,
             owner: f.name,
             ext_start: 0,
-            ext_count: 0
+            ext_count: 0,
         });
         set_by_symbol(inout lc.ir.fn_by_key, f.name, n32(fidx +% 1));
     }
@@ -2636,7 +2713,7 @@ fn lower_ir_ast_traits(
             cap_count: 0,
             owner: c.name,
             ext_start: 0,
-            ext_count: 0
+            ext_count: 0,
         });
         set_by_symbol(inout lc.ir.fn_by_key, c.name, n32(fidx +% 1));
     }

@@ -4,51 +4,98 @@
 //! A frame owner may mutate its buffer. A certified append call borrows
 //! that buffer for a counted number of writes. Other loans are read-only.
 use @vesper/check-data::types::{TyPass};
-use @vesper/check-data::world::{region_sequence_layout};
-use self::memory::{product_cells, load_product};
 use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::world::region_sequence_layout;
 use @vesper/native-backend::scalar::{
-    ADD, BITS_TO_FLOAT, COMPARE, COMPARE_IMMEDIATE, CONSTANT, HEADER_WORDS, LOAD, MUL, NOT_EQUAL,
-    NO_VALUE, RECORD_WORDS, SELECT, STACK_ADDRESS, STORE_QWORD, STORE_BYTE, STORE_WORD, STORE_DWORD,
-    SUB, UNSIGNED_GREATER_EQUAL, UNSIGNED_LESS
+    ADD,
+    BITS_TO_FLOAT,
+    COMPARE,
+    COMPARE_IMMEDIATE,
+    CONSTANT,
+    HEADER_WORDS,
+    LOAD,
+    MUL,
+    NOT_EQUAL,
+    NO_VALUE,
+    RECORD_WORDS,
+    SELECT,
+    STACK_ADDRESS,
+    STORE_BYTE,
+    STORE_DWORD,
+    STORE_QWORD,
+    STORE_WORD,
+    SUB,
+    UNSIGNED_GREATER_EQUAL,
+    UNSIGNED_LESS,
 };
-use @vesper/native-backend::x86_64::{BYTE_BITS, WORD_BITS, DWORD_BITS, QWORD_BITS};
+use @vesper/native-backend::x86_64::{BYTE_BITS, DWORD_BITS, QWORD_BITS, WORD_BITS};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
-use @vesper/place-ir::vector::{slice_op};
-use @vesper/place-ir-lower::ast::{FnR};
-use @vesper/place-ir-lower::lower::{L};
-use @vesper/place-ir-lower::ops::{SEQ_FINISH_LABEL};
+use @vesper/place-ir-lower::ast::FnR;
+use @vesper/place-ir-lower::lower::L;
+use @vesper/place-ir-lower::ops::SEQ_FINISH_LABEL;
+use @vesper/place-ir::vector::slice_op;
 use self::abi::{
-    ScalarKind, is_private_sequence, is_stack_sequence, product_adt, scalar_kind, abi_width,
-    is_float, is_wide, is_aggregate, enum_field_cells, WIDE_CELLS, ENUM_TAG_CELLS
+    ENUM_TAG_CELLS,
+    ScalarKind,
+    WIDE_CELLS,
+    abi_width,
+    enum_field_cells,
+    is_aggregate,
+    is_float,
+    is_private_sequence,
+    is_stack_sequence,
+    is_wide,
+    product_adt,
+    scalar_kind,
 };
-use self::region_collections::{grow_sequence, guard, SEQ_LENGTH, SEQ_DATA};
-use self::call_abi::{CallArguments};
 use self::borrowed_bytes::{SLICE_BASE, SLICE_START};
-use self::closure::{ALIAS_WORDS};
-use self::integer_bounds::{LITERAL_LOW, LITERAL_HIGH};
+use self::call_abi::CallArguments;
 use self::call_graph::{
-    CallGraph, ARGUMENT_ROOT, ARGUMENT_VALUE, ARGUMENT_WORDS, CALL_ARGUMENTS, CALL_COUNT,
-    HANDLE_ALIASES, HANDLE_FIRST_ALIAS, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS,
-    argument_root, call_argument, call_arity, NativeImport
+    ARGUMENT_ROOT,
+    ARGUMENT_VALUE,
+    ARGUMENT_WORDS,
+    CALL_ARGUMENTS,
+    CALL_COUNT,
+    CallGraph,
+    HANDLE_ALIASES,
+    HANDLE_FIRST_ALIAS,
+    NativeImport,
+    PLAIN_READ_WORDS,
+    READ_PATH,
+    READ_PROJECTIONS,
+    argument_root,
+    call_argument,
+    call_arity,
 };
-use self::text_range::{is_text_range};
-use self::patterns::{LITERAL_WORDS};
+use self::closure::ALIAS_WORDS;
+use self::integer_bounds::{LITERAL_HIGH, LITERAL_LOW};
+use self::memory::{load_product, product_cells};
+use self::native::{
+    ARGUMENT_PATH,
+    BIND_NAME,
+    BIND_PATTERN,
+    Function,
+    HANDLE_STATE_VALUE,
+    HOME_SLOT,
+    READ_PASS,
+    conditional_failure,
+    declared_value_type,
+    plan_value,
+};
+use self::patterns::LITERAL_WORDS;
+use self::region_collections::{SEQ_DATA, SEQ_LENGTH, grow_sequence, guard};
+use self::sequence_acyclic_builder::ephemeral_owner;
 use self::sequence_append::{append_call_budget, append_kernel};
 use self::sequence_builder::{Builder, binding, builder, builder_capacity};
-use self::sequence_acyclic_builder::{ephemeral_owner};
 use self::sequence_cfg::{SequenceCfg, reaches, sequence_cfg};
 use self::sequence_drain::{SequenceDrain, drain_transfer, sequence_drain};
 use self::sequence_element::{ElementLayout, element_layout};
-use self::sequence_option::{sequence_option, word_row_tags};
-use self::sequence_nested::{NestedRow, nested_row};
-use self::sequence_slice::{VIEW_STORAGE_BYTES, view_call};
-use self::sequence_wide::{wide_access};
 use self::sequence_loans::{CertifiedRange, KnownLength, mutable_slice_loan, proven_range, range_at};
-use self::native::{
-    ARGUMENT_PATH, BIND_NAME, BIND_PATTERN, Function, HANDLE_STATE_VALUE, HOME_SLOT, READ_PASS,
-    conditional_failure, plan_value, declared_value_type
-};
+use self::sequence_nested::{NestedRow, nested_row};
+use self::sequence_option::{sequence_option, word_row_tags};
+use self::sequence_slice::{VIEW_STORAGE_BYTES, view_call};
+use self::sequence_wide::wide_access;
+use self::text_range::is_text_range;
 
 const WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
 pub const LENGTH_OFFSET: u64 = 0;
@@ -353,7 +400,7 @@ pub fn plan_sequence_frame(
     f: FnR,
     row: FnRow,
     builder_symbol: bool,
-    hosted_constructor: Option[u32]
+    hosted_constructor: Option[u32],
 ) -> Option[SequenceFrame] {
     let output = if builder_symbol {
         builder(in low, f, row)
@@ -431,7 +478,7 @@ pub fn plan_sequence_frame(
         mutable_slices,
         try_scratch: Option::None,
         byte_loan,
-        nested: ChunkSeq::new[NestedRow]()
+        nested: ChunkSeq::new[NestedRow](),
     };
     if output.is_some() {
         frame.bytes = WORD_BYTES;
@@ -483,7 +530,7 @@ pub fn plan_sequence_frame(
                     owner,
                     offset: frame.bytes,
                     finish: Option::None,
-                    element
+                    element,
                 });
                 frame.bytes = add(frame.bytes, size);
                 frame.builder_calls.push(inst.dest);
@@ -519,7 +566,7 @@ pub fn plan_sequence_frame(
                         in low,
                         row,
                         f.param_count,
-                        arg.value
+                        arg.value,
                     ) {
                         if low.ctx.types.name(ty) == low.ctx.world.k.region_seq {
                             if !frame_fits(frame.bytes, VIEW_STORAGE_BYTES) {
@@ -529,7 +576,7 @@ pub fn plan_sequence_frame(
                                 dest: inst.dest,
                                 offset: frame.bytes,
                                 region: true,
-                                range: Option::None
+                                range: Option::None,
                             });
                             frame.bytes = add(frame.bytes, VIEW_STORAGE_BYTES);
                             continue;
@@ -574,7 +621,7 @@ pub fn plan_sequence_frame(
                 row,
                 i,
                 in frame.nested,
-                inout checked_ranges
+                inout checked_ranges,
             ) {
                 Option::Some(allocation) => allocation,
                 Option::None => return Option::None,
@@ -587,7 +634,7 @@ pub fn plan_sequence_frame(
                 owner: allocation.owner,
                 offset: frame.bytes,
                 finish: allocation.finish,
-                element: allocation.element
+                element: allocation.element,
             });
             frame.bytes = add(frame.bytes, allocation.layout.bytes);
         }
@@ -674,7 +721,7 @@ pub fn sequence_argument(in low: L, inst: InstRow, index: u64) -> Option[Sequenc
         pass: wrapping_u8(pass),
         value: low.program.op(value),
         root: low.program.op(root),
-        path: low.program.op(path)
+        path: low.program.op(path),
     })
 }
 
@@ -791,7 +838,7 @@ fn owner_operand(
     inst: InstRow,
     offset: u64,
     owner: u32,
-    in values: ChunkSeq[u64]
+    in values: ChunkSeq[u64],
 ) -> bool {
     // The state operand of a stateless handler is padding, even when its
     // zero coincides with the constructor's value ID.
@@ -1000,7 +1047,7 @@ fn plan_built_owner(in low: L, row: FnRow, origin: u64, at: u64, call: InstRow) 
         linear: element.linear,
         finish: Option::None,
         exact: ChunkSeq::new[KnownLength](),
-        moved: false
+        moved: false,
     };
     state.values.push(w(call.dest));
     for b in 0..row.bc {
@@ -1119,7 +1166,7 @@ fn byte_writer_loan(
     row: FnRow,
     owner: u32,
     ty: u32,
-    inout values: ChunkSeq[u64]
+    inout values: ChunkSeq[u64],
 ) -> bool {
     values.clear();
     for b in row.b0..add(row.b0, row.bc) {
@@ -1175,7 +1222,7 @@ fn built_view(
     block: u64,
     at: u64,
     inst: InstRow,
-    in frame: SequenceFrame
+    in frame: SequenceFrame,
 ) -> bool {
     let receiver = match sequence_argument(in low, inst, 0) {
         Option::Some(arg) => arg,
@@ -1311,7 +1358,7 @@ fn owner_step(
     minimum: u64,
     in nested: Slice[NestedRow],
     inout state: OwnerState,
-    inout ranges: ChunkSeq[CertifiedRange]
+    inout ranges: ChunkSeq[CertifiedRange],
 ) -> Option[u64] {
     if !state.mentions(in low, inst) {
         if state.linear && state.finish.is_none() && !keeps_linear_owner(in low, inst) {
@@ -1505,7 +1552,7 @@ pub fn plan_stack_sequence(
     row: FnRow,
     constructor_at: u64,
     in nested: ChunkSeq[NestedRow],
-    inout ranges: ChunkSeq[CertifiedRange]
+    inout ranges: ChunkSeq[CertifiedRange],
 ) -> Option[StackSequence] {
     let cfg: SequenceCfg = match sequence_cfg(in low, row) {
         Option::Some(cfg) => cfg,
@@ -1565,7 +1612,7 @@ pub fn plan_stack_sequence(
         linear: element.linear,
         finish: Option::None,
         exact: ChunkSeq::new[KnownLength](),
-        moved: false
+        moved: false,
     };
     state.values.push(w(ctor.dest));
     for i in 0..cfg.order.len() {
@@ -1623,7 +1670,7 @@ pub fn plan_stack_sequence(
                 minimum,
                 in nested.as_slice(),
                 inout state,
-                inout ranges
+                inout ranges,
             ) {
                 Option::Some(next) => next,
                 Option::None => return Option::None,
@@ -1712,7 +1759,7 @@ fn store_wide_region_element(
     block: u64,
     address: u64,
     present: u64,
-    inout m: Function
+    inout m: Function,
 ) -> bool {
     let arg = match sequence_argument(in low, inst, argument) {
         Option::Some(arg) => arg,
@@ -1746,7 +1793,7 @@ fn extend_region_sequence(
     stride: u64,
     alignment: u64,
     inout m: Function,
-    inout graph.{imports, pending}: CallGraph
+    inout graph.{imports, pending}: CallGraph,
 ) -> bool {
     if view == NO_VALUE {
         return false;
@@ -1794,7 +1841,7 @@ pub fn lower_region_sequence(
     block: u64,
     ty: u32,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph: CallGraph,
 ) -> bool {
     let buffer = region_operand(in low, inst, 0, block, inout m);
     if buffer == NO_VALUE {
@@ -1821,7 +1868,7 @@ pub fn lower_region_sequence(
         in low.ctx.names,
         low.ctx.world.k,
         elem,
-        cells *% WORD_BYTES
+        cells *% WORD_BYTES,
     );
     let dest = add(m.arguments, w(inst.dest));
     let label = low.program.pool_row(low.program.op(inst.a)).label;
@@ -1840,7 +1887,7 @@ pub fn lower_region_sequence(
             exact || fallible,
             fallible,
             inout m,
-            inout graph
+            inout graph,
         );
         return ok != NO_VALUE && (!fallible || m.define(dest, block, ok));
     }
@@ -2042,7 +2089,7 @@ pub fn lower_region_sequence(
                 block,
                 safe,
                 present,
-                inout m
+                inout m,
             ) {
                 return false;
             }
@@ -2150,7 +2197,7 @@ pub fn get_after_index_check(
     inout words: ChunkSeq[u64],
     arguments: u64,
     buffer: u64,
-    index: u64
+    index: u64,
 ) -> u64 {
     let base = element_base(inout words, arguments, buffer, index);
     append(inout words, arguments, LOAD, base, DATA_OFFSET, QWORD_BITS)
@@ -2161,7 +2208,7 @@ pub fn push_with_planned_capacity(
     inout words: ChunkSeq[u64],
     arguments: u64,
     buffer: u64,
-    value: u64
+    value: u64,
 ) {
     let len = length(inout words, arguments, buffer);
     let base = element_base(inout words, arguments, buffer, len);
@@ -2177,7 +2224,7 @@ impl Function {
         in low: L,
         inst: InstRow,
         block: u64,
-        inout graph.{imports, pending}: CallGraph
+        inout graph.{imports, pending}: CallGraph,
     ) -> bool {
         if is_text_range(in low, inst) {
             return self.lower_text_range(in low, inst, block, inout graph);
@@ -2239,7 +2286,7 @@ impl Function {
                             STACK_ADDRESS,
                             HOME_SLOT,
                             add(self.sequence_home, slot.offset),
-                            0
+                            0,
                         );
                         initialize(inout self.words, arguments, buffer);
                         return buffer;
@@ -2419,7 +2466,7 @@ impl Function {
             start,
             len,
             DATA_OFFSET,
-            add(self.sequence_home, slot.offset)
+            add(self.sequence_home, slot.offset),
         )
     }
 
@@ -2469,7 +2516,7 @@ impl Function {
         inst: InstRow,
         block: u64,
         op: u8,
-        buffer: u64
+        buffer: u64,
     ) -> u64 {
         let arguments = self.gp_arguments;
         let len = length(inout self.words, arguments, buffer);
@@ -2513,7 +2560,7 @@ impl Function {
         inst: InstRow,
         block: u64,
         op: u8,
-        buffer: u64
+        buffer: u64,
     ) -> u64 {
         if op == SequenceOp::Clear {
             return self.reset_length(buffer);

@@ -6,49 +6,105 @@
 // release bump by @vesper/semver-core, and the receipt is written the way
 // serde_json writes a `json!` value: object keys sorted, two-space indent.
 use @vesper-std/env::{os, os_windows};
-use @vesper/audit-core::{
-    OUTCOME_CLEAN, OUTCOME_FINDINGS, audit_catalog, audit_policy, audit_run, audit_snapshot
-};
-use @vesper/loom-calculus::lock_publish::{
-    PUBLISH_BAD_LOCKFILE, PUBLISH_ERROR, PUBLISH_INVALID, PUBLISH_OK, PUBLISH_ROOT_MISMATCH,
-    publish_solution
-};
-use @vesper/loom-calculus::seed_json::{SEED_NONE};
-use @vesper/manifest-core::json_text::{
-    NONE, compact, decode_string, elements, member_start, render, string_end
-};
-use @vesper/manifest-core::parse_manifest;
-use @vesper/semver::{compare, release};
-use @vesper/semver-core::{
-    ISSUE_WORDS, REL_NEW_LEN, REL_NEW_OFF, REL_OLD_LEN, REL_OLD_OFF, json_release, new_enc,
-    put_range, read_interface, release_issue_count, version_error, word_at, finish, text_report
-};
-use @vesper/loom-calculus::seed_json::{SeedDoc};
-use @vesper/tool-compiler::locate;
-use @vesper/tool-facts::{
-    as_bool, as_text, as_u64, element_count, facts, first_element, is_array, limits, member, node
-};
-use @vesper/loom-calculus::seed_json::{seed_parse};
 use @vesper-std/fs::{
-    IoError, close_reader, error_text, is_executable_path, open_reader, read_chunk
+    IoError,
+    close_reader,
+    error_text,
+    is_executable_path,
+    open_reader,
+    read_chunk,
 };
 use @vesper-std/hash::blake3::{blake3_derive_key, blake3_new_derive_key, digest_bytes};
 use @vesper-std/process::{ProcCommand, arg_bytes, command_path, output, success, unix_seconds};
-use @vesper/cas-store::report::{error_text_of, name_reason, push_debug, push_id};
-use @vesper/cas-store::{is_ok, store_open, store_put_blob};
-use @vesper/cas-store::tree::{tree_encode_into};
-use @vesper/tool-kit::json_out::{json_out};
-use @vesper/loom-admission::trust_json::{parse_bundle, parse_identity, parse_policy};
-use @vesper/loom-admission::{write_verification_sorted};
-use @vesper/loom-cas-codec::name::{name_code};
-use @vesper/loom-cas-codec::id::{parse_id};
-use @vesper/loom-cas-codec::{IdErr};
-use @vesper/loom-trust::{verify};
-use @vesper/tool-kit::{
-    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, atomic_write,
-    hex_digit, json_bool, json_string, parse_decimal, path_error, print, push_decimal, read_bounded,
-    report_error, same, starts_with_byte, utf8_error
+use @vesper/audit-core::{
+    OUTCOME_CLEAN,
+    OUTCOME_FINDINGS,
+    audit_catalog,
+    audit_policy,
+    audit_run,
+    audit_snapshot,
 };
+use @vesper/cas-store::{is_ok, store_open, store_put_blob};
+use @vesper/cas-store::report::{error_text_of, name_reason, push_debug, push_id};
+use @vesper/cas-store::tree::tree_encode_into;
+use @vesper/loom-admission::write_verification_sorted;
+use @vesper/loom-admission::trust_json::{parse_bundle, parse_identity, parse_policy};
+use @vesper/loom-calculus::lock_publish::{
+    PUBLISH_BAD_LOCKFILE,
+    PUBLISH_ERROR,
+    PUBLISH_INVALID,
+    PUBLISH_OK,
+    PUBLISH_ROOT_MISMATCH,
+    publish_solution,
+};
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SeedDoc, seed_parse};
+use @vesper/loom-cas-codec::IdErr;
+use @vesper/loom-cas-codec::id::parse_id;
+use @vesper/loom-cas-codec::name::name_code;
+use @vesper/loom-trust::verify;
+use @vesper/manifest-core::parse_manifest;
+use @vesper/manifest-core::json_text::{
+    NONE,
+    compact,
+    decode_string,
+    elements,
+    member_start,
+    render,
+    string_end,
+};
+use @vesper/semver::{compare, release};
+use @vesper/semver-core::{
+    ISSUE_WORDS,
+    REL_NEW_LEN,
+    REL_NEW_OFF,
+    REL_OLD_LEN,
+    REL_OLD_OFF,
+    finish,
+    json_release,
+    new_enc,
+    put_range,
+    read_interface,
+    release_issue_count,
+    text_report,
+    version_error,
+    word_at,
+};
+use @vesper/tool-compiler::locate;
+use @vesper/tool-facts::{
+    as_bool,
+    as_text,
+    as_u64,
+    element_count,
+    facts,
+    first_element,
+    is_array,
+    limits,
+    member,
+    node,
+};
+use @vesper/tool-kit::{
+    Arguments,
+    EXIT_FAILED,
+    EXIT_OK,
+    EXIT_PANIC,
+    argument,
+    argument_count,
+    arguments,
+    atomic_write,
+    hex_digit,
+    json_bool,
+    json_string,
+    parse_decimal,
+    path_error,
+    print,
+    push_decimal,
+    read_bounded,
+    report_error,
+    same,
+    starts_with_byte,
+    utf8_error,
+};
+use @vesper/tool-kit::json_out::json_out;
 
 const HELP: Str = "Usage:\n  vesper publish <SOURCE.ves> (--initial | --baseline <old.vhir> --old-version <semver>) [options]\n\nRequired release mode (choose one):\n  --initial                    First publication of this package version (skips baseline diff)\n  --baseline <old.vhir>        Baseline .vhir interface JSON to compare via vesper semver\n  --old-version <semver>       Baseline release SemVer version (required with --baseline)\n\nOptions:\n  --manifest <Loom.toml>       Package manifest (default: Loom.toml)\n  --solution <Loom.lock>       Validated Loom snapshot; enables CycloneDX 1.6 SBOM generation\n  --advisories <osv.json>      Local OSV advisory catalog (requires --solution & --audit-policy)\n  --audit-policy <policy.json> Local audit policy JSON (requires --solution & --advisories)\n  --olean-root <dir>           Local Lean artifact directory (.olean/.ir) for kernel replay\n  --olean-module <Module>      Qualified Lean module name (required with --olean-root)\n  --theorem <Qualified.name>   Theorem name to kernel-audit (repeatable, required with --olean-root)\n  --allow-axiom <Name>         Additional Lean axiom allowed besides empty default (never sorryAx or compiler-trust escapes)\n  --lean <path>                Lean launcher path for kernel replay (or VESPER_LEAN)\n  --timeout <seconds>          Lean kernel-replay timeout (1..=300 seconds)\n  --expected <identity.json>   Expected build identity JSON for builder quorum gate\n  --policy <builders.json>     Builder policy JSON (required with --expected/--bundle)\n  --bundle <attestations.json> Ed25519 attestation bundle JSON (required with --expected/--policy)\n  --artifact <file>            Optional built artifact binary whose BLAKE3 blob ID must match expected.output\n  --at <unix_seconds>          Evaluation timestamp for attestation quorum (default: host UTC clock)\n  --store <cas_dir>            Local CAS directory to ingest verified source and interface blobs\n  -o <receipt.json>            Write deterministic JSON publication receipt atomically\n  --json                       Emit structured JSON receipt/diagnostics on stdout\n  -h, --help                   Show this help text\n";
 
@@ -193,7 +249,7 @@ fn new_options() -> Options {
         at: no_text(),
         store: no_text(),
         output: no_text(),
-        json: false
+        json: false,
     }
 }
 
@@ -229,7 +285,7 @@ fn take(
     inout slot: Text,
     flag: Str,
     missing: Str,
-    inout message: ChunkSeq[u8]
+    inout message: ChunkSeq[u8],
 ) -> bool {
     if i >= argument_count(in args) {
         requires(inout message, in missing);
@@ -253,7 +309,7 @@ fn take_unique(
     inout slot: Text,
     flag: Str,
     missing: Str,
-    inout message: ChunkSeq[u8]
+    inout message: ChunkSeq[u8],
 ) -> bool {
     if slot.set {
         once(inout message, flag);
@@ -319,7 +375,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.manifest,
                 FLAG_MANIFEST,
                 "--manifest requires a Loom.toml path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -330,7 +386,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.baseline,
                 FLAG_BASELINE,
                 "--baseline requires a .vhir path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -341,7 +397,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.old_version,
                 FLAG_OLD_VERSION,
                 "--old-version requires a SemVer string",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -352,7 +408,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.solution,
                 FLAG_SOLUTION,
                 "--solution requires a Loom.lock path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -363,7 +419,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.advisories,
                 FLAG_ADVISORIES,
                 "--advisories requires a catalog path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -374,7 +430,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.audit_policy,
                 FLAG_AUDIT_POLICY,
                 "--audit-policy requires a policy path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -385,7 +441,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.olean_root,
                 FLAG_OLEAN_ROOT,
                 "--olean-root requires a directory",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -396,7 +452,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.olean_module,
                 FLAG_OLEAN_MODULE,
                 "--olean-module requires a Lean module",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -429,7 +485,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.lean,
                 FLAG_LEAN,
                 "--lean requires an executable path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -440,7 +496,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.timeout,
                 FLAG_TIMEOUT,
                 "--timeout requires seconds",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -460,7 +516,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.expected,
                 FLAG_EXPECTED,
                 "--expected requires an identity JSON path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -471,7 +527,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.policy,
                 FLAG_POLICY,
                 "--policy requires a builder policy JSON path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -482,7 +538,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.bundle,
                 FLAG_BUNDLE,
                 "--bundle requires an attestation bundle path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -493,7 +549,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.artifact,
                 FLAG_ARTIFACT,
                 "--artifact requires an artifact file path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -504,7 +560,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.at,
                 FLAG_AT,
                 "--at requires Unix seconds",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -520,7 +576,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.store,
                 FLAG_STORE,
                 "--store requires a CAS directory",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -531,7 +587,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u
                 inout o.output,
                 FLAG_OUTPUT,
                 "-o requires a receipt output path",
-                inout message
+                inout message,
             ) {
                 return Parsed::Failed;
             }
@@ -573,7 +629,7 @@ fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     if !o.initial && (!o.baseline.set || !o.old_version.set) {
         requires(
             inout message,
-            in "publish requires either --initial or both --baseline and --old-version"
+            in "publish requires either --initial or both --baseline and --old-version",
         );
         return false;
     }
@@ -589,7 +645,7 @@ fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     if has_proof_flags && (!o.olean_root.set || !o.olean_module.set || o.theorems.is_empty()) {
         requires(
             inout message,
-            in "Lean proof gate requires --olean-root, --olean-module, and at least one --theorem"
+            in "Lean proof gate requires --olean-root, --olean-module, and at least one --theorem",
         );
         return false;
     }
@@ -606,14 +662,14 @@ fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     if attest != 0 && attest != ATTESTATION_OPTIONS {
         requires(
             inout message,
-            in "attestation quorum gate requires --expected, --policy, and --bundle together"
+            in "attestation quorum gate requires --expected, --policy, and --bundle together",
         );
         return false;
     }
     if (o.artifact.set || o.at.set) && attest == 0 {
         requires(
             inout message,
-            in "--artifact and --at apply only with --expected/--policy/--bundle"
+            in "--artifact and --at apply only with --expected/--policy/--bundle",
         );
         return false;
     }
@@ -628,7 +684,7 @@ fn read_text(
     max: u64,
     in label: Str,
     inout text: ChunkSeq[u8],
-    inout message: ChunkSeq[u8]
+    inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_bounded(in path, max, inout data, inout message) {
@@ -661,7 +717,7 @@ fn read_binary(
     max: u64,
     in label: Str,
     inout data: ChunkSeq[u8],
-    inout message: ChunkSeq[u8]
+    inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     if !read_bounded(in path, max, inout data, inout message) {
         return false;
@@ -702,7 +758,7 @@ fn reject(
     json: bool,
     in kind: Str,
     in message: Slice[u8],
-    in details: Slice[u8]
+    in details: Slice[u8],
 ) -> u64 eff [Ffi[StdFs]] {
     if json {
         let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -939,7 +995,7 @@ fn audit_gate(
     in o: Options,
     in lock: Slice[u8],
     inout report: ChunkSeq[u8],
-    inout code: u64
+    inout code: u64,
 ) -> bool eff [Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -957,7 +1013,7 @@ fn audit_gate(
         MAX_SMALL_JSON_BYTES,
         in "advisories",
         inout catalog_bytes,
-        inout message
+        inout message,
     ) {
         code = error_exit(in message.as_slice());
         return false;
@@ -976,7 +1032,7 @@ fn audit_gate(
         MAX_SMALL_JSON_BYTES,
         in "audit policy",
         inout policy_bytes,
-        inout message
+        inout message,
     ) {
         code = error_exit(in message.as_slice());
         return false;
@@ -1017,7 +1073,7 @@ fn solution_gates(
     in manifest: Release,
     in manifest_json: Slice[u8],
     inout gates: SolutionGates,
-    inout code: u64
+    inout code: u64,
 ) -> bool eff [Ffi[StdFs]] {
     gates.sbom.extend(in JSON_NULL.as_bytes());
     gates.audit.extend(in JSON_NULL.as_bytes());
@@ -1035,7 +1091,7 @@ fn solution_gates(
         in lock.as_slice(),
         in manifest.name.as_slice(),
         in manifest.version.as_slice(),
-        in manifest_json
+        in manifest_json,
     );
     if run.status == PUBLISH_BAD_LOCKFILE {
         message.extend(in path);
@@ -1051,7 +1107,7 @@ fn solution_gates(
             o.json,
             in "solution_invalid",
             in message.as_slice(),
-            in run.details.as_slice()
+            in run.details.as_slice(),
         );
         return false;
     }
@@ -1213,7 +1269,7 @@ fn proof_refusal(in o: Options, inout message: ChunkSeq[u8]) -> bool {
 fn capture(
     sink c: ProcCommand,
     inout stdout: ChunkSeq[u8],
-    inout stderr: ChunkSeq[u8]
+    inout stderr: ChunkSeq[u8],
 ) -> Option[IoError] eff [Ffi[StdProcess]] {
     handle Fail[IoError] in {
         let finished = output(sink c);
@@ -1254,7 +1310,7 @@ const CARRIAGE_RETURN: u8 = 13;
 fn proof_gate(
     in o: Options,
     inout report: ChunkSeq[u8],
-    inout code: u64
+    inout code: u64,
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if proof_refusal(in o, inout message) {
@@ -1350,7 +1406,7 @@ fn proof_gate(
             o.json,
             in "proof_audit_rejected",
             in PROOF_REJECTED.as_bytes(),
-            in report.as_slice()
+            in report.as_slice(),
         );
         return false;
     }
@@ -1411,7 +1467,7 @@ fn source_tree_id(
     in source_digest: Slice[u8],
     size: u64,
     inout id: ChunkSeq[u8],
-    inout message: ChunkSeq[u8]
+    inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let name = file_name_of(in source_path);
     if name.is_empty() || same(in name.as_slice(), in "..".as_bytes()) {
@@ -1443,7 +1499,7 @@ fn source_tree_id(
         in ends[0..1],
         in kinds[0..1],
         in source_digest,
-        in sizes[0..1]
+        in sizes[0..1],
     );
     let hex = blob_hex(SOURCE_TREE_CONTEXT, in encoded.as_slice());
     put(inout id, in SOURCE_TREE_PREFIX);
@@ -1455,7 +1511,7 @@ fn source_tree_id(
 // names the path) is the result.
 fn hash_artifact(
     in path: Slice[u8],
-    inout digest: ChunkSeq[u8]
+    inout digest: ChunkSeq[u8],
 ) -> Option[IoError] eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let mut reader = open_reader(in path);
@@ -1495,7 +1551,7 @@ fn read_trust_json(
     in path: Slice[u8],
     in label: Str,
     inout data: ChunkSeq[u8],
-    inout code: u64
+    inout code: u64,
 ) -> bool eff [Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_binary(in path, MAX_TRUST_JSON_BYTES, in label, inout data, inout message) {
@@ -1514,7 +1570,7 @@ fn attestation_gate(
     in source_digest: Slice[u8],
     source_size: u64,
     inout report: ChunkSeq[u8],
-    inout code: u64
+    inout code: u64,
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto]] {
     let mut now: u64 = 0;
     if o.at.set {
@@ -1534,7 +1590,7 @@ fn attestation_gate(
         in o.expected.text.as_slice(),
         in "expected identity",
         inout expected_bytes,
-        inout code
+        inout code,
     ) {
         return false;
     }
@@ -1550,7 +1606,7 @@ fn attestation_gate(
         in o.policy.text.as_slice(),
         in "builder policy",
         inout policy_bytes,
-        inout code
+        inout code,
     ) {
         return false;
     }
@@ -1566,7 +1622,7 @@ fn attestation_gate(
         in o.bundle.text.as_slice(),
         in "attestation bundle",
         inout bundle_bytes,
-        inout code
+        inout code,
     ) {
         return false;
     }
@@ -1592,7 +1648,7 @@ fn attestation_gate(
             o.json,
             in "attestation_identity_mismatch",
             in message.as_slice(),
-            in "".as_bytes()
+            in "".as_bytes(),
         );
         return false;
     }
@@ -1602,7 +1658,7 @@ fn attestation_gate(
         in source_digest,
         source_size,
         inout tree_id,
-        inout message
+        inout message,
     ) {
         code = error_exit(in message.as_slice());
         return false;
@@ -1616,7 +1672,7 @@ fn attestation_gate(
             o.json,
             in "attestation_source_mismatch",
             in message.as_slice(),
-            in "".as_bytes()
+            in "".as_bytes(),
         );
         return false;
     }
@@ -1657,7 +1713,7 @@ fn attestation_gate(
                 o.json,
                 in "artifact_hash_mismatch",
                 in message.as_slice(),
-                in "".as_bytes()
+                in "".as_bytes(),
             );
             return false;
         }
@@ -1671,7 +1727,7 @@ fn attestation_gate(
             o.json,
             in "attestation_quorum_rejected",
             in "builder operator quorum rejected publication bundle".as_bytes(),
-            in report.as_slice()
+            in report.as_slice(),
         );
         return false;
     }
@@ -1695,7 +1751,7 @@ fn execute(
         MAX_SMALL_JSON_BYTES,
         in "manifest",
         inout manifest_source,
-        inout message
+        inout message,
     ) {
         return error_exit(in message.as_slice());
     }
@@ -1759,7 +1815,7 @@ fn execute(
                 o.json,
                 in "typecheck_error",
                 in message.as_slice(),
-                in details.as_slice()
+                in details.as_slice(),
             );
         },
         Option::None => (),
@@ -1803,7 +1859,7 @@ fn execute(
                 o.json,
                 in "capability_violation",
                 in message.as_slice(),
-                in details.as_slice()
+                in details.as_slice(),
             );
         }
     }
@@ -1831,7 +1887,7 @@ fn execute(
             o.json,
             in "capability_violation",
             in message.as_slice(),
-            in details.as_slice()
+            in details.as_slice(),
         );
     }
 
@@ -1877,7 +1933,7 @@ fn execute(
             MAX_SOURCE_BYTES,
             in "baseline interface",
             inout old_bytes,
-            inout message
+            inout message,
         ) {
             return error_exit(in message.as_slice());
         }
@@ -1920,14 +1976,14 @@ fn execute(
                 inout message,
                 in rel.pool,
                 word_at(in rel.words, REL_OLD_OFF),
-                word_at(in rel.words, REL_OLD_LEN)
+                word_at(in rel.words, REL_OLD_LEN),
             );
             put(inout message, in " -> ");
             put_range(
                 inout message,
                 in rel.pool,
                 word_at(in rel.words, REL_NEW_OFF),
-                word_at(in rel.words, REL_NEW_LEN)
+                word_at(in rel.words, REL_NEW_LEN),
             );
             put(inout message, in " (required ");
             let bump = class_debug(q.class);
@@ -1957,7 +2013,7 @@ fn execute(
                 o.json,
                 in "semver_rejected",
                 in message.as_slice(),
-                in details.as_slice()
+                in details.as_slice(),
             );
         }
         semver_gate = report_compact;
@@ -1970,7 +2026,7 @@ fn execute(
         in manifest,
         in manifest_json.as_slice(),
         inout gates,
-        inout gate_code
+        inout gate_code,
     ) {
         return gate_code;
     }
@@ -1991,7 +2047,7 @@ fn execute(
             in source_raw.as_slice(),
             source.len(),
             inout attestation_report,
-            inout gate_code
+            inout gate_code,
         ) {
             return gate_code;
         }
@@ -2004,7 +2060,7 @@ fn execute(
             in source.as_slice(),
             in interface_text.as_slice(),
             inout cas_report,
-            inout gate_code
+            inout gate_code,
         ) {
             return gate_code;
         }
@@ -2115,7 +2171,7 @@ fn cas_ingest(
     in source: Slice[u8],
     in interface: Slice[u8],
     inout report: ChunkSeq[u8],
-    inout code: u64
+    inout code: u64,
 ) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
     let opened = store_open(in store, STORE_DURABLE);
     if !is_ok(in opened.as_slice()) {

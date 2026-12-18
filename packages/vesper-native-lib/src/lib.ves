@@ -1,58 +1,124 @@
-use self::coverage::{Plan, emit_definition, start_coverage};
-use @vesper/check-data::util::{take_vector, return_vector};
-use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
-use @vesper/library-ir::{library_walk_selected_observed};
-use @vesper/cli-progress::{report_codegen};
-use self::wcsd::{observe_body};
-use @vesper/cranelift-native::api::{
-    compact_module, FuncId, SigId, append_block_params_for_function_params, apply_edits,
-    arch_aarch64, arch_x86_64, block_param, builder_finalize, builder_free, builder_new,
-    create_block, declare_var, def_var, function_words, function_words_len, invalid,
-    isa_triple_arch, module_error_text, module_finish, module_free, module_keep_clif, module_new,
-    module_new_error, new_error_text, object_bytes, outline_cold, seal_all_blocks, set_srcloc,
-    switch_to_block, ty_i64, value_type, words_shapes, words_simd, create_stack_slot,
-    ins_stack_addr, module_pointer_type, ins_load, Module, Builder
-};
-use @vesper/codegen-scalar-emit::{HANDLED};
-use @vesper/codegen-seq-emit::{runtime_args};
-use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_why};
-use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, run_steps};
-use @vesper/native-vectorize::{vectorize_script};
-use @vesper/native-cold-outline::{outline_script};
-use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY};
-use @vesper/codegen-scalar::box_drops::{has_box_schedule};
-use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
-use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
-use @vesper/codegen-calls::data::{calls_input_round_trip};
+use @vesper/bounds-hoist::hoists::{HOIST_NONE, view_tail_words};
 use @vesper/check-data::input::{Reader as IrReader, read_ctx};
-use @vesper/place-ir::{read_program_sized};
-use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNPLANNED};
-use @vesper/native-walk::{native_walk_call_words_nested_bytes};
-use @vesper/native-walk::frame::{graph_plain};
-use @vesper/library-ir::{
-    Status as IrStatus, Walk, library_inline_apply, library_inline_apply_words,
-    library_hoist_released, library_inline_input, library_inline_words, library_walk_optimized,
-    library_walk_segment, library_walk_selected
-};
-use self::declare::{
-    Declared, Exports, NEWLINE, PARAM_VALUE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS,
-    copy_declared, declare_capability, declare_executable, declare_library, declared_new,
-    exports_new, param_load_ty
-};
 use @vesper/check-data::util::{
-    heap_profile_text, le_word_at, stage2_heap_mark, stage2_heap_reset, u64_at
+    heap_profile_text,
+    le_word_at,
+    return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    take_vector,
+    u64_at,
 };
-use self::generic::{
-    HOMES_ENTRY, HOME_HEADER_WORDS, INSTANCE_ALL, INSTANCE_FACTS, INSTANCE_FACTS_PARTS,
-    INSTANCE_GIVEN, InstancePlans, NO_INSTANCE_PLAN, graph_index, graph_rows_by_name,
-    instance_plans, main_file, main_plan_index, main_plan_word, instance_batch,
-    read_instance_batches
+use @vesper/cli-progress::report_codegen;
+use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNPLANNED};
+use @vesper/codegen-calls::data::calls_input_round_trip;
+use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why};
+use @vesper/codegen-scalar-emit::HANDLED;
+use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_why};
+use @vesper/codegen-scalar::box_drops::has_box_schedule;
+use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
+use @vesper/codegen-scalar::views::graph_views;
+use @vesper/codegen-seq-emit::runtime_args;
+use @vesper/cranelift-native::api::{
+    Builder,
+    FuncId,
+    Module,
+    SigId,
+    append_block_params_for_function_params,
+    apply_edits,
+    arch_aarch64,
+    arch_x86_64,
+    block_param,
+    builder_finalize,
+    builder_free,
+    builder_new,
+    compact_module,
+    create_block,
+    create_stack_slot,
+    declare_var,
+    def_var,
+    function_words,
+    function_words_len,
+    ins_load,
+    ins_stack_addr,
+    invalid,
+    isa_triple_arch,
+    module_error_text,
+    module_finish,
+    module_free,
+    module_keep_clif,
+    module_new,
+    module_new_error,
+    module_pointer_type,
+    new_error_text,
+    object_bytes,
+    outline_cold,
+    seal_all_blocks,
+    set_srcloc,
+    switch_to_block,
+    ty_i64,
+    value_type,
+    words_shapes,
+    words_simd,
 };
-use @vesper/codegen-scalar::views::{graph_views};
+use @vesper/library-ir::{
+    Status as IrStatus,
+    Walk,
+    library_hoist_released,
+    library_inline_apply,
+    library_inline_apply_words,
+    library_inline_input,
+    library_inline_words,
+    library_walk_optimized,
+    library_walk_segment,
+    library_walk_selected,
+    library_walk_selected_observed,
+};
+use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, run_steps};
+use @vesper/native-cold-outline::outline_script;
+use @vesper/native-vectorize::vectorize_script;
+use @vesper/native-walk::native_walk_call_words_nested_bytes;
+use @vesper/native-walk::frame::graph_plain;
+use @vesper/place-ir::read_program_sized;
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
+use self::coverage::{Plan, emit_definition, start_coverage};
+use self::declare::{
+    Declared,
+    Exports,
+    NEWLINE,
+    PARAM_VALUE,
+    RESULT_BUFFER,
+    RESULT_SRET,
+    RESULT_WORDS,
+    copy_declared,
+    declare_capability,
+    declare_executable,
+    declare_library,
+    declared_new,
+    exports_new,
+    param_load_ty,
+};
 use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
-use @vesper/bounds-hoist::hoists::{HOIST_NONE};
-use @vesper/bounds-hoist::hoists::{view_tail_words};
+use self::generic::{
+    HOMES_ENTRY,
+    HOME_HEADER_WORDS,
+    INSTANCE_ALL,
+    INSTANCE_FACTS,
+    INSTANCE_FACTS_PARTS,
+    INSTANCE_GIVEN,
+    InstancePlans,
+    NO_INSTANCE_PLAN,
+    graph_index,
+    graph_rows_by_name,
+    instance_batch,
+    instance_plans,
+    main_file,
+    main_plan_index,
+    main_plan_word,
+    read_instance_batches,
+};
+use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
+use self::wcsd::observe_body;
 // @vesper/native-lib: a library's native object built in Vesper over
 // @vesper/cranelift (bootstrap switch slice 2a of #1397, claim #2349).
 //
@@ -295,7 +361,7 @@ fn define_one(
     inout batch_big: u64,
     inout log: ClifLog,
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let optimize = if d.optimize { SET } else { 0 };
@@ -498,7 +564,7 @@ fn define_one(
         in main,
         parked,
         at,
-        (at +% (plan_word(in plans.words, in main, parked, at -% 1)))
+        (at +% (plan_word(in plans.words, in main, parked, at -% 1))),
     );
     let plan_words = plan_word(in plans.words, in main, parked, (at -% 1));
     let answer = emit_body_words_why(sink args, inout b, inout m, inout why);
@@ -590,7 +656,7 @@ fn define_deferred(
     in d: Declared,
     inout log: ClifLog,
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut b = b;
@@ -651,7 +717,7 @@ fn define_pending(
     in d: Declared,
     inout log: ClifLog,
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     // Popped once into `order`, the builders come off it first to last.
     let mut rest = pending;
@@ -679,7 +745,7 @@ fn define_pending(
                         in d,
                         inout log,
                         inout fs_log,
-                        inout stats
+                        inout stats,
                     );
                     if !err.is_empty() {
                         append_origin(inout origin, in d, at64(in pending_at, k));
@@ -916,7 +982,7 @@ fn keep_group(
     in errors: ChunkSeq[u8],
     in origin: ChunkSeq[u8],
     in stats: BuildStats,
-    from: u64
+    from: u64,
 ) -> (Module, ChunkSeq[u8], ChunkSeq[u8], BuildStats) {
     let top = stage2_heap_mark();
     let high = compact_module(in m, NO_HEAP_MARK);
@@ -932,7 +998,7 @@ fn keep_group(
         compact_module(in high, NO_HEAP_MARK),
         kept_bytes(in messages),
         kept_bytes(in first),
-        kept_stats(in counters)
+        kept_stats(in counters),
     )
 }
 
@@ -958,7 +1024,7 @@ fn flush_batch(
     in d: Declared,
     inout errors: ChunkSeq[u8],
     inout origin: ChunkSeq[u8],
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> u64 eff [Ffi[CodegenProgress]] {
     let mut pending = ChunkSeq::new[Builder]();
     let mut pending_at = take_vector[u64](inout m.raw.work.words);
@@ -1019,7 +1085,7 @@ fn flush_batch(
         in d,
         inout log,
         inout fs_log,
-        inout stats
+        inout stats,
     );
     return_vector(inout m.raw.work.words, sink pending_at);
     if message.is_empty() {
@@ -1050,7 +1116,7 @@ fn append_plan_words(
     in main: Slice[u8],
     parked: bool,
     start: u64,
-    end: u64
+    end: u64,
 ) {
     if parked {
         dest.reserve((end -% start));
@@ -1199,7 +1265,7 @@ fn plans_of(
     in d: Declared,
     executable: bool,
     in main: Slice[u8],
-    in batches: Slice[u8]
+    in batches: Slice[u8],
 ) -> Option[Plans] {
     // A generic instance takes the plan of its own substituted graph
     // (generic.ves), never its generic graph's. On the optimize path every
@@ -1219,7 +1285,7 @@ fn plans_of(
             d.name_at.len(),
             d.optimize,
             executable,
-            mode
+            mode,
         );
         keep_instance_plans(in all, from)
     } else {
@@ -1243,7 +1309,7 @@ fn plans_of(
         views: instance_views,
         view_at: instance_view_at,
         facts: _facts,
-        nested: instance_nested
+        nested: instance_nested,
     } = prepared;
     let (body_words, row_whys) = if d.optimize {
         (main_words, main_why)
@@ -1282,7 +1348,7 @@ fn plans_of(
                 in main,
                 use_main_file,
                 start,
-                end
+                end,
             );
             k = end;
             continue;
@@ -1297,7 +1363,7 @@ fn plans_of(
                 in main,
                 use_main_file,
                 start,
-                end
+                end,
             );
             k = end;
             continue;
@@ -1459,7 +1525,7 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
         PHASE_ALL,
         in NO_WALK.as_bytes(),
         in NO_WALK.as_bytes(),
-        false
+        false,
     );
     (ok, bytes)
 }
@@ -1476,7 +1542,7 @@ pub struct BuildStats {
     pub emitted_functions: u64,
     pub optimized_functions: u64,
     pub vectorized_loops: u64,
-    pub outlined_helpers: u64
+    pub outlined_helpers: u64,
 }
 
 pub fn build_stats() -> BuildStats {
@@ -1490,14 +1556,14 @@ pub fn build_stats() -> BuildStats {
         emitted_functions: 0,
         optimized_functions: 0,
         vectorized_loops: 0,
-        outlined_helpers: 0
+        outlined_helpers: 0,
     }
 }
 
 pub fn object_bytes_with_stats(
     in req: Slice[u8],
     executable: bool,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let (ok, bytes, _) = object_bytes_with_origin(in req, executable, inout stats);
     (ok, bytes)
@@ -1508,7 +1574,7 @@ pub fn object_bytes_with_stats(
 pub fn object_bytes_with_origin(
     in req: Slice[u8],
     executable: bool,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let mut fs_log = freestanding_log_new(false);
     object_of_measured(
@@ -1522,7 +1588,7 @@ pub fn object_bytes_with_origin(
         false,
         in NO_WALK.as_bytes(),
         inout fs_log,
-        inout stats
+        inout stats,
     )
 }
 
@@ -1545,7 +1611,7 @@ pub fn library_walk(
         PHASE_LIBRARY_WALK,
         in NO_WALK.as_bytes(),
         in NO_WALK.as_bytes(),
-        false
+        false,
     );
     if ok {
         (true, header, bytes)
@@ -1562,7 +1628,7 @@ pub fn library_object_batched(
     in req: Slice[u8],
     in walk: Slice[u8],
     in main: Slice[u8],
-    in batches: Slice[u8]
+    in batches: Slice[u8],
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let mut stats = build_stats();
     library_object_batched_with_stats(in req, in walk, in main, in batches, inout stats)
@@ -1573,7 +1639,7 @@ pub fn library_object_batched_with_stats(
     in walk: Slice[u8],
     in main: Slice[u8],
     in batches: Slice[u8],
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     if batches.is_empty() {
         return (false, malformed_batches());
@@ -1590,7 +1656,7 @@ pub fn library_object_batched_with_stats(
         false,
         in batches,
         inout fs_log,
-        inout stats
+        inout stats,
     );
     (ok, bytes)
 }
@@ -1603,7 +1669,7 @@ pub fn library_object_batched_with_stats(
 // length (one word); or `false`, an empty value and the error text.
 pub fn library_facts(
     in req: Slice[u8],
-    in walk: Slice[u8]
+    in walk: Slice[u8],
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let (ok, head, closing) = object_of(
         in req,
@@ -1613,7 +1679,7 @@ pub fn library_facts(
         PHASE_LIBRARY_FACTS,
         in walk,
         in NO_WALK.as_bytes(),
-        false
+        false,
     );
     if ok {
         (true, head, closing)
@@ -1643,7 +1709,7 @@ pub fn freestanding_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[CodegenPr
         false,
         in NO_WALK.as_bytes(),
         inout fs_log,
-        inout stats
+        inout stats,
     );
     let mut r#out = ChunkSeq::new[u8]();
     push64(inout r#out, if ok { OK } else { FAILED });
@@ -1657,7 +1723,7 @@ pub fn freestanding_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[CodegenPr
 
 pub fn executable_object_bytes(
     in req: Slice[u8],
-    split_sections: bool
+    split_sections: bool,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[CodegenProgress]] {
     let (ok, bytes, _) = object_of(
         in req,
@@ -1667,7 +1733,7 @@ pub fn executable_object_bytes(
         PHASE_ALL,
         in NO_WALK.as_bytes(),
         in NO_WALK.as_bytes(),
-        false
+        false,
     );
     if ok {
         Option::Some(bytes)
@@ -1681,7 +1747,7 @@ pub fn executable_object_bytes(
 // (clif_log.ves), or None when the request is refused.
 pub fn executable_clif_text(
     in req: Slice[u8],
-    split_sections: bool
+    split_sections: bool,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[CodegenProgress]] {
     let (ok, _object, clif) = object_of(
         in req,
@@ -1691,7 +1757,7 @@ pub fn executable_clif_text(
         PHASE_ALL,
         in NO_WALK.as_bytes(),
         in NO_WALK.as_bytes(),
-        false
+        false,
     );
     if ok { Option::Some(clif) } else { Option::None }
 }
@@ -1701,7 +1767,7 @@ pub fn executable_clif_text(
 pub fn executable_clif_text_or_error(
     in req: Slice[u8],
     split_sections: bool,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let mut fs_log = freestanding_log_new(false);
     let (ok, reply, clif) = object_of_measured(
@@ -1715,7 +1781,7 @@ pub fn executable_clif_text_or_error(
         false,
         in NO_WALK.as_bytes(),
         inout fs_log,
-        inout stats
+        inout stats,
     );
     if ok { (true, clif) } else { (false, reply) }
 }
@@ -1724,7 +1790,7 @@ pub fn executable_clif_text_or_error(
 // the entire object into a Vesper sequence.
 fn serialized_object(
     in req: Slice[u8],
-    executable: bool
+    executable: bool,
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let (ok, bytes, clif) = object_of(
         in req,
@@ -1734,7 +1800,7 @@ fn serialized_object(
         PHASE_ALL,
         in NO_WALK.as_bytes(),
         in NO_WALK.as_bytes(),
-        false
+        false,
     );
     serialized(ok, in bytes, in clif)
 }
@@ -1790,7 +1856,7 @@ pub fn executable_walk(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[CodegenProgre
         PHASE_WALK,
         in NO_WALK.as_bytes(),
         in NO_WALK.as_bytes(),
-        false
+        false,
     );
     phase_answer(ok, sink bytes)
 }
@@ -1847,7 +1913,7 @@ const ANSWER_HEADER_WORDS: u64 = 2;
 // separately so it can drain them without copying the whole program.
 pub fn executable_inline_checkpoint(
     in walk: Slice[u8],
-    in words: Slice[u8]
+    in words: Slice[u8],
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u64]) {
     let from = (WALK_FILE_WORDS *% WORD_BYTES);
     let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1860,7 +1926,7 @@ pub fn executable_inline_checkpoint(
     let (status, payload) = library_inline_apply_words(
         in walk[from..walk.len()],
         optimize,
-        in words
+        in words,
     );
     if status != IrStatus::Ok {
         return (false, walk_error(status), ChunkSeq::new[u64]());
@@ -1914,7 +1980,7 @@ pub fn library_walk_hoist(in walk: Slice[u8], floor: u64) -> (bool, ChunkSeq[u8]
 pub fn executable_object_walked(
     in req: Slice[u8],
     in walk: Slice[u8],
-    in main: Slice[u8]
+    in main: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let (ok, bytes, clif) = object_of(
         in req,
@@ -1924,7 +1990,7 @@ pub fn executable_object_walked(
         PHASE_DEFINE,
         in walk,
         in main,
-        false
+        false,
     );
     serialized(ok, in bytes, in clif)
 }
@@ -1933,7 +1999,7 @@ pub fn executable_object_batched(
     in req: Slice[u8],
     in walk: Slice[u8],
     in main: Slice[u8],
-    in batches: Slice[u8]
+    in batches: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     if batches.is_empty() {
         return failed(in MALFORMED_BATCHES.as_bytes());
@@ -1947,7 +2013,7 @@ pub fn executable_object_batched(
         in walk,
         in main,
         false,
-        in batches
+        in batches,
     );
     serialized(ok, in bytes, in clif)
 }
@@ -1959,7 +2025,7 @@ pub fn executable_plans_probe(
     in req: Slice[u8],
     in walk: Slice[u8],
     in main: Slice[u8],
-    in batches: Slice[u8]
+    in batches: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     if batches.is_empty() {
         return failed(in MALFORMED_BATCHES.as_bytes());
@@ -1973,7 +2039,7 @@ pub fn executable_plans_probe(
         in walk,
         in main,
         false,
-        in batches
+        in batches,
     );
     serialized(ok, in bytes, in clif)
 }
@@ -2018,7 +2084,7 @@ fn malformed_batches() -> ChunkSeq[u8] {
 // `OK` and its file, or `FAILED` and the error.
 pub fn executable_facts(
     in req: Slice[u8],
-    in walk: Slice[u8]
+    in walk: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let (ok, bytes, _) = object_of(
         in req,
@@ -2028,7 +2094,7 @@ pub fn executable_facts(
         PHASE_FACTS,
         in walk,
         in NO_WALK.as_bytes(),
-        false
+        false,
     );
     phase_answer(ok, sink bytes)
 }
@@ -2285,7 +2351,7 @@ fn object_of(
     phase: u64,
     in walk_in: Slice[u8],
     in main_in: Slice[u8],
-    publish: bool
+    publish: bool,
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     object_of_with_batches(
         in req,
@@ -2296,7 +2362,7 @@ fn object_of(
         in walk_in,
         in main_in,
         publish,
-        in NO_WALK.as_bytes()
+        in NO_WALK.as_bytes(),
     )
 }
 
@@ -2309,7 +2375,7 @@ fn object_of_with_batches(
     in walk_in: Slice[u8],
     in main_in: Slice[u8],
     publish: bool,
-    in batches: Slice[u8]
+    in batches: Slice[u8],
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let mut stats = build_stats();
     let mut fs_log = freestanding_log_new(false);
@@ -2324,7 +2390,7 @@ fn object_of_with_batches(
         publish,
         in batches,
         inout fs_log,
-        inout stats
+        inout stats,
     )
 }
 
@@ -2339,7 +2405,7 @@ fn object_of_measured(
     publish: bool,
     in batches: Slice[u8],
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
@@ -2437,7 +2503,7 @@ fn object_of_measured(
                 d.name_at.len(),
                 d.optimize,
                 executable,
-                INSTANCE_FACTS
+                INSTANCE_FACTS,
             );
             let InstancePlans {
                 main: _main,
@@ -2451,7 +2517,7 @@ fn object_of_measured(
                 views: _views,
                 view_at: _view_at,
                 nested: _nested,
-                facts: answer
+                facts: answer,
             } = all;
             if answer.is_empty() {
                 return (true, main_answer(in answer), ChunkSeq::new[u8]());
@@ -2472,7 +2538,7 @@ fn object_of_measured(
                 d.name_at.len(),
                 d.optimize,
                 executable,
-                INSTANCE_FACTS_PARTS
+                INSTANCE_FACTS_PARTS,
             );
             let InstancePlans {
                 main: _main,
@@ -2486,7 +2552,7 @@ fn object_of_measured(
                 views: _views,
                 view_at: _view_at,
                 nested: _nested,
-                facts: head
+                facts: head,
             } = all;
             let mut closing: ChunkSeq[u8] = ChunkSeq::new[u8]();
             if head.is_empty() {
@@ -2522,7 +2588,7 @@ fn object_of_measured(
             in batches,
             phase == PHASE_PROBE,
             inout fs_log,
-            inout stats
+            inout stats,
         );
     }
     if phase == PHASE_LIBRARY_WALK {
@@ -2530,7 +2596,7 @@ fn object_of_measured(
         let (status, walk, rest) = library_walk_optimized(
             in req[calls_start..calls_end],
             d.optimize,
-            in d.walk_graphs.as_slice()
+            in d.walk_graphs.as_slice(),
         );
         if status != IrStatus::Ok {
             return failure(walk_error(status));
@@ -2545,7 +2611,7 @@ fn object_of_measured(
             in req[calls_start..calls_end],
             d.optimize,
             Walk::Optimize,
-            in d.walk_graphs.as_slice()
+            in d.walk_graphs.as_slice(),
         );
         if status != IrStatus::Ok {
             return failure(walk_error(status));
@@ -2559,7 +2625,7 @@ fn object_of_measured(
         Walk::All,
         in d.walk_graphs.as_slice(),
         verified,
-        inout provenance
+        inout provenance,
     );
     if status != IrStatus::Ok {
         module_free(sink m);
@@ -2584,7 +2650,7 @@ fn object_of_measured(
         in NO_WALK.as_bytes(),
         false,
         inout fs_log,
-        inout stats
+        inout stats,
     )
 }
 
@@ -2611,7 +2677,7 @@ fn define_walked(
     in batches: Slice[u8],
     probe: bool,
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     if probe {
         let text = plans_probe(in walk, in calls, rest, in d, executable, in main, in batches);
@@ -2635,7 +2701,7 @@ fn define_walked(
         in main,
         in batches,
         inout fs_log,
-        inout stats
+        inout stats,
     );
     if !ok {
         module_free(sink m);
@@ -2661,7 +2727,7 @@ fn plans_probe(
     in d: Declared,
     executable: bool,
     in main: Slice[u8],
-    in batches: Slice[u8]
+    in batches: Slice[u8],
 ) -> ChunkSeq[u8] {
     let from = if rest > calls.len() {
         calls.len()
@@ -2675,7 +2741,7 @@ fn plans_probe(
         in d,
         executable,
         in main,
-        in batches
+        in batches,
     ) {
         Option::Some(plans) => plans,
         Option::None => {
@@ -2702,14 +2768,14 @@ pub copy struct EmittedBody {
     frame: u64,
     first: u64,
     last: u64,
-    call_words: u64
+    call_words: u64,
 }
 
 pub struct EmittedEntry {
     bodies: ChunkSeq[EmittedBody],
     names: ChunkSeq[u8],
     code: ChunkSeq[u8],
-    relocations: ChunkSeq[u64]
+    relocations: ChunkSeq[u64],
 }
 
 // Use the executable's instance discovery, ABI, body plans and emission
@@ -2719,7 +2785,7 @@ pub fn compile_entry(
     in calls: Slice[u8],
     in triple: Slice[u8],
     in entry: Slice[u8],
-    inout failure: ChunkSeq[u8]
+    inout failure: ChunkSeq[u8],
 ) -> Option[EmittedEntry] eff [Ffi[CodegenProgress]] {
     let mut exports = exports_new();
     exports.push(in entry, in entry);
@@ -2734,7 +2800,7 @@ pub fn compile_entry(
         in calls,
         d.optimize,
         Walk::All,
-        in d.walk_graphs.as_slice()
+        in d.walk_graphs.as_slice(),
     );
     if status != IrStatus::Ok || rest > calls.len() {
         return Option::None;
@@ -2747,7 +2813,7 @@ pub fn compile_entry(
         in d,
         true,
         in empty,
-        in empty
+        in empty,
     ) {
         Option::Some(p) => p,
         Option::None => return Option::None,
@@ -2764,7 +2830,7 @@ pub fn compile_entry(
         bodies: ChunkSeq::new[EmittedBody](),
         names: ChunkSeq::new[u8](),
         code: ChunkSeq::new[u8](),
-        relocations: ChunkSeq::new[u64]()
+        relocations: ChunkSeq::new[u64](),
     };
     for i in 0..d.ids.len() {
         let err = define_one(
@@ -2783,7 +2849,7 @@ pub fn compile_entry(
             inout big,
             inout log,
             inout fs_log,
-            inout stats
+            inout stats,
         );
         if !err.is_empty() {
             failure.extend(in err.as_slice());
@@ -2813,7 +2879,7 @@ pub fn compile_entry(
             first,
             last: observed.relocations.len(),
             call_words: measured.call_words,
-            frame: measured.frame
+            frame: measured.frame,
         });
     }
     drained(sink batch);
@@ -2837,7 +2903,7 @@ pub fn define_into(
     in main: Slice[u8],
     in batches: Slice[u8],
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats
+    inout stats: BuildStats,
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let from = if rest > calls.len() {
         calls.len()
@@ -2852,7 +2918,7 @@ pub fn define_into(
             in walk,
             in calls[from..calls.len()],
             in runtime.as_slice(),
-            locations
+            locations,
         );
         if !ok {
             return failure(sink err);
@@ -2868,7 +2934,7 @@ pub fn define_into(
         in d,
         executable,
         in main,
-        in batches
+        in batches,
     ) {
         Option::Some(plans) => plans,
         Option::None => {
@@ -2944,7 +3010,7 @@ pub fn define_into(
                 inout batch_big,
                 inout log,
                 inout fs_log,
-                inout stats
+                inout stats,
             );
             if !err.is_empty() {
                 if refused == 0 {
@@ -2963,7 +3029,7 @@ pub fn define_into(
                 && starts_large_plan(
                     in plans.words,
                     in main,
-                    plans.at.try_get(next).unwrap_or(NO_PLAN)
+                    plans.at.try_get(next).unwrap_or(NO_PLAN),
                 ));
         if failures == 0 && refused == 0 && close_group {
             failures = flush_batch(
@@ -2977,7 +3043,7 @@ pub fn define_into(
                 in d,
                 inout err,
                 inout origin,
-                inout stats
+                inout stats,
             );
         }
         if failures != 0 {
@@ -3014,7 +3080,7 @@ pub fn define_into(
                 in errors,
                 in origin,
                 in stats,
-                checkpoint
+                checkpoint,
             );
             m = module_copy;
             errors = messages;
@@ -3042,7 +3108,7 @@ pub fn define_into(
         in d,
         inout log,
         inout fs_log,
-        inout stats
+        inout stats,
     );
     if !err.is_empty() {
         return (false, err, origin);
@@ -3065,7 +3131,7 @@ pub fn define_into(
             inout log.audits,
             definitions,
             inout stats.finding_count,
-            inout stats.verdict
+            inout stats.verdict,
         );
         if !problem.is_empty() {
             return failure(sink problem);

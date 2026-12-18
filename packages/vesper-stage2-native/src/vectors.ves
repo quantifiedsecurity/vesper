@@ -2,44 +2,127 @@
 //! stream uses the backend's 128-bit operations on each register chunk.
 //! No vector address is passed through the public scalar ABI.
 use @vesper/check-data::util::{take_vector, return_vector};
-use @vesper/check-data::util::{add, inc, n32, w, u64_at};
-use @vesper/check-data::world::{vector_words, vector_lanes};
+use @vesper/check-data::util::{add, inc, n32, u64_at, w};
+use @vesper/check-data::world::{vector_lanes, vector_words};
 use @vesper/native-backend::scalar::{
-    SIGNED_LESS, SIGNED_LESS_EQUAL, SIGNED_GREATER, SIGNED_GREATER_EQUAL, ADD, ADD_IMMEDIATE, AND,
-    COMPARE, CONSTANT, EQUAL, LOAD, MUL, NOT_EQUAL, NO_VALUE, OR, POPULATION_COUNT, SELECT, SHL,
-    STACK_ADDRESS, STORE_BYTE, STORE_QWORD, SUB, UNSIGNED_LESS, UNSIGNED_LESS_EQUAL,
-    UNSIGNED_GREATER, UNSIGNED_GREATER_EQUAL, XOR, VECTOR_ADD, VECTOR_SUB, VECTOR_MUL, VECTOR_AND,
-    VECTOR_OR, VECTOR_XOR, VECTOR_CONSTANT, VECTOR_SPLAT, VECTOR_INSERT, VECTOR_LOAD, VECTOR_STORE,
-    VECTOR_INTEGER_COMPARE, VECTOR_HIGH_BITS, VECTOR_CONDITION_SHIFT, VECTOR_LANE_INDEX_SHIFT,
-    VECTOR_LANE_WIDTH_MASK, VECTOR_FLOAT_ADD, VECTOR_FLOAT_SUB, VECTOR_FLOAT_MUL, VECTOR_FLOAT_DIV,
-    BITS_TO_FLOAT, FLOAT_TO_BITS, FLOAT_LOAD, FLOAT_STORE32, FLOAT_STORE64, FLOAT_PROMOTE,
-    FLOAT_DEMOTE, FLOAT_ADD, FLOAT_MIN, FLOAT_MAX, VECTOR_FLOAT_MIN, VECTOR_FLOAT_MAX,
-    VECTOR_FLOAT_SQRT, VECTOR_FLOAT_NEG, VECTOR_FLOAT_ABS, VECTOR_FLOAT_COMPARE, VECTOR_FLOAT_FMA32,
-    VECTOR_FLOAT_FMA64, VECTOR_SHL, VECTOR_SHR, VECTOR_SAR, VECTOR_UNSIGNED_SAT_ADD,
-    VECTOR_UNSIGNED_SAT_SUB
+    ADD,
+    ADD_IMMEDIATE,
+    AND,
+    BITS_TO_FLOAT,
+    COMPARE,
+    CONSTANT,
+    EQUAL,
+    FLOAT_ADD,
+    FLOAT_DEMOTE,
+    FLOAT_LOAD,
+    FLOAT_MAX,
+    FLOAT_MIN,
+    FLOAT_PROMOTE,
+    FLOAT_STORE32,
+    FLOAT_STORE64,
+    FLOAT_TO_BITS,
+    LOAD,
+    MUL,
+    NOT_EQUAL,
+    NO_VALUE,
+    OR,
+    POPULATION_COUNT,
+    SELECT,
+    SHL,
+    SIGNED_GREATER,
+    SIGNED_GREATER_EQUAL,
+    SIGNED_LESS,
+    SIGNED_LESS_EQUAL,
+    STACK_ADDRESS,
+    STORE_BYTE,
+    STORE_QWORD,
+    SUB,
+    UNSIGNED_GREATER,
+    UNSIGNED_GREATER_EQUAL,
+    UNSIGNED_LESS,
+    UNSIGNED_LESS_EQUAL,
+    VECTOR_ADD,
+    VECTOR_AND,
+    VECTOR_CONDITION_SHIFT,
+    VECTOR_CONSTANT,
+    VECTOR_FLOAT_ABS,
+    VECTOR_FLOAT_ADD,
+    VECTOR_FLOAT_COMPARE,
+    VECTOR_FLOAT_DIV,
+    VECTOR_FLOAT_FMA32,
+    VECTOR_FLOAT_FMA64,
+    VECTOR_FLOAT_MAX,
+    VECTOR_FLOAT_MIN,
+    VECTOR_FLOAT_MUL,
+    VECTOR_FLOAT_NEG,
+    VECTOR_FLOAT_SQRT,
+    VECTOR_FLOAT_SUB,
+    VECTOR_HIGH_BITS,
+    VECTOR_INSERT,
+    VECTOR_INTEGER_COMPARE,
+    VECTOR_LANE_INDEX_SHIFT,
+    VECTOR_LANE_WIDTH_MASK,
+    VECTOR_LOAD,
+    VECTOR_MUL,
+    VECTOR_OR,
+    VECTOR_SAR,
+    VECTOR_SHL,
+    VECTOR_SHR,
+    VECTOR_SPLAT,
+    VECTOR_STORE,
+    VECTOR_SUB,
+    VECTOR_UNSIGNED_SAT_ADD,
+    VECTOR_UNSIGNED_SAT_SUB,
+    VECTOR_XOR,
+    XOR,
 };
 use @vesper/native-backend::x86_64::{
-    BYTE_BITS, DWORD_BITS, QWORD_BITS, VECTOR_BITS, FLOAT_NOT_EQUAL, FLOAT_EQUAL, FLOAT_LESS,
-    FLOAT_LESS_EQUAL, FLOAT_GREATER, FLOAT_GREATER_EQUAL
+    BYTE_BITS,
+    DWORD_BITS,
+    FLOAT_EQUAL,
+    FLOAT_GREATER,
+    FLOAT_GREATER_EQUAL,
+    FLOAT_LESS,
+    FLOAT_LESS_EQUAL,
+    FLOAT_NOT_EQUAL,
+    QWORD_BITS,
+    VECTOR_BITS,
 };
-use @vesper/stage2::float_math::{FloatMath, FUSED_FLOAT_ARGUMENTS};
-use self::float_operations::{FloatOperands, lower_float_math};
-use @vesper/place-ir::{InstRow, Op, Tag, PoolKind};
+use @vesper/place-ir::{InstRow, Op, PoolKind, Tag};
+use @vesper/place-ir-lower::lower::L;
 use @vesper/place-ir::vector::{
-    ELEM_F32, ELEM_U8, SliceOp, FAMILY_BINARY, FAMILY_COMPARE, FAMILY_CONVERT, FAMILY_MASK_BINARY,
-    FAMILY_REDUCE, FAMILY_UNARY, FAMILY_SHIFT, INTRINSIC_FAMILY_SHIFT, LaneOp, elem_width, lane_op,
-    slice_op
+    ELEM_F32,
+    ELEM_U8,
+    FAMILY_BINARY,
+    FAMILY_COMPARE,
+    FAMILY_CONVERT,
+    FAMILY_MASK_BINARY,
+    FAMILY_REDUCE,
+    FAMILY_SHIFT,
+    FAMILY_UNARY,
+    INTRINSIC_FAMILY_SHIFT,
+    LaneOp,
+    Scalable,
+    SliceOp,
+    elem_width,
+    lane_op,
+    slice_op,
 };
-use @vesper/place-ir-lower::lower::{L};
-use self::abi::{ScalarKind};
-use self::native::{Function, HOME_SLOT, plan_value};
+use @vesper/stage2::float_math::{FUSED_FLOAT_ARGUMENTS, FloatMath};
+use self::abi::ScalarKind;
+use self::borrowed_bytes::{SEQUENCE_DATA, SEQUENCE_LENGTH, SLICE_BASE, SLICE_LENGTH, SLICE_START};
+use self::call_abi::CallArguments;
 use self::call_graph::{CALL_COUNT, CallGraph, NativeImport};
-use self::call_abi::{CallArguments};
-use @vesper/place-ir::vector::{Scalable};
+use self::float_operations::{FloatOperands, lower_float_math};
+use self::native::{Function, HOME_SLOT, plan_value};
 use self::sequence::{
-    SequenceOp, PREDICATED_ARGS, DATA_OFFSET, LENGTH_OFFSET, sequence_argument, sequence_op
+    DATA_OFFSET,
+    LENGTH_OFFSET,
+    PREDICATED_ARGS,
+    SequenceOp,
+    sequence_argument,
+    sequence_op,
 };
-use self::borrowed_bytes::{SLICE_BASE, SLICE_START, SLICE_LENGTH, SEQUENCE_DATA, SEQUENCE_LENGTH};
 
 const WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
 const CHUNK_BYTES: u64 = VECTOR_BITS / BYTE_BITS;
@@ -494,7 +577,7 @@ fn runtime_call(
     dest: u64,
     in args: Slice[u64],
     inout m: Function,
-    inout graph.{imports, pending}: CallGraph
+    inout graph.{imports, pending}: CallGraph,
 ) -> u64 {
     if !m.aarch64 || code == NO_VALUE || args.len() > RT_OPERANDS {
         return NO_VALUE;
@@ -526,7 +609,7 @@ fn float_lanes(
     dest: u64,
     in args: ChunkSeq[u64],
     inout m: Function,
-    inout graph.{imports, pending}: CallGraph
+    inout graph.{imports, pending}: CallGraph,
 ) -> u64 {
     // Baseline x86 lacks FMA. Use the scalar math import to round only once.
     let fused = family == MUL_ADD;
@@ -571,7 +654,7 @@ fn float_lanes(
                 },
                 first,
                 bits,
-                out_bits
+                out_bits,
             )
         };
         if lane == NO_VALUE {
@@ -623,7 +706,7 @@ fn masked_transfer(
     mask: u64,
     fill: u64,
     write: bool,
-    inout m: Function
+    inout m: Function,
 ) {
     let bits = width *% BYTE_BITS;
     let scratch_offset = add(m.vectors.base, m.vectors.bytes);
@@ -658,7 +741,7 @@ fn lower_lanes(
     in op: LaneOp,
     block: u64,
     inout m: Function,
-    inout graph.{imports, pending}: CallGraph
+    inout graph.{imports, pending}: CallGraph,
 ) -> u64 {
     let family = wrapping_shr_u64(op.intrinsic, INTRINSIC_FAMILY_SHIFT);
     let sub = op.intrinsic & VECTOR_LANE_WIDTH_MASK;
@@ -781,7 +864,7 @@ fn lower_lanes(
                 NO_VALUE,
                 zero,
                 false,
-                inout m
+                inout m,
             );
             return_vector(inout m.work.words, sink args);
             return address;
@@ -807,13 +890,13 @@ fn lower_lanes(
                 VECTOR_CONSTANT,
                 packed_index(start, bits),
                 packed_index(add(start, vector_lanes(QWORD_BITS, bits)), bits),
-                0
+                0,
             );
             m.record(
                 VECTOR_INTEGER_COMPARE,
                 indices,
                 broadcast,
-                bits | wrapping_shl_u64(UNSIGNED_LESS, VECTOR_CONDITION_SHIFT)
+                bits | wrapping_shl_u64(UNSIGNED_LESS, VECTOR_CONDITION_SHIFT),
             )
         } else if family == SPLAT {
             broadcast
@@ -830,7 +913,7 @@ fn lower_lanes(
                     VECTOR_INSERT,
                     v,
                     raw,
-                    bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT)
+                    bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT),
                 );
             }
             v
@@ -846,7 +929,7 @@ fn lower_lanes(
                     VECTOR_INSERT,
                     v,
                     lane,
-                    bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT)
+                    bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT),
                 );
             }
             v
@@ -905,7 +988,7 @@ fn lower_lanes(
                             VECTOR_INSERT,
                             left,
                             raw,
-                            bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT)
+                            bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT),
                         )
                     }
                 } else {
@@ -927,7 +1010,7 @@ fn lower_lanes(
                             },
                             left,
                             right,
-                            bits | wrapping_shl_u64(cond, VECTOR_CONDITION_SHIFT)
+                            bits | wrapping_shl_u64(cond, VECTOR_CONDITION_SHIFT),
                         )
                     } else if family == FAMILY_BINARY
                         && !floats
@@ -935,13 +1018,13 @@ fn lower_lanes(
                     {
                         let cond = comparison(
                             if sub == OP_MIN { LT } else { GT },
-                            op.elem == ELEM_I64
+                            op.elem == ELEM_I64,
                         );
                         let test = m.record(
                             VECTOR_INTEGER_COMPARE,
                             left,
                             right,
-                            bits | wrapping_shl_u64(cond, VECTOR_CONDITION_SHIFT)
+                            bits | wrapping_shl_u64(cond, VECTOR_CONDITION_SHIFT),
                         );
                         blend(test, left, right, inout m)
                     } else if family == FAMILY_SELECT || family == MUL_ADD {
@@ -961,7 +1044,7 @@ fn lower_lanes(
                                 },
                                 left,
                                 right,
-                                third
+                                third,
                             )
                         }
                     } else if binary != NO_VALUE {
@@ -992,7 +1075,7 @@ pub fn lower_vector(
     inst: InstRow,
     block: u64,
     inout m: Function,
-    inout graph.{imports, pending}: CallGraph
+    inout graph.{imports, pending}: CallGraph,
 ) -> bool {
     let pool = low.program.pool_row(low.program.op(inst.a));
     if pool.kind != PoolKind::MakeVector {
@@ -1027,7 +1110,7 @@ pub fn lower_vector_memory(
     inst: InstRow,
     block: u64,
     inout m: Function,
-    inout graph.{imports, pending}: CallGraph
+    inout graph.{imports, pending}: CallGraph,
 ) -> Option[bool] {
     let code = sequence_op(in low, inst);
     if code != Option::Some(SequenceOp::VectorLoad)
@@ -1054,7 +1137,7 @@ fn emit_memory(
     block: u64,
     io: SliceOp,
     inout m: Function,
-    inout graph.{imports, pending}: CallGraph
+    inout graph.{imports, pending}: CallGraph,
 ) -> bool {
     let receiver = match sequence_argument(in low, inst, 0) {
         Option::Some(arg) => arg,
@@ -1185,7 +1268,7 @@ fn emit_memory(
             mask,
             fill,
             io.store != 0,
-            inout m
+            inout m,
         );
     }
     let result_value = io.store != 0 || m.define(add(m.arguments, dest), block, buffer);

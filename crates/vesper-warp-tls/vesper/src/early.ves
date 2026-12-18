@@ -2,31 +2,42 @@
 // that are safe to replay. 0-RTT and 1-RTT share packet numbers, but
 // rejected 0-RTT consumes neither flow nor congestion credit (RFC 9001 §4.6).
 use self::{BufferError, HandshakeError, Phase, QuicTls, quic_tls_open_early};
-use self::wire::{HELLO_RANDOM_AT, RANDOM_LEN};
+use @vesper/crypto::{CryptoError, Size, zeros};
+use @vesper/warp::{
+    FrameErr,
+    HdrErr,
+    PktType,
+    RecvErr,
+    frame_encode_stream_header,
+    send_stream_fin_due,
+};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp::varint::vi_len_or_zero;
 use self::congestion::{MAX_DATAGRAM, MIN_DATAGRAM, NewReno, can_send, new_reno, sent};
 use self::packet::{LONG_PREFIX, PN_MAX_WIDTH, long_packet};
 use self::params::{TransportParameterError, params_decode};
 use self::path::{CLIENT_FIRST_BIDI, PROBE_RESERVE, StreamPath, path_for_peer, path_record};
 use self::protection::protect_for;
 use self::receive::{ReceiveError, Receiver, receiver_packet};
-use self::space::{ReceiveSpace, SpaceError};
 use self::recovery::{MAX_TRACKED, RecoveryError, recovery_sent};
 use self::sender::{
-    Sender, commit_range, fit, select_range, sender_credit, sender_new, sender_offer
+    Sender,
+    commit_range,
+    fit,
+    select_range,
+    sender_credit,
+    sender_new,
+    sender_offer,
 };
-use @vesper/crypto::{CryptoError, Size, zeros};
-use @vesper/warp::{
-    FrameErr, HdrErr, PktType, RecvErr, frame_encode_stream_header, send_stream_fin_due
-};
-use @vesper/warp::varint::vi_len_or_zero;
-use @vesper/warp-crypto::WcErr;
+use self::space::{ReceiveSpace, SpaceError};
+use self::wire::{HELLO_RANDOM_AT, RANDOM_LEN};
 
 copy struct EarlySent {
     offset: u64,
     len: u64,
     fin: bool,
     sent_ns: u64,
-    wire_bytes: u32
+    wire_bytes: u32,
 }
 
 pub struct EarlyStream {
@@ -39,7 +50,7 @@ pub struct EarlyStream {
     initial_rtt_ns: u64,
     history: u64,
     last_ns: u64,
-    committed: bool
+    committed: bool,
 }
 
 fn check_limits(mtu: u64, initial_rtt_ns: u64, history: u64) eff [Fail[RecoveryError]] {
@@ -66,7 +77,7 @@ pub fn quic_tls_begin_early(
     buffer: u64,
     local_mtu: u64,
     initial_rtt_ns: u64,
-    history: u64
+    history: u64,
 ) -> EarlyStream eff [
     Fail[TransportParameterError],
     Fail[BufferError],
@@ -96,7 +107,7 @@ pub fn quic_tls_begin_early(
         CLIENT_FIRST_BIDI,
         buffer,
         old.initial_max_stream_data_bidi_remote,
-        old.initial_max_data
+        old.initial_max_data,
     );
     let mut random = ChunkSeq::new[u8]();
     let at = HELLO_RANDOM_AT;
@@ -112,14 +123,14 @@ pub fn quic_tls_begin_early(
         initial_rtt_ns,
         history,
         last_ns: 0,
-        committed: false
+        committed: false,
     }
 }
 
 pub fn early_stream_offer(
     inout stream.{tx.flags.fin, tx.flags.has_fin, tx.ring, tx.r#state, committed}: EarlyStream,
     in data: Slice[u8],
-    fin: bool
+    fin: bool,
 ) -> u64 {
     if stream.committed {
         return 0;
@@ -155,7 +166,7 @@ pub fn quic_tls_send_early_stream(
     in dcid: Slice[u8],
     in scid: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -193,7 +204,7 @@ pub fn quic_tls_send_early_stream(
         CLIENT_FIRST_BIDI,
         range.off,
         len,
-        fin
+        fin,
     );
     let _ = stream.scratch.try_copy_from(header, in stream.tx.ring[range.off..end]);
     let info = long_packet(
@@ -207,7 +218,7 @@ pub fn quic_tls_send_early_stream(
         0,
         0,
         false,
-        inout dst
+        inout dst,
     );
     let n = protect_for(
         tls.cipher,
@@ -216,7 +227,7 @@ pub fn quic_tls_send_early_stream(
         pn,
         inout dst[0..info.packet_len],
         info.pn_offset,
-        info.payload_len
+        info.payload_len,
     );
     commit_range(inout stream.tx, false, len);
     if fin {
@@ -229,14 +240,14 @@ pub fn quic_tls_send_early_stream(
         len,
         fin,
         sent_ns: now_ns,
-        wire_bytes: wrapping_u32(n)
+        wire_bytes: wrapping_u32(n),
     });
     n
 }
 
 pub fn quic_tls_finish_early(
     in tls: QuicTls,
-    inout stream: EarlyStream
+    inout stream: EarlyStream,
 ) -> StreamPath eff [
     Fail[TransportParameterError],
     Fail[BufferError],
@@ -253,7 +264,7 @@ pub fn quic_tls_finish_early(
         stream.tx.ring.len(),
         stream.local_mtu,
         stream.initial_rtt_ns,
-        stream.history
+        stream.history,
     );
     if tls.session.accepted {
         // Only 1-RTT ACKs can now retire these offsets. Rebuild loss and
@@ -268,7 +279,7 @@ pub fn quic_tls_finish_early(
                         f.sent_ns,
                         f.wire_bytes,
                         true,
-                        true
+                        true,
                     );
                     path_record(inout path, pn, f.offset, f.len, f.fin);
                 },
@@ -283,7 +294,7 @@ pub fn quic_tls_finish_early(
         let _ = sender_offer(
             inout path.tx,
             in stream.tx.ring[0..stream.tx.state.end],
-            stream.tx.flags.has_fin
+            stream.tx.flags.has_fin,
         );
     }
     stream.committed = true;
@@ -309,7 +320,7 @@ pub fn quic_tls_receive_early_stream(
     inout rx: Receiver,
     inout packet: Slice[u8],
     in dcid: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],

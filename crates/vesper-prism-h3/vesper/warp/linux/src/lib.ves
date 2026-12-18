@@ -2,33 +2,51 @@
 // a packet as sent when sealed. Keep a single immutable datagram across
 // transient stalls so a retry does not consume another packet number.
 use @vesper/prism-h3::{ClientCore, ConnCore, ServerCore, SessionError};
+use @vesper/crypto::CryptoError;
+use @vesper/prism-h3-endpoint::{Endpoint, ORIGINAL_PATH, scheduled_send_to};
+use @vesper/prism-h3-warp::{packet_client_poll, packet_datagram, packet_server_poll};
 use @vesper/prism-h3-warp::driver::Driver;
 use @vesper/prism-h3-warp::protected::PacketIo;
-use @vesper/prism-h3-warp::{packet_client_poll, packet_server_poll, packet_datagram};
-use @vesper/prism-h3-endpoint::{Endpoint, ORIGINAL_PATH, scheduled_send_to};
-use @vesper/warp-tls::{
-    QuicTls, ConnectionPhase, mux_connected, RawPath, raw_send, LaunchQueue, ListenerSlot,
-    launch_send
-};
-use @vesper/warp-tls::closing::expired;
-use @vesper/warp-tls::mux::Mux;
-use @vesper/warp-tls::listener::ListenerError;
-use @vesper/warp-tls::update::{OneRtt, Prepared};
-use @vesper/warp-tls::launch::launch_send_prepared;
-use @vesper/warp-tls::raw::raw_send_prepared;
-use @vesper/warp-tls::channel::{Channel, ChannelError, Progress, channel_send};
-use @vesper/warp-tls::ids::RouteError;
-use @vesper/warp-tls::recovery::{RecoveryError, EVENT_ACKED, EVENT_LOST, recovery_event};
-use @vesper/warp-tls::route::Routed;
-use @vesper/crypto::CryptoError;
-use @vesper/warp-crypto::WcErr;
 use @vesper/warp::{AckErr, FrameErr, HdrErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{
+    ConnectionPhase,
+    LaunchQueue,
+    ListenerSlot,
+    QuicTls,
+    RawPath,
+    launch_send,
+    mux_connected,
+    raw_send,
+};
+use @vesper/warp-tls::channel::{Channel, ChannelError, Progress, channel_send};
+use @vesper/warp-tls::closing::expired;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::launch::launch_send_prepared;
+use @vesper/warp-tls::listener::ListenerError;
+use @vesper/warp-tls::mux::Mux;
+use @vesper/warp-tls::raw::raw_send_prepared;
+use @vesper/warp-tls::recovery::{EVENT_ACKED, EVENT_LOST, RecoveryError, recovery_event};
+use @vesper/warp-tls::route::Routed;
+use @vesper/warp-tls::update::{OneRtt, Prepared};
 use @vesper/warp-udp::{
-    BoundSocket, DatagramError, UdpPeer, ReceivedDatagram, udp_descriptor, udp_send_to,
-    udp_poll_from
+    BoundSocket,
+    DatagramError,
+    ReceivedDatagram,
+    UdpPeer,
+    udp_descriptor,
+    udp_poll_from,
+    udp_send_to,
 };
 use @vesper/warp-xdp::{
-    FRAME_SIZE, Lease, Socket, xdp_complete, xdp_read, xdp_submit, xdp_retire, xdp_retire_owner
+    FRAME_SIZE,
+    Lease,
+    Socket,
+    xdp_complete,
+    xdp_read,
+    xdp_retire,
+    xdp_retire_owner,
+    xdp_submit,
 };
 use @vesper/warp-xdp-codec::datagram::xdp_capacity;
 
@@ -38,7 +56,7 @@ pub struct Pending {
     phase: ConnectionPhase,
     suppressed: u64,
     lease: Option[Lease],
-    slot: Option[ListenerSlot]
+    slot: Option[ListenerSlot],
 }
 
 pub fn pending_new(mtu: u64) -> Pending {
@@ -50,7 +68,7 @@ pub fn pending_new(mtu: u64) -> Pending {
         phase: ConnectionPhase::Connected,
         suppressed: 0,
         lease: Option::None,
-        slot: Option::None
+        slot: Option::None,
     }
 }
 
@@ -59,7 +77,7 @@ pub fn pending_new(mtu: u64) -> Pending {
 // draining timer fires, without sealing another copy on each retry.
 fn retain(
     inout pending.{lease, packet, phase, slot, suppressed}: Pending,
-    phase: ConnectionPhase
+    phase: ConnectionPhase,
 ) -> bool {
     if pending.packet.len != 0 && pending.phase != phase {
         discard(inout pending);
@@ -78,7 +96,7 @@ pub fn prepare_handshake(
     inout pending: Pending,
     inout c: Channel,
     in tls: QuicTls,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -113,7 +131,7 @@ pub fn prepare_raw(
     inout keys: OneRtt,
     in dcid: Slice[u8],
     path: u64,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -130,7 +148,7 @@ pub fn prepare_raw(
             inout keys,
             in dcid,
             now_ns,
-            inout pending.wire.as_slice_mut()
+            inout pending.wire.as_slice_mut(),
         );
         pending.packet = Routed { path, len };
     }
@@ -144,7 +162,7 @@ pub fn prepare_raw_cached(
     in dcid: Slice[u8],
     owner: Option[u64],
     path: u64,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -164,7 +182,7 @@ pub fn prepare_raw_cached(
         inout keys,
         in dcid,
         now_ns,
-        inout pending.wire.as_slice_mut()
+        inout pending.wire.as_slice_mut(),
     );
     hold_packet(inout pending, in raw, Option::None, owner, path, pn, parked, len)
 }
@@ -178,7 +196,7 @@ pub fn prepare_raw_leased(
     in dcid: Slice[u8],
     owner: u64,
     path: u64,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -209,7 +227,7 @@ pub fn prepare_launch(
     in dcid: Slice[u8],
     owner: Option[u64],
     path: u64,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -232,7 +250,7 @@ pub fn prepare_launch(
         inout keys,
         in dcid,
         now_ns,
-        inout pending.wire.as_slice_mut()
+        inout pending.wire.as_slice_mut(),
     );
     hold_packet(inout pending, in raw, Option::Some(slot), owner, path, pn, parked, len)
 }
@@ -246,7 +264,7 @@ pub fn prepare_launch_cached(
     in dcid: Slice[u8],
     owner: Option[u64],
     path: u64,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -269,7 +287,7 @@ pub fn prepare_launch_cached(
         inout keys,
         in dcid,
         now_ns,
-        inout pending.wire.as_slice_mut()
+        inout pending.wire.as_slice_mut(),
     );
     hold_packet(inout pending, in raw, Option::Some(slot), owner, path, pn, parked, len)
 }
@@ -279,7 +297,7 @@ fn pending_launch(
     slot: ListenerSlot,
     inout raw.{path, owner}: RawPath,
     path: u64,
-    now_ns: u64
+    now_ns: u64,
 ) -> bool eff [Fail[ListenerError]] {
     if raw.owner != Option::Some(slot) {
         Fail::raise(ListenerError::ExpiredSlot);
@@ -300,7 +318,7 @@ fn hold_packet(
     path: u64,
     pn: u64,
     parked: u64,
-    len: u64
+    len: u64,
 ) -> Routed {
     if len > 0 {
         pending.slot = slot;
@@ -323,7 +341,7 @@ pub fn retire_raw(
     inout pending.{lease, packet, slot}: Pending,
     in raw: RawPath,
     inout socket: Socket,
-    owner: u64
+    owner: u64,
 ) -> u64 eff [Fail[RecoveryError]] {
     retire_path(inout pending, in raw.path, inout socket, owner)
 }
@@ -343,7 +361,7 @@ pub fn retire_packet(
     in c: Channel,
     in e: Endpoint,
     inout socket: Socket,
-    owner: u64
+    owner: u64,
 ) -> u64 eff [Fail[RecoveryError], Fail[DatagramError]] {
     check_owner(in pending, owner);
     if e.io.path.life.phase != ConnectionPhase::Connected || c.progress == Progress::ChannelFailed {
@@ -360,7 +378,7 @@ fn retire_path(
     inout pending: Pending,
     in path: Mux,
     inout socket: Socket,
-    owner: u64
+    owner: u64,
 ) -> u64 eff [Fail[RecoveryError]] {
     let mut count: u64 = 0;
     for i in 0..path.recovery.state.n_events {
@@ -383,7 +401,7 @@ pub fn prepare_h3_client(
     inout keys: OneRtt,
     inout driver: Driver,
     inout core: ClientCore,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[WcErr],
@@ -400,7 +418,7 @@ pub fn prepare_h3_client(
             inout driver,
             inout core,
             now_ns,
-            inout pending.wire.as_slice_mut()
+            inout pending.wire.as_slice_mut(),
         );
         pending.phase = io.path.life.phase;
         pending.packet = Routed { path: ORIGINAL_PATH, len };
@@ -414,7 +432,7 @@ pub fn prepare_h3_server(
     inout keys: OneRtt,
     inout driver: Driver,
     inout core: ServerCore,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[WcErr],
@@ -431,7 +449,7 @@ pub fn prepare_h3_server(
             inout driver,
             inout core,
             now_ns,
-            inout pending.wire.as_slice_mut()
+            inout pending.wire.as_slice_mut(),
         );
         pending.phase = io.path.life.phase;
         pending.packet = Routed { path: ORIGINAL_PATH, len };
@@ -450,7 +468,7 @@ pub fn prepare_h3_datagram(
     inout core: ConnCore,
     session: u64,
     in payload: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> Result[u64, SessionError] eff [
     Ffi[Crypto],
     Fail[WcErr],
@@ -470,7 +488,7 @@ pub fn prepare_h3_datagram(
         session,
         in payload,
         now_ns,
-        inout pending.wire.as_slice_mut()
+        inout pending.wire.as_slice_mut(),
     ) {
         Result::Err(e) => Result::Err(e),
         Result::Ok(len) => {
@@ -485,7 +503,7 @@ pub fn prepare_packet(
     inout c: Channel,
     inout e: Endpoint,
     in tls: QuicTls,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -508,7 +526,7 @@ pub fn prepare_packet(
                 inout e,
                 in tls,
                 now_ns,
-                inout pending.wire.as_slice_mut()
+                inout pending.wire.as_slice_mut(),
             );
     }
     pending.packet
@@ -523,7 +541,7 @@ pub fn prepare_packet_leased(
     inout e: Endpoint,
     in tls: QuicTls,
     owner: u64,
-    now_ns: u64
+    now_ns: u64,
 ) -> Routed eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -572,14 +590,14 @@ pub fn flush_udp(
     inout pending: Pending,
     path: u64,
     in socket: BoundSocket,
-    remote: UdpPeer
+    remote: UdpPeer,
 ) -> bool eff [Ffi[WarpUdp], Fail[DatagramError]] {
     check_path(in pending, path);
     let issue = handle Fail[DatagramError] in {
         let _ = udp_send_to(
             udp_descriptor(in socket),
             remote,
-            in pending.wire[0..pending.packet.len]
+            in pending.wire[0..pending.packet.len],
         );
         Option::None[DatagramError]()
     } with {
@@ -600,7 +618,7 @@ pub fn flush_udp(
 // before forwarding the datagram to channel_receive or scheduled_receive_from.
 pub fn poll_udp(
     in socket: BoundSocket,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> Option[ReceivedDatagram] eff [Ffi[WarpUdp], Fail[DatagramError]] {
     udp_poll_from(udp_descriptor(in socket), inout dst)
 }
@@ -612,7 +630,7 @@ pub fn flush_xdp(
     path: u64,
     inout socket: Socket,
     in local: Slice[u8],
-    in remote: Slice[u8]
+    in remote: Slice[u8],
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic], Fail[DatagramError]] {
     check_path(in pending, path);
     let capacity = xdp_capacity(widen_u64(FRAME_SIZE), in local, in remote);
@@ -628,7 +646,7 @@ pub fn flush_xdp(
         in local,
         in remote,
         in pending.wire[0..pending.packet.len],
-        pending.lease
+        pending.lease,
     ) {
         return false;
     }
@@ -640,7 +658,7 @@ pub fn poll_xdp(
     inout socket: Socket,
     in local: Slice[u8],
     inout remote: Slice[u8],
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [Ffi[XdpSys], Ffi[Atomic], Fail[DatagramError]] {
     if xdp_capacity(widen_u64(FRAME_SIZE), in local, in local) == 0 || remote.len() < local.len() {
         Fail::raise(DatagramError::BadAddress);

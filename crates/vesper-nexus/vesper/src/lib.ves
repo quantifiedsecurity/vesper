@@ -2,46 +2,96 @@
 //
 // @export abi 3
 use self::binary::{
-    Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE, MAX_BINARY, named, FUNCREF, EXTERNREF, I32, V128
+    Cursor,
+    CONFIG,
+    LINK_ERROR,
+    BATCH_ACTIVE,
+    MAX_BINARY,
+    named,
+    FUNCREF,
+    EXTERNREF,
+    I32,
+    V128,
 };
-use self::ownership::{insert_slot};
-use self::ops::{REF_FUNC};
-use self::casts::{host_word};
 use self::attach::{attach, member_slot};
+use self::batch::{Queue, admit, cancel, queue, replay, step};
+use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
+use self::casts::host_word;
 use self::component::{link, plugin_memory};
-use self::component_text::{encode as encode_component, binary_input};
+use self::component_text::{binary_input, encode as encode_component};
+use self::handles::{call as handles_call, open as handles_open};
+use self::host::{KvData, MAX_KV_ENTRIES};
+use self::images::initialize;
+use self::instances::{Runtime, call, compile, destroy, inspect, instantiate, register, release_all};
+use self::journal::{inspect_replay, playback, record};
+use self::kv::{call as kv_call, open as kv_open};
 use self::lifecycle::{run as run_isolated, run_scoped};
 use self::machine::{
-    FuelMode, execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY,
-    CALL_ONLY, Storage, empty_storage, prepare_storage, Tables, empty_tables
+    CALL_ONLY,
+    FuelMode,
+    START_AND_CALL,
+    START_ONLY,
+    Storage,
+    Tables,
+    arena,
+    check_entry,
+    drain,
+    empty_storage,
+    empty_tables,
+    execute,
+    prepare_storage,
+    resume_guest,
 };
-use self::images::{initialize};
 use self::module::{
-    decode, Link, Scope, Module, Function, function_at, read_module, read_linked, lookup, NO_START,
-    Global, no_exports, subtype, Signature, FunctionLibrary, same, FUNCTION_IMPORT, GLOBAL_KIND,
-    MemberExport
+    FUNCTION_IMPORT,
+    Function,
+    FunctionLibrary,
+    GLOBAL_KIND,
+    Global,
+    Link,
+    MemberExport,
+    Module,
+    NO_START,
+    Scope,
+    Signature,
+    decode,
+    function_at,
+    lookup,
+    no_exports,
+    read_linked,
+    read_module,
+    same,
+    subtype,
 };
-use self::validate::{Program, validate, validate_bodies, link_program, append_callbacks};
-use self::schedule::{Guest, Task, task, poll, schedule, release, MAX_SLOTS, initialize_guest};
-use self::handles::{call as handles_call, open as handles_open};
-use self::kv::{call as kv_call, open as kv_open};
-use self::host::{KvData, MAX_KV_ENTRIES};
-use self::wit_emit::{generate};
-use self::wit_lookup::{lookup as missing_export};
-use self::wat::{compile as compile_wat};
-use self::wit_rust::{generate_bindings};
-use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
-use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy, release_all};
-use self::batch::{Queue, queue, admit, step, replay, cancel};
-use self::journal::{record, playback, inspect_replay};
+use self::ops::REF_FUNC;
+use self::ownership::insert_slot;
 use self::ring::{
-    Filter, Slot, check_registration, filter, lease_slot, verify_slot, apply_filter, metrics,
-    TenantImage, tenant_index, add_private, private_range, UNKNOWN_TENANT, publish_grant, read_grant
+    Filter,
+    Slot,
+    TenantImage,
+    UNKNOWN_TENANT,
+    add_private,
+    apply_filter,
+    check_registration,
+    filter,
+    lease_slot,
+    metrics,
+    private_range,
+    publish_grant,
+    read_grant,
+    tenant_index,
+    verify_slot,
 };
+use self::schedule::{Guest, MAX_SLOTS, Task, initialize_guest, poll, release, schedule, task};
+use self::validate::{Program, append_callbacks, link_program, validate, validate_bodies};
+use self::wat::compile as compile_wat;
+use self::wit_emit::generate;
+use self::wit_lookup::lookup as missing_export;
+use self::wit_rust::generate_bindings;
 
 pub struct PluginHost {
     runtime: Runtime,
-    batch: Queue
+    batch: Queue,
 }
 
 pub copy struct PluginRejection {
@@ -49,14 +99,14 @@ pub copy struct PluginRejection {
     operation: u64,
     handle: u64,
     status: u32,
-    active_borrows: u32
+    active_borrows: u32,
 }
 
 // Return the full rejection count, even if the host or output slice
 // could only keep a prefix. The next read starts with an empty log.
 pub fn wasm_take_rejections(
     inout h.{runtime.audit.count, runtime.audit.entries}: PluginHost,
-    inout events: Slice[PluginRejection]
+    inout events: Slice[PluginRejection],
 ) -> u64 {
     let count = h.runtime.audit.count;
     let n = h.runtime.audit.entries.len();
@@ -74,26 +124,26 @@ pub copy struct PluginRequest {
     scenario: u64,
     arg: u64,
     quantum: u64,
-    deadline: u64
+    deadline: u64,
 }
 
 pub copy struct BatchState {
     admitted: u64,
     remaining: u64,
     epoch: u64,
-    violations: u64
+    violations: u64,
 }
 
 pub copy struct JournalRun {
     count: u64,
     faults: u64,
-    unconsumed: u64
+    unconsumed: u64,
 }
 
 pub fn wasm_record_journal(
     inout h: PluginHost,
     seed: u64,
-    inout trace: Slice[PluginEvent]
+    inout trace: Slice[PluginEvent],
 ) -> ChunkSeq[u8] eff [Fail[u64]] {
     record(inout h.runtime, inout h.batch, seed, inout trace)
 }
@@ -101,7 +151,7 @@ pub fn wasm_record_journal(
 pub fn wasm_play_journal(
     inout h: PluginHost,
     in source: Slice[u8],
-    inout trace: Slice[PluginEvent]
+    inout trace: Slice[PluginEvent],
 ) -> JournalRun eff [Fail[u64]] {
     playback(inout h.runtime, inout h.batch, in source, inout trace)
 }
@@ -123,7 +173,7 @@ pub copy struct JournalStep {
     expected_round: u64,
     expected_completion: u64,
     expected_result_kind: u64,
-    expected_result_value: u64
+    expected_result_value: u64,
 }
 
 pub copy struct JournalInspection {
@@ -131,14 +181,14 @@ pub copy struct JournalInspection {
     faults: u64,
     unconsumed: u64,
     steps: u64,
-    complete: bool
+    complete: bool,
 }
 
 pub fn wasm_inspect_replay(
     inout h: PluginHost,
     in source: Slice[u8],
     inout trace: Slice[PluginEvent],
-    inout steps: Slice[JournalStep]
+    inout steps: Slice[JournalStep],
 ) -> JournalInspection eff [Fail[u64]] {
     inspect_replay(inout h.runtime, inout h.batch, in source, inout trace, inout steps)
 }
@@ -150,7 +200,7 @@ pub copy struct PluginState {
     remaining: u64,
     poisoned: bool,
     resources: u64,
-    lends: u64
+    lends: u64,
 }
 
 pub fn wasm_host(in bytes: Slice[u8], capacity: u64) -> PluginHost eff [Fail[u64]] {
@@ -160,14 +210,14 @@ pub fn wasm_host(in bytes: Slice[u8], capacity: u64) -> PluginHost eff [Fail[u64
 pub fn wasm_instantiate(
     inout h.{batch.progress.remaining, runtime}: PluginHost,
     tenant: u64,
-    budget: u64
+    budget: u64,
 ) -> u64 eff [Fail[u64]] {
     wasm_instantiate_component(inout h, 0, tenant, budget)
 }
 
 pub fn wasm_register_component(
     inout h.{runtime, batch.progress.remaining}: PluginHost,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) -> u64 eff [Fail[u64]] {
     if h.batch.progress.remaining > 0 {
         return Fail::raise(BATCH_ACTIVE);
@@ -179,7 +229,7 @@ pub fn wasm_instantiate_component(
     inout h.{runtime, batch.progress.remaining}: PluginHost,
     component: u64,
     tenant: u64,
-    budget: u64
+    budget: u64,
 ) -> u64 eff [Fail[u64]] {
     if h.batch.progress.remaining > 0 {
         return Fail::raise(BATCH_ACTIVE);
@@ -191,7 +241,7 @@ pub fn wasm_call(
     inout h.{runtime, batch.progress.remaining}: PluginHost,
     id: u64,
     scenario: u32,
-    arg: u64
+    arg: u64,
 ) -> WasmRun {
     if h.batch.progress.remaining > 0 {
         return WasmRun { status: BATCH_ACTIVE, consumed: 0, value: 0 };
@@ -205,7 +255,7 @@ pub fn wasm_state(in h: PluginHost, id: u64) -> PluginState eff [Fail[u64]] {
 
 pub fn wasm_destroy(
     inout h.{runtime, batch.progress.remaining}: PluginHost,
-    id: u64
+    id: u64,
 ) -> PluginState eff [Fail[u64]] {
     if h.batch.progress.remaining > 0 {
         return Fail::raise(BATCH_ACTIVE);
@@ -222,7 +272,7 @@ pub copy struct HostExit {
     instances: u64,
     poisoned: u64,
     resources: u64,
-    lends: u64
+    lends: u64,
 }
 
 pub fn wasm_drain(
@@ -237,7 +287,7 @@ pub fn wasm_run_scoped(
     in bytes: Slice[u8],
     capacity: u64,
     in calls: Slice[PluginCall],
-    inout trace: Slice[PluginEvent]
+    inout trace: Slice[PluginEvent],
 ) -> HostExit {
     run_scoped(in bytes, capacity, in calls, inout trace)
 }
@@ -261,7 +311,7 @@ pub fn wasm_cancel(inout h.{batch, runtime.live}: PluginHost) -> u64 {
 pub fn wasm_replay(
     inout h: PluginHost,
     in choices: Slice[u64],
-    in events: Slice[PluginEvent]
+    in events: Slice[PluginEvent],
 ) -> u64 eff [Fail[u64]] {
     replay(inout h.runtime, inout h.batch, in choices, in events)
 }
@@ -269,13 +319,13 @@ pub fn wasm_replay(
 pub struct GeneratedWit {
     world: ChunkSeq[u8],
     vesper: ChunkSeq[u8],
-    rust: ChunkSeq[u8]
+    rust: ChunkSeq[u8],
 }
 
 pub fn wit_missing_export(
     in source: Slice[u8],
     in world: Str,
-    in guest: Slice[u8]
+    in guest: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[u64]] {
     missing_export(in source, in world, in guest)
 }
@@ -298,7 +348,7 @@ pub fn wasm_core(
     in export: Str,
     in args: Slice[u64],
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> WasmRun {
     let mut unused = ChunkSeq::new[u64]();
     run_core(in bytes, in export, in args, inout mem, budget, false, inout unused.as_slice_mut())
@@ -310,7 +360,7 @@ pub fn wasm_values(
     in args: Slice[u64],
     inout mem: Slice[u8],
     budget: u64,
-    inout results: Slice[u64]
+    inout results: Slice[u64],
 ) -> WasmRun {
     run_core(in bytes, in export, in args, inout mem, budget, true, inout results)
 }
@@ -322,7 +372,7 @@ fn run_core(
     inout mem: Slice[u8],
     budget: u64,
     tuple: bool,
-    inout results: Slice[u64]
+    inout results: Slice[u64],
 ) -> WasmRun {
     handle Fail[u64] in {
         let range = Cursor { pos: 0, end: bytes.len() };
@@ -341,7 +391,7 @@ fn run_core(
             START_AND_CALL,
             tuple,
             inout storage,
-            inout results
+            inout results,
         )
     } with {
         return run => run,
@@ -356,7 +406,7 @@ pub struct CoreInstance {
     module: Module,
     program: Program,
     memory_size: u64,
-    attached: bool
+    attached: bool,
 }
 
 // A store holds the live extent of an external byte slice or the entries
@@ -367,7 +417,7 @@ pub struct CoreStore {
     visible: u64,
     limit: u64,
     bounded: bool,
-    tables: Tables
+    tables: Tables,
 }
 
 // Validate a core binary independently of its imports, memory allocation,
@@ -399,7 +449,7 @@ pub fn wasm_validate_core(in bytes: Slice[u8]) -> u64 {
             in elements.as_slice(),
             in Option::None,
             true,
-            inout aliases
+            inout aliases,
         );
         let _ = validate_bodies(in bytes, in module, aliases.len());
         0
@@ -412,7 +462,7 @@ pub fn wasm_validate_core(in bytes: Slice[u8]) -> u64 {
 pub fn wasm_open_core(
     in bytes: Slice[u8],
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> CoreInstance eff [Fail[u64]] {
     open_core(in bytes, inout mem, budget, false)
 }
@@ -421,7 +471,7 @@ fn open_core(
     in bytes: Slice[u8],
     inout mem: Slice[u8],
     budget: u64,
-    ring: bool
+    ring: bool,
 ) -> CoreInstance eff [Fail[u64]] {
     let range = Cursor { pos: 0, end: bytes.len() };
     let namespace = Cursor { pos: 0, end: 0 };
@@ -441,7 +491,7 @@ fn open_core(
         module,
         program,
         memory_size: mem.len(),
-        attached: false
+        attached: false,
     }
 }
 
@@ -450,7 +500,7 @@ pub fn wasm_link_core(
     in name: Str,
     in library: Slice[u8],
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> CoreInstance eff [Fail[u64]] {
     wasm_link_libraries(in bytes, in name, in library, in "", in bytes[0..0], inout mem, budget)
 }
@@ -464,7 +514,7 @@ pub fn wasm_link_libraries(
     in extra_name: Str,
     in functions: Slice[u8],
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> CoreInstance eff [Fail[u64]] {
     let width = name.as_bytes().len();
     let extra_width = extra_name.as_bytes().len();
@@ -509,7 +559,7 @@ pub fn wasm_link_libraries(
         provider_range,
         mem.len(),
         empty,
-        in links.as_slice()
+        in links.as_slice(),
     );
     let range = Cursor { pos: start, end: source.len() };
     if provider.tables.len() > 0 {
@@ -545,14 +595,14 @@ pub fn wasm_link_libraries(
         in provider.elements.as_slice(),
         in secondary,
         false,
-        inout aliases
+        inout aliases,
     );
     let program = link_program(
         in source.as_slice(),
         inout module,
         in provider,
         in secondary,
-        in aliases.as_slice()
+        in aliases.as_slice(),
     );
     let storage = open_storage(in source.as_slice(), inout module, in program, inout mem, budget);
     CoreInstance {
@@ -562,7 +612,7 @@ pub fn wasm_link_libraries(
         module,
         program,
         memory_size: mem.len(),
-        attached: false
+        attached: false,
     }
 }
 
@@ -595,7 +645,7 @@ pub fn wasm_share_memory(inout owner: CoreInstance) -> CoreStore eff [Fail[u64]]
         limit: owner.module.storage_exports.limit,
         bounded: owner.module.storage_exports.bounded,
         index_kind: owner.module.storage_exports.index_kind,
-        tables: empty_tables()
+        tables: empty_tables(),
     }
 }
 
@@ -648,7 +698,7 @@ pub const UNTOUCHED_ELEMENT: u64 = 0xffffffffffffffff;
 pub fn wasm_install_elements(
     inout owner: CoreInstance,
     in name: Str,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) eff [Fail[u64]] {
     let width = name.as_bytes().len();
     if owner.attached
@@ -705,7 +755,7 @@ pub fn wasm_install_elements(
         in image.as_slice(),
         in Option::None,
         false,
-        inout aliases
+        inout aliases,
     );
     if guest.start != NO_START
         || guest.tables.len() != 1
@@ -726,7 +776,7 @@ pub fn wasm_install_elements(
         in guest,
         in aliases.as_slice(),
         inout owner.module,
-        inout owner.program
+        inout owner.program,
     );
     for i in 0..table.size {
         let value = guest.elements.try_get(i).unwrap_or(UNTOUCHED_ELEMENT);
@@ -762,7 +812,7 @@ pub fn wasm_share_table(inout owner: CoreInstance) -> CoreStore eff [Fail[u64]] 
         limit: 0,
         bounded: false,
         index_kind: I32,
-        tables: empty_tables()
+        tables: empty_tables(),
     };
     swap(inout owner.storage.tables, inout shared.tables);
     owner.attached = true;
@@ -802,7 +852,7 @@ fn copy_exports(
     in owner: CoreInstance,
     in links: Slice[Link],
     inout source: ChunkSeq[u8],
-    inout result: ChunkSeq[Link]
+    inout result: ChunkSeq[Link],
 ) {
     for i in 0..links.len() {
         if let Option::Some(link) = links.try_get(i) {
@@ -822,7 +872,7 @@ pub fn wasm_import_storage(
     in name: Str,
     in bytes: Slice[u8],
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> CoreInstance eff [Fail[u64]] {
     let width = name.as_bytes().len();
     if !compatible(in owner, in shared, mem.len()) || width == 0 {
@@ -842,7 +892,7 @@ pub fn wasm_import_storage(
             in owner,
             in owner.module.storage_exports.tables.as_slice(),
             inout source,
-            inout supplied.tables
+            inout supplied.tables,
         );
     } else {
         if !exports_memory(in owner) {
@@ -856,7 +906,7 @@ pub fn wasm_import_storage(
             in owner,
             in owner.module.storage_exports.memories.as_slice(),
             inout source,
-            inout supplied.memories
+            inout supplied.memories,
         );
     }
     if source.len() +% width +% bytes.len() > MAX_BINARY {
@@ -889,7 +939,7 @@ pub fn wasm_import_storage(
         in elements.as_slice(),
         in Option::None,
         false,
-        inout aliases
+        inout aliases,
     );
     if !table && (!module.imported_memory || !module.shared_memory) {
         return Fail::raise(LINK_ERROR);
@@ -910,7 +960,7 @@ pub fn wasm_import_storage(
             in program,
             inout storage,
             inout mem,
-            budget
+            budget,
         )
     } with {
         return code => code,
@@ -932,7 +982,7 @@ pub fn wasm_import_storage(
         module,
         program,
         memory_size: mem.len(),
-        attached: true
+        attached: true,
     }
 }
 
@@ -941,7 +991,7 @@ fn open_storage(
     inout module: Module,
     in program: Program,
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> Storage eff [Fail[u64]] {
     let mut storage = empty_storage();
     let status = start_module(in bytes, inout module, in program, inout storage, inout mem, budget);
@@ -957,7 +1007,7 @@ fn start_module(
     in program: Program,
     inout storage: Storage,
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> u64 eff [Fail[u64]] {
     initialize(in bytes, in module, inout mem, inout storage.bank);
     if module.start != NO_START {
@@ -974,7 +1024,7 @@ fn start_module(
             START_ONLY,
             true,
             inout storage,
-            inout results.as_slice_mut()
+            inout results.as_slice_mut(),
         );
         return start.status;
     }
@@ -984,7 +1034,7 @@ fn start_module(
 pub fn wasm_attach_core(
     inout owner: CoreInstance,
     in name: Str,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) -> u64 eff [Fail[u64]] {
     let mut empty = ChunkSeq::new[u8]();
     let linked = attach(
@@ -995,7 +1045,7 @@ pub fn wasm_attach_core(
         in "",
         in bytes,
         inout empty.as_slice_mut(),
-        false
+        false,
     );
     owner.members.extend(in linked.exports.as_slice());
     linked.id
@@ -1005,7 +1055,7 @@ fn start_member(
     inout owner.{module, source, program, storage}: CoreInstance,
     start: u64,
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> u64 {
     owner.module.entry = start;
     let args = ChunkSeq::new[u64]();
@@ -1020,7 +1070,7 @@ fn start_member(
         CALL_ONLY,
         true,
         inout owner.storage,
-        inout results.as_slice_mut()
+        inout results.as_slice_mut(),
     );
     outcome.status
 }
@@ -1031,7 +1081,7 @@ pub fn wasm_attach_member(
     in name: Str,
     in bytes: Slice[u8],
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> u64 eff [Fail[u64]] {
     wasm_attach_pair(inout owner, provider, in name, 0, in "", in bytes, inout mem, budget)
 }
@@ -1044,7 +1094,7 @@ pub fn wasm_attach_pair(
     in peer_name: Str,
     in bytes: Slice[u8],
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> u64 eff [Fail[u64]] {
     let linked = attach(
         inout owner,
@@ -1054,7 +1104,7 @@ pub fn wasm_attach_pair(
         in peer_name,
         in bytes,
         inout mem,
-        true
+        true,
     );
     if linked.start != NO_START {
         let status = start_member(inout owner, linked.start, inout mem, budget);
@@ -1071,7 +1121,7 @@ pub fn wasm_attach_pair(
 pub fn wasm_read_member(
     in instance: CoreInstance,
     member: u64,
-    in export: Str
+    in export: Str,
 ) -> u64 eff [Fail[u64]] {
     let slot = member_slot(in instance, member, in export, GLOBAL_KIND);
     let entry = match instance.module.globals.try_get(slot) {
@@ -1111,7 +1161,7 @@ pub fn wasm_invoke(
     in args: Slice[u64],
     inout mem: Slice[u8],
     budget: u64,
-    inout results: Slice[u64]
+    inout results: Slice[u64],
 ) -> WasmRun {
     if instance.attached {
         return WasmRun { status: LINK_ERROR, value: 0, consumed: 0 };
@@ -1126,7 +1176,7 @@ pub fn wasm_invoke_member(
     in args: Slice[u64],
     inout mem: Slice[u8],
     budget: u64,
-    inout results: Slice[u64]
+    inout results: Slice[u64],
 ) -> WasmRun {
     if instance.attached || member == 0 {
         return WasmRun { status: LINK_ERROR, value: 0, consumed: 0 };
@@ -1141,7 +1191,7 @@ pub fn wasm_invoke_shared(
     in args: Slice[u64],
     inout mem: Slice[u8],
     budget: u64,
-    inout results: Slice[u64]
+    inout results: Slice[u64],
 ) -> WasmRun {
     if !compatible(in instance, in shared, mem.len()) {
         return WasmRun { status: LINK_ERROR, value: 0, consumed: 0 };
@@ -1170,7 +1220,7 @@ fn invoke(
     in args: Slice[u64],
     inout mem: Slice[u8],
     budget: u64,
-    inout results: Slice[u64]
+    inout results: Slice[u64],
 ) -> WasmRun {
     handle Fail[u64] in {
         if mem.len() != instance.memory_size {
@@ -1192,7 +1242,7 @@ fn invoke(
             CALL_ONLY,
             true,
             inout instance.storage,
-            inout results
+            inout results,
         )
     } with {
         return run => run,
@@ -1210,7 +1260,7 @@ fn launch_core(
     phase: u8,
     tuple: bool,
     inout storage: Storage,
-    inout results: Slice[u64]
+    inout results: Slice[u64],
 ) -> WasmRun {
     let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
     let mut pool = arena();
@@ -1239,7 +1289,7 @@ fn launch_core(
             0,
             inout slots.as_slice_mut(),
             inout tickets.as_slice_mut(),
-            inout pool
+            inout pool,
         )
     } with {
         return value => WasmRun { status: 0, value, consumed: 0 },
@@ -1271,7 +1321,7 @@ pub struct HandleInstance {
     inspect: u64,
     swap_fn: u64,
     unpack: u64,
-    poisoned: bool
+    poisoned: bool,
 }
 
 pub copy struct HandleRun {
@@ -1280,7 +1330,7 @@ pub copy struct HandleRun {
     value: u32,
     present: bool,
     dropped: u64,
-    live: u64
+    live: u64,
 }
 
 pub fn wasm_open_handles(in bytes: Slice[u8], capacity: u64) -> HandleInstance eff [Fail[u64]] {
@@ -1297,7 +1347,7 @@ pub fn wasm_call_handles(
     blob: u32,
     right: u32,
     budget: u64,
-    inout dropped: Slice[u32]
+    inout dropped: Slice[u32],
 ) -> HandleRun {
     handles_call(inout instance, in export, blob, right, budget, inout dropped)
 }
@@ -1310,7 +1360,7 @@ pub copy struct KvRun {
     fault: u64,
     floors: u64,
     logs: u64,
-    written: u64
+    written: u64,
 }
 
 pub struct KvInstance {
@@ -1324,7 +1374,7 @@ pub struct KvInstance {
     post_run: u64,
     post_tuning: u64,
     started: bool,
-    poisoned: bool
+    poisoned: bool,
 }
 
 pub fn wasm_open_kv(in bytes: Slice[u8]) -> KvInstance eff [Fail[u64]] {
@@ -1339,7 +1389,7 @@ pub fn wasm_open_kv(in bytes: Slice[u8]) -> KvInstance eff [Fail[u64]] {
 // into bounded updates before the first instruction, including startup.
 pub fn wasm_kv_capacity(
     inout guest.{started, data.capacity}: KvInstance,
-    capacity: u64
+    capacity: u64,
 ) eff [Fail[u64]] {
     if guest.started || capacity > MAX_KV_ENTRIES {
         Fail::raise(CONFIG);
@@ -1352,7 +1402,7 @@ pub fn wasm_start_kv(
     budget: u64,
     low: u64,
     high: u64,
-    inout messages: Slice[u8]
+    inout messages: Slice[u8],
 ) -> KvRun {
     let args = ChunkSeq::new[u64]();
     run_kv(inout guest, true, in "", in args.as_slice(), budget, low, high, inout messages)
@@ -1365,7 +1415,7 @@ pub fn wasm_call_kv(
     budget: u64,
     low: u64,
     high: u64,
-    inout messages: Slice[u8]
+    inout messages: Slice[u8],
 ) -> KvRun {
     run_kv(inout guest, false, in export, in args, budget, low, high, inout messages)
 }
@@ -1377,7 +1427,7 @@ pub fn wasm_kv(
     budget: u64,
     low: u64,
     high: u64,
-    inout messages: Slice[u8]
+    inout messages: Slice[u8],
 ) -> KvRun {
     handle Fail[u64] in {
         let mut guest = wasm_open_kv(in bytes);
@@ -1400,7 +1450,7 @@ fn run_kv(
     budget: u64,
     low: u64,
     high: u64,
-    inout messages: Slice[u8]
+    inout messages: Slice[u8],
 ) -> KvRun {
     let mut result = empty_kv_run(0);
     let mut pool = arena();
@@ -1432,7 +1482,7 @@ fn run_kv(
 pub struct PluginJob {
     module: Module,
     program: Program,
-    task: Task
+    task: Task,
 }
 
 pub fn wasm_job(
@@ -1440,7 +1490,7 @@ pub fn wasm_job(
     in args: Slice[u64],
     budget: u64,
     tenant: u64,
-    quantum: u64
+    quantum: u64,
 ) -> PluginJob eff [Fail[u64]] {
     if quantum == 0 {
         return Fail::raise(CONFIG);
@@ -1457,7 +1507,7 @@ fn binary_job(
     in args: Slice[u64],
     budget: u64,
     tenant: u64,
-    quantum: u64
+    quantum: u64,
 ) -> PluginJob eff [Fail[u64]] {
     let module = link(in bytes);
     check_entry(in module, args.len(), true);
@@ -1467,7 +1517,7 @@ fn binary_job(
         args.try_get(0).unwrap_or(0),
         args.try_get(1).unwrap_or(0),
         budget,
-        quantum
+        quantum,
     );
     job.memory = initialize_guest(in bytes, in module, inout job.pool.storage);
     PluginJob { module, program, task: job }
@@ -1476,7 +1526,7 @@ fn binary_job(
 pub fn wasm_poll(
     inout job: PluginJob,
     inout slots: Slice[BlobSlot],
-    inout tickets: Slice[BlobSlot]
+    inout tickets: Slice[BlobSlot],
 ) -> WasmRun {
     poll(in job.module, in job.program, inout job.task, inout slots, inout tickets)
 }
@@ -1487,7 +1537,7 @@ pub copy struct PluginCall {
     arg: u64,
     budget: u64,
     quantum: u64,
-    deadline: u64
+    deadline: u64,
 }
 
 pub copy struct PluginEvent {
@@ -1496,7 +1546,7 @@ pub copy struct PluginEvent {
     slice: u64,
     status: u64,
     consumed: u64,
-    value: u64
+    value: u64,
 }
 
 pub copy struct PluginExit {
@@ -1506,21 +1556,21 @@ pub copy struct PluginExit {
     consumed: u64,
     poisoned: bool,
     resources: u64,
-    lends: u64
+    lends: u64,
 }
 
 pub fn wasm_run_isolated(
     in bytes: Slice[u8],
     capacity: u64,
     job: PluginCall,
-    max_slices: u64
+    max_slices: u64,
 ) -> PluginExit {
     run_isolated(in bytes, capacity, job, max_slices)
 }
 
 pub copy struct ScheduleResult {
     status: u64,
-    count: u64
+    count: u64,
 }
 
 pub fn wasm_schedule(
@@ -1529,7 +1579,7 @@ pub fn wasm_schedule(
     slots: u64,
     seeded: bool,
     seed: u64,
-    inout trace: Slice[PluginEvent]
+    inout trace: Slice[PluginEvent],
 ) -> ScheduleResult {
     let mut guests = ChunkSeq::new[Guest]();
     let result = handle Fail[u64] in {
@@ -1551,7 +1601,7 @@ pub copy struct FuelChargeResult {
     ok: bool,
     remaining: u64,
     consumed: u64,
-    exhausted_remaining: u64
+    exhausted_remaining: u64,
 }
 
 pub fn wasm_plugin(
@@ -1560,7 +1610,7 @@ pub fn wasm_plugin(
     budget: u64,
     tenant: u64,
     inout slots: Slice[BlobSlot],
-    inout tickets: Slice[BlobSlot]
+    inout tickets: Slice[BlobSlot],
 ) -> WasmRun {
     if binary_input(in bytes) {
         return binary_plugin(in bytes, in args, budget, tenant, inout slots, inout tickets);
@@ -1580,7 +1630,7 @@ fn binary_plugin(
     budget: u64,
     tenant: u64,
     inout slots: Slice[BlobSlot],
-    inout tickets: Slice[BlobSlot]
+    inout tickets: Slice[BlobSlot],
 ) -> WasmRun {
     let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
     let mut pool = arena();
@@ -1598,7 +1648,7 @@ fn binary_plugin(
             tenant,
             inout slots,
             inout tickets,
-            inout pool
+            inout pool,
         )
     } with {
         return value => WasmRun { status: 0, value, consumed: 0 },
@@ -1618,14 +1668,14 @@ pub fn fuel_charge(remaining: u64, consumed: u64, cost: u64) -> FuelChargeResult
             ok: false,
             remaining: 0,
             consumed: (consumed +% remaining),
-            exhausted_remaining: remaining
+            exhausted_remaining: remaining,
         };
     }
     FuelChargeResult {
         ok: true,
         remaining: (remaining -% cost),
         consumed: (consumed +% cost),
-        exhausted_remaining: 0
+        exhausted_remaining: 0,
     }
 }
 
@@ -1642,13 +1692,13 @@ pub copy struct BlobSlot {
     generation: u32,
     borrows: u32,
     live: bool,
-    retired: bool
+    retired: bool,
 }
 
 pub copy struct WasmRun {
     status: u64,
     value: u64,
-    consumed: u64
+    consumed: u64,
 }
 
 pub const TABLE_STATUS_OK: u32 = 0;
@@ -1663,7 +1713,7 @@ pub const TABLE_STATUS_FOREIGN_OWNER: u32 = 8;
 
 pub copy struct RingGeometryResult {
     ok: bool,
-    pages: u64
+    pages: u64,
 }
 
 pub copy struct RingLease {
@@ -1671,7 +1721,7 @@ pub copy struct RingLease {
     serial: u64,
     slot: u64,
     payload: u64,
-    capacity: u64
+    capacity: u64,
 }
 
 pub copy struct FilterMetrics {
@@ -1679,7 +1729,7 @@ pub copy struct FilterMetrics {
     udf_traps: u64,
     fuel_consumed: u64,
     bytes_in: u64,
-    bytes_out: u64
+    bytes_out: u64,
 }
 
 pub struct FilterRing {
@@ -1690,7 +1740,7 @@ pub struct FilterRing {
     image_size: u64,
     free: ChunkSeq[u64],
     slots: ChunkSeq[Slot],
-    filters: ChunkSeq[Filter]
+    filters: ChunkSeq[Filter],
 }
 
 // The host assigns a unique issuer to each live image. Private rings
@@ -1699,7 +1749,7 @@ pub fn wasm_filter_ring(
     issuer: u64,
     slots: u64,
     slot_bytes: u64,
-    shared: bool
+    shared: bool,
 ) -> FilterRing eff [Fail[u64]] {
     let size = ring_geometry_pages(slots, slot_bytes);
     if !size.ok || slots > MAX_SLOTS {
@@ -1719,7 +1769,7 @@ pub fn wasm_filter_ring(
         image_size: size.pages *% PAGE_BYTES,
         free,
         slots: entries,
-        filters: ChunkSeq::new[Filter]()
+        filters: ChunkSeq::new[Filter](),
     }
 }
 
@@ -1740,7 +1790,7 @@ pub fn wasm_add_filter(
     tenant: u64,
     in bytes: Slice[u8],
     inout mem: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> u64 eff [Fail[u64]] {
     check_registration(in h, tenant, mem.len());
     let instance = if bytes.try_get(0).unwrap_or(0) == 0 {
@@ -1761,7 +1811,7 @@ pub fn wasm_lease_slot(inout h: FilterRing, tenant: u64) -> RingLease eff [Fail[
 pub fn wasm_release_slot(
     inout h: FilterRing,
     tenant: u64,
-    lease: RingLease
+    lease: RingLease,
 ) -> u64 eff [Fail[u64]] {
     verify_slot(in h, tenant, lease);
     h.slots.try_set(lease.slot, Slot { tenant: 0, serial: 0 });
@@ -1774,7 +1824,7 @@ pub copy struct PluginGrant {
     byte_len: u32,
     schema_id: u32,
     tenant_flags: u32,
-    record_timestamp_ns: u64
+    record_timestamp_ns: u64,
 }
 
 pub fn wasm_publish_grant(
@@ -1785,7 +1835,7 @@ pub fn wasm_publish_grant(
     length: u32,
     schema: u32,
     flags: u32,
-    timestamp: u64
+    timestamp: u64,
 ) -> PluginGrant eff [Fail[u64]] {
     publish_grant(in h, tenant, lease, inout mem, length, schema, flags, timestamp)
 }
@@ -1794,7 +1844,7 @@ pub fn wasm_read_grant(
     in h: FilterRing,
     tenant: u64,
     lease: RingLease,
-    in mem: Slice[u8]
+    in mem: Slice[u8],
 ) -> PluginGrant eff [Fail[u64]] {
     read_grant(in h, tenant, lease, in mem)
 }
@@ -1810,7 +1860,7 @@ pub fn wasm_apply_filter(
     inout mem: Slice[u8],
     length: u64,
     schema: u32,
-    timestamp: u64
+    timestamp: u64,
 ) -> WasmRun eff [Fail[u64]] {
     apply_filter(inout h, tenant, lease, inout mem, length, widen_u64(schema), timestamp)
 }
@@ -1821,7 +1871,7 @@ pub fn wasm_apply_filter(
 pub struct TenantRings {
     issuer: u64,
     serial: u64,
-    images: ChunkSeq[TenantImage]
+    images: ChunkSeq[TenantImage],
 }
 
 pub fn wasm_tenant_rings(issuer: u64) -> TenantRings {
@@ -1834,7 +1884,7 @@ pub fn wasm_tenant_add(
     slots: u64,
     slot_bytes: u64,
     in bytes: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> u64 eff [Fail[u64]] {
     add_private(inout h.images, h.issuer, tenant, slots, slot_bytes, in bytes, budget)
 }
@@ -1864,7 +1914,7 @@ pub fn wasm_tenant_free(in h: TenantRings, tenant: u64) -> u64 eff [Fail[u64]] {
 
 pub fn wasm_tenant_lease(
     inout h.{images, serial}: TenantRings,
-    tenant: u64
+    tenant: u64,
 ) -> RingLease eff [Fail[u64]] {
     let serial = h.serial;
     let lease = private_lease(inout h, tenant, serial);
@@ -1875,7 +1925,7 @@ pub fn wasm_tenant_lease(
 fn private_lease(
     inout h.{images}: TenantRings,
     tenant: u64,
-    serial: u64
+    serial: u64,
 ) -> RingLease eff [Fail[u64]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(image) = h.images.try_get_mut(i) {
@@ -1888,7 +1938,7 @@ fn private_lease(
 pub fn wasm_tenant_release(
     inout h.{images}: TenantRings,
     tenant: u64,
-    lease: RingLease
+    lease: RingLease,
 ) -> u64 eff [Fail[u64]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(image) = h.images.try_get_mut(i) {
@@ -1901,7 +1951,7 @@ pub fn wasm_tenant_write(
     inout h.{images}: TenantRings,
     tenant: u64,
     lease: RingLease,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) eff [Fail[u64]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(image) = h.images.try_get_mut(i) {
@@ -1919,7 +1969,7 @@ pub fn wasm_tenant_read(
     tenant: u64,
     lease: RingLease,
     grant: bool,
-    inout bytes: Slice[u8]
+    inout bytes: Slice[u8],
 ) eff [Fail[u64]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(image) = h.images.try_get(i) {
@@ -1935,7 +1985,7 @@ pub fn wasm_tenant_read(
 pub fn wasm_tenant_grant(
     in h: TenantRings,
     tenant: u64,
-    lease: RingLease
+    lease: RingLease,
 ) -> PluginGrant eff [Fail[u64]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(image) = h.images.try_get(i) {
@@ -1950,7 +2000,7 @@ pub fn wasm_tenant_apply(
     lease: RingLease,
     length: u64,
     schema: u32,
-    timestamp: u64
+    timestamp: u64,
 ) -> WasmRun eff [Fail[u64]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(image) = h.images.try_get_mut(i) {
@@ -1961,7 +2011,7 @@ pub fn wasm_tenant_apply(
             inout image.memory.as_slice_mut(),
             length,
             schema,
-            timestamp
+            timestamp,
         );
     }
     Fail::raise(UNKNOWN_TENANT)
@@ -2008,7 +2058,7 @@ pub fn ring_geometry_pages(slots: u64, slot_bytes: u64) -> RingGeometryResult {
 
 pub copy struct TableBorrowResult {
     status: u32,
-    active_borrows: u32
+    active_borrows: u32,
 }
 
 fn check_owned_slot(
@@ -2016,7 +2066,7 @@ fn check_owned_slot(
     slot_gen: u32,
     handle_gen: u32,
     owner_tenant: u64,
-    req_tenant: u64
+    req_tenant: u64,
 ) -> u32 {
     if !slot_live || slot_gen != handle_gen {
         return TABLE_STATUS_INVALID_HANDLE;
@@ -2034,7 +2084,7 @@ pub fn table_begin_borrow(
     handle_gen: u32,
     owner_tenant: u64,
     req_tenant: u64,
-    active_borrows: u32
+    active_borrows: u32,
 ) -> TableBorrowResult {
     let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
     if status != TABLE_STATUS_OK {
@@ -2053,7 +2103,7 @@ pub fn table_end_borrow(
     handle_gen: u32,
     owner_tenant: u64,
     req_tenant: u64,
-    active_borrows: u32
+    active_borrows: u32,
 ) -> TableBorrowResult {
     let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
     if status != TABLE_STATUS_OK {
@@ -2068,7 +2118,7 @@ pub fn table_end_borrow(
 pub copy struct TableDropResult {
     status: u32,
     next_generation: u32,
-    retired: bool
+    retired: bool,
 }
 
 // `WitResourceTable::drop_own_raw`: checks ownership, active borrows, and generation retirement.
@@ -2079,7 +2129,7 @@ pub fn table_drop_check(
     owner_tenant: u64,
     req_tenant: u64,
     active_borrows: u32,
-    max_generation: u32
+    max_generation: u32,
 ) -> TableDropResult {
     let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
     if status != TABLE_STATUS_OK {
@@ -2089,14 +2139,14 @@ pub fn table_drop_check(
         return TableDropResult {
             status: TABLE_STATUS_ACTIVE_BORROWS,
             next_generation: slot_gen,
-            retired: false
+            retired: false,
         };
     }
     if slot_gen < max_generation {
         return TableDropResult {
             status: TABLE_STATUS_OK,
             next_generation: (slot_gen +% 1),
-            retired: false
+            retired: false,
         };
     }
     TableDropResult { status: TABLE_STATUS_OK, next_generation: slot_gen, retired: true }
@@ -2110,7 +2160,7 @@ pub fn table_transfer_check(
     owner_tenant: u64,
     req_tenant: u64,
     active_borrows: u32,
-    max_generation: u32
+    max_generation: u32,
 ) -> TableDropResult {
     let res: TableDropResult = table_drop_check(
         slot_live,
@@ -2119,13 +2169,13 @@ pub fn table_transfer_check(
         owner_tenant,
         req_tenant,
         active_borrows,
-        max_generation
+        max_generation,
     );
     if res.status == TABLE_STATUS_OK && res.retired {
         return TableDropResult {
             status: TABLE_STATUS_GENERATION_EXHAUSTED,
             next_generation: slot_gen,
-            retired: false
+            retired: false,
         };
     }
     res
@@ -2140,18 +2190,18 @@ pub struct WitTable {
     ceiling: u32,
     slots: ChunkSeq[BlobSlot],
     free: ChunkSeq[u64],
-    retired: u64
+    retired: u64,
 }
 
 pub copy struct TableToken {
     issuer: u64,
-    raw: u64
+    raw: u64,
 }
 
 pub copy struct TableCounts {
     live: u64,
     retired: u64,
-    capacity: u64
+    capacity: u64,
 }
 
 pub fn wit_table(issuer: u64, capacity: u64, max_generation: u32) -> WitTable eff [Fail[u32]] {
@@ -2169,7 +2219,7 @@ pub fn wit_table(issuer: u64, capacity: u64, max_generation: u32) -> WitTable ef
         ceiling,
         slots: ChunkSeq::with_capacity[BlobSlot](capacity),
         free: ChunkSeq::with_capacity[u64](capacity),
-        retired: 0
+        retired: 0,
     }
 }
 
@@ -2177,7 +2227,7 @@ pub fn wit_table_counts(in t: WitTable) -> TableCounts {
     TableCounts {
         live: t.slots.len() -% t.retired -% t.free.len(),
         retired: t.retired,
-        capacity: t.capacity
+        capacity: t.capacity,
     }
 }
 
@@ -2238,7 +2288,7 @@ pub fn wit_table_transfer(
     inout t: WitTable,
     from: u64,
     token: TableToken,
-    to: u64
+    to: u64,
 ) -> TableToken eff [Fail[u32]] {
     let mut s = resource(in t, from, token);
     let r = table_transfer_check(
@@ -2248,7 +2298,7 @@ pub fn wit_table_transfer(
         s.tenant,
         from,
         s.borrows,
-        t.ceiling
+        t.ceiling,
     );
     let status = r.status;
     if status != TABLE_STATUS_OK {
@@ -2264,7 +2314,7 @@ pub fn wit_table_transfer(
 fn release_resource(
     inout t.{slots, free, retired, ceiling}: WitTable,
     index: u64,
-    slot: BlobSlot
+    slot: BlobSlot,
 ) eff [Fail[u32]] {
     let mut s = slot;
     let r = table_drop_check(
@@ -2274,7 +2324,7 @@ fn release_resource(
         s.tenant,
         s.tenant,
         s.borrows,
-        t.ceiling
+        t.ceiling,
     );
     let status = r.status;
     if status != TABLE_STATUS_OK {

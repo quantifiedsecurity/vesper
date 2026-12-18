@@ -4,36 +4,102 @@
 // validation & encoding.
 
 use self::{
-    ConnectionError, FrameError, QpackError, MessageError, SendError, H3ConfigAbi, RequestParts,
-    SessionKind, EncoderCore, DecoderCore, Huff, ConnCore, ServerCore, ServerReadPlan, BodyReadStep,
-    UnpackedFields
+    BodyReadStep,
+    ConnCore,
+    ConnectionError,
+    DecoderCore,
+    EncoderCore,
+    FrameError,
+    H3ConfigAbi,
+    Huff,
+    MessageError,
+    QpackError,
+    RequestParts,
+    SendError,
+    ServerCore,
+    ServerReadPlan,
+    SessionKind,
+    UnpackedFields,
 };
-use self::int::{inc, min64, max64, sat_sub, word, byte, remove_word};
-use self::varint::{put_record};
+use self::capsule::{max_close_reason, valid_utf8};
+use self::core::{
+    build_msg_meta,
+    conn_core_new,
+    core_cancel_stream,
+    core_forget_priority,
+    core_header_priority,
+    core_send_goaway,
+    headers_frame_bound_meta,
+    pack_trailers_to_pool,
+    push_status_ascii,
+    push_u64_ascii,
+    sec_total_bytes,
+    unpack_fields_to_hev,
+};
+use self::decoder::dec_decode_section;
+use self::encoder::enc_encode;
 use self::frame::{data_type, headers_type};
-use self::capsule::{valid_utf8, max_close_reason};
-use self::encoder::{enc_encode};
-use self::decoder::{dec_decode_section};
-use self::message::{HttpStatus, message_parse_request, message_check_trailers};
+use self::int::{byte, inc, max64, min64, remove_word, sat_sub, word};
+use self::message::{HttpStatus, message_check_trailers, message_parse_request};
 use self::pool::{
-    PoolRange, MODE_HEADER, FRAME_NONE, FRAME_DATA, FRAME_HEADERS, FRAME_WT_STREAM, FRAME_UNKNOWN,
-    CMD_STOP_SENDING, CMD_RESET, HEV_REQUEST, HEV_STREAMING_REQUEST, HEV_BODY_READABLE, HEV_CONNECT,
-    HEV_REQUEST_FAILED, HEV_RESPONSE_ABANDONED, HEV_GOAWAY, q_len, q_push, q_consume, q_clear,
-    q_transfer, q_drain_to, q_drain_all_to, put_u64_le, get_u64_le, pooled_frame_at_boundary,
-    pooled_frame_next, bsearch_u64, insert_word, set_u64_insert, set_u64_remove, out_queued,
-    out_queue, out_queue_fin, out_discard, push_cmd
+    CMD_RESET,
+    CMD_STOP_SENDING,
+    FRAME_DATA,
+    FRAME_HEADERS,
+    FRAME_NONE,
+    FRAME_UNKNOWN,
+    FRAME_WT_STREAM,
+    HEV_BODY_READABLE,
+    HEV_CONNECT,
+    HEV_GOAWAY,
+    HEV_REQUEST,
+    HEV_REQUEST_FAILED,
+    HEV_RESPONSE_ABANDONED,
+    HEV_STREAMING_REQUEST,
+    MODE_HEADER,
+    PoolRange,
+    bsearch_u64,
+    get_u64_le,
+    insert_word,
+    out_discard,
+    out_queue,
+    out_queue_fin,
+    out_queued,
+    pooled_frame_at_boundary,
+    pooled_frame_next,
+    push_cmd,
+    put_u64_le,
+    q_clear,
+    q_consume,
+    q_drain_all_to,
+    q_drain_to,
+    q_len,
+    q_push,
+    q_transfer,
+    set_u64_insert,
+    set_u64_remove,
 };
 use self::session::{
-    CODE_NO_ERROR, CODE_EXCESSIVE_LOAD, CODE_REQUEST_REJECTED, CODE_REQUEST_CANCELLED,
-    CODE_REQUEST_INCOMPLETE, CODE_MESSAGE_ERROR, session_known_gone, live_webtransport_sessions,
-    add_session, establish_session, incoming_wt_stream_fin, drop_held_for, end_session,
-    forget_session, session_data, session_fin_ok, queue_session_close, wt_peer_fin
+    CODE_EXCESSIVE_LOAD,
+    CODE_MESSAGE_ERROR,
+    CODE_NO_ERROR,
+    CODE_REQUEST_CANCELLED,
+    CODE_REQUEST_INCOMPLETE,
+    CODE_REQUEST_REJECTED,
+    add_session,
+    drop_held_for,
+    end_session,
+    establish_session,
+    forget_session,
+    incoming_wt_stream_fin,
+    live_webtransport_sessions,
+    queue_session_close,
+    session_data,
+    session_fin_ok,
+    session_known_gone,
+    wt_peer_fin,
 };
-use self::core::{
-    conn_core_new, core_send_goaway, core_forget_priority, core_header_priority, core_cancel_stream,
-    build_msg_meta, sec_total_bytes, push_status_ascii, push_u64_ascii, headers_frame_bound_meta,
-    pack_trailers_to_pool, unpack_fields_to_hev
-};
+use self::varint::put_record;
 
 pub const CODE_INTERNAL_ERROR: u64 = 0x102;
 
@@ -144,7 +210,7 @@ fn remove_request_at(
         r_rx_q,
         r_trl_q
     }: ServerCore,
-    idx: u64
+    idx: u64,
 ) {
     let rxq = word(in s.r_rx_q.as_slice(), idx);
     let bq = word(in s.r_body_q.as_slice(), idx);
@@ -185,7 +251,7 @@ fn is_server_initiated(id: u64) -> bool {
 
 fn begin_hev_record(
     inout s.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ServerCore,
-    kind: u64
+    kind: u64,
 ) {
     s.conn.hev.kinds.push(kind);
     s.conn.hev.wpos.push(s.conn.hev.words.len());
@@ -195,7 +261,7 @@ fn push_hev_2(
     inout s.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ServerCore,
     kind: u64,
     w0: u64,
-    w1: u64
+    w1: u64,
 ) {
     s.conn.hev.kinds.push(kind);
     s.conn.hev.wpos.push(s.conn.hev.words.len());
@@ -206,7 +272,7 @@ fn push_hev_2(
 fn push_hev_1(
     inout s.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ServerCore,
     kind: u64,
-    w0: u64
+    w0: u64,
 ) {
     s.conn.hev.kinds.push(kind);
     s.conn.hev.wpos.push(s.conn.hev.words.len());
@@ -256,7 +322,7 @@ pub fn server_accept(
         conn.cfg.max_concurrent_requests,
         goaway_sent
     }: ServerCore,
-    id: u64
+    id: u64,
 ) -> Result[Unit, ConnectionError] {
     if is_server_initiated(id) {
         return Result::Err(ConnectionError::BadStreamId(id));
@@ -383,7 +449,7 @@ fn malformed(
     }: ServerCore,
     inout dec: DecoderCore,
     id: u64,
-    code: u64
+    code: u64,
 ) {
     s.conn.stats.malformed = inc(s.conn.stats.malformed);
     core_cancel_stream(inout s.conn, inout dec, id);
@@ -617,7 +683,7 @@ fn deliver_whole(
         r_trl_q
     }: ServerCore,
     inout dec: DecoderCore,
-    id: u64
+    id: u64,
 ) {
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if !f.found {
@@ -1110,7 +1176,7 @@ fn request_fin(
         r_trl_q
     }: ServerCore,
     inout dec: DecoderCore,
-    id: u64
+    id: u64,
 ) -> Result[Unit, ConnectionError] {
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if !f.found {
@@ -1227,7 +1293,7 @@ fn request_frames(
     }: ServerCore,
     inout dec: DecoderCore,
     in h: Huff,
-    id: u64
+    id: u64,
 ) -> Result[Unit, ConnectionError] {
     loop {
         let f = bsearch_u64(in s.r_id.as_slice(), id);
@@ -1264,10 +1330,7 @@ fn request_frames(
                 return Result::Ok(());
             }
             Result::Err(err) => {
-                return Result::Err(ConnectionError::Frame {
-                    stream_id: id,
-                    error: err,
-                });
+                return Result::Err(ConnectionError::Frame { stream_id: id, error: err });
             }
         };
 
@@ -1494,7 +1557,7 @@ pub fn server_drain_unblocked(
         r_trl_q
     }: ServerCore,
     inout dec: DecoderCore,
-    in h: Huff
+    in h: Huff,
 ) -> Result[Unit, ConnectionError] {
     let mut i: u64 = 0;
     loop {
@@ -1534,7 +1597,7 @@ pub fn server_drain_unblocked(
                         boff,
                         in s.conn.unb_meta.as_slice(),
                         moff,
-                        count
+                        count,
                     );
                     match request_frames(inout s, inout dec, in h, id) {
                         Result::Ok(_) => {}
@@ -1756,7 +1819,7 @@ pub fn server_on_peer_reset(
     }: ServerCore,
     inout dec: DecoderCore,
     id: u64,
-    code: u64
+    code: u64,
 ) {
     s.conn.stats.resets_received = inc(s.conn.stats.resets_received);
     core_cancel_stream(inout s.conn, inout dec, id);
@@ -1953,7 +2016,7 @@ pub fn server_on_leaked(
         r_reply
     }: ServerCore,
     inout dec: DecoderCore,
-    id: u64
+    id: u64,
 ) {
     s.conn.stats.leaked_responders = inc(s.conn.stats.leaked_responders);
     server_reset_request(inout s, inout dec, id, CODE_INTERNAL_ERROR);
@@ -2041,7 +2104,7 @@ pub fn server_shutdown(
 pub fn server_read_body_pre(
     inout s.{conn.pool, conn.scratch, r_body_q, r_flags, r_id, r_phase, r_reply}: ServerCore,
     id: u64,
-    max_n: u64
+    max_n: u64,
 ) -> Result[BodyReadStep, SendError] {
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if !f.found {
@@ -2065,11 +2128,7 @@ pub fn server_read_body_pre(
     let fin = (flags & RF_FIN) != 0;
     let end = body_end && d.q == 0;
     let need_read = d.len > 0 && !fin;
-    Result::Ok(BodyReadStep {
-        len: d.len,
-        end,
-        need_read,
-    })
+    Result::Ok(BodyReadStep { len: d.len, end, need_read })
 }
 
 pub fn server_read_body_post(inout s.{r_flags, conn.pool, r_body_q, r_id}: ServerCore, id: u64) {
@@ -2087,7 +2146,7 @@ pub fn server_read_body_post(inout s.{r_flags, conn.pool, r_body_q, r_id}: Serve
 
 pub fn server_take_trailers(
     inout s.{conn.hev.bytes, conn.hev.meta, conn.pool, conn.scratch, r_trl_q, r_id}: ServerCore,
-    id: u64
+    id: u64,
 ) -> UnpackedFields {
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if !f.found {
@@ -2133,7 +2192,7 @@ fn is_cl_name(in b: Slice[u8], lo: u64, nl: u64) -> bool {
 fn check_response_fields(
     inout s.{conn.msg_meta}: ServerCore,
     in bytes: Slice[u8],
-    in meta: Slice[u64]
+    in meta: Slice[u64],
 ) -> Option[SendError] {
     let count = meta.len() / 3;
     let mut at: u64 = 0;
@@ -2213,7 +2272,7 @@ fn build_and_encode_response(
         in h,
         id,
         in s.conn.scratch.as_slice(),
-        in s.conn.msg_meta.as_slice()
+        in s.conn.msg_meta.as_slice(),
     );
     s.conn.scratch.clear();
     let _ok = put_record(inout s.conn.scratch, headers_type(), in block.as_slice());
@@ -2326,7 +2385,7 @@ pub fn server_send_headers(
 pub fn server_send_data(
     inout s: ServerCore,
     id: u64,
-    in data: Slice[u8]
+    in data: Slice[u8],
 ) -> Result[Unit, SendError] {
     match server_check_responder(in s, id) {
         Result::Ok(_) => {}
@@ -2490,7 +2549,7 @@ pub fn server_send_whole(
         in h,
         id,
         in eb.as_slice(),
-        in em.as_slice()
+        in em.as_slice(),
     )
 }
 
@@ -2520,7 +2579,7 @@ pub fn server_accept_session_send(
         in meta,
         false,
         0,
-        0
+        0,
     )
 }
 
@@ -2543,7 +2602,7 @@ pub fn server_accept_session_establish(
         conn.sess.w_session,
         conn.sev
     }: ServerCore,
-    id: u64
+    id: u64,
 ) {
     establish_session(inout s.conn.sess, inout s.conn.pool, inout s.conn.sev, id);
 }
@@ -2563,7 +2622,7 @@ pub fn server_close_session(
     }: ServerCore,
     id: u64,
     code: u32,
-    in reason: Slice[u8]
+    in reason: Slice[u8],
 ) -> Result[Option[u64], SendError] {
     if reason.len() > max_close_reason() || !valid_utf8(in reason) {
         return Result::Err(SendError::BadCloseReason);
@@ -2603,7 +2662,7 @@ pub fn server_close_session(
         inout s.conn.r#out,
         id,
         code,
-        in reason
+        in reason,
     ) {
         Result::Ok(_) => {}
         Result::Err(_) => return Result::Err(SendError::BadCloseReason),
@@ -2667,7 +2726,7 @@ pub fn server_reset_request(
     }: ServerCore,
     inout dec: DecoderCore,
     id: u64,
-    code: u64
+    code: u64,
 ) {
     out_discard(inout s.conn.r#out, inout s.conn.pool, id);
     let f = bsearch_u64(in s.r_id.as_slice(), id);

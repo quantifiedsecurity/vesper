@@ -607,6 +607,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the Stage 1 evidence runner built by .aspect/bootstrap.axl",
     ),
     (
+        "vesper-stage2-driver",
+        "the Stage 2 driver built by the pinned bootstrap vesper (//:stage2_driver)",
+    ),
+    (
         "vesper-test-cli",
         "aspect acceptance test-goldens runs the command-line replays in tests/cli/recorded",
     ),

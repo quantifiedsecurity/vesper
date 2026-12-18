@@ -1,48 +1,89 @@
 // @export abi 4 options
 // End-to-end VCS1 over two independent encrypted Warp endpoints.
 use @vesper/chorus-warp::control::link_info;
+use @vesper/chorus::parse;
+use @vesper/chorus-warp::{ALPN, attach};
 use @vesper/chorus-warp::enrollment::{
-    Enrollment, EnrollmentStatus, Report, enrollment, anchor, prepare_pair, confirm
+    Enrollment,
+    EnrollmentStatus,
+    Report,
+    anchor,
+    confirm,
+    enrollment,
+    prepare_pair,
 };
 use @vesper/chorus-warp::handshake::{Identity, authenticate};
-use @vesper/chorus-warp::link::{Link, LinkError, new_link, lane, transfer, audit};
+use @vesper/chorus-warp::link::{Link, LinkError, audit, lane, new_link, transfer};
 use @vesper/chorus-warp::mail::{Config, MailError, configured};
 use @vesper/chorus-warp::mesh::{
-    Mesh, Pair, activity, install, new_mesh, pair_count, lookup, block, turn, healthy, settle,
-    shutdown
+    Mesh,
+    Pair,
+    activity,
+    block,
+    healthy,
+    install,
+    lookup,
+    new_mesh,
+    pair_count,
+    settle,
+    shutdown,
+    turn,
 };
-use @vesper/chorus-warp::network::{Network, NetworkError, Rates, network, tick, simulated_cid};
-use @vesper/chorus-warp::transport::{Peer, drive, discard};
+use @vesper/chorus-warp::network::{Network, NetworkError, Rates, network, simulated_cid, tick};
+use @vesper/chorus-warp::reader::{ReadStatus, deliver, poll, reader};
+use @vesper/chorus-warp::replica::{ReplicaError, defaults, replicate, valid};
+use @vesper/chorus-warp::transport::{Peer, discard, drive};
+use @vesper/chorus-warp::wire::{
+    ConfigError,
+    Direction,
+    ERR_MALFORMED,
+    Status,
+    finish,
+    flush,
+    open,
+    send,
+};
+use @vesper/chorus::replog::{replog_converged, replog_digest, replog_stats};
+use @vesper/chorus::session::{
+    EpFrameStatus,
+    Mon,
+    MonStatus,
+    auditor_counts,
+    auditor_open,
+    mon_is_end,
+    mon_parsed,
+};
+use @vesper/chorus::wire::WireErr;
 use @vesper/crypto::{CryptoError, zeros};
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-endpoint::{
+    Endpoint,
+    EndpointConfig,
+    StreamEvent,
+    endpoint_accept,
+    endpoint_ready,
+    endpoint_stream_event,
+    scheduled_attach,
+};
+use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
 use @vesper/warp-crypto::{Cipher, WcErr};
 use @vesper/warp-tls::{
-    BufferError, HandshakeError, ServerSignature, server_chain_new, server_chain_add,
-    quic_tls_client, quic_tls_peer_certificate
+    BufferError,
+    HandshakeError,
+    ServerSignature,
+    quic_tls_client,
+    quic_tls_peer_certificate,
+    server_chain_add,
+    server_chain_new,
 };
-use @vesper/warp-tls::channel::{ChannelError, channel_new, channel_listen};
-use @vesper/warp-tls::params::{TransportParameterError, ParamSpan, params_default, params_encode};
+use @vesper/warp-tls::channel::{ChannelError, channel_listen, channel_new};
 use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::params::{ParamSpan, TransportParameterError, params_default, params_encode};
+use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
-use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::wire::WireError;
-use @vesper/prism-h3::TransportError;
-use @vesper/prism-h3-endpoint::{StreamEvent, endpoint_stream_event};
-use @vesper/chorus-warp::wire::ERR_MALFORMED;
-use @vesper/prism-h3-warp::streams::WarpError;
-use @vesper/prism-h3-endpoint::{
-    Endpoint, EndpointConfig, scheduled_attach, endpoint_ready, endpoint_accept
-};
-use @vesper/chorus-warp::replica::{defaults, valid, replicate, ReplicaError};
-use @vesper/chorus::session::{auditor_counts, auditor_open};
-use @vesper/chorus::replog::{replog_digest, replog_stats, replog_converged};
-use @vesper/chorus::wire::WireErr;
-use @vesper/chorus::parse;
-use @vesper/chorus::session::{Mon, MonStatus, mon_parsed, mon_is_end, EpFrameStatus};
-use @vesper/chorus-warp::{ALPN, attach};
-use @vesper/chorus-warp::wire::{Direction, ConfigError, Status, open, send, finish, flush};
-use @vesper/chorus-warp::reader::{ReadStatus, reader, poll, deliver};
 
 const RING_DEPTH: u32 = 4;
 const SMALL_FRAME: u32 = 2048;
@@ -83,7 +124,7 @@ pub copy enum Check {
     FrameMismatch,
     UnexpectedStatus,
     NoProgress,
-    LinkFailure
+    LinkFailure,
 }
 
 fn check(ok: bool, err: Check) eff [Fail[Check]] {
@@ -153,7 +194,7 @@ fn link_bounds(inout v4: Link) eff [Fail[NetworkError], Fail[LinkError], Fail[Ch
 
 fn params(
     server: bool,
-    in original: Slice[u8]
+    in original: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
     let id = if server { SERVER_ID } else { CLIENT_ID };
     let mut ids = ChunkSeq::new[u8]();
@@ -170,7 +211,7 @@ fn params(
         p.original_destination_connection_id = ParamSpan {
             present: true,
             start,
-            len: ids.len() -% start
+            len: ids.len() -% start,
         };
     }
     params_encode(p, in ids.as_slice(), server)
@@ -182,7 +223,7 @@ fn packet(
     inout b: Peer,
     inout right: Endpoint,
     inout net: Network,
-    drop_packet: bool
+    drop_packet: bool,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -225,7 +266,7 @@ fn messages(
     in body: Slice[u8],
     in expected: Slice[u8],
     in malformed: Slice[u8],
-    send_fin: bool
+    send_fin: bool,
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -314,7 +355,7 @@ fn messages(
                     check(wrong == EpFrameStatus::Misrouted, Check::WrongDirection);
                     check(
                         self::mailbox::accept(inout inbox, in rx, inout server),
-                        Check::FrameMismatch
+                        Check::FrameMismatch,
                     );
                     let copy = deliver(in rx, inout server, key, 0);
                     check(copy == EpFrameStatus::Duplicate, Check::UnexpectedStatus);
@@ -328,7 +369,7 @@ fn messages(
                 ReadStatus::EndOfStream => {
                     check(
                         gone && lost && malformed.try_get(0) == Option::None,
-                        Check::UnexpectedStatus
+                        Check::UnexpectedStatus,
                     );
                     check(body.len() < WINDOW || blocked, Check::UnexpectedStatus);
                     check(mon_is_end(in client) && mon_is_end(in server), Check::FrameMismatch);
@@ -351,7 +392,7 @@ fn messages(
                             } = event {
                                 check(
                                     stream_id == tx.id && error_code == ERR_MALFORMED,
-                                    Check::WrongDirection
+                                    Check::WrongDirection,
                                 );
                                 return;
                             }
@@ -387,7 +428,7 @@ fn connect(
     in server_key: Slice[u8],
     in original: Slice[u8],
     rtt_ns: u64,
-    forced: bool
+    forced: bool,
 ) -> Pair eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -432,7 +473,7 @@ fn connect(
         path: forward,
         orders: ChunkSeq::new[u64](),
         packet: zeros(client_link.capacity),
-        link: client_link
+        link: client_link,
     };
     let mut b = Peer {
         channel: channel_new(in server, in original, in SERVER_ID.as_bytes(), MTU, rtt_ns, HISTORY),
@@ -440,7 +481,7 @@ fn connect(
         path: reverse,
         orders: ChunkSeq::new[u64](),
         packet: zeros(server_link.capacity),
-        link: server_link
+        link: server_link,
     };
     if forced {
         link_bounds(inout a.link);
@@ -466,7 +507,7 @@ fn connect(
             in server_key,
             in sp.as_slice(),
             NOW_SECS,
-            1
+            1,
         );
         check(!pending && net.partitioned == 1 && net.steps == 1, Check::MissingFlight);
         a.path.blocked = false;
@@ -480,7 +521,7 @@ fn connect(
         in client_key,
         in server_identity,
         in server_key,
-        in sp.as_slice()
+        in sp.as_slice(),
     );
     if result.status != EnrollmentStatus::Authenticated {
         discard_handshake(inout a, inout b);
@@ -494,7 +535,7 @@ fn connect(
         mtu: MTU,
         initial_rtt_ns: rtt_ns,
         retire_window_ns: RETIRE_NS,
-        key_id: 1
+        key_id: 1,
     };
     if forced {
         let denied = handle Fail[WarpError] in {
@@ -503,7 +544,7 @@ fn connect(
                 inout a.tls,
                 in cp.as_slice(),
                 cfg,
-                net.now_ns
+                net.now_ns,
             );
             false
         } with {
@@ -530,7 +571,7 @@ fn connect(
             && equal(in a.tls.alpn.as_slice(), in ALPN.as_bytes())
             && equal(in b.tls.alpn.as_slice(), in ALPN.as_bytes())
             && a.tls.cipher == b.tls.cipher,
-        Check::ProtocolMixup
+        Check::ProtocolMixup,
     );
     Pair { client: src, server: dst, a, left, b, right, handshake_steps: net.steps -% start }
 }
@@ -544,7 +585,7 @@ pub fn exercise(
     in body: Slice[u8],
     in expected: Slice[u8],
     in malformed: Slice[u8],
-    send_fin: bool
+    send_fin: bool,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -587,7 +628,7 @@ pub fn exercise(
         in server_key,
         in ORIGINAL.as_bytes(),
         INITIAL_RTT_NS,
-        true
+        true,
     );
     messages(
         inout pair.a,
@@ -598,7 +639,7 @@ pub fn exercise(
         in body,
         in expected,
         in malformed,
-        send_fin
+        send_fin,
     );
     let mut mesh = new_mesh(2, net, sink pair);
     let rotated = body.len() <= WINDOW || self::rotation::exchange(inout mesh);
@@ -631,7 +672,7 @@ fn enroll(
     in client_cert: Slice[u8],
     in client_key: Slice[u8],
     in server_cert: Slice[u8],
-    in server_key: Slice[u8]
+    in server_key: Slice[u8],
 ) -> Pair eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -669,14 +710,14 @@ fn enroll(
         in server_key,
         in original.as_slice(),
         MESH_RTT_STEPS *% STEP_NS,
-        false
+        false,
     )
 }
 
 fn transfer_items(
     inout mesh: Mesh,
     src: u32,
-    dst: u32
+    dst: u32,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -711,7 +752,7 @@ fn mesh_config(nodes: u32, seed: u64) -> Config {
         max_wait_steps: MESH_LIMIT,
         max_body: WINDOW,
         max_streams_uni: INCOMING_STREAMS,
-        handshake_steps: HANDSHAKE_STEPS
+        handshake_steps: HANDSHAKE_STEPS,
     }
 }
 
@@ -722,12 +763,12 @@ copy struct HostSpan {
     name: u64,
     cert: u64,
     key: u64,
-    end: u64
+    end: u64,
 }
 
 struct Hosts {
     index: ChunkSeq[HostSpan],
-    bytes: ChunkSeq[u8]
+    bytes: ChunkSeq[u8],
 }
 
 fn hosts() -> Hosts {
@@ -757,7 +798,7 @@ fn pair(
     in h: Hosts,
     inout setup: Enrollment,
     src: u32,
-    dst: u32
+    dst: u32,
 ) -> Pair eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -795,7 +836,7 @@ fn pair(
         in h.bytes[a.cert..a.key],
         in h.bytes[a.key..a.end],
         in h.bytes[b.cert..b.key],
-        in h.bytes[b.key..b.end]
+        in h.bytes[b.key..b.end],
     )
 }
 
@@ -824,7 +865,7 @@ fn no_error() -> Option[HandshakeError] {
 fn build_mesh(
     config: Config,
     in root: Slice[u8],
-    in h: Hosts
+    in h: Hosts,
 ) -> Mesh eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -858,7 +899,7 @@ fn build_mesh(
 fn enrolled_mesh(
     config: Config,
     inout setup: Enrollment,
-    in h: Hosts
+    in h: Hosts,
 ) -> Mesh eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -927,7 +968,7 @@ pub fn enrollment_check(
     in server_name: Str,
     now_secs: u64,
     loss_ppm: u64,
-    budget: u32
+    budget: u32,
 ) -> Report eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -986,7 +1027,7 @@ fn trio(
     in cert1: Slice[u8],
     in key1: Slice[u8],
     in cert2: Slice[u8],
-    in key2: Slice[u8]
+    in key2: Slice[u8],
 ) -> Mesh eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1026,7 +1067,7 @@ pub fn close_session(
     in cert1: Slice[u8],
     in key1: Slice[u8],
     in cert2: Slice[u8],
-    in key2: Slice[u8]
+    in key2: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1060,7 +1101,7 @@ pub fn close_session(
         in cert1,
         in key1,
         in cert2,
-        in key2
+        in key2,
     );
 
     let ok = self::closure::run(inout mesh);
@@ -1076,7 +1117,7 @@ pub fn placed_session(
     in cert1: Slice[u8],
     in key1: Slice[u8],
     in cert2: Slice[u8],
-    in key2: Slice[u8]
+    in key2: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1110,7 +1151,7 @@ pub fn placed_session(
         in cert1,
         in key1,
         in cert2,
-        in key2
+        in key2,
     );
 
     let ok = self::placement::run(inout mesh, sender) && self::placement::queued(inout mesh);
@@ -1128,7 +1169,7 @@ fn four_mesh(
     in key2: Slice[u8],
     in cert3: Slice[u8],
     in key3: Slice[u8],
-    seed: u64
+    seed: u64,
 ) -> Mesh eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1209,7 +1250,7 @@ pub fn replicate_slots(
         in key2,
         in cert3,
         in key3,
-        REPLICATION_SEED
+        REPLICATION_SEED,
     );
     let ok = self::fanout::run(inout mesh);
     shutdown(inout mesh);
@@ -1227,7 +1268,7 @@ pub fn four_hosts(
     in key2: Slice[u8],
     in cert3: Slice[u8],
     in key3: Slice[u8],
-    seed: u64
+    seed: u64,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1263,7 +1304,7 @@ pub fn four_hosts(
         in key2,
         in cert3,
         in key3,
-        seed
+        seed,
     );
     check(pair_count(in mesh) == PAIRS && mesh.net.dropped > 0, Check::MissingFlight);
     check(
@@ -1275,11 +1316,11 @@ pub fn four_hosts(
             && block(inout mesh, 3, 0, false)
             && !mesh.current.b.path.blocked
             && lookup(in mesh, 3, 0) == lookup(in mesh, 0, 3),
-        Check::WrongDirection
+        Check::WrongDirection,
     );
     check(
         lookup(in mesh, 1, 1) == Option::None && lookup(in mesh, 0, HOST_COUNT) == Option::None,
-        Check::WrongDirection
+        Check::WrongDirection,
     );
     let start = mesh.net.steps;
     check(
@@ -1288,7 +1329,7 @@ pub fn four_hosts(
             && mesh.net.steps == start +% 1
             && mesh.current.client == 0
             && mesh.current.server == 3,
-        Check::NoProgress
+        Check::NoProgress,
     );
     let ok = transfer_items(inout mesh, 0, 3)
         && transfer_items(inout mesh, 3, 0)
@@ -1310,7 +1351,7 @@ fn kv_mesh(
     in key0: Slice[u8],
     in cert1: Slice[u8],
     in key1: Slice[u8],
-    seed: u64
+    seed: u64,
 ) -> Mesh eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1347,7 +1388,7 @@ pub fn kv_session(
     in cert0: Slice[u8],
     in key0: Slice[u8],
     in cert1: Slice[u8],
-    in key1: Slice[u8]
+    in key1: Slice[u8],
 ) -> ChunkSeq[u8] eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1385,7 +1426,7 @@ pub fn abandoned_session(
     in cert0: Slice[u8],
     in key0: Slice[u8],
     in cert1: Slice[u8],
-    in key1: Slice[u8]
+    in key1: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1429,7 +1470,7 @@ pub fn buyers(
     seed: u64,
     price: u64,
     budget: u64,
-    accepted: bool
+    accepted: bool,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1463,7 +1504,7 @@ pub fn buyers(
         in cert1,
         in key1,
         in cert2,
-        in key2
+        in key2,
     );
     let ok = self::buyers::run(inout mesh, price, budget, accepted);
     shutdown(inout mesh);
@@ -1479,7 +1520,7 @@ pub copy enum Injected {
     WrongBranch,
     WrongEncoding,
     HeaderDropped,
-    UnexpectedInput
+    UnexpectedInput,
 }
 
 pub fn injected_stream(
@@ -1489,7 +1530,7 @@ pub fn injected_stream(
     in cert1: Slice[u8],
     in key1: Slice[u8],
     in raw: Slice[u8],
-    seed: u64
+    seed: u64,
 ) -> Injected eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1553,7 +1594,7 @@ fn cluster(
     in cert6: Slice[u8],
     in key6: Slice[u8],
     nodes: u32,
-    seed: u64
+    seed: u64,
 ) -> Mesh eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1608,7 +1649,7 @@ pub fn cluster_links(
     in cert6: Slice[u8],
     in key6: Slice[u8],
     nodes: u32,
-    seed: u64
+    seed: u64,
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1651,7 +1692,7 @@ pub fn cluster_links(
         in cert6,
         in key6,
         nodes,
-        seed
+        seed,
     );
     let links = pair_count(in mesh);
     let ok = healthy(inout mesh) && settle(inout mesh, MESH_LIMIT);
@@ -1688,7 +1729,7 @@ pub copy struct LogSummary {
     reordered: u64,
     partitioned: u64,
     stream_bytes_retransmitted: u64,
-    nic_dropped: u64
+    nic_dropped: u64,
 }
 
 pub fn accepts_log_config(nodes: u32, batch: u32) -> bool {
@@ -1714,7 +1755,7 @@ pub fn replicated_log(
     in cert6: Slice[u8],
     in key6: Slice[u8],
     nodes: u32,
-    seed: u64
+    seed: u64,
 ) -> LogSummary eff [
     Fail[ReplicaError],
     Fail[WireErr],
@@ -1759,7 +1800,7 @@ pub fn replicated_log(
         in cert6,
         in key6,
         nodes,
-        seed
+        seed,
     );
 
     let options = defaults(replica_config(nodes, seed));
@@ -1805,6 +1846,6 @@ pub fn replicated_log(
         reordered: net.reordered,
         partitioned: net.partitioned,
         stream_bytes_retransmitted: net.stream_bytes_retransmitted,
-        nic_dropped: net.nic_dropped
+        nic_dropped: net.nic_dropped,
     }
 }

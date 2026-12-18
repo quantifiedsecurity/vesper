@@ -1,32 +1,88 @@
 // KVM_EXIT_MMIO overlays the exit union at byte 32 of struct kvm_run.
 // The vCPU is stopped until the next KVM_RUN, when KVM consumes read data.
 use super::tx::{valid_layout, transmit, Backends, QueueKind, NO_HINT, QueueCursor, initial_cursor};
-use super::packed::packed_hint;
-use super::disk::{disk_new, activate, SERIAL};
-use super::nic::{
-    nic_new, nic_activate, nic_reset, pending, NetworkOptions, default_network, valid_network,
-    QUEUES_PER_PAIR, network_pair, pull, NetworkBackend, fd_at, config_changed
-};
-use super::socket::{
-    socket_new, socket_activate, socket_reset, socket_pending, SocketOptions, default_socket,
-    valid_socket, poll_control
-};
 use @vesper/aether-block::{
-    BlkStats, blk_stats, BLK_ID_BYTES, BLK_F_RO, BLK_MAX_QUEUES, BLK_QUEUE_SIZE, BLK_F_MQ
+    BLK_F_MQ,
+    BLK_F_RO,
+    BLK_ID_BYTES,
+    BLK_MAX_QUEUES,
+    BLK_QUEUE_SIZE,
+    BlkStats,
+    blk_stats,
+};
+use @vesper/aether-mmio::{
+    MMIO_CONFIG,
+    MMIO_DO_ACTIVATE,
+    MMIO_DO_CONFIG,
+    MMIO_DO_NOTIFY,
+    MMIO_DO_NOTIFY_DATA,
+    MMIO_DO_QUEUE_RESET,
+    MMIO_DO_READY_OFF,
+    MMIO_DO_READY_ON,
+    MMIO_DO_RESET,
+    MMIO_F_EVENT_IDX,
+    MMIO_F_INDIRECT_DESC,
+    MMIO_F_IN_ORDER,
+    MMIO_F_NOTIFICATION_DATA,
+    MMIO_F_RING_PACKED,
+    MMIO_F_RING_RESET,
+    MMIO_KIND_MASK,
+    MMIO_OK,
+    MMIO_PAYLOAD_SHIFT,
+    MMIO_VIRTIO_F_VERSION_1,
+    MMIO_WINDOW_BYTES,
+    MmioState,
+    MmioStats,
+    mmio_config_change,
+    mmio_interrupt_status,
+    mmio_negotiated,
+    mmio_queue,
+    mmio_queue_set_ready,
+    mmio_read,
+    mmio_run_check,
+    mmio_run_done,
+    mmio_state_new,
+    mmio_stats,
+    mmio_write,
 };
 use @vesper/aether-net::{
-    NetStats, net_active_pairs, net_stats, net_queue, NET_Q_CTRL, NET_Q_TX, NET_Q_RX, NET_QUEUE_SIZE
+    NET_QUEUE_SIZE,
+    NET_Q_CTRL,
+    NET_Q_RX,
+    NET_Q_TX,
+    NetStats,
+    net_active_pairs,
+    net_queue,
+    net_stats,
 };
-use @vesper/aether-vsock::{VSOCK_F_SEQPACKET, VsockStats, vsock_stats};
 use @vesper/aether-virtqueue::VQ_INDEX_MASK;
-use @vesper/aether-mmio::{
-    MmioState, MmioStats, mmio_stats, mmio_config_change, mmio_state_new, mmio_read, mmio_write,
-    MMIO_WINDOW_BYTES, MMIO_VIRTIO_F_VERSION_1, MMIO_KIND_MASK, MMIO_PAYLOAD_SHIFT, MMIO_OK,
-    MMIO_DO_RESET, MMIO_DO_ACTIVATE, MMIO_DO_READY_OFF, MMIO_DO_READY_ON, MMIO_DO_NOTIFY,
-    mmio_queue, mmio_queue_set_ready, mmio_run_check, mmio_run_done, mmio_negotiated,
-    mmio_interrupt_status, MMIO_DO_CONFIG, MMIO_CONFIG, MMIO_DO_NOTIFY_DATA, MMIO_DO_QUEUE_RESET,
-    MMIO_F_RING_RESET, MMIO_F_NOTIFICATION_DATA, MMIO_F_EVENT_IDX, MMIO_F_INDIRECT_DESC,
-    MMIO_F_IN_ORDER, MMIO_F_RING_PACKED
+use @vesper/aether-vsock::{VSOCK_F_SEQPACKET, VsockStats, vsock_stats};
+use super::disk::{SERIAL, activate, disk_new};
+use super::nic::{
+    NetworkBackend,
+    NetworkOptions,
+    QUEUES_PER_PAIR,
+    config_changed,
+    default_network,
+    fd_at,
+    network_pair,
+    nic_activate,
+    nic_new,
+    nic_reset,
+    pending,
+    pull,
+    valid_network,
+};
+use super::packed::packed_hint;
+use super::socket::{
+    SocketOptions,
+    default_socket,
+    poll_control,
+    socket_activate,
+    socket_new,
+    socket_pending,
+    socket_reset,
+    valid_socket,
 };
 
 const NOTIFY_NEXT_SHIFT: u32 = 16;
@@ -146,7 +202,7 @@ fn endpoint(
     capacity: u64,
     device_id: u32,
     offered: u64,
-    in sizes: Slice[u8]
+    in sizes: Slice[u8],
 ) -> Endpoint {
     let mut cursors = ChunkSeq::new[QueueCursor]();
     cursors.resize(sizes.len() / QUEUE_BYTES, initial_cursor());
@@ -156,7 +212,7 @@ fn endpoint(
         offered: TRANSPORT_FEATURES | offered,
         bus: mmio_state_new(device_id, in sizes),
         base,
-        capacity
+        capacity,
     }
 }
 
@@ -165,7 +221,7 @@ pub copy struct DeviceOptions {
     pub vsock: SocketOptions,
     pub disk_read_only: bool,
     pub disk_id: [u8; 20],
-    pub disk_queues: u16
+    pub disk_queues: u16,
 }
 
 pub fn disk_id(in name: Slice[u8]) -> [u8; 20] {
@@ -182,7 +238,7 @@ pub fn default_devices() -> DeviceOptions {
         vsock: default_socket(),
         disk_id: disk_id(in SERIAL.as_bytes()),
         disk_read_only: false,
-        disk_queues: 1
+        disk_queues: 1,
     }
 }
 
@@ -201,7 +257,7 @@ pub fn devices_new(
     base: u64,
     capacity: u64,
     options: DeviceOptions,
-    sink image: ChunkSeq[u8]
+    sink image: ChunkSeq[u8],
 ) -> Devices {
     // Each constructor copies its input, so a single staging buffer
     // suffices for the serial number and all queue-size arrays.
@@ -213,7 +269,7 @@ pub fn devices_new(
         sink image,
         options.disk_read_only,
         options.disk_queues,
-        in sizes.as_slice()
+        in sizes.as_slice(),
     );
     sizes.resize(QUEUES *% QUEUE_BYTES, 0);
     sizes.try_write_u16_le(0, QUEUE_SIZE);
@@ -260,7 +316,7 @@ fn notify(
     inout backends: Backends,
     index: u32,
     hint: u64,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[KvmHost]] {
     if mmio_run_check(in endpoint.bus, index) != MMIO_OK {
         return false;
@@ -330,7 +386,7 @@ fn notify(
 // for this exit. A socket cannot wake KVM_RUN on its own.
 pub fn poll_network(
     inout devices.{backends, network}: Devices,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[KvmHost]] {
     match devices.backends.nic.backend {
         NetworkBackend::Loopback => true,
@@ -345,7 +401,7 @@ pub fn poll_network(
                         inout devices.backends,
                         index,
                         QueueKind::NetRx,
-                        inout output
+                        inout output,
                     ) {
                         return false;
                     }
@@ -361,7 +417,7 @@ pub fn poll_network(
 
 pub fn poll_socket(
     inout devices.{backends, vsock}: Devices,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[KvmHost]] {
     if devices.backends.socket.control == Option::None {
         return true;
@@ -378,7 +434,7 @@ pub fn poll_socket(
             inout devices.backends,
             EVENT_QUEUE,
             QueueKind::SocketEvent,
-            inout output
+            inout output,
         )
     {
         return false;
@@ -389,7 +445,7 @@ pub fn poll_socket(
             inout devices.backends,
             RX,
             QueueKind::SocketRx,
-            inout output
+            inout output,
         )
 }
 
@@ -398,7 +454,7 @@ fn process(
     inout backends: Backends,
     index: u32,
     kind: QueueKind,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[KvmHost]] {
     if kind == QueueKind::NetRx
         && pending(in backends.nic, network_pair(wrapping_u16(index))) == 0
@@ -425,7 +481,7 @@ fn process(
         features,
         inout output,
         inout backends,
-        kind
+        kind,
     ) {
         Option::Some((count, next, interrupt)) => {
             cursor.used = next;
@@ -437,7 +493,7 @@ fn process(
                 count,
                 if interrupt { 1 } else { 0 },
                 false,
-                false
+                false,
             );
             true
         },
@@ -452,7 +508,7 @@ pub fn mmio_exit(
     inout devices: Devices,
     area: u64,
     length: u64,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[KvmHost]] {
     if length < Access::Bytes {
         return false;
@@ -474,7 +530,7 @@ pub fn mmio_exit(
             address -% SOCKET_GPA,
             width,
             write,
-            inout output
+            inout output,
         );
     }
     if address >= NET_GPA {
@@ -488,7 +544,7 @@ pub fn mmio_exit(
             address -% NET_GPA,
             width,
             write,
-            inout output
+            inout output,
         );
     }
     if address >= BLOCK_GPA {
@@ -504,7 +560,7 @@ pub fn mmio_exit(
             address -% BLOCK_GPA,
             width,
             write,
-            inout output
+            inout output,
         );
     }
     if !valid_mmio(CONSOLE_GPA, address, width, write) {
@@ -517,7 +573,7 @@ pub fn mmio_exit(
         address -% CONSOLE_GPA,
         width,
         write,
-        inout output
+        inout output,
     )
 }
 
@@ -528,7 +584,7 @@ fn access(
     offset: u64,
     width: u64,
     write: u64,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[KvmHost]] {
     let config = if endpoint.device_id == VIRTIO_BLOCK {
         backends.disk.config.len()
@@ -572,7 +628,7 @@ fn access(
         width,
         wrapping_u32(value),
         features,
-        config
+        config,
     );
     let action = result & MMIO_KIND_MASK;
     let index = wrapping_u32(wrapping_shr_u64(result, MMIO_PAYLOAD_SHIFT));
@@ -659,7 +715,7 @@ test {
             vsock: default_socket(),
             disk_id: disk_id(in "custom".as_bytes()),
             disk_read_only: true,
-            disk_queues: 8
+            disk_queues: 8,
         };
         let devices = devices_new(0, 0, options, sink image);
         let features = BLK_F_RO | BLK_F_MQ;

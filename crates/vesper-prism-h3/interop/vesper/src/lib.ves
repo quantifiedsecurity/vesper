@@ -2,45 +2,81 @@
 // Loopback peer for the independent h3 and Quinn client. Bind before
 // starting the client so the host can pass it the ephemeral port.
 use @vesper-std/process::monotonic_nanos;
-use @vesper/crypto::{CryptoError, random, zeros, Size};
+use @vesper-test/prism-warp-live::{
+    ALPN,
+    HISTORY,
+    HTTP_OK,
+    INITIAL_RTT_NS,
+    MTU,
+    RETIRE_NS,
+    SERVER_ID,
+    STREAM_SLOTS,
+    bind_loopback,
+    close_loopback,
+    parameters,
+};
+use @vesper-test/prism-warp-peer::fixture::config;
+use @vesper/crypto::{CryptoError, Size, random, zeros};
+use @vesper/prism-h3::{ServerCore, server_core_new};
+use @vesper/prism-h3-endpoint::{EndpointConfig, ORIGINAL_PATH, endpoint_dispose, scheduled_attach};
+use @vesper/prism-h3-endpoint::service::{Service, service_begin, service_new, service_server_poll};
+use @vesper/prism-h3-linux::{Pending, flush_udp, pending_new, poll_udp, prepare_handshake};
+use @vesper/prism-h3-linux::turn::{Target, Targets, accept_udp, receive_udp, send_udp};
+use @vesper/prism-h3-warp::{
+    headers_add,
+    headers_new,
+    prism_next,
+    prism_respond,
+    prism_route,
+    prism_start,
+};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-router::{
+    RouteFault,
+    RouterCore,
+    RouterLimits,
+    router_core_insert,
+    router_core_new,
+};
+use @vesper/prism-target::{TargetLimits, Utf8Policy};
 use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
 use @vesper/warp-crypto::{Cipher, WcErr};
-use @vesper/warp-udp::{
-    DatagramError, BoundSocket, ReceivedDatagram, udp_descriptor, udp_local, udp_same_peer
-};
 use @vesper/warp-tls::{
-    QuicTls, BufferError, HandshakeError, ServerSignature, server_chain_new, server_chain_add,
-    quic_tls_close
-};
-use @vesper/warp-tls::channel::{
-    Channel, Progress, ChannelError, channel_admitted, channel_listen, channel_receive,
-    channel_deadline, channel_timeout, channel_dispose, channel_accept
+    BufferError,
+    HandshakeError,
+    QuicTls,
+    ServerSignature,
+    quic_tls_close,
+    server_chain_add,
+    server_chain_new,
 };
 use @vesper/warp-tls::address::AddressError;
 use @vesper/warp-tls::admission::admit_initial;
+use @vesper/warp-tls::channel::{
+    Channel,
+    ChannelError,
+    Progress,
+    channel_accept,
+    channel_admitted,
+    channel_deadline,
+    channel_dispose,
+    channel_listen,
+    channel_receive,
+    channel_timeout,
+};
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
-use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::wire::WireError;
-use @vesper/prism-router::{
-    RouterCore, RouterLimits, RouteFault, router_core_new, router_core_insert
-};
-use @vesper/prism-target::{TargetLimits, Utf8Policy};
-use @vesper/prism-h3::{ServerCore, server_core_new};
-use @vesper/prism-h3-warp::{
-    prism_start, prism_next, prism_route, prism_respond, headers_new, headers_add
-};
-use @vesper/prism-h3-warp::streams::WarpError;
-use @vesper/prism-h3-endpoint::{EndpointConfig, ORIGINAL_PATH, scheduled_attach, endpoint_dispose};
-use @vesper/prism-h3-endpoint::service::{Service, service_new, service_begin, service_server_poll};
-use @vesper/prism-h3-linux::{Pending, pending_new, prepare_handshake, flush_udp, poll_udp};
-use @vesper/prism-h3-linux::turn::{Target, Targets, accept_udp, receive_udp, send_udp};
-use @vesper-test/prism-warp-peer::fixture::config;
-use @vesper-test/prism-warp-live::{
-    parameters, bind_loopback, close_loopback, MTU, SERVER_ID, HISTORY, INITIAL_RTT_NS,
-    STREAM_SLOTS, RETIRE_NS, ALPN, HTTP_OK
+use @vesper/warp-udp::{
+    BoundSocket,
+    DatagramError,
+    ReceivedDatagram,
+    udp_descriptor,
+    udp_local,
+    udp_same_peer,
 };
 
 const LOOPBACK: Str = "\x7f\x00\x00\x01";
@@ -64,7 +100,7 @@ pub copy enum ProbeError {
     ProbeTimeout,
     BadIdentity,
     BadRoute,
-    InvalidReply
+    InvalidReply,
 }
 
 pub fn bind() -> BoundSocket eff [Ffi[WarpUdp], Fail[DatagramError]] {
@@ -96,7 +132,7 @@ fn check(ok: bool, failure: ProbeError) eff [Fail[ProbeError]] {
 fn listen(
     in socket: BoundSocket,
     inout bytes: Slice[u8],
-    deadline: u64
+    deadline: u64,
 ) -> ReceivedDatagram eff [Ffi[WarpUdp], Ffi[StdProcess], Fail[DatagramError], Fail[ProbeError]] {
     loop {
         check(now() < deadline, ProbeError::ProbeTimeout);
@@ -117,13 +153,13 @@ fn respond(
     inout service.{driver}: Service,
     inout core: ServerCore,
     in router: RouterCore,
-    user: u64
+    user: u64,
 ) -> u64 eff [Fail[ProbeError]] {
     let limits = TargetLimits {
         max_target_bytes: TARGET_LIMIT,
         max_segments: MAX_DEPTH,
         max_query_entries: MAX_QUERY,
-        utf8: Utf8Policy::Require
+        utf8: Utf8Policy::Require,
     };
     let mut batch = prism_start(inout core);
     loop {
@@ -136,7 +172,7 @@ fn respond(
             inout service.driver,
             inout core,
             in request,
-            in router
+            in router,
         ) {
             Option::Some(r) => r,
             Option::None => continue,
@@ -164,9 +200,9 @@ fn respond(
                 HTTP_OK,
                 in response,
                 in body.as_slice(),
-                false
+                false,
             ),
-            ProbeError::InvalidReply
+            ProbeError::InvalidReply,
         );
     }
     check(batch.report.reset == 0 && batch.report.failed_requests == 0, ProbeError::InvalidReply);
@@ -182,7 +218,7 @@ fn application(
     inout service: Service,
     inout bytes: Slice[u8],
     deadline: u64,
-    expected: u64
+    expected: u64,
 ) -> u64 eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -209,7 +245,7 @@ fn application(
     let mut router = router_core_new(RouterLimits {
         max_routes: MAX_ROUTES,
         max_route_segments: MAX_DEPTH,
-        max_match_work: MAX_MATCH_WORK
+        max_match_work: MAX_MATCH_WORK,
     });
     let _ = route(inout router, in INDEX);
     let user = route(inout router, in USER);
@@ -228,7 +264,7 @@ fn application(
             in socket,
             in targets,
             inout bytes,
-            time
+            time,
         );
         if !service_begin(inout service, time) {
             break;
@@ -248,7 +284,7 @@ fn application(
             in tls,
             in socket,
             in targets,
-            time
+            time,
         );
     }
     answered
@@ -259,7 +295,7 @@ pub fn serve(
     in certificate: Slice[u8],
     in key: Slice[u8],
     timeout_ns: u64,
-    expected: u64
+    expected: u64,
 ) -> u64 eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -297,12 +333,12 @@ pub fn serve(
         in bytes[0..first.size],
         now(),
         timeout_ns,
-        timeout_ns
+        timeout_ns,
     );
     let local = parameters(true, in SERVER_ID.as_bytes(), in admitted.original.as_slice());
     let targets = Targets {
         first: Target { path: ORIGINAL_PATH, peer: first.peer },
-        second: Option::None
+        second: Option::None,
     };
     let mut tls = channel_listen(Cipher::Aes128Gcm);
     let mut channel = channel_admitted(
@@ -311,7 +347,7 @@ pub fn serve(
         in SERVER_ID.as_bytes(),
         MTU,
         INITIAL_RTT_NS,
-        HISTORY
+        HISTORY,
     );
     let mut chain = server_chain_new();
     check(server_chain_add(inout chain, in certificate), ProbeError::BadIdentity);
@@ -331,7 +367,7 @@ pub fn serve(
                     in local.as_slice(),
                     in chain,
                     ServerSignature::EcdsaP256,
-                    in key
+                    in key,
                 );
             }
             if channel.progress == Progress::ChannelDone {
@@ -358,7 +394,7 @@ pub fn serve(
         mtu: MTU,
         initial_rtt_ns: INITIAL_RTT_NS,
         retire_window_ns: RETIRE_NS,
-        key_id: 1
+        key_id: 1,
     };
     let mut endpoint = scheduled_attach(inout channel, inout tls, in local.as_slice(), cfg, now());
     // Quinn can coalesce the first request after its Handshake Finished.
@@ -370,7 +406,7 @@ pub fn serve(
             in targets,
             first.peer,
             inout bytes[start..n],
-            now()
+            now(),
         );
     }
     let mut service = service_new(sink endpoint, config());
@@ -383,7 +419,7 @@ pub fn serve(
         inout service,
         inout bytes.as_slice_mut(),
         deadline,
-        expected
+        expected,
     );
     endpoint_dispose(inout service.endpoint);
     channel_dispose(inout channel);

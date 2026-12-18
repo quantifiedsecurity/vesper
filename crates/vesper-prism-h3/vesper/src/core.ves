@@ -4,28 +4,71 @@
 // flush scheduling.
 
 use self::{
-    Settings, FrameError, QpackError, Priority, PriorityUpdate, TransportError, ConnectionError,
-    ConnectionStats, H3ConfigAbi, EncoderCore, DecoderCore, Huff, UniCmd, FlushStep, ConnCore,
-    UnpackedFields
+    ConnCore,
+    ConnectionError,
+    ConnectionStats,
+    DecoderCore,
+    EncoderCore,
+    FlushStep,
+    FrameError,
+    H3ConfigAbi,
+    Huff,
+    Priority,
+    PriorityUpdate,
+    QpackError,
+    Settings,
+    TransportError,
+    UniCmd,
+    UnpackedFields,
 };
-use self::int::{inc, min64, sat_add, word, byte, remove_word};
-use self::varint::{vput, put_varint_record};
+use self::control::{uni_accept, uni_bytes, uni_clear, uni_closed, uni_contains, uni_new};
+use self::decoder::{dec_cancel_stream, dec_on_encoder_stream, dec_take_decoder_stream};
+use self::encoder::{enc_apply_peer_settings, enc_on_decoder_stream};
 use self::frame::{goaway_type, settings_write};
-use self::priority::{priority_default, priority_parse_value, schedule_into};
-use self::encoder::{enc_on_decoder_stream, enc_apply_peer_settings};
-use self::decoder::{dec_on_encoder_stream, dec_cancel_stream, dec_take_decoder_stream};
-use self::control::{uni_new, uni_clear, uni_accept, uni_contains, uni_closed, uni_bytes};
+use self::int::{byte, inc, min64, remove_word, sat_add, word};
 use self::pool::{
-    BytePool, PoolRange, CMD_STOP_SENDING, CMD_RESET, CMD_FINISH, CMD_CLOSE, CMD_SET_PRIORITY,
-    pool_new, q_len, q_push, q_consume, q_head_range, q_drain_all_to, put_u64_le, get_u64_le,
-    bsearch_u64, insert_word, set_u64_contains, set_u64_insert, set_u64_remove, out_map_new,
-    out_queued, out_queue, out_queue_fin, out_discard, out_remove_at, cmd_buf_new, cmd_clear,
-    push_cmd, sev_buf_new, hev_buf_new
+    BytePool,
+    CMD_CLOSE,
+    CMD_FINISH,
+    CMD_RESET,
+    CMD_SET_PRIORITY,
+    CMD_STOP_SENDING,
+    PoolRange,
+    bsearch_u64,
+    cmd_buf_new,
+    cmd_clear,
+    get_u64_le,
+    hev_buf_new,
+    insert_word,
+    out_discard,
+    out_map_new,
+    out_queue,
+    out_queue_fin,
+    out_queued,
+    out_remove_at,
+    pool_new,
+    push_cmd,
+    put_u64_le,
+    q_consume,
+    q_drain_all_to,
+    q_head_range,
+    q_len,
+    q_push,
+    set_u64_contains,
+    set_u64_insert,
+    set_u64_remove,
+    sev_buf_new,
 };
+use self::priority::{priority_default, priority_parse_value, schedule_into};
 use self::session::{
-    CODE_DATAGRAM_ERROR, CODE_EXCESSIVE_LOAD, session_table_new, session_known_gone,
-    incoming_wt_stream_fin, wt_peer_fin
+    CODE_DATAGRAM_ERROR,
+    CODE_EXCESSIVE_LOAD,
+    incoming_wt_stream_fin,
+    session_known_gone,
+    session_table_new,
+    wt_peer_fin,
 };
+use self::varint::{put_varint_record, vput};
 
 const STREAM_CONTROL: u64 = 0x00;
 const STREAM_QPACK_ENCODER: u64 = 0x02;
@@ -197,7 +240,7 @@ pub fn core_open_local_push(
         cfg.settings
     }: ConnCore,
     id: u64,
-    has_dgram: bool
+    has_dgram: bool,
 ) -> bool {
     if c.has_local {
         return true;
@@ -236,7 +279,7 @@ pub fn core_open_local_push(
 
 pub fn core_queue_control(
     inout c.{r#out, pool, has_local, local_control}: ConnCore,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) -> bool {
     if !c.has_local {
         return false;
@@ -247,7 +290,7 @@ pub fn core_queue_control(
 
 pub fn core_send_goaway(
     inout c.{r#out, pool, scratch, has_local, local_control}: ConnCore,
-    id: u64
+    id: u64,
 ) {
     if !c.has_local {
         return;
@@ -284,7 +327,7 @@ fn set_priority(inout c.{prio_id, prio_inc, prio_urg}: ConnCore, id: u64, p: Pri
 
 pub fn core_forget_priority(
     inout c.{hint_id, hint_inc, hint_urg, prio_id, prio_inc, prio_upd, prio_urg}: ConnCore,
-    id: u64
+    id: u64,
 ) {
     let fp = bsearch_u64(in c.prio_id.as_slice(), id);
     if fp.found {
@@ -352,7 +395,7 @@ pub fn core_header_priority(
 
 fn harvest_unblocked(
     inout c.{unb_boff, unb_bytes, unb_count, unb_kind, unb_meta, unb_moff, unb_stream}: ConnCore,
-    inout dec.{sec.bytes, sec.fields, sec.heads}: DecoderCore
+    inout dec.{sec.bytes, sec.fields, sec.heads}: DecoderCore,
 ) {
     let n = dec.sec.heads.len() / 4;
     let mut at: u64 = 0;
@@ -400,7 +443,7 @@ fn harvest_unblocked(
 pub fn core_cancel_stream(
     inout c.{unb_kind, unb_stream}: ConnCore,
     inout dec: DecoderCore,
-    stream_id: u64
+    stream_id: u64,
 ) {
     dec_cancel_stream(inout dec, stream_id);
     dec.sec.heads.clear();
@@ -419,7 +462,7 @@ pub fn build_msg_meta(
     in meta: Slice[u64],
     meta_start: u64,
     count: u64,
-    inout r#out: ChunkSeq[u64]
+    inout r#out: ChunkSeq[u64],
 ) {
     r#out.clear();
     let mut cur: u64 = 0;
@@ -716,7 +759,7 @@ fn status_to_transport_error(status: u64, code: u64) -> TransportError {
 fn offer_stream_chunk(
     inout c.{fl_cur_id, fl_cur_limit, fl_cur_wrote, r#out.ids, r#out.q, pool}: ConnCore,
     id: u64,
-    limit: u64
+    limit: u64,
 ) -> Option[FlushStep] {
     let f = bsearch_u64(in c.r#out.ids.as_slice(), id);
     if !f.found {
@@ -733,11 +776,7 @@ fn offer_stream_chunk(
     }
     c.fl_cur_id = id;
     c.fl_cur_limit = limit;
-    Option::Some(FlushStep::Write {
-        stream_id: id,
-        off: hr.off,
-        len: min64(hr.len, rem),
-    })
+    Option::Some(FlushStep::Write { stream_id: id, off: hr.off, len: min64(hr.len, rem) })
 }
 
 fn finish_flush(inout c: ConnCore) -> FlushStep {
@@ -850,10 +889,7 @@ fn advance_flush(inout c: ConnCore) -> FlushStep {
                         c.fl_round_wrote = 0;
                     }
                 } else {
-                    let id = word(
-                        in c.fl_sched.as_slice(),
-                        c.fl_grp_start +% c.fl_grp_idx,
-                    );
+                    let id = word(in c.fl_sched.as_slice(), c.fl_grp_start +% c.fl_grp_idx);
                     c.fl_grp_idx = inc(c.fl_grp_idx);
                     c.fl_cur_wrote = 0;
                     let q = if c.cfg.incremental_quantum > 0 {
@@ -1033,7 +1069,7 @@ pub fn pack_trailers_to_pool(
 // and returns the field count; leaves `trl_q` cleared.
 pub fn unpack_fields_to_hev(
     inout c.{hev.bytes, hev.meta, pool, scratch}: ConnCore,
-    q: u64
+    q: u64,
 ) -> UnpackedFields {
     let moff = c.hev.meta.len() / 3;
     let boff = c.hev.bytes.len();
@@ -1055,9 +1091,5 @@ pub fn unpack_fields_to_hev(
     }
     let slen = c.scratch.len();
     c.hev.bytes.extend(in c.scratch[at..slen]);
-    UnpackedFields {
-        count,
-        meta_off: moff,
-        byte_off: boff,
-    }
+    UnpackedFields { count, meta_off: moff, byte_off: boff }
 }

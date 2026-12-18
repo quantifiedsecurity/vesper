@@ -2,59 +2,113 @@
 // H3 and WebTransport. The fixture supplies certificate and request bytes.
 pub use self::loss::{Rule, channel_rules, LossReport, lossy, lossy_lifecycle};
 pub use self::scheduled::{open_replay, close_replay, scheduled};
-use self::service::echo;
-use self::scheduled::{handoff, link_address};
-use @vesper/prism-h3-linux::{
-    Pending, pending_new, prepare_h3_client, prepare_h3_server, prepare_h3_datagram
-};
-use @vesper/warp-xdp::Socket;
-use @vesper/prism-router::RouteFault;
-use @vesper-test/prism-warp-peer::fixture::{params, config};
+use @vesper-test/prism-warp-peer::fixture::{config, params};
+use @vesper/crypto::{CryptoError, zeros};
 use @vesper/prism-h3::{
-    ClientCore, ServerCore, SessionError, client_core_new, server_core_new,
-    client_core_close_session, h3_code_webtransport
+    ClientCore,
+    ServerCore,
+    SessionError,
+    client_core_close_session,
+    client_core_new,
+    h3_code_webtransport,
+    server_core_new,
+};
+use @vesper/prism-h3-linux::{
+    Pending,
+    pending_new,
+    prepare_h3_client,
+    prepare_h3_datagram,
+    prepare_h3_server,
+};
+use @vesper/prism-h3-warp::{
+    driver_attach_params,
+    event_bytes,
+    headers_new,
+    next_event,
+    packet_confirm,
+    packet_idle,
+    packet_io_new,
+    packet_io_pending,
+    packet_receive,
+    packet_timeout,
+    packet_wt_write,
+    warp_accept_session,
+    warp_events,
+    warp_request,
+    warp_wt_open,
+    warp_wt_read,
+    warp_wt_reset,
+    warp_wt_session_of,
+    warp_wt_stop_sending,
 };
 use @vesper/prism-h3-warp::driver::Driver;
-use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/prism-h3-warp::events::EventKind;
 use @vesper/prism-h3-warp::protected::PacketIo;
-use @vesper/prism-h3-warp::{
-    driver_attach_params, packet_io_pending, packet_confirm, packet_timeout, packet_io_new,
-    packet_idle, packet_receive, warp_request, warp_accept_session, warp_events, headers_new,
-    event_bytes, next_event, packet_wt_write, warp_wt_open, warp_wt_read, warp_wt_reset,
-    warp_wt_stop_sending, warp_wt_session_of
-};
-use @vesper/warp-udp::{
-    BoundSocket, UdpPeer, udp_bind, udp_close, udp_descriptor, udp_peer, udp_send_to,
-    udp_receive_from, udp_local, udp_same_peer, DatagramError
-};
-use @vesper/warp-tls::listener::{Listener, ListenerError};
-use @vesper/warp-tls::{
-    ListenerSlot, DispatchAction, listener_dispatch, listener_new, listener_register
-};
-use @vesper/warp::{PktType, AckErr, FrameErr, HdrErr, RecvErr};
-use @vesper/crypto::{CryptoError, zeros};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-router::RouteFault;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, PktType, RecvErr};
 use @vesper/warp-crypto::{Cipher, WcErr};
 use @vesper/warp-tls::{
-    BufferError, HandshakeError, QuicTls, ServerSignature, quic_tls_client, server_chain_new,
-    server_chain_add, quic_tls_server_with_chain, quic_tls_server_hello,
-    quic_tls_verified_server_flight, quic_tls_client_finished, mux_handshake_done, mux_send, Phase,
-    quic_tls_one_rtt, quic_tls_close, receiver_new, initial_keys, crypto_path_new, crypto_path_send,
-    crypto_path_receive, crypto_path_offer, receive_space_new
+    BufferError,
+    DispatchAction,
+    HandshakeError,
+    ListenerSlot,
+    Phase,
+    QuicTls,
+    ServerSignature,
+    crypto_path_new,
+    crypto_path_offer,
+    crypto_path_receive,
+    crypto_path_send,
+    initial_keys,
+    listener_dispatch,
+    listener_new,
+    listener_register,
+    mux_handshake_done,
+    mux_issue_ticket,
+    mux_send,
+    mux_take_ticket,
+    mux_ticket_ready,
+    quic_tls_client,
+    quic_tls_client_finished,
+    quic_tls_close,
+    quic_tls_one_rtt,
+    quic_tls_resume_client,
+    quic_tls_resume_server,
+    quic_tls_server_hello,
+    quic_tls_server_with_chain,
+    quic_tls_verified_server_flight,
+    receive_space_new,
+    receiver_new,
+    server_chain_add,
+    server_chain_new,
 };
 use @vesper/warp-tls::crypto_path::CryptoPath;
-use @vesper/warp-tls::receive::ReceiveError;
-use @vesper/warp-tls::wire::WireError;
 use @vesper/warp-tls::flights::complete;
-use @vesper/warp-tls::resumption::{Ticket, TicketError};
-use @vesper/warp-tls::{
-    mux_issue_ticket, mux_ticket_ready, mux_take_ticket, quic_tls_resume_client,
-    quic_tls_resume_server
-};
+use @vesper/warp-tls::listener::{Listener, ListenerError};
+use @vesper/warp-tls::params::{ParamSpan, TransportParameterError, params_default, params_encode};
+use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::resumption::{Ticket, TicketError};
 use @vesper/warp-tls::space::SpaceError;
 use @vesper/warp-tls::update::{OneRtt, close};
-use @vesper/warp-tls::params::{TransportParameterError, ParamSpan, params_default, params_encode};
+use @vesper/warp-tls::wire::WireError;
+use @vesper/warp-udp::{
+    BoundSocket,
+    DatagramError,
+    UdpPeer,
+    udp_bind,
+    udp_close,
+    udp_descriptor,
+    udp_local,
+    udp_peer,
+    udp_receive_from,
+    udp_same_peer,
+    udp_send_to,
+};
+use @vesper/warp-xdp::Socket;
+use self::scheduled::{handoff, link_address};
+use self::service::echo;
 
 pub const ISSUE_MS: u64 = 5000;
 pub const RESUME_MS: u64 = 5010;
@@ -91,7 +145,7 @@ pub copy enum LinkError {
 pub fn parameters(
     server: bool,
     in cid: Slice[u8],
-    in original: Slice[u8]
+    in original: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
     let mut source = ChunkSeq::new[u8]();
     source.extend(in cid);
@@ -112,7 +166,7 @@ pub fn parameters(
         p.original_destination_connection_id = ParamSpan {
             present: true,
             start: cid.len(),
-            len: source.len() -% cid.len()
+            len: source.len() -% cid.len(),
         };
     }
     params_encode(p, in source.as_slice(), server)
@@ -120,7 +174,7 @@ pub fn parameters(
 
 struct Cache {
     client: Option[Ticket],
-    server: Option[Ticket]
+    server: Option[Ticket],
 }
 
 const CAPACITY: u64 = 1;
@@ -130,14 +184,14 @@ struct Registration {
     address: UdpPeer,
     peer: UdpPeer,
     listener: Listener,
-    slot: ListenerSlot
+    slot: ListenerSlot,
 }
 
 fn register(
     address: UdpPeer,
     peer: UdpPeer,
     in local: Slice[u8],
-    in original: Slice[u8]
+    in original: Slice[u8],
 ) -> Registration eff [Fail[ListenerError]] {
     let mut listener = listener_new(CAPACITY, ALIASES, local.len());
     let slot = listener_register(inout listener, in local, in original);
@@ -148,14 +202,14 @@ struct HandshakePeer {
     registration: Registration,
     resumed: bool,
     fd: i32,
-    path: CryptoPath
+    path: CryptoPath,
 }
 
 fn transfer(
     tx: i32,
     rx: i32,
     in registration: Registration,
-    inout wire: Slice[u8]
+    inout wire: Slice[u8],
 ) eff [Ffi[WarpUdp], Fail[DatagramError], Fail[HdrErr], Fail[LinkError]] {
     if udp_send_to(tx, registration.address, in wire) != wire.len() {
         Fail::raise(LinkError::ShortWrite);
@@ -187,7 +241,7 @@ fn flight(
     in secret: Slice[u8],
     in peer_secret: Slice[u8],
     in message: Slice[u8],
-    inout clock: u64
+    inout clock: u64,
 ) -> ChunkSeq[u8] eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -221,7 +275,7 @@ fn flight(
             in scid,
             in "".as_bytes(),
             clock,
-            inout wire.as_slice_mut()
+            inout wire.as_slice_mut(),
         );
         if count == 0 {
             Fail::raise(LinkError::MissingFlight);
@@ -234,7 +288,7 @@ fn flight(
             in peer_secret,
             inout wire[0..count],
             in dcid,
-            clock
+            clock,
         );
         if complete(in rx.crypto.as_slice(), server, space == PktType::Initial, sender.resumed) {
             let mut complete = ChunkSeq::new[u8]();
@@ -249,7 +303,7 @@ struct Endpoint {
     registration: Registration,
     keys: OneRtt,
     io: PacketIo,
-    driver: Driver
+    driver: Driver,
 }
 
 fn attach_server(
@@ -258,7 +312,7 @@ fn attach_server(
     in local: Slice[u8],
     in source: Slice[u8],
     in remote: Slice[u8],
-    now: u64
+    now: u64,
 ) -> Endpoint eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -280,7 +334,7 @@ fn attach_server(
         ACK_DELAY_NS,
         ACK_EXPONENT,
         INITIAL_RTT_NS,
-        HISTORY
+        HISTORY,
     );
     if !packet_idle(inout io, in tls, in local, now) || !mux_handshake_done(inout io.path, in tls) {
         Fail::raise(LinkError::InvalidPacket);
@@ -294,7 +348,7 @@ pub linear struct Links {
     server: BoundSocket,
     left: Socket,
     right: Socket,
-    replay: bool
+    replay: bool,
 }
 
 pub fn links(
@@ -302,7 +356,7 @@ pub fn links(
     sink server: BoundSocket,
     sink left: Socket,
     sink right: Socket,
-    replay: bool
+    replay: bool,
 ) -> Links {
     Links { client, server, left, right, replay }
 }
@@ -320,7 +374,7 @@ fn send(
     inout pending: Pending,
     inout peer: Endpoint,
     now: u64,
-    inout wire: Slice[u8]
+    inout wire: Slice[u8],
 ) eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -349,7 +403,7 @@ fn send(
             in pair.server,
             inout pair.left,
             inout pair.right,
-            true
+            true,
         )
     } else {
         handoff(
@@ -362,7 +416,7 @@ fn send(
             in pair.client,
             inout pair.right,
             inout pair.left,
-            true
+            true,
         )
     };
     if pending.packet.len != 0 {
@@ -382,7 +436,7 @@ fn flush(
     inout c: ClientCore,
     inout b: Endpoint,
     inout s: ServerCore,
-    inout clock: u64
+    inout clock: u64,
 ) eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -408,7 +462,7 @@ fn flush(
             inout a.keys,
             inout a.driver,
             inout c,
-            clock
+            clock,
         )
             .len;
         if n > 0 {
@@ -420,7 +474,7 @@ fn flush(
             inout b.keys,
             inout b.driver,
             inout s,
-            clock
+            clock,
         )
             .len;
         if m > 0 {
@@ -449,7 +503,7 @@ fn stream_signals(
     inout b: Endpoint,
     inout s: ServerCore,
     inout clock: u64,
-    sid: u64
+    sid: u64,
 ) -> bool eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -524,7 +578,7 @@ fn stream_signals(
         inout a.driver,
         inout c.conn,
         id,
-        in STREAM_BYTES.as_bytes()
+        in STREAM_BYTES.as_bytes(),
     ) {
         Result::Err(SessionError::StreamReset(code)) =>
             code == h3_code_webtransport(STOP_CODE)
@@ -545,7 +599,7 @@ fn application(
     inout b: Endpoint,
     inout clock: u64,
     in body: Slice[u8],
-    in datagram: Slice[u8]
+    in datagram: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -577,7 +631,7 @@ fn application(
         inout b,
         inout clock,
         in body,
-        in datagram
+        in datagram,
     )
 }
 
@@ -590,7 +644,7 @@ fn exchange_messages(
     inout b: Endpoint,
     inout clock: u64,
     in body: Slice[u8],
-    in datagram: Slice[u8]
+    in datagram: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -619,7 +673,7 @@ fn exchange_messages(
         in "".as_bytes(),
         in headers,
         in body,
-        false
+        false,
     ) {
         Result::Ok(v) => v,
         Result::Err(_) => return false,
@@ -649,7 +703,7 @@ fn exchange_messages(
         in "webtransport".as_bytes(),
         in headers,
         in "".as_bytes(),
-        false
+        false,
     ) {
         Result::Ok(v) => v,
         Result::Err(_) => return false,
@@ -681,7 +735,7 @@ fn exchange_messages(
         inout c.conn,
         sid,
         in datagram,
-        clock
+        clock,
     ) {
         Result::Ok(n) => n,
         Result::Err(_) => return false,
@@ -698,7 +752,7 @@ fn exchange_messages(
             inout c.conn,
             sid,
             in datagram,
-            clock
+            clock,
         )
             != Result::Err(SessionError::NotReady)
             || pending.packet.len != count
@@ -761,7 +815,7 @@ fn confirm_after_loss(
     client_fd: i32,
     server_fd: i32,
     inout clock: u64,
-    inout wire: Slice[u8]
+    inout wire: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -784,7 +838,7 @@ fn confirm_after_loss(
         in client_id.as_bytes(),
         ACK_EXPONENT,
         clock,
-        inout wire
+        inout wire,
     );
     if n == 0 {
         return false;
@@ -803,7 +857,7 @@ fn confirm_after_loss(
         in client_id.as_bytes(),
         ACK_EXPONENT,
         clock,
-        inout wire
+        inout wire,
     );
     if retry == 0 {
         return false;
@@ -823,7 +877,7 @@ fn obtain_ticket(
     client_fd: i32,
     server_fd: i32,
     inout clock: u64,
-    inout wire: Slice[u8]
+    inout wire: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -845,7 +899,7 @@ fn obtain_ticket(
             in server,
             ISSUE_MS,
             LIFETIME_SECS,
-            true
+            true,
         ));
     for _attempt in 0..MAX_POLLS {
         clock = clock +% STEP_NS;
@@ -855,7 +909,7 @@ fn obtain_ticket(
             in client_id.as_bytes(),
             ACK_EXPONENT,
             clock,
-            inout wire
+            inout wire,
         );
         if length == 0 {
             break;
@@ -866,7 +920,7 @@ fn obtain_ticket(
             inout left.keys,
             inout left.driver,
             inout wire[0..length],
-            clock
+            clock,
         )
             != Result::Ok(())
         {
@@ -894,7 +948,7 @@ fn roundtrip(
     in key: Slice[u8],
     in root: Slice[u8],
     in body: Slice[u8],
-    in datagram: Slice[u8]
+    in datagram: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -928,22 +982,22 @@ fn roundtrip(
             client_address,
             server_address,
             in client_id.as_bytes(),
-            in "".as_bytes()
+            in "".as_bytes(),
         ),
         fd: client_fd,
         resumed,
-        path: crypto_path_new(MTU, INITIAL_RTT_NS, HISTORY, false)
+        path: crypto_path_new(MTU, INITIAL_RTT_NS, HISTORY, false),
     };
     let mut b = HandshakePeer {
         registration: register(
             server_address,
             client_address,
             in server_id.as_bytes(),
-            in original.as_bytes()
+            in original.as_bytes(),
         ),
         fd: server_fd,
         resumed,
-        path: crypto_path_new(MTU, INITIAL_RTT_NS, HISTORY, true)
+        path: crypto_path_new(MTU, INITIAL_RTT_NS, HISTORY, true),
     };
     let cparams = parameters(false, in client_id.as_bytes(), in original.as_bytes());
     let sparams = parameters(true, in server_id.as_bytes(), in original.as_bytes());
@@ -960,14 +1014,14 @@ fn roundtrip(
                 in cparams.as_slice(),
                 RESUME_MS,
                 false,
-                inout hello
+                inout hello,
             )
         },
         Option::None => quic_tls_client(
             in HOST.as_bytes(),
             in ALPN.as_bytes(),
             in cparams.as_slice(),
-            inout hello
+            inout hello,
         ),
     };
     let ch = flight(
@@ -979,7 +1033,7 @@ fn roundtrip(
         in secrets.client.as_slice(),
         in peer.client.as_slice(),
         in hello.as_slice(),
-        inout clock
+        inout clock,
     );
     let mut chain = server_chain_new();
     if !server_chain_add(inout chain, in certificate) {
@@ -999,7 +1053,7 @@ fn roundtrip(
                 RESUME_MS,
                 false,
                 inout initial,
-                inout rest
+                inout rest,
             )
         },
         Option::None => quic_tls_server_with_chain(
@@ -1012,7 +1066,7 @@ fn roundtrip(
             ServerSignature::EcdsaP256,
             in key,
             inout initial,
-            inout rest
+            inout rest,
         ),
     };
     let sh = flight(
@@ -1024,7 +1078,7 @@ fn roundtrip(
         in peer.server.as_slice(),
         in secrets.server.as_slice(),
         in initial.as_slice(),
-        inout clock
+        inout clock,
     );
     quic_tls_server_hello(inout client, in sh.as_slice());
     let sf = flight(
@@ -1036,7 +1090,7 @@ fn roundtrip(
         in server.hs.server.as_slice(),
         in client.hs.server.as_slice(),
         in rest.as_slice(),
-        inout clock
+        inout clock,
     );
     let finished = quic_tls_verified_server_flight(
         inout client,
@@ -1046,7 +1100,7 @@ fn roundtrip(
         in server_id.as_bytes(),
         in original.as_bytes(),
         false,
-        in "".as_bytes()
+        in "".as_bytes(),
     );
     let cf = flight(
         inout a,
@@ -1057,7 +1111,7 @@ fn roundtrip(
         in client.hs.client.as_slice(),
         in server.hs.client.as_slice(),
         in finished.as_slice(),
-        inout clock
+        inout clock,
     );
     quic_tls_client_finished(inout server, in cf.as_slice());
     let mut right = attach_server(
@@ -1066,7 +1120,7 @@ fn roundtrip(
         in sparams.as_slice(),
         in server_id.as_bytes(),
         in client_id.as_bytes(),
-        clock
+        clock,
     );
     let mut io = packet_io_pending(
         in client,
@@ -1076,7 +1130,7 @@ fn roundtrip(
         ACK_DELAY_NS,
         ACK_EXPONENT,
         INITIAL_RTT_NS,
-        HISTORY
+        HISTORY,
     );
     let mut keys = quic_tls_one_rtt(inout client, 1, RETIRE_NS);
     if !packet_idle(inout io, in client, in cparams.as_slice(), clock) {
@@ -1093,7 +1147,7 @@ fn roundtrip(
         client_fd,
         server_fd,
         inout clock,
-        inout wire.as_slice_mut()
+        inout wire.as_slice_mut(),
     ) {
         return false;
     }
@@ -1109,7 +1163,7 @@ fn roundtrip(
         inout right,
         inout clock,
         in body,
-        in datagram
+        in datagram,
     );
     if !resumed
         && ok
@@ -1123,7 +1177,7 @@ fn roundtrip(
             client_fd,
             server_fd,
             inout clock,
-            inout wire.as_slice_mut()
+            inout wire.as_slice_mut(),
         )
     {
         return false;
@@ -1149,7 +1203,7 @@ pub fn live(
     in key: Slice[u8],
     in root: Slice[u8],
     in body: Slice[u8],
-    in datagram: Slice[u8]
+    in datagram: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
@@ -1194,7 +1248,7 @@ pub fn live(
             in key,
             in root,
             in body,
-            in datagram
+            in datagram,
         )
             || !roundtrip(
                 inout pair,
@@ -1210,7 +1264,7 @@ pub fn live(
                 in key,
                 in root,
                 in body,
-                in datagram
+                in datagram,
             )
         {
             return false;

@@ -14,7 +14,7 @@ component, so no host component is composed in.
    @vesper/port-builder into a component.
 4. Wasmtime precompiles the port builder for the per-port actions.
 
-The native port tool copies the declared package inputs inside each action's
+The Stage 2 driver (//:stage2_driver) copies the declared package inputs inside each action's
 sandbox for the WASI preopen. Wasmtime cannot follow Bazel's per-file sandbox
 symlinks out of that preopen. The harness and vesper_port.bzl run the result
 (`--config=stage2-ports`).
@@ -76,7 +76,7 @@ STAGE2_WIDE_PROGRAM_MEMORY_MB = 12288
 # The wasmtime run is single-threaded.
 STAGE2_RUN_CPUS = 1
 
-# The port tool judges every build as a Vesper-backend (SH7) build: it needs
+# The driver judges every build as a Vesper-backend (SH7) build: it needs
 # an inspectable builder and has no per-function fallback (#6826).
 STAGE2_ENV = {"VESPER_STAGE2_BACKEND": "sh7"}
 
@@ -120,7 +120,7 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
     if heap_pages:
         args.add(str(heap_pages))
     if threads:
-        # The port tool reads it after the heap pages, which it leaves out of
+        # The driver reads it after the heap pages, which it leaves out of
         # a build with the default heap.
         args.add("--threads=%d" % threads)
     ctx.actions.run(
@@ -184,7 +184,7 @@ stage2_bootstrap = rule(
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "seed": attr.label(allow_single_file = [".wasm"], mandatory = True),
         "_port_tool": attr.label(
-            default = "//crates/vesper-port-harness:bin/vesper-port-build",
+            default = "//:stage2_driver",
             executable = True,
             cfg = "exec",
         ),
@@ -301,7 +301,7 @@ stage2_port_builder = rule(
             cfg = "exec",
         ),
         "_port_tool": attr.label(
-            default = "//crates/vesper-port-harness:bin/vesper-port-build",
+            default = "//:stage2_driver",
             executable = True,
             cfg = "exec",
         ),

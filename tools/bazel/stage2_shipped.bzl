@@ -3,7 +3,8 @@
 Builds packages/vesper-cli into a native executable the way `vesper build`
 does, with no Rust compiler in the loop:
 
-1. `vesper-port-build --stage2-exe` copies the package's declared sources
+1. `vesper-stage2-driver --stage2-exe` (packages/vesper-stage2-driver, built by
+   the pinned bootstrap vesper, //:stage2_driver) copies the package's declared sources
    (all of them, including package C sources, headers and objects) into
    the action's sandbox as regular files, for the WASI preopen.
 2. The Stage 2 exe builder (//:exe_builder, @vesper/exe-builder) writes the
@@ -81,7 +82,7 @@ stage2_shipped = rule(
             doc = "//:exe_builder, the executable builder component.",
         ),
         "_port_tool": attr.label(
-            default = "//crates/vesper-port-harness:bin/vesper-port-build",
+            default = "//:stage2_driver",
             executable = True,
             cfg = "exec",
         ),

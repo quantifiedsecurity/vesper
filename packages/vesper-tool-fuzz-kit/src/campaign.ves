@@ -8,20 +8,43 @@
 // catches a panic as a failure of kind `panic`. Here a compiler call that
 // panicked or whose transport broke sets that failure itself.
 use self::carrier::{Value, draw_args, push_call_args, push_debug_args, report_literals};
+use @vesper-std/hash::blake3::{blake3, digest_byte};
+use @vesper/crucible::{
+    FuzzStats,
+    Fuzzer,
+    Observed,
+    Outcome as ShrinkOutcome,
+    Shrinker,
+    Stats,
+    Verdict,
+    fuzzer_candidate,
+    fuzzer_corpus_entry,
+    fuzzer_corpus_len,
+    fuzzer_keep,
+    fuzzer_new,
+    fuzzer_next,
+    fuzzer_observe,
+    fuzzer_seed,
+    fuzzer_stats,
+    shrinker_best,
+    shrinker_candidate,
+    shrinker_new,
+    shrinker_next,
+    shrinker_record,
+    shrinker_stats,
+};
+use @vesper/tool-kit::{byte_at, push_decimal};
 use self::compiler::Compiler;
 use self::service::{Call, CallStatus, CoverageRun, Outcome, coverage_run, eval, feed, native};
 use self::source::{
-    DEFAULT_MAX_DRAWS, MAX_TAPE_LEN, Source, probe_edge, probe_features, source_random,
-    source_strict
+    DEFAULT_MAX_DRAWS,
+    MAX_TAPE_LEN,
+    Source,
+    probe_edge,
+    probe_features,
+    source_random,
+    source_strict,
 };
-use @vesper/crucible::{
-    Fuzzer, FuzzStats, Observed, Outcome as ShrinkOutcome, Shrinker, Stats, Verdict,
-    fuzzer_candidate, fuzzer_corpus_entry, fuzzer_corpus_len, fuzzer_keep, fuzzer_new, fuzzer_next,
-    fuzzer_observe, fuzzer_seed, fuzzer_stats, shrinker_best, shrinker_candidate, shrinker_new,
-    shrinker_next, shrinker_record, shrinker_stats
-};
-use @vesper/tool-kit::{byte_at, push_decimal};
-use @vesper-std/hash::blake3::{blake3, digest_byte};
 
 // What the campaign configures besides the plan (`FuzzConfig::default()`).
 const INITIAL_RANDOM: u64 = 64;
@@ -48,13 +71,13 @@ const BYTE_BITS: u64 = 8;
 
 pub enum Mode: _ {
     Fuzz,
-    Refute
+    Refute,
 }
 
 // Why a run was discarded.
 pub enum Invalid: _ {
     Overrun,
-    Rejected
+    Rejected,
 }
 
 // Everything a run needs besides the source: what the campaign targets.
@@ -324,7 +347,7 @@ fn native_coverage_run(
     in args: Slice[Value],
     inout src.{probe}: Source,
     shadow: bool,
-    inout fate: Fate
+    inout fate: Fate,
 ) -> NativeRun eff [Ffi[StdFs], Ffi[StdProcess]] {
     let run = coverage_run(inout c, id, in args, shadow);
     if run.status == 2 {
@@ -437,7 +460,7 @@ fn fuzz_property(
     inout c: Compiler,
     in plan: Plan,
     inout src: Source,
-    inout fate: Fate
+    inout fate: Fate,
 ) eff [Ffi[StdFs], Ffi[StdProcess]] {
     let drawn = draw_args(inout src, in plan.carriers.as_slice());
     let args = match drawn {
@@ -455,7 +478,7 @@ fn fuzz_property(
             in args.as_slice(),
             inout src,
             false,
-            inout fate
+            inout fate,
         );
         if ours.code != 0 {
             return;
@@ -479,7 +502,7 @@ fn fuzz_property(
             in args.as_slice(),
             inout src,
             true,
-            inout fate
+            inout fate,
         );
         if theirs.code != 0 {
             return;
@@ -516,7 +539,7 @@ fn fuzz_property(
         inout src.probe,
         in plan.carriers.as_slice(),
         in args.as_slice(),
-        in plan.constants.as_slice()
+        in plan.constants.as_slice(),
     );
     if outcome.status == CallStatus::Failed && is_fuel(in outcome.text.as_slice()) {
         set_invalid(inout fate, Invalid::Rejected);
@@ -554,7 +577,7 @@ fn fuzz_property(
             inout c,
             in plan.name.as_slice(),
             in plan.tail.as_slice(),
-            in args.as_slice()
+            in args.as_slice(),
         );
         if jit.call.status == CallStatus::Panicked {
             set_panic(inout fate, in jit.call.text.as_slice());
@@ -584,7 +607,7 @@ fn refute_property(
     inout src: Source,
     inout fate: Fate,
     inout args_out: ChunkSeq[Value],
-    inout holds: bool
+    inout holds: bool,
 ) eff [Ffi[StdFs], Ffi[StdProcess]] {
     let drawn = draw_args(inout src, in plan.carriers.as_slice());
     let args = match drawn {
@@ -640,7 +663,7 @@ fn refute_property(
             inout src.probe,
             in plan.carriers.as_slice(),
             in args.as_slice(),
-            in plan.constants.as_slice()
+            in plan.constants.as_slice(),
         );
         if outcome.status == CallStatus::Returned && outcome.has_bool {
             holds = outcome.boolean;
@@ -671,7 +694,7 @@ fn contract_native(
     in args: Slice[Value],
     inout src.{probe}: Source,
     inout fate.{detail, kind, verdict}: Fate,
-    inout holds: bool
+    inout holds: bool,
 ) eff [Ffi[StdFs], Ffi[StdProcess]] {
     let run = coverage_run(inout c, plan.coverage, in args, false);
     if run.status != 0 {
@@ -731,7 +754,7 @@ pub fn execute(
     inout c: Compiler,
     in plan: Plan,
     sink src: Source,
-    inout args_out: ChunkSeq[Value]
+    inout args_out: ChunkSeq[Value],
 ) -> Run eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut src = src;
     let mut fate = fate_new();
@@ -795,7 +818,7 @@ pub struct Report {
 
 fn keep(
     inout f.{c_cmp_off, c_cmps, c_max, c_off, c_solved, c_tag, c_vals}: Fuzzer,
-    in src: Source
+    in src: Source,
 ) {
     // Comparison words for `fuzzer_keep` come from the probe's records.
     fuzzer_keep(
@@ -803,7 +826,7 @@ fn keep(
         in src.realized.as_slice(),
         in src.tags.as_slice(),
         in src.maxes.as_slice(),
-        in src.probe.records.as_slice()
+        in src.probe.records.as_slice(),
     );
 }
 
@@ -811,14 +834,14 @@ fn keep(
 pub fn campaign(
     inout c: Compiler,
     in plan: Plan,
-    inout args_out: ChunkSeq[Value]
+    inout args_out: ChunkSeq[Value],
 ) -> Report eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut machine = fuzzer_new(
         plan.seed,
         plan.execs,
         plan.random,
         INITIAL_RANDOM,
-        MAX_SOLVER_CANDIDATES
+        MAX_SOLVER_CANDIDATES,
     );
     let mut report = Report {
         execs: 0,
@@ -838,7 +861,7 @@ pub fn campaign(
         let src = source_random(
             sink fuzzer_candidate(in machine),
             fuzzer_seed(in machine),
-            DEFAULT_MAX_DRAWS
+            DEFAULT_MAX_DRAWS,
         );
         let run = execute(inout c, in plan, sink src, inout args_out);
         let mut features: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -873,7 +896,7 @@ pub fn replay(
     inout c: Compiler,
     in plan: Plan,
     in tape: Slice[u64],
-    inout args_out: ChunkSeq[Value]
+    inout args_out: ChunkSeq[Value],
 ) -> Fate eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
     values.extend(in tape);
@@ -960,7 +983,7 @@ pub fn shrink(
     inout c: Compiler,
     in plan: Plan,
     in tape: Slice[u64],
-    inout args_out: ChunkSeq[Value]
+    inout args_out: ChunkSeq[Value],
 ) -> Shrunk eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut first_tape: ChunkSeq[u64] = ChunkSeq::new[u64]();
     first_tape.extend(in tape);
@@ -968,7 +991,7 @@ pub fn shrink(
         inout c,
         in plan,
         sink source_strict(sink first_tape, DEFAULT_MAX_DRAWS),
-        inout args_out
+        inout args_out,
     );
     if first.fate.verdict != Verdict::Fail {
         let mut verdict: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -994,7 +1017,7 @@ pub fn shrink(
             inout c,
             in plan,
             sink source_strict(sink candidate, DEFAULT_MAX_DRAWS),
-            inout args_out
+            inout args_out,
         );
         let same_kind = run.fate.verdict == Verdict::Fail
             && same_text(in run.fate.kind.as_slice(), in kind.as_slice());
@@ -1026,7 +1049,7 @@ pub fn shrink(
 pub fn nondeterministic(
     in failure_kind: Slice[u8],
     in failure_detail: Slice[u8],
-    in verdict: Slice[u8]
+    in verdict: Slice[u8],
 ) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in failure_kind);

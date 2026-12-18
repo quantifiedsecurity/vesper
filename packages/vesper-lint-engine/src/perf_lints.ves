@@ -1,33 +1,96 @@
 // Checked findings and source repairs for the §19.7 performance rules.
 use @vesper/ast::{
-    Ast, AdtNode, ArgNode, ExprNode, FnNode, StmtNode, expr_at, list_at, list_len, lit_at, none,
-    pat_at, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_UNARY, LIT_INT,
-    LIT_BOOL, ItemNode, ImplNode, ParamNode, EffectsNode, type_at, TYPE_NAMED, TYPE_FUNCTION,
-    PAT_CONSTRUCTOR, GenericNode
+    Ast,
+    AdtNode,
+    ArgNode,
+    ExprNode,
+    FnNode,
+    StmtNode,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_UNARY,
+    LIT_INT,
+    LIT_BOOL,
+    ItemNode,
+    ImplNode,
+    ParamNode,
+    EffectsNode,
+    type_at,
+    TYPE_NAMED,
+    TYPE_FUNCTION,
+    PAT_CONSTRUCTOR,
+    GenericNode,
 };
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::lower::lower_surface_source_limits;
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
-use self::substructural_lints::{copy_product_bytes};
 use @vesper/check-data::util::{push_decimal, same_bytes};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
-use @vesper/front::{Tokens};
-use @vesper/front::lex::{token_end, max_source_bytes, max_tokens};
-use @vesper/ast::lower::{lower_surface_source_limits};
-use self::generated::{GeneratedRange};
+use @vesper/front::Tokens;
 use @vesper/front::kinds::{
-    k_comma, k_eq, k_semi, k_l_brace, k_r_brace, k_block_comment, k_colon, k_comment, k_let,
-    k_lower, k_upper, k_whitespace, k_l_paren, k_r_paren
+    k_block_comment,
+    k_colon,
+    k_comma,
+    k_comment,
+    k_eq,
+    k_l_brace,
+    k_l_paren,
+    k_let,
+    k_lower,
+    k_r_brace,
+    k_r_paren,
+    k_semi,
+    k_upper,
+    k_whitespace,
 };
-use @vesper/place-ir-lower::lower::{L};
+use @vesper/front::lex::{max_source_bytes, max_tokens, token_end};
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, PoolKind, Tag};
-use @vesper-std/arena::{idx_from_raw};
+use @vesper/place-ir-lower::lower::L;
+use self::generated::GeneratedRange;
 use self::idioms::{
-    BIND_KIND, BIND_SLOT, SEQ_ARG_COUNT, RECEIVER_PASS, RECEIVER_VALUE, RECEIVER_ROOT,
-    RECEIVER_PATH, READ_PASS, STMT_LET, BUILTIN_NEW, BUILTIN_PUSH, KEPT_MODULES, KEPT_OPERATORS,
-    CompilerIdioms, compiler_idiom_storage, compiler_idiom_index, retain_compiler_idioms,
-    append_compiler_idioms, IdiomFinding, expression_walk, push_children, LENGTH_ZERO,
-    VECTOR_REDUCE, INVARIANT_SCAN, FIND_ANY, ABS_DIFF, POWER_OF_TWO, DIV_CEIL, math_idiom,
-    natural_bound
+    ABS_DIFF,
+    BIND_KIND,
+    BIND_SLOT,
+    BUILTIN_NEW,
+    BUILTIN_PUSH,
+    CompilerIdioms,
+    DIV_CEIL,
+    FIND_ANY,
+    INVARIANT_SCAN,
+    IdiomFinding,
+    KEPT_MODULES,
+    KEPT_OPERATORS,
+    LENGTH_ZERO,
+    POWER_OF_TWO,
+    READ_PASS,
+    RECEIVER_PASS,
+    RECEIVER_PATH,
+    RECEIVER_ROOT,
+    RECEIVER_VALUE,
+    SEQ_ARG_COUNT,
+    STMT_LET,
+    VECTOR_REDUCE,
+    append_compiler_idioms,
+    compiler_idiom_index,
+    compiler_idiom_storage,
+    expression_walk,
+    math_idiom,
+    natural_bound,
+    push_children,
+    retain_compiler_idioms,
 };
+use self::substructural_lints::copy_product_bytes;
 
 pub use self::idioms::{UNRESERVED_PUSH};
 pub const INTERMEDIATE_COLLECT: u64 = 612;
@@ -74,7 +137,7 @@ const BUILTIN_LEN: Str = "Len";
 struct PerfRepair {
     start: u64,
     end: u64,
-    bytes: ChunkSeq[u8]
+    bytes: ChunkSeq[u8],
 }
 
 copy struct PerfRepairSpan {
@@ -82,27 +145,27 @@ copy struct PerfRepairSpan {
     start: u64,
     end: u64,
     offset: u64,
-    length: u64
+    length: u64,
 }
 
 pub struct PerfRepairs {
     spans: ChunkSeq[PerfRepairSpan],
     bytes: ChunkSeq[u8],
-    view_arguments: ChunkSeq[ViewArgument]
+    view_arguments: ChunkSeq[ViewArgument],
 }
 
 pub copy struct ViewArgument {
     parameter: u64,
     text: bool,
     start: u64,
-    end: u64
+    end: u64,
 }
 
 pub fn perf_repairs_new() -> PerfRepairs {
     PerfRepairs {
         spans: ChunkSeq::new[PerfRepairSpan](),
         bytes: ChunkSeq::new[u8](),
-        view_arguments: ChunkSeq::new[ViewArgument]()
+        view_arguments: ChunkSeq::new[ViewArgument](),
     }
 }
 
@@ -126,7 +189,7 @@ fn store_repair(inout repairs.{bytes, spans}: PerfRepairs, in repair: PerfRepair
         start: repair.start,
         end: repair.end,
         offset: repairs.bytes.len(),
-        length: repair.bytes.len()
+        length: repair.bytes.len(),
     });
     repairs.bytes.extend(in repair.bytes.as_slice());
 }
@@ -222,7 +285,7 @@ struct BodyFacts {
     defs: ChunkSeq[u64],
     // Number of IR uses of each SSA value, including terminators.
     uses: ChunkSeq[u64],
-    lifted: bool
+    lifted: bool,
 }
 
 fn count_use(inout uses: ChunkSeq[u64], value: u64) {
@@ -237,7 +300,7 @@ fn body_facts(in world: LintWorld, row: FnRow) -> BodyFacts {
         insts: ChunkSeq::new[InstRow](),
         defs: ChunkSeq::new[u64](),
         uses: ChunkSeq::new[u64](),
-        lifted: false
+        lifted: false,
     };
     for b in 0..row.bc {
         let block = world.l.program.block(row.b0 +% b);
@@ -289,7 +352,7 @@ fn checked_receiver(
     row: InstRow,
     root: u64,
     pass: u8,
-    ty: u32
+    ty: u32,
 ) -> bool {
     if !whole_receiver(in world, row, root, pass) {
         return false;
@@ -308,7 +371,7 @@ fn checked_receiver(
 fn statement(in ast: Ast, block: ExprNode, i: u64) -> StmtNode {
     ast.stmts.get_or(
         idx_from_raw[StmtNode](list_at(in ast, block.a, i)),
-        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false },
     )
 }
 
@@ -491,7 +554,7 @@ fn nested_body_mentions(
     root: u32,
     in tokens: Tokens,
     in bytes: Slice[u8],
-    in name: Slice[u8]
+    in name: Slice[u8],
 ) -> bool {
     let mut walk = expression_walk(in ast, true);
     walk.start(root);
@@ -573,7 +636,7 @@ fn direct_view_arguments(
     f: FnNode,
     parameter: u64,
     start: u64,
-    text: bool
+    text: bool,
 ) -> Option[ChunkSeq[ViewArgument]] {
     let name = lint_name_bytes(in ast, f.name);
     let mut calls = ChunkSeq::new[ViewArgument]();
@@ -640,7 +703,7 @@ pub fn perf_replacement(
     in tokens: Tokens,
     in bytes: Slice[u8],
     item: IdiomFinding,
-    in repairs: PerfRepairs
+    in repairs: PerfRepairs,
 ) -> Option[ChunkSeq[u8]] {
     if item.code == UNRESERVED_PUSH
         || item.code == PREFER_OPERATORS
@@ -722,7 +785,7 @@ fn repeated_capacity(
     in body: BodyFacts,
     rep: ExprNode,
     root: u64,
-    ty: u32
+    ty: u32,
 ) -> Option[u64] {
     let iterations = static_count(in ast, expr_at(in ast, rep.b))?;
     let block = expr_at(in ast, rep.c);
@@ -761,7 +824,7 @@ fn capacity_repair(
     in tokens: Tokens,
     in bytes: Slice[u8],
     init: ExprNode,
-    capacity: u64
+    capacity: u64,
 ) -> Option[PerfRepair] {
     let start = widen_u64(init.start);
     let end = widen_u64(init.end);
@@ -943,7 +1006,7 @@ fn fuse_wrapping_fold(
     block: ExprNode,
     k: u64,
     root: u64,
-    ty: u32
+    ty: u32,
 ) -> Option[PerfRepair] {
     if (k +% COLLECT_AND_FOLD_STATEMENTS) > list_len(in ast, block.a) {
         return Option::None;
@@ -1076,7 +1139,7 @@ fn fuse_wrapping_fold(
         in bytes,
         in builder_name.as_slice(),
         start,
-        widen_u64(block.end)
+        widen_u64(block.end),
     );
     if !(start < widen_u64(producer.start)
         && producer.start < push.start
@@ -1190,7 +1253,7 @@ fn fuse_single_use(
     root: u64,
     ty: u32,
     push: ExprNode,
-    sig_index: u64
+    sig_index: u64,
 ) -> Option[PerfRepair] {
     let next = k +% 1;
     if next > list_len(in ast, block.a) || body.lifted || widen_u64(block.end) > bytes.len() {
@@ -1291,14 +1354,14 @@ fn fuse_single_use(
             sig_index,
             start,
             source,
-            true
+            true,
         )
             || read_count(
                 in tokens,
                 in bytes,
                 in source_name.as_slice(),
                 widen_u64(producer.end),
-                end
+                end,
             )
                 != 0
         {
@@ -1349,7 +1412,7 @@ fn count_without_collecting(
     k: u64,
     push: ExprNode,
     tail: ExprNode,
-    empty: bool
+    empty: bool,
 ) -> Option[PerfRepair] {
     let builder = pat_at(in ast, statement(in ast, block, k -% 1).pat);
     let producer = expr_at(in ast, statement(in ast, block, k).value);
@@ -1402,7 +1465,7 @@ fn scan_block(
     sig_index: u64,
     fi: u64,
     inout found: ChunkSeq[IdiomFinding],
-    inout repairs.{bytes, spans}: PerfRepairs
+    inout repairs.{bytes, spans}: PerfRepairs,
 ) {
     if block.kind != EX_BLOCK {
         return;
@@ -1448,7 +1511,7 @@ fn scan_block(
                     fi,
                     widen_u64(init.start),
                     widen_u64(init.end),
-                    0
+                    0,
                 ));
                 if let Option::Some(repair) = capacity_repair(in tokens, in bytes, init, n) {
                     push_repair(inout repairs, in repair);
@@ -1500,7 +1563,7 @@ fn scan_block(
             block,
             k -% 1,
             root,
-            ty
+            ty,
         ) {
             found.push(finding(INTERMEDIATE_COLLECT, fi, repair.start, repair.end, FUSED_COLLECT));
             push_repair(inout repairs, in repair);
@@ -1517,14 +1580,14 @@ fn scan_block(
             root,
             ty,
             push,
-            sig_index
+            sig_index,
         ) {
             found.push(finding(
                 INTERMEDIATE_COLLECT,
                 fi,
                 repair.start,
                 repair.end,
-                SINGLE_USE_COLLECT
+                SINGLE_USE_COLLECT,
             ));
             push_repair(inout repairs, in repair);
             continue;
@@ -1547,7 +1610,7 @@ fn scan_block(
                 sig_index,
                 widen_u64(init.start),
                 iter,
-                true
+                true,
             );
         if !body.lifted
             && lengths == 1
@@ -1569,7 +1632,7 @@ fn scan_block(
                     if direct.kind == EX_CALL {
                         if let Option::Some(start) = let_start(
                             in tokens,
-                            widen_u64(builder.start)
+                            widen_u64(builder.start),
                         ) {
                             if start < widen_u64(init.start)
                                 && end <= bytes.len()
@@ -1607,7 +1670,7 @@ fn scan_block(
                                     fi,
                                     start,
                                     end,
-                                    CONSTANT_COLLECT_LENGTH
+                                    CONSTANT_COLLECT_LENGTH,
                                 ));
                                 continue;
                             }
@@ -1621,14 +1684,14 @@ fn scan_block(
                         k,
                         push,
                         tail,
-                        emptiness
+                        emptiness,
                     ) {
                         found.push(finding(
                             INTERMEDIATE_COLLECT,
                             fi,
                             repair.start,
                             repair.end,
-                            COUNT_COLLECT
+                            COUNT_COLLECT,
                         ));
                         push_repair(inout repairs, in repair);
                         continue;
@@ -1638,7 +1701,7 @@ fn scan_block(
                         fi,
                         widen_u64(init.start),
                         widen_u64(tail.end),
-                        0
+                        0,
                     ));
                     continue;
                 }
@@ -1737,7 +1800,7 @@ fn extremum_repair(
     in tokens: Tokens,
     in bytes: Slice[u8],
     root: ExprNode,
-    inout work: ChunkSeq[ExprNode]
+    inout work: ChunkSeq[ExprNode],
 ) -> Option[PerfRepair] {
     let start = widen_u64(root.start);
     let end = widen_u64(root.end);
@@ -1878,7 +1941,7 @@ fn lane_repair(
     in tokens: Tokens,
     in bytes: Slice[u8],
     root: InstRow,
-    inout work: ChunkSeq[u64]
+    inout work: ChunkSeq[u64],
 ) -> Option[PerfRepair] {
     if root.op != Op::Binary
         || root.s0 >= root.s1
@@ -2012,7 +2075,7 @@ fn scan_input(
     sig_index: u64,
     start: u64,
     e: ExprNode,
-    receiver: bool
+    receiver: bool,
 ) -> bool {
     if !receiver && e.kind == EX_LITERAL {
         return lit_at(in ast, e.a).kind == LIT_INT;
@@ -2058,7 +2121,7 @@ fn scan_input(
 
 copy struct ScanSite {
     expr: u32,
-    ty: u32
+    ty: u32,
 }
 
 // Hoist only known, total sequence primitives on immutable formal parameters.
@@ -2073,7 +2136,7 @@ fn invariant_scan(
     in bytes: Slice[u8],
     sig_index: u64,
     loop_expr: ExprNode,
-    inout pending: ChunkSeq[u32]
+    inout pending: ChunkSeq[u32],
 ) -> Option[PerfRepair] {
     let start = widen_u64(loop_expr.start);
     let end = widen_u64(loop_expr.end);
@@ -2145,7 +2208,7 @@ fn invariant_scan(
                 sig_index,
                 start,
                 expr_at(in ast, method.a),
-                true
+                true,
             )
         {
             continue;
@@ -2162,7 +2225,7 @@ fn invariant_scan(
                 sig_index,
                 start,
                 expr_at(in ast, arg.expr),
-                false
+                false,
             ) {
                 valid = false;
                 break;
@@ -2330,7 +2393,7 @@ fn power_intrinsic(
     in world: LintWorld,
     in tokens: Tokens,
     in bytes: Slice[u8],
-    e: ExprNode
+    e: ExprNode,
 ) -> Option[PerfRepair] {
     let (value, _) = math_operands(in ast, e, POWER_OF_TWO);
     let x = expr_at(in ast, value);
@@ -2391,7 +2454,7 @@ fn arithmetic_helper(
     in tokens: Tokens,
     in bytes: Slice[u8],
     e: ExprNode,
-    kind: u8
+    kind: u8,
 ) -> Option[PerfRepair] {
     let name = if kind == POWER_OF_TWO {
         "is_power_of_two"
@@ -2648,7 +2711,7 @@ fn boolean_search(
     in tokens: Tokens,
     in bytes: Slice[u8],
     sig_index: u64,
-    e: ExprNode
+    e: ExprNode,
 ) -> Option[PerfRepair] {
     let call = search_test(in ast, e)?;
     let method = expr_at(in ast, call.a);
@@ -2807,7 +2870,7 @@ fn scan_blocks(
     fi: u64,
     inout work.{extrema, loops, source_functions}: RepairWork,
     inout found: ChunkSeq[IdiomFinding],
-    inout repairs.{bytes, spans}: PerfRepairs
+    inout repairs.{bytes, spans}: PerfRepairs,
 ) {
     let mut walk = expression_walk(in ast, true);
     walk.start(root_expr);
@@ -2821,7 +2884,7 @@ fn scan_blocks(
                 in tokens,
                 in bytes,
                 sig_index,
-                e
+                e,
             ) {
                 found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, FIND_ANY));
                 push_repair(inout repairs, in repair);
@@ -2835,7 +2898,7 @@ fn scan_blocks(
                     in tokens,
                     in bytes,
                     e,
-                    inout work.extrema
+                    inout work.extrema,
                 ) {
                     found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, VECTOR_REDUCE));
                     push_repair(inout repairs, in repair);
@@ -2849,7 +2912,7 @@ fn scan_blocks(
                     in tokens,
                     in bytes,
                     e,
-                    math
+                    math,
                 ) {
                     push_repair(inout repairs, in repair);
                 }
@@ -2879,7 +2942,7 @@ fn scan_blocks(
                     in bytes,
                     sig_index,
                     loop_expr,
-                    inout work.loops
+                    inout work.loops,
                 ) {
                     found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, INVARIANT_SCAN));
                     push_repair(inout repairs, in repair);
@@ -2895,7 +2958,7 @@ fn scan_blocks(
                 sig_index,
                 fi,
                 inout found,
-                inout repairs
+                inout repairs,
             );
         }
     }
@@ -2931,13 +2994,13 @@ pub copy struct OperatorSite {
     start: u64,
     end: u64,
     variant: u8,
-    next: u64
+    next: u64,
 }
 
 pub struct OperatorIndex {
     heads: ChunkSeq[u64],
     sites: ChunkSeq[OperatorSite],
-    idioms: CompilerIdioms
+    idioms: CompilerIdioms,
 }
 
 // Allocate before entering the compiler arena. These capacities bound
@@ -2946,7 +3009,7 @@ pub fn operator_storage() -> OperatorIndex {
     OperatorIndex {
         heads: ChunkSeq::with_capacity[u64](KEPT_MODULES),
         sites: ChunkSeq::with_capacity[OperatorSite](KEPT_OPERATORS),
-        idioms: compiler_idiom_storage()
+        idioms: compiler_idiom_storage(),
     }
 }
 
@@ -3050,7 +3113,7 @@ pub fn compiler_operators(
     in bytes: Slice[u8],
     in index: OperatorIndex,
     module: u64,
-    inout found: ChunkSeq[IdiomFinding]
+    inout found: ChunkSeq[IdiomFinding],
 ) {
     append_compiler_idioms(in ast, bytes.len(), in index.idioms, module, inout found);
     let ends = operator_sites(in index, module, bytes.len());
@@ -3124,7 +3187,7 @@ copy struct OperatorCut {
     end: u64,
     close: u64,
     variant: u8,
-    open: u64
+    open: u64,
 }
 
 struct OperatorCuts {
@@ -3201,7 +3264,7 @@ copy struct OperatorLayout {
     hi: u64,
     rhs: u64,
     stop: u64,
-    simple: bool
+    simple: bool,
 }
 
 fn operator_layout(
@@ -3210,7 +3273,7 @@ fn operator_layout(
     call: ExprNode,
     name_end: u64,
     left: ExprNode,
-    right: ExprNode
+    right: ExprNode,
 ) -> Option[OperatorLayout] {
     let start = widen_u64(call.start);
     let end = widen_u64(call.end);
@@ -3262,7 +3325,7 @@ fn operator_layout(
         hi,
         rhs,
         stop,
-        simple: ungrouped_operator(before, after)
+        simple: ungrouped_operator(before, after),
     })
 }
 
@@ -3273,7 +3336,7 @@ fn plan_operator(
     in allowed: Slice[u8],
     call: ExprNode,
     variant: u8,
-    inout cuts: OperatorCuts
+    inout cuts: OperatorCuts,
 ) -> bool {
     let callee = expr_at(in ast, call.a);
     let start = widen_u64(call.start);
@@ -3310,7 +3373,7 @@ fn plan_operator(
         call,
         name_end,
         left,
-        right
+        right,
     ) {
         Option::Some(layout) => layout,
         Option::None => return false,
@@ -3329,7 +3392,7 @@ fn plan_operator(
     op_cut(
         inout cuts,
         layout.first,
-        OperatorCut { start, end: layout.lo, close: 0, variant: 0, open: outer +% lhs_group }
+        OperatorCut { start, end: layout.lo, close: 0, variant: 0, open: outer +% lhs_group },
     );
     op_cut(
         inout cuts,
@@ -3339,13 +3402,13 @@ fn plan_operator(
             end: layout.rhs,
             close: lhs_group,
             variant,
-            open: rhs_group
-        }
+            open: rhs_group,
+        },
     );
     op_cut(
         inout cuts,
         layout.close,
-        OperatorCut { start: layout.stop, end, close: rhs_group +% outer, variant: 0, open: 0 }
+        OperatorCut { start: layout.stop, end, close: rhs_group +% outer, variant: 0, open: 0 },
     );
     true
 }
@@ -3359,7 +3422,7 @@ pub fn compiler_operator_repair(
     in operators: Slice[OperatorIndex],
     module: u64,
     inout edits: u64,
-    inout applied: ChunkSeq[GeneratedRange]
+    inout applied: ChunkSeq[GeneratedRange],
 ) -> Option[ChunkSeq[u8]] {
     edits = 0;
     applied.clear();
@@ -3386,7 +3449,7 @@ pub fn compiler_operator_repair(
         in text.as_str(),
         max_source_bytes(),
         max_tokens(),
-        false
+        false,
     );
     if !parsed.p.d.code.is_empty() || parsed.desync != 0 {
         return Option::None;
@@ -3394,7 +3457,7 @@ pub fn compiler_operator_repair(
     let mut cuts = OperatorCuts {
         by_token: ChunkSeq::new[u32](),
         changes: ChunkSeq::new[OperatorCut](),
-        last_comment: operator_comments(in parsed.p.t)
+        last_comment: operator_comments(in parsed.p.t),
     };
     cuts.by_token.resize(parsed.p.t.kind.len(), none());
     let mut repaired = ChunkSeq::new[GeneratedRange]();
@@ -3414,7 +3477,7 @@ pub fn compiler_operator_repair(
                 in allowed.as_slice(),
                 call,
                 variant,
-                inout cuts
+                inout cuts,
             )
         {
             repaired.push(GeneratedRange { start: at, end: widen_u64(call.end) });
@@ -3470,7 +3533,7 @@ pub fn compiler_operator_repair(
 struct OperatorLookup {
     first: u64,
     calls: ChunkSeq[u32],
-    comments: ChunkSeq[u32]
+    comments: ChunkSeq[u32],
 }
 
 // An authored operator call starts a two-argument call at its callee name.
@@ -3528,7 +3591,7 @@ fn operator_preference(
     inst: InstRow,
     fi: u64,
     inout found: ChunkSeq[IdiomFinding],
-    inout repairs.{bytes, spans}: PerfRepairs
+    inout repairs.{bytes, spans}: PerfRepairs,
 ) {
     if inst.op != Op::Binary || inst.s0 >= inst.s1 || inst.s1 > bytes.len() {
         return;
@@ -3582,7 +3645,7 @@ fn operator_preference(
         call,
         end,
         left,
-        right
+        right,
     ) {
         Option::Some(layout) => layout,
         Option::None => return,
@@ -3620,7 +3683,7 @@ pub fn perf_findings(
     in sorted: ChunkSeq[u32],
     in facts: LintFacts,
     direct_callers_visible: bool,
-    inout repairs: PerfRepairs
+    inout repairs: PerfRepairs,
 ) -> ChunkSeq[IdiomFinding] {
     let mut found = ChunkSeq::new[IdiomFinding]();
     if facts.declined != 0 {
@@ -3632,7 +3695,7 @@ pub fn perf_findings(
         source_functions: facts.source_functions,
         extrema: ChunkSeq::new[ExprNode](),
         loops: ChunkSeq::new[u32](),
-        lanes: ChunkSeq::new[u64]()
+        lanes: ChunkSeq::new[u64](),
     };
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
@@ -3664,7 +3727,7 @@ pub fn perf_findings(
                     inst,
                     fi,
                     inout found,
-                    inout repairs
+                    inout repairs,
                 );
             }
             // A copy bound is sufficient for stream fusion, but is not
@@ -3681,7 +3744,7 @@ pub fn perf_findings(
                     fi,
                     inout work,
                     inout found,
-                    inout repairs
+                    inout repairs,
                 );
                 continue;
             }
@@ -3692,7 +3755,7 @@ pub fn perf_findings(
                     in tokens,
                     in bytes,
                     inst,
-                    inout work.lanes
+                    inout work.lanes,
                 ) {
                     found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, VECTOR_REDUCE));
                     push_repair(inout repairs, in repair);
@@ -3709,7 +3772,7 @@ pub fn perf_findings(
                 fi,
                 inout work,
                 inout found,
-                inout repairs
+                inout repairs,
             );
             let private = private_free(in ast, f, in world, sym);
             for j in 0..sig.param_count {
@@ -3745,7 +3808,7 @@ pub fn perf_findings(
                                 f.body,
                                 in tokens,
                                 in bytes,
-                                in param_name.as_slice()
+                                in param_name.as_slice(),
                             ) {
                                 continue;
                             }
@@ -3762,7 +3825,7 @@ pub fn perf_findings(
                                 f,
                                 j,
                                 p.s0,
-                                !chunk
+                                !chunk,
                             ) {
                                 Option::Some(arguments) => {
                                     repairs.view_arguments.extend(in arguments.as_slice());
@@ -3804,7 +3867,7 @@ test {
         in expected: Str,
         expected_count: u64,
         omit: u8,
-        module: u64
+        module: u64,
     ) -> bool {
         let parsed = lower_source(in source);
         let mut status: u64 = 0;
@@ -3831,7 +3894,7 @@ test {
             in operators.as_slice(),
             module,
             inout edits,
-            inout applied
+            inout applied,
         );
         if edits != expected_count || applied.len() != expected_count {
             return false;
@@ -3849,7 +3912,7 @@ test {
             in "fn f(x:u64,y:u64)->u64 { let a = x +% y; (a +% y) *% (y -% x) }",
             4,
             0,
-            0
+            0,
         )
     }
 
@@ -3860,7 +3923,7 @@ test {
             in "fn f(x:u64,y:u64)->u64 { wrapping_mul(x,y) +% y }",
             1,
             WRAP_MUL,
-            0
+            0,
         )
             && compiler_repaired(in source, in source, 0, 0, 1)
     }
@@ -3871,7 +3934,7 @@ test {
             in "fn f(x:u64,y:u64)->u64 { ((x ^ (x >> 3)) *% y) -% wrapping_add(x, /* keep */ y) }",
             1,
             0,
-            0
+            0,
         )
     }
 
@@ -3902,7 +3965,7 @@ test {
             in sorted,
             in facts,
             false,
-            inout repairs
+            inout repairs,
         );
         let mut operator_count: u64 = 0;
         if findings.len() != expected +% operators {
@@ -3949,7 +4012,7 @@ test {
             in sorted,
             in facts,
             false,
-            inout repairs
+            inout repairs,
         );
         let mut candidates = idiom_findings(
             in lowered.ast,
@@ -3957,7 +4020,7 @@ test {
             in tokens,
             in source.as_bytes(),
             in sorted,
-            in facts
+            in facts,
         );
         candidates.extend(in findings.as_slice());
         let prefix = expected.as_bytes();
@@ -3967,7 +4030,7 @@ test {
                     in tokens,
                     in source.as_bytes(),
                     item,
-                    in repairs
+                    in repairs,
                 ) {
                     return prefix.len() > 0
                         && rep.len() >= prefix.len()
@@ -3982,7 +4045,7 @@ test {
         has_perf_edit(
             in "fn consume[T: mod copy](in src: Slice[T]) -> u64 { let mut xs = ChunkSeq::new[T](); for i in src { xs.push(i); } let mut n: u64 = 0; for item in xs { n = n +% 1; } n }",
             INTERMEDIATE_COLLECT,
-            in " let mut n: u64 = 0; for i in src"
+            in " let mut n: u64 = 0; for i in src",
         )
     }
 
@@ -3990,7 +4053,7 @@ test {
         has_perf_edit(
             in "fn consume(in src: Slice[u64]) -> u64 { let mut xs = ChunkSeq::new[u64](); for i in src { xs.push(i); } let mut n: u64 = 0; for item in xs { n = n ^ item; } n }",
             INTERMEDIATE_COLLECT,
-            in " let mut n: u64 = 0; for i in src"
+            in " let mut n: u64 = 0; for i in src",
         )
     }
 
@@ -3998,7 +4061,7 @@ test {
         has_perf_edit(
             in "fn find[T:mod copy](inout n:T, predicate:fn(in T)->bool)->Option[T] { if predicate(in n) { Option::Some(n) } else { Option::None } } fn any_stream[A:mod copy](inout n:A,predicate:fn(in A)->bool)->bool { match find[A](inout n,predicate) {Option::Some(_)=>true,Option::None=>false} } fn positive(in x:u64)->bool{x!=0} fn has(inout input:u64)->bool{find[u64](inout input,positive).is_some()}",
             LENGTH_ZERO,
-            in "any_stream[u64](inout input,positive)"
+            in "any_stream[u64](inout input,positive)",
         )
     }
 
@@ -4006,7 +4069,7 @@ test {
         has_perf_edit(
             in "fn find[T:mod copy](inout n:T, predicate:fn(in T)->bool)->Option[T] { if predicate(in n) { Option::Some(n) } else { Option::None } } fn any_stream[T:mod copy](inout n:T,predicate:fn(in T)->bool)->bool { match find[T](inout n,predicate) {Option::Some(_)=>true,Option::None=>false} } fn positive(in x:u64)->bool{x!=0} fn has(inout input:u64)->bool{find[u64](inout input,positive).is_some()}",
             LENGTH_ZERO,
-            in "any_stream[u64](inout input,positive)"
+            in "any_stream[u64](inout input,positive)",
         )
     }
 
@@ -4014,22 +4077,22 @@ test {
         has_perf_edit(
             in "copy struct Hay { n: u64 }\nimpl Hay {\n    fn find(in self, x: u64) -> Option[u64] { if self.n == x { Option::Some(x) } else { Option::None } }\n    fn any(in self, x: u64) -> bool { self.find(x).is_some() }\n}\nfn has(in h: Hay, k: u64) -> bool { h.find(k).is_some() }",
             LENGTH_ZERO,
-            in "h.any(k)"
+            in "h.any(k)",
         )
             && has_perf_edit(
                 in "fn find(inout n: u64, x: u64) -> Option[u64] { if n == x { Option::Some(x) } else { Option::None } }\nfn any_stream(inout n: u64, x: u64) -> bool { match find(inout n, x) { Option::Some(_) => true, Option::None => false } }\nfn has(inout input: u64, x: u64) -> bool { find(inout input, x).is_some() }",
                 LENGTH_ZERO,
-                in "any_stream(inout input, x)"
+                in "any_stream(inout input, x)",
             )
             && has_perf_edit(
                 in "copy struct Hay { n: u64 }\nimpl Hay {\n    fn find(in self, x: u64) -> Option[u64] { if self.n == x { Option::Some(x) } else { Option::None } }\n    fn any(in self, x: u64) -> bool { false }\n}\nfn has(in h: Hay, k: u64) -> bool { h.find(k).is_some() }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
             && has_perf_edit(
                 in "fn find(inout n: u64, x: u64) -> Option[u64] { if n == x { Option::Some(x) } else { Option::None } }\nfn any_stream(inout n: u64, x: u64) -> bool { match find(inout n, x) { Option::Some(_) => false, Option::None => false } }\nfn has(inout input: u64, x: u64) -> bool { find(inout input, x).is_some() }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
     }
 
@@ -4037,13 +4100,13 @@ test {
         has_perf_edit(
             in "fn p(x: u64) -> bool eff [Fail[ArithOverflow]] { x != 0 && (x & (x - 1)) == 0 }",
             LENGTH_ZERO,
-            in "count_ones_u64(x) == 1"
+            in "count_ones_u64(x) == 1",
         )
             && finds_only(in "fn p(x: u64) -> bool { count_ones_u64(x) == 1 }", LENGTH_ZERO, 0)
             && has_perf_edit(
                 in "fn p(x: u64, count_ones_u64: u64) -> bool eff [Fail[ArithOverflow]] { x != 0 && (x & (x - 1)) == 0 }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
     }
 
@@ -4051,7 +4114,7 @@ test {
         has_perf_edit(
             in "fn abs_diff(a:u64,b:u64)->u64 { if a >= b { a -% b } else { b -% a } } fn distance(x:u64,y:u64)->u64 eff [Fail[ArithOverflow]] { if x < y { y - x } else { x - y } }",
             LENGTH_ZERO,
-            in "abs_diff(x, y)"
+            in "abs_diff(x, y)",
         )
     }
 
@@ -4059,22 +4122,22 @@ test {
         has_perf_edit(
             in "fn is_power_of_two(n: u64) -> bool eff [Fail[ArithOverflow]] { n != 0 && (n & (n - 1)) == 0 }\nfn power(x: u64) -> bool eff [Fail[ArithOverflow]] { x != 0 && (x & (x - 1)) == 0 }",
             LENGTH_ZERO,
-            in "is_power_of_two(x)"
+            in "is_power_of_two(x)",
         )
             && has_perf_edit(
                 in "fn abs_diff(a:u64,b:u64)->u64 eff [Fail[ArithOverflow]] {if a>=b {a-b} else {b-a}}\nfn distance(x:u64,y:u64)->u64 eff [Fail[ArithOverflow]] {if x>y {x-y} else {y-x}}",
                 LENGTH_ZERO,
-                in "abs_diff(x, y)"
+                in "abs_diff(x, y)",
             )
             && has_perf_edit(
                 in "fn div_ceil(a:u64,b:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(a+b-1)/b}\nfn ceil(x:u64,y:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(x+y-1)/y}",
                 LENGTH_ZERO,
-                in "div_ceil(x, y)"
+                in "div_ceil(x, y)",
             )
             && has_perf_edit(
                 in "fn div_ceil(a:u64,b:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {a/b}\nfn ceil(x:u64,y:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(x+y-1)/y}",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
     }
 
@@ -4082,17 +4145,17 @@ test {
         has_perf_edit(
             in "fn low(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { if Vec::extract(v, 0) < Vec::extract(v, 1) { Vec::extract(v, 0) } else { Vec::extract(v, 1) } }",
             LENGTH_ZERO,
-            in "Vec::reduce_min(v)"
+            in "Vec::reduce_min(v)",
         )
             && has_perf_edit(
                 in "fn high(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { if Vec::extract(v, 0) < Vec::extract(v, 1) { Vec::extract(v, 1) } else { Vec::extract(v, 0) } }",
                 LENGTH_ZERO,
-                in "Vec::reduce_max(v)"
+                in "Vec::reduce_max(v)",
             )
             && has_perf_edit(
                 in "fn partial(v: Vec[u32, 4]) -> u32 eff [Isa[Baseline128]] { if Vec::extract(v, 0) < Vec::extract(v, 1) { Vec::extract(v, 0) } else { Vec::extract(v, 1) } }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
     }
 
@@ -4100,32 +4163,32 @@ test {
         has_perf_edit(
             in "fn all(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { Vec::extract(v, 0) ^ Vec::extract(v, 1) }",
             LENGTH_ZERO,
-            in "Vec::reduce_xor(v)"
+            in "Vec::reduce_xor(v)",
         )
             && has_perf_edit(
                 in "fn four(v: Vec[u32, 4]) -> u32 eff [Isa[Baseline128]] { Vec::extract(v, 0) | Vec::extract(v, 2) | Vec::extract(v, 3) | Vec::extract(v, 1) }",
                 LENGTH_ZERO,
-                in "Vec::reduce_or(v)"
+                in "Vec::reduce_or(v)",
             )
             && has_perf_edit(
                 in "fn add(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { wrapping_add(Vec::extract(v, 0), Vec::extract(v, 1)) }",
                 LENGTH_ZERO,
-                in "Vec::reduce_add(v)"
+                in "Vec::reduce_add(v)",
             )
             && has_perf_edit(
                 in "fn all(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { Vec::extract(v, 0) ^ Vec::extract(v, 0) }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
             && has_perf_edit(
                 in "fn all(w: Vec[u64, 2], v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { Vec::extract(v, 0) ^ Vec::extract(w, 1) }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
             && has_perf_edit(
                 in "fn all(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { Vec::extract(v, 0) ^ /* keep */ Vec::extract(v, 1) }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
     }
 
@@ -4133,17 +4196,17 @@ test {
         has_perf_edit(
             in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if text.eq(in more) { count = wrapping_add(count, i); } } count }",
             LENGTH_ZERO,
-            in "let lint_scan_result_"
+            in "let lint_scan_result_",
         )
             && has_perf_edit(
                 in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { let more = text; if text.eq(in more) { count = wrapping_add(count, i); } } count }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
             && has_perf_edit(
                 in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if /* keep */ text.eq(in more) { count = wrapping_add(count, i); } } count }",
                 LENGTH_ZERO,
-                in ""
+                in "",
             )
     }
 
@@ -4151,17 +4214,17 @@ test {
         has_perf_edit(
             in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if text.eq(in more) { count = wrapping_add(count, i); } } count }",
             LENGTH_ZERO,
-            in "let lint_scan_result_100: bool = text.eq(in more);"
+            in "let lint_scan_result_100: bool = text.eq(in more);",
         )
             && has_perf_edit(
                 in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if text.cmp(in more) == 0 { count = wrapping_add(count, i); } } count }",
                 LENGTH_ZERO,
-                in "let lint_scan_result_100: i32 = text.cmp(in more);"
+                in "let lint_scan_result_100: i32 = text.cmp(in more);",
             )
             && has_perf_edit(
                 in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if text.sum_be16() != 0 { count = wrapping_add(count, i); } } count }",
                 LENGTH_ZERO,
-                in "let lint_scan_result_100: u64 = text.sum_be16();"
+                in "let lint_scan_result_100: u64 = text.sum_be16();",
             )
     }
 
@@ -4169,12 +4232,12 @@ test {
         has_perf_edit(
             in "fn look(in text: Slice[u8], in more: Slice[u8]) -> bool { loop { if text.eq(in more) { return true; } if more.eq(in text) { return false; } } }",
             LENGTH_ZERO,
-            in "let lint_scan_result_"
+            in "let lint_scan_result_",
         )
             && has_perf_edit(
                 in "fn size(in src: Slice[u64]) -> u64 { let mut xs = ChunkSeq::new[u64](); for x in src { xs.push(x); } xs.len() }",
                 INTERMEDIATE_COLLECT,
-                in "src.len()"
+                in "src.len()",
             )
     }
 
@@ -4182,27 +4245,27 @@ test {
         has_perf_edit(
             in "fn project(in input: Slice[u64], inout outp: ChunkSeq[u64]) { let mut xs = ChunkSeq::new[u64](); for i in input { xs.push(i); } for item in xs.as_slice() { outp.push(item); } }",
             INTERMEDIATE_COLLECT,
-            in " for i in input"
+            in " for i in input",
         )
             && has_perf_edit(
                 in "fn single() -> u64 { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = n ^ item; } n }",
                 INTERMEDIATE_COLLECT,
-                in " let mut n: u64 = 0; for i"
+                in " let mut n: u64 = 0; for i",
             )
             && has_perf_edit(
                 in "fn filtered() -> u64 { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { if i != 3 { xs.push(i); } } xs.len() }",
                 INTERMEDIATE_COLLECT,
-                in "let mut xs: u64 = 0;"
+                in "let mut xs: u64 = 0;",
             )
             && has_perf_edit(
                 in "fn single() -> u64 { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = n ^ xs.len(); } n }",
                 INTERMEDIATE_COLLECT,
-                in ""
+                in "",
             )
             && has_perf_edit(
                 in "fn single() -> u64 { let i: u64 = 2; let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = i ^ item; } n }",
                 INTERMEDIATE_COLLECT,
-                in ""
+                in "",
             )
     }
 
@@ -4210,7 +4273,7 @@ test {
         has_perf_edit(
             in "fn single() -> u64 { let i: u64 = 2; let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = r#i ^ item; } n }",
             INTERMEDIATE_COLLECT,
-            in ""
+            in "",
         )
     }
 
@@ -4218,12 +4281,12 @@ test {
         has_perf_edit(
             in "fn build()->ChunkSeq[i64]{let mut xs=ChunkSeq::new[i64]();for i in 2..(3 *% 4) {xs.push(i);xs.push(0);}xs}",
             UNRESERVED_PUSH,
-            in "ChunkSeq::with_capacity[i64](20)"
+            in "ChunkSeq::with_capacity[i64](20)",
         )
             && finds_only(
                 in "fn build()->ChunkSeq[i64]{let mut xs=ChunkSeq::new[i64]();for i in 2..12 {xs.push(i);if i!=3 {xs.push(0);}}xs}",
                 UNRESERVED_PUSH,
-                0
+                0,
             )
     }
 
@@ -4231,7 +4294,7 @@ test {
         finds_only(
             in "fn build(ok: bool) -> ChunkSeq[u64] { if ok { let _tag = 1; let mut xs = ChunkSeq::new[u64](); for i in 2..=5 { xs.push(i); } xs } else { ChunkSeq::new[u64]() } }\nfn reserved() -> ChunkSeq[u64] { let mut xs = ChunkSeq::with_capacity[u64](8); for i in 0..8 { xs.push(i); } xs }\nfn variable(n: u64) -> ChunkSeq[u64] { let mut xs = ChunkSeq::new[u64](); for i in 0..n { xs.push(i); } xs }\nfn shadow() -> ChunkSeq[u64] { let mut xs = ChunkSeq::new[u64](); for xs in 0..3 { let _ = xs; } xs }",
             UNRESERVED_PUSH,
-            1
+            1,
         )
     }
 
@@ -4239,7 +4302,7 @@ test {
         finds_only(
             in "fn empty() -> bool { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } xs.is_empty() }\nfn count() -> u64 { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } xs.len() }",
             INTERMEDIATE_COLLECT,
-            2
+            2,
         )
     }
 
@@ -4247,7 +4310,7 @@ test {
         finds_only(
             in "fn size() -> u64 { let mut xs = ChunkSeq::new[i64](); for i in 0..8 { if i != 2 { xs.push(1); } } xs.len() }\nfn owned() -> ChunkSeq[i64] { let mut xs = ChunkSeq::new[i64](); for i in 0..8 { if i != 2 { xs.push(1); } } xs }\nfn reuses() -> u64 { let mut xs = ChunkSeq::new[i64](); for i in 0..8 { if i != 2 { xs.push(1); } } let _ = xs.len(); xs.len() }",
             INTERMEDIATE_COLLECT,
-            1
+            1,
         )
     }
 
@@ -4256,7 +4319,7 @@ test {
             in "fn text(in s: String) -> Option[u8] { s.try_byte_at(0) }\nfn seq_sum(in xs: ChunkSeq[u8]) -> u64 { let mut acc: u64 = 0; for b in xs { acc = wrapping_add(acc, widen_u64(b)); } acc }\npub fn exported(in s: String) -> u64 { s.len() }\nfn unused(in s: String) {}\nfn calls_owner(in s: String) -> Option[u8] { text(in s) }\nfn mutates(inout xs: ChunkSeq[u8]) { xs.push(1); }\ncopy struct Custom { value: u64 }\nimpl Custom { fn len(in self) -> u64 { self.value } }\nfn custom(in x: Custom) -> u64 { x.len() }",
             OVEROWNED_VIEW,
             2,
-            1
+            1,
         )
     }
 
@@ -4264,7 +4327,7 @@ test {
         finds_only(
             in "fn narrowed(in frames: ChunkSeq[u64]) -> u64 eff [Fail[u64]] { if frames.len() > 4096 { Fail::raise(7) } else { let n = frames.len(); handle Fail[u64] in { if n == 0 { Fail::raise(8) } else { n } } with { return v => v, raise(e, _) => e, } } }",
             OVEROWNED_VIEW,
-            1
+            1,
         )
     }
 
@@ -4289,7 +4352,7 @@ test {
             in sorted,
             in facts,
             false,
-            inout repairs
+            inout repairs,
         );
         for i in 0..findings.len() {
             if let Option::Some(item) = findings.try_get(i) {
@@ -4298,7 +4361,7 @@ test {
                         in tokens,
                         in source.as_bytes(),
                         item,
-                        in repairs
+                        in repairs,
                     ) {
                         return rep.as_slice()
                             .eq(
@@ -4316,7 +4379,7 @@ test {
         finds_only(
             in "copy struct Triple[T: mod copy] { a:T, b:T, c:T }\ncopy enum Packet { Empty, Pair(u64,u64) }\nfn first(sink v:Triple[u64])->u64 { v.a }\nfn id(sink p:Packet)->Packet { p }\nfn lent(in v:Triple[u64])->u64 { v.b }",
             LARGE_COPY,
-            2
+            2,
         )
     }
 
@@ -4324,7 +4387,7 @@ test {
         finds_only(
             in "copy struct Big { x: u64, y: u64, z: u64 }\ncopy struct Pair { x: u64, y: u64 }\naffine struct NotCopy { x: u64, y: u64, z: u64 }\nfn owned(sink x: Big) -> u64 { x.x }\nfn tup(sink x: (u64, u64, u64)) -> u64 { x.0 }\nfn lent(in x: Big) -> u64 { x.x }\nfn defaulted(x: Big) -> u64 { x.x }\nfn small(sink x: Pair) -> u64 { x.x }\nfn wide(sink x: u128) -> u128 { x }\nfn affine_arg(sink x: NotCopy) -> u64 { x.x }",
             LARGE_COPY,
-            2
+            2,
         )
     }
 }

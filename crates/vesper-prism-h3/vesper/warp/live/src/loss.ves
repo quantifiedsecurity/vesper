@@ -3,46 +3,103 @@
 // Delayed datagrams precede the next batch. Advance to the earliest timer
 // when there is nothing on the wire, including during long PTO backoffs.
 use self::{
-    LinkError, parameters, CLIENT_ID, SERVER_ID, ORIGINAL_ID, HOST, ALPN, MTU, HISTORY,
-    STREAM_SLOTS, RETIRE_NS, NOW_SECS, ISSUE_MS, RESUME_MS, LIFETIME_SECS
+    LinkError,
+    parameters,
+    CLIENT_ID,
+    SERVER_ID,
+    ORIGINAL_ID,
+    HOST,
+    ALPN,
+    MTU,
+    HISTORY,
+    STREAM_SLOTS,
+    RETIRE_NS,
+    NOW_SECS,
+    ISSUE_MS,
+    RESUME_MS,
+    LIFETIME_SECS,
 };
 use @vesper/crypto::{CryptoError, zeros};
-use @vesper/warp::frame::fr_type;
-use @vesper/warp-tls::mux::mux_unreliable;
-use @vesper/warp-tls::closing::PROTOCOL_VIOLATION;
-use @vesper/warp::{FrameW, AckErr, FrameErr, HdrErr, RecvErr, Parsed, PktType, header_parse};
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-endpoint::{
+    CloseReason,
+    EarlyTransport,
+    Endpoint,
+    EndpointConfig,
+    early_open,
+    early_receive,
+    early_send,
+    early_start,
+    early_write,
+    endpoint_accept,
+    endpoint_dispose,
+    endpoint_finish,
+    endpoint_issue_early_ticket,
+    endpoint_open,
+    endpoint_read,
+    endpoint_ready,
+    endpoint_receive,
+    endpoint_send,
+    endpoint_take_ticket,
+    endpoint_ticket_ready,
+    endpoint_write,
+    scheduled_attach,
+    scheduled_attach_early,
+    scheduled_deadline,
+    scheduled_receive,
+    scheduled_send,
+    scheduled_timeout,
+};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3::int::{max64, max_u64, min64};
+use @vesper/warp::{AckErr, FrameErr, FrameW, HdrErr, Parsed, PktType, RecvErr, header_parse};
 use @vesper/warp-bbr::splitmix_next;
 use @vesper/warp-crypto::{Cipher, WcErr};
 use @vesper/warp-tls::{
-    QuicTls, BufferError, HandshakeError, ServerSignature, server_chain_new, server_chain_add,
-    quic_tls_client, quic_tls_close, quic_tls_resume_client, preferences_new, preferences_cipher,
-    preferences_protocol, ConnectionPhase, crypto_path_offer
+    BufferError,
+    ConnectionPhase,
+    HandshakeError,
+    QuicTls,
+    ServerSignature,
+    crypto_path_offer,
+    preferences_cipher,
+    preferences_new,
+    preferences_protocol,
+    quic_tls_client,
+    quic_tls_close,
+    quic_tls_resume_client,
+    server_chain_add,
+    server_chain_new,
 };
-use @vesper/warp-tls::channel::{
-    Channel, Progress, ChannelError, channel_new, channel_listen, channel_receive, channel_accept,
-    channel_verify, channel_dispose, channel_send, channel_timeout, channel_deadline,
-    channel_allow_early, channel_admitted, channel_resume
-};
-use @vesper/warp-tls::admission::{admit_initial, admit_retry, admit_parameters};
 use @vesper/warp-tls::address::AddressError;
-use @vesper/warp-tls::resumption::{Ticket, TicketError};
+use @vesper/warp-tls::admission::{admit_initial, admit_parameters, admit_retry};
+use @vesper/warp-tls::channel::{
+    Channel,
+    ChannelError,
+    Progress,
+    channel_accept,
+    channel_admitted,
+    channel_allow_early,
+    channel_deadline,
+    channel_dispose,
+    channel_listen,
+    channel_new,
+    channel_receive,
+    channel_resume,
+    channel_send,
+    channel_timeout,
+    channel_verify,
+};
+use @vesper/warp-tls::closing::PROTOCOL_VIOLATION;
 use @vesper/warp-tls::ids::RouteError;
-use @vesper/warp-tls::recovery::RecoveryError;
-use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::mux::mux_unreliable;
 use @vesper/warp-tls::params::TransportParameterError;
 use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::resumption::{Ticket, TicketError};
+use @vesper/warp-tls::space::SpaceError;
 use @vesper/warp-tls::wire::WireError;
-use @vesper/prism-h3::TransportError;
-use @vesper/prism-h3::int::{min64, max64, max_u64};
-use @vesper/prism-h3-warp::streams::WarpError;
-use @vesper/prism-h3-endpoint::{
-    Endpoint, EndpointConfig, scheduled_attach, scheduled_receive, scheduled_send,
-    scheduled_deadline, scheduled_timeout, endpoint_ready, endpoint_open, endpoint_accept,
-    endpoint_write, endpoint_read, endpoint_finish, endpoint_dispose, endpoint_issue_early_ticket,
-    endpoint_take_ticket, endpoint_ticket_ready, EarlyTransport, early_start, early_send,
-    early_receive, early_open, early_write, scheduled_attach_early, endpoint_receive, endpoint_send,
-    CloseReason
-};
+use @vesper/warp::frame::fr_type;
 
 const RTT_NS: u64 = 20000000;
 const TURN_NS: u64 = 5000000;
@@ -68,7 +125,7 @@ pub copy enum Rule {
     UnopenedStream,
     FinalSizeConflict,
     TruncatedStream,
-    InvalidStreamCount
+    InvalidStreamCount,
 }
 
 struct Cycle {
@@ -77,7 +134,7 @@ struct Cycle {
     resume: bool,
     retry: bool,
     client: Option[Ticket],
-    server: Option[Ticket]
+    server: Option[Ticket],
 }
 
 pub copy struct LossReport {
@@ -90,7 +147,7 @@ pub copy struct LossReport {
     delayed: u64,
     handshake_drops: u64,
     confirmed: bool,
-    complete: bool
+    complete: bool,
 }
 
 struct Link {
@@ -100,12 +157,12 @@ struct Link {
     reorder_ppm: u64,
     victim: u64,
     combine: bool,
-    report: LossReport
+    report: LossReport,
 }
 
 struct Batch {
     wire: ChunkSeq[u8],
-    ends: ChunkSeq[u64]
+    ends: ChunkSeq[u64],
 }
 
 struct Node {
@@ -115,7 +172,7 @@ struct Node {
     early: Option[EarlyTransport],
     buffer: ChunkSeq[u8],
     ready: Batch,
-    late: Batch
+    late: Batch,
 }
 
 fn batch() -> Batch {
@@ -124,7 +181,7 @@ fn batch() -> Batch {
 
 fn node(
     sink state: QuicTls,
-    in id: Str
+    in id: Str,
 ) -> Node eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -140,7 +197,7 @@ fn node(
         in id.as_bytes(),
         MTU,
         RTT_NS,
-        HISTORY
+        HISTORY,
     );
     Node {
         tls: state,
@@ -149,7 +206,7 @@ fn node(
         early: Option::None,
         buffer: zeros(MTU),
         ready: batch(),
-        late: batch()
+        late: batch(),
     }
 }
 
@@ -164,7 +221,7 @@ fn queue(
         reorder_ppm,
         victim
     }: Link,
-    n: u64
+    n: u64,
 ) {
     link.report.sent = link.report.sent +% 1;
     if link.report.sent == link.victim || splitmix_next(inout link.seed) % MILLION < link.loss_ppm {
@@ -199,7 +256,7 @@ fn tick(inout link.{now}: Link, in a: Node, in b: Node, deadline: u64) {
 
 fn send_crypto(
     inout a: Node,
-    inout link: Link
+    inout link: Link,
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -251,7 +308,7 @@ fn admitted(
     inout b: Node,
     inout link: Link,
     in packet: Slice[u8],
-    inout sp: ChunkSeq[u8]
+    inout sp: ChunkSeq[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -282,7 +339,7 @@ fn admitted(
         in packet,
         link.now,
         TOKEN_LIFETIME,
-        TOKEN_LIFETIME
+        TOKEN_LIFETIME,
     );
     if !grant.validated {
         let n = admit_retry(
@@ -292,7 +349,7 @@ fn admitted(
             CLIENT_PORT,
             in RETRY_ID.as_bytes(),
             link.now,
-            inout b.buffer.as_slice_mut()
+            inout b.buffer.as_slice_mut(),
         );
         queue(inout b, inout link, n);
         return false;
@@ -307,7 +364,7 @@ fn admitted(
 fn resume(
     inout b.{early, path, tls}: Node,
     inout cycle.{server}: Cycle,
-    in sp: Slice[u8]
+    in sp: Slice[u8],
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -342,7 +399,7 @@ fn receive_crypto(
     inout b: Node,
     inout link: Link,
     inout sp: ChunkSeq[u8],
-    inout cycle: Cycle
+    inout cycle: Cycle,
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -390,7 +447,7 @@ fn receive_crypto(
                 in b.path,
                 inout b.tls,
                 inout a.ready.wire[at +% n..end],
-                link.now
+                link.now,
             );
             if at +% n +% used != end {
                 Fail::raise(LinkError::InvalidPacket);
@@ -405,7 +462,7 @@ fn receive_crypto(
 fn send(
     inout a: Node,
     inout e: Endpoint,
-    inout link: Link
+    inout link: Link,
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -426,7 +483,7 @@ fn send(
             inout e,
             in a.tls,
             link.now,
-            inout a.buffer.as_slice_mut()
+            inout a.buffer.as_slice_mut(),
         );
         if n == 0 {
             break;
@@ -439,7 +496,7 @@ fn receive(
     inout a: Node,
     inout b.{path, tls}: Node,
     inout e: Endpoint,
-    now: u64
+    now: u64,
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -485,7 +542,7 @@ fn data(
     inout sent: u64,
     inout got: ChunkSeq[u8],
     inout buffer: ChunkSeq[u8],
-    can_read: bool
+    can_read: bool,
 ) -> bool eff [Fail[TransportError], Fail[LinkError]] {
     if sent < bytes.len() {
         sent = sent +% endpoint_write(inout from, id, in bytes[sent..bytes.len()]);
@@ -510,7 +567,7 @@ pub fn channel_rules(
     rule: Rule,
     in certificate: Slice[u8],
     in key: Slice[u8],
-    in root: Slice[u8]
+    in root: Slice[u8],
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -540,7 +597,7 @@ pub fn channel_rules(
         resume: false,
         retry: false,
         client: Option::None,
-        server: Option::None
+        server: Option::None,
     };
     let observed = run(0, 0, 0, 0, 0, in certificate, in key, in root, inout cycle);
     observed.complete
@@ -552,7 +609,7 @@ fn superseded(
     inout a: Node,
     inout b: Node,
     space: PktType,
-    now: u64
+    now: u64,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -601,7 +658,7 @@ fn client_frame(
     inout c.{io.path, keys, io.destination}: Endpoint,
     frame: FrameW,
     now: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -620,7 +677,7 @@ fn client_frame(
         in bytes.as_slice(),
         0,
         now,
-        inout dst
+        inout dst,
     )
 }
 
@@ -666,7 +723,7 @@ fn violation(
     inout c: Endpoint,
     inout s: Endpoint,
     rule: Rule,
-    now: u64
+    now: u64,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -689,7 +746,7 @@ fn violation(
         in bytes.as_slice(),
         0,
         now,
-        inout a.buffer.as_slice_mut()
+        inout a.buffer.as_slice_mut(),
     );
     if n == 0 {
         return false;
@@ -739,7 +796,7 @@ fn confirmation(
     inout b: Node,
     inout c: Endpoint,
     inout s: Endpoint,
-    now: u64
+    now: u64,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -816,7 +873,7 @@ pub fn lossy(
     size: u64,
     in certificate: Slice[u8],
     in key: Slice[u8],
-    in root: Slice[u8]
+    in root: Slice[u8],
 ) -> LossReport eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -846,7 +903,7 @@ pub fn lossy(
         resume: false,
         retry: false,
         client: Option::None,
-        server: Option::None
+        server: Option::None,
     };
     run(seed, loss_ppm, reorder_ppm, victim, size, in certificate, in key, in root, inout cycle)
 }
@@ -861,7 +918,7 @@ pub fn lossy_lifecycle(
     size: u64,
     in certificate: Slice[u8],
     in key: Slice[u8],
-    in root: Slice[u8]
+    in root: Slice[u8],
 ) -> LossReport eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -891,7 +948,7 @@ pub fn lossy_lifecycle(
         resume: false,
         retry,
         client: Option::None,
-        server: Option::None
+        server: Option::None,
     };
     let a = run(seed, loss_ppm, reorder_ppm, 0, size, in certificate, in key, in root, inout cycle);
     if !a.complete {
@@ -907,7 +964,7 @@ pub fn lossy_lifecycle(
         in certificate,
         in key,
         in root,
-        inout cycle
+        inout cycle,
     );
     b.sent = b.sent +% a.sent;
     b.dropped = b.dropped +% a.dropped;
@@ -927,7 +984,7 @@ fn run_handshake(
     turns: u64,
     in certificate: Slice[u8],
     in key: Slice[u8],
-    in root: Slice[u8]
+    in root: Slice[u8],
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -966,7 +1023,7 @@ fn run_handshake(
                 in a.path,
                 inout a.tls,
                 link.now,
-                inout a.buffer.as_slice_mut()
+                inout a.buffer.as_slice_mut(),
             );
             if n == 0 {
                 Fail::raise(LinkError::ShortWrite);
@@ -980,7 +1037,7 @@ fn run_handshake(
             inout link,
             in a,
             in b,
-            min64(channel_deadline(in a.path), channel_deadline(in b.path))
+            min64(channel_deadline(in a.path), channel_deadline(in b.path)),
         );
         receive_crypto(inout a, inout b, inout link, inout sp, inout cycle);
         receive_crypto(inout b, inout a, inout link, inout sp, inout cycle);
@@ -992,7 +1049,7 @@ fn run_handshake(
                 in sp.as_slice(),
                 in chain,
                 ServerSignature::EcdsaP256,
-                in key
+                in key,
             );
         }
         if a.path.progress == Progress::VerifyServer {
@@ -1026,7 +1083,7 @@ fn run_streams(
     in up: Slice[u8],
     in down: Slice[u8],
     inout id: u64,
-    inout sent: u64
+    inout sent: u64,
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1072,7 +1129,7 @@ fn run_streams(
                         inout s,
                         in b.tls,
                         ISSUE_MS,
-                        LIFETIME_SECS
+                        LIFETIME_SECS,
                     );
                     cycle.server = Option::Some(ticket);
                 }
@@ -1094,7 +1151,7 @@ fn run_streams(
                     inout sent,
                     inout got,
                     inout b.buffer,
-                    accepted
+                    accepted,
                 );
                 if uploaded {
                     sent = 0;
@@ -1114,7 +1171,7 @@ fn run_streams(
             inout link,
             in a,
             in b,
-            min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s))
+            min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s)),
         );
         receive(inout a, inout b, inout s, link.now);
         receive(inout b, inout a, inout c, link.now);
@@ -1130,7 +1187,7 @@ fn run_streams(
                 inout link,
                 in a,
                 in b,
-                min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s))
+                min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s)),
             );
             receive(inout a, inout b, inout s, link.now);
             receive(inout b, inout a, inout c, link.now);
@@ -1149,7 +1206,7 @@ fn run(
     in certificate: Slice[u8],
     in key: Slice[u8],
     in root: Slice[u8],
-    inout cycle: Cycle
+    inout cycle: Cycle,
 ) -> LossReport eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -1190,8 +1247,8 @@ fn run(
             delayed: 0,
             handshake_drops: 0,
             confirmed: false,
-            complete: false
-        }
+            complete: false,
+        },
     };
     let cp = parameters(false, in CLIENT_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
     let mut sp = parameters(true, in SERVER_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
@@ -1216,7 +1273,7 @@ fn run(
                 in cp.as_slice(),
                 RESUME_MS,
                 true,
-                inout hello
+                inout hello,
             )
         },
         Option::None =>
@@ -1242,7 +1299,7 @@ fn run(
         turns,
         in certificate,
         in key,
-        in root
+        in root,
     );
     if b.path.progress == Progress::ChannelDone {
         let cfg = EndpointConfig {
@@ -1251,7 +1308,7 @@ fn run(
             mtu: MTU,
             initial_rtt_ns: RTT_NS,
             retire_window_ns: RETIRE_NS,
-            key_id: 1
+            key_id: 1,
         };
         let mut c = match replace(inout a.early, Option::None) {
             Option::Some(v) => {
@@ -1263,7 +1320,7 @@ fn run(
                     inout sender,
                     in cp.as_slice(),
                     cfg,
-                    link.now
+                    link.now,
                 )
             },
             Option::None =>
@@ -1278,7 +1335,7 @@ fn run(
                     inout receiver,
                     in sp.as_slice(),
                     cfg,
-                    link.now
+                    link.now,
                 )
             },
             Option::None =>
@@ -1295,7 +1352,7 @@ fn run(
             in up.as_slice(),
             in down.as_slice(),
             inout id,
-            inout sent
+            inout sent,
         );
         endpoint_dispose(inout c);
         endpoint_dispose(inout s);

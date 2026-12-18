@@ -8,51 +8,230 @@
 // with effectful arrows (which need the `Id` monad in `ty`). The
 // differential compares the other functions.
 
-use @vesper/check-data::util::{take_vector, return_vector};
-use @vesper/check-data::types::{Types, Vars, substitute, vars_new, TyKind, TyMode, TyPass};
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
+use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, World, set_by_symbol};
+use self::arithmetic::{
+    decide,
+    in_range,
+    int_kind,
+    integer_widens_to,
+    kind_signed,
+    negative,
+    op_is,
+    overflow_action,
+    overflow_check,
+    rotate_direction,
+    rotate_term,
+    saturating_arithmetic,
+    saturating_machine_integer,
+    saturation_operator,
+    shift_count_guard,
+    shift_direction,
+    shift_term,
+    total_machine_integer,
+};
 use self::ast::{
-    Ast, EffDecl, EffOp, Range, L_BOOL, L_BYTE_STRING, L_FLOAT, L_INT, L_WIDE, NONE, NONE32,
-    PK_BIND, PK_CTOR, PK_LITERAL, PK_TUPLE, PK_WILD, Q_AS_SLICE, Q_CLEAR, Q_EXTEND, Q_FIND_NOT_IN,
-    Q_FINISH, Q_GET, Q_IS_EMPTY, Q_LAST, Q_LEN, Q_NEW, Q_POP, Q_PUSH, Q_RESERVE, Q_RESIZE, Q_SET,
-    Q_STRING_BYTES, Q_STRING_LEN, Q_STRING_PUSH, Q_STRING_PUSH_CHAR, Q_STRING_TRY_BYTE, Q_SUB_SLICE,
-    Q_TRUNCATE, Q_TRY_GET, Q_TRY_SET, Q_WITH_CAPACITY, SrcFn, TO_COL_GET, TO_COL_SET, TO_GET,
-    TO_LEN, TO_LOAD_TILE_VEC, TO_NEW, TO_PUSH, TO_SET, TO_TILE_COUNT, TO_WITH_CAPACITY,
-    TO_WITH_REGION, X_ASSIGN, X_BINARY, X_BLOCK, X_CALL, X_CLOSURE, X_FIELD, X_HANDLE, X_IF,
-    X_INDEX, X_LITERAL, X_LOOP, X_MATCH, X_NAME, X_STRUCT, X_TRY, X_TUPLE, X_UNARY,
-    X_MUTABLE_VIEW_MATCH
+    Ast,
+    EffDecl,
+    EffOp,
+    L_BOOL,
+    L_BYTE_STRING,
+    L_FLOAT,
+    L_INT,
+    L_WIDE,
+    NONE,
+    NONE32,
+    PK_BIND,
+    PK_CTOR,
+    PK_LITERAL,
+    PK_TUPLE,
+    PK_WILD,
+    Q_AS_SLICE,
+    Q_CLEAR,
+    Q_EXTEND,
+    Q_FIND_NOT_IN,
+    Q_FINISH,
+    Q_GET,
+    Q_IS_EMPTY,
+    Q_LAST,
+    Q_LEN,
+    Q_NEW,
+    Q_POP,
+    Q_PUSH,
+    Q_RESERVE,
+    Q_RESIZE,
+    Q_SET,
+    Q_STRING_BYTES,
+    Q_STRING_LEN,
+    Q_STRING_PUSH,
+    Q_STRING_PUSH_CHAR,
+    Q_STRING_TRY_BYTE,
+    Q_SUB_SLICE,
+    Q_TRUNCATE,
+    Q_TRY_GET,
+    Q_TRY_SET,
+    Q_WITH_CAPACITY,
+    Range,
+    SrcFn,
+    TO_COL_GET,
+    TO_COL_SET,
+    TO_GET,
+    TO_LEN,
+    TO_LOAD_TILE_VEC,
+    TO_NEW,
+    TO_PUSH,
+    TO_SET,
+    TO_TILE_COUNT,
+    TO_WITH_CAPACITY,
+    TO_WITH_REGION,
+    X_ASSIGN,
+    X_BINARY,
+    X_BLOCK,
+    X_CALL,
+    X_CLOSURE,
+    X_FIELD,
+    X_HANDLE,
+    X_IF,
+    X_INDEX,
+    X_LITERAL,
+    X_LOOP,
+    X_MATCH,
+    X_MUTABLE_VIEW_MATCH,
+    X_NAME,
+    X_STRUCT,
+    X_TRY,
+    X_TUPLE,
+    X_UNARY,
 };
 use self::build::{
-    B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DECREASING, K_DEF, K_PARTIAL, K_STRUCTURAL,
-    OP_ADD, OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR,
-    OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BOOL, P_INT, P_RECORD, P_STRING,
-    RUNTIME_ERROR_TYPE, MONAD_PARAM, SYNC, T, T_BOOL, T_REF, T_STRING, U_BOOL_NOT, U_NEG,
-    put_decimal
-};
-use self::tm::{
-    arrow, arrows, let_instance, match_stmt2, app, app1, app2, app3, app_args, arm, ascribe,
-    assign as push_assign, bind_local, bind_pattern_stmt, binary, empty, explicit, anonymous,
-    binder_sym, class_scan, expr_stmt, extend, field as record_field, gapp1, gapp2, gapp3, get,
-    global, global2, if_stmt, infer, ite, lambda, let_local, let_pattern, lref, match_term, named,
-    named_arg, named_arg_sym, nat_u64, p_ctor, p_tuple, p_wild, p_bind, p_nat, pos, product,
-    project, project_fixed, pure, pair_get, record, rooted2, sequence, sref, tuple, tuple_get,
-    unary, unit, update
-};
-use self::ty::{
-    E_NONE, emit_ty, emit_ty_m, primitive, report, spells, ty_check, ty_error, ty_error_m
+    B,
+    B_EXPLICIT,
+    B_IMPLICIT,
+    B_INSTANCE,
+    D_DEF,
+    K_DECREASING,
+    K_DEF,
+    K_PARTIAL,
+    K_STRUCTURAL,
+    MONAD_PARAM,
+    OP_ADD,
+    OP_BIT_AND,
+    OP_BIT_OR,
+    OP_BIT_XOR,
+    OP_BOOL_AND,
+    OP_BOOL_EQ,
+    OP_BOOL_NE,
+    OP_BOOL_OR,
+    OP_DIV,
+    OP_GE,
+    OP_GT,
+    OP_LE,
+    OP_LT,
+    OP_MOD,
+    OP_MUL,
+    OP_SUB,
+    P_BOOL,
+    P_INT,
+    P_RECORD,
+    P_STRING,
+    RUNTIME_ERROR_TYPE,
+    SYNC,
+    T,
+    T_BOOL,
+    T_REF,
+    T_STRING,
+    U_BOOL_NOT,
+    U_NEG,
+    put_decimal,
 };
 use self::cfg::{conversion_opcode, effectful_arrow, is_generator_next, machine_integer};
-use self::arithmetic::{
-    integer_widens_to, saturating_machine_integer, total_machine_integer, decide, in_range,
-    int_kind, kind_signed, negative, op_is, overflow_action, overflow_check, saturating_arithmetic,
-    saturation_operator, rotate_direction, rotate_term, shift_count_guard, shift_direction,
-    shift_term
+use self::emit::{
+    BYTE_STRING_PATTERN_REFUSAL,
+    BYTE_STRING_REFUSAL,
+    LOOP_REFUSAL,
+    X,
+    adt_of,
+    f32_bits,
+    lookup_constructor,
+    parse_index,
+    put_u128,
+    variant_of,
 };
 use self::fn_input::{Fns, Sig, SlotAlias};
-use self::emit::{
-    BYTE_STRING_PATTERN_REFUSAL, BYTE_STRING_REFUSAL, LOOP_REFUSAL, X, adt_of, f32_bits,
-    lookup_constructor, parse_index, put_u128, variant_of
+use self::tm::{
+    anonymous,
+    app,
+    app1,
+    app2,
+    app3,
+    app_args,
+    arm,
+    arrow,
+    arrows,
+    ascribe,
+    assign as push_assign,
+    binary,
+    bind_local,
+    bind_pattern_stmt,
+    binder_sym,
+    class_scan,
+    empty,
+    explicit,
+    expr_stmt,
+    extend,
+    field as record_field,
+    gapp1,
+    gapp2,
+    gapp3,
+    get,
+    global,
+    global2,
+    if_stmt,
+    infer,
+    ite,
+    lambda,
+    let_instance,
+    let_local,
+    let_pattern,
+    lref,
+    match_stmt2,
+    match_term,
+    named,
+    named_arg,
+    named_arg_sym,
+    nat_u64,
+    p_bind,
+    p_ctor,
+    p_nat,
+    p_tuple,
+    p_wild,
+    pair_get,
+    pos,
+    product,
+    project,
+    project_fixed,
+    pure,
+    record,
+    rooted2,
+    sequence,
+    sref,
+    tuple,
+    tuple_get,
+    unary,
+    unit,
+    update,
+};
+use self::ty::{
+    E_NONE,
+    emit_ty,
+    emit_ty_m,
+    primitive,
+    report,
+    spells,
+    ty_check,
+    ty_error,
+    ty_error_m,
 };
 
 // The callback model's names: Rust's `generator_callback_world` writes them
@@ -518,7 +697,7 @@ impl G {
             implementation: 0,
             aliased_start: 0,
             aliased_count: 0,
-            post_access: false
+            post_access: false,
         }
     }
 
@@ -582,7 +761,7 @@ impl G {
                     depth: 0,
                     alias_start: 0,
                     alias_count: 0,
-                    fallback: NONE32
+                    fallback: NONE32,
                 };
             }
             i = i -% 1;
@@ -619,7 +798,7 @@ impl G {
             monad_id: self.monad_id,
             own_sync: self.own_sync,
             own_sync_start: self.own_sync_start,
-            own_sync_count: self.own_sync_count
+            own_sync_count: self.own_sync_count,
         }
     }
 
@@ -643,7 +822,7 @@ impl G {
             scope,
             unlabeled
         },
-        saved: Saved
+        saved: Saved,
     ) {
         self.scope.truncate(saved.scope_len);
         self.current.truncate(saved.current_len);
@@ -842,7 +1021,7 @@ fn adapt_callable(
     in gen: G,
     value: T,
     ty: u32,
-    depth: u64
+    depth: u64,
 ) -> T {
     if depth >= gen.layers.len() || !effectful_fn_type(in types, ty) {
         return value;
@@ -991,7 +1170,7 @@ fn action_with(
     inout gen: G,
     action: T,
     may_abort: bool,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     sync(inout builder, in gen, inout r#out);
     if may_abort {
@@ -1341,7 +1520,7 @@ fn scalar_value(inout builder: B, in types: Types, in ctx: Y, inout gen: G, func
         ctx.ast.x(value, 1),
         ctx.ast.x(value, 2),
         ctx.ast.xs(value, 1),
-        func.result
+        func.result,
     );
     let result = ty(inout builder, in types, in ctx, in gen, func.result);
     ascribe(inout builder, term, result)
@@ -1428,7 +1607,7 @@ fn get_path(
     base: T,
     ty: u32,
     in path: ChunkSeq[u32],
-    from: u64
+    from: u64,
 ) -> T {
     let mut term = base;
     let mut current = ty;
@@ -1451,7 +1630,7 @@ fn get_field(
     in ctx: Y,
     base: T,
     ty: u32,
-    field_sym: u32
+    field_sym: u32,
 ) -> T {
     let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
     path.push(field_sym);
@@ -1469,7 +1648,7 @@ fn set_path(
     ty: u32,
     in path: ChunkSeq[u32],
     from: u64,
-    value: T
+    value: T,
 ) -> T {
     if from >= path.len() {
         return value;
@@ -1488,7 +1667,7 @@ fn set_path(
         inner_ty,
         in path,
         inc(from),
-        value
+        value,
     );
     let index = parse_index(in builder, field_sym);
     if is_tuple(in types, ty) && index != NONE64 {
@@ -1538,7 +1717,7 @@ fn assign(
     root: u32,
     in path: ChunkSeq[u32],
     value: T,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) {
     let index = gen.find(root);
     if index == NONE64 {
@@ -1559,7 +1738,7 @@ fn assign(
         entry.ty,
         in path,
         0,
-        value
+        value,
     );
     push_assign(inout builder, inout r#out, lean, updated);
 }
@@ -1571,7 +1750,7 @@ fn place_term(
     in ctx: Y,
     in gen: G,
     root: u32,
-    in path: ChunkSeq[u32]
+    in path: ChunkSeq[u32],
 ) -> T {
     let index = gen.find(root);
     if index == NONE64 {
@@ -1620,7 +1799,7 @@ fn pattern_types(
     in ctx: Y,
     pat_id: u64,
     ty: u32,
-    inout r#out: ChunkSeq[NameTy]
+    inout r#out: ChunkSeq[NameTy],
 ) {
     if ctx.ast.is_box(pat_id) {
         let mut inner = box_inner(in builder, in types, in ctx, ty);
@@ -1651,7 +1830,7 @@ fn pattern_types(
                     in ctx,
                     ctx.ast.px(pat_id, inc(i)),
                     types.arg(ty, i),
-                    inout r#out
+                    inout r#out,
                 );
             }
         }
@@ -1673,7 +1852,7 @@ fn pattern_types(
                     let field_ty = substitute(
                         inout types,
                         ctx.env.world.field(w(field_index)).ty,
-                        in vars
+                        in vars,
                     );
                     pattern_types(inout types, inout builder, in ctx, sub, field_ty, inout r#out);
                 }
@@ -1689,7 +1868,7 @@ fn pat(
     in ctx: Y,
     inout gen: G,
     pat_id: u64,
-    inout renames: ChunkSeq[Rename]
+    inout renames: ChunkSeq[Rename],
 ) -> T {
     if ctx.ast.is_box(pat_id) {
         return pat(
@@ -1698,7 +1877,7 @@ fn pat(
             in ctx,
             inout gen,
             ctx.ast.px(pat_id, 4),
-            inout renames
+            inout renames,
         );
     }
     let kind = ctx.ast.pkind(pat_id);
@@ -1749,7 +1928,7 @@ fn pat(
                 in ctx,
                 inout gen,
                 ctx.ast.px(pat_id, inc(i)),
-                inout renames
+                inout renames,
             );
             sub_pats.push(sub_pat);
         }
@@ -1787,7 +1966,7 @@ fn pat(
                             in ctx,
                             inout gen,
                             found,
-                            inout renames
+                            inout renames,
                         );
                         args.push(sub_pat);
                     }
@@ -1811,7 +1990,7 @@ fn pat(
                 in ctx,
                 inout gen,
                 ctx.ast.px(pat_id, add(4, i *% 2)),
-                inout renames
+                inout renames,
             );
             let pair_mark = builder.at();
             builder.put(label);
@@ -1835,7 +2014,7 @@ fn pat(
             in ctx,
             inout gen,
             ctx.ast.px(pat_id, add(4, i *% 2)),
-            inout renames
+            inout renames,
         );
         args.push(sub_pat);
     }
@@ -1851,7 +2030,7 @@ fn declare_renamed(
     pat_id: u64,
     ty: u32,
     in renames: ChunkSeq[Rename],
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) {
     let mut name_tys: ChunkSeq[NameTy] = ChunkSeq::new[NameTy]();
     pattern_types(inout types, inout builder, in ctx, pat_id, ty, inout name_tys);
@@ -1880,7 +2059,7 @@ fn bind_pattern(
     pat_id: u64,
     ty: u32,
     value: T,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) {
     if ctx.ast.pkind(pat_id) == PK_BIND && !ctx.ast.is_box(pat_id) {
         let lean = declare(inout builder, inout gen, ctx.ast.pxs(pat_id, 0), ty);
@@ -1906,7 +2085,7 @@ fn bind_pattern(
         pat_id,
         ty,
         in renames,
-        inout r#out
+        inout r#out,
     );
 }
 
@@ -1931,7 +2110,7 @@ fn expr(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let term = expr_inner(inout builder, inout types, in ctx, inout gen, expr_id, inout r#out);
     if never(in builder, in types, type_of(in ctx, expr_id)) {
@@ -1947,7 +2126,7 @@ fn operands(
     in ctx: Y,
     inout gen: G,
     in exprs: Slice[u64],
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> ChunkSeq[T] {
     let mut buffers: ChunkSeq[ChunkSeq[T]] = ChunkSeq::new[ChunkSeq[T]]();
     let mut terms = empty();
@@ -2032,7 +2211,7 @@ fn failure_checks(
     kind: u64,
     left: T,
     right: T,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) {
     if (op_is(in builder, op, in "/") || op_is(in builder, op, in "%"))
         && partial(in ctx, expr_id)
@@ -2063,7 +2242,7 @@ fn checked(
     count_kind: u64,
     a: T,
     x: T,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     sync_abort(inout builder, in gen, inout r#out);
     let tmp = temp(inout builder, inout gen);
@@ -2094,7 +2273,7 @@ fn expr_inner(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let kind = ctx.ast.kind(expr_id);
     if kind == X_LITERAL {
@@ -2106,7 +2285,7 @@ fn expr_inner(
             ctx.ast.x(expr_id, 1),
             ctx.ast.x(expr_id, 2),
             ctx.ast.xs(expr_id, 1),
-            lit_ty
+            lit_ty,
         );
         if lit_ty != NONE32 {
             let ty_term = ty(inout builder, in types, in ctx, in gen, lit_ty);
@@ -2129,7 +2308,7 @@ fn expr_inner(
             in ctx,
             inout gen,
             in elems.as_slice(),
-            inout r#out
+            inout r#out,
         );
         let checked_result = tuple(inout builder, in values);
         return_vector[u64](inout builder.work.words, sink elems);
@@ -2168,7 +2347,7 @@ fn expr_inner(
             in ctx,
             inout gen,
             ctx.ast.x(expr_id, 0),
-            inout r#out
+            inout r#out,
         );
         let yes = seq(inout builder, inout types, in ctx, inout gen, ctx.ast.x(expr_id, 1));
         let else_id = ctx.ast.x(expr_id, 2);
@@ -2210,7 +2389,7 @@ fn expr_inner(
             ctx.ast.x(expr_id, 0),
             NONE32,
             in args,
-            inout r#out
+            inout r#out,
         );
         return_vector[u64](inout builder.work.words, sink args);
         return extracted_value;
@@ -2232,7 +2411,7 @@ fn expr_inner(
             in ctx,
             inout gen,
             ctx.ast.x(expr_id, 0),
-            inout r#out
+            inout r#out,
         );
         sync_abort(inout builder, in gen, inout r#out);
         let tmp = temp(inout builder, inout gen);
@@ -2290,7 +2469,7 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, name: u32)
                 inout builder,
                 in "a fuel companion cannot pass the recursive function '",
                 name,
-                in "' as a value without a monadic callback type and a closed state frame"
+                in "' as a value without a monadic callback type and a closed state frame",
             );
             return unit(inout builder);
         }
@@ -2309,7 +2488,7 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, name: u32)
                         inout builder,
                         in "missing lexical capability '",
                         label,
-                        in "' for function value"
+                        in "' for function value",
                     );
                     return unit(inout builder);
                 }
@@ -2350,7 +2529,7 @@ fn struct_expr(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let struct_name = ctx.ast.xs(expr_id, 0);
     let field_count = ctx.ast.x(expr_id, 1);
@@ -2364,7 +2543,7 @@ fn struct_expr(
         in ctx,
         inout gen,
         in field_exprs.as_slice(),
-        inout r#out
+        inout r#out,
     );
     let ctor_id = lookup_constructor(in builder, in ctx.env.world, struct_name);
     if ctor_id != NONE64 {
@@ -2423,7 +2602,7 @@ fn unary_expr(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let op = ctx.ast.xs(expr_id, 0);
     let operand_id = ctx.ast.x(expr_id, 1);
@@ -2435,7 +2614,7 @@ fn unary_expr(
         expr_id,
         op,
         operand_id,
-        inout r#out
+        inout r#out,
     ) {
         return converted;
     }
@@ -2455,7 +2634,7 @@ fn unary_expr(
             kind,
             operand_ref,
             unit_value,
-            inout has_check
+            inout has_check,
         );
         let mut stmts = empty();
         let none = unit(inout builder);
@@ -2493,7 +2672,7 @@ fn binary_expr(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let op = ctx.ast.xs(expr_id, 0);
     let left_id = ctx.ast.x(expr_id, 1);
@@ -2512,7 +2691,7 @@ fn binary_expr(
                 inout builder,
                 if is_and { OP_BOOL_AND } else { OP_BOOL_OR },
                 left,
-                right
+                right,
             );
         }
         let tmp = temp(inout builder, inout gen);
@@ -2539,7 +2718,7 @@ fn binary_expr(
         in ctx,
         inout gen,
         in two(left_id, right_id).as_slice(),
-        inout r#out
+        inout r#out,
     );
     let left_value = get(in values, 0);
     let right_value = get(in values, 1);
@@ -2562,7 +2741,7 @@ fn binary_expr(
                 count_kind,
                 left_value,
                 right_value,
-                inout r#out
+                inout r#out,
             );
         }
         return shift_term(inout builder, shift_left, kind, count_kind, left_value, right_value);
@@ -2592,7 +2771,7 @@ fn binary_expr(
             0,
             left_value,
             right_value,
-            inout r#out
+            inout r#out,
         );
     }
     let cmp = if op_is(in builder, op, in "<") {
@@ -2619,7 +2798,7 @@ fn assign_expr(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) {
     let op = ctx.ast.xs(expr_id, 0);
     let place_id = ctx.ast.x(expr_id, 1);
@@ -2647,7 +2826,7 @@ fn assign_expr(
                 0,
                 old,
                 value,
-                inout r#out
+                inout r#out,
             );
         } else {
             new = arith_term(inout builder, head, kind, old, value);
@@ -2663,7 +2842,7 @@ fn block_expr(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let scope_len = gen.scope.len();
     let stmt_count = ctx.ast.x(expr_id, 0);
@@ -2682,7 +2861,7 @@ fn block_expr(
                     in ctx,
                     inout gen,
                     stmt_expr,
-                    inout r#out
+                    inout r#out,
                 );
                 diverged = true;
                 break;
@@ -2705,7 +2884,7 @@ fn block_expr(
                 in ctx,
                 inout gen,
                 init_id,
-                inout r#out
+                inout r#out,
             );
             let mut inferred = declared;
             if declared == NONE32 {
@@ -2728,7 +2907,7 @@ fn block_expr(
                 pat_id,
                 inferred,
                 init_value,
-                inout r#out
+                inout r#out,
             );
         }
     }
@@ -2751,7 +2930,7 @@ fn match_expr(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let value = ctx.ast.x(expr_id, 0);
     let mut scrutinee_ty = type_of(in ctx, value);
@@ -2783,7 +2962,7 @@ fn match_expr(
             pat_id,
             scrutinee_ty,
             in renames,
-            inout stmts
+            inout stmts,
         );
         let result = expr(inout builder, inout types, in ctx, inout gen, body, inout stmts);
         let pure_result = pure(inout builder, result);
@@ -2804,7 +2983,7 @@ fn index_expr(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let base = ctx.ast.x(expr_id, 0);
     let index = ctx.ast.x(expr_id, 1);
@@ -2835,7 +3014,7 @@ fn index_expr(
             inout gen,
             Q_SUB_SLICE,
             in exprs,
-            inout r#out
+            inout r#out,
         );
         return_vector[u64](inout builder.work.words, sink exprs);
         return extracted_value;
@@ -2856,7 +3035,7 @@ fn index_expr(
         in ctx,
         inout gen,
         in two(base, index).as_slice(),
-        inout r#out
+        inout r#out,
     );
     if builder.failed {
         // The first error is the output; the selection chain is quadratic
@@ -2997,7 +3176,7 @@ fn replace_view(
     in ctx: Y,
     inout gen: G,
     id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let call = ctx.ast.x(id, 0);
     let callee = ctx.ast.x(call, 0);
@@ -3030,7 +3209,7 @@ fn replace_view(
         in ctx,
         inout gen,
         replacement,
-        inout update_stmts
+        inout update_stmts,
     );
     let updated = gapp3(inout builder, in "Array", in "setIfInBounds", array, i, new_value);
     seq_update(inout builder, inout types, in ctx, inout gen, recv, updated, inout update_stmts);
@@ -3047,7 +3226,7 @@ fn seq_update(
     inout gen: G,
     recv: u64,
     value: T,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) {
     let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
     let root = place_of(in ctx, recv, inout path);
@@ -3072,7 +3251,7 @@ fn seq_op(
     inout gen: G,
     op: u64,
     in es: ChunkSeq[u64],
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let terms = operands(
         inout builder,
@@ -3080,7 +3259,7 @@ fn seq_op(
         in ctx,
         inout gen,
         in es.as_slice(),
-        inout r#out
+        inout r#out,
     );
     let recv_id = es.try_get(0).unwrap_or(0);
     let a0 = get(in terms, 0);
@@ -3245,7 +3424,7 @@ fn fail_with_name(
     inout builder.{err, failed, names}: B,
     in prefix: Str,
     name: u32,
-    in suffix: Str
+    in suffix: Str,
 ) {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout message, in prefix);
@@ -3335,7 +3514,7 @@ fn tiled_term(
     op: u64,
     extra: u64,
     in terms: ChunkSeq[T],
-    inout mutates: bool
+    inout mutates: bool,
 ) -> T {
     let a0 = get(in terms, 0);
     let a1 = get(in terms, 1);
@@ -3412,7 +3591,7 @@ fn total_integer_term(
     expr_id: u64,
     operation: u32,
     operand_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> Option[T] {
     let target = type_of(in ctx, expr_id);
     let source = type_of(in ctx, operand_id);
@@ -3442,7 +3621,7 @@ fn total_integer_term(
             source_kind,
             target_kind,
             in lean_type,
-            operand
+            operand,
         ))
     } else {
         Option::Some(total_machine_integer(inout builder, source_kind, in lean_type, operand))
@@ -3461,7 +3640,7 @@ fn call(
     callee: u64,
     rewritten: u32,
     in args: ChunkSeq[u64],
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let route = route_at(in ctx, expr_id);
     let callee_kind = if rewritten != NONE32 {
@@ -3505,7 +3684,7 @@ fn call(
             inout gen,
             seq_code,
             in exprs,
-            inout r#out
+            inout r#out,
         );
         return_vector[u64](inout builder.work.words, sink exprs);
         return extracted_value;
@@ -3544,7 +3723,7 @@ fn call(
                 in ctx,
                 inout gen,
                 in exprs.as_slice(),
-                inout r#out
+                inout r#out,
             );
             let mut mutates = false;
             let term = tiled_term(inout builder, tiled_op, extra, in terms, inout mutates);
@@ -3573,7 +3752,7 @@ fn call(
                     root,
                     in path,
                     term,
-                    inout r#out
+                    inout r#out,
                 );
                 let checked_result = unit(inout builder);
                 return_vector[u32](inout builder.work.ids, sink path);
@@ -3621,7 +3800,7 @@ fn call(
                     callee,
                     method_name,
                     in actual,
-                    inout r#out
+                    inout r#out,
                 );
                 return_vector[u64](inout builder.work.words, sink actual);
                 return extracted_value;
@@ -3650,7 +3829,7 @@ fn call(
                     true,
                     cap_evidence,
                     in args,
-                    inout r#out
+                    inout r#out,
                 );
             }
         }
@@ -3674,7 +3853,7 @@ fn call(
                 expr_id,
                 callee_name,
                 args.try_get(0).unwrap_or(NONE),
-                inout r#out
+                inout r#out,
             ) {
                 return value;
             }
@@ -3691,7 +3870,7 @@ fn call(
                     in ctx,
                     inout gen,
                     in args.as_slice(),
-                    inout r#out
+                    inout r#out,
                 );
                 return rotate_term(
                     inout builder,
@@ -3699,7 +3878,7 @@ fn call(
                     kind,
                     count_kind,
                     get(in values, 0),
-                    get(in values, 1)
+                    get(in values, 1),
                 );
             }
         }
@@ -3712,7 +3891,7 @@ fn call(
                 inout builder,
                 in "Lean extraction does not model the integer intrinsic '",
                 callee_name,
-                in "' yet (vesper.arith.checked/1 bit operations, shifts and conversions are refused)"
+                in "' yet (vesper.arith.checked/1 bit operations, shifts and conversions are refused)",
             );
             return unit(inout builder);
         }
@@ -3723,14 +3902,14 @@ fn call(
                 in ctx,
                 inout gen,
                 in args.as_slice(),
-                inout r#out
+                inout r#out,
             );
             return arith_term(
                 inout builder,
                 ctx.ast.sym(wrapping),
                 0,
                 get(in values, 0),
-                get(in values, 1)
+                get(in values, 1),
             );
         }
     }
@@ -3744,7 +3923,7 @@ fn call(
                 inout gen,
                 resumption,
                 in args,
-                inout r#out
+                inout r#out,
             );
         }
         if resumption.fallback == NONE32 {
@@ -3759,7 +3938,7 @@ fn call(
             in ctx,
             inout gen,
             in args.as_slice(),
-            inout r#out
+            inout r#out,
         );
         let fallback_ref = lref(inout builder, resumption.fallback);
         let call = app(inout builder, fallback_ref, in values);
@@ -3792,7 +3971,7 @@ fn call(
                 true,
                 cap_evidence,
                 in args,
-                inout r#out
+                inout r#out,
             );
         }
         let key = if rewritten == NONE32 {
@@ -3819,7 +3998,7 @@ fn call(
             false,
             none,
             in args,
-            inout r#out
+            inout r#out,
         );
     }
     if ctx.fip
@@ -3840,7 +4019,7 @@ fn call(
             in ctx,
             inout gen,
             in args.as_slice(),
-            inout r#out
+            inout r#out,
         );
         let ctor = constructor(inout builder, in ctx, callee_name);
         return app(inout builder, ctor, in values);
@@ -3854,7 +4033,7 @@ fn call(
             expr_id,
             callee_name,
             in args,
-            inout r#out
+            inout r#out,
         );
     }
     if !is_fn {
@@ -3875,7 +4054,7 @@ fn call(
             in types,
             in ctx,
             inout gen,
-            ctx.ast.function(func_index)
+            ctx.ast.function(func_index),
         );
     }
     // Beta-reduce only a transparent, single-use pure callback. Never
@@ -3903,7 +4082,7 @@ fn call(
                     callback,
                     target,
                     in rest,
-                    inout r#out
+                    inout r#out,
                 );
                 return_vector[u64](inout builder.work.words, sink rest);
                 return extracted_value;
@@ -3950,7 +4129,7 @@ fn call(
                         in types,
                         in ctx,
                         in gen,
-                        u32_at(in args, 0)
+                        u32_at(in args, 0),
                     );
                     if dictionary.n != 0 {
                         let cap_name = builder.numbered(in "$cap", index);
@@ -3992,7 +4171,7 @@ fn call(
         in ctx,
         inout gen,
         in args.as_slice(),
-        inout r#out
+        inout r#out,
     );
     for i in 0..values.len() {
         let pos_arg = pos(inout builder, get(in values, i));
@@ -4008,7 +4187,7 @@ fn call(
                 src: 0,
                 proj_start: param.proj_start,
                 proj_count: param.proj_count,
-                arg: args.try_get(i).unwrap_or(0)
+                arg: args.try_get(i).unwrap_or(0),
             });
         }
     }
@@ -4021,7 +4200,7 @@ fn call(
             inout gen,
             in states,
             in vars,
-            inout has_sync
+            inout has_sync,
         );
         if has_sync {
             let sync_arg = named_arg(inout builder, in SYNC, sync_value);
@@ -4033,7 +4212,7 @@ fn call(
             inout builder,
             in "a fuel companion cannot call the recursive function '",
             callee_name,
-            in "' inside a pure closure"
+            in "' inside a pure closure",
         );
         return unit(inout builder);
     }
@@ -4070,7 +4249,7 @@ fn call(
         result,
         in states,
         in vars,
-        inout r#out
+        inout r#out,
     )
 }
 
@@ -4145,7 +4324,7 @@ fn generator_cap(in gen: G, name: u32, label: u32, in args: ChunkSeq[u32]) -> Ca
                     removed: false,
                     inst: instance,
                     term: layer.dictionary,
-                    depth
+                    depth,
                 };
             }
         }
@@ -4161,7 +4340,7 @@ fn callback_action(
     in ctx: Y,
     in gen: G,
     target: u32,
-    in captures: ChunkSeq[u32]
+    in captures: ChunkSeq[u32],
 ) -> T {
     let func = ctx.ast.fn_index(target);
     let declared = ctx.ast.function(func);
@@ -4266,7 +4445,7 @@ fn local_call(
     expr_id: u64,
     name: u32,
     in args: ChunkSeq[u64],
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let entry = gen.local(gen.find(name));
     let fn_node = types.node(entry.ty);
@@ -4280,7 +4459,7 @@ fn local_call(
         in ctx,
         inout gen,
         in args.as_slice(),
-        inout r#out
+        inout r#out,
     );
     if values.is_empty() {
         let unit_value = unit(inout builder);
@@ -4297,7 +4476,7 @@ fn local_call(
                 src: 2,
                 proj_start: 0,
                 proj_count: 0,
-                arg: args.try_get(i).unwrap_or(0)
+                arg: args.try_get(i).unwrap_or(0),
             });
         }
     }
@@ -4329,7 +4508,7 @@ fn local_call(
         result,
         in states,
         in vars,
-        inout r#out
+        inout r#out,
     )
 }
 
@@ -4351,7 +4530,7 @@ fn inst_of_node(in types: Types, inout gen.{inst_args}: G, i: u64) -> Inst {
         },
         arg_start,
         arg_count: w(entry.n),
-        key: NONE32
+        key: NONE32,
     }
 }
 
@@ -4403,7 +4582,7 @@ fn unique_slot(
     in ast: Ast,
     func: SrcFn,
     index: u64,
-    label: u32
+    label: u32,
 ) -> u32 {
     let alias = source_slot(inout builder, in types, in ast, label);
     if alias == label || alias == NONE32 || starts_with(in builder, alias, in "$") {
@@ -4426,7 +4605,7 @@ pub fn collect_slot_aliases(
     inout builder: B,
     in types: Types,
     in ast: Ast,
-    inout fns.{aliases}: Fns
+    inout fns.{aliases}: Fns,
 ) {
     for i in 0..ast.fns.len() {
         let func = ast.function(i);
@@ -4588,7 +4767,7 @@ fn assign_states(
     n: u64,
     in states: ChunkSeq[St],
     in vars: Vars,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) {
     for index in 0..states.len() {
         let borrowed = st_at(in states.as_slice(), index);
@@ -4609,7 +4788,7 @@ fn assign_states(
                 root,
                 in path,
                 value,
-                inout r#out
+                inout r#out,
             );
         } else {
             for q in 0..borrowed.proj_count {
@@ -4629,7 +4808,7 @@ fn assign_states(
                     value,
                     param_ty,
                     in proj,
-                    0
+                    0,
                 );
                 assign(
                     inout builder,
@@ -4639,7 +4818,7 @@ fn assign_states(
                     root,
                     in target,
                     projected,
-                    inout r#out
+                    inout r#out,
                 );
                 return_vector[u32](inout builder.work.ids, sink proj);
                 return_vector[u32](inout builder.work.ids, sink target);
@@ -4658,7 +4837,7 @@ fn restore_states(
     result: T,
     in states: ChunkSeq[St],
     in vars: Vars,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let arity = inc(states.len());
     assign_states(
@@ -4671,7 +4850,7 @@ fn restore_states(
         arity,
         in states,
         in vars,
-        inout r#out
+        inout r#out,
     );
     tuple_get(inout builder, result, 0, arity)
 }
@@ -4684,7 +4863,7 @@ fn callee_sync(
     inout gen: G,
     in states: ChunkSeq[St],
     in vars: Vars,
-    inout has: bool
+    inout has: bool,
 ) -> T {
     has = false;
     let mut frames = false;
@@ -4740,7 +4919,7 @@ fn callee_sync(
         states.len(),
         in states,
         in vars,
-        inout body
+        inout body,
     );
     gen.alias_written = written;
     sync(inout builder, in gen, inout body);
@@ -4774,7 +4953,7 @@ fn op_value_type(
     in ctx: Y,
     in gen: G,
     sig: EffOp,
-    in vars: Vars
+    in vars: Vars,
 ) -> T {
     let mut tys = empty();
     let result_ty = substitute(inout types, sig.result, in vars);
@@ -4830,7 +5009,7 @@ fn perform_op(
     has_evidence: bool,
     ev: T,
     in args: ChunkSeq[u64],
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let decl_index = ctx.ast.eff_index(eff);
     if decl_index == NONE {
@@ -4850,7 +5029,7 @@ fn perform_op(
         in ctx,
         inout gen,
         in args.as_slice(),
-        inout r#out
+        inout r#out,
     );
     let vars = effect_vars(in ctx, in gen, decl, layer);
     let mut direct = false;
@@ -4859,7 +5038,7 @@ fn perform_op(
         implementation: 0,
         aliased_start: 0,
         aliased_count: 0,
-        post_access: false
+        post_access: false,
     };
     if layer != NONE64 {
         let handler_layer = gen.layer(layer);
@@ -4906,7 +5085,7 @@ fn perform_op(
                         slot_value,
                         local.ty,
                         in path,
-                        0
+                        0,
                     );
                     let param_ty = substitute(inout types, param.ty, in vars);
                     let setter_frame = named(inout builder, in "$w");
@@ -4914,14 +5093,14 @@ fn perform_op(
                         inout builder,
                         setter_frame,
                         frame_slot,
-                        frame_len
+                        frame_len,
                     );
                     let borrowed = St {
                         ty: param.ty,
                         src: 1,
                         proj_start: param.proj_start,
                         proj_count: param.proj_count,
-                        arg
+                        arg,
                     };
                     let proj_count = if param.proj_count == 0 {
                         1
@@ -4948,7 +5127,7 @@ fn perform_op(
                             new_value,
                             param_ty,
                             in proj,
-                            0
+                            0,
                         );
                         component = set_path(
                             inout builder,
@@ -4958,7 +5137,7 @@ fn perform_op(
                             local.ty,
                             in full,
                             0,
-                            new_part
+                            new_part,
                         );
                         return_vector[u32](inout builder.work.ids, sink proj);
                         return_vector[u32](inout builder.work.ids, sink full);
@@ -5003,7 +5182,7 @@ fn perform_op(
                     put_sym(in builder, inout message, op);
                     put(
                         inout message,
-                        in ": the borrowed place is local to the handled computation"
+                        in ": the borrowed place is local to the handled computation",
                     );
                     fail_bytes(inout builder, in message);
                     return unit(inout builder);
@@ -5051,7 +5230,7 @@ fn perform_op(
                 src: 1,
                 proj_start: inout_param.proj_start,
                 proj_count: inout_param.proj_count,
-                arg: args.try_get(i).unwrap_or(0)
+                arg: args.try_get(i).unwrap_or(0),
             });
         }
     }
@@ -5069,7 +5248,7 @@ fn perform_op(
         result,
         in states,
         in vars,
-        inout r#out
+        inout r#out,
     )
 }
 
@@ -5111,7 +5290,7 @@ fn resume_call(
     inout gen: G,
     k: Resumption,
     in args: ChunkSeq[u64],
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let values = operands(
         inout builder,
@@ -5119,7 +5298,7 @@ fn resume_call(
         in ctx,
         inout gen,
         in args.as_slice(),
-        inout r#out
+        inout r#out,
     );
     let mut resumed = empty();
     if values.len() > 0 {
@@ -5195,7 +5374,7 @@ fn resume_call(
             some_pat,
             in refresh,
             none_pat,
-            in none_body
+            in none_body,
         );
         r#out.push(lens_match);
     }
@@ -5241,7 +5420,7 @@ fn clause_at(in ctx: Y, expr_id: u64, offset: u64, names: bool) -> Clause {
         free_at,
         name_count,
         names_at,
-        next
+        next,
     }
 }
 
@@ -5261,7 +5440,7 @@ fn capture_clause(
     in ctx: Y,
     expr_id: u64,
     clause: Clause,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) {
     for i in 0..clause.free_count {
         let name = ctx.ast.xs(expr_id, add(clause.free_at, i));
@@ -5295,7 +5474,7 @@ fn pattern_paths(
     ty: u32,
     in path: ChunkSeq[u32],
     inout pool: ChunkSeq[u32],
-    inout r#out: ChunkSeq[PPath]
+    inout r#out: ChunkSeq[PPath],
 ) {
     if builder.failed {
         return;
@@ -5318,7 +5497,7 @@ fn pattern_paths(
                     inner,
                     in path,
                     inout pool,
-                    inout r#out
+                    inout r#out,
                 );
             }
         }
@@ -5356,7 +5535,7 @@ fn pattern_paths(
                 types.arg(ty, i),
                 in next,
                 inout pool,
-                inout r#out
+                inout r#out,
             );
             return_vector[u32](inout builder.work.ids, sink next);
         }
@@ -5394,7 +5573,7 @@ fn pattern_paths(
                 field_ty,
                 in next,
                 inout pool,
-                inout r#out
+                inout r#out,
             );
             return_vector[u32](inout builder.work.ids, sink next);
         }
@@ -5418,7 +5597,7 @@ fn post_resume_access(
     expr_id: u64,
     clause: Clause,
     resume: u32,
-    in aliases: ChunkSeq[PPath]
+    in aliases: ChunkSeq[PPath],
 ) -> bool {
     let mut first = NONE64;
     for i in 0..clause.name_count {
@@ -5541,7 +5720,7 @@ fn handler(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     gen.counter = inc(gen.counter);
     let id = gen.counter;
@@ -5695,7 +5874,7 @@ fn handler(
         clause_pat(in ctx, expr_id, return_clause, 0),
         return_type,
         return_value,
-        inout clause
+        inout clause,
     );
     let return_output = expr(
         inout builder,
@@ -5703,7 +5882,7 @@ fn handler(
         in ctx,
         inout gen,
         return_clause.body,
-        inout clause
+        inout clause,
     );
     let frame_state_ref = lref(inout builder, state_arg);
     let return_frame = pair_get(inout builder, frame_state_ref, 2);
@@ -5771,7 +5950,7 @@ fn handler(
                 param_ty,
                 in root,
                 inout scratch,
-                inout alias_names
+                inout alias_names,
             );
         }
         if builder.failed {
@@ -5787,7 +5966,7 @@ fn handler(
             put_sym(in builder, inout message, op_clause.name);
             put(
                 inout message,
-                in " after resumption when the handled computation may perform it through a helper, callback, or closure"
+                in " after resumption when the handled computation may perform it through a helper, callback, or closure",
             );
             fail_bytes(inout builder, in message);
             return unit(inout builder);
@@ -5829,7 +6008,7 @@ fn handler(
                     clause_pat(in ctx, expr_id, op_clause, i),
                     param_ty,
                     raw_ref,
-                    inout clause_stmts
+                    inout clause_stmts,
                 );
                 continue;
             }
@@ -5866,7 +6045,7 @@ fn handler(
                 param_ty,
                 in root,
                 inout pool,
-                inout arg_paths
+                inout arg_paths,
             );
             if builder.failed {
                 return unit(inout builder);
@@ -5887,7 +6066,7 @@ fn handler(
                     whole_ref,
                     param_ty,
                     in path,
-                    0
+                    0,
                 );
                 let none3 = unit(inout builder);
                 let_local(inout builder, inout clause_stmts, lean, part_value, false, none3, true);
@@ -5906,7 +6085,7 @@ fn handler(
                 ty: param_ty,
                 pass: param.pass,
                 bind_start,
-                bind_count: gen.alias_binds.len() -% bind_start
+                bind_count: gen.alias_binds.len() -% bind_start,
             });
             return_vector[u32](inout builder.work.ids, sink pool);
         }
@@ -5922,7 +6101,7 @@ fn handler(
                 clause_pat(in ctx, expr_id, op_clause, sig.param_count),
                 state_type,
                 user_part,
-                inout clause_stmts
+                inout clause_stmts,
             );
         }
         let fallback_ok = frame.is_empty() && aliased_count == 0;
@@ -5973,7 +6152,7 @@ fn handler(
                     fallback_lambda,
                     false,
                     none4,
-                    false
+                    false,
                 );
                 fallback = fallback_fn;
             }
@@ -5987,7 +6166,7 @@ fn handler(
                 depth: gen.layers.len(),
                 alias_start,
                 alias_count,
-                fallback
+                fallback,
             });
         }
         let clause_output = expr(
@@ -5996,7 +6175,7 @@ fn handler(
             in ctx,
             inout gen,
             op_clause.body,
-            inout clause_stmts
+            inout clause_stmts,
         );
         let output_tmp = temp(inout builder, inout gen);
         let_local(
@@ -6006,7 +6185,7 @@ fn handler(
             clause_output,
             true,
             output,
-            false
+            false,
         );
         for i in 0..alias_count {
             let alias = gen.alias(add(alias_start, i));
@@ -6037,7 +6216,7 @@ fn handler(
                     some_pat,
                     in set_body,
                     none_pat,
-                    in none_body
+                    in none_body,
                 );
                 clause_stmts.push(stmt);
             }
@@ -6089,7 +6268,7 @@ fn handler(
             impl_lambda,
             true,
             sig_ty,
-            false
+            false,
         );
         let impl_ref = lref(inout builder, implementation);
         let mut nones = empty();
@@ -6105,7 +6284,7 @@ fn handler(
             implementation,
             aliased_start,
             aliased_count,
-            post_access
+            post_access,
         });
         return_vector[u32](inout builder.work.ids, sink scratch);
         return_vector[u32](inout builder.work.ids, sink lens_names);
@@ -6134,7 +6313,7 @@ fn handler(
         dict_value,
         true,
         dictionary_type,
-        false
+        false,
     );
     let dict_ref = lref(inout builder, dictionary);
     let instance_stmt = let_instance(inout builder, dictionary_type, dict_ref);
@@ -6174,7 +6353,7 @@ fn handler(
         removed: false,
         inst,
         term: lref(inout builder, dictionary),
-        depth: gen.layers.len()
+        depth: gen.layers.len(),
     };
     gen.caps.push(binding);
     if label != NONE32 {
@@ -6187,7 +6366,7 @@ fn handler(
             inout builder,
             inout gen,
             u64_at(in frame, i),
-            inout body_statements
+            inout body_statements,
         );
     }
     let body_value = expr(
@@ -6196,7 +6375,7 @@ fn handler(
         in ctx,
         inout gen,
         body,
-        inout body_statements
+        inout body_statements,
     );
     let body_tmp = temp(inout builder, inout gen);
     let_local(
@@ -6206,7 +6385,7 @@ fn handler(
         body_value,
         true,
         body_ty_term,
-        false
+        false,
     );
     sync(inout builder, in gen, inout body_statements);
     sync_caller(inout builder, in gen, inout body_statements);
@@ -6223,7 +6402,7 @@ fn handler(
         computation_body,
         true,
         computation_ty,
-        false
+        false,
     );
     let computation_ref = lref(inout builder, computation);
     let return_ref = lref(inout builder, returned);
@@ -6254,7 +6433,7 @@ fn closure(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
-    inout r#out: ChunkSeq[T]
+    inout r#out: ChunkSeq[T],
 ) -> T {
     let fn_ty = ctx.ast.xt(expr_id, 0);
     if fn_ty == NONE32 || types.node(fn_ty).kind != TyKind::Fn {
@@ -6314,7 +6493,7 @@ fn closure(
                         removed: false,
                         inst: cap.inst,
                         term: cap.term,
-                        depth: cap.depth
+                        depth: cap.depth,
                     });
                 }
             }
@@ -6532,7 +6711,7 @@ fn fold_term(
     e: u64,
     pat_id: u64,
     name: u32,
-    inout recurs: bool
+    inout recurs: bool,
 ) -> bool {
     if ast.kind(e) == X_LITERAL {
         return ast.x(e, 0) == L_INT;
@@ -6554,7 +6733,7 @@ fn fold_term(
                 ast.x(e, CALL_SECOND_VALUE),
                 pat_id,
                 name,
-                inout recurs
+                inout recurs,
             );
     }
     if ast.x(e, CALL_ARITY) != 1
@@ -6592,7 +6771,7 @@ fn structural_fold(in builder: B, in types: Types, in ast: Ast, func: SrcFn, bod
             ast.x(body, add(MATCH_BODY, at)),
             ast.x(body, add(MATCH_PATTERN, at)),
             func.name,
-            inout recurs
+            inout recurs,
         ) {
             return false;
         }
@@ -6775,7 +6954,7 @@ fn direct_scan(
     guard: u64,
     base: u64,
     branch: u64,
-    binding: u32
+    binding: u32,
 ) -> Option[CounterEdge] {
     let probe = ctx.ast.x(branch, 0);
     let call = ctx.ast.x(branch, MATCH_PRESENT_BODY);
@@ -7019,7 +7198,7 @@ pub fn function(
     inout types: Types,
     in ctx: Y,
     inout gen: G,
-    func_index: u64
+    func_index: u64,
 ) -> T {
     let func = ctx.ast.function(func_index);
     let sig_index = ctx.env.fns.find(func.name);
@@ -7076,7 +7255,7 @@ pub fn function(
                 removed: false,
                 inst,
                 term: lref(inout builder, variable),
-                depth: 0
+                depth: 0,
             };
             if inst.label != NONE32 {
                 gen.caps.push(binding);
@@ -7090,7 +7269,7 @@ pub fn function(
                     in ctx.ast,
                     func,
                     index,
-                    inst.label
+                    inst.label,
                 );
                 if alias != NONE32 {
                     binding.key = alias;
@@ -7130,7 +7309,7 @@ pub fn function(
                     in types,
                     in ctx,
                     in gen,
-                    ctx.ast.param_ty(func, i)
+                    ctx.ast.param_ty(func, i),
                 );
                 states.push(param_term);
             }

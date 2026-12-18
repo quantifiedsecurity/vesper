@@ -11,33 +11,86 @@
 // is planned: no models, scopes, `dyn`, ADT bounds or function values. Every
 // other module answers `None`, which declines it as before.
 
+use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
-    Ast, ListRef, BoundNode, ConfNode, EffectNode, EffectsNode, ExprNode, GenericNode, ImplNode,
-    ItemNode, TraitRefNode, TypeNode, WhereNode, expr_at, list_at, list_len, none, type_at,
-    type_name
+    Ast,
+    BoundNode,
+    ConfNode,
+    EffectNode,
+    EffectsNode,
+    ExprNode,
+    GenericNode,
+    ImplNode,
+    ItemNode,
+    ListRef,
+    TraitRefNode,
+    TypeNode,
+    WhereNode,
+    adt_at,
+    expr_at,
+    field_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    pat_at,
+    stmt_at,
+    type_at,
+    type_name,
+    variant_at,
 };
-use @vesper/check-collect::{name_text};
+use @vesper/check-collect::name_text;
 use @vesper/check-core-typing::exprs::{
-    capability_source, ANSWER_A, ANSWER_END, ANSWER_FUNCTION, ANSWER_KIND, ANSWER_START,
-    ANSWER_WIDTH, CALL_ROW_COUNT, BOX_ROW_WIDTH, CALL_ROW_WIDTH, CALL_VAR_NAME, CALL_VAR_TYPE,
-    CALL_VAR_WIDTH, Ck
+    ANSWER_A,
+    ANSWER_END,
+    ANSWER_FUNCTION,
+    ANSWER_KIND,
+    ANSWER_START,
+    ANSWER_WIDTH,
+    BOX_ROW_WIDTH,
+    CALL_ROW_COUNT,
+    CALL_ROW_WIDTH,
+    CALL_VAR_NAME,
+    CALL_VAR_TYPE,
+    CALL_VAR_WIDTH,
+    Ck,
+    capability_source,
 };
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::util::{
-    take_vector, return_vector, add, n32, push_sort_word, put_text_words, stable_name_order,
-    text_less, u32_at, u64_at, u8_at, w
+    add,
+    n32,
+    push_sort_word,
+    put_text_words,
+    return_vector,
+    stable_name_order,
+    take_vector,
+    text_less,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
 };
 use @vesper/check-pact::{
-    MonoDiags, MonoPlan, mono_diags_new, session_is_ok, session_mono_plan, session_open
+    MonoDiags,
+    MonoPlan,
+    mono_diags_new,
+    session_is_ok,
+    session_mono_plan,
+    session_open,
 };
-use @vesper/check-world::{pact_session_input_words_of};
-use @vesper-std/arena::{idx_from_raw};
+use @vesper/check-world::pact_session_input_words_of;
 use self::pact_ast::{
-    InstancePlan, bounded_conformance_of, fn_at, impl_at, impl_method_name, instance_plan_new,
-    is_dyn_parameter
+    InstancePlan,
+    bounded_conformance_of,
+    fn_at,
+    impl_at,
+    impl_method_name,
+    instance_plan_new,
+    is_dyn_parameter,
 };
-use self::trait_scope::{model_scopes_at};
+use self::trait_scope::model_scopes_at;
 
 // `ItemNode::kind`.
 const ITEM_FN: u8 = 2;
@@ -45,9 +98,14 @@ const ITEM_IMPL: u8 = 4;
 
 // `ExprNode::kind`.
 const EX_NAME: u8 = 2;
+const EX_STRUCT: u8 = 4;
 const EX_CALL: u8 = 6;
 const EX_FIELD: u8 = 7;
 const EX_UNARY: u8 = 10;
+
+// `StmtNode::kind` of a `let`, and `PatNode::kind` of a name binding.
+const STMT_LET: u8 = 1;
+const PAT_BIND: u8 = 2;
 
 // `TypeNode::kind` of the first pass module's own types.
 const TYPE_NAMED: u8 = 1;
@@ -76,6 +134,13 @@ const UNRESOLVED_CALL: u64 = 18446744073709551614;
 
 // Between a type and its method in a method's plan name.
 const MEMBER_SEPARATOR: Str = "::";
+const SELF_RECEIVER: Str = "self";
+const SELF_TYPE_NAME: Str = "Self";
+const COLON: u8 = 58;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+// How many nested field accesses a receiver path follows.
+const FIELD_PATH_LIMIT: u64 = 8;
 const WORD_BYTES: u64 = 8;
 const BYTE_MASK: u64 = 255;
 const BYTE_BITS: u32 = 8;
@@ -95,7 +160,7 @@ struct Enc {
     // The index of each type of the typed module that was written.
     memo: ChunkSeq[u32],
     // Set when a type has parts the plan input does not carry.
-    failed: bool
+    failed: bool,
 }
 
 fn enc_new(type_slots: u64) -> Enc {
@@ -110,7 +175,7 @@ fn enc_new(type_slots: u64) -> Enc {
         types: ChunkSeq::new[u64](),
         type_count: 0,
         memo,
-        failed: false
+        failed: false,
     }
 }
 
@@ -245,14 +310,14 @@ fn enc_ast_type(inout e: Enc, in a: Ast, t: u32) -> u64 {
             // As `enc_type`'s rows: the written instances, then the tail.
             let row = a.effects.get_or(
                 idx_from_raw[EffectsNode](n.a),
-                EffectsNode { instances: 0, tail: none() }
+                EffectsNode { instances: 0, tail: none() },
             );
             words.push(TYPE_WORD_ROW);
             words.push(list_len(in a, row.instances));
             for i in 0..list_len(in a, row.instances) {
                 let eff = a.effect_nodes.get_or(
                     idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
-                    EffectNode { label: none(), name: none(), args: 0 }
+                    EffectNode { label: none(), name: none(), args: 0 },
                 );
                 args.clear();
                 for j in 0..list_len(in a, eff.args) {
@@ -383,14 +448,14 @@ fn generic_at(in a: Ast, id: u32) -> GenericNode {
 fn bound_at(in a: Ast, id: u32) -> BoundNode {
     a.bounds.get_or(
         idx_from_raw[BoundNode](id),
-        BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
+        BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
     )
 }
 
 fn trait_ref_at(in a: Ast, id: u32) -> TraitRefNode {
     a.trait_refs.get_or(
         idx_from_raw[TraitRefNode](id),
-        TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
+        TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 },
     )
 }
 
@@ -402,7 +467,7 @@ struct PlanFunctions {
     owners: ChunkSeq[u32],
     names: ChunkSeq[u8],
     offsets: ChunkSeq[u64],
-    order: ChunkSeq[u64]
+    order: ChunkSeq[u64],
 }
 
 fn plan_function(in fns: PlanFunctions, position: u64) -> u32 {
@@ -482,7 +547,7 @@ fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> u64 {
 // the first match in arena order. Always check both endpoints on lookup.
 struct SpanRows {
     heads: ChunkSeq[u64],
-    next: ChunkSeq[u64]
+    next: ChunkSeq[u64],
 }
 
 fn span_rows(count: u64) -> SpanRows {
@@ -512,7 +577,7 @@ struct PlanSpans {
     answers: SpanRows,
     calls: SpanRows,
     typed: SpanRows,
-    callees: ChunkSeq[u8]
+    callees: ChunkSeq[u8],
 }
 
 fn plan_spans(in ck: Ck, in a: Ast) -> PlanSpans {
@@ -550,8 +615,11 @@ fn callee_of(
     in a: Ast,
     in fns: PlanFunctions,
     in spans: PlanSpans,
+    owner: u32,
+    params: u32,
+    fn_start: u64,
     start: u64,
-    end: u64
+    end: u64,
 ) -> u64 {
     let mut answer = first_row(in spans.answers, start);
     while answer != NONE64 {
@@ -577,7 +645,16 @@ fn callee_of(
         }
         let callee = expr_at(in a, n.a);
         if callee.kind == EX_FIELD {
-            return method_callee(in ck, in a, in fns, in spans.typed, callee);
+            return method_callee(
+                in ck,
+                in a,
+                in fns,
+                in spans.typed,
+                callee,
+                owner,
+                params,
+                fn_start,
+            );
         }
         if callee.kind != EX_NAME {
             continue;
@@ -609,6 +686,170 @@ fn typed_head(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> ChunkSeq[u
     text
 }
 
+// The head type name of a receiver core typing left untyped, from the
+// declarations: `self` is its impl's type, a parameter is its declared type, and
+// a field path (`self.map`, `m.ast`) is the declared type of the field in the
+// ADT the path so far names. An empty text when a step names no ADT of the module.
+fn declared_head(
+    in ck: Ck,
+    in a: Ast,
+    in fns: PlanFunctions,
+    in typed: SpanRows,
+    owner: u32,
+    params: u32,
+    fn_start: u64,
+    receiver: ExprNode,
+) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u32]();
+    let mut base = receiver;
+    for step in 0..FIELD_PATH_LIMIT {
+        if base.kind != EX_FIELD {
+            break;
+        }
+        path.push(base.b);
+        base = expr_at(in a, base.a);
+        if base.kind == EX_UNARY {
+            base = expr_at(in a, base.b);
+        }
+    }
+    let mut head = ChunkSeq::new[u8]();
+    if base.kind != EX_NAME {
+        return head;
+    }
+    if !path.is_empty() {
+        head = typed_head(in ck, in typed, w(base.start), w(base.end));
+    }
+    if head.is_empty() {
+        let name = name_text(in a, base.a);
+        if name == SELF_RECEIVER {
+            if owner != NONE32 {
+                head.extend(name_text(in a, type_name(in a, impl_at(in a, owner).ty)).as_bytes());
+            }
+        } else {
+            for k in 0..list_len(in a, params) {
+                let param = param_at(in a, list_at(in a, params, k));
+                if name_text(in a, param.name) == name {
+                    head.extend(name_text(in a, type_name(in a, param.ty)).as_bytes());
+                    break;
+                }
+            }
+            if head.is_empty() {
+                head = local_head(in a, in fns, name, fn_start, w(base.start));
+            }
+        }
+    }
+    for j in 0..path.len() {
+        if head.is_empty() {
+            break;
+        }
+        let field = path.try_get(path.len() -% 1 -% j).unwrap_or(none());
+        head = field_head(in a, in head.as_slice(), field);
+    }
+    head
+}
+
+// The head type name of the local `name` the function binds by a `let` before
+// `before`: its annotation, else the struct literal or the module constructor
+// (`Type::new(..)`, a function's declared result) that initializes it. Empty
+// when the initializer names no type.
+fn local_head(in a: Ast, in fns: PlanFunctions, name: Str, from: u64, before: u64) -> ChunkSeq[u8] {
+    let mut head = ChunkSeq::new[u8]();
+    let mut found = NONE32;
+    let mut found_at: u64 = 0;
+    for i in 0..a.stmts.len() {
+        let stmt = stmt_at(in a, n32(i));
+        if stmt.kind != STMT_LET {
+            continue;
+        }
+        let pat = pat_at(in a, stmt.pat);
+        if pat.kind != PAT_BIND
+            || w(pat.start) < from
+            || w(pat.start) >= before
+            || name_text(in a, pat.a) != name
+        {
+            continue;
+        }
+        if found == NONE32 || w(pat.start) >= found_at {
+            found = n32(i);
+            found_at = w(pat.start);
+        }
+    }
+    if found == NONE32 {
+        return head;
+    }
+    let stmt = stmt_at(in a, found);
+    if type_at(in a, stmt.ty).kind == TYPE_NAMED {
+        head.extend(name_text(in a, type_name(in a, stmt.ty)).as_bytes());
+        return head;
+    }
+    let value = expr_at(in a, stmt.value);
+    if value.kind == EX_STRUCT {
+        head.extend(name_text(in a, value.a).as_bytes());
+        return head;
+    }
+    if value.kind != EX_CALL {
+        return head;
+    }
+    let callee = expr_at(in a, value.a);
+    if callee.kind != EX_NAME {
+        return head;
+    }
+    let text = name_text(in a, callee.a);
+    let bytes = text.as_bytes();
+    let mut owner_len = bytes.len();
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(0) == COLON && bytes.try_get(i +% 1).unwrap_or(0) == COLON {
+            owner_len = i;
+            break;
+        }
+    }
+    let position = function_named(in fns, in bytes);
+    if position != NONE64 {
+        let result = name_text(
+            in a,
+            type_name(in a, fn_at(in a, plan_function(in fns, position)).result),
+        );
+        if result == SELF_TYPE_NAME && owner_len < bytes.len() {
+            head.extend(bytes[0..owner_len]);
+        } else {
+            head.extend(result.as_bytes());
+        }
+        return head;
+    }
+    // A type's constructor outside the module (`ChunkSeq::new`): the type is
+    // the capitalized word before the `::`.
+    let first = bytes.try_get(0).unwrap_or(0);
+    if owner_len < bytes.len() && owner_len != 0 && first >= UPPER_A && first <= UPPER_Z {
+        head.extend(bytes[0..owner_len]);
+    }
+    head
+}
+
+// The head type name of field `field` of the struct named `adt` (empty when
+// the module declares no such struct or field).
+fn field_head(in a: Ast, in adt: Slice[u8], field: u32) -> ChunkSeq[u8] {
+    let mut head = ChunkSeq::new[u8]();
+    for i in 0..a.adts.len() {
+        let node = adt_at(in a, n32(i));
+        if node.is_enum || !name_text(in a, node.name).as_bytes().eq(in adt) {
+            continue;
+        }
+        if list_len(in a, node.variants) != 1 {
+            return head;
+        }
+        let variant = variant_at(in a, list_at(in a, node.variants, 0));
+        for k in 0..list_len(in a, variant.fields) {
+            let candidate = field_at(in a, list_at(in a, variant.fields, k));
+            if candidate.name == field {
+                head.extend(name_text(in a, type_name(in a, candidate.ty)).as_bytes());
+                return head;
+            }
+        }
+        return head;
+    }
+    head
+}
+
 // The method of an inherent impl a call `receiver.method(..)` applies:
 // `Mono::callee`'s `Type::method` of the receiver's type. NONE64 when that is
 // no function of the module; `UNRESOLVED_CALL` when the receiver's type is not
@@ -618,7 +859,10 @@ fn method_callee(
     in a: Ast,
     in fns: PlanFunctions,
     in typed: SpanRows,
-    callee: ExprNode
+    callee: ExprNode,
+    owner: u32,
+    params: u32,
+    fn_start: u64,
 ) -> u64 {
     let mut receiver = expr_at(in a, callee.a);
     if receiver.kind == EX_UNARY {
@@ -626,6 +870,9 @@ fn method_callee(
     }
     let method = name_text(in a, callee.b);
     let mut key = typed_head(in ck, in typed, w(receiver.start), w(receiver.end));
+    if key.is_empty() {
+        key = declared_head(in ck, in a, in fns, in typed, owner, params, fn_start, receiver);
+    }
     if key.is_empty() {
         for i in 0..fns.order.len() {
             let f = plan_function(in fns, i);
@@ -649,14 +896,14 @@ fn method_callee(
 copy struct FunctionValue {
     start: u64,
     end: u64,
-    target: u64
+    target: u64,
 }
 
 fn function_values(
     in ck: Ck,
     in a: Ast,
     in fns: PlanFunctions,
-    in spans: PlanSpans
+    in spans: PlanSpans,
 ) -> ChunkSeq[FunctionValue] {
     let mut found = ChunkSeq::new[FunctionValue]();
     for i in 0..a.exprs.len() {
@@ -696,7 +943,7 @@ fn typed_as_function(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> boo
 // trait reference of `original` that bounds it.
 copy struct OwnedBound {
     param: u32,
-    trait_ref: u32
+    trait_ref: u32,
 }
 
 // The bounds of the function named `owner`: its `trait_bounds` in `original`,
@@ -725,17 +972,17 @@ fn owner_bounds(in original: Ast, in owner: String) -> ChunkSeq[OwnedBound] {
                 assoc: 0,
                 methods: 0,
                 start: 0,
-                end: 0
-            }
+                end: 0,
+            },
         );
         for k in 0..list_len(in original, c.wheres) {
             let wh = original.wheres.get_or(
                 idx_from_raw[WhereNode](list_at(in original, c.wheres, k)),
-                WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+                WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 },
             );
             found.push(OwnedBound {
                 param: type_at(in original, wh.ty).a,
-                trait_ref: wh.trait_ref
+                trait_ref: wh.trait_ref,
             });
         }
     }
@@ -750,7 +997,7 @@ fn owner_bounds(in original: Ast, in owner: String) -> ChunkSeq[OwnedBound] {
 copy struct TypeBoundRow {
     adt: u32,
     param_index: u64,
-    trait_ref: u32
+    trait_ref: u32,
 }
 
 // The world index of the ADT named `text`, or `NO_ADT`.
@@ -772,7 +1019,7 @@ fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u32 {
 fn type_bound_rows(
     in ck: Ck,
     in fns: PlanFunctions,
-    in original: Ast
+    in original: Ast,
 ) -> Option[ChunkSeq[TypeBoundRow]] {
     let mut rows = ChunkSeq::new[TypeBoundRow]();
     for i in 0..original.m_bounds.len() {
@@ -870,7 +1117,7 @@ fn record_walked(
     ty: u32,
     in bounded: ChunkSeq[u32],
     inout seen: ChunkSeq[u8],
-    inout found: ChunkSeq[u32]
+    inout found: ChunkSeq[u32],
 ) {
     mark_walked(in ck, ty, inout seen);
     if holds_type_bound(in ck, ty, in bounded) && !contains_u32(in found, ty) {
@@ -883,7 +1130,7 @@ fn walked_types(
     start: u64,
     end: u64,
     in bounded: ChunkSeq[u32],
-    inout seen: ChunkSeq[u8]
+    inout seen: ChunkSeq[u8],
 ) -> ChunkSeq[u32] {
     if bounded.is_empty() {
         return ChunkSeq::new[u32]();
@@ -899,7 +1146,7 @@ fn walked_types(
                         ck.param(add(w(sig.param_start), k)).ty,
                         in bounded,
                         inout seen,
-                        inout found
+                        inout found,
                     );
                 }
                 record_walked(in ck, sig.result, in bounded, inout seen, inout found);
@@ -921,7 +1168,7 @@ fn walked_types(
                     u32_at(in ck.targs, add(w(ex.b), k)),
                     in bounded,
                     inout seen,
-                    inout found
+                    inout found,
                 );
             }
         }
@@ -933,7 +1180,7 @@ copy struct PlanCall {
     start: u64,
     end: u64,
     offset: u64,
-    count: u64
+    count: u64,
 }
 
 // Big-endian keys sort by unsigned value. Complement the end so outer
@@ -991,8 +1238,8 @@ fn finish_group(inout calls: ChunkSeq[PlanCall], first: u64) {
                         start: row.start,
                         end: row.end,
                         offset: row.offset,
-                        count: final_row.count
-                    }
+                        count: final_row.count,
+                    },
                 );
             }
         }
@@ -1023,7 +1270,7 @@ fn plan_input(
     in a: Ast,
     in original: Ast,
     input_types: u64,
-    inout tb_adts: ChunkSeq[u32]
+    inout tb_adts: ChunkSeq[u32],
 ) -> Option[ChunkSeq[u8]] {
     let fns = match sorted_functions(in a) {
         Option::Some(fns) => fns,
@@ -1196,7 +1443,17 @@ fn plan_input(
             if call.end > w(f.end) {
                 continue;
             }
-            let callee = callee_of(in ck, in a, in fns, in spans, call.start, call.end);
+            let callee = callee_of(
+                in ck,
+                in a,
+                in fns,
+                in spans,
+                owner,
+                f.params,
+                w(f.start),
+                call.start,
+                call.end,
+            );
             if callee == UNRESOLVED_CALL {
                 return Option::None;
             }
@@ -1411,7 +1668,7 @@ pub fn row_into(inout b: Ast, in types: Types, in names: Names, row_id: u32) -> 
                 inout b,
                 in types,
                 in names,
-                u32_at(in types.items, add(w(eff.a), j))
+                u32_at(in types.items, add(w(eff.a), j)),
             );
             if arg == none() {
                 b.list_spare.truncate(mark);
@@ -1444,7 +1701,7 @@ fn instance_plan_of(
     inout b: Ast,
     in plan: MonoPlan,
     in types: Types,
-    in names: Names
+    in names: Names,
 ) -> Option[InstancePlan] {
     let mut res = instance_plan_new();
     for i in 0..plan.bounded.len() {
@@ -1481,7 +1738,7 @@ pub fn mono_plan_for(
     in ck: Ck,
     in original: Ast,
     inout b: Ast,
-    input_types: u64
+    input_types: u64,
 ) -> Option[InstancePlan] {
     let (plan, _) = mono_plan_traced(in ck, in original, inout b, input_types);
     plan
@@ -1503,7 +1760,7 @@ pub fn mono_plan_traced(
     in ck: Ck,
     in original: Ast,
     inout b: Ast,
-    input_types: u64
+    input_types: u64,
 ) -> (Option[InstancePlan], u64) {
     let outcome = mono_plan_reported(in ck, in original, inout b, input_types);
     (outcome.plan, outcome.stage)
@@ -1517,7 +1774,7 @@ pub struct MonoOutcome {
     pub errors: MonoDiags,
     // The refusals reported once the instances check clean (E0630).
     pub late: MonoDiags,
-    pub stage: u64
+    pub stage: u64,
 }
 
 fn mono_declined(stage: u64) -> MonoOutcome {
@@ -1529,7 +1786,7 @@ pub fn mono_plan_reported(
     in ck: Ck,
     in original: Ast,
     inout b: Ast,
-    input_types: u64
+    input_types: u64,
 ) -> MonoOutcome {
     let mut scratch = ChunkSeq::new[u32]();
     let reuse = b.list_spare.is_empty();
@@ -1560,7 +1817,7 @@ pub fn mono_plan_reported(
             plan: Option::None,
             errors: plan.errors,
             late: mono_diags_new(),
-            stage: STAGE_PLAN
+            stage: STAGE_PLAN,
         };
     }
     match instance_plan_of(inout b, in plan, in session.ctx.types, in session.ctx.names) {
@@ -1569,7 +1826,7 @@ pub fn mono_plan_reported(
                 plan: Option::Some(done),
                 errors: mono_diags_new(),
                 late: plan.late_errors,
-                stage: STAGE_DONE
+                stage: STAGE_DONE,
             }
         },
         Option::None => mono_declined(STAGE_DECODE),

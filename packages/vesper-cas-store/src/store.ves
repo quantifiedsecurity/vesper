@@ -18,25 +18,55 @@
 // src/report.ves reads them back into the message the Rust `CasError` shows.
 // An object id is its 34 bytes (domain tag, kind tag, digest).
 use @vesper/loom-cas-codec::id::{context, hex_into, DERIVATION_CONTEXT};
-use @vesper/loom-cas-codec::drv::drv_scan;
+use @vesper-std/hash-sys::{
+    derive_key_hash,
+    finalize_xof,
+    hasher_free,
+    hasher_new_derive_key,
+    update,
+};
+use @vesper/cas-fs::{
+    KIND_EXISTS,
+    KIND_NOT_FOUND,
+    StoreDir,
+    StoreFile,
+    StoreMeta,
+    cfs_canonicalize,
+    cfs_close,
+    cfs_create_dir,
+    cfs_create_dir_all,
+    cfs_create_new,
+    cfs_dir_close,
+    cfs_dir_next,
+    cfs_file_exec,
+    cfs_file_len,
+    cfs_make_readonly,
+    cfs_meta,
+    cfs_open_lock,
+    cfs_open_regular,
+    cfs_publish,
+    cfs_read,
+    cfs_read_dir,
+    cfs_reflink,
+    cfs_remove_dir_all,
+    cfs_remove_file,
+    cfs_remove_staged,
+    cfs_rename,
+    cfs_sep,
+    cfs_set_workspace_mode,
+    cfs_sync,
+    cfs_sync_dir,
+    cfs_unique_parts,
+    cfs_write,
+};
 use @vesper/loom-cas-codec::DrvErr;
-use self::tree::{tree_scan, tree_encode_into};
+use @vesper/loom-cas-codec::drv::drv_scan;
 use @vesper/loom-cas-codec::name::{is_utf8, name_code};
 use self::fold::fold_into;
-use @vesper/cas-fs::{
-    StoreDir, StoreFile, StoreMeta, cfs_canonicalize, cfs_close, cfs_create_dir, cfs_create_dir_all,
-    cfs_create_new, cfs_dir_close, cfs_dir_next, cfs_file_exec, cfs_file_len, cfs_make_readonly,
-    cfs_meta, cfs_open_lock, cfs_open_regular, cfs_publish, cfs_read, cfs_read_dir, cfs_reflink,
-    cfs_remove_dir_all, cfs_remove_file, cfs_remove_staged, cfs_rename, cfs_sep,
-    cfs_set_workspace_mode, cfs_sync, cfs_sync_dir, cfs_unique_parts, cfs_write, KIND_EXISTS,
-    KIND_NOT_FOUND
-};
-use @vesper-std/hash-sys::{
-    hasher_new_derive_key, update, finalize_xof, hasher_free, derive_key_hash
-};
+use self::tree::{tree_encode_into, tree_scan};
 
 pub copy enum CasStoreErr {
-    CasRaised
+    CasRaised,
 }
 
 // Reply codes (the `CasError` variants).
@@ -227,7 +257,7 @@ fn fail_layout(
     inout r: ChunkSeq[u8],
     in path: Slice[u8],
     reason: u8,
-    in text: Slice[u8]
+    in text: Slice[u8],
 ) eff [Fail[CasStoreErr]] {
     begin(inout r);
     rep_bytes(inout r, in path);
@@ -246,7 +276,7 @@ fn fail_corrupt(
     inout r: ChunkSeq[u8],
     in id: Slice[u8],
     in actual: Slice[u8],
-    in path: Slice[u8]
+    in path: Slice[u8],
 ) eff [Fail[CasStoreErr]] {
     begin(inout r);
     r.extend(in id);
@@ -259,7 +289,7 @@ fn fail_size(
     inout r: ChunkSeq[u8],
     in id: Slice[u8],
     expected: u64,
-    actual: u64
+    actual: u64,
 ) eff [Fail[CasStoreErr]] {
     begin(inout r);
     r.extend(in id);
@@ -386,12 +416,7 @@ fn unique_name(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys
 // File system steps.
 
 fn new_meta() -> StoreMeta {
-    StoreMeta {
-        size: 0,
-        mtime_s: 0,
-        mtime_ns: 0,
-        kind: 0,
-    }
+    StoreMeta { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0 }
 }
 
 // The `symlink_metadata` of `path`: 0 when it is there (in `m`), else the
@@ -413,7 +438,7 @@ fn exists_err(err: u64) -> bool {
 fn create_dir_all(
     inout r: ChunkSeq[u8],
     in path: Slice[u8],
-    op: u8
+    op: u8,
 ) eff [Ffi[StdFs], Fail[CasStoreErr]] {
     let mut err: u64 = 0;
     let s = cfs_create_dir_all(in path, inout err);
@@ -432,7 +457,7 @@ fn sync_dir(
     inout r: ChunkSeq[u8],
     durable: bool,
     in dir: Slice[u8],
-    op: u8
+    op: u8,
 ) eff [Ffi[StdFs], Fail[CasStoreErr]] {
     if !durable {
         return;
@@ -473,7 +498,7 @@ fn ensure_plain_dir(inout r: ChunkSeq[u8], in dir: Slice[u8]) eff [Ffi[StdFs], F
 fn new_staging(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
-    inout path: ChunkSeq[u8]
+    inout path: ChunkSeq[u8],
 ) -> StoreFile eff [Ffi[StdFs], Ffi[CasSys], Fail[CasStoreErr]] {
     let mut err: u64 = 0;
     match try_staging(in root, inout path, inout err) {
@@ -490,7 +515,7 @@ fn new_staging(
 fn try_staging(
     in root: Slice[u8],
     inout path: ChunkSeq[u8],
-    inout err: u64
+    inout err: u64,
 ) -> Option[StoreFile] eff [Ffi[StdFs], Ffi[CasSys]] {
     loop {
         let name = unique_name(in "stage-".as_bytes());
@@ -516,7 +541,7 @@ fn stage_bytes(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
     durable: bool,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Fail[CasStoreErr]] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut f = new_staging(inout r, in root, inout path);
@@ -560,7 +585,7 @@ fn finish_id(domain: u8, kind: u8, sink h: Hasher) -> ChunkSeq[u8] eff [Ffi[Blak
 fn open_object(
     in path: Slice[u8],
     inout why: u8,
-    inout err: u64
+    inout err: u64,
 ) -> Option[StoreFile] eff [Ffi[StdFs]] {
     let mut m = new_meta();
     err = meta_of(in path, inout m);
@@ -598,7 +623,7 @@ fn fail_open(
     in id: Slice[u8],
     in path: Slice[u8],
     why: u8,
-    err: u64
+    err: u64,
 ) eff [Fail[CasStoreErr]] {
     if why == 1 {
         fail_id(inout r, E_NOT_FOUND, in id);
@@ -615,7 +640,7 @@ fn fail_open(
 fn open_object_or_fail(
     inout r: ChunkSeq[u8],
     in id: Slice[u8],
-    in path: Slice[u8]
+    in path: Slice[u8],
 ) -> StoreFile eff [Ffi[StdFs], Fail[CasStoreErr]] {
     let mut why: u8 = 0;
     let mut err: u64 = 0;
@@ -633,7 +658,7 @@ fn check_existing(
     inout r: ChunkSeq[u8],
     in id: Slice[u8],
     in path: Slice[u8],
-    size: u64
+    size: u64,
 ) -> u8 eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut why: u8 = 0;
     let mut err: u64 = 0;
@@ -725,7 +750,7 @@ fn still_invalid(
     record: bool,
     in id: Slice[u8],
     size: u64,
-    in path: Slice[u8]
+    in path: Slice[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     if !record {
         return check_existing(inout r, in id, in path, size) == 1;
@@ -744,7 +769,7 @@ fn repair(
     in lock_name: Slice[u8],
     record: bool,
     in id: Slice[u8],
-    size: u64
+    size: u64,
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let lock_path = under2(in root, in "locks".as_bytes(), in lock_name);
     let mut stage: u64 = 0;
@@ -803,7 +828,7 @@ fn publish_object(
     durable: bool,
     in staged: Slice[u8],
     in id: Slice[u8],
-    size: u64
+    size: u64,
 ) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let dest = object_path(in root, in id);
     let cut = parent_len(in dest.as_slice());
@@ -816,7 +841,7 @@ fn publish_object(
             in id,
             size,
             in dest.as_slice(),
-            cut
+            cut,
         ) {
             1
         } else {
@@ -841,7 +866,7 @@ fn publish_object_at(
     in id: Slice[u8],
     size: u64,
     in dest: Slice[u8],
-    cut: u64
+    cut: u64,
 ) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     create_dir_all(inout r, in dest[0..cut], OP_CREATE_SHARD);
     let mut attempt: u64 = 0;
@@ -891,7 +916,7 @@ fn put_core(
     kind: u8,
     in input: Slice[u8],
     has_expected: bool,
-    in expected: Slice[u8]
+    in expected: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut f = new_staging(inout r, in root, inout path);
@@ -930,7 +955,7 @@ fn put_core(
         op,
         err,
         has_expected,
-        in expected
+        in expected,
     );
 }
 
@@ -950,7 +975,7 @@ fn finish_put(
     failed: u8,
     failed_err: u64,
     has_expected: bool,
-    in expected: Slice[u8]
+    in expected: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut op = failed;
     let mut err = failed_err;
@@ -1007,7 +1032,7 @@ pub fn put_blob(
     in root: Slice[u8],
     durable: bool,
     domain: u8,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let id = blob_id_of(domain, in bytes);
     let dest = object_path(in root, in id.as_slice());
@@ -1025,7 +1050,7 @@ pub fn put_blob_expected(
     in root: Slice[u8],
     durable: bool,
     in bytes: Slice[u8],
-    in expected: Slice[u8]
+    in expected: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     if byte(in expected, 1) != 1 {
         begin(inout r);
@@ -1043,7 +1068,7 @@ pub fn put_blob_expected(
 fn contains(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
-    in id: Slice[u8]
+    in id: Slice[u8],
 ) -> bool eff [Ffi[StdFs], Fail[CasStoreErr]] {
     let path = object_path(in root, in id);
     let mut m = new_meta();
@@ -1061,7 +1086,7 @@ fn contains(
 pub fn contains_reply(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
-    in id: Slice[u8]
+    in id: Slice[u8],
 ) eff [Ffi[StdFs], Fail[CasStoreErr]] {
     let c = contains(inout r, in root, in id);
     begin(inout r);
@@ -1077,7 +1102,7 @@ pub fn contains_reply(
 pub fn verify_object(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
-    in id: Slice[u8]
+    in id: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     let path = object_path(in root, in id);
     let mut f = open_object_or_fail(inout r, in id, in path.as_slice());
@@ -1124,7 +1149,7 @@ pub fn read_verified(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
     in id: Slice[u8],
-    kind: u8
+    kind: u8,
 ) eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     if byte(in id, 1) != kind {
         begin(inout r);
@@ -1228,7 +1253,7 @@ fn record_lock_name(in key: Slice[u8]) -> ChunkSeq[u8] {
 fn fail_record(
     inout r: ChunkSeq[u8],
     in key: Slice[u8],
-    in path: Slice[u8]
+    in path: Slice[u8],
 ) eff [Fail[CasStoreErr]] {
     begin(inout r);
     r.extend(in key);
@@ -1271,7 +1296,7 @@ fn read_record(
     in key: Slice[u8],
     in path: Slice[u8],
     inout r#out: ChunkSeq[u8],
-    inout enc: ChunkSeq[u8]
+    inout enc: ChunkSeq[u8],
 ) -> u8 eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut m = new_meta();
     let err = meta_of(in path, inout m);
@@ -1361,7 +1386,7 @@ pub fn publish_derivation(
     in root: Slice[u8],
     durable: bool,
     in enc: Slice[u8],
-    in output: Slice[u8]
+    in output: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let key = derivation_key(in enc);
     let mut ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1441,7 +1466,7 @@ pub fn publish_derivation(
             in key.as_slice(),
             in dest.as_slice(),
             inout existing,
-            inout stored
+            inout stored,
         );
         if got == 1 {
             if same(in existing.as_slice(), in output) {
@@ -1466,7 +1491,7 @@ pub fn publish_derivation(
                 in lock.as_slice(),
                 true,
                 in key.as_slice(),
-                0
+                0,
             );
         }
     }
@@ -1477,7 +1502,7 @@ pub fn publish_derivation(
 pub fn lookup_derivation(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
-    in enc: Slice[u8]
+    in enc: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     let key = derivation_key(in enc);
     let path = record_path(in root, in key.as_slice());
@@ -1489,7 +1514,7 @@ pub fn lookup_derivation(
         in key.as_slice(),
         in path.as_slice(),
         inout output,
-        inout stored
+        inout stored,
     );
     if got == 0 {
         begin(inout r);
@@ -1517,7 +1542,7 @@ const LAYOUT_MARKER: Str = "vesper-loom-cas layout 1\n";
 fn ensure_marker(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
-    durable: bool
+    durable: bool,
 ) eff [Ffi[StdFs], Ffi[CasSys], Fail[CasStoreErr]] {
     let marker = under(in root, in "LAYOUT".as_bytes());
     let mut m = new_meta();
@@ -1577,7 +1602,7 @@ fn ensure_marker(
 pub fn open(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
-    durable: bool
+    durable: bool,
 ) eff [Ffi[StdFs], Ffi[CasSys], Fail[CasStoreErr]] {
     create_dir_all(inout r, in root, OP_CREATE_ROOT);
     let mut err: u64 = 0;
@@ -1664,7 +1689,7 @@ fn fail_too_deep(inout r: ChunkSeq[u8]) eff [Fail[CasStoreErr]] {
 // `open_input_file`: a regular file, not following symlinks.
 fn open_input(
     inout r: ChunkSeq[u8],
-    in path: Slice[u8]
+    in path: Slice[u8],
 ) -> StoreFile eff [Ffi[StdFs], Fail[CasStoreErr]] {
     let mut m = new_meta();
     let err = meta_of(in path, inout m);
@@ -1695,7 +1720,7 @@ fn put_core_file(
     in root: Slice[u8],
     durable: bool,
     domain: u8,
-    sink src: StoreFile
+    sink src: StoreFile,
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut input = src;
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1743,7 +1768,7 @@ fn put_core_file(
                 op,
                 err,
                 false,
-                in "".as_bytes()
+                in "".as_bytes(),
             );
         },
     }
@@ -1758,7 +1783,7 @@ fn put_core_bytes(
     kind: u8,
     in bytes: Slice[u8],
     has_expected: bool,
-    in expected: Slice[u8]
+    in expected: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut f = new_staging(inout r, in root, inout path);
@@ -1785,7 +1810,7 @@ fn put_core_bytes(
         op,
         err,
         has_expected,
-        in expected
+        in expected,
     );
 }
 
@@ -1795,7 +1820,7 @@ pub fn put_file(
     in root: Slice[u8],
     durable: bool,
     domain: u8,
-    in path: Slice[u8]
+    in path: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let f = open_input(inout r, in path);
     put_core_file(inout r, in root, durable, domain, sink f);
@@ -1808,7 +1833,7 @@ fn list_dir(
     in dir: Slice[u8],
     inout names: ChunkSeq[u8],
     inout ends: ChunkSeq[u64],
-    in err: u64
+    in err: u64,
 ) eff [Ffi[StdFs], Fail[CasStoreErr]] {
     let mut oerr: u64 = 0;
     let mut d = match cfs_read_dir(in dir, inout oerr) {
@@ -1848,7 +1873,7 @@ fn fold_insert(
     in folded: Slice[u8],
     in fends: Slice[u64],
     inout slots: ChunkSeq[u64],
-    k: u64
+    k: u64,
 ) -> u64 {
     let a = start_of(in fends, k);
     let b = word(in fends, k);
@@ -1911,7 +1936,7 @@ fn merge_pass(
     in src: Slice[u64],
     inout dst: ChunkSeq[u64],
     n: u64,
-    width: u64
+    width: u64,
 ) {
     let mut lo: u64 = 0;
     loop {
@@ -1986,7 +2011,7 @@ pub fn ingest_dir(
     in root: Slice[u8],
     durable: bool,
     domain: u8,
-    in path: Slice[u8]
+    in path: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut m = new_meta();
     let err = meta_of(in path, inout m);
@@ -2005,7 +2030,7 @@ fn ingest_at(
     durable: bool,
     domain: u8,
     in dir: Slice[u8],
-    depth: u64
+    depth: u64,
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     if depth >= MAX_TREE_DEPTH {
         fail_too_deep(inout r);
@@ -2111,7 +2136,7 @@ fn ingest_at(
         in sends.as_slice(),
         in skinds.as_slice(),
         in sdigests.as_slice(),
-        in ssizes.as_slice()
+        in ssizes.as_slice(),
     );
     check_children(inout r, in root, domain, in enc.as_slice());
     put_core_bytes(
@@ -2122,7 +2147,7 @@ fn ingest_at(
         2,
         in enc.as_slice(),
         false,
-        in "".as_bytes()
+        in "".as_bytes(),
     );
 }
 
@@ -2163,7 +2188,7 @@ fn tree_ok(in enc: Slice[u8]) -> bool {
 fn read_tree_checked(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
-    in id: Slice[u8]
+    in id: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let failed = handle Fail[CasStoreErr] in {
@@ -2209,7 +2234,7 @@ fn hash_file(
     domain: u8,
     kind: u8,
     in path: Slice[u8],
-    inout size: u64
+    inout size: u64,
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut oerr: u64 = 0;
     let mut f = match cfs_open_regular(in path, inout oerr) {
@@ -2246,7 +2271,7 @@ fn copy_verified(
     in id: Slice[u8],
     size: u64,
     in src: Slice[u8],
-    in target: Slice[u8]
+    in target: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
     let mut input = open_object_or_fail(inout r, in id, in src);
     let mut cerr: u64 = 0;
@@ -2318,7 +2343,7 @@ fn materialize_file(
     in target: Slice[u8],
     strategy: u8,
     verify_reflinks: bool,
-    inout rep: ChunkSeq[u64]
+    inout rep: ChunkSeq[u64],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     let src = object_path(in root, in id);
     if strategy != COPY_ONLY {
@@ -2335,7 +2360,7 @@ fn materialize_file(
                     byte(in id, 0),
                     byte(in id, 1),
                     in target,
-                    inout actual_size
+                    inout actual_size,
                 );
                 if !same(in actual.as_slice(), in id) {
                     remove_file(in target);
@@ -2374,7 +2399,7 @@ fn materialize_tree(
     depth: u64,
     strategy: u8,
     verify_reflinks: bool,
-    inout rep: ChunkSeq[u64]
+    inout rep: ChunkSeq[u64],
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     if depth >= MAX_TREE_DEPTH {
         fail_too_deep(inout r);
@@ -2420,7 +2445,7 @@ fn materialize_tree(
                 depth +% 1,
                 strategy,
                 verify_reflinks,
-                inout rep
+                inout rep,
             );
         } else {
             materialize_file(
@@ -2431,7 +2456,7 @@ fn materialize_tree(
                 in target.as_slice(),
                 strategy,
                 verify_reflinks,
-                inout rep
+                inout rep,
             );
             let mut err: u64 = 0;
             let s = cfs_set_workspace_mode(in target.as_slice(), tag == 2, inout err);
@@ -2456,7 +2481,7 @@ pub fn materialize(
     in dest: Slice[u8],
     in parent: Slice[u8],
     strategy: u8,
-    verify_reflinks: bool
+    verify_reflinks: bool,
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
     if byte(in tree, 1) != 2 {
         begin(inout r);
@@ -2493,7 +2518,7 @@ pub fn materialize(
             0,
             strategy,
             verify_reflinks,
-            inout rep
+            inout rep,
         );
         0
     } with {
@@ -2539,7 +2564,7 @@ fn check_children(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
     domain: u8,
-    in enc: Slice[u8]
+    in enc: Slice[u8],
 ) eff [Ffi[StdFs], Fail[CasStoreErr]] {
     let scan = tree_scan(in enc);
     let entries = (scan.len() -% 3) / 5;

@@ -2,25 +2,34 @@
 // Kafka cluster state. A transport holds sockets keyed by node id. The
 // client owns discovery, partition and coordinator routing, and retries.
 use self::records::decode_fetch;
-use self::index::{header, frame, recover, accept, latest_owned, end_of, span_at};
-use self::source::{source_header, recover_source, source_frame, accept_source, position_at};
 use @vesper/flux-compression::CompressionError;
-use @vesper/flux-compression::zstd::{zstd_encode_dictionary, zstd_decode_dictionary};
-use self::group::{assign_members, owned_bindings};
-use @vesper/flux-wire::KwErr;
+use @vesper/flux-compression::zstd::{zstd_decode_dictionary, zstd_encode_dictionary};
 use @vesper/flux-records::batch_frame as kw_batch_frame;
+use @vesper/flux-wire::KwErr;
 use @vesper/flux-wire::kafka_api::{
-    req_join_group as kw_req_join_group, req_heartbeat as kw_req_heartbeat,
-    req_sync_group as kw_req_sync_group, req_leave_group as kw_req_leave_group,
-    req_txn_offset_commit as kw_req_txn_offset_commit, resp_join_group as kw_resp_join_group,
-    resp_sync_group as kw_resp_sync_group, subscription as kw_subscription,
-    resp_metadata as kw_resp_metadata, resp_find_coordinator as kw_resp_find_coordinator,
-    req_add_partitions as kw_req_add_partitions, req_add_offsets as kw_req_add_offsets,
-    req_end_txn as kw_req_end_txn, req_produce as kw_req_produce,
-    resp_add_partitions as kw_resp_add_partitions, resp_code as kw_resp_code,
-    resp_offset_errors as kw_resp_offset_errors, resp_init_producer as kw_resp_init_producer,
-    resp_produce as kw_resp_produce
+    req_add_offsets as kw_req_add_offsets,
+    req_add_partitions as kw_req_add_partitions,
+    req_end_txn as kw_req_end_txn,
+    req_heartbeat as kw_req_heartbeat,
+    req_join_group as kw_req_join_group,
+    req_leave_group as kw_req_leave_group,
+    req_produce as kw_req_produce,
+    req_sync_group as kw_req_sync_group,
+    req_txn_offset_commit as kw_req_txn_offset_commit,
+    resp_add_partitions as kw_resp_add_partitions,
+    resp_code as kw_resp_code,
+    resp_find_coordinator as kw_resp_find_coordinator,
+    resp_init_producer as kw_resp_init_producer,
+    resp_join_group as kw_resp_join_group,
+    resp_metadata as kw_resp_metadata,
+    resp_offset_errors as kw_resp_offset_errors,
+    resp_produce as kw_resp_produce,
+    resp_sync_group as kw_resp_sync_group,
+    subscription as kw_subscription,
 };
+use self::group::{assign_members, owned_bindings};
+use self::index::{accept, end_of, frame, header, latest_owned, recover, span_at};
+use self::source::{accept_source, position_at, recover_source, source_frame, source_header};
 
 const BOOT: i64 = -1000;
 const FIRST_BACKOFF_MS: u64 = 20;
@@ -58,7 +67,7 @@ pub copy struct Broker {
     start: u64,
     len: u64,
     port: i64,
-    connected: bool
+    connected: bool,
 }
 
 // Partition and coordinator keys are arbitrary UTF-8 byte strings.
@@ -67,7 +76,7 @@ pub copy struct Route {
     start: u64,
     len: u64,
     key: i64,
-    node: i64
+    node: i64,
 }
 
 pub struct Client {
@@ -77,7 +86,7 @@ pub struct Client {
     leaders: ChunkSeq[Route],
     topics: ChunkSeq[u8],
     coordinators: ChunkSeq[Route],
-    names: ChunkSeq[u8]
+    names: ChunkSeq[u8],
 }
 
 pub fn client_new() -> Client {
@@ -88,7 +97,7 @@ pub fn client_new() -> Client {
         leaders: ChunkSeq::new[Route](),
         topics: ChunkSeq::new[u8](),
         coordinators: ChunkSeq::new[Route](),
-        names: ChunkSeq::new[u8]()
+        names: ChunkSeq::new[u8](),
     }
 }
 
@@ -101,7 +110,7 @@ pub copy enum IndexError {
     EpochLimit,
     BindingIndex,
     OffsetExpired,
-    LostAssignment
+    LostAssignment,
 }
 
 pub copy struct GroupSpan {
@@ -109,12 +118,12 @@ pub copy struct GroupSpan {
     start: i64,
     start_lsn: u64,
     end: i64,
-    end_lsn: u64
+    end_lsn: u64,
 }
 
 pub copy struct Position {
     offset: i64,
-    lsn: u64
+    lsn: u64,
 }
 
 pub struct GroupIndex {
@@ -122,7 +131,7 @@ pub struct GroupIndex {
     max_epochs: u64,
     keep: u64,
     generations: ChunkSeq[i32],
-    spans: ChunkSeq[GroupSpan]
+    spans: ChunkSeq[GroupSpan],
 }
 
 // The fixed-assignment header stores each starting position. Epoch n
@@ -132,12 +141,12 @@ pub struct SourceIndex {
     max_epochs: u64,
     epochs: u64,
     keep: u64,
-    positions: ChunkSeq[Position]
+    positions: ChunkSeq[Position],
 }
 
 pub fn source_index_header(
     in fingerprint: Slice[u8],
-    in initial: Slice[Position]
+    in initial: Slice[Position],
 ) -> ChunkSeq[u8] eff [Fail[IndexError]] {
     source_header(in fingerprint, in initial)
 }
@@ -146,14 +155,14 @@ pub fn source_index_open(
     in bytes: Slice[u8],
     in fingerprint: Slice[u8],
     count: u64,
-    max_epochs: u64
+    max_epochs: u64,
 ) -> SourceIndex eff [Fail[IndexError]] {
     recover_source(in bytes, in fingerprint, count, max_epochs)
 }
 
 pub fn source_index_frame(
     in index: SourceIndex,
-    in ends: Slice[Position]
+    in ends: Slice[Position],
 ) -> ChunkSeq[u8] eff [Fail[IndexError]] {
     source_frame(in index, in ends)
 }
@@ -165,7 +174,7 @@ pub fn source_index_accept(inout index: SourceIndex, in bytes: Slice[u8]) eff [F
 pub fn source_committed(
     in index: SourceIndex,
     committed: Option[u64],
-    binding: u64
+    binding: u64,
 ) -> Position eff [Fail[IndexError]] {
     let row = match committed {
         Option::Some(epoch) => {
@@ -195,7 +204,7 @@ pub fn source_cut(
     in index: SourceIndex,
     in earliest: Slice[i64],
     in latest: Slice[i64],
-    cap: i64
+    cap: i64,
 ) -> ChunkSeq[Position] eff [Fail[IndexError]] {
     if index.epochs >= index.max_epochs {
         Fail::raise(IndexError::EpochLimit);
@@ -211,7 +220,7 @@ pub fn source_cut(
             start.offset,
             earliest.try_get(i).unwrap_or(0),
             latest.try_get(i).unwrap_or(0),
-            cap
+            cap,
         );
         any = any || offset > start.offset;
         ends.push(Position { offset, lsn: start.lsn });
@@ -221,7 +230,7 @@ pub fn source_cut(
 
 pub fn group_index_header(
     in fingerprint: Slice[u8],
-    count: u64
+    count: u64,
 ) -> ChunkSeq[u8] eff [Fail[IndexError]] {
     header(in fingerprint, count)
 }
@@ -230,7 +239,7 @@ pub fn group_index_open(
     in bytes: Slice[u8],
     in fingerprint: Slice[u8],
     count: u64,
-    max_epochs: u64
+    max_epochs: u64,
 ) -> GroupIndex eff [Fail[IndexError]] {
     recover(in bytes, in fingerprint, count, max_epochs)
 }
@@ -238,7 +247,7 @@ pub fn group_index_open(
 pub fn group_index_frame(
     in index: GroupIndex,
     generation: i32,
-    in spans: Slice[GroupSpan]
+    in spans: Slice[GroupSpan],
 ) -> ChunkSeq[u8] eff [Fail[IndexError]] {
     frame(in index, generation, in spans)
 }
@@ -253,7 +262,7 @@ pub fn group_resume(
     in index: GroupIndex,
     binding: u64,
     committed: Option[Position],
-    first: Position
+    first: Position,
 ) -> Position eff [Fail[IndexError]] {
     let local = latest_owned(in index, binding);
     match committed {
@@ -273,7 +282,7 @@ pub fn group_cut(
     position: Option[Position],
     earliest: i64,
     latest: i64,
-    cap: i64
+    cap: i64,
 ) -> GroupSpan eff [Fail[IndexError]] {
     if index.generations.len() >= index.max_epochs {
         Fail::raise(IndexError::EpochLimit);
@@ -287,7 +296,7 @@ pub fn group_cut(
                 start: p.offset,
                 start_lsn: p.lsn,
                 end: p.offset,
-                end_lsn: p.lsn
+                end_lsn: p.lsn,
             }
         },
         Option::Some(p) => {
@@ -302,7 +311,7 @@ pub fn group_publish_position(
     epoch: u64,
     binding: u64,
     assigned: bool,
-    committed: Option[i64]
+    committed: Option[i64],
 ) -> Option[Position] eff [Fail[IndexError]] {
     if binding >= index.count || epoch >= index.generations.len() {
         Fail::raise(IndexError::BindingIndex);
@@ -377,7 +386,7 @@ fn advertise(inout client: Client, node: i64, in host: Slice[u8], port: i64) {
         start: client.hosts.len(),
         len: host.len(),
         port,
-        connected: false
+        connected: false,
     };
     client.hosts.extend(in host);
     if at == client.brokers.len() {
@@ -397,7 +406,7 @@ pub fn client_bootstrap(inout client: Client, in host: Slice[u8], port: i64) -> 
 pub fn client_endpoint(
     in client: Client,
     node: i64,
-    inout host: ChunkSeq[u8]
+    inout host: ChunkSeq[u8],
 ) -> i64 eff [Fail[KwErr]] {
     let i = locate(in client, node);
     if i == client.brokers.len() {
@@ -464,7 +473,7 @@ fn route(
     in entries: Slice[Route],
     in arena: Slice[u8],
     in name: Slice[u8],
-    key: i64
+    key: i64,
 ) -> Option[i64] {
     for i in 0..entries.len() {
         let entry = match entries.try_get(i) {
@@ -483,7 +492,7 @@ fn remember(
     inout arena: ChunkSeq[u8],
     in name: Slice[u8],
     key: i64,
-    node: i64
+    node: i64,
 ) {
     let mut start = arena.len();
     for i in 0..entries.len() {
@@ -535,14 +544,14 @@ fn broker_words(inout client: Client, in body: Slice[u8], in words: Slice[i64], 
         inout client,
         words.try_get(at).unwrap_or(0),
         in body[start..start +% size],
-        words.try_get(at +% BROKER_PORT).unwrap_or(0)
+        words.try_get(at +% BROKER_PORT).unwrap_or(0),
     );
 }
 
 pub fn client_refresh(
     inout client: Client,
     in topic: Slice[u8],
-    in body: Slice[u8]
+    in body: Slice[u8],
 ) eff [Fail[KwErr]] {
     let words = kw_resp_metadata(in body, in topic);
     let count = wrapping_u64(words.try_get(METADATA_COUNT).unwrap_or(0));
@@ -555,7 +564,7 @@ pub fn client_refresh(
             inout client.topics,
             in topic,
             words.try_get(at).unwrap_or(0),
-            words.try_get(at +% 1).unwrap_or(0)
+            words.try_get(at +% 1).unwrap_or(0),
         );
         at = at +% LEADER_WORDS;
     }
@@ -563,7 +572,7 @@ pub fn client_refresh(
         Fail::raise(KwErr::BrokerCode {
             code: words.try_get(METADATA_ERROR).unwrap_or(0),
             at: 0,
-            len: 0
+            len: 0,
         });
     }
     if words.try_get(METADATA_STATUS) != Option::Some(0) {
@@ -582,7 +591,7 @@ pub fn client_wait_leaders(
     in body: Slice[u8],
     expected: u64,
     expired: bool,
-    previous_ms: u64
+    previous_ms: u64,
 ) -> u64 eff [Fail[KwErr]] {
     let parsed: Result[(), KwErr] = handle Fail[KwErr] in {
         client_refresh(inout client, in topic, in body);
@@ -613,7 +622,7 @@ pub fn client_found(
     inout client: Client,
     kind: i64,
     in key: Slice[u8],
-    in body: Slice[u8]
+    in body: Slice[u8],
 ) -> i64 eff [Fail[KwErr]] {
     let words = kw_resp_find_coordinator(in body);
     broker_words(inout client, in body, in words.as_slice(), 0);
@@ -629,7 +638,7 @@ pub fn client_retry(
     io_error: bool,
     code: i64,
     expired: bool,
-    previous_ms: u64
+    previous_ms: u64,
 ) -> u64 {
     let metadata = code == UNKNOWN_TOPIC
         || code == LEADER_NOT_AVAILABLE
@@ -710,13 +719,13 @@ pub struct Producer {
     sequences: ChunkSeq[Route],
     topics: ChunkSeq[u8],
     registrations: ChunkSeq[Route],
-    names: ChunkSeq[u8]
+    names: ChunkSeq[u8],
 }
 
 pub fn producer_init(
     transactional: bool,
     in txn: Slice[u8],
-    in reply: Slice[u8]
+    in reply: Slice[u8],
 ) -> Producer eff [Fail[KwErr]] {
     let identity = kw_resp_init_producer(in reply);
     let mut name = ChunkSeq::new[u8]();
@@ -733,7 +742,7 @@ pub fn producer_init(
         sequences: ChunkSeq::new[Route](),
         topics: ChunkSeq::new[u8](),
         registrations: ChunkSeq::new[Route](),
-        names: ChunkSeq::new[u8]()
+        names: ChunkSeq::new[u8](),
     }
 }
 
@@ -789,7 +798,7 @@ pub fn producer_add_partition(
     corr: i64,
     in cid: Slice[u8],
     in topic: Slice[u8],
-    partition: i64
+    partition: i64,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     guard(in p, p.transactional);
     if partition < 0 {
@@ -806,7 +815,7 @@ pub fn producer_add_partition(
         p.id,
         p.epoch,
         in topic,
-        partition
+        partition,
     )
 }
 
@@ -814,7 +823,7 @@ pub fn producer_add_offsets(
     in p: Producer,
     corr: i64,
     in cid: Slice[u8],
-    in group: Slice[u8]
+    in group: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     guard(in p, true);
     if registered(in p, in group, GROUP_KEY) {
@@ -827,7 +836,7 @@ pub fn producer_add_offsets(
         in p.txn.as_slice(),
         p.id,
         p.epoch,
-        in group
+        in group,
     )
 }
 
@@ -835,7 +844,7 @@ pub fn producer_registered(
     inout p: Producer,
     in name: Slice[u8],
     key: i64,
-    in reply: Slice[u8]
+    in reply: Slice[u8],
 ) eff [Fail[KwErr]] {
     guard(in p, true);
     let status: Result[(), KwErr] = handle Fail[KwErr] in {
@@ -862,7 +871,7 @@ pub fn producer_prepare(
     codec: i64,
     count: i64,
     base_ts: i64,
-    max_ts: i64
+    max_ts: i64,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     guard(in p, p.transactional);
     if partition < 0 {
@@ -896,7 +905,7 @@ pub fn producer_deliver(
     in cid: Slice[u8],
     in topic: Slice[u8],
     partition: i64,
-    in batch: Slice[u8]
+    in batch: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     guard(in p, p.transactional);
     kw_req_produce(
@@ -907,14 +916,14 @@ pub fn producer_deliver(
         in p.txn.as_slice(),
         in topic,
         partition,
-        in batch
+        in batch,
     )
 }
 
 pub fn producer_ack(
     inout p.{fenced}: Producer,
     in reply: Slice[u8],
-    partition: i64
+    partition: i64,
 ) -> i64 eff [Fail[KwErr]] {
     let words = kw_resp_produce(in reply, partition);
     if words.try_get(FOUND) != Option::Some(1) {
@@ -930,8 +939,8 @@ pub fn producer_ack(
             KwErr::BrokerCode {
                 code,
                 at: wrapping_u64(words.try_get(MESSAGE_START).unwrap_or(0)),
-                len: words.try_get(MESSAGE_LEN).unwrap_or(-1)
-            }
+                len: words.try_get(MESSAGE_LEN).unwrap_or(-1),
+            },
         );
     }
     words.try_get(BASE_OFFSET).unwrap_or(-1)
@@ -941,7 +950,7 @@ pub fn producer_end(
     inout p: Producer,
     corr: i64,
     in cid: Slice[u8],
-    commit: bool
+    commit: bool,
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     guard(in p, true);
     if p.registrations.try_get(0) == Option::None {
@@ -983,14 +992,14 @@ pub struct Fetched {
     end: i64,
     records: ChunkSeq[i64],
     headers: ChunkSeq[u64],
-    payload: ChunkSeq[u8]
+    payload: ChunkSeq[u8],
 }
 
 pub fn client_fetch(
     in reply: Slice[u8],
     partition: i64,
     max_decoded: u64,
-    committed: bool
+    committed: bool,
 ) -> Fetched eff [Fail[KwErr]] {
     decode_fetch(in reply, partition, max_decoded, committed, in reply[0..0])
 }
@@ -1000,14 +1009,14 @@ pub fn client_fetch_dictionary(
     partition: i64,
     max_decoded: u64,
     committed: bool,
-    in dictionary: Slice[u8]
+    in dictionary: Slice[u8],
 ) -> Fetched eff [Fail[KwErr]] {
     decode_fetch(in reply, partition, max_decoded, committed, in dictionary)
 }
 
 pub fn encode_zstd(
     in raw: Slice[u8],
-    in dictionary: Slice[u8]
+    in dictionary: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
     zstd_encode_dictionary(in raw, in dictionary)
 }
@@ -1015,7 +1024,7 @@ pub fn encode_zstd(
 pub fn decode_zstd(
     in data: Slice[u8],
     in dictionary: Slice[u8],
-    limit: u64
+    limit: u64,
 ) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
     zstd_decode_dictionary(in data, in dictionary, limit)
 }
@@ -1063,7 +1072,7 @@ pub struct Member {
     syncing: bool,
     rebalance: bool,
     lost: bool,
-    joins: u64
+    joins: u64,
 }
 
 fn copied(in bytes: Slice[u8]) -> ChunkSeq[u8] {
@@ -1080,7 +1089,7 @@ pub fn group_new(
     rebalance_ms: i64,
     in topics: Slice[u8],
     in lengths: Slice[u64],
-    in partitions: Slice[i64]
+    in partitions: Slice[i64],
 ) -> Member eff [Fail[KwErr]] {
     if group.try_get(0) == Option::None
         || lengths.len() != partitions.len()
@@ -1125,7 +1134,7 @@ pub fn group_new(
         syncing: false,
         rebalance: true,
         lost: false,
-        joins: 0
+        joins: 0,
     }
 }
 
@@ -1142,7 +1151,7 @@ pub fn group_join(
         syncing
     }: Member,
     corr: i64,
-    in cid: Slice[u8]
+    in cid: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     let request = kw_req_join_group(
         JOIN_VERSION,
@@ -1155,7 +1164,7 @@ pub fn group_join(
         m.has_instance,
         in m.instance.as_slice(),
         in ASSIGNOR.as_bytes(),
-        in m.subscription.as_slice()
+        in m.subscription.as_slice(),
     );
     m.joining = true;
     m.syncing = false;
@@ -1168,7 +1177,7 @@ pub fn group_joined(
     inout m: Member,
     in reply: Slice[u8],
     corr: i64,
-    in cid: Slice[u8]
+    in cid: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     if !m.joining {
         Fail::raise(KwErr::WireProtocol(WRONG_GROUP_PHASE));
@@ -1212,7 +1221,7 @@ pub fn group_joined(
         m.has_instance,
         in m.instance.as_slice(),
         in data.as_slice(),
-        in lens.as_slice()
+        in lens.as_slice(),
     );
     m.member = copied(in member);
     m.generation = generation;
@@ -1239,7 +1248,7 @@ pub fn group_synced(inout m: Member, in reply: Slice[u8]) eff [Fail[KwErr]] {
 pub fn group_heartbeat(
     in m: Member,
     corr: i64,
-    in cid: Slice[u8]
+    in cid: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     if m.joining || m.syncing || m.generation < 0 {
         Fail::raise(KwErr::WireProtocol(WRONG_GROUP_PHASE));
@@ -1252,7 +1261,7 @@ pub fn group_heartbeat(
         m.generation,
         in m.member.as_slice(),
         m.has_instance,
-        in m.instance.as_slice()
+        in m.instance.as_slice(),
     )
 }
 
@@ -1284,7 +1293,7 @@ pub fn group_heartbeat_ack(inout m: Member, in reply: Slice[u8]) eff [Fail[KwErr
 pub copy enum GroupAction {
     PollRecords,
     WaitForPublish,
-    Rejoin
+    Rejoin,
 }
 
 pub fn group_poll(in m: Member, cut: u64, published: Option[u64]) -> GroupAction eff [Fail[KwErr]] {
@@ -1312,7 +1321,7 @@ pub fn group_leave(in m: Member, corr: i64, in cid: Slice[u8]) -> ChunkSeq[u8] e
         in m.group.as_slice(),
         in m.member.as_slice(),
         m.has_instance,
-        in m.instance.as_slice()
+        in m.instance.as_slice(),
     )
 }
 
@@ -1323,7 +1332,7 @@ pub fn group_commit(
     in cid: Slice[u8],
     in data: Slice[u8],
     in lens: Slice[u64],
-    in nums: Slice[i64]
+    in nums: Slice[i64],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     guard(in p, true);
     if !registered(in p, in m.group.as_slice(), GROUP_KEY) {
@@ -1359,6 +1368,6 @@ pub fn group_commit(
         in m.instance.as_slice(),
         in data,
         in lens,
-        in nums
+        in nums,
     )
 }

@@ -1,68 +1,257 @@
-use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, Overflow, TyCode, Un};
-use @vesper/codegen-seq::{
-    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_FINISH_EMPTY, SEQ_LAST_MEMORY,
-    SEQ_REPLACE_PRODUCT, SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
-};
-use @vesper/cranelift-native::api::{
-    Block, FuncId, Ty, Value, Var, append_block_param, cc_eq, cc_ne, cc_sge, cc_sgt, cc_sle, cc_slt,
-    cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block, declare_var, def_var,
-    import_function, ins_band, ins_band_imm, ins_binary, ins_bitcast, ins_bnot, ins_bor, ins_brif,
-    ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz, ins_f32const, ins_f64const,
-    ins_fadd, ins_fcmp, ins_fdiv, ins_fma, ins_fmul, ins_fneg, ins_fsub, ins_iadd, ins_icmp,
-    ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ireduce, ins_ishl, ins_isub,
-    ins_jump, ins_jump0, ins_overflow, ins_popcnt, ins_return, ins_sdiv, ins_select, ins_sextend,
-    ins_srem, ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result,
-    invalid, is_invalid, seal_block, set_srcloc, switch_to_block, trap_user, ty_f32, ty_f64,
-    ty_i128, ty_i32, ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm,
-    ins_load, ins_stack_addr, ins_stack_load, ins_stack_store, ins_store, module_pointer_type,
-    ins_imul_imm, ins_umulhi, ins_uload8, ins_uload16, ins_uload32, mem_can_move, mem_readonly,
-    mem_trusted, intern_readonly_data, import_data, ins_symbol_value, ins_func_addr, Slot,
-    ins_istore8, ins_istore16, ins_istore32, module_get_function, isa_profile_enabled, module_jit,
-    module_kind, set_cold_block, module_get_data, arch_aarch64, arch_x86_64, call_conv_default,
-    call_conv_system_v, isa_triple_arch, declare_function, define_function_bytes, ext_none,
-    ext_sext, ext_uext, linkage_import, linkage_local, module_freestanding, sig_new, sig_param,
-    sig_return, sig_param_ext, sig_return_ext, ty_i16, import_signature, ins_call_indirect, SigRef,
-    FuncRef, ins_jump0, ins_atomic_load, ins_atomic_store, ins_trapz, ins_isub, ins_bswap, ins_rotl,
-    ins_rotr, data_align, data_define, data_func_addr, data_new, declare_data, define_data,
-    append_block_params_for_function_params, block_param, builder_new, define_function,
-    define_trampoline, linkage_preemptible, seal_all_blocks, Module, Builder, Data
-};
 use @vesper/codegen-control-emit::{
-    CTX_RESULT, EXIT_FAILED, emit_session_exit, session_data_addr_v2, session_park_emit_v2,
-    session_park_prep_v2, SessionParkEmit
+    CTX_RESULT,
+    EXIT_FAILED,
+    SessionParkEmit,
+    emit_session_exit,
+    session_data_addr_v2,
+    session_park_emit_v2,
+    session_park_prep_v2,
 };
-use @vesper/codegen-numeric::boxes::{define_box_runtime};
-use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
-use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/ffi-emit::{
-    CWSTR_UNIT_BYTES, foreign_cstr_list, foreign_cwstr, foreign_cwstr_copy, pack_u32_wire,
-    restore_u32_wire
+use @vesper/codegen-numeric::boxes::define_box_runtime;
+use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
+use @vesper/codegen-seq::{
+    RUNTIME_DROP_RANGE,
+    SEQ_CHUNK_LAST,
+    SEQ_CLEAR_DROP,
+    SEQ_FINISH_EMPTY,
+    SEQ_LAST_MEMORY,
+    SEQ_REPLACE_PRODUCT,
+    SEQ_TRUNCATE_DROP,
+    SEQ_TRY_SET_DROP,
+    SHAPE_TEXT,
 };
-use @vesper/codegen-seq-emit::seq_ops::{seq_copy_reversed, sub_slice};
-use @vesper/codegen-seq-emit::hoist::{bounds_guard};
-use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
+use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::bytes::{
-    byte_scans_vectorized, compare_bytes, find_bytes, find_not_in_bytes, lowercase_copy,
-    seq_fill_elems, seq_move_overlapping, sum_be16
+    byte_scans_vectorized,
+    compare_bytes,
+    find_bytes,
+    find_not_in_bytes,
+    lowercase_copy,
+    seq_fill_elems,
+    seq_move_overlapping,
+    sum_be16,
 };
 use @vesper/codegen-seq-emit::common::{
-    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if,
-    seq_set_word, zero
+    ElemDesc,
+    NO_VALUE_WORD,
+    alloc,
+    copy_bytes,
+    runtime_call,
+    seq_move,
+    seq_set_len_if,
+    seq_set_word,
+    zero,
 };
 use @vesper/codegen-seq-emit::drops::{
-    NODE_BOX, emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
+    NODE_BOX,
+    emit_drop_elements_tree_words,
+    emit_drop_tree_words,
+    skip_drop_tree_words,
 };
-use super::wide::{
-    emit_wide_binary, emit_wide_shift_by, emit_wide_surface, emit_wide_unary, integer_range_cast,
-    narrow_result_kind, wide_checked_test, wide_negation_overflow, wide_result, wide_shift_by
+use @vesper/codegen-seq-emit::hoist::bounds_guard;
+use @vesper/codegen-seq-emit::seq_ops::{seq_copy_reversed, sub_slice};
+use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
+use @vesper/cranelift-native::api::{
+    Block,
+    Builder,
+    Data,
+    FuncId,
+    FuncRef,
+    Module,
+    SigRef,
+    Slot,
+    Ty,
+    Value,
+    Var,
+    append_block_param,
+    append_block_params_for_function_params,
+    arch_aarch64,
+    arch_x86_64,
+    block_param,
+    builder_new,
+    call_conv_default,
+    call_conv_system_v,
+    cc_eq,
+    cc_ne,
+    cc_sge,
+    cc_sgt,
+    cc_sle,
+    cc_slt,
+    cc_uge,
+    cc_ugt,
+    cc_ule,
+    cc_ult,
+    create_block,
+    create_stack_slot,
+    current_block,
+    data_align,
+    data_define,
+    data_func_addr,
+    data_new,
+    declare_data,
+    declare_function,
+    declare_var,
+    def_var,
+    define_data,
+    define_function,
+    define_function_bytes,
+    define_trampoline,
+    ext_none,
+    ext_sext,
+    ext_uext,
+    import_data,
+    import_function,
+    import_signature,
+    ins_atomic_load,
+    ins_atomic_store,
+    ins_band,
+    ins_band_imm,
+    ins_binary,
+    ins_bitcast,
+    ins_bnot,
+    ins_bor,
+    ins_brif,
+    ins_brif0,
+    ins_bswap,
+    ins_bxor,
+    ins_call,
+    ins_call_indirect,
+    ins_clz,
+    ins_convert,
+    ins_ctz,
+    ins_f32const,
+    ins_f64const,
+    ins_fadd,
+    ins_fcmp,
+    ins_fdiv,
+    ins_fma,
+    ins_fmul,
+    ins_fneg,
+    ins_fsub,
+    ins_func_addr,
+    ins_iadd,
+    ins_iadd_imm,
+    ins_icmp,
+    ins_icmp_imm,
+    ins_iconcat,
+    ins_iconst,
+    ins_imul,
+    ins_imul_imm,
+    ins_ineg,
+    ins_ireduce,
+    ins_ishl,
+    ins_istore16,
+    ins_istore32,
+    ins_istore8,
+    ins_isub,
+    ins_jump,
+    ins_jump0,
+    ins_load,
+    ins_overflow,
+    ins_popcnt,
+    ins_return,
+    ins_rotl,
+    ins_rotr,
+    ins_sdiv,
+    ins_select,
+    ins_sextend,
+    ins_srem,
+    ins_sshr,
+    ins_stack_addr,
+    ins_stack_load,
+    ins_stack_store,
+    ins_store,
+    ins_symbol_value,
+    ins_trap,
+    ins_trapz,
+    ins_udiv,
+    ins_uextend,
+    ins_uload16,
+    ins_uload32,
+    ins_uload8,
+    ins_umulhi,
+    ins_unary,
+    ins_urem,
+    ins_ushr,
+    inst_result,
+    intern_readonly_data,
+    invalid,
+    is_invalid,
+    isa_profile_enabled,
+    isa_triple_arch,
+    linkage_import,
+    linkage_local,
+    linkage_preemptible,
+    mem_can_move,
+    mem_readonly,
+    mem_trusted,
+    module_freestanding,
+    module_get_data,
+    module_get_function,
+    module_jit,
+    module_kind,
+    module_pointer_type,
+    seal_all_blocks,
+    seal_block,
+    set_cold_block,
+    set_srcloc,
+    sig_new,
+    sig_param,
+    sig_param_ext,
+    sig_return,
+    sig_return_ext,
+    switch_to_block,
+    trap_user,
+    ty_f32,
+    ty_f64,
+    ty_i128,
+    ty_i16,
+    ty_i32,
+    ty_i64,
+    ty_i8,
+    use_var,
+    vals1,
+    value_type,
+};
+use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, Overflow, TyCode, Un};
+use @vesper/ffi-emit::{
+    CWSTR_UNIT_BYTES,
+    foreign_cstr_list,
+    foreign_cwstr,
+    foreign_cwstr_copy,
+    pack_u32_wire,
+    restore_u32_wire,
 };
 use super::{
-    BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
-    kind_unsigned, narrow_type, negation_overflow, operand, planned, temp
+    BODY_ERROR,
+    DECLINED,
+    HANDLED,
+    coerce,
+    emit_overflow_test,
+    kind_max_imm,
+    kind_min_imm,
+    kind_unsigned,
+    narrow_type,
+    negation_overflow,
+    operand,
+    planned,
+    temp,
 };
-use super::homes::{FIELD_HOME_WORDS};
+use super::homes::FIELD_HOME_WORDS;
 use super::ranges::{range_register, range_unregister};
+use super::wide::{
+    emit_wide_binary,
+    emit_wide_shift_by,
+    emit_wide_surface,
+    emit_wide_unary,
+    integer_range_cast,
+    narrow_result_kind,
+    wide_checked_test,
+    wide_negation_overflow,
+    wide_result,
+    wide_shift_by,
+};
 // The `body` hook's emission (#2094, parts 6a-6c of #1509): a whole scalar
 // function's body on the lent builder, from @vesper/codegen-scalar's body
 // plan (`codegen_scalar_body_plan`), in the order `Codegen::ir_graph_at`
@@ -1134,19 +1323,19 @@ const ARM64_INTEGER_ARGUMENT_REGISTERS: u64 = 8;
 copy struct PackedU32Argument {
     native: Value,
     buffer: Value,
-    bytes: u64
+    bytes: u64,
 }
 
 copy struct LentScalar {
     local: u64,
-    address: Value
+    address: Value,
 }
 
 copy struct ReleasedMapping {
     header: Value,
     data: Value,
     length: Value,
-    stride: u64
+    stride: u64,
 }
 
 // The guard is the Option's presence flag, or invalid for an unconditional
@@ -1157,7 +1346,7 @@ copy struct CopyBack {
     target: Value,
     scalar: u64,
     wire: u64,
-    slice: u64
+    slice: u64,
 }
 
 // Reuse storage across foreign instructions in a body. Each list retains
@@ -1180,7 +1369,7 @@ struct ForeignScratch {
     args: ChunkSeq[u32],
     pair: ChunkSeq[u64],
     refusal: ChunkSeq[u64],
-    variants: ChunkSeq[u64]
+    variants: ChunkSeq[u64],
 }
 
 fn foreign_scratch() -> ForeignScratch {
@@ -1200,7 +1389,7 @@ fn foreign_scratch() -> ForeignScratch {
         args: ChunkSeq::new[u32](),
         pair: ChunkSeq::new[u64](),
         refusal: ChunkSeq::new[u64](),
-        variants: ChunkSeq::new[u64]()
+        variants: ChunkSeq::new[u64](),
     }
 }
 
@@ -1352,7 +1541,7 @@ fn wire_write(
     at: u64,
     native_ptr: Value,
     buffer: Value,
-    base: u64
+    base: u64,
 ) -> u64 {
     let count = at64(in wires, at +% 1);
     let mut i = at +% WIRE_HEAD_WORDS;
@@ -1405,7 +1594,7 @@ fn wire_read(
     at: u64,
     buffer: Value,
     base: u64,
-    native_ptr: Value
+    native_ptr: Value,
 ) -> u64 {
     let count = at64(in wires, at +% 1);
     let mut i = at +% WIRE_HEAD_WORDS;
@@ -1423,7 +1612,7 @@ fn wire_read(
                 foreign_carrier(scalar),
                 PLAIN,
                 buffer,
-                wrapping_i32(offset)
+                wrapping_i32(offset),
             );
             let swapped = if swap != 0 {
                 ins_bswap(inout b, word)
@@ -1600,7 +1789,7 @@ fn continuation_slot(
     in names: ChunkSeq[u64],
     in params: ChunkSeq[u64],
     name: u64,
-    operands: u64
+    operands: u64,
 ) -> u64 {
     let mut at = NONE64;
     let mut k = names.len();
@@ -2020,7 +2209,7 @@ fn emit_float_binary(
     inout m: Module,
     fb: u64,
     lhs0: Value,
-    rhs0: Value
+    rhs0: Value,
 ) -> Value {
     let lhs_var = temp(inout b, lhs0);
     let rhs_var = temp(inout b, rhs0);
@@ -2451,7 +2640,10 @@ impl Body {
             // (`seq_drop_free`'s `SeqDrop::Str`).
             if string_slot {
                 value = Value {
-                    id: wrapping_u32(at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_STORAGE))
+                    id: wrapping_u32(at64(
+                        in self.field_slots.as_slice(),
+                        at +% FIELD_SLOT_STORAGE,
+                    )),
                 };
             }
             let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
@@ -2465,7 +2657,7 @@ impl Body {
                 inout pos,
                 inout b,
                 inout m,
-                value
+                value,
             );
             let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
             ins_jump(inout b, done, in no_args.as_slice());
@@ -2576,7 +2768,7 @@ impl Body {
         hash: u64,
         self_size: u64,
         drop_hash: u64,
-        in tree: Slice[u64]
+        in tree: Slice[u64],
     ) -> Value {
         let slots = self.vtable_site(site);
         let mut sym = checkout(inout self.free_bytes);
@@ -2654,7 +2846,7 @@ impl Body {
         inout w: Words,
         in temps: ChunkSeq[u32],
         n: u64,
-        word: u64
+        word: u64,
     ) -> Value {
         let mut args = checkout(inout self.free_ids);
         for k in 0..n {
@@ -2684,7 +2876,7 @@ impl Body {
             ty_i64(),
             mem_trusted() | mem_readonly(),
             table,
-            wrapping_i32(slot_offset)
+            wrapping_i32(slot_offset),
         );
         let sig = sig_new(inout m, call_conv_default());
         if args.is_empty() {
@@ -2836,7 +3028,7 @@ impl Body {
                 && at64(in self.header_words.as_slice(), k +% HEADER_WORD_OFFSET) == word
             {
                 return Value {
-                    id: wrapping_u32(at64(in self.header_words.as_slice(), k +% HEADER_WORD_VALUE))
+                    id: wrapping_u32(at64(in self.header_words.as_slice(), k +% HEADER_WORD_VALUE)),
                 };
             }
             k = k +% HEADER_WORD_WORDS;
@@ -2855,7 +3047,7 @@ impl Body {
             id: match self.entry_reads.try_get(i) {
                 Option::Some(x) => x,
                 Option::None => invalid(),
-            }
+            },
         }
     }
 
@@ -3120,7 +3312,7 @@ impl Body {
             if at64(in self.narrow.as_slice(), at) == l {
                 return (
                     wrapping_u32(at64(in self.narrow.as_slice(), at +% NARROW_ADDRESS)),
-                    at64(in self.narrow.as_slice(), at +% NARROW_STRIDE)
+                    at64(in self.narrow.as_slice(), at +% NARROW_STRIDE),
                 );
             }
         }
@@ -3193,7 +3385,7 @@ impl Body {
         inout self.{addresses, kinds, locals, optimize},
         inout b.{raw}: Builder,
         in m: Module,
-        l: u64
+        l: u64,
     ) {
         let value = use_var(inout b, var_at(in self.locals, l));
         let wide = value_type(inout b, value).code == TyCode::I128;
@@ -3245,7 +3437,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         call_idx: u64,
-        key: u64
+        key: u64,
     ) -> Value {
         let params = w.next();
         let c_sig = sig_new(inout m, call_conv_default());
@@ -3256,7 +3448,7 @@ impl Body {
                     inout m,
                     c_sig,
                     float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
-                    ext_none()
+                    ext_none(),
                 );
             } else {
                 sig_param_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
@@ -3270,7 +3462,7 @@ impl Body {
                     inout m,
                     c_sig,
                     float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
-                    ext_none()
+                    ext_none(),
                 );
             } else {
                 sig_return_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
@@ -3299,7 +3491,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         in ops: ChunkSeq[u64],
-        inout work: ForeignScratch
+        inout work: ForeignScratch,
     ) -> Value {
         let len = w.next();
         let mut word: u64 = 0;
@@ -3356,7 +3548,7 @@ impl Body {
                 call_conv_system_v()
             } else {
                 call_conv_default()
-            }
+            },
         );
         let mut pointer = Value { id: invalid() };
         let nargs = w.next();
@@ -3626,7 +3818,7 @@ impl Body {
                         header: value,
                         data,
                         length: len,
-                        stride: scalar
+                        stride: scalar,
                     });
                 }
             } else if form == FOREIGN_PARAM_HANDLE && indirect && k == 0 {
@@ -3653,7 +3845,7 @@ impl Body {
                         target,
                         scalar,
                         wire: 0,
-                        slice: 0
+                        slice: 0,
                     });
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
@@ -3691,7 +3883,7 @@ impl Body {
                         target: payload,
                         scalar,
                         wire: 0,
-                        slice: 0
+                        slice: 0,
                     });
                 }
                 let null = ins_iconst(inout b, module_pointer_type(in m), 0);
@@ -3714,7 +3906,7 @@ impl Body {
                         target: value,
                         scalar: 0,
                         wire: layout_at +% 1,
-                        slice: 0
+                        slice: 0,
                     });
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
@@ -3767,7 +3959,7 @@ impl Body {
                                 ty_i64(),
                                 PLAIN,
                                 payload,
-                                wrapping_i32(native)
+                                wrapping_i32(native),
                             );
                             let narrowed = if foreign_bits(element_scalar) == WORD_BITS {
                                 word
@@ -3783,7 +3975,7 @@ impl Body {
                                 layout_at,
                                 inner,
                                 buffer,
-                                at
+                                at,
                             );
                         }
                     }
@@ -3794,7 +3986,7 @@ impl Body {
                             target: payload,
                             scalar: element_scalar,
                             wire: 0,
-                            slice: work.slice_words.len() +% 1
+                            slice: work.slice_words.len() +% 1,
                         });
                         work.slice_words.push(kind);
                         work.slice_words.push(count);
@@ -3994,7 +4186,7 @@ impl Body {
                     id,
                     CPU_CODE_ALIGN,
                     in work.cpu_code.as_slice(),
-                    in relocs.as_slice()
+                    in relocs.as_slice(),
                 ) {
                     return Value { id: invalid() };
                 }
@@ -4026,7 +4218,7 @@ impl Body {
             let tag = ins_iconst(
                 inout b,
                 ty_i64(),
-                wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_ERR))
+                wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_ERR)),
             );
             ins_store(inout b, PLAIN, tag, slot, 0);
             ins_store(
@@ -4034,7 +4226,7 @@ impl Body {
                 PLAIN,
                 offset,
                 slot,
-                wrapping_i32(at64(in work.refusal.as_slice(), REFUSAL_ERR_OFFSET))
+                wrapping_i32(at64(in work.refusal.as_slice(), REFUSAL_ERR_OFFSET)),
             );
             ins_jump0(inout b, join);
             switch_to_block(inout b, call_block);
@@ -4052,7 +4244,7 @@ impl Body {
                 inout b,
                 SigRef { id: callee },
                 pointer,
-                in work.args.as_slice()
+                in work.args.as_slice(),
             );
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in work.args.as_slice());
@@ -4121,7 +4313,7 @@ impl Body {
                             foreign_carrier(detail),
                             PLAIN,
                             buffer,
-                            wrapping_i32(from)
+                            wrapping_i32(from),
                         );
                         let widened = if foreign_bits(detail) == WORD_BITS {
                             word
@@ -4219,7 +4411,7 @@ impl Body {
             let at = ins_iadd_imm(
                 inout b,
                 ptr,
-                wrapping_i64(at64(in work.pair.as_slice(), PAIR_VALUE_OFFSET))
+                wrapping_i64(at64(in work.pair.as_slice(), PAIR_VALUE_OFFSET)),
             );
             let kind = at64(in work.pair.as_slice(), PAIR_VALUE_KIND);
             if kind >= PAIR_AGGREGATE {
@@ -4241,13 +4433,13 @@ impl Body {
             let at = ins_iadd_imm(
                 inout b,
                 ptr,
-                wrapping_i64(at64(in work.pair.as_slice(), PAIR_CODE_OFFSET))
+                wrapping_i64(at64(in work.pair.as_slice(), PAIR_CODE_OFFSET)),
             );
             let c = coerce(
                 inout b,
                 code,
                 at64(in work.pair.as_slice(), PAIR_CODE_KIND),
-                self.optimize
+                self.optimize,
             );
             ins_store(inout b, PLAIN, c, at, 0);
             value = ptr;
@@ -4257,13 +4449,13 @@ impl Body {
             let tag = ins_iconst(
                 inout b,
                 ty_i64(),
-                wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_OK))
+                wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_OK)),
             );
             ins_store(inout b, PLAIN, tag, slot, 0);
             let at = ins_iadd_imm(
                 inout b,
                 slot,
-                wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_OK_OFFSET))
+                wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_OK_OFFSET)),
             );
             let copied = at64(in work.refusal.as_slice(), REFUSAL_OK_SIZE);
             if copied == 0 {
@@ -4307,7 +4499,7 @@ impl Body {
         inout m: Module,
         address: Value,
         length: Value,
-        stride: u64
+        stride: u64,
     ) -> Value {
         let len = if value_type(inout b, length).code == ty_i64().code {
             length
@@ -4358,7 +4550,7 @@ impl Body {
         raw: Value,
         scalar: u64,
         in refusal: ChunkSeq[u64],
-        in variants: ChunkSeq[u64]
+        in variants: ChunkSeq[u64],
     ) -> Value {
         let mut word = raw;
         let mut valid = Value { id: invalid() };
@@ -4378,7 +4570,7 @@ impl Body {
                     inout b,
                     cc_eq(),
                     word,
-                    wrapping_i64(at64(in variants.as_slice(), ordinal))
+                    wrapping_i64(at64(in variants.as_slice(), ordinal)),
                 );
                 let candidate = ins_iconst(inout b, ty_i64(), wrapping_i64(ordinal));
                 index = ins_select(inout b, hit, candidate, index);
@@ -4417,12 +4609,12 @@ impl Body {
         let ok_tag = ins_iconst(
             inout b,
             ty_i64(),
-            wrapping_i64(at64(in refusal.as_slice(), REFUSAL_OK))
+            wrapping_i64(at64(in refusal.as_slice(), REFUSAL_OK)),
         );
         let err_tag = ins_iconst(
             inout b,
             ty_i64(),
-            wrapping_i64(at64(in refusal.as_slice(), REFUSAL_ERR))
+            wrapping_i64(at64(in refusal.as_slice(), REFUSAL_ERR)),
         );
         let tag = ins_select(inout b, valid, ok_tag, err_tag);
         ins_store(inout b, PLAIN, tag, ptr, 0);
@@ -4432,7 +4624,7 @@ impl Body {
             PLAIN,
             payload,
             ptr,
-            wrapping_i32(at64(in refusal.as_slice(), REFUSAL_OK_OFFSET))
+            wrapping_i32(at64(in refusal.as_slice(), REFUSAL_OK_OFFSET)),
         );
         ptr
     }
@@ -4471,7 +4663,7 @@ impl Body {
         inout m: Module,
         in name: Str,
         params: u64,
-        returns: bool
+        returns: bool,
     ) -> FuncRef {
         let sig = sig_new(inout m, call_conv_default());
         for _ in 0..params {
@@ -4502,7 +4694,7 @@ impl Body {
                 inout m,
                 in STRLEN_SYMBOL.as_bytes(),
                 linkage_import(),
-                strlen_sig
+                strlen_sig,
             );
             self.ensure_runtime(inout m);
             let memcpy_sig = sig_new(inout m, call_conv_default());
@@ -4514,7 +4706,7 @@ impl Body {
                 inout m,
                 in MEMCPY_SYMBOL.as_bytes(),
                 linkage_import(),
-                memcpy_sig
+                memcpy_sig,
             );
         }
         let copy = create_block(inout b);
@@ -4566,7 +4758,7 @@ impl Body {
         data: Value,
         len: Value,
         inout buffers: ChunkSeq[u32],
-        inout nuls: ChunkSeq[u32]
+        inout nuls: ChunkSeq[u32],
     ) {
         let malloc = self.libc(inout b, inout m, in MALLOC_SYMBOL, 1, true);
         let memcpy = self.libc(inout b, inout m, in MEMCPY_SYMBOL, 3, true);
@@ -4692,7 +4884,7 @@ impl Body {
         inout m: Module,
         index: u64,
         error: Value,
-        size: u64
+        size: u64,
     ) -> Value {
         if self.session.active {
             let ptr = module_pointer_type(in m);
@@ -4700,7 +4892,7 @@ impl Body {
                 inout b,
                 ptr,
                 self.session.ctx,
-                self.session.failure_offset
+                self.session.failure_offset,
             );
             let mut offset: u64 = 0;
             loop {
@@ -4747,7 +4939,7 @@ impl Body {
         inout m: Module,
         index: u64,
         error: Value,
-        kind: u64
+        kind: u64,
     ) -> Value {
         if self.session.active {
             let ptr = module_pointer_type(in m);
@@ -4755,7 +4947,7 @@ impl Body {
                 inout b,
                 ptr,
                 self.session.ctx,
-                self.session.failure_offset
+                self.session.failure_offset,
             );
             let value = coerce(inout b, error, kind, self.optimize);
             ins_store(inout b, PLAIN, value, dest, 0);
@@ -4804,7 +4996,7 @@ impl Body {
         buf_len: u64,
         staging_offset: u64,
         buf_local: u64,
-        buf_is_scalar: bool
+        buf_is_scalar: bool,
     ) -> (SessionParkEmit, Value) {
         let prep = session_park_prep_v2(
             inout b,
@@ -4812,7 +5004,7 @@ impl Body {
             self.session.ctx,
             depth,
             has_buffer,
-            wrapping_i64(staging_offset)
+            wrapping_i64(staging_offset),
         );
         let mut buf_ptr = Value { id: invalid() };
         if has_buffer {
@@ -4841,7 +5033,7 @@ impl Body {
             arg1,
             self.session.violation,
             has_buffer,
-            wrapping_i64(staging_offset)
+            wrapping_i64(staging_offset),
         );
         (em, buf_ptr)
     }
@@ -4851,7 +5043,7 @@ impl Body {
         inout b: Builder,
         in m: Module,
         inout w: Words,
-        in ops: ChunkSeq[u64]
+        in ops: ChunkSeq[u64],
     ) -> Value {
         let depth = w.next();
         let op_tag = w.next();
@@ -4885,7 +5077,7 @@ impl Body {
             buf_len,
             staging_offset,
             buf_local,
-            buf_is_scalar
+            buf_is_scalar,
         );
         let park_join = create_block(inout b);
         // `on_value` (current block): copy buffer back if Read, store value ctor.
@@ -4967,7 +5159,7 @@ impl Body {
     fn fail_return(
         inout self.{call_args, fail_lane, status},
         inout b.{raw}: Builder,
-        tag: Value
+        tag: Value,
     ) -> Value {
         let placeholder = zero_of(inout b, self.fail_lane);
         self.call_args.clear();
@@ -4993,7 +5185,7 @@ impl Body {
         inout w: Words,
         index: u64,
         size: u64,
-        tag: u64
+        tag: u64,
     ) -> bool {
         let bytes = if size < widen_u64(WORD_BYTES) {
             WORD_BYTES
@@ -5034,7 +5226,7 @@ impl Body {
         inout b.{raw}: Builder,
         in m: Module,
         size: u64,
-        status_call: bool
+        status_call: bool,
     ) -> Value {
         let bytes = if size < widen_u64(WORD_BYTES) {
             WORD_BYTES
@@ -5068,7 +5260,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         record: Value,
-        tag: Value
+        tag: Value,
     ) -> bool {
         let n = w.next();
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -5131,7 +5323,7 @@ impl Body {
         raise_when: bool,
         index: u64,
         size: u64,
-        tag: u64
+        tag: u64,
     ) -> bool {
         let good = create_block(inout b);
         let bad = create_block(inout b);
@@ -5158,7 +5350,7 @@ impl Body {
         src: Value,
         from: u64,
         to: u64,
-        checked: bool
+        checked: bool,
     ) -> Value {
         // A checked cast tests the range first and converts once the test has
         // passed, as `float_math::native` and `wide_convert` do.
@@ -5214,7 +5406,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         ik: u64,
-        amount: Value
+        amount: Value,
     ) -> bool {
         let index = w.next();
         let size = w.next();
@@ -5234,7 +5426,7 @@ impl Body {
         inout b.{raw}: Builder,
         inout m: Module,
         inout w: Words,
-        dest: u64
+        dest: u64,
     ) -> Value {
         let read_only = w.next() == TABLE_READ_ONLY;
         let size = w.next();
@@ -5277,7 +5469,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         x: Value,
-        y: Value
+        y: Value,
     ) -> Value {
         let len = w.next();
         let lane = w.next();
@@ -5377,7 +5569,7 @@ impl Body {
         index: Value,
         len: u64,
         stride: u64,
-        mode: u64
+        mode: u64,
     ) -> Value {
         let narrow = mode == INDEX_NARROW_TRAPS || mode == INDEX_NARROW_RAISES;
         if narrow && !self.optimize {
@@ -5415,7 +5607,7 @@ impl Body {
         inout self.{free_bytes},
         inout b.{raw}: Builder,
         inout m: Module,
-        inout w: Words
+        inout w: Words,
     ) -> Value {
         let (ptr, _) = self.literal_len(inout b, inout m, inout w);
         ptr
@@ -5425,7 +5617,7 @@ impl Body {
         inout self.{free_bytes},
         inout b.{raw}: Builder,
         inout m: Module,
-        inout w: Words
+        inout w: Words,
     ) -> (Value, u64) {
         let n = w.next();
         let len = ins_iconst(inout b, ty_i64(), wrapping_i64(n));
@@ -5484,7 +5676,7 @@ impl Body {
         x: Value,
         y: Value,
         z: Value,
-        dest: u64
+        dest: u64,
     ) -> Value {
         let planned = w.next();
         // A read `bounds_hoist` proved in bounds: the access with no check.
@@ -5749,7 +5941,7 @@ impl Body {
                 desc,
                 self.optimize,
                 NO_VALUE_WORD,
-                invariant
+                invariant,
             );
             return ins_iconst(inout b, ty_i64(), 0);
         }
@@ -5789,7 +5981,7 @@ impl Body {
                     desc,
                     self.optimize,
                     NO_VALUE_WORD,
-                    invariant
+                    invariant,
                 );
                 let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 ins_jump(inout b, done, in none.as_slice());
@@ -5808,7 +6000,7 @@ impl Body {
                 desc,
                 self.optimize,
                 NO_VALUE_WORD,
-                invariant
+                invariant,
             );
             return ins_iconst(inout b, ty_i64(), 0);
         }
@@ -5861,7 +6053,7 @@ impl Body {
                 inout b,
                 y,
                 len,
-                lanes
+                lanes,
             );
             if !masked {
                 let index = w.next();
@@ -5898,7 +6090,7 @@ impl Body {
                 payload,
                 stride,
                 available,
-                full
+                full,
             );
         }
         if form == SEQ_SUB_SLICE {
@@ -6166,7 +6358,7 @@ impl Body {
         x: Value,
         y: Value,
         dest: u64,
-        hoisted: bool
+        hoisted: bool,
     ) -> Value {
         let chunk = w.next() != 0;
         let bytes = w.next();
@@ -6221,7 +6413,7 @@ impl Body {
         x: Value,
         y: Value,
         value: Value,
-        hoisted: bool
+        hoisted: bool,
     ) -> Value {
         let chunk = w.next() != 0;
         let bytes = w.next();
@@ -6279,7 +6471,7 @@ impl Body {
         at: Value,
         chunk: bool,
         width: u64,
-        bits: u64
+        bits: u64,
     ) -> (Value, Value, u64) {
         let (handle, start, len) = if chunk {
             self.chunk_view(inout b, x)
@@ -6321,7 +6513,7 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value,
-        dest: u64
+        dest: u64,
     ) -> Value {
         let chunk = w.next() != 0;
         let width = w.next();
@@ -6352,7 +6544,7 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value,
-        value: Value
+        value: Value,
     ) -> Value {
         let chunk = w.next() != 0;
         let width = w.next();
@@ -6385,7 +6577,7 @@ impl Body {
         x: Value,
         y: Value,
         z: Value,
-        dest: u64
+        dest: u64,
     ) -> Value {
         let chunk = w.next() != 0;
         let mode = w.next();
@@ -6408,7 +6600,7 @@ impl Body {
                 y,
                 z,
                 high,
-                self.optimize
+                self.optimize,
             )
         } else {
             find_bytes(
@@ -6421,7 +6613,7 @@ impl Body {
                 y,
                 z,
                 zero,
-                self.optimize
+                self.optimize,
             )
         };
         let o = self.option_open(inout b, in m, inout w, dest, present);
@@ -6442,7 +6634,7 @@ impl Body {
         in m: Module,
         inout w: Words,
         dest: u64,
-        present: Value
+        present: Value,
     ) -> OptionEdges {
         let size = w.next();
         let some_tag = w.next();
@@ -6511,7 +6703,7 @@ impl Body {
         inout b.{raw}: Builder,
         inout w: Words,
         in o: OptionEdges,
-        value: Value
+        value: Value,
     ) -> Value {
         if o.words != 0 {
             let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(o.some_tag));
@@ -6604,7 +6796,7 @@ impl Body {
         y: Value,
         z: Value,
         slice: bool,
-        has_tree: bool
+        has_tree: bool,
     ) -> Value {
         let stride = w.next();
         let kind = w.next();
@@ -6670,7 +6862,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         x: Value,
-        y: Value
+        y: Value,
     ) -> Value {
         let stride = w.next();
         let kind = w.next();
@@ -6754,7 +6946,7 @@ impl Body {
         in m: Module,
         inout w: Words,
         value: Value,
-        size: u64
+        size: u64,
     ) -> Value {
         let tag = w.next();
         let l = w.next();
@@ -6808,7 +7000,7 @@ impl Body {
         in m: Module,
         l: u64,
         stride: u64,
-        value: Value
+        value: Value,
     ) -> Value {
         let (address, width) = self.narrow_home(l);
         if address == invalid() || width != stride {
@@ -6842,7 +7034,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         x: Value,
-        y: Value
+        y: Value,
     ) -> Value {
         let local = w.next();
         let from_seq = w.next() != 0;
@@ -6897,7 +7089,7 @@ impl Body {
         in ops: ChunkSeq[u64],
         x: Value,
         y: Value,
-        z: Value
+        z: Value,
     ) -> Value {
         let chunk = w.next() != 0;
         let inclusive = w.next() != 0;
@@ -6960,7 +7152,7 @@ impl Body {
             scale,
             in outer_plus.as_slice(),
             in outer_minus.as_slice(),
-            width
+            width,
         )
     }
 
@@ -6973,7 +7165,7 @@ impl Body {
         inout w: Words,
         x: Value,
         n: Value,
-        v: Value
+        v: Value,
     ) -> Value {
         let stride = w.next();
         let flags = w.next();
@@ -7019,7 +7211,7 @@ impl Body {
         inout w: Words,
         x: Value,
         at: Value,
-        y: Value
+        y: Value,
     ) -> Value {
         let chunk = w.next() != 0;
         let from_seq = w.next() != 0;
@@ -7071,7 +7263,7 @@ impl Body {
         x: Value,
         lo: Value,
         hi: Value,
-        at: Value
+        at: Value,
     ) -> Value {
         let chunk = w.next() != 0;
         let stride = w.next();
@@ -7121,7 +7313,7 @@ impl Body {
         lo: Value,
         at: Value,
         n: Value,
-        stride: u64
+        stride: u64,
     ) {
         let dst = self.seq_elem_addr(inout b, h, start, at, stride);
         let src = self.seq_elem_addr(inout b, h, start, lo, stride);
@@ -7141,7 +7333,7 @@ impl Body {
         sh: Value,
         sstart: Value,
         n: Value,
-        stride: u64
+        stride: u64,
     ) {
         let dst = self.seq_elem_addr(inout b, h, start, at, stride);
         let z = ins_iconst(inout b, ty_i64(), 0);
@@ -7158,7 +7350,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         x: Value,
-        y: Value
+        y: Value,
     ) -> Value {
         let stride = w.next();
         let local = w.next();
@@ -7189,7 +7381,7 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value,
-        reversed: bool
+        reversed: bool,
     ) -> Value {
         let stride = w.next();
         let desc = if reversed {
@@ -7241,7 +7433,7 @@ impl Body {
         local: u64,
         in w: Words,
         steps: u64,
-        t: Tail
+        t: Tail,
     ) {
         let cap = self.seq_word(inout b, x, HEADER_CAP);
         let fits = ins_icmp(inout b, cc_ule(), needed, cap);
@@ -7283,7 +7475,7 @@ impl Body {
                 t.desc,
                 self.optimize,
                 NO_VALUE_WORD,
-                false
+                false,
             );
             ins_store(inout b, PLAIN, t.to, h, HEADER_LEN);
         } else if t.form == TAIL_RESERVE {
@@ -7315,7 +7507,7 @@ impl Body {
         next: Value,
         v: Value,
         stride: u64,
-        kind: u64
+        kind: u64,
     ) {
         let zero = ins_iconst(inout b, ty_i64(), 0);
         let addr = self.seq_elem_addr(inout b, h, zero, len, stride);
@@ -7345,7 +7537,7 @@ impl Body {
         l: u64,
         in w: Words,
         steps: u64,
-        v: Value
+        v: Value,
     ) {
         let var = declare_var(inout b, ty_i64());
         def_var(inout b, var, v);
@@ -7366,7 +7558,7 @@ impl Body {
         inout w: Words,
         handle: Value,
         from: Value,
-        count: Value
+        count: Value,
     ) -> bool {
         // The element descriptor starts with a nonzero needs-drop flag.
         // Older plans stored its positive length in this word.
@@ -7394,7 +7586,7 @@ impl Body {
                 wrapping_i64(stride),
                 hash,
                 aggregate,
-                ty
+                ty,
             );
         }
         w.at = pos;
@@ -7416,7 +7608,7 @@ impl Body {
         in m: Module,
         addr: Value,
         stride: u64,
-        lane: u64
+        lane: u64,
     ) -> Value {
         if lane != LANE_PRODUCT {
             return load_elem(inout b, addr, stride, lane);
@@ -7435,7 +7627,7 @@ impl Body {
         handle: Value,
         start: Value,
         i: Value,
-        stride: u64
+        stride: u64,
     ) -> Value {
         let data = self.seq_word(inout b, handle, HEADER_DATA);
         if self.is_invariant(handle) {
@@ -7461,7 +7653,7 @@ impl Body {
         x: Value,
         y: Value,
         form: u64,
-        hoisted: bool
+        hoisted: bool,
     ) -> Value {
         let stride = w.next();
         let none_tag = w.next();
@@ -7547,7 +7739,7 @@ impl Body {
         dest: u64,
         location: u64,
         n: u64,
-        in ops: ChunkSeq[u64]
+        in ops: ChunkSeq[u64],
     ) -> (Value, Value, Value) {
         // `set_location`, after the operands' reads; the arm's own
         // `expr_located` sets and restores the same location.
@@ -7583,7 +7775,7 @@ impl Body {
         dest: u64,
         post: u64,
         replayed: bool,
-        v: Value
+        v: Value,
     ) -> bool {
         // A value built in a field of a later constructor is built there.
         if self.field_home(dest) != NONE64 && !self.is_placed(dest) {
@@ -7602,7 +7794,7 @@ impl Body {
         inout b.{raw}: Builder,
         block: Block,
         first: Value,
-        second: Value
+        second: Value,
     ) {
         self.call_args.clear();
         self.call_args.push(first.id);
@@ -7616,7 +7808,7 @@ impl Body {
         inout m: Module,
         handle: Value,
         stride: Value,
-        needed: Value
+        needed: Value,
     ) -> Value {
         self.call_args.clear();
         self.call_args.push(handle.id);
@@ -7640,7 +7832,7 @@ impl Body {
         inout b: Builder,
         inout m: Module,
         inout w: Words,
-        inout ops: ChunkSeq[u64]
+        inout ops: ChunkSeq[u64],
     ) -> bool {
         let head = read_inst_header(inout w);
         let kind_word = head.kind_word;
@@ -7750,7 +7942,10 @@ impl Body {
             if at != NO_LOCAL {
                 let size = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE);
                 let storage = Value {
-                    id: wrapping_u32(at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_STORAGE))
+                    id: wrapping_u32(at64(
+                        in self.field_slots.as_slice(),
+                        at +% FIELD_SLOT_STORAGE,
+                    )),
                 };
                 copy_bytes(inout b, x, storage, wrapping_u32(size));
                 self.def_local(inout b, local, storage);
@@ -7770,7 +7965,7 @@ impl Body {
                     return false;
                 }
                 let addr_var = Var {
-                    id: wrapping_u32(at64(in self.fused.as_slice(), at +% FUSED_ADDR))
+                    id: wrapping_u32(at64(in self.fused.as_slice(), at +% FUSED_ADDR)),
                 };
                 let addr = use_var(inout b, addr_var);
                 if local == FUSED_SPLIT_LOCAL {
@@ -7809,7 +8004,7 @@ impl Body {
                 in m,
                 inout self.vector_batch,
                 inout self.call_args,
-                inout self.vector_mask
+                inout self.vector_mask,
             );
             recycle(inout self.free_words, sink request);
             if is_invalid(lanes_op) {
@@ -7828,7 +8023,7 @@ impl Body {
                 return false;
             }
             let addr_var = Var {
-                id: wrapping_u32(at64(in self.fused.as_slice(), at +% FUSED_ADDR))
+                id: wrapping_u32(at64(in self.fused.as_slice(), at +% FUSED_ADDR)),
             };
             let addr = use_var(inout b, addr_var);
             if lane == LANE_PRODUCT {
@@ -7880,8 +8075,8 @@ impl Body {
                     let storage = Value {
                         id: wrapping_u32(at64(
                             in self.field_slots.as_slice(),
-                            at +% FIELD_SLOT_STORAGE
-                        ))
+                            at +% FIELD_SLOT_STORAGE,
+                        )),
                     };
                     let value = use_var(inout b, var_at(in self.locals, local));
                     copy_bytes(inout b, value, storage, wrapping_u32(size));
@@ -7992,7 +8187,7 @@ impl Body {
                             inout pos,
                             inout b,
                             inout m,
-                            value
+                            value,
                         );
                     }
                 }
@@ -8408,7 +8603,7 @@ impl Body {
                     }
                     let var = wrapping_u32(at64(
                         in self.closures.as_slice(),
-                        (record +% CLOSURE_RECORD_HEAD) +% k
+                        (record +% CLOSURE_RECORD_HEAD) +% k,
                     ));
                     let slot = self.new_slot(var, 0, self.closure_home(record, k), false);
                     let _ = self.sbound.try_set(slot, 1);
@@ -8420,7 +8615,7 @@ impl Body {
                 self.bind_param(inout b, name, word);
                 let kept = at64(
                     in self.closures.as_slice(),
-                    ((record +% CLOSURE_RECORD_HEAD) +% captured) +% k
+                    ((record +% CLOSURE_RECORD_HEAD) +% captured) +% k,
                 );
                 if kept != 0 {
                     let bound = at32(in self.svar.as_slice(), self.svar.len() -% 1);
@@ -8721,7 +8916,7 @@ impl Body {
                     lane_type(at64(in lent_lanes.as_slice(), k)),
                     PLAIN,
                     ptr,
-                    0
+                    0,
                 );
                 self.def_local(inout b, l, value);
                 let address = at32(in self.addresses.as_slice(), l);
@@ -8739,7 +8934,7 @@ impl Body {
                         inout b,
                         raw,
                         at64(in kept_kind.as_slice(), k),
-                        self.optimize
+                        self.optimize,
                     );
                     let index = at64(in kept_index.as_slice(), k);
                     let ok = self.values.try_set(index, v.id);
@@ -9174,7 +9369,7 @@ impl Body {
                     self.value(at64(in ops.as_slice(), 0)),
                     shape_words,
                     in w,
-                    offsets
+                    offsets,
                 );
             } else if !self.return_sret(inout b, in m, at64(in ops.as_slice(), 0), size, false) {
                 return false;
@@ -9419,7 +9614,7 @@ impl Body {
                             ty_i64(),
                             PLAIN,
                             read_value,
-                            wrapping_i32(foff)
+                            wrapping_i32(foff),
                         );
                         ins_store(inout b, PLAIN, word, copy, wrapping_i32(foff));
                         foff = foff +% widen_u64(WORD_BYTES);
@@ -9523,13 +9718,13 @@ impl Body {
                 inout b,
                 Var { id: at32(in temps.as_slice(), 0) },
                 w.next(),
-                self.optimize
+                self.optimize,
             );
             let rhs = body_operand(
                 inout b,
                 Var { id: at32(in temps.as_slice(), 1) },
                 w.next(),
-                self.optimize
+                self.optimize,
             );
             recycle(inout self.free_ids, sink temps);
             let low = ins_imul(inout b, lhs, rhs);
@@ -9568,7 +9763,7 @@ impl Body {
                 hash,
                 size,
                 drop_hash,
-                in tree.as_slice()
+                in tree.as_slice(),
             );
             recycle(inout self.free_words, sink tree);
             if is_invalid(table) {
@@ -9623,7 +9818,7 @@ impl Body {
                 inout b,
                 Var { id: at32(in temps.as_slice(), 0) },
                 receiver_read,
-                self.optimize
+                self.optimize,
             );
             self.copy_words(inout b, receiver_value, receiver, receiver_size);
             let handle = ins_load(inout b, ty_i64(), mem_trusted(), receiver, 0);
@@ -9638,7 +9833,7 @@ impl Body {
                     inout b,
                     Var { id: at32(in temps.as_slice(), k +% 1) },
                     read,
-                    self.optimize
+                    self.optimize,
                 );
                 let operand = if bits == WORD_BITS {
                     raw
@@ -9671,8 +9866,8 @@ impl Body {
                     ptr,
                     ok_tag: wrapping_i64(ok_tag),
                     err_tag: wrapping_i64(err_tag),
-                    offset: wrapping_i32(payload)
-                }
+                    offset: wrapping_i32(payload),
+                },
             )
         } else if kind == INST_PROJECT_COPY {
             // `Codegen::expr`'s `Field` arm of an aggregate field: the field's
@@ -10014,7 +10209,7 @@ impl Body {
             self.def_local(
                 inout b,
                 at64(in self.tmc_locals, k),
-                Value { id: at32(in self.tmc_args, k) }
+                Value { id: at32(in self.tmc_args, k) },
             );
         }
         let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -10052,7 +10247,7 @@ impl Body {
                 let p = append_block_param(
                     inout b,
                     self.block(bi),
-                    lane_type(if i < nv { w.arg(lanes +% i) } else { 0 })
+                    lane_type(if i < nv { w.arg(lanes +% i) } else { 0 }),
                 );
                 let ok = self.params.try_set(i, p.id);
             }
@@ -10159,7 +10354,7 @@ impl Body {
                             ptr = ins_iadd_imm(
                                 inout b,
                                 ptr,
-                                wrapping_i64(at64(in self.views.as_slice(), v))
+                                wrapping_i64(at64(in self.views.as_slice(), v)),
                             );
                             v = v +% 1;
                         }
@@ -10329,7 +10524,7 @@ impl Body {
             {
                 return wrapping_u32(at64(
                     in self.closure_homes.as_slice(),
-                    at +% CLOSURE_HOME_ADDRESS
+                    at +% CLOSURE_HOME_ADDRESS,
                 ));
             }
             at = at +% CLOSURE_HOME_WORDS;
@@ -10347,13 +10542,13 @@ impl Body {
         site: u64,
         latest: u64,
         k: u64,
-        exact: bool
+        exact: bool,
     ) -> Value {
         let var = Var {
             id: wrapping_u32(at64(
                 in self.closures.as_slice(),
-                (latest +% CLOSURE_RECORD_HEAD) +% k
-            ))
+                (latest +% CLOSURE_RECORD_HEAD) +% k,
+            )),
         };
         let mut word = use_var(inout b, var);
         let mut at: u64 = 0;
@@ -10367,8 +10562,8 @@ impl Body {
                 let earlier = Var {
                     id: wrapping_u32(at64(
                         in self.closures.as_slice(),
-                        (at +% CLOSURE_RECORD_HEAD) +% k
-                    ))
+                        (at +% CLOSURE_RECORD_HEAD) +% k,
+                    )),
                 };
                 let stored = use_var(inout b, earlier);
                 let here = Value { id: self.callee };
@@ -10432,7 +10627,7 @@ impl Body {
         var: u32,
         capture_size: u64,
         address: u32,
-        register: bool
+        register: bool,
     ) -> u64 {
         let slot = self.svar.len();
         self.svar.push(var);
@@ -10480,7 +10675,7 @@ impl Body {
         in names: ChunkSeq[u64],
         in slots: ChunkSeq[u64],
         inout out_names: ChunkSeq[u64],
-        inout out_slots: ChunkSeq[u64]
+        inout out_slots: ChunkSeq[u64],
     ) {
         for k in 0..names.len() {
             let slot = at64(in slots.as_slice(), k);
@@ -10506,7 +10701,7 @@ impl Body {
         inout self.{saddr, sbound, scapture_size, snames, sreg, sslots, svar},
         inout b.{raw}: Builder,
         name: u64,
-        v: Value
+        v: Value,
     ) {
         if name == NO_LOCAL {
             return;
@@ -10533,7 +10728,7 @@ impl Body {
         in temps: ChunkSeq[u32],
         n: u64,
         inout ti: u64,
-        inout args: ChunkSeq[u32]
+        inout args: ChunkSeq[u32],
     ) -> bool {
         if tag == ARG_IN {
             let read = w.next();
@@ -10892,7 +11087,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         effect: bool,
-        state: Value
+        state: Value,
     ) -> Value {
         let bad = Value { id: invalid() };
         let lane = w.next();
@@ -10949,7 +11144,7 @@ impl Body {
             in cap_names,
             in cap_slots,
             inout captured_names,
-            inout captured_slots
+            inout captured_slots,
         );
         recycle(inout self.free_words, sink cap_names);
         recycle(inout self.free_words, sink cap_slots);
@@ -10965,7 +11160,7 @@ impl Body {
                 state_var,
                 kind,
                 in captured_names,
-                in captured_slots
+                in captured_slots,
             ) {
                 return bad;
             }
@@ -11012,7 +11207,7 @@ impl Body {
                 in captured_names,
                 in captured_slots,
                 inout ret_names,
-                inout ret_slots
+                inout ret_slots,
             );
             swap(inout ret_names, inout self.snames);
             swap(inout ret_slots, inout self.sslots);
@@ -11055,7 +11250,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         depth: u64,
-        error: Value
+        error: Value,
     ) -> Value {
         // `raise` never resumes: the slots the handled body owns are freed
         // here and left out of the clause, which is emitted without them.
@@ -11113,14 +11308,14 @@ impl Body {
             inout b,
             r#out,
             at64(in self.hkind.as_slice(), depth),
-            self.optimize
+            self.optimize,
         );
         self.call_args.clear();
         self.call_args.push(output.id);
         ins_jump(
             inout b,
             Block { id: at32(in self.hdispatch.as_slice(), depth) },
-            in self.call_args.as_slice()
+            in self.call_args.as_slice(),
         );
         switch_to_block(inout b, entry);
         resumed
@@ -11145,7 +11340,7 @@ impl Body {
             hsel,
             hstate
         },
-        depth: u64
+        depth: u64,
     ) -> AsideHandlers {
         let aside = AsideHandlers {
             exit: tail_u32(in self.hexit, depth),
@@ -11194,7 +11389,7 @@ impl Body {
             hsel,
             hstate
         },
-        in aside: AsideHandlers
+        in aside: AsideHandlers,
     ) {
         self.hexit.extend(in aside.exit.as_slice());
         self.hdispatch.extend(in aside.dispatch.as_slice());
@@ -11247,7 +11442,7 @@ impl Body {
         state_var: Var,
         kind: u64,
         in captured_names: ChunkSeq[u64],
-        in captured_slots: ChunkSeq[u64]
+        in captured_slots: ChunkSeq[u64],
     ) -> bool {
         let has_state = w.next() != 0;
         let value_name = w.next();
@@ -11315,7 +11510,7 @@ impl Body {
             in captured_names,
             in captured_slots,
             inout ret_names,
-            inout ret_slots
+            inout ret_slots,
         );
         swap(inout ret_names, inout self.snames);
         swap(inout ret_slots, inout self.sslots);
@@ -11362,7 +11557,7 @@ impl Body {
                 target,
                 in self.call_args.as_slice(),
                 next,
-                in no_args.as_slice()
+                in no_args.as_slice(),
             );
             switch_to_block(inout b, next);
         }
@@ -11408,7 +11603,7 @@ impl Body {
         depth: u64,
         index: u64,
         lane: u64,
-        in ops: ChunkSeq[u64]
+        in ops: ChunkSeq[u64],
     ) -> Value {
         let bad = Value { id: invalid() };
         let mut p = at64(in self.hops_at.as_slice(), depth);
@@ -11443,7 +11638,7 @@ impl Body {
             self.bind_name(
                 inout b,
                 at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k),
-                arg
+                arg,
             );
         }
         let state = Var { id: at32(in self.hstate.as_slice(), depth) };
@@ -11488,14 +11683,14 @@ impl Body {
             inout b,
             r#out,
             at64(in self.hkind.as_slice(), depth),
-            self.optimize
+            self.optimize,
         );
         self.call_args.clear();
         self.call_args.push(output.id);
         ins_jump(
             inout b,
             Block { id: at32(in self.hdispatch.as_slice(), depth) },
-            in self.call_args.as_slice()
+            in self.call_args.as_slice(),
         );
         switch_to_block(inout b, entry);
         if stateful {
@@ -11566,7 +11761,7 @@ impl Body {
         in m: Module,
         i: u64,
         size: u64,
-        never: bool
+        never: bool,
     ) -> bool {
         if self.sret == invalid() {
             if self.result_words == 0 {
@@ -11623,7 +11818,7 @@ impl Body {
         from: Value,
         shape_words: u64,
         in w: Words,
-        offsets: u64
+        offsets: u64,
     ) {
         if self.optimize && shape_words == self.result_words {
             self.return_shape_words(inout b, from, in w, offsets);
@@ -11649,7 +11844,7 @@ impl Body {
         inout b.{raw}: Builder,
         from: Value,
         in w: Words,
-        offsets: u64
+        offsets: u64,
     ) {
         self.call_args.clear();
         self.call_args.push(ins_load(inout b, ty_i64(), mem_trusted(), from, 0).id);
@@ -11665,7 +11860,7 @@ impl Body {
         inout self.{call_args, registers},
         inout b.{raw}: Builder,
         inout w: Words,
-        nw: u64
+        nw: u64,
     ) {
         self.call_args.clear();
         for k in 0..nw {
@@ -11687,7 +11882,7 @@ impl Body {
         inout b: Builder,
         inout m: Module,
         inout w: Words,
-        inout ops: ChunkSeq[u64]
+        inout ops: ChunkSeq[u64],
     ) -> bool {
         let code = w.next();
         if self.tmc_done {
@@ -11843,7 +12038,7 @@ impl Body {
                         return false;
                     }
                     let valid_var = Var {
-                        id: wrapping_u32(at64(in self.fused.as_slice(), fused +% FUSED_VALID))
+                        id: wrapping_u32(at64(in self.fused.as_slice(), fused +% FUSED_VALID)),
                     };
                     let valid = use_var(inout b, valid_var);
                     if payload == FUSED_SOME {
@@ -11944,7 +12139,7 @@ pub fn emit_body_words_why(
     sink args: ChunkSeq[u64],
     inout b: Builder,
     inout m: Module,
-    inout why: u64
+    inout why: u64,
 ) -> u64 {
     emit_session_body_words_why(sink args, inout b, inout m, inout why, session_emit_none())
 }
@@ -11954,7 +12149,7 @@ pub fn emit_session_body_words_why(
     inout b: Builder,
     inout m: Module,
     inout why: u64,
-    session: SessionEmit
+    session: SessionEmit,
 ) -> u64 {
     let count = args.len();
     let mut w = Words { args, at: 0 };
@@ -12506,7 +12701,7 @@ fn str_reserve(
     inout b.{raw}: Builder,
     inout m: Module,
     s: Value,
-    n: Value
+    n: Value,
 ) -> Value {
     let len = ins_load(inout b, ty_i64(), PLAIN, s, STR_LEN);
     let sum = ins_overflow(inout b, Overflow::UaddOverflow, len, n);
@@ -12551,7 +12746,7 @@ fn seq_runtime_call(
     inout b.{raw}: Builder,
     inout m: Module,
     in name: Str,
-    arg: Value
+    arg: Value,
 ) {
     let jit = module_kind(in m) == module_jit();
     let sig = sig_new(inout m, call_conv_default());
@@ -12642,7 +12837,7 @@ fn emit_equal(
     inout w: Words,
     shape: u64,
     a: Value,
-    bv: Value
+    bv: Value,
 ) -> Value {
     if shape == SHAPE_PRODUCT {
         let n = w.next();
@@ -12706,7 +12901,7 @@ fn emit_equal_fields(
     inout w: Words,
     n: u64,
     a: Value,
-    bv: Value
+    bv: Value,
 ) -> Value {
     let mut result = ins_iconst(inout b, ty_i8(), 1);
     for _ in 0..n {

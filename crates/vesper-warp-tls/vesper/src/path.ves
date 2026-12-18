@@ -2,23 +2,47 @@
 // one packet number. Buffer the stream offsets, not ciphertext, so a lost
 // range is sealed under a fresh number and the current key phase.
 use self::{BufferError, HandshakeError};
-use self::params::{TransportParameterError, params_decode};
-use self::packet::short_packet;
-use self::space::{DATA_INDEX, ReceiveSpace, SpaceError, ack_frame, ack_sent, receive_data};
-use self::receive::{ReceiveError, Receiver, receiver_packet};
 use @vesper/crypto::{CryptoError, zeros};
-use @vesper/warp::{AckErr, RecErr, RecvErr};
-use self::sender::{
-    Sender, sender_ack, sender_credit, sender_finished, sender_lost, sender_new, sender_next,
-    sender_offer
+use @vesper/warp::{
+    AckErr,
+    FrameErr,
+    FrameW,
+    HdrErr,
+    PktType,
+    RecErr,
+    RecvErr,
+    TimeoutOut,
+    frame_parse_at,
 };
-use self::recovery::{
-    EVENT_ACKED, EVENT_LOST, Recovery, RecoveryError, recovery_ack, recovery_can_send,
-    recovery_confirm, recovery_event, recovery_new, recovery_sent, recovery_timeout
-};
-use self::update::{OneRtt, acked, seal, send_phase};
-use @vesper/warp::{FrameErr, FrameW, HdrErr, PktType, TimeoutOut, frame_parse_at};
 use @vesper/warp-crypto::WcErr;
+use self::packet::short_packet;
+use self::params::{TransportParameterError, params_decode};
+use self::receive::{ReceiveError, Receiver, receiver_packet};
+use self::recovery::{
+    EVENT_ACKED,
+    EVENT_LOST,
+    Recovery,
+    RecoveryError,
+    recovery_ack,
+    recovery_can_send,
+    recovery_confirm,
+    recovery_event,
+    recovery_new,
+    recovery_sent,
+    recovery_timeout,
+};
+use self::sender::{
+    Sender,
+    sender_ack,
+    sender_credit,
+    sender_finished,
+    sender_lost,
+    sender_new,
+    sender_next,
+    sender_offer,
+};
+use self::space::{DATA_INDEX, ReceiveSpace, SpaceError, ack_frame, ack_sent, receive_data};
+use self::update::{OneRtt, acked, seal, send_phase};
 
 // RFC 9002 permits at most two probes on a PTO. Keep room in the sent
 // ring when the stream has occupied every ordinary history slot.
@@ -33,7 +57,7 @@ copy struct Flight {
     offset: u64,
     len: u64,
     fin: bool,
-    pending: bool
+    pending: bool,
 }
 
 pub struct StreamPath {
@@ -46,7 +70,7 @@ pub struct StreamPath {
     mtu: u64,
     stream_id: u64,
     stream_credit: u64,
-    connection_credit: u64
+    connection_credit: u64,
 }
 
 // Start before sending the first application packet, after confirmation.
@@ -60,7 +84,7 @@ pub fn stream_path_new(
     ack_delay_ns: u64,
     exponent: u8,
     initial_rtt_ns: u64,
-    history: u64
+    history: u64,
 ) -> StreamPath eff [Fail[RecoveryError], Fail[BufferError]] {
     let tx = sender_new(stream_id, buffer, stream_credit, connection_credit);
     let mut recovery = recovery_new(mtu, ack_delay_ns, exponent, initial_rtt_ns, history);
@@ -78,7 +102,7 @@ pub fn stream_path_new(
         mtu,
         stream_id,
         stream_credit,
-        connection_credit
+        connection_credit,
     }
 }
 
@@ -89,7 +113,7 @@ pub fn path_for_peer(
     buffer: u64,
     local_mtu: u64,
     initial_rtt_ns: u64,
-    history: u64
+    history: u64,
 ) -> StreamPath eff [
     Fail[TransportParameterError],
     Fail[BufferError],
@@ -118,7 +142,7 @@ pub fn path_for_peer(
         peer.max_ack_delay_ms *% NS_PER_MS,
         wrapping_u8(peer.ack_delay_exponent),
         initial_rtt_ns,
-        history
+        history,
     );
     path.next_pn = first_pn;
     path.first_regular = path.next_pn;
@@ -128,7 +152,7 @@ pub fn path_for_peer(
 pub fn stream_path_offer(
     inout path.{tx.flags.fin, tx.flags.has_fin, tx.ring, tx.r#state}: StreamPath,
     in data: Slice[u8],
-    fin: bool
+    fin: bool,
 ) -> u64 {
     sender_offer(inout path.tx, in data, fin)
 }
@@ -171,7 +195,7 @@ pub fn stream_path_send(
     width: u64,
     max_bytes: u64,
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr], Fail[FrameErr], Fail[RecoveryError]] {
     let pn = path.next_pn;
     let at = slot(pn, path.flights.len());
@@ -193,7 +217,7 @@ pub fn stream_path_send(
         width,
         send_phase(in keys),
         max_bytes,
-        inout dst[0..limit]
+        inout dst[0..limit],
     );
     if frame.packet_len == 0 {
         return 0;
@@ -204,7 +228,7 @@ pub fn stream_path_send(
         pn,
         inout dst[0..frame.packet_len],
         frame.pn_offset,
-        frame.payload_len
+        frame.payload_len,
     );
     recovery_sent(inout path.recovery, PktType::OneRtt, pn, now_ns, wrapping_u32(n), true, true);
     path_record(inout path, pn, frame.offset, frame.len, frame.fin);
@@ -226,7 +250,7 @@ pub fn stream_path_ack(
     width: u64,
     exponent: u8,
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[AckErr],
@@ -255,7 +279,7 @@ pub fn stream_path_ack(
         pn,
         width,
         send_phase(in keys),
-        inout dst[0..limit]
+        inout dst[0..limit],
     );
     path.next_pn = pn +% 1;
     let n = seal(
@@ -263,7 +287,7 @@ pub fn stream_path_ack(
         pn,
         inout dst[0..frame.packet_len],
         frame.pn_offset,
-        frame.payload_len
+        frame.payload_len,
     );
     recovery_sent(inout path.recovery, PktType::OneRtt, pn, now_ns, wrapping_u32(n), false, false);
     ack_sent(inout rx);
@@ -272,7 +296,7 @@ pub fn stream_path_ack(
 
 fn dispatch(
     inout path.{flights, probes, tx, first_regular, recovery}: StreamPath,
-    inout keys.{sealer, r#state.send_phase_acked, r#state.send_phase_first_pn}: OneRtt
+    inout keys.{sealer, r#state.send_phase_acked, r#state.send_phase_first_pn}: OneRtt,
 ) eff [Fail[RecoveryError]] {
     for i in 0..path.recovery.state.n_events {
         let event = recovery_event(in path.recovery, i);
@@ -319,7 +343,7 @@ pub fn stream_path_feedback(
     }: StreamPath,
     inout keys.{sealer, r#state.send_phase_acked, r#state.send_phase_first_pn}: OneRtt,
     in payload: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> u64 eff [Fail[RecoveryError], Fail[FrameErr]] {
     let n = recovery_ack(inout path.recovery, PktType::OneRtt, in payload, now_ns);
     dispatch(inout path, inout keys);
@@ -354,7 +378,7 @@ pub fn stream_path_receive(
     inout frames: Receiver,
     inout packet: Slice[u8],
     in dcid: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> u64 eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -382,7 +406,7 @@ fn check_receiver(in path: StreamPath, in frames: Receiver) eff [Fail[ReceiveErr
 pub fn stream_path_timeout(
     inout path.{first_regular, flights, probes, recovery, tx}: StreamPath,
     inout keys.{sealer, r#state.send_phase_acked, r#state.send_phase_first_pn}: OneRtt,
-    now_ns: u64
+    now_ns: u64,
 ) -> TimeoutOut eff [Fail[RecoveryError]] {
     let result = recovery_timeout(inout path.recovery, now_ns);
     dispatch(inout path, inout keys);
@@ -400,7 +424,7 @@ pub fn stream_path_probe(
     in dcid: Slice[u8],
     width: u64,
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr], Fail[FrameErr], Fail[RecoveryError]] {
     if path.probes == 0 {
         return 0;
@@ -420,7 +444,7 @@ pub fn stream_path_probe(
         pn,
         width,
         send_phase(in keys),
-        inout dst
+        inout dst,
     );
     path.next_pn = pn +% 1;
     let n = seal(
@@ -428,7 +452,7 @@ pub fn stream_path_probe(
         pn,
         inout dst[0..frame.packet_len],
         frame.pn_offset,
-        frame.payload_len
+        frame.payload_len,
     );
     recovery_sent(inout path.recovery, PktType::OneRtt, pn, now_ns, wrapping_u32(n), true, true);
     path.probes = path.probes -% 1;

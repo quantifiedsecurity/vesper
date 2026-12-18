@@ -5,39 +5,84 @@
 //! Repeated allocations use a checked cursor within the full declared bound.
 //! Destructive operations require a statically replayable allocation timeline.
 use @vesper/check-data::util::{take_vector, return_vector};
-use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{add, inc, n32, u32_at, w};
 use @vesper/native-backend::scalar::{
-    ADD, AND, COMPARE, CONSTANT, EQUAL, FLOAT_LOAD, LOAD, NO_VALUE, STACK_ADDRESS
+    ADD,
+    AND,
+    COMPARE,
+    CONSTANT,
+    EQUAL,
+    FLOAT_LOAD,
+    LOAD,
+    NO_VALUE,
+    STACK_ADDRESS,
 };
-use @vesper/native-backend::x86_64::{QWORD_BITS};
+use @vesper/native-backend::x86_64::QWORD_BITS;
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
 use @vesper/place-ir-lower::ast::{FnR, Hd};
-use @vesper/place-ir-lower::lower::{L};
-use @vesper/stage2::region_flow::{builtin_region};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/stage2::region_flow::builtin_region;
 use self::abi::{
-    ScalarKind, abi_width, enum_field_cells, is_aggregate, is_float, scalar_kind, sysv_shape
+    ScalarKind,
+    abi_width,
+    enum_field_cells,
+    is_aggregate,
+    is_float,
+    scalar_kind,
+    sysv_shape,
 };
 use self::ambient_region::{lexical_region_brand, only_region_effects, region_usage};
-use self::call_abi::{CallArguments};
-use self::sequence_acyclic_builder::{local_region_owner};
+use self::call_abi::CallArguments;
 use self::call_graph::{
-    NativeImport, ARGUMENT_VALUE, ARGUMENT_WORDS, CALL_ARGUMENTS, CALL_COUNT, CallGraph, FailExit,
-    body_uses_only_local_ops, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument,
-    call_arity, only_returned_instruction
+    ARGUMENT_VALUE,
+    ARGUMENT_WORDS,
+    CALL_ARGUMENTS,
+    CALL_COUNT,
+    CallGraph,
+    FailExit,
+    NativeImport,
+    PLAIN_READ_WORDS,
+    READ_PATH,
+    READ_PROJECTIONS,
+    body_uses_only_local_ops,
+    call_argument,
+    call_arity,
+    only_returned_instruction,
 };
-use self::memory::{load_product, product_cells, store_fields};
 use self::failure::{defer_region_failure, fail_only};
+use self::memory::{load_product, product_cells, store_fields};
 use self::native::{
-    Function, HOME_SLOT, handler_call, emit_handler_call, sysv_signature, declared_value_type
+    Function,
+    HOME_SLOT,
+    declared_value_type,
+    emit_handler_call,
+    handler_call,
+    sysv_signature,
 };
 use self::region_collections::{
-    guard, SEQ_PAYLOAD_OFFSET, SEQ_RECORD_COUNT, collection_bytes, indexed_operation,
-    collection_store, collection_access, reference_address, collection_value, first_address,
-    advance_cursor, shared_used, SEQ_LENGTH, SEQ_CAPACITY, SEQ_DATA, SEQ_REGION, SEQ_LIMIT,
-    SEQ_DESCRIPTOR_BYTES, advance_sequence_cursor
+    SEQ_CAPACITY,
+    SEQ_DATA,
+    SEQ_DESCRIPTOR_BYTES,
+    SEQ_LENGTH,
+    SEQ_LIMIT,
+    SEQ_PAYLOAD_OFFSET,
+    SEQ_RECORD_COUNT,
+    SEQ_REGION,
+    advance_cursor,
+    advance_sequence_cursor,
+    collection_access,
+    collection_bytes,
+    collection_store,
+    collection_value,
+    first_address,
+    guard,
+    indexed_operation,
+    reference_address,
+    shared_used,
 };
 use self::region_timeline::{RegionChange, prove_region_timeline};
+use self::sequence_acyclic_builder::local_region_owner;
 
 const REGION_MARKER: Str = "$region";
 const REGION_CAPACITY_PREFIX: Str = "$region:";
@@ -105,7 +150,7 @@ pub fn region_scope_binding(capability: u32, capacity: u64) -> RegionScope {
         capacity,
         brand: 0,
         fail_ty: 0,
-        loans: ChunkSeq::new[RegionBinding]()
+        loans: ChunkSeq::new[RegionBinding](),
     }
 }
 
@@ -205,7 +250,7 @@ impl RegionPlan {
             sequences: false,
             external: false,
             boxes: ChunkSeq::new[RegionSlot](),
-            changes: ChunkSeq::new[RegionChange]()
+            changes: ChunkSeq::new[RegionChange](),
         }
     }
 
@@ -477,7 +522,7 @@ fn sequence_region_plan(
     inout control: ChunkSeq[u64],
     in low: L,
     row: FnRow,
-    sink scope: RegionScope
+    sink scope: RegionScope,
 ) -> Option[RegionPlan] {
     let mut plan = RegionPlan::empty();
     plan.sequences = true;
@@ -526,7 +571,7 @@ pub fn region_plan(
     in low: L,
     row: FnRow,
     sink scope: RegionScope,
-    in rows: ChunkSeq[u32]
+    in rows: ChunkSeq[u32],
 ) -> Option[RegionPlan] {
     for i in 0..scope.loans.len() {
         let label = scope.loan(i).label;
@@ -545,7 +590,7 @@ pub fn region_plan(
         row,
         in scope,
         scope.capability,
-        in rows
+        in rows,
     ) {
         for b in 0..row.bc {
             let block = low.program.block(add(row.b0, b));
@@ -580,7 +625,7 @@ pub fn region_plan(
                 sequences: false,
                 external: false,
                 boxes: ChunkSeq::new[RegionSlot](),
-                changes: ChunkSeq::new[RegionChange]()
+                changes: ChunkSeq::new[RegionChange](),
             });
         }
     } else if !scope.loans.is_empty() || scope.fail_ty != 0 {
@@ -593,7 +638,7 @@ pub fn region_plan(
         sequences: false,
         external: false,
         boxes: ChunkSeq::new[RegionSlot](),
-        changes: ChunkSeq::new[RegionChange]()
+        changes: ChunkSeq::new[RegionChange](),
     };
     for index in 0..row.bc {
         let block = low.program.block(add(row.b0, index));
@@ -655,7 +700,7 @@ pub fn lower_region_handle(
     body_index: u64,
     ret_index: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph: CallGraph,
 ) -> u64 {
     let mut scope = match region_scope(in low, h) {
         Option::Some(scope) => scope,
@@ -691,7 +736,7 @@ pub fn lower_region_handle(
                 row,
                 in scope,
                 loan.label,
-                in graph.rows
+                in graph.rows,
             ) {
                 if usage.accessed {
                     // The visible label may now be the outer binding's
@@ -755,7 +800,7 @@ pub fn lower_region_handle(
         routing,
         lexical,
         in ambient,
-        inout m
+        inout m,
     );
     return_vector(inout m.work.words, sink ambient);
     if value == NO_VALUE || aggregate {
@@ -775,7 +820,7 @@ pub fn lower_region_handle(
         kind,
         NO_VALUE,
         Option::None,
-        inout m
+        inout m,
     )
 }
 
@@ -893,7 +938,7 @@ impl Function {
         receiver: u32,
         sym: u32,
         handle: u64,
-        inout graph.{imports, pending}: CallGraph
+        inout graph.{imports, pending}: CallGraph,
     ) -> u64 {
         if sym == low.ctx.world.k.region_box {
             return handle;
@@ -921,7 +966,7 @@ impl Function {
         row: FnRow,
         inst: InstRow,
         block: u64,
-        inout graph.{imports, pending}: CallGraph
+        inout graph.{imports, pending}: CallGraph,
     ) -> u64 {
         let op = region_call(in low, inst, in self.region.scope);
         let receiver = region_receiver(in low, inst, in self.region.scope);
@@ -966,7 +1011,7 @@ impl Function {
                 STACK_ADDRESS,
                 HOME_SLOT,
                 add(self.region_home, slot.offset),
-                0
+                0,
             );
             let base = self.sequence_region_base();
             let limit = self.record(CONSTANT, self.region.scope.capacity, 0, 0);
@@ -980,7 +1025,7 @@ impl Function {
         }
         let first = add(
             self.arguments,
-            low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE))
+            low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE)),
         );
         if indexed_operation(op)
             || (op == RegionOp::Box
@@ -1017,7 +1062,7 @@ impl Function {
                 STACK_ADDRESS,
                 HOME_SLOT,
                 add(self.region_home, slot.offset),
-                0
+                0,
             );
             if !store_fields(in fields, address, block, inout self) {
                 return NO_VALUE;
@@ -1078,7 +1123,7 @@ impl Function {
         if op == RegionOp::Set {
             let source = add(
                 self.arguments,
-                low.program.op(add(call_argument(inst.a, 1), ARGUMENT_VALUE))
+                low.program.op(add(call_argument(inst.a, 1), ARGUMENT_VALUE)),
             );
             let mut fields = take_vector[u64](inout self.work.words);
             if !product_cells(in low, source, inout self, inout fields)
@@ -1097,7 +1142,7 @@ impl Function {
                 add(self.arguments, w(inst.dest)),
                 address,
                 block,
-                inout self
+                inout self,
             ) {
                 return NO_VALUE;
             }
@@ -1122,7 +1167,7 @@ impl Function {
         first: u64,
         label: u32,
         block: u64,
-        inout graph.{imports, pending}: CallGraph
+        inout graph.{imports, pending}: CallGraph,
     ) -> u64 {
         let size = allocation_bytes(in low, inst);
         let mut fields = take_vector[u64](inout self.work.words);
@@ -1147,7 +1192,7 @@ impl Function {
                 1,
                 self.region.scope.capacity,
                 inout self,
-                inout graph
+                inout graph,
             )
         } else {
             advance_cursor(base, size, true, inout self, inout graph)

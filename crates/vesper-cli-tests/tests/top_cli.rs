@@ -255,69 +255,12 @@ fn top_source_module_observes_live_obligations_and_active_effects() {
 
 #[test]
 fn top_chrono_closes_session_decodes_scheduler_timing_and_attributes_handoff() {
-    use vesper_chrono::{
-        Bundle, BundleKey, FlightRecorder, HopKind, RecorderConfig, RedactionPolicy,
-        leaked_sessions,
-        simpulse::{SimPulseTap, TraceEvent},
-    };
-
     let f = Fixture::new();
     let key_bytes = [0x42u8; 32];
-    let key = BundleKey::new(key_bytes);
-    let mut rec = FlightRecorder::new(RecorderConfig::small()).unwrap();
-
-    let rec_sched = |rec: &mut FlightRecorder, time_ns: u64, v: Value| {
-        let ev: TraceEvent = serde_json::from_value(v).unwrap();
-        SimPulseTap::record_event(rec, time_ns, &ev).unwrap();
-    };
-    rec_sched(
-        &mut rec,
-        1_000,
-        json!({ "Spawn": { "task": 1, "at_ns": 1_000 } }),
-    );
-    rec_sched(
-        &mut rec,
-        3_500,
-        json!({ "Dispatch": { "task": 1, "at_ns": 3_500, "round": 0 } }),
-    );
-    let ob_id = rec.mint_obligation(1, 5_000, 10, None).unwrap();
-    rec.record_obligation_hop(
-        1,
-        6_000,
-        ob_id,
-        HopKind::ChannelHandoff { to_fiber: 99 },
-        11,
-    )
-    .unwrap();
-    rec_sched(
-        &mut rec,
-        10_500,
-        json!({ "SubmitIo": { "task": 1, "completion": 1, "scheduled": null } }),
-    );
-    rec_sched(
-        &mut rec,
-        15_500,
-        json!({ "ClockAdvance": { "from_ns": 10_500, "to_ns": 15_500 } }),
-    );
-    rec_sched(
-        &mut rec,
-        15_500,
-        json!({ "IoCompleted": { "task": 1, "completion": 1, "at_ns": 15_500, "result": { "Success": { "bytes": 4 } } } }),
-    );
-    rec_sched(
-        &mut rec,
-        16_000,
-        json!({ "Dispatch": { "task": 1, "at_ns": 16_000, "round": 1 } }),
-    );
-    rec_sched(
-        &mut rec,
-        20_000,
-        json!({ "Finish": { "task": 1, "at_ns": 20_000 } }),
-    );
-
-    let bundle_bytes = Bundle::capture(&rec, &RedactionPolicy::new(), b"top-cli")
-        .seal(&key)
-        .unwrap();
+    // Sealed with `key_bytes` by `vesper-chrono`, recorded once from the Rust library
+    // (tests/fixtures/chrono_bundles).
+    let bundle_bytes: &[u8] =
+        include_bytes!("../../../tests/fixtures/chrono_bundles/top-session.vchrono");
     fs::write(f.0.join("session.vchrono"), bundle_bytes).unwrap();
     let hex_key: String = key_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
@@ -328,7 +271,6 @@ fn top_chrono_closes_session_decodes_scheduler_timing_and_attributes_handoff() {
         String::from_utf8_lossy(&out.stderr)
     );
     let r = json_out(&out);
-    assert_eq!(leaked_sessions(), 0);
     // ClockAdvance (fiber 0) should not produce a bogus fiber; only fiber 1 and destination fiber 99.
     assert_eq!(r["total_fibers"], 2);
     assert_eq!(r["fibers"][0]["fiber_id"], 1);
@@ -390,35 +332,13 @@ fn top_handles_40_node_acyclic_wait_dag_without_exponential_blowup() {
 
 #[test]
 fn top_chrono_uses_scheduler_transition_time_when_drained_at_end() {
-    use vesper_chrono::{
-        Bundle, BundleKey, FlightRecorder, RecorderConfig, RedactionPolicy,
-        simpulse::{SimPulseTap, TraceEvent},
-    };
-
     let f = Fixture::new();
     let key_bytes = [0x24u8; 32];
-    let key = BundleKey::new(key_bytes);
-    let mut rec = FlightRecorder::new(RecorderConfig::small()).unwrap();
-
-    // Simulate a bundle whose scheduler records all carry the later drain timestamp (10ns),
-    // while task 1 actually dispatched and slept at 0ns, woke at 10ns, and finished at 10ns.
-    let events = [
-        json!({ "Spawn": { "task": 1, "at_ns": 0 } }),
-        json!({ "Dispatch": { "task": 1, "at_ns": 0, "round": 0 } }),
-        json!({ "Sleep": { "task": 1, "completion": 1, "deadline_ns": 10 } }),
-        json!({ "ClockAdvance": { "from_ns": 0, "to_ns": 10 } }),
-        json!({ "TimerElapsed": { "task": 1, "completion": 1, "at_ns": 10 } }),
-        json!({ "Dispatch": { "task": 1, "at_ns": 10, "round": 1 } }),
-        json!({ "Finish": { "task": 1, "at_ns": 10 } }),
-    ];
-    for v in events {
-        let ev: TraceEvent = serde_json::from_value(v).unwrap();
-        SimPulseTap::record_event(&mut rec, 10, &ev).unwrap();
-    }
-
-    let sealed = Bundle::capture(&rec, &RedactionPolicy::new(), b"drain-end")
-        .seal(&key)
-        .unwrap();
+    // A bundle whose scheduler records all carry the later drain timestamp (10ns), while
+    // task 1 dispatched and slept at 0ns, woke at 10ns and finished at 10ns; sealed with
+    // `key_bytes` by `vesper-chrono` (tests/fixtures/chrono_bundles).
+    let sealed: &[u8] =
+        include_bytes!("../../../tests/fixtures/chrono_bundles/top-drained.vchrono");
     fs::write(f.0.join("drained.vchrono"), sealed).unwrap();
     let hex_key: String = key_bytes.iter().map(|b| format!("{b:02x}")).collect();
 

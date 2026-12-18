@@ -1,11 +1,11 @@
-use @vesper/ast::{Ast, none, list_at, list_len, FnNode, PatNode, VariantNode, PAT_CONSTRUCTOR};
-use self::unknown_types::{param_node, fn_node, field_node, variant_node, adt_node};
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{Ast, FnNode, PAT_CONSTRUCTOR, PatNode, VariantNode, list_at, list_len, none};
 use @vesper/check-data::util::{n32, u32_at};
-use @vesper-std/arena::{idx_from_raw};
 use self::ghost::{PAIR_WORDS, erased, package_name};
-use self::ghost_transfer::{runtime_slot};
-use self::ghost_purity::{ghost_result_of_runtime};
+use self::ghost_purity::ghost_result_of_runtime;
+use self::ghost_transfer::runtime_slot;
 use self::modes_4axis::{ERASED, bound};
+use self::unknown_types::{adt_node, field_node, fn_node, param_node, variant_node};
 
 const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
@@ -33,7 +33,7 @@ pub fn kept_fields(
     in declarations: Ast,
     inout b.{list_spare, lists, pool}: Ast,
     name: u32,
-    list: u32
+    list: u32,
 ) -> u32 {
     let ids_mark = b.list_mark();
     let owner = package_name(in a, in declarations, name);
@@ -48,18 +48,30 @@ pub fn kept_fields(
     b.finish_list(ids_mark)
 }
 
+fn names_contain(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn erase_items(
     in a: Ast,
     in declarations: Ast,
-    inout b.{fns, list_spare, lists, m_items, pats, pool, variants}: Ast
+    inout b.{fns, list_spare, lists, m_bounds, m_items, pats, pool, variants}: Ast,
 ) {
     b.m_items.clear();
+    // The names of the erased items: their trait bounds go with them.
+    let mut dropped = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let id = u32_at(in a.m_items, i);
         if let Option::Some(item) = a.items.at(widen_u64(id)) {
             if item.kind == ITEM_ADT {
                 let adt = adt_node(in a, widen_u64(item.node));
                 if (bound(in a, adt.name, adt.name) & ERASED) != 0 {
+                    dropped.push(adt.name);
                     continue;
                 }
             }
@@ -67,9 +79,21 @@ pub fn erase_items(
                 && erased(in a, fn_node(in a, item.node).result)
                 && !ghost_result_of_runtime(in a, item.node)
             {
+                dropped.push(fn_node(in a, item.node).name);
                 continue;
             }
             b.m_items.push(id);
+        }
+    }
+    b.m_bounds.clear();
+    for i in 0..a.m_bounds.len() {
+        let id = u32_at(in a.m_bounds, i);
+        let owner = match a.bounds.at(widen_u64(id)) {
+            Option::Some(bound_node) => bound_node.owner,
+            Option::None => none(),
+        };
+        if !names_contain(in dropped, owner) {
+            b.m_bounds.push(id);
         }
     }
     for i in 0..a.fns.len() {

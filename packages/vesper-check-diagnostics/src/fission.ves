@@ -2,38 +2,99 @@
 // Elaborate lexical suspension cuts into ordinary typed control flow. Both
 // exits then go through the same linear checker as handwritten code.
 use @vesper/check-data::util::{WorkVectors, work_vectors, take_vector, return_vector};
+use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
-    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, FnNode, ListRef, ParamNode,
-    PatNode, StmtNode, TypeNode, PAT_CONSTRUCTOR, BOUNDED_EFFECT_GRADE_NAME, EX_NAME, EX_CALL,
-    EX_FIELD, EX_BLOCK, EX_TUPLE, EX_IF, EX_UNARY, EX_BINARY, TYPE_NAMED, TYPE_TUPLE,
-    ast_clone_in_heap, expr_at, list_at, list_len, none, pat_at, type_name
+    ArgNode,
+    Ast,
+    BOUNDED_EFFECT_GRADE_NAME,
+    ClauseNode,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    EX_UNARY,
+    EffectNode,
+    EffectsNode,
+    ExprNode,
+    FnNode,
+    ItemNode,
+    LIT_BOOL,
+    LIT_INT,
+    ListRef,
+    Lit,
+    PAT_CONSTRUCTOR,
+    ParamNode,
+    PatNode,
+    StmtNode,
+    TYPE_INFER,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    TypeNode,
+    ast_clone_in_heap,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    type_at,
+    type_name,
 };
+use @vesper/ast::lower::push_decimal;
 use @vesper/check-collect::{name_is, name_text};
-use @vesper/ast::{EX_LITERAL, LIT_INT, LIT_BOOL, TYPE_INFER, Lit, lit_at, type_at};
-use @vesper/check-data::names::{HANDLER_SELECTION, PULSE_WORKER, PULSE_POST, PULSE_RESUME};
 use @vesper/check-data::names::{
-    PULSE_ESCROW_POOL, POOL_BYTES_ARG, POOL_FIBERS_ARG, POOL_WORKER_ARG
+    HANDLER_SELECTION,
+    POOL_BYTES_ARG,
+    POOL_FIBERS_ARG,
+    POOL_WORKER_ARG,
+    PULSE_ESCROW_POOL,
+    PULSE_POST,
+    PULSE_RESUME,
+    PULSE_WORKER,
 };
-use @vesper/sundance::terms::{
-    Op, KIND_UNSIGNED, MAX_TERM_WIDTH, PROVED, binary, constant, context, prove
-};
-use @vesper/ast::{ItemNode};
 use @vesper/check-data::types::{RESULT_ARITY, RESULT_ERROR_ARG, RESULT_NAME, TyPass};
 use @vesper/check-data::util::{n32, u32_at};
-use @vesper-std/arena::{idx_from_raw};
+use @vesper/sundance::terms::{
+    KIND_UNSIGNED,
+    MAX_TERM_WIDTH,
+    Op,
+    PROVED,
+    binary,
+    constant,
+    context,
+    prove,
+};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
 use self::pact_ast::{clone_expr, cloner_new, function_node_named};
-use @vesper/ast::lower::{push_decimal};
 use self::resource_grades::{
-    ESCROW_MEM, REAPER_GRADES, ceiling, quarantine_name, quarantine_rows, reaper_grade, reaps,
-    symbol
+    ESCROW_MEM,
+    REAPER_GRADES,
+    ceiling,
+    quarantine_name,
+    quarantine_rows,
+    reaper_grade,
+    reaps,
+    symbol,
 };
 
+use @vesper/check-core-typing::methods::{AS_BYTES, AS_SLICE, AS_SLICE_MUT, AS_STR};
 use self::fission_views::{
-    EscrowView, ReapCapture, ViewOrigin, call_place, escrow_overlap, matching_origin, parent_bound,
-    reap_conflict, reap_ranges, view_index, view_source
+    EscrowView,
+    ReapCapture,
+    ViewOrigin,
+    call_place,
+    escrow_overlap,
+    matching_origin,
+    parent_bound,
+    reap_conflict,
+    reap_ranges,
+    view_index,
+    view_source,
 };
-use @vesper/check-core-typing::methods::{AS_SLICE, AS_SLICE_MUT, AS_BYTES, AS_STR};
 
 const REAPER: Str = "$reap$";
 // The pool proof has no free inputs; the solver still needs one wire.
@@ -95,7 +156,7 @@ copy struct Ticket {
     receiver: bool,
     bytes: u64,
     active: bool,
-    moved: u32
+    moved: u32,
 }
 
 struct Proof {
@@ -111,7 +172,7 @@ struct Proof {
     check_only: bool,
     worker: Option[FnNode],
     resumed: bool,
-    next: u32
+    next: u32,
 }
 
 fn finding(inout p.{invalid, more}: Proof, at: ExprNode, why: GateReason) {
@@ -121,7 +182,7 @@ fn finding(inout p.{invalid, more}: Proof, at: ExprNode, why: GateReason) {
         p.more.push(GateDiagnostic {
             reason: why,
             start: widen_u64(at.start),
-            end: widen_u64(at.end)
+            end: widen_u64(at.end),
         });
     }
 }
@@ -330,22 +391,22 @@ fn param(in a: Ast, ps: u32, i: u64) -> ParamNode {
             projection_passes: 0,
             ty: none(),
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     )
 }
 
 fn arg(in a: Ast, args: u32, i: u64) -> ArgNode {
     a.args.get_or(
         idx_from_raw[ArgNode](list_at(in a, args, i)),
-        ArgNode { pass: TyPass::In, explicit: false, expr: none(), projections: 0 }
+        ArgNode { pass: TyPass::In, explicit: false, expr: none(), projections: 0 },
     )
 }
 
 fn statement(in a: Ast, block: ExprNode, i: u64) -> StmtNode {
     a.stmts.get_or(
         idx_from_raw[StmtNode](list_at(in a, block.a, i)),
-        StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value: none(), mutable: false }
+        StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value: none(), mutable: false },
     )
 }
 
@@ -447,7 +508,7 @@ fn number(in a: Ast, id: u32) -> Option[u64] {
 
 copy struct Interval {
     lo: u64,
-    hi: u64
+    hi: u64,
 }
 
 fn slice_range(in a: Ast, x: ExprNode) -> Option[ExprNode] {
@@ -590,7 +651,7 @@ fn same(in a: Ast, left: u32, right: u32) -> bool {
 copy struct SliceLocation {
     base: u32,
     lo: Option[u64],
-    hi: Option[u64]
+    hi: Option[u64],
 }
 
 // Descend through consecutive slice projections only. Field and element
@@ -736,7 +797,7 @@ fn frozen(in a: Ast, in p: Proof, id: u32) -> u32 {
                         conflicts(in a, in p, b.expr, id),
                         source != none() && conflicts(in a, in p, b.expr, source),
                         source,
-                        none()
+                        none(),
                     )
                 {
                     return t.name;
@@ -833,7 +894,7 @@ fn charge(
     floor: u64,
     row: u32,
     scale: u64,
-    pooled: bool
+    pooled: bool,
 ) {
     let mut mem = if pooled {
         0
@@ -958,7 +1019,7 @@ fn bind_ticket(
     owner: u32,
     bytes: u64,
     params: u32,
-    receiver: bool
+    receiver: bool,
 ) {
     if binding == none() || !linear_struct(in a, owner) {
         if bytes != 0 {
@@ -981,7 +1042,7 @@ fn bind_ticket(
         receiver,
         bytes,
         active: true,
-        moved: none()
+        moved: none(),
     });
 }
 
@@ -1094,7 +1155,7 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                                             finding(
                                                 inout p,
                                                 value,
-                                                GateReason::MovedChoice(t.name, s.pat, t.moved)
+                                                GateReason::MovedChoice(t.name, s.pat, t.moved),
                                             );
                                             break;
                                         }
@@ -1302,7 +1363,7 @@ fn cell_param(inout p.{ast.names, ast.params}: Proof, f: FnNode) -> u32 {
             projection_passes: 0,
             ty: f.result,
             start: f.start,
-            end: f.start +% 1
+            end: f.start +% 1,
         })
         .raw()
 }
@@ -1310,7 +1371,7 @@ fn cell_param(inout p.{ast.names, ast.params}: Proof, f: FnNode) -> u32 {
 fn helper_call(
     inout p.{ast.exprs, ast.fns, ast.items, ast.lists, ast.m_items, ast.pool, next}: Proof,
     f: FnNode,
-    in args: ChunkSeq[u32]
+    in args: ChunkSeq[u32],
 ) -> u32 {
     add_function(inout p, f);
     let callee = fresh(inout p, EX_NAME, f.name, none(), none());
@@ -1336,7 +1397,7 @@ fn wrap_worker(
         next
     }: Proof,
     index: u32,
-    f: FnNode
+    f: FnNode,
 ) {
     let mut args = take_vector[u32](inout p.work.ids);
     wrap_worker_with_buffers(in a, inout p, index, f, inout args);
@@ -1361,7 +1422,7 @@ fn wrap_worker_with_buffers(
     }: Proof,
     index: u32,
     f: FnNode,
-    inout args: ChunkSeq[u32]
+    inout args: ChunkSeq[u32],
 ) {
     let mut name = String::new();
     name.push_str(in PULSE_WORKER);
@@ -1404,7 +1465,7 @@ fn resume_value(
         next
     }: Proof,
     f: FnNode,
-    value: u32
+    value: u32,
 ) -> u32 {
     let mut args = take_vector[u32](inout p.work.ids);
     let checked = resume_value_with_buffers(inout p, f, value, inout args);
@@ -1428,7 +1489,7 @@ fn resume_value_with_buffers(
     }: Proof,
     f: FnNode,
     value: u32,
-    inout args: ChunkSeq[u32]
+    inout args: ChunkSeq[u32],
 ) -> u32 {
     let mut resume = f;
     let serial = p.ast.fns.len();
@@ -1451,7 +1512,7 @@ fn post_batch(
     in a: Ast,
     inout p.{work.ids, next, ast}: Proof,
     f: FnNode,
-    in jobs: ChunkSeq[u32]
+    in jobs: ChunkSeq[u32],
 ) -> u32 {
     let mut ps = take_vector[u32](inout p.work.ids);
     let mut args = take_vector[u32](inout p.work.ids);
@@ -1463,7 +1524,7 @@ fn post_batch(
         in jobs,
         inout ps,
         inout args,
-        inout body
+        inout body,
     );
     return_vector[u32](inout p.work.ids, sink ps);
     return_vector[u32](inout p.work.ids, sink args);
@@ -1478,7 +1539,7 @@ fn post_batch_with_buffers(
     in jobs: ChunkSeq[u32],
     inout ps: ChunkSeq[u32],
     inout args: ChunkSeq[u32],
-    inout body: ChunkSeq[u32]
+    inout body: ChunkSeq[u32],
 ) -> u32 {
     let mut post = f;
     let serial = p.ast.fns.len();
@@ -1513,7 +1574,7 @@ fn post_batch_with_buffers(
                         pat: none(),
                         ty: none(),
                         value,
-                        mutable: false
+                        mutable: false,
                     })
                     .raw()
             );
@@ -1548,8 +1609,8 @@ fn block(inout p.{ast}: Proof, id: u32, in statements: ChunkSeq[u32], tail: u32)
             b: tail,
             c: none(),
             d: none(),
-            e: none()
-        }
+            e: none(),
+        },
     );
 }
 
@@ -1566,7 +1627,7 @@ fn rollback(
         next
     }: Proof,
     x: ExprNode,
-    t: Ticket
+    t: Ticket,
 ) -> u32 {
     // Keep synthetic ticket moves inside the function that owns them.
     // The linear checker indexes bindings by enclosing source range.
@@ -1598,7 +1659,7 @@ fn rollback(
                 } else {
                     q.pass
                 },
-                place
+                place,
             );
             p.ast.list_word(arg_word);
         }
@@ -1627,7 +1688,7 @@ copy struct Cut {
     stateful: bool,
     suffix_state: u32,
     pattern: u32,
-    k: u32
+    k: u32,
 }
 
 fn bind_result(in a: Ast, inout p.{ast.pats, ast.stmts}: Proof, cut: Cut, value: u32) -> u32 {
@@ -1643,7 +1704,7 @@ fn bind_result(in a: Ast, inout p.{ast.pats, ast.stmts}: Proof, cut: Cut, value:
                 end: x.end,
                 a: none(),
                 b: none(),
-                c: none()
+                c: none(),
             })
             .raw();
     }
@@ -1667,7 +1728,7 @@ fn choices_with_buffers(
     cut: Cut,
     id: u32,
     inout statements: ChunkSeq[u32],
-    inout jobs: ChunkSeq[u32]
+    inout jobs: ChunkSeq[u32],
 ) -> u64 {
     if id == none() {
         return 0;
@@ -1689,7 +1750,7 @@ fn choices_with_buffers(
                 finding(
                     inout p,
                     x,
-                    GateReason::PartialChoice(cut.k, cut.pattern, first, p.projection)
+                    GateReason::PartialChoice(cut.k, cut.pattern, first, p.projection),
                 );
             }
             i = i +% PAIR;
@@ -1948,7 +2009,7 @@ fn visit_stmt(in a: Ast, inout p: Proof, f: FnNode, stmt: StmtNode) {
 fn clause(in a: Ast, list: u32, i: u64) -> ClauseNode {
     a.clauses.get_or(
         idx_from_raw[ClauseNode](list_at(in a, list, i)),
-        ClauseNode { name: none(), pats: 0, body: none() }
+        ClauseNode { name: none(), pats: 0, body: none() },
     )
 }
 
@@ -1983,7 +2044,7 @@ fn try_pattern(
     inout p.{ast.list_spare, ast.lists, ast.names, ast.pats, ast.pool}: Proof,
     x: ExprNode,
     in constructor: Str,
-    pat: u32
+    pat: u32,
 ) -> u32 {
     let name = p.ast.names.intern(in constructor).id();
     let field = p.ast.names.intern(in PAYLOAD_FIELD).id();
@@ -1999,7 +2060,7 @@ fn try_pattern(
             end: x.end,
             a: name,
             b: list,
-            c: 0
+            c: 0,
         })
         .raw()
 }
@@ -2106,7 +2167,7 @@ fn try_match(
     }: Proof,
     cut: Cut,
     op: ClauseNode,
-    stmt: StmtNode
+    stmt: StmtNode,
 ) -> u32 {
     let x = expr_at(in a, stmt.value);
     let success_mark = p.ast.list_mark();
@@ -2190,7 +2251,7 @@ fn capture_place(
     inout captures: ChunkSeq[ReapCapture],
     before: u64,
     q: ParamNode,
-    place: u32
+    place: u32,
 ) -> bool {
     let owner = if place == none() {
         q.name
@@ -2216,7 +2277,7 @@ fn capture_parameter(
     in a: Ast,
     in p: Proof,
     inout captures: ChunkSeq[ReapCapture],
-    q: ParamNode
+    q: ParamNode,
 ) -> bool {
     let before = captures.len();
     let source = view_of(in p, q.name);
@@ -2361,7 +2422,7 @@ fn forwarding_with_buffers(
     inout p: Proof,
     h: ExprNode,
     id: u32,
-    inout chain: ChunkSeq[u32]
+    inout chain: ChunkSeq[u32],
 ) -> bool {
     let outer = expr_at(in a, h.d);
     if h.b != none()
@@ -2467,7 +2528,7 @@ fn check_normal_exit(
     inout p.{work.ids, ast, next}: Proof,
     cut: Cut,
     op: ClauseNode,
-    h: ExprNode
+    h: ExprNode,
 ) -> u32 {
     let mut statements = take_vector[u32](inout p.work.ids);
     let checked = check_normal_exit_with_buffers(in a, inout p, cut, op, h, inout statements);
@@ -2481,7 +2542,7 @@ fn check_normal_exit_with_buffers(
     cut: Cut,
     op: ClauseNode,
     h: ExprNode,
-    inout statements: ChunkSeq[u32]
+    inout statements: ChunkSeq[u32],
 ) -> u32 {
     let suspended = statement(in a, cut.body, cut.index);
     p.next = expr_at(in a, suspended.value).start;
@@ -2589,7 +2650,7 @@ fn lower_segment(
     body: ExprNode,
     floor: u64,
     start: u64,
-    state_pattern: u32
+    state_pattern: u32,
 ) {
     let mut before = take_vector[u32](inout p.work.ids);
     lower_segment_with_buffers(
@@ -2602,7 +2663,7 @@ fn lower_segment(
         floor,
         start,
         state_pattern,
-        inout before
+        inout before,
     );
     return_vector[u32](inout p.work.ids, sink before);
 }
@@ -2617,7 +2678,7 @@ fn lower_segment_with_buffers(
     floor: u64,
     start: u64,
     state_pattern: u32,
-    inout before: ChunkSeq[u32]
+    inout before: ChunkSeq[u32],
 ) {
     if body.kind != EX_BLOCK || list_len(in a, h.e) != PAIR {
         walk(in a, inout p, f, h.d, none());
@@ -2660,7 +2721,7 @@ fn lower_segment_with_buffers(
                 stateful,
                 suffix_state: none(),
                 pattern,
-                k: k.a
+                k: k.a,
             };
             check_slice(in a, inout p, h, cut, x);
             p.projection = none();
@@ -2698,7 +2759,7 @@ fn lower_segment_with_buffers(
                         body,
                         floor,
                         index +% 1,
-                        state_pattern
+                        state_pattern,
                     );
                     return;
                 }
@@ -2751,7 +2812,7 @@ fn lower_segment_with_buffers(
                     stateful,
                     suffix_state: none(),
                     pattern,
-                    k: k.a
+                    k: k.a,
                 };
                 check_slice(in a, inout p, h, cut, x);
                 // Specialize each subsequent suspension with its own live
@@ -2781,7 +2842,7 @@ fn lower_segment_with_buffers(
                         body,
                         floor,
                         next,
-                        cut.suffix_state
+                        cut.suffix_state,
                     );
                     exits = replace(inout p.live, sink saved);
                     let mut cloner = cloner_new();
@@ -2853,7 +2914,7 @@ fn returned_tail(
     inout p.{ast.stmts}: Proof,
     ret: ClauseNode,
     inout statements: ChunkSeq[u32],
-    value: u32
+    value: u32,
 ) -> u32 {
     let pattern = list_at(in a, ret.pats, 0);
     let binder = pat_at(in a, pattern);
@@ -2984,7 +3045,7 @@ fn early_reap(
     body: ExprNode,
     i: u64,
     target: u32,
-    from: u64
+    from: u64,
 ) -> u32 {
     let stmt = statement(in a, body, i);
     let x = expr_at(in a, stmt.value);
@@ -3014,7 +3075,7 @@ fn reaps_on_err(
     in p: Proof,
     f: FnNode,
     stmt: StmtNode,
-    inout reaped: ChunkSeq[Ticket]
+    inout reaped: ChunkSeq[Ticket],
 ) -> bool {
     let x = expr_at(in a, stmt.value);
     if x.kind != EX_TRY || (stmt.kind != LET && stmt.kind != STMT_EXPR) {
@@ -3049,7 +3110,7 @@ fn split_try(
     f: FnNode,
     body: ExprNode,
     i: u64,
-    in reaped: ChunkSeq[Ticket]
+    in reaped: ChunkSeq[Ticket],
 ) -> (u32, u32) {
     let stmt = statement(in a, body, i);
     let x = expr_at(in a, stmt.value);
@@ -3071,7 +3132,7 @@ fn split_try(
                 end: x.end,
                 a: value,
                 b: none(),
-                c: none()
+                c: none(),
             })
             .raw();
         let read = fresh(inout p, EX_NAME, value, none(), none());
@@ -3082,7 +3143,7 @@ fn split_try(
                 pat: stmt.pat,
                 ty: stmt.ty,
                 value: read,
-                mutable: stmt.mutable
+                mutable: stmt.mutable,
             })
             .raw();
     }
@@ -3110,7 +3171,7 @@ fn split_try(
                 end: x.end,
                 a: none(),
                 b: none(),
-                c: none()
+                c: none(),
             })
             .raw();
     }
@@ -3272,7 +3333,7 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
 // the resource-grade gate, even in a module that also uses escrow.
 fn discharge(
     in a: Ast,
-    inout p.{work.ids, ast.args, ast.effects, ast.lists, ast.params, ast.pool, ast.types}: Proof
+    inout p.{work.ids, ast.args, ast.effects, ast.lists, ast.params, ast.pool, ast.types}: Proof,
 ) {
     let mut kept = take_vector[u32](inout p.work.ids);
     discharge_with_buffers(in a, inout p, inout kept);
@@ -3282,7 +3343,7 @@ fn discharge(
 fn discharge_with_buffers(
     in a: Ast,
     inout p.{ast.args, ast.effects, ast.lists, ast.params, ast.pool, ast.types}: Proof,
-    inout kept: ChunkSeq[u32]
+    inout kept: ChunkSeq[u32],
 ) {
     for i in 0..a.effects.len() {
         if let Option::Some(row) = a.effects.at(i) {
@@ -3295,7 +3356,7 @@ fn discharge_with_buffers(
                         if type_name(in a, grade) == symbol(in a, in BOUNDED_EFFECT_GRADE_NAME) {
                             p.ast.types.set(
                                 idx_from_raw[TypeNode](grade),
-                                TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 }
+                                TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 },
                             );
                         }
                         continue;
@@ -3307,7 +3368,7 @@ fn discharge_with_buffers(
                 let instances = p.ast.append_list(in kept.as_slice());
                 p.ast.effects.set(
                     idx_from_raw[EffectsNode](n32(i)),
-                    EffectsNode { instances, tail: row.tail }
+                    EffectsNode { instances, tail: row.tail },
                 );
             }
         }
@@ -3335,7 +3396,7 @@ fn discharge_with_buffers(
 pub enum Fission {
     FissionOrdinary,
     FissionRejected(GateDiagnostic, ChunkSeq[GateDiagnostic]),
-    FissionChecked(Ast)
+    FissionChecked(Ast),
 }
 
 fn relevant(in a: Ast) -> bool {
@@ -3453,7 +3514,7 @@ fn anchor_tails(in a: Ast) -> Ast {
                 end: tail.end,
                 a: name,
                 b: none(),
-                c: none()
+                c: none(),
             })
             .raw();
         let stmt = t.stmts
@@ -3475,7 +3536,7 @@ fn anchor_tails(in a: Ast) -> Ast {
                 b: none(),
                 c: none(),
                 d: none(),
-                e: none()
+                e: none(),
             })
             .raw();
         t.exprs.set(
@@ -3488,8 +3549,8 @@ fn anchor_tails(in a: Ast) -> Ast {
                 b: result,
                 c: none(),
                 d: none(),
-                e: none()
-            }
+                e: none(),
+            },
         );
     }
     t
@@ -3509,7 +3570,7 @@ fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fissi
         check_only,
         worker: Option::None,
         resumed: false,
-        next: n32(after) +% FRESH_STRIDE
+        next: n32(after) +% FRESH_STRIDE,
     };
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {

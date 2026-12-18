@@ -4,33 +4,86 @@
 // extended CONNECT sessions.
 
 use self::{
-    ConnectionError, ClientError, QpackError, FrameError, Priority, PriorityUpdate, H3ConfigAbi,
-    SessionKind, SessionError, ResponseParts, EncoderCore, DecoderCore, Huff, ClientCore
-};
-use self::int::{inc, sat_sub, word, remove_word};
-use self::varint::{put_record};
-use self::frame::{data_type, headers_type};
-use self::priority::{priority_update_write};
-use self::encoder::{enc_encode};
-use self::decoder::{dec_decode_section};
-use self::message::{HttpStatus, message_parse_response, message_check_trailers};
-use self::pool::{
-    MODE_HEADER, FRAME_NONE, FRAME_DATA, FRAME_HEADERS, FRAME_WT_STREAM, FRAME_UNKNOWN,
-    CMD_STOP_SENDING, CMD_RESET, HEV_CLIENT_RESPONSE, HEV_CLIENT_INTERIM, HEV_CLIENT_SESSION_EST,
-    HEV_CLIENT_FAILED, HEV_CLIENT_GOAWAY, q_len, q_push, q_consume, q_clear, q_transfer,
-    q_drain_all_to, put_u64_le, get_u64_le, pooled_frame_at_boundary, pooled_frame_next,
-    bsearch_u64, insert_word, out_queued, out_queue, out_queue_fin, out_discard, push_cmd
-};
-use self::session::{
-    CODE_EXCESSIVE_LOAD, CODE_REQUEST_REJECTED, CODE_REQUEST_CANCELLED, CODE_REQUEST_INCOMPLETE,
-    CODE_MESSAGE_ERROR, CODE_WT_BUFFERED_STREAM_REJECTED, webtransport_negotiated,
-    session_known_gone, add_session, establish_session, incoming_wt_stream_fin, end_session,
-    forget_session, session_data, session_fin_ok, queue_session_close
+    ClientCore,
+    ClientError,
+    ConnectionError,
+    DecoderCore,
+    EncoderCore,
+    FrameError,
+    H3ConfigAbi,
+    Huff,
+    Priority,
+    PriorityUpdate,
+    QpackError,
+    ResponseParts,
+    SessionError,
+    SessionKind,
 };
 use self::core::{
-    conn_core_new, core_cancel_stream, build_msg_meta, sec_total_bytes, pack_trailers_to_pool,
-    unpack_fields_to_hev
+    build_msg_meta,
+    conn_core_new,
+    core_cancel_stream,
+    pack_trailers_to_pool,
+    sec_total_bytes,
+    unpack_fields_to_hev,
 };
+use self::decoder::dec_decode_section;
+use self::encoder::enc_encode;
+use self::frame::{data_type, headers_type};
+use self::int::{inc, remove_word, sat_sub, word};
+use self::message::{HttpStatus, message_check_trailers, message_parse_response};
+use self::pool::{
+    CMD_RESET,
+    CMD_STOP_SENDING,
+    FRAME_DATA,
+    FRAME_HEADERS,
+    FRAME_NONE,
+    FRAME_UNKNOWN,
+    FRAME_WT_STREAM,
+    HEV_CLIENT_FAILED,
+    HEV_CLIENT_GOAWAY,
+    HEV_CLIENT_INTERIM,
+    HEV_CLIENT_RESPONSE,
+    HEV_CLIENT_SESSION_EST,
+    MODE_HEADER,
+    bsearch_u64,
+    get_u64_le,
+    insert_word,
+    out_discard,
+    out_queue,
+    out_queue_fin,
+    out_queued,
+    pooled_frame_at_boundary,
+    pooled_frame_next,
+    push_cmd,
+    put_u64_le,
+    q_clear,
+    q_consume,
+    q_drain_all_to,
+    q_len,
+    q_push,
+    q_transfer,
+};
+use self::priority::priority_update_write;
+use self::session::{
+    CODE_EXCESSIVE_LOAD,
+    CODE_MESSAGE_ERROR,
+    CODE_REQUEST_CANCELLED,
+    CODE_REQUEST_INCOMPLETE,
+    CODE_REQUEST_REJECTED,
+    CODE_WT_BUFFERED_STREAM_REJECTED,
+    add_session,
+    end_session,
+    establish_session,
+    forget_session,
+    incoming_wt_stream_fin,
+    queue_session_close,
+    session_data,
+    session_fin_ok,
+    session_known_gone,
+    webtransport_negotiated,
+};
+use self::varint::put_record;
 
 const MAX_SNIFFED: u64 = 16;
 
@@ -103,7 +156,7 @@ fn remove_stream_at(
         conn.pool.q_len,
         conn.pool.q_tail
     }: ClientCore,
-    idx: u64
+    idx: u64,
 ) {
     let rxq = word(in c.c_rx_q.as_slice(), idx);
     let bq = word(in c.c_body_q.as_slice(), idx);
@@ -158,7 +211,7 @@ fn remove_sniff_at(
         sn_rx_q
     }: ClientCore,
     idx: u64,
-    clear_q: bool
+    clear_q: bool,
 ) {
     if clear_q {
         let _c = q_clear(inout c.conn.pool, word(in c.sn_rx_q.as_slice(), idx));
@@ -173,7 +226,7 @@ fn remove_sniff_at(
 
 fn begin_hev_record(
     inout c.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ClientCore,
-    kind: u64
+    kind: u64,
 ) {
     c.conn.hev.kinds.push(kind);
     c.conn.hev.wpos.push(c.conn.hev.words.len());
@@ -182,7 +235,7 @@ fn begin_hev_record(
 fn push_hev_1(
     inout c.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ClientCore,
     kind: u64,
-    w0: u64
+    w0: u64,
 ) {
     c.conn.hev.kinds.push(kind);
     c.conn.hev.wpos.push(c.conn.hev.words.len());
@@ -193,7 +246,7 @@ fn push_hev_2(
     inout c.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ClientCore,
     kind: u64,
     w0: u64,
-    w1: u64
+    w1: u64,
 ) {
     c.conn.hev.kinds.push(kind);
     c.conn.hev.wpos.push(c.conn.hev.words.len());
@@ -331,7 +384,7 @@ pub fn client_send_body(
         conn.cfg.max_stream_buffer
     }: ClientCore,
     id: u64,
-    in data: Slice[u8]
+    in data: Slice[u8],
 ) -> Result[Unit, ClientError] {
     let f = bsearch_u64(in c.c_id.as_slice(), id);
     if !f.found || (word(in c.c_flags.as_slice(), f.idx) & CF_SENDING) == 0 {
@@ -350,7 +403,7 @@ pub fn client_send_body(
 
 pub fn client_finish_body(
     inout c.{c_flags, conn.r#out, c_id}: ClientCore,
-    id: u64
+    id: u64,
 ) -> Result[Unit, ClientError] {
     let f = bsearch_u64(in c.c_id.as_slice(), id);
     if !f.found {
@@ -378,7 +431,7 @@ pub fn client_close_session(
     }: ClientCore,
     session: u64,
     code: u32,
-    in reason: Slice[u8]
+    in reason: Slice[u8],
 ) -> Result[Unit, SessionError] {
     let f = bsearch_u64(in c.c_id.as_slice(), session);
     let ok = if f.found {
@@ -427,7 +480,7 @@ pub fn client_close_session(
 pub fn client_update_priority(
     inout c: ClientCore,
     stream_id: u64,
-    priority: Priority
+    priority: Priority,
 ) -> Result[Unit, ClientError] {
     if (stream_id & 2) != 0 || (stream_id & 1) != 0 {
         return Result::Err(ClientError::UnknownStream);
@@ -440,11 +493,7 @@ pub fn client_update_priority(
         return Result::Err(ClientError::NotReady);
     }
     let mut pbuf = ChunkSeq::new[u8]();
-    let u = PriorityUpdate {
-        push: false,
-        element_id: stream_id,
-        priority,
-    };
+    let u = PriorityUpdate { push: false, element_id: stream_id, priority };
     let _ok = priority_update_write(u, inout pbuf);
     out_queue(inout c.conn.r#out, inout c.conn.pool, c.conn.local_control, in pbuf.as_slice());
     Result::Ok(())
@@ -501,7 +550,7 @@ pub fn client_cancel(
         conn.unparsed
     }: ClientCore,
     inout dec: DecoderCore,
-    id: u64
+    id: u64,
 ) {
     let f = bsearch_u64(in c.c_id.as_slice(), id);
     if f.found {
@@ -551,7 +600,7 @@ pub fn client_accept_bidi_finish(
         sn_id,
         sn_rx_q
     }: ClientCore,
-    id: u64
+    id: u64,
 ) {
     if c.sn_id.len() < MAX_SNIFFED {
         let f = bsearch_u64(in c.sn_id.as_slice(), id);
@@ -588,7 +637,7 @@ pub fn client_sniff_err(
         sn_id,
         sn_rx_q
     }: ClientCore,
-    id: u64
+    id: u64,
 ) {
     let f = bsearch_u64(in c.sn_id.as_slice(), id);
     if f.found {
@@ -616,7 +665,7 @@ pub fn client_sniff_data(
     }: ClientCore,
     id: u64,
     in bytes: Slice[u8],
-    fin: bool
+    fin: bool,
 ) -> Result[Unit, ConnectionError] {
     let f = bsearch_u64(in c.sn_id.as_slice(), id);
     if !f.found {
@@ -826,7 +875,7 @@ fn malformed(
     }: ClientCore,
     inout dec: DecoderCore,
     id: u64,
-    code: u64
+    code: u64,
 ) {
     c.conn.stats.malformed = inc(c.conn.stats.malformed);
     core_cancel_stream(inout c.conn, inout dec, id);
@@ -1247,7 +1296,7 @@ fn response_fin(
         conn.unparsed
     }: ClientCore,
     inout dec: DecoderCore,
-    id: u64
+    id: u64,
 ) -> Result[Unit, ConnectionError] {
     let f = bsearch_u64(in c.c_id.as_slice(), id);
     if !f.found {
@@ -1402,7 +1451,7 @@ fn frames(
     }: ClientCore,
     inout dec: DecoderCore,
     in h: Huff,
-    id: u64
+    id: u64,
 ) -> Result[Unit, ConnectionError] {
     loop {
         let f = bsearch_u64(in c.c_id.as_slice(), id);
@@ -1435,10 +1484,7 @@ fn frames(
                 return Result::Ok(());
             }
             Result::Err(err) => {
-                return Result::Err(ConnectionError::Frame {
-                    stream_id: id,
-                    error: err,
-                });
+                return Result::Err(ConnectionError::Frame { stream_id: id, error: err });
             }
         };
 
@@ -1591,7 +1637,7 @@ pub fn client_drain_unblocked(
         conn.unparsed
     }: ClientCore,
     inout dec: DecoderCore,
-    in h: Huff
+    in h: Huff,
 ) -> Result[Unit, ConnectionError] {
     let mut i: u64 = 0;
     loop {
@@ -1628,7 +1674,7 @@ pub fn client_drain_unblocked(
                         boff,
                         in c.conn.unb_meta.as_slice(),
                         moff,
-                        count
+                        count,
                     );
                     match frames(inout c, inout dec, in h, id) {
                         Result::Ok(_) => {}
@@ -1743,7 +1789,7 @@ pub fn client_stream_reset(
     }: ClientCore,
     inout dec: DecoderCore,
     id: u64,
-    code: u64
+    code: u64,
 ) {
     c.conn.stats.resets_received = inc(c.conn.stats.resets_received);
     core_cancel_stream(inout c.conn, inout dec, id);

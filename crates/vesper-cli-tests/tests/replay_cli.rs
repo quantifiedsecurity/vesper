@@ -7,7 +7,6 @@ use std::{
     process::Output,
     sync::atomic::{AtomicU64, Ordering},
 };
-use vesper_chrono::{Bundle, BundleKey, FlightRecorder, HopKind, RecorderConfig, RedactionPolicy};
 
 const KEY: [u8; 32] = [7; 32];
 
@@ -53,24 +52,15 @@ fn text(o: &Output) -> String {
 
 /// Seven records: an effect, two writes to place 0xAB (seq 2 and 5), an
 /// obligation minted at 3 and discharged at 6 (or leaked), a snapshot, a
-/// digest record.
+/// digest record. Sealed with `KEY` by `vesper-chrono`; the bytes were
+/// recorded once from the Rust library so that this test needs no Rust
+/// dependency on it (tests/fixtures/chrono_bundles).
 fn bundle(leak: bool) -> Vec<u8> {
-    let mut rec = FlightRecorder::new(RecorderConfig::small()).unwrap();
-    rec.record_effect(1, 1, 3, 4, b"hello").unwrap();
-    rec.record_inout_write(1, 2, 0xAB, 9).unwrap();
-    let id = rec.mint_obligation(1, 3, 1, None).unwrap();
-    rec.capture_snapshot(4, b"img").unwrap();
-    rec.record_inout_write(2, 5, 0xAB, 10).unwrap();
-    let kind = if leak {
-        HopKind::Leak
+    if leak {
+        include_bytes!("../../../tests/fixtures/chrono_bundles/replay-leak.vchrono").to_vec()
     } else {
-        HopKind::UnpackDischarge
-    };
-    rec.record_obligation_hop(1, 6, id, kind, 2).unwrap();
-    rec.record_effect_digest(1, 7, 3, 4, b"digest me").unwrap();
-    Bundle::capture(&rec, &RedactionPolicy::new(), b"meta")
-        .seal(&BundleKey::new(KEY))
-        .unwrap()
+        include_bytes!("../../../tests/fixtures/chrono_bundles/replay.vchrono").to_vec()
+    }
 }
 
 #[test]
@@ -80,17 +70,10 @@ fn lens_dap_reverse_watchpoints() {
     use std::process::Stdio;
 
     let temp = Temp::new();
-    let mut rec = FlightRecorder::new(RecorderConfig::small()).unwrap();
-    rec.record_effect(1, 1, 3, 4, b"start").unwrap();
-    rec.record_inout_write(1, 2, 0xab, 9).unwrap();
-    rec.record_inout_write(3, 3, u64::MAX, 8).unwrap();
-    rec.capture_snapshot(4, b"img").unwrap();
-    rec.record_inout_write(2, 5, 0xab, 10).unwrap();
-    rec.record_inout_write(u64::MAX, 6, u64::MAX, 11).unwrap();
-    let bytes = Bundle::capture(&rec, &RedactionPolicy::new(), b"meta")
-        .seal(&BundleKey::new(KEY))
-        .unwrap();
-    let file = temp.write("run.vchrono", &bytes);
+    // Six records: an effect, four writes to places 0xab and u64::MAX, a snapshot; sealed
+    // with `KEY` by `vesper-chrono` (tests/fixtures/chrono_bundles).
+    let bytes: &[u8] = include_bytes!("../../../tests/fixtures/chrono_bundles/replay-dap.vchrono");
+    let file = temp.write("run.vchrono", bytes);
     let key = temp.write("key", &KEY);
     let mut child = support::vesper()
         .args(["replay", &file, "--key-file", &key, "--dap"])

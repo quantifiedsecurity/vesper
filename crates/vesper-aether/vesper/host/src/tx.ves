@@ -1,23 +1,50 @@
 // Single-vCPU split and packed rings. KVM has stopped this vCPU, so guest RAM
 // stays stable throughout validation, payload copy and used publication.
 use super::packed::{
-    packed_index, packed_advance, packed_publish, packed_interrupt, PACKED_EVENT_BYTES,
-    PACKED_EVENT_ALIGN
+    packed_index,
+    packed_advance,
+    packed_publish,
+    packed_interrupt,
+    PACKED_EVENT_BYTES,
+    PACKED_EVENT_ALIGN,
+};
+use @vesper/aether-mmio::{
+    MMIO_F_EVENT_IDX,
+    MMIO_F_INDIRECT_DESC,
+    MMIO_F_IN_ORDER,
+    MMIO_F_RING_PACKED,
+    MmioQueue,
+};
+use @vesper/aether-net::{NET_F_MRG_RXBUF, NET_RX_MORE, NET_RX_NO_HEADER, NET_RX_ONE, NET_RX_SMALL};
+use @vesper/aether-virtqueue::{
+    VQ_BUFFER_WORDS,
+    VQ_DESCRIPTOR_BYTES,
+    VQ_FLAG_INDIRECT,
+    VQ_HEADER,
+    VQ_HIGH_SHIFT,
+    VQ_INDEX_MASK,
+    VQ_LENGTH_MASK,
+    VQ_LOW_SHIFT,
+    VQ_TAIL_OFFSET,
+    VqFault,
+    vq_packed_walk,
+    vq_split_walk,
 };
 use super::disk::{Disk, request};
 use super::nic::{
-    Nic, pending, loopback, submit, receive, first_buffer, nic_new, nic_activate, default_network,
-    control, network_pair
+    Nic,
+    control,
+    default_network,
+    first_buffer,
+    loopback,
+    network_pair,
+    nic_activate,
+    nic_new,
+    pending,
+    receive,
+    submit,
 };
-use @vesper/aether-net::{NET_RX_SMALL, NET_RX_NO_HEADER, NET_RX_ONE, NET_RX_MORE, NET_F_MRG_RXBUF};
-use super::socket::{Socket, socket_pending, socket_tx, socket_rx, socket_full};
-use @vesper/aether-mmio::{
-    MmioQueue, MMIO_F_EVENT_IDX, MMIO_F_INDIRECT_DESC, MMIO_F_IN_ORDER, MMIO_F_RING_PACKED
-};
-use @vesper/aether-virtqueue::{
-    vq_split_walk, vq_packed_walk, VqFault, VQ_HIGH_SHIFT, VQ_FLAG_INDIRECT, VQ_LOW_SHIFT,
-    VQ_TAIL_OFFSET, VQ_LENGTH_MASK, VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
-};
+use super::socket::{Socket, socket_full, socket_pending, socket_rx, socket_tx};
 
 pub const MAX_TRANSFER: u64 = 1048576;
 const USED_LENGTH_SHIFT: u32 = 32;
@@ -64,7 +91,7 @@ pub copy enum QueueKind {
     NetControl,
     SocketTx,
     SocketRx,
-    SocketEvent
+    SocketEvent,
 }
 
 enum Capture: _ {
@@ -157,7 +184,7 @@ fn read_chain(
     in capture: Slice[u64],
     inout busy: Slice[u8],
     inout batch.{bytes, chains, response, writes}: Batch,
-    kind: QueueKind
+    kind: QueueKind,
 ) -> bool eff [Ffi[KvmHost]] {
     let n = widen_u64(q.num);
     let writable = capture.try_get(Capture::Writable).unwrap_or(0);
@@ -238,7 +265,7 @@ fn read_chain(
         head,
         slots: if packed { count } else { 1 },
         first_write,
-        end_write: batch.writes.len()
+        end_write: batch.writes.len(),
     });
     true
 }
@@ -263,7 +290,7 @@ fn snapshot_table(
     packed: bool,
     head: u64,
     inout mem: ChunkSeq[u8],
-    inout tables: ChunkSeq[Table]
+    inout tables: ChunkSeq[Table],
 ) -> bool eff [Ffi[KvmHost]] {
     let n = widen_u64(q.num);
     if head >= n {
@@ -332,7 +359,7 @@ fn frame_end(
     pair: u16,
     in chains: Slice[Chain],
     start: u64,
-    inout response: Slice[u8]
+    inout response: Slice[u8],
 ) -> Result[Option[u64], ()] {
     let first = match chains.try_get(start) {
         Option::Some(chain) => chain,
@@ -342,7 +369,7 @@ fn frame_end(
         inout nic,
         pair,
         first.input == first.input_end,
-        first.reply_end -% first.reply
+        first.reply_end -% first.reply,
     );
     if plan == NET_RX_SMALL {
         return Result::Ok(Option::Some(first.reply));
@@ -384,7 +411,7 @@ fn complete(
     inout batch.{response, bytes, chains, writes}: Batch,
     inout output: ChunkSeq[u8],
     inout backends.{disk.data, disk.durable, disk.r#state, nic, socket}: Backends,
-    kind: QueueKind
+    kind: QueueKind,
 ) -> Option[(u64, u64)] eff [Ffi[KvmHost]] {
     if kind == QueueKind::DiskIo {
         for chain in batch.chains.as_slice() {
@@ -392,7 +419,7 @@ fn complete(
                 inout backends.disk,
                 index,
                 in batch.bytes[chain.input..chain.input_end],
-                inout batch.response[chain.reply..chain.reply_end]
+                inout batch.response[chain.reply..chain.reply_end],
             ) {
                 return Option::None;
             }
@@ -425,7 +452,7 @@ fn complete(
                     pair,
                     in batch.chains.as_slice(),
                     count,
-                    inout batch.response.as_slice_mut()
+                    inout batch.response.as_slice_mut(),
                 ) {
                     Result::Err(_) => return Option::None,
                     Result::Ok(Option::None) => break,
@@ -453,7 +480,7 @@ fn complete(
             written = match socket_rx(
                 inout backends.socket,
                 event,
-                inout batch.response[chain.reply..chain.reply_end]
+                inout batch.response[chain.reply..chain.reply_end],
             ) {
                 Option::Some(n) => n,
                 Option::None => return Option::None,
@@ -512,7 +539,7 @@ pub fn transmit(
     features: u64,
     inout output: ChunkSeq[u8],
     inout backends: Backends,
-    kind: QueueKind
+    kind: QueueKind,
 ) -> Option[(u64, u64, bool)] eff [Ffi[KvmHost]] {
     let cursor = position.used;
     let packed = (features & MMIO_F_RING_PACKED) != 0;
@@ -539,7 +566,7 @@ pub fn transmit(
         bytes: ChunkSeq::new[u8](),
         response: ChunkSeq::new[u8](),
         chains: ChunkSeq::new[Chain](),
-        writes: ChunkSeq::new[Scatter]()
+        writes: ChunkSeq::new[Scatter](),
     };
     let remaining = if kind != QueueKind::ConsoleTx {
         MAX_TRANSFER
@@ -572,7 +599,7 @@ pub fn transmit(
                     n,
                     limit,
                     n +% indirect,
-                    inout capture.as_slice_mut()
+                    inout capture.as_slice_mut(),
                 )
             } else {
                 vq_split_walk(
@@ -588,7 +615,7 @@ pub fn transmit(
                     n,
                     limit,
                     n +% indirect,
-                    inout capture.as_slice_mut()
+                    inout capture.as_slice_mut(),
                 )
             };
             match result {
@@ -611,7 +638,7 @@ pub fn transmit(
                             packed,
                             head,
                             inout mem,
-                            inout batch.tables
+                            inout batch.tables,
                         )
                     {
                         return Option::None;
@@ -633,7 +660,7 @@ pub fn transmit(
                 in capture.as_slice(),
                 inout busy.as_slice_mut(),
                 inout batch,
-                kind
+                kind,
             )
         {
             return Option::None;
@@ -659,7 +686,7 @@ pub fn transmit(
             inout batch,
             inout output,
             inout backends,
-            kind
+            kind,
         ) {
             Option::Some(count) => count,
             Option::None => return Option::None,
@@ -700,7 +727,7 @@ test {
             head: 0,
             slots: 1,
             first_write: 0,
-            end_write: 1
+            end_write: 1,
         };
         let mut next = first;
         next.reply = 12;

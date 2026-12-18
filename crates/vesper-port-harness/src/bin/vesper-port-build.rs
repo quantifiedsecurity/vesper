@@ -14,6 +14,10 @@
 //! Bazel supplies `--precompiled-builder` instead of `--builder` when it
 //! has already compiled the component with the same pinned Wasmtime CLI.
 //!
+//! The Bazel Stage 2 build and shipping actions (`--stage2-build`,
+//! `--stage2-build-precompiled`, `--stage2-exe`) are packages/vesper-stage2-driver
+//! now (#7783); CI runs the exe builder with `.aspect/lib/stage2_exe_builder.axl`.
+//!
 //! Without `--target` the Rust compiler builds the port for the host,
 //! except during SH7 qualification, which requires the raw builder.
 use std::path::{Path, PathBuf};
@@ -25,19 +29,6 @@ use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend};
 /// The scratch directory beside the object, for the status file.
 const SCRATCH_SUFFIX: &str = "stage2";
 const PRECOMPILED_BUILDER: &str = "--precompiled-builder";
-const STAGE2_BUILD: &str = "--stage2-build";
-const STAGE2_BUILD_PRECOMPILED: &str = "--stage2-build-precompiled";
-const STAGE2_ERROR_SUFFIX: &str = ".err.txt";
-const STAGE2_SIDECARS: &[&str] = &[STAGE2_ERROR_SUFFIX, ".stage", ".syms"];
-// Stage 2's heap size for the program it builds (packages/vesper-stage2).
-const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
-// Stage 2's worker thread count for the program it builds: a threaded core
-// module for crates/vesper-stage2-runner instead of a component (#6984).
-const THREADS_ENV: &str = "VESPER_STAGE2_THREADS";
-// The trailing option of `--stage2-build` that sets `THREADS_ENV`.
-const THREADS_OPTION: &str = "--threads=";
-const STAGE2_EXE: &str = "--stage2-exe";
-
 #[derive(Default)]
 struct Args {
     builder: Option<PathBuf>,
@@ -91,207 +82,7 @@ fn scratch(object: &Path) -> PathBuf {
     object.with_file_name(name)
 }
 
-fn host_target() -> Result<String, String> {
-    let vendor_os = match std::env::consts::OS {
-        "linux" => "unknown-linux-gnu",
-        "macos" => "apple-darwin",
-        "windows" => "pc-windows-msvc",
-        os => return Err(format!("no pinned Wasmtime target for {os}")),
-    };
-    Ok(format!("{}-{vendor_os}", std::env::consts::ARCH))
-}
-
-// Copy the files a tab-separated source list (`<path>\t<short path>`) names
-// into `stage` as regular files, at their short paths.
-fn materialize(sources: &Path, stage: &Path) -> Result<(), String> {
-    use std::path::Component;
-
-    let names =
-        std::fs::read_to_string(sources).map_err(|e| format!("{}: {e}", sources.display()))?;
-    for line in names.lines() {
-        let (source, relative) = line
-            .split_once('\t')
-            .ok_or("invalid Stage 2 source entry")?;
-        let relative = Path::new(relative);
-        // Some Loom dependencies, such as the formatter, live under crates/.
-        if !(relative.starts_with("packages") || relative.starts_with("crates"))
-            || relative
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Err(format!(
-                "invalid Stage 2 source path {}",
-                relative.display()
-            ));
-        }
-        let destination = stage.join(relative);
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::copy(source, &destination)
-            .map_err(|e| format!("{source} -> {}: {e}", destination.display()))?;
-    }
-    Ok(())
-}
-
-fn persist_output(staged: PathBuf, output: &Path) -> Result<(), String> {
-    tempfile::TempPath::try_from_path(staged)
-        .map_err(|e| format!("{}: {e}", output.display()))?
-        .persist(output)
-        .map_err(|e| format!("{}: {e}", output.display()))
-}
-
-// Bazel's per-file symlinks cannot be followed from a WASI preopen.
-// Materialize precisely the action inputs as regular files in its sandbox.
-fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), String> {
-    // An optional `--threads=N` after everything else asks for a threaded
-    // core module with N workers (`VESPER_STAGE2_THREADS`).
-    let (args, threads) = match args.split_last() {
-        Some((last, rest)) if last.to_str().is_some_and(|l| l.starts_with(THREADS_OPTION)) => {
-            let count = last
-                .to_str()
-                .and_then(|l| l.strip_prefix(THREADS_OPTION))
-                .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
-                .ok_or("Stage 2 worker threads must be a decimal number")?;
-            (rest, Some(count.to_string()))
-        }
-        _ => (args, None),
-    };
-    // An optional last argument sets the built program's heap pages
-    // (`VESPER_STAGE2_HEAP_PAGES`; above 65536 a 64-bit heap, #3008).
-    let (wasmtime, compiler, package, output, sources, heap_pages) = match args {
-        [wasmtime, compiler, package, output, sources] => {
-            (wasmtime, compiler, package, output, sources, None)
-        }
-        [wasmtime, compiler, package, output, sources, pages] => {
-            (wasmtime, compiler, package, output, sources, Some(pages))
-        }
-        _ => {
-            return Err(
-                "Stage 2 build needs Wasmtime, a compiler, a package, an output and a source list"
-                    .into(),
-            );
-        }
-    };
-    let output = Path::new(output);
-    let file = output
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or("Stage 2 output must have a UTF-8 file name")?;
-    let stage = scratch(output);
-    std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
-    let result = (|| {
-        materialize(Path::new(sources), &stage)?;
-        let staged_dir = stage.join("output");
-        std::fs::create_dir(&staged_dir).map_err(|e| format!("{}: {e}", staged_dir.display()))?;
-        let mut command = Command::new(wasmtime);
-        // Bazel's sandbox cannot write to Wasmtime's per-user cache.
-        command.args(["run", "-C", "cache=n"]);
-        // Match the SH7 bootstrap and precompile settings. Reallocating
-        // the wide CLI heap can briefly make two copies resident.
-        if Backend::from_environment()? == Backend::Sh7 {
-            command.args(stage2::memory_reservation_args());
-        }
-        if precompiled {
-            command.arg("--allow-precompiled");
-        }
-        if let Some(pages) = heap_pages {
-            let pages = pages
-                .to_str()
-                .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
-                .ok_or("Stage 2 heap pages must be a decimal number")?;
-            command
-                .arg("--env")
-                .arg(format!("{HEAP_PAGES_ENV}={pages}"));
-        }
-        if let Some(count) = &threads {
-            command.arg("--env").arg(format!("{THREADS_ENV}={count}"));
-        }
-        let status = command
-            .arg("--dir")
-            .arg(format!("{}::.", stage.display()))
-            .arg("--dir")
-            .arg(format!("{}::/out", staged_dir.display()))
-            .args(["--argv0", "stage2"])
-            .arg(compiler)
-            .arg(package)
-            .arg(format!("/out/{file}"))
-            .arg("main")
-            .status()
-            .map_err(|e| format!("{}: {e}", Path::new(wasmtime).display()))?;
-        let produced = staged_dir.join(file);
-        let succeeded = status.success() && produced.is_file();
-        let diagnostic = (!succeeded).then(|| {
-            std::fs::read_to_string(staged_dir.join(format!("{file}{STAGE2_ERROR_SUFFIX}")))
-                .unwrap_or_default()
-        });
-        for suffix in STAGE2_SIDECARS {
-            let name = format!("{file}{suffix}");
-            let staged = staged_dir.join(&name);
-            if staged.is_file() {
-                let _ = persist_output(staged, &output.with_file_name(name));
-            }
-        }
-        if let Some(diagnostic) = diagnostic {
-            let mut message = format!("Stage 2 did not produce {} ({status})", output.display());
-            if !diagnostic.is_empty() {
-                message.push('\n');
-                message.push_str(&diagnostic);
-            }
-            return Err(message);
-        }
-        persist_output(produced, output)
-    })();
-    let _ = std::fs::remove_dir_all(stage);
-    result
-}
-
-// `//:vesper_shipped_stage2`: the exe builder builds the package's object
-// (phased, #2931) from the declared sources, and the host linker links it.
-fn stage2_exe(args: &[std::ffi::OsString]) -> Result<(), String> {
-    let [wasmtime, builder, package, output, sources] = args else {
-        return Err(format!(
-            "{STAGE2_EXE} needs Wasmtime, the exe builder, a package, an output and a source list"
-        ));
-    };
-    let output = absolute(output)?;
-    let parent = output
-        .parent()
-        .ok_or("shipping needs an output directory")?;
-    let name = output
-        .file_name()
-        .ok_or("shipping needs an output file name")?;
-    let stage = tempfile::tempdir_in(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let root = stage.path().join("root");
-    materialize(Path::new(sources), &root)?;
-    let work = stage.path().join("work");
-    std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let linked_dir = stage.path().join("linked");
-    std::fs::create_dir(&linked_dir).map_err(|e| format!("{}: {e}", linked_dir.display()))?;
-    let linked = linked_dir.join(name);
-    stage2::build_shipped(
-        &absolute(builder)?,
-        &absolute(wasmtime)?,
-        &root.join(package),
-        &host_target()?,
-        &linked,
-        &work,
-    )?;
-    persist_output(linked, &output)
-}
-
-fn absolute(path: &std::ffi::OsStr) -> Result<PathBuf, String> {
-    std::path::absolute(path).map_err(|e| format!("{}: {e}", Path::new(path).display()))
-}
-
 fn main_inner() -> Result<(), String> {
-    let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some(STAGE2_BUILD) => return stage2_build(&args.collect::<Vec<_>>(), false),
-        Some(STAGE2_BUILD_PRECOMPILED) => return stage2_build(&args.collect::<Vec<_>>(), true),
-        Some(STAGE2_EXE) => return stage2_exe(&args.collect::<Vec<_>>()),
-        _ => (),
-    }
     build_port(parse()?, Backend::from_environment()?)
 }
 
@@ -411,53 +202,5 @@ mod shipping_tests {
                 "{error}"
             );
         }
-    }
-
-    #[test]
-    fn interrupted_shipping_scratch_does_not_block_the_next_request() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("vesper");
-        std::fs::write(&output, b"previous executable").unwrap();
-        let abandoned = scratch(&output);
-        std::fs::create_dir(&abandoned).unwrap();
-        let manifest = dir.path().join("Loom.toml");
-        std::fs::write(&manifest, "[package]\nname = \"retry\"\n").unwrap();
-        let source = dir.path().join("main.ves");
-        std::fs::write(&source, "pub fn main() -> i32 { 0 }").unwrap();
-        let sources = dir.path().join("sources");
-        std::fs::write(
-            &sources,
-            format!(
-                "{}\tpackages/retry/Loom.toml\n{}\tpackages/retry/src/main.ves\n",
-                manifest.display(),
-                source.display()
-            ),
-        )
-        .unwrap();
-        let missing_runtime = dir.path().join("missing-wasmtime");
-        let builder = dir.path().join("builder.wasm");
-        let command = wat::parse_str(
-            r#"(component
-                (core module (func (export "wasi:cli/run@0.2.0#run")))
-                (instance (export "wasi:cli/run@0.2.0")))"#,
-        )
-        .unwrap();
-        std::fs::write(&builder, command).unwrap();
-
-        let error = stage2_exe(&[
-            missing_runtime.clone().into_os_string(),
-            builder.into_os_string(),
-            "packages/retry".into(),
-            output.as_os_str().into(),
-            sources.into_os_string(),
-        ])
-        .unwrap_err();
-
-        assert!(
-            error.starts_with(&format!("{}: ", missing_runtime.display())),
-            "{error}"
-        );
-        assert!(abandoned.is_dir());
-        assert_eq!(std::fs::read(output).unwrap(), b"previous executable");
     }
 }

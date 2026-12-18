@@ -2,39 +2,49 @@
 // one Sender per registration. A kernel read and the corresponding
 // dispatch travel together until the application consumes or replaces it.
 use self::{Pending, pending_new, poll_udp, poll_xdp};
-use self::turn::{Tx, Rx, Targets, send_udp, send_xdp, accept_udp};
+use @vesper/crypto::{CryptoError, zeros};
 use @vesper/prism-h3-endpoint::{
-    Endpoint, scheduled_deadline, scheduled_receive_from, endpoint_current
+    Endpoint,
+    endpoint_current,
+    scheduled_deadline,
+    scheduled_receive_from,
 };
 use @vesper/prism-h3-warp::streams::WarpError;
-use @vesper/warp-tls::{QuicTls, BufferError, HandshakeError};
-use @vesper/warp-tls::listener::{
-    Listener, ListenerSlot, ListenerError, Dispatch, DispatchAction, listener_dispatch,
-    listener_live, listener_arm, listener_advance
-};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError, QuicTls};
 use @vesper/warp-tls::channel::{Channel, ChannelError};
 use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::listener::{
+    Dispatch,
+    DispatchAction,
+    Listener,
+    ListenerError,
+    ListenerSlot,
+    listener_advance,
+    listener_arm,
+    listener_dispatch,
+    listener_live,
+};
+use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
-use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::wire::WireError;
-use @vesper/crypto::{CryptoError, zeros};
-use @vesper/warp-crypto::WcErr;
-use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
 use @vesper/warp-udp::{BoundSocket, DatagramError, UdpPeer};
 use @vesper/warp-xdp::Socket;
+use self::turn::{Rx, Targets, Tx, accept_udp, send_udp, send_xdp};
 
 pub struct Inbox {
     wire: ChunkSeq[u8],
     size: u64,
     link: ChunkSeq[u8],
     source: Option[UdpPeer],
-    packet: Option[Dispatch]
+    packet: Option[Dispatch],
 }
 
 pub struct Sender {
     owner: ListenerSlot,
-    pending: Pending
+    pending: Pending,
 }
 
 // For UDP use zero link bytes. For AF_XDP use the encoded address length.
@@ -44,7 +54,7 @@ pub fn inbox_new(mtu: u64, link_bytes: u64) -> Inbox {
         size: 0,
         link: zeros(link_bytes),
         source: Option::None,
-        packet: Option::None
+        packet: Option::None,
     }
 }
 
@@ -57,7 +67,7 @@ fn live(in t: Listener, slot: ListenerSlot) eff [Fail[ListenerError]] {
 pub fn sender_new(
     in t: Listener,
     owner: ListenerSlot,
-    mtu: u64
+    mtu: u64,
 ) -> Sender eff [Fail[ListenerError]] {
     live(in t, owner);
     Sender { owner, pending: pending_new(mtu) }
@@ -73,7 +83,7 @@ fn clear(inout rx.{packet, size, source}: Inbox) {
 
 fn inspect(
     in t: Listener,
-    inout rx.{packet, size, wire}: Inbox
+    inout rx.{packet, size, wire}: Inbox,
 ) -> Option[Dispatch] eff [Fail[HdrErr]] {
     let packet = listener_dispatch(in t, in rx.wire[0..rx.size]);
     rx.packet = Option::Some(packet);
@@ -83,7 +93,7 @@ fn inspect(
 pub fn read_udp(
     in t: Listener,
     inout rx: Inbox,
-    in socket: BoundSocket
+    in socket: BoundSocket,
 ) -> Option[Dispatch] eff [Ffi[WarpUdp], Fail[DatagramError], Fail[HdrErr]] {
     clear(inout rx);
     match poll_udp(in socket, inout rx.wire.as_slice_mut()) {
@@ -100,7 +110,7 @@ pub fn read_xdp(
     in t: Listener,
     inout rx: Inbox,
     inout socket: Socket,
-    in local: Slice[u8]
+    in local: Slice[u8],
 ) -> Option[Dispatch] eff [Ffi[XdpSys], Ffi[Atomic], Fail[HdrErr], Fail[DatagramError]] {
     clear(inout rx);
     if local.len() != rx.link.len() {
@@ -110,7 +120,7 @@ pub fn read_xdp(
         inout socket,
         in local,
         inout rx.link.as_slice_mut(),
-        inout rx.wire.as_slice_mut()
+        inout rx.wire.as_slice_mut(),
     );
     if rx.size == 0 {
         return Option::None;
@@ -124,7 +134,7 @@ fn claim(
     inout t: Listener,
     inout rx.{packet}: Inbox,
     owner: ListenerSlot,
-    now_ns: u64
+    now_ns: u64,
 ) -> bool eff [Fail[ListenerError]] {
     let p = match rx.packet {
         Option::Some(value) => value,
@@ -148,7 +158,7 @@ pub fn rearm(
     owner: ListenerSlot,
     in c: Channel,
     in e: Endpoint,
-    ready: bool
+    ready: bool,
 ) eff [Fail[ListenerError]] {
     listener_arm(inout t, owner, scheduled_deadline(in c, in e), ready);
 }
@@ -161,7 +171,7 @@ pub fn deliver_udp(
     inout e: Endpoint,
     inout tls: QuicTls,
     in targets: Targets,
-    now_ns: u64
+    now_ns: u64,
 ) -> Rx eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -195,7 +205,7 @@ pub fn deliver_udp(
         in targets,
         peer,
         inout rx.wire[0..rx.size],
-        now_ns
+        now_ns,
     );
     if result != Rx::Ignored {
         rearm(inout t, owner, in c, in e, true);
@@ -212,7 +222,7 @@ pub fn deliver_xdp(
     inout tls: QuicTls,
     path: u64,
     in remote: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> Rx eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -248,7 +258,7 @@ pub fn deliver_xdp(
         inout rx.wire[0..rx.size],
         path,
         false,
-        now_ns
+        now_ns,
     );
     rearm(inout t, owner, in c, in e, true);
     Rx::Read(rx.size)
@@ -269,7 +279,7 @@ pub fn write_udp(
     in tls: QuicTls,
     in socket: BoundSocket,
     in targets: Targets,
-    now_ns: u64
+    now_ns: u64,
 ) -> Tx eff [
     Ffi[WarpUdp],
     Ffi[Crypto],
@@ -293,7 +303,7 @@ pub fn write_udp(
         in tls,
         in socket,
         in targets,
-        now_ns
+        now_ns,
     );
     rearm(inout t, tx.owner, in c, in e, more(result));
     result
@@ -309,7 +319,7 @@ pub fn write_xdp(
     path: u64,
     in local: Slice[u8],
     in remote: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) -> Tx eff [
     Ffi[XdpSys],
     Ffi[Atomic],
@@ -336,7 +346,7 @@ pub fn write_xdp(
         path,
         in local,
         in remote,
-        now_ns
+        now_ns,
     );
     rearm(inout t, tx.owner, in c, in e, more(result));
     result

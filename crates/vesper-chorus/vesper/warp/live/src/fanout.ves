@@ -1,27 +1,27 @@
 // tests/warp_session.rs::fan_out_and_fan_in_replicate_slots_over_lossy_warp
 use self::exchange::{Pipe, pipe, retire, TURN_LIMIT};
 use @vesper/chorus::parse;
-use @vesper/chorus::session::{Auditor, auditor_new, auditor_open, auditor_counts, mon_parsed};
 use @vesper/chorus-warp::control::{finish_remote, flush_remote};
-use @vesper/chorus-warp::monitored::{BoundSession, bind, send, poll, action, close};
-use @vesper/chorus-warp::mesh::{Mesh, turn, settle, select_pair};
-use @vesper/chorus-warp::mail::{MailError, MailStatus};
-use @vesper/chorus-warp::network::NetworkError;
 use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::mail::{MailError, MailStatus};
+use @vesper/chorus-warp::mesh::{Mesh, select_pair, settle, turn};
+use @vesper/chorus-warp::monitored::{BoundSession, action, bind, close, poll, send};
+use @vesper/chorus-warp::network::NetworkError;
 use @vesper/chorus-warp::wire::{ConfigError, Status};
-use @vesper/prism-h3-endpoint::{Endpoint, endpoint_stream_event};
+use @vesper/chorus::session::{Auditor, auditor_counts, auditor_new, auditor_open, mon_parsed};
 use @vesper/crypto::{CryptoError, zeros};
-use @vesper/warp::{AckErr, FrameErr, FrameW, PktType, frame_parse_at, HdrErr, RecvErr};
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-endpoint::{Endpoint, endpoint_stream_event};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/warp::{AckErr, FrameErr, FrameW, HdrErr, PktType, RecvErr, frame_parse_at};
 use @vesper/warp-crypto::WcErr;
 use @vesper/warp-tls::{BufferError, HandshakeError};
 use @vesper/warp-tls::channel::ChannelError;
 use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
-use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::wire::WireError;
-use @vesper/prism-h3::TransportError;
-use @vesper/prism-h3-warp::streams::WarpError;
 
 pub const SLOT_PROTOCOL: Str = "roles Leader, F1, F2, F3; Leader -> F1: Append(Slot); Leader -> F2: Append(Slot); Leader -> F3: Append(Slot); F1: persist; F2: persist; F3: persist; F1 -> Leader: Ack(u64); F2 -> Leader: Ack(u64); F3 -> Leader: Ack(u64);";
 pub const LEADER: Str = "Leader";
@@ -45,7 +45,7 @@ const SETTLE_STEPS: u32 = 20000;
 
 struct Totals {
     delivered: u64,
-    retransmitted: bool
+    retransmitted: bool,
 }
 
 fn slot_bytes(slot: u64) -> ChunkSeq[u8] {
@@ -107,7 +107,7 @@ fn stage(
     in peer: Str,
     in label: Str,
     in ty: Str,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) -> bool eff [Fail[TransportError]] {
     if send(inout mesh, inout s, inout audit, inout p.writer, in peer, in label, in ty, in bytes)
         != Status::Queued
@@ -125,7 +125,7 @@ fn consume(
     inout p.{queue, reader, writer.local, writer.remote, writer.wire.id}: Pipe,
     in peer: Str,
     in bytes: Slice[u8],
-    inout totals: Totals
+    inout totals: Totals,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -172,7 +172,7 @@ fn consume(
             inout p.reader,
             inout p.queue,
             in peer,
-            inout scratch.as_slice_mut()
+            inout scratch.as_slice_mut(),
         ) {
             Result::Err(e) => {
                 if e != MailStatus::NoMail {
@@ -200,7 +200,7 @@ struct Replica {
     endpoint: BoundSession,
     request: Pipe,
     response: Pipe,
-    ack: ChunkSeq[u8]
+    ack: ChunkSeq[u8],
 }
 
 fn replica(
@@ -208,7 +208,7 @@ fn replica(
     inout audit: Auditor,
     slot: u64,
     host: u32,
-    in name: Str
+    in name: Str,
 ) -> Replica eff [Fail[NetworkError], Fail[MailError], Fail[TransportError], Fail[ConfigError]] {
     let request = pipe(inout mesh, slot, 0, host);
     let response = pipe(inout mesh, slot, host, 0);
@@ -234,7 +234,7 @@ fn persist(
         response.writer
     }: Replica,
     in bytes: Slice[u8],
-    inout totals: Totals
+    inout totals: Totals,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -263,7 +263,7 @@ fn persist(
         inout r.request,
         in LEADER,
         in bytes,
-        inout totals
+        inout totals,
     )
         && action(inout r.endpoint, inout audit, in PERSIST)
         && stage(
@@ -274,7 +274,7 @@ fn persist(
             in LEADER,
             in ACK,
             in ACK_TYPE,
-            in r.ack.as_slice()
+            in r.ack.as_slice(),
         )
         && close(inout r.endpoint, inout audit)
 }
@@ -285,7 +285,7 @@ fn gather(
     inout leader: BoundSession,
     inout r: Replica,
     in peer: Str,
-    inout totals: Totals
+    inout totals: Totals,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -315,7 +315,7 @@ fn gather(
         inout r.response,
         in peer,
         in r.ack.as_slice(),
-        inout totals
+        inout totals,
     )
         && retire(inout mesh, inout r.request, inout scratch.as_slice_mut())
         && retire(inout mesh, inout r.response, inout scratch.as_slice_mut())
@@ -325,7 +325,7 @@ fn replicate(
     inout mesh: Mesh,
     inout audit: Auditor,
     slot: u64,
-    inout totals: Totals
+    inout totals: Totals,
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -366,7 +366,7 @@ fn replicate(
         in FIRST,
         in APPEND,
         in SLOT_TYPE,
-        in bytes.as_slice()
+        in bytes.as_slice(),
     )
         && stage(
             inout mesh,
@@ -376,7 +376,7 @@ fn replicate(
             in SECOND,
             in APPEND,
             in SLOT_TYPE,
-            in bytes.as_slice()
+            in bytes.as_slice(),
         )
         && stage(
             inout mesh,
@@ -386,7 +386,7 @@ fn replicate(
             in THIRD,
             in APPEND,
             in SLOT_TYPE,
-            in bytes.as_slice()
+            in bytes.as_slice(),
         )
         && persist(inout mesh, inout audit, inout one, in bytes.as_slice(), inout totals)
         && persist(inout mesh, inout audit, inout two, in bytes.as_slice(), inout totals)

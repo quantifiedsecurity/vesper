@@ -1,17 +1,34 @@
 // Deterministic unidirectional transfers between software XSKs. Each
 // endpoint owns its rings, scratch descriptor and aligned UMEM offsets.
 use self::network::{Network, Decision, classify};
-use @vesper/warp-umem::util::{is_power_of_two, max_packet_number_exclusive};
-use @vesper/warp-xdp-codec::datagram::xdp_capacity;
 use @vesper/crypto::zeros;
-use @vesper/warp-xdp-codec::{DESCRIPTOR_BYTES, write_desc, xdp_receive, xdp_transmit};
 use @vesper/warp-umem::{
-    UmemConfig, Device, SoftNicMode, PortError, RetireOutcome, DeliverOutcome, soft_nic_new,
-    device_step, device_deliver, device_soft_stats, device_kernel_census, xsk_attach,
-    xsk_replenish_fill, xsk_frame_addr, xsk_alloc_tx, xsk_submit, xsk_retire, xsk_harvest_rx,
-    xsk_recycle, xsk_harvest_completions, xsk_audit
+    DeliverOutcome,
+    Device,
+    PortError,
+    RetireOutcome,
+    SoftNicMode,
+    UmemConfig,
+    device_deliver,
+    device_kernel_census,
+    device_soft_stats,
+    device_step,
+    soft_nic_new,
+    xsk_alloc_tx,
+    xsk_attach,
+    xsk_audit,
+    xsk_frame_addr,
+    xsk_harvest_completions,
+    xsk_harvest_rx,
+    xsk_recycle,
+    xsk_replenish_fill,
+    xsk_retire,
+    xsk_submit,
 };
 use @vesper/warp-umem::driver::{L_APP_RX, L_APP_TX};
+use @vesper/warp-umem::util::{is_power_of_two, max_packet_number_exclusive};
+use @vesper/warp-xdp-codec::{DESCRIPTOR_BYTES, write_desc, xdp_receive, xdp_transmit};
+use @vesper/warp-xdp-codec::datagram::xdp_capacity;
 
 // Bound each UMEM to at most 8 MiB even with 4096-byte frames.
 pub const MAX_LINK_DEPTH: u32 = 1024;
@@ -21,7 +38,7 @@ pub copy enum LinkError {
     InvalidLinkGeometry,
     InvalidLinkPacket,
     LinkBatchFull,
-    LinkCorrupt
+    LinkCorrupt,
 }
 
 pub struct Link {
@@ -34,7 +51,7 @@ pub struct Link {
     local: ChunkSeq[u8],
     peer: ChunkSeq[u8],
     sent: u64,
-    dropped: u64
+    dropped: u64,
 }
 
 fn require(valid: bool) eff [Fail[LinkError]] {
@@ -67,7 +84,7 @@ pub fn new_link(in address: Slice[u8], frame_size: u32, depth: u32) -> Link eff 
         fill_size: depth +% depth,
         rx_size: depth,
         tx_size: depth,
-        completion_size: depth
+        completion_size: depth,
     };
     let mut dev = handle Fail[PortError] in {
         soft_nic_new(cfg, SoftNicMode::Scripted)
@@ -89,7 +106,7 @@ pub fn new_link(in address: Slice[u8], frame_size: u32, depth: u32) -> Link eff 
         local,
         peer: zeros(address.len()),
         sent: 0,
-        dropped: 0
+        dropped: 0,
     }
 }
 
@@ -111,7 +128,7 @@ fn addr(in d: Device, chunk: u32, offset: u32, tag: u64) -> u64 eff [Fail[LinkEr
 
 fn offer(
     inout link.{depth, dev.nic, memory}: Link,
-    in frame: Slice[u8]
+    in frame: Slice[u8],
 ) -> bool eff [Fail[LinkError]] {
     match device_deliver(inout link.dev, inout link.memory.as_slice_mut(), in frame) {
         DeliverOutcome::Delivered { chunk } => {
@@ -126,7 +143,7 @@ fn offer(
 
 fn read_frame(
     inout link.{chunk_size, descriptor, dev, local, memory, peer}: Link,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [Fail[LinkError]] {
     let (chunk, offset, len) = match xsk_harvest_rx(inout link.dev) {
         Result::Ok(Option::Some(t)) => t,
@@ -142,7 +159,7 @@ fn read_frame(
         link.chunk_size,
         in link.local.as_slice(),
         inout link.peer.as_slice_mut(),
-        inout dst
+        inout dst,
     );
     ok(xsk_recycle(inout link.dev, chunk));
     require(received > 0);
@@ -184,7 +201,7 @@ fn complete(inout link.{dev, memory}: Link, chunk: u32, retire_first: bool) eff 
 fn transmit(
     inout a.{capacity, chunk_size, descriptor, dev, local, memory, sent}: Link,
     in data: Slice[u8],
-    in b: Link
+    in b: Link,
 ) -> (u32, u64, u64) eff [Fail[LinkError]] {
     let size = data.len();
     if data.try_get(0) == Option::None
@@ -199,7 +216,7 @@ fn transmit(
     let (chunk, offset) = match xsk_alloc_tx(
         inout a.dev,
         inout a.memory.as_slice_mut(),
-        wrapping_u32(frame_size)
+        wrapping_u32(frame_size),
     ) {
         Result::Ok(t) => t,
         Result::Err(_) => Fail::raise(LinkError::LinkCorrupt),
@@ -213,7 +230,7 @@ fn transmit(
         a.chunk_size,
         in a.local.as_slice(),
         in b.local.as_slice(),
-        in data
+        in data,
     );
     require(n == frame_size);
     ok(xsk_submit(inout a.dev, chunk, offset, wrapping_u32(n), a.sent));
@@ -231,7 +248,7 @@ pub fn transfer(
     in data: Slice[u8],
     inout b: Link,
     inout dst: Slice[u8],
-    drop_packet: bool
+    drop_packet: bool,
 ) -> u64 eff [Fail[LinkError]] {
     if !drop_packet && (data.len() > dst.len() || device_kernel_census(in b.dev).rx_ring != 0) {
         Fail::raise(LinkError::InvalidLinkPacket);
@@ -265,7 +282,7 @@ pub struct Lane {
     pending: u64,
     deferred: u64,
     lengths: ChunkSeq[u64],
-    bytes: ChunkSeq[u8]
+    bytes: ChunkSeq[u8],
 }
 
 pub fn lane(in a: Link, in b: Link) -> Lane eff [Fail[LinkError]] {
@@ -292,7 +309,7 @@ pub fn lane(in a: Link, in b: Link) -> Lane eff [Fail[LinkError]] {
         pending: 0,
         deferred: 0,
         lengths,
-        bytes: zeros(slots *% a.chunk_size)
+        bytes: zeros(slots *% a.chunk_size),
     }
 }
 
@@ -329,7 +346,7 @@ pub fn submit(
     inout path: Lane,
     inout a: Link,
     in data: Slice[u8],
-    inout b: Link
+    inout b: Link,
 ) -> Decision eff [Fail[LinkError]] {
     if !matches(in path, in a, in b) {
         Fail::raise(LinkError::InvalidLinkPacket);
@@ -374,7 +391,7 @@ pub fn advance(
         pending,
         stride
     }: Lane,
-    inout b: Link
+    inout b: Link,
 ) eff [Fail[LinkError]] {
     if !same(in path.destination.as_slice(), in b) || b.capacity != path.peer_capacity {
         Fail::raise(LinkError::InvalidLinkPacket);

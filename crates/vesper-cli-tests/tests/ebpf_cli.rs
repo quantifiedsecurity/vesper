@@ -47,10 +47,11 @@ fn text(o: &Output) -> String {
 #[test]
 fn ebpf_check_accepts_the_mitigator_object() {
     let temp = Temp::new();
-    let prog = vesper_ebpf::mitigator::build(&Default::default()).unwrap();
+    // The object `vesper-ebpf` writes for its default mitigator, recorded once from the
+    // Rust library (tests/fixtures/ebpf_cli).
     let object = temp.write(
         "mitigator.o",
-        &vesper_ebpf::elf::write_object(&prog).unwrap(),
+        include_bytes!("../../../tests/fixtures/ebpf_cli/mitigator.o"),
     );
     let o = vesper(&["ebpf", "check", &object]);
     let t = text(&o);

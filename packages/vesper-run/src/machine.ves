@@ -16,53 +16,175 @@
 // closures and handlers nothing outlives its activation but the returned
 // value, so a return truncates all four.
 
-use @vesper/check-data::util::{
-    add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
+use @vesper-std/toml::debug::put_debug_str;
+use @vesper/alloc::{
+    Book,
+    Cfg,
+    Fault,
+    Placed,
+    book_alloc,
+    book_checkpoint,
+    book_commit,
+    book_new,
+    book_release,
+    book_rewind,
+    book_stats,
+    book_view,
 };
-use self::softfloat::{equal32, equal64};
-use self::frames::{copy_frames, scalar_frames};
+use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::names::{Names, OUT_STORAGE};
 use @vesper/check-data::types::{TyKind, TyPass, Types, substitute};
-use @vesper/check-data::world::{Adt, constructor};
-use @vesper/ffi-lowering::{S, s_new};
-use @vesper/check-layout::{Layouts, layout_of, layouts_new};
-use @vesper/check-data::input::{Ctx, Reader};
-use @vesper-std/toml::debug::{put_debug_str};
-use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
-use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
-use @vesper/alloc::{
-    Book, Cfg, Fault, Placed, book_alloc, book_checkpoint, book_commit, book_new, book_release,
-    book_rewind, book_stats, book_view
+use @vesper/check-data::util::{
+    add,
+    inc,
+    n32,
+    push_decimal,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
 };
+use @vesper/check-data::world::{Adt, constructor};
+use @vesper/check-layout::{Layouts, layout_of, layouts_new};
+use @vesper/ffi-lowering::{S, s_new};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
+use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use @vesper/serde::dragon::{Shortest, put_shortest, shortest, shortest_f32, shortest_len};
 use self::arith::{
-    B_ADD, B_AND, B_BAND, B_BOR, B_BSHL, B_BSHR, B_BXOR, B_DIV, B_EQ, B_GE, B_GT, B_LAND, B_LE,
-    B_LOR, B_LT, B_MUL, B_NE, B_OR, B_REM, B_ROTL, B_ROTR, B_SHL, B_SHR, B_SUB, B_WADD, B_WMUL,
-    B_WSUB, B_WSHL, B_WSHR, B_XOR, B_SAT_ADD, B_SAT_SUB, B_SAT_MUL, F_OK, F_OVERFLOW, K_I16, K_I32,
-    K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, bit, bitwise, checked, exact, fits, is_signed, min_of,
-    mask, max_of, not, rotate, saturating, shift, wrap, wrapping, bits
-};
-use self::wide::{
-    I128_MAX_PATTERN, U128_MAX, W_I128, W_U128, WIDE_BITS, checked_wide, compare_wide, is_negative,
-    is_wide_kind, negate_wide, pattern_of_i128, put_decimal, residue, rotate_wide, saturating_wide,
-    shift_wide, signed_of
-};
-use self::vector::{vector_io, vector_op};
-use self::regions::{
-    Rb, Rm, RegionBuffer, reserve_region, region_end, region_finish, region_perform,
-    value_layout_size
-};
-use self::tiled::{Ts, tiled_adt, tiled_op, tiled_site};
-use self::observe::{
-    MAX_KINDS, Obs, obs_consume, obs_entries, obs_entry_kind, obs_entry_live, obs_mint, obs_new,
-    obs_selects
+    B_ADD,
+    B_AND,
+    B_BAND,
+    B_BOR,
+    B_BSHL,
+    B_BSHR,
+    B_BXOR,
+    B_DIV,
+    B_EQ,
+    B_GE,
+    B_GT,
+    B_LAND,
+    B_LE,
+    B_LOR,
+    B_LT,
+    B_MUL,
+    B_NE,
+    B_OR,
+    B_REM,
+    B_ROTL,
+    B_ROTR,
+    B_SAT_ADD,
+    B_SAT_MUL,
+    B_SAT_SUB,
+    B_SHL,
+    B_SHR,
+    B_SUB,
+    B_WADD,
+    B_WMUL,
+    B_WSHL,
+    B_WSHR,
+    B_WSUB,
+    B_XOR,
+    F_OK,
+    F_OVERFLOW,
+    K_I16,
+    K_I32,
+    K_I64,
+    K_I8,
+    K_U16,
+    K_U32,
+    K_U64,
+    K_U8,
+    bit,
+    bits,
+    bitwise,
+    checked,
+    exact,
+    fits,
+    is_signed,
+    mask,
+    max_of,
+    min_of,
+    not,
+    rotate,
+    saturating,
+    shift,
+    wrap,
+    wrapping,
 };
 use self::bytes::{
-    SQ_SUM_BE16, SQ_BYTES_EQ, SQ_BYTES_CMP, SQ_FIND_BYTE, SQ_FIND_EITHER, SQ_FIND_NOT_IN,
-    SQ_EQ_IGNORE_CASE, SQ_EXTEND_LOWERCASE, SQ_MAKE_LOWERCASE, SQ_TRY_MAKE_LOWERCASE,
-    SQ_COPY_WITHIN, SQ_TRY_COPY_WITHIN, SQ_FILL_RANGE, SQ_TRY_FILL_RANGE, SQ_EXTEND_WITHIN,
-    SQ_TRY_EXTEND_WITHIN, SQ_ATOMIC_LOAD, SQ_ATOMIC_LOAD_U32, SQ_ATOMIC_LOAD_U64, SQ_ATOMIC_STORE,
-    SQ_ATOMIC_STORE_U32, SQ_ATOMIC_STORE_U64, SQ_GUARD, byte_op, guard_code, guard_op, is_byte_code
+    SQ_ATOMIC_LOAD,
+    SQ_ATOMIC_LOAD_U32,
+    SQ_ATOMIC_LOAD_U64,
+    SQ_ATOMIC_STORE,
+    SQ_ATOMIC_STORE_U32,
+    SQ_ATOMIC_STORE_U64,
+    SQ_BYTES_CMP,
+    SQ_BYTES_EQ,
+    SQ_COPY_WITHIN,
+    SQ_EQ_IGNORE_CASE,
+    SQ_EXTEND_LOWERCASE,
+    SQ_EXTEND_WITHIN,
+    SQ_FILL_RANGE,
+    SQ_FIND_BYTE,
+    SQ_FIND_EITHER,
+    SQ_FIND_NOT_IN,
+    SQ_GUARD,
+    SQ_MAKE_LOWERCASE,
+    SQ_SUM_BE16,
+    SQ_TRY_COPY_WITHIN,
+    SQ_TRY_EXTEND_WITHIN,
+    SQ_TRY_FILL_RANGE,
+    SQ_TRY_MAKE_LOWERCASE,
+    byte_op,
+    guard_code,
+    guard_op,
+    is_byte_code,
+};
+use self::frames::{copy_frames, scalar_frames};
+use self::observe::{
+    MAX_KINDS,
+    Obs,
+    obs_consume,
+    obs_entries,
+    obs_entry_kind,
+    obs_entry_live,
+    obs_mint,
+    obs_new,
+    obs_selects,
+};
+use self::regions::{
+    Rb,
+    RegionBuffer,
+    Rm,
+    region_end,
+    region_finish,
+    region_perform,
+    reserve_region,
+    value_layout_size,
+};
+use self::softfloat::{equal32, equal64};
+use self::tiled::{Ts, tiled_adt, tiled_op, tiled_site};
+use self::vector::{vector_io, vector_op};
+use self::wide::{
+    I128_MAX_PATTERN,
+    U128_MAX,
+    WIDE_BITS,
+    W_I128,
+    W_U128,
+    checked_wide,
+    compare_wide,
+    is_negative,
+    is_wide_kind,
+    negate_wide,
+    pattern_of_i128,
+    put_decimal,
+    residue,
+    rotate_wide,
+    saturating_wide,
+    shift_wide,
+    signed_of,
 };
 
 pub const NONE32: u32 = 4294967295;
@@ -573,7 +695,7 @@ fn fr_zero() -> Fr {
         dest: 0,
         ty: 0,
         kind: FR_IR,
-        serial: 0
+        serial: 0,
     }
 }
 
@@ -774,7 +896,7 @@ fn fail_sym(
     inout machine.{failed, message, ctx.names}: M,
     in prefix: Str,
     sym: u32,
-    in suffix: Str
+    in suffix: Str,
 ) {
     if !machine.failed {
         machine.failed = true;
@@ -1230,7 +1352,7 @@ fn install(inout machine: M) {
                 name,
                 cell: env_entry.cell,
                 seg_start,
-                seg_count: env_entry.seg_count
+                seg_count: env_entry.seg_count,
             });
         }
     }
@@ -1287,7 +1409,7 @@ fn install(inout machine: M) {
     }
     let body = site_fn(
         in machine,
-        site_word(in machine, add(handle_tail(in machine, at), HT_BODY))
+        site_word(in machine, add(handle_tail(in machine, at), HT_BODY)),
     );
     let fn_info = func(in machine, body);
     machine.vals.resize(add(val_base, fn_info.value_count), undef());
@@ -1303,7 +1425,7 @@ fn install(inout machine: M) {
             dest: 0,
             ty: 0,
             kind: FR_IR,
-            serial: 0
+            serial: 0,
         };
     machine.control = C_IR;
 }
@@ -1326,7 +1448,7 @@ fn clause_frame(inout machine: M, handler: Fr, func_index: u64) {
             name: u32_at(in machine.hcap_names, add(handler.block, i)),
             cell,
             seg_start: 0,
-            seg_count: 0
+            seg_count: 0,
         });
     }
     machine.hcap_names.truncate(handler.block);
@@ -1345,7 +1467,7 @@ fn clause_frame(inout machine: M, handler: Fr, func_index: u64) {
             dest: 0,
             ty: 0,
             kind: FR_IR,
-            serial: 0
+            serial: 0,
         };
     machine.control = C_IR;
 }
@@ -1466,7 +1588,7 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
     clause_frame(
         inout machine,
         handler,
-        site_fn(in machine, site_word(in machine, add(clause, CL_FN)))
+        site_fn(in machine, site_word(in machine, add(clause, CL_FN))),
     );
     // The clause frame names its continuation (`clause_running`).
     machine.frame.serial = machine.k_serial;
@@ -1483,7 +1605,7 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
                             n32(pat -% 1),
                             place,
                             in places.segs.as_slice(),
-                            snapshot.serial
+                            snapshot.serial,
                         );
                     }
                     continue;
@@ -1568,7 +1690,7 @@ fn clause_places(in machine: M, cell_base: u64, cont_cells: u64) -> ClausePlaces
             born,
             elem_val,
             seg_start,
-            seg_count: segs.len() -% seg_start
+            seg_count: segs.len() -% seg_start,
         });
     }
     ClausePlaces { rows, segs }
@@ -1579,7 +1701,7 @@ fn bind_clause_place(
     name: u32,
     place: ClausePlace,
     in segs: Slice[u32],
-    serial: u64
+    serial: u64,
 ) {
     let mut cell = place.cell;
     if place.born != NONE64 {
@@ -1675,7 +1797,7 @@ fn kt_at(in machine: M, index: u64) -> Kt {
             taken: false,
             host: 0,
             snap_depth: 0,
-            clos_end: 0
+            clos_end: 0,
         },
     }
 }
@@ -1733,7 +1855,7 @@ fn capture(inout machine: M, found: u64) -> Val {
         taken: false,
         host: 0,
         snap_depth: found,
-        clos_end: machine.clos_cells.len()
+        clos_end: machine.clos_cells.len(),
     });
     for i in found..machine.stack.len() {
         machine.k_frames.push(stack_at(in machine, i));
@@ -1813,7 +1935,7 @@ fn resume_cont(inout machine: M, cont: Val) {
             if live < machine.cells.len() {
                 let ok = machine.k_cells.try_set(
                     u64_at(in machine.k_writebacks, inc(at)),
-                    val_at(in machine.cells, live)
+                    val_at(in machine.cells, live),
                 );
             }
         }
@@ -2352,7 +2474,7 @@ fn wide_binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u
         let direction = if op == B_WSHL { B_BSHL } else { B_BSHR };
         return int_val(
             lhs.tag,
-            bitwise(lhs.tag, direction, exact(lhs.tag, lhs.payload), signed_of(amount))
+            bitwise(lhs.tag, direction, exact(lhs.tag, lhs.payload), signed_of(amount)),
         );
     }
     if op == B_SHL || op == B_SHR {
@@ -2382,7 +2504,7 @@ fn wide_binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u
         }
         return int_val(
             lhs.tag,
-            rotate(lhs.tag, op == B_ROTL, exact(lhs.tag, lhs.payload), signed_of(amount))
+            rotate(lhs.tag, op == B_ROTL, exact(lhs.tag, lhs.payload), signed_of(amount)),
         );
     }
     let signed = if lhs_wide {
@@ -2737,7 +2859,7 @@ pub fn load(
             ctx.nmap,
             program
         }: M,
-    entry_index: u64
+    entry_index: u64,
 ) {
     machine.ok_sym = machine.ctx.names.intern(in "Ok".as_bytes());
     machine.err_sym = machine.ctx.names.intern(in "Err".as_bytes());
@@ -2820,7 +2942,7 @@ pub fn load(
             first_block: fn_row.b0,
             reached: false,
             pending_next: NONE64,
-            effects: result_effects
+            effects: result_effects,
         });
         if w(fn_row.name) >= machine.fn_of.len() {
             machine.fn_of.resize(inc(w(fn_row.name)), 0);
@@ -2943,7 +3065,7 @@ fn split_place(
     inout machine.{ctx.names, write_segs, writes}: M,
     place: u32,
     code: u64,
-    element: bool
+    element: bool,
 ) -> u64 {
     let text_start = machine.ctx.names.start(place);
     let text_end = machine.ctx.names.end(place);
@@ -2973,7 +3095,7 @@ fn split_place(
         seg_start,
         seg_count: machine.write_segs.len() -% seg_start,
         code,
-        element
+        element,
     });
     row
 }
@@ -3002,7 +3124,7 @@ const SC_KEY: u64 = 3;
 fn reach_vtable(
     inout machine.{fns, vtab_slots, vtab_starts}: M,
     vtable: u64,
-    inout work: u64
+    inout work: u64,
 ) -> bool {
     let start = u64_at(in machine.vtab_starts, vtable);
     let slots = u64_at(in machine.vtab_slots, start);
@@ -3075,7 +3197,7 @@ pub fn scan(inout machine: M) {
                 decline(
                     inout machine,
                     "an effectful function inside a parameter of ",
-                    fn_info.name
+                    fn_info.name,
                 );
             }
             cursor = add(cursor, 3);
@@ -3145,7 +3267,7 @@ pub fn scan(inout machine: M) {
                         inout machine,
                         n32(machine.program.op(operand_at)),
                         code,
-                        element
+                        element,
                     );
                     let ok = machine.aux.try_set(inst_id, row);
                 } else if op == Op::Unary {
@@ -3154,7 +3276,7 @@ pub fn scan(inout machine: M) {
                         decline(
                             inout machine,
                             "the unary operator ",
-                            n32(machine.program.op(operand_at))
+                            n32(machine.program.op(operand_at)),
                         );
                     }
                     let ok = machine.aux.try_set(inst_id, code);
@@ -3164,7 +3286,7 @@ pub fn scan(inout machine: M) {
                         decline(
                             inout machine,
                             "the binary operator ",
-                            n32(machine.program.op(operand_at))
+                            n32(machine.program.op(operand_at)),
                         );
                     }
                     let ok = machine.aux.try_set(inst_id, code);
@@ -3183,7 +3305,7 @@ pub fn scan(inout machine: M) {
                             decline(
                                 inout machine,
                                 "a vtable call without its receiver type: ",
-                                callee
+                                callee,
                             );
                         }
                         let ok = machine.aux.try_set(inst_id, NONE64);
@@ -3218,8 +3340,8 @@ pub fn scan(inout machine: M) {
                             in machine,
                             site_word(
                                 in machine,
-                                add(closure_tail(in machine, closure_site), CT_BODY)
-                            )
+                                add(closure_tail(in machine, closure_site), CT_BODY),
+                            ),
                         )
                     };
                     if body == NONE64 {
@@ -3255,13 +3377,13 @@ pub fn scan(inout machine: M) {
                             decline(
                                 inout machine,
                                 "a boxed object without a vtable in ",
-                                fn_info.name
+                                fn_info.name,
                             );
                         } else if !reach_vtable(inout machine, vtable, inout work) {
                             decline(
                                 inout machine,
                                 "a vtable slot of a boxed object in ",
-                                fn_info.name
+                                fn_info.name,
                             );
                         }
                     }
@@ -3418,7 +3540,7 @@ pub fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64)
             inout r#out,
             in machine.str_bytes.as_slice(),
             text.at,
-            add(text.at, text.len)
+            add(text.at, text.len),
         );
     } else if value.tag == T_FN {
         put(inout r#out, "<fn ");
@@ -3461,7 +3583,7 @@ pub fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64)
                 in machine,
                 kid(in machine, add(aggregate.kid_start, i)),
                 inout r#out,
-                inc(depth)
+                inc(depth),
             );
         }
         r#out.push(41);
@@ -3531,7 +3653,7 @@ fn put_float(
     sign: u64,
     exponent: u64,
     fraction: u64,
-    digits: Shortest
+    digits: Shortest,
 ) {
     if (bits & exponent) == exponent {
         if (bits & fraction) != 0 {
@@ -3591,7 +3713,7 @@ fn equal(in machine: M, lhs: Val, rhs: Val) -> bool {
             if !equal(
                 in machine,
                 kid(in machine, add(lhs_agg.kid_start, i)),
-                kid(in machine, add(rhs_agg.kid_start, i))
+                kid(in machine, add(rhs_agg.kid_start, i)),
             ) {
                 return false;
             }
@@ -3608,7 +3730,7 @@ fn equal(in machine: M, lhs: Val, rhs: Val) -> bool {
             let rhs_field = field_index(
                 in machine,
                 rhs_agg,
-                u32_at(in machine.kid_names, add(lhs_agg.kid_start, i))
+                u32_at(in machine.kid_names, add(lhs_agg.kid_start, i)),
             );
             if rhs_field == NONE64 {
                 return false;
@@ -3616,7 +3738,7 @@ fn equal(in machine: M, lhs: Val, rhs: Val) -> bool {
             if !equal(
                 in machine,
                 kid(in machine, add(lhs_agg.kid_start, i)),
-                kid(in machine, add(rhs_agg.kid_start, rhs_field))
+                kid(in machine, add(rhs_agg.kid_start, rhs_field)),
             ) {
                 return false;
             }
@@ -3787,7 +3909,7 @@ fn put_path(inout machine: M, value: Val, seg_index: u64, new: Val) -> Val {
         inout machine,
         kid(in machine, add(aggregate.kid_start, child_index)),
         inc(seg_index),
-        new
+        new,
     );
     if machine.failed {
         return undef();
@@ -4004,7 +4126,7 @@ fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
             if !pat_matches(
                 inout machine,
                 inc(sub_at),
-                kid(in machine, add(aggregate.kid_start, field_pos))
+                kid(in machine, add(aggregate.kid_start, field_pos)),
             ) {
                 return false;
             }
@@ -4145,7 +4267,7 @@ fn pat_bind(inout machine: M, at: u64, value: Val) {
             pat_bind(
                 inout machine,
                 inc(sub_at),
-                kid(in machine, add(aggregate.kid_start, field_pos))
+                kid(in machine, add(aggregate.kid_start, field_pos)),
             );
             sub_at = pat_end(in machine, inc(sub_at));
         }
@@ -4216,7 +4338,7 @@ fn observe_bind(inout machine: M, at: u64, value: Val) {
             observe_bind(
                 inout machine,
                 inc(sub_at),
-                kid(in machine, add(aggregate.kid_start, field_pos))
+                kid(in machine, add(aggregate.kid_start, field_pos)),
             );
             sub_at = pat_end(in machine, inc(sub_at));
         }
@@ -4269,7 +4391,7 @@ fn borrowed_scrutinee(inout machine: M, func_index: u64, value_id: u64) -> bool 
                     let read_borrowed = machine.program.op(add(inst.a, READ_PASS_AT)) == PASS_IN
                         || has_symbol(
                             in machine.obs.borrowed_names,
-                            n32(machine.program.op(inst.a))
+                            n32(machine.program.op(inst.a)),
                         );
                     if !has_word(in machine.obs.borrowed, dest)
                         && has_word(in machine.obs.matched, dest)
@@ -4472,7 +4594,7 @@ fn binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u8) ->
                 op,
                 exact(lhs_kind, lhs.payload),
                 exact(rhs.tag, rhs.payload),
-                inout failure
+                inout failure,
             );
             return int_val(lhs_kind, result);
         }
@@ -4482,7 +4604,7 @@ fn binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u8) ->
                 lhs_kind,
                 direction,
                 exact(lhs_kind, lhs.payload),
-                exact(rhs.tag, rhs.payload)
+                exact(rhs.tag, rhs.payload),
             );
             return int_val(lhs_kind, result);
         }
@@ -4493,8 +4615,8 @@ fn binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u8) ->
                     lhs_kind,
                     op == B_ROTL,
                     exact(lhs_kind, lhs.payload),
-                    exact(rhs.tag, rhs.payload)
-                )
+                    exact(rhs.tag, rhs.payload),
+                ),
             );
         }
         let kind = if lhs_kind != K_I64 { lhs_kind } else { rhs.tag };
@@ -4634,7 +4756,7 @@ fn binary_at(
     code: u64,
     lhs: Val,
     rhs: Val,
-    inout failure: u8
+    inout failure: u8,
 ) -> Val {
     if !machine.float_modes {
         return binary(inout machine, code, lhs, rhs, inout failure);
@@ -4738,7 +4860,7 @@ fn f32_binary(inout machine.{failed, message}: M, op: u8, a: f32, b: f32) -> Val
 fn float_unary(
     inout machine.{ctx.names, declined, failed, message}: M,
     code: u64,
-    value: Val
+    value: Val,
 ) -> Val {
     let op = (code -% U_FLOAT) / FLOAT_KINDS;
     let kind = (code -% U_FLOAT) % FLOAT_KINDS;
@@ -4906,7 +5028,7 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
                     high
                 } else {
                     n
-                }
+                },
             );
         }
         if value.tag > K_I32 {
@@ -4994,7 +5116,7 @@ pub fn func(in machine: M, func_index: u64) -> Fi {
             first_block: 0,
             reached: false,
             pending_next: NONE64,
-            effects: 0
+            effects: 0,
         },
     }
 }
@@ -5022,7 +5144,7 @@ fn leave(
             pin_seg_starts,
             pin_seg_counts
         }: M,
-    value: Val
+    value: Val,
 ) {
     pin_clear(inout machine);
     let frame = machine.frame;
@@ -5062,7 +5184,7 @@ fn exit_to(inout machine: M, owner: u32) {
 fn suspend(
     inout machine.{stack, frame, pin_vals, pin_cells, pin_seg_starts, pin_seg_counts}: M,
     dest: u32,
-    ty: u32
+    ty: u32,
 ) {
     pin_clear(inout machine);
     let mut frame = machine.frame;
@@ -5098,7 +5220,7 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
                 machine.program.op(inc(arg_at)),
                 inout elem_seg,
                 inout arg_root,
-                inout arg_path
+                inout arg_path,
             );
         }
         machine.arg_roots.push(arg_root);
@@ -5146,7 +5268,7 @@ fn element_place(
     value_id: u64,
     inout seg: u32,
     inout root: u64,
-    inout path: u64
+    inout path: u64,
 ) -> u64 {
     let fn_row = machine.program.function(machine.frame.func_index);
     for block_index in 0..fn_row.bc {
@@ -5473,7 +5595,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                         name: param_row.name,
                         cell: env_entry.cell,
                         seg_start,
-                        seg_count: machine.segs.len() -% seg_start
+                        seg_count: machine.segs.len() -% seg_start,
                     });
                     found = true;
                 }
@@ -5527,7 +5649,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                     decline(
                         inout machine,
                         "a forwarded dyn argument outside its object's activation",
-                        NONE32
+                        NONE32,
                     );
                     return;
                 }
@@ -5538,7 +5660,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                 name: n32(site_word(in machine, row) -% 1),
                 cell,
                 seg_start: 0,
-                seg_count: 0
+                seg_count: 0,
             });
         }
     }
@@ -5556,7 +5678,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                 name: u32_at(in machine.clos_names, add(cap_start, i)),
                 cell: (shared -% 1),
                 seg_start,
-                seg_count: (machine.segs.len() -% seg_start)
+                seg_count: (machine.segs.len() -% seg_start),
             });
             continue;
         }
@@ -5566,7 +5688,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             name: u32_at(in machine.clos_names, add(cap_start, i)),
             cell,
             seg_start: 0,
-            seg_count: 0
+            seg_count: 0,
         });
     }
     for i in 0..dyn_entries.len() {
@@ -5594,7 +5716,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             dest: 0,
             ty: 0,
             kind: FR_IR,
-            serial: 0
+            serial: 0,
         };
 }
 
@@ -5715,7 +5837,7 @@ fn destination_storage(inout machine: M, ty: u32, depth: u64) -> Val {
             elements.push(destination_storage(
                 inout machine,
                 machine.ctx.types.arg(ty, i),
-                inc(depth)
+                inc(depth),
             ));
             if machine.failed {
                 return undef();
@@ -5868,7 +5990,7 @@ fn step(inout machine: M) {
                 && !borrowed_scrutinee(
                     inout machine,
                     machine.frame.func_index,
-                    machine.program.op(operand_at)
+                    machine.program.op(operand_at),
                 )
             {
                 observe_bind(inout machine, inc(operand_at), value);
@@ -5950,7 +6072,7 @@ fn step(inout machine: M) {
             inst_id,
             u64_at(in machine.aux, inst_id),
             value,
-            inout failure
+            inout failure,
         );
     } else if op == Op::Binary {
         let lhs = get(inout machine, machine.program.op(inc(operand_at)));
@@ -5964,7 +6086,7 @@ fn step(inout machine: M) {
             u64_at(in machine.aux, inst_id),
             lhs,
             rhs,
-            inout failure
+            inout failure,
         );
     } else if op == Op::Tuple {
         let n = machine.program.op(operand_at);
@@ -6057,7 +6179,7 @@ fn step(inout machine: M) {
             push_kid(
                 inout machine,
                 machine.vtab_sym,
-                Val { tag: T_VTAB, payload: site_word(in machine, add(box_site, SB_VTABLE)) }
+                Val { tag: T_VTAB, payload: site_word(in machine, add(box_site, SB_VTABLE)) },
             );
         }
         result = make(inout machine, T_DATA, machine.ctx.world.k.box_, kid_start);
@@ -6156,7 +6278,7 @@ fn step(inout machine: M) {
                     n32(site_word(in machine, add(at, EC_EFFECT))),
                     n32(site_word(in machine, add(at, EC_OP))),
                     site_word(in machine, add(at, EC_KEY)),
-                    site_word(in machine, add(at, EC_LABEL))
+                    site_word(in machine, add(at, EC_LABEL)),
                 );
                 return;
             }
@@ -6896,7 +7018,7 @@ pub fn seq_id(inout machine.{failed, message}: M, value: Val) -> u64 {
 pub fn option_val(
     inout machine.{heap, kid_names, kids, none_sym, some_sym, zero_sym}: M,
     has: bool,
-    value: Val
+    value: Val,
 ) -> Val {
     let kid_start = machine.kids.len();
     if has {
@@ -7475,7 +7597,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         if lo <= hi && hi <= view.len {
             return new_slice(
                 inout machine,
-                Sl { seq: view.seq, start: add(view.start, lo), len: hi -% lo }
+                Sl { seq: view.seq, start: add(view.start, lo), len: hi -% lo },
             );
         }
         fail(inout machine, "ChunkSeq fault: slice interval ");
@@ -7798,7 +7920,7 @@ fn push_evidence(inout machine: M) {
                 site: frame.func_index,
                 effect: EV_ALL_KEYS,
                 alias: 0,
-                label_alias: 0
+                label_alias: 0,
             });
         } else if frame.kind == FR_EVIDENCE {
             for j in frame.block..add(frame.block, frame.ip) {
@@ -7894,7 +8016,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
                 site: handler.func_index,
                 effect: effect_node.name,
                 alias: 0,
-                label_alias: 0
+                label_alias: 0,
             });
         }
     }
@@ -7976,7 +8098,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
             site: handler.func_index,
             effect: effect_node.name,
             alias,
-            label_alias: w(effect_node.label)
+            label_alias: w(effect_node.label),
         });
         if formal != 0 && formal != w(effect_node.label) {
             machine.evs.push(Ev {
@@ -7984,7 +8106,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
                 site: handler.func_index,
                 effect: effect_node.name,
                 alias: 0,
-                label_alias: formal
+                label_alias: formal,
             });
         }
     }
@@ -8044,7 +8166,7 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
             cap_start: closure.cap_start,
             cap_count: closure.cap_count,
             ev_start: start,
-            ev_count: count
+            ev_count: count,
         });
         return Val { tag: T_CLOS, payload: id };
     }
@@ -8084,7 +8206,7 @@ fn cl_at(in machine: M, id: u64) -> Cl {
 fn capture_written(in machine: M, at: u64, name: u32) -> bool {
     let body = site_fn(
         in machine,
-        site_word(in machine, add(closure_tail(in machine, at), CT_BODY))
+        site_word(in machine, add(closure_tail(in machine, at), CT_BODY)),
     );
     if body == NONE64 {
         return false;
@@ -8157,7 +8279,7 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
         cap_start,
         cap_count: machine.clos_names.len() -% cap_start,
         ev_start,
-        ev_count: machine.evs.len() -% ev_start
+        ev_count: machine.evs.len() -% ev_start,
     });
     suspend(inout machine, inst.dest, inst.ty);
     machine.ret_value = Val { tag: T_CLOS, payload: id };

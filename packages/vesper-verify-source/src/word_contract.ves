@@ -1,35 +1,85 @@
 // Source contracts over fixed-width words.
 use @vesper/check-data::util::{take_vector, return_vector};
-use self::boolean_contract::{
-    Parser, Report, unlocated, advance, kind, take, take_word, typed_signature
-};
-use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/check-data::names::Names;
 use @vesper/check-lower-input::lowered_with_region_accounting;
-use @vesper/place-ir::dump_program;
+use @vesper/coma::contract::{
+    DECREASES_REFUTED,
+    INVALID,
+    INVARIANT_REFUTED,
+    REFUTED,
+    UNKNOWN,
+    UNSUPPORTED_REGION_SEQUENCE,
+    VACUOUS,
+    VERIFIED,
+    WEAK_INVARIANT,
+};
 use @vesper/coma::receipt_stream::{
-    Receipts, bind_program, seeded_trial, resolve_word, checkpoint, rewind
+    Receipts,
+    bind_program,
+    checkpoint,
+    resolve_word,
+    rewind,
+    seeded_trial,
+};
+use @vesper/front::kinds::{
+    k_amp,
+    k_and,
+    k_arrow,
+    k_at,
+    k_caret,
+    k_colon,
+    k_comma,
+    k_dot,
+    k_eof,
+    k_eq_eq,
+    k_ge,
+    k_gt,
+    k_int,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_le,
+    k_lower,
+    k_lt,
+    k_minus,
+    k_ne,
+    k_or,
+    k_pipe,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_suffixed_int,
+    k_wrap_add,
+};
+use @vesper/front::lex::{token_end, token_sym, trivia_kind};
+use @vesper/front::parse::{integer_word, precedence};
+use @vesper/front::util::{integer_suffix_start, w32};
+use @vesper/place-ir::dump_program;
+use @vesper/sundance::bitvec::{Builder, new};
+use @vesper/sundance::cdcl::{SAT, UNSAT};
+use @vesper/sundance::word_proof::{
+    Operator,
+    combine,
+    conjunction,
+    input_bit,
+    opposite,
+    predicate,
+    word_predicate,
+};
+use self::boolean_contract::{
+    Parser,
+    Report,
+    advance,
+    kind,
+    take,
+    take_word,
+    typed_signature,
+    unlocated,
 };
 use self::place_word::SliceJoins;
-use self::replay::{Capture};
-use self::premise_core::{GuardSpan, Premises, premises, observed_trigger_growth};
-use self::word_replay::{WordWitness, MAX_REPLAY_INPUT_BITS};
-use @vesper/front::util::{w32, integer_suffix_start};
-use @vesper/front::kinds::{
-    k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
-    k_gt, k_ge, k_int, k_suffixed_int, k_amp, k_pipe, k_caret, k_wrap_add, k_and, k_comma, k_dot,
-    k_l_bracket, k_r_bracket, k_or, k_minus, k_arrow, k_at
-};
-use @vesper/front::parse::{precedence, integer_word};
-use @vesper/sundance::bitvec::{Builder, new};
-use @vesper/sundance::word_proof::{
-    Operator, input_bit, combine, predicate, word_predicate, conjunction, opposite
-};
-use @vesper/sundance::cdcl::{SAT, UNSAT};
-use @vesper/coma::contract::{
-    VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID, WEAK_INVARIANT, INVARIANT_REFUTED,
-    DECREASES_REFUTED, UNSUPPORTED_REGION_SEQUENCE
-};
+use self::premise_core::{GuardSpan, Premises, observed_trigger_growth, premises};
+use self::replay::Capture;
+use self::word_replay::{MAX_REPLAY_INPUT_BITS, WordWitness};
 
 pub const BYTE_BITS: u64 = 8;
 pub const HALF_BITS: u64 = 16;
@@ -151,7 +201,7 @@ pub fn at_region_grade(in tokens: @vesper/front::Tokens, in src: Slice[u8], inde
         in tokens,
         region,
         in src,
-        in self::word_effects::REGION
+        in self::word_effects::REGION,
     ) {
         return false;
     }
@@ -171,7 +221,7 @@ fn effect_row_opener(in tokens: @vesper/front::Tokens, in src: Slice[u8], region
                     in tokens,
                     preceding(in tokens, current),
                     in src,
-                    in EFFECT_ROW
+                    in EFFECT_ROW,
                 );
             }
             depth = depth -% 1;
@@ -261,7 +311,7 @@ pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], prev
 
 copy struct WordType {
     width: u64,
-    signed: bool
+    signed: bool,
 }
 
 fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
@@ -410,7 +460,7 @@ fn wide_signed_product(
     inout graph: Builder,
     in left: Slice[u64],
     in right: Slice[u64],
-    zero: u64
+    zero: u64,
 ) -> Option[ChunkSeq[u64]] {
     let sign = SINGLE_BITS -% 1;
     let left_sign = left.try_get(sign)?;
@@ -450,7 +500,7 @@ pub fn widened_signed_multiply(
     inout graph: Builder,
     in left: ChunkSeq[u64],
     in right: ChunkSeq[u64],
-    zero: u64
+    zero: u64,
 ) -> Option[ChunkSeq[u64]] {
     if left.len() != DOUBLE_BITS || right.len() != DOUBLE_BITS {
         return Option::None;
@@ -517,7 +567,7 @@ pub fn signed_power_two_division(
     inout graph: Builder,
     in dividend: ChunkSeq[u64],
     in divisor: ChunkSeq[u64],
-    falsity: u64
+    falsity: u64,
 ) -> Option[ChunkSeq[u64]] {
     let width = dividend.len();
     if width == 0 || divisor.len() != width {
@@ -550,7 +600,7 @@ pub fn signed_power_two_division(
 pub fn leading_zero_bits(
     inout graph: Builder,
     in input: ChunkSeq[u64],
-    falsity: u64
+    falsity: u64,
 ) -> Option[ChunkSeq[u64]] {
     if input.len() != DOUBLE_BITS {
         return Option::None;
@@ -570,7 +620,7 @@ pub fn leading_zero_bits(
 struct SignedProduct {
     left: ChunkSeq[u64],
     right: ChunkSeq[u64],
-    bits: ChunkSeq[u64]
+    bits: ChunkSeq[u64],
 }
 
 pub struct WordGraph {
@@ -585,13 +635,13 @@ pub struct WordGraph {
     bound_index: u64,
     payload_name: Option[u32],
     bound_guard: u64,
-    allow_result: bool
+    allow_result: bool,
 }
 
 fn cached_signed_product(
     inout w: WordGraph,
     in left: ChunkSeq[u64],
-    in right: ChunkSeq[u64]
+    in right: ChunkSeq[u64],
 ) -> Option[ChunkSeq[u64]] {
     if let Option::Some(product) = w.signed_product {
         if self::word_memory::same_word(in left, in product.left)
@@ -606,7 +656,7 @@ fn cached_signed_product(
     let mut cached = SignedProduct {
         left: ChunkSeq::new[u64](),
         right: ChunkSeq::new[u64](),
-        bits: ChunkSeq::new[u64]()
+        bits: ChunkSeq::new[u64](),
     };
     cached.left.extend(in left.as_slice());
     cached.right.extend(in right.as_slice());
@@ -620,7 +670,7 @@ fn expression(
     in src: Slice[u8],
     inout w: WordGraph,
     min: u64,
-    depth: u64
+    depth: u64,
 ) -> Option[ChunkSeq[u64]] {
     if depth >= MAX_DEPTH || w.g.left.len() > MAX_SOURCE_GATES {
         return Option::None;
@@ -700,7 +750,7 @@ fn expression(
                         unconditional_wire: bound,
                         activation: w.bound_guard,
                         start,
-                        end: p.last_end
+                        end: p.last_end,
                     });
                     a = match self::word_memory::observe(inout w.memory, inout w.g, index, in sub) {
                         Option::Some(v) => v,
@@ -1023,7 +1073,7 @@ fn condition(
     inout w: WordGraph,
     min: u64,
     depth: u64,
-    split_and: bool
+    split_and: bool,
 ) -> Option[u64] {
     if depth >= MAX_DEPTH || w.g.left.len() > MAX_SOURCE_GATES {
         return Option::None;
@@ -1112,13 +1162,13 @@ pub copy struct Goal {
     unconditional_wire: u64,
     activation: u64,
     start: u64,
-    end: u64
+    end: u64,
 }
 
 copy struct PostReplay {
     token: u64,
     prior_end: u64,
-    split_and: bool
+    split_and: bool,
 }
 
 // Lower the same conjunct with result fixed to the evaluator's answer. The
@@ -1129,7 +1179,7 @@ fn observed_postcondition(
     post: PostReplay,
     end: u64,
     witness: WordWitness,
-    result_width: u64
+    result_width: u64,
 ) -> Option[bool] {
     let bits = witness.arity *% witness.width;
     let mut graph = fresh_graph(witness.width, bits, false, p.induction_query)?;
@@ -1189,7 +1239,7 @@ fn fresh_graph(width: u64, bits: u64, signed: bool, induction: bool) -> Option[W
         bound_index: bits,
         payload_name: Option::None,
         bound_guard: opposite(falsity),
-        allow_result: false
+        allow_result: false,
     })
 }
 
@@ -1201,7 +1251,7 @@ fn scoped_assertions(
     signed: bool,
     budget: u64,
     inout receipts: Receipts,
-    inout checked: u64
+    inout checked: u64,
 ) -> Report {
     loop {
         let start = w32(in p.tokens.start, p.pos);
@@ -1243,7 +1293,7 @@ fn scoped_assertions(
                 in local.g,
                 opposite(predicate),
                 budget,
-                receipts.seed
+                receipts.seed,
             )
         };
         if budget == 0 || result != UNSAT {
@@ -1254,7 +1304,7 @@ fn scoped_assertions(
                     UNKNOWN
                 },
                 start,
-                end: p.last_end
+                end: p.last_end,
             };
         }
         checked = checked +% 1;
@@ -1267,7 +1317,7 @@ pub fn check(
     in src: Slice[u8],
     width: u64,
     budget: u64,
-    seed: u64
+    seed: u64,
 ) -> (String, Report) {
     let mut evidence = premises(false);
     check_with_evidence(inout p, in src, width, budget, seed, inout evidence)
@@ -1279,7 +1329,7 @@ pub fn check_with_evidence(
     width: u64,
     budget: u64,
     seed: u64,
-    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises
+    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises,
 ) -> (String, Report) {
     let mut receipts = seeded_trial(seed);
     check_with_receipts(inout p, in src, width, budget, inout receipts, inout evidence)
@@ -1291,7 +1341,7 @@ pub fn check_with_receipts(
     width: u64,
     budget: u64,
     inout receipts: Receipts,
-    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises
+    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises,
 ) -> (String, Report) {
     let mut unused = ChunkSeq::new[u8]();
     let declarations = ChunkSeq::new[u8]();
@@ -1306,7 +1356,7 @@ pub fn check_with_receipts(
         inout unused,
         inout receipts,
         inout capture,
-        inout evidence
+        inout evidence,
     )
 }
 
@@ -1319,7 +1369,7 @@ pub fn verify(
     in declarations: Slice[u8],
     inout erased: ChunkSeq[u8],
     inout receipts: Receipts,
-    inout capture: Capture
+    inout capture: Capture,
 ) -> (String, Report) {
     let mut evidence = premises(false);
     verify_with_evidence(
@@ -1332,13 +1382,13 @@ pub fn verify(
         inout erased,
         inout receipts,
         inout capture,
-        inout evidence
+        inout evidence,
     )
 }
 
 copy struct SortedUse {
     root: u64,
-    span: GuardSpan
+    span: GuardSpan,
 }
 
 pub fn verify_with_evidence(
@@ -1351,7 +1401,7 @@ pub fn verify_with_evidence(
     inout erased: ChunkSeq[u8],
     inout receipts: Receipts,
     inout capture: Capture,
-    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises
+    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises,
 ) -> (String, Report) {
     let declaration_token = p.pos;
     let declaration_end = p.last_end;
@@ -1370,7 +1420,7 @@ pub fn verify_with_evidence(
         inout receipts,
         inout capture,
         inout slice_joins,
-        inout evidence
+        inout evidence,
     );
     if capture == Capture::CountGoals {
         return (name, report);
@@ -1390,7 +1440,7 @@ pub fn verify_with_evidence(
                 declaration_token,
                 budget,
                 cursor,
-                inout receipts
+                inout receipts,
             ) {
                 if induction.status == VERIFIED {
                     p.pos = induction.after;
@@ -1398,7 +1448,7 @@ pub fn verify_with_evidence(
                     self::boolean_contract::erase_span(
                         inout erased,
                         induction.clause_start,
-                        induction.clause_end
+                        induction.clause_end,
                     );
                 }
                 return (name, unlocated(induction.status));
@@ -1427,7 +1477,7 @@ pub fn verify_with_evidence(
         inout receipts,
         inout capture,
         inout slice_joins,
-        inout evidence
+        inout evidence,
     );
     if fallback.status == INVALID {
         p.pos = end_token;
@@ -1450,7 +1500,7 @@ fn verify_with_joins(
     inout receipts: Receipts,
     inout capture: Capture,
     inout slice_joins: SliceJoins,
-    inout evidence.{loop_proofs, trigger_growth, enabled, lean_requested}: Premises
+    inout evidence.{loop_proofs, trigger_growth, enabled, lean_requested}: Premises,
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let seed = receipts.seed;
@@ -1527,7 +1577,7 @@ fn verify_with_joins(
                 value: ChunkSeq::new[u64](),
                 region_bytes: 0,
                 region_loops: ChunkSeq::new[u64](),
-                inductive: false
+                inductive: false,
             }
         );
     }
@@ -1577,7 +1627,7 @@ fn verify_with_joins(
                 signed,
                 budget,
                 inout receipts,
-                inout scoped
+                inout scoped,
             );
             if report.status != VERIFIED {
                 return (name, report);
@@ -1663,7 +1713,7 @@ fn verify_with_joins(
                 in p.tokens,
                 at,
                 in src,
-                in self::integer_binders::UNIVERSAL
+                in self::integer_binders::UNIVERSAL,
             ) {
                 first_read = first_read +% width;
                 break;
@@ -1699,14 +1749,14 @@ fn verify_with_joins(
                 in src,
                 inout projected_declarations,
                 body_at,
-                after_body
+                after_body,
             );
         }
         let source = match self::word_effects::projection(
             in projected_declarations.as_slice(),
             in erased[function_start..type_end],
             in erased[body_byte..end_byte],
-            inout projected_body
+            inout projected_body,
         ) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
@@ -1721,7 +1771,7 @@ fn verify_with_joins(
             in lowered,
             projected_body,
             body_byte,
-            end_byte
+            end_byte,
         ) {
             return (name, Report { status: UNSUPPORTED_REGION_SEQUENCE, start, end });
         }
@@ -1751,7 +1801,7 @@ fn verify_with_joins(
             sink loops,
             region_grade,
             inout goals,
-            Option::None
+            Option::None,
         ) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
@@ -1801,7 +1851,7 @@ fn verify_with_joins(
                     match self::slice_word::ordered_receiver(inout p, in src, law) {
                         Option::Some(root) => sorted_roots.push(SortedUse {
                             root,
-                            span: GuardSpan { start: law_start, end: p.last_end }
+                            span: GuardSpan { start: law_start, end: p.last_end },
                         }),
                         Option::None => return (name, invalid),
                     }
@@ -1843,7 +1893,7 @@ fn verify_with_joins(
                         unconditional_wire: wire,
                         activation: outcome.guard,
                         start,
-                        end: p.last_end
+                        end: p.last_end,
                     });
                     post_sites.push(PostReplay { token: begin, prior_end: end, split_and });
                 }
@@ -1854,7 +1904,7 @@ fn verify_with_joins(
                     inout w,
                     LOGICAL_IMPLIES,
                     0,
-                    split_and
+                    split_and,
                 ) {
                     Option::Some(v) => v,
                     Option::None => return (name, invalid),
@@ -1864,7 +1914,7 @@ fn verify_with_joins(
                     in w.g,
                     wire,
                     MAX_SOURCE_GATES,
-                    inout requirements
+                    inout requirements,
                 );
                 pre = match conjunction(inout w.g, pre, wire) {
                     Option::Some(v) => v,
@@ -1888,7 +1938,7 @@ fn verify_with_joins(
             signed,
             budget,
             inout receipts,
-            inout scoped
+            inout scoped,
         );
         if outcome.status != VERIFIED {
             return (name, outcome);
@@ -1934,7 +1984,7 @@ fn verify_with_joins(
             unconditional_wire: bound.wire,
             activation: active,
             start: bound.start,
-            end: bound.end
+            end: bound.end,
         });
     }
     if capture == Capture::CountGoals {
@@ -1956,7 +2006,7 @@ fn verify_with_joins(
             inout requirements,
             MAX_SOURCE_GATES,
             evidence.enabled,
-            inout multiplicative
+            inout multiplicative,
         ) {
             return (name, unlocated(UNKNOWN));
         }
@@ -1979,7 +2029,7 @@ fn verify_with_joins(
             inout w.g,
             inout requirements,
             budget,
-            MAX_SOURCE_GATES
+            MAX_SOURCE_GATES,
         );
     }
     let before_goals = receipts.audit_proofs;
@@ -2009,14 +2059,14 @@ fn verify_with_joins(
                     in w.g,
                     goal.activation,
                     budget,
-                    inout local
+                    inout local,
                 );
                 if local.len() > requirements.len() {
                     @vesper/sundance::word_range::derive_bounds(
                         inout w.g,
                         inout local,
                         budget,
-                        MAX_SOURCE_GATES
+                        MAX_SOURCE_GATES,
                     );
                 }
             }
@@ -2036,7 +2086,7 @@ fn verify_with_joins(
                 in w.g,
                 in local,
                 goal.unconditional_wire,
-                budget
+                budget,
             )
                 || (goal.activation != opposite(falsity)
                     && @vesper/sundance::word_range::implied(in w.g, in local, goal.wire, budget))
@@ -2053,7 +2103,7 @@ fn verify_with_joins(
                     in w.g,
                     unrestricted,
                     budget,
-                    inout receipts
+                    inout receipts,
                 );
                 if unrestricted_result == UNSAT {
                     continue;
@@ -2100,7 +2150,7 @@ fn verify_with_joins(
                     result: 0,
                     division_by_zero: false,
                     name_start,
-                    name_end: name_start +% name.len()
+                    name_end: name_start +% name.len(),
                 };
                 if runtime_fault {
                     let replay = self::word_replay::confirm_division_fault(
@@ -2112,7 +2162,7 @@ fn verify_with_joins(
                         seed,
                         draft,
                         runtime_body +% (goal.start -% original_runtime_body),
-                        runtime_body +% (goal.end -% original_runtime_body)
+                        runtime_body +% (goal.end -% original_runtime_body),
                     );
                     if let Option::Some(witness) = replay {
                         capture = Capture::RecordedWord(witness);
@@ -2125,7 +2175,7 @@ fn verify_with_joins(
                         bad,
                         budget,
                         seed,
-                        draft
+                        draft,
                     );
                     if let Option::Some(witness) = observed {
                         let holds = observed_postcondition(
@@ -2134,7 +2184,7 @@ fn verify_with_joins(
                             post,
                             goal.end,
                             witness,
-                            result_width
+                            result_width,
                         );
                         if holds == Option::Some(false) && capture == Capture::Requested {
                             capture = Capture::RecordedWord(witness);
@@ -2152,8 +2202,8 @@ fn verify_with_joins(
                 Report {
                     status: if result == SAT { goal.failure } else { UNKNOWN },
                     start: goal.start,
-                    end: goal.end
-                }
+                    end: goal.end,
+                },
             );
         }
     }
