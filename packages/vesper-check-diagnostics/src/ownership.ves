@@ -906,6 +906,102 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
     false
 }
 
+// Whether `value` is the initializer of a plain `let` binding.
+fn let_initializer_of(in ck: Ck, value: u32) -> bool {
+    for i in 0..ck.stmts.len() {
+        if let Option::Some(stmt) = ck.stmts.try_get(i) {
+            if stmt.is_let && stmt.value == value && ck.pats.pat(stmt.pat).kind == PAT_BIND {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The `for` expression whose body starts at `body_start`, or NONE32.
+fn loop_expr_at(in ck: Ck, body_start: u64) -> u32 {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_FOR && ck.ex(ex.z).start == body_start {
+            return wrapping_u32(i);
+        }
+    }
+    NONE32
+}
+
+// Whether every binding the arms of `m` introduce is only read in the match:
+// matching a lent element's field then borrows the payload (`match
+// suite.manifest { Some(m) => use(in m.as_slice()), .. }`).
+fn match_binds_borrowed(inout ck: Ck, m: Ex) -> bool {
+    for k in 0..ck.pat_extras.len() {
+        let binding = match ck.pat_extras.try_get(k) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if binding.start < m.start || binding.end > m.end {
+            continue;
+        }
+        for i in 0..ck.exs.len() {
+            let use_at = ck.ex(wrapping_u32(i));
+            if use_at.kind != E_NAME
+                || use_at.x != binding.name
+                || use_at.start < binding.end
+                || use_at.end > m.end
+            {
+                continue;
+            }
+            let own_site = ex_site(in ck, wrapping_u32(i));
+            if own_site != NONE64 && own_site != binding.start {
+                continue;
+            }
+            let value_mode = mode_at(in ck, ex_type(in ck, wrapping_u32(i)), use_at.start);
+            if value_mode != TyMode::Copy && !borrowed_position(inout ck, wrapping_u32(i)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether the occurrence `e` of a lent element only feeds a shared view of
+// one of its fields that a plain `let` binds (`let name = table.name.as_slice();`):
+// the view is read in place and no move of the element.
+fn lent_view_bound(inout ck: Ck, e: u32) -> bool {
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        let mut next = NONE32;
+        for j in 0..ck.exs.len() {
+            let parent = wrapping_u32(j);
+            let p = ck.ex(parent);
+            if p.kind == E_MATCH && p.x == at && p.y != MATCH_WRITABLE_FLAG {
+                return match_binds_borrowed(inout ck, p);
+            }
+            // A nested loop over a field of the lent element lends it in turn.
+            if p.kind == E_FOR && p.x == at && lent_iter(in ck, at, p.y) {
+                return true;
+            }
+            if p.kind != E_FIELD || p.x != at {
+                continue;
+            }
+            let c = call_of_callee(in ck, parent);
+            if c == NONE32 {
+                next = parent;
+                break;
+            }
+            let at_ty = ex_type(in ck, at);
+            return shared_view_base(in ck, c) == at
+                && at_ty != NONE32
+                && (is_seq_or_slice(in ck, at_ty) || is_text(in ck, at_ty))
+                && let_initializer_of(in ck, c);
+        }
+        if next == NONE32 {
+            return false;
+        }
+        at = next;
+    }
+    false
+}
+
 // The complete place moved to a local binding. A field read has a
 // type on the last projection, not necessarily on the root expression.
 fn lent_initializer(in ck: Ck, root: u32) -> u32 {
@@ -979,14 +1075,20 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind
         {
             continue;
         }
+        // A name another binding (a match arm, a `let`) rebinds inside the
+        // body is that binding's occurrence, not the lent view's.
+        let own_site = ex_site(in ck, wrapping_u32(i));
+        if own_site != NONE64 && own_site != binding.start {
+            continue;
+        }
         if moved {
             return false;
         }
-        if !borrowed_position(inout ck, wrapping_u32(i)) {
+        if !borrowed_position(inout ck, wrapping_u32(i))
+            && !lent_view_bound(inout ck, wrapping_u32(i))
+        {
             let index = wrapping_u32(i);
-            let site = ex_site(in ck, index);
-            if (site != NONE64 && site != binding.start)
-                || bound_inside(in ck, name, NONE64, body.start, body.end)
+            if bound_inside(in ck, name, NONE64, body.start, body.end)
                 || named_after(in ck, name, occurrence.end, body.end)
             {
                 return false;
@@ -4908,6 +5010,7 @@ pub fn maybe_ownership_error(
                 if origin == NONE64
                     || !push_loop_place(in ck, ex.x, body, origin, inout loop_places)
                 {
+                    declined_expr = wrapping_u32(i);
                     return OWNERSHIP_LOOP_PLACE;
                 }
             }
@@ -4921,6 +5024,7 @@ pub fn maybe_ownership_error(
                 return OWNERSHIP_VIEW_SOURCE;
             }
             if !lent_uses_ok(inout ck, ex, body, inout found) {
+                declined_expr = wrapping_u32(i);
                 return OWNERSHIP_LENT;
             }
             mark(inout borrowed, ex.x);
@@ -4932,6 +5036,7 @@ pub fn maybe_ownership_error(
                 if loop_place_touched(inout ck, place, body.start, body.end)
                     && !push_loop_place(in ck, place, body, NONE64, inout loop_places)
                 {
+                    declined_expr = wrapping_u32(i);
                     return OWNERSHIP_LOOP_PLACE;
                 }
             }
@@ -5158,6 +5263,7 @@ pub fn maybe_ownership_error(
                 && other.iter_start >= place.body_start
                 && other.iter_end <= place.body_end
             {
+                declined_expr = loop_expr_at(in ck, place.body_start);
                 return OWNERSHIP_LOOP_PLACE;
             }
         }
@@ -5169,6 +5275,7 @@ pub fn maybe_ownership_error(
             in borrowed,
             inout found,
         ) {
+            declined_expr = loop_expr_at(in ck, place.body_start);
             return OWNERSHIP_LOOP_PLACE;
         }
         // Rust checks functions in name order, which the rows of loops in two
@@ -5185,6 +5292,7 @@ pub fn maybe_ownership_error(
                 }
                 let (elsewhere, _) = function_at(in spans, earlier.start);
                 if elsewhere != here {
+                    declined_expr = loop_expr_at(in ck, place.body_start);
                     return OWNERSHIP_LOOP_PLACE;
                 }
             }

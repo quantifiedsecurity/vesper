@@ -373,6 +373,128 @@ fn used_outside(
     outside_uses(in a, in items, in source, in word, name, receiver, label, bracketed, true) != 0
 }
 
+// Whether the source declares a constant named `word` (`const WORD: u32 = 5;`).
+// A constant is a value: a use of its name in a function body is not an
+// unknown type, whichever generic parameter of another function shares it.
+fn const_declared(in source: Slice[u8], in word: Slice[u8]) -> bool {
+    let keyword = CONST_KEYWORD_SPACED.as_bytes();
+    let head = keyword.len();
+    for at in 0..source.len() {
+        let end = at +% head +% word.len();
+        if end < source.len()
+            && byte_at(in source, end) == COLON
+            && (at == 0
+                || byte_at(in source, at -% 1) == NEWLINE
+                || byte_at(in source, at -% 1) == SPACE)
+            && same_bytes(in source, at, in keyword)
+            && same_bytes(in source, at +% head, in word)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the word at `at` begins a line inside a type declaration: a variant
+// (`R,`) or a field name, which names itself and is no use of a generic.
+fn declares_member(in items: Ast, in source: Slice[u8], at: u64) -> bool {
+    for k in 0..at {
+        let back = at -% 1 -% k;
+        let c = byte_at(in source, back);
+        if c == NEWLINE {
+            break;
+        }
+        if c != SPACE {
+            return false;
+        }
+    }
+    for i in 0..items.m_items.len() {
+        let it = item_at(in items, i);
+        if it.kind == ITEM_ADT {
+            let n = adt_at(in items, it.node);
+            if inside(at, n.start, n.end) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the word at `at` follows a `::`: it names a member of a path
+// (`Pf::R`, a variant or an item of a module), never a generic parameter.
+fn path_member(in source: Slice[u8], at: u64) -> bool {
+    at >= 2 && byte_at(in source, at -% 1) == COLON && byte_at(in source, at -% 2) == COLON
+}
+
+const CONST_KEYWORD_SPACED: Str = "const ";
+const FN_HEADER: Str = "fn ";
+const PUB_HEADER: Str = "pub ";
+const ENUM_HEADER: Str = "enum ";
+const STRUCT_HEADER: Str = "struct ";
+const CLOSE_PAREN_LINE: u8 = 41;
+const CLOSE_BRACE_LINE: u8 = 125;
+
+// Whether the source offset `at` lies in the text of a top-level function or
+// type that the module's items do not hold (one of a dependency that the
+// program never reaches is pruned from the items but stays in the source
+// text). The header is the nearest line above `at` that starts in column 0;
+// a line closing a signature (`)`) belongs to the function, a closing brace
+// ends it, so the text after one is not a pruned function.
+fn in_pruned_item(in items: Ast, in source: Slice[u8], at: u64) -> bool {
+    let mut line = at;
+    for guard in 0..source.len() {
+        let mut start = line;
+        for k in 0..line {
+            let back = line -% 1 -% k;
+            if byte_at(in source, back) == NEWLINE {
+                break;
+            }
+            start = back;
+        }
+        let first = byte_at(in source, start);
+        if first != SPACE && first != NEWLINE && first != CLOSE_PAREN_LINE {
+            if first == CLOSE_BRACE_LINE {
+                return false;
+            }
+            let mut header = start;
+            if same_bytes(in source, header, in PUB_HEADER.as_bytes()) {
+                header = header +% 4;
+            }
+            if same_bytes(in source, header, in FN_HEADER.as_bytes()) {
+                for i in 0..items.m_items.len() {
+                    let it = item_at(in items, i);
+                    if it.kind == ITEM_FN {
+                        let n = fn_at(in items, it.node);
+                        if inside(header, n.start, n.end) {
+                            return false;
+                        }
+                    }
+                }
+            } else if same_bytes(in source, header, in ENUM_HEADER.as_bytes())
+                || same_bytes(in source, header, in STRUCT_HEADER.as_bytes())
+            {
+                for i in 0..items.m_items.len() {
+                    let it = item_at(in items, i);
+                    if it.kind == ITEM_ADT {
+                        let n = adt_at(in items, it.node);
+                        if inside(header, n.start, n.end) {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                return false;
+            }
+            return true;
+        }
+        if start == 0 {
+            return false;
+        }
+        line = start -% 1;
+    }
+    false
+}
+
 // How many times `word` occurs in the source, outside comments and strings,
 // where no declaration declares `name` (the count stops at the first one when
 // `first_only`).
@@ -453,6 +575,9 @@ fn outside_uses(
             && same_bytes(in source, from, in word)
             && !(bracketed && depth == 0)
             && !declared_at(in items, from, name, receiver)
+            && !path_member(in source, from)
+            && !declares_member(in items, in source, from)
+            && !in_pruned_item(in items, in source, from)
             && !(label && label_scoped(in a, from, name))
             && !(label && depth == 1 && region_actual(in a, in source, from, at, name))
         {
@@ -769,6 +894,9 @@ fn unscoped(
         }
     }
     if aliased_by_use(in b, in word) {
+        return false;
+    }
+    if !tail && const_declared(in b, in word) {
         return false;
     }
     let self_word = SELF_TYPE.as_bytes();

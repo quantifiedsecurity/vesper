@@ -49,7 +49,16 @@ Four tests are `#[ignore]`d focused runs that other tests already cover (`typed_
    `stage2_reads_aggregate_constants_from_static_data`, which also looks for the constants' words in the core module's bytes.
    Two checks did not move: `stage2_region_seq_dependency_body_change` also asserted that restoring the dependency gives
    the same component bytes, and `stage2_preserves_region_runtime_across_reclamation_and_copy_reads` asserted that one diagnostic names `E0796:` exactly once (the probe checks that it appears).
-   **`compiler_packages`** `T` tests: next.
+3b. **`compiler_packages` `T` tests** (4 of 5): done. `tests/wasm-probes/compiler-packages/` holds 75 file probes (64 compiler
+   packages with the answer of their table row, `nonzero` for the `NonZero` rows, plus the lowering, left-literal, float
+   and `for` smokes, the unresolved-call refusal, the four build-support probes and the symbolic-source-contracts
+   program) and the pinned-buffer package probe. Two probe headers show why the Rust tests were red on main:
+   `stage2-werr-syms` is now refused by the type checker (`E0201`) before the wasm backend names a symbol, and
+   `symbolic-source-contracts` called one-argument forms of `prove_module` and `verify_contracts` that gained bounds
+   (the probe calls `verify_whole_module`); its case 11 (a five-parameter function must decline) now answers 11, recorded
+   as a `gap`. New headers: `expect: nonzero`, repeated `refused:` lines (all must appear) and `package: PATH` (build a repository
+   package, here `packages/vesper-tool-proof`, instead of the probe's own). `stage2_fixed_point_lists_every_package` stays:
+   it checks the package tables, which a probe cannot replace (slice 6 decides how `packages/` coverage is checked).
 4. **`cli_test_engine`, `cli_front`, `compiler_packages` CLI cases**: an "answers v1" reader in Vesper, then replay over the shipped `vesper`. Waits on a trustworthy shipped Stage 2 `vesper` (#8319, #8299).
 5. **`H` tests**: delete the vwasm differentials; keep their probe-shaped checks; move `tour` to `vesper run` when it hosts wasm.
 6. **Delete the crate**: `goldens.rs`, the recorders, `support/`, the Cargo and Bazel entries, the `stage2_gate` and `stage2_runner` tags.
@@ -87,11 +96,11 @@ and no memory-digest option for `vesper run`.
 | compiler_packages | `cli_script_cmd_syntax_error_reports_diagnostics` | 33 | C | drives the Rust-free CLI package (@vesper/cli) on small inputs |
 | compiler_packages | `doc_admits_empty_and_comment_only_modules` | 37 | C | drives the Rust-free CLI package (@vesper/cli) on small inputs |
 | compiler_packages | `doc_formats_multi_digit_parser_diagnostic_code` | 29 | C | drives the Rust-free CLI package (@vesper/cli) on small inputs |
-| compiler_packages | `stage2_build_support_packages` | 114 | T | stage A builds every compiler package / package probes |
-| compiler_packages | `stage2_compiles_compiler_packages` | 95 | T | stage A builds every compiler package / package probes |
-| compiler_packages | `stage2_declares_pinned_buffers` | 23 | T | stage A builds every compiler package / package probes |
+| compiler_packages (done) | `stage2_build_support_packages` | 114 | T | stage A builds every compiler package / package probes |
+| compiler_packages (done) | `stage2_compiles_compiler_packages` | 95 | T | stage A builds every compiler package / package probes |
+| compiler_packages (done) | `stage2_declares_pinned_buffers` | 23 | T | stage A builds every compiler package / package probes |
 | compiler_packages | `stage2_fixed_point_lists_every_package` | 98 | T | stage A builds every compiler package / package probes |
-| compiler_packages | `stage2_symbolic_calls_and_while_invariants` | 99 | T | stage A builds every compiler package / package probes |
+| compiler_packages (done) | `stage2_symbolic_calls_and_while_invariants` | 99 | T | stage A builds every compiler package / package probes |
 | fixed_point | `hosted_sequence_runtime_objects` | 8 | T | ignored; needs runtime objects from the Aspect qualification task |
 | fixed_point | `stage2_native_objects` | 19 | T | reads ELF/COFF/Mach-O with the object crate; .aspect/lib/elf-exports.axl exists |
 | fixed_point | `stage2_self_compilation_fixed_point` | 51 | T | stage A/B/C chain under the pinned wasmtime CLI; `aspect bootstrap stage2 -- verify` is the same check |

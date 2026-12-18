@@ -38,6 +38,10 @@ const GOLDEN_SUITE: &str = "cli_test_engine";
 const GOLDEN_FAMILY: &str = "test";
 /// Runs only the cases whose label contains this text (development).
 const ONLY_ENV: &str = "VESPER_TEST_ENGINE_ONLY";
+/// The Anvil package, whose tests all run under the engine.
+const ANVIL_PACKAGE: &str = "packages/vesper-anvil";
+const ANVIL_PACKAGE_SUMMARY: &str = "tests: 27 passed, 0 failed (0 file error(s))\n";
+const ANVIL_PACKAGE_FUEL: u64 = 400_000_000_000;
 /// Prints the Rust-free answers without comparing them (development).
 const SHOW_ENV: &str = "VESPER_TEST_ENGINE_SHOW";
 /// The Rust-free `vesper`, relative to the repository.
@@ -735,6 +739,26 @@ test {
                     show(&ours)
                 );
             }
+        }
+        if only.is_none() || only.as_deref() == Some("anvil_package") {
+            // The Anvil package's own unit tests: its manifest depends on
+            // @vesper/sim-session, loaded from the repository.
+            let argv = ["vesper", "test", ANVIL_PACKAGE, "--no-cache"]
+                .map(String::from)
+                .to_vec();
+            let ours = cli
+                .prepared
+                .answer_with_budget(&argv, &repo, &[], ANVIL_PACKAGE_FUEL)
+                .unwrap_or_else(|e| panic!("vesper test {ANVIL_PACKAGE} trapped: {e}"));
+            let text = String::from_utf8_lossy(&ours.stdout).to_string();
+            assert!(
+                ours.code == 0
+                    && ours.stderr.is_empty()
+                    && text.ends_with(ANVIL_PACKAGE_SUMMARY)
+                    && text.lines().all(|line| !line.contains(" FAIL ")),
+                "vesper test {ANVIL_PACKAGE} answered:\n{}",
+                show(&ours)
+            );
         }
         if only.is_none() || only.as_deref() == Some("property") {
             let prop_source = r#"

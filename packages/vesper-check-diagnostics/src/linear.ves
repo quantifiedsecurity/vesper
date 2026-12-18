@@ -29,6 +29,7 @@ use @vesper/check-core-typing::exprs::{
     checked_mode_at,
     effect_decl,
     ex_site,
+    field_path,
     fn_index,
     frozen_fact,
     is_box_new,
@@ -2168,6 +2169,23 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             };
             if held != NONE64 {
                 receiver_ty = bound_at(in st, held).ty;
+            } else if receiver.kind == E_FIELD {
+                // A field of a local (`d.location.len()`): the binding's type
+                // followed along the field path.
+                let mut path = take_vector[u32](inout ck.work.ids);
+                let root = place_of(in ck, callee.x, inout path);
+                let at = if root == NONE32 {
+                    NONE64
+                } else {
+                    find(in st, root)
+                };
+                if at != NONE64 {
+                    let held_ty = field_path(inout ck, bound_at(in st, at).ty, in path);
+                    if held_ty != NONE32 {
+                        receiver_ty = held_ty;
+                    }
+                }
+                return_vector[u32](inout ck.work.ids, sink path);
             }
         }
         f = method_fn(in ck, receiver_ty, callee.y);
@@ -2188,9 +2206,11 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             param_pass_of(in ck, f, 0)
         } else if reported {
             P_IN
-        } else if receiver_ty != NONE32 && is_seq_or_slice(in ck, receiver_ty) {
-            // Builtin views and bulk mutations borrow their receiver.
-            // Its root may be a linear object containing the sequence.
+        } else if receiver_ty != NONE32
+            && (is_seq_or_slice(in ck, receiver_ty) || is_text(in ck, receiver_ty))
+        {
+            // Builtin views and bulk mutations borrow their receiver, and so
+            // do a text's. Its root may be a linear object containing it.
             builtin_receiver_pass(in ck, receiver_ty, callee.y, ex.n)
         } else {
             NONE8
@@ -2367,6 +2387,32 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                         }
                     }
                     return;
+                }
+            }
+        }
+        // A value call of a function type with a closed row aborts by the
+        // abortable effects of that row alone.
+        if f == NONE32 && fn_ty != NONE32 {
+            let ty = ck.ctx.types.node(fn_ty);
+            if ty.kind == TyKind::Fn {
+                let row = ck.ctx.types.row(ty.r2);
+                if row.tail == 0 {
+                    let mut abortable = 0;
+                    let mut named = NONE32;
+                    for i in 0..widen_u64(row.n) {
+                        let effect = ck.ctx.types.effect_at(widen_u64(row.a) +% i).name;
+                        if abortable_effect(in ck, effect) {
+                            abortable = abortable +% 1;
+                            named = effect;
+                        }
+                    }
+                    if abortable == 0 {
+                        return;
+                    }
+                    if abortable == 1 {
+                        abort_report(in ck, inout st, ex.start, ex.end, named);
+                        return;
+                    }
                 }
             }
         }
