@@ -13,14 +13,18 @@ use @vesper/ast::{
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{
-    Ck, actual_arg, checked_mode_at, ex_site, field_path, fn_index
+    Ck, Ex, actual_arg, checked_mode_at, ex_site, field_path, fn_index
 };
 use @vesper/check-data::types::{TyMode, TyPass};
 use @vesper/check-data::util::{u32_at};
+use self::linear::{method_fn};
 use @vesper-std/arena::{idx_from_raw};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+// A selector at or above this is a method symbol offset by it: the receiver
+// of a method call, whose projection depends on the receiver's type.
+const METHOD_SELECTOR: u64 = 9223372036854775808;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_NAME: u8 = 5;
@@ -381,6 +385,42 @@ fn argument_matches(
     true
 }
 
+// The projection index of the first (`self`) parameter of the inherent method
+// `method` of the type `ty`, as an index of `proj.params`, or NONE64: a call
+// `place.m(..)` lends the receiver through that method's declared paths only,
+// like a direct argument.
+fn receiver_projection(in ck: Ck, in proj: Projections, ty: u32, method: u32) -> u64 {
+    let f = method_fn(in ck, ty, method);
+    if f == NONE32 {
+        return NONE64;
+    }
+    let sig = ck.fsig(f);
+    if sig.effect != NONE32 || sig.param_count == 0 {
+        return NONE64;
+    }
+    let p = ck.param(widen_u64(sig.param_start));
+    if p.projections == 0 {
+        return NONE64;
+    }
+    let pi = projected_at(in proj, p.start, p.end);
+    if pi == NONE64 || path_count(in proj, pi) != widen_u64(p.projections) {
+        return NONE64;
+    }
+    pi
+}
+
+// The selector of a use: a direct argument's, or for the receiver of a
+// method call on the parameter itself, the method's.
+fn receiver_selector(in ck: Ck, in proj: Projections, ty: u32, whole: bool, selector: u64) -> u64 {
+    if selector < METHOD_SELECTOR || selector == NONE64 {
+        return selector;
+    }
+    if !whole {
+        return NONE64;
+    }
+    receiver_projection(in ck, in proj, ty, wrapping_u32(selector -% METHOD_SELECTOR))
+}
+
 // For each expression, record its enclosing field access or the direct
 // callee's projection. A local function value can shadow a free function.
 fn field_parents(
@@ -415,6 +455,13 @@ fn field_parents_with_buffers(
                     let selected = argument_projection(in ck, in proj, wrapping_u32(i), j);
                     let _ = selectors.try_set(widen_u64(arg.expr), selected);
                 }
+            }
+            // A method call's receiver: the method symbol, resolved against
+            // the receiver's type where the use is known.
+            let callee = ck.ex(ex.x);
+            if callee.kind == E_FIELD && widen_u64(callee.x) < ck.exs.len() {
+                let _ = selectors
+                    .try_set(widen_u64(callee.x), METHOD_SELECTOR +% widen_u64(callee.y));
             }
         }
     }
@@ -586,7 +633,13 @@ pub fn projections_sound(
                 in proj,
                 pi,
                 in chain,
-                selectors.try_get(widen_u64(at)).unwrap_or(NONE64)
+                receiver_selector(
+                    in ck,
+                    in proj,
+                    param.ty,
+                    chain.is_empty(),
+                    selectors.try_get(widen_u64(at)).unwrap_or(NONE64)
+                )
             )
         {
             continue;

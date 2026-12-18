@@ -333,7 +333,10 @@ def vesper_crate(
             edition = build_rs["edition"],
             deps = all_crate_deps(build = True),
             crate_features = features,
-            data = native.glob(["**"], exclude = _NEVER + ["tests/**", "examples/**", "benches/**"]) + build_script_data,
+            # A build script never reads the crate's own Rust sources (the
+            # ports it builds live under vesper/ and port/), so a `.rs` edit
+            # must not rerun it and its C/archive steps.
+            data = native.glob(["**"], exclude = _NEVER + ["src/**/*.rs", "tests/**", "examples/**", "benches/**"]) + build_script_data,
             build_script_env = dict(pkg_env, **build_script_env),
             pkg_name = cargo["name"],
             version = version,

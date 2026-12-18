@@ -270,7 +270,7 @@ fn int_failed() -> Int {
 // `integer`: a Rust integer constant with an optional sign, radix prefix,
 // type suffix and underscores.
 pub fn parse_integer(in text: Slice[u8]) -> Int {
-    let mut s = text;
+    let mut s = text[0..text.len()];
     let mut negative = false;
     if text.len() > 0 && byte_at(in text, 0) == BYTE_MINUS {
         negative = true;
@@ -401,7 +401,13 @@ pub fn constant_of(in st: St, s: Sp, inout v: u64) -> bool {
 }
 
 // `expression`: the postfix nodes `from..to` of `tree` evaluated in `int`.
-pub fn expression(in st: St, in tree: Declarations, from: u64, to: u64, inout result: u64) -> bool {
+pub fn expression(
+    inout st: St,
+    in tree: Declarations,
+    from: u64,
+    to: u64,
+    inout result: u64
+) -> bool {
     let mut stack: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
     for i in from..to {
         let n = node_at(in tree, i);
@@ -606,30 +612,43 @@ pub copy struct Unal {
     pub t: Sp,
 }
 
+// The name inside a parenthesized type `(Name, ..)`, or an empty range. The
+// text is read here, not in the caller's loop: a view of the arena cannot
+// outlive the caller's writes to it (E1531).
+fn parenthesized_name(in st: St, t: Sp) -> Sp {
+    let text = st.arena[t.a..t.b];
+    if text.len() > 0 && byte_at(in text, 0) == BYTE_LPAREN {
+        let tree = migrate_type_parts(in text);
+        if tree.error == 0 && tree.nodes.len() >= 2 {
+            let head = node_at(in tree, 0);
+            if head.shape == PLAIN {
+                let inner = node_at(in tree, 1);
+                // The group of the second node, relative to `t`.
+                if inner.end_ty <= text.len() && inner.ty <= inner.end_ty {
+                    let r = trim_range(in text, inner.ty, inner.end_ty);
+                    let group = sp((t.a +% r.a), (t.a +% r.b));
+                    // Only unwrap a name: complex types need the aggregate
+                    // checks even when parenthesized.
+                    if sp_len_nonzero(group) && all_ident_bytes(in st.arena[group.a..group.b]) {
+                        return group;
+                    }
+                }
+            }
+        }
+    }
+    sp(0, 0)
+}
+
 pub fn unalias(inout st: St, d: DeclarationNode, initial: Sp) -> Unal eff [Fail[u8]] {
     let mut node = d;
     let mut t = local_type(in st, initial);
     let mut seen: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
     loop {
-        let text = st.arena[t.a..t.b];
-        if node.shape == COMPOUND && text.len() > 0 && byte_at(in text, 0) == BYTE_LPAREN {
-            let tree = migrate_type_parts(in text);
-            if tree.error == 0 && tree.nodes.len() >= 2 {
-                let head = node_at(in tree, 0);
-                if head.shape == PLAIN {
-                    let inner = node_at(in tree, 1);
-                    // The group of the second node, relative to `t`.
-                    if inner.end_ty <= text.len() && inner.ty <= inner.end_ty {
-                        let r = trim_range(in text, inner.ty, inner.end_ty);
-                        let group = sp((t.a +% r.a), (t.a +% r.b));
-                        // Only unwrap a name: complex types need the aggregate
-                        // checks even when parenthesized.
-                        if sp_len_nonzero(group) && all_ident_bytes(in st.arena[group.a..group.b]) {
-                            node.shape = PLAIN;
-                            t = group;
-                        }
-                    }
-                }
+        if node.shape == COMPOUND {
+            let group = parenthesized_name(in st, t);
+            if sp_len_nonzero(group) {
+                node.shape = PLAIN;
+                t = group;
             }
         }
         let at = index_of(in st, in st.ra_names, t);
@@ -712,8 +731,7 @@ pub copy struct ValueResult {
 
 pub fn rust_value(inout st: St, t: Sp) -> ValueResult {
     let mut v = blank_sysval();
-    let text = st.arena[t.a..t.b];
-    if eq_str(in text, in "bool") {
+    if eq_str(in st.arena[t.a..t.b], in "bool") {
         v.kind = SV_BOOL;
         return ValueResult { ok: true, value: v, reason: 0, detail: sp(0, 0) };
     }
@@ -741,7 +759,7 @@ pub fn rust_value(inout st: St, t: Sp) -> ValueResult {
         let d = intern(inout st, in o.as_slice());
         return ValueResult { ok: false, value: v, reason: R_AGGREGATE, detail: d };
     }
-    if eq_str(in text, in SIGNED_SIZE) {
+    if eq_str(in st.arena[t.a..t.b], in SIGNED_SIZE) {
         let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout o, in "`");
         put_sp(inout o, in st, t);
@@ -749,7 +767,7 @@ pub fn rust_value(inout st: St, t: Sp) -> ValueResult {
         let d = intern(inout st, in o.as_slice());
         return ValueResult { ok: false, value: v, reason: R_PLATFORM_WIDTH, detail: d };
     }
-    if eq_str(in text, in "f32") || eq_str(in text, in "f64") {
+    if eq_str(in st.arena[t.a..t.b], in "f32") || eq_str(in st.arena[t.a..t.b], in "f64") {
         let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout o, in "`");
         put_sp(inout o, in st, t);
@@ -757,7 +775,7 @@ pub fn rust_value(inout st: St, t: Sp) -> ValueResult {
         let d = intern(inout st, in o.as_slice());
         return ValueResult { ok: false, value: v, reason: R_FLOATING, detail: d };
     }
-    let s = scalar_of(in text);
+    let s = scalar_of(in st.arena[t.a..t.b]);
     if s == S_NONE {
         let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout o, in "unsupported Rust value type '");

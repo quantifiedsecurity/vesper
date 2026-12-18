@@ -73,6 +73,7 @@ const BINARY_AND: u32 = 12;
 const BINARY_OR: u32 = 13;
 const E_IF: u8 = 13;
 const E_MATCH: u8 = 14;
+const TRY_GET_MUT: Str = "try_get_mut";
 const E_RETURN: u8 = 15;
 const E_ASSIGN: u8 = 16;
 const E_FOR: u8 = 17;
@@ -97,6 +98,7 @@ const PAT_CTOR: u8 = 6;
 
 // Passes.
 const P_IN: u8 = 0;
+const P_INOUT: u8 = 1;
 const P_SINK: u8 = 2;
 
 // Whether a binding holds a linear value: no, yes, or not known yet (a
@@ -2073,6 +2075,15 @@ fn infallible_text_method(in ck: Ck, method: u32) -> bool {
         || is_method(in ck, method, "as_str")
 }
 
+// Whether `ex` is a call `xs.try_get_mut(i)` core typing recorded as an
+// element view of a sequence.
+fn mutable_element_view(in ck: Ck, receiver: u32, method: u32, ex: Ex) -> bool {
+    receiver != NONE32
+        && is_seq_or_slice(in ck, receiver)
+        && is_method(in ck, method, TRY_GET_MUT)
+        && views_element(in ck, ex)
+}
+
 fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     let callee = ck.ex(ex.x);
     if callee.kind == E_FIELD {
@@ -2126,7 +2137,20 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
         effectful = false;
     } else if callee.kind == E_FIELD {
-        let receiver_ty = ex_type(in ck, callee.x);
+        let mut receiver_ty = ex_type(in ck, callee.x);
+        if receiver_ty == NONE32 {
+            // A receiver lent through the method's projections is typed as
+            // the whole place, unrecorded: a local's type is its binding's.
+            let receiver = ck.ex(callee.x);
+            let held = if receiver.kind == E_NAME && receiver.y == 0 {
+                find(in st, receiver.x)
+            } else {
+                NONE64
+            };
+            if held != NONE64 {
+                receiver_ty = bound_at(in st, held).ty;
+            }
+        }
         f = method_fn(in ck, receiver_ty, callee.y);
         if f == NONE32 {
             // A trait method the driver answered with a generated function
@@ -2137,6 +2161,10 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         let lent = lent_seq_method(in ck, receiver_ty, callee.y);
         let pass = if lent {
             P_IN
+        } else if mutable_element_view(in ck, receiver_ty, callee.y, ex) {
+            // `match xs.try_get_mut(i)` lends the sequence `inout`: the
+            // payload is a view of an element, not an owned value.
+            P_INOUT
         } else if f != NONE32 {
             param_pass_of(in ck, f, 0)
         } else if reported {

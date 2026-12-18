@@ -1,0 +1,250 @@
+// `vesper sim record <source.ves> <scenario.json> [recording.json]` and
+// `vesper sim replay <source.ves> <scenario.json> <recording.json>`
+// (crates/vesper-sim-session/src/bin/vesper-sim.rs), in Vesper. This is the
+// command front: arguments, the source and scenario files, the checked
+// program and the scenario's bound and JSON syntax. The session itself (the
+// typed scenario, SimPulse, the models and the recording) follows in later
+// slices of #8268; until then a scenario that reads is declined.
+use @vesper/json-doc::json::{
+    ARRAY, NONE, STRING, failed, field, item, items, kind, parse, put_str_of, root
+};
+use self::scenario::{STATUS_MODEL, STATUS_VALID, check_scenario};
+use @vesper/sim-host::{SimStep, handle_line, sim_host_new};
+use @vesper/tool-kit::{EXIT_FAILED, io_message, json_string, read_limited, same, utf8_error};
+use @vesper-std/fs::{IoError, write_stderr};
+
+const MODE_RECORD: Str = "record";
+const MODE_REPLAY: Str = "replay";
+const SIM_OPTION: Str = "--sim";
+const USAGE: Str = "usage: vesper-sim record <source.ves> <scenario.json> [recording.json]\n       vesper-sim replay <source.ves> <scenario.json> <recording.json>";
+const ERROR_PREFIX: Str = "vesper-sim: ";
+const CANNOT_READ: Str = "cannot read ";
+// `std::io::ErrorKind::InvalidData` of `read_to_string`.
+const NOT_UTF8: Str = "stream did not contain valid UTF-8";
+const SOURCE_REJECTED: Str = "source rejected: ";
+const DIAGNOSTIC_SEPARATOR: Str = "; ";
+const INVALID_SCENARIO: Str = "invalid scenario: ";
+const SCENARIO_TOO_BIG: Str = "scenario exceeds the 1 MiB bound";
+const UNEXPECTED_LOAD_REPLY: Str = "unexpected sim-host load reply ";
+const NOT_YET: Str = "the session of this command is not ported to Vesper yet (#8268)";
+const MODEL_NOT_YET: Str = "a scenario with a model section is not ported to Vesper yet (#8268)";
+const SIM_NOT_YET: Str = "--sim is not ported to Vesper yet (#8268)";
+const LOAD_REQUEST_OPEN: Str = "{\"load\":{\"source\":";
+const LOAD_REQUEST_CLOSE: Str = "}}";
+const REJECTED_MEMBER: Str = "rejected";
+const LOADED_MEMBER: Str = "loaded";
+const LINE_FEED: u8 = 10;
+// The arguments after `sim`: the mode, the source, the scenario and an
+// optional recording, so three or four of them.
+const ARG_MODE: u64 = 0;
+const ARG_SOURCE: u64 = 1;
+const ARG_SCENARIO: u64 = 2;
+const ARG_RECORDING: u64 = 3;
+const ARITY_WITHOUT_RECORDING: u64 = 3;
+const ARITY_WITH_RECORDING: u64 = 4;
+// `MAX_SCENARIO_BYTES` of src/scenario.rs.
+const MAX_SCENARIO_BYTES: u64 = 1048576;
+// The longest source the command reads: the Rust one has no bound, so this is
+// far past any file a person writes.
+const MAX_SOURCE_BYTES: u64 = 1073741824;
+
+// What the arguments ask for.
+enum Command {
+    Record(ChunkSeq[u8], ChunkSeq[u8], Option[ChunkSeq[u8]]),
+    Replay(ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u8]),
+    Sim,
+    Usage
+}
+
+// A copy of argument `i` of `args`.
+fn arg_copy(in args: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match args.try_get(i) {
+        Option::Some(a) => r#out.extend(in a.as_slice()),
+        Option::None => {},
+    }
+    r#out
+}
+
+fn parse_arguments(in args: ChunkSeq[ChunkSeq[u8]]) -> Command {
+    let count = args.len();
+    for i in 0..count {
+        let a = arg_copy(in args, i);
+        if same(in a.as_slice(), in SIM_OPTION.as_bytes()) {
+            return Command::Sim;
+        }
+    }
+    if count < ARITY_WITHOUT_RECORDING || count > ARITY_WITH_RECORDING {
+        return Command::Usage;
+    }
+    let mode = arg_copy(in args, ARG_MODE);
+    let source = arg_copy(in args, ARG_SOURCE);
+    let scenario = arg_copy(in args, ARG_SCENARIO);
+    let is_record = same(in mode.as_slice(), in MODE_RECORD.as_bytes());
+    let is_replay = same(in mode.as_slice(), in MODE_REPLAY.as_bytes());
+    if count == ARITY_WITHOUT_RECORDING {
+        if is_record {
+            let none: Option[ChunkSeq[u8]] = Option::None;
+            return Command::Record(source, scenario, none);
+        }
+        return Command::Usage;
+    }
+    let recording = arg_copy(in args, ARG_RECORDING);
+    if is_record {
+        return Command::Record(source, scenario, Option::Some(recording));
+    }
+    if is_replay {
+        return Command::Replay(source, scenario, recording);
+    }
+    Command::Usage
+}
+
+// `vesper-sim: MESSAGE` on standard error and the failed status.
+fn fail(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in ERROR_PREFIX.as_bytes());
+    line.extend(in message);
+    line.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    EXIT_FAILED
+}
+
+// `read`: the file as text, or `cannot read PATH: ERROR`.
+fn read_text(
+    in path: Slice[u8],
+    limit: u64,
+    inout data: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match read_limited(in path, limit, inout data) {
+        Option::Some(e) => {
+            error.extend(in CANNOT_READ.as_bytes());
+            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            io_message(in path, e, inout detail);
+            error.extend(in detail.as_slice());
+            return false;
+        },
+        Option::None => {},
+    }
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if utf8_error(in data.as_slice(), inout why) {
+        error.extend(in CANNOT_READ.as_bytes());
+        error.extend(in path);
+        error.extend(in ": ".as_bytes());
+        error.extend(in NOT_UTF8.as_bytes());
+        return false;
+    }
+    true
+}
+
+// `CheckedProgram::new`: the program's rejection text, or empty when it loads.
+fn load_program(in source: Slice[u8], inout error: ChunkSeq[u8]) -> bool {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    request.extend(in LOAD_REQUEST_OPEN.as_bytes());
+    json_string(inout request, in source);
+    request.extend(in LOAD_REQUEST_CLOSE.as_bytes());
+    let mut host = sim_host_new();
+    match handle_line(inout host, in request.as_slice()) {
+        SimStep::SimReply(reply) => {
+            let doc = parse(in reply.as_slice());
+            if failed(in doc) {
+                error.extend(in UNEXPECTED_LOAD_REPLY.as_bytes());
+                error.extend(in reply.as_slice());
+                return false;
+            }
+            let rejected = field(in doc, root(in doc), in REJECTED_MEMBER);
+            if rejected != NONE && kind(in doc, rejected) == ARRAY {
+                error.extend(in SOURCE_REJECTED.as_bytes());
+                for i in 0..items(in doc, rejected) {
+                    if i > 0 {
+                        error.extend(in DIAGNOSTIC_SEPARATOR.as_bytes());
+                    }
+                    let d = item(in doc, rejected, i);
+                    if kind(in doc, d) == STRING {
+                        put_str_of(inout error, in doc, d);
+                    }
+                }
+                return false;
+            }
+            if field(in doc, root(in doc), in LOADED_MEMBER) == NONE {
+                error.extend(in UNEXPECTED_LOAD_REPLY.as_bytes());
+                error.extend(in reply.as_slice());
+                return false;
+            }
+            true
+        },
+        SimStep::SimFatal(message) => {
+            error.extend(in message.as_slice());
+            false
+        },
+        SimStep::SimSilent => {
+            error.extend(in UNEXPECTED_LOAD_REPLY.as_bytes());
+            false
+        },
+        SimStep::SimDeclined => {
+            error.extend(in NOT_YET.as_bytes());
+            false
+        },
+    }
+}
+
+// `Scenario::from_json` and the world-free checks of `validate`: the 1 MiB
+// bound, then the typed decode in serde_json's words (scenario.ves).
+fn read_scenario(in text: Slice[u8], inout error: ChunkSeq[u8]) -> bool {
+    error.extend(in INVALID_SCENARIO.as_bytes());
+    if text.len() > MAX_SCENARIO_BYTES {
+        error.extend(in SCENARIO_TOO_BIG.as_bytes());
+        return false;
+    }
+    let status = check_scenario(in text, inout error);
+    if status == STATUS_VALID {
+        error.clear();
+        return true;
+    }
+    if status == STATUS_MODEL {
+        error.clear();
+        error.extend(in MODEL_NOT_YET.as_bytes());
+    }
+    false
+}
+
+// The command over the arguments after `sim`; the process status.
+pub fn sim_command(in args: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Ffi[StdFs]] {
+    match parse_arguments(in args) {
+        Command::Sim => fail(in SIM_NOT_YET.as_bytes()),
+        Command::Usage => fail(in USAGE.as_bytes()),
+        Command::Record(source, scenario, _) =>
+            session(in source.as_slice(), in scenario.as_slice()),
+        Command::Replay(source, scenario, _) =>
+            session(in source.as_slice(), in scenario.as_slice()),
+    }
+}
+
+fn session(in source_path: Slice[u8], in scenario_path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_text(in source_path, MAX_SOURCE_BYTES, inout source, inout error) {
+        return fail(in error.as_slice());
+    }
+    if !load_program(in source.as_slice(), inout error) {
+        return fail(in error.as_slice());
+    }
+    let mut scenario: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_text(
+        in scenario_path,
+        wrapping_add(MAX_SCENARIO_BYTES, 1),
+        inout scenario,
+        inout error
+    ) {
+        return fail(in error.as_slice());
+    }
+    if !read_scenario(in scenario.as_slice(), inout error) {
+        return fail(in error.as_slice());
+    }
+    fail(in NOT_YET.as_bytes())
+}

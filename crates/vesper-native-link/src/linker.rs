@@ -131,13 +131,42 @@ fn decode_hex<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u
     if !tail.is_empty() {
         return Err(serde::de::Error::custom("odd-length machine code"));
     }
-    pairs
-        .iter()
-        .map(|pair| {
-            let hex = std::str::from_utf8(pair).map_err(serde::de::Error::custom)?;
-            u8::from_str_radix(hex, 16).map_err(serde::de::Error::custom)
-        })
-        .collect()
+    let mut code = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        match (hex_digit(high), hex_digit(low)) {
+            (Some(high), Some(low)) => code.push(high << NIBBLE_BITS | low),
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "invalid hex digit in machine code",
+                ));
+            }
+        }
+    }
+    Ok(code)
+}
+
+/// Bits in one hex digit.
+const NIBBLE_BITS: u32 = 4;
+/// The distinct values of a byte: the size of the digit table.
+const BYTE_VALUES: usize = u8::MAX as usize + 1;
+const LOWER_HEX_DIGITS: &[u8] = b"0123456789abcdef";
+const UPPER_HEX_DIGITS: &[u8] = b"0123456789ABCDEF";
+/// What the digit table holds for a byte that is no hex digit.
+const NOT_A_DIGIT: u8 = u8::MAX;
+
+/// The value of an ASCII hex digit, from a table the compiler builds once.
+fn hex_digit(digit: u8) -> Option<u8> {
+    const TABLE: [u8; BYTE_VALUES] = {
+        let mut table = [NOT_A_DIGIT; BYTE_VALUES];
+        let mut value = 0;
+        while value < LOWER_HEX_DIGITS.len() {
+            table[LOWER_HEX_DIGITS[value] as usize] = value as u8;
+            table[UPPER_HEX_DIGITS[value] as usize] = value as u8;
+            value += 1;
+        }
+        table
+    };
+    Some(TABLE[digit as usize]).filter(|&value| value != NOT_A_DIGIT)
 }
 
 enum Symbol {
@@ -453,7 +482,7 @@ impl Executable {
     ) -> Result<Self, String> {
         let resolve_import = |name: &str| resolve_symbol(name).map(|(address, _)| address);
         let mut names = HashSet::new();
-        let mut symbols = Vec::new();
+        let mut symbols = Vec::with_capacity(declarations.len() + data_declarations.len());
         for declaration in declarations.iter().chain(data_declarations) {
             if !names.insert(&declaration.symbol) {
                 return Err(malformed("duplicate symbol"));
@@ -465,7 +494,11 @@ impl Executable {
                 _ => Symbol::Undefined,
             });
         }
-        let mut image = Vec::new();
+        // The code and data alone; alignment padding and stubs grow it past this.
+        let mut image = Vec::with_capacity(
+            functions.iter().map(|f| f.code.len()).sum::<usize>()
+                + data.iter().map(|d| d.bytes.len()).sum::<usize>(),
+        );
         let page = region::page::size();
         let mut read_only = 0;
         let records = functions
@@ -635,6 +668,23 @@ impl Executable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decoded(text: &str) -> Result<Vec<u8>, serde::de::value::Error> {
+        decode_hex(serde::de::value::StrDeserializer::new(text))
+    }
+
+    #[test]
+    fn machine_code_hex_decodes_both_cases_and_refuses_the_rest() {
+        assert_eq!(
+            decoded("00ff7fA5b6").unwrap(),
+            [0x00, 0xff, 0x7f, 0xa5, 0xb6]
+        );
+        assert_eq!(decoded("").unwrap(), Vec::<u8>::new());
+        assert!(decoded("abc").is_err());
+        assert!(decoded("0g").is_err());
+        assert!(decoded("+1").is_err());
+        assert!(decoded("é0").is_err());
+    }
 
     fn patch(kind: Kind, code: &mut [u8], pc: usize, target: usize) -> Result<(), String> {
         Relocation {

@@ -1003,11 +1003,13 @@ fn read_link_plan(path: &Path, base: &Path) -> Result<Vec<ExeLinkInput>, String>
 /// at all (missing CLI, a trap before native-lib, unreadable status).
 pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     Backend::from_environment()?.verify_builder(r.builder)?;
-    let whole = run_exe_builder(r, None)?;
+    // One copy of the package serves the whole run and every phase after it.
+    let package = materialize_exe_package(r)?;
+    let whole = run_exe_builder_for(r, None, &package)?;
     if whole.object != EXE_OBJECT_TRAPPED {
         return Ok(whole);
     }
-    finish_exe_phases(r, whole)
+    finish_exe_phases(r, &package, whole)
 }
 
 /// Run the shipping front end through lowering and persist its native request.
@@ -1016,22 +1018,30 @@ pub fn park_executable_request(r: &ExeRequest<'_>) -> Result<ExeOutcome, String>
     run_exe_builder(r, Some(EXE_REQUEST_PHASE))
 }
 
-fn finish_exe_phases(r: &ExeRequest<'_>, outcome: ExeOutcome) -> Result<ExeOutcome, String> {
-    let result = run_exe_phases(r, outcome);
+fn finish_exe_phases(
+    r: &ExeRequest<'_>,
+    package: &Path,
+    outcome: ExeOutcome,
+) -> Result<ExeOutcome, String> {
+    let result = run_exe_phases(r, package, outcome);
     for suffix in EXE_PHASE_SUFFIXES {
         remove_exe_sidecar(r.object, suffix);
     }
     result
 }
 
-fn run_exe_phases(r: &ExeRequest<'_>, mut outcome: ExeOutcome) -> Result<ExeOutcome, String> {
+fn run_exe_phases(
+    r: &ExeRequest<'_>,
+    package: &Path,
+    mut outcome: ExeOutcome,
+) -> Result<ExeOutcome, String> {
     let mut batches = false;
     for phase in EXE_PHASES {
         if phase == EXE_OBJECT_PHASE && batches {
-            outcome = run_exe_instance_batches(r)?;
+            outcome = run_exe_instance_batches(r, package)?;
             break;
         }
-        outcome = run_exe_builder(r, Some(phase))?;
+        outcome = run_exe_builder_for(r, Some(phase), package)?;
         if outcome.object != EXE_OBJECT_PARKED {
             break;
         }
@@ -1073,20 +1083,19 @@ fn exe_sidecar(object: &Path, suffix: &str) -> PathBuf {
 // batch and appends it (@vesper/exe-builder `generics_phase`), so the host
 // only reruns it. The result is the `object-batched` phase's, or the first
 // run that did not park.
-fn run_exe_instance_batches(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
-    let package = materialize_exe_package(r)?;
+fn run_exe_instance_batches(r: &ExeRequest<'_>, package: &Path) -> Result<ExeOutcome, String> {
     // A cursor left by an earlier build would resume the middle of this one.
     remove_exe_sidecar(r.object, EXE_INSTANCE_CURSOR_SUFFIX);
     remove_exe_sidecar(r.object, EXE_INSTANCES_SUFFIX);
     loop {
-        let outcome = run_exe_builder_for(r, Some(EXE_GENERICS_PHASE), &package)?;
+        let outcome = run_exe_builder_for(r, Some(EXE_GENERICS_PHASE), package)?;
         if outcome.object != EXE_OBJECT_PARKED {
             return Ok(outcome);
         }
         match outcome.error.trim() {
             EXE_BATCHES_MORE => {}
             EXE_BATCHES_DONE => {
-                return run_exe_builder_for(r, Some(EXE_BATCHED_OBJECT_PHASE), &package);
+                return run_exe_builder_for(r, Some(EXE_BATCHED_OBJECT_PHASE), package);
             }
             other => {
                 return Err(format!(
@@ -1344,9 +1353,11 @@ pub fn build_shipped(
     // Resetting the guest heap does not return its committed pages to
     // Wasmtime. Give the shipping front end and each native phase its own
     // process so their resident memory never has to fit together.
-    let parked = park_executable_request(&request)?;
+    Backend::from_environment()?.verify_builder(request.builder)?;
+    let staged = materialize_exe_package(&request)?;
+    let parked = run_exe_builder_for(&request, Some(EXE_REQUEST_PHASE), &staged)?;
     let built = if parked.object == EXE_OBJECT_PARKED {
-        finish_exe_phases(&request, parked)?
+        finish_exe_phases(&request, &staged, parked)?
     } else {
         parked
     };

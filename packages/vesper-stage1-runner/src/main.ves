@@ -172,29 +172,21 @@ fn empty_ran() -> Ran {
     Ran { ok: false, stdout: ChunkSeq::new[u8](), stderr: ChunkSeq::new[u8]() }
 }
 
-// Run `command` to completion into `ran`.
-fn run_to_end(sink command: ProcCommand, inout ran: Ran) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+// Run `command` to completion.
+fn finish(sink command: ProcCommand) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
     handle Fail[IoError] in {
         let done = output(sink command);
         let Output { status, stdout, stderr } = done;
-        ran.ok = success(status);
-        ran.stdout = stdout;
-        ran.stderr = stderr;
-        true
+        Ran { ok: success(status), stdout, stderr }
     } with {
         return v => v,
         raise(e, _) => {
-            ran.ok = false;
-            ran.stderr.extend(in error_text(e).as_slice());
-            false
+            let mut ran = empty_ran();
+            let message = error_text(e);
+            ran.stderr.extend(in message.as_slice());
+            ran
         },
     }
-}
-
-fn finish(sink command: ProcCommand) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
-    let mut ran = empty_ran();
-    run_to_end(sink command, inout ran);
-    ran
 }
 
 fn fail_run(in what: Str, in subject: Slice[u8], in ran: Ran) -> bool eff [Ffi[StdFs]] {
@@ -297,7 +289,7 @@ struct Setup {
 // What a program's text is made of besides the frontend: its input and entry.
 struct Program {
     name: ChunkSeq[u8],
-    entry: Str,
+    entry: ChunkSeq[u8],
     input: ChunkSeq[u8],
     probe: ChunkSeq[u8],
 }
@@ -326,9 +318,10 @@ fn program_text(
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in before.as_bytes());
     r#out.extend(in setup.frontend.as_slice());
-    r#out.extend(in source_module(in program.input.as_slice()).as_slice());
+    let module = source_module(in program.input.as_slice());
+    r#out.extend(in module.as_slice());
     r#out.extend(in program.probe.as_slice());
-    r#out.extend(in program.entry.as_bytes());
+    r#out.extend(in program.entry.as_slice());
     r#out.extend(in main_text);
     r#out
 }
@@ -345,7 +338,8 @@ fn write_package(
     }
     let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
     manifest.extend(in MANIFEST_HEAD.as_bytes());
-    manifest.extend(in join(in setup.root.as_slice(), FS_PACKAGE).as_slice());
+    let fs_package = join(in setup.root.as_slice(), FS_PACKAGE);
+    manifest.extend(in fs_package.as_slice());
     manifest.extend(in MANIFEST_TAIL.as_bytes());
     let manifest_path = join(in directory, PACKAGE_MANIFEST);
     if !write_file(in manifest_path.as_slice(), in manifest.as_slice()) {
@@ -431,10 +425,8 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
     if !decimal_line(in evaluated, in name, inout line) {
         return false;
     }
-    if !write_file(
-        in named(in evidence, in name, EVALUATED_SUFFIX).as_slice(),
-        in line.as_slice()
-    ) {
+    let evaluated_path = named(in evidence, in name, EVALUATED_SUFFIX);
+    if !write_file(in evaluated_path.as_slice(), in line.as_slice()) {
         return false;
     }
     // Cranelift: the object, then the executable's result.
@@ -456,10 +448,8 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
     if !result_line(in ran, in name, inout native_line) {
         return false;
     }
-    if !write_file(
-        in named(in evidence, in name, RESULT_SUFFIX).as_slice(),
-        in native_line.as_slice()
-    ) {
+    let result_path = named(in evidence, in name, RESULT_SUFFIX);
+    if !write_file(in result_path.as_slice(), in native_line.as_slice()) {
         return false;
     }
     // The verified backend: a refusal is recorded, not fatal.
@@ -471,10 +461,8 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
         true
     );
     if !verified.ok {
-        return write_file(
-            in named(in evidence, in name, UNAVAILABLE_SUFFIX).as_slice(),
-            in verified.stderr.as_slice()
-        );
+        let unavailable_path = named(in evidence, in name, UNAVAILABLE_SUFFIX);
+        return write_file(in unavailable_path.as_slice(), in verified.stderr.as_slice());
     }
     let verified_run = run_executable(in verified_build.as_slice());
     if !verified_run.ok {
@@ -488,16 +476,12 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
     if !read_file(in verified_build.as_slice(), inout executable) {
         return false;
     }
-    if !write_file(
-        in named(in evidence, in name, VERIFIED_SUFFIX).as_slice(),
-        in executable.as_slice()
-    ) {
+    let verified_path = named(in evidence, in name, VERIFIED_SUFFIX);
+    if !write_file(in verified_path.as_slice(), in executable.as_slice()) {
         return false;
     }
-    write_file(
-        in named(in evidence, in name, VERIFIED_RESULT_SUFFIX).as_slice(),
-        in verified_line.as_slice()
-    )
+    let verified_result_path = named(in evidence, in name, VERIFIED_RESULT_SUFFIX);
+    write_file(in verified_result_path.as_slice(), in verified_line.as_slice())
 }
 
 // The names in `NAME STATUS` lines.
@@ -537,21 +521,22 @@ fn corpus_program(in setup: Setup, in name: Slice[u8]) -> bool eff [Ffi[StdProce
     owned.extend(in name);
     measure(
         in setup,
-        in Program { name: owned, entry: PARSE_ENTRY, input, probe: ChunkSeq::new[u8]() }
+        in Program { name: owned, entry: copy_of(PARSE_ENTRY), input, probe: ChunkSeq::new[u8]() }
     )
 }
 
 // The byte-class probe: the frontend with the probe's source after it.
 fn probe_program(in setup: Setup) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
     let mut probe: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !read_file(in join(in setup.root.as_slice(), PROBE_SOURCE).as_slice(), inout probe) {
+    let probe_path = join(in setup.root.as_slice(), PROBE_SOURCE);
+    if !read_file(in probe_path.as_slice(), inout probe) {
         return false;
     }
     measure(
         in setup,
         in Program {
             name: copy_of(PROBE_NAME),
-            entry: PROBE_ENTRY,
+            entry: copy_of(PROBE_ENTRY),
             input: ChunkSeq::new[u8](),
             probe,
         }
@@ -560,7 +545,8 @@ fn probe_program(in setup: Setup) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
 
 fn measure_all(in setup: Setup) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
     let mut listing: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !read_file(in join(in setup.root.as_slice(), CORPUS_LIST).as_slice(), inout listing) {
+    let list_path = join(in setup.root.as_slice(), CORPUS_LIST);
+    if !read_file(in list_path.as_slice(), inout listing) {
         return false;
     }
     let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -651,19 +637,19 @@ fn push_node(inout level: Level, in name: Slice[u8], start: u64) {
     level.starts.push(start);
 }
 
-fn node_name(in level: Level, i: u64) -> Slice[u8] {
+fn push_node_name(inout buf: ChunkSeq[u8], in level: Level, i: u64) {
     let from = if i == 0 {
         0
     } else {
         level.ends.try_get(i -% 1).unwrap_or(0)
     };
     let to = level.ends.try_get(i).unwrap_or(from);
-    level.names[from..to]
+    buf.extend(in level.names[from..to]);
 }
 
 // `{name}(i)` of node `i`.
 fn push_call(inout buf: ChunkSeq[u8], in level: Level, i: u64) {
-    buf.extend(in node_name(in level, i));
+    push_node_name(inout buf, in level, i);
     buf.extend(in "(i)".as_bytes());
 }
 

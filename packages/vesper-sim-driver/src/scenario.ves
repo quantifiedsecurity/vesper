@@ -1,0 +1,272 @@
+// `Scenario::from_json` and the world-free part of `scenario::validate` of
+// crates/vesper-sim-session/src/scenario.rs: the typed decode of a scenario
+// with serde_json's error texts and positions (the `deny_unknown_fields`
+// structs of the Rust file as an @vesper/serde-typed schema), the format,
+// the header and the counts.
+//
+// The `model` section of versions 2 and 3 is read as any JSON value for now:
+// its typed decode (processes, logs, networks, Warp) is a later slice of
+// #8268, and a scenario that has one is declined by the caller.
+use @vesper/serde-typed::{
+    FLAG_DEFAULT, FLAG_OPTION, Schema, TY_ANY, TY_BOOL, TY_I32, TY_STRING, TY_U32, TY_U64, TY_USIZE,
+    parse_typed, schema_enum, schema_field, schema_new, schema_struct, schema_variant,
+    schema_variant_struct, tape_end, ty_enum, ty_seq, ty_struct, ty_vec, word
+};
+use @vesper/tool-kit::{push_decimal};
+use @vesper-std/toml::debug::{put_debug_str};
+
+pub const SCENARIO_FORMAT: Str = "vesper-sim-scenario";
+// Scenario versions: no model, a model, a model with Warp.
+const SCENARIO_VERSION: u64 = 1;
+const MODEL_SCENARIO_VERSION: u64 = 2;
+const WARP_SCENARIO_VERSION: u64 = 3;
+// The hard bounds of src/scenario.rs.
+const MAX_TASKS: u64 = 64;
+const MAX_BINDINGS: u64 = 256;
+const MAX_SCRIPT_ENTRIES: u64 = 4096;
+const MAX_FUEL: u64 = 1000000000;
+const MAX_OPERATIONS: u64 = 1000000;
+const MAX_DISPATCHES: u64 = 1000000;
+
+// What `check_scenario` found.
+pub const STATUS_VALID: u64 = 0;
+pub const STATUS_INVALID: u64 = 1;
+// A `model` section: the caller declines it until it is typed.
+pub const STATUS_MODEL: u64 = 2;
+
+// The words of a decoded `Scenario` before its `bindings`: `format` (a pool
+// range), `version`, `seed`, the three limits, `fuel` and `optimize`.
+const WORD_VERSION: u64 = 2;
+const WORD_OPERATIONS: u64 = 4;
+const WORD_DISPATCHES: u64 = 6;
+const WORD_FUEL: u64 = 7;
+const WORD_BINDINGS: u64 = 9;
+// The words of a `TaskSpec` before its `script`: `name`, `entry` (pool
+// ranges), then `arguments`.
+const TASK_ARGUMENTS: u64 = 4;
+
+// The first struct of `Action` and `Outcome` variants named by their Rust
+// path, as serde words them (`struct variant Action::Sleep`).
+const SLEEP_FIELDS: Str = "variant Action::Sleep";
+const OUTCOME_SUCCESS: Str = "variant Outcome::Success";
+const OUTCOME_ERROR: Str = "variant Outcome::Error";
+
+struct Table {
+    schema: Schema,
+    root: u64,
+    binding: u64,
+    task: u64
+}
+
+// The `Action` variants that name one log, one network or one NIC, with the
+// field they carry and the struct name serde shows.
+fn log_variant(inout s: Schema, in name: Str, in rust: Str, in field: Str) {
+    let id = schema_struct(inout s, in rust);
+    schema_field(inout s, in field, TY_STRING, 0);
+    schema_variant_struct(inout s, in name, id);
+}
+
+fn scenario_table() -> Table {
+    let mut s = schema_new();
+    let write = schema_struct(inout s, in "ArgumentWrite");
+    schema_field(inout s, in "argument", TY_USIZE, 0);
+    schema_field(inout s, in "value", TY_ANY, 0);
+    let cancel = schema_struct(inout s, in "CancelSpec");
+    schema_field(inout s, in "after_submissions", TY_U64, 0);
+    let limits = schema_struct(inout s, in "Limits");
+    schema_field(inout s, in "max_operations_per_task", TY_U64, 0);
+    schema_field(inout s, in "max_virtual_ns", TY_U64, 0);
+    schema_field(inout s, in "max_dispatches", TY_U64, 0);
+    let runtime = schema_struct(inout s, in "RuntimeOptions");
+    schema_field(inout s, in "fuel", TY_U64, 0);
+    schema_field(inout s, in "optimize", TY_BOOL, 0);
+    let success = schema_struct(inout s, in OUTCOME_SUCCESS);
+    schema_field(inout s, in "bytes", TY_U64, 0);
+    let failure = schema_struct(inout s, in OUTCOME_ERROR);
+    schema_field(inout s, in "code", TY_I32, 0);
+    let outcome = schema_enum(inout s);
+    schema_variant_struct(inout s, in "success", success);
+    schema_variant_struct(inout s, in "error", failure);
+    schema_variant(inout s, in "cancelled");
+    let sleep = schema_struct(inout s, in SLEEP_FIELDS);
+    schema_field(inout s, in "duration_argument", TY_USIZE, 0);
+    let action = schema_enum(inout s);
+    schema_variant(inout s, in "clock");
+    schema_variant(inout s, in "yield");
+    schema_variant_struct(inout s, in "sleep", sleep);
+    schema_variant(inout s, in "cancel_requested");
+    schema_variant(inout s, in "script");
+    schema_variant(inout s, in "external");
+    log_variant(inout s, in "wal_recover", in "variant Action::WalRecover", in "log");
+    log_variant(inout s, in "wal_append", in "variant Action::WalAppend", in "log");
+    log_variant(inout s, in "wal_flush", in "variant Action::WalFlush", in "log");
+    log_variant(inout s, in "wal_read", in "variant Action::WalRead", in "log");
+    log_variant(inout s, in "net_send", in "variant Action::NetSend", in "network");
+    log_variant(inout s, in "net_recv", in "variant Action::NetRecv", in "network");
+    log_variant(inout s, in "xdp_harvest", in "variant Action::XdpHarvest", in "nic");
+    log_variant(inout s, in "xdp_view", in "variant Action::XdpView", in "nic");
+    log_variant(inout s, in "xdp_recycle", in "variant Action::XdpRecycle", in "nic");
+    log_variant(inout s, in "xdp_turn_around", in "variant Action::XdpTurnAround", in "nic");
+    log_variant(inout s, in "xdp_submit", in "variant Action::XdpSubmit", in "nic");
+    log_variant(inout s, in "xdp_park", in "variant Action::XdpPark", in "nic");
+    log_variant(
+        inout s,
+        in "xdp_split_short_header",
+        in "variant Action::XdpSplitShortHeader",
+        in "nic"
+    );
+    log_variant(inout s, in "xdp_wait_rx", in "variant Action::XdpWaitRx", in "nic");
+    log_variant(inout s, in "xdp_on_ack", in "variant Action::XdpOnAck", in "nic");
+    let entry = schema_struct(inout s, in "ScriptEntry");
+    schema_field(inout s, in "effect", TY_STRING, 0);
+    schema_field(inout s, in "operation", TY_STRING, 0);
+    schema_field(inout s, in "arguments", ty_seq(TY_ANY), 0);
+    schema_field(inout s, in "delay_ns", TY_U64, 0);
+    schema_field(inout s, in "outcome", ty_enum(outcome), 0);
+    schema_field(inout s, in "response", TY_ANY, 0);
+    schema_field(inout s, in "writes", ty_vec(write), FLAG_DEFAULT);
+    let task = schema_struct(inout s, in "TaskSpec");
+    schema_field(inout s, in "name", TY_STRING, 0);
+    schema_field(inout s, in "entry", TY_STRING, 0);
+    schema_field(inout s, in "arguments", ty_seq(TY_ANY), 0);
+    schema_field(inout s, in "script", ty_vec(entry), FLAG_DEFAULT);
+    schema_field(inout s, in "cancel", ty_struct(cancel), FLAG_OPTION | FLAG_DEFAULT);
+    schema_field(inout s, in "process", TY_STRING, FLAG_OPTION | FLAG_DEFAULT);
+    let binding = schema_struct(inout s, in "Binding");
+    schema_field(inout s, in "effect", TY_STRING, 0);
+    schema_field(inout s, in "operation", TY_STRING, 0);
+    schema_field(inout s, in "params", ty_seq(TY_STRING), 0);
+    schema_field(inout s, in "result", TY_STRING, 0);
+    schema_field(inout s, in "action", ty_enum(action), 0);
+    let root = schema_struct(inout s, in "Scenario");
+    schema_field(inout s, in "format", TY_STRING, 0);
+    schema_field(inout s, in "version", TY_U32, 0);
+    schema_field(inout s, in "seed", TY_U64, 0);
+    schema_field(inout s, in "limits", ty_struct(limits), 0);
+    schema_field(inout s, in "runtime", ty_struct(runtime), 0);
+    schema_field(inout s, in "bindings", ty_vec(binding), 0);
+    schema_field(inout s, in "tasks", ty_vec(task), 0);
+    schema_field(inout s, in "model", TY_ANY, FLAG_OPTION | FLAG_DEFAULT);
+    Table { schema: s, root, binding, task }
+}
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+fn range_message(inout message: ChunkSeq[u8], in what: Str, in tail: Str, max: u64) {
+    put_text(inout message, in what);
+    put_text(inout message, in tail);
+    push_decimal(inout message, max);
+}
+
+// `Scenario::from_json`, then the format, `validate_header_and_limits` and
+// the entry count of `validate`: the status, and in `message` the error
+// text without its `invalid scenario: ` prefix.
+pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
+    let table = scenario_table();
+    let parsed = parse_typed(in text, in table.schema, table.root);
+    if !parsed.ok {
+        message.extend(in parsed.error.as_slice());
+        return STATUS_INVALID;
+    }
+    let words = parsed.words;
+    // `scenario.format`: the pool range of its two words.
+    let format_from = word(in words, 0);
+    let format_to = word(in words, 1);
+    if !same_text(in parsed.pool.as_slice(), format_from, format_to, in SCENARIO_FORMAT) {
+        put_text(inout message, in "unknown format ");
+        put_debug_str(inout message, in parsed.pool.as_slice(), format_from, format_to);
+        return STATUS_INVALID;
+    }
+    let version = word(in words, WORD_VERSION);
+    let fuel = word(in words, WORD_FUEL);
+    let operations = word(in words, WORD_OPERATIONS);
+    let dispatches = word(in words, WORD_DISPATCHES);
+    let tasks_at = tape_end(in words, in table.schema, ty_vec(table.binding), 0, WORD_BINDINGS);
+    let binding_count = word(in words, WORD_BINDINGS);
+    let task_count = word(in words, tasks_at);
+    let model_at = tape_end(in words, in table.schema, ty_vec(table.task), 0, tasks_at);
+    let has_model = word(in words, model_at) != 0;
+    if version == SCENARIO_VERSION && has_model {
+        put_text(inout message, in "scenario version 1 has no model section; use version 2");
+        return STATUS_INVALID;
+    }
+    if version == MODEL_SCENARIO_VERSION {
+        if !has_model {
+            put_text(inout message, in "scenario version 2 requires a model section");
+            return STATUS_INVALID;
+        }
+        return STATUS_MODEL;
+    }
+    if version == WARP_SCENARIO_VERSION {
+        if !has_model {
+            put_text(inout message, in "scenario version 3 requires a model with a warp section");
+            return STATUS_INVALID;
+        }
+        return STATUS_MODEL;
+    }
+    if version != SCENARIO_VERSION {
+        put_text(inout message, in "unsupported scenario version ");
+        push_decimal(inout message, version);
+        return STATUS_INVALID;
+    }
+    if fuel == 0 || fuel > MAX_FUEL {
+        range_message(inout message, in "runtime fuel", in " must be in 1..=", MAX_FUEL);
+        return STATUS_INVALID;
+    }
+    if operations == 0 || operations > MAX_OPERATIONS {
+        range_message(
+            inout message,
+            in "max_operations_per_task",
+            in " must be in 1..=",
+            MAX_OPERATIONS
+        );
+        return STATUS_INVALID;
+    }
+    if dispatches == 0 || dispatches > MAX_DISPATCHES {
+        range_message(inout message, in "max_dispatches", in " must be in 1..=", MAX_DISPATCHES);
+        return STATUS_INVALID;
+    }
+    if task_count == 0 || task_count > MAX_TASKS {
+        put_text(inout message, in "a scenario needs 1..=");
+        push_decimal(inout message, MAX_TASKS);
+        put_text(inout message, in " tasks");
+        return STATUS_INVALID;
+    }
+    if binding_count > MAX_BINDINGS {
+        put_text(inout message, in "at most ");
+        push_decimal(inout message, MAX_BINDINGS);
+        put_text(inout message, in " bindings are allowed");
+        return STATUS_INVALID;
+    }
+    // The script entries of every task.
+    let mut entries: u64 = 0;
+    let mut at = tasks_at +% 1;
+    for t in 0..task_count {
+        let script = tape_end(in words, in table.schema, ty_seq(TY_ANY), 0, at +% TASK_ARGUMENTS);
+        entries = entries +% word(in words, script);
+        at = tape_end(in words, in table.schema, ty_struct(table.task), 0, at);
+    }
+    if entries > MAX_SCRIPT_ENTRIES {
+        put_text(inout message, in "at most ");
+        push_decimal(inout message, MAX_SCRIPT_ENTRIES);
+        put_text(inout message, in " script entries are allowed");
+        return STATUS_INVALID;
+    }
+    STATUS_VALID
+}
+
+// Whether pool[from..to] is the text `expected`.
+fn same_text(in pool: Slice[u8], from: u64, to: u64, in expected: Str) -> bool {
+    let want = expected.as_bytes();
+    if (to -% from) != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if pool.try_get(from +% i).unwrap_or(0) != want.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}

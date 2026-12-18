@@ -211,7 +211,9 @@ struct J {
     // Decoded strings.
     st: ChunkSeq[u8],
     // The tape.
-    words: ChunkSeq[u64]
+    words: ChunkSeq[u64],
+    // The containers entered (serde_json's `128 - remaining_depth`).
+    depth: u64
 }
 
 fn put(inout m: ChunkSeq[u8], in s: Str) {
@@ -1157,6 +1159,11 @@ pub const TY_BOOL: u64 = 4;
 pub const TY_NAME: u64 = 5;
 // A `u16`.
 pub const TY_U16: u64 = 6;
+// An `i32`.
+pub const TY_I32: u64 = 7;
+// A `serde_json::Value`: any JSON value. The tape keeps the byte range of
+// the input it read (start, end).
+pub const TY_ANY: u64 = 8;
 const TY_STRUCT: u64 = 16;
 // A unit-variant enum from `TY_ENUM` (`ty_enum`).
 const TY_ENUM: u64 = 262144;
@@ -1172,6 +1179,12 @@ pub const FLAG_DEFAULT: u64 = 2;
 
 // The expected-type texts of the numbers.
 const EXPECT_U16: Str = "u16";
+const EXPECT_I32: Str = "i32";
+const EXPECT_UNIT: Str = "unit";
+const I32_MAGNITUDE_MAX: u64 = 2147483648;
+// serde_json's recursion limit (`remaining_depth`).
+const MAX_DEPTH: u64 = 128;
+const E_RECURSION: Str = "recursion limit exceeded";
 const EXPECT_U32: Str = "u32";
 const EXPECT_VARIANT: Str = "string or map";
 const U16_MAX: u64 = 65535;
@@ -1189,7 +1202,10 @@ const FIELD_WORDS: u64 = 4;
 const ENUM_WORDS: u64 = 2;
 const ENUM_FIRST_VARIANT: u64 = 0;
 const ENUM_VARIANT_COUNT: u64 = 1;
-const VARIANT_WORDS: u64 = 2;
+const VARIANT_WORDS: u64 = 3;
+// A variant's third word: the struct its fields are, or `MISSING` for a
+// unit variant.
+const VARIANT_PAYLOAD: u64 = 2;
 const ENTRY_NAME_START: u64 = 0;
 const ENTRY_NAME_END: u64 = 1;
 const STRUCT_FIRST_FIELD: u64 = 2;
@@ -1287,9 +1303,18 @@ pub fn schema_variant(inout s.{enums, text, variants}: Schema, in name: Str) {
     let (a, b) = add_text(inout s, in name);
     s.variants.push(a);
     s.variants.push(b);
+    s.variants.push(MISSING);
     let at = (k *% ENUM_WORDS) +% ENUM_VARIANT_COUNT;
     let n = qw(in s.enums, at);
     s.enums.try_set(at, n +% 1);
+}
+
+// The next variant of the enum last begun, a struct variant `{"name":{..}}`
+// whose fields are struct `payload` (named `variant <Enum>::<Variant>`).
+pub fn schema_variant_struct(inout s.{enums, text, variants}: Schema, in name: Str, payload: u64) {
+    schema_variant(inout s, in name);
+    let last = s.variants.len() -% 1;
+    s.variants.try_set(last, payload);
 }
 
 fn st_word(in s: Schema, k: u64, i: u64) -> u64 {
@@ -1423,6 +1448,8 @@ fn num_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
         EXPECT_U16
     } else if ty == TY_USIZE {
         EXPECT_USIZE
+    } else if ty == TY_I32 {
+        EXPECT_I32
     } else {
         EXPECT_U64
     };
@@ -1441,7 +1468,13 @@ fn num_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
     if !n.ok {
         return false;
     }
-    if n.kind == Num::U64 && (ty != TY_U32 || n.v <= U32_MAX) && (ty != TY_U16 || n.v <= U16_MAX) {
+    let fits = if ty == TY_I32 {
+        (n.kind == Num::U64 && n.v < I32_MAGNITUDE_MAX)
+            || (n.kind == Num::I64 && (0 -% n.v) <= I32_MAGNITUDE_MAX)
+    } else {
+        n.kind == Num::U64 && (ty != TY_U32 || n.v <= U32_MAX) && (ty != TY_U16 || n.v <= U16_MAX)
+    };
+    if fits {
         j.words.push(n.v);
         return true;
     }
@@ -1505,6 +1538,9 @@ fn value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool
     }
     if ty == TY_BOOL {
         return bool_value(inout j, in t);
+    }
+    if ty == TY_ANY {
+        return any_value(inout j, in t);
     }
     num_value(inout j, in t, ty)
 }
@@ -1644,7 +1680,7 @@ fn end_seq(inout j.{col_sub, failed, has_pos, i, msg, pos}: J, in t: Slice[u8]) 
 
 // `deserialize_seq` up to the `[`: false when it is not one.
 fn open(
-    inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J,
+    inout j.{col_sub, depth, failed, has_pos, i, msg, pos, st}: J,
     in t: Slice[u8],
     bracket: u64,
     in expected: Str
@@ -1655,6 +1691,9 @@ fn open(
     }
     if c != bracket {
         return invalid_peek(inout j, in t, expected, NO_NAME.as_bytes());
+    }
+    if !enter(inout j, in t) {
+        return false;
     }
     eat(inout j);
     true
@@ -1708,21 +1747,21 @@ fn unknown_variant(
     fix(inout j);
 }
 
-// A unit-variant enum written as its name: the variant's index. (serde_json
-// also accepts `{"name":null}`; that form is not read.)
-fn enum_value(inout j: J, in t: Slice[u8], in s: Schema, e: u64) -> bool {
-    let c = ws(inout j, in t);
-    if c == EOF {
-        return perr(inout j, in t, E_EOF_VALUE);
+// `check_recursion!`: entering a container (at its peeked bracket).
+fn enter(inout j.{col_sub, failed, has_pos, i, msg, pos, depth}: J, in t: Slice[u8]) -> bool {
+    if j.depth +% 1 >= MAX_DEPTH {
+        return perr(inout j, in t, E_RECURSION);
     }
-    if c != Ch::Quote {
-        return perr(inout j, in t, E_EXPECTED_VALUE);
-    }
-    eat(inout j);
-    let (ok, a, b) = parse_str(inout j, in t);
-    if !ok {
-        return false;
-    }
+    j.depth = j.depth +% 1;
+    true
+}
+
+fn leave(inout j.{depth}: J) {
+    j.depth = j.depth -% 1;
+}
+
+// The variant of enum `e` named j.st[a..b]: its index, or the variant count.
+fn variant_index(in j: J, in s: Schema, a: u64, b: u64, e: u64) -> u64 {
     let base = e *% ENUM_WORDS;
     let first = qw(in s.enums, base +% ENUM_FIRST_VARIANT);
     let n = qw(in s.enums, base +% ENUM_VARIANT_COUNT);
@@ -1745,12 +1784,204 @@ fn enum_value(inout j: J, in t: Slice[u8], in s: Schema, e: u64) -> bool {
             }
         }
         if same {
-            j.words.push(i);
-            return true;
+            return i;
         }
     }
-    unknown_variant(inout j, in s, a, b, first, n);
-    false
+    n
+}
+
+fn variant_payload(in s: Schema, e: u64, i: u64) -> u64 {
+    let first = qw(in s.enums, (e *% ENUM_WORDS) +% ENUM_FIRST_VARIANT);
+    qw(in s.variants, ((first +% i) *% VARIANT_WORDS) +% VARIANT_PAYLOAD)
+}
+
+// An externally tagged enum (serde's default): a unit variant is its name
+// or `{"name":null}`, a struct variant is `{"name":{..}}`. The tape gets
+// the variant's index and then a struct variant's fields.
+fn enum_value(inout j: J, in t: Slice[u8], in s: Schema, e: u64) -> bool {
+    let c = ws(inout j, in t);
+    if c == EOF {
+        return perr(inout j, in t, E_EOF_VALUE);
+    }
+    let base = e *% ENUM_WORDS;
+    let first = qw(in s.enums, base +% ENUM_FIRST_VARIANT);
+    let n = qw(in s.enums, base +% ENUM_VARIANT_COUNT);
+    if c == Ch::Quote {
+        // `UnitVariantAccess`.
+        eat(inout j);
+        let (ok, a, b) = parse_str(inout j, in t);
+        if !ok {
+            return false;
+        }
+        let i = variant_index(in j, in s, a, b, e);
+        if i == n {
+            unknown_variant(inout j, in s, a, b, first, n);
+            return false;
+        }
+        if variant_payload(in s, e, i) != MISSING {
+            j.msg.clear();
+            put(inout j.msg, "invalid type: unit variant, expected struct variant");
+            return custom(inout j);
+        }
+        j.words.push(i);
+        return true;
+    }
+    if c != Ch::LBrace {
+        return perr(inout j, in t, E_EXPECTED_VALUE);
+    }
+    if !enter(inout j, in t) {
+        return false;
+    }
+    eat(inout j);
+    // `VariantAccess::variant_seed`.
+    let k = ws(inout j, in t);
+    if k == EOF {
+        return perr(inout j, in t, E_EOF_OBJECT);
+    }
+    if k == Ch::RBrace {
+        return perr(inout j, in t, E_EXPECTED_VALUE);
+    }
+    if k != Ch::Quote {
+        return perr(inout j, in t, E_KEY_STRING);
+    }
+    eat(inout j);
+    let (ok, a, b) = parse_str(inout j, in t);
+    if !ok {
+        return false;
+    }
+    let i = variant_index(in j, in s, a, b, e);
+    if i == n {
+        unknown_variant(inout j, in s, a, b, first, n);
+        return false;
+    }
+    if !colon(inout j, in t) {
+        return false;
+    }
+    j.words.push(i);
+    let payload = variant_payload(in s, e, i);
+    if payload == MISSING {
+        // `deserialize_unit`.
+        let u = ws(inout j, in t);
+        if u == EOF {
+            return perr(inout j, in t, E_EOF_VALUE);
+        }
+        if u != Ch::LowerN {
+            return invalid_peek(inout j, in t, EXPECT_UNIT, NO_NAME.as_bytes());
+        }
+        eat(inout j);
+        if !ident(inout j, in t, "ull") {
+            return false;
+        }
+    } else if !struct_value(inout j, in t, in s, payload) {
+        return false;
+    }
+    let close = ws(inout j, in t);
+    if close == Ch::RBrace {
+        eat(inout j);
+        leave(inout j);
+        return true;
+    }
+    if close == EOF {
+        return err(inout j, E_EOF_OBJECT);
+    }
+    err(inout j, E_EXPECTED_VALUE)
+}
+
+// `Value::deserialize` (`deserialize_any`): any JSON value; the tape gets
+// the byte range it covers.
+fn any_value(inout j: J, in t: Slice[u8]) -> bool {
+    let _ = ws(inout j, in t);
+    let start = j.i;
+    if !any_read(inout j, in t) {
+        return false;
+    }
+    j.words.push(start);
+    j.words.push(j.i);
+    true
+}
+
+fn any_read(inout j: J, in t: Slice[u8]) -> bool {
+    let c = ws(inout j, in t);
+    if c == EOF {
+        return perr(inout j, in t, E_EOF_VALUE);
+    }
+    if c == Ch::LowerN {
+        eat(inout j);
+        return ident(inout j, in t, "ull");
+    }
+    if c == Ch::LowerT {
+        eat(inout j);
+        return ident(inout j, in t, "rue");
+    }
+    if c == Ch::LowerF {
+        eat(inout j);
+        return ident(inout j, in t, "alse");
+    }
+    if c == Ch::Minus {
+        eat(inout j);
+        return parse_integer(inout j, in t, false).ok;
+    }
+    if is_digit(c) {
+        return parse_integer(inout j, in t, true).ok;
+    }
+    if c == Ch::Quote {
+        eat(inout j);
+        let (ok, a, b) = parse_str(inout j, in t);
+        return ok;
+    }
+    if c == Ch::LBracket {
+        if !enter(inout j, in t) {
+            return false;
+        }
+        eat(inout j);
+        let mut first = true;
+        loop {
+            let r = next_element(inout j, in t, inout first);
+            if r == Next::Failed {
+                return seq_failed(inout j, in t);
+            }
+            if r == Next::Done {
+                break;
+            }
+            if !any_read(inout j, in t) {
+                return seq_failed(inout j, in t);
+            }
+        }
+        eat(inout j);
+        leave(inout j);
+        return true;
+    }
+    if c == Ch::LBrace {
+        if !enter(inout j, in t) {
+            return false;
+        }
+        eat(inout j);
+        let mut first = true;
+        loop {
+            let r = next_key(inout j, in t, inout first);
+            if r == Next::Failed {
+                return map_failed(inout j, in t);
+            }
+            if r == Next::Done {
+                break;
+            }
+            eat(inout j);
+            let (ok, a, b) = parse_str(inout j, in t);
+            if !ok {
+                return map_failed(inout j, in t);
+            }
+            if !colon(inout j, in t) {
+                return map_failed(inout j, in t);
+            }
+            if !any_read(inout j, in t) {
+                return map_failed(inout j, in t);
+            }
+        }
+        eat(inout j);
+        leave(inout j);
+        return true;
+    }
+    perr(inout j, in t, E_EXPECTED_VALUE)
 }
 
 // A `Vec` of the scalar `ty`: the count, then each element's words.
@@ -1776,6 +2007,7 @@ fn scalar_seq_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64) -> bool 
         n = n +% 1;
     }
     eat(inout j);
+    leave(inout j);
     j.words.try_set(slot, n);
     true
 }
@@ -1803,6 +2035,7 @@ fn struct_seq_value(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
         n = n +% 1;
     }
     eat(inout j);
+    leave(inout j);
     j.words.try_set(slot, n);
     true
 }
@@ -1812,13 +2045,20 @@ fn struct_value(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
     if c == EOF {
         return perr(inout j, in t, E_EOF_VALUE);
     }
-    if c == Ch::LBracket {
+    if c == Ch::LBracket || c == Ch::LBrace {
+        if !enter(inout j, in t) {
+            return false;
+        }
         eat(inout j);
-        return struct_from_seq(inout j, in t, in s, k);
-    }
-    if c == Ch::LBrace {
-        eat(inout j);
-        return struct_from_map(inout j, in t, in s, k);
+        let ok = if c == Ch::LBracket {
+            struct_from_seq(inout j, in t, in s, k)
+        } else {
+            struct_from_map(inout j, in t, in s, k)
+        };
+        if ok {
+            leave(inout j);
+        }
+        return ok;
     }
     let na = kname_start(in s, k);
     let nb = kname_end(in s, k);
@@ -2063,7 +2303,8 @@ pub fn parse_typed(in t: Slice[u8], in s: Schema, root: u64) -> Parsed {
         col_sub: 0,
         msg: ChunkSeq::new[u8](),
         st: ChunkSeq::new[u8](),
-        words: ChunkSeq::new[u64]()
+        words: ChunkSeq::new[u64](),
+        depth: 0
     };
     if struct_value(inout j, in t, in s, root) {
         // `Deserializer::end`.
@@ -2080,4 +2321,55 @@ pub fn parse_typed(in t: Slice[u8], in s: Schema, root: u64) -> Parsed {
 // A word of a tape, 0 past its end.
 pub fn word(in words: ChunkSeq[u64], i: u64) -> u64 {
     qw(in words, i)
+}
+
+// The index just past the value of type `ty` (with `flags`) whose words start
+// at `at` of a tape `parse_typed` left: what a caller steps over to reach the
+// fields after a variable-size one.
+pub fn tape_end(in words: ChunkSeq[u64], in s: Schema, ty: u64, flags: u64, at: u64) -> u64 {
+    let mut p = at;
+    if (flags & FLAG_OPTION) != 0 {
+        let some = qw(in words, p);
+        p = p +% 1;
+        if some == 0 {
+            return p;
+        }
+    }
+    if ty >= TY_SEQ {
+        let n = qw(in words, p);
+        p = p +% 1;
+        for i in 0..n {
+            p = tape_end(in words, in s, ty -% TY_SEQ, 0, p);
+        }
+        return p;
+    }
+    if ty >= TY_VEC {
+        let n = qw(in words, p);
+        p = p +% 1;
+        for i in 0..n {
+            p = tape_end(in words, in s, ty_struct(ty -% TY_VEC), 0, p);
+        }
+        return p;
+    }
+    if ty >= TY_ENUM {
+        let e = ty -% TY_ENUM;
+        let variant = qw(in words, p);
+        p = p +% 1;
+        let payload = variant_payload(in s, e, variant);
+        if payload != MISSING {
+            p = tape_end(in words, in s, ty_struct(payload), 0, p);
+        }
+        return p;
+    }
+    if ty >= TY_STRUCT {
+        let k = ty -% TY_STRUCT;
+        for i in 0..kcount(in s, k) {
+            p = tape_end(in words, in s, ktype(in s, k, i), kflags(in s, k, i), p);
+        }
+        return p;
+    }
+    if ty == TY_STRING || ty == TY_NAME || ty == TY_ANY {
+        return p +% 2;
+    }
+    p +% 1
 }

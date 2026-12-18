@@ -719,6 +719,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
     ),
     (
+        "vesper-sim-driver",
+        "`vesper sim record|replay` of the Rust-free `vesper` (#8268): the command front of crates/vesper-sim-session's session driver (arguments, files, the checked program through @vesper/sim-host, the scenario's bound and JSON syntax), built under Stage 2 inside @vesper/cli and compared with the Rust `vesper-sim` on its errors by the cli test cases",
+    ),
+    (
         "vesper-sim-host",
         "`vesper sim-host` of the Rust-free `vesper` (#6622): the JSON line protocol of src/sim_host.rs (`load` as the Rust host answers it, the requests that need no machine), built under Stage 2 inside @vesper/cli and compared with src/sim_host.rs's `serve` by tests/self_host_sim_host.rs; its machine requests wait for the evaluator's suspension at external operations (#2053)",
     ),
