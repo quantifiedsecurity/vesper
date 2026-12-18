@@ -65,6 +65,15 @@ _SERIAL_ENV = "VESPER_STAGE2_SERIAL"
 _SERIAL_VERSION = "vesper-stage2-serial 0.1.0"
 _PROFILE_ENV = "VESPER_STAGE2_MEMORY_PROFILE"
 _PROFILE_ON = "1"
+# One build runs the builder ten to twenty times, and Wasmtime compiles the
+# whole module on each run of the raw .wasm. Compile it once and run the
+# phases from the result, as crates/vesper-port-harness does (#8329). This
+# value of the variable keeps the raw module.
+_PRECOMPILE_ENV = "VESPER_STAGE2_EXE_PRECOMPILE"
+_PRECOMPILE_OFF = "0"
+_PRECOMPILED_NAME = "vesper-exe-builder.cwasm"
+# Wasmtime loads a module it did not compile in the same run only with these.
+_PRECOMPILED_FLAGS = ["-C", "cache=n", "--allow-precompiled"]
 
 _LINKER = "cc"
 _PREBUILT_OBJECT = ".o"
@@ -219,6 +228,17 @@ def build_object(ctx: TaskContext, runtime: str, builder: str, root: str, packag
         ctx.std.fs.remove_dir_all(scratch)
     ctx.std.fs.create_dir_all(scratch)
     ctx.defer(lambda: ctx.std.fs.remove_dir_all(scratch))
+    if serial == None and ctx.std.env.var(_PRECOMPILE_ENV) != _PRECOMPILE_OFF:
+        # The options are the ones the phases run with: Wasmtime refuses a
+        # module compiled with another memory reservation. A failed compile
+        # keeps the raw module, which runs the same, only slower.
+        precompiled = scratch + "/" + _PRECOMPILED_NAME
+        compiled = command(ctx, runtime, ["compile", "-C", "cache=n"] + options + ["-o", precompiled, builder], root).status()
+        if compiled.success:
+            builder = precompiled
+            options = options + _PRECOMPILED_FLAGS
+        else:
+            ctx.std.io.stderr.write("the exe builder was not precompiled, running it as is\n")
     job = {
         "runtime": runtime,
         "options": options,

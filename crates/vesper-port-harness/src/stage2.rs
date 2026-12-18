@@ -864,6 +864,11 @@ impl ExeHost {
             Self::Wasmtime => {
                 let mut command =
                     builder_with_reservation(wasmtime, backend, EXE_RESERVATION_BYTES)?;
+                if is_precompiled(builder) {
+                    command
+                        .args(WASMTIME_NO_CACHE)
+                        .arg(WASMTIME_ALLOW_PRECOMPILED);
+                }
                 for (key, value) in env {
                     command.arg("--env").arg(format!("{key}={value}"));
                 }
@@ -914,6 +919,70 @@ pub struct ExeRequest<'a> {
     pub object: &'a Path,
     /// Scratch space for the status file and the package's copy.
     pub scratch: &'a Path,
+}
+
+/// Set to [`EXE_PRECOMPILE_OFF`], this runs every exe builder phase from the
+/// raw module, which Wasmtime then JIT-compiles on each run. Otherwise a
+/// build compiles the module once ([`precompile_exe_builder`]).
+pub const EXE_PRECOMPILE_ENV: &str = "VESPER_STAGE2_EXE_PRECOMPILE";
+/// The value of [`EXE_PRECOMPILE_ENV`] that keeps the raw module.
+const EXE_PRECOMPILE_OFF: &str = "0";
+/// The file extension of a module `wasmtime compile` wrote.
+const PRECOMPILED_EXTENSION: &str = "cwasm";
+/// The precompiled exe builder's name in a build's scratch directory.
+const EXE_PRECOMPILED_NAME: &str = "vesper-exe-builder.cwasm";
+/// Wasmtime's flags for a precompiled module: no compilation cache, and the
+/// permission to load a module that was not compiled by this run.
+const WASMTIME_NO_CACHE: [&str; 2] = ["-C", "cache=n"];
+const WASMTIME_ALLOW_PRECOMPILED: &str = "--allow-precompiled";
+
+fn is_precompiled(builder: &Path) -> bool {
+    builder
+        .extension()
+        .is_some_and(|extension| extension == PRECOMPILED_EXTENSION)
+}
+
+/// Compile the exe builder once for the whole build, in the scratch
+/// directory, with the memory reservation the phases run it with (Wasmtime
+/// refuses a module compiled with other options). One build runs the builder
+/// ten to twenty times, and each run of the raw module would compile all of
+/// it again.
+///
+/// The caller has already checked the raw module (`Backend::verify_builder`),
+/// so the result carries that provenance. `None` keeps the raw module: on the
+/// serial SH7 host and the threaded runner, which load their own formats,
+/// when [`EXE_PRECOMPILE_ENV`] turns it off, and when the compile fails (the
+/// raw module runs the same, only slower).
+fn precompile_exe_builder(r: &ExeRequest<'_>, backend: Backend) -> Option<PathBuf> {
+    if is_precompiled(r.builder)
+        || std::env::var(EXE_PRECOMPILE_ENV).as_deref() == Ok(EXE_PRECOMPILE_OFF)
+        || serial_path(backend).is_some()
+        || ExeHost::from_environment(backend).ok()? != ExeHost::Wasmtime
+    {
+        return None;
+    }
+    let output = r.scratch.join(EXE_PRECOMPILED_NAME);
+    let compiled = std::fs::create_dir_all(r.scratch)
+        .map_err(|e| format!("{}: {e}", r.scratch.display()))
+        .and_then(|()| discard_previous(&output))
+        .and_then(|()| {
+            let mut command = Command::new(r.wasmtime);
+            command
+                .arg("compile")
+                .args(WASMTIME_NO_CACHE)
+                .args(reservation_args(EXE_RESERVATION_BYTES))
+                .arg("-o")
+                .arg(&output)
+                .arg(r.builder);
+            crate::run(&mut command, r.wasmtime)
+        });
+    match compiled {
+        Ok(()) => Some(output),
+        Err(e) => {
+            eprintln!("the exe builder was not precompiled, running it as is: {e}");
+            None
+        }
+    }
 }
 
 /// What the exe builder did with one package.
@@ -1002,7 +1071,14 @@ fn read_link_plan(path: &Path, base: &Path) -> Result<Vec<ExeLinkInput>, String>
 /// it parked, one run each (`EXE_PHASES`). An `Err` is a failure to run it
 /// at all (missing CLI, a trap before native-lib, unreadable status).
 pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
-    Backend::from_environment()?.verify_builder(r.builder)?;
+    let backend = Backend::from_environment()?;
+    backend.verify_builder(r.builder)?;
+    let precompiled = precompile_exe_builder(r, backend);
+    let request = ExeRequest {
+        builder: precompiled.as_deref().unwrap_or(r.builder),
+        ..r.clone()
+    };
+    let r = &request;
     // One copy of the package serves the whole run and every phase after it.
     let package = materialize_exe_package(r)?;
     let whole = run_exe_builder_for(r, None, &package)?;
@@ -1353,7 +1429,13 @@ pub fn build_shipped(
     // Resetting the guest heap does not return its committed pages to
     // Wasmtime. Give the shipping front end and each native phase its own
     // process so their resident memory never has to fit together.
-    Backend::from_environment()?.verify_builder(request.builder)?;
+    let backend = Backend::from_environment()?;
+    backend.verify_builder(request.builder)?;
+    let precompiled = precompile_exe_builder(&request, backend);
+    let request = ExeRequest {
+        builder: precompiled.as_deref().unwrap_or(request.builder),
+        ..request
+    };
     let staged = materialize_exe_package(&request)?;
     let parked = run_exe_builder_for(&request, Some(EXE_REQUEST_PHASE), &staged)?;
     let built = if parked.object == EXE_OBJECT_PARKED {
@@ -1413,6 +1495,95 @@ mod host_tests {
         };
         assert_eq!(args(&compiler), expected(MEMORY_RESERVATION_BYTES));
         assert!(args(&exe).starts_with(&expected(EXE_RESERVATION_BYTES)));
+    }
+
+    #[test]
+    fn a_precompiled_executable_builder_is_loaded_without_the_cache() {
+        let command = |builder: &str| {
+            ExeHost::Wasmtime
+                .command(
+                    Path::new("wasmtime"),
+                    Backend::Cranelift,
+                    Path::new("/sandbox"),
+                    &[],
+                    Path::new(builder),
+                )
+                .unwrap()
+        };
+        let load = [
+            WASMTIME_NO_CACHE[0],
+            WASMTIME_NO_CACHE[1],
+            WASMTIME_ALLOW_PRECOMPILED,
+        ]
+        .map(String::from);
+        let precompiled = args(&command("exe-builder.cwasm"));
+        assert!(precompiled.windows(3).any(|w| w == load), "{precompiled:?}");
+        // The reservation it was compiled with is the one it runs with.
+        assert!(
+            precompiled.starts_with(&[
+                String::from("run"),
+                String::from("-O"),
+                format!("{MEMORY_RESERVATION_OPTION}={EXE_RESERVATION_BYTES}"),
+            ]) || !cfg!(target_pointer_width = "64")
+        );
+        let raw = args(&command("exe-builder.wasm"));
+        assert!(
+            !raw.iter().any(|a| a == WASMTIME_ALLOW_PRECOMPILED),
+            "{raw:?}"
+        );
+    }
+
+    fn request<'a>(
+        dir: &'a Path,
+        wasmtime: &'a Path,
+        builder: &'a Path,
+        scratch: &'a Path,
+    ) -> ExeRequest<'a> {
+        ExeRequest {
+            builder,
+            wasmtime,
+            package: dir,
+            target: "x86_64-unknown-linux-gnu",
+            object: dir,
+            scratch,
+        }
+    }
+
+    #[test]
+    fn a_builder_that_cannot_be_precompiled_runs_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let builder = dir.path().join("exe-builder.wasm");
+        let scratch = dir.path().join("scratch");
+        let missing = dir.path().join("missing-runtime");
+        let r = request(dir.path(), &missing, &builder, &scratch);
+        assert_eq!(precompile_exe_builder(&r, Backend::Cranelift), None);
+        // Nothing precompiles a module that is one already.
+        let cwasm = dir.path().join("exe-builder.cwasm");
+        let r = request(dir.path(), &missing, &cwasm, &scratch);
+        assert_eq!(precompile_exe_builder(&r, Backend::Cranelift), None);
+    }
+
+    #[test]
+    fn the_wasmtime_cli_precompiles_the_executable_builder_it_then_runs() {
+        // Needs the pinned CLI: the Bazel test supplies it.
+        let Some(wasmtime) = std::env::var_os(WASMTIME_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let builder = dir.path().join("exe-builder.wasm");
+        std::fs::write(
+            &builder,
+            wat::parse_str(r#"(module (memory 1) (func (export "_start")))"#).unwrap(),
+        )
+        .unwrap();
+        let scratch = dir.path().join("scratch");
+        let r = request(dir.path(), &wasmtime, &builder, &scratch);
+        let compiled = precompile_exe_builder(&r, Backend::Cranelift).unwrap();
+        assert_eq!(compiled, scratch.join(EXE_PRECOMPILED_NAME));
+        let mut command = ExeHost::Wasmtime
+            .command(&wasmtime, Backend::Cranelift, dir.path(), &[], &compiled)
+            .unwrap();
+        crate::run(&mut command, &wasmtime).unwrap();
     }
 
     #[test]
