@@ -291,6 +291,40 @@ fn main() -> u64 {
     });
 }
 
+/// A call to a name nothing declares fails in the type checker with E0201,
+/// the name and the call's span (#8262). It used to pass typecheck and
+/// surface only in the wasm backend as an `ExternalFunction` refusal with
+/// no file or call site. Calls to declared functions, constructors and bare
+/// intrinsics still build.
+#[test]
+fn stage2_rejects_calls_to_undeclared_functions() {
+    with_large_stack(|| {
+        let dir = fresh("unresolved-call");
+        let compiler = shared_stage_a();
+        let resolved = "
+enum Pick { Left(u64), Right }
+fn helper(x: u64) -> u64 { x +% 1 }
+pub fn main() -> u64 {
+    let base = match Pick::Left(widen_u64(19u32)) { Pick::Left(v) => v, Pick::Right => 0 };
+    wrapping_add(helper(base) *% 2, 2)
+}";
+        let component = build(&compiler, &dir, "resolved-calls", resolved).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let missing = "
+fn f() -> bool { meter_only_missing(1) }
+pub fn main() -> u64 { if f() { 1 } else { 0 } }";
+        let error = build(&compiler, &dir, "missing-call", missing).unwrap_err();
+        assert!(error.contains("E0201"), "{error}");
+        assert!(error.contains("'meter_only_missing'"), "{error}");
+        assert!(error.contains("in function f"), "{error}");
+        assert!(!error.contains("ExternalFunction"), "{error}");
+    });
+}
+
 #[test]
 fn stage2_refuses_str_arguments_to_string_parameters() {
     with_large_stack(|| {
