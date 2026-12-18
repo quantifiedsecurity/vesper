@@ -781,11 +781,11 @@ pub fn pool_unclosed_count(occupied: &[u8]) -> u64 {
 }
 
 /// Calls `ring_drain` of the Vesper library `beacon` (`vesper_beacon_ring_drain`).
-pub fn ring_drain(records: &mut [repr::SpanRow], ring: &mut repr::RingState, out: &mut [repr::SpanRow]) -> u64 {
+pub fn ring_drain(records: &[repr::SpanRow], ring: &mut repr::RingState, out: &mut [repr::SpanRow]) -> u64 {
     // SAFETY: `vesper_beacon_ring_drain` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_mirror_slice_mut(records, |view_records| vesper_port_abi::with_mirror_slice_mut(out, |view_out| unsafe { vesper_beacon_ring_drain(view_records, (ring as *mut repr::RingState).cast::<u64>(), view_out) }));
+    let raw = vesper_port_abi::with_mirror_slice(records, |view_records| vesper_port_abi::with_mirror_slice_mut(out, |view_out| unsafe { vesper_beacon_ring_drain(view_records, (ring as *mut repr::RingState).cast::<u64>(), view_out) }));
     raw as u64
 }
 

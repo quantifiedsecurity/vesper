@@ -83,6 +83,7 @@ unsafe extern "C" {
     fn vesper_wgsl_wgsl_compile(result: *mut u64, source: *mut u64) -> i64;
     fn vesper_wgsl_wgsl_compile_entry(result: *mut u64, source: *mut u64, stage: i64, name: *mut u64) -> i64;
     fn vesper_wgsl_wgsl_positive_viewport(result: *mut u64, source: *mut u64, stage: i64, name: *mut u64) -> i64;
+    fn vesper_wgsl_MAX_SOURCE_BYTES() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `wgsl`.
@@ -125,4 +126,13 @@ pub fn wgsl_positive_viewport(source: &[u8], stage: u32, name: &[u8]) -> Compila
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_wgsl_wgsl_positive_viewport(result.as_mut_ptr(), view_source, stage as i64, view_name) }));
     unsafe { Compilation::from_words(&result[0..]) }
+}
+
+/// Calls `MAX_SOURCE_BYTES` of the Vesper library `wgsl` (`vesper_wgsl_MAX_SOURCE_BYTES`).
+pub fn MAX_SOURCE_BYTES() -> u64 {
+    // SAFETY: `vesper_wgsl_MAX_SOURCE_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_wgsl_MAX_SOURCE_BYTES() };
+    raw as u64
 }

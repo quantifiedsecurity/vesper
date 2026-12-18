@@ -1172,6 +1172,8 @@ unsafe extern "C" {
     fn vesper_crucible_tape_key(result: *mut u64, values: *mut u64) -> i64;
     fn vesper_crucible_tape_parse(result: *mut u64, text: *mut u64, max_len: i64) -> i64;
     fn vesper_crucible_tape_to_text(values: *mut u64) -> i64;
+    fn vesper_crucible_ALL_BOOLEAN_TAPES() -> i64;
+    fn vesper_crucible_BOOLEAN_TAPES_EXHAUSTIVE_INPUTS() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `crucible`.
@@ -1549,6 +1551,24 @@ pub fn tape_to_text(values: &[u64]) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(values, |view_values| unsafe { vesper_crucible_tape_to_text(view_values) });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `ALL_BOOLEAN_TAPES` of the Vesper library `crucible` (`vesper_crucible_ALL_BOOLEAN_TAPES`).
+pub fn ALL_BOOLEAN_TAPES() -> u64 {
+    // SAFETY: `vesper_crucible_ALL_BOOLEAN_TAPES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_crucible_ALL_BOOLEAN_TAPES() };
+    raw as u64
+}
+
+/// Calls `BOOLEAN_TAPES_EXHAUSTIVE_INPUTS` of the Vesper library `crucible` (`vesper_crucible_BOOLEAN_TAPES_EXHAUSTIVE_INPUTS`).
+pub fn BOOLEAN_TAPES_EXHAUSTIVE_INPUTS() -> u64 {
+    // SAFETY: `vesper_crucible_BOOLEAN_TAPES_EXHAUSTIVE_INPUTS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_crucible_BOOLEAN_TAPES_EXHAUSTIVE_INPUTS() };
+    raw as u64
 }
 
 impl Fuzzer {

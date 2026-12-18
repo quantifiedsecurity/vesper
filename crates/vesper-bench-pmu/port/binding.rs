@@ -692,6 +692,20 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_table_add(table: *mut u64, name: *mut u64, text: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_table_encode(result: *mut u64, table: *mut u64, text: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_table_new(result: *mut u64) -> i64;
+    fn vesper_bench_pmu_ALREADY_ACTIVE() -> i64;
+    fn vesper_bench_pmu_EXHAUSTED() -> i64;
+    fn vesper_bench_pmu_GROUP_DUPLICATE_ID() -> i64;
+    fn vesper_bench_pmu_GROUP_LENGTH() -> i64;
+    fn vesper_bench_pmu_GROUP_METADATA() -> i64;
+    fn vesper_bench_pmu_GROUP_SIZE() -> i64;
+    fn vesper_bench_pmu_GROUP_UNKNOWN_ID() -> i64;
+    fn vesper_bench_pmu_NOT_SCHEDULED() -> i64;
+    fn vesper_bench_pmu_NO_EVENTS() -> i64;
+    fn vesper_bench_pmu_READ_FAILED() -> i64;
+    fn vesper_bench_pmu_REGRESSION() -> i64;
+    fn vesper_bench_pmu_STALE_TOKEN() -> i64;
+    fn vesper_bench_pmu_WINDOW_OK() -> i64;
+    fn vesper_bench_pmu_WRONG_OWNER() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `bench_pmu`.
@@ -908,4 +922,130 @@ pub fn pmu_table_new() -> EventTable {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_bench_pmu_pmu_table_new(result.as_mut_ptr()) };
     unsafe { EventTable::from_words(&result[0..]) }
+}
+
+/// Calls `ALREADY_ACTIVE` of the Vesper library `bench_pmu` (`vesper_bench_pmu_ALREADY_ACTIVE`).
+pub fn ALREADY_ACTIVE() -> u32 {
+    // SAFETY: `vesper_bench_pmu_ALREADY_ACTIVE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_ALREADY_ACTIVE() };
+    raw as u32
+}
+
+/// Calls `EXHAUSTED` of the Vesper library `bench_pmu` (`vesper_bench_pmu_EXHAUSTED`).
+pub fn EXHAUSTED() -> u32 {
+    // SAFETY: `vesper_bench_pmu_EXHAUSTED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_EXHAUSTED() };
+    raw as u32
+}
+
+/// Calls `GROUP_DUPLICATE_ID` of the Vesper library `bench_pmu` (`vesper_bench_pmu_GROUP_DUPLICATE_ID`).
+pub fn GROUP_DUPLICATE_ID() -> u32 {
+    // SAFETY: `vesper_bench_pmu_GROUP_DUPLICATE_ID` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_GROUP_DUPLICATE_ID() };
+    raw as u32
+}
+
+/// Calls `GROUP_LENGTH` of the Vesper library `bench_pmu` (`vesper_bench_pmu_GROUP_LENGTH`).
+pub fn GROUP_LENGTH() -> u32 {
+    // SAFETY: `vesper_bench_pmu_GROUP_LENGTH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_GROUP_LENGTH() };
+    raw as u32
+}
+
+/// Calls `GROUP_METADATA` of the Vesper library `bench_pmu` (`vesper_bench_pmu_GROUP_METADATA`).
+pub fn GROUP_METADATA() -> u32 {
+    // SAFETY: `vesper_bench_pmu_GROUP_METADATA` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_GROUP_METADATA() };
+    raw as u32
+}
+
+/// Calls `GROUP_SIZE` of the Vesper library `bench_pmu` (`vesper_bench_pmu_GROUP_SIZE`).
+pub fn GROUP_SIZE() -> u32 {
+    // SAFETY: `vesper_bench_pmu_GROUP_SIZE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_GROUP_SIZE() };
+    raw as u32
+}
+
+/// Calls `GROUP_UNKNOWN_ID` of the Vesper library `bench_pmu` (`vesper_bench_pmu_GROUP_UNKNOWN_ID`).
+pub fn GROUP_UNKNOWN_ID() -> u32 {
+    // SAFETY: `vesper_bench_pmu_GROUP_UNKNOWN_ID` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_GROUP_UNKNOWN_ID() };
+    raw as u32
+}
+
+/// Calls `NOT_SCHEDULED` of the Vesper library `bench_pmu` (`vesper_bench_pmu_NOT_SCHEDULED`).
+pub fn NOT_SCHEDULED() -> u32 {
+    // SAFETY: `vesper_bench_pmu_NOT_SCHEDULED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_NOT_SCHEDULED() };
+    raw as u32
+}
+
+/// Calls `NO_EVENTS` of the Vesper library `bench_pmu` (`vesper_bench_pmu_NO_EVENTS`).
+pub fn NO_EVENTS() -> u32 {
+    // SAFETY: `vesper_bench_pmu_NO_EVENTS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_NO_EVENTS() };
+    raw as u32
+}
+
+/// Calls `READ_FAILED` of the Vesper library `bench_pmu` (`vesper_bench_pmu_READ_FAILED`).
+pub fn READ_FAILED() -> u32 {
+    // SAFETY: `vesper_bench_pmu_READ_FAILED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_READ_FAILED() };
+    raw as u32
+}
+
+/// Calls `REGRESSION` of the Vesper library `bench_pmu` (`vesper_bench_pmu_REGRESSION`).
+pub fn REGRESSION() -> u32 {
+    // SAFETY: `vesper_bench_pmu_REGRESSION` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_REGRESSION() };
+    raw as u32
+}
+
+/// Calls `STALE_TOKEN` of the Vesper library `bench_pmu` (`vesper_bench_pmu_STALE_TOKEN`).
+pub fn STALE_TOKEN() -> u32 {
+    // SAFETY: `vesper_bench_pmu_STALE_TOKEN` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_STALE_TOKEN() };
+    raw as u32
+}
+
+/// Calls `WINDOW_OK` of the Vesper library `bench_pmu` (`vesper_bench_pmu_WINDOW_OK`).
+pub fn WINDOW_OK() -> u32 {
+    // SAFETY: `vesper_bench_pmu_WINDOW_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_WINDOW_OK() };
+    raw as u32
+}
+
+/// Calls `WRONG_OWNER` of the Vesper library `bench_pmu` (`vesper_bench_pmu_WRONG_OWNER`).
+pub fn WRONG_OWNER() -> u32 {
+    // SAFETY: `vesper_bench_pmu_WRONG_OWNER` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_WRONG_OWNER() };
+    raw as u32
 }
