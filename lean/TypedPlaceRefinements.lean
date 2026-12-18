@@ -467,3 +467,7 @@ end Vesper.TypedPlaceRefinements
 #print axioms Vesper.TypedPlaceRefinements.frame_swap_matches_lens
 #print axioms Vesper.TypedPlaceRefinements.own_swap_operational_step
 #print axioms Vesper.TypedPlaceRefinements.swap_two_linear_handles
+#print axioms Vesper.TypedPlaceRefinements.represents_root
+#print axioms Vesper.TypedPlaceRefinements.represents_at
+#print axioms Vesper.TypedPlaceRefinements.represents_walk_exists
+#print axioms Vesper.TypedPlaceRefinements.represents_swap_preserved

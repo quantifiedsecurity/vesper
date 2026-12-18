@@ -741,3 +741,15 @@ theorem stage2_permissions_compatible {Slot : Type} {h : Store} (tree : OwnedTre
     exact sep y hy eqS (Or.inl (eqP ▸ List.prefix_refl _))
 
 end Vesper.StrongUpdate.Graph
+
+#print axioms Vesper.StrongUpdate.Graph.update_iff
+#print axioms Vesper.StrongUpdate.Graph.allocate
+#print axioms Vesper.StrongUpdate.Graph.redirect_valid
+#print axioms Vesper.StrongUpdate.Graph.incoming_required
+#print axioms Vesper.StrongUpdate.Graph.alias_rejected
+#print axioms Vesper.StrongUpdate.Graph.call_result
+#print axioms Vesper.StrongUpdate.Graph.call_valid_iff
+#print axioms Vesper.StrongUpdate.Graph.owned_tree_walk_live
+#print axioms Vesper.StrongUpdate.Graph.owned_tree_walk_unique
+#print axioms Vesper.StrongUpdate.Graph.owned_tree_disjoint_paths
+#print axioms Vesper.StrongUpdate.Graph.stage2_permissions_compatible

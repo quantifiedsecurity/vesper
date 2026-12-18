@@ -2081,8 +2081,10 @@ mod tests {
         let grammar = normative_ll2_grammar();
         let table = grammar.checked_predictions().unwrap();
         let tokens = ["test", "{", "test", "{", "}", "}"];
-        // Module, ModuleItem, TestBlock, then the nested module and three empty Modules.
-        let expected = vec![0, 0, 0, 0, 0, 0, 1, 1, 1];
+        // ScriptFile, then its three empty optional parts (BOM, shebang, inner
+        // docs), then Module, ModuleItem, TestBlock, the nested module and
+        // three empty Modules.
+        let expected = vec![0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1];
         let budget = tokens.len() + expected.len();
         assert_eq!(table.parse_trace(&tokens, budget), Ok(expected));
         assert_eq!(table.parse_trace(&[], 0), Err(TraceError::Exhausted));
@@ -2118,7 +2120,7 @@ mod tests {
         const REJECTED: &str = "rejected";
         const SEPARATOR: &str = "\t";
         const NESTED: &[&str] = &["test", "{", "test", "{", "}", "}"];
-        const TRACE_BUDGET: usize = 16;
+        const TRACE_BUDGET: usize = 24;
 
         let grammar = normative_ll2_grammar();
         let table = grammar.checked_predictions().unwrap();
