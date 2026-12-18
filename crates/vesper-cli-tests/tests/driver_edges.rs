@@ -1164,17 +1164,17 @@ const FMT_CASES: &[FmtCase] = &[
         rewritten: &[],
     },
     FmtCase {
-        args: &["-"],
+        args: &["-x"],
         code: 1,
         stdout: "",
-        stderr: "vesper: unknown fmt option '-'\n",
+        stderr: "vesper: unknown fmt option '-x'\n",
         rewritten: &[],
     },
     FmtCase {
-        args: &["-", "--json"],
+        args: &["-x", "--json"],
         code: 1,
-        stdout: "{\"error\":\"unknown fmt option '-'\",\"schema_version\":1,\"status\":\"error\"}\n",
-        stderr: "vesper: unknown fmt option '-'\n",
+        stdout: "{\"error\":\"unknown fmt option '-x'\",\"schema_version\":1,\"status\":\"error\"}\n",
+        stderr: "vesper: unknown fmt option '-x'\n",
         rewritten: &[],
     },
     FmtCase {
@@ -1386,7 +1386,8 @@ fn fmt_reads_standard_input() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
+        // A refusal can exit before it reads, closing the pipe.
+        let _ = child.stdin.take().unwrap().write_all(input);
         let output = child.wait_with_output().unwrap();
         (
             output.status.code(),
