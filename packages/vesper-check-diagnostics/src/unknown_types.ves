@@ -43,6 +43,8 @@ use @vesper/check-core-typing::exprs::{Ck, effect_decl, fn_index, is_capability_
 use @vesper/check-core-typing::methods::is_str;
 use @vesper/check-core-typing::regions::region_declared;
 use @vesper/check-core-typing::str_results::str_results;
+use @vesper/check-data::types::TyKind;
+use @vesper/check-data::util::{n32, u32_at};
 use @vesper/check-data::world::constructor;
 use self::callbacks::printable_type;
 use self::effects::{
@@ -1132,7 +1134,6 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
 const PARAM_IN: u8 = 0;
 const PARAM_INOUT: u8 = 1;
 const SLICE_WORD: Str = "Slice";
-const STR_WORD: Str = "Str";
 
 // Whether `seq::check_world` (E1520) finds nothing in `a`: every
 // whole-word `Slice` of `source` is the whole type of an `in` or `inout`
@@ -1183,11 +1184,59 @@ pub fn slice_placement_sound(in source: Str, in a: Ast, in ck: Ck) -> bool {
     word_count(in source.as_bytes(), in SLICE_WORD.as_bytes()) == placed
 }
 
+// Whether `ty` names `Str` anywhere (`strings::mentions_str`).
+fn mentions_str_type(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named && node.name == ck.ctx.world.k.str_ {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..widen_u64(node.n) {
+            let item = u32_at(in ck.ctx.types.items, widen_u64(node.a) +% i);
+            if mentions_str_type(in ck, item) {
+                return true;
+            }
+        }
+    }
+    node.kind == TyKind::Fn && mentions_str_type(in ck, node.r)
+}
+
+// Whether `strings::check_world` finds no misplaced `Str` in the signatures
+// and fields of the world: a parameter mentioning `Str` is the whole type of
+// an `in` parameter, a result mentioning it is `Str` itself, and no ADT
+// field mentions it. A constant, a local or a closure may spell it freely.
+fn str_placements_sound(in ck: Ck) -> bool {
+    for i in 0..ck.fns.len() {
+        let sig = ck.fsig(n32(i));
+        for j in 0..widen_u64(sig.param_count) {
+            let param = ck.param(widen_u64(sig.param_start) +% j);
+            let top = is_str(in ck, param.ty) && param.pass == PARAM_IN;
+            if !top && mentions_str_type(in ck, param.ty) {
+                return false;
+            }
+        }
+        if !is_str(in ck, sig.result) && mentions_str_type(in ck, sig.result) {
+            return false;
+        }
+    }
+    for i in 0..ck.ctx.world.adts.len() {
+        let adt = ck.ctx.world.adt(n32(i));
+        for v in 0..widen_u64(adt.vn) {
+            let variant = ck.ctx.world.variant(widen_u64(adt.va) +% v);
+            for k in 0..widen_u64(variant.fc) {
+                let field = ck.ctx.world.field(widen_u64(variant.fa) +% k);
+                if mentions_str_type(in ck, field.ty) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 // A plain `Str` is legal as the whole type of an `in` parameter or as a
-// function result returning only static text. Require every use to be one of
-// these in both the source and the AST. Other placements still need E1530.
-pub fn static_results_sound(in source: Str, in a: Ast, in ck: Ck) -> bool {
-    let mut placed = 0;
+// function result returning only static text (`strings::check_world`, E1530).
+pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
     let mut has_result = false;
     for i in 0..a.fns.len() {
         let f = fn_node(in a, wrapping_u32(i));
@@ -1203,31 +1252,20 @@ pub fn static_results_sound(in source: Str, in a: Ast, in ck: Ck) -> bool {
             {
                 return false;
             }
-            placed = placed +% 1;
             has_result = true;
         }
         for p in 0..list_len(in a, f.params) {
             let param = param_node(in a, list_at(in a, f.params, p));
             let pn = type_at(in a, param.ty);
-            if pn.kind == TYPE_NAMED && ck_name(in a, in ck, pn.a) == ck.ctx.world.k.str_ {
-                if is_effect_op(in a, i) || param.pass != PARAM_IN || list_len(in a, pn.b) != 0 {
-                    return false;
-                }
-                placed = placed +% 1;
+            if pn.kind == TYPE_NAMED
+                && ck_name(in a, in ck, pn.a) == ck.ctx.world.k.str_
+                && (is_effect_op(in a, i) || param.pass != PARAM_IN || list_len(in a, pn.b) != 0)
+            {
+                return false;
             }
         }
     }
-    if word_count(in source.as_bytes(), in STR_WORD.as_bytes()) != placed {
-        return false;
-    }
-    let mut declared = 0;
-    for i in 0..a.types.len() {
-        let n = type_at(in a, wrapping_u32(i));
-        if n.kind == TYPE_NAMED && ck_name(in a, in ck, n.a) == ck.ctx.world.k.str_ {
-            declared = declared +% 1;
-        }
-    }
-    if declared != placed {
+    if !str_placements_sound(in ck) {
         return false;
     }
     if !has_result {

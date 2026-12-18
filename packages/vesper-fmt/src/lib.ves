@@ -86,6 +86,9 @@ const NODE_TAGGED_LITERAL: u64 = 223;
 const NODE_SURFACE_MACRO_DECL: u64 = 224;
 const NODE_SURFACE_MACRO_CALL: u64 = 225;
 const NODE_SURFACE_MACRO_ARG: u64 = 226;
+// The contract clauses of a signature: `ensures` and a `where` predicate.
+const NODE_ENSURES_CLAUSE: u64 = 243;
+const NODE_WHERE_PREDICATE: u64 = 244;
 
 const K_WHITESPACE: u8 = 0;
 const K_COMMENT: u8 = 1;
@@ -485,10 +488,8 @@ fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail
 
 // A leaf without a source range: `HardLine`, `SoftLineOrSpace`,
 // `SoftLineOrEmpty`, `Text(" ")` or `Text("\n")`.
-fn push_leaf(
-    inout d.{a, b, depth, kind, max_nodes, w, width}: Doc,
-    kind: u8,
-) -> u64 eff [Fail[FmtFail]] {
+fn push_leaf(inout d.{a, b, depth, kind, max_nodes, w, width}: Doc, kind: u8) -> u64
+    eff [Fail[FmtFail]] {
     begin(inout d);
     let width = if kind == D_HARD || kind == D_NEWLINE {
         NONE
@@ -524,12 +525,8 @@ fn push_concat(inout d: Doc, in ids: Slice[u32]) -> u64 eff [Fail[FmtFail]] {
     push_concat_range(inout d, in ids, 0, ids.len())
 }
 
-fn push_concat_range(
-    inout d: Doc,
-    in ids: Slice[u32],
-    start: u64,
-    end: u64,
-) -> u64 eff [Fail[FmtFail]] {
+fn push_concat_range(inout d: Doc, in ids: Slice[u32], start: u64, end: u64) -> u64
+    eff [Fail[FmtFail]] {
     begin(inout d);
     let n = end -% start;
     if n > d.max_nodes {
@@ -604,12 +601,8 @@ fn push_frame(in d: Doc, inout frames: ChunkSeq[u64], id: u64, flat: bool) eff [
 // `Document::following_width`: the width of what follows on the current
 // line, from the top of the pending stack, until a line break or until it
 // passes `remaining`.
-fn following_width(
-    inout d: Doc,
-    in src: Slice[u8],
-    in pending: Slice[u64],
-    remaining: u64,
-) -> u64 eff [Fail[FmtFail]] {
+fn following_width(inout d: Doc, in src: Slice[u8], in pending: Slice[u64], remaining: u64) -> u64
+    eff [Fail[FmtFail]] {
     let mut width: u64 = 0;
     // Frames: node, flat flag and the next child index of a Concat.
     let mut frames = ChunkSeq::with_capacity[u64](16);
@@ -1035,12 +1028,8 @@ fn lex_hard(in src: Slice[u8]) -> Tokens eff [Fail[FmtFail]] {
 // `guarded_lex(source, limits, work, allow_macros)` (the sugar surface
 // lexer, so a backtick is a token). Without `allow_macros`, macro syntax
 // is `OpaqueMacro`.
-fn gate(
-    in src: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-    allow_macros: bool,
-) -> Tokens eff [Fail[FmtFail]] {
+fn gate(in src: Slice[u8], in lim: Limits, inout w: Work, allow_macros: bool) -> Tokens
+    eff [Fail[FmtFail]] {
     charge(inout w, src.len());
     if src.len() > HARD_SOURCE_BYTES {
         fail(E_INPUT);
@@ -1258,6 +1247,12 @@ const G_EMPTY: u8 = 2;
 const G_OPERATOR: u8 = 3;
 const G_RETURN: u8 = 4;
 const G_HARD: u8 = 5;
+// A break before the clause of a signature (`where`, `ensures`), as weak as a
+// return type's (`RETURN_BREAK_LEVEL`) but in the same line, so the clauses
+// move together.
+const G_CLAUSE: u8 = 8;
+const CLAUSE_WHERE: Str = "where";
+const CLAUSE_ENSURES: Str = "ensures";
 // Only from the sugar layout: a single space that never breaks.
 const G_SPACE: u8 = 6;
 const G_ARM_BODY: u8 = 7;
@@ -1594,13 +1589,8 @@ fn chain_finish(
     chain = new_chain();
 }
 
-fn layout_continuation(
-    inout d: Doc,
-    lead: u64,
-    content: u64,
-    level: u8,
-    arm: bool,
-) -> u64 eff [Fail[FmtFail]] {
+fn layout_continuation(inout d: Doc, lead: u64, content: u64, level: u8, arm: bool) -> u64
+    eff [Fail[FmtFail]] {
     if lead == NONE {
         content
     } else {
@@ -1870,6 +1860,19 @@ fn concat4(inout d: Doc, a: u64, b: u64, c: u64, e: u64) -> u64 eff [Fail[FmtFai
 // `affine` after `.`, `fn` or `let`, or before an infix operator or `?`,
 // spaces as a name; so do `copy (`, `copy [` and `affine (` except after
 // `@` or `@@` (`fn @copy (u64)`).
+// Whether atom `pos` is the `where` or `ensures` that opens a clause of an
+// item's signature.
+fn is_clause_word(in src: Slice[u8], in at: Atoms, pos: u64) -> bool {
+    // A field or a parameter named `ensures` has its type after a colon.
+    if akind(in at, pos) != K_LOWER || akind(in at, pos +% 1) == K_COLON {
+        return false;
+    }
+    let s = w32(in at.start.as_slice(), pos);
+    let e = w32(in at.end.as_slice(), pos);
+    text_is(in src, s, e, in CLAUSE_WHERE.as_bytes())
+        || text_is(in src, s, e, in CLAUSE_ENSURES.as_bytes())
+}
+
 fn word_used_as_name(has_prev: bool, prev: u8, c: u8, next: u8) -> bool {
     let modal = c == K_COPY || c == K_AFFINE;
     (c == K_EFFECT || c == K_HANDLE || modal)
@@ -2267,13 +2270,8 @@ fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
 
 // The flat width of `line[from..to]` after `base` columns, or NONE when one
 // of them holds a line break.
-fn span_width(
-    in d: Doc,
-    in line: ChunkSeq[u32],
-    from: u64,
-    to: u64,
-    base: u64,
-) -> u64 eff [Fail[FmtFail]] {
+fn span_width(in d: Doc, in line: ChunkSeq[u32], from: u64, to: u64, base: u64) -> u64
+    eff [Fail[FmtFail]] {
     let mut total = base;
     for i in from..to {
         let w = width_at(in d, w32(in line.as_slice(), i));
@@ -3042,6 +3040,8 @@ fn sequence(
     // The line holds a parenthesized operand, which breaks inside its
     // parentheses.
     let mut line_grouped = false;
+    // The item's `where` and `ensures` clauses have begun.
+    let mut in_clauses = false;
     let mut previous_ends_operand = false;
     let mut package = false;
     // Inside the head of an `if`, `match`, `for` or `while` at this level,
@@ -3202,6 +3202,11 @@ fn sequence(
             }
         } else if previous_unary || package {
             G_NONE
+        } else if items
+            && ends_operand(prev)
+            && (c == K_EFF || is_clause_word(in src, in at, pos))
+        {
+            G_CLAUSE
         } else if list && has_prev && prev == K_SEMI {
             G_SOFT
         } else if has_prev {
@@ -3272,6 +3277,7 @@ fn sequence(
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
             line_start = indent;
+            in_clauses = false;
             // A multi-line item is followed by one blank line, before the
             // comments that lead the next item.
             // A comment after the item's `}` on its line moves to a line of
@@ -3310,6 +3316,18 @@ fn sequence(
             line.push(wrapping_u32(push_leaf(inout d, D_SOFT_SPACE)));
         } else if (spacing == G_SOFT || spacing == G_SPACE) && (!is_block || soft_block) {
             line.push(wrapping_u32(push_leaf(inout d, D_SPACE)));
+        } else if spacing == G_CLAUSE {
+            // The clauses form one group after the header, so they move to
+            // lines of their own together.
+            if !in_clauses {
+                concat_group(inout line, inout breaks, inout d, inout output);
+                line_grouped = false;
+                line_start = indent;
+                in_clauses = true;
+            }
+            let lead = push_leaf(inout d, D_SOFT_SPACE);
+            breaks.push(LayoutBreak { offset: line.len(), level: RETURN_BREAK_LEVEL });
+            line.push(wrapping_u32(lead));
         } else if spacing == G_RETURN {
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
@@ -3544,7 +3562,10 @@ fn layout_parents(in ev: ChunkSeq[u32], n: u64) -> ChunkSeq[u8] {
             let depth = stack.len();
             if depth > 0 {
                 let parent = u32_at(in stack.as_slice(), depth -% 1);
-                let flag = if parent == NODE_EXPR {
+                let flag = if parent == NODE_EXPR
+                    || parent == NODE_ENSURES_CLAUSE
+                    || parent == NODE_WHERE_PREDICATE
+                {
                     ATOM_EXPR
                 } else if parent == NODE_PATTERN {
                     ATOM_EXPR | ATOM_PATTERN
@@ -4444,12 +4465,8 @@ fn macro_parse(in src: Slice[u8], ml: MacroLimits) -> MacroSource eff [Fail[FmtF
 
 // `macro_source::syntax`: the expression macro profile parsed by the
 // strict macro parser, then laid out over its recovery CST.
-fn macro_syntax(
-    in src: Slice[u8],
-    in t: Tokens,
-    in lim: Limits,
-    inout w: Work,
-) -> Pass eff [Fail[FmtFail]] {
+fn macro_syntax(in src: Slice[u8], in t: Tokens, in lim: Limits, inout w: Work) -> Pass
+    eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
     let mut ml = profile_limits(src.len(), ntok, in lim);
     // The stage's work is charged twice, here and for the recovery parse.
@@ -4575,12 +4592,8 @@ fn has_macro_node(in nodes: Slice[u64]) -> bool {
 // `surface::syntax` with `opaque`: a source in the macro profile. Its
 // surface parse runs the expression macro check; without sugar it goes to
 // the strict macro parser instead.
-fn once_macro(
-    in src: Slice[u8],
-    in t: Tokens,
-    in lim: Limits,
-    inout w: Work,
-) -> Pass eff [Fail[FmtFail]] {
+fn once_macro(in src: Slice[u8], in t: Tokens, in lim: Limits, inout w: Work) -> Pass
+    eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
     let test_block = contains_test_block(in src, in t);
     charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
@@ -4891,11 +4904,8 @@ fn in_fmt_off(in ranges: ChunkSeq[u64], pos: u64) -> bool {
     }
 }
 
-pub fn format_comments(
-    in source: Str,
-    max_input: u64,
-    max_output: u64,
-) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+pub fn format_comments(in source: Str, max_input: u64, max_output: u64) -> ChunkSeq[u8]
+    eff [Fail[FmtFail]] {
     let src = source.as_bytes();
     if src.len() > max_input {
         fail(E_INPUT);
@@ -5543,13 +5553,8 @@ fn sort_items(inout rows: ChunkSeq[u32], in u: Uses, inout w: Work) eff [Fail[Fm
 
 // The statements `a..b` merged by module, with sorted names and modules, one
 // per line.
-fn write_run(
-    inout r#out: ChunkSeq[u8],
-    in u: Uses,
-    a: u64,
-    b: u64,
-    inout w: Work,
-) eff [Fail[FmtFail]] {
+fn write_run(inout r#out: ChunkSeq[u8], in u: Uses, a: u64, b: u64, inout w: Work)
+    eff [Fail[FmtFail]] {
     let mut order = ChunkSeq::new[u32]();
     for s in a..b {
         order.push(wrapping_u32(s));
@@ -5611,11 +5616,8 @@ fn write_run(
 
 // `src` with each run of its `use` statements normalized, or nothing when
 // every run already is.
-fn normalize_uses(
-    in src: Slice[u8],
-    in t: Tokens,
-    inout w: Work,
-) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+fn normalize_uses(in src: Slice[u8], in t: Tokens, inout w: Work) -> ChunkSeq[u8]
+    eff [Fail[FmtFail]] {
     let u = collect_uses(in src, in t);
     let count = u.first.len();
     let mut r#out = ChunkSeq::new[u8]();
@@ -5683,12 +5685,8 @@ fn same_source_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // (`list_commas`), which only the layout's own output shows, so the output's
 // layout is read for the commas it needs, and the source with them laid out
 // again until none is left.
-fn format_work(
-    in src: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-    normalize: bool,
-) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+fn format_work(in src: Slice[u8], in lim: Limits, inout w: Work, normalize: bool) -> ChunkSeq[u8]
+    eff [Fail[FmtFail]] {
     if src.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
@@ -5749,11 +5747,8 @@ struct Round {
 }
 
 // The comma edits applied to `text`, in order of their offsets.
-fn apply_edits(
-    in text: Slice[u8],
-    in edits: Slice[u32],
-    inout w: Work,
-) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+fn apply_edits(in text: Slice[u8], in edits: Slice[u32], inout w: Work) -> ChunkSeq[u8]
+    eff [Fail[FmtFail]] {
     let count = edits.len() / EDIT_WORDS;
     charge(inout w, text.len());
     let mut order = ChunkSeq::new[u32]();
@@ -6216,12 +6211,8 @@ fn proof_format_limits() -> Limits {
 // `format_with_capture` with a capture: `format`, projecting the first
 // pass. A projection error comes back in the result; a formatter error is
 // raised.
-fn capture(
-    in original: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-    in pl: ProofLimits,
-) -> Verified eff [Fail[FmtFail]] {
+fn capture(in original: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLimits) -> Verified
+    eff [Fail[FmtFail]] {
     if original.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
@@ -6585,12 +6576,8 @@ fn recovery_lex(in src: Slice[u8], in lim: Limits, inout w: Work) -> Tokens eff 
 }
 
 // `recovery::snapshot`: `parse_recovery` with `parser_limits`.
-fn recovery_snapshot(
-    in src: Slice[u8],
-    ntok: u64,
-    in lim: Limits,
-    inout w: Work,
-) -> Recovered eff [Fail[FmtFail]] {
+fn recovery_snapshot(in src: Slice[u8], ntok: u64, in lim: Limits, inout w: Work) -> Recovered
+    eff [Fail[FmtFail]] {
     if lim.max_depth == 0 {
         fail(E_DEPTH);
     }
@@ -6635,11 +6622,8 @@ fn recovery_snapshot(
 
 // `top_level_starts`: the start of every significant token outside all
 // delimiters, in order. A mismatched closer is `Syntax`.
-fn top_level_starts(
-    in t: Tokens,
-    in lim: Limits,
-    inout w: Work,
-) -> ChunkSeq[u64] eff [Fail[FmtFail]] {
+fn top_level_starts(in t: Tokens, in lim: Limits, inout w: Work) -> ChunkSeq[u64]
+    eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
     let max_depth = min64(lim.max_depth, MAX_NESTING);
     charge(inout w, cmul(ntok, SIZE_USIZE));
@@ -6715,11 +6699,8 @@ struct Formatted {
     r#out: ChunkSeq[u8],
 }
 
-fn format_declaration(
-    in piece: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-) -> Formatted eff [Fail[FmtFail]] {
+fn format_declaration(in piece: Slice[u8], in lim: Limits, inout w: Work) -> Formatted
+    eff [Fail[FmtFail]] {
     handle Fail[FmtFail] in {
         Formatted { ok: true, r#out: format_work(in piece, in lim, inout w, false) }
     } with {
@@ -6931,11 +6912,8 @@ fn inventory_equal(
     true
 }
 
-fn recovery_run(
-    in src: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-) -> RecoveryFormat eff [Fail[FmtFail]] {
+fn recovery_run(in src: Slice[u8], in lim: Limits, inout w: Work) -> RecoveryFormat
+    eff [Fail[FmtFail]] {
     let before_tokens = recovery_lex(in src, in lim, inout w);
     let before = recovery_snapshot(in src, before_tokens.kind.len(), in lim, inout w);
     let first = recovery_once(in src, in before, in before_tokens, in lim, inout w);
@@ -7455,6 +7433,55 @@ test {
                 in "fn use_perm(@0 p:DmaSlotPerm[0])->u64{let @0 q=p;0}",
                 in "fn use_perm(@0 p: DmaSlotPerm[0]) -> u64 { let @0 q = p; 0 }\n",
             )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_clauses(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_where_and_ensures_move_to_lines_of_their_own_when_the_header_is_long() -> bool {
+        formats_clauses(
+            in "pub fn clamp_to_bound(first_argument: u64, second_argument: u64, third_argument: u64) -> u64 where first_argument < second_argument ensures result >= first_argument && result <= second_argument { first_argument }\n",
+            in "pub fn clamp_to_bound(first_argument: u64, second_argument: u64, third_argument: u64) -> u64\n    where first_argument < second_argument\n    ensures result >= first_argument && result <= second_argument {\n    first_argument\n}\n",
+        )
+            && formats_clauses(
+                in "fn short(x: u64) -> u64 where x > 0 ensures result > x { x }\n",
+                in "fn short(x: u64) -> u64 where x > 0 ensures result > x {\n    x\n}\n",
+            )
+    }
+
+    fn test_an_effect_row_wraps_before_the_parameters() -> bool {
+        formats_clauses(
+            in "fn open_longer_name(in path: Slice[u8], limit: u64) -> Opened eff [Ffi[StdFs], Fail[FmtStop], Alloc] { 0 }\n",
+            in "fn open_longer_name(in path: Slice[u8], limit: u64) -> Opened\n    eff [Ffi[StdFs], Fail[FmtStop], Alloc] {\n    0\n}\n",
+        )
+            && formats_clauses(
+                in "fn short(x: u64) -> u64 eff [Alloc] { x }\n",
+                in "fn short(x: u64) -> u64 eff [Alloc] {\n    x\n}\n",
+            )
+    }
+
+    fn test_a_field_named_ensures_is_not_a_clause() -> bool {
+        formats_clauses(
+            in "struct Contract { requires: u32, ensures: u32 }\n",
+            in "struct Contract {\n    requires: u32,\n    ensures: u32\n}\n",
+        )
     }
 
     fn test_ch3_field_at_at_mode_override() -> bool {
