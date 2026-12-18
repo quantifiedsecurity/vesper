@@ -1,5 +1,92 @@
+diff --git a/crates/vesper-crucible/tests/record_depth.rs b/crates/vesper-crucible/tests/record_depth.rs
+new file mode 100644
+index 000000000..8a2750d5d
+--- /dev/null
++++ b/crates/vesper-crucible/tests/record_depth.rs
+@@ -0,0 +1,81 @@
++//! Recording only (tools/goldens/rust-recorder.patch): runs the explorer and the
++//! fuzzer far enough for their deeper branches to be in the golden: unbounded and
++//! bounded DPOR over small programs with several conflicting fibers (the tests
++//! assert execution counts, which the replay sees as the rows of the search), and
++//! a guided fuzzer that never finds a failure, so it mutates for its whole budget.
++
++mod common;
++
++use common::{Cells, Op, build};
++use vesper_crucible::{
++    ExploreConfig, FuzzConfig, PropError, Source, explore_dpor, fuzz,
++};
++
++const FUZZ_SEEDS: [u64; 3] = [0x11, 0x2152_4550, 0xc0ff_ee00];
++const FUZZ_EXECS: u64 = 500;
++const FUZZ_BYTES: usize = 24;
++const MAGIC: u64 = 0x5645_5350_4552_2100;
++
++fn programs() -> Vec<Vec<Vec<Op>>> {
++    vec![
++        vec![
++            vec![Op::Write(0), Op::Update(0), Op::Read(0)],
++            vec![Op::Write(1), Op::Update(1), Op::Read(1)],
++            vec![Op::Write(2), Op::Update(2), Op::Read(2)],
++        ],
++        vec![
++            vec![Op::Write(0), Op::Update(1)],
++            vec![Op::Update(0), Op::Read(1)],
++            vec![Op::Read(0), Op::Write(1)],
++        ],
++        vec![
++            vec![Op::Write(0), Op::Sleep(10), Op::Update(1), Op::Local],
++            vec![Op::External(1), Op::Update(0), Op::Read(1)],
++            vec![Op::Scheduled(10), Op::Update(1), Op::Write(2)],
++        ],
++        vec![
++            vec![Op::Update(0), Op::Update(0)],
++            vec![Op::Update(0), Op::Update(0)],
++        ],
++    ]
++}
++
++#[test]
++fn dpor_shapes() {
++    for program in programs() {
++        for bound in [None, Some(0), Some(1), Some(2)] {
++            let config = ExploreConfig {
++                max_executions: 600,
++                preemption_bound: bound,
++                ..ExploreConfig::default()
++            };
++            let _ = explore_dpor(&config, || build(&program), |w: &Cells| Ok(w.clone()));
++        }
++    }
++}
++
++#[test]
++fn guided_fuzzer_that_never_fails() {
++    for seed in FUZZ_SEEDS {
++        let config = FuzzConfig {
++            seed,
++            max_execs: FUZZ_EXECS,
++            ..FuzzConfig::default()
++        };
++        let report = fuzz(&config, |src: &mut Source| -> Result<(), PropError> {
++            let data = src.draw_bytes(FUZZ_BYTES)?;
++            if data.len() >= 8 {
++                src.probe().edge(1);
++                let word = u64::from_le_bytes(data[..8].try_into().expect("8 bytes"));
++                if src.probe().eq(10, word, MAGIC) {
++                    src.probe().edge(2);
++                }
++            }
++            if data.len() >= 4 && src.probe().eq(11, u64::from(data[0]), u64::from(data[3])) {
++                src.probe().edge(3);
++            }
++            Ok(())
++        });
++        assert!(report.counterexample.is_none());
++    }
++}
 diff --git a/crates/vesper-port-abi/Cargo.toml b/crates/vesper-port-abi/Cargo.toml
-index 90af8a2f..f74261f4 100644
+index 90af8a2fe..f74261f47 100644
 --- a/crates/vesper-port-abi/Cargo.toml
 +++ b/crates/vesper-port-abi/Cargo.toml
 @@ -6,3 +6,7 @@ description = "Runtime support for Rust bindings of `vesper build --lib` librari
@@ -11,7 +98,7 @@ index 90af8a2f..f74261f4 100644
 +# Record the calls of generated bindings (golden recording only).
 +record = []
 diff --git a/crates/vesper-port-abi/src/lib.rs b/crates/vesper-port-abi/src/lib.rs
-index 0a2b3d3e..4cd0899f 100644
+index 0a2b3d3ec..4cd0899f3 100644
 --- a/crates/vesper-port-abi/src/lib.rs
 +++ b/crates/vesper-port-abi/src/lib.rs
 @@ -45,6 +45,8 @@ use alloc::string::String;
@@ -25,7 +112,7 @@ index 0a2b3d3e..4cd0899f 100644
  mod mirror;
 diff --git a/crates/vesper-port-abi/src/record.rs b/crates/vesper-port-abi/src/record.rs
 new file mode 100644
-index 00000000..b6797044
+index 000000000..b67970444
 --- /dev/null
 +++ b/crates/vesper-port-abi/src/record.rs
 @@ -0,0 +1,462 @@
@@ -493,10 +580,10 @@ index 00000000..b6797044
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
 new file mode 100644
-index 00000000..6cb7024a
+index 000000000..7831af628
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
-@@ -0,0 +1,1684 @@
+@@ -0,0 +1,1699 @@
 +//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
 +//! the recorder): writes the Vesper package that replays a recorded golden.
 +//!
@@ -564,7 +651,12 @@ index 00000000..6cb7024a
 +const ARG_FIRST_MERGED_INPUT: usize = 3;
 +/// Program name plus arguments: `trim` takes a cap and up to three options, `generate` three paths.
 +const TRIM_MIN_ARGS: usize = ARG_CAP + 1;
-+const TRIM_MAX_ARGS: usize = ARG_SESSION_BYTES + 1;
++const ARG_EXTRA_SESSIONS: usize = 8;
++/// Only sessions that call this function are taken as extras (empty: any).
++const ARG_EXTRA_FUNCTION: usize = 9;
++const TRIM_MAX_ARGS: usize = ARG_EXTRA_FUNCTION + 1;
++/// Sessions kept beyond the ones that cover every function, unless asked for more.
++const DEFAULT_EXTRA_SESSIONS: usize = 0;
 +/// `generate <crate dir> <golden> <out dir>` has no command word.
 +const GENERATE_CRATE_DIR: usize = 1;
 +const GENERATE_GOLDEN: usize = 2;
@@ -1192,6 +1284,7 @@ index 00000000..6cb7024a
 +        }
 +        match &p.ty {
 +            Ty::Str | Ty::Scalar(_) | Ty::Named(_) | Ty::Slice(_) => {}
++            Ty::Seq(_) if p.mode == "sink" => {}
 +            other => return Err(format!("parameter of type `{}`", ty_text(other))),
 +        }
 +        model.reach(&p.ty, used)?;
@@ -1223,7 +1316,7 @@ index 00000000..6cb7024a
 +/// function (a fifth of them failures when there are as many), spread evenly
 +/// over the recording, and the blobs those rows use. A golden is read whole by
 +/// `include_str`, which stops at 1 MiB, and a replay costs about 13 ms a call.
-+fn trim(input: &Path, output: &Path, cap: usize, max_row_bytes: usize, session_rows: usize, max_session_bytes: usize) {
++fn trim(input: &Path, output: &Path, cap: usize, max_row_bytes: usize, session_rows: usize, max_session_bytes: usize, extra_sessions: usize, extra_function: &str) {
 +    let text = fs::read_to_string(input).unwrap();
 +    let mut header = Vec::new();
 +    let mut blobs: BTreeMap<String, String> = BTreeMap::new();
@@ -1361,6 +1454,11 @@ index 00000000..6cb7024a
 +            None => break,
 +        }
 +    }
++    // More sessions, spread over the rest from the shortest to the longest: the search and the
++    // shrinker only show their branches over many runs of different shapes.
++    let mut rest: Vec<usize> = candidates.iter().copied().filter(|i| !keep.contains(i) && session_functions(*i).iter().any(|f| f.contains(extra_function))).collect();
++    rest.sort_by_key(|i| (rows[*i].2.lines().count(), *i));
++    keep.extend(spread(&rest, extra_sessions));
 +    let mut out = String::new();
 +    for h in &header {
 +        out.push_str(h);
@@ -1470,6 +1568,8 @@ index 00000000..6cb7024a
 +            arg(ARG_ROW_BYTES, DEFAULT_MAX_ROW_BYTES),
 +            arg(ARG_SESSION_ROWS, DEFAULT_SESSION_ROWS),
 +            arg(ARG_SESSION_BYTES, DEFAULT_MAX_SESSION_BYTES),
++            arg(ARG_EXTRA_SESSIONS, DEFAULT_EXTRA_SESSIONS),
++            args.get(ARG_EXTRA_FUNCTION).map(String::as_str).unwrap_or(""),
 +        );
 +        return;
 +    }
@@ -1674,8 +1774,10 @@ index 00000000..6cb7024a
 +                    pass.push(format!("in a{i}.as_str()"));
 +                    format!("arg_string(in text, in ix, c, at)")
 +                }
-+                Ty::Slice(e) => {
-+                    if inout {
++                Ty::Slice(e) | Ty::Seq(e) => {
++                    if p.mode == "sink" {
++                        pass.push(format!("sink a{i}"));
++                    } else if inout {
 +                        pass.push(format!("inout a{i}.as_slice_mut()"));
 +                        need.separator = true;
 +                        let post = match **e {
@@ -2182,7 +2284,7 @@ index 00000000..6cb7024a
 +    eprintln!("vesper-glue: {} functions replayed, {} types", funcs.len(), used.len());
 +}
 diff --git a/crates/vesper-port-harness/src/lib.rs b/crates/vesper-port-harness/src/lib.rs
-index 74878a0b..c5908a18 100644
+index 74878a0b8..c5908a188 100644
 --- a/crates/vesper-port-harness/src/lib.rs
 +++ b/crates/vesper-port-harness/src/lib.rs
 @@ -55,6 +55,7 @@ use std::path::{Path, PathBuf};
@@ -2213,10 +2315,10 @@ index 74878a0b..c5908a18 100644
                      "cargo:warning={} was not checked: {OBJECT_ENV} is set without {GENERATED_BINDING_ENV}",
 diff --git a/crates/vesper-port-harness/src/record.rs b/crates/vesper-port-harness/src/record.rs
 new file mode 100644
-index 00000000..e6155884
+index 000000000..63eef9801
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/record.rs
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,411 @@
 +//! Golden recording (used only at the `rust-compiler-final` tag): rewrites a
 +//! generated binding so that each `pub fn` reports its call to
 +//! `vesper_port_abi::record`. Handles the flat export ABI: scalars and
@@ -2243,6 +2345,8 @@ index 00000000..e6155884
 +    Str,
 +    Bytes,
 +    Slice,
++    /// `Vec<T>` by value (a `sink` sequence).
++    VecArg,
 +    Unit,
 +    String,
 +    Vec(bool),
@@ -2337,7 +2441,8 @@ index 00000000..e6155884
 +        "&[u8]" => Kind::Bytes,
 +        _ if ty.starts_with("&[") && ty.ends_with(']') => Kind::Slice,
 +        _ if ty.starts_with('&') || ty.contains("mut ") || ty.contains("impl ") => return None,
-+        _ if ty.contains('\'') || ty.contains("dyn ") || ty.starts_with("Vec<") => return None,
++        _ if ty.contains('\'') || ty.contains("dyn ") => return None,
++        _ if ty.starts_with("Vec<") => Kind::VecArg,
 +        _ => Kind::Abi,
 +    })
 +}
@@ -2537,6 +2642,7 @@ index 00000000..e6155884
 +                Some(Kind::Str) => calls.push_str(&format!("    __rec.str({pname});\n")),
 +                Some(Kind::Bytes) => calls.push_str(&format!("    __rec.bytes({pname});\n")),
 +                Some(Kind::Slice) => calls.push_str(&format!("    __rec.slice({pname});\n")),
++                Some(Kind::VecArg) => calls.push_str(&format!("    __rec.slice(&{pname}[..]);\n")),
 +                _ => ok = false,
 +            }
 +        }
@@ -2626,7 +2732,7 @@ index 00000000..e6155884
 +}
 diff --git a/crates/vesper-serde/tests/float_boundaries.rs b/crates/vesper-serde/tests/float_boundaries.rs
 new file mode 100644
-index 00000000..84546c93
+index 000000000..84546c93b
 --- /dev/null
 +++ b/crates/vesper-serde/tests/float_boundaries.rs
 @@ -0,0 +1,44 @@
@@ -2675,7 +2781,7 @@ index 00000000..84546c93
 +    }
 +}
 diff --git a/crates/vesper-silicon/vesper/src/lib.ves b/crates/vesper-silicon/vesper/src/lib.ves
-index 69c15d8e..8532dd6a 100644
+index 69c15d8ed..8532dd6ab 100644
 --- a/crates/vesper-silicon/vesper/src/lib.ves
 +++ b/crates/vesper-silicon/vesper/src/lib.ves
 @@ -716,16 +716,16 @@ pub copy enum DtbFault {

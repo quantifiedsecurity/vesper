@@ -153,6 +153,11 @@ const COFF_SCN_READ: u64 = 1073741824;
 const COFF_SCN_WRITE: u64 = 2147483648;
 const COFF_SCN_ALIGN_SHIFT: u32 = 20;
 const COFF_UNWIND_ALIGNMENT: u64 = 4;
+// Room the ELF request's names buffer reserves beyond the declared names: the
+// file and libcall symbols, and ".Lcode<N>" anchors (about this many bytes
+// each, a few per function).
+const OBJECT_NAME_SLACK_BYTES: u64 = 4096;
+const ANCHOR_NAME_BYTES: u64 = 16;
 const COFF_FUNCTION_TYPE: u64 = 32;
 const COFF_DATA_TYPE: u64 = 0;
 const COFF_STORAGE_EXTERNAL: u64 = 2;
@@ -692,14 +697,8 @@ fn new_layout() -> Layout {
 }
 
 fn push_zeros(inout bytes: ChunkSeq[u8], count: u64) {
-    let mut left = count;
-    loop {
-        if left == 0 {
-            break;
-        }
-        bytes.push(0);
-        left = left -% 1;
-    }
+    let end = bytes.len() +% count;
+    bytes.resize(end, 0);
 }
 
 struct OutputSections {
@@ -2244,10 +2243,14 @@ impl Module {
             }
             at_function = at_function +% 1;
         }
+        let relocated = self.relocated_datas();
         for s in SECTION_RODATA..SECTION_COUNT {
-            let mut at_data = 0;
-            for d in self.datas.as_slice() {
+            for at_data in relocated.as_slice() {
                 if data_section.try_get(at_data).unwrap_or(NO_SECTION) == s {
+                    let d = match self.datas.try_get(at_data) {
+                        Option::Some(x) => x,
+                        Option::None => return ChunkSeq::new[u8](),
+                    };
                     for r in 0..d.relocs {
                         let reloc = match self.data_relocs.try_get(d.reloc +% r) {
                             Option::Some(x) => x,
@@ -2275,7 +2278,6 @@ impl Module {
                         );
                     }
                 }
-                at_data = at_data +% 1;
             }
         }
 
@@ -2289,8 +2291,13 @@ impl Module {
         words[? MACHO_RELOCS_AT] = (words.len() -% relocations_at) / MACHO_RELOC_WORDS;
         words[? MACHO_FLAGS_AT] = MACHO_SUBSECTIONS_VIA_SYMBOLS;
 
+        // The text section moves in whole; the rest append after one
+        // reservation, so no section is copied twice.
+        let appended = ((layout.rodata.len() +% layout.relro.len()) +% layout.data.len())
+            +% (labels.len() +% texts.len());
         let mut bytes = ChunkSeq::new[u8]();
-        bytes.extend(in layout.text.as_slice());
+        swap(inout bytes, inout layout.text);
+        bytes.reserve(appended);
         bytes.extend(in layout.rodata.as_slice());
         bytes.extend(in layout.relro.as_slice());
         bytes.extend(in layout.data.as_slice());
@@ -2700,6 +2707,20 @@ impl Module {
         x86_64_coff_object(in words.as_slice(), in bytes.as_slice())
     }
 
+    // The declaration numbers of the data objects that hold addresses, in
+    // order: the only ones the relocation passes over each data section visit.
+    fn relocated_datas(in self) -> ChunkSeq[u64] {
+        let mut ids = ChunkSeq::new[u64]();
+        let mut at_data = 0;
+        for d in self.datas.as_slice() {
+            if d.relocs != 0 {
+                ids.push(at_data);
+            }
+            at_data = at_data +% 1;
+        }
+        ids
+    }
+
     fn append_elf_data_relocs(
         in self,
         inout words: ChunkSeq[u64],
@@ -2709,15 +2730,18 @@ impl Module {
     ) -> bool {
         // The wire order is by source section. Declarations of writable
         // data and read-only pointer tables can be interleaved.
+        let relocated = self.relocated_datas();
         for s in SECTION_RODATA..SECTION_COUNT {
-            let mut at_data = 0;
-            for d in self.datas.as_slice() {
+            for at_data in relocated.as_slice() {
                 let base = data_at.try_get(at_data).unwrap_or(0);
                 let section = data_section.try_get(at_data).unwrap_or(NO_SECTION);
-                at_data = at_data +% 1;
                 if section != s {
                     continue;
                 }
+                let d = match self.datas.try_get(at_data) {
+                    Option::Some(x) => x,
+                    Option::None => return false,
+                };
                 for r in 0..d.relocs {
                     let reloc = match self.data_relocs.try_get(d.reloc +% r) {
                         Option::Some(x) => x,
@@ -2812,8 +2836,15 @@ impl Module {
                 }
             );
         }
+        // The payload becomes the request's bytes: the text section moves in
+        // whole, then the other sections, each function's split code and the
+        // symbol names append to it. One reservation covers them all.
+        let split_code = if self.split { self.code.len() } else { 0 };
+        let appended = ((layout.rodata.len() +% layout.relro.len()) +% layout.data.len())
+            +% (split_code +% self.names.len());
         let mut payload = ChunkSeq::new[u8]();
-        payload.extend(in layout.text.as_slice());
+        swap(inout payload, inout layout.text);
+        payload.reserve(appended +% (OBJECT_NAME_SLACK_BYTES +% (nfuncs *% ANCHOR_NAME_BYTES)));
         payload.extend(in layout.rodata.as_slice());
         payload.extend(in layout.relro.as_slice());
         payload.extend(in layout.data.as_slice());
@@ -3007,8 +3038,7 @@ impl Module {
         {
             return ChunkSeq::new[u8]();
         }
-        let mut bytes = ChunkSeq::new[u8]();
-        bytes.extend(in payload.as_slice());
+        let mut bytes = payload;
         bytes.extend(in names.as_slice());
         if self.bare == BareTarget::Rv64Linux {
             return write_riscv64gc_linux_elf(in words.as_slice(), in bytes.as_slice());

@@ -1,0 +1,576 @@
+// `value::decode` and `value::encode` of crates/vesper-sim-session/src/
+// value.rs: a scenario's JSON checked against a checked type, with the Rust
+// crate's error texts, and written back in the canonical form `encode` gives
+// (an object's members in key order, an enum as its name or `{name: payload}`).
+//
+// A value whose answer needs a float's shortest printing is declined: this
+// document model has no float reader. That is a mismatch message that shows
+// a fraction, an exponent or a magnitude past `i64`, and, when the canonical
+// form is written (`print`), an `f64` that is not an integer of at most 2^53.
+use self::jsonval::{member_count, member_key, member_value, members, negative_value, put_display};
+use self::world::{
+    Types, add_name, arg, arity, import, is_named, is_tuple, is_unit, member, name_range,
+    put_type_name, range_extend, vars_new, vars_push
+};
+use @vesper/json-doc::json::{
+    ARRAY, BOOL, Doc, NONE, NULL, NUMBER, OBJECT, STRING, field, is_true, item, items, kind,
+    put_str_of, put_string, put_u64, str_is, u64_value
+};
+use @vesper/tool-kit::{same};
+
+// What a decode found.
+pub const DECODED: u64 = 0;
+pub const MISMATCH: u64 = 1;
+// A value this slice cannot answer for (see the top of the file).
+pub const DECLINED: u64 = 2;
+
+// `sim_valid_value_depth`: the deepest value nesting a scenario may have.
+const MAX_DEPTH: u64 = 64;
+// The largest integer an `f64` holds exactly, which prints as `N.0`.
+const FLOAT_EXACT: u64 = 9007199254740992;
+// The largest values of `u8` and `u32`.
+const U8_MAX: u64 = 255;
+const U64_MAX: u64 = 18446744073709551615;
+// The largest `i64`, as the `u64` that holds it.
+const I64_MAX: u64 = 9223372036854775807;
+const U32_MAX: u64 = 4294967295;
+
+const TYPE_U8: Str = "u8";
+const TYPE_U32: Str = "u32";
+const TYPE_U64: Str = "u64";
+const TYPE_I64: Str = "i64";
+const TYPE_F64: Str = "f64";
+const TYPE_BOOL: Str = "bool";
+const TYPE_STRING: Str = "String";
+const TYPE_NEVER: Str = "Never";
+
+const MEMBER_VARIANTS: Str = "variants";
+const MEMBER_FIELDS: Str = "fields";
+const MEMBER_GENERICS: Str = "generics";
+const MEMBER_IS_ENUM: Str = "is_enum";
+const MEMBER_NAMED: Str = "named";
+const MEMBER_NAME: Str = "name";
+const MEMBER_TY: Str = "ty";
+
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const MINUS: u8 = 45;
+const DOT: u8 = 46;
+const ZERO: u8 = 48;
+const NULL_TEXT: Str = "null";
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+// The words of a name or value range in the lists a variant's fields build.
+const RANGE_WORDS: u64 = 2;
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+// `expected a value of type T, found J`, or a decline when J cannot be shown.
+fn mismatch(inout error: ChunkSeq[u8], in t: Types, ty: u64, in s: Doc, node: u64) -> u64 {
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !put_display(inout shown, in s, node) {
+        return DECLINED;
+    }
+    put_text(inout error, in "expected a value of type ");
+    put_type_name(inout error, in t, ty);
+    put_text(inout error, in ", found ");
+    error.extend(in shown.as_slice());
+    MISMATCH
+}
+
+// `as_i64` without the `-0` that serde_json reads as a float.
+fn signed_value(in s: Doc, node: u64) -> Option[i64] {
+    match u64_value(in s, node) {
+        Option::Some(n) => {
+            if n <= I64_MAX {
+                Option::Some(wrapping_i64(n))
+            } else {
+                Option::None
+            }
+        },
+        Option::None => negative_value(in s, node),
+    }
+}
+
+// The name of the named type `ty`, as bytes.
+fn type_name_of(in t: Types, ty: u64) -> ChunkSeq[u8] {
+    let mut to: u64 = 0;
+    let from = name_range(in t, ty, inout to);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    range_extend(inout name, in t.text, from, to);
+    name
+}
+
+// Whether `name` is the text `expected`.
+fn is_name(in name: ChunkSeq[u8], in expected: Str) -> bool {
+    same(in name.as_slice(), in expected.as_bytes())
+}
+
+// Whether the range `a` of `pool` orders before the range `b`.
+fn range_before(in pool: Slice[u8], a_from: u64, a_to: u64, b_from: u64, b_to: u64) -> bool {
+    let a_len = a_to -% a_from;
+    let b_len = b_to -% b_from;
+    let shared = if a_len < b_len { a_len } else { b_len };
+    for i in 0..shared {
+        let x = pool.try_get(a_from +% i).unwrap_or(0);
+        let y = pool.try_get(b_from +% i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a_len < b_len
+}
+
+// `decode` then `encode` of `s[node]` as a value of type `ty`: the canonical
+// JSON appended to `encoded`, or in `error` why not.
+pub fn decode(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    in s: Doc,
+    node: u64,
+    depth: u64,
+    print: bool,
+    inout encoded: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 {
+    if depth > MAX_DEPTH {
+        put_text(inout error, in "value nesting exceeds the scenario limit");
+        return MISMATCH;
+    }
+    let k = kind(in s, node);
+    if is_unit(in t, ty) {
+        if k == NULL {
+            put_text(inout encoded, in NULL_TEXT);
+            return DECODED;
+        }
+        return mismatch(inout error, in t, ty, in s, node);
+    }
+    if is_tuple(in t, ty) {
+        if k != ARRAY || items(in s, node) != arity(in t, ty) {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+        encoded.push(OPEN_BRACKET);
+        for i in 0..arity(in t, ty) {
+            if i > 0 {
+                encoded.push(COMMA);
+            }
+            let status = decode(
+                in f,
+                adts,
+                inout t,
+                arg(in t, ty, i),
+                in s,
+                item(in s, node, i),
+                depth +% 1,
+                print,
+                inout encoded,
+                inout error
+            );
+            if status != DECODED {
+                return status;
+            }
+        }
+        encoded.push(CLOSE_BRACKET);
+        return DECODED;
+    }
+    if !is_named(in t, ty) {
+        put_text(inout error, in "unsupported type ");
+        put_type_name(inout error, in t, ty);
+        put_text(inout error, in " in a host value");
+        return MISMATCH;
+    }
+    let name = type_name_of(in t, ty);
+    if is_name(in name, in TYPE_U8)
+        || is_name(in name, in TYPE_U32)
+        || is_name(in name, in TYPE_U64)
+    {
+        match u64_value(in s, node) {
+            Option::Some(n) => {
+                let mut limit: u64 = U64_MAX;
+                if is_name(in name, in TYPE_U8) {
+                    limit = U8_MAX;
+                } else if is_name(in name, in TYPE_U32) {
+                    limit = U32_MAX;
+                }
+                if n > limit {
+                    put_u64(inout error, n);
+                    put_text(inout error, in " is out of range for ");
+                    error.extend(in name.as_slice());
+                    return MISMATCH;
+                }
+                put_u64(inout encoded, n);
+                return DECODED;
+            },
+            Option::None => return mismatch(inout error, in t, ty, in s, node),
+        }
+    }
+    if is_name(in name, in TYPE_I64) {
+        match signed_value(in s, node) {
+            Option::Some(n) => {
+                if n < 0 {
+                    encoded.push(MINUS);
+                }
+                if n < 0 {
+                    put_u64(inout encoded, 0 -% wrapping_u64(n));
+                } else {
+                    put_u64(inout encoded, wrapping_u64(n));
+                }
+                return DECODED;
+            },
+            Option::None => return mismatch(inout error, in t, ty, in s, node),
+        }
+    }
+    if is_name(in name, in TYPE_F64) {
+        if k != NUMBER {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+        // Any number is an `f64`; only writing one needs its shortest printing.
+        match u64_value(in s, node) {
+            Option::Some(n) => {
+                if print && n > FLOAT_EXACT {
+                    return DECLINED;
+                }
+                put_u64(inout encoded, n);
+                encoded.push(DOT);
+                encoded.push(ZERO);
+                return DECODED;
+            },
+            Option::None => {},
+        }
+        match negative_value(in s, node) {
+            Option::Some(n) => {
+                let magnitude = 0 -% wrapping_u64(n);
+                if print && magnitude > FLOAT_EXACT {
+                    return DECLINED;
+                }
+                encoded.push(MINUS);
+                put_u64(inout encoded, magnitude);
+                encoded.push(DOT);
+                encoded.push(ZERO);
+                return DECODED;
+            },
+            Option::None => {
+                if print {
+                    return DECLINED;
+                }
+                return DECODED;
+            },
+        }
+    }
+    if is_name(in name, in TYPE_BOOL) {
+        if k != BOOL {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+        if is_true(in s, node) {
+            put_text(inout encoded, in TRUE_TEXT);
+        } else {
+            put_text(inout encoded, in FALSE_TEXT);
+        }
+        return DECODED;
+    }
+    if is_name(in name, in TYPE_STRING) {
+        if k != STRING {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout text, in s, node);
+        put_string(inout encoded, in text.as_slice());
+        return DECODED;
+    }
+    if is_name(in name, in TYPE_NEVER) {
+        put_text(inout error, in "no value inhabits Never");
+        return MISMATCH;
+    }
+    decode_adt(
+        in f,
+        adts,
+        inout t,
+        ty,
+        in name.as_slice(),
+        in s,
+        node,
+        depth,
+        print,
+        inout encoded,
+        inout error
+    )
+}
+
+// An ADT's value: its constructor and payload as `value::decode_at` reads
+// them, written as `encode_at` writes them.
+fn decode_adt(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    in name: Slice[u8],
+    in s: Doc,
+    node: u64,
+    depth: u64,
+    print: bool,
+    inout encoded: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 {
+    let adt = member(in f, adts, in name);
+    if adt == NONE {
+        put_text(inout error, in "unsupported type ");
+        error.extend(in name);
+        put_text(inout error, in " in a host value");
+        return MISMATCH;
+    }
+    let generics = field(in f, adt, in MEMBER_GENERICS);
+    if items(in f, generics) != arity(in t, ty) {
+        put_text(inout error, in "type ");
+        put_type_name(inout error, in t, ty);
+        put_text(inout error, in " has unresolved generics");
+        return MISMATCH;
+    }
+    let mut vars = vars_new();
+    for g in 0..items(in f, generics) {
+        let mut to: u64 = 0;
+        let from = add_name(inout t, in f, item(in f, generics, g), inout to);
+        vars_push(inout vars, from, to, arg(in t, ty, g));
+    }
+    let is_enum = is_true(in f, field(in f, adt, in MEMBER_IS_ENUM));
+    let variants = field(in f, adt, in MEMBER_VARIANTS);
+    // The constructor's name and the payload node (NONE for none).
+    let mut tag: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut payload = node;
+    let mut pairs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if is_enum {
+        let k = kind(in s, node);
+        if k == STRING {
+            put_str_of(inout tag, in s, node);
+            payload = NONE;
+        } else if k == OBJECT {
+            pairs = members(in s, node);
+            if member_count(in pairs.as_slice()) != 1 {
+                return mismatch(inout error, in t, ty, in s, node);
+            }
+            put_str_of(inout tag, in s, member_key(in pairs.as_slice(), 0));
+            payload = member_value(in pairs.as_slice(), 0);
+        } else {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+    } else {
+        put_str_of(inout tag, in f, field(in f, item(in f, variants, 0), in MEMBER_NAME));
+    }
+    let mut variant = NONE;
+    for v in 0..items(in f, variants) {
+        if variant == NONE
+            && str_is(in f, field(in f, item(in f, variants, v), in MEMBER_NAME), in tag.as_slice())
+        {
+            variant = item(in f, variants, v);
+        }
+    }
+    if variant == NONE {
+        put_text(inout error, in "type ");
+        error.extend(in name);
+        put_text(inout error, in " has no constructor ");
+        error.extend(in tag.as_slice());
+        return MISMATCH;
+    }
+    let fields = field(in f, variant, in MEMBER_FIELDS);
+    let count = items(in f, fields);
+    let named = is_true(in f, field(in f, variant, in MEMBER_NAMED));
+    // The payload text, and whether there is one.
+    let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_body = false;
+    if payload == NONE {
+        if count != 0 {
+            put_text(inout error, in "constructor ");
+            error.extend(in tag.as_slice());
+            put_text(inout error, in " needs a payload");
+            return MISMATCH;
+        }
+    } else if count == 0 {
+        if is_enum {
+            put_text(inout error, in "constructor ");
+            error.extend(in tag.as_slice());
+            put_text(inout error, in " takes no payload");
+            return MISMATCH;
+        }
+        let empty_object = kind(in s, payload) == OBJECT
+            && member_count(in members(in s, payload).as_slice()) == 0;
+        let empty_array = !named && kind(in s, payload) == ARRAY && items(in s, payload) == 0;
+        if !empty_object && !empty_array {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+    } else if named {
+        if kind(in s, payload) != OBJECT {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+        let given = members(in s, payload);
+        if member_count(in given.as_slice()) != count {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+        // The fields in declaration order, then written in name order.
+        let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut name_ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut values: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut value_ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..count {
+            let declared = item(in f, fields, i);
+            let mut field_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_str_of(inout field_name, in f, field(in f, declared, in MEMBER_NAME));
+            let mut found = NONE;
+            for n in 0..member_count(in given.as_slice()) {
+                if str_is(in s, member_key(in given.as_slice(), n), in field_name.as_slice()) {
+                    found = member_value(in given.as_slice(), n);
+                }
+            }
+            if found == NONE {
+                put_text(inout error, in "missing field ");
+                error.extend(in field_name.as_slice());
+                return MISMATCH;
+            }
+            let field_ty = import(inout t, in f, field(in f, declared, in MEMBER_TY), in vars);
+            let from = values.len();
+            let status = decode(
+                in f,
+                adts,
+                inout t,
+                field_ty,
+                in s,
+                found,
+                depth +% 1,
+                print,
+                inout values,
+                inout error
+            );
+            if status != DECODED {
+                return status;
+            }
+            name_ranges.push(names.len());
+            names.extend(in field_name.as_slice());
+            name_ranges.push(names.len());
+            value_ranges.push(from);
+            value_ranges.push(values.len());
+        }
+        let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+        for _ in 0..count {
+            done.push(false);
+        }
+        body.push(OPEN_BRACE);
+        for emitted in 0..count {
+            let mut best = NONE;
+            for i in 0..count {
+                if !done.try_get(i).unwrap_or(true) {
+                    if best == NONE {
+                        best = i;
+                    } else if range_before(
+                        in names.as_slice(),
+                        name_ranges.try_get(i *% RANGE_WORDS).unwrap_or(0),
+                        name_ranges.try_get((i *% RANGE_WORDS) +% 1).unwrap_or(0),
+                        name_ranges.try_get(best *% RANGE_WORDS).unwrap_or(0),
+                        name_ranges.try_get((best *% RANGE_WORDS) +% 1).unwrap_or(0)
+                    ) {
+                        best = i;
+                    }
+                }
+            }
+            let _ = done.try_set(best, true);
+            if emitted > 0 {
+                body.push(COMMA);
+            }
+            let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            range_extend(
+                inout key,
+                in names,
+                name_ranges.try_get(best *% RANGE_WORDS).unwrap_or(0),
+                name_ranges.try_get((best *% RANGE_WORDS) +% 1).unwrap_or(0)
+            );
+            put_string(inout body, in key.as_slice());
+            body.push(COLON);
+            range_extend(
+                inout body,
+                in values,
+                value_ranges.try_get(best *% RANGE_WORDS).unwrap_or(0),
+                value_ranges.try_get((best *% RANGE_WORDS) +% 1).unwrap_or(0)
+            );
+        }
+        body.push(CLOSE_BRACE);
+        has_body = true;
+    } else if count == 1 {
+        let field_ty = import(
+            inout t,
+            in f,
+            field(in f, item(in f, fields, 0), in MEMBER_TY),
+            in vars
+        );
+        let status = decode(
+            in f,
+            adts,
+            inout t,
+            field_ty,
+            in s,
+            payload,
+            depth +% 1,
+            print,
+            inout body,
+            inout error
+        );
+        if status != DECODED {
+            return status;
+        }
+        has_body = true;
+    } else {
+        if kind(in s, payload) != ARRAY || items(in s, payload) != count {
+            return mismatch(inout error, in t, ty, in s, node);
+        }
+        body.push(OPEN_BRACKET);
+        for i in 0..count {
+            if i > 0 {
+                body.push(COMMA);
+            }
+            let field_ty = import(
+                inout t,
+                in f,
+                field(in f, item(in f, fields, i), in MEMBER_TY),
+                in vars
+            );
+            let status = decode(
+                in f,
+                adts,
+                inout t,
+                field_ty,
+                in s,
+                item(in s, payload, i),
+                depth +% 1,
+                print,
+                inout body,
+                inout error
+            );
+            if status != DECODED {
+                return status;
+            }
+        }
+        body.push(CLOSE_BRACKET);
+        has_body = true;
+    }
+    if is_enum {
+        if has_body {
+            encoded.push(OPEN_BRACE);
+            put_string(inout encoded, in tag.as_slice());
+            encoded.push(COLON);
+            encoded.extend(in body.as_slice());
+            encoded.push(CLOSE_BRACE);
+        } else {
+            put_string(inout encoded, in tag.as_slice());
+        }
+    } else if has_body {
+        encoded.extend(in body.as_slice());
+    } else {
+        encoded.push(OPEN_BRACE);
+        encoded.push(CLOSE_BRACE);
+    }
+    DECODED
+}

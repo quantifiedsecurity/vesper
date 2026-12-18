@@ -1,0 +1,184 @@
+// How `serde_json::Value` shows a scenario's JSON (crates/vesper-sim-session
+// `value::decode` prints it in its mismatch messages): the compact text, an
+// object's members once per key (the last of a repeated key wins) in key
+// order. A number that is neither a `u64` nor an `i64` (a fraction, an
+// exponent, a magnitude past both) is a float to serde_json, whose shortest
+// printing this document model does not have: the display stops there.
+use @vesper/json-doc::json::{
+    ARRAY, BOOL, Doc, NONE, NUMBER, OBJECT, STRING, entries, entry_key, entry_value, i64_value,
+    is_true, item, items, kind, put, put_str_of, put_string, put_u64, u64_value
+};
+
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const MINUS: u8 = 45;
+// The words of one member in `members`: the key node and the value node.
+const MEMBER_WORDS: u64 = 2;
+
+fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    b.try_get(i).unwrap_or(0)
+}
+
+// Whether the key node `a` orders before `b` (`String`'s order).
+fn key_before(in doc: Doc, a: u64, b: u64) -> bool {
+    let mut left: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut right: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout left, in doc, a);
+    put_str_of(inout right, in doc, b);
+    let shared = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    for i in 0..shared {
+        let x = byte_at(in left.as_slice(), i);
+        let y = byte_at(in right.as_slice(), i);
+        if x != y {
+            return x < y;
+        }
+    }
+    left.len() < right.len()
+}
+
+fn same_key(in doc: Doc, a: u64, b: u64) -> bool {
+    !key_before(in doc, a, b) && !key_before(in doc, b, a)
+}
+
+// The members of an object as a `serde_json::Map` holds them: one per key,
+// in key order, as pairs of (key node, value node).
+pub fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
+    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..entries(in doc, object) {
+        let key = entry_key(in doc, object, i);
+        let value = entry_value(in doc, object, i);
+        let mut placed = false;
+        let mut at: u64 = 0;
+        // The pairs before `at` order before `key`.
+        let count = sorted.len() / MEMBER_WORDS;
+        loop {
+            if at >= count {
+                break;
+            }
+            let other = sorted.try_get(at *% MEMBER_WORDS).unwrap_or(NONE);
+            if same_key(in doc, other, key) {
+                let _ = sorted.try_set((at *% MEMBER_WORDS) +% 1, value);
+                placed = true;
+                break;
+            }
+            if !key_before(in doc, other, key) {
+                break;
+            }
+            at = at +% 1;
+        }
+        if !placed {
+            let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for j in 0..(at *% MEMBER_WORDS) {
+                next.push(sorted.try_get(j).unwrap_or(NONE));
+            }
+            next.push(key);
+            next.push(value);
+            for j in (at *% MEMBER_WORDS)..sorted.len() {
+                next.push(sorted.try_get(j).unwrap_or(NONE));
+            }
+            sorted = next;
+        }
+    }
+    sorted
+}
+
+// A negative integer: `-0` is a float to serde_json, so not one.
+pub fn negative_value(in doc: Doc, node: u64) -> Option[i64] {
+    match i64_value(in doc, node) {
+        Option::Some(n) => {
+            if n < 0 { Option::Some(n) } else { Option::None }
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The number of members `members` has.
+pub fn member_count(in pairs: Slice[u64]) -> u64 {
+    pairs.len() / MEMBER_WORDS
+}
+
+pub fn member_key(in pairs: Slice[u64], i: u64) -> u64 {
+    pairs.try_get(i *% MEMBER_WORDS).unwrap_or(NONE)
+}
+
+pub fn member_value(in pairs: Slice[u64], i: u64) -> u64 {
+    pairs.try_get((i *% MEMBER_WORDS) +% 1).unwrap_or(NONE)
+}
+
+// `value.to_string()`: the compact JSON of `node`, false for a number this
+// document model cannot print.
+pub fn put_display(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
+    let k = kind(in doc, node);
+    if k == BOOL {
+        if is_true(in doc, node) {
+            put(inout r#out, in "true");
+        } else {
+            put(inout r#out, in "false");
+        }
+        return true;
+    }
+    if k == NUMBER {
+        match u64_value(in doc, node) {
+            Option::Some(n) => {
+                put_u64(inout r#out, n);
+                return true;
+            },
+            Option::None => {},
+        }
+        return match negative_value(in doc, node) {
+            Option::Some(n) => {
+                r#out.push(MINUS);
+                put_u64(inout r#out, 0 -% wrapping_u64(n));
+                true
+            },
+            Option::None => false,
+        };
+    }
+    if k == STRING {
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout bytes, in doc, node);
+        put_string(inout r#out, in bytes.as_slice());
+        return true;
+    }
+    if k == ARRAY {
+        r#out.push(OPEN_BRACKET);
+        for i in 0..items(in doc, node) {
+            if i != 0 {
+                r#out.push(COMMA);
+            }
+            if !put_display(inout r#out, in doc, item(in doc, node, i)) {
+                return false;
+            }
+        }
+        r#out.push(CLOSE_BRACKET);
+        return true;
+    }
+    if k == OBJECT {
+        let pairs = members(in doc, node);
+        r#out.push(OPEN_BRACE);
+        for i in 0..member_count(in pairs.as_slice()) {
+            if i != 0 {
+                r#out.push(COMMA);
+            }
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_str_of(inout name, in doc, member_key(in pairs.as_slice(), i));
+            put_string(inout r#out, in name.as_slice());
+            r#out.push(COLON);
+            if !put_display(inout r#out, in doc, member_value(in pairs.as_slice(), i)) {
+                return false;
+            }
+        }
+        r#out.push(CLOSE_BRACE);
+        return true;
+    }
+    put(inout r#out, in "null");
+    true
+}

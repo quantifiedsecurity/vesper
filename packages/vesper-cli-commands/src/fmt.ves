@@ -10,9 +10,10 @@ use @vesper-std/fs::{
     read_nofollow_limit, same_file, create_staged, remove_staged, rename_path
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_start, entry_end, entry_kind, list_dir_path};
+use @vesper-std/process::{read_wait, stdin_handle};
 use @vesper/fmt::{
     FmtFail, format, format_comments, format_recovery, recovery_ok, recovery_error, recovery_output,
-    recovery_changed, recovery_edits, fail_code, fail_offset
+    recovery_changed, recovery_edits, fail_code, fail_offset, unified_diff
 };
 use super::{
     Ascii, PrintFailed, arg, byte_at, delegate, fail, io_error_text, is_separator, join, json_bool,
@@ -65,7 +66,7 @@ fn stat_edits() -> u64 {
 }
 
 fn fmt_help() -> Str {
-    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments] [--check] [--json]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete functions and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
+    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments] [--check] [--diff] [--json]\n                   [--exclude PATH]... [--exclude-from FILE]... [--no-default-excludes]\n       vesper fmt (- | --stdin) [--recovery | --proof-comments] [--check] [--diff]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories, the paths of\n--exclude and --exclude-from (one path per line; # starts a comment) and, below a walked\ndirectory, the paths of its scripts/fmt-exclude.txt unless --no-default-excludes is given.\nPaths named on the command line are always formatted.\nWith - or --stdin the source is read from standard input and the formatted text written to\nstandard output.\nDiff mode (--diff) never writes: it prints a unified diff of each file that needs formatting and\nexits nonzero, as --check does.\nA syntax error names its line and column.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete top-level declarations and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
 }
 
 // A list of paths in one byte arena: path `i` is `bytes[start(i)..ends[i]]`.
@@ -147,13 +148,19 @@ fn file_report(
     check: bool,
     mode: FormatMode,
     in path: Slice[u8],
-    entry: bool
+    entry: bool,
+    has_diff: bool,
+    in diff: Slice[u8]
 ) {
     r#out.push(123);
     json_key(inout r#out, in "changed", true);
     json_bool(inout r#out, span_at(in stats, stat_changed()) != 0);
     json_key(inout r#out, in "check", false);
     json_bool(inout r#out, check);
+    if has_diff {
+        json_key(inout r#out, in "diff", false);
+        json_string(inout r#out, in diff);
+    }
     if span_at(in stats, stat_has_edits()) != 0 {
         json_key(inout r#out, in "edits", false);
         push_decimal(inout r#out, span_at(in stats, stat_edits()));
@@ -376,6 +383,7 @@ fn skipped_dir(in name: Slice[u8]) -> bool {
 // listed lossily, so the Rust CLI, which keeps the `OsString`, must run.
 fn walk(
     in root: Slice[u8],
+    in excludes: Paths,
     inout files: Paths,
     inout visited: u64,
     inout err: ChunkSeq[u8]
@@ -426,11 +434,15 @@ fn walk(
             if kind == kind_dir() {
                 if !skipped_dir(in name.as_slice()) {
                     let child_path = join(in dir.as_slice(), in name.as_slice(), windows);
-                    paths_push(inout subdirs, in child_path.as_slice());
+                    if !excluded(in excludes, in child_path.as_slice()) {
+                        paths_push(inout subdirs, in child_path.as_slice());
+                    }
                 }
             } else if kind == kind_file() && ves_name(in name.as_slice()) {
                 let child_path = join(in dir.as_slice(), in name.as_slice(), windows);
-                paths_push(inout files, in child_path.as_slice());
+                if !excluded(in excludes, in child_path.as_slice()) {
+                    paths_push(inout files, in child_path.as_slice());
+                }
             }
         }
         let subdir_count = subdirs.ends.len();
@@ -464,6 +476,9 @@ copy struct FmtStop {
     fmt: u64,
     offset: u64,
     recovery: bool,
+    // A syntax error's place in the source, from 1 (0: none).
+    line: u64,
+    column: u64,
 }
 
 const FMT_IO: u32 = 0;
@@ -486,11 +501,75 @@ copy struct FmtDone {
 }
 
 fn fmt_stop(code: u32) -> FmtStop {
-    FmtStop { code, io_error: IoError { kind: 0, os: 0 }, fmt: 0, offset: 0, recovery: false }
+    FmtStop {
+        code,
+        io_error: IoError { kind: 0, os: 0 },
+        fmt: 0,
+        offset: 0,
+        recovery: false,
+        line: 0,
+        column: 0,
+    }
 }
 
 fn fmt_io(e: IoError) -> FmtStop {
-    FmtStop { code: FMT_IO, io_error: e, fmt: 0, offset: 0, recovery: false }
+    FmtStop { code: FMT_IO, io_error: e, fmt: 0, offset: 0, recovery: false, line: 0, column: 0 }
+}
+
+// The line and column, both from 1, of byte `offset` of `text` (an offset
+// past the end counts as the end): the column counts characters, as an
+// editor shows it.
+copy struct Place {
+    line: u64,
+    column: u64,
+}
+
+fn place_of(in text: Slice[u8], offset: u64) -> Place {
+    let end = if offset < text.len() {
+        offset
+    } else {
+        text.len()
+    };
+    let mut line: u64 = 1;
+    let mut column: u64 = 1;
+    for i in 0..end {
+        let b = byte_at(in text, i);
+        if b == Ascii::LineFeed {
+            line = line +% 1;
+            column = 1;
+        } else if b < UTF8_CONTINUATION_START || b >= UTF8_CONTINUATION_END {
+            column = column +% 1;
+        }
+    }
+    Place { line, column }
+}
+
+// UTF-8 continuation bytes are 0x80..0xC0.
+const UTF8_CONTINUATION_START: u8 = 128;
+const UTF8_CONTINUATION_END: u8 = 192;
+
+// `cannot format source: <error>` or `cannot format recovery source: <error>`,
+// with a syntax error's place.
+fn format_failure_message(
+    inout r#out: ChunkSeq[u8],
+    recovery: bool,
+    code: u64,
+    offset: u64,
+    line: u64,
+    column: u64
+) {
+    if recovery {
+        r#out.extend(in "cannot format recovery source: ".as_bytes());
+    } else {
+        r#out.extend(in "cannot format source: ".as_bytes());
+    }
+    fmt_error_name(inout r#out, code, offset);
+    if code == FMT_E_SYNTAX && line != 0 {
+        r#out.extend(in " at line ".as_bytes());
+        push_decimal(inout r#out, line);
+        r#out.extend(in ", column ".as_bytes());
+        push_decimal(inout r#out, column);
+    }
 }
 
 // `fmt_commands::open_input`: the regular UTF-8 file at `path`, read
@@ -751,12 +830,19 @@ fn fmt_steps(
     };
     let run = fmt_run(in text.as_str(), mode);
     if !run.ok {
+        let place = if fail_code(run.fail) == FMT_E_SYNTAX {
+            place_of(in input.bytes.as_slice(), fail_offset(run.fail))
+        } else {
+            Place { line: 0, column: 0 }
+        };
         return Fail::raise(FmtStop {
             code: FMT_FORMATTER,
             io_error: IoError { kind: 0, os: 0 },
             fmt: fail_code(run.fail),
             offset: fail_offset(run.fail),
             recovery: mode == FormatMode::Recovery,
+            line: place.line,
+            column: place.column,
         });
     }
     let changed = run.changed;
@@ -796,12 +882,15 @@ fn fmt_message(inout r#out: ChunkSeq[u8], stop: FmtStop) eff [Ffi[StdFs]] {
         r#out.extend(in "fmt input must be UTF-8".as_bytes());
     } else if code == FMT_CHANGED {
         r#out.extend(in "fmt input changed during formatting; retry".as_bytes());
-    } else if stop.recovery {
-        r#out.extend(in "cannot format recovery source: ".as_bytes());
-        fmt_error_name(inout r#out, stop.fmt, stop.offset);
     } else {
-        r#out.extend(in "cannot format source: ".as_bytes());
-        fmt_error_name(inout r#out, stop.fmt, stop.offset);
+        format_failure_message(
+            inout r#out,
+            stop.recovery,
+            stop.fmt,
+            stop.offset,
+            stop.line,
+            stop.column
+        );
     }
 }
 
@@ -868,8 +957,304 @@ fn fmt_failed(in error: Slice[u8], json: bool) -> i64 eff [Ffi[StdFs], Fail[Prin
     fail(in error)
 }
 
+// What `--diff` prints for the file at `path`: the unified diff of its
+// text to the formatted one, or nothing when it cannot be read or formatted
+// (the run already reported that).
+fn fmt_diff_text(in path: Slice[u8], mode: FormatMode) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[FmtStop] in {
+        fmt_diff_of(in path, mode)
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    }
+}
+
+fn fmt_diff_of(
+    in path: Slice[u8],
+    mode: FormatMode
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[FmtStop]] {
+    let input = fmt_open(in path);
+    let text = match String::from_utf8(in input.bytes.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Fail::raise(fmt_stop(FMT_NOT_UTF8)),
+    };
+    let run = fmt_run(in text.as_str(), mode);
+    let mut diff: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if run.ok {
+        let shown = exclude_key(in path);
+        unified_diff(
+            inout diff,
+            in shown.as_slice(),
+            in input.bytes.as_slice(),
+            in run.output.as_slice()
+        );
+    }
+    diff
+}
+
+// ---------------------------------------------------------------- excludes
+
+// Where a directory's own exclusions are listed, below it.
+const DEFAULT_EXCLUDES: Str = "scripts/fmt-exclude.txt";
+// The largest exclusion file (a line is a path; the repository's has 50).
+const MAX_EXCLUDE_BYTES: u64 = 1048576;
+const COMMENT_MARK: u8 = 35;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+
+// `path` as the exclusions compare it: `/` between names (a Windows path is
+// joined with `\`, and its exclusions are written with `/`), no leading `./`
+// and no trailing `/`.
+fn exclude_key(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut slashed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let windows = os() == os_windows();
+    for i in 0..path.len() {
+        let b = byte_at(in path, i);
+        if windows && b == Ascii::Backslash {
+            slashed.push(Ascii::Slash);
+        } else {
+            slashed.push(b);
+        }
+    }
+    trim_key(in slashed.as_slice())
+}
+
+fn trim_key(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    loop {
+        if (start +% 1) < path.len()
+            && byte_at(in path, start) == Ascii::Dot
+            && byte_at(in path, start +% 1) == Ascii::Slash
+        {
+            start = start +% 2;
+        } else {
+            break;
+        }
+    }
+    let mut end = path.len();
+    loop {
+        if end > (start +% 1) && byte_at(in path, end -% 1) == Ascii::Slash {
+            end = end -% 1;
+        } else {
+            break;
+        }
+    }
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    key.extend(in path[start..end]);
+    key
+}
+
+// Whether `path` is one of the excluded paths or below one.
+fn excluded(in excludes: Paths, in path: Slice[u8]) -> bool {
+    if excludes.ends.is_empty() {
+        return false;
+    }
+    let key = exclude_key(in path);
+    let key_bytes = key.as_slice();
+    for i in 0..excludes.ends.len() {
+        let entry = paths_get(in excludes, i);
+        let n = entry.len();
+        if key_bytes.len() < n || !same(in key_bytes[0..n], in entry.as_slice()) {
+            continue;
+        }
+        if key_bytes.len() == n || byte_at(in key_bytes, n) == Ascii::Slash {
+            return true;
+        }
+    }
+    false
+}
+
+// Add the paths of an exclusion file's `text` to `excludes`, each below
+// `base` (empty: as written): one path per line, blank lines and lines
+// starting with `#` are ignored, surrounding blanks are not part of a path.
+fn push_excludes(inout excludes: Paths, in base: Slice[u8], in text: Slice[u8]) {
+    let windows = os() == os_windows();
+    let mut start: u64 = 0;
+    for i in 0..(text.len() +% 1) {
+        if i != text.len() && byte_at(in text, i) != Ascii::LineFeed {
+            continue;
+        }
+        let mut from = start;
+        let mut to = i;
+        start = i +% 1;
+        loop {
+            if from < to && blank(byte_at(in text, from)) {
+                from = from +% 1;
+            } else {
+                break;
+            }
+        }
+        loop {
+            if to > from && blank(byte_at(in text, to -% 1)) {
+                to = to -% 1;
+            } else {
+                break;
+            }
+        }
+        if from >= to || byte_at(in text, from) == COMMENT_MARK {
+            continue;
+        }
+        if base.is_empty() {
+            let key = exclude_key(in text[from..to]);
+            paths_push(inout excludes, in key.as_slice());
+        } else {
+            let full = join(in base, in text[from..to], windows);
+            let key = exclude_key(in full.as_slice());
+            paths_push(inout excludes, in key.as_slice());
+        }
+    }
+}
+
+fn blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == CARRIAGE_RETURN
+}
+
+// The exclusion file at `path`: its text, or none when it is not a regular
+// file or cannot be read (a missing default file is no error).
+fn read_excludes(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let opened = read_nofollow_limit(in path, MAX_EXCLUDE_BYTES);
+        if opened.id.regular && opened.bytes.len() < MAX_EXCLUDE_BYTES {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.extend(in opened.bytes.as_slice());
+            Option::Some(text)
+        } else {
+            Option::None
+        }
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// `--exclude-from FILE`: false with `err` set when the file cannot be read.
+fn push_excludes_from(
+    inout excludes: Paths,
+    in path: Slice[u8],
+    inout err: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match read_excludes(in path) {
+        Option::Some(text) => {
+            push_excludes(inout excludes, in "".as_bytes(), in text.as_slice());
+            true
+        },
+        Option::None => {
+            err.extend(in "cannot read exclusion file ".as_bytes());
+            err.extend(in path);
+            false
+        },
+    }
+}
+
+// A walked directory's own exclusions (`scripts/fmt-exclude.txt` below it),
+// kept as paths below the directory.
+fn push_default_excludes(inout excludes: Paths, in dir: Slice[u8]) eff [Ffi[StdFs]] {
+    let windows = os() == os_windows();
+    let file = join(in dir, in DEFAULT_EXCLUDES.as_bytes(), windows);
+    match read_excludes(in file.as_slice()) {
+        Option::Some(text) => {
+            let mut base: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            base.extend(in dir);
+            push_excludes(inout excludes, in base.as_slice(), in text.as_slice());
+        },
+        Option::None => {},
+    }
+}
+
+// ------------------------------------------------------------------ stdin
+
+// Bytes asked of standard input at a time, and its read's wait (none).
+const STDIN_CHUNK: u64 = 65536;
+const STDIN_WAIT_FOREVER: i64 = -1;
+
+// All of standard input, or false when it cannot be read.
+fn read_stdin(inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[StdProcess]] {
+    let input = stdin_handle();
+    loop {
+        let at = bytes.len();
+        bytes.resize(at +% STDIN_CHUNK, 0);
+        match read_wait(input, inout bytes[at..bytes.len()], STDIN_WAIT_FOREVER) {
+            Result::Ok(n) => {
+                if n < 0 {
+                    return false;
+                }
+                bytes.truncate(at +% wrapping_u64(n));
+                if n == 0 {
+                    return true;
+                }
+            },
+            Result::Err(_) => return false,
+        }
+    }
+}
+
+// The name a diff of standard input shows.
+const STDIN_LABEL: Str = "stdin";
+
+// `vesper fmt -`: standard input formatted to standard output; with `check`
+// it writes nothing, and with `diff` it prints the diff of a source that
+// needs formatting.
+fn run_stdin(
+    check: bool,
+    diff: bool,
+    mode: FormatMode
+) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_stdin(inout input) {
+        return fmt_failed(in "cannot read standard input".as_bytes(), false);
+    }
+    let text = match String::from_utf8(in input.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return fmt_failed(in "fmt input must be UTF-8".as_bytes(), false),
+    };
+    let run = fmt_run(in text.as_str(), mode);
+    if !run.ok {
+        let code = fail_code(run.fail);
+        let place = if code == FMT_E_SYNTAX {
+            place_of(in input.as_slice(), fail_offset(run.fail))
+        } else {
+            Place { line: 0, column: 0 }
+        };
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        format_failure_message(
+            inout message,
+            mode == FormatMode::Recovery,
+            code,
+            fail_offset(run.fail),
+            place.line,
+            place.column
+        );
+        return fmt_failed(in message.as_slice(), false);
+    }
+    if !check {
+        print(stdout_stream(), in run.output.as_slice());
+        return 0;
+    }
+    if !run.changed {
+        return 0;
+    }
+    if diff {
+        let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        unified_diff(
+            inout shown,
+            in STDIN_LABEL.as_bytes(),
+            in input.as_slice(),
+            in run.output.as_slice()
+        );
+        print(stdout_stream(), in shown.as_slice());
+    }
+    fail(in "source is not canonically formatted".as_bytes())
+}
+
+// What the argument after an option is: no value, `--exclude`'s or
+// `--exclude-from`'s.
+const WANTS_NONE: u64 = 0;
+const WANTS_EXCLUDE: u64 = 1;
+const WANTS_EXCLUDE_FROM: u64 = 2;
+
 // `fmt_commands::run`.
-pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
     let n = args_count(in args);
     // The Rust CLI panics on an argument that is not UTF-8.
     for i in 1..n {
@@ -899,15 +1284,50 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
     // `execute`.
     let mut paths = paths_new();
     let mut check = false;
+    let mut diff = false;
+    let mut stdin = false;
+    let mut default_excludes = true;
+    let mut excludes = paths_new();
+    // The option whose value the next argument is.
+    let mut wants = WANTS_NONE;
     let mut mode = FormatMode::Standard;
     let mut positional = false;
     for i in 1..n {
         let arg_buf = arg(in args, i);
         let arg_text = arg_buf.as_slice();
         let mut taken = false;
+        if wants != WANTS_NONE {
+            if wants == WANTS_EXCLUDE {
+                let key = exclude_key(in arg_text);
+                paths_push(inout excludes, in key.as_slice());
+            } else {
+                let mut read_err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if !push_excludes_from(inout excludes, in arg_text, inout read_err) {
+                    return fmt_failed(in read_err.as_slice(), json);
+                }
+            }
+            wants = WANTS_NONE;
+            continue;
+        }
         if !positional {
             if eq(in arg_text, in "--check") {
                 check = true;
+                taken = true;
+            } else if eq(in arg_text, in "--diff") {
+                diff = true;
+                check = true;
+                taken = true;
+            } else if eq(in arg_text, in "--stdin") || eq(in arg_text, in "-") {
+                stdin = true;
+                taken = true;
+            } else if eq(in arg_text, in "--exclude") {
+                wants = WANTS_EXCLUDE;
+                taken = true;
+            } else if eq(in arg_text, in "--exclude-from") {
+                wants = WANTS_EXCLUDE_FROM;
+                taken = true;
+            } else if eq(in arg_text, in "--no-default-excludes") {
+                default_excludes = false;
                 taken = true;
             } else if eq(in arg_text, in "--json") {
                 taken = true;
@@ -941,6 +1361,26 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
             paths_push(inout paths, in arg_text);
         }
     }
+    if wants != WANTS_NONE {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in "fmt option '".as_bytes());
+        if wants == WANTS_EXCLUDE {
+            message.extend(in "--exclude".as_bytes());
+        } else {
+            message.extend(in "--exclude-from".as_bytes());
+        }
+        message.extend(in "' needs a value".as_bytes());
+        return fmt_failed(in message.as_slice(), json);
+    }
+    if stdin {
+        if json {
+            return fmt_failed(in "fmt --stdin cannot write a --json report".as_bytes(), json);
+        }
+        if !paths.ends.is_empty() {
+            return fmt_failed(in "fmt --stdin cannot be combined with paths".as_bytes(), json);
+        }
+        return run_stdin(check, diff, mode);
+    }
     let mut stats: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // One explicit non-directory path keeps the single-file report schema.
@@ -952,6 +1392,10 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
                 return fmt_failed(in err.as_slice(), json);
             }
             let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut shown_diff: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if diff && status == fmt_needs_format() {
+                shown_diff = fmt_diff_text(in only.as_slice(), mode);
+            }
             if json {
                 let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 file_report(
@@ -961,10 +1405,13 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
                     check,
                     mode,
                     in none.as_slice(),
-                    false
+                    false,
+                    diff && status == fmt_needs_format(),
+                    in shown_diff.as_slice()
                 );
                 r#out.push(Ascii::LineFeed);
             } else {
+                r#out.extend(in shown_diff.as_slice());
                 r#out.extend(in "fmt: ".as_bytes());
                 r#out.extend(in status_name(status).as_bytes());
                 r#out.push(Ascii::LineFeed);
@@ -984,8 +1431,17 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
     for i in 0..paths.ends.len() {
         let path = paths_get(in paths, i);
         if is_dir(in path.as_slice()) {
+            if default_excludes {
+                push_default_excludes(inout excludes, in path.as_slice());
+            }
             let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            let walked = walk(in path.as_slice(), inout files, inout visited, inout err);
+            let walked = walk(
+                in path.as_slice(),
+                in excludes,
+                inout files,
+                inout visited,
+                inout err
+            );
             if walked == walk_delegate() {
                 return delegate();
             }
@@ -1029,13 +1485,28 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
             } else if status == fmt_formatted() {
                 changed = changed +% 1;
             }
+            let mut shown_diff: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if diff && status == fmt_needs_format() {
+                shown_diff = fmt_diff_text(in shown, mode);
+            }
             if status != fmt_unchanged() {
+                lines.extend(in shown_diff.as_slice());
                 lines.extend(in "fmt: ".as_bytes());
                 lines.extend(in status_name(status).as_bytes());
                 lines.push(32);
                 line(inout lines, in shown);
             }
-            file_report(inout reports, status, in stats.as_slice(), check, mode, in shown, true);
+            file_report(
+                inout reports,
+                status,
+                in stats.as_slice(),
+                check,
+                mode,
+                in shown,
+                true,
+                diff && status == fmt_needs_format(),
+                in shown_diff.as_slice()
+            );
         }
     }
     let mut overall = fmt_unchanged();

@@ -55,6 +55,13 @@ pub const RELOC_OFFSET: u64 = 1;
 pub const RELOC_SYMBOL: u64 = 2;
 pub const RELOC_KIND: u64 = 3;
 const RELOC_ADDEND: u64 = 4;
+// What the object takes per request word (a symbol is six words for a 24-byte
+// entry, a relocation five for 24), per unwind descriptor word, and the
+// headers and rounding the estimate leaves room for.
+const OUT_BYTES_PER_WORD: u64 = 5;
+const FRAME_BYTES_PER_WORD: u64 = 16;
+const SECTION_HEADER_BYTES: u64 = 64;
+const OUT_SLACK_BYTES: u64 = 4096;
 const ABS64: u64 = 1;
 pub const ABS32: u64 = 10;
 pub const PC32: u64 = 2;
@@ -506,9 +513,13 @@ fn rv_got_pair(in file: ChunkSeq[u8], at: u64) -> bool {
         && base == ((lo >> RV_RS1_SHIFT) & RV_REGISTER_MASK)
 }
 
+// With `picked`, only the relocations whose word offsets `picks` lists, in
+// that order; otherwise every relocation of `words`.
 fn append_relocations(
     inout r#out: ChunkSeq[u8],
     in words: Slice[u64],
+    in picks: Slice[u64],
+    picked: bool,
     in symbols: Symbols,
     source: u64,
     section_count: u64,
@@ -518,8 +529,17 @@ fn append_relocations(
     if words.len() % RELOC_WORDS != 0 {
         return false;
     }
-    for index in 0..(words.len() / RELOC_WORDS) {
-        let at = index *% RELOC_WORDS;
+    let relocations = if picked {
+        picks.len()
+    } else {
+        words.len() / RELOC_WORDS
+    };
+    for index in 0..relocations {
+        let at = if picked {
+            word(in picks, index)
+        } else {
+            index *% RELOC_WORDS
+        };
         let from = word(in words, at +% RELOC_SOURCE);
         if from >= section_count {
             return false;
@@ -782,7 +802,12 @@ fn write_object(
     {
         return ChunkSeq::new[u8]();
     }
-    let mut r#out = ChunkSeq::new[u8]();
+    // The object holds the payload and names once each, then a symbol or
+    // relocation entry for each record the request's words describe.
+    let estimate = ((bytes.len() +% (words.len() *% OUT_BYTES_PER_WORD))
+        +% ((functions.len() *% FRAME_BYTES_PER_WORD) +% programs.len()))
+        +% (OUT_SLACK_BYTES +% (section_count *% SECTION_HEADER_BYTES));
+    let mut r#out = ChunkSeq::with_capacity[u8](estimate);
     header(inout r#out, machine, elf_flags);
     let mut names = ChunkSeq::new[u8]();
     names.push(0);
@@ -869,6 +894,39 @@ fn write_object(
         return ChunkSeq::new[u8]();
     }
     let mut cursor = reloc_start;
+    // Without text subsections the relocations are not ordered by source:
+    // group them by source once, in their order, rather than scanning all of
+    // them for each section.
+    let relocs = words[reloc_start..words.len()];
+    let mut grouped = ChunkSeq::new[u64]();
+    let mut starts = ChunkSeq::new[u64]();
+    if !extended {
+        starts.resize(section_count +% 1, 0);
+        let total = relocs.len() / RELOC_WORDS;
+        for index in 0..total {
+            let from = word(in relocs, (index *% RELOC_WORDS) +% RELOC_SOURCE);
+            if from >= section_count {
+                return ChunkSeq::new[u8]();
+            }
+            let seen = starts.try_get(from +% 1).unwrap_or(0) +% 1;
+            starts[? from +% 1] = seen;
+        }
+        for ordinal in 0..section_count {
+            let upto = starts.try_get(ordinal +% 1).unwrap_or(0)
+                +% starts.try_get(ordinal).unwrap_or(0);
+            starts[? ordinal +% 1] = upto;
+        }
+        let mut next = ChunkSeq::with_capacity[u64](starts.len());
+        next.extend(in starts.as_slice());
+        grouped.resize(total, 0);
+        for index in 0..total {
+            let at = index *% RELOC_WORDS;
+            let from = word(in relocs, at +% RELOC_SOURCE);
+            let place = next.try_get(from).unwrap_or(0);
+            grouped[? place] = at;
+            next[? from] = place +% 1;
+        }
+    }
     for ordinal in 0..section_count {
         let mut layout = sections
             .try_get(ordinal)
@@ -889,16 +947,34 @@ fn write_object(
                 cursor = cursor +% RELOC_WORDS;
             }
         }
-        let last = if extended { cursor } else { words.len() };
-        if !append_relocations(
-            inout r#out,
-            in words[first..last],
-            in symbols,
-            ordinal,
-            section_count,
-            in layout,
-            machine
-        ) {
+        let appended = if extended {
+            append_relocations(
+                inout r#out,
+                in words[first..cursor],
+                in words[0..0],
+                false,
+                in symbols,
+                ordinal,
+                section_count,
+                in layout,
+                machine
+            )
+        } else {
+            let low = starts.try_get(ordinal).unwrap_or(0);
+            let high = starts.try_get(ordinal +% 1).unwrap_or(0);
+            append_relocations(
+                inout r#out,
+                in relocs,
+                in grouped[low..high],
+                true,
+                in symbols,
+                ordinal,
+                section_count,
+                in layout,
+                machine
+            )
+        };
+        if !appended {
             return ChunkSeq::new[u8]();
         }
         if r#out.len() != start {

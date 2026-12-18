@@ -5,7 +5,7 @@
 // Aborting and tail-resumptive handlers use the same lowering in both
 // effect modes. Non-tail handlers in StackSwitching mode use WasmFX.
 
-use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
 use @vesper/place-ir::{READ_PASS_AT};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::names::{GENERATOR_FRAME_PREFIX, function_region_lookup, OUT_STORAGE};
@@ -741,6 +741,9 @@ pub struct L {
     strings: ChunkSeq[u64],
     // the static data of each constant table (`$table$NAME`) by callee, + 1
     tables: ChunkSeq[u64],
+    // The static block `option_into_scratch` builds a try_get result in
+    // (tag word, payload word), or 0 before its first use.
+    option_scratch: u64,
     wide_fns: ChunkSeq[u32],
     // type display -> `$copy` function + 1
     copy_fns: ChunkSeq[u32],
@@ -860,6 +863,12 @@ fn lo_mask(n: u64) -> u64 {
 const JUMP_VALUES: u64 = 2;
 // Blocks up to this size bump the heap inline (`alloc_block`).
 const INLINE_ALLOC_MAX: u64 = 64;
+// A `Match` terminator's words: the scrutinee, the arm count, then each arm's
+// pattern and target block. Its first pattern starts at this word.
+const MATCH_FIRST_ARM_WORD: u64 = 2;
+// The words of the static block a try_get result is built in when only its
+// own `match` reads it (a tag and a payload).
+const OPTION_SCRATCH_WORDS: u64 = 2;
 // `alloc` rounds every block up to a multiple of 8 bytes.
 const ALLOC_ALIGN_MASK: u64 = 7;
 const ALLOC_ALIGN_SHIFT: u64 = 3;
@@ -1116,6 +1125,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         caller_slots,
         strings: ChunkSeq::new[u64](),
         tables: ChunkSeq::new[u64](),
+        option_scratch: 0,
         wide_fns: ChunkSeq::new[u32](),
         copy_fns: ChunkSeq::new[u32](),
         hfns: ChunkSeq::new[HFns](),
@@ -2888,7 +2898,7 @@ impl L {
             let scrutinee = self.value(vid);
             let ty = self.vty(vid);
             let n = self.ctx.ir.word(inc(term_args));
-            let mut at = add(term_args, 2);
+            let mut at = add(term_args, MATCH_FIRST_ARM_WORD);
             for k in 0..n {
                 self.condition(at, scrutinee, ty);
                 let end = pattern_end(in self.ctx.ir.program.ops, at, 0);
@@ -4691,7 +4701,7 @@ impl L {
             self.raise_error(err_ty, err_val);
             self.cur_fn.code.op(OP_END);
         } else if op == Op::Seq {
-            self.seq(at, ty, dest_val);
+            self.seq(at, ty, dest_val, block_index);
         } else if op == Op::Fip {
             // A proven reuse consumes the original pattern's storage.
             if self.ctx.ir.word(inc(operands)) != 1 {
@@ -7471,6 +7481,128 @@ impl L {
         self.cur_fn.code.set(dst);
     }
 
+    // `option_into` for a result that only its own `match` reads: the block
+    // is the one static scratch block, so no heap is spent per call. The
+    // scratch is live from the write to the `Bind` that opens the selected
+    // arm, with no other code between them (`option_match_only`).
+    fn option_into_scratch(
+        inout self.{
+            builder.data,
+            builder.data_start,
+            builder.gap,
+            ctx,
+            cur_fn.code,
+            cur_fn.locals,
+            cur_fn.param_count,
+            option_scratch
+        },
+        dst: u32,
+        ty: u32,
+        value: u32
+    ) eff [Fail[WErr]] {
+        let syms = self.ctx.syms;
+        let name = if value == NONE32 {
+            syms.none
+        } else {
+            syms.some
+        };
+        let (index, _is_enum, _shape) = self.ctx.variant_of(ty, name);
+        if self.option_scratch == 0 {
+            let (address, _start) = self.builder.data_words(OPTION_SCRATCH_WORDS);
+            self.option_scratch = address;
+        }
+        self.cur_fn.code.u64_const(self.option_scratch);
+        self.cur_fn.code.set(dst);
+        let tag = self.local();
+        self.cur_fn.code.u64_const(index);
+        self.cur_fn.code.set(tag);
+        self.store(dst, 0, tag);
+        if value != NONE32 {
+            self.store(dst, ABI_SLOT_BYTES, value);
+        }
+    }
+
+    // Whether the `Option` that the `Seq` instruction ending block
+    // `block_index` makes into `value` is read by nothing but that block's
+    // `match` and the first `Bind` of an arm that only that match reaches.
+    // Only then may `option_into_scratch` hold it: nothing but local copies
+    // (`join_boxes`) and the match's own tests run between the write and the
+    // payload being bound.
+    fn option_match_only(in self, block_index: u64, value: u64) -> bool {
+        if self.ctx.facts.threads != 0 || self.cur_fn.cps.active {
+            return false;
+        }
+        let f = self.ctx.ir.program.function(self.cur_fn.inst.fn_index);
+        let owner = self.ctx.ir.program.block(add(f.b0, block_index));
+        if owner.term != Term::Match || owner.ic == 0 || self.ctx.ir.word(owner.ta) != value {
+            return false;
+        }
+        let last = self.ctx.ir.program.inst(add(owner.i0, owner.ic -% 1));
+        if last.op != Op::Seq || widen_u64(last.dest) != value {
+            return false;
+        }
+        let arms = self.ctx.ir.word(inc(owner.ta));
+        let mut at = add(owner.ta, MATCH_FIRST_ARM_WORD);
+        for _ in 0..arms {
+            let shape = self.ctx.ir.word(at);
+            if shape != Pat::Constructor && shape != Pat::Wild {
+                return false;
+            }
+            at = pattern_end(in self.ctx.ir.program.ops, at, 0);
+            let target = self.ctx.ir.word(at);
+            if target == 0 || target >= f.bc || target == block_index {
+                return false;
+            }
+            at = inc(at);
+        }
+        for bi in 0..f.bc {
+            let row = self.ctx.ir.program.block(add(f.b0, bi));
+            let arm = bi != block_index && self.match_arm_target(owner.ta, arms, bi);
+            for j in 0..row.ic {
+                let inst = self.ctx.ir.program.inst(add(row.i0, j));
+                if widen_u64(inst.dest) == value && !(bi == block_index && inc(j) == row.ic) {
+                    return false;
+                }
+                for k in 0..inst.n {
+                    let word = add(inst.a, k);
+                    if self.ctx.ir.program.tag(word) == Tag::Value
+                        && self.ctx.ir.program.op(word) == value
+                        && !(inst.op == Op::Bind && arm && j == 0 && k == 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for k in 0..row.tn {
+                let word = add(row.ta, k);
+                let tag = self.ctx.ir.program.tag(word);
+                let operand = self.ctx.ir.program.op(word);
+                if (tag == Tag::Value && operand == value && !(bi == block_index && k == 0))
+                    || (tag == Tag::Block
+                        && bi != block_index
+                        && self.match_arm_target(owner.ta, arms, operand))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether block `target` is one of the `arms` arms of the match whose
+    // terminator words start at `term_args`.
+    fn match_arm_target(in self, term_args: u64, arms: u64, target: u64) -> bool {
+        let mut at = add(term_args, MATCH_FIRST_ARM_WORD);
+        for _ in 0..arms {
+            at = pattern_end(in self.ctx.ir.program.ops, at, 0);
+            if self.ctx.ir.word(at) == target {
+                return true;
+            }
+            at = inc(at);
+        }
+        false
+    }
+
     // Write `val` to the place of Seq argument `arg_index` (an element view, or the
     // receiver's root and path).
     fn write_arg(inout self, args_at: u64, arg_index: u64, val: u32) eff [Fail[WErr]] {
@@ -7696,7 +7828,7 @@ impl L {
         result
     }
 
-    fn seq(inout self, at: u64, ty: u32, dest_val: u64) eff [Fail[WErr]] {
+    fn seq(inout self, at: u64, ty: u32, dest_val: u64, block_index: u64) eff [Fail[WErr]] {
         let instr = self.ctx.ir.program.inst(at);
         let args_at = instr.a;
         let code = self.seq_code(self.ctx.ir.word(args_at));
@@ -7879,6 +8011,9 @@ impl L {
             let dest = self.dest(dest_val);
             let view = view_read(seq_op, in self.ctx.ir.program.ops, args_at);
             let addr = if view { self.local() } else { 0 };
+            let scratch = !view
+                && seq_op == SQ_TRY_GET
+                && self.option_match_only(block_index, dest_val);
             self.index_guard(index, n, true);
             if view {
                 save_read(
@@ -7892,9 +8027,17 @@ impl L {
                 );
             }
             let val = self.elem_load(base, index, stride);
-            self.option_into(dest, ty, val);
+            if scratch {
+                self.option_into_scratch(dest, ty, val);
+            } else {
+                self.option_into(dest, ty, val);
+            }
             self.cur_fn.code.op(OP_ELSE);
-            self.option_into(dest, ty, NONE32);
+            if scratch {
+                self.option_into_scratch(dest, ty, NONE32);
+            } else {
+                self.option_into(dest, ty, NONE32);
+            }
             self.cur_fn.code.op(OP_END);
         } else if seq_op == SQ_TRY_SET {
             let index = self.seq_val(args_at, 1);

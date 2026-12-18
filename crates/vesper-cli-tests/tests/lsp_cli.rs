@@ -173,6 +173,7 @@ fn actual_stdio_unicode_navigation_follows_only_accepted_revisions() {
         "documentSymbolProvider",
         "workspaceSymbolProvider",
         "documentFormattingProvider",
+        "documentRangeFormattingProvider",
     ] {
         assert_eq!(caps[cap], true, "{cap}");
     }

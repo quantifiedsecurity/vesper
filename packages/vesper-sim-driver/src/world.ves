@@ -1,0 +1,385 @@
+// What a session knows of the checked program (crates/vesper-sim-session/src/
+// world.rs): the types the host's world facts name, with the checker's
+// `Display`, so scenario signatures and error texts read as they did when the
+// Rust crate linked the compiler. A facts type is a JSON node; the session
+// reads it into an arena of its own because `substitute` builds types the
+// facts never wrote (an ADT's fields at the arguments of a use).
+use @vesper/json-doc::json::{
+    ARRAY, Doc, NONE, OBJECT, STRING, entries, entry_key, entry_value, field, item, items, kind,
+    put_str_of, str_is
+};
+use @vesper/tool-kit::{same};
+
+// The kinds of a type node.
+const KIND_NAMED: u64 = 0;
+const KIND_TUPLE: u64 = 1;
+const KIND_FUNCTION: u64 = 2;
+const KIND_OTHER: u64 = 3;
+
+// The members of a facts type (`world::Type`, serde `rename_all = "lowercase"`).
+const MEMBER_NAMED: Str = "named";
+const MEMBER_TUPLE: Str = "tuple";
+const MEMBER_FUNCTION: Str = "function";
+const MEMBER_OTHER: Str = "other";
+const MEMBER_PARAMS: Str = "params";
+const MEMBER_RESULT: Str = "result";
+
+// The type name the checker gives `dyn Trait` (`ast::DYN_TYPE`), and the unit
+// type's spelling (`value::is_unit`).
+const DYN_TYPE: Str = "dyn";
+const UNIT_TYPE: Str = "Unit";
+const UNIT_TEXT: Str = "()";
+
+// How a parameter is passed (`world::Pass`).
+pub const PASS_IN: u64 = 0;
+pub const PASS_INOUT: u64 = 1;
+pub const PASS_SINK: u64 = 2;
+const PASS_INOUT_NAME: Str = "inout";
+const PASS_INOUT_PREFIX: Str = "inout ";
+const PASS_SINK_PREFIX: Str = "sink ";
+const PASS_SINK_NAME: Str = "sink";
+
+// The pair a function type's parameter takes in `kids`: its pass and its type.
+const PARAM_WORDS: u64 = 2;
+
+// The punctuation of a type's `Display`.
+const COMMA_SPACE: Str = ", ";
+const OPEN_ARGS: Str = "[";
+const CLOSE_ARGS: Str = "]";
+const OPEN_ITEMS: Str = "(";
+const CLOSE_ITEMS: Str = ")";
+const FUNCTION_OPEN: Str = "fn(";
+const FUNCTION_ARROW: Str = ") -> ";
+const DYN_PREFIX: Str = "dyn ";
+
+// The arena of the types a session reads: node `i` has kind `kind[i]`; a
+// named type's name is `text[a[i]..b[i]]` and its arguments are the `c[i]`
+// type indexes from `kids[d[i]]` on; a tuple has `c[i]` items from
+// `kids[d[i]]`; a function has `c[i]` (pass, type) pairs from `kids[d[i]]`
+// and its result at `a[i]`; any other type is its text `text[a[i]..b[i]]`.
+pub struct Types {
+    kind: ChunkSeq[u64],
+    a: ChunkSeq[u64],
+    b: ChunkSeq[u64],
+    c: ChunkSeq[u64],
+    d: ChunkSeq[u64],
+    kids: ChunkSeq[u64],
+    text: ChunkSeq[u8]
+}
+
+pub fn types_new() -> Types {
+    Types {
+        kind: ChunkSeq::new[u64](),
+        a: ChunkSeq::new[u64](),
+        b: ChunkSeq::new[u64](),
+        c: ChunkSeq::new[u64](),
+        d: ChunkSeq::new[u64](),
+        kids: ChunkSeq::new[u64](),
+        text: ChunkSeq::new[u8]()
+    }
+}
+
+// Whether `text[from..to]` is `other`.
+pub fn range_same(in text: ChunkSeq[u8], from: u64, to: u64, in other: Slice[u8]) -> bool {
+    same(in text[from..to], in other)
+}
+
+// Append `text[from..to]`.
+pub fn range_extend(inout r#out: ChunkSeq[u8], in text: ChunkSeq[u8], from: u64, to: u64) {
+    r#out.extend(in text[from..to]);
+}
+
+fn node_at(in t: Types, i: u64) -> u64 {
+    word_of(in t.kind.as_slice(), i)
+}
+
+fn word_of(in column: Slice[u64], i: u64) -> u64 {
+    column.try_get(i).unwrap_or(0)
+}
+
+fn add_node(inout t.{kind, a, b, c, d}: Types, kind: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let id = t.kind.len();
+    t.kind.push(kind);
+    t.a.push(a);
+    t.b.push(b);
+    t.c.push(c);
+    t.d.push(d);
+    id
+}
+
+// Copy the text of string node `node` into the pool; its range.
+fn add_text(inout t.{text}: Types, in doc: Doc, node: u64, inout to: u64) -> u64 {
+    let from = t.text.len();
+    put_str_of(inout t.text, in doc, node);
+    to = t.text.len();
+    from
+}
+
+// A name's range in the pool.
+pub fn add_name(inout t.{text}: Types, in doc: Doc, node: u64, inout to: u64) -> u64 {
+    add_text(inout t, in doc, node, inout to)
+}
+
+// The `world::Pass` a facts pass name denotes.
+pub fn pass_of(in doc: Doc, node: u64) -> u64 {
+    if str_is(in doc, node, in PASS_INOUT_NAME.as_bytes()) {
+        return PASS_INOUT;
+    }
+    if str_is(in doc, node, in PASS_SINK_NAME.as_bytes()) {
+        return PASS_SINK;
+    }
+    PASS_IN
+}
+
+// `world::substitute`'s variables: pairs of a generic's name (a pool range)
+// and the type it stands for, in `vars`.
+const VAR_WORDS: u64 = 3;
+
+pub fn vars_new() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+
+pub fn vars_push(inout vars: ChunkSeq[u64], from: u64, to: u64, ty: u64) {
+    vars.push(from);
+    vars.push(to);
+    vars.push(ty);
+}
+
+// The type of the variable named by the pool range `from..to`, or NONE.
+fn var_of(in t: Types, in vars: ChunkSeq[u64], from: u64, to: u64) -> u64 {
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    range_extend(inout key, in t.text, from, to);
+    let count = vars.len() / VAR_WORDS;
+    for i in 0..count {
+        let at = i *% VAR_WORDS;
+        let name_from = word_of(in vars.as_slice(), at);
+        let name_to = word_of(in vars.as_slice(), at +% 1);
+        if range_same(in t.text, name_from, name_to, in key.as_slice()) {
+            return word_of(in vars.as_slice(), at +% 2);
+        }
+    }
+    NONE
+}
+
+// A facts type as an arena node, with `vars` substituted (`ast::substitute`:
+// only an argument-free name is replaced).
+pub fn import(inout t: Types, in doc: Doc, node: u64, in vars: ChunkSeq[u64]) -> u64 {
+    let named = field(in doc, node, in MEMBER_NAMED);
+    if named != NONE {
+        let mut to: u64 = 0;
+        let from = add_text(inout t, in doc, item(in doc, named, 0), inout to);
+        let args = item(in doc, named, 1);
+        let count = items(in doc, args);
+        if count == 0 {
+            let bound = var_of(in t, in vars, from, to);
+            if bound != NONE {
+                return bound;
+            }
+        }
+        let mut imported: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..count {
+            imported.push(import(inout t, in doc, item(in doc, args, i), in vars));
+        }
+        let start = t.kids.len();
+        for i in 0..imported.len() {
+            t.kids.push(word_of(in imported.as_slice(), i));
+        }
+        return add_node(inout t, KIND_NAMED, from, to, count, start);
+    }
+    let tuple = field(in doc, node, in MEMBER_TUPLE);
+    if tuple != NONE {
+        let count = items(in doc, tuple);
+        let mut imported: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..count {
+            imported.push(import(inout t, in doc, item(in doc, tuple, i), in vars));
+        }
+        let start = t.kids.len();
+        for i in 0..imported.len() {
+            t.kids.push(word_of(in imported.as_slice(), i));
+        }
+        return add_node(inout t, KIND_TUPLE, 0, 0, count, start);
+    }
+    let function = field(in doc, node, in MEMBER_FUNCTION);
+    if function != NONE {
+        let params = field(in doc, function, in MEMBER_PARAMS);
+        let count = items(in doc, params);
+        let mut imported: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..count {
+            let pair = item(in doc, params, i);
+            imported.push(pass_of(in doc, item(in doc, pair, 0)));
+            imported.push(import(inout t, in doc, item(in doc, pair, 1), in vars));
+        }
+        let result = import(inout t, in doc, field(in doc, function, in MEMBER_RESULT), in vars);
+        let start = t.kids.len();
+        for i in 0..imported.len() {
+            t.kids.push(word_of(in imported.as_slice(), i));
+        }
+        return add_node(inout t, KIND_FUNCTION, result, 0, count, start);
+    }
+    let other = field(in doc, node, in MEMBER_OTHER);
+    let mut to: u64 = 0;
+    let mut from: u64 = t.text.len();
+    if other != NONE && kind(in doc, other) == STRING {
+        from = add_text(inout t, in doc, other, inout to);
+    } else {
+        to = from;
+    }
+    add_node(inout t, KIND_OTHER, from, to, 0, 0)
+}
+
+// The name of a named type, in the pool; `from == to` for any other.
+pub fn name_range(in t: Types, i: u64, inout to: u64) -> u64 {
+    if node_at(in t, i) != KIND_NAMED {
+        to = 0;
+        return 0;
+    }
+    to = word_of(in t.b.as_slice(), i);
+    word_of(in t.a.as_slice(), i)
+}
+
+// `Type::name`: whether the type is a named type called `name`.
+pub fn named_is(in t: Types, i: u64, in name: Str) -> bool {
+    if node_at(in t, i) != KIND_NAMED {
+        return false;
+    }
+    let from = word_of(in t.a.as_slice(), i);
+    let to = word_of(in t.b.as_slice(), i);
+    range_same(in t.text, from, to, in name.as_bytes())
+}
+
+pub fn is_tuple(in t: Types, i: u64) -> bool {
+    node_at(in t, i) == KIND_TUPLE
+}
+
+pub fn is_named(in t: Types, i: u64) -> bool {
+    node_at(in t, i) == KIND_NAMED
+}
+
+// The number of arguments of a named type, items of a tuple or parameters
+// of a function.
+pub fn arity(in t: Types, i: u64) -> u64 {
+    word_of(in t.c.as_slice(), i)
+}
+
+// Argument or item `n` of a named type or tuple.
+pub fn arg(in t: Types, i: u64, n: u64) -> u64 {
+    word_of(in t.kids.as_slice(), word_of(in t.d.as_slice(), i) +% n)
+}
+
+// `value::is_unit`: the empty tuple or the type called `Unit`.
+pub fn is_unit(in t: Types, i: u64) -> bool {
+    if node_at(in t, i) == KIND_TUPLE && word_of(in t.c.as_slice(), i) == 0 {
+        return true;
+    }
+    named_is(in t, i, in UNIT_TYPE)
+}
+
+fn put_list(inout r#out: ChunkSeq[u8], in t: Types, first: u64, count: u64, step: u64, skip: u64) {
+    for n in 0..count {
+        if n > 0 {
+            r#out.extend(in COMMA_SPACE.as_bytes());
+        }
+        put_type(inout r#out, in t, word_of(in t.kids.as_slice(), first +% n *% step +% skip));
+    }
+}
+
+// `<Type as Display>::fmt`.
+pub fn put_type(inout r#out: ChunkSeq[u8], in t: Types, i: u64) {
+    let k = node_at(in t, i);
+    if k == KIND_NAMED {
+        let from = word_of(in t.a.as_slice(), i);
+        let to = word_of(in t.b.as_slice(), i);
+        let count = word_of(in t.c.as_slice(), i);
+        if range_same(in t.text, from, to, in DYN_TYPE.as_bytes()) && count == 1 {
+            r#out.extend(in DYN_PREFIX.as_bytes());
+            put_type(inout r#out, in t, arg(in t, i, 0));
+            return;
+        }
+        range_extend(inout r#out, in t.text, from, to);
+        if count > 0 {
+            r#out.extend(in OPEN_ARGS.as_bytes());
+            put_list(inout r#out, in t, word_of(in t.d.as_slice(), i), count, 1, 0);
+            r#out.extend(in CLOSE_ARGS.as_bytes());
+        }
+        return;
+    }
+    if k == KIND_TUPLE {
+        r#out.extend(in OPEN_ITEMS.as_bytes());
+        put_list(
+            inout r#out,
+            in t,
+            word_of(in t.d.as_slice(), i),
+            word_of(in t.c.as_slice(), i),
+            1,
+            0
+        );
+        r#out.extend(in CLOSE_ITEMS.as_bytes());
+        return;
+    }
+    if k == KIND_FUNCTION {
+        r#out.extend(in FUNCTION_OPEN.as_bytes());
+        put_list(
+            inout r#out,
+            in t,
+            word_of(in t.d.as_slice(), i),
+            word_of(in t.c.as_slice(), i),
+            PARAM_WORDS,
+            1
+        );
+        r#out.extend(in FUNCTION_ARROW.as_bytes());
+        put_type(inout r#out, in t, word_of(in t.a.as_slice(), i));
+        return;
+    }
+    range_extend(
+        inout r#out,
+        in t.text,
+        word_of(in t.a.as_slice(), i),
+        word_of(in t.b.as_slice(), i)
+    );
+}
+
+// `value::type_name`: the display, with the unit type as `()`.
+pub fn put_type_name(inout r#out: ChunkSeq[u8], in t: Types, i: u64) {
+    if is_unit(in t, i) {
+        r#out.extend(in UNIT_TEXT.as_bytes());
+    } else {
+        put_type(inout r#out, in t, i);
+    }
+}
+
+// Whether `type_name` of type `i` is `expected`.
+pub fn type_name_is(in t: Types, i: u64, in expected: Str) -> bool {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_type_name(inout text, in t, i);
+    same(in text.as_slice(), in expected.as_bytes())
+}
+
+// `param_name`: the pass (`inout `, `sink `) and the type's name.
+pub fn put_param_name(inout r#out: ChunkSeq[u8], pass: u64, in t: Types, i: u64) {
+    if pass == PASS_INOUT {
+        r#out.extend(in PASS_INOUT_PREFIX.as_bytes());
+    }
+    if pass == PASS_SINK {
+        r#out.extend(in PASS_SINK_PREFIX.as_bytes());
+    }
+    put_type_name(inout r#out, in t, i);
+}
+
+// The member `name` of object `node` whose key is `name`: the entry's value,
+// or NONE. (`field` takes a literal; the names here come from the scenario.)
+pub fn member(in doc: Doc, node: u64, in name: Slice[u8]) -> u64 {
+    if kind(in doc, node) != OBJECT {
+        return NONE;
+    }
+    for i in 0..entries(in doc, node) {
+        if str_is(in doc, entry_key(in doc, node, i), in name) {
+            return entry_value(in doc, node, i);
+        }
+    }
+    NONE
+}
+
+// Whether `node` is an array.
+pub fn is_array(in doc: Doc, node: u64) -> bool {
+    kind(in doc, node) == ARRAY
+}

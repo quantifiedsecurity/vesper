@@ -1,0 +1,24 @@
+# Stage 2 wasm probes
+
+Small programs that stage A (today's `@vesper/stage2`, built by the committed seed) builds to
+a wasm component, and that the pinned Wasmtime CLI runs. They replace the Rust tests of
+`crates/vesper-stage2-gate` that embedded Wasmtime (#8345; inventory in
+`docs/maintenance/stage2-gate-conversion.md`).
+
+Run them with `aspect acceptance test-wasm-probes` (`-- --only TEXT` selects by name,
+`-- --stage2 FILE` reuses a built stage A). The reading and judging of the headers is
+`.aspect/lib/wasm-probe.axl`, tested by `aspect ci tests wasm-probes`.
+
+- A **file probe** is a `.probe` file that is the whole `src/lib.ves` of a package (it is not
+  `.ves`, so `vesper fmt` and the lint leave the programs as they were written). Its first
+  lines are `//` comments, and these say what is checked:
+  - `// expect: N` builds, and `main` answers N; `// expect: trap` builds, and `main` traps.
+  - `// refused: TEXT` is refused by the build with a diagnostic that holds TEXT.
+  - `// gap: #N` marks a known Stage 2 gap. The probe must still not give its expected result,
+    and fails once it does (then remove the line).
+  - `// deps: @vesper/NAME` makes `packages/vesper-NAME` a dependency.
+- A **directory probe** has a `probe.txt` (the same lines without the slashes) and a workspace
+  whose root package is `wrap/`, with its dependencies beside it.
+
+An answer is what a probe printed when it moved here, from a passing Rust test. Change one only
+when the compiler's behaviour changed on purpose.

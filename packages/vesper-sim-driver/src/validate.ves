@@ -1,0 +1,1226 @@
+// `scenario::validate` of crates/vesper-sim-session/src/scenario.rs for a
+// version 1 scenario, against the checked world the host reported: every
+// binding against its effect operation's checked signature, then every task
+// against its entry function and the bindings it installs. A scenario's
+// errors are the Rust ones, word for word and in the same order.
+//
+// Host values (a task's arguments, a script entry's arguments, response and
+// writes) are decoded by `decode`; a value it cannot answer for (a float
+// that needs its shortest printing) stops validation, and the caller
+// declines the scenario, so an error found after that value is not reported.
+use self::world::{
+    PASS_IN, PASS_INOUT, Types, add_name, arg, arity, import, is_named, is_tuple, is_unit, member,
+    name_range, named_is, pass_of, put_param_name, put_type_name, range_extend, range_same,
+    type_name_is, types_new, vars_new, vars_push
+};
+use @vesper/json-doc::json::{
+    ARRAY, Doc, NONE, NULL, OBJECT, STRING, entries, entry_key, entry_value, failed, field, is_true,
+    item, items, kind, parse, put, put_str_of, root, str_is, u64_value
+};
+use self::decode::{DECLINED, DECODED, decode};
+use @vesper/tool-kit::{push_decimal, same};
+use @vesper-std/toml::debug::{put_debug_str};
+
+// What `validate` found.
+pub const CHECKED: u64 = 0;
+pub const REJECTED: u64 = 1;
+// A host value this port cannot answer for comes first.
+pub const NEEDS_VALUES: u64 = 2;
+
+// The members of the world facts (`world::World`) and of what they hold.
+const MEMBER_LOADED: Str = "loaded";
+const MEMBER_ADTS: Str = "adts";
+const MEMBER_EFFECTS: Str = "effects";
+const MEMBER_FUNCTIONS: Str = "functions";
+const MEMBER_GENERICS: Str = "generics";
+const MEMBER_LINEAR: Str = "linear";
+const MEMBER_OPS: Str = "ops";
+const MEMBER_NAME: Str = "name";
+const MEMBER_PARAMS: Str = "params";
+const MEMBER_PASS: Str = "pass";
+const MEMBER_TY: Str = "ty";
+const MEMBER_RESULT: Str = "result";
+const MEMBER_VARIANTS: Str = "variants";
+const MEMBER_FIELDS: Str = "fields";
+const MEMBER_INSTANCES: Str = "instances";
+const MEMBER_TAIL: Str = "tail";
+
+// The members of a scenario.
+const MEMBER_BINDINGS: Str = "bindings";
+const MEMBER_TASKS: Str = "tasks";
+const MEMBER_EFFECT: Str = "effect";
+const MEMBER_OPERATION: Str = "operation";
+const MEMBER_ACTION: Str = "action";
+const MEMBER_DURATION: Str = "duration_argument";
+const MEMBER_ENTRY: Str = "entry";
+const MEMBER_ARGUMENTS: Str = "arguments";
+const MEMBER_SCRIPT: Str = "script";
+const MEMBER_CANCEL: Str = "cancel";
+const MEMBER_PROCESS: Str = "process";
+const MEMBER_AFTER: Str = "after_submissions";
+const MEMBER_RESPONSE: Str = "response";
+const MEMBER_WRITES: Str = "writes";
+const MEMBER_ARGUMENT: Str = "argument";
+const MEMBER_VALUE: Str = "value";
+
+// The `@` that separates a task's name from its epoch (`INSTANCE_SEPARATOR`).
+const INSTANCE_SEPARATOR: u8 = 64;
+
+// The type names the action checks compare, as `type_name` spells them.
+const TYPE_U8: Str = "u8";
+const TYPE_U64: Str = "u64";
+const TYPE_I64: Str = "i64";
+const TYPE_F64: Str = "f64";
+const TYPE_STRING: Str = "String";
+const TYPE_NEVER: Str = "Never";
+const TYPE_U32: Str = "u32";
+const TYPE_BOOL: Str = "bool";
+const TYPE_STATUS: Str = "Result[u64, u32]";
+const TYPE_OPTION: Str = "Option";
+const TYPE_RESULT: Str = "Result";
+// The field a model or Warp action names its target in.
+const FIELD_LOG: Str = "log";
+const FIELD_NETWORK: Str = "network";
+const FIELD_NIC: Str = "nic";
+// The words of the `seen` list: the range of an ADT name in the pool.
+const SEEN_WORDS: u64 = 2;
+// The names an action has in a scenario and in its derived `Debug`.
+const NAME_CLOCK: Str = "clock";
+const NAME_YIELD: Str = "yield";
+const NAME_SLEEP: Str = "sleep";
+const NAME_CANCEL_REQUESTED: Str = "cancel_requested";
+const NAME_SCRIPT: Str = "script";
+const NAME_EXTERNAL: Str = "external";
+const NAME_WAL_RECOVER: Str = "wal_recover";
+const NAME_WAL_APPEND: Str = "wal_append";
+const NAME_WAL_FLUSH: Str = "wal_flush";
+const NAME_WAL_READ: Str = "wal_read";
+const NAME_NET_SEND: Str = "net_send";
+const NAME_NET_RECV: Str = "net_recv";
+const NAME_XDP_HARVEST: Str = "xdp_harvest";
+const NAME_XDP_VIEW: Str = "xdp_view";
+const NAME_XDP_RECYCLE: Str = "xdp_recycle";
+const NAME_XDP_TURN_AROUND: Str = "xdp_turn_around";
+const NAME_XDP_SUBMIT: Str = "xdp_submit";
+const NAME_XDP_PARK: Str = "xdp_park";
+const NAME_XDP_SPLIT_SHORT_HEADER: Str = "xdp_split_short_header";
+const NAME_XDP_WAIT_RX: Str = "xdp_wait_rx";
+const NAME_XDP_ON_ACK: Str = "xdp_on_ack";
+const DEBUG_CLOCK: Str = "Clock";
+const DEBUG_YIELD: Str = "Yield";
+const DEBUG_SLEEP: Str = "Sleep";
+const DEBUG_CANCEL_REQUESTED: Str = "CancelRequested";
+const DEBUG_SCRIPT: Str = "Script";
+const DEBUG_EXTERNAL: Str = "External";
+const DEBUG_WAL_RECOVER: Str = "WalRecover";
+const DEBUG_WAL_APPEND: Str = "WalAppend";
+const DEBUG_WAL_FLUSH: Str = "WalFlush";
+const DEBUG_WAL_READ: Str = "WalRead";
+const DEBUG_NET_SEND: Str = "NetSend";
+const DEBUG_NET_RECV: Str = "NetRecv";
+const DEBUG_XDP_HARVEST: Str = "XdpHarvest";
+const DEBUG_XDP_VIEW: Str = "XdpView";
+const DEBUG_XDP_RECYCLE: Str = "XdpRecycle";
+const DEBUG_XDP_TURN_AROUND: Str = "XdpTurnAround";
+const DEBUG_XDP_SUBMIT: Str = "XdpSubmit";
+const DEBUG_XDP_PARK: Str = "XdpPark";
+const DEBUG_XDP_SPLIT_SHORT_HEADER: Str = "XdpSplitShortHeader";
+const DEBUG_XDP_WAIT_RX: Str = "XdpWaitRx";
+const DEBUG_XDP_ON_ACK: Str = "XdpOnAck";
+
+// The `Action` variants, by the id this file gives them, their name in a
+// scenario and their Rust name; the model and Warp actions name their log,
+// network or NIC in the field after it.
+const ACT_CLOCK: u64 = 0;
+const ACT_YIELD: u64 = 1;
+const ACT_SLEEP: u64 = 2;
+const ACT_CANCEL_REQUESTED: u64 = 3;
+const ACT_SCRIPT: u64 = 4;
+const ACT_EXTERNAL: u64 = 5;
+const ACT_WAL_RECOVER: u64 = 6;
+const ACT_WAL_APPEND: u64 = 7;
+const ACT_WAL_FLUSH: u64 = 8;
+const ACT_WAL_READ: u64 = 9;
+const ACT_NET_SEND: u64 = 10;
+const ACT_NET_RECV: u64 = 11;
+const ACT_XDP_HARVEST: u64 = 12;
+const ACT_XDP_VIEW: u64 = 13;
+const ACT_XDP_RECYCLE: u64 = 14;
+const ACT_XDP_TURN_AROUND: u64 = 15;
+const ACT_XDP_SUBMIT: u64 = 16;
+const ACT_XDP_PARK: u64 = 17;
+const ACT_XDP_SPLIT_SHORT_HEADER: u64 = 18;
+const ACT_XDP_WAIT_RX: u64 = 19;
+const ACT_XDP_ON_ACK: u64 = 20;
+const ACT_XDP_FIRST: u64 = ACT_XDP_HARVEST;
+const ACT_XDP_LAST: u64 = ACT_XDP_ON_ACK;
+const ACT_UNKNOWN: u64 = 21;
+
+fn action_id(in name: Slice[u8]) -> u64 {
+    if same(in name, in NAME_CLOCK.as_bytes()) {
+        return ACT_CLOCK;
+    }
+    if same(in name, in NAME_YIELD.as_bytes()) {
+        return ACT_YIELD;
+    }
+    if same(in name, in NAME_SLEEP.as_bytes()) {
+        return ACT_SLEEP;
+    }
+    if same(in name, in NAME_CANCEL_REQUESTED.as_bytes()) {
+        return ACT_CANCEL_REQUESTED;
+    }
+    if same(in name, in NAME_SCRIPT.as_bytes()) {
+        return ACT_SCRIPT;
+    }
+    if same(in name, in NAME_EXTERNAL.as_bytes()) {
+        return ACT_EXTERNAL;
+    }
+    if same(in name, in NAME_WAL_RECOVER.as_bytes()) {
+        return ACT_WAL_RECOVER;
+    }
+    if same(in name, in NAME_WAL_APPEND.as_bytes()) {
+        return ACT_WAL_APPEND;
+    }
+    if same(in name, in NAME_WAL_FLUSH.as_bytes()) {
+        return ACT_WAL_FLUSH;
+    }
+    if same(in name, in NAME_WAL_READ.as_bytes()) {
+        return ACT_WAL_READ;
+    }
+    if same(in name, in NAME_NET_SEND.as_bytes()) {
+        return ACT_NET_SEND;
+    }
+    if same(in name, in NAME_NET_RECV.as_bytes()) {
+        return ACT_NET_RECV;
+    }
+    if same(in name, in NAME_XDP_HARVEST.as_bytes()) {
+        return ACT_XDP_HARVEST;
+    }
+    if same(in name, in NAME_XDP_VIEW.as_bytes()) {
+        return ACT_XDP_VIEW;
+    }
+    if same(in name, in NAME_XDP_RECYCLE.as_bytes()) {
+        return ACT_XDP_RECYCLE;
+    }
+    if same(in name, in NAME_XDP_TURN_AROUND.as_bytes()) {
+        return ACT_XDP_TURN_AROUND;
+    }
+    if same(in name, in NAME_XDP_SUBMIT.as_bytes()) {
+        return ACT_XDP_SUBMIT;
+    }
+    if same(in name, in NAME_XDP_PARK.as_bytes()) {
+        return ACT_XDP_PARK;
+    }
+    if same(in name, in NAME_XDP_SPLIT_SHORT_HEADER.as_bytes()) {
+        return ACT_XDP_SPLIT_SHORT_HEADER;
+    }
+    if same(in name, in NAME_XDP_WAIT_RX.as_bytes()) {
+        return ACT_XDP_WAIT_RX;
+    }
+    if same(in name, in NAME_XDP_ON_ACK.as_bytes()) {
+        return ACT_XDP_ON_ACK;
+    }
+    ACT_UNKNOWN
+}
+
+// The variant's name in the derived `Debug`.
+fn rust_name(id: u64) -> Str {
+    if id == ACT_CLOCK {
+        return DEBUG_CLOCK;
+    }
+    if id == ACT_YIELD {
+        return DEBUG_YIELD;
+    }
+    if id == ACT_SLEEP {
+        return DEBUG_SLEEP;
+    }
+    if id == ACT_CANCEL_REQUESTED {
+        return DEBUG_CANCEL_REQUESTED;
+    }
+    if id == ACT_SCRIPT {
+        return DEBUG_SCRIPT;
+    }
+    if id == ACT_EXTERNAL {
+        return DEBUG_EXTERNAL;
+    }
+    if id == ACT_WAL_RECOVER {
+        return DEBUG_WAL_RECOVER;
+    }
+    if id == ACT_WAL_APPEND {
+        return DEBUG_WAL_APPEND;
+    }
+    if id == ACT_WAL_FLUSH {
+        return DEBUG_WAL_FLUSH;
+    }
+    if id == ACT_WAL_READ {
+        return DEBUG_WAL_READ;
+    }
+    if id == ACT_NET_SEND {
+        return DEBUG_NET_SEND;
+    }
+    if id == ACT_NET_RECV {
+        return DEBUG_NET_RECV;
+    }
+    if id == ACT_XDP_HARVEST {
+        return DEBUG_XDP_HARVEST;
+    }
+    if id == ACT_XDP_VIEW {
+        return DEBUG_XDP_VIEW;
+    }
+    if id == ACT_XDP_RECYCLE {
+        return DEBUG_XDP_RECYCLE;
+    }
+    if id == ACT_XDP_TURN_AROUND {
+        return DEBUG_XDP_TURN_AROUND;
+    }
+    if id == ACT_XDP_SUBMIT {
+        return DEBUG_XDP_SUBMIT;
+    }
+    if id == ACT_XDP_PARK {
+        return DEBUG_XDP_PARK;
+    }
+    if id == ACT_XDP_SPLIT_SHORT_HEADER {
+        return DEBUG_XDP_SPLIT_SHORT_HEADER;
+    }
+    if id == ACT_XDP_WAIT_RX {
+        return DEBUG_XDP_WAIT_RX;
+    }
+    DEBUG_XDP_ON_ACK
+}
+
+// The field a model or Warp action names its target in.
+fn target_field(id: u64) -> Str {
+    if id >= ACT_NET_SEND && id <= ACT_NET_RECV {
+        return FIELD_NETWORK;
+    }
+    if id >= ACT_XDP_FIRST {
+        return FIELD_NIC;
+    }
+    FIELD_LOG
+}
+
+fn is_model_action(id: u64) -> bool {
+    id >= ACT_WAL_RECOVER && id <= ACT_XDP_LAST
+}
+
+fn is_warp_action(id: u64) -> bool {
+    id >= ACT_XDP_FIRST && id <= ACT_XDP_LAST
+}
+
+// The positions of a scenario's struct members, for the sequence form serde
+// also accepts (`["Clock", "now", ...]`): `Scenario`, `Binding`, `TaskSpec`,
+// `CancelSpec`, `ScriptEntry` and `ArgumentWrite` in declaration order.
+const POS_SCENARIO_BINDINGS: u64 = 5;
+const POS_SCENARIO_TASKS: u64 = 6;
+const POS_BINDING_EFFECT: u64 = 0;
+const POS_BINDING_OPERATION: u64 = 1;
+const POS_BINDING_PARAMS: u64 = 2;
+const POS_BINDING_RESULT: u64 = 3;
+const POS_BINDING_ACTION: u64 = 4;
+const POS_TASK_NAME: u64 = 0;
+const POS_TASK_ENTRY: u64 = 1;
+const POS_TASK_ARGUMENTS: u64 = 2;
+const POS_TASK_SCRIPT: u64 = 3;
+const POS_TASK_CANCEL: u64 = 4;
+const POS_TASK_PROCESS: u64 = 5;
+const POS_CANCEL_AFTER: u64 = 0;
+const POS_ENTRY_EFFECT: u64 = 0;
+const POS_ENTRY_OPERATION: u64 = 1;
+const POS_ENTRY_ARGUMENTS: u64 = 2;
+const POS_ENTRY_RESPONSE: u64 = 5;
+const POS_ENTRY_WRITES: u64 = 6;
+const POS_WRITE_ARGUMENT: u64 = 0;
+const POS_WRITE_VALUE: u64 = 1;
+// The one member of an action's payload (`log`, `network`, `nic`,
+// `duration_argument`).
+const POS_PAYLOAD: u64 = 0;
+
+// The member `name` of the struct at `node`, or its `position`th item when the
+// struct is written as an array (a member left off the end is absent).
+fn sfield(in s: Doc, node: u64, in name: Str, position: u64) -> u64 {
+    if kind(in s, node) == ARRAY {
+        if position >= items(in s, node) {
+            return NONE;
+        }
+        return item(in s, node, position);
+    }
+    field(in s, node, in name)
+}
+
+// The member `name` of an action's payload struct, in either form.
+fn payload_field(in s: Doc, payload: u64, in name: Str) -> u64 {
+    if kind(in s, payload) == ARRAY {
+        return sfield(in s, payload, in name, POS_PAYLOAD);
+    }
+    member(in s, payload, in name.as_bytes())
+}
+
+// The bindings seen so far: each one's effect and operation (ranges of
+// `text`), action and parameter count.
+const BIND_WORDS: u64 = 8;
+// The columns after the name ranges: the action, the parameter count, the
+// first of the binding's (pass, type) pairs in `kids` and the result type.
+const BIND_ACTION: u64 = 4;
+const BIND_PARAMS: u64 = 5;
+const BIND_KIDS: u64 = 6;
+const BIND_RESULT: u64 = 7;
+// The words of a parameter in `Bindings.kids`: its pass and its type.
+const KID_WORDS: u64 = 2;
+
+struct Bindings {
+    text: ChunkSeq[u8],
+    cols: ChunkSeq[u64],
+    kids: ChunkSeq[u64]
+}
+
+fn bindings_new() -> Bindings {
+    Bindings { text: ChunkSeq::new[u8](), cols: ChunkSeq::new[u64](), kids: ChunkSeq::new[u64]() }
+}
+
+fn col(in b: Bindings, at: u64) -> u64 {
+    b.cols.try_get(at).unwrap_or(0)
+}
+
+// The index of the binding of `effect::operation`, or NONE.
+fn bindings_find(in b: Bindings, in effect: Slice[u8], in operation: Slice[u8]) -> u64 {
+    let count = b.cols.len() / BIND_WORDS;
+    for i in 0..count {
+        let at = i *% BIND_WORDS;
+        if range_same(in b.text, col(in b, at), col(in b, at +% 1), in effect)
+            && range_same(in b.text, col(in b, at +% 2), col(in b, at +% 3), in operation)
+        {
+            return i;
+        }
+    }
+    NONE
+}
+
+fn bindings_add(
+    inout b: Bindings,
+    in effect: Slice[u8],
+    in operation: Slice[u8],
+    action: u64,
+    in passes: Slice[u64],
+    in params: Slice[u64],
+    result: u64
+) {
+    let from = b.text.len();
+    b.text.extend(in effect);
+    let middle = b.text.len();
+    b.text.extend(in operation);
+    b.cols.push(from);
+    b.cols.push(middle);
+    b.cols.push(middle);
+    b.cols.push(b.text.len());
+    b.cols.push(action);
+    b.cols.push(params.len());
+    b.cols.push(b.kids.len() / KID_WORDS);
+    b.cols.push(result);
+    for i in 0..params.len() {
+        b.kids.push(passes.try_get(i).unwrap_or(PASS_IN));
+        b.kids.push(params.try_get(i).unwrap_or(0));
+    }
+}
+
+// The string of node `node`.
+fn text_of(in doc: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, node);
+    text
+}
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+// `E::O`.
+fn put_path(inout message: ChunkSeq[u8], in effect: Slice[u8], in operation: Slice[u8]) {
+    message.extend(in effect);
+    put_text(inout message, in "::");
+    message.extend(in operation);
+}
+
+fn is_primitive(in name: Slice[u8]) -> bool {
+    same(in name, in TYPE_U8.as_bytes())
+        || same(in name, in TYPE_U32.as_bytes())
+        || same(in name, in TYPE_U64.as_bytes())
+        || same(in name, in TYPE_I64.as_bytes())
+        || same(in name, in TYPE_F64.as_bytes())
+        || same(in name, in TYPE_BOOL.as_bytes())
+        || same(in name, in TYPE_STRING.as_bytes())
+        || same(in name, in TYPE_NEVER.as_bytes())
+}
+
+fn type_name_text(in t: Types, ty: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_type_name(inout text, in t, ty);
+    text
+}
+
+fn seen_has(in t: Types, in seen: Slice[u64], in name: Slice[u8]) -> bool {
+    let count = seen.len() / SEEN_WORDS;
+    for i in 0..count {
+        let from = seen.try_get(i *% SEEN_WORDS).unwrap_or(0);
+        let to = seen.try_get(i *% SEEN_WORDS +% 1).unwrap_or(0);
+        if range_same(in t.text, from, to, in name) {
+            return true;
+        }
+    }
+    false
+}
+
+// `supported`: whether host values of the type can be decoded and encoded;
+// the reason in `error` when not.
+fn supported(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    inout seen: ChunkSeq[u64],
+    inout error: ChunkSeq[u8]
+) -> bool {
+    if is_unit(in t, ty) {
+        return true;
+    }
+    if is_tuple(in t, ty) {
+        for i in 0..arity(in t, ty) {
+            if !supported(in f, adts, inout t, arg(in t, ty, i), inout seen, inout error) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if !is_named(in t, ty) {
+        put_text(inout error, in "unsupported host type ");
+        put_type_name(inout error, in t, ty);
+        return false;
+    }
+    let mut to: u64 = 0;
+    let from = name_range(in t, ty, inout to);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    range_extend(inout name, in t.text, from, to);
+    if is_primitive(in name.as_slice()) {
+        return true;
+    }
+    let adt = member(in f, adts, in name.as_slice());
+    if adt == NONE {
+        put_text(inout error, in "unsupported host type ");
+        put_type_name(inout error, in t, ty);
+        return false;
+    }
+    let generics = field(in f, adt, in MEMBER_GENERICS);
+    if items(in f, generics) != arity(in t, ty) {
+        put_text(inout error, in "unresolved generic type ");
+        put_type_name(inout error, in t, ty);
+        return false;
+    }
+    for i in 0..arity(in t, ty) {
+        if !supported(in f, adts, inout t, arg(in t, ty, i), inout seen, inout error) {
+            return false;
+        }
+    }
+    if seen_has(in t, in seen.as_slice(), in name.as_slice()) {
+        return true;
+    }
+    let seen_from = t.text.len();
+    t.text.extend(in name.as_slice());
+    seen.push(seen_from);
+    seen.push(t.text.len());
+    let mut vars = vars_new();
+    for g in 0..items(in f, generics) {
+        let mut generic_to: u64 = 0;
+        let generic_from = add_name(inout t, in f, item(in f, generics, g), inout generic_to);
+        vars_push(inout vars, generic_from, generic_to, arg(in t, ty, g));
+    }
+    let variants = field(in f, adt, in MEMBER_VARIANTS);
+    for v in 0..items(in f, variants) {
+        let fields = field(in f, item(in f, variants, v), in MEMBER_FIELDS);
+        for n in 0..items(in f, fields) {
+            let field_ty = import(
+                inout t,
+                in f,
+                field(in f, item(in f, fields, n), in MEMBER_TY),
+                in vars
+            );
+            if !supported(in f, adts, inout t, field_ty, inout seen, inout error) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// `{signature}: {reason}` for a type of the signature that is not supported.
+fn check_supported(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    in signature: Slice[u8],
+    inout message: ChunkSeq[u8]
+) -> bool {
+    let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if supported(in f, adts, inout t, ty, inout seen, inout reason) {
+        return true;
+    }
+    message.extend(in signature);
+    put_text(inout message, in ": ");
+    message.extend(in reason.as_slice());
+    false
+}
+
+// `by_value`: not passed `inout`.
+fn by_value(pass: u64) -> bool {
+    pass != PASS_INOUT
+}
+
+// `model_payload` is `Some`: whether a model action's signature is the one
+// its operation needs (the payload types only matter with a model).
+fn model_signature_ok(
+    id: u64,
+    in passes: Slice[u64],
+    in params: Slice[u64],
+    in t: Types,
+    result: u64
+) -> bool {
+    let count = params.len();
+    let first = params.try_get(0).unwrap_or(0);
+    let first_pass = passes.try_get(0).unwrap_or(PASS_IN);
+    let status = type_name_is(in t, result, in TYPE_STATUS);
+    if id == ACT_WAL_RECOVER {
+        return count == 0 && type_name_is(in t, result, in TYPE_U64);
+    }
+    if id == ACT_WAL_FLUSH {
+        return count == 0 && status;
+    }
+    if id == ACT_WAL_APPEND {
+        return count == 1 && by_value(first_pass) && status;
+    }
+    if id == ACT_WAL_READ {
+        return count == 1
+            && by_value(first_pass)
+            && type_name_is(in t, first, in TYPE_U64)
+            && named_is(in t, result, in TYPE_OPTION)
+            && arity(in t, result) == 1;
+    }
+    if id == ACT_NET_SEND {
+        let second_pass = passes.try_get(1).unwrap_or(PASS_IN);
+        return count == 2
+            && by_value(first_pass)
+            && type_name_is(in t, first, in TYPE_U64)
+            && by_value(second_pass)
+            && status;
+    }
+    count == 1
+        && by_value(first_pass)
+        && type_name_is(in t, first, in TYPE_U64)
+        && named_is(in t, result, in TYPE_RESULT)
+        && arity(in t, result) == 2
+        && type_name_is(in t, arg(in t, result, 1), in TYPE_U32)
+}
+
+// `{action:?}`: the derived `Debug` of the binding's action.
+fn put_action_debug(
+    inout message: ChunkSeq[u8],
+    id: u64,
+    in doc: Doc,
+    value: u64,
+    in value_text: Slice[u8]
+) {
+    put_text(inout message, in rust_name(id));
+    if id == ACT_SLEEP {
+        put_text(inout message, in " { duration_argument: ");
+        push_decimal(
+            inout message,
+            u64_value(in doc, payload_field(in doc, value, in MEMBER_DURATION)).unwrap_or(0)
+        );
+        put_text(inout message, in " }");
+    } else if is_model_action(id) {
+        put_text(inout message, in " { ");
+        put_text(inout message, in target_field(id));
+        put_text(inout message, in ": ");
+        put_debug_str(inout message, in value_text, 0, value_text.len());
+        put_text(inout message, in " }");
+    }
+}
+
+// The binding at `node`: whether it is valid, with the error in `message`.
+fn check_binding(
+    in f: Doc,
+    effects: u64,
+    adts: u64,
+    in s: Doc,
+    node: u64,
+    inout t: Types,
+    inout bound: Bindings,
+    inout message: ChunkSeq[u8]
+) -> bool {
+    let effect = text_of(in s, sfield(in s, node, in MEMBER_EFFECT, POS_BINDING_EFFECT));
+    let operation = text_of(in s, sfield(in s, node, in MEMBER_OPERATION, POS_BINDING_OPERATION));
+    let declaration = member(in f, effects, in effect.as_slice());
+    if declaration == NONE {
+        put_text(inout message, in "unknown effect ");
+        message.extend(in effect.as_slice());
+        return false;
+    }
+    let ops = field(in f, declaration, in MEMBER_OPS);
+    let mut op = NONE;
+    for i in 0..items(in f, ops) {
+        if op == NONE
+            && str_is(
+                in f,
+                field(in f, item(in f, ops, i), in MEMBER_NAME),
+                in operation.as_slice()
+            )
+        {
+            op = item(in f, ops, i);
+        }
+    }
+    if op == NONE {
+        put_text(inout message, in "unknown operation ");
+        put_path(inout message, in effect.as_slice(), in operation.as_slice());
+        return false;
+    }
+    if items(in f, field(in f, declaration, in MEMBER_GENERICS)) != 0 {
+        put_text(inout message, in "generic effect ");
+        message.extend(in effect.as_slice());
+        put_text(inout message, in " is unsupported by scenario version 1");
+        return false;
+    }
+    if !is_true(in f, field(in f, declaration, in MEMBER_LINEAR)) {
+        put_text(inout message, in "effect ");
+        message.extend(in effect.as_slice());
+        put_text(inout message, in " is not linear");
+        return false;
+    }
+    let no_vars = vars_new();
+    let facts_params = field(in f, op, in MEMBER_PARAMS);
+    let count = items(in f, facts_params);
+    let mut passes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut params: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let p = item(in f, facts_params, i);
+        passes.push(pass_of(in f, field(in f, p, in MEMBER_PASS)));
+        params.push(import(inout t, in f, field(in f, p, in MEMBER_TY), in no_vars));
+    }
+    let result = import(inout t, in f, field(in f, op, in MEMBER_RESULT), in no_vars);
+    // `declared`, the signature and the binding's own text of both.
+    let mut signature: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_path(inout signature, in effect.as_slice(), in operation.as_slice());
+    put_text(inout signature, in "(");
+    let declared_params = sfield(in s, node, in MEMBER_PARAMS, POS_BINDING_PARAMS);
+    let mut matches = items(in s, declared_params) == count;
+    let mut declared_list: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..count {
+        let mut one: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_param_name(
+            inout one,
+            passes.try_get(i).unwrap_or(PASS_IN),
+            in t,
+            params.try_get(i).unwrap_or(0)
+        );
+        if i > 0 {
+            put_text(inout signature, in ", ");
+        }
+        signature.extend(in one.as_slice());
+        if matches && !str_is(in s, item(in s, declared_params, i), in one.as_slice()) {
+            matches = false;
+        }
+    }
+    for i in 0..items(in s, declared_params) {
+        if i > 0 {
+            put_text(inout declared_list, in ", ");
+        }
+        put_str_of(inout declared_list, in s, item(in s, declared_params, i));
+    }
+    put_text(inout signature, in ") -> ");
+    put_type_name(inout signature, in t, result);
+    let result_text = type_name_text(in t, result);
+    if !matches
+        || !str_is(
+            in s,
+            sfield(in s, node, in MEMBER_RESULT, POS_BINDING_RESULT),
+            in result_text.as_slice()
+        )
+    {
+        put_text(inout message, in "binding for ");
+        put_path(inout message, in effect.as_slice(), in operation.as_slice());
+        put_text(inout message, in " declares (");
+        message.extend(in declared_list.as_slice());
+        put_text(inout message, in ") -> ");
+        put_str_of(inout message, in s, sfield(in s, node, in MEMBER_RESULT, POS_BINDING_RESULT));
+        put_text(inout message, in " but the checked signature is ");
+        message.extend(in signature.as_slice());
+        return false;
+    }
+    for i in 0..count {
+        if !check_supported(
+            in f,
+            adts,
+            inout t,
+            params.try_get(i).unwrap_or(0),
+            in signature.as_slice(),
+            inout message
+        ) {
+            return false;
+        }
+    }
+    if !check_supported(in f, adts, inout t, result, in signature.as_slice(), inout message) {
+        return false;
+    }
+    // The action: a bare name, or `{"name": payload}`.
+    let action = sfield(in s, node, in MEMBER_ACTION, POS_BINDING_ACTION);
+    let mut value = NONE;
+    let mut action_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if kind(in s, action) == STRING {
+        put_str_of(inout action_name, in s, action);
+    } else {
+        put_str_of(inout action_name, in s, entry_key(in s, action, 0));
+        value = entry_value(in s, action, 0);
+    }
+    let id = action_id(in action_name.as_slice());
+    let mut value_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if is_model_action(id) {
+        put_str_of(inout value_text, in s, payload_field(in s, value, in target_field(id)));
+    }
+    let mut ok = true;
+    if id == ACT_CLOCK {
+        ok = count == 0 && type_name_is(in t, result, in TYPE_U64);
+    } else if id == ACT_CANCEL_REQUESTED {
+        ok = count == 0 && type_name_is(in t, result, in TYPE_BOOL);
+    } else if id == ACT_YIELD {
+        ok = is_unit(in t, result);
+    } else if id == ACT_SLEEP {
+        let at = u64_value(in s, payload_field(in s, value, in MEMBER_DURATION)).unwrap_or(count);
+        ok = is_unit(in t, result)
+            && at < count
+            && by_value(passes.try_get(at).unwrap_or(PASS_INOUT))
+            && type_name_is(in t, params.try_get(at).unwrap_or(0), in TYPE_U64);
+    } else if is_warp_action(id) {
+        // Without a model there is no NIC to name.
+        message.extend(in signature.as_slice());
+        put_text(inout message, in ": unknown NIC ");
+        message.extend(in value_text.as_slice());
+        put_text(inout message, in " (warp needs version 3)");
+        return false;
+    } else if is_model_action(id) {
+        if model_signature_ok(id, in passes.as_slice(), in params.as_slice(), in t, result) {
+            message.extend(in signature.as_slice());
+            put_text(inout message, in ": model actions need scenario version 2");
+        } else {
+            put_text(inout message, in "action ");
+            put_action_debug(inout message, id, in s, value, in value_text.as_slice());
+            put_text(inout message, in " is incompatible with ");
+            message.extend(in signature.as_slice());
+        }
+        return false;
+    }
+    if !ok {
+        put_text(inout message, in "action ");
+        put_action_debug(inout message, id, in s, value, in value_text.as_slice());
+        put_text(inout message, in " is incompatible with ");
+        message.extend(in signature.as_slice());
+        return false;
+    }
+    if bindings_find(in bound, in effect.as_slice(), in operation.as_slice()) != NONE {
+        put_text(inout message, in "duplicate binding for ");
+        put_path(inout message, in effect.as_slice(), in operation.as_slice());
+        return false;
+    }
+    bindings_add(
+        inout bound,
+        in effect.as_slice(),
+        in operation.as_slice(),
+        id,
+        in passes.as_slice(),
+        in params.as_slice(),
+        result
+    );
+    true
+}
+
+fn put_task(inout message: ChunkSeq[u8], in name: Slice[u8]) {
+    put_text(inout message, in "task ");
+    message.extend(in name);
+    put_text(inout message, in ": ");
+}
+
+// Whether `name` is non-empty and free of `@` (`sim_valid_task_name`).
+fn task_name_ok(in name: Slice[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    for i in 0..name.len() {
+        if name.try_get(i).unwrap_or(0) == INSTANCE_SEPARATOR {
+            return false;
+        }
+    }
+    true
+}
+
+fn names_has(in names: Slice[ChunkSeq[u8]], in name: Slice[u8]) -> bool {
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(taken) => {
+                if same(in taken.as_slice(), in name) {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// `task NAME: ` or, for script entry `index`, `task NAME script entry I: `.
+fn put_context(inout message: ChunkSeq[u8], in name: Slice[u8], index: u64) {
+    put_text(inout message, in "task ");
+    message.extend(in name);
+    if index != NONE {
+        put_text(inout message, in " script entry ");
+        push_decimal(inout message, index);
+    }
+    put_text(inout message, in ": ");
+}
+
+// What a failed `decode` means for the scenario: a mismatch is the error, a
+// decline stops validation.
+fn value_failed(
+    inout message: ChunkSeq[u8],
+    in name: Slice[u8],
+    index: u64,
+    status: u64,
+    in error: Slice[u8]
+) -> u64 {
+    if status == DECLINED {
+        return NEEDS_VALUES;
+    }
+    put_context(inout message, in name, index);
+    message.extend(in error);
+    REJECTED
+}
+
+// Script entry `index` of the task `name`: its binding, argument count,
+// arguments, response and writes.
+fn check_entry(
+    in f: Doc,
+    adts: u64,
+    in s: Doc,
+    entry: u64,
+    index: u64,
+    in name: Slice[u8],
+    instances: u64,
+    in bound: Bindings,
+    inout t: Types,
+    inout message: ChunkSeq[u8]
+) -> u64 {
+    let effect = text_of(in s, sfield(in s, entry, in MEMBER_EFFECT, POS_ENTRY_EFFECT));
+    let operation = text_of(in s, sfield(in s, entry, in MEMBER_OPERATION, POS_ENTRY_OPERATION));
+    let at = bindings_find(in bound, in effect.as_slice(), in operation.as_slice());
+    let mut installed = false;
+    for i in 0..items(in f, instances) {
+        if str_is(
+            in f,
+            field(in f, item(in f, instances, i), in MEMBER_NAME),
+            in effect.as_slice()
+        ) {
+            installed = true;
+        }
+    }
+    if at == NONE || !installed || col(in bound, at *% BIND_WORDS +% BIND_ACTION) != ACT_SCRIPT {
+        put_context(inout message, in name, index);
+        put_path(inout message, in effect.as_slice(), in operation.as_slice());
+        put_text(inout message, in " is not a scripted operation of this task");
+        return REJECTED;
+    }
+    let count = col(in bound, at *% BIND_WORDS +% BIND_PARAMS);
+    let first = col(in bound, at *% BIND_WORDS +% BIND_KIDS);
+    let given = sfield(in s, entry, in MEMBER_ARGUMENTS, POS_ENTRY_ARGUMENTS);
+    if items(in s, given) != count {
+        put_context(inout message, in name, index);
+        put_text(inout message, in "argument count differs from the signature");
+        return REJECTED;
+    }
+    let mut encoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..count {
+        let ty = bound.kids.try_get(((first +% i) *% KID_WORDS) +% 1).unwrap_or(0);
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = decode(
+            in f,
+            adts,
+            inout t,
+            ty,
+            in s,
+            item(in s, given, i),
+            0,
+            true,
+            inout encoded,
+            inout error
+        );
+        if status != DECODED {
+            return value_failed(inout message, in name, index, status, in error.as_slice());
+        }
+    }
+    let result = col(in bound, at *% BIND_WORDS +% BIND_RESULT);
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = decode(
+        in f,
+        adts,
+        inout t,
+        result,
+        in s,
+        sfield(in s, entry, in MEMBER_RESPONSE, POS_ENTRY_RESPONSE),
+        0,
+        true,
+        inout encoded,
+        inout error
+    );
+    if status != DECODED {
+        return value_failed(inout message, in name, index, status, in error.as_slice());
+    }
+    let writes = sfield(in s, entry, in MEMBER_WRITES, POS_ENTRY_WRITES);
+    let mut written: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for w in 0..items(in s, writes) {
+        let write = item(in s, writes, w);
+        let argument = u64_value(in s, sfield(in s, write, in MEMBER_ARGUMENT, POS_WRITE_ARGUMENT))
+            .unwrap_or(NONE);
+        if argument >= count {
+            put_context(inout message, in name, index);
+            put_text(inout message, in "no argument ");
+            push_decimal(inout message, argument);
+            return REJECTED;
+        }
+        let pass = bound.kids.try_get((first +% argument) *% KID_WORDS).unwrap_or(PASS_IN);
+        let mut repeated = false;
+        for k in 0..written.len() {
+            if written.try_get(k).unwrap_or(NONE) == argument {
+                repeated = true;
+            }
+        }
+        if pass != PASS_INOUT || repeated {
+            put_context(inout message, in name, index);
+            put_text(inout message, in "argument ");
+            push_decimal(inout message, argument);
+            put_text(inout message, in " is not a distinct inout parameter");
+            return REJECTED;
+        }
+        written.push(argument);
+        let ty = bound.kids.try_get(((first +% argument) *% KID_WORDS) +% 1).unwrap_or(0);
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = decode(
+            in f,
+            adts,
+            inout t,
+            ty,
+            in s,
+            sfield(in s, write, in MEMBER_VALUE, POS_WRITE_VALUE),
+            0,
+            true,
+            inout encoded,
+            inout error
+        );
+        if status != DECODED {
+            return value_failed(inout message, in name, index, status, in error.as_slice());
+        }
+    }
+    CHECKED
+}
+
+// The task at `node`: its status, with the error in `message`.
+fn check_task(
+    in f: Doc,
+    effects: u64,
+    functions: u64,
+    adts: u64,
+    in s: Doc,
+    node: u64,
+    in bound: Bindings,
+    inout names: ChunkSeq[ChunkSeq[u8]],
+    inout t: Types,
+    inout message: ChunkSeq[u8]
+) -> u64 {
+    let name = text_of(in s, sfield(in s, node, in MEMBER_NAME, POS_TASK_NAME));
+    if kind(in s, sfield(in s, node, in MEMBER_PROCESS, POS_TASK_PROCESS)) == STRING {
+        put_task(inout message, in name.as_slice());
+        put_text(inout message, in "processes need scenario version 2");
+        return REJECTED;
+    }
+    if !task_name_ok(in name.as_slice()) || names_has(in names.as_slice(), in name.as_slice()) {
+        put_text(inout message, in "task names must be unique, non-empty and free of '@': ");
+        put_debug_str(inout message, in name.as_slice(), 0, name.len());
+        return REJECTED;
+    }
+    let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kept.extend(in name.as_slice());
+    names.push(sink kept);
+    let entry = text_of(in s, sfield(in s, node, in MEMBER_ENTRY, POS_TASK_ENTRY));
+    let function = member(in f, functions, in entry.as_slice());
+    if function == NONE {
+        put_task(inout message, in name.as_slice());
+        put_text(inout message, in "unknown entry function ");
+        message.extend(in entry.as_slice());
+        return REJECTED;
+    }
+    if items(in f, field(in f, function, in MEMBER_GENERICS)) != 0 {
+        put_task(inout message, in name.as_slice());
+        put_text(inout message, in "generic entry functions are unsupported");
+        return REJECTED;
+    }
+    let row = field(in f, function, in MEMBER_EFFECTS);
+    if kind(in f, field(in f, row, in MEMBER_TAIL)) != NULL {
+        put_task(inout message, in name.as_slice());
+        put_text(inout message, in "entry needs a concrete effect row");
+        return REJECTED;
+    }
+    let instances = field(in f, row, in MEMBER_INSTANCES);
+    for i in 0..items(in f, instances) {
+        let instance_name = text_of(in f, field(in f, item(in f, instances, i), in MEMBER_NAME));
+        let declaration = member(in f, effects, in instance_name.as_slice());
+        let ops = field(in f, declaration, in MEMBER_OPS);
+        for n in 0..items(in f, ops) {
+            let op_name = text_of(in f, field(in f, item(in f, ops, n), in MEMBER_NAME));
+            if bindings_find(in bound, in instance_name.as_slice(), in op_name.as_slice()) == NONE {
+                put_task(inout message, in name.as_slice());
+                put_text(inout message, in "no binding for ");
+                put_path(inout message, in instance_name.as_slice(), in op_name.as_slice());
+                put_text(inout message, in " installed by ");
+                message.extend(in entry.as_slice());
+                return REJECTED;
+            }
+        }
+    }
+    let params = field(in f, function, in MEMBER_PARAMS);
+    let given = sfield(in s, node, in MEMBER_ARGUMENTS, POS_TASK_ARGUMENTS);
+    if items(in f, params) != items(in s, given) {
+        put_task(inout message, in name.as_slice());
+        message.extend(in entry.as_slice());
+        put_text(inout message, in " takes ");
+        push_decimal(inout message, items(in f, params));
+        put_text(inout message, in " arguments");
+        return REJECTED;
+    }
+    let mut encoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let no_vars = vars_new();
+    for i in 0..items(in f, params) {
+        let param = item(in f, params, i);
+        if pass_of(in f, field(in f, param, in MEMBER_PASS)) == PASS_INOUT {
+            put_context(inout message, in name.as_slice(), NONE);
+            put_text(inout message, in "entry parameters cannot be inout");
+            return REJECTED;
+        }
+        let ty = import(inout t, in f, field(in f, param, in MEMBER_TY), in no_vars);
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = decode(
+            in f,
+            adts,
+            inout t,
+            ty,
+            in s,
+            item(in s, given, i),
+            0,
+            false,
+            inout encoded,
+            inout error
+        );
+        if status != DECODED {
+            return value_failed(
+                inout message,
+                in name.as_slice(),
+                NONE,
+                status,
+                in error.as_slice()
+            );
+        }
+    }
+    let result = import(inout t, in f, field(in f, function, in MEMBER_RESULT), in no_vars);
+    let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !supported(in f, adts, inout t, result, inout seen, inout reason) {
+        put_task(inout message, in name.as_slice());
+        message.extend(in reason.as_slice());
+        return REJECTED;
+    }
+    let script = sfield(in s, node, in MEMBER_SCRIPT, POS_TASK_SCRIPT);
+    for index in 0..items(in s, script) {
+        let status = check_entry(
+            in f,
+            adts,
+            in s,
+            item(in s, script, index),
+            index,
+            in name.as_slice(),
+            instances,
+            in bound,
+            inout t,
+            inout message
+        );
+        if status != CHECKED {
+            return status;
+        }
+    }
+    let cancel = sfield(in s, node, in MEMBER_CANCEL, POS_TASK_CANCEL);
+    // `null` is no cancellation; a struct, in either form, is one.
+    if (kind(in s, cancel) == OBJECT || kind(in s, cancel) == ARRAY)
+        && u64_value(in s, sfield(in s, cancel, in MEMBER_AFTER, POS_CANCEL_AFTER)).unwrap_or(1)
+            == 0
+    {
+        put_task(inout message, in name.as_slice());
+        put_text(inout message, in "after_submissions must be at least 1");
+        return REJECTED;
+    }
+    CHECKED
+}
+
+// `validate`: the checked world's reply to `load` (`{"loaded":FACTS}`) and a
+// scenario already read by `check_scenario`, a version 1 one. The status, and
+// in `message` the error text without its `invalid scenario: ` prefix.
+pub fn validate(in reply: Slice[u8], in scenario: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
+    let f = parse(in reply);
+    let s = parse(in scenario);
+    if failed(in f) || failed(in s) {
+        put_text(inout message, in "sim-host world facts: unreadable");
+        return REJECTED;
+    }
+    let world = field(in f, root(in f), in MEMBER_LOADED);
+    let adts = field(in f, world, in MEMBER_ADTS);
+    let effects = field(in f, world, in MEMBER_EFFECTS);
+    let functions = field(in f, world, in MEMBER_FUNCTIONS);
+    let mut t = types_new();
+    let mut bound = bindings_new();
+    let declared = sfield(in s, root(in s), in MEMBER_BINDINGS, POS_SCENARIO_BINDINGS);
+    for i in 0..items(in s, declared) {
+        if !check_binding(
+            in f,
+            effects,
+            adts,
+            in s,
+            item(in s, declared, i),
+            inout t,
+            inout bound,
+            inout message
+        ) {
+            return REJECTED;
+        }
+    }
+    let tasks = sfield(in s, root(in s), in MEMBER_TASKS, POS_SCENARIO_TASKS);
+    let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..items(in s, tasks) {
+        let status = check_task(
+            in f,
+            effects,
+            functions,
+            adts,
+            in s,
+            item(in s, tasks, i),
+            in bound,
+            inout names,
+            inout t,
+            inout message
+        );
+        if status != CHECKED {
+            return status;
+        }
+    }
+    CHECKED
+}

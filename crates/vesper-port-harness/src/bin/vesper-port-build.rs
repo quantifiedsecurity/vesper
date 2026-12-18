@@ -36,10 +36,6 @@ const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
 const THREADS_ENV: &str = "VESPER_STAGE2_THREADS";
 // The trailing option of `--stage2-build` that sets `THREADS_ENV`.
 const THREADS_OPTION: &str = "--threads=";
-const STAGE2_PRECOMPILE: &str = "--stage2-precompile";
-// `STAGE2_PRECOMPILE` for the composed port builder: compiled with the
-// memory reservation `stage2::build_precompiled` runs it with.
-const STAGE2_PRECOMPILE_BUILDER: &str = "--stage2-precompile-builder";
 const STAGE2_EXE: &str = "--stage2-exe";
 
 #[derive(Default)]
@@ -103,47 +99,6 @@ fn host_target() -> Result<String, String> {
         os => return Err(format!("no pinned Wasmtime target for {os}")),
     };
     Ok(format!("{}-{vendor_os}", std::env::consts::ARCH))
-}
-
-// `options` are Wasmtime options the component will also run with.
-fn stage2_precompile(args: &[std::ffi::OsString], options: &[String]) -> Result<(), String> {
-    let [wasmtime, component, output] = args else {
-        return Err(format!(
-            "{STAGE2_PRECOMPILE} needs Wasmtime, a component and an output"
-        ));
-    };
-    // An explicit target keeps Wasmtime from enabling CPU features from the
-    // current worker. Bazel can reuse the result on other workers of this
-    // execution platform.
-    let target = host_target()?;
-    let output = Path::new(output);
-    let name = output
-        .file_name()
-        .ok_or("a precompiled output needs a file name")?;
-    let parent = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let scratch = tempfile::tempdir_in(parent).map_err(|e| format!("{}: {e}", output.display()))?;
-    let produced = scratch.path().join(name);
-    let status = Command::new(wasmtime)
-        .args(["compile", "-C", "cache=n", "--target", &target])
-        .args(options)
-        .arg("-o")
-        .arg(&produced)
-        .arg(component)
-        .status()
-        .map_err(|e| format!("{}: {e}", Path::new(wasmtime).display()))?;
-    if !status.success() {
-        return Err(format!(
-            "Wasmtime could not precompile {} ({status})",
-            Path::new(component).display()
-        ));
-    }
-    if !produced.is_file() {
-        return Err(format!("Wasmtime did not produce {}", output.display()));
-    }
-    persist_output(produced, output)
 }
 
 // Copy the files a tab-separated source list (`<path>\t<short path>`) names
@@ -335,13 +290,6 @@ fn main_inner() -> Result<(), String> {
         Some(STAGE2_BUILD) => return stage2_build(&args.collect::<Vec<_>>(), false),
         Some(STAGE2_BUILD_PRECOMPILED) => return stage2_build(&args.collect::<Vec<_>>(), true),
         Some(STAGE2_EXE) => return stage2_exe(&args.collect::<Vec<_>>()),
-        Some(STAGE2_PRECOMPILE) => return stage2_precompile(&args.collect::<Vec<_>>(), &[]),
-        Some(STAGE2_PRECOMPILE_BUILDER) => {
-            return stage2_precompile(
-                &args.collect::<Vec<_>>(),
-                &stage2::memory_reservation_args(),
-            );
-        }
         _ => (),
     }
     build_port(parse()?, Backend::from_environment()?)

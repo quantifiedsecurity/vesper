@@ -9,6 +9,7 @@ use @vesper/json-doc::json::{
     ARRAY, NONE, STRING, failed, field, item, items, kind, parse, put_str_of, root
 };
 use self::scenario::{STATUS_MODEL, STATUS_VALID, check_scenario};
+use self::validate::{REJECTED, validate};
 use @vesper/sim-host::{SimStep, handle_line, sim_host_new};
 use @vesper/tool-kit::{EXIT_FAILED, io_message, json_string, read_limited, same, utf8_error};
 use @vesper-std/fs::{IoError, write_stderr};
@@ -143,7 +144,11 @@ fn read_text(
 }
 
 // `CheckedProgram::new`: the program's rejection text, or empty when it loads.
-fn load_program(in source: Slice[u8], inout error: ChunkSeq[u8]) -> bool {
+fn load_program(
+    in source: Slice[u8],
+    inout reply_out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool {
     let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
     request.extend(in LOAD_REQUEST_OPEN.as_bytes());
     json_string(inout request, in source);
@@ -176,6 +181,7 @@ fn load_program(in source: Slice[u8], inout error: ChunkSeq[u8]) -> bool {
                 error.extend(in reply.as_slice());
                 return false;
             }
+            reply_out.extend(in reply.as_slice());
             true
         },
         SimStep::SimFatal(message) => {
@@ -219,19 +225,24 @@ pub fn sim_command(in args: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Ffi[StdFs]] {
         Command::Sim => fail(in SIM_NOT_YET.as_bytes()),
         Command::Usage => fail(in USAGE.as_bytes()),
         Command::Record(source, scenario, _) =>
-            session(in source.as_slice(), in scenario.as_slice()),
+            session(in source.as_slice(), in scenario.as_slice(), false),
         Command::Replay(source, scenario, _) =>
-            session(in source.as_slice(), in scenario.as_slice()),
+            session(in source.as_slice(), in scenario.as_slice(), true),
     }
 }
 
-fn session(in source_path: Slice[u8], in scenario_path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+fn session(
+    in source_path: Slice[u8],
+    in scenario_path: Slice[u8],
+    replay: bool
+) -> u64 eff [Ffi[StdFs]] {
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_text(in source_path, MAX_SOURCE_BYTES, inout source, inout error) {
         return fail(in error.as_slice());
     }
-    if !load_program(in source.as_slice(), inout error) {
+    let mut facts: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !load_program(in source.as_slice(), inout facts, inout error) {
         return fail(in error.as_slice());
     }
     let mut scenario: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -244,6 +255,16 @@ fn session(in source_path: Slice[u8], in scenario_path: Slice[u8]) -> u64 eff [F
         return fail(in error.as_slice());
     }
     if !read_scenario(in scenario.as_slice(), inout error) {
+        return fail(in error.as_slice());
+    }
+    // A replay reads its recording before it validates the scenario.
+    if replay {
+        return fail(in NOT_YET.as_bytes());
+    }
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if validate(in facts.as_slice(), in scenario.as_slice(), inout message) == REJECTED {
+        error.extend(in INVALID_SCENARIO.as_bytes());
+        error.extend(in message.as_slice());
         return fail(in error.as_slice());
     }
     fail(in NOT_YET.as_bytes())

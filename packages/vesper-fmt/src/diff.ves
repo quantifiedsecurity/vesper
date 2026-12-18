@@ -1,0 +1,509 @@
+// Line diffs of a source and its canonical text (#8358): the hunks the
+// language server proposes as minimal `TextEdit`s and the unified diff
+// `vesper fmt --diff` prints. The diff is a greedy one: common first and
+// last lines are dropped, then after each mismatch the nearest pair of
+// equal lines within `RESYNC_WINDOW` lines on each side anchors the next
+// hunk. Every hunk replaces whole lines, and a text with no equal line in
+// reach of a mismatch is one hunk to its end, so the result is always a
+// valid edit script, only not always a shortest one.
+
+// How many lines past a mismatch each side is searched for the next line
+// both texts hold.
+const RESYNC_WINDOW: u64 = 32;
+// The line comparisons one diff makes before the rest of both texts is one
+// hunk.
+const MAX_LINE_COMPARES: u64 = 50000000;
+// Unchanged lines a unified diff shows around a hunk (`diff -U3`).
+const CONTEXT_LINES: u64 = 3;
+const LINE_FEED: u8 = 10;
+const COMMA: u8 = 44;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+const WORD_BYTES: u64 = 8;
+// Bytes of the unified diff's marks.
+const MARK_CONTEXT: u8 = 32;
+const MARK_DELETED: u8 = 45;
+const MARK_ADDED: u8 = 43;
+
+// The hunks that turn `old` into `new`: hunk `k` replaces the old lines
+// `old_first[k]..old_last[k]` with the new lines `new_first[k]..new_last[k]`
+// (line numbers from 0), in order and apart.
+pub struct Diff {
+    old_starts: ChunkSeq[u64],
+    new_starts: ChunkSeq[u64],
+    old_first: ChunkSeq[u64],
+    old_last: ChunkSeq[u64],
+    new_first: ChunkSeq[u64],
+    new_last: ChunkSeq[u64]
+}
+
+// Where the lines of `text` start, then the text's length: line `i` is
+// `text[starts[i]..starts[i + 1]]`, with its line feed when it has one.
+fn line_starts(in text: Slice[u8]) -> ChunkSeq[u64] {
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    starts.push(0);
+    if text.is_empty() {
+        return starts;
+    }
+    for i in 0..text.len() {
+        if text.try_get(i) == Option::Some(LINE_FEED) {
+            starts.push(i +% 1);
+        }
+    }
+    if starts.try_get(starts.len() -% 1) != Option::Some(text.len()) {
+        starts.push(text.len());
+    }
+    starts
+}
+
+fn at(in v: Slice[u64], i: u64) -> u64 {
+    v.try_get(i).unwrap_or(0)
+}
+
+// Whether `a[a_at..a_at + n]` and `b[b_at..b_at + n]` are the same bytes.
+fn same_range(in a: Slice[u8], a_at: u64, in b: Slice[u8], b_at: u64, n: u64) -> bool {
+    let mut k: u64 = 0;
+    loop {
+        if (k +% WORD_BYTES) > n {
+            break;
+        }
+        if a.try_read_u64_le(a_at +% k) != b.try_read_u64_le(b_at +% k) {
+            return false;
+        }
+        k = k +% WORD_BYTES;
+    }
+    loop {
+        if k >= n {
+            return true;
+        }
+        if a.try_get(a_at +% k) != b.try_get(b_at +% k) {
+            return false;
+        }
+        k = k +% 1;
+    }
+}
+
+// Whether old line `i` and new line `j` are the same text.
+fn same_line(
+    in old: Slice[u8],
+    in old_starts: Slice[u64],
+    i: u64,
+    in new: Slice[u8],
+    in new_starts: Slice[u64],
+    j: u64
+) -> bool {
+    let a = at(in old_starts, i);
+    let b = at(in old_starts, i +% 1);
+    let c = at(in new_starts, j);
+    let d = at(in new_starts, j +% 1);
+    if (b -% a) != (d -% c) {
+        return false;
+    }
+    same_range(in old, a, in new, c, b -% a)
+}
+
+// The nearest pair of equal lines past a mismatch.
+copy struct Anchor {
+    found: bool,
+    skip_old: u64,
+    skip_new: u64
+}
+
+// The pair of lines `old[i + skip_old]` and `new[j + skip_new]` that are
+// equal with `skip_old + skip_new` least (then `skip_old` least), within
+// the window and the texts' lines `old_end` and `new_end`.
+fn resync(
+    in old: Slice[u8],
+    in old_starts: Slice[u64],
+    i: u64,
+    old_end: u64,
+    in new: Slice[u8],
+    in new_starts: Slice[u64],
+    j: u64,
+    new_end: u64,
+    inout compares: u64
+) -> Anchor {
+    let mut dist: u64 = 1;
+    loop {
+        if dist > (RESYNC_WINDOW +% RESYNC_WINDOW) {
+            break;
+        }
+        for skip_old in 0..(dist +% 1) {
+            let skip_new = dist -% skip_old;
+            if skip_old > RESYNC_WINDOW || skip_new > RESYNC_WINDOW {
+                continue;
+            }
+            if (i +% skip_old) >= old_end || (j +% skip_new) >= new_end {
+                continue;
+            }
+            compares = compares +% 1;
+            if same_line(
+                in old,
+                in old_starts,
+                i +% skip_old,
+                in new,
+                in new_starts,
+                j +% skip_new
+            ) {
+                return Anchor { found: true, skip_old, skip_new };
+            }
+        }
+        dist = dist +% 1;
+    }
+    Anchor { found: false, skip_old: 0, skip_new: 0 }
+}
+
+fn push_hunk(
+    inout d.{new_first, new_last, old_first, old_last}: Diff,
+    old_first: u64,
+    old_last: u64,
+    new_first: u64,
+    new_last: u64
+) {
+    d.old_first.push(old_first);
+    d.old_last.push(old_last);
+    d.new_first.push(new_first);
+    d.new_last.push(new_last);
+}
+
+// The hunks that turn `old` into `new`.
+pub fn diff_lines(in old: Slice[u8], in new: Slice[u8]) -> Diff {
+    let old_starts = line_starts(in old);
+    let new_starts = line_starts(in new);
+    let old_n = old_starts.len() -% 1;
+    let new_n = new_starts.len() -% 1;
+    let mut d = Diff {
+        old_starts,
+        new_starts,
+        old_first: ChunkSeq::new[u64](),
+        old_last: ChunkSeq::new[u64](),
+        new_first: ChunkSeq::new[u64](),
+        new_last: ChunkSeq::new[u64]()
+    };
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    // The lines both texts start with.
+    loop {
+        if i >= old_n || j >= new_n {
+            break;
+        }
+        if !same_line(
+            in old,
+            in d.old_starts.as_slice(),
+            i,
+            in new,
+            in d.new_starts.as_slice(),
+            j
+        ) {
+            break;
+        }
+        i = i +% 1;
+        j = j +% 1;
+    }
+    // The lines both texts end with.
+    let mut old_end = old_n;
+    let mut new_end = new_n;
+    loop {
+        if old_end <= i || new_end <= j {
+            break;
+        }
+        if !same_line(
+            in old,
+            in d.old_starts.as_slice(),
+            old_end -% 1,
+            in new,
+            in d.new_starts.as_slice(),
+            new_end -% 1
+        ) {
+            break;
+        }
+        old_end = old_end -% 1;
+        new_end = new_end -% 1;
+    }
+    let mut compares: u64 = 0;
+    loop {
+        // Past the lines the texts share.
+        loop {
+            if i >= old_end || j >= new_end {
+                break;
+            }
+            if !same_line(
+                in old,
+                in d.old_starts.as_slice(),
+                i,
+                in new,
+                in d.new_starts.as_slice(),
+                j
+            ) {
+                break;
+            }
+            i = i +% 1;
+            j = j +% 1;
+        }
+        if i >= old_end && j >= new_end {
+            break;
+        }
+        if i >= old_end || j >= new_end || compares > MAX_LINE_COMPARES {
+            push_hunk(inout d, i, old_end, j, new_end);
+            break;
+        }
+        let anchor = resync(
+            in old,
+            in d.old_starts.as_slice(),
+            i,
+            old_end,
+            in new,
+            in d.new_starts.as_slice(),
+            j,
+            new_end,
+            inout compares
+        );
+        if !anchor.found {
+            push_hunk(inout d, i, old_end, j, new_end);
+            break;
+        }
+        push_hunk(inout d, i, i +% anchor.skip_old, j, j +% anchor.skip_new);
+        i = i +% anchor.skip_old;
+        j = j +% anchor.skip_new;
+    }
+    d
+}
+
+// The number of hunks.
+pub fn hunk_count(in d: Diff) -> u64 {
+    d.old_first.len()
+}
+
+// The byte range of the old text that hunk `k` replaces.
+pub fn hunk_old_start(in d: Diff, k: u64) -> u64 {
+    at(in d.old_starts.as_slice(), at(in d.old_first.as_slice(), k))
+}
+
+pub fn hunk_old_end(in d: Diff, k: u64) -> u64 {
+    at(in d.old_starts.as_slice(), at(in d.old_last.as_slice(), k))
+}
+
+// The byte range of the new text that replaces it.
+pub fn hunk_new_start(in d: Diff, k: u64) -> u64 {
+    at(in d.new_starts.as_slice(), at(in d.new_first.as_slice(), k))
+}
+
+pub fn hunk_new_end(in d: Diff, k: u64) -> u64 {
+    at(in d.new_starts.as_slice(), at(in d.new_last.as_slice(), k))
+}
+
+fn push_decimal(inout o: ChunkSeq[u8], v: u64) {
+    if v >= DECIMAL_BASE {
+        push_decimal(inout o, v / DECIMAL_BASE);
+    }
+    o.push(wrapping_u8((v % DECIMAL_BASE) +% DIGIT_ZERO));
+}
+
+fn push_text(inout o: ChunkSeq[u8], in s: Str) {
+    o.extend(in s.as_bytes());
+}
+
+// Line `i` of `text` (starts in `starts`) after `mark`, with a line feed
+// and git's note when the text's last line has none.
+fn push_line(inout o: ChunkSeq[u8], mark: u8, in text: Slice[u8], in starts: Slice[u64], i: u64) {
+    let from = at(in starts, i);
+    let to = at(in starts, i +% 1);
+    o.push(mark);
+    o.extend(in text[from..to]);
+    if to == from || text.try_get(to -% 1) != Option::Some(LINE_FEED) {
+        o.push(LINE_FEED);
+        push_text(inout o, in "\\ No newline at end of file\n");
+    }
+}
+
+// `start,len` of a hunk header: the first line is numbered from 1, and
+// from the line before when the range is empty.
+fn push_range(inout o: ChunkSeq[u8], first: u64, len: u64) {
+    if len == 0 {
+        push_decimal(inout o, first);
+    } else {
+        push_decimal(inout o, first +% 1);
+    }
+    // A range of one line is its number alone, as `diff -u` writes it.
+    if len != 1 {
+        o.push(COMMA);
+        push_decimal(inout o, len);
+    }
+}
+
+// The unified diff of `old` to `new` as `path`, or nothing when they are
+// the same text; whether it wrote any.
+pub fn unified_diff(
+    inout o: ChunkSeq[u8],
+    in path: Slice[u8],
+    in old: Slice[u8],
+    in new: Slice[u8]
+) -> bool {
+    let d = diff_lines(in old, in new);
+    let hunks = d.old_first.len();
+    if hunks == 0 {
+        return false;
+    }
+    let old_n = d.old_starts.len() -% 1;
+    push_text(inout o, in "--- a/");
+    o.extend(in path);
+    o.push(LINE_FEED);
+    push_text(inout o, in "+++ b/");
+    o.extend(in path);
+    o.push(LINE_FEED);
+    let mut k: u64 = 0;
+    loop {
+        if k >= hunks {
+            break;
+        }
+        // The hunks whose context meets this one's share a header.
+        let mut last = k;
+        loop {
+            let next = last +% 1;
+            if next >= hunks {
+                break;
+            }
+            let gap = at(in d.old_first.as_slice(), next) -% at(in d.old_last.as_slice(), last);
+            if gap > (CONTEXT_LINES +% CONTEXT_LINES) {
+                break;
+            }
+            last = next;
+        }
+        let first_old = at(in d.old_first.as_slice(), k);
+        let before = if first_old < CONTEXT_LINES {
+            first_old
+        } else {
+            CONTEXT_LINES
+        };
+        let old_from = first_old -% before;
+        let new_from = at(in d.new_first.as_slice(), k) -% before;
+        let last_old = at(in d.old_last.as_slice(), last);
+        let after = if (old_n -% last_old) < CONTEXT_LINES {
+            old_n -% last_old
+        } else {
+            CONTEXT_LINES
+        };
+        let old_to = last_old +% after;
+        let new_to = at(in d.new_last.as_slice(), last) +% after;
+        push_text(inout o, in "@@ -");
+        push_range(inout o, old_from, old_to -% old_from);
+        push_text(inout o, in " +");
+        push_range(inout o, new_from, new_to -% new_from);
+        push_text(inout o, in " @@\n");
+        let mut cursor = old_from;
+        for h in k..(last +% 1) {
+            let old_a = at(in d.old_first.as_slice(), h);
+            let old_b = at(in d.old_last.as_slice(), h);
+            let new_a = at(in d.new_first.as_slice(), h);
+            let new_b = at(in d.new_last.as_slice(), h);
+            for line in cursor..old_a {
+                push_line(inout o, MARK_CONTEXT, in old, in d.old_starts.as_slice(), line);
+            }
+            for line in old_a..old_b {
+                push_line(inout o, MARK_DELETED, in old, in d.old_starts.as_slice(), line);
+            }
+            for line in new_a..new_b {
+                push_line(inout o, MARK_ADDED, in new, in d.new_starts.as_slice(), line);
+            }
+            cursor = old_b;
+        }
+        for line in cursor..old_to {
+            push_line(inout o, MARK_CONTEXT, in old, in d.old_starts.as_slice(), line);
+        }
+        k = last +% 1;
+    }
+    true
+}
+
+test {
+    fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i) != b.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // `old` with every hunk of its diff to `new` applied.
+    fn rebuilt(in old: Str, in new: Str) -> bool {
+        let d = diff_lines(in old.as_bytes(), in new.as_bytes());
+        let mut built: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut at: u64 = 0;
+        for k in 0..hunk_count(in d) {
+            built.extend(in old.as_bytes()[at..hunk_old_start(in d, k)]);
+            built.extend(in new.as_bytes()[hunk_new_start(in d, k)..hunk_new_end(in d, k)]);
+            at = hunk_old_end(in d, k);
+        }
+        built.extend(in old.as_bytes()[at..old.len()]);
+        same(in built.as_slice(), in new.as_bytes())
+    }
+
+    fn unified(in old: Str, in new: Str) -> ChunkSeq[u8] {
+        let mut built: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        unified_diff(inout built, in "f.ves".as_bytes(), in old.as_bytes(), in new.as_bytes());
+        built
+    }
+
+    fn test_equal_texts_have_no_hunks() -> bool {
+        hunk_count(in diff_lines(in "a\nb\n".as_bytes(), in "a\nb\n".as_bytes())) == 0
+            && unified("a\nb\n", "a\nb\n").is_empty()
+    }
+
+    fn test_one_changed_line_is_one_hunk() -> bool {
+        let d = diff_lines(in "a\nb\nc\n".as_bytes(), in "a\nB\nc\n".as_bytes());
+        hunk_count(in d) == 1
+            && hunk_old_start(in d, 0) == 2
+            && hunk_old_end(in d, 0) == 4
+            && hunk_new_start(in d, 0) == 2
+            && hunk_new_end(in d, 0) == 4
+    }
+
+    fn test_distant_changes_are_two_hunks() -> bool {
+        let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n";
+        let new = "A\nb\nc\nd\ne\nf\ng\nh\ni\nJ\n";
+        hunk_count(in diff_lines(in old.as_bytes(), in new.as_bytes())) == 2 && rebuilt(old, new)
+    }
+
+    fn test_insertions_and_deletions_rebuild() -> bool {
+        rebuilt("a\nb\nc\n", "a\nx\nb\nc\n")
+            && rebuilt("a\nb\nc\n", "a\nc\n")
+            && rebuilt("a\nb\nc\n", "")
+            && rebuilt("", "a\nb\n")
+            && rebuilt("a\nb\nc\nd\n", "d\nc\nb\na\n")
+            && rebuilt("a\nb", "a\nb\n")
+            && rebuilt("a\nb\n", "a\nb")
+    }
+
+    fn test_far_apart_lines_fall_back_to_one_hunk() -> bool {
+        // No equal line within the resync window of the first mismatch.
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..100 {
+            old.push_str("o\n");
+            new.push_str("n\n");
+        }
+        rebuilt(old.as_str(), new.as_str())
+            && hunk_count(in diff_lines(in old.as_bytes(), in new.as_bytes())) == 1
+    }
+
+    fn test_unified_diff_of_a_changed_line() -> bool {
+        let want = "--- a/f.ves\n+++ b/f.ves\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n";
+        same(in unified("a\nb\nc\n", "a\nB\nc\n").as_slice(), in want.as_bytes())
+    }
+
+    fn test_unified_diff_merges_close_hunks_and_trims_context() -> bool {
+        let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+        let new = "1\n2\n3\nx\n5\n6\n7\ny\n9\n";
+        let want = "--- a/f.ves\n+++ b/f.ves\n@@ -1,9 +1,9 @@\n 1\n 2\n 3\n-4\n+x\n 5\n 6\n 7\n-8\n+y\n 9\n";
+        same(in unified(old, new).as_slice(), in want.as_bytes())
+    }
+
+    fn test_unified_diff_marks_a_missing_final_line_feed() -> bool {
+        let want = "--- a/f.ves\n+++ b/f.ves\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n";
+        same(in unified("a", "a\n").as_slice(), in want.as_bytes())
+    }
+}

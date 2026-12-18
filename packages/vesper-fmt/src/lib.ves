@@ -15,6 +15,11 @@
 // Sources in the macro profile (`m!`, `quote`) go through @vesper/front's
 // expression macro parser (`macro_source::syntax`) and are laid out over its
 // recovery CST, or over the surface CST when they also use sugar.
+//
+// The own-line comments `// fmt: off` and `// fmt: on` bracket tokens the
+// layout leaves as written, for a table whose columns line up. The region
+// ends at the `// fmt: on` of its nesting depth, at the closer of the
+// delimiter it is in, or at the end of the file.
 
 use @vesper/front::{Tokens, P, Diags};
 use @vesper/front::kinds::k_spec_hash;
@@ -23,8 +28,8 @@ use @vesper/front::lex::{
 };
 use @vesper/front::verify_comments::{clause, unmark, MARKER, CONTINUATION};
 use @vesper/front::source_macro::{
-    MacroLimits, MacroError, MacroSource, macro_limits_default, parse_macro_source,
-    parse_macro_surface_tokens, has_call_sugar
+    MacroLimits, MacroError, MacroSource, macro_limits_default, macro_limits_hard,
+    parse_macro_source, parse_macro_surface_tokens, has_call_sugar
 };
 use @vesper/front::recover::{Recovered, editor_limits, recover};
 use @vesper/front::util::{saturating_mul_u64};
@@ -38,6 +43,11 @@ use @vesper/front::lex::{
     lex_with_limits, lex_sugar_with_limits, max_diagnostics, token_end, tokens_new
 };
 use @vesper/front::diag::{diags_new};
+// The line diffs of a source and its canonical text (diff.ves).
+pub use self::diff::{
+    Diff, diff_lines, hunk_count, hunk_new_end, hunk_new_start, hunk_old_end, hunk_old_start,
+    unified_diff
+};
 
 // ---------------------------------------------------------------- kinds
 
@@ -197,6 +207,7 @@ const E_NODE: u64 = 3;
 const E_DEPTH: u64 = 4;
 const E_WORK: u64 = 5;
 const E_OVERFLOW: u64 = 6;
+const E_ALLOCATION: u64 = 7;
 const E_SYNTAX: u64 = 9;
 const E_MACRO: u64 = 10;
 const E_CONSERVATION: u64 = 11;
@@ -222,6 +233,10 @@ fn cadd(a: u64, b: u64) -> u64 eff [Fail[FmtFail]] {
 
 fn min64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
+}
+
+fn max64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
 }
 
 // `Limits` (all fields are `usize` in Rust, at most `u64::MAX` here).
@@ -273,6 +288,23 @@ const D_NEWLINE: u8 = 10;
 // No width: the node holds a line break.
 const NONE: u64 = 18446744073709551615;
 const LINE_WIDTH: u64 = 100;
+// The break level of a return type (`-> T`), the weakest, and of an empty
+// separator (`G_EMPTY`), as strong as a cast.
+const RETURN_BREAK_LEVEL: u8 = 1;
+const EMPTY_BREAK_LEVEL: u8 = 12;
+// A node id that names no node (`concat4` skips it), and the mask of the low
+// 32 bits of a word.
+const NO_ID: u64 = 4294967295;
+const U32_MASK: u64 = 4294967295;
+// The layout stack's entries: the id in the low 32 bits, then the flat bit,
+// then the indent from bit 33 up.
+const ENTRY_FLAT_BIT: u64 = 4294967296;
+const ENTRY_INDENT_SHIFT: u64 = 33;
+// The ASCII bytes the layout reads or writes.
+const LF: u8 = 10;
+const CR: u8 = 13;
+const SPACE: u8 = 32;
+const SLASH: u8 = 47;
 const MAX_DOC_DEPTH: u64 = 256;
 
 struct Doc {
@@ -390,8 +422,8 @@ fn push_text(
     charge(inout d.w, e -% s);
     let line_comment = comment
         && (e -% s) >= 2
-        && byte(in src, s) == 47
-        && byte(in src, s +% 1) == 47;
+        && byte(in src, s) == SLASH
+        && byte(in src, s +% 1) == SLASH;
     let width = if line_comment || has_break(in src, s, e) {
         NONE
     } else {
@@ -399,6 +431,38 @@ fn push_text(
     };
     let kind = if comment { D_COMMENT } else { D_TEXT };
     add_node(inout d, kind, s, e, width, 1)
+}
+
+// The text of a `// fmt: off` region: `src[s..e]` as it is, with each of its
+// comments a `Doc::Comment` of its own so the proof model still lists them.
+fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail[FmtFail]] {
+    let mut diags = diags_new();
+    let t = lex_with_limits(in src[s..e], inout diags, HARD_SOURCE_BYTES, HARD_TOKENS, 1);
+    if t.rejected || !diags.code.is_empty() {
+        return push_text(inout d, in src, s, e, false);
+    }
+    let mut ids = ChunkSeq::new[u32]();
+    let mut at = s;
+    for i in 0..t.kind.len() {
+        let k = t.kind.try_get(i).unwrap_or(0);
+        if k != K_COMMENT && k != K_BLOCK_COMMENT {
+            continue;
+        }
+        let cs = s +% widen_u64(t.start.try_get(i).unwrap_or(0));
+        let ce = s +% token_end(in t, i);
+        if cs > at {
+            ids.push(wrapping_u32(push_text(inout d, in src, at, cs, false)));
+        }
+        ids.push(wrapping_u32(push_text(inout d, in src, cs, ce, true)));
+        at = ce;
+    }
+    if ids.is_empty() {
+        return push_text(inout d, in src, s, e, false);
+    }
+    if at < e {
+        ids.push(wrapping_u32(push_text(inout d, in src, at, e, false)));
+    }
+    push_concat(inout d, in ids.as_slice())
 }
 
 // A leaf without a source range: `HardLine`, `SoftLineOrSpace`,
@@ -496,20 +560,20 @@ fn text_len(in d: Doc, id: u64) -> u64 {
 
 // A pending render entry: node, flat flag and indentation in one word.
 fn entry(indent: u64, flat: bool, id: u64) -> u64 {
-    let f: u64 = if flat { 4294967296 } else { 0 };
-    id | f | wrapping_shl_u64(indent, 33)
+    let f: u64 = if flat { ENTRY_FLAT_BIT } else { 0 };
+    id | f | wrapping_shl_u64(indent, ENTRY_INDENT_SHIFT)
 }
 
 fn entry_id(e: u64) -> u64 {
-    e & 4294967295
+    e & U32_MASK
 }
 
 fn entry_flat(e: u64) -> bool {
-    (e & 4294967296) != 0
+    (e & ENTRY_FLAT_BIT) != 0
 }
 
 fn entry_rest(e: u64) -> u64 {
-    wrapping_shr_u64(e, 33)
+    wrapping_shr_u64(e, ENTRY_INDENT_SHIFT)
 }
 
 fn push_frame(in d: Doc, inout frames: ChunkSeq[u64], id: u64, flat: bool) eff [Fail[FmtFail]] {
@@ -650,7 +714,7 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
                 if j <= s {
                     break;
                 }
-                if byte(in src, j -% 1) == 10 {
+                if byte(in src, j -% 1) == LF {
                     nl = true;
                     break;
                 }
@@ -663,23 +727,23 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
             };
         } else if k == D_SPACE {
             append_check(in r#out.as_slice(), 1, max);
-            r#out.push(32);
+            r#out.push(SPACE);
             column = cadd(column, 1);
         } else if k == D_NEWLINE {
             append_check(in r#out.as_slice(), 1, max);
-            r#out.push(10);
+            r#out.push(LF);
             column = 0;
         } else if k == D_HARD || k == D_SOFT_SPACE || k == D_SOFT_EMPTY {
             if k == D_HARD || !flat {
                 append_check(in r#out.as_slice(), 1, max);
-                r#out.push(10);
+                r#out.push(LF);
                 charge(inout d.w, indent);
                 append_check(in r#out.as_slice(), indent, max);
-                r#out.resize(r#out.len() +% indent, 32);
+                r#out.resize(r#out.len() +% indent, SPACE);
                 column = indent;
             } else if k == D_SOFT_SPACE {
                 append_check(in r#out.as_slice(), 1, max);
-                r#out.push(32);
+                r#out.push(SPACE);
                 column = cadd(column, 1);
             }
         } else if k == D_NEST {
@@ -735,6 +799,8 @@ const HARD_SOURCE_BYTES: u64 = 8388608;
 const HARD_TOKENS: u64 = 262144;
 // The parser charge per lexed token (`PARSE_UNITS_PER_TOKEN`).
 const PARSE_UNITS_PER_TOKEN: u64 = 64;
+// Bytes in the words `same_source_bytes` compares at a time.
+const WORD_BYTES: u64 = 8;
 // Expression height the preflight accepts (`MAX_CHAIN`).
 const MAX_CHAIN: u64 = 160;
 // `ChainStep`: how a token changes the height estimate at its level.
@@ -743,6 +809,9 @@ const STEP_OPERATOR: u8 = 1;
 const STEP_POSTFIX: u8 = 2;
 const STEP_OPERAND: u8 = 3;
 const MAX_NESTING: u64 = 24;
+// The widest receiver that keeps its first `.step` on its line (`a.b()`, as
+// rustfmt's tab width).
+const CHAIN_ROOT_WIDTH: u64 = 4;
 
 fn tok_kind(in t: Tokens, i: u64) -> u8 {
     match t.kind.try_get(i) {
@@ -978,6 +1047,8 @@ fn gate(
     if_bases.push(NONE);
     let mut total: u64 = 0;
     let mut previous: u8 = K_EOF;
+    let mut previous_start: u64 = 0;
+    let mut previous_end: u64 = 0;
     let mut after_block = false;
     for i in 0..ntok {
         let k = tok_kind(in t, i);
@@ -986,7 +1057,10 @@ fn gate(
         }
         let s = tok_start(in t, i);
         let e = tok_end(in t, i);
-        if !allow_macros && k == K_BANG && (previous == K_LOWER || previous == K_UPPER) {
+        if !allow_macros
+            && k == K_BANG
+            && macro_bang(in src, previous, previous_start, previous_end, s)
+        {
             fail(E_MACRO);
         }
         if !allow_macros
@@ -1082,6 +1156,8 @@ fn gate(
             after_block = k == K_R_BRACE;
         }
         previous = k;
+        previous_start = s;
+        previous_end = e;
     }
     if !stack.is_empty() {
         fail_at(src.len());
@@ -1095,6 +1171,22 @@ fn gate(
 struct Gated {
     t: Tokens,
     opaque: bool
+}
+
+// Whether a `!` starting at `bang` is the bang of a macro call: it follows
+// a name (`m!(..)`), or after a name with whitespace between, except after
+// the clause word `ensures`, where a spaced `!` is a unary operator
+// (`ensures !done`).
+fn macro_bang(
+    in src: Slice[u8],
+    previous: u8,
+    previous_start: u64,
+    previous_end: u64,
+    bang: u64
+) -> bool {
+    (previous == K_LOWER || previous == K_UPPER)
+        && (previous_end == bang
+            || !text_is(in src, previous_start, previous_end, in "ensures".as_bytes()))
 }
 
 fn gate_once(in src: Slice[u8], in lim: Limits, inout w: Work) -> Gated eff [Fail[FmtFail]] {
@@ -1158,6 +1250,11 @@ const FILL_NONE: u8 = 0;
 const FILL_IMPORTS: u8 = 1;
 const FILL_SCALARS: u8 = 2;
 const MAX_PACKED_SCALAR_BYTES: u64 = 20;
+// A table of scalars has at least two rows of at least two columns.
+const MIN_TABLE_ROWS: u64 = 2;
+const MIN_TABLE_COLUMNS: u64 = 2;
+// The `, ` after a table's element.
+const TABLE_SEPARATOR_WIDTH: u64 = 2;
 
 fn akind(in a: Atoms, i: u64) -> u8 {
     match a.kind.try_get(i) {
@@ -1461,7 +1558,7 @@ fn chain_finish(
                 break;
             }
             let root = dot_at(in chain.dots.as_slice(), kept).before;
-            if root == NONE || root > 4 {
+            if root == NONE || root > CHAIN_ROOT_WIDTH {
                 break;
             }
             kept = kept +% 1;
@@ -1641,6 +1738,77 @@ fn has_outer_comma(in at: Atoms, start: u64, end: u64) -> bool {
     false
 }
 
+// A number the minus sign may precede, suffixed or not.
+fn is_number(k: u8) -> bool {
+    k == K_INT || k == K_FLOAT || k == K_SUFFIXED_INT || k == K_SUFFIXED_FLOAT
+}
+
+// A name, a boolean or a text-like literal that fills a line with its peers.
+fn is_packable_word(k: u8) -> bool {
+    k == K_LOWER
+        || k == K_UPPER
+        || k == K_TRUE
+        || k == K_FALSE
+        || k == K_STRING
+        || k == K_BYTE_STRING
+        || k == K_CHARACTER
+        || k == K_BYTE
+}
+
+// Whether the source puts atom `i` on a line of its own.
+fn starts_line(in src: Slice[u8], in at: Atoms, i: u64) -> bool {
+    i > 0 && has_break(in src, w32(in at.end.as_slice(), i -% 1), w32(in at.start.as_slice(), i))
+}
+
+// Whether the scalar list that starts at atom `start` and ends at the `end`
+// delimiter is a table: its source lines hold the same number of elements
+// (the last may hold fewer), at least two of them, on at least two lines.
+// Each line is then a row the author chose, and the layout keeps it.
+fn table_rows(in src: Slice[u8], in at: Atoms, start: u64, end: u8, indent: u64) -> bool {
+    let mut counts = ChunkSeq::new[u64]();
+    let mut widths = ChunkSeq::new[u64]();
+    let mut i = start;
+    loop {
+        if akind(in at, i) == end {
+            break;
+        }
+        if i == start || starts_line(in src, in at, i) {
+            counts.push(0);
+            widths.push(0);
+        }
+        let last = counts.len() -% 1;
+        let _ = counts.try_set(last, counts[last] +% 1);
+        // The element: a sign and its number, or one atom, then its comma.
+        let first = i;
+        if akind(in at, i) == K_MINUS {
+            i = i +% 1;
+        }
+        i = i +% 1;
+        // The element and its `, ` in the output.
+        let element = w32(in at.end.as_slice(), i -% 1) -% w32(in at.start.as_slice(), first);
+        let _ = widths.try_set(last, widths[last] +% element +% TABLE_SEPARATOR_WIDTH);
+        if akind(in at, i) == K_COMMA {
+            i = i +% 1;
+        }
+    }
+    let rows = counts.len();
+    if rows < MIN_TABLE_ROWS || counts[0] < MIN_TABLE_COLUMNS {
+        return false;
+    }
+    for r in 0..rows {
+        // A row that does not fit its line wraps, so the output would not
+        // be a table the next time.
+        if widths[r] +% indent > LINE_WIDTH {
+            return false;
+        }
+        let columns = counts[r];
+        if columns > counts[0] || columns < counts[0] && (r +% 1) < rows {
+            return false;
+        }
+    }
+    true
+}
+
 fn scalar_list(in at: Atoms, start: u64, end: u8) -> bool {
     let mut i = start;
     loop {
@@ -1649,11 +1817,8 @@ fn scalar_list(in at: Atoms, start: u64, end: u8) -> bool {
             i = i +% 1;
         }
         let k = akind(in at, i);
-        let number = k == K_INT || k == K_FLOAT;
-        if !number
-            && (begin != i
-                || !(k == K_LOWER || k == K_UPPER || k == K_TRUE || k == K_FALSE || k == K_STRING))
-        {
+        let number = is_number(k);
+        if !number && (begin != i || !is_packable_word(k)) {
             return false;
         }
         let width = w32(in at.end.as_slice(), i) -% w32(in at.start.as_slice(), i);
@@ -1675,10 +1840,10 @@ fn concat4(inout d: Doc, a: u64, b: u64, c: u64, e: u64) -> u64 eff [Fail[FmtFai
     let mut ids = ChunkSeq::with_capacity[u32](4);
     ids.push(wrapping_u32(a));
     ids.push(wrapping_u32(b));
-    if c != 4294967295 {
+    if c != NO_ID {
         ids.push(wrapping_u32(c));
     }
-    if e != 4294967295 {
+    if e != NO_ID {
         ids.push(wrapping_u32(e));
     }
     push_concat(inout d, in ids.as_slice())
@@ -2359,7 +2524,34 @@ fn delimited(
                 && !(in_type && mode));
     let close = close_of(c);
     let empty = pos < n && akind(in at, pos) == close;
-    let start = push_text(inout d, in src, cs, ce, false);
+    let mut start = push_text(inout d, in src, cs, ce, false);
+    // A line comment after a block's `{` on its line stays there
+    // (`fn f() { // note`).
+    if is_block
+        && !hugged
+        && !soft_block
+        && tagged == TAG_NO
+        && pos < n
+        && akind(in at, pos) == K_COMMENT
+        && (aflags(in at, pos) & ATOM_SAME_LINE) != 0
+        && pos +% 1 < n
+        && akind(in at, pos +% 1) != close
+    {
+        let gap = push_leaf(inout d, D_SPACE);
+        let note = push_text(
+            inout d,
+            in src,
+            w32(in at.start.as_slice(), pos),
+            w32(in at.end.as_slice(), pos),
+            true
+        );
+        let mut parts = ChunkSeq::with_capacity[u32](3);
+        parts.push(wrapping_u32(start));
+        parts.push(wrapping_u32(gap));
+        parts.push(wrapping_u32(note));
+        start = push_concat(inout d, in parts.as_slice());
+        pos = pos +% 1;
+    }
     let fill = if c == K_L_BRACE && has_prev && prev == K_COLON_COLON {
         FILL_IMPORTS
     } else if in_expr
@@ -2479,9 +2671,9 @@ fn delimited(
                     in "where".as_bytes()
                 ));
     let node = if empty {
-        concat4(inout d, start, finish, 4294967295, 4294967295)
+        concat4(inout d, start, finish, NO_ID, NO_ID)
     } else if overflow != NONE || grouping {
-        let all = concat4(inout d, start, inner, finish, 4294967295);
+        let all = concat4(inout d, start, inner, finish, NO_ID);
         push_group(inout d, all)
     } else {
         let lead = push_leaf(
@@ -2498,7 +2690,7 @@ fn delimited(
                 D_SOFT_EMPTY
             }
         );
-        let content = concat4(inout d, lead, inner, 4294967295, 4294967295);
+        let content = concat4(inout d, lead, inner, NO_ID, NO_ID);
         // A hugging call does not indent: its block nests its own lines.
         let nest = if tagged == TAG_HUG {
             content
@@ -2557,6 +2749,8 @@ fn sequence(
 ) -> u64 eff [Fail[FmtFail]] {
     let n = at.kind.len();
     let list = end != NO_END && !block;
+    // A table of scalars keeps the source's rows.
+    let rows = fill == FILL_SCALARS && table_rows(in src, in at, pos, end, indent);
     let mut output = ChunkSeq::new[u32]();
     let mut line = ChunkSeq::new[u32]();
     let mut breaks = ChunkSeq::new[LayoutBreak]();
@@ -2711,6 +2905,9 @@ fn sequence(
         {
             // Adjacency distinguishes a call or index from a suspension.
             G_SPACE
+        } else if prev == K_LOWER && c == K_BANG && !glued {
+            // `ensures !done`: a unary `!`, not a macro call's.
+            G_SPACE
         } else if prev == K_TILDE && c == K_GT && glued
             || in_type && c == K_L_PAREN && (prev == K_COPY || prev == K_AFFINE || prev == K_LINEAR)
         {
@@ -2813,7 +3010,22 @@ fn sequence(
             line_grouped = false;
             line_start = indent;
             separators.push(wrapping_u32(output.len()));
-            output.push(wrapping_u32(push_leaf(inout d, D_SOFT_SPACE)));
+            // A blank line between elements stays, and so does a table's row.
+            if blank {
+                output.push(wrapping_u32(push_leaf(inout d, D_NEWLINE)));
+            }
+            let own_line = blank || rows && starts_line(in src, in at, pos);
+            output.push(wrapping_u32(push_leaf(
+                inout d,
+                if own_line { D_HARD } else { D_SOFT_SPACE }
+            )));
+        } else if trailing_comment && block && prev == K_COMMA {
+            // The comment after a match arm's comma is outside the arm, so it
+            // cannot make the arm break after its `=>`.
+            concat_group(inout line, inout breaks, inout d, inout output);
+            line_grouped = false;
+            line_start = indent;
+            output.push(wrapping_u32(push_leaf(inout d, D_SPACE)));
         } else if spacing == G_SOFT && !is_block && near_comment {
             line.push(wrapping_u32(push_leaf(inout d, D_SOFT_SPACE)));
         } else if (spacing == G_SOFT || spacing == G_SPACE) && (!is_block || soft_block) {
@@ -2823,7 +3035,7 @@ fn sequence(
             line_grouped = false;
             line_start = indent;
             let lead = push_leaf(inout d, D_SOFT_SPACE);
-            breaks.push(LayoutBreak { offset: line.len(), level: 1 });
+            breaks.push(LayoutBreak { offset: line.len(), level: RETURN_BREAK_LEVEL });
             line.push(wrapping_u32(lead));
         } else if spacing == G_EMPTY || spacing == G_OPERATOR || spacing == G_ARM_BODY {
             let lead = push_leaf(
@@ -2835,7 +3047,7 @@ fn sequence(
                 }
             );
             let level: u8 = if spacing == G_EMPTY {
-                12
+                EMPTY_BREAK_LEVEL
             } else if spacing == G_ARM_BODY {
                 ARM_BODY_PRECEDENCE
             } else if or_pattern && literal_alternatives(in at, pos) {
@@ -2919,11 +3131,15 @@ fn sequence(
             };
             delimited(in at, inout pos, layout, in line, inout d, in src)
         } else {
-            (
-                push_text(inout d, in src, cs, ce, c == K_COMMENT || c == K_BLOCK_COMMENT),
-                false,
-                false
-            )
+            let node = if c == K_STRING
+                && pos >= 2
+                && is_fmt_marker(in src, in at, pos -% 2, in FMT_OFF)
+            {
+                push_region(inout d, in src, cs, ce)
+            } else {
+                push_text(inout d, in src, cs, ce, c == K_COMMENT || c == K_BLOCK_COMMENT)
+            };
+            (node, false, false)
         };
         if is_block && !soft_block {
             output.push(wrapping_u32(node));
@@ -2959,7 +3175,14 @@ fn sequence(
             if short_docs <= line.len() && short_breaks <= breaks.len() {
                 for i in short_breaks..breaks.len() {
                     let b = break_at(in breaks.as_slice(), i);
-                    let glue = push_leaf(inout d, if b.level == 12 { D_NIL } else { D_SPACE });
+                    let glue = push_leaf(
+                        inout d,
+                        if b.level == EMPTY_BREAK_LEVEL {
+                            D_NIL
+                        } else {
+                            D_SPACE
+                        }
+                    );
                     let _ = line.try_set(b.offset, wrapping_u32(glue));
                 }
                 breaks.truncate(short_breaks);
@@ -2976,7 +3199,8 @@ fn sequence(
         attribute_args = attribute && !after_attribute;
         previous_params = params;
         previous_hugged = hugged;
-        previous_unary = (c == K_MINUS || c == K_BANG || c == K_TILDE) && !previous_ends_operand;
+        previous_unary = (c == K_MINUS || c == K_BANG || c == K_TILDE) && !previous_ends_operand
+            || c == K_BANG && prev == K_LOWER && !glued;
         let used_as_name = word_used_as_name(has_prev, prev, c, akind(in at, pos));
         has_prev = true;
         prev = if c == K_L_PAREN || c == K_L_BRACKET || c == K_L_BRACE {
@@ -3189,50 +3413,6 @@ fn is_comment(k: u8) -> bool {
     k == K_COMMENT || k == K_BLOCK_COMMENT
 }
 
-// `surface::may_have_test_block`: `test` followed (after whitespace) by `{`,
-// `//` or `/*` somewhere in the text.
-fn may_have_test_block(in src: Slice[u8]) -> bool {
-    let n = src.len();
-    if n < 4 {
-        return false;
-    }
-    for i in 0..(n -% 3) {
-        if byte(in src, i) == 116
-            && byte(in src, i +% 1) == 101
-            && byte(in src, i +% 2) == 115
-            && byte(in src, i +% 3) == 116
-        {
-            let mut j = i +% 4;
-            loop {
-                if j >= n {
-                    break;
-                }
-                let b = byte(in src, j);
-                // `str::trim_start`: ASCII whitespace here (other Unicode
-                // white space cannot precede `{` in a token stream the
-                // lexer accepts anyway).
-                if b != 32 && b != 9 && b != 10 && b != 13 && b != 11 && b != 12 {
-                    break;
-                }
-                j = j +% 1;
-            }
-            if j < n {
-                let b = byte(in src, j);
-                if b == 123 {
-                    return true;
-                }
-                if b == 47 && (j +% 1) < n {
-                    let c = byte(in src, j +% 1);
-                    if c == 47 || c == 42 {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 // `surface::contains_test_block`: a `test` name token followed, past
 // trivia, by `{`.
 fn contains_test_block(in src: Slice[u8], in t: Tokens) -> bool {
@@ -3385,7 +3565,7 @@ fn clause_boundary(inout at: Atoms, in src: Slice[u8], i: u64) {
             break;
         }
         let c = byte(in src, x);
-        if c == 10 || c == 13 {
+        if c == LF || c == CR {
             newline = true;
             break;
         }
@@ -3652,8 +3832,133 @@ fn layout(
     render_atoms(in src, in at, sink nodes, in lim, inout w, opaque)
 }
 
+// The comments that open and close a region the formatter leaves as written
+// (`// fmt: off` ... `// fmt: on`).
+const FMT_OFF: Str = "// fmt: off";
+const FMT_ON: Str = "// fmt: on";
+
+// Whether atom `i` is the own-line comment `marker`.
+fn is_fmt_marker(in src: Slice[u8], in at: Atoms, i: u64, in marker: Str) -> bool {
+    akind(in at, i) == K_COMMENT
+        && (aflags(in at, i) & ATOM_SAME_LINE) == 0
+        && text_is(
+            in src,
+            w32(in at.start.as_slice(), i),
+            w32(in at.end.as_slice(), i),
+            in marker.as_bytes()
+        )
+}
+
+// The atom the verbatim region that starts at `from` stops before: the
+// `// fmt: on` at its own nesting depth, the closer of the delimiter it sits
+// in, or the end.
+fn verbatim_end(in src: Slice[u8], in at: Atoms, from: u64) -> u64 {
+    let n = at.kind.len();
+    let mut depth: u64 = 0;
+    let mut j = from;
+    loop {
+        if j >= n {
+            return n;
+        }
+        let k = akind(in at, j);
+        if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
+            depth = depth +% 1;
+        } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
+            if depth == 0 {
+                return j;
+            }
+            depth = depth -% 1;
+        } else if depth == 0 && is_fmt_marker(in src, in at, j, in FMT_ON) {
+            return j;
+        }
+        j = j +% 1;
+    }
+}
+
+fn has_fmt_off(in src: Slice[u8], in at: Atoms) -> bool {
+    for i in 0..at.kind.len() {
+        if is_fmt_marker(in src, in at, i, in FMT_OFF) {
+            return true;
+        }
+    }
+    false
+}
+
+// `at` with each verbatim region folded into one atom that holds its source
+// text, so the layout copies it as it stands. It is a string atom: an operand
+// that no word-specific rule reads.
+fn verbatim_atoms(in src: Slice[u8], in at: Atoms) -> Atoms {
+    let n = at.kind.len();
+    let annotated = !at.sgap.is_empty();
+    let mut a = Atoms {
+        kind: ChunkSeq::with_capacity[u8](n),
+        start: ChunkSeq::with_capacity[u32](n),
+        end: ChunkSeq::with_capacity[u32](n),
+        flags: ChunkSeq::with_capacity[u8](n),
+        raw: ChunkSeq::with_capacity[u32](n),
+        sgap: ChunkSeq::new[u8](),
+        slevel: ChunkSeq::new[u8]()
+    };
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let mut last = i;
+        if is_fmt_marker(in src, in at, i, in FMT_OFF) {
+            let stop = verbatim_end(in src, in at, i +% 1);
+            if stop > (i +% 1) {
+                // The marker, then the region as one atom.
+                push_atom(inout a, in at, i, annotated);
+                let first = i +% 1;
+                a.kind.push(K_STRING);
+                a.start.push(wrapping_u32(w32(in at.start.as_slice(), first)));
+                a.end.push(wrapping_u32(w32(in at.end.as_slice(), stop -% 1)));
+                a.flags.push(aflags(in at, first));
+                a.raw.push(at.raw.try_get(first).unwrap_or(0));
+                if annotated {
+                    a.sgap.push(SGAP_NONE);
+                    a.slevel.push(0);
+                }
+                i = stop;
+                continue;
+            }
+        }
+        push_atom(inout a, in at, last, annotated);
+        i = i +% 1;
+    }
+    a
+}
+
+fn push_atom(inout a: Atoms, in at: Atoms, i: u64, annotated: bool) {
+    a.kind.push(akind(in at, i));
+    a.start.push(wrapping_u32(w32(in at.start.as_slice(), i)));
+    a.end.push(wrapping_u32(w32(in at.end.as_slice(), i)));
+    a.flags.push(aflags(in at, i));
+    a.raw.push(at.raw.try_get(i).unwrap_or(0));
+    if annotated {
+        a.sgap.push(at.sgap.try_get(i).unwrap_or(SGAP_NONE));
+        a.slevel.push(at.slevel.try_get(i).unwrap_or(0));
+    }
+}
+
 // Lay out and render the significant tokens `at` of `src`.
 fn render_atoms(
+    in src: Slice[u8],
+    in at: Atoms,
+    sink nodes: ChunkSeq[u64],
+    in lim: Limits,
+    inout w: Work,
+    opaque: bool
+) -> Pass eff [Fail[FmtFail]] {
+    if has_fmt_off(in src, in at) {
+        let folded = verbatim_atoms(in src, in at);
+        return render_folded(in src, in folded, sink nodes, in lim, inout w, opaque);
+    }
+    render_folded(in src, in at, sink nodes, in lim, inout w, opaque)
+}
+
+fn render_folded(
     in src: Slice[u8],
     in at: Atoms,
     sink nodes: ChunkSeq[u64],
@@ -3709,7 +4014,7 @@ fn once_tokens(
     let ntok = t.kind.len();
     // Ordinary modules use the compiler parser. Its batch mode skips the
     // contents of test blocks, so parse those in surface mode as well.
-    let test_block = may_have_test_block(in src) && contains_test_block(in src, in t);
+    let test_block = contains_test_block(in src, in t);
     let mut core_error = NONE;
     if !test_block {
         // `parse_with_limits(HARD_SOURCE_BYTES, HARD_TOKENS)`: the default
@@ -3771,15 +4076,27 @@ fn once_tokens(
 
 // Work units the macro-profile parser may spend per token besides its
 // quadratic envelope (`STAGE_UNITS_PER_TOKEN`), and its token ceiling
-// (`MACRO_MAX_TOKENS`).
+// (`MACRO_MAX_TOKENS`, `source_macro::Limits::HARD.max_tokens`).
 const STAGE_UNITS_PER_TOKEN: u64 = 6144;
-const MACRO_MAX_TOKENS: u64 = 8192;
+const MACRO_MAX_TOKENS: u64 = 65536;
+// The macro-profile parser's work: four units per token pair, 16 per source
+// byte and a base, up to a ceiling.
+const ALLOWANCE_PER_TOKEN_PAIR: u64 = 4;
+const ALLOWANCE_PER_BYTE: u64 = 16;
+const ALLOWANCE_BASE: u64 = 65536;
+// The most work the macro-profile parser may spend (`source_macro::Limits::
+// HARD.max_work`).
+const MACRO_HARD_WORK: u64 = 134217728;
+const MACRO_STAGE_CHARGES: u64 = 2;
+// The macro profile's and the recovery's source ceiling.
+const PROFILE_MAX_SOURCE_BYTES: u64 = 1048576;
 
 // `allowance`: the work the macro-profile parser may spend.
 fn allowance(len: u64, ntok: u64) -> u64 eff [Fail[FmtFail]] {
-    let square = cmul(cmul(ntok, ntok), 4);
-    let n = cadd(cadd(cadd(square, cmul(ntok, STAGE_UNITS_PER_TOKEN)), cmul(len, 16)), 65536);
-    min64(n, 16777216)
+    let square = cmul(cmul(ntok, ntok), ALLOWANCE_PER_TOKEN_PAIR);
+    let per_token = cadd(square, cmul(ntok, STAGE_UNITS_PER_TOKEN));
+    let n = cadd(cadd(per_token, cmul(len, ALLOWANCE_PER_BYTE)), ALLOWANCE_BASE);
+    min64(n, MACRO_HARD_WORK)
 }
 
 // `a * b`, or `WorkLimit` (`checked_mul` in `allowance`).
@@ -3793,10 +4110,19 @@ fn cmul(a: u64, b: u64) -> u64 eff [Fail[FmtFail]] {
 
 // `profile_limits`.
 fn profile_limits(len: u64, ntok: u64, in lim: Limits) -> MacroLimits eff [Fail[FmtFail]] {
+    // Every budget but the source bytes, tokens, depth and work is the
+    // profile's ceiling: the default budgets (1 MiB of metadata, 32 macros,
+    // 128 functions, 256 invocations) refused sources of a few hundred tokens.
+    let hard = macro_limits_hard();
     let mut ml = macro_limits_default();
-    ml.max_source_bytes = min64(lim.max_input_bytes, 1048576);
+    ml.max_metadata_bytes = hard.max_metadata_bytes;
+    ml.max_macros = hard.max_macros;
+    ml.max_functions = hard.max_functions;
+    ml.max_invocations = hard.max_invocations;
+    ml.max_parameters = hard.max_parameters;
+    ml.max_source_bytes = min64(lim.max_input_bytes, PROFILE_MAX_SOURCE_BYTES);
     ml.max_tokens = min64(lim.max_tokens, MACRO_MAX_TOKENS);
-    ml.max_depth = min64(lim.max_depth, 24);
+    ml.max_depth = min64(lim.max_depth, MAX_NESTING);
     ml.max_work = allowance(len, ntok);
     ml
 }
@@ -3809,13 +4135,17 @@ fn charge_profile(ntok: u64, in ml: MacroLimits, inout w: Work) eff [Fail[FmtFai
     charge(inout w, ml.max_work);
 }
 
+// `MacroError` codes: from 10 up a budget ran out, 9 is an allocation failure.
+const MACRO_ERR_ALLOCATION: u64 = 9;
+const MACRO_ERR_BUDGET: u64 = 10;
+
 // `macro_error`: a budget is `WorkLimit`, an allocation failure
 // `Allocation`, anything else `OpaqueMacro`.
 fn macro_fail(code: u64) -> u64 {
-    if code >= 10 {
+    if code >= MACRO_ERR_BUDGET {
         E_WORK
-    } else if code == 9 {
-        7
+    } else if code == MACRO_ERR_ALLOCATION {
+        E_ALLOCATION
     } else {
         E_MACRO
     }
@@ -3840,7 +4170,9 @@ fn macro_syntax(
     inout w: Work
 ) -> Pass eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
-    let ml = profile_limits(src.len(), ntok, in lim);
+    let mut ml = profile_limits(src.len(), ntok, in lim);
+    // The stage's work is charged twice, here and for the recovery parse.
+    ml.max_work = min64(ml.max_work, (w.max -% w.used) / MACRO_STAGE_CHARGES);
     charge_profile(ntok, in ml, inout w);
     let stage = ml.max_work;
     let ms = macro_parse(in src, ml);
@@ -3864,14 +4196,14 @@ fn macro_syntax(
     // `recovery::Limits`: the default limits with the formatter's parse
     // limits and the stage's work.
     let mut rl = editor_limits(0, 0);
-    rl.try_set(0, min64(lim.max_input_bytes, 1048576));
-    rl.try_set(1, min64(lim.max_tokens, MACRO_MAX_TOKENS));
-    rl.try_set(2, max_diagnostics());
-    rl.try_set(3, min64(lim.max_depth, 24));
-    rl.try_set(6, stage);
+    rl.try_set(RL_SOURCE, min64(lim.max_input_bytes, PROFILE_MAX_SOURCE_BYTES));
+    rl.try_set(RL_TOKENS, min64(lim.max_tokens, MACRO_MAX_TOKENS));
+    rl.try_set(RL_DIAGNOSTICS, max_diagnostics());
+    rl.try_set(RL_DEPTH, min64(lim.max_depth, MAX_NESTING));
+    rl.try_set(RL_WORK, stage);
     let r = recover(in src, in rl);
     if r.code != 0 {
-        if r.code >= 10 {
+        if r.code >= RC_SOURCE_BUDGET {
             fail(E_WORK);
         }
         fail(E_CONSERVATION);
@@ -3898,6 +4230,8 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
     let mut open = ChunkSeq::new[u64]();
     let mut groups: u64 = 0;
     let mut previous: u8 = K_EOF;
+    let mut previous_start: u64 = 0;
+    let mut previous_end: u64 = 0;
     for i in 0..p.ev.len() {
         let e = u32_at(in p.ev.as_slice(), i);
         if e == EV_FINISH {
@@ -3924,11 +4258,20 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
             let opaque = (parent != NODE_EXPR
                 && opaque_word(in src, tok_start(in p.t, e), tok_end(in p.t, e))
                 && next_significant(in p.t, e) == K_L_BRACE)
-                || (k == K_BANG && (previous == K_UPPER || previous == K_LOWER));
+                || (k == K_BANG
+                    && macro_bang(
+                        in src,
+                        previous,
+                        previous_start,
+                        previous_end,
+                        tok_start(in p.t, e)
+                    ));
             if opaque && groups == 0 {
                 return false;
             }
             previous = k;
+            previous_start = tok_start(in p.t, e);
+            previous_end = tok_end(in p.t, e);
         }
     }
     true
@@ -3958,7 +4301,7 @@ fn once_macro(
     inout w: Work
 ) -> Pass eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
-    let test_block = may_have_test_block(in src) && contains_test_block(in src, in t);
+    let test_block = contains_test_block(in src, in t);
     charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
     let mut ml = profile_limits(src.len(), ntok, in lim);
     ml.max_work = min64(ml.max_work, w.max -% w.used);
@@ -4007,10 +4350,6 @@ fn once_macro(
 
 // A proof comment has its own lexical grammar and may span several comment
 // tokens. Format it separately from Stylus's byte-preserving comment leaves.
-const SPACE: u8 = 32;
-const LF: u8 = 10;
-const CR: u8 = 13;
-
 const PROOF_INDENT: u64 = 4;
 const MAX_HANGING_LEVELS: u64 = 3;
 
@@ -4311,6 +4650,32 @@ pub fn format(
     format_work(in src, in lim, inout w)
 }
 
+// Whether two byte strings are equal, eight bytes at a time.
+fn same_source_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k: u64 = 0;
+    loop {
+        if (k +% WORD_BYTES) > a.len() {
+            break;
+        }
+        if a.try_read_u64_le(k) != b.try_read_u64_le(k) {
+            return false;
+        }
+        k = k +% WORD_BYTES;
+    }
+    loop {
+        if k >= a.len() {
+            return true;
+        }
+        if a.try_get(k) != b.try_get(k) {
+            return false;
+        }
+        k = k +% 1;
+    }
+}
+
 // `format_with_work`: `format` charging `w`, which the recovery formatter
 // shares across its declarations.
 fn format_work(
@@ -4321,11 +4686,26 @@ fn format_work(
     if src.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
+    let gate_start = w.used;
     let g = gate_once(in src, in lim, inout w);
+    let gate_work = w.used -% gate_start;
+    let source_tokens = g.t.kind.len();
+    let once_start = w.used;
     let first = once_tokens(in src, sink g.t, in lim, inout w, g.opaque);
+    let once_work = w.used -% once_start;
     let first_nodes = first.nodes;
     let output = first.r#out;
     let opaque = first.opaque;
+    if same_source_bytes(in src, in output.as_slice()) {
+        // Already canonical: the output's tokens are the source's and a
+        // second pass over the output is the first pass again, so
+        // conservation and idempotence hold. Charge what the checks would.
+        gate_charge(src.len(), source_tokens, inout w);
+        gate_charge(src.len(), source_tokens, inout w);
+        charge(inout w, gate_work);
+        charge(inout w, once_work);
+        return output;
+    }
     let ts = gate(in src, in lim, inout w, opaque);
     let to = gate(in output.as_slice(), in lim, inout w, opaque);
     if !same_pieces(in src, in ts, in output.as_slice(), in to) {
@@ -4612,12 +4992,12 @@ fn project(
             if k == D_SPACE {
                 m.kind.push(D_TEXT);
                 m.arg.push(0);
-                m.text.push(32);
+                m.text.push(SPACE);
                 m.text_ends.push(m.text.len());
             } else if k == D_NEWLINE {
                 m.kind.push(D_TEXT);
                 m.arg.push(0);
-                m.text.push(10);
+                m.text.push(LF);
                 m.text_ends.push(m.text.len());
             } else if text {
                 if k == D_COMMENT {
@@ -4955,10 +5335,13 @@ fn hex_digit(n: u64) -> u8 {
 // ---------------------------------------------------------------- recovery
 
 // `recovery::format_recovery_source` (crates/vesper-fmt/src/recovery.rs):
-// format only the syntax-complete top-level functions of a damaged buffer
-// and copy every other byte. The editor syntax is @vesper/front's
-// `recover` (`parse_recovery`); each eligible function is formatted alone
-// by `format_work`, charging the same shared work.
+// format only the syntax-complete top-level declarations of a damaged
+// buffer (functions, types, traits, impls, models, effects, `use` items and
+// `test` blocks; the Rust original took functions only) and copy every
+// other byte. The editor syntax is @vesper/front's `recover`
+// (`parse_recovery`); each eligible declaration is formatted alone by
+// `format_work`, charging the same shared work. The methods of a damaged
+// `impl` are not formatted: the declaration is not complete.
 //
 // `parse_complete_items` is not run again: `recover` parsed every complete
 // declaration alone with the same parser and limits, so the reparse of the
@@ -4967,10 +5350,35 @@ fn hex_digit(n: u64) -> u8 {
 // Each parser call's prepaid allowance (`PARSER_WORK`), and the token and
 // declaration ceilings of `parser_limits`.
 const PARSER_WORK: u64 = 8388608;
-const RECOVERY_MAX_TOKENS: u64 = 8192;
-const RECOVERY_MAX_DECLS: u64 = 256;
+// What the recovery parser itself may spend: `RECOVERY_WORK_PER_TOKEN` a
+// token, from `PARSER_WORK` up to `recovery::Limits::HARD`'s work ceiling.
+// The shared work is still charged `PARSER_WORK` per parser call.
+const RECOVERY_WORK_PER_TOKEN: u64 = 2048;
+const RECOVERY_HARD_WORK: u64 = 134217728;
+// (`recovery::Limits::HARD`: 65,536 tokens and 4,096 declarations).
+const RECOVERY_MAX_TOKENS: u64 = 65536;
+const RECOVERY_MAX_DECLS: u64 = 4096;
+const RECOVERY_MAX_DIAGNOSTICS: u64 = 64;
+const RECOVERY_MAX_SITES: u64 = 256;
+const RECOVERY_MAX_IDENT_BYTES: u64 = 256;
 // `syntax::Limits::HARD.parse.max_source_bytes`.
-const RECOVERY_HARD_SOURCE: u64 = 1048576;
+const RECOVERY_HARD_SOURCE: u64 = PROFILE_MAX_SOURCE_BYTES;
+// `recovery::Error` codes: `InvalidLimits`, and a `Budget` is `ERROR_BUDGET`
+// plus the resource (source 0, tokens 1, depth 3, work 7).
+const RC_INVALID_LIMITS: u64 = 1;
+const RC_SOURCE_BUDGET: u64 = 10;
+const RC_TOKEN_BUDGET: u64 = 11;
+const RC_DEPTH_BUDGET: u64 = 13;
+const RC_WORK_BUDGET: u64 = 17;
+// The places of `editor_limits`' words.
+const RL_SOURCE: u64 = 0;
+const RL_TOKENS: u64 = 1;
+const RL_DIAGNOSTICS: u64 = 2;
+const RL_DEPTH: u64 = 3;
+const RL_SITES: u64 = 4;
+const RL_DECLS: u64 = 5;
+const RL_WORK: u64 = 6;
+const RL_IDENT_BYTES: u64 = 7;
 // `size_of::<usize>()` and `size_of::<RecoveryEdit>()`.
 const SIZE_USIZE: u64 = 8;
 const SIZE_EDIT: u64 = 40;
@@ -5048,6 +5456,7 @@ fn recovery_lex(in src: Slice[u8], in lim: Limits, inout w: Work) -> Tokens eff 
 // `recovery::snapshot`: `parse_recovery` with `parser_limits`.
 fn recovery_snapshot(
     in src: Slice[u8],
+    ntok: u64,
     in lim: Limits,
     inout w: Work
 ) -> Recovered eff [Fail[FmtFail]] {
@@ -5059,27 +5468,33 @@ fn recovery_snapshot(
     }
     charge(inout w, PARSER_WORK);
     let mut rl = editor_limits(0, 0);
-    rl.try_set(0, min64(lim.max_input_bytes, RECOVERY_HARD_SOURCE));
-    rl.try_set(1, min64(lim.max_tokens, RECOVERY_MAX_TOKENS));
-    rl.try_set(2, 64);
-    rl.try_set(3, min64(lim.max_depth, 24));
-    rl.try_set(4, 256);
-    rl.try_set(5, min64(lim.max_doc_nodes, RECOVERY_MAX_DECLS));
-    rl.try_set(6, PARSER_WORK);
-    rl.try_set(7, 256);
+    rl.try_set(RL_SOURCE, min64(lim.max_input_bytes, RECOVERY_HARD_SOURCE));
+    rl.try_set(RL_TOKENS, min64(lim.max_tokens, RECOVERY_MAX_TOKENS));
+    rl.try_set(RL_DIAGNOSTICS, RECOVERY_MAX_DIAGNOSTICS);
+    rl.try_set(RL_DEPTH, min64(lim.max_depth, MAX_NESTING));
+    rl.try_set(RL_SITES, RECOVERY_MAX_SITES);
+    rl.try_set(RL_DECLS, min64(lim.max_doc_nodes, RECOVERY_MAX_DECLS));
+    rl.try_set(
+        RL_WORK,
+        min64(
+            RECOVERY_HARD_WORK,
+            max64(PARSER_WORK, saturating_mul_u64(ntok, RECOVERY_WORK_PER_TOKEN))
+        )
+    );
+    rl.try_set(RL_IDENT_BYTES, RECOVERY_MAX_IDENT_BYTES);
     let r = recover(in src, in rl);
     if r.code != 0 {
         // `map_error`.
         let c = r.code;
-        if c == 1 || c == 17 {
+        if c == RC_INVALID_LIMITS || c == RC_WORK_BUDGET {
             fail(E_WORK);
-        } else if c == 10 {
+        } else if c == RC_SOURCE_BUDGET {
             fail(E_INPUT);
-        } else if c == 11 {
+        } else if c == RC_TOKEN_BUDGET {
             fail(E_TOKEN);
-        } else if c == 13 {
+        } else if c == RC_DEPTH_BUDGET {
             fail(E_DEPTH);
-        } else if c >= 10 {
+        } else if c >= RC_SOURCE_BUDGET {
             fail(E_NODE);
         }
         fail(E_CONSERVATION);
@@ -5095,7 +5510,7 @@ fn top_level_starts(
     inout w: Work
 ) -> ChunkSeq[u64] eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
-    let max_depth = min64(lim.max_depth, 24);
+    let max_depth = min64(lim.max_depth, MAX_NESTING);
     charge(inout w, cmul(ntok, SIZE_USIZE));
     // `reserve::<TokenKind>`: two bytes a kind.
     charge(inout w, cmul(max_depth, 2));
@@ -5202,9 +5617,13 @@ fn recovery_once(
     for j in 0..ndecl {
         charge(inout w, 1);
         let at = j *% DECL_WORDS;
-        if word(in r.decls.as_slice(), at +% D_KIND) == DECL_FUNCTION
-            && word(in r.decls.as_slice(), at +% D_STATUS) == DECL_COMPLETE
-            && word(in r.decls.as_slice(), at +% D_BODY_START) != U64_MAX
+        // Every complete top-level declaration is formatted alone: a
+        // function (with a body), a type, trait, impl, model, effect, `use`
+        // or `test` block. Recovery leaves damaged and opaque ones as they
+        // are.
+        if word(in r.decls.as_slice(), at +% D_STATUS) == DECL_COMPLETE
+            && (word(in r.decls.as_slice(), at +% D_KIND) != DECL_FUNCTION
+                || word(in r.decls.as_slice(), at +% D_BODY_START) != U64_MAX)
             && holds(in top, word(in r.decls.as_slice(), at +% D_START))
         {
             picked.push(j);
@@ -5235,7 +5654,7 @@ fn recovery_once(
             }
             let r#out = f.r#out;
             let n = r#out.len();
-            if n == 0 || byte(in r#out.as_slice(), n -% 1) != 10 {
+            if n == 0 || byte(in r#out.as_slice(), n -% 1) != LF {
                 fail(E_CONSERVATION);
             }
             // The declaration ends before its outside trivia: drop the
@@ -5387,7 +5806,7 @@ fn recovery_run(
     inout w: Work
 ) -> RecoveryFormat eff [Fail[FmtFail]] {
     let before_tokens = recovery_lex(in src, in lim, inout w);
-    let before = recovery_snapshot(in src, in lim, inout w);
+    let before = recovery_snapshot(in src, before_tokens.kind.len(), in lim, inout w);
     let first = recovery_once(in src, in before, in before_tokens, in lim, inout w);
     let output = first.output;
     let changed = recovery_check(
@@ -5422,7 +5841,7 @@ fn recovery_check(
     let mut after_lim = lim;
     after_lim.max_input_bytes = lim.max_output_bytes;
     let after_tokens = recovery_lex(in r#out, in after_lim, inout w);
-    let after = recovery_snapshot(in r#out, in after_lim, inout w);
+    let after = recovery_snapshot(in r#out, after_tokens.kind.len(), in after_lim, inout w);
     charge(inout w, cadd(before_tokens.kind.len(), after_tokens.kind.len()));
     charge(inout w, cadd(src.len(), r#out.len()));
     // The same tokens apart from whitespace, spelled the same.
@@ -5588,6 +6007,196 @@ test {
         }
     }
 
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_verbatim(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_fmt_off_keeps_statements_as_written() -> bool {
+        formats_verbatim(
+            in "fn f() -> u64 {\n    let   a  =  1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let   c  =  2;\n    a\n}\n",
+            in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n"
+        )
+            && formats_verbatim(
+                in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n",
+                in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n"
+            )
+    }
+
+    fn test_fmt_off_keeps_items_to_the_end_of_the_marker_region() -> bool {
+        formats_verbatim(
+            in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn   c( )->u64{3}\n",
+            in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n"
+        )
+            && formats_verbatim(
+                in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n",
+                in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n"
+            )
+    }
+
+    // The proof model lists a region's comments like any others.
+    fn test_fmt_off_comments_stay_in_the_proof_model() -> bool {
+        let pl = proof_limits_default();
+        let lim = proof_format_limits();
+        let mut w = Work { used: 0, max: lim.max_work +% pl.max_work };
+        w.used = pl.max_work;
+        let src = "fn f() -> u64 {\n    // fmt: off\n    let m = [1,0, // row one\n             0,1  /* row two */];\n    // fmt: on\n    0\n}\n";
+        let v = handle Fail[FmtFail] in {
+            capture(in src.as_bytes(), in lim, inout w, in pl)
+        } with {
+            return v => v,
+            raise(e, _k) => verified_fail(ProofFail { code: P_FORMATTER, resource: 0, fmt: e }),
+        };
+        v.fail.code == P_NONE && v.model.comments == 4
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_arm_comments(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_a_comment_after_a_block_brace_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f() -> u64 { // note\n    0\n}\n",
+            in "fn f() -> u64 { // note\n    0\n}\n"
+        )
+            && formats_arm_comments(
+                in "fn f() -> u64 { // only\n}\n",
+                in "fn f() -> u64 {\n    // only\n}\n"
+            )
+    }
+
+    fn test_a_comment_after_a_match_arm_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2,\n    }\n}\n",
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2,\n    }\n}\n"
+        )
+    }
+
+    // `source` formatted with the test limits, exactly `expected`.
+    fn formats_to(in source: Str, in expected: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in source,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = expected.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    // A spaced `!` after a contextual word is a unary operator, not a macro
+    // call's bang.
+    fn test_unary_bang_after_clause_word() -> bool {
+        formats_to(
+            in "fn f(x:bool)->bool ensures !x {x}",
+            in "fn f(x: bool) -> bool ensures !x {\n    x\n}\n"
+        )
+    }
+
+    // A spaced `!` after any other name is still a macro call's bang.
+    fn test_spaced_macro_bang_is_refused() -> bool {
+        !formats_to(in "fn f()->u64{missing !(1)}", in "fn f() -> u64 {\n    missing !(1)\n}\n")
+    }
+
+    const RECOVERY_BROKEN_TAIL: Str = "\nfn broken( {\n";
+    const RECOVERY_MANY_FUNCTIONS: u64 = 700;
+    // The recovery tests' limits: each parser call prepays `PARSER_WORK`, and
+    // the many-function source needs the enlarged token ceiling.
+    const RECOVERY_TEST_BYTES: u64 = 1048576;
+    const RECOVERY_TEST_TOKENS: u64 = 262144;
+    const RECOVERY_TEST_WORK: u64 = 268435456;
+
+    // Recovery formats the complete declarations around a damaged one,
+    // whatever their kind.
+    fn test_recovery_formats_complete_types() -> bool {
+        let r = format_recovery(
+            in "struct S{x:u64}\nenum E{A,B(u64)}\nfn bad(){x.}",
+            RECOVERY_TEST_BYTES,
+            RECOVERY_TEST_BYTES,
+            RECOVERY_TEST_TOKENS,
+            TEST_MAX_NODES,
+            TEST_MAX_DEPTH,
+            RECOVERY_TEST_WORK
+        );
+        let output = recovery_output(in r);
+        let want = "struct S {\n    x: u64\n}\nenum E {\n    A,\n    B(u64)\n}\nfn bad(){x.}"
+            .as_bytes();
+        recovery_ok(in r)
+            && recovery_formatted(in r) == 2
+            && same_text(in output.as_slice(), 0, output.len(), in want, 0, want.len())
+    }
+
+    // The recovery token and declaration ceilings are the recovery parser's
+    // own, so a source of many functions with one damaged tail still
+    // recovers.
+    fn test_recovery_beyond_old_token_cap() -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        let function = "fn g(a:u64)->u64{a}\n".as_bytes();
+        for _ in 0..RECOVERY_MANY_FUNCTIONS {
+            for i in 0..function.len() {
+                text.push(byte(in function, i));
+            }
+        }
+        let tail = RECOVERY_BROKEN_TAIL.as_bytes();
+        for i in 0..tail.len() {
+            text.push(byte(in tail, i));
+        }
+        match String::from_utf8(in text.as_slice()) {
+            Option::Some(source) => {
+                let r = format_recovery(
+                    in source.as_str(),
+                    RECOVERY_TEST_BYTES,
+                    RECOVERY_TEST_BYTES,
+                    RECOVERY_TEST_TOKENS,
+                    TEST_MAX_NODES,
+                    TEST_MAX_DEPTH,
+                    RECOVERY_TEST_WORK
+                );
+                recovery_ok(in r) && recovery_formatted(in r) == RECOVERY_MANY_FUNCTIONS
+            },
+            Option::None => false,
+        }
+    }
+
     fn test_ch3_four_axis_struct_decls() -> bool {
         formats_equal(
             in "linear+lifo struct Guard{id:u64}",
@@ -5596,6 +6205,52 @@ test {
             && formats_equal(
                 in "pinned+uncontended struct Cell{value:u64}",
                 in "pinned + uncontended struct Cell { value: u64 }\n"
+            )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_rows(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_a_table_of_scalars_keeps_its_rows() -> bool {
+        formats_rows(
+            in "fn f() -> u64 {\n    let m = [\n        1, 0, 0, 0,\n        0, 1, 0, 0,\n        0, 0, 1, 0,\n        0, 0, 0, 1,\n    ];\n    0\n}\n",
+            in "fn f() -> u64 {\n    let m = [\n        1, 0, 0, 0,\n        0, 1, 0, 0,\n        0, 0, 1, 0,\n        0, 0, 0, 1,\n    ];\n    0\n}\n"
+        )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let o = [1, 2,\n        3, 4, 5];\n    0\n}\n",
+                in "fn f() -> u64 {\n    let o = [1, 2, 3, 4, 5];\n    0\n}\n"
+            )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let m = [\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n    ];\n    0\n}\n",
+                in "fn f() -> u64 {\n    let m = [\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n    ];\n        0\n}\n"
+            )
+    }
+
+    fn test_blank_lines_between_list_elements_stay() -> bool {
+        formats_rows(
+            in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(1,\n\n        2);\n    0\n}\n",
+            in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2\n    );\n    0\n}\n"
+        )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2\n    );\n    0\n}\n",
+                in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2\n    );\n    0\n}\n"
             )
     }
 
@@ -5625,6 +6280,37 @@ test {
             && formats_equal(
                 in "fn recv[T:mod portable+uncontended](sink c:Capsule[T])->T{Capsule::open(c)}",
                 in "fn recv[T: mod portable + uncontended](sink c: Capsule[T]) -> T { Capsule::open(c) }\n"
+            )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_as(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_suffixed_numbers_and_bytes_pack_like_plain_numbers() -> bool {
+        formats_as(
+            in "fn f() -> u64 { let c = [b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o', b'p', b'q', b'r', b's']; 0 }\n",
+            in "fn f() -> u64 {\n    let c = [\n        b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o',\n        b'p', b'q', b'r', b's'\n    ];\n    0\n}\n"
+        )
+            && formats_as(
+                in "fn f() -> u64 { let a = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64]; 0 }\n",
+                in "fn f() -> u64 {\n    let a = [\n        0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64,\n        14u64, 15u64, 16u64, 17u64\n    ];\n    0\n}\n"
             )
     }
 }

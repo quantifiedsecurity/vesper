@@ -32,8 +32,8 @@ use @vesper/lsp-features::{
 };
 use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
 use @vesper/lsp-proof-run::source_documents::{
-    Documents, doc_at, doc_count, doc_version_at, documents, forget, lookup_lenses, lookup_text,
-    observe, observe_logged, put_not_open, stored_version, text_by_uri
+    Documents, doc_at, doc_count, doc_version_at, documents, forget, formatting_documents,
+    lookup_lenses, lookup_text, observe, observe_logged, put_not_open, stored_version, text_by_uri
 };
 use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
 use @vesper/driver-engines::{
@@ -175,6 +175,10 @@ struct Server {
     gate: Gate,
     snapshots: Documents,
     checked_docs: Documents,
+    // The documents `textDocument/formatting` reads: the same opens and
+    // changes as `snapshots`, kept up to 1 MiB each (#8358) where every other
+    // feature declines or refuses a document over 128 KiB.
+    formatting_docs: Documents,
     // The recovery mirror's record of each open document (mirrors.ves) and
     // the opens and changes accepted since the last reset.
     mirrors: ChunkSeq[u8],
@@ -574,6 +578,7 @@ fn engine(
         proof_records,
         publication,
         snapshots,
+        formatting_docs,
         mirrors,
         client.native
     }: Server,
@@ -606,6 +611,7 @@ fn session_answer(
         method,
         publication,
         snapshots,
+        formatting_docs,
         mirrors
     }: Server,
     in doc: Doc,
@@ -634,7 +640,15 @@ fn session_answer(
             s.pending_action = Option::Some(env);
             return Next::NextGo;
         }
-        let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
+        let docs = if method_is(in s.method.as_slice(), in "textDocument/formatting")
+            || method_is(in s.method.as_slice(), in "textDocument/rangeFormatting")
+        {
+            // Formatting reads the 1 MiB documents and no recovery record.
+            let no_book = ChunkSeq::new[u8]();
+            pack_documents(in s.formatting_docs, in no_book.as_slice())
+        } else {
+            pack_documents(in s.snapshots, in s.mirrors.as_slice())
+        };
         let (outcome, result, record) = lsp_session_request(
             in body,
             in docs.as_slice(),
@@ -897,6 +911,7 @@ fn native_document(
     inout s.{
         payload,
         checked_docs,
+        formatting_docs,
         error,
         r#out,
         pending_publish,
@@ -918,6 +933,13 @@ fn native_document(
     decoded(in doc, in body, get(in doc, in body, td, in "uri"), inout uri_bytes);
     if is_manifest(in uri_bytes.as_slice()) {
         return fail(inout s, in DECLINED);
+    }
+    // The formatting copy follows every open, change and close; a refusal
+    // leaves it as it was, as the standard store's does.
+    if method_is(in s.method.as_slice(), in "textDocument/didClose") {
+        forget(inout s.formatting_docs, in doc, in body, env.params);
+    } else {
+        observe(inout s.formatting_docs, in s.method.as_slice(), in doc, in body, env.params);
     }
     let before = stored_version(in s.snapshots, in doc, in body, env.params);
     if method_is(in s.method.as_slice(), in "textDocument/didClose") {
@@ -1044,6 +1066,7 @@ fn frame(
         proof_records,
         publication,
         snapshots,
+        formatting_docs,
         mirrors,
         revisions,
         r#state
@@ -1310,6 +1333,7 @@ fn serve_stream(
         gate: gate_new(),
         snapshots: documents(),
         checked_docs: documents(),
+        formatting_docs: formatting_documents(),
         mirrors: ChunkSeq::new[u8](),
         revisions: 0,
         mirrors_lost: false,
@@ -1451,6 +1475,7 @@ pub fn serve_live(
         gate: gate_new(),
         snapshots: documents(),
         checked_docs: documents(),
+        formatting_docs: formatting_documents(),
         mirrors: ChunkSeq::new[u8](),
         revisions: 0,
         mirrors_lost: false,

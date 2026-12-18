@@ -169,10 +169,16 @@ it does not replay in the file header and on stderr: `Option` of a struct as an 
 widths other than `i32`, `i64` and the unsigned ones, arrays, other effects. An `inout` copy
 struct (serde's `NdCursor`) is passed and its words after the call compared; an `Option` of a
 struct result is its tag then the struct, a `None` padded with zero words. `trim` cuts every session to its first 150 rows (a prefix of a session is a session;
-`trim <in> <out> <cap> [max row bytes] [session rows] [max session bytes]`) and keeps the
+`trim <in> <out> <cap> [max row bytes] [session rows] [max session bytes] [extra sessions] [function]`) and keeps the
 cheapest sessions that between them call every function and fail in every way a call fails
 (fabric sessions of the silicon tests run to 450,000 rows); a failing plain row is kept for each
-kind of error too.
+kind of error too. `extra sessions` adds that many more, spread from the shortest to the longest
+(only sessions that call `function`, when given): a fuzzer's mutation phase starts after
+`initial_random` runs, which is past the first 150 rows, and the DPOR branches that a mutant flips
+need runs of several conflicting fibers, so the covering sessions alone leave mutants alive. When
+the Rust tests never reach a branch, record it with a test of its own (`vesper-crucible`'s
+`tests/record_depth.rs`, in `rust-recorder.patch`) and `merge` its trimmed rows. A `Vec<T>` or
+`sink ChunkSeq[T]` argument is recorded and replayed like a slice.
 
 Measured:
 
@@ -183,6 +189,7 @@ Measured:
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
 | `vesper-serde` | 40 | 35 (4 have no test calling them) | 1,082 (of 1.8 million), 201 in sessions; 413 `number_decode` and 89 `value_write` rows (and 89 `value_size`) are float boundaries | 1 test, 36 s, passes | 8 of 8 caught |
 | `vesper-silicon` | 106 | 92 | 1,371 (of 1.9 million), 877 in sessions | 1 test, 43 s, passes | 8 of 8 caught |
+| `vesper-crucible` | 39 | 36 (3 have no test calling them) | 12,650 (of 3.7 million), nearly all in sessions; 4,700 come from `tests/record_depth.rs` | 1 test, about 110 s on the tag's compiler, passes | 6 of 6 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
@@ -269,6 +276,42 @@ build cache (`--ui=ansi` progress), on the name of the scratch directory (the de
 library name comes from it), or on which tools are installed (a `vesper-attest` "was not
 found next to the executable" answer, or Lean missing): the shipped installation has them.
 The shim also records nothing for a scratch directory with a symlink or a read-only file.
+
+### Expected declines (#7324)
+
+A cli package may hold a second golden, `data/declines.calls`: rows recorded from a Rust test
+that passed on the compiler at the tag, which the Stage 2 `vesper` does not yet answer the
+same way (a decline, a different diagnostic, a different output). Its `main` replays both:
+`replay_all` over `cli.calls` must match, and `replay_declined` over `declines.calls` must
+differ on every row (`@vesper-test/cli`). A declined row that starts to match is named on
+standard error (`cli declined row 7 now matches the recording: move it to cli.calls`), so the
+replay turns red when the engine lands, as the `#[should_panic(expected = ...)]` of the Rust tests did.
+A row that cannot be run at all (no scratch directory, fixture files not written, compiler not started)
+is not a decline: it fails the replay.
+Moving a row is a move between the two files: the replay says which index.
+
+`tests/cli/check-conformance*` hold the check, checker, conformance and converted cases of
+`crates/vesper-cli-tests` (22 files at the tag, 208 tests, 421 rows at the tag; the
+`#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]` markers were removed from
+the tag's copy first, so those tests ran against the Rust compiler and recorded its answers):
+
+| Package | Rows | Recorded on | Replayed on Stage 2 |
+|---|--:|---|---|
+| `tests/cli/check-conformance` | 332 + 21 expected declines | the Rust `vesper` at the tag | 332 match, 21 differ (check, run and one `emit --emit lean`) |
+| `tests/cli/check-conformance-native` | 55 + 3 expected declines (`build`, `emit` other than lean; the declines are standalone `--target wasm32-wasip2` and `--target bpf`, refused by `declined_target`) | the Rust `vesper` at the tag | not verified: a replay on the Stage 2 `cli_wasm` declines every `build` |
+| `tests/cli/check-conformance-stage2` | 244 | the Stage 2 `cli_wasm` (rows of tests that passed there) | all match |
+
+`check-conformance-stage2` covers what the tag does not have (`chapter3_conformance`,
+`chapter4_*`, `checker_type_aliases`, and the newer tests of `converted_capability_effects`,
+`converted_regions`, `converted_regions_backends`, `converted_trace_effects`): those tests
+only exist for Stage 2, and a test that passed there has validated its rows. The other 31 tests of
+those files fail on the Stage 2 CLI, so they leave no rows. Rows with a repository or
+`/tmp` path inside a recorded file, and rows over 17,000 bytes, are dropped. A package's sources
+and its goldens together stay under 1 MiB (`include_str`).
+
+A box with 15 GB cannot build `//:vesper_shipped_stage2` (the exe builder's `inline` phase is
+killed at about 14 GB), so these were replayed with `//:cli_wasm` run by Wasmtime as `$VESPER` and
+the replay executable built by the exe builder (`vesper-port-build --stage2-exe`).
 
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a

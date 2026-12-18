@@ -43,11 +43,9 @@ const BLOCK_ARG_VALUE: u64 = 0;
 const BLOCK_ARG_OTHER: u64 = 1;
 
 fn put(inout r#out: ChunkSeq[u8], x: u64) {
-    let mut word = x;
-    for k in 0..WORD_BYTES {
-        r#out.push(wrapping_u8(word & BYTE_MASK));
-        word = wrapping_shr_u64(word, BYTE_BITS);
-    }
+    let at = r#out.len();
+    r#out.resize(at +% WORD_BYTES, 0);
+    r#out.try_write_u64_le(at, x);
 }
 
 fn flag(b: bool) -> u64 {
@@ -103,11 +101,82 @@ fn push_list(inout r#out: ChunkSeq[u8], in pool: ChunkSeq[u32], at: u32, n: u32)
     }
 }
 
+// The header words before the return types: the version, the flags, the
+// value, instruction and block counts and the pointer type.
+const HEADER_WORDS: u64 = 6;
+// A slot's words (kind, size, alignment), a value's (kind and type, `a`,
+// `b`) and an instruction's fixed ones (the opcode, effects, `cond`, `imm`,
+// offset and `mem`).
+const SLOT_WORDS: u64 = 3;
+const VALUE_WORDS: u64 = 3;
+const INST_FIXED_WORDS: u64 = 6;
+// A placed block's block number, cold flag, parameter count and
+// instruction count.
+const BLOCK_FIXED_WORDS: u64 = 4;
+// A list is its length, then its elements; a destination is its block, then
+// a list.
+const LIST_LENGTH_WORDS: u64 = 1;
+const DEST_FIXED_WORDS: u64 = 1;
+
+// The length in bytes of `clif_function_words(f, flags, ptr_ty)`, without
+// the words. The shapes section is the one part not counted: the words
+// themselves answer for a `WORDS_SHAPES` request.
+pub fn clif_function_words_len(in f: Func, flags: u32, ptr_ty: u32) -> u64 {
+    if (flags & WORDS_SHAPES) != 0 {
+        let words = clif_function_words(in f, flags, ptr_ty);
+        return words.len();
+    }
+    // The return types and the slots, each after its count.
+    let mut count = HEADER_WORDS +% LIST_LENGTH_WORDS +% w(f.sig.rn) +% LIST_LENGTH_WORDS;
+    count = count +% SLOT_WORDS *% f.slots.len() +% VALUE_WORDS *% f.nvalues();
+    // The placed blocks, after their count.
+    count = count +% LIST_LENGTH_WORDS;
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let row = f.blk(b);
+        count = count +% BLOCK_FIXED_WORDS +% w(row.pn);
+        let mut i = row.first;
+        loop {
+            if i == NONE {
+                break;
+            }
+            count = count +% 1;
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+    for i in 0..f.ninsts() {
+        let row = f.inst(n32(i));
+        count = count
+            +% INST_FIXED_WORDS
+            +% LIST_LENGTH_WORDS
+            +% w(row.an)
+            +% LIST_LENGTH_WORDS
+            +% w(row.rn)
+            +% LIST_LENGTH_WORDS;
+        let nd = f.ndests(n32(i));
+        for k in 0..w(nd) {
+            let d = f.dest(f.dest_id(n32(i), n32(k)));
+            count = count +% DEST_FIXED_WORDS +% LIST_LENGTH_WORDS +% w(d.an);
+        }
+    }
+    count *% WORD_BYTES
+}
+
 // The words of `f` (`clif_words::encode_with`, then `shapes` when `flags`
 // has `WORDS_SHAPES`). `ptr_ty` is the module's pointer type as a shim
 // type code, or `NO_POINTER_TYPE`.
 pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::new[u8]();
+    // The words fill their buffer exactly: it grows by no copies. The shapes
+    // section is its count and one word per instruction.
+    let mut room = clif_function_words_len(in f, flags & WORDS_SIMD, ptr_ty);
+    if (flags & WORDS_SHAPES) != 0 {
+        room = room +% WORD_BYTES *% (f.ninsts() +% 1);
+    }
+    let mut r#out = ChunkSeq::with_capacity[u8](room);
     put(inout r#out, WORDS_VERSION);
     put(inout r#out, if (flags & WORDS_SIMD) != 0 { H_SIMD } else { 0 });
     put(inout r#out, f.nvalues());

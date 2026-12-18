@@ -7,27 +7,46 @@
 // complete declarations are proposed instead. JSON objects are written
 // with sorted keys, as serde_json writes `json!` maps.
 use @vesper/fmt::{
-    FmtFail, fail_code, fail_offset, format, format_recovery, recovery_edits, recovery_error,
+    FmtFail, diff_lines, fail_code, fail_offset, format, format_recovery, hunk_count, hunk_new_end,
+    hunk_new_start, hunk_old_end, hunk_old_start, recovery_edits, recovery_error,
     recovery_formatted, recovery_ok, recovery_output
 };
 use @vesper/span::{ByteSpan, Limits, Position, Range, range};
+use @vesper/span::offset as byte_offset;
 use @vesper/span::Error as SpanError;
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use @vesper/lsp-features::json::{put_i64, put_u64};
 use @vesper/lsp-features::proof_lenses::{lines_of, put_json, put_pos};
 use @vesper/lsp-features::nav::{put_span_error};
 
-// `actions::MAX_SOURCE_BYTES` and `MAX_URI_BYTES`.
-const ACTION_SOURCE_BYTES: u64 = 131072;
+// The largest document `textDocument/formatting` and `rangeFormatting`
+// format (#8358): 1 MiB in and out, as many bytes as the session's request
+// frames carry a document in. `actions::MAX_SOURCE_BYTES` was 128 KiB.
+const ACTION_SOURCE_BYTES: u64 = 1048576;
+const ACTION_SOURCE_LIMIT_TEXT: Str = "1 MiB";
 const ACTION_URI_BYTES: u64 = 4096;
-// `format_document`'s formatter limits: 128 KiB in and out, 64 Mi work
-// units, and `vesper_fmt::Limits::default()` for the rest.
-const FMT_WORK: u64 = 67108864;
-const FMT_TOKENS: u64 = 131072;
-const FMT_NODES: u64 = 1000000;
+// The formatter's limits at that size: the lexer's token ceiling, and
+// nodes and work units scaled to it (the CLI's `cli_limits()` allows
+// 4 Mi nodes and 2 Gi work units for 4 GiB).
+const FMT_WORK: u64 = 536870912;
+const FMT_TOKENS: u64 = 262144;
+const FMT_NODES: u64 = 4000000;
 const FMT_DEPTH: u64 = 24;
-// The most edits a recovery proposal may carry.
+// The most edits a recovery proposal or a canonical one may carry; a
+// canonical answer with more hunks is one edit from the first to the last.
 const MAX_RECOVERY_EDITS: u64 = 256;
+const MAX_FORMAT_EDITS: u64 = 256;
+// The line index's limits for a document of `ACTION_SOURCE_BYTES`: eight
+// times the editor's index limits (`vesper_span::Limits::HARD` caps the
+// source at 1 MiB, its lines at 262,145 and the work at 64 Mi).
+const INDEX_LINES: usize = 262145;
+const INDEX_METADATA_BYTES: usize = 16777216;
+const INDEX_WORK: usize = 16777216;
+const INDEX_EDITS: usize = 4096;
+const INDEX_OUTPUT_BYTES: usize = 2097152;
+const INDEX_DIAGNOSTICS: usize = 4096;
+const INDEX_LABELS: usize = 16384;
+const INDEX_FIXES: usize = 4096;
 // `vesper_fmt::Error` codes (`FmtFail::code`), in the enum's order. A
 // syntax error or an opaque macro sends formatting to the recovery
 // formatter.
@@ -63,10 +82,66 @@ const NIBBLE_MASK: u8 = 15;
 const CONTINUATION_START: u8 = 128;
 const CONTINUATION_END: u8 = 192;
 
+// The line index limits formatting indexes documents with.
+pub fn format_index() -> Limits {
+    Limits {
+        max_source_bytes: narrow_usize(ACTION_SOURCE_BYTES),
+        max_lines: INDEX_LINES,
+        max_metadata_bytes: INDEX_METADATA_BYTES,
+        max_work: INDEX_WORK,
+        max_edits: INDEX_EDITS,
+        max_output_bytes: INDEX_OUTPUT_BYTES,
+        max_diagnostics: INDEX_DIAGNOSTICS,
+        max_labels: INDEX_LABELS,
+        max_fixes: INDEX_FIXES,
+        max_text_bytes: narrow_usize(ACTION_SOURCE_BYTES)
+    }
+}
+
 // The line table of the document being formatted.
 struct Doc {
     lines: ChunkSeq[u64],
     max_work: usize
+}
+
+// The part of the document `rangeFormatting` asks for, as byte offsets: the
+// edits that do not touch `start..end` are left out. `on` is false for
+// `formatting`, which asks for all of it.
+copy struct Selection {
+    on: bool,
+    start: u64,
+    end: u64
+}
+
+// Whether the old text's bytes `from..to` touch the selection (a range that
+// ends where another starts touches it, so an edit at the cursor counts).
+fn selected(sel: Selection, from: u64, to: u64) -> bool {
+    !sel.on || (from <= sel.end && to >= sel.start)
+}
+
+// The bytes of ASCII whitespace and below, which the formatter may add or drop.
+const LAST_TRIVIA_BYTE: u8 = 32;
+
+// Whether `a` and `b` hold the same bytes once whitespace is left out.
+fn same_without_space(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let mut i = 0;
+    let mut j = 0;
+    loop {
+        while i < a.len() && a[i] <= LAST_TRIVIA_BYTE {
+            i = i +% 1;
+        }
+        while j < b.len() && b[j] <= LAST_TRIVIA_BYTE {
+            j = j +% 1;
+        }
+        if i >= a.len() || j >= b.len() {
+            return i >= a.len() && j >= b.len();
+        }
+        if a[i] != b[j] {
+            return false;
+        }
+        i = i +% 1;
+        j = j +% 1;
+    }
 }
 
 // A formatter result: the text, or the error's code and offset.
@@ -330,7 +405,8 @@ fn recovery(
     version: i64,
     in digest: ChunkSeq[u8],
     original: u64,
-    original_offset: u64
+    original_offset: u64,
+    sel: Selection
 ) {
     let r = format_recovery(
         in text,
@@ -387,18 +463,20 @@ fn recovery(
             put(inout o, in "E action invariant failed: formatter edit ranges differ");
             return;
         }
-        match doc_range(in text, in d, start, end) {
-            Result::Ok(range) => e.ranges.push(range),
-            Result::Err(err) => {
-                put(inout o, in "E invalid selection: ");
-                put_span_error(inout o, err);
-                return;
+        if selected(sel, start, end) {
+            match doc_range(in text, in d, start, end) {
+                Result::Ok(range) => e.ranges.push(range),
+                Result::Err(err) => {
+                    put(inout o, in "E invalid selection: ");
+                    put_span_error(inout o, err);
+                    return;
+                }
             }
+            let at = wrapping_u64(wrapping_i64(start) +% shift);
+            e.text_at.push(e.texts.len());
+            e.text_len.push(len);
+            e.texts.extend(in output[at..(at +% len)]);
         }
-        let at = wrapping_u64(wrapping_i64(start) +% shift);
-        e.text_at.push(e.texts.len());
-        e.text_len.push(len);
-        e.texts.extend(in output[at..(at +% len)]);
         shift = shift +% (wrapping_i64(len) -% wrapping_i64(end -% start));
         previous_end = end;
     }
@@ -419,6 +497,141 @@ pub fn formatting_answer(
     expected_version: i64,
     in expected_digest: ChunkSeq[u8]
 ) {
+    let origin = Position { line: 0, character: 0 };
+    answer(
+        inout o,
+        inout e,
+        in uri,
+        version,
+        in src,
+        in l,
+        has_expected,
+        expected_version,
+        in expected_digest,
+        false,
+        origin,
+        origin
+    );
+}
+
+// One `textDocument/rangeFormatting` answer: the edits of the canonical
+// text (or of the recovery formatter's declarations) that touch the lines
+// between the positions `first` and `last` (UTF-16, as the client sent them).
+pub fn range_formatting_answer(
+    inout o: ChunkSeq[u8],
+    inout e: Edits,
+    in uri: Str,
+    version: i64,
+    in src: String,
+    in l: Limits,
+    first_line: u32,
+    first_character: u32,
+    last_line: u32,
+    last_character: u32
+) {
+    let no_digest: ChunkSeq[u8] = ChunkSeq::new();
+    let first = Position { line: first_line, character: first_character };
+    let last = Position { line: last_line, character: last_character };
+    answer(
+        inout o,
+        inout e,
+        in uri,
+        version,
+        in src,
+        in l,
+        false,
+        0,
+        in no_digest,
+        true,
+        first,
+        last
+    );
+}
+
+// A position's byte offset in the document, or the span error.
+fn position_offset(in text: String, in d: Doc, p: Position) -> Result[u64, SpanError] {
+    handle Fail[SpanError] in {
+        offset_ok(widen_u64(byte_offset(in text, in d.lines.as_slice(), d.max_work, p)))
+    } with {
+        return v => v,
+        raise(err, resume) => offset_err(err),
+    }
+}
+
+fn offset_ok(v: u64) -> Result[u64, SpanError] {
+    Result::Ok(v)
+}
+
+fn offset_err(e: SpanError) -> Result[u64, SpanError] {
+    Result::Err(e)
+}
+
+// The edits that turn `text` into `new`, hunk by hunk over the lines that
+// differ (one edit from the first hunk to the last when there are more than
+// `MAX_FORMAT_EDITS`), and only those that touch `sel`. False with the error
+// written to `o` when a range is invalid.
+fn minimal_edits(
+    inout o: ChunkSeq[u8],
+    inout e: Edits,
+    in text: String,
+    in d: Doc,
+    in new: Slice[u8],
+    sel: Selection
+) -> bool {
+    let diff = diff_lines(in text.as_bytes(), in new);
+    let n = hunk_count(in diff);
+    let merged = n > MAX_FORMAT_EDITS;
+    let count = if merged { 1 } else { n };
+    for k in 0..count {
+        let last = if merged { n -% 1 } else { k };
+        let from = hunk_old_start(in diff, k);
+        let to = hunk_old_end(in diff, last);
+        if !selected(sel, from, to) {
+            continue;
+        }
+        // A line diff can pair a line with an equal one elsewhere, so one
+        // hunk may add a token that another hunk removes. A selection takes
+        // only the hunks that keep their tokens by themselves.
+        if sel.on
+            && !merged
+            && !same_without_space(
+                in text.as_bytes()[from..to],
+                in new[hunk_new_start(in diff, k)..hunk_new_end(in diff, k)]
+            )
+        {
+            continue;
+        }
+        match doc_range(in text, in d, from, to) {
+            Result::Ok(range) => e.ranges.push(range),
+            Result::Err(err) => {
+                put(inout o, in "E invalid selection: ");
+                put_span_error(inout o, err);
+                return false;
+            }
+        }
+        let new_from = hunk_new_start(in diff, k);
+        let new_to = hunk_new_end(in diff, last);
+        e.text_at.push(e.texts.len());
+        e.text_len.push(new_to -% new_from);
+        e.texts.extend(in new[new_from..new_to]);
+    }
+    true
+}
+
+fn answer(
+    inout o: ChunkSeq[u8],
+    inout e: Edits,
+    in uri: Str,
+    version: i64,
+    in src: String,
+    in l: Limits,
+    has_expected: bool,
+    expected_version: i64,
+    in expected_digest: ChunkSeq[u8],
+    ranged: bool,
+    first: Position,
+    last: Position
+) {
     o.truncate(0);
     // The session's line index exists before the action document.
     let lines = match lines_of(in src, in l) {
@@ -434,10 +647,35 @@ pub fn formatting_answer(
         return;
     }
     if src.len() > ACTION_SOURCE_BYTES {
-        put(inout o, in "E invalid action document: source exceeds 128 KiB");
+        put(inout o, in "E invalid action document: source exceeds ");
+        put(inout o, in ACTION_SOURCE_LIMIT_TEXT);
         return;
     }
     let d = Doc { lines, max_work: l.max_work };
+    let mut sel = Selection { on: false, start: 0, end: 0 };
+    if ranged {
+        let start = match position_offset(in src, in d, first) {
+            Result::Ok(v) => v,
+            Result::Err(err) => {
+                put(inout o, in "E invalid selection: ");
+                put_span_error(inout o, err);
+                return;
+            }
+        };
+        let end = match position_offset(in src, in d, last) {
+            Result::Ok(v) => v,
+            Result::Err(err) => {
+                put(inout o, in "E invalid selection: ");
+                put_span_error(inout o, err);
+                return;
+            }
+        };
+        if start > end {
+            put(inout o, in "E invalid selection: range starts after it ends");
+            return;
+        }
+        sel = Selection { on: true, start, end };
+    }
     let mut digest: ChunkSeq[u8] = ChunkSeq::new();
     digest_bytes(blake3(in src.as_bytes()), inout digest);
     if has_expected
@@ -450,7 +688,18 @@ pub fn formatting_answer(
     let f = run_format(in src);
     if !f.ok {
         if f.code == FMT_SYNTAX || f.code == FMT_MACRO {
-            recovery(inout o, inout e, in src, in d, in uri, version, in digest, f.code, f.offset);
+            recovery(
+                inout o,
+                inout e,
+                in src,
+                in d,
+                in uri,
+                version,
+                in digest,
+                f.code,
+                f.offset,
+                sel
+            );
         } else {
             put(inout o, in "E formatting unavailable: ");
             put_fmt_error(inout o, f.code, f.offset);
@@ -460,20 +709,13 @@ pub fn formatting_answer(
     clear(inout e);
     if !same_bytes(in f.r#out.as_slice(), in src.as_bytes()) {
         if f.r#out.len() > ACTION_SOURCE_BYTES {
-            put(inout o, in "E invalid action document: candidate exceeds 128 KiB");
+            put(inout o, in "E invalid action document: candidate exceeds ");
+            put(inout o, in ACTION_SOURCE_LIMIT_TEXT);
             return;
         }
-        match doc_range(in src, in d, 0, src.len()) {
-            Result::Ok(range) => e.ranges.push(range),
-            Result::Err(err) => {
-                put(inout o, in "E invalid selection: ");
-                put_span_error(inout o, err);
-                return;
-            }
+        if !minimal_edits(inout o, inout e, in src, in d, in f.r#out.as_slice(), sel) {
+            return;
         }
-        e.text_at.push(0);
-        e.text_len.push(f.r#out.len());
-        e.texts.extend(in f.r#out.as_slice());
     }
     put_formatting(inout o, in e, in uri, version, in digest, false, 0);
 }

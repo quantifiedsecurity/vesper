@@ -208,40 +208,93 @@ const MACOS_ARM_MIN_VERSION: u64 = 0x000b0000;
 
 // Put imported symbols in lexical order for LC_DYSYMTAB and preserve
 // insertion order for locals. Relocations keep the original symbol IDs.
+// Defined symbols come first as inserted; the undefined ones follow, ordered
+// by name, with equal names in insertion order.
 fn text_symbol_order(in object: TextObject) -> ChunkSeq[u64] {
-    let mut order = ChunkSeq::new[u64]();
+    let mut order = ChunkSeq::with_capacity[u64](object.symbols.len());
+    let mut imports = ChunkSeq::new[u64]();
     for id in 0..object.symbols.len() {
         let symbol = match object.symbols.try_get(id) {
             Option::Some(value) => value,
             Option::None => return ChunkSeq::new[u64](),
         };
-        let mut pos = order.len();
-        order.push(id);
-        while pos > 0 {
-            let before = pos -% 1;
-            let prev_id = order.try_get(before).unwrap_or(NO_SECTION);
-            let prev = match object.symbols.try_get(prev_id) {
-                Option::Some(value) => value,
-                Option::None => return ChunkSeq::new[u64](),
-            };
-            if prev.linkage != TEXT_UNDEFINED
-                || (symbol.linkage == TEXT_UNDEFINED
-                    && !name_after(
-                        in object.names.as_slice(),
-                        prev.name,
-                        prev.name_length,
-                        symbol.name,
-                        symbol.name_length
-                    ))
-            {
-                break;
-            }
-            let _ = order.try_set(pos, prev_id);
-            pos = before;
+        if symbol.linkage == TEXT_UNDEFINED {
+            imports.push(id);
+        } else {
+            order.push(id);
         }
-        let _ = order.try_set(pos, id);
     }
+    if !sort_imports(in object, inout imports) {
+        return ChunkSeq::new[u64]();
+    }
+    order.extend(in imports.as_slice());
     order
+}
+
+// A stable bottom-up merge sort of the undefined symbols by name. False when
+// a symbol is missing.
+fn sort_imports(in object: TextObject, inout ids: ChunkSeq[u64]) -> bool {
+    let count = ids.len();
+    let mut merged = ChunkSeq::new[u64]();
+    merged.resize(count, 0);
+    let mut width = 1;
+    while width < count {
+        let mut low = 0;
+        while low < count {
+            let middle = if (low +% width) < count {
+                low +% width
+            } else {
+                count
+            };
+            let high = if (middle +% width) < count {
+                middle +% width
+            } else {
+                count
+            };
+            let mut left = low;
+            let mut right = middle;
+            let mut next = low;
+            while next < high {
+                let left_id = ids.try_get(left).unwrap_or(0);
+                let right_id = ids.try_get(right).unwrap_or(0);
+                let take_right = if left >= middle {
+                    true
+                } else if right >= high {
+                    false
+                } else {
+                    let l = match object.symbols.try_get(left_id) {
+                        Option::Some(value) => value,
+                        Option::None => return false,
+                    };
+                    let r = match object.symbols.try_get(right_id) {
+                        Option::Some(value) => value,
+                        Option::None => return false,
+                    };
+                    name_after(
+                        in object.names.as_slice(),
+                        l.name,
+                        l.name_length,
+                        r.name,
+                        r.name_length
+                    )
+                };
+                if take_right {
+                    merged[? next] = right_id;
+                    right = right +% 1;
+                } else {
+                    merged[? next] = left_id;
+                    left = left +% 1;
+                }
+                next = next +% 1;
+            }
+            low = high;
+        }
+        for k in 0..count {
+            ids[? k] = merged.try_get(k).unwrap_or(0);
+        }
+        width = width *% 2;
+    }
+    true
 }
 
 pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
@@ -311,8 +364,14 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
         let defined = symbol.linkage != TEXT_UNDEFINED;
         let name = bytes.len();
         bytes.extend(in C_SYMBOL_PREFIX.as_bytes());
-        for j in 0..symbol.name_length {
-            bytes.push(object.names.try_get(symbol.name +% j).unwrap_or(0));
+        if fits(symbol.name, symbol.name_length, object.names.len()) {
+            let to = symbol.name +% symbol.name_length;
+            let declared = object.names.as_slice();
+            bytes.extend(in declared[symbol.name..to]);
+        } else {
+            for j in 0..symbol.name_length {
+                bytes.push(object.names.try_get(symbol.name +% j).unwrap_or(0));
+            }
         }
         words.push(name);
         words.push(bytes.len() -% name);
@@ -469,18 +528,46 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut local_count: u64 = 0;
     let mut external_count: u64 = 0;
     let mut symbol_index: u64 = 0;
+    // The symbol table lists the local symbols, then the defined externals,
+    // then the undefined ones, each in request order: sort the request's
+    // symbols into those groups in one pass rather than one pass per group.
+    let mut group_starts = ChunkSeq::new[u64]();
+    group_starts.resize(SYMBOL_GROUPS +% 1, 0);
+    for index in 0..symbol_count {
+        let at = symbols_at +% (index *% SYMBOL_WORDS);
+        let kind = field(in words, at, SYMBOL_KIND);
+        if kind > UNDEFINED {
+            return empty;
+        }
+        let after = symbol_group(kind) +% 1;
+        let seen = group_starts.try_get(after).unwrap_or(0) +% 1;
+        group_starts[? after] = seen;
+    }
+    for group in 0..SYMBOL_GROUPS {
+        let upto = group_starts.try_get(group +% 1).unwrap_or(0)
+            +% group_starts.try_get(group).unwrap_or(0);
+        group_starts[? group +% 1] = upto;
+    }
+    let mut grouped = ChunkSeq::new[u64]();
+    grouped.resize(symbol_count, 0);
+    let mut group_next = ChunkSeq::with_capacity[u64](group_starts.len());
+    group_next.extend(in group_starts.as_slice());
+    for index in 0..symbol_count {
+        let at = symbols_at +% (index *% SYMBOL_WORDS);
+        let group = symbol_group(field(in words, at, SYMBOL_KIND));
+        let place = group_next.try_get(group).unwrap_or(0);
+        grouped[? place] = index;
+        group_next[? group] = place +% 1;
+    }
     for group in 0..SYMBOL_GROUPS {
         let mut previous: u64 = 0;
         let mut previous_len: u64 = 0;
-        for index in 0..symbol_count {
+        let first = group_starts.try_get(group).unwrap_or(0);
+        let last = group_starts.try_get(group +% 1).unwrap_or(0);
+        for slot in first..last {
+            let index = grouped.try_get(slot).unwrap_or(0);
             let at = symbols_at +% (index *% SYMBOL_WORDS);
             let kind = field(in words, at, SYMBOL_KIND);
-            if kind > UNDEFINED {
-                return empty;
-            }
-            if symbol_group(kind) != group {
-                continue;
-            }
             let name = field(in words, at, SYMBOL_NAME);
             let name_len = field(in words, at, SYMBOL_NAME_LEN);
             let section_id = field(in words, at, SYMBOL_SECTION);
@@ -606,7 +693,8 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         return empty;
     }
 
-    let mut r#out = ChunkSeq::new[u8]();
+    // The object ends with the string table: its size is known.
+    let mut r#out = ChunkSeq::with_capacity[u8](strings_at +% strings.len());
     let (cpu, subtype) = if arch == ARM64 {
         (CPU_ARM64, CPU_ARM64_ALL)
     } else {

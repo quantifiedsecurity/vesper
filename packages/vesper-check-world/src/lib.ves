@@ -273,9 +273,10 @@ fn name_of(inout e.{names}: Enc, in s: Str) -> u64 {
     widen_u64(e.names.intern(in s).id())
 }
 
+// The encoder's id of the name `sym` of `a`: the name's text is interned
+// straight from `a`'s table, so no `String` is built per name.
 fn ast_name(inout e.{names}: Enc, in a: Ast, sym: u32) -> u64 {
-    let t = name_text(in a, sym);
-    name_of(inout e, in t.as_str())
+    widen_u64(e.names.intern_symbol_of(in a.names, symbol_from_id(sym)).id())
 }
 
 fn opt_ast_name(inout e.{names}: Enc, in a: Ast, sym: u32) -> u64 {
@@ -1003,9 +1004,12 @@ fn bytes_at(in t: Str, i: u64) -> u8 {
 // qualifier + 1 (0 unqualified, NONE for a path of three or more), the
 // last segment.
 fn name_words(inout e.{names}: Enc, in a: Ast, sym: u32, inout r#out: ChunkSeq[u64]) {
-    let t = name_text(in a, sym);
-    r#out.push(name_of(inout e, in t.as_str()));
-    let n = t.len();
+    let s = symbol_from_id(sym);
+    // Interned in this order: the full name, the qualifier, the tail.
+    let full = widen_u64(e.names.intern_symbol_of(in a.names, s).id());
+    r#out.push(full);
+    let (start, end) = a.names.span(s);
+    let n = end -% start;
     let mut seps: u64 = 0;
     let mut last: u64 = NONE64;
     let mut i: u64 = 0;
@@ -1013,7 +1017,7 @@ fn name_words(inout e.{names}: Enc, in a: Ast, sym: u32, inout r#out: ChunkSeq[u
         if (i +% 1) >= n {
             break;
         }
-        if bytes_at(in t, i) == COLON && bytes_at(in t, i +% 1) == COLON {
+        if name_byte(in a, start +% i) == COLON && name_byte(in a, (start +% i) +% 1) == COLON {
             seps = seps +% 1;
             last = i;
             i = i +% 2;
@@ -1024,15 +1028,21 @@ fn name_words(inout e.{names}: Enc, in a: Ast, sym: u32, inout r#out: ChunkSeq[u
     if seps > 1 {
         r#out.push(NONE64);
     } else if seps == 1 {
-        r#out.push(name_of(inout e, in t[0..last]) +% 1);
+        r#out.push(widen_u64(e.names.intern_span_of(in a.names, s, 0, last).id()) +% 1);
     } else {
         r#out.push(0);
     }
     if seps == 0 {
-        r#out.push(name_of(inout e, in t.as_str()));
+        // An unqualified name is its own tail (already interned above).
+        r#out.push(full);
     } else {
-        r#out.push(name_of(inout e, in t[(last +% 2)..n]));
+        r#out.push(widen_u64(e.names.intern_span_of(in a.names, s, last +% 2, n).id()));
     }
+}
+
+// The byte at `at` of the shared name text of `a` (see `Interner::span`).
+fn name_byte(in a: Ast, at: u64) -> u8 {
+    a.names.text_byte(at).unwrap_or(0)
 }
 
 fn fits(l: Lit) -> bool {
@@ -1779,6 +1789,7 @@ pub fn without_generated_bodies(inout module: Ast) -> bool {
         return false;
     }
 
+    let chains = span_chains(in starts.as_slice());
     for i in 0..functions.len() {
         let id = word32(in functions, i);
         let x = entry_at(in w.c.functions, id);
@@ -1790,16 +1801,10 @@ pub fn without_generated_bodies(inout module: Ast) -> bool {
         if generator_step(in key_text(in w.c.functions, id)) {
             continue;
         }
-        for j in 0..functions.len() {
-            if j != i
-                && u64_of(in starts.as_slice(), j) == s
-                && u64_of(in ends.as_slice(), j) == t
-            {
-                let mut n = fn_node(in module, x.node);
-                n.body = none();
-                let _ = module.fns.set(idx_from_raw[FnNode](x.node), n);
-                break;
-            }
+        if span_shared(in chains, in starts.as_slice(), in ends.as_slice(), i) {
+            let mut n = fn_node(in module, x.node);
+            n.body = none();
+            let _ = module.fns.set(idx_from_raw[FnNode](x.node), n);
         }
     }
 
@@ -1849,22 +1854,14 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
         r#out.push(ast_name(inout e, in w.s.module, word32(in methods, i)));
     }
     let mut checked = take_vector[u64](inout e.vectors.words);
+    let chains = span_chains(in starts.as_slice());
     for i in 0..functions.len() {
         let s = u64_of(in starts.as_slice(), i);
         let t = u64_of(in ends.as_slice(), i);
         if s == NONE64 || s >= t {
             continue;
         }
-        let mut shared = false;
-        for j in 0..functions.len() {
-            if j != i
-                && u64_of(in starts.as_slice(), j) == s
-                && u64_of(in ends.as_slice(), j) == t
-            {
-                shared = true;
-                break;
-            }
-        }
+        let shared = span_shared(in chains, in starts.as_slice(), in ends.as_slice(), i);
         if !shared
             || e.glue_bodies
             || (e.generators
@@ -1974,6 +1971,46 @@ fn symbol_before(in a: Ast, x: u32, y: u32) -> bool {
         }
     }
     bx.len() < by.len()
+}
+
+// The functions of a table that start at the same byte, as chains: `heads`
+// takes a start to its last function in table order (index + 1), `next` takes
+// a function to the one before it in its chain (index + 1, 0 at the end). A
+// function without a span (`NONE64`) is in no chain.
+struct SpanChains {
+    heads: FlatTable[u64, u64],
+    next: ChunkSeq[u64]
+}
+
+fn span_chains(in starts: Slice[u64]) -> SpanChains {
+    let mut chains = SpanChains { heads: flat_table_new[u64, u64](), next: ChunkSeq::new[u64]() };
+    chains.next.resize(starts.len(), 0);
+    for i in 0..starts.len() {
+        let s = u64_of(in starts, i);
+        if s == NONE64 {
+            continue;
+        }
+        let head = chains.heads.get(s).unwrap_or(0);
+        let _ = chains.next.try_set(i, head);
+        let _ = chains.heads.insert(s, i +% 1);
+    }
+    chains
+}
+
+// Whether a function other than `i` has the span of function `i`, which has
+// one: the chain of its start holds every candidate.
+fn span_shared(in chains: SpanChains, in starts: Slice[u64], in ends: Slice[u64], i: u64) -> bool {
+    let mut at = chains.heads.get(u64_of(in starts, i)).unwrap_or(0);
+    loop {
+        if at == 0 {
+            return false;
+        }
+        let j = at -% 1;
+        if j != i && u64_of(in ends, j) == u64_of(in ends, i) {
+            return true;
+        }
+        at = u64_of(in chains.next.as_slice(), j);
+    }
 }
 
 fn u64_of(in s: Slice[u64], i: u64) -> u64 {

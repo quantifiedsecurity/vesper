@@ -1,0 +1,108 @@
+"""Read and judge the Stage 2 wasm probes of tests/wasm-probes (#8345).
+
+A probe is one `.probe` file, the whole `src/lib.ves` of a package (not `.ves`, so that
+`vesper fmt` and the lint leave the programs as they were written), or a directory
+with a `probe.txt`, a workspace whose root package is `wrap`. The text of a file
+probe starts with `//` lines, the text of `probe.txt` is all such lines
+(without the slashes). The lines that start with a word and a colon say what
+the probe checks:
+
+- `expect: N` builds and answers N from `main`; `expect: trap` builds and traps.
+- `refused: TEXT` is refused by the Stage 2 build with a diagnostic holding TEXT.
+- `gap: #N` marks a known Stage 2 gap: the probe must still not give its
+  expected result, and fails when it starts to (remove the line then).
+- `deps: @vesper/NAME` adds the compiler package packages/vesper-NAME as a dependency.
+
+Every other line is a comment.
+"""
+
+PROBE_ROOT = "tests/wasm-probes"
+DIRECTORY_MARKER = "probe.txt"
+SOURCE_EXTENSION = ".probe"
+REFUSED = "refused: "
+TRAP = "trap"
+_COMMENT = "//"
+# The directive names of a probe header.
+EXPECT = "expect"
+REFUSED_TAG = "refused"
+GAP = "gap"
+DEPS = "deps"
+_VALUE_TAGS = [EXPECT, REFUSED_TAG, GAP]
+_DEPENDENCY_PREFIX = "@vesper/"
+_COMPILER_PACKAGE_DIRECTORY = "packages/vesper-"
+
+def parse_probe(text: str, comments: bool = True) -> dict:
+    """The directives of a probe: expect, refused, gap (each str or None) and deps (a list)."""
+    probe = {EXPECT: None, REFUSED_TAG: None, GAP: None, DEPS: []}
+    for line in text.splitlines():
+        line = line.strip()
+        if comments:
+            if not line.startswith(_COMMENT):
+                break
+            line = line.removeprefix(_COMMENT).strip()
+        key, separator, value = line.partition(":")
+        value = value.strip()
+        if not separator:
+            continue
+        if key == DEPS:
+            probe[DEPS].append(value)
+        elif key in _VALUE_TAGS:
+            probe[key] = value
+    return probe
+
+def manifest(stem: str, deps: list[str]) -> str:
+    """The Loom.toml of a file probe; each dependency is a compiler package under /repo."""
+    text = '[package]\nname = "@vesper-test/%s"\nversion = "0.1.0"\nedition = "2026"\n' % stem
+    if deps:
+        text += "\n[dependencies]\n"
+    for dep in deps:
+        if not dep.startswith(_DEPENDENCY_PREFIX):
+            fail("a probe dependency names a compiler package (@vesper/NAME), not " + dep)
+        name = dep.removeprefix(_DEPENDENCY_PREFIX)
+        text += '"%s" = { version = "^0.1", path = "/repo/%s%s" }\n' % (dep, _COMPILER_PACKAGE_DIRECTORY, name)
+    return text
+
+def outcome(refusal: str, ran_ok: bool, printed: str) -> str:
+    """What a probe did: the refusal text with its prefix, the answer, or `trap`."""
+    if refusal.strip():
+        return REFUSED + refusal.strip()
+    return printed.strip() if ran_ok else TRAP
+
+def judge(probe: dict, got: str) -> str:
+    """The failure message of a probe that got `got`, or the empty string."""
+    gap = probe[GAP]
+    if probe[REFUSED_TAG] != None:
+        matched = got.startswith(REFUSED) and probe[REFUSED_TAG] in got
+    else:
+        matched = got == probe[EXPECT]
+    if gap != None:
+        if matched:
+            return "now behaves as expected: remove its `gap: %s` line" % gap
+        return ""
+    if matched:
+        return ""
+    wanted = ("refused with " + probe[REFUSED_TAG]) if probe[REFUSED_TAG] != None else str(probe[EXPECT])
+    return "expected %s, got %s" % (wanted, got)
+
+def probe_paths(tracked: list[str]) -> list[tuple]:
+    """Each probe of the tracked paths as (name, path): a directory probe's directory, or a file."""
+    directories = {}
+    for path in tracked:
+        if path.startswith(PROBE_ROOT + "/") and path.endswith("/" + DIRECTORY_MARKER):
+            directories[path.removesuffix("/" + DIRECTORY_MARKER)] = True
+    found = []
+    for path in sorted(tracked):
+        if not path.startswith(PROBE_ROOT + "/"):
+            continue
+        if path.endswith("/" + DIRECTORY_MARKER):
+            directory = path.removesuffix("/" + DIRECTORY_MARKER)
+            found.append((directory.removeprefix(PROBE_ROOT + "/"), directory))
+        elif path.endswith(SOURCE_EXTENSION) and not _inside(path, directories):
+            found.append((path.removeprefix(PROBE_ROOT + "/").removesuffix(SOURCE_EXTENSION), path))
+    return found
+
+def _inside(path: str, directories: dict) -> bool:
+    for directory in directories:
+        if path.startswith(directory + "/"):
+            return True
+    return False

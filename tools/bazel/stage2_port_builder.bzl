@@ -30,6 +30,28 @@ load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 # package-relative assets declared under data/.
 _READ = [".ves", ".toml", ".vsys"]
 
+WasmtimeTargetInfo = provider(
+    doc = "The target triple of the platform a pinned wasmtime runs on.",
+    fields = {"triple": "The Rust-style triple `wasmtime compile --target` takes."},
+)
+
+def _wasmtime_host_target_impl(ctx):
+    return [WasmtimeTargetInfo(triple = ctx.attr.triple)]
+
+wasmtime_host_target = rule(
+    implementation = _wasmtime_host_target_impl,
+    doc = "The triple of the platform this target is analyzed for. Depend on it with " +
+          "`cfg = \"exec\"` to get the triple of the platform an action runs on, " +
+          "where `triple` is a `select` over the platform constraints.",
+    attrs = {"triple": attr.string(mandatory = True)},
+)
+
+# The Wasmtime memory reservation a precompiled Stage 2 builder is compiled
+# with (16 GiB): it must equal the one the harness runs the builder with,
+# crates/vesper-port-harness/src/stage2.rs `MEMORY_RESERVATION_BYTES`, or
+# Wasmtime refuses to load the precompiled component.
+STAGE2_MEMORY_RESERVATION_BYTES = 16 * 1024 * 1024 * 1024
+
 # Peak resident memory of one Stage 2 wasmtime run, measured 2026-11-30 on
 # main (a 4 CPU, 15 GB cloud container) and rounded up to 512 MiB. Bazel
 # assumes 250 MB per action unless told, so without these the scheduler ran a
@@ -113,20 +135,20 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
         resource_set = resource_set,
     )
 
-# The port tool's precompile modes (crates/vesper-port-harness/src/bin/vesper-port-build.rs).
-_PRECOMPILE = "--stage2-precompile"
-
-# For the port builder and SH7 compiler, which the harness runs with a
-# memory reservation (stage2.rs `memory_reservation_args`, #6459) that a
-# precompiled component has to be compiled with too.
-_PRECOMPILE_BUILDER = "--stage2-precompile-builder"
-
-def _stage2_precompile(ctx, component, output, mode = _PRECOMPILE):
+# Wasmtime precompiles a builder for the platform the action runs on. An
+# explicit target keeps Wasmtime from enabling CPU features of the current
+# worker, so Bazel can reuse the result on other workers of this execution
+# platform. The memory reservation is the one the harness runs the builder
+# with (`STAGE2_MEMORY_RESERVATION_BYTES`).
+def _stage2_precompile(ctx, component, output):
     args = ctx.actions.args()
-    args.add_all([mode, ctx.executable._wasmtime, component, output])
+    args.add_all(["compile", "-C", "cache=n"])
+    args.add("--target", ctx.attr._host_target[WasmtimeTargetInfo].triple)
+    args.add("-O", "memory-reservation=%d" % STAGE2_MEMORY_RESERVATION_BYTES)
+    args.add("-o", output)
+    args.add(component)
     ctx.actions.run(
-        executable = ctx.executable._port_tool,
-        tools = [ctx.executable._wasmtime],
+        executable = ctx.executable._wasmtime,
         arguments = [args],
         inputs = [component],
         outputs = [output],
@@ -145,7 +167,7 @@ def _stage2_bootstrap_impl(ctx):
     heap_pages = ctx.attr.heap_pages
     _stage2_run(ctx, ctx.file.seed, package, stage_a, "Stage2Self", "Building Stage 2 with the seed", heap_pages = heap_pages, resource_set = _stage_a_resources)
     _stage2_run(ctx, stage_a, package, stage_b, "Stage2SelfB", "Building Stage 2 with itself", heap_pages = heap_pages, resource_set = _stage_b_resources)
-    _stage2_precompile(ctx, stage_b, precompiled, mode = _PRECOMPILE_BUILDER)
+    _stage2_precompile(ctx, stage_b, precompiled)
     return [
         DefaultInfo(files = depset([stage_b])),
         Stage2CompilerInfo(precompiled = precompiled),
@@ -170,6 +192,11 @@ stage2_bootstrap = rule(
             default = "@wasmtime//:wasmtime",
             executable = True,
             cfg = "exec",
+        ),
+        "_host_target": attr.label(
+            default = "//tools/bazel:wasmtime_host_target",
+            cfg = "exec",
+            providers = [WasmtimeTargetInfo],
         ),
     },
 )
@@ -218,7 +245,7 @@ def _stage2_port_builder_impl(ctx):
     if not raw:
         _compose(ctx, core, path, out)
     if ctx.outputs.precompiled:
-        _stage2_precompile(ctx, out, ctx.outputs.precompiled, mode = _PRECOMPILE_BUILDER)
+        _stage2_precompile(ctx, out, ctx.outputs.precompiled)
     return [DefaultInfo(files = depset([out]))]
 
 def _compose(ctx, core, path, out):
@@ -282,6 +309,11 @@ stage2_port_builder = rule(
             default = "@wasmtime//:wasmtime",
             executable = True,
             cfg = "exec",
+        ),
+        "_host_target": attr.label(
+            default = "//tools/bazel:wasmtime_host_target",
+            cfg = "exec",
+            providers = [WasmtimeTargetInfo],
         ),
     },
 )

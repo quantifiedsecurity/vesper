@@ -29,6 +29,12 @@ const CAPTURE_BYTES: u64 = 4194304;
 const STDIN_TIMEOUT_MS: u64 = 10000;
 // The status of a run that did not exit by itself (a signal, a timeout), as the recorder writes it.
 const ABNORMAL_STATUS: i64 = 255;
+// How a replayed row ended: its output was the recorded one, it was not, or the
+// row could not be run at all (no scratch directory, fixture files not written,
+// compiler not started), which says nothing about the compiler.
+const OUTCOME_MATCHED: u64 = 0;
+const OUTCOME_DIFFERED: u64 = 1;
+const OUTCOME_FAILED: u64 = 2;
 const NUL: u8 = 0;
 const LINE_FEED: u8 = 10;
 const SLASH: u8 = 47;
@@ -271,7 +277,8 @@ fn same_output(
     in ix: Index,
     c: Call,
     in dir: Str,
-    in repo: Str
+    in repo: Str,
+    report: bool
 ) -> bool eff [Ffi[StdFs]] {
     if output.truncated {
         return false;
@@ -290,7 +297,7 @@ fn same_output(
     let status_same = wrapping_u64(status) == decode_word(in text[a..b]);
     let out_same = got_out.as_slice().eq(in expected_out.as_slice());
     let err_same = got_err.as_slice().eq(in expected_err.as_slice());
-    if !(status_same && out_same && err_same) {
+    if report && !(status_same && out_same && err_same) {
         report_difference(
             status_same,
             out_same,
@@ -338,13 +345,14 @@ fn replay_in(
     in repo: Str,
     in text: Slice[u8],
     in ix: Index,
-    c: Call
-) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    c: Call,
+    report: bool
+) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let directory = path(in scratch);
     let (a, b) = arg(in text, in ix, c, ARG_FILES);
     let files = decode_bytes(in text[a..b]);
     if !put_files(in directory.as_str(), in files.as_slice()) {
-        return false;
+        return OUTCOME_FAILED;
     }
     let (v, w) = arg(in text, in ix, c, ARG_ARGV);
     let argv = decode_bytes(in text[v..w]);
@@ -360,12 +368,37 @@ fn replay_in(
         in start.as_slice()
     ) {
         Option::Some(spec) => spec,
-        Option::None => return false,
+        Option::None => return OUTCOME_FAILED,
     };
     match execute(sink spec, in stdin.as_slice()) {
         Option::Some(output) =>
-            same_output(output, in text, in ix, c, in directory.as_str(), in repo),
-        Option::None => false,
+            if same_output(output, in text, in ix, c, in directory.as_str(), in repo, report)
+        {
+            OUTCOME_MATCHED
+        } else {
+            OUTCOME_DIFFERED
+        },
+        Option::None => OUTCOME_FAILED,
+    }
+}
+
+// Replays one row of the golden on `compiler`, with the repository at `repo`;
+// `report` says on standard error how a row that differs did.
+fn replay_row_reporting(
+    in compiler: Str,
+    in repo: Str,
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    report: bool
+) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => {
+            let outcome = replay_in(in scratch, in compiler, in repo, in text, in ix, c, report);
+            close(sink scratch);
+            outcome
+        },
+        Result::Err(_) => OUTCOME_FAILED,
     }
 }
 
@@ -377,14 +410,7 @@ pub fn replay_row(
     in ix: Index,
     c: Call
 ) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    match open(in SCRATCH_PARENT) {
-        Result::Ok(scratch) => {
-            let matched = replay_in(in scratch, in compiler, in repo, in text, in ix, c);
-            close(sink scratch);
-            matched
-        },
-        Result::Err(_) => false,
-    }
+    replay_row_reporting(in compiler, in repo, in text, in ix, c, true) == OUTCOME_MATCHED
 }
 
 // Says on standard error which row (counted from 0) differed.
@@ -427,6 +453,54 @@ pub fn replay_all(
         }
     }
     all_match && call_count(in ix) >= least
+}
+
+// Replays the rows of a golden of expected declines (#7324): commands that
+// the compiler under test is known not to answer as the Rust compiler did.
+// Every row must still differ; one that now matches is named on standard
+// error, to be moved to the golden of rows that match. A row that could not
+// be run (the scratch directory, its files or the compiler) fails the replay
+// and is named as a row that differs. False if there are fewer than `least` rows.
+pub fn replay_declined(
+    in compiler: Str,
+    in repo: Str,
+    in text: Slice[u8],
+    least: u64
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let ix = index(in text);
+    let mut all_differ = true;
+    for i in 0..call_count(in ix) {
+        let outcome = replay_row_reporting(
+            in compiler,
+            in repo,
+            in text,
+            in ix,
+            call(in ix, i),
+            false
+        );
+        if outcome == OUTCOME_MATCHED {
+            report_matched(i);
+            all_differ = false;
+        } else if outcome == OUTCOME_FAILED {
+            report_row(i);
+            all_differ = false;
+        }
+    }
+    all_differ && call_count(in ix) >= least
+}
+
+// Says on standard error which declined row (counted from 0) now matches.
+fn report_matched(i: u64) eff [Ffi[StdFs]] {
+    let mut note = ChunkSeq::new[u8]();
+    note.extend(in "cli declined row ".as_bytes());
+    append_decimal(inout note, i);
+    note.extend(in " now matches the recording: move it to cli.calls\n".as_bytes());
+    handle Fail[IoError] in {
+        write_stderr(in note.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
 }
 
 // Replays the rows `from` to `to` (exclusive) of the golden: to find the first

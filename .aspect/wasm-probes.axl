@@ -1,0 +1,138 @@
+"""Build and run the Stage 2 wasm probes under the pinned Wasmtime CLI (#8345).
+
+These are the probes that crates/vesper-stage2-gate/tests ran in Rust with an embedded
+Wasmtime: each is a small package that stage A (today's `@vesper/stage2`, built by the
+committed seed) builds, and the component's `main` must answer what the probe says, or
+the build must be refused with the diagnostic it names. The probes and the format of
+their headers are in tests/wasm-probes and .aspect/lib/wasm-probe.axl.
+
+Stage A is built once and precompiled, so a probe costs milliseconds.
+"""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+load("./lib/stage2_seed.axl", "SEED", "fetch_seed_if_pointer")
+load("./lib/wasm-probe.axl", "DEPS", "DIRECTORY_MARKER", "PROBE_ROOT", "judge", "manifest", "outcome", "parse_probe", "probe_paths")
+
+_USAGE = "usage: aspect acceptance test-wasm-probes -- [--stage2 STAGE2_WASM] [--only TEXT]"
+_STAGE2_PACKAGE = "packages/vesper-stage2"
+_PRECOMPILED = "stage2_a.cwasm"
+_BUILT = "stage2_a.wasm"
+# The heap of the compiler a stage builds, as `//:stage2_compiler` and the gate give it.
+_HEAP_PAGES = "262144"
+_HEAP_PAGES_ENV = "VESPER_STAGE2_HEAP_PAGES"
+_SYMS_ENV = "VESPER_STAGE2_SYMS"
+# The instructions a probe's `main` may run before it traps: the gate's limit.
+_FUEL = "200000000"
+_ENTRY = "main()"
+_WRAP = "wrap"
+_COMPONENT = "out.wasm"
+_ERROR_SUFFIX = ".err.txt"
+_GUEST_OUT = "/out"
+_GUEST_REPO = "/repo"
+_ONLY = "--only"
+_STAGE2 = "--stage2"
+
+def _wasmtime(ctx: TaskContext, root: str) -> str:
+    return capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+
+def _stage_a(ctx: TaskContext, wasmtime: str, root: str, work: str, given: str) -> str:
+    """The precompiled stage A: the given one, or today's Stage 2 built by the seed."""
+    built = given
+    if not built:
+        fetch_seed_if_pointer(ctx, root)
+        built = work + "/" + _BUILT
+        ctx.std.io.stdout.write("== Building stage A with the committed seed\n")
+        check(ctx, wasmtime, [
+            "run",
+            "--dir", root + "::.",
+            "--dir", root + "::" + _GUEST_REPO,
+            "--dir", work + "::" + _GUEST_OUT,
+            "--env", _SYMS_ENV + "=1",
+            "--env", _HEAP_PAGES_ENV + "=" + _HEAP_PAGES,
+            "--argv0", "stage2",
+            root + "/" + SEED,
+            _STAGE2_PACKAGE,
+            _GUEST_OUT + "/" + _BUILT,
+            "main",
+        ], root)
+    precompiled = work + "/" + _PRECOMPILED
+    check(ctx, wasmtime, ["compile", built, "-o", precompiled], root)
+    return precompiled
+
+def _prepare(ctx: TaskContext, root: str, case: str, name: str, path: str) -> dict:
+    """Lay the probe out in `case` (root package `wrap`) and read what it says."""
+    ctx.std.fs.create_dir_all(case)
+    if ctx.std.fs.exists(root + "/" + path + "/" + DIRECTORY_MARKER):
+        check(ctx, "cp", ["-R", root + "/" + path + "/.", case], root)
+        return parse_probe(ctx.std.fs.read_to_string(root + "/" + path + "/" + DIRECTORY_MARKER), comments = False)
+    text = ctx.std.fs.read_to_string(root + "/" + path)
+    probe = parse_probe(text)
+    ctx.std.fs.create_dir_all(case + "/" + _WRAP + "/src")
+    ctx.std.fs.write(case + "/" + _WRAP + "/Loom.toml", manifest(name.replace("/", "-"), probe[DEPS]))
+    ctx.std.fs.write(case + "/" + _WRAP + "/src/lib.ves", text)
+    return probe
+
+def _run(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: str) -> str:
+    component = case + "/" + _COMPONENT
+    built = command(ctx, wasmtime, [
+        "run",
+        "--allow-precompiled",
+        "--dir", root + "::.",
+        "--dir", root + "::" + _GUEST_REPO,
+        "--dir", case + "::" + _GUEST_OUT,
+        "--env", _SYMS_ENV + "=1",
+        "--argv0", "stage2",
+        precompiled,
+        _GUEST_OUT + "/" + _WRAP,
+        _GUEST_OUT + "/" + _COMPONENT,
+        "main",
+    ], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    refusal = ctx.std.fs.try_read_to_string(component + _ERROR_SUFFIX) or ""
+    if not built.status.success and not refusal.strip():
+        refusal = "Stage 2 failed: " + built.stderr.strip()
+    if not refusal.strip() and not ctx.std.fs.exists(component):
+        refusal = "Stage 2 wrote no component"
+    if refusal.strip():
+        return outcome(refusal, False, "")
+    ran = command(ctx, wasmtime, ["run", "-W", "fuel=" + _FUEL, "--invoke", _ENTRY, component], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    return outcome("", ran.status.success, ran.stdout)
+
+def _test_wasm_probes(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    given, only = "", ""
+    arguments = ctx.args.tool_args
+    if len(arguments) % 2:
+        ctx.std.process.exit(2, _USAGE)
+    for index in range(0, len(arguments), 2):
+        if arguments[index] == _STAGE2:
+            given = root_path(cwd, arguments[index + 1])
+        elif arguments[index] == _ONLY:
+            only = arguments[index + 1]
+        else:
+            ctx.std.process.exit(2, _USAGE)
+    wasmtime = _wasmtime(ctx, root)
+    tracked = [path for path in capture(ctx, "git", ["ls-files", "-z", "--", PROBE_ROOT], root).split("\x00") if path]
+    probes = [probe for probe in probe_paths(tracked) if only in probe[0]]
+    if not probes:
+        ctx.std.process.exit(1, "no probes under " + PROBE_ROOT + (" match " + only if only else ""))
+    work = scratch_dir(ctx, "vesper-wasm-probes-")
+    precompiled = _stage_a(ctx, wasmtime, root, work, given)
+    failures = []
+    for name, path in probes:
+        case = work + "/case-" + name.replace("/", "-")
+        probe = _prepare(ctx, root, case, name, path)
+        message = judge(probe, _run(ctx, wasmtime, root, precompiled, case))
+        if message:
+            failures.append("%s: %s" % (name, message))
+            ctx.std.io.stdout.write("FAIL %s: %s\n" % (name, message))
+    ctx.std.io.stdout.write("%d of %d wasm probes behaved as recorded\n" % (len(probes) - len(failures), len(probes)))
+    return 1 if failures else 0
+
+test_wasm_probes = task(
+    kind = "test-wasm-probes",
+    group = ["acceptance"],
+    summary = "Build the Stage 2 wasm probes with stage A and run them under the pinned Wasmtime",
+    implementation = _test_wasm_probes,
+    args = {"tool_args": args.trailing_var_args(description = "Optional --stage2 STAGE2_WASM and --only TEXT.")},
+)
