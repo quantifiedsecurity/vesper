@@ -155,6 +155,14 @@ pub fn nic_note(inout n.{trace, tracing}: Nic, kind: u64, chunk: u32) {
     }
 }
 
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+fn word_at(in words: Slice[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
 fn nic_tx_pop_front(inout n.{nic_tx, nic_tx_head}: Nic) {
     n.nic_tx_head = n.nic_tx_head +% 1;
     let len = n.nic_tx.len();
@@ -164,7 +172,10 @@ fn nic_tx_pop_front(inout n.{nic_tx, nic_tx_head}: Nic) {
     } else if n.nic_tx_head +% n.nic_tx_head >= len {
         // Drop the consumed half so a queue that never empties stays
         // bounded (amortized O(1), like `VecDeque::pop_front`).
-        n.nic_tx.try_copy_within(n.nic_tx_head, len, 0);
+        for i in n.nic_tx_head..len {
+            let moved = word_at(in n.nic_tx.as_slice(), i);
+            let _ = n.nic_tx.try_set(i -% n.nic_tx_head, moved);
+        }
         n.nic_tx.truncate(len -% n.nic_tx_head);
         n.nic_tx_head = 0;
     }
@@ -485,7 +496,10 @@ fn compact_ingress(inout n.{ingress, ingress_head, ingress_len, ingress_start}: 
     }
     let base = at(in n.ingress_start.as_slice(), head);
     let bytes = n.ingress.len();
-    n.ingress.try_copy_within(base, bytes, 0);
+    for i in base..bytes {
+        let moved = byte_at(in n.ingress.as_slice(), i);
+        let _ = n.ingress.try_set(i -% base, moved);
+    }
     n.ingress.truncate(bytes -% base);
     for i in head..count {
         let j = i -% head;
@@ -502,7 +516,10 @@ fn compact_faults(inout n.{faults, faults_head}: Nic) {
         return;
     }
     let len = n.faults.len();
-    n.faults.try_copy_within(n.faults_head, len, 0);
+    for i in n.faults_head..len {
+        let moved = word_at(in n.faults.as_slice(), i);
+        let _ = n.faults.try_set(i -% n.faults_head, moved);
+    }
     n.faults.truncate(len -% n.faults_head);
     n.faults_head = 0;
 }
@@ -526,7 +543,11 @@ fn loop_back(inout n: Nic, inout mem: Slice[u8], src: u64, len: u64) {
     };
     let dst = base +% widen_u64(n.config.headroom);
     // Different chunks: one is on the tx side, the other on the rx side.
-    mem.try_copy_within(src, src +% len, dst);
+    let mut moved: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](len);
+    for i in 0..len {
+        moved.push(mem.try_get(src +% i).unwrap_or(0));
+    }
+    mem.try_copy_from(dst, in moved.as_slice());
     let headroom = n.config.headroom;
     n.publish_rx(base, headroom, wrapping_u32(len));
     n.stats.rx_delivered = n.stats.rx_delivered +% 1;

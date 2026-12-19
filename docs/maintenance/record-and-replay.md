@@ -111,8 +111,11 @@ test file only while some of its tests are not
 in a golden. A file is deleted when every test of it passes on the
 recording compiler and every invocation it makes (the compiler, a C compiler
 or archiver, a program the build produced) is a row under `tests/cli/`, with
-the files the runs wrote. The packages `tests/cli/extra-1`, `extra-2` and
-`exec-1` hold the rows that the other packages lack. A row is:
+the files the runs wrote. The packages `tests/cli/extra-1`, `extra-2`, `extra-3` and
+`exec-1` hold the rows that the other packages lack. A test whose rows change
+from run to run (a measured `vesper bench`), depend on the host (a PMU, a C
+compiler, a missing tool) or need what a row cannot hold (a sparse file, a
+symlink, a full stdout, the content of a built executable) stays Rust. A row is:
 
 ```
 vesper <argv> <files> <stdin> <cwd> -> ok n<status> s<stdout> s<stderr>

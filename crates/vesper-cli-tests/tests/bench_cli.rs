@@ -295,65 +295,6 @@ fn measurement_only_and_requested_insufficient_gate_have_different_exit_contract
 }
 
 #[test]
-fn unsupported_source_and_invalid_arguments_never_enter_measurement() {
-    let fixture = Fixture::new();
-    for (name, source) in [
-        ("recursive", "fn main()->u64{main()}"),
-        ("aggregate", "fn main(){let x=0;let x=(x,x);let x=(x,x);}"),
-        ("invalid", "fn main()->u64{missing}"),
-    ] {
-        let file = fixture.source(&format!("{name}.ves"), source);
-        let output = run(&[path(&file), "--json"]);
-        assert!(!output.status.success(), "{name}");
-        let data = report(&output);
-        assert_eq!(data["status"], "error");
-        assert!(data.get("pairs").is_none());
-        assert_eq!(fs::read(file).unwrap(), source.as_bytes());
-    }
-    for args in [
-        vec!["--json"],
-        vec!["missing.ves", "--samples", "0", "--json"],
-        vec!["missing.ves", "--iterations", "65537", "--json"],
-        vec![
-            "missing.ves",
-            "--samples",
-            "64",
-            "--warmup",
-            "64",
-            "--iterations",
-            "65536",
-            "--json",
-        ],
-        vec!["missing.ves", "--max-regression-bp", "-10000", "--json"],
-        vec!["missing.ves", "--unknown", "--json"],
-    ] {
-        let output = run(&args);
-        assert!(!output.status.success());
-        assert_eq!(report(&output)["status"], "error");
-    }
-    assert!(run(&["--help"]).status.success());
-}
-
-#[test]
-fn metric_flags_validate_and_help_names_real_provider_scope() {
-    let help = run(&["--help"]);
-    assert!(help.status.success());
-    let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("--pmu"));
-    assert!(text.contains("--metric time|cycles|instructions"));
-    assert!(text.contains("no clock fallback"));
-    for args in [
-        vec!["missing.ves", "--metric", "bytes", "--json"],
-        vec!["missing.ves", "--metric", "--json"],
-        vec!["missing.ves", "--pmu=true", "--json"],
-    ] {
-        let output = run(&args);
-        assert!(!output.status.success());
-        assert_eq!(report(&output)["status"], "error");
-    }
-}
-
-#[test]
 fn requested_hardware_metrics_are_real_or_structured_unavailable_without_fallback() {
     let fixture = Fixture::new();
     let source_text = "fn main()->u64{42}";

@@ -216,7 +216,7 @@ impl Network {
         };
         use port::SendOutcome as S;
         match port::net_state_send(&mut self.state, from, to, bytes, now_ns, destination_up) {
-            S::TooLarge(bytes) => Err(NetError::MessageTooLarge {
+            S::PayloadTooLarge(bytes) => Err(NetError::MessageTooLarge {
                 bytes,
                 limit: self.limits.max_message_bytes,
             }),
@@ -231,7 +231,7 @@ impl Network {
                 message(id, at),
                 DROP_REASONS[usize::from(reason)].clone(),
             )),
-            S::InFlight(id, at) => {
+            S::QueuedInFlight(id, at) => {
                 let m = message(id, at);
                 self.messages.insert(id, m.clone());
                 Ok(Sent::InFlight(m))
@@ -244,8 +244,8 @@ impl Network {
         use port::ArriveOutcome as A;
         Some(
             match port::net_state_arrive(&mut self.state, id, destination_up) {
-                A::Unknown => return None,
-                A::Delivered(request) => Arrival::Delivered(self.take(id), request),
+                A::UnknownMessage => return None,
+                A::Handed(request) => Arrival::Delivered(self.take(id), request),
                 A::Queued => Arrival::Queued(self.messages[&id].clone()),
                 A::Dropped(reason) => {
                     Arrival::Dropped(self.take(id), DROP_REASONS[usize::from(reason)].clone())

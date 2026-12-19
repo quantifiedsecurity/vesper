@@ -14,8 +14,11 @@ use @vesper/check-pact::sha256::sha256_hex;
 use @vesper/json-doc::json::{
     ARRAY,
     Doc,
+    NONE,
+    NULL,
     OBJECT,
     STRING,
+    entries,
     entry_key,
     entry_value,
     field,
@@ -32,10 +35,14 @@ use @vesper/json-doc::json::{
 };
 use @vesper/tool-kit::{push_decimal, read_limited, same};
 use self::jsonval::put_display;
+use self::mstate::{put_durable_json, put_durable_report};
 use self::session::{
     Sess,
     sess_has_output,
     sess_journal,
+    sess_lost_json,
+    sess_lost_lines,
+    sess_model_trace,
     sess_names,
     sess_now,
     sess_outputs,
@@ -45,8 +52,25 @@ use self::validate::{
     ACT_CANCEL_REQUESTED,
     ACT_CLOCK,
     ACT_EXTERNAL,
+    ACT_NET_RECV,
+    ACT_NET_SEND,
     ACT_SCRIPT,
     ACT_SLEEP,
+    ACT_WAL_APPEND,
+    ACT_WAL_FLUSH,
+    ACT_WAL_READ,
+    ACT_WAL_RECOVER,
+    ACT_XDP_FIRST,
+    ACT_XDP_HARVEST,
+    ACT_XDP_LAST,
+    ACT_XDP_ON_ACK,
+    ACT_XDP_PARK,
+    ACT_XDP_RECYCLE,
+    ACT_XDP_SPLIT_SHORT_HEADER,
+    ACT_XDP_SUBMIT,
+    ACT_XDP_TURN_AROUND,
+    ACT_XDP_VIEW,
+    ACT_XDP_WAIT_RX,
     ACT_YIELD,
     BIND_ACTION,
     BIND_EFFECT_FROM,
@@ -64,12 +88,20 @@ use self::validate::{
     MEMBER_ARGUMENTS,
     MEMBER_BINDINGS,
     MEMBER_CANCEL,
+    MEMBER_ENDPOINTS,
     MEMBER_ENTRY,
+    MEMBER_LOGS,
+    MEMBER_MODEL,
+    MEMBER_NETWORKS,
     MEMBER_OPERATION,
     MEMBER_PARAMS,
+    MEMBER_PROCESS,
+    MEMBER_PROCESSES,
+    MEMBER_RESTART,
     MEMBER_RESULT,
     MEMBER_SCRIPT,
     MEMBER_TASKS,
+    MEMBER_WARP,
     POS_BINDING_ACTION,
     POS_BINDING_EFFECT,
     POS_BINDING_OPERATION,
@@ -79,12 +111,24 @@ use self::validate::{
     POS_ENTRY_OPERATION,
     POS_ENTRY_RESPONSE,
     POS_ENTRY_WRITES,
+    POS_LOG_NAME,
+    POS_LOG_PROCESS,
+    POS_MODEL_LOGS,
+    POS_MODEL_NETWORKS,
+    POS_MODEL_PROCESSES,
+    POS_MODEL_WARP,
+    POS_NETWORK_NAME,
+    POS_PROCESS_ENDPOINTS,
+    POS_PROCESS_NAME,
+    POS_PROCESS_RESTART,
     POS_SCENARIO_BINDINGS,
+    POS_SCENARIO_MODEL,
     POS_SCENARIO_TASKS,
     POS_TASK_ARGUMENTS,
     POS_TASK_CANCEL,
     POS_TASK_ENTRY,
     POS_TASK_NAME,
+    POS_TASK_PROCESS,
     POS_TASK_SCRIPT,
     POS_WRITE_ARGUMENT,
     POS_WRITE_VALUE,
@@ -93,12 +137,14 @@ use self::validate::{
     text_of,
 };
 use self::world::{put_param_name, put_type_name, range_extend};
+use self::wstate::warp_report;
 
 pub const RECORDING_FORMAT: Str = "vesper-sim-recording";
 pub const RECORDING_VERSION: u64 = 2;
 // `SEMANTICS` and `MODEL_SEMANTICS` of the Rust session.
 const SEMANTICS: Str = "vesper-reference-cek+simpulse-journal-v1+sim-session-v2";
 const MODEL_SEMANTICS: Str = "vesper-sim-models-v1(process-epochs-v1,wal-frame-v1,net-v1)";
+const WARP_MODEL_SEMANTICS: Str = "vesper-sim-models-v3(process-epochs-v1,wal-frame-v1,net-v1,umem-softnic-v1,datagram-v1,ack-path-v1)";
 // The journal's version (`JOURNAL_VERSION`).
 const JOURNAL_VERSION: u64 = 1;
 // The environment variable that names the executable where the host has none.
@@ -415,6 +461,14 @@ fn scenario_json(in s: Doc, inout text: ChunkSeq[u8]) -> bool {
     put_member(inout text, in "limits");
     put_limits(inout text, in s);
     text.push(COMMA);
+    let model = sfield(in s, top, in MEMBER_MODEL, POS_SCENARIO_MODEL);
+    if kind(in s, model) == OBJECT || kind(in s, model) == ARRAY {
+        put_member(inout text, in "model");
+        if !put_model(inout text, in s, model) {
+            return false;
+        }
+        text.push(COMMA);
+    }
     put_member(inout text, in "runtime");
     put_runtime(inout text, in s);
     text.push(COMMA);
@@ -440,6 +494,612 @@ fn scenario_json(in s: Doc, inout text: ChunkSeq[u8]) -> bool {
     true
 }
 
+// The positions of a model's struct members for the sequence form: `ModelSpec`,
+// `ModelLimits`, `LogSpec`, `WalLimits`, `NetworkSpec`, `LinkSpec`, `TimedFault`,
+// the `Fault` payloads, `CrashChoice` and `FailureSpec` in declaration order.
+const POS_MODEL_LIMITS: u64 = 0;
+const POS_MODEL_FAULTS: u64 = 4;
+const POS_MODEL_FAILURES: u64 = 5;
+const POS_LIMITS_EVENTS: u64 = 0;
+const POS_LIMITS_EPOCHS: u64 = 1;
+const POS_LIMITS_INSTANCES: u64 = 2;
+const POS_LOG_FLUSH_DELAY: u64 = 2;
+const POS_LOG_LIMITS: u64 = 3;
+const POS_WAL_RECORDS: u64 = 0;
+const POS_WAL_BYTES: u64 = 1;
+const POS_WAL_RECORD_BYTES: u64 = 2;
+const POS_NET_DELAY: u64 = 1;
+const POS_NET_LINKS: u64 = 2;
+const POS_NET_IN_FLIGHT: u64 = 3;
+const POS_NET_INBOX: u64 = 4;
+const POS_NET_MESSAGE_BYTES: u64 = 5;
+const POS_NET_TIMEOUT_CODE: u64 = 6;
+const POS_NET_UNREACHABLE_CODE: u64 = 7;
+const POS_LINK_FROM: u64 = 0;
+const POS_LINK_TO: u64 = 1;
+const POS_LINK_DELAY: u64 = 2;
+const POS_FAULT_AT: u64 = 0;
+const POS_FAULT_BODY: u64 = 1;
+const POS_FAULT_PROCESS: u64 = 0;
+const POS_CRASH_IN_FLIGHT: u64 = 1;
+const POS_FAULT_NETWORK: u64 = 0;
+const POS_FAULT_A: u64 = 1;
+const POS_FAULT_B: u64 = 2;
+const POS_CHOICE_RECORDS: u64 = 0;
+const POS_CHOICE_TORN: u64 = 1;
+const POS_FAILURE_TARGET: u64 = 0;
+const POS_FAILURE_OPERATION: u64 = 1;
+const POS_FAILURE_OCCURRENCE: u64 = 2;
+const POS_FAILURE_CODE: u64 = 3;
+const NAME_CRASH: Str = "crash";
+const NAME_RESTART_FAULT: Str = "restart";
+const MAP_NUMBERS: u64 = 0;
+// The members of the Warp section, `name@position` for a number and
+// `name$position` for a string, in key order.
+const FIELD_NUMBER: u8 = 64;
+const FIELD_STRING: u8 = 36;
+const DIGIT_ZERO: u8 = 48;
+const REBIND_FIELDS: Str = "addr@1 flow$0 port@2";
+const FLOW_FIELDS: Str = "burst_interval_ns@8 burst_packets@7 bursts@6 cid@2 first_pn@10 malformed_ppm@11 name$0 nic$1 payload_bytes@9 src_addr@3 src_port@4 start_ns@5 unknown_cid_ppm@12";
+const WARP_LIMIT_FIELDS: Str = "max_in_flight@0 max_leases@1";
+const BOTTLENECK_FIELDS: Str = "buffer_packets@0 rate_bytes_per_sec@1";
+const GILBERT_FIELDS: Str = "bad_to_good_ppm@1 good_to_bad_ppm@0 loss_bad_ppm@3 loss_good_ppm@2";
+const REORDER_FIELDS: Str = "extra_delay_ns@1 ppm@0";
+const ACK_PATH_FIELDS: Str = "ack_every@1 link$0 max_ack_delay_ns@2 max_ranges@3";
+const POS_WARP_LIMITS: u64 = 0;
+const POS_WARP_NICS: u64 = 1;
+const POS_WARP_LINKS: u64 = 2;
+const POS_WARP_FLOWS: u64 = 3;
+const POS_WARP_EVENTS: u64 = 4;
+const POS_EVENT_AT: u64 = 0;
+const POS_EVENT_BODY: u64 = 1;
+const POS_LINK_NAME: u64 = 0;
+const POS_LINK_BASE_DELAY: u64 = 1;
+const POS_LINK_GILBERT: u64 = 2;
+const POS_LINK_LOSS: u64 = 3;
+const POS_LINK_DUPLICATE: u64 = 4;
+const POS_LINK_REORDER: u64 = 5;
+const POS_LINK_BOTTLENECK: u64 = 6;
+const POS_NIC_NAME: u64 = 0;
+const POS_NIC_PROCESS: u64 = 1;
+const POS_NIC_FRAMES: u64 = 2;
+const POS_NIC_FRAME_BYTES: u64 = 3;
+const POS_NIC_HEADROOM: u64 = 4;
+const POS_NIC_RX_RING: u64 = 5;
+const POS_NIC_INGRESS: u64 = 6;
+const POS_NIC_EGRESS: u64 = 7;
+const POS_NIC_ACK_RETURN: u64 = 8;
+const POS_NIC_PTO: u64 = 9;
+const POS_NIC_ACK_PATH: u64 = 10;
+const MAP_CHOICES: u64 = 1;
+
+// A model section as `ModelSpec` serializes, its members in key order.
+fn put_model(inout text: ChunkSeq[u8], in s: Doc, model: u64) -> bool {
+    text.push(OPEN_BRACE);
+    put_member(inout text, in "failures");
+    let failures = sfield(in s, model, in "failures", POS_MODEL_FAILURES);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, failures) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, failures, i);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "code");
+        put_number_of(inout text, in s, sfield(in s, node, in "code", POS_FAILURE_CODE));
+        text.push(COMMA);
+        put_member(inout text, in "occurrence");
+        put_number_of(
+            inout text,
+            in s,
+            sfield(in s, node, in "occurrence", POS_FAILURE_OCCURRENCE),
+        );
+        text.push(COMMA);
+        put_member(inout text, in "operation");
+        put_str(inout text, in s, sfield(in s, node, in "operation", POS_FAILURE_OPERATION));
+        text.push(COMMA);
+        put_member(inout text, in "target");
+        put_str(inout text, in s, sfield(in s, node, in "target", POS_FAILURE_TARGET));
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "faults");
+    let faults = sfield(in s, model, in "faults", POS_MODEL_FAULTS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, faults) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, faults, i);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "at_ns");
+        put_number_of(inout text, in s, sfield(in s, node, in "at_ns", POS_FAULT_AT));
+        text.push(COMMA);
+        put_member(inout text, in "fault");
+        put_fault(inout text, in s, sfield(in s, node, in "fault", POS_FAULT_BODY));
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "limits");
+    let limits = sfield(in s, model, in "limits", POS_MODEL_LIMITS);
+    text.push(OPEN_BRACE);
+    put_member(inout text, in "max_epochs");
+    put_number_of(inout text, in s, sfield(in s, limits, in "max_epochs", POS_LIMITS_EPOCHS));
+    text.push(COMMA);
+    put_member(inout text, in "max_events");
+    put_number_of(inout text, in s, sfield(in s, limits, in "max_events", POS_LIMITS_EVENTS));
+    text.push(COMMA);
+    put_member(inout text, in "max_instances");
+    put_number_of(inout text, in s, sfield(in s, limits, in "max_instances", POS_LIMITS_INSTANCES));
+    text.push(CLOSE_BRACE);
+    text.push(COMMA);
+    put_member(inout text, in "logs");
+    let logs = sfield(in s, model, in MEMBER_LOGS, POS_MODEL_LOGS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, logs) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, logs, i);
+        let wal = sfield(in s, node, in "limits", POS_LOG_LIMITS);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "flush_delay_ns");
+        put_number_of(
+            inout text,
+            in s,
+            sfield(in s, node, in "flush_delay_ns", POS_LOG_FLUSH_DELAY),
+        );
+        text.push(COMMA);
+        put_member(inout text, in "limits");
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "max_bytes");
+        put_number_of(inout text, in s, sfield(in s, wal, in "max_bytes", POS_WAL_BYTES));
+        text.push(COMMA);
+        put_member(inout text, in "max_record_bytes");
+        put_number_of(
+            inout text,
+            in s,
+            sfield(in s, wal, in "max_record_bytes", POS_WAL_RECORD_BYTES),
+        );
+        text.push(COMMA);
+        put_member(inout text, in "max_records");
+        put_number_of(inout text, in s, sfield(in s, wal, in "max_records", POS_WAL_RECORDS));
+        text.push(CLOSE_BRACE);
+        text.push(COMMA);
+        put_member(inout text, in "name");
+        put_str(inout text, in s, sfield(in s, node, in "name", POS_LOG_NAME));
+        text.push(COMMA);
+        put_member(inout text, in "process");
+        put_str(inout text, in s, sfield(in s, node, in MEMBER_PROCESS, POS_LOG_PROCESS));
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "networks");
+    let networks = sfield(in s, model, in MEMBER_NETWORKS, POS_MODEL_NETWORKS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, networks) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, networks, i);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "delay_ns");
+        put_number_of(inout text, in s, sfield(in s, node, in "delay_ns", POS_NET_DELAY));
+        text.push(COMMA);
+        put_member(inout text, in "links");
+        let links = sfield(in s, node, in "links", POS_NET_LINKS);
+        text.push(OPEN_BRACKET);
+        for l in 0..items(in s, links) {
+            if l > 0 {
+                text.push(COMMA);
+            }
+            let link = item(in s, links, l);
+            text.push(OPEN_BRACE);
+            put_member(inout text, in "delay_ns");
+            put_number_of(inout text, in s, sfield(in s, link, in "delay_ns", POS_LINK_DELAY));
+            text.push(COMMA);
+            put_member(inout text, in "from");
+            put_number_of(inout text, in s, sfield(in s, link, in "from", POS_LINK_FROM));
+            text.push(COMMA);
+            put_member(inout text, in "to");
+            put_number_of(inout text, in s, sfield(in s, link, in "to", POS_LINK_TO));
+            text.push(CLOSE_BRACE);
+        }
+        text.push(CLOSE_BRACKET);
+        text.push(COMMA);
+        put_member(inout text, in "max_in_flight");
+        put_number_of(inout text, in s, sfield(in s, node, in "max_in_flight", POS_NET_IN_FLIGHT));
+        text.push(COMMA);
+        put_member(inout text, in "max_inbox");
+        put_number_of(inout text, in s, sfield(in s, node, in "max_inbox", POS_NET_INBOX));
+        text.push(COMMA);
+        put_member(inout text, in "max_message_bytes");
+        put_number_of(
+            inout text,
+            in s,
+            sfield(in s, node, in "max_message_bytes", POS_NET_MESSAGE_BYTES),
+        );
+        text.push(COMMA);
+        put_member(inout text, in "name");
+        put_str(inout text, in s, sfield(in s, node, in "name", POS_NETWORK_NAME));
+        text.push(COMMA);
+        put_member(inout text, in "timeout_code");
+        put_number_of(
+            inout text,
+            in s,
+            sfield(in s, node, in "timeout_code", POS_NET_TIMEOUT_CODE),
+        );
+        text.push(COMMA);
+        put_member(inout text, in "unreachable_code");
+        put_number_of(
+            inout text,
+            in s,
+            sfield(in s, node, in "unreachable_code", POS_NET_UNREACHABLE_CODE),
+        );
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "processes");
+    let processes = sfield(in s, model, in MEMBER_PROCESSES, POS_MODEL_PROCESSES);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, processes) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, processes, i);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "endpoints");
+        put_map(
+            inout text,
+            in s,
+            sfield(in s, node, in MEMBER_ENDPOINTS, POS_PROCESS_ENDPOINTS),
+            MAP_NUMBERS,
+        );
+        text.push(COMMA);
+        put_member(inout text, in "name");
+        put_str(inout text, in s, sfield(in s, node, in "name", POS_PROCESS_NAME));
+        text.push(COMMA);
+        put_member(inout text, in "restart");
+        let restart = sfield(in s, node, in MEMBER_RESTART, POS_PROCESS_RESTART);
+        text.push(OPEN_BRACKET);
+        for r in 0..items(in s, restart) {
+            if r > 0 {
+                text.push(COMMA);
+            }
+            if !put_task(inout text, in s, item(in s, restart, r)) {
+                return false;
+            }
+        }
+        text.push(CLOSE_BRACKET);
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    let warp = sfield(in s, model, in MEMBER_WARP, POS_MODEL_WARP);
+    if warp != NONE && kind(in s, warp) != NULL {
+        text.push(COMMA);
+        put_member(inout text, in MEMBER_WARP);
+        put_warp(inout text, in s, warp);
+    }
+    text.push(CLOSE_BRACE);
+    true
+}
+
+// The members of an object, `name@position` for a number and
+// `name$position` for a string, in the order they are listed (key order).
+fn put_fields(inout text: ChunkSeq[u8], in s: Doc, node: u64, in spec: Str) {
+    let words = spec.as_bytes();
+    text.push(OPEN_BRACE);
+    let mut from: u64 = 0;
+    let mut first = true;
+    for at in 0..(words.len() +% 1) {
+        if at == words.len() || words.try_get(at).unwrap_or(0) == SPACE {
+            let mut mark = from;
+            for k in from..at {
+                let c = words.try_get(k).unwrap_or(0);
+                if c == FIELD_NUMBER || c == FIELD_STRING {
+                    mark = k;
+                }
+            }
+            let mut position: u64 = 0;
+            for k in (mark +% 1)..at {
+                position = (position *% 10)
+                    +% widen_u64(words.try_get(k).unwrap_or(0) -% DIGIT_ZERO);
+            }
+            if !first {
+                text.push(COMMA);
+            }
+            first = false;
+            put_string(inout text, in words[from..mark]);
+            text.push(COLON);
+            let member = member_named(in s, node, in words[from..mark], position);
+            if words.try_get(mark).unwrap_or(0) == FIELD_NUMBER {
+                put_number_of(inout text, in s, member);
+            } else {
+                put_str(inout text, in s, member);
+            }
+            from = at +% 1;
+        }
+    }
+    text.push(CLOSE_BRACE);
+}
+
+// The member `name` of an object in either form serde reads.
+fn member_named(in s: Doc, node: u64, in name: Slice[u8], position: u64) -> u64 {
+    if kind(in s, node) == ARRAY {
+        if position >= items(in s, node) {
+            return NONE;
+        }
+        return item(in s, node, position);
+    }
+    for i in 0..entries(in s, node) {
+        if str_is(in s, entry_key(in s, node, i), in name) {
+            return entry_value(in s, node, i);
+        }
+    }
+    NONE
+}
+
+// The optional struct member at `position`: `null` is absent.
+fn present(in s: Doc, node: u64, in name: Str, position: u64) -> u64 {
+    let member = sfield(in s, node, in name, position);
+    if member == NONE || kind(in s, member) == NULL {
+        return NONE;
+    }
+    member
+}
+
+// The Warp section as `WarpSpec` serializes, members in key order.
+fn put_warp(inout text: ChunkSeq[u8], in s: Doc, warp: u64) {
+    text.push(OPEN_BRACE);
+    put_member(inout text, in "events");
+    let events = sfield(in s, warp, in "events", POS_WARP_EVENTS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, events) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, events, i);
+        let body = sfield(in s, node, in "event", POS_EVENT_BODY);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "at_ns");
+        put_number_of(inout text, in s, sfield(in s, node, in "at_ns", POS_EVENT_AT));
+        text.push(COMMA);
+        put_member(inout text, in "event");
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "nat_rebind");
+        put_fields(inout text, in s, field(in s, body, in "nat_rebind"), in REBIND_FIELDS);
+        text.push(CLOSE_BRACE);
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "flows");
+    let flows = sfield(in s, warp, in "flows", POS_WARP_FLOWS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, flows) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        put_fields(inout text, in s, item(in s, flows, i), in FLOW_FIELDS);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "limits");
+    put_fields(
+        inout text,
+        in s,
+        sfield(in s, warp, in "limits", POS_WARP_LIMITS),
+        in WARP_LIMIT_FIELDS,
+    );
+    text.push(COMMA);
+    put_member(inout text, in "links");
+    let links = sfield(in s, warp, in "links", POS_WARP_LINKS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, links) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, links, i);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "base_delay_ns");
+        put_number_of(
+            inout text,
+            in s,
+            sfield(in s, node, in "base_delay_ns", POS_LINK_BASE_DELAY),
+        );
+        text.push(COMMA);
+        put_member(inout text, in "bottleneck");
+        put_fields(
+            inout text,
+            in s,
+            sfield(in s, node, in "bottleneck", POS_LINK_BOTTLENECK),
+            in BOTTLENECK_FIELDS,
+        );
+        text.push(COMMA);
+        put_member(inout text, in "duplicate_ppm");
+        put_number_of(inout text, in s, sfield(in s, node, in "duplicate_ppm", POS_LINK_DUPLICATE));
+        text.push(COMMA);
+        let ge = present(in s, node, in "gilbert_elliott", POS_LINK_GILBERT);
+        if ge != NONE {
+            put_member(inout text, in "gilbert_elliott");
+            put_fields(inout text, in s, ge, in GILBERT_FIELDS);
+            text.push(COMMA);
+        }
+        put_member(inout text, in "loss_ppm");
+        put_number_of(inout text, in s, sfield(in s, node, in "loss_ppm", POS_LINK_LOSS));
+        text.push(COMMA);
+        put_member(inout text, in "name");
+        put_str(inout text, in s, sfield(in s, node, in "name", POS_LINK_NAME));
+        let reorder = present(in s, node, in "reorder", POS_LINK_REORDER);
+        if reorder != NONE {
+            text.push(COMMA);
+            put_member(inout text, in "reorder");
+            put_fields(inout text, in s, reorder, in REORDER_FIELDS);
+        }
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "nics");
+    let nics = sfield(in s, warp, in "nics", POS_WARP_NICS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, nics) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, nics, i);
+        text.push(OPEN_BRACE);
+        let ack = present(in s, node, in "ack_path", POS_NIC_ACK_PATH);
+        if ack != NONE {
+            put_member(inout text, in "ack_path");
+            put_fields(inout text, in s, ack, in ACK_PATH_FIELDS);
+            text.push(COMMA);
+        }
+        put_member(inout text, in "ack_return_ns");
+        put_number_of(inout text, in s, sfield(in s, node, in "ack_return_ns", POS_NIC_ACK_RETURN));
+        text.push(COMMA);
+        put_member(inout text, in "egress");
+        put_str(inout text, in s, sfield(in s, node, in "egress", POS_NIC_EGRESS));
+        text.push(COMMA);
+        put_member(inout text, in "frame_bytes");
+        put_number_of(inout text, in s, sfield(in s, node, in "frame_bytes", POS_NIC_FRAME_BYTES));
+        text.push(COMMA);
+        put_member(inout text, in "frames");
+        put_number_of(inout text, in s, sfield(in s, node, in "frames", POS_NIC_FRAMES));
+        text.push(COMMA);
+        put_member(inout text, in "headroom");
+        put_number_of(inout text, in s, sfield(in s, node, in "headroom", POS_NIC_HEADROOM));
+        text.push(COMMA);
+        put_member(inout text, in "ingress");
+        put_str(inout text, in s, sfield(in s, node, in "ingress", POS_NIC_INGRESS));
+        text.push(COMMA);
+        put_member(inout text, in "name");
+        put_str(inout text, in s, sfield(in s, node, in "name", POS_NIC_NAME));
+        text.push(COMMA);
+        put_member(inout text, in "process");
+        put_str(inout text, in s, sfield(in s, node, in "process", POS_NIC_PROCESS));
+        text.push(COMMA);
+        put_member(inout text, in "pto_ns");
+        put_number_of(inout text, in s, sfield(in s, node, in "pto_ns", POS_NIC_PTO));
+        text.push(COMMA);
+        put_member(inout text, in "rx_ring");
+        put_number_of(inout text, in s, sfield(in s, node, in "rx_ring", POS_NIC_RX_RING));
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(CLOSE_BRACE);
+}
+
+// A fault as `Fault` serializes: its snake_case variant name around the
+// payload's members in key order.
+fn put_fault(inout text: ChunkSeq[u8], in s: Doc, fault: u64) {
+    let tag = entry_key(in s, fault, 0);
+    let payload = entry_value(in s, fault, 0);
+    text.push(OPEN_BRACE);
+    put_str(inout text, in s, tag);
+    text.push(COLON);
+    text.push(OPEN_BRACE);
+    if str_is(in s, tag, in NAME_CRASH.as_bytes()) {
+        put_member(inout text, in "in_flight");
+        put_map(
+            inout text,
+            in s,
+            sfield(in s, payload, in "in_flight", POS_CRASH_IN_FLIGHT),
+            MAP_CHOICES,
+        );
+        text.push(COMMA);
+        put_member(inout text, in "process");
+        put_str(inout text, in s, sfield(in s, payload, in MEMBER_PROCESS, POS_FAULT_PROCESS));
+    } else if str_is(in s, tag, in NAME_RESTART_FAULT.as_bytes()) {
+        put_member(inout text, in "process");
+        put_str(inout text, in s, sfield(in s, payload, in MEMBER_PROCESS, POS_FAULT_PROCESS));
+    } else {
+        put_member(inout text, in "a");
+        put_number_of(inout text, in s, sfield(in s, payload, in "a", POS_FAULT_A));
+        text.push(COMMA);
+        put_member(inout text, in "b");
+        put_number_of(inout text, in s, sfield(in s, payload, in "b", POS_FAULT_B));
+        text.push(COMMA);
+        put_member(inout text, in "network");
+        put_str(inout text, in s, sfield(in s, payload, in "network", POS_FAULT_NETWORK));
+    }
+    text.push(CLOSE_BRACE);
+    text.push(CLOSE_BRACE);
+}
+
+// A `BTreeMap<String, _>`: the entries by key, the last of a repeated key
+// winning. `values` says whether a value is a number or a `CrashChoice`.
+fn put_map(inout text: ChunkSeq[u8], in s: Doc, map: u64, values: u64) {
+    let count = entries(in s, map);
+    let mut keys: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for i in 0..count {
+        keys.push(text_of(in s, entry_key(in s, map, i)));
+        done.push(false);
+    }
+    // An entry shadowed by a later one with the same key is dropped.
+    for i in 0..count {
+        for j in (i +% 1)..count {
+            if names_same(in keys.as_slice(), i, j) {
+                let _ = done.try_set(i, true);
+            }
+        }
+    }
+    text.push(OPEN_BRACE);
+    let mut emitted: u64 = 0;
+    loop {
+        let mut best = count;
+        for i in 0..count {
+            if !done.try_get(i).unwrap_or(true)
+                && (best == count || name_before(in keys.as_slice(), i, best))
+            {
+                best = i;
+            }
+        }
+        if best == count {
+            break;
+        }
+        let _ = done.try_set(best, true);
+        if emitted > 0 {
+            text.push(COMMA);
+        }
+        emitted = emitted +% 1;
+        put_str(inout text, in s, entry_key(in s, map, best));
+        text.push(COLON);
+        let value = entry_value(in s, map, best);
+        if values == MAP_NUMBERS {
+            put_number_of(inout text, in s, value);
+        } else {
+            text.push(OPEN_BRACE);
+            put_member(inout text, in "persisted_records");
+            put_number_of(
+                inout text,
+                in s,
+                sfield(in s, value, in "persisted_records", POS_CHOICE_RECORDS),
+            );
+            text.push(COMMA);
+            put_member(inout text, in "torn_bytes");
+            put_number_of(inout text, in s, sfield(in s, value, in "torn_bytes", POS_CHOICE_TORN));
+            text.push(CLOSE_BRACE);
+        }
+    }
+    text.push(CLOSE_BRACE);
+}
+
+fn names_same(in names: Slice[ChunkSeq[u8]], a: u64, b: u64) -> bool {
+    match names.try_get(a) {
+        Option::Some(left) => match names.try_get(b) {
+            Option::Some(right) => same(in left.as_slice(), in right.as_slice()),
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
 // A binding's action as `Action` serializes: a unit variant is its name, the
 // sleep is `{"sleep":{"duration_argument":N}}`.
 fn put_action(inout text: ChunkSeq[u8], in s: Doc, node: u64) {
@@ -461,9 +1121,57 @@ fn put_action(inout text: ChunkSeq[u8], in s: Doc, node: u64) {
         put_number_of(inout text, in s, at);
         text.push(CLOSE_BRACE);
         text.push(CLOSE_BRACE);
+    } else if is_model_name(in s, entry_key(in s, node, 0)) {
+        let tag = entry_key(in s, node, 0);
+        let is_xdp = is_xdp_name(in s, tag);
+        let target = if is_xdp {
+            sfield(in s, value, in "nic", POS_PAYLOAD)
+        } else if str_is(in s, tag, in NAME_NET_SEND.as_bytes())
+            || str_is(in s, tag, in NAME_NET_RECV.as_bytes())
+        {
+            sfield(in s, value, in "network", POS_PAYLOAD)
+        } else {
+            sfield(in s, value, in "log", POS_PAYLOAD)
+        };
+        text.push(OPEN_BRACE);
+        put_str(inout text, in s, tag);
+        text.push(COLON);
+        text.push(OPEN_BRACE);
+        if is_xdp {
+            put_member(inout text, in "nic");
+        } else if str_is(in s, tag, in NAME_NET_SEND.as_bytes())
+            || str_is(in s, tag, in NAME_NET_RECV.as_bytes())
+        {
+            put_member(inout text, in "network");
+        } else {
+            put_member(inout text, in "log");
+        }
+        put_str(inout text, in s, target);
+        text.push(CLOSE_BRACE);
+        text.push(CLOSE_BRACE);
     } else {
         put_str(inout text, in s, entry_key(in s, node, 0));
     }
+}
+
+// Whether the tag names one of the `XdpNic` actions.
+fn is_xdp_name(in s: Doc, tag: u64) -> bool {
+    for action in ACT_XDP_FIRST..(ACT_XDP_LAST +% 1) {
+        if str_is(in s, tag, in xdp_action_name(action).as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_model_name(in s: Doc, tag: u64) -> bool {
+    is_xdp_name(in s, tag)
+        || str_is(in s, tag, in NAME_WAL_RECOVER.as_bytes())
+        || str_is(in s, tag, in NAME_WAL_APPEND.as_bytes())
+        || str_is(in s, tag, in NAME_WAL_FLUSH.as_bytes())
+        || str_is(in s, tag, in NAME_WAL_READ.as_bytes())
+        || str_is(in s, tag, in NAME_NET_SEND.as_bytes())
+        || str_is(in s, tag, in NAME_NET_RECV.as_bytes())
 }
 
 fn put_limits(inout text: ChunkSeq[u8], in s: Doc) {
@@ -503,8 +1211,8 @@ fn put_runtime(inout text: ChunkSeq[u8], in s: Doc) {
     text.push(CLOSE_BRACE);
 }
 
-// A task as `TaskSpec` serializes (a version 1 task has no process), its
-// members in key order.
+// A task as `TaskSpec` serializes (a task outside a process has no `process`),
+// its members in key order.
 fn put_task(inout text: ChunkSeq[u8], in s: Doc, node: u64) -> bool {
     text.push(OPEN_BRACE);
     put_member(inout text, in "arguments");
@@ -537,6 +1245,12 @@ fn put_task(inout text: ChunkSeq[u8], in s: Doc, node: u64) -> bool {
     put_member(inout text, in "name");
     put_str(inout text, in s, sfield(in s, node, in "name", POS_TASK_NAME));
     text.push(COMMA);
+    let process = sfield(in s, node, in MEMBER_PROCESS, POS_TASK_PROCESS);
+    if kind(in s, process) == STRING {
+        put_member(inout text, in "process");
+        put_str(inout text, in s, process);
+        text.push(COMMA);
+    }
     put_member(inout text, in "script");
     let script = sfield(in s, node, in MEMBER_SCRIPT, POS_TASK_SCRIPT);
     text.push(OPEN_BRACKET);
@@ -714,6 +1428,35 @@ const NAME_YIELD: Str = "yield";
 const NAME_CANCEL_REQUESTED: Str = "cancel_requested";
 const NAME_SCRIPT: Str = "script";
 const NAME_EXTERNAL: Str = "external";
+const NAME_WAL_RECOVER: Str = "wal_recover";
+const NAME_WAL_APPEND: Str = "wal_append";
+const NAME_WAL_FLUSH: Str = "wal_flush";
+const NAME_WAL_READ: Str = "wal_read";
+const NAME_NET_SEND: Str = "net_send";
+const NAME_NET_RECV: Str = "net_recv";
+
+// The serde name of an `XdpNic` action.
+fn xdp_action_name(action: u64) -> Str {
+    if action == ACT_XDP_HARVEST {
+        "xdp_harvest"
+    } else if action == ACT_XDP_VIEW {
+        "xdp_view"
+    } else if action == ACT_XDP_RECYCLE {
+        "xdp_recycle"
+    } else if action == ACT_XDP_TURN_AROUND {
+        "xdp_turn_around"
+    } else if action == ACT_XDP_SUBMIT {
+        "xdp_submit"
+    } else if action == ACT_XDP_PARK {
+        "xdp_park"
+    } else if action == ACT_XDP_SPLIT_SHORT_HEADER {
+        "xdp_split_short_header"
+    } else if action == ACT_XDP_WAIT_RX {
+        "xdp_wait_rx"
+    } else {
+        "xdp_on_ack"
+    }
+}
 
 // The action of binding `index` as `Action` serializes.
 fn put_bound_action(
@@ -735,6 +1478,47 @@ fn put_bound_action(
         put_string(inout text, in NAME_SCRIPT.as_bytes());
     } else if action == ACT_EXTERNAL {
         put_string(inout text, in NAME_EXTERNAL.as_bytes());
+    } else if action >= ACT_XDP_FIRST && action <= ACT_XDP_LAST {
+        text.push(OPEN_BRACE);
+        put_string(inout text, in xdp_action_name(action).as_bytes());
+        text.push(COLON);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "nic");
+        match z.bound.targets.try_get(index) {
+            Option::Some(target) => put_string(inout text, in target.as_slice()),
+            Option::None => {},
+        }
+        text.push(CLOSE_BRACE);
+        text.push(CLOSE_BRACE);
+    } else if action >= ACT_WAL_RECOVER && action <= ACT_NET_RECV {
+        let name = if action == ACT_WAL_RECOVER {
+            NAME_WAL_RECOVER
+        } else if action == ACT_WAL_APPEND {
+            NAME_WAL_APPEND
+        } else if action == ACT_WAL_FLUSH {
+            NAME_WAL_FLUSH
+        } else if action == ACT_WAL_READ {
+            NAME_WAL_READ
+        } else if action == ACT_NET_SEND {
+            NAME_NET_SEND
+        } else {
+            NAME_NET_RECV
+        };
+        text.push(OPEN_BRACE);
+        put_string(inout text, in name.as_bytes());
+        text.push(COLON);
+        text.push(OPEN_BRACE);
+        if action >= ACT_NET_SEND {
+            put_member(inout text, in "network");
+        } else {
+            put_member(inout text, in "log");
+        }
+        match z.bound.targets.try_get(index) {
+            Option::Some(target) => put_string(inout text, in target.as_slice()),
+            Option::None => {},
+        }
+        text.push(CLOSE_BRACE);
+        text.push(CLOSE_BRACE);
     } else if action == ACT_SLEEP {
         // The duration argument is in the scenario's own binding.
         let bindings = sfield(in s, root(in s), in MEMBER_BINDINGS, POS_SCENARIO_BINDINGS);
@@ -785,7 +1569,11 @@ pub fn identity_json(
     put_string(inout text, in SEMANTICS.as_bytes());
     text.push(COMMA);
     put_member(inout text, in "model_semantics");
-    put_string(inout text, in MODEL_SEMANTICS.as_bytes());
+    if z.w.has_warp {
+        put_string(inout text, in WARP_MODEL_SEMANTICS.as_bytes());
+    } else {
+        put_string(inout text, in MODEL_SEMANTICS.as_bytes());
+    }
     text.push(COMMA);
     put_member(inout text, in "source_sha256");
     put_string(inout text, in sha256_hex(in source).as_slice());
@@ -831,7 +1619,7 @@ fn put_list(inout text: ChunkSeq[u8], in events: Slice[ChunkSeq[u8]]) {
 }
 
 // `Recording::to_json`: the recording of a completed version 1 session.
-pub fn recording_text(in z: Sess, in identity: Slice[u8], inout text: ChunkSeq[u8]) {
+pub fn recording_text(inout z: Sess, in identity: Slice[u8], inout text: ChunkSeq[u8]) {
     let mut compact: ChunkSeq[u8] = ChunkSeq::new[u8]();
     compact.push(OPEN_BRACE);
     put_member(inout compact, in "format");
@@ -868,13 +1656,15 @@ pub fn recording_text(in z: Sess, in identity: Slice[u8], inout text: ChunkSeq[u
     put_outputs(inout compact, in z);
     compact.push(COMMA);
     put_member(inout compact, in "model_trace");
-    put_text(inout compact, in "[]");
+    let model_trace = sess_model_trace(in z);
+    put_list(inout compact, in model_trace.as_slice());
     compact.push(COMMA);
     put_member(inout compact, in "durable");
-    put_text(inout compact, in "{}");
+    put_durable_json(inout z.m, inout compact);
     compact.push(COMMA);
     put_member(inout compact, in "lost");
-    put_text(inout compact, in "[]");
+    let lost = sess_lost_json(in z);
+    put_list(inout compact, in lost.as_slice());
     compact.push(CLOSE_BRACE);
     pretty(in compact.as_slice(), inout text);
 }
@@ -947,8 +1737,8 @@ fn order(in left: Slice[u8], in right: Slice[u8]) -> bool {
     left.len() < right.len()
 }
 
-// The lines `bin/vesper-sim.rs` prints for a completed version 1 session.
-pub fn report_text(in z: Sess, inout text: ChunkSeq[u8]) {
+// The lines `bin/vesper-sim.rs` prints for a completed session.
+pub fn report_text(inout z: Sess, inout text: ChunkSeq[u8]) {
     let names = sess_names(in z);
     let outputs = sess_outputs(in z);
     let mut events: u64 = 0;
@@ -967,10 +1757,28 @@ pub fn report_text(in z: Sess, inout text: ChunkSeq[u8]) {
             text.push(LINE_FEED);
         }
     }
+    let lost = sess_lost_lines(in z);
+    for i in 0..lost.len() {
+        match lost.try_get(i) {
+            Option::Some(line) => {
+                text.extend(in line.as_slice());
+                text.push(LINE_FEED);
+            },
+            Option::None => {},
+        }
+    }
+    put_durable_report(inout z.m, inout text);
+    warp_report(inout z.w, inout text);
     put_text(inout text, in "virtual time: ");
     put_u64(inout text, sess_now(in z));
     put_text(inout text, in " ns\nsource events: ");
     events = sess_trace(in z).len();
     put_u64(inout text, events);
     text.push(LINE_FEED);
+    let model_events = sess_model_trace(in z).len();
+    if model_events > 0 {
+        put_text(inout text, in "model events: ");
+        put_u64(inout text, model_events);
+        text.push(LINE_FEED);
+    }
 }

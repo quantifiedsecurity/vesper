@@ -22,11 +22,16 @@ Run them with `aspect acceptance test-wasm-probes` (`-- --only TEXT` selects by 
     preopens, in order); `// dir: GUEST = SUBDIR` preopens a copy of SUBDIR of the probe's directory (a directory probe) instead.
   - `// left: GUEST/PATH = TEXT` requires that file to hold exactly TEXT after the run (PATH ending in `/` must be a
     directory), and `// missing: GUEST/PATH` requires that nothing is there.
+  - `// runs: GUEST/PATH = N` runs the component the probe's run left at PATH and requires its `main` to answer N.
   - `// deps: @vesper/NAME` makes `packages/vesper-NAME` a dependency, `@vesper-std/NAME` makes
     `packages/vesper-std/NAME` one, and `PACKAGE=PATH` names the directory of a package that is not
     called after it.
 - A **directory probe** has a `probe.txt` (the same lines without the slashes) and a workspace
   whose root package is `wrap/`, with its dependencies beside it.
+
+`aspect acceptance test-stage2-fixed-point` also uses the probes of `compiler-packages/`. It builds Stage 2 from the
+committed seed (stage A, then stage B with A when the seed is stale), checks that the last stage rebuilds itself byte
+for byte, and builds each of those probes with every stage of the chain, which must give the same bytes.
 
 An expected answer is the recorded behaviour of the program. Change one only when the compiler's
 behaviour changed on purpose.

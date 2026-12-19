@@ -6,9 +6,10 @@
 //! (`vesper/src/lib.ves`); it holds a [`Session`] by an opaque handle and
 //! drives the fiber through these functions only. The Rust side makes the
 //! session, owns it for the whole run and drops it afterwards.
+#[cfg(test)]
+use std::fs::File;
 use std::{
     cell::RefCell,
-    fs::File,
     io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
@@ -18,12 +19,9 @@ use vesper_fiber_abi::{
     evidence::{EvidenceRegistry, EvidenceVector, Installation},
     fiber::{EntryFn, Exit, Outcome},
 };
+use vesper_pulse::driver::DriverKind;
 
-/// The largest read a session may ask for; the Vesper runner enforces it.
-#[cfg(test)]
-use crate::pulse::MAX_READ;
-
-/// Slots the readiness driver this runtime used to open was sized for.
+/// Slots of the readiness driver started to check `VESPER_PULSE_DRIVER`.
 const DRIVER_ENTRIES: u32 = 64;
 
 /// What a start or a resume reports.
@@ -45,13 +43,8 @@ const WORD_RESULT: u64 = 5;
 const WORD_FIBER_ID: u64 = 6;
 const WORD_EXIT_LEN: u64 = 7;
 const WORD_ERROR_LEN: u64 = 8;
-const WORD_STREAM: u64 = 9;
-const WORD_HAS_FILE: u64 = 10;
-const WORD_PANICKED: u64 = 11;
+const WORD_PANICKED: u64 = 9;
 
-/// The `errno` a read that could not run reports for an unreadable input.
-const EIO: u64 = 5;
-const EINTR: i32 = 4;
 const EFAULT: u64 = 14;
 const EINVAL: u64 = 22;
 
@@ -62,29 +55,19 @@ enum State {
     Gone,
 }
 
-/// One session's fiber, its input and the text of the last fault.
+/// One session's fiber and the text of the last fault. The runner reads the
+/// session's input itself.
 pub(crate) struct Session {
     state: State,
-    file: Option<File>,
-    /// A readiness driver rejects positional reads on a pipe or terminal; a
-    /// regular file is read at an offset the runner keeps.
-    stream: bool,
-    buffer: Vec<u8>,
     error: String,
     /// A call panicked; the session ends silently with a runtime error.
     panicked: bool,
 }
 
 impl Session {
-    pub(crate) fn new(fiber: Fiber, file: Option<File>) -> Self {
-        let stream = file
-            .as_ref()
-            .is_some_and(|f| !f.metadata().is_ok_and(|m| m.is_file()));
+    pub(crate) fn new(fiber: Fiber) -> Self {
         Self {
             state: State::Fresh(fiber),
-            file,
-            stream,
-            buffer: Vec::new(),
             error: String::new(),
             panicked: false,
         }
@@ -210,8 +193,6 @@ pub unsafe extern "C" fn pulse_rt_session_word(handle: u64, which: u64) -> u64 {
         },
         WORD_EXIT_LEN => exit.map_or(0, |e| e.data.len() as u64),
         WORD_ERROR_LEN => s.error.len() as u64,
-        WORD_STREAM => u64::from(s.stream),
-        WORD_HAS_FILE => u64::from(s.file.is_some()),
         WORD_PANICKED => u64::from(s.panicked),
         _ => 0,
     }
@@ -251,128 +232,36 @@ pub unsafe extern "C" fn pulse_rt_session_error(handle: u64, buf: *mut u8, cap: 
     copy_out(s.error.as_bytes(), buf, cap)
 }
 
-/// Read up to `len` bytes of the session's input into its buffer, at
-/// `offset` when `positional`. Returns the byte count, or `-errno`.
-///
-/// # Safety
-/// `handle` is a live session handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pulse_rt_session_read(
-    handle: u64,
-    offset: u64,
-    positional: u64,
-    len: u64,
-) -> i64 {
-    // SAFETY: the caller's contract.
-    let s = unsafe { session(handle) };
-    let Some(file) = s.file.as_ref() else {
-        return -(EIO as i64);
-    };
-    #[cfg(test)]
-    debug_assert!(len <= MAX_READ);
-    s.buffer.clear();
-    s.buffer.resize(len as usize, 0);
-    loop {
-        let read = if positional != 0 {
-            read_at(file, &mut s.buffer, offset)
-        } else {
-            io::Read::read(&mut &*file, &mut s.buffer)
-        };
-        match read {
-            Ok(n) => return n as i64,
-            Err(e) if e.raw_os_error() == Some(EINTR) => {}
-            // An inherited nonblocking descriptor has nothing yet: wait for
-            // it as the readiness drivers did, then read again.
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && wait_readable(file) => {}
-            Err(e) => return -e.raw_os_error().map_or(EIO as i64, i64::from),
-        }
-    }
-}
-
-/// `struct pollfd` and the `poll(2)` flag the wait needs.
-#[cfg(unix)]
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-#[cfg(unix)]
-const POLLIN: i16 = 1;
-#[cfg(unix)]
-const POLL_FOREVER: i32 = -1;
-
-#[cfg(all(unix, target_vendor = "apple"))]
-type PollCount = std::ffi::c_uint;
-#[cfg(all(unix, not(target_vendor = "apple")))]
-type PollCount = std::ffi::c_ulong;
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
-}
-
-/// Block until `file` is readable (or hung up or in error, which the next read
-/// reports). Returns false when waiting is not possible.
-#[cfg(unix)]
-fn wait_readable(file: &File) -> bool {
-    use std::os::fd::AsRawFd;
-    let mut fds = PollFd {
-        fd: file.as_raw_fd(),
-        events: POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: `fds` is one live `pollfd`.
-        let ready = unsafe { poll(&raw mut fds, 1, POLL_FOREVER) };
-        if ready >= 0 {
-            return true;
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
-            return false;
-        }
-    }
-}
-
-/// A Windows pipe read blocks; it never reports `WouldBlock`.
-#[cfg(not(unix))]
-fn wait_readable(_: &File) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buf, offset)
-}
-
-#[cfg(windows)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
-}
-
-/// Copy `n` bytes of the last read into the data frame at `dest`. Returns 0,
+/// Copy the `len` bytes at `bytes` into the data frame at `dest`. Returns 0,
 /// or the errno of a destination outside the frame.
 ///
 /// # Safety
-/// `handle` is a live session handle.
+/// `handle` is a live session handle; `bytes` holds `len` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pulse_rt_session_deliver(handle: u64, dest: u64, n: u64) -> u64 {
+pub unsafe extern "C" fn pulse_rt_session_deliver(
+    handle: u64,
+    dest: u64,
+    bytes: *const u8,
+    len: usize,
+) -> u64 {
     // SAFETY: the caller's contract.
     let s = unsafe { session(handle) };
     let State::Parked(k) = &mut s.state else {
         return EINVAL;
     };
-    let (Ok(dest), Ok(n)) = (usize::try_from(dest), usize::try_from(n)) else {
+    let Ok(dest) = usize::try_from(dest) else {
         return EFAULT;
     };
-    let Some(end) = dest.checked_add(n) else {
+    let Some(end) = dest.checked_add(len) else {
         return EFAULT;
     };
-    let (Some(bytes), Some(frame)) = (s.buffer.get(..n), k.data_mut().get_mut(dest..end)) else {
+    let Some(frame) = k.data_mut().get_mut(dest..end) else {
         return EFAULT;
     };
-    frame.copy_from_slice(bytes);
+    if len != 0 {
+        // SAFETY: by the contract above.
+        frame.copy_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) });
+    }
     0
 }
 
@@ -401,42 +290,193 @@ fn fail(text: String) -> u64 {
     0
 }
 
-/// The process's stdin, duplicated so the session owns it.
-fn input() -> io::Result<File> {
+/// The descriptor the runner duplicates for the session's input: the
+/// process's stdin, or -1 when a test gives the session no input.
+///
+/// On Windows this registers a handle for `input_windows`' stand-ins, which
+/// number the handles they hold and keep one such source per thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn pulse_rt_input_fd() -> i64 {
     #[cfg(test)]
-    if let Some(file) = CAPTURE.with(|c| c.borrow_mut().as_mut().map(|c| c.input.take())) {
-        return file.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+    if let Some(fd) = CAPTURE.with(|c| {
+        c.borrow().as_ref().map(|c| match &c.input {
+            Some(file) => descriptor_of(file),
+            None => NO_INPUT,
+        })
+    }) {
+        return fd;
     }
+    stdin_descriptor()
+}
+
+/// 1 when `fd` (a descriptor `pulse_rt_input_fd` led to) is a regular file,
+/// which the runner reads at an offset; anything else is read in order.
+#[unsafe(no_mangle)]
+pub extern "C" fn pulse_rt_input_is_file(fd: i32) -> u64 {
     #[cfg(unix)]
     {
-        use std::os::fd::AsFd;
-        io::stdin().as_fd().try_clone_to_owned().map(File::from)
+        use std::{mem::ManuallyDrop, os::fd::FromRawFd};
+        // SAFETY: the runner passes a descriptor it holds open; the `File` is
+        // never dropped, so the descriptor stays open.
+        let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        u64::from(file.metadata().is_ok_and(|m| m.is_file()))
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsHandle;
-        io::stdin().as_handle().try_clone_to_owned().map(File::from)
+        u64::from(crate::input_windows::is_file(fd))
     }
 }
 
-/// Make a session: check the driver preference, install `effects` parking
-/// handlers, make the fiber and open the input when `reads` is not 0.
-/// Returns its handle, or 0 with the reason in `pulse_rt_last_error`.
+/// What `pulse_rt_input_fd` returns for no input.
+#[cfg(any(test, windows))]
+const NO_INPUT: i64 = -1;
+
+#[cfg(unix)]
+fn stdin_descriptor() -> i64 {
+    use std::os::fd::AsRawFd;
+    i64::from(io::stdin().as_raw_fd())
+}
+
+#[cfg(windows)]
+fn stdin_descriptor() -> i64 {
+    use std::os::windows::io::AsHandle;
+    io::stdin()
+        .as_handle()
+        .try_clone_to_owned()
+        .map_or(NO_INPUT, |h| {
+            crate::input_windows::register_source(std::fs::File::from(h))
+        })
+}
+
+#[cfg(all(test, unix))]
+fn descriptor_of(file: &File) -> i64 {
+    use std::os::fd::AsRawFd;
+    i64::from(file.as_raw_fd())
+}
+
+#[cfg(all(test, windows))]
+fn descriptor_of(file: &File) -> i64 {
+    file.try_clone()
+        .map_or(NO_INPUT, crate::input_windows::register_source)
+}
+
+/// `pulse_rt_driver_env` flags above the 32 bits of text length.
+const DRIVER_ENV_NOT_UNICODE: u64 = 1 << 32;
+const DRIVER_ENV_UNSET: u64 = 1 << 33;
+
+#[cfg(test)]
+thread_local! {
+    /// What a test sets `VESPER_PULSE_DRIVER` to for the session it runs
+    /// (`Some(None)` is unset); the process's environment is shared.
+    pub(crate) static DRIVER_OVERRIDE: RefCell<Option<Option<std::ffi::OsString>>> =
+        const { RefCell::new(None) };
+}
+
+fn driver_env_value() -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if let Some(value) = DRIVER_OVERRIDE.with(|o| o.borrow().clone()) {
+        return value;
+    }
+    std::env::var_os(vesper_pulse::select::DRIVER_ENV)
+}
+
+/// Copy `VESPER_PULSE_DRIVER` out as `exit_data` does. A value that is text
+/// comes back trimmed; one that is not is lossy and flagged
+/// `DRIVER_ENV_NOT_UNICODE`; a variable that is not set returns
+/// `DRIVER_ENV_UNSET`.
+///
+/// # Safety
+/// `buf` holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_driver_env(buf: *mut u8, cap: usize) -> u64 {
+    match driver_env_value().map(std::ffi::OsString::into_string) {
+        None => DRIVER_ENV_UNSET,
+        Some(Ok(text)) => copy_out(text.trim().as_bytes(), buf, cap),
+        Some(Err(raw)) => {
+            copy_out(raw.to_string_lossy().as_bytes(), buf, cap) | DRIVER_ENV_NOT_UNICODE
+        }
+    }
+}
+
+/// Copy `text` out as Rust's `{:?}` writes a string, quotes included.
+///
+/// # Safety
+/// `text` holds `text_len` bytes of UTF-8 and `buf` holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_debug_quote(
+    text: *const u8,
+    text_len: usize,
+    buf: *mut u8,
+    cap: usize,
+) -> u64 {
+    let bytes: &[u8] = if text_len == 0 {
+        &[]
+    } else {
+        // SAFETY: by the contract above.
+        unsafe { std::slice::from_raw_parts(text, text_len) }
+    };
+    copy_out(
+        format!("{:?}", String::from_utf8_lossy(bytes)).as_bytes(),
+        buf,
+        cap,
+    )
+}
+
+/// The `index`th driver the host tries in order, as a code 1 to 4 (the
+/// order of `DriverKind::ALL`), or 0 past the last.
+#[unsafe(no_mangle)]
+pub extern "C" fn pulse_rt_host_driver(index: u64) -> u64 {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| vesper_pulse::select::host_order().get(i))
+        .and_then(|kind| DriverKind::ALL.iter().position(|k| k == kind))
+        .map_or(0, |at| at as u64 + 1)
+}
+
+/// What `pulse_rt_driver_start` returns.
+const DRIVER_STARTED: u64 = 0;
+const DRIVER_NOT_COMPILED: u64 = 1;
+const DRIVER_FAILED: u64 = 2;
+
+/// Start the driver with code `kind` and drop it. A failure's text is in
+/// `pulse_rt_last_error`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pulse_rt_driver_start(kind: u64) -> u64 {
+    use vesper_pulse::select::{AnyDriver, SelectError};
+    let Some(kind) = usize::try_from(kind)
+        .ok()
+        .and_then(|k| k.checked_sub(1))
+        .and_then(|k| DriverKind::ALL.get(k).copied())
+    else {
+        fail("unknown pulse driver code".into());
+        return DRIVER_FAILED;
+    };
+    match catch_unwind(|| AnyDriver::<()>::start(kind, DRIVER_ENTRIES).map(drop)) {
+        Ok(Ok(())) => DRIVER_STARTED,
+        Ok(Err(SelectError::NotCompiled(_))) => DRIVER_NOT_COMPILED,
+        Ok(Err(SelectError::Unavailable(skipped))) => {
+            fail(skipped.error.to_string());
+            DRIVER_FAILED
+        }
+        Ok(Err(other)) => {
+            fail(other.to_string());
+            DRIVER_FAILED
+        }
+        Err(_) => {
+            fail("starting the driver panicked".into());
+            DRIVER_FAILED
+        }
+    }
+}
+
+/// Make a session: install `effects` parking handlers and make the fiber. Returns its handle, or 0 with the reason in `pulse_rt_last_error`.
 ///
 /// # Safety
 /// `entry` must remain mapped and obey the fiber ABI v2 contract; the sizes
 /// must match its checked data layout and evidence depths.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pulse_rt_session_open(
-    entry: u64,
-    frame_bytes: u64,
-    effects: u64,
-    reads: u64,
-) -> u64 {
+pub unsafe extern "C" fn pulse_rt_session_open(entry: u64, frame_bytes: u64, effects: u64) -> u64 {
     let open = || -> Result<Box<Session>, String> {
-        // A session is one fiber, so no driver multiplexes its reads; opening
-        // one still reports a bad `VESPER_PULSE_DRIVER` as it always did.
-        vesper_pulse::select::open_from_env::<()>(DRIVER_ENTRIES).map_err(|e| e.to_string())?;
         let handlers: Vec<_> = (1..=effects as u32).map(Installation::parking).collect();
         let evidence = EvidenceVector::install(&mut EvidenceRegistry::new(), &handlers)
             .map_err(|e| e.to_string())?;
@@ -450,8 +490,7 @@ pub unsafe extern "C" fn pulse_rt_session_open(
         // generated main takes both sizes from the same plan as the entry.
         let fiber = unsafe { Fiber::new(entry, 0, Rc::new(evidence), Rc::new(()), config) }
             .map_err(|e| e.to_string())?;
-        let file = if reads != 0 { input().ok() } else { None };
-        Ok(Box::new(Session::new(fiber, file)))
+        Ok(Box::new(Session::new(fiber)))
     };
     match catch_unwind(open) {
         Ok(Ok(session)) => Box::into_raw(session) as usize as u64,

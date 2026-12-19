@@ -14,6 +14,8 @@ use vesper_fiber_abi::fiber::EntryFn;
 #[cfg(test)]
 use vesper_fiber_abi::{abi, escrow, evidence, fiber};
 
+#[cfg(windows)]
+mod input_windows;
 #[cfg(test)]
 mod output;
 mod port;

@@ -18,8 +18,8 @@ mod vwasm;
 use std::path::{Path, PathBuf};
 use support::programs::{absolute_preopen, answer, build, guest_name, manifest};
 use support::{
-    COMPONENT_HEADER, Ctx, ENTRY_INTERFACE, fresh, narrow_stage_a, remove_stage2_sidecars, repo,
-    run, run_stage2_wasmtime_cli, wasmtime_cli_bin, with_large_stack,
+    Ctx, ENTRY_INTERFACE, fresh, narrow_stage_a, remove_stage2_sidecars, repo, run,
+    run_stage2_wasmtime_cli, wasmtime_cli_bin, with_large_stack,
 };
 use vwasm::build_runner;
 
@@ -1056,134 +1056,8 @@ fn seed_runner_grants_only_the_named_files_and_modes() {
     });
 }
 
-/// The package `stage2_collects_package_under_wasi` and
-/// `stage2_compiles_package_to_runnable_wasm` run Stage 2 on: two modules,
-/// two ADTs and an effect.
-fn write_sample(sample: &Path, lib: &str) {
-    std::fs::create_dir_all(sample.join("src")).unwrap();
-    std::fs::write(
-        sample.join("Loom.toml"),
-        "[package]\nname = \"@vesper-test/sample\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
-    )
-    .unwrap();
-    std::fs::write(sample.join("src/lib.ves"), lib).unwrap();
-    std::fs::write(
-        sample.join("src/sub.ves"),
-        "pub fn helper(x: u64) -> u64 { wrapping_mul(x, 2) }\n",
-    )
-    .unwrap();
-}
-
-/// Stage A's component for a package whose `main` is `body` over
-/// `@vesper/stage2`, the library.
-fn build_over_stage2(stem: &str, body: &str) -> Vec<u8> {
-    build(stem, &manifest(stem, &[], &["stage2"]), body)
-        .unwrap_or_else(|e| panic!("stage A on {stem}: {e}"))
-}
-
-/// What `stage2_collect_dir` folds the sample to: 3 modules (the prelude
-/// module + `lib.ves` + `sub.ves`), 2 functions (`main` + `helper`: Stage 2
-/// adds a prelude function only when the package uses it), 5 ADTs (3
-/// prelude: `Option`, `RuntimeError`, `ArithOverflow`; + `Pair` + `Flag`)
-/// and 0 diagnostic bytes.
-const SAMPLE_COLLECTED: u64 = 3020500;
 /// What the sample's `main` and the one-line sample's return.
 const SAMPLE_ANSWER: &str = "42";
-
-#[test]
-fn stage2_collects_package_under_wasi() {
-    with_large_stack(|| {
-        let dir = fresh("stage2-collect");
-        let sample = dir.join("sample");
-        write_sample(
-            &sample,
-            "use self::sub::helper;\n\
-             struct Pair { a: u64, b: u64 }\n\
-             enum Flag { Off, On(u64) }\n\
-             effect Ping { fn ping(x: u64) -> u64; }\n\
-             pub fn main() -> u64 { helper(21) }\n",
-        );
-        let component = build_over_stage2(
-            "stage2-run",
-            "use @vesper/stage2::stage2_collect_dir;\n\
-             pub fn main() -> u64 eff [Ffi[StdFs]] {\n\
-                 let (mods, fns, adts, diags) = stage2_collect_dir(in \".\");\n\
-                 wrapping_add(\n\
-                     wrapping_add(wrapping_mul(mods, 1000000), wrapping_mul(fns, 10000)),\n\
-                     wrapping_add(wrapping_mul(adts, 100), diags)\n\
-                 )\n\
-             }\n",
-        );
-        let got = run(
-            &component,
-            &Ctx {
-                dirs: vec![(sample, ".".into())],
-                ..Ctx::default()
-            },
-        )
-        .expect("run @vesper/stage2 under WASI");
-        assert_eq!(got, SAMPLE_COLLECTED);
-        std::fs::remove_dir_all(dir).unwrap();
-    });
-}
-
-/// `stage2_compile_dir`'s code of a build that failed is at least this.
-const COMPILE_FAILED: u64 = 1_000_000;
-
-#[test]
-fn stage2_compiles_package_to_runnable_wasm() {
-    with_large_stack(|| {
-        let dir = fresh("stage2-compile");
-        let sample = dir.join("sample");
-        write_sample(
-            &sample,
-            "use self::sub::helper;\n\
-             struct Pair { a: u64, b: u64 }\n\
-             enum Flag { Off, On(u64) }\n\
-             pub fn main() -> u64 {\n\
-                 let p = Pair { a: 10, b: 11 };\n\
-                 let f = Flag::On(p.a);\n\
-                 let v = match f {\n\
-                     Flag::Off => 0,\n\
-                     Flag::On(x) => wrapping_add(x, p.b),\n\
-                 };\n\
-                 helper(v)\n\
-             }\n",
-        );
-        let component = build_over_stage2(
-            "stage2-compile-run",
-            "use @vesper/stage2::stage2_compile_dir;\n\
-             pub fn main() -> u64 eff [Ffi[StdFs]] {\n\
-                 let (code, val) = stage2_compile_dir(in \".\", in \"out.wasm\", in \"main\");\n\
-                 wrapping_add(wrapping_mul(code, 1000000), val)\n\
-             }\n",
-        );
-        let out = sample.join("out.wasm");
-        remove_stage2_sidecars(&out);
-        let got = run(
-            &component,
-            &Ctx {
-                dirs: vec![(sample.clone(), ".".into())],
-                diag_base: Some(out.clone()),
-                ..Ctx::default()
-            },
-        )
-        .unwrap_or_else(|e| panic!("run @vesper/stage2 compile under WASI:\n{e}"));
-        assert!(
-            got > 0 && got < COMPILE_FAILED,
-            "{}",
-            support::format_stage2_error("stage2_compile_dir", got, Some(&out))
-        );
-        let built = std::fs::read(&out).expect("read out.wasm");
-        assert!(
-            built.starts_with(COMPONENT_HEADER),
-            "expected a component from @vesper/stage2"
-        );
-        assert_eq!(answer(&built, &Ctx::default()), SAMPLE_ANSWER);
-        assert_eq!(vwasm_main(&dir, &built), SAMPLE_ANSWER);
-        std::fs::remove_dir_all(dir).unwrap();
-    });
-}
 
 /// `main` of `component` under the seed's C runner, as it prints it.
 fn vwasm_main(dir: &Path, component: &[u8]) -> String {

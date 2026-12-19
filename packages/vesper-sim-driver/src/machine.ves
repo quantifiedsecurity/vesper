@@ -1,0 +1,1818 @@
+// The step machine of `vesper test --sim`: `Machine` of
+// crates/vesper-crucible/src/explore.rs over the source fibers of
+// crates/vesper-sim-session/src/source_fibers.rs. Every fiber is one machine
+// of @vesper/sim-host (the evaluator in this process) suspended at a `Sched`
+// or `Shared` operation; the machine steers the SimPulse kernel
+// (@vesper/simpulse) so that the process chosen by the explorer is the one
+// that runs, and keeps the per-fiber timers, the I/O completions the
+// explorer delivers and the wake reason each fiber sees next.
+//
+// A process is one word, the encoding of crates/vesper-crucible/src/dpor.rs:
+// a fiber step is the fiber's index, a delivery is tagged 1 over the fiber,
+// the sequence number of its I/O and the chosen result, a timer is tagged 2
+// over the fiber and the sequence number of its timer. The words sort in the
+// canonical order of the enabled processes (fibers, deliveries, clock).
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_str_of,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper/sim-host::{SimHost, SimStep, handle_line};
+use @vesper/simpulse::{
+    Kernel,
+    Next,
+    kernel_cancel_requested,
+    kernel_complete_io,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_new,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_park_io,
+    kernel_request_cancel,
+    kernel_schedule_io,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_task_state,
+    kernel_yield_task,
+};
+use @vesper/tool-kit::{json_string, push_decimal, same};
+
+// The tags of a process word.
+const PROC_TAG_SHIFT: u64 = 62;
+const PROC_TAG_TASK: u64 = 0;
+const PROC_TAG_IO: u64 = 1;
+const PROC_IO_TASK_SHIFT: u64 = 40;
+const PROC_IO_TASK_MASK: u64 = 0x3fffff;
+const PROC_IO_SEQ_SHIFT: u64 = 8;
+const PROC_IO_SEQ_MASK: u64 = 0xffffffff;
+const PROC_IO_CHOICE_MASK: u64 = 0xff;
+const PROC_TIMER_TAG: u64 = 2;
+const PROC_TIMER_TASK_SHIFT: u64 = 32;
+const PROC_TIMER_TASK_MASK: u64 = 0x3fffffff;
+const PROC_TIMER_SEQ_MASK: u64 = 0xffffffff;
+
+// What `step` ended in.
+pub const MACHINE_OK: u64 = 0;
+// An exploration error (`ExploreError`): `Run.error` holds its text.
+pub const MACHINE_ERROR: u64 = 1;
+// The host declined a request: the command is not ported for this program.
+pub const MACHINE_DECLINED: u64 = 2;
+
+// `Ret.code` of the kernel: ok.
+const KERNEL_OK: u64 = 0;
+// The task states of the kernel (`State`).
+const STATE_READY: u64 = 0;
+const STATE_FINISHED: u64 = 4;
+// The wake reasons of the kernel (`Wake`).
+const KERNEL_WAKE_START: u64 = 0;
+const KERNEL_WAKE_YIELD: u64 = 1;
+const KERNEL_WAKE_TIMER: u64 = 2;
+// `Cancel::Yes` of `kernel_cancel_requested`.
+const CANCEL_YES: u64 = 1;
+// The result kinds of the kernel (`rk`): the only one a source fiber has.
+const RESULT_SUCCESS: u64 = 0;
+
+// What a fiber is woken for (`Wake` of explore.rs).
+const WAKE_START: u64 = 0;
+const WAKE_YIELD: u64 = 1;
+const WAKE_TIMER: u64 = 2;
+const WAKE_SCHEDULED_IO: u64 = 3;
+const WAKE_EXTERNAL_IO: u64 = 4;
+
+// The next action of a fiber (`Action` of source_fibers.rs).
+const ACTION_BEGIN: u64 = 0;
+const ACTION_SPAWN: u64 = 1;
+const ACTION_CANCEL: u64 = 2;
+const ACTION_CANCELLED: u64 = 3;
+const ACTION_YIELD: u64 = 4;
+const ACTION_SLEEP: u64 = 5;
+const ACTION_IO_EXTERNAL: u64 = 6;
+const ACTION_IO_SCHEDULED: u64 = 7;
+const ACTION_RESUME_IO: u64 = 8;
+const ACTION_READ: u64 = 9;
+const ACTION_WRITE: u64 = 10;
+
+// The footprint of a fiber's next step.
+pub const FOOTPRINT_NONE: u64 = 0;
+
+// The words of a `run_nexts` row: (process, footprint kind, footprint key).
+pub const NEXT_WORDS: u64 = 3;
+pub const NEXT_PROCESS: u64 = 0;
+pub const NEXT_KIND: u64 = 1;
+pub const NEXT_KEY: u64 = 2;
+pub const FOOTPRINT_SPAWN: u64 = 1;
+pub const FOOTPRINT_CANCEL: u64 = 2;
+pub const FOOTPRINT_READ: u64 = 3;
+pub const FOOTPRINT_WRITE: u64 = 4;
+
+// What a fiber step did (`SimStep`).
+const ADVANCE_YIELD: u64 = 0;
+const ADVANCE_DONE: u64 = 1;
+const ADVANCE_SLEEP: u64 = 2;
+const ADVANCE_IO_EXTERNAL: u64 = 3;
+const ADVANCE_IO_SCHEDULED: u64 = 4;
+// The fiber failed: `Run.detail` holds why.
+const ADVANCE_FAILED: u64 = 5;
+const ADVANCE_DECLINED: u64 = 6;
+
+// What the host's reply to a fiber's request was.
+const REPLY_ERROR: u64 = 0;
+const REPLY_COMPLETE: u64 = 1;
+const REPLY_SUSPENDED: u64 = 2;
+const REPLY_MALFORMED: u64 = 3;
+
+// The effects, operations and members of the simulation protocol.
+const EFFECT_SCHED: Str = "Sched";
+const EFFECT_SHARED: Str = "Shared";
+const OP_SPAWN: Str = "spawn";
+const OP_CANCEL: Str = "cancel";
+const OP_CANCELLED: Str = "cancelled";
+const OP_YIELD: Str = "yield_now";
+const OP_SLEEP: Str = "sleep";
+const OP_IO: Str = "io";
+const OP_IO_AFTER: Str = "io_after";
+const OP_READ: Str = "read";
+const OP_WRITE: Str = "write";
+const MEMBER_ERROR: Str = "error";
+const MEMBER_COMPLETE: Str = "complete";
+const MEMBER_SUSPENDED: Str = "suspended";
+const MEMBER_EFFECT: Str = "effect";
+const MEMBER_OPERATION: Str = "operation";
+const MEMBER_ARGUMENTS: Str = "arguments";
+const MEMBER_STRING: Str = "str";
+const MEMBER_UINT: Str = "u";
+const MEMBER_BOOL: Str = "b";
+const MEMBER_TUPLE: Str = "t";
+
+// The word bits of a source fiber's integers.
+const WORD_BITS: u64 = 64;
+// A uint wire value is `{"u":[VALUE,BITS]}`.
+const UINT_ITEMS: u64 = 2;
+
+// The wire forms of the values a fiber is resumed with.
+const WIRE_UINT_OPEN: Str = "{\"u\":[";
+const WIRE_UINT_CLOSE: Str = ",64]}";
+const WIRE_UNIT: Str = "{\"t\":[]}";
+const WIRE_TRUE: Str = "{\"b\":true}";
+const WIRE_FALSE: Str = "{\"b\":false}";
+
+// The requests to the host.
+const BEGIN_OPEN: Str = "{\"begin\":{\"machine\":";
+const BEGIN_ENTRY: Str = ",\"entry\":";
+const BEGIN_ARGUMENTS: Str = ",\"arguments\":";
+const BEGIN_FUEL: Str = ",\"fuel\":";
+// The host runs the evaluator's optimized default.
+const BEGIN_CLOSE: Str = ",\"optimize\":true}}";
+const RESUME_OPEN: Str = "{\"resume\":{\"machine\":";
+const RESUME_VALUE: Str = ",\"value\":";
+const RESUME_CLOSE: Str = "}}";
+const DROP_OPEN: Str = "{\"drop\":{\"machine\":";
+const DROP_CLOSE: Str = "}}";
+
+// The texts of the errors.
+const ERROR_SIMPULSE: Str = "simpulse: ";
+const ERROR_KERNEL: Str = "kernel error ";
+const ERROR_NO_TASK: Str = "no runnable task while a fiber is ready";
+const ERROR_NO_CLOCK_TASK: Str = "clock advance woke no task";
+const ERROR_DIVERGED: Str = "wake tracking diverged for fiber ";
+const ERROR_UNKNOWN_COMPLETION: Str = "wake for an unknown completion";
+const ERROR_FIBER: Str = "fiber ";
+const ERROR_ZERO_DELAY: Str = " parked with zero delay";
+const ERROR_CANCELLED_UNKNOWN: Str = " cancelled unknown fiber ";
+const ERROR_FIBER_LIMIT_OPEN: Str = "more than ";
+const ERROR_FIBER_LIMIT_CLOSE: Str = " fibers spawned";
+const ERROR_NOT_ENABLED: Str = " is not enabled";
+const ERROR_CLOCK_OVERFLOW: Str = "virtual clock overflow";
+const ERROR_SEQUENCE: Str = "I/O sequence exhausted";
+const DETAIL_INVALID_REQUEST: Str = "invalid request ";
+const DETAIL_MISSING_COMPLETION: Str = "missing I/O completion";
+const DETAIL_MISSING_SUSPENSION: Str = "missing suspension";
+const DETAIL_RETURNED: Str = "returned ";
+const DETAIL_MALFORMED: Str = "malformed sim-host execution ";
+const DETAIL_UNKNOWN_FIBER_OPEN: Str = "unknown fiber '";
+const DETAIL_QUOTE_CLOSE: Str = "'";
+
+// The most sequence numbers a fiber's timers or I/O take (`u32`).
+const MAX_SEQUENCE: u64 = 0xffffffff;
+
+const SEPARATOR: Str = "::";
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const SPACE: u8 = 32;
+
+// What a host call needs besides the machines it holds.
+pub struct Hostc {
+    host: SimHost,
+    // The machine of the next `begin` (the connection counter of machine.rs).
+    next: u64,
+    fuel: u64,
+}
+
+pub fn hostc_new(sink host: SimHost, fuel: u64) -> Hostc {
+    Hostc { host, next: 0, fuel }
+}
+
+// One execution: the world, the fibers and the SimPulse kernel.
+pub struct Run {
+    kernel: Kernel,
+    max_fibers: u64,
+    steps: u64,
+    // The kernel's task of each fiber: the fiber's index plus one.
+    ids: ChunkSeq[u64],
+    action: ChunkSeq[u64],
+    action_a: ChunkSeq[u64],
+    action_b: ChunkSeq[u64],
+    // Whether the fiber holds a suspended machine of the host, and which.
+    live: ChunkSeq[bool],
+    machine: ChunkSeq[u64],
+    // The entry and the argument wire text of the fiber's begin, or of the
+    // fiber its spawn creates.
+    entry: ChunkSeq[ChunkSeq[u8]],
+    arguments: ChunkSeq[ChunkSeq[u8]],
+    // The wake reason SimPulse reported first for each fiber (`reasons`).
+    seen: ChunkSeq[bool],
+    seen_kind: ChunkSeq[u64],
+    seen_completion: ChunkSeq[u64],
+    seen_rk: ChunkSeq[u64],
+    seen_rv: ChunkSeq[u64],
+    io_seq: ChunkSeq[u64],
+    // The pending timer or scheduled I/O of each fiber, its sequence number
+    // and deadline, and the counter of the sequence numbers.
+    timer_set: ChunkSeq[bool],
+    timer_seq: ChunkSeq[u64],
+    timer_deadline: ChunkSeq[u64],
+    timer_next: ChunkSeq[u64],
+    // The result of each fiber's pending scheduled I/O.
+    timer_result_set: ChunkSeq[bool],
+    timer_result_rk: ChunkSeq[u64],
+    timer_result_rv: ChunkSeq[u64],
+    // The wake reason each fiber sees on its next step (`wakes`).
+    wake_kind: ChunkSeq[u64],
+    wake_seq: ChunkSeq[u64],
+    wake_rk: ChunkSeq[u64],
+    wake_rv: ChunkSeq[u64],
+    // The deliveries the explorer may make: the process word, the SimPulse
+    // completion and the result of each.
+    ext_word: ChunkSeq[u64],
+    ext_completion: ChunkSeq[u64],
+    ext_rk: ChunkSeq[u64],
+    ext_rv: ChunkSeq[u64],
+    // The identity of every completion SimPulse allocated, by its number.
+    comp_known: ChunkSeq[bool],
+    comp_seq: ChunkSeq[u64],
+    comp_external: ChunkSeq[bool],
+    // The shared cells, sorted by key.
+    cell_key: ChunkSeq[u64],
+    cell_value: ChunkSeq[u64],
+    // The failures of the fibers, sorted by task.
+    fail_task: ChunkSeq[u64],
+    fail_text: ChunkSeq[ChunkSeq[u8]],
+    // The step in progress: the fibers it spawned and the cancellations it
+    // requested.
+    spawned: u64,
+    child_entry: ChunkSeq[u8],
+    child_arguments: ChunkSeq[u8],
+    cancels: ChunkSeq[u64],
+    // Why the last fiber step failed.
+    detail: ChunkSeq[u8],
+    // The text of an exploration error.
+    error: ChunkSeq[u8],
+}
+
+pub copy struct Footprint {
+    kind: u64,
+    key: u64,
+}
+
+pub fn run_new(max_fibers: u64, seed: u64) -> Run {
+    Run {
+        kernel: kernel_new(seed),
+        max_fibers,
+        steps: 0,
+        ids: ChunkSeq::new[u64](),
+        action: ChunkSeq::new[u64](),
+        action_a: ChunkSeq::new[u64](),
+        action_b: ChunkSeq::new[u64](),
+        live: ChunkSeq::new[bool](),
+        machine: ChunkSeq::new[u64](),
+        entry: ChunkSeq::new[ChunkSeq[u8]](),
+        arguments: ChunkSeq::new[ChunkSeq[u8]](),
+        seen: ChunkSeq::new[bool](),
+        seen_kind: ChunkSeq::new[u64](),
+        seen_completion: ChunkSeq::new[u64](),
+        seen_rk: ChunkSeq::new[u64](),
+        seen_rv: ChunkSeq::new[u64](),
+        io_seq: ChunkSeq::new[u64](),
+        timer_set: ChunkSeq::new[bool](),
+        timer_seq: ChunkSeq::new[u64](),
+        timer_deadline: ChunkSeq::new[u64](),
+        timer_next: ChunkSeq::new[u64](),
+        timer_result_set: ChunkSeq::new[bool](),
+        timer_result_rk: ChunkSeq::new[u64](),
+        timer_result_rv: ChunkSeq::new[u64](),
+        wake_kind: ChunkSeq::new[u64](),
+        wake_seq: ChunkSeq::new[u64](),
+        wake_rk: ChunkSeq::new[u64](),
+        wake_rv: ChunkSeq::new[u64](),
+        ext_word: ChunkSeq::new[u64](),
+        ext_completion: ChunkSeq::new[u64](),
+        ext_rk: ChunkSeq::new[u64](),
+        ext_rv: ChunkSeq::new[u64](),
+        comp_known: ChunkSeq::new[bool](),
+        comp_seq: ChunkSeq::new[u64](),
+        comp_external: ChunkSeq::new[bool](),
+        cell_key: ChunkSeq::new[u64](),
+        cell_value: ChunkSeq::new[u64](),
+        fail_task: ChunkSeq::new[u64](),
+        fail_text: ChunkSeq::new[ChunkSeq[u8]](),
+        spawned: 0,
+        child_entry: ChunkSeq::new[u8](),
+        child_arguments: ChunkSeq::new[u8](),
+        cancels: ChunkSeq::new[u64](),
+        detail: ChunkSeq::new[u8](),
+        error: ChunkSeq::new[u8](),
+    }
+}
+
+fn get(in column: Slice[u64], i: u64) -> u64 {
+    column.try_get(i).unwrap_or(0)
+}
+
+fn set(inout column: ChunkSeq[u64], i: u64, value: u64) {
+    let _ = column.try_set(i, value);
+}
+
+fn flag(in column: Slice[bool], i: u64) -> bool {
+    column.try_get(i).unwrap_or(false)
+}
+
+fn set_flag(inout column: ChunkSeq[bool], i: u64, value: bool) {
+    let _ = column.try_set(i, value);
+}
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+fn replace_error(inout error: ChunkSeq[u8], in text: Str) {
+    error.clear();
+    put_text(inout error, in text);
+}
+
+// ------------------------------------------------------------ process words
+
+pub fn proc_task(i: u64) -> u64 {
+    i
+}
+
+pub fn proc_io(task: u64, seq: u64, choice: u64) -> u64 {
+    (PROC_TAG_IO << PROC_TAG_SHIFT)
+        | (task << PROC_IO_TASK_SHIFT)
+        | (seq << PROC_IO_SEQ_SHIFT)
+        | choice
+}
+
+pub fn proc_timer(task: u64, seq: u64) -> u64 {
+    (PROC_TIMER_TAG << PROC_TAG_SHIFT) | (task << PROC_TIMER_TASK_SHIFT) | seq
+}
+
+pub fn proc_is_task(p: u64) -> bool {
+    (p >> PROC_TAG_SHIFT) == PROC_TAG_TASK
+}
+
+fn proc_is_io(p: u64) -> bool {
+    (p >> PROC_TAG_SHIFT) == PROC_TAG_IO
+}
+
+fn proc_io_task(p: u64) -> u64 {
+    (p >> PROC_IO_TASK_SHIFT) & PROC_IO_TASK_MASK
+}
+
+fn proc_io_seq(p: u64) -> u64 {
+    (p >> PROC_IO_SEQ_SHIFT) & PROC_IO_SEQ_MASK
+}
+
+fn proc_io_choice(p: u64) -> u64 {
+    p & PROC_IO_CHOICE_MASK
+}
+
+fn proc_timer_task(p: u64) -> u64 {
+    (p >> PROC_TIMER_TASK_SHIFT) & PROC_TIMER_TASK_MASK
+}
+
+fn proc_timer_seq(p: u64) -> u64 {
+    p & PROC_TIMER_SEQ_MASK
+}
+
+// `Display for Proc`: `step(3)`, `deliver(0#1)`, `deliver(0#1=2)`, `tick(1#0)`.
+pub fn put_proc(inout r#out: ChunkSeq[u8], p: u64) {
+    if proc_is_task(p) {
+        put_text(inout r#out, in "step(");
+        push_decimal(inout r#out, p);
+        r#out.push(41);
+    } else if proc_is_io(p) {
+        put_text(inout r#out, in "deliver(");
+        push_decimal(inout r#out, proc_io_task(p));
+        put_text(inout r#out, in "#");
+        push_decimal(inout r#out, proc_io_seq(p));
+        if proc_io_choice(p) != 0 {
+            put_text(inout r#out, in "=");
+            push_decimal(inout r#out, proc_io_choice(p));
+        }
+        r#out.push(41);
+    } else {
+        put_text(inout r#out, in "tick(");
+        push_decimal(inout r#out, proc_timer_task(p));
+        put_text(inout r#out, in "#");
+        push_decimal(inout r#out, proc_timer_seq(p));
+        r#out.push(41);
+    }
+}
+
+// ------------------------------------------------------------- the machine
+
+// The kernel refused a transition: `explore.rs` `sim_err`.
+fn kernel_fault(inout error: ChunkSeq[u8], code: u64) -> u64 {
+    error.clear();
+    put_text(inout error, in ERROR_SIMPULSE);
+    put_text(inout error, in ERROR_KERNEL);
+    push_decimal(inout error, code);
+    MACHINE_ERROR
+}
+
+fn fault(inout error: ChunkSeq[u8], in text: Str) -> u64 {
+    error.clear();
+    put_text(inout error, in ERROR_SIMPULSE);
+    put_text(inout error, in text);
+    MACHINE_ERROR
+}
+
+pub fn run_fibers(in z: Run) -> u64 {
+    z.ids.len()
+}
+
+fn task_state(in z: Run, i: u64) -> u64 {
+    kernel_task_state(in z.kernel, get(in z.ids.as_slice(), i)).kind
+}
+
+pub fn run_ready(in z: Run, i: u64) -> bool {
+    task_state(in z, i) == STATE_READY
+}
+
+pub fn run_finished(in z: Run, i: u64) -> bool {
+    task_state(in z, i) == STATE_FINISHED
+}
+
+pub fn run_complete(in z: Run) -> bool {
+    kernel_is_complete(in z.kernel)
+}
+
+pub fn run_steps(in z: Run) -> u64 {
+    z.steps
+}
+
+pub fn run_error(in z: Run) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in z.error.as_slice());
+    text
+}
+
+// A fiber appended to the machine, about to begin `entry` over the argument
+// wire text `arguments`.
+pub fn run_add(
+    inout z.{
+        action,
+        action_a,
+        action_b,
+        arguments,
+        entry,
+        error,
+        ids,
+        io_seq,
+        kernel.batch,
+        kernel.cand_total,
+        kernel.cursor,
+        kernel.expected,
+        kernel.f_cand,
+        kernel.f_ready,
+        kernel.in_cand,
+        kernel.in_ready,
+        kernel.mismatch,
+        kernel.next_task,
+        kernel.now,
+        kernel.r#out,
+        kernel.ready_total,
+        kernel.replay,
+        kernel.t_cancel,
+        kernel.t_completion,
+        kernel.t_deadline,
+        kernel.t_seen,
+        kernel.t_state,
+        kernel.t_wake,
+        kernel.t_wake_completion,
+        kernel.t_wake_rk,
+        kernel.t_wake_rv,
+        live,
+        machine,
+        seen,
+        seen_completion,
+        seen_kind,
+        seen_rk,
+        seen_rv,
+        timer_deadline,
+        timer_next,
+        timer_result_rk,
+        timer_result_rv,
+        timer_result_set,
+        timer_seq,
+        timer_set,
+        wake_kind,
+        wake_rk,
+        wake_rv,
+        wake_seq
+    }: Run,
+    in entry: Slice[u8],
+    in arguments: Slice[u8],
+) -> u64 {
+    let r = kernel_spawn(inout z.kernel);
+    if r.code != KERNEL_OK {
+        return kernel_fault(inout z.error, r.code);
+    }
+    z.ids.push(r.value);
+    z.action.push(ACTION_BEGIN);
+    z.action_a.push(0);
+    z.action_b.push(0);
+    z.live.push(false);
+    z.machine.push(0);
+    let mut e: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    e.extend(in entry);
+    z.entry.push(sink e);
+    let mut a: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    a.extend(in arguments);
+    z.arguments.push(sink a);
+    z.seen.push(false);
+    z.seen_kind.push(0);
+    z.seen_completion.push(0);
+    z.seen_rk.push(0);
+    z.seen_rv.push(0);
+    z.io_seq.push(0);
+    z.timer_set.push(false);
+    z.timer_seq.push(0);
+    z.timer_deadline.push(0);
+    z.timer_next.push(0);
+    z.timer_result_set.push(false);
+    z.timer_result_rk.push(0);
+    z.timer_result_rv.push(0);
+    z.wake_kind.push(WAKE_START);
+    z.wake_seq.push(0);
+    z.wake_rk.push(0);
+    z.wake_rv.push(0);
+    MACHINE_OK
+}
+
+// The host machines the execution still holds are dropped.
+pub fn run_drop(inout z.{live, machine}: Run, inout h.{host}: Hostc) {
+    for i in 0..z.live.len() {
+        if flag(in z.live.as_slice(), i) {
+            drop_machine(inout h, get(in z.machine.as_slice(), i));
+            set_flag(inout z.live, i, false);
+        }
+    }
+}
+
+fn drop_machine(inout h.{host}: Hostc, machine: u64) {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout request, in DROP_OPEN);
+    put_u64(inout request, machine);
+    put_text(inout request, in DROP_CLOSE);
+    let _ = handle_line(inout h.host, in request.as_slice());
+}
+
+// The index of the fiber the kernel task is.
+fn fiber_of(task: u64) -> u64 {
+    task -% 1
+}
+
+// The enabled processes in canonical order: the ready fibers, the pending
+// deliveries and, when no fiber is ready, the next timer.
+pub fn run_enabled(in z: Run, inout words: ChunkSeq[u64]) {
+    words.clear();
+    for i in 0..z.ids.len() {
+        if task_state(in z, i) == STATE_READY {
+            words.push(proc_task(i));
+        }
+    }
+    let any_ready = !words.is_empty();
+    deliveries(in z, inout words);
+    if !any_ready {
+        let timer = next_timer(in z);
+        if timer != NONE {
+            words.push(timer);
+        }
+    }
+}
+
+// Every pending delivery, in the order of its fiber and sequence number.
+fn deliveries(in z: Run, inout words: ChunkSeq[u64]) {
+    let start = words.len();
+    for k in 0..z.ext_word.len() {
+        words.push(get(in z.ext_word.as_slice(), k));
+    }
+    // An insertion sort of the new words: the words sort as the pairs of
+    // (fiber, sequence number).
+    let n = words.len();
+    for a in (start +% 1)..n {
+        let mut b = a;
+        loop {
+            if b <= start {
+                break;
+            }
+            let x = get(in words.as_slice(), b -% 1);
+            let y = get(in words.as_slice(), b);
+            if x <= y {
+                break;
+            }
+            set(inout words, b -% 1, y);
+            set(inout words, b, x);
+            b = b -% 1;
+        }
+    }
+}
+
+// The timer that fires next: the earliest deadline, then the lowest fiber.
+fn next_timer(in z: Run) -> u64 {
+    let mut best = NONE;
+    let mut best_deadline: u64 = 0;
+    for i in 0..z.ids.len() {
+        if flag(in z.timer_set.as_slice(), i) {
+            let deadline = get(in z.timer_deadline.as_slice(), i);
+            if best == NONE || deadline < best_deadline {
+                best = i;
+                best_deadline = deadline;
+            }
+        }
+    }
+    if best == NONE {
+        return NONE;
+    }
+    proc_timer(best, get(in z.timer_seq.as_slice(), best))
+}
+
+// The footprint of fiber `i`'s next step.
+pub fn run_footprint(in z: Run, i: u64) -> Footprint {
+    let action = get(in z.action.as_slice(), i);
+    let a = get(in z.action_a.as_slice(), i);
+    if action == ACTION_SPAWN {
+        Footprint { kind: FOOTPRINT_SPAWN, key: 0 }
+    } else if action == ACTION_CANCEL {
+        Footprint { kind: FOOTPRINT_CANCEL, key: a }
+    } else if action == ACTION_READ {
+        Footprint { kind: FOOTPRINT_READ, key: a }
+    } else if action == ACTION_WRITE {
+        Footprint { kind: FOOTPRINT_WRITE, key: a }
+    } else {
+        Footprint { kind: FOOTPRINT_NONE, key: 0 }
+    }
+}
+
+// Every process with a next transition: the fibers that are not finished
+// (with the footprint they declare), the deliveries and the timers, as the
+// triples (process, footprint kind, footprint key); the footprint of a
+// delivery or a timer is `FOOTPRINT_NONE` and marked by `is_task`.
+pub fn run_nexts(in z: Run, inout triples: ChunkSeq[u64]) {
+    triples.clear();
+    for i in 0..z.ids.len() {
+        if task_state(in z, i) != STATE_FINISHED {
+            let fp = run_footprint(in z, i);
+            triples.push(proc_task(i));
+            triples.push(fp.kind);
+            triples.push(fp.key);
+        }
+    }
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    deliveries(in z, inout words);
+    for k in 0..words.len() {
+        triples.push(get(in words.as_slice(), k));
+        triples.push(FOOTPRINT_NONE);
+        triples.push(0);
+    }
+    for i in 0..z.ids.len() {
+        if flag(in z.timer_set.as_slice(), i) {
+            triples.push(proc_timer(i, get(in z.timer_seq.as_slice(), i)));
+            triples.push(FOOTPRINT_NONE);
+            triples.push(0);
+        }
+    }
+}
+
+fn contains(in words: Slice[u64], p: u64) -> bool {
+    for i in 0..words.len() {
+        if get(in words, i) == p {
+            return true;
+        }
+    }
+    false
+}
+
+// Remember the first wake reason SimPulse reports for fiber `n.task`.
+fn observe(inout z.{seen, seen_completion, seen_kind, seen_rk, seen_rv}: Run, n: Next) {
+    let i = fiber_of(n.task);
+    if !flag(in z.seen.as_slice(), i) {
+        set_flag(inout z.seen, i, true);
+        set(inout z.seen_kind, i, n.wk);
+        set(inout z.seen_completion, i, n.wc);
+        set(inout z.seen_rk, i, n.wrk);
+        set(inout z.seen_rv, i, n.wrv);
+    }
+}
+
+fn set_completion(
+    inout z.{comp_external, comp_known, comp_seq}: Run,
+    completion: u64,
+    seq: u64,
+    external: bool,
+) {
+    loop {
+        if z.comp_known.len() > completion {
+            break;
+        }
+        z.comp_known.push(false);
+        z.comp_seq.push(0);
+        z.comp_external.push(false);
+    }
+    set_flag(inout z.comp_known, completion, true);
+    set(inout z.comp_seq, completion, seq);
+    set_flag(inout z.comp_external, completion, external);
+}
+
+// Execute `p`, which must be enabled.
+pub fn run_execute(inout z: Run, inout h: Hostc, in facts: Doc, p: u64) -> u64 {
+    let mut enabled: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    run_enabled(in z, inout enabled);
+    if !contains(in enabled.as_slice(), p) {
+        z.error.clear();
+        put_proc(inout z.error, p);
+        put_text(inout z.error, in ERROR_NOT_ENABLED);
+        return MACHINE_ERROR;
+    }
+    if proc_is_task(p) {
+        return step_task(inout z, inout h, in facts, p);
+    }
+    if proc_is_io(p) {
+        let task = proc_io_task(p);
+        let seq = proc_io_seq(p);
+        let mut at: u64 = NONE;
+        for k in 0..z.ext_word.len() {
+            if get(in z.ext_word.as_slice(), k) == proc_io(task, seq, 0) {
+                at = k;
+            }
+        }
+        let completion = get(in z.ext_completion.as_slice(), at);
+        let rk = get(in z.ext_rk.as_slice(), at);
+        let rv = get(in z.ext_rv.as_slice(), at);
+        remove_delivery(inout z, at);
+        set(inout z.wake_kind, task, WAKE_EXTERNAL_IO);
+        set(inout z.wake_seq, task, seq);
+        set(inout z.wake_rk, task, rk);
+        set(inout z.wake_rv, task, rv);
+        let r = kernel_complete_io(inout z.kernel, completion, rk, rv);
+        if r.code != KERNEL_OK {
+            return kernel_fault(inout z.error, r.code);
+        }
+        return MACHINE_OK;
+    }
+    let n = kernel_next_task(inout z.kernel);
+    if n.code != KERNEL_OK {
+        return kernel_fault(inout z.error, n.code);
+    }
+    if n.task == 0 {
+        return fault(inout z.error, in ERROR_NO_CLOCK_TASK);
+    }
+    let now = kernel_now_ns(in z.kernel);
+    for i in 0..z.ids.len() {
+        if flag(in z.timer_set.as_slice(), i) && get(in z.timer_deadline.as_slice(), i) <= now {
+            set_flag(inout z.timer_set, i, false);
+            let seq = get(in z.timer_seq.as_slice(), i);
+            if flag(in z.timer_result_set.as_slice(), i) {
+                set_flag(inout z.timer_result_set, i, false);
+                set(inout z.wake_kind, i, WAKE_SCHEDULED_IO);
+                set(inout z.wake_seq, i, seq);
+                set(inout z.wake_rk, i, get(in z.timer_result_rk.as_slice(), i));
+                set(inout z.wake_rv, i, get(in z.timer_result_rv.as_slice(), i));
+            } else {
+                set(inout z.wake_kind, i, WAKE_TIMER);
+                set(inout z.wake_seq, i, seq);
+            }
+        }
+    }
+    observe(inout z, n);
+    let y = kernel_yield_task(inout z.kernel, n.task, true);
+    if y.code != KERNEL_OK {
+        return kernel_fault(inout z.error, y.code);
+    }
+    MACHINE_OK
+}
+
+fn remove_delivery(inout z.{ext_completion, ext_rk, ext_rv, ext_word}: Run, at: u64) {
+    let mut word: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut completion: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut rk: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut rv: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..z.ext_word.len() {
+        if k != at {
+            word.push(get(in z.ext_word.as_slice(), k));
+            completion.push(get(in z.ext_completion.as_slice(), k));
+            rk.push(get(in z.ext_rk.as_slice(), k));
+            rv.push(get(in z.ext_rv.as_slice(), k));
+        }
+    }
+    z.ext_word = word;
+    z.ext_completion = completion;
+    z.ext_rk = rk;
+    z.ext_rv = rv;
+}
+
+// The timer of fiber `i` armed for `delay` nanoseconds; its sequence number.
+fn arm(
+    inout z.{error, kernel, timer_deadline, timer_next, timer_seq, timer_set}: Run,
+    i: u64,
+    delay: u64,
+    inout seq: u64,
+) -> u64 {
+    let now = kernel_now_ns(in z.kernel);
+    let deadline = now +% delay;
+    if deadline < now {
+        return fault(inout z.error, in ERROR_CLOCK_OVERFLOW);
+    }
+    let next = get(in z.timer_next.as_slice(), i);
+    if next >= MAX_SEQUENCE {
+        return fault(inout z.error, in "timer sequence exhausted");
+    }
+    seq = next;
+    set(inout z.timer_next, i, next +% 1);
+    set_flag(inout z.timer_set, i, true);
+    set(inout z.timer_seq, i, next);
+    set(inout z.timer_deadline, i, deadline);
+    MACHINE_OK
+}
+
+fn step_task(inout z: Run, inout h: Hostc, in facts: Doc, p: u64) -> u64 {
+    let i = p;
+    // Dispatch until SimPulse hands out fiber `i`, deferring the others.
+    let token = loop {
+        let n = kernel_next_task(inout z.kernel);
+        if n.code != KERNEL_OK {
+            return kernel_fault(inout z.error, n.code);
+        }
+        if n.task == 0 {
+            return fault(inout z.error, in ERROR_NO_TASK);
+        }
+        observe(inout z, n);
+        if fiber_of(n.task) == i {
+            break n;
+        }
+        let y = kernel_yield_task(inout z.kernel, n.task, true);
+        if y.code != KERNEL_OK {
+            return kernel_fault(inout z.error, y.code);
+        }
+    };
+    // The wake reason SimPulse reported first, else this token's.
+    let mut kind = token.wk;
+    let mut completion = token.wc;
+    let mut rk = token.wrk;
+    let mut rv = token.wrv;
+    if flag(in z.seen.as_slice(), i) {
+        kind = get(in z.seen_kind.as_slice(), i);
+        completion = get(in z.seen_completion.as_slice(), i);
+        rk = get(in z.seen_rk.as_slice(), i);
+        rv = get(in z.seen_rv.as_slice(), i);
+        set_flag(inout z.seen, i, false);
+    }
+    let mut reason_kind = WAKE_START;
+    let mut reason_seq: u64 = 0;
+    if kind == KERNEL_WAKE_YIELD {
+        reason_kind = WAKE_YIELD;
+    } else if kind != KERNEL_WAKE_START {
+        if !flag(in z.comp_known.as_slice(), completion) {
+            return fault(inout z.error, in ERROR_UNKNOWN_COMPLETION);
+        }
+        reason_seq = get(in z.comp_seq.as_slice(), completion);
+        if kind == KERNEL_WAKE_TIMER {
+            reason_kind = WAKE_TIMER;
+        } else if flag(in z.comp_external.as_slice(), completion) {
+            reason_kind = WAKE_EXTERNAL_IO;
+        } else {
+            reason_kind = WAKE_SCHEDULED_IO;
+        }
+    }
+    let mut diverged = reason_kind != get(in z.wake_kind.as_slice(), i);
+    if reason_kind != WAKE_START && reason_kind != WAKE_YIELD {
+        diverged = diverged || reason_seq != get(in z.wake_seq.as_slice(), i);
+        if reason_kind != WAKE_TIMER {
+            diverged = diverged
+                || rk != get(in z.wake_rk.as_slice(), i)
+                || rv != get(in z.wake_rv.as_slice(), i);
+        }
+    }
+    if diverged {
+        z.error.clear();
+        put_text(inout z.error, in ERROR_SIMPULSE);
+        put_text(inout z.error, in ERROR_DIVERGED);
+        push_decimal(inout z.error, i);
+        return MACHINE_ERROR;
+    }
+    z.spawned = 0;
+    z.cancels.clear();
+    z.detail.clear();
+    let cancel_requested = token.cancel;
+    let advanced = advance(inout z, inout h, in facts, i, cancel_requested, reason_kind, rk, rv);
+    if advanced.code == ADVANCE_DECLINED {
+        return MACHINE_DECLINED;
+    }
+    z.steps = z.steps +% 1;
+    let mut next = advanced;
+    if advanced.code == ADVANCE_FAILED {
+        record_failure(inout z, i);
+        next = Advance { code: ADVANCE_DONE, a: 0, b: 0 };
+    }
+    for k in 0..z.cancels.len() {
+        let target = get(in z.cancels.as_slice(), k);
+        if target >= z.ids.len() {
+            z.error.clear();
+            put_text(inout z.error, in ERROR_FIBER);
+            push_decimal(inout z.error, i);
+            put_text(inout z.error, in ERROR_CANCELLED_UNKNOWN);
+            push_decimal(inout z.error, target);
+            return MACHINE_ERROR;
+        }
+    }
+    if z.ids.len() +% z.spawned > z.max_fibers {
+        z.error.clear();
+        put_text(inout z.error, in ERROR_FIBER_LIMIT_OPEN);
+        push_decimal(inout z.error, z.max_fibers);
+        put_text(inout z.error, in ERROR_FIBER_LIMIT_CLOSE);
+        return MACHINE_ERROR;
+    }
+    let task = token.task;
+    let mut status = MACHINE_OK;
+    if next.code == ADVANCE_YIELD {
+        set(inout z.wake_kind, i, WAKE_YIELD);
+        let r = kernel_yield_task(inout z.kernel, task, true);
+        if r.code != KERNEL_OK {
+            status = kernel_fault(inout z.error, r.code);
+        }
+    } else if next.code == ADVANCE_DONE {
+        let r = kernel_finish(inout z.kernel, task, true);
+        if r.code != KERNEL_OK {
+            status = kernel_fault(inout z.error, r.code);
+        }
+    } else if (next.code == ADVANCE_SLEEP || next.code == ADVANCE_IO_SCHEDULED) && next.a == 0 {
+        z.error.clear();
+        put_text(inout z.error, in ERROR_FIBER);
+        push_decimal(inout z.error, i);
+        put_text(inout z.error, in ERROR_ZERO_DELAY);
+        return MACHINE_ERROR;
+    } else if next.code == ADVANCE_SLEEP {
+        let mut seq: u64 = 0;
+        status = arm(inout z, i, next.a, inout seq);
+        if status == MACHINE_OK {
+            let r = kernel_sleep(inout z.kernel, task, true, next.a);
+            if r.code != KERNEL_OK {
+                status = kernel_fault(inout z.error, r.code);
+            } else {
+                set_completion(inout z, r.value, seq, false);
+            }
+        }
+    } else if next.code == ADVANCE_IO_SCHEDULED {
+        let mut seq: u64 = 0;
+        status = arm(inout z, i, next.a, inout seq);
+        if status == MACHINE_OK {
+            set_flag(inout z.timer_result_set, i, true);
+            set(inout z.timer_result_rk, i, RESULT_SUCCESS);
+            set(inout z.timer_result_rv, i, next.b);
+            let r = kernel_schedule_io(inout z.kernel, task, true, next.a, RESULT_SUCCESS, next.b);
+            if r.code != KERNEL_OK {
+                status = kernel_fault(inout z.error, r.code);
+            } else {
+                set_completion(inout z, r.value, seq, false);
+            }
+        }
+    } else {
+        // External I/O: parked until the explorer delivers its completion.
+        let r = kernel_park_io(inout z.kernel, task, true);
+        if r.code != KERNEL_OK {
+            status = kernel_fault(inout z.error, r.code);
+        } else {
+            let seq = get(in z.io_seq.as_slice(), i);
+            if seq >= MAX_SEQUENCE {
+                status = fault(inout z.error, in ERROR_SEQUENCE);
+            } else {
+                set(inout z.io_seq, i, seq +% 1);
+                z.ext_word.push(proc_io(i, seq, 0));
+                z.ext_completion.push(r.value);
+                z.ext_rk.push(RESULT_SUCCESS);
+                z.ext_rv.push(next.a);
+                set_completion(inout z, r.value, seq, true);
+            }
+        }
+    }
+    if status != MACHINE_OK {
+        return status;
+    }
+    for k in 0..z.cancels.len() {
+        let target = get(in z.cancels.as_slice(), k);
+        if task_state(in z, target) != STATE_FINISHED {
+            let r = kernel_request_cancel(inout z.kernel, get(in z.ids.as_slice(), target));
+            if r.code != KERNEL_OK {
+                return kernel_fault(inout z.error, r.code);
+            }
+        }
+    }
+    if z.spawned > 0 {
+        let mut entry: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        entry.extend(in z.child_entry.as_slice());
+        let mut arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        arguments.extend(in z.child_arguments.as_slice());
+        let added = run_add(inout z, in entry.as_slice(), in arguments.as_slice());
+        if added != MACHINE_OK {
+            return added;
+        }
+    }
+    MACHINE_OK
+}
+
+// The text of row `i`.
+fn get_text(in rows: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match rows.try_get(i) {
+        Option::Some(kept) => text.extend(in kept.as_slice()),
+        Option::None => {},
+    }
+    text
+}
+
+// What a fiber step did: the kind and its two words (the nanoseconds of a
+// sleep or the delay and the bytes of an I/O).
+pub copy struct Advance {
+    code: u64,
+    a: u64,
+    b: u64,
+}
+
+// `State::failures.insert(task, detail)` with the text "task N: DETAIL". A
+// fiber fails once: it is finished by the failure.
+fn record_failure(inout z.{detail, fail_task, fail_text}: Run, i: u64) {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout text, in "task ");
+    push_decimal(inout text, i);
+    put_text(inout text, in ": ");
+    text.extend(in z.detail.as_slice());
+    z.fail_task.push(i);
+    z.fail_text.push(sink text);
+}
+
+// ------------------------------------------------------------- the fibers
+
+fn put_wire_uint(inout wire: ChunkSeq[u8], n: u64) {
+    put_text(inout wire, in WIRE_UINT_OPEN);
+    put_u64(inout wire, n);
+    put_text(inout wire, in WIRE_UINT_CLOSE);
+}
+
+// `cells.insert(key, value)`.
+fn write_cell(inout z.{cell_key, cell_value}: Run, key: u64, value: u64) {
+    for k in 0..z.cell_key.len() {
+        if get(in z.cell_key.as_slice(), k) == key {
+            set(inout z.cell_value, k, value);
+            return;
+        }
+    }
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut placed = false;
+    for k in 0..z.cell_key.len() {
+        let at = get(in z.cell_key.as_slice(), k);
+        if !placed && key < at {
+            keys.push(key);
+            values.push(value);
+            placed = true;
+        }
+        keys.push(at);
+        values.push(get(in z.cell_value.as_slice(), k));
+    }
+    if !placed {
+        keys.push(key);
+        values.push(value);
+    }
+    z.cell_key = keys;
+    z.cell_value = values;
+}
+
+// `cells.get(&key)`, zero when the key was never written.
+fn read_cell(in z: Run, key: u64) -> u64 {
+    for k in 0..z.cell_key.len() {
+        if get(in z.cell_key.as_slice(), k) == key {
+            return get(in z.cell_value.as_slice(), k);
+        }
+    }
+    0
+}
+
+// The cells in key order as the outcome of a run without failures: the key and
+// the value of every cell as eight big-endian bytes each.
+pub fn run_cells(in z: Run, inout r#out: ChunkSeq[u8]) {
+    for k in 0..z.cell_key.len() {
+        put_big_endian(inout r#out, get(in z.cell_key.as_slice(), k));
+        put_big_endian(inout r#out, get(in z.cell_value.as_slice(), k));
+    }
+}
+
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 0xff;
+const WORD_BYTES: u64 = 8;
+
+fn put_big_endian(inout r#out: ChunkSeq[u8], n: u64) {
+    for k in 0..WORD_BYTES {
+        let shift = (WORD_BYTES -% 1 -% k) *% BYTE_BITS;
+        r#out.push(wrapping_u8((n >> shift) & BYTE_MASK));
+    }
+}
+
+// `State::observe`: the failure of the lowest task, if any fiber failed.
+pub fn run_failure(in z: Run, inout text: ChunkSeq[u8]) -> bool {
+    let mut best = NONE;
+    for k in 0..z.fail_task.len() {
+        if best == NONE
+            || get(in z.fail_task.as_slice(), k) < get(in z.fail_task.as_slice(), best)
+        {
+            best = k;
+        }
+    }
+    if best == NONE {
+        return false;
+    }
+    text.extend(in get_text(in z.fail_text.as_slice(), best).as_slice());
+    true
+}
+
+// A request to the host and its reply text: the reply, or the host's
+// refusal in `detail`.
+fn host_call(
+    inout h.{host}: Hostc,
+    in request: Slice[u8],
+    inout reply: ChunkSeq[u8],
+    inout detail: ChunkSeq[u8],
+) -> u64 {
+    match handle_line(inout h.host, in request) {
+        SimStep::SimReply(text) => {
+            reply.extend(in text.as_slice());
+            ADVANCE_YIELD
+        },
+        SimStep::SimFatal(message) => {
+            detail.extend(in message.as_slice());
+            ADVANCE_FAILED
+        },
+        SimStep::SimSilent => {
+            put_text(inout detail, in DETAIL_MALFORMED);
+            ADVANCE_FAILED
+        },
+        SimStep::SimDeclined => ADVANCE_DECLINED,
+    }
+}
+
+// `Suspension::resume` and `Runtime::begin_external`: the host's reply to a
+// request of fiber `i` as the step it ends in.
+fn reply_step(
+    inout z.{action, action_a, action_b, arguments, detail, entry, live, machine}: Run,
+    inout h.{host}: Hostc,
+    in facts: Doc,
+    i: u64,
+    machine: u64,
+    in reply: Slice[u8],
+) -> Advance {
+    let doc = parse(in reply);
+    let malformed = Advance { code: ADVANCE_FAILED, a: 0, b: 0 };
+    let r = root(in doc);
+    if failed(in doc) || kind(in doc, r) != OBJECT || entries(in doc, r) != 1 {
+        put_text(inout z.detail, in DETAIL_MALFORMED);
+        z.detail.extend(in reply);
+        return malformed;
+    }
+    let key = entry_key(in doc, r, 0);
+    let body = entry_value(in doc, r, 0);
+    if str_is(in doc, key, in MEMBER_ERROR.as_bytes()) {
+        if kind(in doc, body) != STRING {
+            put_text(inout z.detail, in DETAIL_MALFORMED);
+            z.detail.extend(in reply);
+            return malformed;
+        }
+        put_str_of(inout z.detail, in doc, body);
+        return malformed;
+    }
+    if str_is(in doc, key, in MEMBER_COMPLETE.as_bytes()) {
+        if value_is_unit(in doc, body) || value_is_bool(in doc, body, true) {
+            return Advance { code: ADVANCE_DONE, a: 0, b: 0 };
+        }
+        put_text(inout z.detail, in DETAIL_RETURNED);
+        if value_is_bool(in doc, body, false) {
+            put_text(inout z.detail, in "false");
+        } else {
+            z.detail.extend(in reply);
+        }
+        return malformed;
+    }
+    if str_is(in doc, key, in MEMBER_SUSPENDED.as_bytes()) {
+        if suspend(inout z, in facts, i, in doc, body) {
+            z.machine.try_set(i, machine);
+            set_flag(inout z.live, i, true);
+            return Advance { code: ADVANCE_YIELD, a: 0, b: 0 };
+        }
+        drop_machine(inout h, machine);
+        return malformed;
+    }
+    put_text(inout z.detail, in DETAIL_MALFORMED);
+    z.detail.extend(in reply);
+    malformed
+}
+
+// The wire value `{"t":[]}`.
+fn value_is_unit(in doc: Doc, node: u64) -> bool {
+    if kind(in doc, node) != OBJECT {
+        return false;
+    }
+    let t = field(in doc, node, in MEMBER_TUPLE);
+    t != NONE && kind(in doc, t) == ARRAY && items(in doc, t) == 0
+}
+
+// The wire value `{"b":expected}`.
+fn value_is_bool(in doc: Doc, node: u64, expected: bool) -> bool {
+    if kind(in doc, node) != OBJECT {
+        return false;
+    }
+    let b = field(in doc, node, in MEMBER_BOOL);
+    if b == NONE {
+        return false;
+    }
+    kind(in doc, b) == BOOL && is_true(in doc, b) == expected
+}
+
+// The wire value `{"u":[N,64]}`: its number.
+fn uint_arg(in doc: Doc, node: u64) -> Option[u64] {
+    if kind(in doc, node) != OBJECT {
+        return Option::None;
+    }
+    let u = field(in doc, node, in MEMBER_UINT);
+    if u == NONE || kind(in doc, u) != ARRAY || items(in doc, u) != UINT_ITEMS {
+        return Option::None;
+    }
+    match u64_value(in doc, item(in doc, u, 1)) {
+        Option::Some(bits) => {
+            if bits != WORD_BITS {
+                return Option::None;
+            }
+        },
+        Option::None => return Option::None,
+    }
+    u64_value(in doc, item(in doc, u, 0))
+}
+
+// The request a suspended machine of fiber `i` waits on, decoded into the
+// fiber's next action (`Fiber::suspend`). False when the request is invalid:
+// `detail` says why.
+fn suspend(
+    inout z.{action, action_a, action_b, arguments, detail, entry}: Run,
+    in facts: Doc,
+    i: u64,
+    in doc: Doc,
+    request: u64,
+) -> bool {
+    let mut effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout effect, in doc, field(in doc, request, in MEMBER_EFFECT));
+    let mut operation: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout operation, in doc, field(in doc, request, in MEMBER_OPERATION));
+    let args = field(in doc, request, in MEMBER_ARGUMENTS);
+    let n = items(in doc, args);
+    let is_sched = same(in effect.as_slice(), in EFFECT_SCHED.as_bytes());
+    let is_shared = same(in effect.as_slice(), in EFFECT_SHARED.as_bytes());
+    let op = operation.as_slice();
+    if is_sched && same(in op, in OP_SPAWN.as_bytes()) && n >= 1 {
+        let first = item(in doc, args, 0);
+        if kind(in doc, first) == OBJECT && field(in doc, first, in MEMBER_STRING) != NONE {
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_str_of(inout name, in doc, field(in doc, first, in MEMBER_STRING));
+            if !check_entry(in facts, in name.as_slice(), n -% 1, inout z.detail) {
+                return false;
+            }
+            let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            wire.push(OPEN_BRACKET);
+            for k in 1..n {
+                match uint_arg(in doc, item(in doc, args, k)) {
+                    Option::Some(v) => {
+                        if k > 1 {
+                            wire.push(COMMA);
+                        }
+                        put_wire_uint(inout wire, v);
+                    },
+                    Option::None => return invalid(inout z.detail, in effect.as_slice(), in op),
+                }
+            }
+            wire.push(CLOSE_BRACKET);
+            z.entry = replace_row(in z.entry.as_slice(), i, in name.as_slice());
+            z.arguments = replace_row(in z.arguments.as_slice(), i, in wire.as_slice());
+            set(inout z.action, i, ACTION_SPAWN);
+            return true;
+        }
+        return invalid(inout z.detail, in effect.as_slice(), in op);
+    }
+    if is_sched && same(in op, in OP_CANCEL.as_bytes()) && n == 1 {
+        match uint_arg(in doc, item(in doc, args, 0)) {
+            Option::Some(id) => {
+                set(inout z.action, i, ACTION_CANCEL);
+                set(inout z.action_a, i, id);
+                return true;
+            },
+            Option::None => {},
+        }
+    } else if is_sched && same(in op, in OP_CANCELLED.as_bytes()) && n == 0 {
+        set(inout z.action, i, ACTION_CANCELLED);
+        return true;
+    } else if is_sched && same(in op, in OP_YIELD.as_bytes()) && n == 0 {
+        set(inout z.action, i, ACTION_YIELD);
+        return true;
+    } else if is_sched && same(in op, in OP_SLEEP.as_bytes()) && n == 1 {
+        match uint_arg(in doc, item(in doc, args, 0)) {
+            Option::Some(ns) => {
+                set(inout z.action, i, ACTION_SLEEP);
+                set(inout z.action_a, i, ns);
+                return true;
+            },
+            Option::None => {},
+        }
+    } else if is_sched && same(in op, in OP_IO.as_bytes()) && n == 1 {
+        match uint_arg(in doc, item(in doc, args, 0)) {
+            Option::Some(bytes) => {
+                set(inout z.action, i, ACTION_IO_EXTERNAL);
+                set(inout z.action_a, i, bytes);
+                return true;
+            },
+            Option::None => {},
+        }
+    } else if is_sched && same(in op, in OP_IO_AFTER.as_bytes()) && n == 2 {
+        match uint_arg(in doc, item(in doc, args, 0)) {
+            Option::Some(ns) => match uint_arg(in doc, item(in doc, args, 1)) {
+                Option::Some(bytes) => {
+                    set(inout z.action, i, ACTION_IO_SCHEDULED);
+                    set(inout z.action_a, i, ns);
+                    set(inout z.action_b, i, bytes);
+                    return true;
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    } else if is_shared && same(in op, in OP_READ.as_bytes()) && n == 1 {
+        match uint_arg(in doc, item(in doc, args, 0)) {
+            Option::Some(key) => {
+                set(inout z.action, i, ACTION_READ);
+                set(inout z.action_a, i, key);
+                return true;
+            },
+            Option::None => {},
+        }
+    } else if is_shared && same(in op, in OP_WRITE.as_bytes()) && n == 2 {
+        match uint_arg(in doc, item(in doc, args, 0)) {
+            Option::Some(key) => match uint_arg(in doc, item(in doc, args, 1)) {
+                Option::Some(value) => {
+                    set(inout z.action, i, ACTION_WRITE);
+                    set(inout z.action_a, i, key);
+                    set(inout z.action_b, i, value);
+                    return true;
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
+    invalid(inout z.detail, in effect.as_slice(), in op)
+}
+
+// `invalid request EFFECT::OPERATION`; always false.
+fn invalid(inout detail: ChunkSeq[u8], in effect: Slice[u8], in operation: Slice[u8]) -> bool {
+    put_text(inout detail, in DETAIL_INVALID_REQUEST);
+    detail.extend(in effect);
+    put_text(inout detail, in SEPARATOR);
+    detail.extend(in operation);
+    false
+}
+
+// `rows` with row `i` replaced by `text`.
+fn replace_row(in rows: Slice[ChunkSeq[u8]], i: u64, in text: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for k in 0..rows.len() {
+        if k == i {
+            let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            kept.extend(in text);
+            r#out.push(sink kept);
+        } else {
+            let kept = get_text(in rows, k);
+            r#out.push(sink kept);
+        }
+    }
+    r#out
+}
+
+// `Fiber::advance`: the step fiber `i` takes, resuming its machine with the
+// value its pending operation yields.
+fn advance(
+    inout z: Run,
+    inout h.{fuel, host, next}: Hostc,
+    in facts: Doc,
+    i: u64,
+    cancel_requested: bool,
+    reason_kind: u64,
+    reason_rk: u64,
+    reason_rv: u64,
+) -> Advance {
+    let action = get(in z.action.as_slice(), i);
+    let a = get(in z.action_a.as_slice(), i);
+    let b = get(in z.action_b.as_slice(), i);
+    set(inout z.action, i, ACTION_YIELD);
+    let failed_step = Advance { code: ADVANCE_FAILED, a: 0, b: 0 };
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut machine = get(in z.machine.as_slice(), i);
+    if action == ACTION_BEGIN {
+        machine = h.next;
+        h.next = h.next +% 1;
+        put_text(inout request, in BEGIN_OPEN);
+        put_u64(inout request, machine);
+        put_text(inout request, in BEGIN_ENTRY);
+        json_string(inout request, in get_text(in z.entry.as_slice(), i).as_slice());
+        put_text(inout request, in BEGIN_ARGUMENTS);
+        request.extend(in get_text(in z.arguments.as_slice(), i).as_slice());
+        put_text(inout request, in BEGIN_FUEL);
+        put_u64(inout request, h.fuel);
+        put_text(inout request, in BEGIN_CLOSE);
+    } else {
+        let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if action == ACTION_SPAWN {
+            z.child_entry = copy_text(in get_text(in z.entry.as_slice(), i).as_slice());
+            z.child_arguments = copy_text(in get_text(in z.arguments.as_slice(), i).as_slice());
+            put_wire_uint(inout value, z.ids.len() +% z.spawned);
+            z.spawned = z.spawned +% 1;
+        } else if action == ACTION_CANCEL {
+            z.cancels.push(a);
+            put_text(inout value, in WIRE_UNIT);
+        } else if action == ACTION_CANCELLED {
+            if cancel_requested {
+                put_text(inout value, in WIRE_TRUE);
+            } else {
+                put_text(inout value, in WIRE_FALSE);
+            }
+        } else if action == ACTION_YIELD {
+            put_text(inout value, in WIRE_UNIT);
+        } else if action == ACTION_SLEEP {
+            return Advance { code: ADVANCE_SLEEP, a, b: 0 };
+        } else if action == ACTION_IO_EXTERNAL {
+            set(inout z.action, i, ACTION_RESUME_IO);
+            return Advance { code: ADVANCE_IO_EXTERNAL, a, b: 0 };
+        } else if action == ACTION_IO_SCHEDULED {
+            set(inout z.action, i, ACTION_RESUME_IO);
+            return Advance { code: ADVANCE_IO_SCHEDULED, a, b };
+        } else if action == ACTION_RESUME_IO {
+            let delivered = reason_kind == WAKE_EXTERNAL_IO || reason_kind == WAKE_SCHEDULED_IO;
+            if !delivered || reason_rk != RESULT_SUCCESS {
+                put_text(inout z.detail, in DETAIL_MISSING_COMPLETION);
+                return failed_step;
+            }
+            put_wire_uint(inout value, reason_rv);
+        } else if action == ACTION_READ {
+            put_wire_uint(inout value, read_cell(in z, a));
+        } else {
+            write_cell(inout z, a, b);
+            put_text(inout value, in WIRE_UNIT);
+        }
+        if !flag(in z.live.as_slice(), i) {
+            put_text(inout z.detail, in DETAIL_MISSING_SUSPENSION);
+            return failed_step;
+        }
+        // The host consumes the continuation whatever the outcome.
+        set_flag(inout z.live, i, false);
+        put_text(inout request, in RESUME_OPEN);
+        put_u64(inout request, machine);
+        put_text(inout request, in RESUME_VALUE);
+        request.extend(in value.as_slice());
+        put_text(inout request, in RESUME_CLOSE);
+    }
+    let mut reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let called = host_call(inout h, in request.as_slice(), inout reply, inout z.detail);
+    if called == ADVANCE_DECLINED {
+        return Advance { code: ADVANCE_DECLINED, a: 0, b: 0 };
+    }
+    if called == ADVANCE_FAILED {
+        return failed_step;
+    }
+    reply_step(inout z, inout h, in facts, i, machine, in reply.as_slice())
+}
+
+fn copy_text(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+// ------------------------------------------------------------ the entries
+
+const EXPECT_NONE: u64 = 0;
+const EXPECT_WORD: u64 = 1;
+const EXPECT_BOOL: u64 = 2;
+const EXPECT_UNIT: u64 = 3;
+
+const TYPE_WORD: Str = "u64";
+const TYPE_BOOL: Str = "bool";
+const TYPE_STRING: Str = "Str";
+const MEMBER_LOADED: Str = "loaded";
+const MEMBER_FUNCTIONS: Str = "functions";
+const MEMBER_EFFECTS: Str = "effects";
+const MEMBER_GENERICS: Str = "generics";
+const MEMBER_PARAMS: Str = "params";
+const MEMBER_RESULT: Str = "result";
+const MEMBER_INSTANCES: Str = "instances";
+const MEMBER_TAIL: Str = "tail";
+const MEMBER_NAME: Str = "name";
+const MEMBER_LINEAR: Str = "linear";
+const MEMBER_OPS: Str = "ops";
+const MEMBER_PASS: Str = "pass";
+const MEMBER_TY: Str = "ty";
+const MEMBER_NAMED: Str = "named";
+const TYPE_TUPLE: Str = "tuple";
+const PASS_IN: Str = "in";
+const CHECK_UNKNOWN_FIBER_OPEN: Str = "unknown fiber '";
+const CHECK_UNKNOWN_EFFECT: Str = "unknown effect ";
+const CHECK_UNSUPPORTED_EFFECT: Str = "unsupported simulation effect ";
+const CHECK_UNSUPPORTED_OPERATION: Str = "unsupported simulation operation ";
+const CHECK_BAD_SIGNATURE: Str = "bad simulation signature ";
+const CHECK_MUST_BE_OPEN: Str = " must be a concrete fiber taking ";
+const CHECK_MUST_BE_CLOSE: Str = " u64 arguments and returning bool or ()";
+
+// The member `name` of the object `node`.
+fn find_member(in d: Doc, node: u64, in name: Slice[u8]) -> u64 {
+    if node == NONE || kind(in d, node) != OBJECT {
+        return NONE;
+    }
+    for k in 0..entries(in d, node) {
+        if str_is(in d, entry_key(in d, node, k), in name) {
+            return entry_value(in d, node, k);
+        }
+    }
+    NONE
+}
+
+// The `named` pair of a type: `[NAME, ARGUMENTS]`.
+fn named_pair(in d: Doc, ty: u64) -> u64 {
+    let pair = field(in d, ty, in MEMBER_NAMED);
+    if pair == NONE || kind(in d, pair) != ARRAY || items(in d, pair) != UINT_ITEMS {
+        return NONE;
+    }
+    pair
+}
+
+// `ty == Type::named(name)`.
+fn is_plain(in d: Doc, ty: u64, in name: Str) -> bool {
+    if ty == NONE || kind(in d, ty) != OBJECT {
+        return false;
+    }
+    let pair = named_pair(in d, ty);
+    pair != NONE
+        && str_is(in d, item(in d, pair, 0), in name.as_bytes())
+        && items(in d, item(in d, pair, 1)) == 0
+}
+
+// `ty.name() == name`: a named type's name, whatever its arguments.
+fn name_is(in d: Doc, ty: u64, in name: Str) -> bool {
+    if ty == NONE || kind(in d, ty) != OBJECT {
+        return false;
+    }
+    let pair = named_pair(in d, ty);
+    pair != NONE && str_is(in d, item(in d, pair, 0), in name.as_bytes())
+}
+
+// `ty` is a named type with no arguments (`ty == Type::named(ty.name())`).
+fn is_simple(in d: Doc, ty: u64) -> bool {
+    if ty == NONE || kind(in d, ty) != OBJECT {
+        return false;
+    }
+    let pair = named_pair(in d, ty);
+    pair != NONE && items(in d, item(in d, pair, 1)) == 0
+}
+
+// `ty == Type::unit()`.
+fn is_unit_type(in d: Doc, ty: u64) -> bool {
+    if ty == NONE || kind(in d, ty) != OBJECT {
+        return false;
+    }
+    let t = field(in d, ty, in TYPE_TUPLE);
+    t != NONE && kind(in d, t) == ARRAY && items(in d, t) == 0
+}
+
+fn param_type(in d: Doc, params: u64, k: u64) -> u64 {
+    field(in d, item(in d, params, k), in MEMBER_TY)
+}
+
+fn param_named(in d: Doc, params: u64, k: u64, in name: Str) -> bool {
+    name_is(in d, param_type(in d, params, k), in name)
+}
+
+// What an operation of `Sched` or `Shared` with these parameters returns.
+fn expected_result(in d: Doc, sched: bool, in name: Slice[u8], params: u64) -> u64 {
+    let n = items(in d, params);
+    if sched {
+        if same(in name, in OP_SPAWN.as_bytes()) {
+            if (n == 1 && param_named(in d, params, 0, in TYPE_STRING))
+                || (n == 2
+                    && param_named(in d, params, 0, in TYPE_STRING)
+                    && param_named(in d, params, 1, in TYPE_WORD))
+            {
+                return EXPECT_WORD;
+            }
+        } else if same(in name, in OP_CANCELLED.as_bytes()) {
+            if n == 0 {
+                return EXPECT_BOOL;
+            }
+        } else if same(in name, in OP_SLEEP.as_bytes()) {
+            if n == 1 && param_named(in d, params, 0, in TYPE_WORD) {
+                return EXPECT_UNIT;
+            }
+        } else if same(in name, in OP_IO.as_bytes()) {
+            if n == 1 && param_named(in d, params, 0, in TYPE_WORD) {
+                return EXPECT_WORD;
+            }
+        } else if same(in name, in OP_IO_AFTER.as_bytes()) {
+            if n == 2
+                && param_named(in d, params, 0, in TYPE_WORD)
+                && param_named(in d, params, 1, in TYPE_WORD)
+            {
+                return EXPECT_WORD;
+            }
+        } else if same(in name, in OP_CANCEL.as_bytes()) {
+            if n == 1 && param_named(in d, params, 0, in TYPE_WORD) {
+                return EXPECT_UNIT;
+            }
+        } else if same(in name, in OP_YIELD.as_bytes()) && n == 0 {
+            return EXPECT_UNIT;
+        }
+    } else if same(in name, in OP_READ.as_bytes()) {
+        if n == 1 && param_named(in d, params, 0, in TYPE_WORD) {
+            return EXPECT_WORD;
+        }
+    } else if same(in name, in OP_WRITE.as_bytes())
+        && n == 2
+        && param_named(in d, params, 0, in TYPE_WORD)
+        && param_named(in d, params, 1, in TYPE_WORD)
+    {
+        return EXPECT_UNIT;
+    }
+    EXPECT_NONE
+}
+
+// Whether `result` is the type `expected` names.
+fn result_is(in d: Doc, result: u64, expected: u64) -> bool {
+    if expected == EXPECT_WORD {
+        return is_plain(in d, result, in TYPE_WORD);
+    }
+    if expected == EXPECT_BOOL {
+        return is_plain(in d, result, in TYPE_BOOL);
+    }
+    is_unit_type(in d, result)
+}
+
+// The checked world of the host's `{"loaded":W}` reply.
+pub fn world_of(in facts: Doc) -> u64 {
+    field(in facts, root(in facts), in MEMBER_LOADED)
+}
+
+// The row's tail variable is named.
+fn has_tail(in d: Doc, row: u64) -> bool {
+    let tail = field(in d, row, in MEMBER_TAIL);
+    tail != NONE && kind(in d, tail) == STRING
+}
+
+// `check_entry` of source_fibers.rs: whether `name` is a concrete fiber taking
+// `arguments` u64 arguments over the `Sched` and `Shared` effects; when not,
+// `error` is the reason.
+pub fn check_entry(
+    in facts: Doc,
+    in name: Slice[u8],
+    arguments: u64,
+    inout error: ChunkSeq[u8],
+) -> bool {
+    let world = world_of(in facts);
+    let f = find_member(in facts, field(in facts, world, in MEMBER_FUNCTIONS), in name);
+    if f == NONE {
+        put_text(inout error, in CHECK_UNKNOWN_FIBER_OPEN);
+        error.extend(in name);
+        put_text(inout error, in DETAIL_QUOTE_CLOSE);
+        return false;
+    }
+    let params = field(in facts, f, in MEMBER_PARAMS);
+    let result = field(in facts, f, in MEMBER_RESULT);
+    let row = field(in facts, f, in MEMBER_EFFECTS);
+    let mut shape = items(in facts, field(in facts, f, in MEMBER_GENERICS)) != 0
+        || items(in facts, params) != arguments
+        || !(is_unit_type(in facts, result) || is_plain(in facts, result, in TYPE_BOOL))
+        || has_tail(in facts, row);
+    for k in 0..items(in facts, params) {
+        let p = item(in facts, params, k);
+        shape = shape
+            || !str_is(in facts, field(in facts, p, in MEMBER_PASS), in PASS_IN.as_bytes())
+            || !is_plain(in facts, field(in facts, p, in MEMBER_TY), in TYPE_WORD);
+    }
+    if shape {
+        put_text(inout error, in "'");
+        error.extend(in name);
+        put_text(inout error, in "'");
+        put_text(inout error, in CHECK_MUST_BE_OPEN);
+        push_decimal(inout error, arguments);
+        put_text(inout error, in CHECK_MUST_BE_CLOSE);
+        return false;
+    }
+    let instances = field(in facts, row, in MEMBER_INSTANCES);
+    let effects = field(in facts, world, in MEMBER_EFFECTS);
+    for k in 0..items(in facts, instances) {
+        let mut effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(
+            inout effect,
+            in facts,
+            field(in facts, item(in facts, instances, k), in MEMBER_NAME),
+        );
+        let declared = find_member(in facts, effects, in effect.as_slice());
+        if declared == NONE {
+            put_text(inout error, in CHECK_UNKNOWN_EFFECT);
+            error.extend(in effect.as_slice());
+            return false;
+        }
+        let sched = same(in effect.as_slice(), in EFFECT_SCHED.as_bytes());
+        let shared = same(in effect.as_slice(), in EFFECT_SHARED.as_bytes());
+        let linear = field(in facts, declared, in MEMBER_LINEAR);
+        if linear == NONE
+            || kind(in facts, linear) != BOOL
+            || !is_true(in facts, linear)
+            || items(in facts, field(in facts, declared, in MEMBER_GENERICS)) != 0
+            || !(sched || shared)
+        {
+            put_text(inout error, in CHECK_UNSUPPORTED_EFFECT);
+            error.extend(in effect.as_slice());
+            return false;
+        }
+        let ops = field(in facts, declared, in MEMBER_OPS);
+        for m in 0..items(in facts, ops) {
+            let op = item(in facts, ops, m);
+            let mut op_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_str_of(inout op_name, in facts, field(in facts, op, in MEMBER_NAME));
+            let op_params = field(in facts, op, in MEMBER_PARAMS);
+            let expected = expected_result(in facts, sched, in op_name.as_slice(), op_params);
+            if expected == EXPECT_NONE {
+                put_text(inout error, in CHECK_UNSUPPORTED_OPERATION);
+                error.extend(in effect.as_slice());
+                put_text(inout error, in SEPARATOR);
+                error.extend(in op_name.as_slice());
+                return false;
+            }
+            let mut bad = !result_is(in facts, field(in facts, op, in MEMBER_RESULT), expected);
+            for q in 0..items(in facts, op_params) {
+                let p = item(in facts, op_params, q);
+                bad = bad
+                    || !str_is(in facts, field(in facts, p, in MEMBER_PASS), in PASS_IN.as_bytes())
+                    || !is_simple(in facts, field(in facts, p, in MEMBER_TY));
+            }
+            if bad {
+                put_text(inout error, in CHECK_BAD_SIGNATURE);
+                error.extend(in effect.as_slice());
+                put_text(inout error, in SEPARATOR);
+                error.extend(in op_name.as_slice());
+                return false;
+            }
+        }
+    }
+    true
+}

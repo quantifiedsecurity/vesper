@@ -222,7 +222,7 @@ impl Link {
                     },
                 },
             },
-            T::Delivered(ge_bad, queue_delay_ns, reorder_extra_ns, arrive_at_ns) => Transmission {
+            T::Arrived(ge_bad, queue_delay_ns, reorder_extra_ns, arrive_at_ns) => Transmission {
                 ge_bad,
                 fate: Fate::Delivered {
                     queue_delay_ns,

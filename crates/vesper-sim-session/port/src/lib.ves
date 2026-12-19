@@ -57,33 +57,33 @@ const COMPACT_AT: u64 = 256;
 
 // A link's configuration (`LinkSpec` without its name), flattened: the
 // optional chain and reorder are a flag and their fields.
-copy struct LinkParams {
-    base_delay_ns: u64,
-    has_gilbert_elliott: bool,
-    good_to_bad_ppm: u32,
-    bad_to_good_ppm: u32,
-    loss_good_ppm: u32,
-    loss_bad_ppm: u32,
-    loss_ppm: u32,
-    duplicate_ppm: u32,
-    has_reorder: bool,
-    reorder_ppm: u32,
-    reorder_extra_delay_ns: u64,
-    buffer_packets: u32,
-    rate_bytes_per_sec: u64,
+pub copy struct LinkParams {
+    pub base_delay_ns: u64,
+    pub has_gilbert_elliott: bool,
+    pub good_to_bad_ppm: u32,
+    pub bad_to_good_ppm: u32,
+    pub loss_good_ppm: u32,
+    pub loss_bad_ppm: u32,
+    pub loss_ppm: u32,
+    pub duplicate_ppm: u32,
+    pub has_reorder: bool,
+    pub reorder_ppm: u32,
+    pub reorder_extra_delay_ns: u64,
+    pub buffer_packets: u32,
+    pub rate_bytes_per_sec: u64,
 }
 
 // What one transmission did (`Result<Transmission, LinkError>`): the
 // Gilbert-Elliott state the datagram saw, then its fate.
-copy enum TransmitOutcome {
+pub copy enum TransmitOutcome {
     TimeOverflow,
     Lost(bool, u8),
-    Delivered(bool, u64, u64, u64),
+    Arrived(bool, u64, u64, u64),
 }
 
 // One direction of a WAN path. `departures[head..]` are the departure times
 // of queued datagrams, ascending; `head` skips the served ones.
-struct LinkState {
+pub struct LinkState {
     params: LinkParams,
     rng: u64,
     bad: bool,
@@ -126,7 +126,11 @@ pub fn splitmix_chance(inout state: u64, ppm: u32) -> bool {
 
 // FNV-1a of a name, xor the seed rotated left by 17.
 pub fn name_seed(seed: u64, in name: Str) -> u64 {
-    let bytes = name.as_bytes();
+    name_seed_bytes(seed, in name.as_bytes())
+}
+
+// `name_seed` of a name held as bytes.
+pub fn name_seed_bytes(seed: u64, in bytes: Slice[u8]) -> u64 {
     let n = bytes.len();
     let mut h = FNV_OFFSET;
     for i in 0..n {
@@ -161,9 +165,14 @@ pub fn stationary_loss_ppm(
 }
 
 pub fn link_state_new(params: LinkParams, seed: u64, in name: Str) -> LinkState {
+    link_state_new_bytes(params, seed, in name.as_bytes())
+}
+
+// `link_state_new` of a name held as bytes.
+pub fn link_state_new_bytes(params: LinkParams, seed: u64, in name: Slice[u8]) -> LinkState {
     LinkState {
         params,
-        rng: name_seed(seed, in name),
+        rng: name_seed_bytes(seed, in name),
         bad: false,
         departures: ChunkSeq::new[u64](),
         head: 0,
@@ -351,7 +360,7 @@ pub fn link_state_transmit(
         },
     };
     insert_departure(inout l, departure);
-    TransmitOutcome::Delivered(ge_bad, departure -% at_ns, reorder_extra_ns, arrive_at_ns)
+    TransmitOutcome::Arrived(ge_bad, departure -% at_ns, reorder_extra_ns, arrive_at_ns)
 }
 
 // SHA-256 of `bytes` (program.rs `sha256_hex`, before hex).
@@ -403,28 +412,28 @@ const FLIGHT_WORDS: u64 = 3;
 const NO_MESSAGE: u64 = 0;
 
 // What a send did (`Result<Sent, NetError>`), without the payload.
-copy enum SendOutcome {
+pub copy enum SendOutcome {
     // The payload's byte length.
-    TooLarge(u64),
+    PayloadTooLarge(u64),
     InFlightFull,
     InboxFull,
     // The message id and its delivery time.
-    InFlight(u64, u64),
+    QueuedInFlight(u64, u64),
     // The message id, its delivery time and the drop reason.
     Dropped(u64, u64, u8),
 }
 
 // What an arrival did (`Option<Arrival>`), without the message.
-copy enum ArriveOutcome {
-    Unknown,
+pub copy enum ArriveOutcome {
+    UnknownMessage,
     // Handed to this waiting receive request.
-    Delivered(u64),
+    Handed(u64),
     Queued,
     Dropped(u8),
 }
 
 // The network. Endpoint tables are parallel to `endpoints` (ascending).
-struct NetState {
+pub struct NetState {
     max_in_flight: u64,
     max_inbox: u64,
     max_message_bytes: u64,
@@ -655,7 +664,7 @@ pub fn net_state_send(
     destination_up: bool,
 ) -> SendOutcome {
     if bytes > n.max_message_bytes {
-        return SendOutcome::TooLarge(bytes);
+        return SendOutcome::PayloadTooLarge(bytes);
     }
     let id = n.next_message;
     let delay = net_state_delay(in n, from, to);
@@ -685,7 +694,7 @@ pub fn net_state_send(
     n.flight.push(id);
     n.flight.push(from);
     n.flight.push(to);
-    SendOutcome::InFlight(id, deliver_at_ns)
+    SendOutcome::QueuedInFlight(id, deliver_at_ns)
 }
 
 // The message's link delay elapsed.
@@ -694,7 +703,7 @@ pub fn net_state_arrive(inout n: NetState, id: u64, destination_up: bool) -> Arr
     let mut i: u64 = 0;
     loop {
         if i >= len {
-            return ArriveOutcome::Unknown;
+            return ArriveOutcome::UnknownMessage;
         }
         if at(in n.flight.as_slice(), i) == id {
             break;
@@ -716,7 +725,7 @@ pub fn net_state_arrive(inout n: NetState, id: u64, destination_up: bool) -> Arr
     if w < n.waiters.len() {
         let request = at(in n.waiters.as_slice(), w +% 1);
         remove_words(inout n.waiters, w, PAIR_WORDS);
-        return ArriveOutcome::Delivered(request);
+        return ArriveOutcome::Handed(request);
     }
     n.inbox.push(to);
     n.inbox.push(id);
@@ -875,7 +884,7 @@ const NO_LSN: u64 = 0;
 
 // `Result<u64, WalError>`: the value is the LSN for an append, the batch
 // size for a flush, and 0 otherwise.
-copy enum WalResult {
+pub copy enum WalResult {
     Ok(u64),
     NotRecovered,
     AlreadyRecovered,
@@ -888,14 +897,14 @@ copy enum WalResult {
 }
 
 // What a crash did (`CrashApplied`).
-copy struct WalCrash {
+pub copy struct WalCrash {
     volatile_lost: u64,
     in_flight_records: u64,
     persisted_records: u64,
     torn_bytes: u64,
 }
 
-struct WalState {
+pub struct WalState {
     max_records: u64,
     max_bytes: u64,
     max_record_bytes: u64,
@@ -918,7 +927,7 @@ struct WalState {
 }
 
 // A recovery: whether the log was open for it, and the scan.
-struct WalRecovery {
+pub struct WalRecovery {
     ok: bool,
     scan: ScanResult,
 }
@@ -1156,7 +1165,11 @@ pub fn wal_state_check_append(in w: WalState, len: u64) -> WalResult {
 
 // Append to the volatile region; the result holds the assigned LSN.
 pub fn wal_state_append(inout w: WalState, in payload: Str) -> WalResult {
-    let bytes = payload.as_bytes();
+    wal_state_append_bytes(inout w, in payload.as_bytes())
+}
+
+// `wal_state_append` over the payload's bytes (UTF-8 JSON).
+pub fn wal_state_append_bytes(inout w: WalState, in bytes: Slice[u8]) -> WalResult {
     match wal_state_check_append(in w, bytes.len()) {
         WalResult::Ok(_) => {},
         other => {
@@ -1696,7 +1709,7 @@ const PEER_ACTION_SEND_ACK: u8 = 1;
 const PEER_ACTION_ARM_DELAY: u8 = 2;
 const PEER_ACTION_DELAY_OVERFLOW: u8 = 3;
 
-struct WarpPeerState {
+pub struct WarpPeerState {
     ranges: ChunkSeq[u64],
     unacked: u32,
     first_unacked_ns: u64,

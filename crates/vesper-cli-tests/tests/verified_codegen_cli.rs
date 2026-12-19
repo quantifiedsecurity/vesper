@@ -31,58 +31,6 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
-#[test]
-fn rejects_bad_flags_and_unsupported_programs() {
-    let dir = scratch("reject");
-    for args in [
-        vec!["build", "--codegen", "cranelift"],
-        vec!["run", "--codegen", "verified"],
-        vec!["build", "--codegen", "verified", "--verify-stack"],
-        vec![
-            "build",
-            "--codegen",
-            "verified",
-            "--target",
-            "powerpc64le-unknown-linux-gnu",
-        ],
-    ] {
-        let out = vesper()
-            .args(&args)
-            .arg(fixture("fibonacci.ves"))
-            .arg("-o")
-            .arg(dir.join("x"))
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "{args:?} should fail");
-    }
-    let source = dir.join("float.ves");
-    std::fs::write(
-        &source,
-        "fn r(a: f64, b: f64) -> f64 { a % b }\nfn main() -> f64 { r(1.5, 1.0) }\n",
-    )
-    .unwrap();
-    let out = vesper()
-        .arg("build")
-        .arg(&source)
-        .args([
-            "--codegen",
-            "verified",
-            "--target",
-            "x86_64-unknown-linux-gnu",
-            "-o",
-        ])
-        .arg(dir.join("y"))
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("unsupported Float"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// `--target riscv64gc-unknown-linux-gnu` cross-builds a static RV64 ELF;
 /// it runs under `qemu-riscv64` when that is installed.
 #[test]

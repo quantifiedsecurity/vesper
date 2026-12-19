@@ -37,6 +37,7 @@ use @vesper/json-doc::json::{
     u64_value,
 };
 use @vesper/sim-host::{SimHost, SimStep, handle_line};
+use @vesper/sim-session::sim_event_budget_allows;
 use @vesper/simpulse::{
     Ev,
     Kernel,
@@ -58,17 +59,89 @@ use @vesper/simpulse::{
     kernel_schedule_io,
     kernel_sleep,
     kernel_spawn,
+    kernel_task_state,
     kernel_unconsumed,
     kernel_yield_task,
 };
 use @vesper/tool-kit::{push_decimal, same};
-use self::expect::{Recorded, identity_mismatch, put_debug_journal, put_debug_source};
+use self::expect::{
+    Recorded,
+    identity_mismatch,
+    put_debug_journal,
+    put_debug_model,
+    put_debug_source,
+};
+use self::mstate::{
+    FAULT_CRASH,
+    FAULT_HEAL,
+    FAULT_PARTITION,
+    FAULT_RESTART,
+    FIRE_EPOCH_LIMIT,
+    FIRE_INSTANCE_LIMIT,
+    FIRE_MODEL,
+    LOST_NOT_STARTED,
+    LOST_PARKED,
+    LOST_READY,
+    Model,
+    Out,
+    STEP_BUDGET,
+    STEP_CONSERVATION,
+    STEP_IMMEDIATE,
+    STEP_MODEL,
+    STEP_PARK,
+    TIMER_AT,
+    TIMER_DELIVER,
+    TIMER_FAULT,
+    TIMER_FLUSH,
+    TIMER_KIND,
+    TIMER_TIMEOUT,
+    TIMER_WORDS,
+    durable_texts,
+    ev_restart,
+    ev_task_lost,
+    ev_wait_released,
+    fault_count,
+    fault_info,
+    fault_time,
+    fire_crash,
+    fire_crash_endpoints,
+    fire_deliver,
+    fire_flush,
+    fire_partition,
+    fire_restart,
+    fire_timeout,
+    index_of,
+    model_endpoint,
+    model_new,
+    op_net_recv,
+    op_net_send,
+    op_wal_append,
+    op_wal_flush,
+    op_wal_read,
+    op_wal_recover,
+    out_new,
+    process_name,
+    process_node,
+    put_durable_json,
+    put_durable_report,
+    put_lost_state,
+    put_timer_name,
+    restart_tasks,
+};
 use self::validate::{
     ACT_CANCEL_REQUESTED,
     ACT_CLOCK,
     ACT_EXTERNAL,
+    ACT_NET_RECV,
+    ACT_NET_SEND,
     ACT_SCRIPT,
     ACT_SLEEP,
+    ACT_WAL_APPEND,
+    ACT_WAL_FLUSH,
+    ACT_WAL_READ,
+    ACT_WAL_RECOVER,
+    ACT_XDP_FIRST,
+    ACT_XDP_LAST,
     ACT_YIELD,
     BIND_ACTION,
     BIND_EFFECT_FROM,
@@ -91,11 +164,14 @@ use self::validate::{
     MEMBER_ENTRY,
     MEMBER_FUNCTIONS,
     MEMBER_LOADED,
+    MEMBER_MODEL,
     MEMBER_PARAMS,
+    MEMBER_PROCESS,
     MEMBER_RESULT,
     MEMBER_SCRIPT,
     MEMBER_TASKS,
     MEMBER_TY,
+    MEMBER_WARP,
     POS_BINDING_ACTION,
     POS_BINDING_EFFECT,
     POS_BINDING_OPERATION,
@@ -105,12 +181,15 @@ use self::validate::{
     POS_ENTRY_OPERATION,
     POS_ENTRY_RESPONSE,
     POS_ENTRY_WRITES,
+    POS_MODEL_WARP,
     POS_SCENARIO_BINDINGS,
+    POS_SCENARIO_MODEL,
     POS_SCENARIO_TASKS,
     POS_TASK_ARGUMENTS,
     POS_TASK_CANCEL,
     POS_TASK_ENTRY,
     POS_TASK_NAME,
+    POS_TASK_PROCESS,
     POS_TASK_SCRIPT,
     POS_WRITE_ARGUMENT,
     POS_WRITE_VALUE,
@@ -122,6 +201,20 @@ use self::validate::{
 };
 use self::wire::from_wire;
 use self::world::{Types, import, pass_of, types_new, vars_new};
+use self::wstate::{
+    TIMER_WARP_BURST,
+    Warp,
+    warp_fire,
+    warp_held,
+    warp_initial_timers,
+    warp_leak_task,
+    warp_new,
+    warp_nic,
+    warp_none,
+    warp_op,
+    warp_report,
+    warp_timer_name,
+};
 
 // What a session ended in.
 pub const SESSION_COMPLETE: u64 = 0;
@@ -148,6 +241,7 @@ const WAIT_YIELD: u64 = 0;
 const WAIT_TIMER: u64 = 1;
 const WAIT_SCRIPT: u64 = 2;
 const WAIT_EXTERNAL: u64 = 3;
+const WAIT_MODEL: u64 = 4;
 
 // `Ret.code` of the kernel: ok.
 // The version of the SimPulse journal (`JOURNAL_VERSION`).
@@ -241,6 +335,7 @@ const OPEN_BRACE: u8 = 123;
 const CLOSE_BRACE: u8 = 125;
 const COMMA: u8 = 44;
 const COLON: u8 = 58;
+const AT_SIGN: u8 = 64;
 const QUOTE: u8 = 34;
 const MINUS: u8 = 45;
 // The width of an `i32`, to read an error code back from its sign extension.
@@ -289,6 +384,43 @@ pub struct Sess {
     expected: Recorded,
     replaying: bool,
     trace_cursor: u64,
+    // Per instance beyond the above: its process (NONE for none), the epoch
+    // it started in, whether it has started, was lost with its process, has
+    // an entry in the Rust session's `waits`, and whether that wait is one
+    // SimPulse holds unscheduled; the request and the effect and operation
+    // it waits on; the delivery a model operation parked for; its task.
+    process: ChunkSeq[u64],
+    epoch: ChunkSeq[u64],
+    started: ChunkSeq[bool],
+    lost: ChunkSeq[bool],
+    waiting: ChunkSeq[bool],
+    unscheduled: ChunkSeq[bool],
+    request: ChunkSeq[u64],
+    pending_effect: ChunkSeq[ChunkSeq[u8]],
+    pending_operation: ChunkSeq[ChunkSeq[u8]],
+    delivered: ChunkSeq[bool],
+    delivery_kind: ChunkSeq[u64],
+    delivery_value: ChunkSeq[u64],
+    delivery_response: ChunkSeq[ChunkSeq[u8]],
+    instance_task: ChunkSeq[u64],
+    // Per SimPulse task: its instance + 1 and its timer + 1 (0 for none).
+    task_instance: ChunkSeq[u64],
+    task_timer: ChunkSeq[u64],
+    // The model-internal timer tasks, as TIMER_WORDS words each.
+    timers: ChunkSeq[u64],
+    // The model of a version 2 scenario, where it is in the scenario, and
+    // the model trace.
+    has_model: bool,
+    model_node: u64,
+    m: Model,
+    // The Warp model of a version 3 scenario.
+    w: Warp,
+    next_request: u64,
+    model_trace: ChunkSeq[ChunkSeq[u8]],
+    model_cursor: u64,
+    // The tasks lost with their processes: as recorded, and as reported.
+    lost_json: ChunkSeq[ChunkSeq[u8]],
+    lost_line: ChunkSeq[ChunkSeq[u8]],
 }
 
 // The scenario's seed.
@@ -348,6 +480,31 @@ pub fn sess_journal(in z: Sess) -> ChunkSeq[ChunkSeq[u8]] {
     let mut copy: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     for i in 0..z.journal.len() {
         copy.push(sink sess_text(in z.journal, i));
+    }
+    copy
+}
+
+pub fn sess_model_trace(in z: Sess) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..z.model_trace.len() {
+        copy.push(sink sess_text(in z.model_trace, i));
+    }
+    copy
+}
+
+// The lost tasks as the recording lists them, and as the command prints them.
+pub fn sess_lost_json(in z: Sess) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..z.lost_json.len() {
+        copy.push(sink sess_text(in z.lost_json, i));
+    }
+    copy
+}
+
+pub fn sess_lost_lines(in z: Sess) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..z.lost_line.len() {
+        copy.push(sink sess_text(in z.lost_line, i));
     }
     copy
 }
@@ -763,17 +920,25 @@ fn kernel_fail(inout z.{error, expected, kernel, replaying}: Sess, r: Ret, inter
     )
 }
 
-// A source event, recorded; a replay first checks it against the recorded
-// trace.
-fn emit(
-    inout z.{error, expected.trace, kernel, replaying, trace, trace_cursor}: Sess,
-    sink event: ChunkSeq[u8],
-) -> u64 {
+// Whether `additional` more events fit the model's budget of events.
+fn budget_ok(in z: Sess, additional: u64) -> bool {
+    if !z.has_model {
+        return true;
+    }
+    sim_event_budget_allows(z.trace.len(), z.model_trace.len(), additional, z.m.max_events)
+}
+
+// A source event checked against the budget (with `alongside` more events
+// reserved) and a replay's recorded trace, without recording it.
+fn check_source(inout z: Sess, in event: Slice[u8], alongside: u64) -> u64 {
+    if !budget_ok(in z, 1 +% alongside) {
+        return stop(inout z.error, in z.kernel, in "EventLimit".as_bytes());
+    }
     if z.replaying {
         let at = z.trace_cursor;
         let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let matches = match z.expected.trace.try_get(at) {
-            Option::Some(recorded) => same(in recorded.as_slice(), in event.as_slice()),
+            Option::Some(recorded) => same(in recorded.as_slice(), in event),
             Option::None => false,
         };
         if !matches {
@@ -789,14 +954,77 @@ fn emit(
                 Option::None => put_text(inout detail, in "None"),
             }
             put_text(inout detail, in ", actual: ");
-            put_debug_source(inout detail, in event.as_slice());
+            put_debug_source(inout detail, in event);
             put_text(inout detail, in " }");
             return stop(inout z.error, in z.kernel, in detail.as_slice());
         }
-        z.trace_cursor = at +% 1;
+    }
+    STEP_OK
+}
+
+// A source event, recorded; a replay first checks it against the recorded
+// trace.
+fn emit(inout z: Sess, sink event: ChunkSeq[u8]) -> u64 {
+    let checked = check_source(inout z, in event.as_slice(), 0);
+    if checked != STEP_OK {
+        return checked;
+    }
+    if z.replaying {
+        z.trace_cursor = z.trace_cursor +% 1;
     }
     z.trace.push(sink event);
     STEP_OK
+}
+
+// Model events checked against the budget and a replay's recorded model
+// trace, without recording them.
+fn check_model(inout z: Sess, in events: ChunkSeq[ChunkSeq[u8]]) -> u64 {
+    if !budget_ok(in z, events.len()) {
+        return stop(inout z.error, in z.kernel, in "EventLimit".as_bytes());
+    }
+    if !z.replaying {
+        return STEP_OK;
+    }
+    for k in 0..events.len() {
+        let index = z.model_cursor +% k;
+        let event = sess_text(in events, k);
+        let matches = match z.expected.model_trace.try_get(index) {
+            Option::Some(recorded) => same(in recorded.as_slice(), in event.as_slice()),
+            Option::None => false,
+        };
+        if !matches {
+            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout detail, in "ModelTraceMismatch { index: ");
+            put_u64(inout detail, index);
+            put_text(inout detail, in ", expected: ");
+            match z.expected.model_trace.try_get(index) {
+                Option::Some(recorded) => {
+                    put_text(inout detail, in "Some(");
+                    put_debug_model(inout detail, in recorded.as_slice());
+                    detail.push(CLOSE_PAREN);
+                },
+                Option::None => put_text(inout detail, in "None"),
+            }
+            put_text(inout detail, in ", actual: ");
+            put_debug_model(inout detail, in event.as_slice());
+            put_text(inout detail, in " }");
+            return stop(inout z.error, in z.kernel, in detail.as_slice());
+        }
+    }
+    STEP_OK
+}
+
+// Model events, recorded.
+fn commit_model(
+    inout z.{model_cursor, model_trace, replaying}: Sess,
+    in events: ChunkSeq[ChunkSeq[u8]],
+) {
+    if z.replaying {
+        z.model_cursor = z.model_cursor +% events.len();
+    }
+    for k in 0..events.len() {
+        z.model_trace.push(sink sess_text(in events, k));
+    }
 }
 
 // The end of a replay: the whole recording must have been consumed, and the
@@ -818,6 +1046,14 @@ fn finish_checks(inout z: Sess) -> u64 {
         let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_text(inout detail, in "TraceUnconsumed { remaining: ");
         put_u64(inout detail, left);
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    let model_left = z.expected.model_trace.len() -% z.model_cursor;
+    if model_left != 0 {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "ModelTraceUnconsumed { remaining: ");
+        put_u64(inout detail, model_left);
         put_text(inout detail, in " }");
         return stop(inout z.error, in z.kernel, in detail.as_slice());
     }
@@ -867,7 +1103,73 @@ fn finish_checks(inout z: Sess) -> u64 {
         put_text(inout detail, in " }");
         return stop(inout z.error, in z.kernel, in detail.as_slice());
     }
+    let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut texts: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    durable_texts(inout z.m, inout names, inout texts);
+    let log = durable_mismatch(in z.expected, in names, in texts);
+    if !log.is_empty() {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "DurableMismatch { log: ");
+        put_debug_str(inout detail, in log.as_slice(), 0, log.len());
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    if !same_texts(in z.expected.lost, in z.lost_json) {
+        return stop(inout z.error, in z.kernel, in "LostMismatch".as_bytes());
+    }
     STEP_OK
+}
+
+// The first log whose durable record is not the recorded one (the logs by
+// name, then a recorded log the session does not have), or an empty name.
+fn durable_mismatch(
+    in expected: Recorded,
+    in names: ChunkSeq[ChunkSeq[u8]],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+) -> ChunkSeq[u8] {
+    for i in 0..names.len() {
+        let name = sess_text(in names, i);
+        let mut recorded = false;
+        for k in 0..expected.dur_keys.len() {
+            if same(in sess_text(in expected.dur_keys, k).as_slice(), in name.as_slice())
+                && same(
+                    in sess_text(in expected.dur_values, k).as_slice(),
+                    in sess_text(in texts, i).as_slice(),
+                )
+            {
+                recorded = true;
+            }
+        }
+        if !recorded {
+            return name;
+        }
+    }
+    for k in 0..expected.dur_keys.len() {
+        let key = sess_text(in expected.dur_keys, k);
+        let mut present = false;
+        for i in 0..names.len() {
+            if same(in sess_text(in names, i).as_slice(), in key.as_slice()) {
+                present = true;
+            }
+        }
+        if !present {
+            return key;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// Whether two lists of texts are the same.
+fn same_texts(in a: ChunkSeq[ChunkSeq[u8]], in b: ChunkSeq[ChunkSeq[u8]]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !same(in sess_text(in a, i).as_slice(), in sess_text(in b, i).as_slice()) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn sess_finish(inout z: Sess) -> u64 {
@@ -926,15 +1228,31 @@ fn name_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
     a.len() < b.len()
 }
 
-// Spawn the tasks: SimPulse task `i + 1` is task `i` of the scenario.
-fn spawn_tasks(
+// The model process a task belongs to, or NONE.
+fn task_process(in z: Sess, node: u64) -> u64 {
+    let named = sfield(in z.s, node, in MEMBER_PROCESS, POS_TASK_PROCESS);
+    if kind(in z.s, named) != STRING {
+        return NONE;
+    }
+    index_of(in z.m.procs.as_slice(), in text_of(in z.s, named).as_slice())
+}
+
+// Spawn an instance of the task `node`: a SimPulse task and its columns.
+fn spawn_instance(
     inout z.{
         completion,
+        delivered,
+        delivery_kind,
+        delivery_response,
+        delivery_value,
+        epoch,
         error,
         expected,
         has_output,
+        instance_task,
         journal,
         kernel,
+        lost,
         names,
         nodes,
         operations,
@@ -942,43 +1260,160 @@ fn spawn_tasks(
         owner,
         pending_arguments,
         pending_binding,
+        pending_effect,
+        pending_operation,
+        process,
         replaying,
-        s,
+        request,
         script_at,
+        started,
         submissions,
+        task_instance,
+        task_timer,
+        unscheduled,
         wait,
         wait_step,
+        waiting
     }: Sess,
+    node: u64,
+    sink name: ChunkSeq[u8],
+    epoch: u64,
+    process: u64,
 ) -> u64 {
+    let r = kernel_spawn(inout z.kernel);
+    sync(inout z.journal, in z.kernel);
+    if r.code != KERNEL_OK {
+        return kernel_error(
+            inout z.error,
+            in z.kernel,
+            in z.expected,
+            z.replaying,
+            r.code,
+            r.value,
+            false,
+        );
+    }
+    z.names.push(sink name);
+    z.nodes.push(node);
+    z.owner.push(OWNER_START);
+    z.wait.push(0);
+    z.wait_step.push(0);
+    z.completion.push(0);
+    z.pending_binding.push(0);
+    z.pending_arguments.push(sink ChunkSeq::new[u8]());
+    z.script_at.push(0);
+    z.operations.push(0);
+    z.submissions.push(0);
+    z.outputs.push(sink ChunkSeq::new[u8]());
+    z.has_output.push(false);
+    z.process.push(process);
+    z.epoch.push(epoch);
+    z.started.push(false);
+    z.lost.push(false);
+    z.waiting.push(false);
+    z.unscheduled.push(false);
+    z.request.push(0);
+    z.pending_effect.push(sink ChunkSeq::new[u8]());
+    z.pending_operation.push(sink ChunkSeq::new[u8]());
+    z.delivered.push(false);
+    z.delivery_kind.push(0);
+    z.delivery_value.push(0);
+    z.delivery_response.push(sink ChunkSeq::new[u8]());
+    z.instance_task.push(r.value);
+    z.task_instance.push(z.names.len());
+    z.task_timer.push(0);
+    STEP_OK
+}
+
+// Spawn a model-internal timer task that fires at `at`.
+fn spawn_timer(
+    inout z.{error, expected, journal, kernel, replaying, task_instance, task_timer, timers}: Sess,
+    kind: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    at: u64,
+) -> u64 {
+    let r = kernel_spawn(inout z.kernel);
+    sync(inout z.journal, in z.kernel);
+    if r.code != KERNEL_OK {
+        return kernel_error(
+            inout z.error,
+            in z.kernel,
+            in z.expected,
+            z.replaying,
+            r.code,
+            r.value,
+            false,
+        );
+    }
+    z.timers.push(kind);
+    z.timers.push(a);
+    z.timers.push(b);
+    z.timers.push(c);
+    z.timers.push(d);
+    z.timers.push(e);
+    z.timers.push(at);
+    z.task_instance.push(0);
+    z.task_timer.push(z.timers.len() / TIMER_WORDS);
+    STEP_OK
+}
+
+// Spawn the timers an operation asked for.
+fn spawn_timers(
+    inout z.{error, expected, journal, kernel, replaying, task_instance, task_timer, timers}: Sess,
+    in timers: Slice[u64],
+) -> u64 {
+    for k in 0..(timers.len() / TIMER_WORDS) {
+        let at = k *% TIMER_WORDS;
+        let status = spawn_timer(
+            inout z,
+            get(in timers, at),
+            get(in timers, at +% 1),
+            get(in timers, at +% 2),
+            get(in timers, at +% 3),
+            get(in timers, at +% 4),
+            get(in timers, at +% 5),
+            get(in timers, at +% TIMER_AT),
+        );
+        if status != STEP_OK {
+            return status;
+        }
+    }
+    STEP_OK
+}
+
+// Spawn the tasks (SimPulse task `i + 1` is task `i` of the scenario), then
+// the timers of the model's faults.
+fn spawn_tasks(inout z: Sess) -> u64 {
     let tasks = sfield(in z.s, root(in z.s), in MEMBER_TASKS, POS_SCENARIO_TASKS);
     for i in 0..items(in z.s, tasks) {
-        let r = kernel_spawn(inout z.kernel);
-        sync(inout z.journal, in z.kernel);
-        if r.code != KERNEL_OK {
-            return kernel_error(
-                inout z.error,
-                in z.kernel,
-                in z.expected,
-                z.replaying,
-                r.code,
-                r.value,
-                false,
-            );
-        }
         let node = item(in z.s, tasks, i);
-        z.names.push(sink text_of(in z.s, sfield(in z.s, node, in "name", POS_TASK_NAME)));
-        z.nodes.push(node);
-        z.owner.push(OWNER_START);
-        z.wait.push(0);
-        z.wait_step.push(0);
-        z.completion.push(0);
-        z.pending_binding.push(0);
-        z.pending_arguments.push(sink ChunkSeq::new[u8]());
-        z.script_at.push(0);
-        z.operations.push(0);
-        z.submissions.push(0);
-        z.outputs.push(sink ChunkSeq::new[u8]());
-        z.has_output.push(false);
+        let name = text_of(in z.s, sfield(in z.s, node, in "name", POS_TASK_NAME));
+        let process = task_process(in z, node);
+        let status = spawn_instance(inout z, node, sink name, 0, process);
+        if status != STEP_OK {
+            return status;
+        }
+    }
+    if z.has_model {
+        for k in 0..fault_count(in z.s, z.model_node) {
+            let at = fault_time(in z.s, z.model_node, k);
+            let status = spawn_timer(inout z, TIMER_FAULT, k, 0, 0, 0, 0, at);
+            if status != STEP_OK {
+                return status;
+            }
+        }
+    }
+    if z.w.has_warp {
+        let mut first: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        warp_initial_timers(in z.w, inout first);
+        let status = spawn_timers(inout z, in first.as_slice());
+        if status != STEP_OK {
+            return status;
+        }
     }
     STEP_OK
 }
@@ -1018,6 +1453,23 @@ pub fn sess_new(
     let fuel = u64_value(in s, sfield(in s, runtime, in MEMBER_FUEL, POS_RUNTIME_FUEL))
         .unwrap_or(0);
     let optimize = is_true(in s, sfield(in s, runtime, in MEMBER_OPTIMIZE, POS_RUNTIME_OPTIMIZE));
+    let mut model_node = sfield(in s, root(in s), in MEMBER_MODEL, POS_SCENARIO_MODEL);
+    if kind(in s, model_node) != OBJECT && kind(in s, model_node) != ARRAY {
+        model_node = NONE;
+    }
+    let made = model_new(in s, model_node);
+    let warp_node = if model_node == NONE {
+        NONE
+    } else {
+        sfield(in s, model_node, in MEMBER_WARP, POS_MODEL_WARP)
+    };
+    let warp = if warp_node != NONE
+        && (kind(in s, warp_node) == OBJECT || kind(in s, warp_node) == ARRAY)
+    {
+        warp_new(in s, warp_node, seed)
+    } else {
+        warp_none()
+    };
     Sess {
         f,
         s,
@@ -1057,6 +1509,32 @@ pub fn sess_new(
         expected,
         replaying,
         trace_cursor: 0,
+        process: ChunkSeq::new[u64](),
+        epoch: ChunkSeq::new[u64](),
+        started: ChunkSeq::new[bool](),
+        lost: ChunkSeq::new[bool](),
+        waiting: ChunkSeq::new[bool](),
+        unscheduled: ChunkSeq::new[bool](),
+        request: ChunkSeq::new[u64](),
+        pending_effect: ChunkSeq::new[ChunkSeq[u8]](),
+        pending_operation: ChunkSeq::new[ChunkSeq[u8]](),
+        delivered: ChunkSeq::new[bool](),
+        delivery_kind: ChunkSeq::new[u64](),
+        delivery_value: ChunkSeq::new[u64](),
+        delivery_response: ChunkSeq::new[ChunkSeq[u8]](),
+        instance_task: ChunkSeq::new[u64](),
+        task_instance: ChunkSeq::new[u64](),
+        task_timer: ChunkSeq::new[u64](),
+        timers: ChunkSeq::new[u64](),
+        has_model: model_node != NONE,
+        model_node,
+        m: made,
+        w: warp,
+        next_request: 1,
+        model_trace: ChunkSeq::new[ChunkSeq[u8]](),
+        model_cursor: 0,
+        lost_json: ChunkSeq::new[ChunkSeq[u8]](),
+        lost_line: ChunkSeq::new[ChunkSeq[u8]](),
     }
 }
 
@@ -1300,7 +1778,21 @@ fn read_delivery(
 
 // What the wake of a task is delivered as, or STEP_STOP's unexpected wake.
 fn dispatch(inout z: Sess, next: Next) -> u64 {
-    let i = next.task -% 1;
+    let slot = next.task -% 1;
+    let timer = get(in z.task_timer.as_slice(), slot);
+    if timer != 0 {
+        return dispatch_timer(inout z, next, timer -% 1);
+    }
+    let i = get(in z.task_instance.as_slice(), slot) -% 1;
+    if z.lost.try_get(i).unwrap_or(false) {
+        // Retire the crashed task's SimPulse token without resuming it.
+        let r = kernel_finish(inout z.kernel, next.task, true);
+        sync(inout z.journal, in z.kernel);
+        if r.code != KERNEL_OK {
+            return kernel_fail(inout z, r, true);
+        }
+        return STEP_OK;
+    }
     let owner = get(in z.owner.as_slice(), i);
     if owner == OWNER_START && next.wk == WAKE_START {
         let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1310,6 +1802,7 @@ fn dispatch(inout z: Sess, next: Next) -> u64 {
         if emitted != STEP_OK {
             return emitted;
         }
+        let _ = z.started.try_set(i, true);
         let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if !begin_request(inout z, i, inout request) {
             return STEP_DECLINED;
@@ -1348,6 +1841,47 @@ fn dispatch(inout z: Sess, next: Next) -> u64 {
             return STEP_DECLINED;
         }
         if rk == next.wrk && rv == next.wrv {
+            delivered = true;
+            with_outcome = true;
+        }
+    } else if wait == WAIT_MODEL && next.wk == WAKE_IO && next.wc == pending {
+        rk = get(in z.delivery_kind.as_slice(), i);
+        rv = get(in z.delivery_value.as_slice(), i);
+        if z.delivered.try_get(i).unwrap_or(false) && rk == next.wrk && rv == next.wrv {
+            let response = sess_text(in z.delivery_response, i);
+            let doc = parse(in response.as_slice());
+            let result = col(
+                in z.bound,
+                (get(in z.pending_binding.as_slice(), i) *% BIND_WORDS) +% BIND_RESULT,
+            );
+            let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let status = decode(
+                in z.f,
+                z.adts,
+                inout z.t,
+                result,
+                in doc,
+                root(in doc),
+                0,
+                true,
+                true,
+                inout d.wire,
+                inout d.response,
+                inout error,
+            );
+            if status != DECODED {
+                return STEP_DECLINED;
+            }
+            put_text(inout d.writes, in "[]");
+            if rk == RESULT_SUCCESS {
+                put_text(inout d.outcome, in "{\"success\":{\"bytes\":");
+                put_u64(inout d.outcome, rv);
+                put_text(inout d.outcome, in "}}");
+            } else {
+                put_text(inout d.outcome, in "{\"error\":{\"code\":");
+                put_u64(inout d.outcome, rv);
+                put_text(inout d.outcome, in "}}");
+            }
             delivered = true;
             with_outcome = true;
         }
@@ -1399,9 +1933,11 @@ fn dispatch(inout z: Sess, next: Next) -> u64 {
             return STEP_DECLINED;
         }
     }
-    if z.waits > 0 {
+    if z.waiting.try_get(i).unwrap_or(false) {
         z.waits = z.waits -% 1;
+        let _ = z.waiting.try_set(i, false);
     }
+    let _ = z.delivered.try_set(i, false);
     let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
     resume_request(i, in d.wire.as_slice(), inout request);
     let mut reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1414,7 +1950,7 @@ fn dispatch(inout z: Sess, next: Next) -> u64 {
 // A machine's execution reached through `begin` or `resume`, driven until it
 // parks on SimPulse, completes, or fails.
 fn drive(inout z: Sess, task: u64, in first_reply: Slice[u8]) -> u64 {
-    let i = task -% 1;
+    let i = get(in z.task_instance.as_slice(), task -% 1) -% 1;
     let mut reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
     reply.extend(in first_reply);
     loop {
@@ -1458,6 +1994,25 @@ fn drive(inout z: Sess, task: u64, in first_reply: Slice[u8]) -> u64 {
 
 // The task's value arrived: its output event, and the task finished.
 fn complete_task(inout z: Sess, i: u64, task: u64, in doc: Doc, value: u64) -> u64 {
+    if z.w.has_warp {
+        let name = sess_text(in z.names, i);
+        let mut held: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if warp_held(inout z.w, in name.as_slice(), inout held) {
+            let mut audit: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            warp_leak_task(inout z.w, in name.as_slice(), inout audit);
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout message, in "the task finished while still holding UMEM frames [");
+            message.extend(in held.as_slice());
+            put_text(inout message, in "]: ");
+            message.extend(in audit.as_slice());
+            return stop_model(
+                inout z,
+                in "Conservation",
+                in name.as_slice(),
+                in message.as_slice(),
+            );
+        }
+    }
     let result = task_result(inout z, i);
     let mut encoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1547,6 +2102,9 @@ fn operation(
         return STEP_DECLINED;
     }
     let mut arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // Where each argument starts and ends in `arguments`.
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
     arguments.push(OPEN_BRACKET);
     for a in 0..count {
         if a > 0 {
@@ -1554,6 +2112,7 @@ fn operation(
         }
         let ty = z.bound.kids.try_get(((first +% a) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        starts.push(arguments.len());
         let status = from_wire(
             in z.f,
             z.adts,
@@ -1568,6 +2127,7 @@ fn operation(
         if status != DECODED {
             return STEP_DECLINED;
         }
+        ends.push(arguments.len());
     }
     arguments.push(CLOSE_BRACKET);
     // The duration a sleep asks for.
@@ -1599,6 +2159,21 @@ fn operation(
         return emitted;
     }
     let at_ns = kernel_now_ns(in z.kernel);
+    if action >= ACT_WAL_RECOVER && action <= ACT_XDP_LAST {
+        return model_operation(
+            inout z,
+            i,
+            task,
+            binding,
+            action,
+            in effect.as_slice(),
+            in op.as_slice(),
+            in arguments.as_slice(),
+            in starts.as_slice(),
+            in ends.as_slice(),
+            inout next_reply,
+        );
+    }
     if action == ACT_CLOCK || action == ACT_CANCEL_REQUESTED {
         // The response is known at once: resume the machine with it.
         let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1647,7 +2222,6 @@ fn operation(
         if r.code != KERNEL_OK {
             return kernel_fail(inout z, r, true);
         }
-        z.waits = z.waits +% 1;
         return STEP_OK;
     }
     if action == ACT_SLEEP {
@@ -1658,7 +2232,8 @@ fn operation(
             return kernel_fail(inout z, r, true);
         }
         set(inout z.completion, i, r.value);
-        z.waits = z.waits +% 1;
+        set_wait(inout z, i, z.next_request, false, in effect.as_slice(), in op.as_slice());
+        z.next_request = z.next_request +% 1;
         return STEP_OK;
     }
     if action == ACT_SCRIPT {
@@ -1672,7 +2247,8 @@ fn operation(
             return kernel_fail(inout z, r, true);
         }
         set(inout z.completion, i, r.value);
-        z.waits = z.waits +% 1;
+        set_wait(inout z, i, z.next_request, true, in effect.as_slice(), in op.as_slice());
+        z.next_request = z.next_request +% 1;
         return submitted(inout z, i, task);
     }
     STEP_DECLINED
@@ -1823,7 +2399,8 @@ fn script_operation(
     }
     set(inout z.completion, i, r.value);
     let _ = bump(inout z.script_at, i);
-    z.waits = z.waits +% 1;
+    set_wait(inout z, i, z.next_request, false, in effect, in op);
+    z.next_request = z.next_request +% 1;
     submitted(inout z, i, task)
 }
 
@@ -1851,5 +2428,613 @@ fn submitted(inout z: Sess, i: u64, task: u64) -> u64 {
     if r.code != KERNEL_OK {
         return kernel_fail(inout z, r, true);
     }
+    STEP_OK
+}
+
+// ---- The models of a version 2 scenario.
+
+// The kernel's `State::WaitingIo`.
+const STATE_WAITING_IO: u64 = 3;
+// How a completion the session cancels ends.
+const IO_CANCELLED: u64 = 2;
+// The `Debug` words of a lost task's state.
+const LOST_STATE_NOT_STARTED: Str = "NotStarted";
+const LOST_STATE_READY: Str = "Ready";
+
+// The wait of instance `i`: a request, and what it waits on.
+fn set_wait(
+    inout z.{pending_effect, pending_operation, request, unscheduled, waiting, waits}: Sess,
+    i: u64,
+    request: u64,
+    unscheduled: bool,
+    in effect: Slice[u8],
+    in op: Slice[u8],
+) {
+    let _ = z.waiting.try_set(i, true);
+    let _ = z.unscheduled.try_set(i, unscheduled);
+    let _ = z.request.try_set(i, request);
+    let mut kept_effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kept_effect.extend(in effect);
+    let _ = z.pending_effect.try_set(i, sink kept_effect);
+    let mut kept_operation: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kept_operation.extend(in op);
+    let _ = z.pending_operation.try_set(i, sink kept_operation);
+    z.waits = z.waits +% 1;
+}
+
+// `SessionError::Model` and its relatives: `VARIANT { task: "T", message: "M" }`.
+fn stop_model(
+    inout z.{error, kernel}: Sess,
+    in variant: Str,
+    in task: Slice[u8],
+    in message: Slice[u8],
+) -> u64 {
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout detail, in variant);
+    put_text(inout detail, in " { task: ");
+    put_debug_str(inout detail, in task, 0, task.len());
+    put_text(inout detail, in ", message: ");
+    put_debug_str(inout detail, in message, 0, message.len());
+    put_text(inout detail, in " }");
+    stop(inout z.error, in z.kernel, in detail.as_slice())
+}
+
+// The decimal `u64` in `text`.
+fn parse_u64(in text: Slice[u8]) -> u64 {
+    let doc = parse(in text);
+    u64_value(in doc, root(in doc)).unwrap_or(0)
+}
+
+// Argument `k` of the canonical `arguments`.
+fn argument(
+    in arguments: Slice[u8],
+    in starts: Slice[u64],
+    in ends: Slice[u64],
+    k: u64,
+) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at = get(in starts, k);
+    let end = get(in ends, k);
+    loop {
+        if at >= end {
+            break;
+        }
+        text.push(arguments.try_get(at).unwrap_or(0));
+        at = at +% 1;
+    }
+    text
+}
+
+// A model operation of task `i`: the model answers at once or parks the task
+// until a timer fires.
+fn model_operation(
+    inout z: Sess,
+    i: u64,
+    task: u64,
+    binding: u64,
+    action: u64,
+    in effect: Slice[u8],
+    in op: Slice[u8],
+    in arguments: Slice[u8],
+    in starts: Slice[u64],
+    in ends: Slice[u64],
+    inout next_reply: ChunkSeq[u8],
+) -> u64 {
+    let now = kernel_now_ns(in z.kernel);
+    let name = sess_text(in z.names, i);
+    let epoch = get(in z.epoch.as_slice(), i);
+    let process = get(in z.process.as_slice(), i);
+    let request = z.next_request;
+    let target = sess_text(in z.bound.targets, binding);
+    let mut o = out_new();
+    if action == ACT_WAL_RECOVER {
+        let log = index_of(in z.m.log_names.as_slice(), in target.as_slice());
+        op_wal_recover(inout z.m, log, in name.as_slice(), epoch, now, inout o);
+    } else if action == ACT_WAL_APPEND {
+        let log = index_of(in z.m.log_names.as_slice(), in target.as_slice());
+        let record = argument(in arguments, in starts, in ends, 0);
+        op_wal_append(inout z.m, log, in name.as_slice(), now, in record.as_slice(), inout o);
+    } else if action == ACT_WAL_FLUSH {
+        let log = index_of(in z.m.log_names.as_slice(), in target.as_slice());
+        op_wal_flush(inout z.m, log, in name.as_slice(), epoch, now, request, inout o);
+    } else if action == ACT_WAL_READ {
+        let log = index_of(in z.m.log_names.as_slice(), in target.as_slice());
+        let index = parse_u64(in argument(in arguments, in starts, in ends, 0).as_slice());
+        op_wal_read(inout z.m, log, in name.as_slice(), now, index, inout o);
+    } else if action == ACT_NET_SEND {
+        let net = index_of(in z.m.net_names.as_slice(), in target.as_slice());
+        let to = parse_u64(in argument(in arguments, in starts, in ends, 0).as_slice());
+        let message = argument(in arguments, in starts, in ends, 1);
+        let from = model_endpoint(in z.s, z.model_node, process, in target.as_slice());
+        op_net_send(
+            inout z.m,
+            net,
+            process,
+            in name.as_slice(),
+            now,
+            to,
+            in message.as_slice(),
+            from,
+            inout o,
+        );
+    } else if action >= ACT_XDP_FIRST && action <= ACT_XDP_LAST {
+        let nic = warp_nic(in z.w, in target.as_slice());
+        let mut args: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        for k in 0..starts.len() {
+            args.push(sink argument(in arguments, in starts, in ends, k));
+        }
+        warp_op(
+            inout z.w,
+            nic,
+            action,
+            in name.as_slice(),
+            in args.as_slice(),
+            now,
+            request,
+            inout o,
+        );
+    } else {
+        let net = index_of(in z.m.net_names.as_slice(), in target.as_slice());
+        let timeout = parse_u64(in argument(in arguments, in starts, in ends, 0).as_slice());
+        let endpoint = model_endpoint(in z.s, z.model_node, process, in target.as_slice());
+        op_net_recv(
+            inout z.m,
+            net,
+            in name.as_slice(),
+            epoch,
+            now,
+            request,
+            timeout,
+            endpoint,
+            inout o,
+        );
+    }
+    if o.code == STEP_MODEL {
+        return stop_model(inout z, in "Model", in name.as_slice(), in o.message.as_slice());
+    }
+    if o.code == STEP_BUDGET {
+        return stop_model(inout z, in "ModelBudget", in name.as_slice(), in o.message.as_slice());
+    }
+    if o.code == STEP_CONSERVATION {
+        return stop_model(inout z, in "Conservation", in name.as_slice(), in o.message.as_slice());
+    }
+    if o.code == STEP_IMMEDIATE {
+        let result = col(in z.bound, (binding *% BIND_WORDS) +% BIND_RESULT);
+        let doc = parse(in o.response.as_slice());
+        let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut canonical: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = decode(
+            in z.f,
+            z.adts,
+            inout z.t,
+            result,
+            in doc,
+            root(in doc),
+            0,
+            true,
+            true,
+            inout wire,
+            inout canonical,
+            inout error,
+        );
+        if status != DECODED {
+            return STEP_DECLINED;
+        }
+        let mut resume_event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        open_event(inout resume_event, in "resume", in z, i);
+        resume_event.push(COMMA);
+        put_member(inout resume_event, in "response");
+        resume_event.extend(in canonical.as_slice());
+        resume_event.push(COMMA);
+        put_member(inout resume_event, in "writes");
+        put_text(inout resume_event, in "[]");
+        resume_event.push(COMMA);
+        put_member(inout resume_event, in "outcome");
+        put_text(inout resume_event, in "null");
+        close_event(inout resume_event);
+        let checked = check_source(inout z, in resume_event.as_slice(), o.events.len());
+        if checked != STEP_OK {
+            return checked;
+        }
+        let checked = check_model(inout z, in o.events);
+        if checked != STEP_OK {
+            return checked;
+        }
+        commit_model(inout z, in o.events);
+        if o.uses_request {
+            z.next_request = z.next_request +% 1;
+        }
+        let spawned = spawn_timers(inout z, in o.timers.as_slice());
+        if spawned != STEP_OK {
+            return spawned;
+        }
+        let emitted = emit(inout z, sink resume_event);
+        if emitted != STEP_OK {
+            return emitted;
+        }
+        let mut resume: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        resume_request(i, in wire.as_slice(), inout resume);
+        if !call(inout z.host, in resume.as_slice(), inout next_reply) {
+            return STEP_DECLINED;
+        }
+        return STEP_OK;
+    }
+    let checked = check_model(inout z, in o.events);
+    if checked != STEP_OK {
+        return checked;
+    }
+    commit_model(inout z, in o.events);
+    z.next_request = z.next_request +% 1;
+    set(inout z.wait, i, WAIT_MODEL);
+    set(inout z.pending_binding, i, binding);
+    let r = kernel_park_io(inout z.kernel, task, true);
+    sync(inout z.journal, in z.kernel);
+    if r.code != KERNEL_OK {
+        return kernel_fail(inout z, r, true);
+    }
+    set(inout z.completion, i, r.value);
+    set_wait(inout z, i, request, true, in effect, in op);
+    spawn_timers(inout z, in o.timers.as_slice())
+}
+
+// A model-internal timer task woke: it sleeps until its time, fires once and
+// finishes.
+fn dispatch_timer(inout z: Sess, next: Next, k: u64) -> u64 {
+    if next.wk == WAKE_START {
+        let at = get(in z.timers.as_slice(), (k *% TIMER_WORDS) +% TIMER_AT);
+        let now = kernel_now_ns(in z.kernel);
+        let delay = if at > now { at -% now } else { 0 };
+        let r = kernel_sleep(inout z.kernel, next.task, true, delay);
+        sync(inout z.journal, in z.kernel);
+        if r.code != KERNEL_OK {
+            return kernel_fail(inout z, r, true);
+        }
+        return STEP_OK;
+    }
+    if next.wk == WAKE_TIMER {
+        let fired = fire_timer(inout z, k);
+        if fired != STEP_OK {
+            return fired;
+        }
+        let r = kernel_finish(inout z.kernel, next.task, true);
+        sync(inout z.journal, in z.kernel);
+        if r.code != KERNEL_OK {
+            return kernel_fail(inout z, r, true);
+        }
+        return STEP_OK;
+    }
+    let mut task: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    timer_task_name(in z.w, in z.m, in z.timers.as_slice(), k, inout task);
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout detail, in "UnexpectedWake { task: ");
+    put_debug_str(inout detail, in task.as_slice(), 0, task.len());
+    put_text(inout detail, in " }");
+    stop(inout z.error, in z.kernel, in detail.as_slice())
+}
+
+// The instance waiting on `request`, or NONE.
+fn waiter_of(in z: Sess, request: u64) -> u64 {
+    for j in 0..z.names.len() {
+        if z.waiting.try_get(j).unwrap_or(false) && get(in z.request.as_slice(), j) == request {
+            return j;
+        }
+    }
+    NONE
+}
+
+// The answers a fire gave to parked requests: stored for the wake, and the
+// completion each is made.
+fn apply_deliveries(inout z: Sess, in o: Out) -> u64 {
+    for d in 0..o.delivery_requests.len() {
+        let j = waiter_of(in z, get(in o.delivery_requests.as_slice(), d));
+        if j == NONE {
+            continue;
+        }
+        let _ = z.delivered.try_set(j, true);
+        let _ = z.delivery_kind.try_set(j, get(in o.delivery_kinds.as_slice(), d));
+        let _ = z.delivery_value.try_set(j, get(in o.delivery_values.as_slice(), d));
+        let _ = z.delivery_response.try_set(j, sink sess_text(in o.delivery_responses, d));
+    }
+    for d in 0..o.delivery_requests.len() {
+        let j = waiter_of(in z, get(in o.delivery_requests.as_slice(), d));
+        if j == NONE {
+            continue;
+        }
+        let r = kernel_complete_io(
+            inout z.kernel,
+            get(in z.completion.as_slice(), j),
+            get(in o.delivery_kinds.as_slice(), d),
+            get(in o.delivery_values.as_slice(), d),
+        );
+        sync(inout z.journal, in z.kernel);
+        if r.code != KERNEL_OK {
+            return kernel_fail(inout z, r, true);
+        }
+    }
+    STEP_OK
+}
+
+// A timer task fired.
+fn fire_timer(inout z: Sess, k: u64) -> u64 {
+    let base = k *% TIMER_WORDS;
+    let kind_of = get(in z.timers.as_slice(), base);
+    let a = get(in z.timers.as_slice(), base +% 1);
+    let b = get(in z.timers.as_slice(), base +% 2);
+    let c = get(in z.timers.as_slice(), base +% 3);
+    let d = get(in z.timers.as_slice(), base +% 4);
+    let e = get(in z.timers.as_slice(), base +% 5);
+    let now = kernel_now_ns(in z.kernel);
+    let mut o = out_new();
+    if kind_of == TIMER_FAULT {
+        return fire_fault(inout z, k, a, now);
+    }
+    if kind_of >= TIMER_WARP_BURST {
+        warp_fire(inout z.w, in z.timers.as_slice(), k, now, inout o);
+        if o.code != STEP_IMMEDIATE {
+            return warp_fire_error(inout z, k, in o);
+        }
+        let checked = check_model(inout z, in o.events);
+        if checked != STEP_OK {
+            return checked;
+        }
+        commit_model(inout z, in o.events);
+        let spawned = spawn_timers(inout z, in o.timers.as_slice());
+        if spawned != STEP_OK {
+            return spawned;
+        }
+        return apply_deliveries(inout z, in o);
+    }
+    if kind_of == TIMER_DELIVER {
+        fire_deliver(inout z.m, a, b, now, inout o);
+    } else if kind_of == TIMER_TIMEOUT {
+        fire_timeout(inout z.m, a, b, c, d, now, inout o);
+    } else {
+        fire_flush(inout z.m, a, b, c, d, e, now, inout o);
+    }
+    let checked = check_model(inout z, in o.events);
+    if checked != STEP_OK {
+        return checked;
+    }
+    commit_model(inout z, in o.events);
+    apply_deliveries(inout z, in o)
+}
+
+// A Warp timer that failed: `Model`, `ModelBudget` or `Conservation` of the
+// timer's task.
+fn warp_fire_error(inout z.{error, kernel, m, timers, w}: Sess, k: u64, in o: Out) -> u64 {
+    let mut task: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    timer_task_name(in z.w, in z.m, in z.timers.as_slice(), k, inout task);
+    if o.code == STEP_BUDGET {
+        return stop_model(inout z, in "ModelBudget", in task.as_slice(), in o.message.as_slice());
+    }
+    if o.code == STEP_CONSERVATION {
+        return stop_model(inout z, in "Conservation", in task.as_slice(), in o.message.as_slice());
+    }
+    stop_model(inout z, in "Model", in task.as_slice(), in o.message.as_slice())
+}
+
+// The name of the task of timer `k`, behind its `model:` words.
+fn timer_task_name(
+    in w: Warp,
+    in m: Model,
+    in timers: Slice[u64],
+    k: u64,
+    inout text: ChunkSeq[u8],
+) {
+    let kind_of = get(in timers, (k *% TIMER_WORDS) +% TIMER_KIND);
+    if kind_of >= TIMER_WARP_BURST {
+        warp_timer_name(in w, in timers, k, inout text);
+    } else {
+        put_timer_name(in m, in timers, k, inout text);
+    }
+}
+
+// What a failed fault is: `Model { task: "model:fault#N", message }` or one
+// of the limits.
+fn fault_error(
+    inout z.{error, kernel, m, timers, w}: Sess,
+    k: u64,
+    code: u64,
+    in message: Slice[u8],
+) -> u64 {
+    if code == FIRE_MODEL {
+        let mut task: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        timer_task_name(in z.w, in z.m, in z.timers.as_slice(), k, inout task);
+        return stop_model(inout z, in "Model", in task.as_slice(), in message);
+    }
+    if code == FIRE_EPOCH_LIMIT {
+        return stop(inout z.error, in z.kernel, in "EpochLimit".as_bytes());
+    }
+    stop(inout z.error, in z.kernel, in "InstanceLimit".as_bytes())
+}
+
+// A fault of the scenario fired.
+fn fire_fault(inout z: Sess, k: u64, index: u64, now: u64) -> u64 {
+    let info = fault_info(in z.s, z.model_node, in z.m, index);
+    let mut o = out_new();
+    if info.kind == FAULT_CRASH {
+        fire_crash(inout z.m, in z.s, info.process, info.in_flight, now, inout o);
+        if o.code != STEP_IMMEDIATE {
+            return fault_error(inout z, k, o.code, in o.message.as_slice());
+        }
+        fire_crash_endpoints(
+            inout z.m,
+            in z.s,
+            process_node(in z.s, z.model_node, info.process),
+            now,
+            inout o,
+        );
+        let epoch = o.epoch;
+        let pname = process_name(in z.m, info.process);
+        let mut lost_now: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut released: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut json: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut lines: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        for idx in 0..z.names.len() {
+            if get(in z.process.as_slice(), idx) != info.process
+                || z.lost.try_get(idx).unwrap_or(false)
+                || z.has_output.try_get(idx).unwrap_or(false)
+            {
+                continue;
+            }
+            let tname = sess_text(in z.names, idx);
+            let pending = z.waiting.try_get(idx).unwrap_or(false);
+            let state = if pending {
+                LOST_PARKED
+            } else if z.started.try_get(idx).unwrap_or(false) {
+                LOST_READY
+            } else {
+                LOST_NOT_STARTED
+            };
+            let wait_effect = sess_text(in z.pending_effect, idx);
+            let wait_operation = sess_text(in z.pending_operation, idx);
+            let wait_request = get(in z.request.as_slice(), idx);
+            ev_task_lost(
+                inout o,
+                in tname.as_slice(),
+                epoch,
+                now,
+                state,
+                in wait_effect.as_slice(),
+                in wait_operation.as_slice(),
+                wait_request,
+            );
+            let completion = get(in z.completion.as_slice(), idx);
+            if pending && z.unscheduled.try_get(idx).unwrap_or(false) {
+                let held = kernel_task_state(in z.kernel, get(in z.instance_task.as_slice(), idx));
+                if held.kind == STATE_WAITING_IO && held.completion == completion {
+                    ev_wait_released(inout o, in tname.as_slice(), wait_request, now);
+                    released.push(completion);
+                }
+            }
+            lost_now.push(idx);
+            let mut record: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout record, in "{\"task\":");
+            put_string(inout record, in tname.as_slice());
+            put_text(inout record, in ",\"process\":");
+            put_string(inout record, in pname.as_slice());
+            put_text(inout record, in ",\"epoch\":");
+            put_u64(inout record, epoch);
+            put_text(inout record, in ",\"at_ns\":");
+            put_u64(inout record, now);
+            put_text(inout record, in ",\"state\":");
+            put_lost_state(
+                inout record,
+                state,
+                in wait_effect.as_slice(),
+                in wait_operation.as_slice(),
+                wait_request,
+            );
+            record.push(CLOSE_BRACE);
+            json.push(sink record);
+            let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout line, in "lost: ");
+            line.extend(in tname.as_slice());
+            put_text(inout line, in " (process ");
+            line.extend(in pname.as_slice());
+            put_text(inout line, in " epoch ");
+            put_u64(inout line, epoch);
+            put_text(inout line, in " at ");
+            put_u64(inout line, now);
+            put_text(inout line, in " ns, ");
+            if state == LOST_NOT_STARTED {
+                put_text(inout line, in LOST_STATE_NOT_STARTED);
+            } else if state == LOST_READY {
+                put_text(inout line, in LOST_STATE_READY);
+            } else {
+                put_text(inout line, in "Parked { effect: ");
+                put_debug_str(inout line, in wait_effect.as_slice(), 0, wait_effect.len());
+                put_text(inout line, in ", operation: ");
+                put_debug_str(inout line, in wait_operation.as_slice(), 0, wait_operation.len());
+                put_text(inout line, in ", request: Some(");
+                put_u64(inout line, wait_request);
+                put_text(inout line, in ") }");
+            }
+            line.push(CLOSE_PAREN);
+            lines.push(sink line);
+        }
+        let checked = check_model(inout z, in o.events);
+        if checked != STEP_OK {
+            return checked;
+        }
+        commit_model(inout z, in o.events);
+        for n in 0..lost_now.len() {
+            let idx = get(in lost_now.as_slice(), n);
+            let _ = z.lost.try_set(idx, true);
+            if z.waiting.try_get(idx).unwrap_or(false) {
+                z.waits = z.waits -% 1;
+                let _ = z.waiting.try_set(idx, false);
+            }
+            let _ = z.delivered.try_set(idx, false);
+            z.lost_json.push(sink sess_text(in json, n));
+            z.lost_line.push(sink sess_text(in lines, n));
+        }
+        for n in 0..released.len() {
+            let r = kernel_complete_io(
+                inout z.kernel,
+                get(in released.as_slice(), n),
+                IO_CANCELLED,
+                0,
+            );
+            sync(inout z.journal, in z.kernel);
+            if r.code != KERNEL_OK {
+                return kernel_fail(inout z, r, true);
+            }
+        }
+        return STEP_OK;
+    }
+    if info.kind == FAULT_RESTART {
+        if !fire_restart(inout z.m, info.process, inout o) {
+            return fault_error(inout z, k, o.code, in o.message.as_slice());
+        }
+        let epoch = o.epoch;
+        let list = restart_tasks(in z.s, z.model_node, info.process);
+        let count = items(in z.s, list);
+        if z.names.len() +% count > z.m.max_instances {
+            return fault_error(inout z, k, FIRE_INSTANCE_LIMIT, in "".as_bytes());
+        }
+        let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        for n in 0..count {
+            let mut name = text_of(
+                in z.s,
+                sfield(in z.s, item(in z.s, list, n), in "name", POS_TASK_NAME),
+            );
+            name.push(AT_SIGN);
+            put_u64(inout name, epoch);
+            names.push(sink name);
+        }
+        ev_restart(
+            inout o,
+            in process_name(in z.m, info.process).as_slice(),
+            epoch,
+            now,
+            in names.as_slice(),
+        );
+        let checked = check_model(inout z, in o.events);
+        if checked != STEP_OK {
+            return checked;
+        }
+        commit_model(inout z, in o.events);
+        for n in 0..count {
+            let status = spawn_instance(
+                inout z,
+                item(in z.s, list, n),
+                sink sess_text(in names, n),
+                epoch,
+                info.process,
+            );
+            if status != STEP_OK {
+                return status;
+            }
+        }
+        return STEP_OK;
+    }
+    fire_partition(inout z.m, info.network, info.a, info.b, info.kind == FAULT_HEAL, now, inout o);
+    let checked = check_model(inout z, in o.events);
+    if checked != STEP_OK {
+        return checked;
+    }
+    commit_model(inout z, in o.events);
     STEP_OK
 }

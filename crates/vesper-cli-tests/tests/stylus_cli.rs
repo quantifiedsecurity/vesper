@@ -91,43 +91,11 @@ impl Fixture {
                 .args(flags),
         )
     }
-    fn unchanged(&self, source: &[u8]) {
-        assert_eq!(fs::read(&self.path).unwrap(), source);
-        assert_eq!(fs::read_dir(&self.dir).unwrap().count(), 1);
-    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
-}
-#[test]
-fn malformed_and_unsupported_failures_leave_inputs_unchanged() {
-    for source in [
-        b"fn main(){/* unclosed".as_slice(),
-        b"fn main(){\xff}",
-        b"macro m($x:ty)->expr{quote{$x}} fn main(){m!(i64)}",
-        b"macro m($x:expr)->expr{quote{$x}} fn main(){m!(m!(42))}",
-    ] {
-        let f = Fixture::new(source);
-        assert!(!f.fmt(&["--json"]).status.success());
-        f.unchanged(source);
-    }
-    let f = Fixture::new(b"fn main(){42}");
-    assert!(!f.fmt(&["--unknown"]).status.success());
-    f.unchanged(b"fn main(){42}");
-    assert!(
-        !output(
-            support::command(&binary())
-                .arg("fmt")
-                .arg(&f.dir)
-                .arg("--recovery")
-                .arg("--check")
-        )
-        .status
-        .success()
-    );
-    f.unchanged(b"fn main(){42}");
 }
 #[cfg(unix)]
 #[test]

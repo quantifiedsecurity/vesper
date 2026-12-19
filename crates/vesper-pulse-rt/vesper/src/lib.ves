@@ -1434,9 +1434,7 @@ const SESSION_RESULT: u64 = 5;
 const SESSION_FIBER_ID: u64 = 6;
 const SESSION_EXIT_LEN: u64 = 7;
 const SESSION_ERROR_LEN: u64 = 8;
-const SESSION_STREAM: u64 = 9;
-const SESSION_HAS_FILE: u64 = 10;
-const SESSION_PANICKED: u64 = 11;
+const SESSION_PANICKED: u64 = 9;
 
 /// Park operations the runner answers (`abi::OP_YIELD`, `abi::OP_READ`).
 const OP_YIELD: u64 = 2;
@@ -1491,11 +1489,99 @@ fn exit_data(handle: u64) -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
     data
 }
 
+// The session's input: a descriptor the runner owns, or none.
+copy struct Input {
+    fd: i32,
+    // A pipe or terminal is read in order; a regular file at the offset the
+    // runner keeps.
+    stream: bool,
+}
+
+/// `Input::fd` of a session without input.
+const NO_FD: i32 = -1;
+/// `poll` waits for as long as it takes.
+const POLL_FOREVER: i32 = -1;
+
+fn no_input() -> Input {
+    Input { fd: NO_FD, stream: false }
+}
+
+// Duplicate the process's input for the session when it reads.
+fn open_input(reads: u64) -> Input eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
+    if reads == 0 {
+        return no_input();
+    }
+    let source = PulseRtSession::pulse_rt_input_fd();
+    if source < 0 || source > wrapping_i64(U32_MAX) {
+        return no_input();
+    }
+    let (fd, _) = PulseRtInput::fcntl(wrapping_i32(source), PulseRtInput::F_DUPFD_CLOEXEC, 0);
+    if fd < 0 {
+        return no_input();
+    }
+    // Only a regular file is read at an offset.
+    Input { fd, stream: PulseRtSession::pulse_rt_input_is_file(fd) == 0 }
+}
+
+fn close_input(input: Input) eff [Ffi[PulseRtInput]] {
+    if input.fd >= 0 {
+        let _ = PulseRtInput::close(input.fd);
+    }
+}
+
+// Block until `fd` is readable (or hung up, or in error, which the next
+// read reports). False when waiting is not possible.
+fn wait_readable(fd: i32) -> bool eff [Ffi[PulseRtInput]] {
+    let mut fds = PulseRtInput::PollFd { fd, events: PulseRtInput::POLLIN, revents: 0 };
+    loop {
+        let (ready, err) = PulseRtInput::poll(inout fds, 1, POLL_FOREVER);
+        if ready >= 0 {
+            return true;
+        }
+        if err != PulseRtInput::EINTR_ERR {
+            return false;
+        }
+    }
+}
+
+// Read up to the length of `buf` bytes of the input, at `offset` when it is
+// a file. Returns the byte count, or the negative errno.
+fn read_input(in input: Input, offset: u64, inout buf: ChunkSeq[u8]) -> i64
+    eff [Ffi[PulseRtInput]] {
+    loop {
+        let (n, err) = if input.stream {
+            PulseRtInput::read(input.fd, inout buf.as_slice_mut())
+        } else {
+            PulseRtInput::pread(input.fd, inout buf.as_slice_mut(), wrapping_i64(offset))
+        };
+        if n >= 0 {
+            return n;
+        }
+        if err == PulseRtInput::EINTR_ERR {
+            continue;
+        }
+        // An inherited nonblocking descriptor has nothing yet: wait for it.
+        if err == PulseRtInput::EAGAIN_ERR && wait_readable(input.fd) {
+            continue;
+        }
+        if err == 0 {
+            return 0 -% wrapping_i64(EIO);
+        }
+        return 0 -% wrapping_i64(err);
+    }
+}
+
 // Answer a read the fiber parked on, at `offset` of a file. Returns the
 // next park (or exit) and the file offset after the read.
-fn answer_read(handle: u64, len: u64, dest: u64, data_len: u64, offset: u64) -> (u64, u64)
-    eff [Ffi[PulseRtSession]] {
-    if session_word(handle, SESSION_HAS_FILE) == 0 {
+fn answer_read(
+    handle: u64,
+    in input: Input,
+    len: u64,
+    dest: u64,
+    data_len: u64,
+    offset: u64,
+) -> (u64, u64) eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
+    if input.fd < 0 {
         return (session_resume(handle, RESUME_ERROR, EBADF), offset);
     }
     // Reject the destination before any I/O.
@@ -1503,9 +1589,8 @@ fn answer_read(handle: u64, len: u64, dest: u64, data_len: u64, offset: u64) -> 
     if end < dest || end > data_len {
         return (session_resume(handle, RESUME_ERROR, EFAULT), offset);
     }
-    let stream = session_word(handle, SESSION_STREAM) != 0;
-    let positional = if stream { 0 } else { 1 };
-    let n = PulseRtSession::pulse_rt_session_read(handle, offset, positional, len);
+    let mut buf = zeroed(len);
+    let n = read_input(in input, offset, inout buf);
     if n < 0 {
         return (session_resume(handle, RESUME_ERROR, wrapping_u64(0 -% n)), offset);
     }
@@ -1514,16 +1599,20 @@ fn answer_read(handle: u64, len: u64, dest: u64, data_len: u64, offset: u64) -> 
     if next < offset {
         return (session_resume(handle, RESUME_ERROR, EIO), offset);
     }
-    let failed = PulseRtSession::pulse_rt_session_deliver(handle, dest, count);
+    let failed = PulseRtSession::pulse_rt_session_deliver(handle, dest, in buf[0..count]);
     if failed != 0 {
         return (session_resume(handle, RESUME_ERROR, failed), offset);
     }
-    let kept = if stream { offset } else { next };
+    let kept = if input.stream { offset } else { next };
     (session_resume(handle, RESUME_VALUE, count), kept)
 }
 
-fn run_value(handle: u64, in descriptor: Slice[u8], has_descriptor: bool) -> Finished
-    eff [Fail[Refusal], Ffi[PulseRtSession]] {
+fn run_value(
+    handle: u64,
+    in input: Input,
+    in descriptor: Slice[u8],
+    has_descriptor: bool,
+) -> Finished eff [Fail[Refusal], Ffi[PulseRtSession], Ffi[PulseRtInput]] {
     let mut typed = false;
     if has_descriptor {
         typed = parse_outputs(in descriptor).failures_count != 0;
@@ -1547,7 +1636,7 @@ fn run_value(handle: u64, in descriptor: Slice[u8], has_descriptor: bool) -> Fin
             } else {
                 let dest = session_word(handle, SESSION_ARG1);
                 let data_len = session_word(handle, SESSION_DATA_LEN);
-                let (next, at) = answer_read(handle, len, dest, data_len, offset);
+                let (next, at) = answer_read(handle, in input, len, dest, data_len, offset);
                 kind = next;
                 offset = at;
             }
@@ -1579,10 +1668,14 @@ fn run_value(handle: u64, in descriptor: Slice[u8], has_descriptor: bool) -> Fin
 /// Drive one session's fiber from its start to its exit and report it as
 /// `session_finish` does. `handle` is the Rust side's session
 /// (`Session::handle`); `descriptor` is one the check accepted.
-pub fn session_run(handle: u64, in descriptor: Slice[u8], has_descriptor: bool) -> Finished
-    eff [Ffi[PulseRtSession]] {
+pub fn session_run(
+    handle: u64,
+    in input: Input,
+    in descriptor: Slice[u8],
+    has_descriptor: bool,
+) -> Finished eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
     handle Fail[Refusal] in {
-        run_value(handle, in descriptor, has_descriptor)
+        run_value(handle, in input, in descriptor, has_descriptor)
     } with {
         return v => v,
         raise(e, _k) =>
@@ -1627,6 +1720,193 @@ fn report_failure(in reason: Slice[u8]) -> i64 eff [Ffi[PulseRtSession]] {
     RUNTIME_ERROR
 }
 
+// -------------------------------------------------------------------
+// VESPER_PULSE_DRIVER
+// -------------------------------------------------------------------
+//
+// A session is one fiber and reads its input itself, so no driver runs it;
+// the variable is still checked as it always was: a name that is not a
+// driver, a driver this OS lacks and a driver that fails to start each stop
+// the session with their text. Rust reads the variable, quotes text the way
+// `{:?}` does and starts (and drops) a driver; the rest is decided here.
+
+const DRIVER_AUTO: u64 = 0;
+const DRIVER_IO_URING: u64 = 1;
+const DRIVER_EPOLL: u64 = 2;
+const DRIVER_KQUEUE: u64 = 3;
+const DRIVER_IOCP: u64 = 4;
+const DRIVER_UNKNOWN: u64 = 5;
+
+/// `pulse_rt_driver_env` flags above the 32 bits of text length.
+const DRIVER_ENV_NOT_UNICODE: u64 = 4294967296;
+const DRIVER_ENV_UNSET: u64 = 8589934592;
+
+/// `pulse_rt_driver_start` results; 0 started.
+const DRIVER_STARTED: u64 = 0;
+const DRIVER_NOT_COMPILED: u64 = 1;
+
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_CASE_GAP: u8 = 32;
+
+const ERR_UNKNOWN_DRIVER: Str = "unknown pulse driver ";
+const ERR_DRIVER_CHOICES: Str = " (expected auto, io_uring, epoll, kqueue or iocp)";
+const ERR_DRIVER_PREFIX: Str = "pulse driver ";
+const ERR_DRIVER_NOT_COMPILED: Str = " is not available on this OS";
+const ERR_DRIVER_FAILED: Str = " failed to start: ";
+const ERR_NO_DRIVER: Str = "no pulse driver could start";
+const ERR_NO_DRIVER_SEP: Str = "; ";
+const ERR_NO_DRIVER_NAME_SEP: Str = ": ";
+
+fn lower_ascii(b: u8) -> u8 {
+    if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z {
+        b +% ASCII_CASE_GAP
+    } else {
+        b
+    }
+}
+
+// Whether `text` is `name` in any ASCII case.
+fn names_driver(in text: Slice[u8], name: Str) -> bool {
+    let want = name.as_bytes();
+    if text.len() != want.len() {
+        return false;
+    }
+    let mut i = 0;
+    loop {
+        if i >= text.len() {
+            break;
+        }
+        if lower_ascii(text.try_get(i).unwrap_or(0)) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+// The driver `text` (already trimmed) asks for.
+fn parse_driver(in text: Slice[u8]) -> u64 {
+    if text.len() == 0 || names_driver(in text, "auto") {
+        DRIVER_AUTO
+    } else if names_driver(in text, "io_uring")
+        || names_driver(in text, "io-uring")
+        || names_driver(in text, "uring")
+    {
+        DRIVER_IO_URING
+    } else if names_driver(in text, "epoll") {
+        DRIVER_EPOLL
+    } else if names_driver(in text, "kqueue") {
+        DRIVER_KQUEUE
+    } else if names_driver(in text, "iocp") {
+        DRIVER_IOCP
+    } else {
+        DRIVER_UNKNOWN
+    }
+}
+
+fn driver_name(kind: u64) -> Str {
+    if kind == DRIVER_IO_URING {
+        "io_uring"
+    } else if kind == DRIVER_EPOLL {
+        "epoll"
+    } else if kind == DRIVER_KQUEUE {
+        "kqueue"
+    } else {
+        "iocp"
+    }
+}
+
+fn debug_quote(in text: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
+    let mut probe = ChunkSeq::new[u8]();
+    let n = PulseRtSession::pulse_rt_debug_quote(in text, inout probe.as_slice_mut());
+    let mut quoted = zeroed(n);
+    let _ = PulseRtSession::pulse_rt_debug_quote(in text, inout quoted.as_slice_mut());
+    quoted
+}
+
+fn unknown_driver_error(in text: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in ERR_UNKNOWN_DRIVER.as_bytes());
+    error.extend(in debug_quote(in text).as_slice());
+    error.extend(in ERR_DRIVER_CHOICES.as_bytes());
+    error
+}
+
+fn driver_error(kind: u64, in tail: Slice[u8]) -> ChunkSeq[u8] {
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in ERR_DRIVER_PREFIX.as_bytes());
+    error.extend(in driver_name(kind).as_bytes());
+    error.extend(in tail);
+    error
+}
+
+// Start the one driver `kind` names: empty when it starts, else the reason.
+fn start_forced(kind: u64) -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
+    let started = PulseRtSession::pulse_rt_driver_start(kind);
+    if started == DRIVER_STARTED {
+        return ChunkSeq::new[u8]();
+    }
+    if started == DRIVER_NOT_COMPILED {
+        return driver_error(kind, in ERR_DRIVER_NOT_COMPILED.as_bytes());
+    }
+    let mut tail = ChunkSeq::new[u8]();
+    tail.extend(in ERR_DRIVER_FAILED.as_bytes());
+    tail.extend(in last_error().as_slice());
+    driver_error(kind, in tail.as_slice())
+}
+
+// Try the host's drivers in order: empty when one starts, else why none did.
+fn start_any() -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
+    let mut skipped = ChunkSeq::new[u8]();
+    let mut i = 0;
+    loop {
+        let kind = PulseRtSession::pulse_rt_host_driver(i);
+        if kind == 0 {
+            break;
+        }
+        let started = PulseRtSession::pulse_rt_driver_start(kind);
+        if started == DRIVER_STARTED {
+            return ChunkSeq::new[u8]();
+        }
+        if started == DRIVER_NOT_COMPILED {
+            return driver_error(kind, in ERR_DRIVER_NOT_COMPILED.as_bytes());
+        }
+        skipped.extend(in ERR_NO_DRIVER_SEP.as_bytes());
+        skipped.extend(in driver_name(kind).as_bytes());
+        skipped.extend(in ERR_NO_DRIVER_NAME_SEP.as_bytes());
+        skipped.extend(in last_error().as_slice());
+        i = i +% 1;
+    }
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in ERR_NO_DRIVER.as_bytes());
+    error.extend(in skipped.as_slice());
+    error
+}
+
+// Check `VESPER_PULSE_DRIVER`: empty when the session may run, else the
+// reason it may not.
+fn check_driver() -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
+    let mut probe = ChunkSeq::new[u8]();
+    let n = PulseRtSession::pulse_rt_driver_env(inout probe.as_slice_mut());
+    let mut kind = DRIVER_AUTO;
+    if n != DRIVER_ENV_UNSET {
+        let mut text = zeroed(n & U32_MAX);
+        let _ = PulseRtSession::pulse_rt_driver_env(inout text.as_slice_mut());
+        if (n & DRIVER_ENV_NOT_UNICODE) != 0 {
+            return unknown_driver_error(in text.as_slice());
+        }
+        kind = parse_driver(in text.as_slice());
+        if kind == DRIVER_UNKNOWN {
+            return unknown_driver_error(in text.as_slice());
+        }
+    }
+    if kind == DRIVER_AUTO {
+        return start_any();
+    }
+    start_forced(kind)
+}
+
 fn run_entry(
     entry: u64,
     frame_bytes: u64,
@@ -1634,7 +1914,7 @@ fn run_entry(
     reads: u64,
     in descriptor: Slice[u8],
     has_descriptor: bool,
-) -> i64 eff [Ffi[PulseRtSession]] {
+) -> i64 eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
     if has_descriptor {
         let check = descriptor_check(in descriptor);
         if check.refused {
@@ -1644,7 +1924,11 @@ fn run_entry(
             return report_failure(in reason.as_slice());
         }
     }
-    let handle = PulseRtSession::pulse_rt_session_open(entry, frame_bytes, effects, reads);
+    let unusable = check_driver();
+    if unusable.len() != 0 {
+        return report_failure(in unusable.as_slice());
+    }
+    let handle = PulseRtSession::pulse_rt_session_open(entry, frame_bytes, effects);
     if handle == 0 {
         let reason = last_error();
         if reason.len() == 0 {
@@ -1652,7 +1936,9 @@ fn run_entry(
         }
         return report_failure(in reason.as_slice());
     }
-    let fin = session_run(handle, in descriptor, has_descriptor);
+    let input = open_input(reads);
+    let fin = session_run(handle, in input, in descriptor, has_descriptor);
+    close_input(input);
     let panicked = session_word(handle, SESSION_PANICKED) != 0;
     PulseRtSession::pulse_rt_session_close(handle);
     if panicked {
@@ -1671,7 +1957,7 @@ fn run_entry(
 
 /// Run one compiled session to completion (`vesper_pulse_run_v2`).
 pub fn run_v2(entry: u64, frame_bytes: u64, effects: u64, reads: u64) -> i64
-    eff [Ffi[PulseRtSession]] {
+    eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
     let none = ChunkSeq::new[u8]();
     run_entry(
         entry,
@@ -1693,7 +1979,7 @@ pub fn run_typed_v2(
     reads: u64,
     descriptor: u64,
     len: u64,
-) -> i64 eff [Ffi[PulseRtSession]] {
+) -> i64 eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
     if descriptor == 0 {
         return RUNTIME_ERROR;
     }

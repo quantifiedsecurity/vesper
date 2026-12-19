@@ -21,6 +21,20 @@ impl Abi for Check {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Input { pub fd: i32, pub stream: bool }
+
+impl Abi for Input {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.fd, &mut out[0..]);
+        Abi::put(&self.stream, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        Input { fd: Abi::get(&words[0..]), stream: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reason {
     Eof,
     Syntax,
@@ -199,6 +213,7 @@ impl<'a> FinishedRef<'a> {
 }
 
 const _: () = assert!(<Check as Abi>::WORDS == 3);
+const _: () = assert!(<Input as Abi>::WORDS == 2);
 const _: () = assert!(<Reason as Abi>::WORDS == 1);
 const _: () = assert!(<i64 as Abi>::WORDS == 1);
 
@@ -212,7 +227,7 @@ unsafe extern "C" {
     fn vesper_pulse_rt_run_typed_v2(entry: i64, frame_bytes: i64, effects: i64, reads: i64, descriptor: i64, len: i64) -> i64;
     fn vesper_pulse_rt_run_v2(entry: i64, frame_bytes: i64, effects: i64, reads: i64) -> i64;
     fn vesper_pulse_rt_session_finish(result: *mut u64, descriptor: *mut u64, has_descriptor: i64, status: i64, result_word: i64, data: *mut u64) -> i64;
-    fn vesper_pulse_rt_session_run(result: *mut u64, handle: i64, descriptor: *mut u64, has_descriptor: i64) -> i64;
+    fn vesper_pulse_rt_session_run(result: *mut u64, handle: i64, input: *mut u64, descriptor: *mut u64, has_descriptor: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `pulse_rt`.
@@ -277,11 +292,13 @@ pub fn session_finish(descriptor: &[u8], has_descriptor: bool, status: u64, resu
 }
 
 /// Calls `session_run` of the Vesper library `pulse_rt` (`vesper_pulse_rt_session_run`).
-pub fn session_run(handle: u64, descriptor: &[u8], has_descriptor: bool) -> Finished {
+pub fn session_run(handle: u64, input: Input, descriptor: &[u8], has_descriptor: bool) -> Finished {
     let mut result = [0u64; 3];
+    let mut arg_input = [0u64; <Input as Abi>::WORDS];
+    Abi::put(&input, &mut arg_input);
     // SAFETY: `vesper_pulse_rt_session_run` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice(descriptor, |view_descriptor| unsafe { vesper_pulse_rt_session_run(result.as_mut_ptr(), handle as i64, view_descriptor, has_descriptor as i64) });
+    let raw = vesper_port_abi::with_slice(descriptor, |view_descriptor| unsafe { vesper_pulse_rt_session_run(result.as_mut_ptr(), handle as i64, arg_input.as_mut_ptr(), view_descriptor, has_descriptor as i64) });
     unsafe { Finished::from_words(&result[0..]) }
 }

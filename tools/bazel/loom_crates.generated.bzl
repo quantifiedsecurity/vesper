@@ -938,6 +938,9 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
             vsys = [
+                "input-linux.vsys",
+                "input-macos.vsys",
+                "input-windows.vsys",
                 "session-linux.vsys",
                 "session-macos.vsys",
                 "session-windows.vsys",

@@ -1,7 +1,7 @@
-//! Driver edge cases as plain expectations: the output-path and write errors
-//! of `build --target wasm32-wasip2`, the refusals the wasm backend prints,
-//! the write error of `emit`, a full stdout, `fmt` and `verify` usage text,
-//! and how `vesper <tool>` finds a `vesper-<tool>` program.
+//! Driver edge cases the replays in tests/cli cannot hold: the wasm output path
+//! errors that need a missing directory, the write error of `emit`, a full
+//! stdout, `fmt` reading standard input, library build options whose object the
+//! test reads, and how `vesper <tool>` finds a `vesper-<tool>` program.
 //!
 //! The broader corpus differentials (`check`, `emit`, package load, library
 //! builds) are covered by crates/vesper-stage2-gate/tests/cli_front.rs and
@@ -10,7 +10,6 @@
 mod support;
 
 use std::{
-    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -30,24 +29,12 @@ const MAIN_SOURCE: &str = "fn main() -> i64 { 42 }";
 const STAGE_PREFIX: &str = ".vesper-tmp-";
 /// The staging counter of the first output.
 const FIRST_STAGE_INDEX: u32 = 0;
-/// Layers of the nested-struct export: the leaf scalar counts toward the WIT
-/// type depth, so the deepest accepted entry is `Layer30`.
-const NESTED_LAYERS: u32 = 32;
-const DEEPEST_ACCEPTED_LAYER: u32 = 30;
-const FIRST_REFUSED_LAYER: u32 = 31;
-/// The branches that push a function past the wasm backend's block limit.
-const BLOCK_LIMIT_BRANCHES: usize = 1400;
-/// The backend's limit, as the diagnostic prints it.
-const BLOCK_LIMIT: u32 = 4096;
 /// A full device, where every write fails with ENOSPC.
 #[cfg(target_os = "linux")]
 const FULL_DEVICE: &str = "/dev/full";
 /// The message ENOSPC prints.
 #[cfg(target_os = "linux")]
 const NO_SPACE: &str = "No space left on device";
-/// The usage line of `vesper fmt --help` and `vesper verify --help`.
-const FMT_USAGE: &str = "Usage: vesper fmt [PATH...] [--recovery | --proof-comments]";
-const VERIFY_USAGE: &str = "Usage: vesper verify SOURCE_OR_PACKAGE";
 
 struct Scratch(PathBuf);
 
@@ -108,32 +95,6 @@ fn names(dir: &Path) -> Vec<String> {
     found
 }
 
-/// An output path that is not a file leaves the tree alone and fails with
-/// the compiler's error: no component, no temporary file, the directory that
-/// was in the way untouched.
-#[cfg(unix)]
-#[test]
-fn wasm_output_paths_that_name_no_file_fail_without_a_trace() {
-    const KEEP: &str = "preserve me";
-    let scratch = Scratch::new("wasm-output-path");
-    let input = scratch.write("main.ves", MAIN_SOURCE);
-    let occupied = scratch.0.join("occupied");
-    fs::create_dir(&occupied).unwrap();
-    let marker = occupied.join("keep");
-    fs::write(&marker, KEEP).unwrap();
-    for path in ["", ".", "..", "/", "child/..", "occupied"] {
-        let output = wasm_build(&scratch.0, Path::new(path), &input, false);
-        assert_eq!(output.status.code(), Some(REFUSED), "{path:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{path:?}: {output:?}");
-        assert!(
-            stderr(&output).starts_with("vesper: "),
-            "{path:?}: {output:?}"
-        );
-        assert_eq!(fs::read_to_string(&marker).unwrap(), KEEP, "{path:?}");
-        assert_eq!(names(&scratch.0), ["main.ves", "occupied"], "{path:?}");
-    }
-}
-
 /// A missing parent directory fails opening the staged temporary, and the
 /// error names that file, next to the requested output.
 #[cfg(unix)]
@@ -163,85 +124,6 @@ fn assert_refusal(dir: &Path, input: &Path, no_opt: bool) -> String {
     assert_eq!(output.status.code(), Some(REFUSED), "{output:?}");
     assert!(!out.exists(), "a refused build wrote its component");
     stderr(&output)
-}
-
-/// Exported types nested past the WIT depth limit, and `Unit` inside an
-/// exported aggregate, are refused with the type that ends the walk; a nest
-/// exactly at the depth limit builds.
-#[test]
-fn wasm_refuses_deep_and_unit_exports() {
-    let scratch = Scratch::new("wasm-export-depth");
-    // The leaf scalar counts toward the WIT type depth.
-    let mut nested = String::from("struct Layer0 { leaf: u64 }\n");
-    for level in 1..NESTED_LAYERS {
-        writeln!(nested, "struct Layer{level} {{ next: Layer{} }}", level - 1).unwrap();
-    }
-    let cases = [
-        (
-            format!("{nested}fn main(x: Layer{DEEPEST_ACCEPTED_LAYER}) -> u64 {{ 42 }}"),
-            None,
-        ),
-        (
-            format!("{nested}fn main(x: Layer{FIRST_REFUSED_LAYER}) -> u64 {{ 42 }}"),
-            Some("recursive or too deeply nested type u64"),
-        ),
-        (
-            "fn main(a: (Unit, u64)) -> u64 { 42 }".to_owned(),
-            Some("Unit inside an exported aggregate"),
-        ),
-    ];
-    for (source, refusal) in cases {
-        let input = scratch.write("main.ves", &source);
-        for no_opt in [false, true] {
-            expect_export(&scratch.0, &input, no_opt, refusal, &source);
-        }
-    }
-}
-
-/// A recursive exported type is refused with its name, alone and next to a
-/// `Unit` aggregate.
-#[test]
-fn wasm_refuses_recursive_exports() {
-    let scratch = Scratch::new("wasm-export-recursive");
-    let recursive = "struct Node { next: Option[Box[Node]] }\n";
-    let cases = [
-        (
-            format!("{recursive}fn main(x: Option[Node]) -> u64 {{ 42 }}"),
-            "recursive or too deeply nested type Node",
-        ),
-        (
-            format!("{recursive}fn main(a: (Unit, u64), b: Option[Node]) -> u64 {{ 42 }}"),
-            "Unit inside an exported aggregate",
-        ),
-    ];
-    for (source, refusal) in cases {
-        let input = scratch.write("main.ves", &source);
-        for no_opt in [false, true] {
-            expect_export(&scratch.0, &input, no_opt, Some(refusal), &source);
-        }
-    }
-}
-
-/// Builds `input` for wasm and checks it either builds (`None`) or is
-/// refused with the export type refusal `refusal`.
-fn expect_export(dir: &Path, input: &Path, no_opt: bool, refusal: Option<&str>, source: &str) {
-    match refusal {
-        Some(refusal) => {
-            let text = assert_refusal(dir, input, no_opt);
-            assert_eq!(
-                text.lines().next().unwrap(),
-                format!("{WASM_REFUSAL_PREFIX}unsupported ExportType: {refusal}"),
-                "{source}"
-            );
-        }
-        None => {
-            let out = dir.join("out.wasm");
-            let output = wasm_build(dir, &out, input, no_opt);
-            assert!(output.status.success(), "{source}: {output:?}");
-            assert!(out.is_file());
-            fs::remove_file(out).unwrap();
-        }
-    }
 }
 
 /// Names that collapse to the same WIT name, empty variants and duplicate
@@ -310,34 +192,6 @@ fn wasm_refuses_what_wit_cannot_name() {
     }
 }
 
-/// A function past the backend's block limit is refused by name, whether it
-/// is the entry or an earlier function.
-#[test]
-fn wasm_refuses_a_function_past_the_block_limit() {
-    let scratch = Scratch::new("wasm-block-limit");
-    let branches = "if x { n = wrapping_add(n, 1); }\n".repeat(BLOCK_LIMIT_BRANCHES);
-    let body = format!("let mut n: u64 = 0;\n{branches}n");
-    let entry_limit = format!("fn main(in x: bool) -> u64 {{ {body} }}\n");
-    let earlier_operation = format!(
-        "fn large(x: bool) -> u64 {{ {body} }}\n\
-         fn main(in x: bool) -> u64 {{\n\
-             let mut s = ChunkSeq::new[u64]();\n\
-             s.push(1);\n\
-             wrapping_add(s.len(), large(x))\n\
-         }}\n"
-    );
-    for (source, function) in [(entry_limit, "main"), (earlier_operation, "large")] {
-        let input = scratch.write("main.ves", &source);
-        // The unoptimized graph reaches the bound without timing the
-        // optimizer on a deliberately oversized function.
-        let text = assert_refusal(&scratch.0, &input, true);
-        assert_eq!(
-            text.lines().next().unwrap(),
-            format!("{WASM_REFUSAL_PREFIX}limit: {function}: more than {BLOCK_LIMIT} blocks")
-        );
-    }
-}
-
 /// An object written over a directory fails (exit 1, nothing written); written
 /// to a file it is an ELF object. The error names the output and says it
 /// could not write the object.
@@ -396,49 +250,6 @@ fn text_commands_to_a_full_stdout_fail() {
             .output()
             .unwrap();
         assert!(!output.status.success(), "{args:?}: {output:?}");
-    }
-}
-
-fn run_in_scratch(args: &[&str]) -> (Option<i32>, String, String) {
-    let scratch = Scratch::new("usage");
-    let output = vesper_in(&scratch.0).args(args).output().unwrap();
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr(&output),
-    )
-}
-
-/// `fmt --help` names `--proof-comments`, the mode a formatter that checks
-/// proof comments has.
-#[test]
-fn fmt_help_lists_proof_comments() {
-    for flag in ["--help", "-h"] {
-        let (status, stdout, stderr) = run_in_scratch(&["fmt", flag]);
-        assert_eq!(status, Some(0), "{stderr}");
-        assert!(stdout.starts_with(FMT_USAGE), "{stdout}");
-        assert!(stdout.contains("Proof-comment mode formats"), "{stdout}");
-    }
-}
-
-/// `verify` without `--format` or `--extract-lean` runs the native verifier;
-/// its help names the extraction mode and a bare call asks for a source.
-#[test]
-fn verify_default_mode_asks_for_a_source() {
-    for flag in ["--help", "-h"] {
-        let (status, stdout, stderr) = run_in_scratch(&["verify", flag]);
-        assert_eq!(status, Some(0), "{stderr}");
-        assert!(stdout.starts_with(VERIFY_USAGE), "{stdout}");
-        assert!(
-            stdout.contains("--extract-lean (alias --extract)"),
-            "{stdout}"
-        );
-    }
-    for args in [&["verify"][..], &["verify", "--json"]] {
-        let (status, stdout, stderr) = run_in_scratch(args);
-        assert_eq!(status, Some(REFUSED));
-        assert_eq!(stdout, "");
-        assert_eq!(stderr, "vesper: verify requires a source file\n");
     }
 }
 
@@ -1441,317 +1252,6 @@ fn fmt_reads_standard_input() {
         assert_eq!(got, (code, stdout.to_owned(), stderr.to_owned()));
     }
 }
-
-/// What a read-only command prints for one argument vector.
-struct Answer {
-    args: &'static [&'static str],
-    code: i32,
-    stdout: &'static str,
-    stderr: &'static str,
-}
-
-fn seed_graph_tree(dir: &Path) {
-    let lock = serde_json::json!({
-        "schema_version": 1,
-        "roots": ["@acme/app"],
-        "packages": [
-            {
-                "name": "@acme/app",
-                "version": "1.0.0",
-                "source": { "kind": "path", "path": "." },
-                "digest": "0".repeat(64),
-                "features": [],
-                "capability_ceiling": ["Fail"],
-                "required_capabilities": ["Fail"],
-                "forbid_unsafe_ffi": true,
-                "dependencies": [
-                    {
-                        "package": "@acme/lib",
-                        "requirement": "^1.0",
-                        "allowed_capabilities": ["Fail"],
-                        "requested_features": ["std"]
-                    }
-                ],
-                "system_dependencies": []
-            },
-            {
-                "name": "@acme/lib",
-                "version": "1.2.0",
-                "source": { "kind": "path", "path": "lib" },
-                "digest": "1".repeat(64),
-                "features": ["std"],
-                "capability_ceiling": ["Fail"],
-                "required_capabilities": [],
-                "forbid_unsafe_ffi": true,
-                "dependencies": [],
-                "system_dependencies": []
-            }
-        ],
-        "system_packages": []
-    });
-    fs::write(
-        dir.join("Loom.lock"),
-        serde_json::to_vec_pretty(&lock).unwrap(),
-    )
-    .unwrap();
-    fs::write(dir.join("bad.lock"), "{not-json").unwrap();
-    // A snapshot in the `Solution` schema that validates, with a native
-    // dependency, an unused native selection and an unreachable package,
-    // and one that does not (a root the selections do not meet).
-    let valid = serde_json::json!({
-        "schema_version": 1,
-        "roots": [{ "name": "@acme/app", "version": "^1" }],
-        "packages": [
-            {
-                "manifest": {
-                    "package": {
-                        "name": "@acme/app",
-                        "version": "1.0.0",
-                        "edition": "2026",
-                        "capability_ceiling": ["Fail", "Net"]
-                    },
-                    "dependencies": {
-                        "@acme/lib": { "version": "^1.2", "effects": ["Fail", "Net"], "features": ["std"] }
-                    },
-                    "features": {
-                        "default": { "enables_effects": ["Fail"], "sys_deps": ["zlib ^1.2"] }
-                    }
-                },
-                "features": ["default"]
-            },
-            {
-                "manifest": {
-                    "package": {
-                        "name": "@acme/lib",
-                        "version": "1.2.0",
-                        "edition": "2026",
-                        "capability_ceiling": ["Fail", "Net"]
-                    },
-                    "features": { "std": { "enables_effects": ["Net"] } }
-                }
-            },
-            {
-                "manifest": {
-                    "package": { "name": "@acme/unused", "version": "0.1.0", "edition": "2026" }
-                }
-            }
-        ],
-        "system_packages": [
-            { "name": "zlib", "version": "1.2.13" },
-            { "name": "libc", "version": "0.2.0" }
-        ]
-    });
-    fs::write(
-        dir.join("valid.lock"),
-        serde_json::to_vec_pretty(&valid).unwrap(),
-    )
-    .unwrap();
-    let mut invalid = valid;
-    invalid["roots"][0]["version"] = serde_json::json!("^9");
-    fs::write(
-        dir.join("invalid.lock"),
-        serde_json::to_vec(&invalid).unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        dir.join("empty.lock"),
-        r#"{"schema_version":1,"roots":[],"packages":[],"system_packages":[]}"#,
-    )
-    .unwrap();
-}
-
-/// `vesper graph` over a lock snapshot fixture: help, argument errors, the
-/// text, JSON and DOT reports, package filters, inverted edges and the
-/// refusals of a damaged, empty or invalid snapshot.
-#[test]
-fn graph_answers_every_vector() {
-    let scratch = Scratch::new("graph");
-    seed_graph_tree(&scratch.0);
-    let mut failures = vec![];
-    for case in GRAPH_CASES {
-        let output = vesper_in(&scratch.0).args(case.args).output().unwrap();
-        let got = (
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr(&output),
-        );
-        let want = (
-            Some(case.code),
-            case.stdout.to_owned(),
-            case.stderr.to_owned(),
-        );
-        if got != want {
-            failures.push(format!("{:?}:\n  want {want:?}\n  got  {got:?}", case.args));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-const GRAPH_CASES: &[Answer] = &[
-    Answer {
-        args: &["graph", "--help"],
-        code: 0,
-        stdout: "Usage: vesper graph [Loom.lock] [--package @org/name] [--invert] [--json|--dot]\n\nInspect declared snapshot metadata without resolving, executing or modifying files.\n--package selects a reachable package and its dependency closure.\n--invert follows dependents instead, and reverses drawn arrows.\n--json emits the versioned inspection report; --dot emits Graphviz DOT.\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "-h"],
-        code: 0,
-        stdout: "Usage: vesper graph [Loom.lock] [--package @org/name] [--invert] [--json|--dot]\n\nInspect declared snapshot metadata without resolving, executing or modifying files.\n--package selects a reachable package and its dependency closure.\n--invert follows dependents instead, and reverses drawn arrows.\n--json emits the versioned inspection report; --dot emits Graphviz DOT.\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "--unknown"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: unknown graph option '--unknown'\n",
-    },
-    Answer {
-        args: &["graph", "--package"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: --package requires a package name\n",
-    },
-    Answer {
-        args: &["graph", "--package", "@acme/app", "--package", "@acme/lib"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: --package may only be specified once\n",
-    },
-    Answer {
-        args: &["graph", "--package", "bad", "--json", "--dot"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: invalid package name 'bad'; use @org/name or reserved std/name\n",
-    },
-    Answer {
-        args: &["graph", "--json", "--dot"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: --json and --dot cannot be combined\n",
-    },
-    Answer {
-        args: &["graph", "Loom.lock", "bad.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: graph accepts one solution snapshot\n",
-    },
-    Answer {
-        args: &["graph", "missing.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: missing.lock: No such file or directory (os error 2)\n",
-    },
-    Answer {
-        args: &["graph", "bad.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: bad.lock: invalid lockfile: key must be a string at line 1 column 2\n",
-    },
-    Answer {
-        args: &["graph", "empty.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: snapshot must declare at least one root\n",
-    },
-    Answer {
-        args: &["graph", "empty.lock", "--json"],
-        code: 1,
-        stdout: "{\n  \"error\": {\n    \"diagnostics\": [],\n    \"kind\": \"invalid_snapshot\",\n    \"message\": \"snapshot must declare at least one root\"\n  },\n  \"schema_version\": 1,\n  \"status\": \"error\"\n}\n",
-        stderr: "vesper: snapshot must declare at least one root\n",
-    },
-    Answer {
-        args: &["graph"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "Loom.lock", "--json"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "Loom.lock", "--dot"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "--package", "@acme/lib", "--invert"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "--package", "@acme/missing", "--json"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "valid.lock"],
-        code: 0,
-        stdout: "Package graph (declared metadata; dependencies)\nCapability requirements describe the full validated snapshot, including when filtered.\n@acme/app 1.0.0 [root]\n  features: [default]\n  declared ceiling: [Fail, Net]\n  required capabilities: [Fail, Net]\n  forbid unsafe FFI: true\n@acme/lib 1.2.0\n  features: [std]\n  declared ceiling: [Fail, Net]\n  required capabilities: [Fail, Net]\n  forbid unsafe FFI: true\nDependency constraints (dependent -> dependency):\n  @acme/app -> @acme/lib: ^1.2; ceiling [Fail, Net]; requested features [std]\n  @acme/app -> native zlib 1.2.13: ^1.2\nUnreachable packages excluded: @acme/unused\nUnused native selections excluded: [libc]\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--json"],
-        code: 0,
-        stdout: "{\n  \"schema_version\": 1,\n  \"status\": \"graph\",\n  \"basis\": \"declared_metadata\",\n  \"direction\": \"dependencies\",\n  \"focus\": null,\n  \"snapshot_roots\": [\n    \"@acme/app\"\n  ],\n  \"packages\": {\n    \"@acme/app\": {\n      \"version\": \"1.0.0\",\n      \"features\": [\n        \"default\"\n      ],\n      \"capability_ceiling\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"required_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"forbid_unsafe_ffi\": true,\n      \"is_root\": true\n    },\n    \"@acme/lib\": {\n      \"version\": \"1.2.0\",\n      \"features\": [\n        \"std\"\n      ],\n      \"capability_ceiling\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"required_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"forbid_unsafe_ffi\": true,\n      \"is_root\": false\n    }\n  },\n  \"system_packages\": {\n    \"zlib\": \"1.2.13\"\n  },\n  \"dependencies\": [\n    {\n      \"dependent\": \"@acme/app\",\n      \"dependency\": \"@acme/lib\",\n      \"requirement\": \"^1.2\",\n      \"allowed_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"requested_features\": [\n        \"std\"\n      ]\n    }\n  ],\n  \"system_dependencies\": [\n    {\n      \"package\": \"@acme/app\",\n      \"system\": \"zlib\",\n      \"requirement\": \"^1.2\"\n    }\n  ],\n  \"unused_packages\": [\n    \"@acme/unused\"\n  ],\n  \"unused_system_packages\": [\n    \"libc\"\n  ]\n}\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--dot"],
-        code: 0,
-        stdout: "digraph vesper {\n  graph [label=\"Declared metadata: dependencies\"];\n  \"pkg:@acme/app\" [shape=box, label=\"@acme/app 1.0.0 [root]\\nfeatures: [default]\\ndeclared: [Fail, Net]\\nrequired: [Fail, Net]\", peripheries=2];\n  \"pkg:@acme/lib\" [shape=box, label=\"@acme/lib 1.2.0\\nfeatures: [std]\\ndeclared: [Fail, Net]\\nrequired: [Fail, Net]\", peripheries=1];\n  \"sys:zlib\" [shape=ellipse, label=\"native zlib 1.2.13\"];\n  \"pkg:@acme/app\" -> \"pkg:@acme/lib\" [label=\"@acme/app requires @acme/lib\\nrequirement: ^1.2\\nceiling: [Fail, Net]\\nrequested features: [std]\"];\n  \"pkg:@acme/app\" -> \"sys:zlib\" [label=\"@acme/app requires native zlib\\nrequirement: ^1.2\"];\n}\n",
-        stderr: "",
-    },
-    Answer {
-        args: &[
-            "graph",
-            "valid.lock",
-            "--package",
-            "@acme/lib",
-            "--invert",
-            "--dot",
-        ],
-        code: 0,
-        stdout: "digraph vesper {\n  graph [label=\"Declared metadata: dependents\"];\n  \"pkg:@acme/app\" [shape=box, label=\"@acme/app 1.0.0 [root]\\nfeatures: [default]\\ndeclared: [Fail, Net]\\nrequired: [Fail, Net]\", peripheries=2];\n  \"pkg:@acme/lib\" [shape=box, label=\"@acme/lib 1.2.0\\nfeatures: [std]\\ndeclared: [Fail, Net]\\nrequired: [Fail, Net]\", peripheries=1];\n  \"sys:zlib\" [shape=ellipse, label=\"native zlib 1.2.13\"];\n  \"pkg:@acme/lib\" -> \"pkg:@acme/app\" [label=\"@acme/app requires @acme/lib\\nrequirement: ^1.2\\nceiling: [Fail, Net]\\nrequested features: [std]\"];\n  \"sys:zlib\" -> \"pkg:@acme/app\" [label=\"@acme/app requires native zlib\\nrequirement: ^1.2\"];\n}\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--package", "@acme/app", "--json"],
-        code: 0,
-        stdout: "{\n  \"schema_version\": 1,\n  \"status\": \"graph\",\n  \"basis\": \"declared_metadata\",\n  \"direction\": \"dependencies\",\n  \"focus\": \"@acme/app\",\n  \"snapshot_roots\": [\n    \"@acme/app\"\n  ],\n  \"packages\": {\n    \"@acme/app\": {\n      \"version\": \"1.0.0\",\n      \"features\": [\n        \"default\"\n      ],\n      \"capability_ceiling\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"required_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"forbid_unsafe_ffi\": true,\n      \"is_root\": true\n    },\n    \"@acme/lib\": {\n      \"version\": \"1.2.0\",\n      \"features\": [\n        \"std\"\n      ],\n      \"capability_ceiling\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"required_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"forbid_unsafe_ffi\": true,\n      \"is_root\": false\n    }\n  },\n  \"system_packages\": {\n    \"zlib\": \"1.2.13\"\n  },\n  \"dependencies\": [\n    {\n      \"dependent\": \"@acme/app\",\n      \"dependency\": \"@acme/lib\",\n      \"requirement\": \"^1.2\",\n      \"allowed_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"requested_features\": [\n        \"std\"\n      ]\n    }\n  ],\n  \"system_dependencies\": [\n    {\n      \"package\": \"@acme/app\",\n      \"system\": \"zlib\",\n      \"requirement\": \"^1.2\"\n    }\n  ],\n  \"unused_packages\": [\n    \"@acme/unused\"\n  ],\n  \"unused_system_packages\": [\n    \"libc\"\n  ]\n}\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--package", "@acme/lib"],
-        code: 0,
-        stdout: "Package graph (declared metadata; dependencies)\nfocus: @acme/lib\nCapability requirements describe the full validated snapshot, including when filtered.\n@acme/lib 1.2.0\n  features: [std]\n  declared ceiling: [Fail, Net]\n  required capabilities: [Fail, Net]\n  forbid unsafe FFI: true\nDependency constraints (dependent -> dependency):\nUnreachable packages excluded: @acme/unused\nUnused native selections excluded: [libc]\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--package", "@acme/unused", "--json"],
-        code: 1,
-        stdout: "{\n  \"error\": {\n    \"diagnostics\": [],\n    \"kind\": \"unknown_package\",\n    \"message\": \"package '@acme/unused' is not reachable from the snapshot roots\"\n  },\n  \"schema_version\": 1,\n  \"status\": \"error\"\n}\n",
-        stderr: "vesper: package '@acme/unused' is not reachable from the snapshot roots\n",
-    },
-    Answer {
-        args: &["graph", "invalid.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: invalid snapshot: 1 validation diagnostic(s)\n",
-    },
-    Answer {
-        args: &["graph", "invalid.lock", "--json"],
-        code: 1,
-        stdout: "{\n  \"error\": {\n    \"diagnostics\": [\n      {\n        \"code\": \"version_mismatch\",\n        \"message\": \"1.0.0 does not satisfy ^9\",\n        \"package\": \"@acme/app\",\n        \"subject\": \"root\"\n      }\n    ],\n    \"kind\": \"invalid_snapshot\",\n    \"message\": \"invalid snapshot: 1 validation diagnostic(s)\"\n  },\n  \"schema_version\": 1,\n  \"status\": \"error\"\n}\n",
-        stderr: "vesper: invalid snapshot: 1 validation diagnostic(s)\n",
-    },
-];
 
 /// The x86-64 Linux triple, and the others `build --lib` targets here.
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";

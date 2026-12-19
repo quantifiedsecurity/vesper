@@ -1,0 +1,1434 @@
+// The Warp NIC of a version 3 scenario: source `XdpNic` frames backed by the
+// software NIC of @vesper/warp-umem (crates/vesper-sim-session `model::umem`,
+// semantics `umem-softnic-v1`). Every NIC is a device with the application
+// side driver attached; a source-visible frame names a chunk the adapter holds
+// on the task's behalf, in the typestate the source value claims. A forged,
+// duplicated or stale value is a typed error, never success, and a task that
+// finishes holding a frame leaks it: the driver then quarantines the chunk and
+// the conservation audit fails.
+use @vesper-std/toml::debug::put_debug_str;
+use @vesper/json-doc::json::put_u64;
+use @vesper/sim-session::{parse_ack, parse_short_header};
+use @vesper/warp-umem::{
+    AuditError,
+    DeliverOutcome,
+    Device,
+    DriverLoc,
+    LeaseMark,
+    LocationCounts,
+    PortError,
+    RetireOutcome,
+    SoftNicMode,
+    UmemConfig,
+    config_validate,
+    device_deliver,
+    device_step,
+    soft_nic_new,
+    xsk_abandon_tx,
+    xsk_attach,
+    xsk_audit,
+    xsk_audit_counts,
+    xsk_census,
+    xsk_frame_addr,
+    xsk_harvest_completions,
+    xsk_harvest_rx,
+    xsk_location,
+    xsk_reconcile,
+    xsk_recycle,
+    xsk_replenish_fill,
+    xsk_retire,
+    xsk_stats,
+    xsk_submit,
+    xsk_turn_around,
+};
+
+// The largest packet number a lease holds (2^62 - 1).
+pub const MAX_PACKET_NUMBER: u64 = 4611686018427387903;
+// The QUIC short header: flags byte, 8-byte DCID, 4-byte truncated PN.
+pub const SHORT_HEADER_BYTES: u64 = 13;
+// The port's success code for `parse_short_header` and `parse_ack`.
+const QUIC_OK: u32 = 0;
+// The words of `parse_ack` before its ranges: code, DCID, largest, delay.
+const ACK_CODE_AT: u64 = 0;
+const ACK_DCID_AT: u64 = 1;
+const ACK_LARGEST_AT: u64 = 2;
+const ACK_RANGES_AT: u64 = 4;
+const PAIR_WORDS: u64 = 2;
+// "No flow" and "no value".
+pub const NO_VALUE: u64 = 18446744073709551615;
+// The fill, TX and completion rings hold every frame; the batch sizes of the
+// software NIC's `step`. The adapter keeps the fill batch at 0 so that the
+// device takes a fill buffer only when a datagram arrives.
+const FILL_BATCH: u32 = 0;
+const DEVICE_BATCH: u32 = 64;
+const STEPS_PER_LAUNCH: u64 = 2;
+const U32_MAX: u32 = 4294967295;
+
+// What a call answers: the call went through, or why it did not.
+pub const ERR_NONE: u64 = 0;
+pub const ERR_MISUSE: u64 = 1;
+pub const ERR_BUDGET: u64 = 2;
+pub const ERR_CONSERVATION: u64 = 3;
+
+// What an arrival does.
+pub const ARRIVE_DELIVERED: u64 = 0;
+pub const ARRIVE_NO_FILL_FRAME: u64 = 1;
+pub const ARRIVE_RX_RING_FULL: u64 = 2;
+
+// Where a source-held chunk is, by the source typestate.
+const HELD_NONE: u64 = 0;
+const HELD_HARVESTED: u64 = 1;
+const HELD_STAGED: u64 = 2;
+const HELD_LEASE: u64 = 3;
+
+// The lease states and the Rust owner behind a lease.
+pub const LEASE_LEASED: u64 = 0;
+pub const LEASE_PARKED: u64 = 1;
+const OWNER_PACED: u64 = 0;
+const OWNER_LAUNCHED: u64 = 1;
+
+const EXPECT_HARVESTED: Str = "UmemFrame[RxHarvested]";
+const EXPECT_STAGED: Str = "UmemFrame[TxStaged]";
+const EXPECT_LEASE: Str = "InFlightQuicPkt";
+const LOC_APP_RX: u64 = 2;
+// The marker `umem_arrive` answers for a refused arrival.
+pub const ARRIVE_FAILED: u64 = 5;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const QUOTE: u8 = 34;
+
+// The software NIC and its adapter state.
+pub struct Umem {
+    frames: u64,
+    frame_bytes: u64,
+    headroom: u64,
+    rx_ring: u64,
+    max_leases: u64,
+    dev: Device,
+    mem: ChunkSeq[u8],
+    // The chunks on the RX ring, in ring order.
+    rx: ChunkSeq[u64],
+    rx_head: u64,
+    // Per chunk: the generation, where the source holds it, who, and the
+    // frame the owner has (offset and length).
+    generations: ChunkSeq[u64],
+    held: ChunkSeq[u64],
+    held_task: ChunkSeq[u64],
+    fr_off: ChunkSeq[u64],
+    fr_len: ChunkSeq[u64],
+    // Per chunk: the datagram that arrived in it.
+    dg_id: ChunkSeq[u64],
+    dg_addr: ChunkSeq[u64],
+    dg_port: ChunkSeq[u64],
+    dg_len: ChunkSeq[u64],
+    dg_flow: ChunkSeq[u64],
+    dg_head: ChunkSeq[ChunkSeq[u8]],
+    // Per chunk: a staged frame's length and its reply's origin (flow and
+    // connection ID), and the lease of a lease-held chunk.
+    st_len: ChunkSeq[u64],
+    st_flow: ChunkSeq[u64],
+    st_dcid: ChunkSeq[u64],
+    // Whether the staged datagram's header parsed (a connection ID may be any u64).
+    st_has_dcid: ChunkSeq[bool],
+    held_lease: ChunkSeq[u64],
+    // The leases, in id order: a retired lease stays with `ls_alive` false.
+    ls_id: ChunkSeq[u64],
+    ls_task: ChunkSeq[u64],
+    ls_chunk: ChunkSeq[u64],
+    ls_tx_len: ChunkSeq[u64],
+    ls_pkt: ChunkSeq[u64],
+    ls_edt: ChunkSeq[u64],
+    ls_state: ChunkSeq[u64],
+    ls_launched: ChunkSeq[bool],
+    ls_acks: ChunkSeq[ChunkSeq[u64]],
+    ls_pto: ChunkSeq[u64],
+    ls_flow: ChunkSeq[u64],
+    ls_dcid: ChunkSeq[u64],
+    ls_has_dcid: ChunkSeq[bool],
+    ls_acked: ChunkSeq[bool],
+    ls_alive: ChunkSeq[bool],
+    ls_owner: ChunkSeq[u64],
+    live_leases: u64,
+    // The chunks whose owner was dropped (the driver's drop ledger).
+    leaked: ChunkSeq[u32],
+    // The tasks the adapter has seen, by name; a task is its index.
+    task_names: ChunkSeq[ChunkSeq[u8]],
+}
+
+// A frame descriptor, a view and a lease descriptor of the source values.
+pub copy struct Frame {
+    pub chunk: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub copy struct View {
+    pub chunk: u64,
+    pub generation: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub copy struct LeaseDesc {
+    pub pkt: u64,
+    pub edt: u64,
+    pub frame: Frame,
+}
+
+// A parsed short header and the datagram's source.
+pub copy struct Header {
+    pub first_byte: u64,
+    pub dcid: u64,
+    pub pkt_num: u64,
+    pub payload_len: u64,
+    pub addr: u64,
+    pub port: u64,
+}
+
+// The counts of a report, per location.
+pub copy struct Accounting {
+    pub fill: u64,
+    pub rx: u64,
+    pub harvested: u64,
+    pub staged: u64,
+    pub leased: u64,
+    pub parked: u64,
+    pub total: u64,
+    pub free: u64,
+    pub launched: u64,
+    pub leaked: u64,
+}
+
+fn at(in c: Slice[u64], i: u64) -> u64 {
+    c.try_get(i).unwrap_or(0)
+}
+
+fn put_text(inout text: ChunkSeq[u8], in words: Str) {
+    text.extend(in words.as_bytes());
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn widen(n: u32) -> u64 {
+    widen_u64(n)
+}
+
+fn narrow(n: u64) -> u32 {
+    wrapping_u32(n)
+}
+
+// ---------------------------------------------------------------- Debug texts
+
+fn put_field(inout text: ChunkSeq[u8], in name: Str, value: u64) {
+    put_text(inout text, in name);
+    put_u64(inout text, value);
+}
+
+// `NotHeld { chunk: N, expected: "..." }`.
+fn err_not_held(inout err: ChunkSeq[u8], chunk: u64, in expected: Str) -> u64 {
+    put_text(inout err, in "NotHeld { chunk: ");
+    put_u64(inout err, chunk);
+    put_text(inout err, in ", expected: \"");
+    put_text(inout err, in expected);
+    put_text(inout err, in "\" }");
+    ERR_MISUSE
+}
+
+fn err_forged(inout err: ChunkSeq[u8], chunk: u64) -> u64 {
+    put_text(inout err, in "Forged { chunk: ");
+    put_u64(inout err, chunk);
+    put_text(inout err, in " }");
+    ERR_MISUSE
+}
+
+fn err_stale(inout err: ChunkSeq[u8], chunk: u64) -> u64 {
+    put_text(inout err, in "StaleView { chunk: ");
+    put_u64(inout err, chunk);
+    put_text(inout err, in " }");
+    ERR_MISUSE
+}
+
+// `Driver("...")`: the driver refused a call the adapter had validated.
+fn err_driver(inout err: ChunkSeq[u8], in message: Slice[u8]) -> u64 {
+    put_text(inout err, in "Driver(");
+    put_debug_str(inout err, in message, 0, message.len());
+    put_text(inout err, in ")");
+    ERR_CONSERVATION
+}
+
+fn err_driver_text(inout err: ChunkSeq[u8], in message: Str) -> u64 {
+    err_driver(inout err, in message.as_bytes())
+}
+
+fn put_loc(inout text: ChunkSeq[u8], loc: DriverLoc) {
+    match loc {
+        DriverLoc::Free => put_text(inout text, in "Free"),
+        DriverLoc::FillPosted => put_text(inout text, in "FillPosted"),
+        DriverLoc::AppRx => put_text(inout text, in "AppRx"),
+        DriverLoc::AppTx => put_text(inout text, in "AppTx"),
+        DriverLoc::TxPosted(mark) => {
+            put_text(inout text, in "TxPosted(");
+            match mark {
+                LeaseMark::Live => put_text(inout text, in "Live"),
+                LeaseMark::Retired => put_text(inout text, in "Retired"),
+                LeaseMark::Leaked => put_text(inout text, in "Leaked"),
+            }
+            put_text(inout text, in ")");
+        },
+        DriverLoc::InFlight => put_text(inout text, in "InFlight"),
+        DriverLoc::Leaked => put_text(inout text, in "Leaked"),
+    }
+}
+
+fn put_loc_option(inout text: ChunkSeq[u8], loc: Option[DriverLoc]) {
+    match loc {
+        Option::Some(l) => {
+            put_text(inout text, in "Some(");
+            put_loc(inout text, l);
+            put_text(inout text, in ")");
+        },
+        Option::None => put_text(inout text, in "None"),
+    }
+}
+
+// The device `Location` names, by `Location::index()`.
+const LOCATION_NAMES: Str = "Free FillRing NicRx RxRing AppRx AppTx TxRing NicTx CompletionRing InFlight Leaked";
+
+fn put_location(inout text: ChunkSeq[u8], index: u32) {
+    let names = LOCATION_NAMES.as_bytes();
+    let mut seen: u32 = 0;
+    for i in 0..names.len() {
+        let b = names.try_get(i).unwrap_or(0);
+        if b == 32 {
+            seen = seen +% 1;
+        } else if seen == index {
+            text.push(b);
+        }
+    }
+}
+
+// The `side` names of a `SideMismatch`, by the audit's side code.
+fn put_side(inout text: ChunkSeq[u8], side: u32) {
+    if side == 0 {
+        put_text(inout text, in "free list");
+    } else if side == 1 {
+        put_text(inout text, in "kernel receive side");
+    } else {
+        put_text(inout text, in "kernel transmit side");
+    }
+}
+
+// The `Debug` of the audit error as the Rust `ConservationError`.
+fn put_audit_error(inout text: ChunkSeq[u8], e: AuditError) {
+    match e {
+        AuditError::TotalMismatch { expected, actual } => {
+            put_text(inout text, in "TotalMismatch { expected: ");
+            put_u64(inout text, widen(expected));
+            put_text(inout text, in ", actual: ");
+            put_u64(inout text, actual);
+            put_text(inout text, in " }");
+        },
+        AuditError::Leaked { count, first_chunk } => {
+            put_text(inout text, in "Leaked { count: ");
+            put_u64(inout text, widen(count));
+            put_text(inout text, in ", first_chunk: ");
+            match first_chunk {
+                Option::Some(c) => {
+                    put_text(inout text, in "Some(");
+                    put_u64(inout text, widen(c));
+                    put_text(inout text, in ")");
+                },
+                Option::None => put_text(inout text, in "None"),
+            }
+            put_text(inout text, in " }");
+        },
+        AuditError::SideMismatch { side, driver, device } => {
+            put_text(inout text, in "SideMismatch { side: \"");
+            put_side(inout text, side);
+            put_text(inout text, in "\", driver: ");
+            put_u64(inout text, widen(driver));
+            put_text(inout text, in ", device: ");
+            put_u64(inout text, widen(device));
+            put_text(inout text, in " }");
+        },
+        AuditError::DuplicateChunk { chunk } => {
+            put_text(inout text, in "Duplicate { chunk: ");
+            put_u64(inout text, widen(chunk));
+            put_text(inout text, in " }");
+        },
+        AuditError::MissingChunk { chunk } => {
+            put_text(inout text, in "Missing { chunk: ");
+            put_u64(inout text, widen(chunk));
+            put_text(inout text, in " }");
+        },
+        AuditError::Misplaced { chunk, device, driver } => {
+            put_text(inout text, in "Misplaced { chunk: ");
+            put_u64(inout text, widen(chunk));
+            put_text(inout text, in ", device: ");
+            put_location(inout text, device);
+            put_text(inout text, in ", driver: ");
+            put_loc(inout text, driver);
+            put_text(inout text, in " }");
+        },
+    }
+}
+
+// ----------------------------------------------------------------- the NIC
+
+// The smallest power of two of at least `n` (and 1 for 0).
+fn power_of_two_from(n: u64) -> u64 {
+    let mut p: u64 = 1;
+    while p < n {
+        p = p *% 2;
+    }
+    p
+}
+
+// A NIC of the scenario's geometry with every frame posted to the fill ring,
+// in chunk order; None when the geometry is refused (it was validated).
+pub fn umem_new(
+    frames: u64,
+    frame_bytes: u64,
+    headroom: u64,
+    rx_ring: u64,
+    max_leases: u64,
+) -> Option[Umem] {
+    let all = power_of_two_from(frames);
+    let config = UmemConfig {
+        frame_count: narrow(frames),
+        frame_size: narrow(frame_bytes),
+        headroom: narrow(headroom),
+        fill_size: narrow(all),
+        rx_size: narrow(rx_ring),
+        tx_size: narrow(all),
+        completion_size: narrow(all),
+    };
+    match config_validate(config) {
+        Option::Some(_) => return Option::None,
+        Option::None => (),
+    }
+    let made = handle Fail[PortError] in {
+        Option::Some(soft_nic_new(config, SoftNicMode::Scripted))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    };
+    let mut dev = match made {
+        Option::Some(dev) => dev,
+        Option::None => return Option::None,
+    };
+    match xsk_attach(inout dev, config) {
+        Option::Some(_) => return Option::None,
+        Option::None => (),
+    }
+    let posted = xsk_replenish_fill(inout dev, narrow(frames));
+    if widen(posted) != frames {
+        return Option::None;
+    }
+    let mut mem: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    mem.resize(frames *% frame_bytes, 0);
+    let mut u = Umem {
+        frames,
+        frame_bytes,
+        headroom,
+        rx_ring,
+        max_leases,
+        dev,
+        mem,
+        rx: ChunkSeq::new[u64](),
+        rx_head: 0,
+        generations: ChunkSeq::new[u64](),
+        held: ChunkSeq::new[u64](),
+        held_task: ChunkSeq::new[u64](),
+        fr_off: ChunkSeq::new[u64](),
+        fr_len: ChunkSeq::new[u64](),
+        dg_id: ChunkSeq::new[u64](),
+        dg_addr: ChunkSeq::new[u64](),
+        dg_port: ChunkSeq::new[u64](),
+        dg_len: ChunkSeq::new[u64](),
+        dg_flow: ChunkSeq::new[u64](),
+        dg_head: ChunkSeq::new[ChunkSeq[u8]](),
+        st_len: ChunkSeq::new[u64](),
+        st_flow: ChunkSeq::new[u64](),
+        st_dcid: ChunkSeq::new[u64](),
+        st_has_dcid: ChunkSeq::new[bool](),
+        held_lease: ChunkSeq::new[u64](),
+        ls_id: ChunkSeq::new[u64](),
+        ls_task: ChunkSeq::new[u64](),
+        ls_chunk: ChunkSeq::new[u64](),
+        ls_tx_len: ChunkSeq::new[u64](),
+        ls_pkt: ChunkSeq::new[u64](),
+        ls_edt: ChunkSeq::new[u64](),
+        ls_state: ChunkSeq::new[u64](),
+        ls_launched: ChunkSeq::new[bool](),
+        ls_acks: ChunkSeq::new[ChunkSeq[u64]](),
+        ls_pto: ChunkSeq::new[u64](),
+        ls_flow: ChunkSeq::new[u64](),
+        ls_dcid: ChunkSeq::new[u64](),
+        ls_has_dcid: ChunkSeq::new[bool](),
+        ls_acked: ChunkSeq::new[bool](),
+        ls_alive: ChunkSeq::new[bool](),
+        ls_owner: ChunkSeq::new[u64](),
+        live_leases: 0,
+        leaked: ChunkSeq::new[u32](),
+        task_names: ChunkSeq::new[ChunkSeq[u8]](),
+    };
+    for _ in 0..frames {
+        u.generations.push(0);
+        u.held.push(HELD_NONE);
+        u.held_task.push(0);
+        u.fr_off.push(0);
+        u.fr_len.push(0);
+        u.dg_id.push(0);
+        u.dg_addr.push(0);
+        u.dg_port.push(0);
+        u.dg_len.push(0);
+        u.dg_flow.push(NO_VALUE);
+        u.dg_head.push(ChunkSeq::new[u8]());
+        u.st_len.push(0);
+        u.st_flow.push(NO_VALUE);
+        u.st_dcid.push(0);
+        u.st_has_dcid.push(false);
+        u.held_lease.push(0);
+    }
+    Option::Some(u)
+}
+
+pub fn umem_rx_len(in u: Umem) -> u64 {
+    u.rx.len() -% u.rx_head
+}
+
+// The id of the task named `name`, new on first sight.
+pub fn umem_task(inout u.{task_names}: Umem, in name: Slice[u8]) -> u64 {
+    for i in 0..u.task_names.len() {
+        let known = match u.task_names.try_get(i) {
+            Option::Some(text) => same(in text.as_slice(), in name),
+            Option::None => false,
+        };
+        if known {
+            return i;
+        }
+    }
+    let id = u.task_names.len();
+    let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kept.extend(in name);
+    u.task_names.push(sink kept);
+    id
+}
+
+// The datagram size a frame holds after the headroom.
+fn max_datagram(in u.{frame_bytes, headroom}: Umem) -> u64 {
+    u.frame_bytes -% u.headroom
+}
+
+fn set(inout column: ChunkSeq[u64], i: u64, value: u64) {
+    let _ = column.try_set(i, value);
+}
+
+fn bump(inout u.{generations}: Umem, chunk: u64) {
+    let g = at(in u.generations.as_slice(), chunk);
+    set(inout u.generations, chunk, g +% 1);
+}
+
+// The driver's drop ledger is reconciled before the driver is used.
+fn reconcile(inout u.{dev, leaked}: Umem) {
+    if !u.leaked.is_empty() {
+        xsk_reconcile(inout u.dev, in u.leaked.as_slice());
+    }
+}
+
+// Freed chunks (retired leases) go back on the fill ring.
+fn refill(inout u.{dev, frames}: Umem) {
+    let _ = xsk_replenish_fill(inout u.dev, narrow(u.frames));
+}
+
+// ----------------------------------------------------------------- datagrams
+
+// A datagram reached the NIC: the device writes it into a fill buffer and
+// publishes it on the RX ring, or drops it. `head` is the materialised head;
+// the rest of `len` is zero padding.
+pub fn umem_arrive(
+    inout u.{
+        dev.nic,
+        dg_addr,
+        dg_flow,
+        dg_head,
+        dg_id,
+        dg_len,
+        dg_port,
+        generations,
+        mem,
+        rx
+    }: Umem,
+    id: u64,
+    addr: u64,
+    port: u64,
+    len: u64,
+    in head: Slice[u8],
+    flow: u64,
+    inout err: ChunkSeq[u8],
+    inout chunk: u64,
+) -> u64 {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in head);
+    bytes.resize(len, 0);
+    let outcome = device_deliver(inout u.dev, inout u.mem.as_slice_mut(), in bytes.as_slice());
+    match outcome {
+        DeliverOutcome::Delivered { chunk: c } => {
+            let here = widen(c);
+            chunk = here;
+            bump(inout u, here);
+            u.rx.push(here);
+            set(inout u.dg_id, here, id);
+            set(inout u.dg_addr, here, addr);
+            set(inout u.dg_port, here, port);
+            set(inout u.dg_len, here, len);
+            set(inout u.dg_flow, here, flow);
+            let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            kept.extend(in head);
+            let _ = u.dg_head.try_set(here, sink kept);
+            ARRIVE_DELIVERED
+        },
+        DeliverOutcome::NoBuffer => ARRIVE_NO_FILL_FRAME,
+        DeliverOutcome::RxRingFull => ARRIVE_RX_RING_FULL,
+        DeliverOutcome::Oversize => {
+            let _ = err_driver_text(inout err, in "oversize datagram");
+            ARRIVE_FAILED
+        },
+    }
+}
+
+// ------------------------------------------------------------------- frames
+
+// The check that `frame` names a chunk `task` holds in the typestate `kind`.
+fn holds(in u: Umem, task: u64, chunk: u64, kind: u64) -> bool {
+    chunk < u.frames
+        && at(in u.held.as_slice(), chunk) == kind
+        && at(in u.held_task.as_slice(), chunk) == task
+}
+
+// `frame` is a harvested frame `task` holds, with the owner's offset and
+// length: a typed error otherwise.
+fn harvested(in u: Umem, task: u64, frame: Frame, inout err: ChunkSeq[u8]) -> u64 {
+    if !holds(in u, task, frame.chunk, HELD_HARVESTED) {
+        return err_not_held(inout err, frame.chunk, in EXPECT_HARVESTED);
+    }
+    if frame.offset != at(in u.fr_off.as_slice(), frame.chunk)
+        || frame.len != at(in u.fr_len.as_slice(), frame.chunk)
+    {
+        return err_forged(inout err, frame.chunk);
+    }
+    ERR_NONE
+}
+
+pub fn umem_harvest(
+    inout u: Umem,
+    task: u64,
+    inout err: ChunkSeq[u8],
+    inout found: bool,
+    inout frame: Frame,
+    inout datagram: u64,
+) -> u64 {
+    found = false;
+    reconcile(inout u);
+    match xsk_harvest_rx(inout u.dev) {
+        Result::Err(_) => {
+            return err_driver_text(inout err, in "RxRejected");
+        },
+        Result::Ok(Option::None) => {
+            if umem_rx_len(in u) == 0 {
+                return ERR_NONE;
+            }
+            return err_driver_text(
+                inout err,
+                in "the RX ring is empty but datagrams were delivered",
+            );
+        },
+        Result::Ok(Option::Some((raw_chunk, raw_offset, raw_len))) => {
+            let chunk = widen(raw_chunk);
+            if umem_rx_len(in u) == 0 {
+                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_text(inout message, in "unexpected RX descriptor for chunk ");
+                put_u64(inout message, chunk);
+                return err_driver(inout err, in message.as_slice());
+            }
+            let expected = at(in u.rx.as_slice(), u.rx_head);
+            u.rx_head = u.rx_head +% 1;
+            if expected != chunk {
+                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_text(inout message, in "RX ring order: chunk ");
+                put_u64(inout message, chunk);
+                put_text(inout message, in ", expected ");
+                put_u64(inout message, expected);
+                return err_driver(inout err, in message.as_slice());
+            }
+            bump(inout u, chunk);
+            frame = Frame { chunk, offset: widen(raw_offset), len: widen(raw_len) };
+            set(inout u.held, chunk, HELD_HARVESTED);
+            set(inout u.held_task, chunk, task);
+            set(inout u.fr_off, chunk, frame.offset);
+            set(inout u.fr_len, chunk, frame.len);
+            datagram = at(in u.dg_id.as_slice(), chunk);
+            found = true;
+            ERR_NONE
+        },
+    }
+}
+
+pub fn umem_view(
+    in u: Umem,
+    task: u64,
+    frame: Frame,
+    inout err: ChunkSeq[u8],
+    inout view: View,
+) -> u64 {
+    let checked = harvested(in u, task, frame, inout err);
+    if checked != ERR_NONE {
+        return checked;
+    }
+    view = View {
+        chunk: frame.chunk,
+        generation: at(in u.generations.as_slice(), frame.chunk),
+        offset: at(in u.fr_off.as_slice(), frame.chunk),
+        len: at(in u.fr_len.as_slice(), frame.chunk),
+    };
+    ERR_NONE
+}
+
+// The UMEM bytes under a view that is still current, copied: a stale view
+// is a typed error.
+fn viewed(
+    in u: Umem,
+    task: u64,
+    view: View,
+    inout err: ChunkSeq[u8],
+    inout bytes: ChunkSeq[u8],
+) -> u64 {
+    let chunk = view.chunk;
+    if chunk >= u.frames
+        || !holds(in u, task, chunk, HELD_HARVESTED)
+        || at(in u.generations.as_slice(), chunk) != view.generation
+        || view.offset != at(in u.fr_off.as_slice(), chunk)
+        || view.len != at(in u.fr_len.as_slice(), chunk)
+    {
+        return err_stale(inout err, chunk);
+    }
+    match xsk_frame_addr(in u.dev, narrow(chunk), narrow(view.offset), LOC_APP_RX) {
+        Result::Err(_) => {
+            put_text(inout err, in "WrongLocation { chunk: ");
+            put_u64(inout err, chunk);
+            put_text(inout err, in " }");
+            ERR_CONSERVATION
+        },
+        Result::Ok(addr) => {
+            let whole = u.mem.as_slice();
+            if addr +% view.len > whole.len() {
+                put_text(inout err, in "WrongLocation { chunk: ");
+                put_u64(inout err, chunk);
+                put_text(inout err, in " }");
+                return ERR_CONSERVATION;
+            }
+            for i in 0..view.len {
+                bytes.push(whole.try_get(addr +% i).unwrap_or(0));
+            }
+            ERR_NONE
+        },
+    }
+}
+
+// Parse the short header of the frame's UMEM bytes: `code` is the QUIC
+// code of a malformed header delivered to source.
+pub fn umem_split_short_header(
+    in u: Umem,
+    task: u64,
+    view: View,
+    inout err: ChunkSeq[u8],
+    inout code: u32,
+    inout header: Header,
+) -> u64 {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let checked = viewed(in u, task, view, inout err, inout bytes);
+    if checked != ERR_NONE {
+        return checked;
+    }
+    let (status, first, dcid, pn) = parse_short_header(in bytes.as_slice());
+    code = status;
+    if status == QUIC_OK {
+        header = Header {
+            first_byte: widen_u64(first),
+            dcid,
+            pkt_num: widen(pn),
+            payload_len: bytes.len() -% SHORT_HEADER_BYTES,
+            addr: at(in u.dg_addr.as_slice(), view.chunk),
+            port: at(in u.dg_port.as_slice(), view.chunk),
+        };
+    }
+    ERR_NONE
+}
+
+pub fn umem_recycle(inout u: Umem, task: u64, frame: Frame, inout err: ChunkSeq[u8]) -> u64 {
+    let checked = harvested(in u, task, frame, inout err);
+    if checked != ERR_NONE {
+        return checked;
+    }
+    set(inout u.held, frame.chunk, HELD_NONE);
+    bump(inout u, frame.chunk);
+    reconcile(inout u);
+    match xsk_recycle(inout u.dev, narrow(frame.chunk)) {
+        Option::Some(_) => err_driver_text(inout err, in "recycle refused"),
+        Option::None => ERR_NONE,
+    }
+}
+
+// The connection ID of the datagram in `chunk`, None for a header that does
+// not parse.
+fn origin_dcid(in u: Umem, chunk: u64) -> Option[u64] {
+    match u.dg_head.try_get(chunk) {
+        Option::Some(head) => {
+            let (status, _, dcid, _) = parse_short_header(in head.as_slice());
+            if status == QUIC_OK {
+                Option::Some(dcid)
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn umem_turn_around(
+    inout u: Umem,
+    task: u64,
+    frame: Frame,
+    tx_len: u64,
+    inout err: ChunkSeq[u8],
+    inout staged: Frame,
+) -> u64 {
+    let checked = harvested(in u, task, frame, inout err);
+    if checked != ERR_NONE {
+        return checked;
+    }
+    let max = max_datagram(in u);
+    if tx_len == 0 || tx_len > max {
+        put_text(inout err, in "TxLenOutOfRange { tx_len: ");
+        put_u64(inout err, tx_len);
+        put_text(inout err, in ", max: ");
+        put_u64(inout err, max);
+        put_text(inout err, in " }");
+        return ERR_MISUSE;
+    }
+    let flow = at(in u.dg_flow.as_slice(), frame.chunk);
+    let dcid = origin_dcid(in u, frame.chunk);
+    reconcile(inout u);
+    let refused = xsk_turn_around(
+        inout u.dev,
+        inout u.mem.as_slice_mut(),
+        narrow(frame.chunk),
+        narrow(frame.offset),
+        narrow(frame.len),
+        narrow(frame.offset),
+        narrow(tx_len),
+    );
+    match refused {
+        Option::Some(_) => {
+            return err_driver_text(inout err, in "turn-around refused");
+        },
+        Option::None => (),
+    }
+    bump(inout u, frame.chunk);
+    staged = Frame { chunk: frame.chunk, offset: frame.offset, len: tx_len };
+    set(inout u.held, frame.chunk, HELD_STAGED);
+    set(inout u.fr_len, frame.chunk, tx_len);
+    set(inout u.st_len, frame.chunk, tx_len);
+    set(inout u.st_flow, frame.chunk, flow);
+    set(inout u.st_dcid, frame.chunk, dcid.unwrap_or(0));
+    set_flag(inout u.st_has_dcid, frame.chunk, dcid.is_some());
+    ERR_NONE
+}
+
+// Check a `submit_paced_tx` without changing anything: the staged length.
+pub fn umem_check_submit(
+    in u: Umem,
+    task: u64,
+    frame: Frame,
+    pkt: u64,
+    inout err: ChunkSeq[u8],
+    inout tx_len: u64,
+) -> u64 {
+    if !holds(in u, task, frame.chunk, HELD_STAGED) {
+        return err_not_held(inout err, frame.chunk, in EXPECT_STAGED);
+    }
+    let staged = at(in u.st_len.as_slice(), frame.chunk);
+    if frame.offset != at(in u.fr_off.as_slice(), frame.chunk) || frame.len != staged {
+        return err_forged(inout err, frame.chunk);
+    }
+    if pkt > MAX_PACKET_NUMBER {
+        put_text(inout err, in "PacketNumberOutOfRange { pkt_num_full: ");
+        put_u64(inout err, pkt);
+        put_text(inout err, in " }");
+        return ERR_MISUSE;
+    }
+    if u.live_leases >= u.max_leases {
+        put_text(inout err, in "LeaseLimit { limit: ");
+        put_u64(inout err, u.max_leases);
+        put_text(inout err, in " }");
+        return ERR_BUDGET;
+    }
+    tx_len = staged;
+    ERR_NONE
+}
+
+// Move a staged frame into a new lease waiting in the launch queue; its id.
+pub fn umem_submit(
+    inout u: Umem,
+    task: u64,
+    frame: Frame,
+    pkt: u64,
+    edt: u64,
+    pto_at: u64,
+    inout err: ChunkSeq[u8],
+    inout lease: u64,
+) -> u64 {
+    let mut tx_len: u64 = 0;
+    let checked = umem_check_submit(in u, task, frame, pkt, inout err, inout tx_len);
+    if checked != ERR_NONE {
+        return checked;
+    }
+    let id = u.ls_id.len() +% 1;
+    set(inout u.held, frame.chunk, HELD_LEASE);
+    set(inout u.held_lease, frame.chunk, id);
+    bump(inout u, frame.chunk);
+    u.ls_id.push(id);
+    u.ls_task.push(task);
+    u.ls_chunk.push(frame.chunk);
+    u.ls_tx_len.push(tx_len);
+    u.ls_pkt.push(pkt);
+    u.ls_edt.push(edt);
+    u.ls_state.push(LEASE_LEASED);
+    u.ls_launched.push(false);
+    u.ls_acks.push(ChunkSeq::new[u64]());
+    u.ls_pto.push(pto_at);
+    u.ls_flow.push(at(in u.st_flow.as_slice(), frame.chunk));
+    u.ls_dcid.push(at(in u.st_dcid.as_slice(), frame.chunk));
+    u.ls_has_dcid.push(flag(in u.st_has_dcid.as_slice(), frame.chunk));
+    u.ls_acked.push(false);
+    u.ls_alive.push(true);
+    u.ls_owner.push(OWNER_PACED);
+    u.live_leases = u.live_leases +% 1;
+    lease = id;
+    ERR_NONE
+}
+
+// The lease `id` as a column index, when it has not retired.
+pub fn lease_live(in u: Umem, id: u64) -> bool {
+    id != 0 && u.ls_alive.try_get(id -% 1).unwrap_or(false)
+}
+
+fn flag(in column: Slice[bool], i: u64) -> bool {
+    column.try_get(i).unwrap_or(false)
+}
+
+fn set_flag(inout column: ChunkSeq[bool], i: u64, value: bool) {
+    let _ = column.try_set(i, value);
+}
+
+pub fn lease_chunk(in u: Umem, id: u64) -> u64 {
+    at(in u.ls_chunk.as_slice(), id -% 1)
+}
+
+pub fn lease_tx_len(in u: Umem, id: u64) -> u64 {
+    at(in u.ls_tx_len.as_slice(), id -% 1)
+}
+
+pub fn lease_pkt(in u: Umem, id: u64) -> u64 {
+    at(in u.ls_pkt.as_slice(), id -% 1)
+}
+
+pub fn lease_pto(in u: Umem, id: u64) -> u64 {
+    at(in u.ls_pto.as_slice(), id -% 1)
+}
+
+pub fn lease_flow(in u: Umem, id: u64) -> u64 {
+    at(in u.ls_flow.as_slice(), id -% 1)
+}
+
+pub fn lease_parked(in u: Umem, id: u64) -> bool {
+    at(in u.ls_state.as_slice(), id -% 1) == LEASE_PARKED
+}
+
+pub fn lease_launched(in u: Umem, id: u64) -> bool {
+    flag(in u.ls_launched.as_slice(), id -% 1)
+}
+
+// The times at which the timer ACK path acknowledges copies of the lease.
+pub fn lease_acks(in u: Umem, id: u64, inout times: ChunkSeq[u64]) {
+    match u.ls_acks.try_get(id -% 1) {
+        Option::Some(acks) => times.extend(in acks.as_slice()),
+        Option::None => (),
+    }
+}
+
+// Park a lease the task holds. `retired` is the chunk when a source-observed
+// ACK already covered it (then it retired at once), NO_VALUE otherwise.
+pub fn umem_park(
+    inout u: Umem,
+    task: u64,
+    desc: LeaseDesc,
+    inout err: ChunkSeq[u8],
+    inout lease: u64,
+    inout retired: u64,
+) -> u64 {
+    let chunk = desc.frame.chunk;
+    retired = NO_VALUE;
+    let mut missing = true;
+    let mut id: u64 = 0;
+    if chunk < u.frames && at(in u.held.as_slice(), chunk) == HELD_LEASE {
+        id = at(in u.held_lease.as_slice(), chunk);
+        if lease_live(in u, id)
+            && at(in u.ls_task.as_slice(), id -% 1) == task
+            && at(in u.ls_state.as_slice(), id -% 1) == LEASE_LEASED
+        {
+            missing = false;
+        }
+    }
+    if missing {
+        return err_not_held(inout err, chunk, in EXPECT_LEASE);
+    }
+    let k = id -% 1;
+    if at(in u.ls_pkt.as_slice(), k) != desc.pkt
+        || at(in u.ls_edt.as_slice(), k) != desc.edt
+        || desc.frame.offset != u.headroom
+        || desc.frame.len != at(in u.ls_tx_len.as_slice(), k)
+    {
+        return err_forged(inout err, chunk);
+    }
+    set(inout u.ls_state, k, LEASE_PARKED);
+    bump(inout u, chunk);
+    lease = id;
+    if flag(in u.ls_acked.as_slice(), k) {
+        let mut done = false;
+        let status = umem_retire(inout u, id, inout err, inout done);
+        if status != ERR_NONE {
+            return status;
+        }
+        retired = chunk;
+    }
+    ERR_NONE
+}
+
+// The lease's launch time: post its frame to the TX ring, let the device
+// transmit and complete it, and harvest the completion. Records the
+// timer-path ACK times.
+pub fn umem_launch(inout u: Umem, id: u64, in acks: Slice[u64], inout err: ChunkSeq[u8]) -> u64 {
+    if !lease_live(in u, id) {
+        put_text(inout err, in "UnknownLease { lease: ");
+        put_u64(inout err, id);
+        put_text(inout err, in " }");
+        return ERR_MISUSE;
+    }
+    let k = id -% 1;
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if flag(in u.ls_launched.as_slice(), k) {
+        put_text(inout message, in "lease ");
+        put_u64(inout message, id);
+        put_text(inout message, in " launched twice");
+        return err_driver(inout err, in message.as_slice());
+    }
+    set_flag(inout u.ls_launched, k, true);
+    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    kept.extend(in acks);
+    let _ = u.ls_acks.try_set(k, sink kept);
+    if at(in u.ls_owner.as_slice(), k) != OWNER_PACED {
+        put_text(inout message, in "lease ");
+        put_u64(inout message, id);
+        put_text(inout message, in " has no paced frame");
+        return err_driver(inout err, in message.as_slice());
+    }
+    let chunk = at(in u.ls_chunk.as_slice(), k);
+    reconcile(inout u);
+    match xsk_submit(
+        inout u.dev,
+        narrow(chunk),
+        narrow(u.headroom),
+        narrow(at(in u.ls_tx_len.as_slice(), k)),
+        at(in u.ls_pkt.as_slice(), k),
+    ) {
+        Option::Some(_) => return err_driver_text(inout err, in "submit refused"),
+        Option::None => (),
+    }
+    set(inout u.ls_owner, k, OWNER_LAUNCHED);
+    // One step consumes the TX descriptor, the next posts its completion.
+    for _ in 0..STEPS_PER_LAUNCH {
+        let _ = device_step(
+            inout u.dev,
+            inout u.mem.as_slice_mut(),
+            FILL_BATCH,
+            DEVICE_BATCH,
+            DEVICE_BATCH,
+        );
+    }
+    let report = xsk_harvest_completions(inout u.dev, U32_MAX);
+    if report.completed_leased != 1 || report.invalid != 0 {
+        put_text(inout message, in "launch of lease ");
+        put_u64(inout message, id);
+        put_text(inout message, in ": CompletionReport { completed_leased: ");
+        put_u64(inout message, widen(report.completed_leased));
+        put_text(inout message, in ", freed: ");
+        put_u64(inout message, widen(report.freed));
+        put_text(inout message, in ", leaked: ");
+        put_u64(inout message, widen(report.leaked));
+        put_text(inout message, in ", invalid: ");
+        put_u64(inout message, widen(report.invalid));
+        put_text(inout message, in " }");
+        return err_driver(inout err, in message.as_slice());
+    }
+    ERR_NONE
+}
+
+// Retire a parked lease (ACK, source-observed ACK or PTO): the driver frees
+// the chunk and it goes back to the fill ring. `done` is false when the lease
+// was already retired or is not parked (a stale timer).
+pub fn umem_retire(inout u: Umem, id: u64, inout err: ChunkSeq[u8], inout done: bool) -> u64 {
+    done = false;
+    if !lease_live(in u, id) || at(in u.ls_state.as_slice(), id -% 1) != LEASE_PARKED {
+        return ERR_NONE;
+    }
+    let k = id -% 1;
+    let chunk = at(in u.ls_chunk.as_slice(), k);
+    let owner = at(in u.ls_owner.as_slice(), k);
+    set_flag(inout u.ls_alive, k, false);
+    u.live_leases = u.live_leases -% 1;
+    set(inout u.held, chunk, HELD_NONE);
+    bump(inout u, chunk);
+    reconcile(inout u);
+    if owner == OWNER_LAUNCHED {
+        match xsk_retire(inout u.dev, narrow(chunk)) {
+            Result::Ok(RetireOutcome::Freed) => (),
+            Result::Ok(RetireOutcome::AwaitingCompletion) => {
+                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_text(inout message, in "lease ");
+                put_u64(inout message, id);
+                put_text(inout message, in " retired before completion");
+                return err_driver(inout err, in message.as_slice());
+            },
+            Result::Err(_) => return err_driver_text(inout err, in "retire refused"),
+        }
+    } else {
+        // Never launched (ACK and PTO timers start after launch).
+        match xsk_abandon_tx(inout u.dev, narrow(chunk)) {
+            Option::Some(_) => return err_driver_text(inout err, in "abandon refused"),
+            Option::None => (),
+        }
+    }
+    refill(inout u);
+    done = true;
+    ERR_NONE
+}
+
+// Source observed a datagram under `view`: if it carries an ACK frame, retire
+// every parked, launched lease of the ACK's connection whose packet number it
+// covers. Leases source still holds are marked and retire when parked.
+// `code` is the QUIC code of a datagram that is not an ACK (else 0); the
+// ACK's largest and the retired leases (id, chunk pairs) otherwise.
+pub fn umem_on_ack(
+    inout u: Umem,
+    task: u64,
+    view: View,
+    inout err: ChunkSeq[u8],
+    inout code: u32,
+    inout largest: u64,
+    inout retired: ChunkSeq[u64],
+) -> u64 {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let checked = viewed(in u, task, view, inout err, inout bytes);
+    if checked != ERR_NONE {
+        return checked;
+    }
+    let words = parse_ack(in bytes.as_slice());
+    let status = narrow(at(in words.as_slice(), ACK_CODE_AT));
+    code = status;
+    if status != QUIC_OK {
+        return ERR_NONE;
+    }
+    let dcid = at(in words.as_slice(), ACK_DCID_AT);
+    largest = at(in words.as_slice(), ACK_LARGEST_AT);
+    let mut covered: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..u.ls_id.len() {
+        if !flag(in u.ls_alive.as_slice(), k)
+            || !flag(in u.ls_launched.as_slice(), k)
+            || flag(in u.ls_acked.as_slice(), k)
+            || !flag(in u.ls_has_dcid.as_slice(), k)
+            || at(in u.ls_dcid.as_slice(), k) != dcid
+        {
+            continue;
+        }
+        let pkt = at(in u.ls_pkt.as_slice(), k);
+        let mut hit = false;
+        let mut r = ACK_RANGES_AT;
+        while r +% 1 < words.len() {
+            if at(in words.as_slice(), r) <= pkt && pkt <= at(in words.as_slice(), r +% 1) {
+                hit = true;
+            }
+            r = r +% PAIR_WORDS;
+        }
+        if hit {
+            covered.push(k +% 1);
+        }
+    }
+    for c in 0..covered.len() {
+        let id = at(in covered.as_slice(), c);
+        let k = id -% 1;
+        set_flag(inout u.ls_acked, k, true);
+        if at(in u.ls_state.as_slice(), k) == LEASE_PARKED {
+            let chunk = at(in u.ls_chunk.as_slice(), k);
+            let mut done = false;
+            let status = umem_retire(inout u, id, inout err, inout done);
+            if status != ERR_NONE {
+                return status;
+            }
+            if done {
+                retired.push(id);
+                retired.push(chunk);
+            }
+        }
+    }
+    ERR_NONE
+}
+
+// Chunks a task still holds (frames or unparked leases), in chunk order.
+pub fn umem_held_by(in u: Umem, task: u64, inout chunks: ChunkSeq[u64]) {
+    for chunk in 0..u.frames {
+        let kind = at(in u.held.as_slice(), chunk);
+        if kind == HELD_HARVESTED || kind == HELD_STAGED {
+            if at(in u.held_task.as_slice(), chunk) == task {
+                chunks.push(chunk);
+            }
+        } else if kind == HELD_LEASE {
+            let id = at(in u.held_lease.as_slice(), chunk);
+            if lease_live(in u, id)
+                && at(in u.ls_task.as_slice(), id -% 1) == task
+                && at(in u.ls_state.as_slice(), id -% 1) == LEASE_LEASED
+            {
+                chunks.push(chunk);
+            }
+        }
+    }
+}
+
+// A task finished while holding frames: its owners are dropped, as a source
+// program that loses a linear value would. The driver's ledger records each
+// drop and the next audit reports them as leaked.
+pub fn umem_leak_task(inout u: Umem, task: u64) {
+    let mut chunks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    umem_held_by(in u, task, inout chunks);
+    for c in 0..chunks.len() {
+        let chunk = at(in chunks.as_slice(), c);
+        if at(in u.held.as_slice(), chunk) == HELD_LEASE {
+            let id = at(in u.held_lease.as_slice(), chunk);
+            set_flag(inout u.ls_alive, id -% 1, false);
+            u.live_leases = u.live_leases -% 1;
+        }
+        set(inout u.held, chunk, HELD_NONE);
+        u.leaked.push(narrow(chunk));
+    }
+}
+
+// ---------------------------------------------------------------- accounting
+
+// The counts of a report: they do not fail on leaked chunks, they report them.
+pub fn umem_accounting(inout u: Umem) -> Accounting {
+    reconcile(inout u);
+    let mut a = Accounting {
+        fill: 0,
+        rx: 0,
+        harvested: 0,
+        staged: 0,
+        leased: 0,
+        parked: 0,
+        total: u.frames,
+        free: 0,
+        launched: 0,
+        leaked: 0,
+    };
+    match xsk_audit_counts(inout u.dev) {
+        Result::Err(_) => return a,
+        Result::Ok(counts) => {
+            a.free = widen(counts.free);
+            a.fill = widen(counts.fill) +% widen(counts.nic_rx);
+            a.rx = widen(counts.rx);
+            a.leaked = widen(counts.leaked);
+            a.launched = widen(counts.in_flight);
+        },
+    }
+    for chunk in 0..u.frames {
+        let kind = at(in u.held.as_slice(), chunk);
+        if kind == HELD_HARVESTED {
+            a.harvested = a.harvested +% 1;
+        } else if kind == HELD_STAGED {
+            a.staged = a.staged +% 1;
+        } else if kind == HELD_LEASE {
+            let id = at(in u.held_lease.as_slice(), chunk);
+            if lease_live(in u, id) {
+                if at(in u.ls_state.as_slice(), id -% 1) == LEASE_LEASED {
+                    a.leased = a.leased +% 1;
+                } else {
+                    a.parked = a.parked +% 1;
+                }
+            }
+        }
+    }
+    a
+}
+
+// `Disagree { chunk, adapter, driver }` of the conservation check.
+fn disagree(inout err: ChunkSeq[u8], chunk: u64, in adapter: Str, loc: Option[DriverLoc]) -> u64 {
+    put_text(inout err, in "Disagree { chunk: ");
+    put_u64(inout err, chunk);
+    put_text(inout err, in ", adapter: \"");
+    put_text(inout err, in adapter);
+    put_text(inout err, in "\", driver: ");
+    put_loc_option(inout err, loc);
+    put_text(inout err, in " }");
+    ERR_CONSERVATION
+}
+
+fn is_loc(loc: Option[DriverLoc], want: DriverLoc) -> bool {
+    match loc {
+        Option::Some(found) => same_loc(found, want),
+        Option::None => false,
+    }
+}
+
+fn same_loc(a: DriverLoc, b: DriverLoc) -> bool {
+    match a {
+        DriverLoc::Free => match b {
+            DriverLoc::Free => true,
+            other => false,
+        },
+        DriverLoc::FillPosted => match b {
+            DriverLoc::FillPosted => true,
+            other => false,
+        },
+        DriverLoc::AppRx => match b {
+            DriverLoc::AppRx => true,
+            other => false,
+        },
+        DriverLoc::AppTx => match b {
+            DriverLoc::AppTx => true,
+            other => false,
+        },
+        DriverLoc::InFlight => match b {
+            DriverLoc::InFlight => true,
+            other => false,
+        },
+        DriverLoc::Leaked => match b {
+            DriverLoc::Leaked => true,
+            other => false,
+        },
+        DriverLoc::TxPosted(_) => false,
+    }
+}
+
+// The software NIC's exact audit, then the adapter's cross-check: each chunk
+// the adapter attributes to a task or lease is where the driver says it is,
+// and the RX queue matches the device's RX ring. The Debug of the Rust
+// `ConservationError` is the error text.
+pub fn umem_check_conservation(inout u: Umem, inout err: ChunkSeq[u8]) -> u64 {
+    reconcile(inout u);
+    let counts = match xsk_audit(inout u.dev) {
+        Result::Ok(counts) => counts,
+        Result::Err(e) => {
+            put_text(inout err, in "Nic(");
+            put_audit_error(inout err, e);
+            put_text(inout err, in ")");
+            return ERR_CONSERVATION;
+        },
+    };
+    let queued = umem_rx_len(in u);
+    if widen(counts.rx) != queued {
+        put_text(inout err, in "RxRing { adapter: ");
+        put_u64(inout err, queued);
+        put_text(inout err, in ", device: ");
+        put_u64(inout err, widen(counts.rx));
+        put_text(inout err, in " }");
+        return ERR_CONSERVATION;
+    }
+    for r in u.rx_head..u.rx.len() {
+        let chunk = at(in u.rx.as_slice(), r);
+        let loc = xsk_location(in u.dev, narrow(chunk));
+        if !is_loc(loc, DriverLoc::FillPosted) {
+            return disagree(inout err, chunk, in "rx ring", loc);
+        }
+    }
+    let mut held_count: u64 = 0;
+    for chunk in 0..u.frames {
+        let kind = at(in u.held.as_slice(), chunk);
+        if kind == HELD_NONE {
+            continue;
+        }
+        held_count = held_count +% 1;
+        let loc = xsk_location(in u.dev, narrow(chunk));
+        if kind == HELD_HARVESTED {
+            if !is_loc(loc, DriverLoc::AppRx) {
+                return disagree(inout err, chunk, in "harvested", loc);
+            }
+        } else if kind == HELD_STAGED {
+            if !is_loc(loc, DriverLoc::AppTx) {
+                return disagree(inout err, chunk, in "staged", loc);
+            }
+        } else {
+            let id = at(in u.held_lease.as_slice(), chunk);
+            if !lease_live(in u, id) || lease_chunk(in u, id) != chunk {
+                return lease_mismatch(inout err, id);
+            }
+            if at(in u.ls_owner.as_slice(), id -% 1) == OWNER_PACED {
+                if flag(in u.ls_launched.as_slice(), id -% 1) || !is_loc(loc, DriverLoc::AppTx) {
+                    return disagree(inout err, chunk, in "paced lease", loc);
+                }
+            } else if !flag(in u.ls_launched.as_slice(), id -% 1)
+                || !is_loc(loc, DriverLoc::InFlight)
+            {
+                return disagree(inout err, chunk, in "launched lease", loc);
+            }
+        }
+    }
+    for k in 0..u.ls_id.len() {
+        if flag(in u.ls_alive.as_slice(), k) {
+            let chunk = at(in u.ls_chunk.as_slice(), k);
+            if at(in u.held.as_slice(), chunk) != HELD_LEASE
+                || at(in u.held_lease.as_slice(), chunk) != k +% 1
+            {
+                return lease_mismatch(inout err, k +% 1);
+            }
+        }
+    }
+    // Every chunk the driver gives the application is one the adapter
+    // attributes to a task or lease.
+    let app = widen(counts.app_rx) +% widen(counts.app_tx) +% widen(counts.in_flight);
+    if app != held_count {
+        put_text(
+            inout err,
+            in "Disagree { chunk: 4294967295, adapter: \"held count\", driver: None }",
+        );
+        return ERR_CONSERVATION;
+    }
+    ERR_NONE
+}
+
+fn lease_mismatch(inout err: ChunkSeq[u8], id: u64) -> u64 {
+    put_text(inout err, in "LeaseMismatch { lease: ");
+    put_u64(inout err, id);
+    put_text(inout err, in " }");
+    ERR_CONSERVATION
+}

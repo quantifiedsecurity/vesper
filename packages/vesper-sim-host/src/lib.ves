@@ -205,6 +205,11 @@ pub struct SimHost {
     loaded: bool,
     source: String,
     facts: ChunkSeq[u8],
+    // The evaluator input of each entry already begun, by its key (the entry,
+    // the fuel and the optimization mode): lowering the program is the cost
+    // of a begin, and a machine only reads its input.
+    input_keys: ChunkSeq[ChunkSeq[u8]],
+    inputs: ChunkSeq[ChunkSeq[u8]],
     machines: FlatTable[u64, M],
 }
 
@@ -213,6 +218,8 @@ pub fn sim_host_new() -> SimHost {
         loaded: false,
         source: String::new(),
         facts: ChunkSeq::new[u8](),
+        input_keys: ChunkSeq::new[ChunkSeq[u8]](),
+        inputs: ChunkSeq::new[ChunkSeq[u8]](),
         machines: flat_table_new[u64, M](),
     }
 }
@@ -658,7 +665,11 @@ fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
 // ---------------------------------------------------------------- requests
 
 // `Host::load`.
-fn load(inout host.{facts, loaded, source}: SimHost, in doc: Doc, body: u64) -> SimStep {
+fn load(
+    inout host.{facts, input_keys, inputs, loaded, source}: SimHost,
+    in doc: Doc,
+    body: u64,
+) -> SimStep {
     if host.loaded {
         return error_text(MSG_LOADS_ONE);
     }
@@ -691,6 +702,8 @@ fn load(inout host.{facts, loaded, source}: SimHost, in doc: Doc, body: u64) -> 
         Option::Some(facts) => {
             host.loaded = true;
             host.source = text;
+            host.input_keys.clear();
+            host.inputs.clear();
             let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put_text(inout r#out, "{\"loaded\":");
             r#out.extend(in facts.as_slice());
@@ -867,6 +880,52 @@ fn entry_effects(
     true
 }
 
+// The key of an input: the entry, the fuel and the optimization mode.
+fn input_key(inout key: ChunkSeq[u8], in entry: Slice[u8], fuel: u64, optimize: bool) {
+    key.extend(in entry);
+    key.push(0);
+    put_u64(inout key, fuel);
+    key.push(0);
+    if optimize {
+        key.push(1);
+    } else {
+        key.push(0);
+    }
+}
+
+// The input of `key`, when an earlier begin built it.
+fn cached_input(in host: SimHost, in key: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    for i in 0..host.input_keys.len() {
+        let hit = match host.input_keys.try_get(i) {
+            Option::Some(kept) => same_bytes(in kept.as_slice(), in key),
+            Option::None => false,
+        };
+        if hit {
+            return match host.inputs.try_get(i) {
+                Option::Some(kept) => {
+                    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    copy.extend(in kept.as_slice());
+                    Option::Some(copy)
+                },
+                Option::None => Option::None,
+            };
+        }
+    }
+    Option::None
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
 // `Host::begin`: the members and the arguments are checked, then
 // the machine starts at the entry with the entry's linear effects
 // at the host boundary.
@@ -915,18 +974,34 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
         Option::Some(name) => name,
         Option::None => return SimStep::SimDeclined,
     };
-    let mut atomic = false;
-    let mut code: u64 = 0;
-    let mut lowered = match lowered_run_source(in host.source.as_str(), inout atomic, inout code) {
-        Option::Some(lowered) => lowered,
-        Option::None => return SimStep::SimDeclined,
-    };
-    if optimize && optimize_for_evaluation(inout lowered) != IrStatus::Ok {
-        return SimStep::SimDeclined;
-    }
-    let input = match lowered_source_bytes(inout lowered, in name.as_str(), fuel, atomic) {
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    input_key(inout key, in entry.as_slice(), fuel, optimize);
+    let input = match cached_input(in host, in key.as_slice()) {
         Option::Some(input) => input,
-        Option::None => return SimStep::SimDeclined,
+        Option::None => {
+            let mut atomic = false;
+            let mut code: u64 = 0;
+            let mut lowered = match lowered_run_source(
+                in host.source.as_str(),
+                inout atomic,
+                inout code,
+            ) {
+                Option::Some(lowered) => lowered,
+                Option::None => return SimStep::SimDeclined,
+            };
+            if optimize && optimize_for_evaluation(inout lowered) != IrStatus::Ok {
+                return SimStep::SimDeclined;
+            }
+            let built = match lowered_source_bytes(inout lowered, in name.as_str(), fuel, atomic) {
+                Option::Some(built) => built,
+                Option::None => return SimStep::SimDeclined,
+            };
+            let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            kept.extend(in built.as_slice());
+            host.input_keys.push(sink key);
+            host.inputs.push(sink kept);
+            built
+        },
     };
     let mut machine = task_begin(in input.as_slice(), in effects.as_slice());
     for i in 0..items(in doc, arguments) {

@@ -1,0 +1,1401 @@
+// `vesper test --sim FILE [--entry NAME] [--seed N] [--workers N] [--compare]
+// [--replay ID,ID,...] [--max-depth N] [--max-executions N] [--fuel N]`
+// (`run` of crates/vesper-sim-session/src/source_fibers.rs): the entries of a
+// checked source file run as source fibers on the step machine of
+// machine.ves, explored by DPOR and, with `--compare`, by exhaustive
+// enumeration (the search of @vesper/crucible, driven the way `explore` of
+// crates/vesper-crucible/src/dpor.rs drives it), run by seeded workers, or
+// replayed from a printed schedule.
+use @vesper/crucible::{
+    Rng,
+    Search,
+    rng_below_inclusive,
+    search_backtrack,
+    search_child,
+    search_choose,
+    search_footprint,
+    search_key,
+    search_new,
+    search_nodes,
+    search_prefix,
+    search_root,
+    search_same_enabled,
+};
+use @vesper/json-doc::json::{Doc, NONE, entries, entry_key, failed, field, parse, put_str_of};
+use @vesper/sim-host::sim_host_new;
+use @vesper/simpulse::{
+    workers_inject,
+    workers_new,
+    workers_next,
+    workers_park,
+    workers_retire,
+    workers_spawn,
+    workers_wake,
+};
+use @vesper/tool-kit::{EXIT_OK, byte_at, print, push_decimal, same};
+use self::front::{NOT_YET, fail, load_program, read_text};
+use self::machine::{
+    FOOTPRINT_CANCEL,
+    FOOTPRINT_READ,
+    FOOTPRINT_SPAWN,
+    FOOTPRINT_WRITE,
+    Hostc,
+    MACHINE_DECLINED,
+    MACHINE_ERROR,
+    MACHINE_OK,
+    NEXT_KEY,
+    NEXT_KIND,
+    NEXT_PROCESS,
+    NEXT_WORDS,
+    Run,
+    check_entry,
+    hostc_new,
+    proc_io,
+    proc_is_task,
+    proc_task,
+    proc_timer,
+    put_proc,
+    run_add,
+    run_cells,
+    run_complete,
+    run_drop,
+    run_enabled,
+    run_error,
+    run_execute,
+    run_failure,
+    run_fibers,
+    run_finished,
+    run_new,
+    run_nexts,
+    run_ready,
+    run_steps,
+    world_of,
+};
+
+const USAGE: Str = "usage: vesper test --sim FILE [--entry NAME] [--seed N] [--workers N] [--compare] [--replay ID,ID,...] [--max-depth N] [--max-executions N] [--fuel N]";
+const OPTION_SIM: Str = "--sim";
+const OPTION_HELP: Str = "--help";
+const OPTION_HELP_SHORT: Str = "-h";
+const OPTION_ENTRY: Str = "--entry";
+const OPTION_SEED: Str = "--seed";
+const OPTION_FUEL: Str = "--fuel";
+const OPTION_WORKERS: Str = "--workers";
+const OPTION_MAX_DEPTH: Str = "--max-depth";
+const OPTION_MAX_EXECUTIONS: Str = "--max-executions";
+const OPTION_COMPARE: Str = "--compare";
+const OPTION_REPLAY: Str = "--replay";
+const REQUIRES_VALUE: Str = " requires a value";
+const INVALID_UNSIGNED_OPEN: Str = "invalid unsigned integer '";
+const INVALID_UNSIGNED_CLOSE: Str = "'";
+const REPLAY_EXCLUSIVE: Str = "--replay selects one exact schedule and cannot be combined with --compare or --workers";
+const REPLAY_NEEDS_ENTRY: Str = "select a single --entry for replay";
+const REPLAY_TOO_LONG: Str = "replay exceeds --max-depth";
+const REPLAY_BAD_STEP: Str = "bad replay step";
+const REPLAY_UNFINISHED: Str = "explore: schedule ended with unfinished fibers";
+const WORKER_OUTCOME_MISSING: Str = "worker outcome missing from DPOR: ";
+const OUTCOMES_DIFFER: Str = "DPOR and exhaustive outcomes differ";
+const NONDETERMINISTIC: Str = "nondeterministic re-execution: ";
+const DIFFERENT_ENABLED: Str = "re-executed prefix reached a state with different enabled processes";
+const QUIESCED: Str = "machine quiesced with unfinished fibers";
+const EXPLORE_PREFIX: Str = "explore: ";
+const INVALID_WORKER_COUNT: Str = "explore: invalid worker count";
+const QUIESCENT_WORKERS: Str = "explore: quiescent worker run";
+const IDLE_EXHAUSTED: Str = "explore: worker idle budget exhausted";
+const LOST_WAKEUP: Str = "explore: lost worker wakeup";
+const DEPTH_OVERRUN: Str = "choice tape overrun or draw budget exhausted";
+const FAILURE_KIND: Str = "source fiber: ";
+const TEST_PREFIX: Str = "test_";
+const MAIN_ENTRY: Str = "main";
+const TICK: Str = "tick";
+const IO: Str = "io";
+const HEX_PREFIX: Str = "0x";
+const NO_ARGUMENTS: Str = "[]";
+
+// The defaults of `ExploreConfig` and `machine::DEFAULT_FUEL`.
+const DEFAULT_SEED: u64 = 0;
+const DEFAULT_MAX_DEPTH: u64 = 10000;
+const DEFAULT_MAX_EXECUTIONS: u64 = 1000000;
+const MAX_FIBERS: u64 = 64;
+const DEFAULT_FUEL: u64 = 10000000;
+// The idle picks of a worker run, per worker, before it gives up.
+const IDLE_ROUNDS: u64 = 64;
+// The most a task index, a sequence number and a choice take.
+const MAX_SEQUENCE: u64 = 0xffffffff;
+const MAX_CHOICE: u64 = 0xff;
+const MAX_TASK_INDEX: u64 = 0x3fffff;
+const MAX_TIMER_TASK: u64 = 0x3fffffff;
+
+const RADIX_DECIMAL: u64 = 10;
+const RADIX_HEX: u64 = 16;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LETTER_LOWER_A: u8 = 97;
+const LETTER_LOWER_F: u8 = 102;
+const LETTER_UPPER_A: u8 = 65;
+const LETTER_UPPER_F: u8 = 70;
+const LETTER_OFFSET: u64 = 10;
+const PLUS: u8 = 43;
+const MINUS: u8 = 45;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const QUOTE: u8 = 39;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const BACKSLASH: u8 = 92;
+
+// What a search ended in.
+const EXPLORED: u64 = 0;
+const FAILED_SEARCH: u64 = 1;
+const DECLINED_SEARCH: u64 = 2;
+
+// The first byte of an outcome's key: the cells of a run, or its failure.
+const OUTCOME_CELLS: u8 = 0;
+const OUTCOME_FAILURE: u8 = 1;
+
+// The options of the command.
+struct Options {
+    path: ChunkSeq[u8],
+    has_path: bool,
+    entry: ChunkSeq[u8],
+    has_entry: bool,
+    seed: u64,
+    fuel: u64,
+    workers: u64,
+    has_workers: bool,
+    max_depth: u64,
+    max_executions: u64,
+    compare: bool,
+    replay: ChunkSeq[u8],
+    has_replay: bool,
+}
+
+fn options_new() -> Options {
+    Options {
+        path: ChunkSeq::new[u8](),
+        has_path: false,
+        entry: ChunkSeq::new[u8](),
+        has_entry: false,
+        seed: DEFAULT_SEED,
+        fuel: DEFAULT_FUEL,
+        workers: 0,
+        has_workers: false,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_executions: DEFAULT_MAX_EXECUTIONS,
+        compare: false,
+        replay: ChunkSeq::new[u8](),
+        has_replay: false,
+    }
+}
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+fn get(in column: Slice[u64], i: u64) -> u64 {
+    column.try_get(i).unwrap_or(0)
+}
+
+fn set(inout column: ChunkSeq[u64], i: u64, value: u64) {
+    let _ = column.try_set(i, value);
+}
+
+fn copy_text(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+fn text_row(in rows: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match rows.try_get(i) {
+        Option::Some(kept) => text.extend(in kept.as_slice()),
+        Option::None => {},
+    }
+    text
+}
+
+fn words_row(in rows: Slice[ChunkSeq[u64]], i: u64) -> ChunkSeq[u64] {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    match rows.try_get(i) {
+        Option::Some(kept) => words.extend(in kept.as_slice()),
+        Option::None => {},
+    }
+    words
+}
+
+// -------------------------------------------------------------- the numbers
+
+// The value of the digit `byte` in `radix`, or NONE.
+fn digit_of(byte: u8, radix: u64) -> u64 {
+    let mut value = NONE;
+    if byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+        value = widen_u64(byte -% DIGIT_ZERO);
+    } else if radix == RADIX_HEX && byte >= LETTER_LOWER_A && byte <= LETTER_LOWER_F {
+        value = widen_u64(byte -% LETTER_LOWER_A) +% LETTER_OFFSET;
+    } else if radix == RADIX_HEX && byte >= LETTER_UPPER_A && byte <= LETTER_UPPER_F {
+        value = widen_u64(byte -% LETTER_UPPER_A) +% LETTER_OFFSET;
+    }
+    if value != NONE && value >= radix {
+        return NONE;
+    }
+    value
+}
+
+// `u64::from_str_radix`: an optional `+`, then at least one digit, within the
+// range of `u64`.
+fn digits(in text: Slice[u8], radix: u64, inout n: u64) -> bool {
+    let mut at: u64 = 0;
+    if text.len() > 1 && byte_at(in text, 0) == PLUS {
+        at = 1;
+    }
+    if at >= text.len() {
+        return false;
+    }
+    let mut value: u64 = 0;
+    for i in at..text.len() {
+        let d = digit_of(byte_at(in text, i), radix);
+        if d == NONE {
+            return false;
+        }
+        let scaled = value *% radix;
+        if radix != 0 && scaled / radix != value {
+            return false;
+        }
+        let next = scaled +% d;
+        if next < scaled {
+            return false;
+        }
+        value = next;
+    }
+    n = value;
+    true
+}
+
+// `number` of source_fibers.rs: decimal, or hexadecimal behind `0x`.
+fn number(in text: Slice[u8], inout n: u64, inout error: ChunkSeq[u8]) -> bool {
+    let mut ok = false;
+    if text.len() >= 2 && starts_with(in text, in HEX_PREFIX.as_bytes()) {
+        ok = digits(in text[2..text.len()], RADIX_HEX, inout n);
+    } else {
+        ok = digits(in text, RADIX_DECIMAL, inout n);
+    }
+    if !ok {
+        put_text(inout error, in INVALID_UNSIGNED_OPEN);
+        error.extend(in text);
+        put_text(inout error, in INVALID_UNSIGNED_CLOSE);
+    }
+    ok
+}
+
+fn starts_with(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    same(in text[0..prefix.len()], in prefix)
+}
+
+// ------------------------------------------------------------ the arguments
+
+// What the arguments ask for.
+const ARGS_RUN: u64 = 0;
+const ARGS_HELP: u64 = 1;
+const ARGS_ERROR: u64 = 2;
+
+fn parse_options(
+    in args: ChunkSeq[ChunkSeq[u8]],
+    inout o: Options,
+    inout error: ChunkSeq[u8],
+) -> u64 {
+    let n = args.len();
+    let mut k: u64 = 0;
+    loop {
+        if k >= n {
+            break;
+        }
+        let arg = text_row(in args.as_slice(), k);
+        k = k +% 1;
+        let a = arg.as_slice();
+        if same(in a, in OPTION_SIM.as_bytes()) {
+            continue;
+        }
+        if same(in a, in OPTION_HELP.as_bytes()) || same(in a, in OPTION_HELP_SHORT.as_bytes()) {
+            return ARGS_HELP;
+        }
+        let takes_value = same(in a, in OPTION_ENTRY.as_bytes())
+            || same(in a, in OPTION_SEED.as_bytes())
+            || same(in a, in OPTION_FUEL.as_bytes())
+            || same(in a, in OPTION_WORKERS.as_bytes())
+            || same(in a, in OPTION_MAX_DEPTH.as_bytes())
+            || same(in a, in OPTION_MAX_EXECUTIONS.as_bytes())
+            || same(in a, in OPTION_REPLAY.as_bytes());
+        if takes_value {
+            if k >= n {
+                error.extend(in a);
+                put_text(inout error, in REQUIRES_VALUE);
+                return ARGS_ERROR;
+            }
+            let value = text_row(in args.as_slice(), k);
+            k = k +% 1;
+            let v = value.as_slice();
+            let mut parsed: u64 = 0;
+            if same(in a, in OPTION_ENTRY.as_bytes()) {
+                o.entry = copy_text(in v);
+                o.has_entry = true;
+            } else if same(in a, in OPTION_REPLAY.as_bytes()) {
+                o.replay = copy_text(in v);
+                o.has_replay = true;
+            } else {
+                if !number(in v, inout parsed, inout error) {
+                    return ARGS_ERROR;
+                }
+                if same(in a, in OPTION_SEED.as_bytes()) {
+                    o.seed = parsed;
+                } else if same(in a, in OPTION_FUEL.as_bytes()) {
+                    o.fuel = parsed;
+                } else if same(in a, in OPTION_WORKERS.as_bytes()) {
+                    o.workers = parsed;
+                    o.has_workers = true;
+                } else if same(in a, in OPTION_MAX_DEPTH.as_bytes()) {
+                    o.max_depth = parsed;
+                } else {
+                    o.max_executions = parsed;
+                }
+            }
+            continue;
+        }
+        if same(in a, in OPTION_COMPARE.as_bytes()) {
+            o.compare = true;
+            continue;
+        }
+        if !o.has_path && !(a.len() > 0 && byte_at(in a, 0) == MINUS) {
+            o.path = copy_text(in a);
+            o.has_path = true;
+            continue;
+        }
+        put_text(inout error, in USAGE);
+        return ARGS_ERROR;
+    }
+    ARGS_RUN
+}
+
+// ------------------------------------------------------------------ outcomes
+
+// The distinct outcomes of a search, sorted by key, each with the first
+// schedule that reached it.
+struct Found {
+    keys: ChunkSeq[ChunkSeq[u8]],
+    schedules: ChunkSeq[ChunkSeq[u64]],
+    executions: u64,
+}
+
+fn found_new() -> Found {
+    Found {
+        keys: ChunkSeq::new[ChunkSeq[u8]](),
+        schedules: ChunkSeq::new[ChunkSeq[u64]](),
+        executions: 0,
+    }
+}
+
+// The order of two keys as bytes: 0 less, 1 equal, 2 greater.
+fn compare(in a: Slice[u8], in b: Slice[u8]) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let x = byte_at(in a, i);
+        let y = byte_at(in b, i);
+        if x < y {
+            return 0;
+        }
+        if x > y {
+            return 2;
+        }
+    }
+    if a.len() < b.len() {
+        return 0;
+    }
+    if a.len() > b.len() {
+        return 2;
+    }
+    1
+}
+
+// `outcomes.entry(outcome).or_insert(schedule)`.
+fn found_insert(inout f.{keys, schedules}: Found, in key: Slice[u8], in schedule: Slice[u64]) {
+    let mut at = f.keys.len();
+    for i in 0..f.keys.len() {
+        let order = compare(in text_row(in f.keys.as_slice(), i).as_slice(), in key);
+        if order == 1 {
+            return;
+        }
+        if order == 2 && at == f.keys.len() {
+            at = i;
+        }
+    }
+    let mut keys: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut schedules: ChunkSeq[ChunkSeq[u64]] = ChunkSeq::new[ChunkSeq[u64]]();
+    for i in 0..f.keys.len() {
+        if i == at {
+            keys.push(copy_text(in key));
+            let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            s.extend(in schedule);
+            schedules.push(sink s);
+        }
+        keys.push(text_row(in f.keys.as_slice(), i));
+        schedules.push(words_row(in f.schedules.as_slice(), i));
+    }
+    if at == f.keys.len() {
+        keys.push(copy_text(in key));
+        let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        s.extend(in schedule);
+        schedules.push(sink s);
+    }
+    f.keys = keys;
+    f.schedules = schedules;
+}
+
+fn found_has(in f: Found, in key: Slice[u8]) -> bool {
+    for i in 0..f.keys.len() {
+        if compare(in text_row(in f.keys.as_slice(), i).as_slice(), in key) == 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_keys(in a: Found, in b: Found) -> bool {
+    if a.keys.len() != b.keys.len() {
+        return false;
+    }
+    for i in 0..a.keys.len() {
+        if compare(
+            in text_row(in a.keys.as_slice(), i).as_slice(),
+            in text_row(in b.keys.as_slice(), i).as_slice(),
+        )
+            != 1
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The key of the outcome of a finished run: its failure, or its cells.
+fn outcome_key(in z: Run, inout key: ChunkSeq[u8]) {
+    let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if run_failure(in z, inout failure) {
+        key.push(OUTCOME_FAILURE);
+        key.extend(in failure.as_slice());
+    } else {
+        key.push(OUTCOME_CELLS);
+        run_cells(in z, inout key);
+    }
+}
+
+// ----------------------------------------------------------------- schedules
+
+// A schedule as the command prints it: `0,1,tick:0:0,io:0:0:0`.
+fn put_schedule(inout r#out: ChunkSeq[u8], in schedule: Slice[u64]) {
+    for i in 0..schedule.len() {
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        let p = get(in schedule, i);
+        if proc_is_task(p) {
+            push_decimal(inout r#out, p);
+        } else if is_io_word(p) {
+            put_text(inout r#out, in IO);
+            r#out.push(COLON);
+            push_decimal(inout r#out, io_task(p));
+            r#out.push(COLON);
+            push_decimal(inout r#out, io_seq(p));
+            r#out.push(COLON);
+            push_decimal(inout r#out, io_choice(p));
+        } else {
+            put_text(inout r#out, in TICK);
+            r#out.push(COLON);
+            push_decimal(inout r#out, timer_task(p));
+            r#out.push(COLON);
+            push_decimal(inout r#out, timer_seq(p));
+        }
+    }
+}
+
+const WORD_TAG_SHIFT: u64 = 62;
+const WORD_TAG_IO: u64 = 1;
+const WORD_IO_TASK_SHIFT: u64 = 40;
+const WORD_IO_SEQ_SHIFT: u64 = 8;
+const WORD_TIMER_TASK_SHIFT: u64 = 32;
+
+fn is_io_word(p: u64) -> bool {
+    (p >> WORD_TAG_SHIFT) == WORD_TAG_IO
+}
+
+fn io_task(p: u64) -> u64 {
+    (p >> WORD_IO_TASK_SHIFT) & MAX_TASK_INDEX
+}
+
+fn io_seq(p: u64) -> u64 {
+    (p >> WORD_IO_SEQ_SHIFT) & MAX_SEQUENCE
+}
+
+fn io_choice(p: u64) -> u64 {
+    p & MAX_CHOICE
+}
+
+fn timer_task(p: u64) -> u64 {
+    (p >> WORD_TIMER_TASK_SHIFT) & MAX_TIMER_TASK
+}
+
+fn timer_seq(p: u64) -> u64 {
+    p & MAX_SEQUENCE
+}
+
+// The text after `--replay` of the schedule: `--entry NAME --seed N --fuel N
+// --max-depth N --replay SCHEDULE`.
+fn put_reproduce(
+    inout r#out: ChunkSeq[u8],
+    in name: Slice[u8],
+    in o: Options,
+    in schedule: Slice[u64],
+) {
+    put_text(inout r#out, in "--entry ");
+    r#out.extend(in name);
+    put_text(inout r#out, in " --seed ");
+    push_decimal(inout r#out, o.seed);
+    put_text(inout r#out, in " --fuel ");
+    push_decimal(inout r#out, o.fuel);
+    put_text(inout r#out, in " --max-depth ");
+    push_decimal(inout r#out, o.max_depth);
+    put_text(inout r#out, in " --replay ");
+    put_schedule(inout r#out, in schedule);
+}
+
+// `counted(n, noun)`: `1 schedule`, `2 schedules`.
+fn put_counted(inout r#out: ChunkSeq[u8], n: u64, in noun: Str) {
+    push_decimal(inout r#out, n);
+    r#out.push(SPACE);
+    put_text(inout r#out, in noun);
+    if n != 1 {
+        r#out.push(115);
+    }
+}
+
+// One decoded step of a `--replay` schedule: the kind (0 fiber, 1 timer,
+// 2 delivery) and the fields of `Proc`.
+struct Steps {
+    kind: ChunkSeq[u64],
+    task: ChunkSeq[u64],
+    seq: ChunkSeq[u64],
+    choice: ChunkSeq[u64],
+}
+
+const STEP_TASK: u64 = 0;
+const STEP_TIMER: u64 = 1;
+const STEP_IO: u64 = 2;
+
+// `decode` of source_fibers.rs for one part: false when it is not a step.
+fn decode_step(in part: Slice[u8], inout s: Steps) -> bool {
+    // The `:`-separated fields.
+    let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    starts.push(0);
+    for i in 0..part.len() {
+        if byte_at(in part, i) == COLON {
+            fields.push(i);
+            starts.push(i +% 1);
+        }
+    }
+    fields.push(part.len());
+    let count = fields.len();
+    if count == 1 {
+        let mut task: u64 = 0;
+        if !digits(in part, RADIX_DECIMAL, inout task) {
+            return false;
+        }
+        s.kind.push(STEP_TASK);
+        s.task.push(task);
+        s.seq.push(0);
+        s.choice.push(0);
+        return true;
+    }
+    let head = part[0..get(in fields.as_slice(), 0)];
+    if count == 3 && same(in head, in TICK.as_bytes()) {
+        let mut task: u64 = 0;
+        let mut seq: u64 = 0;
+        if !digits(
+            in field_text(in part, in starts.as_slice(), in fields.as_slice(), 1),
+            RADIX_DECIMAL,
+            inout task,
+        )
+            || !digits(
+                in field_text(in part, in starts.as_slice(), in fields.as_slice(), 2),
+                RADIX_DECIMAL,
+                inout seq,
+            )
+            || seq > MAX_SEQUENCE
+        {
+            return false;
+        }
+        s.kind.push(STEP_TIMER);
+        s.task.push(task);
+        s.seq.push(seq);
+        s.choice.push(0);
+        return true;
+    }
+    if count == 4 && same(in head, in IO.as_bytes()) {
+        let mut task: u64 = 0;
+        let mut seq: u64 = 0;
+        let mut choice: u64 = 0;
+        if !digits(
+            in field_text(in part, in starts.as_slice(), in fields.as_slice(), 1),
+            RADIX_DECIMAL,
+            inout task,
+        )
+            || !digits(
+                in field_text(in part, in starts.as_slice(), in fields.as_slice(), 2),
+                RADIX_DECIMAL,
+                inout seq,
+            )
+            || !digits(
+                in field_text(in part, in starts.as_slice(), in fields.as_slice(), 3),
+                RADIX_DECIMAL,
+                inout choice,
+            )
+            || seq > MAX_SEQUENCE
+            || choice > MAX_CHOICE
+        {
+            return false;
+        }
+        s.kind.push(STEP_IO);
+        s.task.push(task);
+        s.seq.push(seq);
+        s.choice.push(choice);
+        return true;
+    }
+    false
+}
+
+fn field_text(in part: Slice[u8], in starts: Slice[u64], in ends: Slice[u64], k: u64) -> Slice[u8] {
+    part[get(in starts, k)..get(in ends, k)]
+}
+
+// The `Display` of step `k`, which is not enabled.
+fn put_step(inout r#out: ChunkSeq[u8], in s: Steps, k: u64) {
+    let kind = get(in s.kind.as_slice(), k);
+    let task = get(in s.task.as_slice(), k);
+    let seq = get(in s.seq.as_slice(), k);
+    let choice = get(in s.choice.as_slice(), k);
+    if kind == STEP_TASK {
+        put_text(inout r#out, in "step(");
+        push_decimal(inout r#out, task);
+        r#out.push(41);
+    } else if kind == STEP_IO {
+        put_text(inout r#out, in "deliver(");
+        push_decimal(inout r#out, task);
+        put_text(inout r#out, in "#");
+        push_decimal(inout r#out, seq);
+        if choice != 0 {
+            put_text(inout r#out, in "=");
+            push_decimal(inout r#out, choice);
+        }
+        r#out.push(41);
+    } else {
+        put_text(inout r#out, in "tick(");
+        push_decimal(inout r#out, task);
+        put_text(inout r#out, in "#");
+        push_decimal(inout r#out, seq);
+        r#out.push(41);
+    }
+}
+
+// Step `k` as a process word, when its fields fit one.
+fn step_word(in s: Steps, k: u64, inout word: u64) -> bool {
+    let kind = get(in s.kind.as_slice(), k);
+    let task = get(in s.task.as_slice(), k);
+    if kind == STEP_TASK {
+        if task > MAX_TASK_INDEX {
+            return false;
+        }
+        word = proc_task(task);
+        return true;
+    }
+    if kind == STEP_IO {
+        if task > MAX_TASK_INDEX {
+            return false;
+        }
+        word = proc_io(task, get(in s.seq.as_slice(), k), get(in s.choice.as_slice(), k));
+        return true;
+    }
+    if task > MAX_TIMER_TASK {
+        return false;
+    }
+    word = proc_timer(task, get(in s.seq.as_slice(), k));
+    true
+}
+
+// ------------------------------------------------------------------ searches
+
+fn setup(in o: Options, in name: Slice[u8]) -> Run {
+    let mut z = run_new(MAX_FIBERS, o.seed);
+    let _ = run_add(inout z, in name, in NO_ARGUMENTS.as_bytes());
+    z
+}
+
+// The footprints the search has been told of, by (kind, key).
+struct Footprints {
+    kinds: ChunkSeq[u64],
+    keys: ChunkSeq[u64],
+    ids: ChunkSeq[u64],
+}
+
+fn footprint_id(
+    inout search.{fp_c, fp_c_off, fp_r, fp_r_off, fp_spawn, fp_w, fp_w_off}: Search,
+    inout fps: Footprints,
+    kind: u64,
+    key: u64,
+) -> u64 {
+    for i in 0..fps.ids.len() {
+        if get(in fps.kinds.as_slice(), i) == kind && get(in fps.keys.as_slice(), i) == key {
+            return get(in fps.ids.as_slice(), i);
+        }
+    }
+    let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut one: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    one.push(key);
+    let id = if kind == FOOTPRINT_SPAWN {
+        search_footprint(
+            inout search,
+            in none.as_slice(),
+            in none.as_slice(),
+            true,
+            in none.as_slice(),
+        )
+    } else if kind == FOOTPRINT_CANCEL {
+        search_footprint(
+            inout search,
+            in none.as_slice(),
+            in none.as_slice(),
+            false,
+            in one.as_slice(),
+        )
+    } else if kind == FOOTPRINT_READ {
+        search_footprint(
+            inout search,
+            in one.as_slice(),
+            in none.as_slice(),
+            false,
+            in none.as_slice(),
+        )
+    } else if kind == FOOTPRINT_WRITE {
+        search_footprint(
+            inout search,
+            in none.as_slice(),
+            in one.as_slice(),
+            false,
+            in none.as_slice(),
+        )
+    } else {
+        search_footprint(
+            inout search,
+            in none.as_slice(),
+            in none.as_slice(),
+            false,
+            in none.as_slice(),
+        )
+    };
+    fps.kinds.push(kind);
+    fps.keys.push(key);
+    fps.ids.push(id);
+    id
+}
+
+// The enabled processes and the `(process, transition)` words of a state.
+fn encode_state(
+    inout search.{fp_c, fp_c_off, fp_r, fp_r_off, fp_spawn, fp_w, fp_w_off}: Search,
+    inout fps: Footprints,
+    in z: Run,
+    inout enabled: ChunkSeq[u64],
+    inout nexts: ChunkSeq[u64],
+) {
+    run_enabled(in z, inout enabled);
+    let mut triples: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    run_nexts(in z, inout triples);
+    nexts.clear();
+    let n = triples.len() / NEXT_WORDS;
+    for k in 0..n {
+        let at = k *% NEXT_WORDS;
+        let p = get(in triples.as_slice(), at +% NEXT_PROCESS);
+        let mut code: u64 = 0;
+        if proc_is_task(p) {
+            code = footprint_id(
+                inout search,
+                inout fps,
+                get(in triples.as_slice(), at +% NEXT_KIND),
+                get(in triples.as_slice(), at +% NEXT_KEY),
+            );
+        }
+        nexts.push(p);
+        nexts.push(code);
+    }
+}
+
+fn contains(in words: Slice[u64], p: u64) -> bool {
+    for i in 0..words.len() {
+        if get(in words, i) == p {
+            return true;
+        }
+    }
+    false
+}
+
+// `explore_dpor` or `explore_exhaustive` of the entry `name`: every schedule
+// of the machine is re-executed from its recorded prefix, the search makes
+// every choice.
+fn explore(
+    inout h: Hostc,
+    in facts: Doc,
+    in o: Options,
+    in name: Slice[u8],
+    dpor: bool,
+    inout found: Found,
+    inout error: ChunkSeq[u8],
+) -> u64 {
+    let mut search = search_new(dpor, false, 0, false);
+    let mut fps = Footprints {
+        kinds: ChunkSeq::new[u64](),
+        keys: ChunkSeq::new[u64](),
+        ids: ChunkSeq::new[u64](),
+    };
+    let mut enabled: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut nexts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    loop {
+        // Re-execute the recorded prefix.
+        let mut schedule = search_prefix(in search);
+        let mut z = setup(in o, in name);
+        for k in 0..schedule.len() {
+            let status = run_execute(inout z, inout h, in facts, get(in schedule.as_slice(), k));
+            if status == MACHINE_ERROR {
+                error.extend(in run_error(in z).as_slice());
+                return FAILED_SEARCH;
+            }
+            if status == MACHINE_DECLINED {
+                return DECLINED_SEARCH;
+            }
+        }
+        encode_state(inout search, inout fps, in z, inout enabled, inout nexts);
+        if search_nodes(in search) == 0 {
+            search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), NONE);
+        } else if !search_same_enabled(in search, in enabled.as_slice()) {
+            put_text(inout error, in NONDETERMINISTIC);
+            put_text(inout error, in DIFFERENT_ENABLED);
+            return FAILED_SEARCH;
+        }
+        // Extend to a final state.
+        let mut leaf = false;
+        loop {
+            if run_complete(in z) {
+                leaf = true;
+                break;
+            }
+            if schedule.len() >= o.max_depth {
+                put_text(inout error, in "execution exceeded ");
+                push_decimal(inout error, o.max_depth);
+                put_text(inout error, in " transitions");
+                return FAILED_SEARCH;
+            }
+            let choice = search_choose(inout search);
+            if choice.code == CHOOSE_ALL_SLEEP {
+                break;
+            }
+            if choice.code != CHOOSE_RUN {
+                put_text(inout error, in NONDETERMINISTIC);
+                put_text(inout error, in QUIESCED);
+                return FAILED_SEARCH;
+            }
+            let p = choice.value;
+            let status = run_execute(inout z, inout h, in facts, p);
+            schedule.push(p);
+            if status == MACHINE_ERROR {
+                error.extend(in run_error(in z).as_slice());
+                return FAILED_SEARCH;
+            }
+            if status == MACHINE_DECLINED {
+                return DECLINED_SEARCH;
+            }
+            // The fiber that just stepped stays "running" only if it yielded.
+            let mut now_enabled: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            run_enabled(in z, inout now_enabled);
+            let still_ready = proc_is_task(p) && contains(in now_enabled.as_slice(), proc_task(p));
+            encode_state(inout search, inout fps, in z, inout enabled, inout nexts);
+            search_child(inout search, still_ready, in enabled.as_slice(), in nexts.as_slice());
+            if search_key(inout search, NONE) {
+                break;
+            }
+        }
+        if leaf {
+            found.executions = found.executions +% 1;
+            if found.executions > o.max_executions {
+                put_text(inout error, in "exploration exceeded ");
+                push_decimal(inout error, o.max_executions);
+                put_text(inout error, in " executions");
+                return FAILED_SEARCH;
+            }
+            let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            outcome_key(in z, inout key);
+            found_insert(inout found, in key.as_slice(), in schedule.as_slice());
+        }
+        run_drop(inout z, inout h);
+        if !search_backtrack(inout search) {
+            return EXPLORED;
+        }
+    }
+    EXPLORED
+}
+
+// `Choose` of @vesper/crucible: run the process, every enabled process sleeps,
+// the machine quiesced.
+const CHOOSE_RUN: u64 = 0;
+const CHOOSE_ALL_SLEEP: u64 = 1;
+
+// `run_workers`: a seeded pool of workers over the same machine. The outcome
+// of the run, the schedule it took and the tasks its workers stole; an error
+// in `error`.
+fn run_workers(
+    inout h: Hostc,
+    in facts: Doc,
+    in o: Options,
+    in name: Slice[u8],
+    inout key: ChunkSeq[u8],
+    inout schedule: ChunkSeq[u64],
+    inout stolen: u64,
+    inout error: ChunkSeq[u8],
+) -> u64 {
+    let workers = o.workers;
+    let mut pool = workers_new(o.seed, workers);
+    let mut z = setup(in o, in name);
+    for _ in 0..run_fibers(in z) {
+        if workers_inject(inout pool) == 0 {
+            put_text(inout error, in INVALID_WORKER_COUNT);
+            return FAILED_SEARCH;
+        }
+    }
+    let mut idle: u64 = 0;
+    let mut parked: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut events = Rng { word: o.seed };
+    loop {
+        if run_complete(in z) {
+            break;
+        }
+        if schedule.len() == o.max_depth {
+            put_text(inout error, in DEPTH_OVERRUN);
+            return FAILED_SEARCH;
+        }
+        // The step machine decides when the clock can advance: only the
+        // event class is drawn here.
+        let mut event = NONE;
+        if !parked.is_empty() {
+            let mut enabled: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            run_enabled(in z, inout enabled);
+            if enabled.is_empty() {
+                put_text(inout error, in QUIESCENT_WORKERS);
+                return FAILED_SEARCH;
+            }
+            let pick = get(
+                in enabled.as_slice(),
+                rng_below_inclusive(inout events, enabled.len() -% 1),
+            );
+            if !proc_is_task(pick) {
+                event = pick;
+            }
+        }
+        if event != NONE {
+            let status = run_execute(inout z, inout h, in facts, event);
+            if status == MACHINE_ERROR {
+                put_text(inout error, in EXPLORE_PREFIX);
+                error.extend(in run_error(in z).as_slice());
+                return FAILED_SEARCH;
+            }
+            if status == MACHINE_DECLINED {
+                return DECLINED_SEARCH;
+            }
+            schedule.push(event);
+        } else {
+            let pick = workers_next(inout pool);
+            if pick.task == 0 {
+                idle = idle +% 1;
+                let budget = if workers > NONE / IDLE_ROUNDS {
+                    NONE
+                } else {
+                    workers *% IDLE_ROUNDS
+                };
+                if idle > budget {
+                    put_text(inout error, in IDLE_EXHAUSTED);
+                    return FAILED_SEARCH;
+                }
+                continue;
+            }
+            let task = pick.task -% 1;
+            let before = run_fibers(in z);
+            let status = run_execute(inout z, inout h, in facts, proc_task(task));
+            if status == MACHINE_ERROR {
+                put_text(inout error, in EXPLORE_PREFIX);
+                error.extend(in run_error(in z).as_slice());
+                return FAILED_SEARCH;
+            }
+            if status == MACHINE_DECLINED {
+                return DECLINED_SEARCH;
+            }
+            for _ in before..run_fibers(in z) {
+                let _ = workers_spawn(inout pool, pick.worker, false, true);
+            }
+            if run_ready(in z, task) {
+                let _ = workers_retire(inout pool, true);
+            } else if run_finished(in z, task) {
+                let _ = workers_retire(inout pool, false);
+            } else {
+                let _ = workers_park(inout pool);
+                if !contains(in parked.as_slice(), task) {
+                    parked = with_sorted(in parked.as_slice(), task);
+                }
+            }
+            schedule.push(proc_task(task));
+            stolen = stolen +% pick.stolen;
+        }
+        idle = 0;
+        // Wake the parked fibers that are ready again, lowest first.
+        let mut still: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..parked.len() {
+            let task = get(in parked.as_slice(), k);
+            if run_ready(in z, task) {
+                if !workers_wake(inout pool, task +% 1) {
+                    put_text(inout error, in LOST_WAKEUP);
+                    return FAILED_SEARCH;
+                }
+            } else {
+                still.push(task);
+            }
+        }
+        parked = still;
+    }
+    outcome_key(in z, inout key);
+    run_drop(inout z, inout h);
+    EXPLORED
+}
+
+// `set` plus `task`, kept sorted.
+fn with_sorted(in set: Slice[u64], task: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut placed = false;
+    for k in 0..set.len() {
+        let at = get(in set, k);
+        if !placed && task < at {
+            r#out.push(task);
+            placed = true;
+        }
+        r#out.push(at);
+    }
+    if !placed {
+        r#out.push(task);
+    }
+    r#out
+}
+
+// ------------------------------------------------------------------- command
+
+// The names of the functions of the facts that start with `test_`, sorted.
+fn test_entries(in facts: Doc) -> ChunkSeq[ChunkSeq[u8]] {
+    let functions = field(in facts, world_of(in facts), in "functions");
+    let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for k in 0..entries(in facts, functions) {
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout name, in facts, entry_key(in facts, functions, k));
+        if starts_with(in name.as_slice(), in TEST_PREFIX.as_bytes()) {
+            names.push(sink name);
+        }
+    }
+    // An insertion sort by bytes.
+    let n = names.len();
+    let mut sorted: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for k in 0..n {
+        let name = text_row(in names.as_slice(), k);
+        let mut at = sorted.len();
+        for m in 0..sorted.len() {
+            if at == sorted.len()
+                && compare(in name.as_slice(), in text_row(in sorted.as_slice(), m).as_slice()) == 0
+            {
+                at = m;
+            }
+        }
+        let mut next: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        for m in 0..sorted.len() {
+            if m == at {
+                next.push(copy_text(in name.as_slice()));
+            }
+            next.push(text_row(in sorted.as_slice(), m));
+        }
+        if at == sorted.len() {
+            next.push(copy_text(in name.as_slice()));
+        }
+        sorted = next;
+    }
+    sorted
+}
+
+// The command over the arguments after the command word.
+pub fn fibers_command(in args: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Ffi[StdFs]] {
+    let mut o = options_new();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let parsed = parse_options(in args, inout o, inout error);
+    if parsed == ARGS_ERROR {
+        return fail(in error.as_slice());
+    }
+    if parsed == ARGS_HELP {
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout line, in USAGE);
+        line.push(LINE_FEED);
+        let _ = print(in line.as_slice());
+        return EXIT_OK;
+    }
+    if !o.has_path {
+        return fail(in USAGE.as_bytes());
+    }
+    if o.has_replay && (o.compare || o.has_workers) {
+        return fail(in REPLAY_EXCLUSIVE.as_bytes());
+    }
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_text(in o.path.as_slice(), in "", MAX_SOURCE_BYTES, inout source, inout error) {
+        return fail(in error.as_slice());
+    }
+    let mut host = sim_host_new();
+    let mut facts_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !load_program(in source.as_slice(), inout host, inout facts_text, inout error) {
+        return fail(in error.as_slice());
+    }
+    let facts = parse(in facts_text.as_slice());
+    if failed(in facts) {
+        return fail(in NOT_YET.as_bytes());
+    }
+    let mut entry_names = test_entries(in facts);
+    if o.has_entry {
+        let mut only: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        only.push(copy_text(in o.entry.as_slice()));
+        entry_names = only;
+    } else if entry_names.is_empty() {
+        entry_names.push(copy_text(in MAIN_ENTRY.as_bytes()));
+    }
+    if o.has_replay && entry_names.len() != 1 {
+        return fail(in REPLAY_NEEDS_ENTRY.as_bytes());
+    }
+    let mut h = hostc_new(sink host, o.fuel);
+    for e in 0..entry_names.len() {
+        let name = text_row(in entry_names.as_slice(), e);
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !check_entry(in facts, in name.as_slice(), 0, inout why) {
+            return fail(in why.as_slice());
+        }
+        let status = run_entry(inout h, in facts, in o, in name.as_slice(), inout error);
+        if status == DECLINED_SEARCH {
+            return fail(in NOT_YET.as_bytes());
+        }
+        if status != EXPLORED {
+            return fail(in error.as_slice());
+        }
+    }
+    EXIT_OK
+}
+
+// The longest source the command reads.
+const MAX_SOURCE_BYTES: u64 = 1073741824;
+
+// One entry: its replay, or its workers and its searches, printing as it goes.
+fn run_entry(
+    inout h: Hostc,
+    in facts: Doc,
+    in o: Options,
+    in name: Slice[u8],
+    inout error: ChunkSeq[u8],
+) -> u64 eff [Ffi[StdFs]] {
+    if o.has_replay {
+        return replay(inout h, in facts, in o, in name, inout error);
+    }
+    let mut worker_key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut worker_schedule: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if o.has_workers {
+        let mut stolen: u64 = 0;
+        let status = run_workers(
+            inout h,
+            in facts,
+            in o,
+            in name,
+            inout worker_key,
+            inout worker_schedule,
+            inout stolen,
+            inout error,
+        );
+        if status != EXPLORED {
+            return status;
+        }
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        line.extend(in name);
+        put_text(inout line, in ": ");
+        put_counted(inout line, o.workers, in "worker");
+        put_text(inout line, in ", ");
+        put_counted(inout line, stolen, in "task");
+        put_text(inout line, in " stolen, ");
+        put_reproduce(inout line, in name, in o, in worker_schedule.as_slice());
+        line.push(LINE_FEED);
+        let _ = print(in line.as_slice());
+    }
+    let mut dpor = found_new();
+    let status = explore(inout h, in facts, in o, in name, true, inout dpor, inout error);
+    if status != EXPLORED {
+        return status;
+    }
+    if o.has_workers && !found_has(in dpor, in worker_key.as_slice()) {
+        error.clear();
+        put_text(inout error, in WORKER_OUTCOME_MISSING);
+        put_reproduce(inout error, in name, in o, in worker_schedule.as_slice());
+        return FAILED_SEARCH;
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in name);
+    put_text(inout line, in ": DPOR ");
+    put_counted(inout line, dpor.executions, in "schedule");
+    put_text(inout line, in ", ");
+    put_counted(inout line, dpor.keys.len(), in "outcome");
+    put_text(inout line, in " (seed ");
+    push_decimal(inout line, o.seed);
+    put_text(inout line, in ")\n");
+    let _ = print(in line.as_slice());
+    if o.compare {
+        let mut naive = found_new();
+        let status = explore(inout h, in facts, in o, in name, false, inout naive, inout error);
+        if status != EXPLORED {
+            return status;
+        }
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        line.extend(in name);
+        put_text(inout line, in ": exhaustive ");
+        put_counted(inout line, naive.executions, in "schedule");
+        line.push(LINE_FEED);
+        let _ = print(in line.as_slice());
+        if !same_keys(in naive, in dpor) {
+            error.clear();
+            put_text(inout error, in OUTCOMES_DIFFER);
+            return FAILED_SEARCH;
+        }
+    }
+    // The first failure, with the schedule of its execution.
+    for i in 0..dpor.keys.len() {
+        let key = text_row(in dpor.keys.as_slice(), i);
+        if key.len() > 0 && byte_at(in key.as_slice(), 0) == OUTCOME_FAILURE {
+            error.clear();
+            put_text(inout error, in FAILURE_KIND);
+            let shown = key.as_slice();
+            error.extend(in shown[1..shown.len()]);
+            put_text(inout error, in "\nreplay: vesper test --sim '");
+            put_quoted_path(inout error, in o.path.as_slice());
+            put_text(inout error, in "' ");
+            put_reproduce(
+                inout error,
+                in name,
+                in o,
+                in words_row(in dpor.schedules.as_slice(), i).as_slice(),
+            );
+            return FAILED_SEARCH;
+        }
+    }
+    EXPLORED
+}
+
+// `path.replace('\'', "'\\''")`.
+fn put_quoted_path(inout r#out: ChunkSeq[u8], in path: Slice[u8]) {
+    for i in 0..path.len() {
+        let b = byte_at(in path, i);
+        if b == QUOTE {
+            r#out.push(QUOTE);
+            r#out.push(BACKSLASH);
+            r#out.push(QUOTE);
+            r#out.push(QUOTE);
+        } else {
+            r#out.push(b);
+        }
+    }
+}
+
+// `--replay`: the schedule run exactly.
+fn replay(
+    inout h: Hostc,
+    in facts: Doc,
+    in o: Options,
+    in name: Slice[u8],
+    inout error: ChunkSeq[u8],
+) -> u64 eff [Ffi[StdFs]] {
+    let mut steps = Steps {
+        kind: ChunkSeq::new[u64](),
+        task: ChunkSeq::new[u64](),
+        seq: ChunkSeq::new[u64](),
+        choice: ChunkSeq::new[u64](),
+    };
+    let text = o.replay.as_slice();
+    let mut from: u64 = 0;
+    loop {
+        if steps.kind.len() >= o.max_depth {
+            put_text(inout error, in REPLAY_TOO_LONG);
+            return FAILED_SEARCH;
+        }
+        let mut to = from;
+        loop {
+            if to >= text.len() || byte_at(in text, to) == COMMA {
+                break;
+            }
+            to = to +% 1;
+        }
+        if !decode_step(in text[from..to], inout steps) {
+            put_text(inout error, in REPLAY_BAD_STEP);
+            return FAILED_SEARCH;
+        }
+        if to >= text.len() {
+            break;
+        }
+        from = to +% 1;
+    }
+    let mut z = setup(in o, in name);
+    for k in 0..steps.kind.len() {
+        let mut word: u64 = 0;
+        if !step_word(in steps, k, inout word) {
+            put_text(inout error, in EXPLORE_PREFIX);
+            put_step(inout error, in steps, k);
+            put_text(inout error, in " is not enabled");
+            return FAILED_SEARCH;
+        }
+        let status = run_execute(inout z, inout h, in facts, word);
+        if status == MACHINE_ERROR {
+            put_text(inout error, in EXPLORE_PREFIX);
+            error.extend(in run_error(in z).as_slice());
+            return FAILED_SEARCH;
+        }
+        if status == MACHINE_DECLINED {
+            return DECLINED_SEARCH;
+        }
+    }
+    if !run_complete(in z) {
+        put_text(inout error, in REPLAY_UNFINISHED);
+        return FAILED_SEARCH;
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in name);
+    put_text(inout line, in ": replayed ");
+    put_counted(inout line, run_steps(in z), in "step");
+    put_text(inout line, in " (seed ");
+    push_decimal(inout line, o.seed);
+    put_text(inout line, in ")\n");
+    let _ = print(in line.as_slice());
+    let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if run_failure(in z, inout failure) {
+        put_text(inout error, in FAILURE_KIND);
+        error.extend(in failure.as_slice());
+        return FAILED_SEARCH;
+    }
+    run_drop(inout z, inout h);
+    EXPLORED
+}

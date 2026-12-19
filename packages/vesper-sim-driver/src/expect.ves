@@ -3,10 +3,9 @@
 // journal's events, the source trace as the compact texts the session writes
 // for the same events, the outputs, and the identity. A recording of any
 // other shape (the positional array form, a missing or unknown member, a
-// model trace, a float) is declined: this port answers what a well-formed
-// recording of a version 1 session says. Also the `Debug` texts of the
+// float) is declined: this port answers what a well-formed recording says. Also the `Debug` texts of the
 // events a mismatch names.
-use self::jsonval::{member_count, member_key, member_value, members, put_display};
+use self::mevent::{LOST_FIELDS, canon_event, canon_fields, debug_event};
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/json-doc::json::{
     ARRAY,
@@ -36,6 +35,7 @@ use @vesper/json-doc::json::{
     u64_value,
 };
 use @vesper/simpulse::{Ev, kernel_ev};
+use self::jsonval::{member_count, member_key, member_value, members, put_display};
 
 // What `read_recording` found.
 pub const READ_OK: u64 = 0;
@@ -61,6 +61,8 @@ const MEMBER_OUTPUTS: Str = "outputs";
 const MEMBER_MODEL_TRACE: Str = "model_trace";
 const MEMBER_DURABLE: Str = "durable";
 const MEMBER_LOST: Str = "lost";
+// A `DurableLog`.
+const DURABLE_FIELDS: Str = "bytes_hex:s sha256:s";
 const MEMBER_SEED: Str = "seed";
 const MEMBER_EVENTS: Str = "events";
 const MEMBER_TASK: Str = "task";
@@ -138,6 +140,12 @@ pub struct Recorded {
     pub identity: ChunkSeq[ChunkSeq[u8]],
     pub seed: u64,
     pub journal_version: u64,
+    // The model trace's events and the lost tasks as their compact texts,
+    // and each log's durable bytes (`{"bytes_hex":..,"sha256":..}`) by name.
+    pub model_trace: ChunkSeq[ChunkSeq[u8]],
+    pub lost: ChunkSeq[ChunkSeq[u8]],
+    pub dur_keys: ChunkSeq[ChunkSeq[u8]],
+    pub dur_values: ChunkSeq[ChunkSeq[u8]],
 }
 
 pub fn recorded_new() -> Recorded {
@@ -149,6 +157,10 @@ pub fn recorded_new() -> Recorded {
         identity: ChunkSeq::new[ChunkSeq[u8]](),
         seed: 0,
         journal_version: 0,
+        model_trace: ChunkSeq::new[ChunkSeq[u8]](),
+        lost: ChunkSeq::new[ChunkSeq[u8]](),
+        dur_keys: ChunkSeq::new[ChunkSeq[u8]](),
+        dur_values: ChunkSeq::new[ChunkSeq[u8]](),
     }
 }
 
@@ -815,15 +827,43 @@ pub fn read_recording(in text: Slice[u8], inout rec: Recorded, inout message: Ch
         rec.out_keys.push(sink text_of(in d, member_key(in pairs.as_slice(), i)));
         rec.out_values.push(sink value);
     }
-    // A version 1 session has no model events, durable logs or lost tasks.
-    if kind(in d, member(in d, top, in MEMBER_MODEL_TRACE)) != ARRAY
-        || items(in d, member(in d, top, in MEMBER_MODEL_TRACE)) != 0
-        || kind(in d, member(in d, top, in MEMBER_DURABLE)) != OBJECT
-        || entries(in d, member(in d, top, in MEMBER_DURABLE)) != 0
-        || kind(in d, member(in d, top, in MEMBER_LOST)) != ARRAY
-        || items(in d, member(in d, top, in MEMBER_LOST)) != 0
-    {
+    let events = member(in d, top, in MEMBER_MODEL_TRACE);
+    let durable = member(in d, top, in MEMBER_DURABLE);
+    let lost = member(in d, top, in MEMBER_LOST);
+    if kind(in d, events) != ARRAY || kind(in d, durable) != OBJECT || kind(in d, lost) != ARRAY {
         return READ_DECLINED;
+    }
+    for i in 0..items(in d, events) {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !canon_event(in d, item(in d, events, i), inout text) {
+            return READ_DECLINED;
+        }
+        rec.model_trace.push(sink text);
+    }
+    for i in 0..entries(in d, durable) {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let key = text_of(in d, entry_key(in d, durable, i));
+        // The logs are recorded by name, in order.
+        if i > 0 && !name_less_than(in rec.dur_keys.as_slice(), i -% 1, in key.as_slice()) {
+            return READ_DECLINED;
+        }
+        if !canon_fields(
+            in d,
+            entry_value(in d, durable, i),
+            in DURABLE_FIELDS.as_bytes(),
+            inout text,
+        ) {
+            return READ_DECLINED;
+        }
+        rec.dur_keys.push(sink key);
+        rec.dur_values.push(sink text);
+    }
+    for i in 0..items(in d, lost) {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !canon_fields(in d, item(in d, lost, i), in LOST_FIELDS.as_bytes(), inout text) {
+            return READ_DECLINED;
+        }
+        rec.lost.push(sink text);
     }
     let shown = text_of(in d, format);
     if !same(in shown.as_slice(), in RECORDING_FORMAT.as_bytes()) || version != RECORDING_VERSION {
@@ -1135,4 +1175,31 @@ pub fn put_debug_source(inout text: ChunkSeq[u8], in event: Slice[u8]) {
         }
     }
     put_text(inout text, in " }");
+}
+
+// `Debug` of a model event from its compact text.
+pub fn put_debug_model(inout detail: ChunkSeq[u8], in text: Slice[u8]) {
+    debug_event(inout detail, in text);
+}
+
+// Whether the name at `at` in `names` orders before `name`, byte by byte.
+fn name_less_than(in names: Slice[ChunkSeq[u8]], at: u64, in name: Slice[u8]) -> bool {
+    match names.try_get(at) {
+        Option::Some(left) => {
+            let shared = if left.len() < name.len() {
+                left.len()
+            } else {
+                name.len()
+            };
+            for i in 0..shared {
+                let x = left.try_get(i).unwrap_or(0);
+                let y = name.try_get(i).unwrap_or(0);
+                if x != y {
+                    return x < y;
+                }
+            }
+            left.len() < name.len()
+        },
+        Option::None => false,
+    }
 }

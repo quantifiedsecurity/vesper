@@ -1,9 +1,8 @@
-//! The Stage 2 fixed point (#1397, #2671), booted from the committed seed
-//! with no Rust compiler: the seed builds today's `@vesper/stage2`, which
-//! must rebuild itself byte for byte (in process, under the pinned wasmtime
-//! CLI, and precompiled under the CLI), and every compiler package must come
-//! out the same from each Stage 2 of the chain
-//! ([`support::packages::check_compiler_packages_fixed_point`]).
+//! The native-object checks of the Stage 2 chain, booted from the committed
+//! seed with no Rust compiler. The fixed point itself (the seed builds the
+//! current `@vesper/stage2`, which must rebuild itself byte for byte, and every
+//! compiler package must come out the same from each Stage 2 of the chain) is
+//! `aspect acceptance test-stage2-fixed-point`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "support/native_borrowed.rs"]
 mod native_borrowed;
@@ -33,12 +32,14 @@ mod native_utf8_owned;
 mod readonly_object;
 mod support;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::{Mutex, PoisonError};
 
-use support::packages::*;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use support::*;
 
 // The Wasm heaps for these bootstraps would exceed the runner budget together.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static BOOTSTRAP: Mutex<()> = Mutex::new(());
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -48,56 +49,6 @@ fn hosted_sequence_runtime_objects() {
     let dir = fresh("hosted-sequence");
     native_hosted_storage::check_hosted_storage(&dir);
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn stage2_self_compilation_fixed_point() {
-    let _guard = BOOTSTRAP.lock().unwrap_or_else(PoisonError::into_inner);
-    with_large_stack(|| {
-        let dir = fresh("fixed-point");
-        let chain = bootstrap(&dir);
-        let last = chain.last();
-        let cli = wasmtime_cli_bin();
-        let cwasm = dir.join("stage2_last.cwasm");
-        if let Some(cli) = &cli {
-            let last_path = dir.join("stage2_last.wasm");
-            std::fs::write(&last_path, &last.bytes).unwrap();
-            for (precompiled, artifact, name) in [
-                (false, last_path.clone(), "stage3_cli.wasm"),
-                (true, cwasm.clone(), "stage3_cwasm.wasm"),
-            ] {
-                if precompiled {
-                    precompile_stage2_wasmtime_cli(cli, &last_path, &cwasm);
-                }
-                let out = dir.join(name);
-                run_stage2_wasmtime_cli_with_heap(
-                    cli,
-                    &artifact,
-                    precompiled,
-                    &repo(),
-                    &dir,
-                    STAGE2_PACKAGE,
-                    &out,
-                    Some(WIDE_HEAP_PAGES),
-                );
-                let got = std::fs::read(&out).expect("read the CLI's stage 3");
-                assert!(
-                    got == last.bytes,
-                    "Stage 2 wasmtime CLI fixed point mismatch (precompiled: {precompiled}): {} ({} bytes) != {name} ({} bytes)",
-                    last.label,
-                    last.bytes.len(),
-                    got.len()
-                );
-                remove_stage2_sidecars(&out);
-            }
-        }
-        check_compiler_packages_fixed_point(
-            &dir,
-            &chain,
-            cli.as_deref().map(|c| (c, cwasm.as_path())),
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    });
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

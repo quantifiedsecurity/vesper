@@ -1,0 +1,2147 @@
+// The process, log and network models of a version 2 scenario at run time
+// (crates/vesper-sim-session/src/model/mod.rs `ModelState`, the operations of
+// src/session/model_ops.rs): the state, every operation a task asks of it and
+// every timer that fires, each answering with the events the Rust session
+// records in its model trace (as the compact JSON serde writes them) and the
+// effects the session applies to SimPulse. The WAL, the network, the process
+// table and the failure table are @vesper/sim-session's twins of the Rust
+// state machines; this file keeps what the Rust wrappers keep beside them
+// (the payloads of the records and messages) and the names.
+use self::decode::{DECODED, decode};
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
+use @vesper-std/toml::debug::put_debug_str;
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    OBJECT,
+    entries,
+    entry_key,
+    entry_value,
+    field,
+    item,
+    items,
+    kind,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper/sim-session::{
+    ArriveOutcome,
+    NetState,
+    SendOutcome,
+    WalRecovery,
+    WalResult,
+    WalState,
+    net_state_arrive,
+    net_state_cancel_wait,
+    net_state_crash,
+    net_state_has_endpoint,
+    net_state_heal,
+    net_state_inbox,
+    net_state_new,
+    net_state_partition,
+    net_state_send,
+    net_state_take_queued,
+    net_state_wait,
+    sim_failure_table_new,
+    sim_failure_table_next,
+    sim_process_table_crash,
+    sim_process_table_epoch,
+    sim_process_table_is_up,
+    sim_process_table_new,
+    sim_process_table_restart,
+    sim_sha256_hex,
+    wal_recovery_damage,
+    wal_recovery_ok,
+    wal_recovery_records,
+    wal_recovery_valid_bytes,
+    wal_state_append_bytes,
+    wal_state_begin_flush,
+    wal_state_check_append,
+    wal_state_check_flush,
+    wal_state_complete_flush,
+    wal_state_crash,
+    wal_state_durable,
+    wal_state_durable_len,
+    wal_state_durable_lsn,
+    wal_state_fail_flush,
+    wal_state_generation,
+    wal_state_in_flight_lsns,
+    wal_state_is_recovered,
+    wal_state_new,
+    wal_state_recover,
+    wal_state_view_lsn,
+};
+use @vesper/sim-session::failure::FailureTable;
+use @vesper/sim-session::process::ProcessTable;
+
+// The members of the model section and their positions in the sequence form.
+const MEMBER_PROCESSES: Str = "processes";
+const MEMBER_LOGS: Str = "logs";
+const MEMBER_NETWORKS: Str = "networks";
+const MEMBER_FAULTS: Str = "faults";
+const MEMBER_FAILURES: Str = "failures";
+const MEMBER_LIMITS: Str = "limits";
+const MEMBER_ENDPOINTS: Str = "endpoints";
+const MEMBER_RESTART: Str = "restart";
+const MEMBER_NAME: Str = "name";
+const POS_MODEL_LIMITS: u64 = 0;
+const POS_MODEL_PROCESSES: u64 = 1;
+const POS_MODEL_LOGS: u64 = 2;
+const POS_MODEL_NETWORKS: u64 = 3;
+const POS_MODEL_FAULTS: u64 = 4;
+const POS_MODEL_FAILURES: u64 = 5;
+const POS_LIMIT_EVENTS: u64 = 0;
+const POS_LIMIT_EPOCHS: u64 = 1;
+const POS_LIMIT_INSTANCES: u64 = 2;
+const POS_PROCESS_NAME: u64 = 0;
+const POS_PROCESS_ENDPOINTS: u64 = 1;
+const POS_PROCESS_RESTART: u64 = 2;
+const POS_LOG_NAME: u64 = 0;
+const POS_LOG_PROCESS: u64 = 1;
+const POS_LOG_DELAY: u64 = 2;
+const POS_LOG_LIMITS: u64 = 3;
+const POS_LOG_RECORDS: u64 = 0;
+const POS_LOG_BYTES: u64 = 1;
+const POS_LOG_RECORD_BYTES: u64 = 2;
+const POS_NET_NAME: u64 = 0;
+const POS_NET_DELAY: u64 = 1;
+const POS_NET_LINKS: u64 = 2;
+const POS_NET_IN_FLIGHT: u64 = 3;
+const POS_NET_INBOX: u64 = 4;
+const POS_NET_MESSAGE_BYTES: u64 = 5;
+const POS_NET_TIMEOUT: u64 = 6;
+const POS_NET_UNREACHABLE: u64 = 7;
+const POS_LINK_FROM: u64 = 0;
+const POS_LINK_TO: u64 = 1;
+const POS_LINK_DELAY: u64 = 2;
+const POS_FAULT_AT: u64 = 0;
+const POS_FAULT_BODY: u64 = 1;
+const POS_FAULT_PROCESS: u64 = 0;
+const POS_FAULT_IN_FLIGHT: u64 = 1;
+const POS_FAULT_NETWORK: u64 = 0;
+const POS_FAULT_A: u64 = 1;
+const POS_FAULT_B: u64 = 2;
+const POS_CHOICE_RECORDS: u64 = 0;
+const POS_CHOICE_TORN: u64 = 1;
+const POS_FAILURE_TARGET: u64 = 0;
+const POS_FAILURE_OPERATION: u64 = 1;
+const POS_FAILURE_OCCURRENCE: u64 = 2;
+const POS_FAILURE_CODE: u64 = 3;
+
+// The kinds of fault.
+pub const FAULT_CRASH: u64 = 0;
+pub const FAULT_RESTART: u64 = 1;
+pub const FAULT_PARTITION: u64 = 2;
+pub const FAULT_HEAL: u64 = 3;
+
+// The operations failure rules name, and their codes in the port's table.
+const FAIL_APPEND: u64 = 0;
+const FAIL_FLUSH: u64 = 1;
+const FAIL_SEND: u64 = 2;
+const FAILURE_RULE_WORDS: u64 = 4;
+
+// The packed records of the model: (endpoint, process) pairs, (from, to,
+// delay) link delays, (network, endpoint, process) owners and (max in flight,
+// max inbox, max message bytes) network limits.
+const OWNER_PAIR_WORDS: u64 = 2;
+const OWNER_PAIR_ENDPOINT: u64 = 0;
+const OWNER_PAIR_PROCESS: u64 = 1;
+const DELAY_WORDS: u64 = 3;
+const DELAY_FROM: u64 = 0;
+const DELAY_TO: u64 = 1;
+const DELAY_VALUE: u64 = 2;
+const OWNER_WORDS: u64 = 3;
+const OWNER_NET: u64 = 0;
+const OWNER_ENDPOINT: u64 = 1;
+const OWNER_PROCESS: u64 = 2;
+const NET_LIMIT_WORDS: u64 = 3;
+const NET_LIMIT_IN_FLIGHT: u64 = 0;
+const NET_LIMIT_INBOX: u64 = 1;
+const NET_LIMIT_BYTES: u64 = 2;
+const NAME_APPEND: Str = "append";
+const NAME_FLUSH: Str = "flush";
+const NAME_SEND: Str = "send";
+
+// The port's codes.
+const PORT_OK: u8 = 0;
+const CRASH_ALREADY_DOWN: u8 = 1;
+const RECORD_WORDS: u64 = 3;
+const RECORD_LSN: u64 = 0;
+const RECORD_START: u64 = 1;
+const RECORD_LEN: u64 = 2;
+const DAMAGE_NONE: u8 = 0;
+const DAMAGE_TORN_HEADER: u8 = 1;
+const DAMAGE_TORN_PAYLOAD: u8 = 2;
+const DAMAGE_BAD_CHECK: u8 = 3;
+const DAMAGE_OUT_OF_ORDER: u8 = 4;
+const DROP_PARTITIONED: u8 = 0;
+const FRAME_HEADER_BYTES: u64 = 20;
+const NO_LSN: u64 = 0;
+const NO_MESSAGE: u64 = 0;
+const NO_FAILURE: u64 = 0;
+
+// What an operation did.
+pub const STEP_IMMEDIATE: u64 = 0;
+pub const STEP_PARK: u64 = 1;
+pub const STEP_MODEL: u64 = 2;
+pub const STEP_BUDGET: u64 = 3;
+// A frame the NICs lost track of: `SessionError::Conservation`.
+pub const STEP_CONSERVATION: u64 = 6;
+// A fire that only recorded events and effects.
+pub const FIRE_OK: u64 = 0;
+pub const FIRE_MODEL: u64 = 2;
+pub const FIRE_EPOCH_LIMIT: u64 = 4;
+pub const FIRE_INSTANCE_LIMIT: u64 = 5;
+
+// The kinds of model-internal timer task, and the words of one.
+pub const TIMER_FAULT: u64 = 0;
+pub const TIMER_DELIVER: u64 = 1;
+pub const TIMER_TIMEOUT: u64 = 2;
+pub const TIMER_FLUSH: u64 = 3;
+pub const TIMER_WORDS: u64 = 7;
+pub const TIMER_KIND: u64 = 0;
+pub const TIMER_A: u64 = 1;
+pub const TIMER_B: u64 = 2;
+pub const TIMER_C: u64 = 3;
+pub const TIMER_D: u64 = 4;
+pub const TIMER_E: u64 = 5;
+pub const TIMER_AT: u64 = 6;
+
+// The effects a fire asks the session to apply, and the words of one: what
+// to do, and up to three numbers.
+pub const EFFECT_COMPLETE: u64 = 0;
+pub const EFFECT_SPAWN: u64 = 1;
+pub const EFFECT_WORDS: u64 = 4;
+// How a completion ends, the same codes as the kernel's results.
+pub const RESULT_SUCCESS: u64 = 0;
+pub const RESULT_ERROR: u64 = 1;
+
+// What a lost task was doing.
+pub const LOST_NOT_STARTED: u64 = 0;
+pub const LOST_READY: u64 = 1;
+pub const LOST_PARKED: u64 = 2;
+
+// The words of a lost task's record kept for the recording: the instance,
+// the epoch, the time, what it was doing and its request (0 for none).
+pub const LOSTREC_WORDS: u64 = 6;
+
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const QUOTE: u8 = 34;
+const SPACE: u8 = 32;
+const AT_SIGN: u8 = 64;
+const DIGIT_ZERO: u8 = 48;
+const DEC_BASE: u64 = 10;
+
+pub struct LogBox {
+    wal: WalState,
+    // The payload of each live record, by LSN - 1.
+    payloads: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub struct NetBox {
+    net: NetState,
+    // The in-flight and queued messages: id, destination, payload.
+    ids: ChunkSeq[u64],
+    tos: ChunkSeq[u64],
+    texts: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub struct Model {
+    pub procs: ChunkSeq[ChunkSeq[u8]],
+    table: ProcessTable,
+    pub log_names: ChunkSeq[ChunkSeq[u8]],
+    log_process: ChunkSeq[u64],
+    log_delay: ChunkSeq[u64],
+    logs: FlatTable[u64, LogBox],
+    pub net_names: ChunkSeq[ChunkSeq[u8]],
+    net_timeout: ChunkSeq[u64],
+    net_unreachable: ChunkSeq[u64],
+    net_limits: ChunkSeq[u64],
+    nets: FlatTable[u64, NetBox],
+    // (network, endpoint, process) triples.
+    owners: ChunkSeq[u64],
+    failures: FailureTable,
+    pub max_events: u64,
+    pub max_epochs: u64,
+    pub max_instances: u64,
+}
+
+// What an operation or a fire answers.
+pub struct Out {
+    pub code: u64,
+    // The message of an error, behind its `task: ` words.
+    pub message: ChunkSeq[u8],
+    pub response: ChunkSeq[u8],
+    pub events: ChunkSeq[ChunkSeq[u8]],
+    pub uses_request: bool,
+    // The timers an immediate step spawns, or the one a park waits for.
+    pub timers: ChunkSeq[u64],
+    // A fire's request deliveries: request, result kind, result value, the
+    // response, and the outcome text.
+    pub delivery_requests: ChunkSeq[u64],
+    pub delivery_kinds: ChunkSeq[u64],
+    pub delivery_values: ChunkSeq[u64],
+    pub delivery_responses: ChunkSeq[ChunkSeq[u8]],
+    // A fire's effects on SimPulse, as EFFECT_WORDS words each.
+    pub effects: ChunkSeq[u64],
+    // The tasks of a restart, by their names.
+    pub spawn_names: ChunkSeq[ChunkSeq[u8]],
+    // The process a crash ended, or NONE.
+    pub crashed: u64,
+    pub epoch: u64,
+}
+
+pub fn out_new() -> Out {
+    Out {
+        code: STEP_IMMEDIATE,
+        message: ChunkSeq::new[u8](),
+        response: ChunkSeq::new[u8](),
+        events: ChunkSeq::new[ChunkSeq[u8]](),
+        uses_request: false,
+        timers: ChunkSeq::new[u64](),
+        delivery_requests: ChunkSeq::new[u64](),
+        delivery_kinds: ChunkSeq::new[u64](),
+        delivery_values: ChunkSeq::new[u64](),
+        delivery_responses: ChunkSeq::new[ChunkSeq[u8]](),
+        effects: ChunkSeq::new[u64](),
+        spawn_names: ChunkSeq::new[ChunkSeq[u8]](),
+        crashed: NONE,
+        epoch: 0,
+    }
+}
+
+fn put_text(inout text: ChunkSeq[u8], in words: Str) {
+    text.extend(in words.as_bytes());
+}
+
+fn word(in words: Slice[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+// The member of an object in either form serde reads.
+fn sfield(in s: Doc, node: u64, in name: Str, position: u64) -> u64 {
+    if kind(in s, node) == ARRAY {
+        if position >= items(in s, node) {
+            return NONE;
+        }
+        return item(in s, node, position);
+    }
+    field(in s, node, in name)
+}
+
+fn number(in s: Doc, node: u64) -> u64 {
+    u64_value(in s, node).unwrap_or(0)
+}
+
+fn text_of(in s: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout text, in s, node);
+    text
+}
+
+fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `a` orders before `b` as bytes.
+fn text_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+fn find_name(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> u64 {
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(name) => {
+                if same_text(in name.as_slice(), in wanted) {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NONE
+}
+
+// ---- Events: the compact JSON serde writes for a `ModelEvent`.
+
+fn ev_open(inout t: ChunkSeq[u8], in name: Str) {
+    t.push(OPEN_BRACE);
+    t.push(QUOTE);
+    put_text(inout t, in name);
+    t.push(QUOTE);
+    t.push(COLON);
+    t.push(OPEN_BRACE);
+}
+
+pub fn ev_key(inout t: ChunkSeq[u8], in name: Str) {
+    let last = t.try_get(t.len() -% 1).unwrap_or(0);
+    if last != OPEN_BRACE {
+        t.push(COMMA);
+    }
+    t.push(QUOTE);
+    put_text(inout t, in name);
+    t.push(QUOTE);
+    t.push(COLON);
+}
+
+fn ev_close(inout t: ChunkSeq[u8]) {
+    t.push(CLOSE_BRACE);
+    t.push(CLOSE_BRACE);
+}
+
+pub fn ev_str(inout t: ChunkSeq[u8], in name: Str, in value: Slice[u8]) {
+    ev_key(inout t, in name);
+    put_string(inout t, in value);
+}
+
+pub fn ev_num(inout t: ChunkSeq[u8], in name: Str, value: u64) {
+    ev_key(inout t, in name);
+    put_u64(inout t, value);
+}
+
+pub fn ev_bool(inout t: ChunkSeq[u8], in name: Str, value: bool) {
+    ev_key(inout t, in name);
+    if value {
+        put_text(inout t, in "true");
+    } else {
+        put_text(inout t, in "false");
+    }
+}
+
+pub fn ev_nums(inout t: ChunkSeq[u8], in name: Str, in values: Slice[u64]) {
+    ev_key(inout t, in name);
+    t.push(OPEN_BRACKET);
+    for i in 0..values.len() {
+        if i > 0 {
+            t.push(COMMA);
+        }
+        put_u64(inout t, word(in values, i));
+    }
+    t.push(CLOSE_BRACKET);
+}
+
+// `{"persisted_records":N,"torn_bytes":M}`.
+fn put_choice(inout t: ChunkSeq[u8], records: u64, torn: u64) {
+    put_text(inout t, in "{\"persisted_records\":");
+    put_u64(inout t, records);
+    put_text(inout t, in ",\"torn_bytes\":");
+    put_u64(inout t, torn);
+    t.push(CLOSE_BRACE);
+}
+
+// The `TailDamage` of a port code, `null` for none.
+fn put_damage(inout t: ChunkSeq[u8], code: u8, expected: u64, found: u64) {
+    if code == DAMAGE_NONE {
+        put_text(inout t, in "null");
+    } else if code == DAMAGE_TORN_HEADER {
+        put_text(inout t, in "\"torn_header\"");
+    } else if code == DAMAGE_TORN_PAYLOAD {
+        put_text(inout t, in "\"torn_payload\"");
+    } else if code == DAMAGE_BAD_CHECK {
+        put_text(inout t, in "\"bad_check\"");
+    } else if code == DAMAGE_OUT_OF_ORDER {
+        put_text(inout t, in "{\"out_of_order\":{\"expected\":");
+        put_u64(inout t, expected);
+        put_text(inout t, in ",\"found\":");
+        put_u64(inout t, found);
+        put_text(inout t, in "}}");
+    } else {
+        put_text(inout t, in "\"bad_payload\"");
+    }
+}
+
+fn put_reason(inout t: ChunkSeq[u8], reason: u8) {
+    if reason == DROP_PARTITIONED {
+        put_text(inout t, in "\"partitioned\"");
+    } else {
+        put_text(inout t, in "\"destination_down\"");
+    }
+}
+
+fn fail_name(op: u64) -> Str {
+    if op == FAIL_APPEND {
+        NAME_APPEND
+    } else if op == FAIL_FLUSH {
+        NAME_FLUSH
+    } else {
+        NAME_SEND
+    }
+}
+
+fn ev_injected(
+    inout events: ChunkSeq[ChunkSeq[u8]],
+    in target: Slice[u8],
+    op: u64,
+    occurrence: u64,
+    code: u64,
+    in task: Slice[u8],
+    now: u64,
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "injected_failure");
+    ev_str(inout t, in "target", in target);
+    ev_key(inout t, in "operation");
+    t.push(QUOTE);
+    put_text(inout t, in fail_name(op));
+    t.push(QUOTE);
+    ev_num(inout t, in "occurrence", occurrence);
+    ev_num(inout t, in "code", code);
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    events.push(sink t);
+}
+
+// A model event of the form `{"NAME":{"network":N,"message":ID,"at_ns":T}}`
+// and its relatives with one more number.
+fn ev_net(
+    inout events: ChunkSeq[ChunkSeq[u8]],
+    in name: Str,
+    in network: Slice[u8],
+    in second: Str,
+    second_value: u64,
+    now: u64,
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in name);
+    ev_str(inout t, in "network", in network);
+    ev_num(inout t, in second, second_value);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    events.push(sink t);
+}
+
+fn ev_stale(
+    inout events: ChunkSeq[ChunkSeq[u8]],
+    in source: Str,
+    request: u64,
+    epoch: u64,
+    now: u64,
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "stale_rejected");
+    ev_key(inout t, in "source");
+    t.push(QUOTE);
+    put_text(inout t, in source);
+    t.push(QUOTE);
+    ev_num(inout t, in "request", request);
+    ev_num(inout t, in "epoch", epoch);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    events.push(sink t);
+}
+
+// ---- Decimal and hexadecimal text.
+
+fn put_decimal(inout t: ChunkSeq[u8], n: u64) {
+    put_u64(inout t, n);
+}
+
+// `Debug` of a WAL error for a failed result, and whether it is a bound.
+fn put_wal_error(inout t: ChunkSeq[u8], r: WalResult) -> bool {
+    match r {
+        WalResult::Ok(_) => false,
+        WalResult::NotRecovered => {
+            put_text(inout t, in "NotRecovered");
+            false
+        },
+        WalResult::AlreadyRecovered => {
+            put_text(inout t, in "AlreadyRecovered");
+            false
+        },
+        WalResult::FlushInFlight => {
+            put_text(inout t, in "FlushInFlight");
+            false
+        },
+        WalResult::NoFlushInFlight => {
+            put_text(inout t, in "NoFlushInFlight");
+            false
+        },
+        WalResult::RecordTooLarge(bytes, limit) => {
+            put_text(inout t, in "RecordTooLarge { bytes: ");
+            put_decimal(inout t, bytes);
+            put_text(inout t, in ", limit: ");
+            put_decimal(inout t, limit);
+            put_text(inout t, in " }");
+            true
+        },
+        WalResult::LogFull(records, bytes) => {
+            put_text(inout t, in "LogFull { records: ");
+            put_decimal(inout t, records);
+            put_text(inout t, in ", bytes: ");
+            put_decimal(inout t, bytes);
+            put_text(inout t, in " }");
+            true
+        },
+    }
+}
+
+fn wal_ok(r: WalResult) -> bool {
+    match r {
+        WalResult::Ok(_) => true,
+        _ => false,
+    }
+}
+
+fn wal_value(r: WalResult) -> u64 {
+    match r {
+        WalResult::Ok(v) => v,
+        _ => 0,
+    }
+}
+
+// ---- The model.
+
+fn log_box_new(max_records: u64, max_bytes: u64, max_record_bytes: u64) -> LogBox {
+    LogBox {
+        wal: wal_state_new(max_records, max_bytes, max_record_bytes),
+        payloads: ChunkSeq::new[ChunkSeq[u8]](),
+    }
+}
+
+// Insert `delay` triples ascending by (from, to); a later entry for the
+// same pair replaces the earlier one, as the map the Rust session builds.
+fn put_delay(inout delays: ChunkSeq[u64], from: u64, to: u64, delay: u64) {
+    let count = delays.len() / DELAY_WORDS;
+    let mut at = count;
+    for i in 0..count {
+        let base = i *% DELAY_WORDS;
+        let f = word(in delays.as_slice(), base +% DELAY_FROM);
+        let t = word(in delays.as_slice(), base +% DELAY_TO);
+        if f == from && t == to {
+            let _ = delays.try_set(base +% DELAY_VALUE, delay);
+            return;
+        }
+        if at == count && (f > from || (f == from && t > to)) {
+            at = i;
+        }
+    }
+    let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..at {
+        copy_record(inout next, in delays.as_slice(), i *% DELAY_WORDS, DELAY_WORDS);
+    }
+    next.push(from);
+    next.push(to);
+    next.push(delay);
+    for i in at..count {
+        copy_record(inout next, in delays.as_slice(), i *% DELAY_WORDS, DELAY_WORDS);
+    }
+    delays = next;
+}
+
+// Append the `width` words of `column` that start at `from`.
+fn copy_record(inout next: ChunkSeq[u64], in column: Slice[u64], from: u64, width: u64) {
+    for k in 0..width {
+        next.push(word(in column, from +% k));
+    }
+}
+
+// Insert (endpoint, process) ascending by endpoint; a later process owns
+// an endpoint two of them name.
+fn put_owner(inout pairs: ChunkSeq[u64], endpoint: u64, process: u64) {
+    let count = pairs.len() / OWNER_PAIR_WORDS;
+    let mut at = count;
+    for i in 0..count {
+        let base = i *% OWNER_PAIR_WORDS;
+        let e = word(in pairs.as_slice(), base +% OWNER_PAIR_ENDPOINT);
+        if e == endpoint {
+            let _ = pairs.try_set(base +% OWNER_PAIR_PROCESS, process);
+            return;
+        }
+        if at == count && e > endpoint {
+            at = i;
+        }
+    }
+    let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..at {
+        copy_record(inout next, in pairs.as_slice(), i *% OWNER_PAIR_WORDS, OWNER_PAIR_WORDS);
+    }
+    next.push(endpoint);
+    next.push(process);
+    for i in at..count {
+        copy_record(inout next, in pairs.as_slice(), i *% OWNER_PAIR_WORDS, OWNER_PAIR_WORDS);
+    }
+    pairs = next;
+}
+
+// The value of `name` in a map-valued member `endpoints`, or NONE.
+fn endpoint_of(in s: Doc, process: u64, in network: Slice[u8]) -> u64 {
+    let map = sfield(in s, process, in MEMBER_ENDPOINTS, POS_PROCESS_ENDPOINTS);
+    for i in 0..entries(in s, map) {
+        if str_is(in s, entry_key(in s, map, i), in network) {
+            return number(in s, entry_value(in s, map, i));
+        }
+    }
+    NONE
+}
+
+// The model of the scenario whose `model` section is `node` of `s`.
+pub fn model_new(in s: Doc, node: u64) -> Model {
+    let limits = sfield(in s, node, in MEMBER_LIMITS, POS_MODEL_LIMITS);
+    let max_events = number(in s, sfield(in s, limits, in "max_events", POS_LIMIT_EVENTS));
+    let max_epochs = number(in s, sfield(in s, limits, in "max_epochs", POS_LIMIT_EPOCHS));
+    let max_instances = number(
+        in s,
+        sfield(in s, limits, in "max_instances", POS_LIMIT_INSTANCES),
+    );
+    let processes = sfield(in s, node, in MEMBER_PROCESSES, POS_MODEL_PROCESSES);
+    let mut procs: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for p in 0..items(in s, processes) {
+        let name = text_of(
+            in s,
+            sfield(in s, item(in s, processes, p), in MEMBER_NAME, POS_PROCESS_NAME),
+        );
+        procs.push(sink name);
+    }
+    let table = sim_process_table_new(procs.len(), max_epochs);
+    let log_list = sfield(in s, node, in MEMBER_LOGS, POS_MODEL_LOGS);
+    let mut log_names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut log_process: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut log_delay: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut logs: FlatTable[u64, LogBox] = flat_table_new[u64, LogBox]();
+    for l in 0..items(in s, log_list) {
+        let log = item(in s, log_list, l);
+        let name = text_of(in s, sfield(in s, log, in MEMBER_NAME, POS_LOG_NAME));
+        let owner = text_of(in s, sfield(in s, log, in "process", POS_LOG_PROCESS));
+        log_process.push(find_name(in procs.as_slice(), in owner.as_slice()));
+        log_delay.push(number(in s, sfield(in s, log, in "flush_delay_ns", POS_LOG_DELAY)));
+        let limit = sfield(in s, log, in MEMBER_LIMITS, POS_LOG_LIMITS);
+        let made = log_box_new(
+            number(in s, sfield(in s, limit, in "max_records", POS_LOG_RECORDS)),
+            number(in s, sfield(in s, limit, in "max_bytes", POS_LOG_BYTES)),
+            number(in s, sfield(in s, limit, in "max_record_bytes", POS_LOG_RECORD_BYTES)),
+        );
+        let _ = logs.insert(l, sink made);
+        log_names.push(sink name);
+    }
+    let net_list = sfield(in s, node, in MEMBER_NETWORKS, POS_MODEL_NETWORKS);
+    let mut net_names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut net_timeout: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut net_unreachable: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut net_limits: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut nets: FlatTable[u64, NetBox] = flat_table_new[u64, NetBox]();
+    let mut owners: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for n in 0..items(in s, net_list) {
+        let spec = item(in s, net_list, n);
+        let name = text_of(in s, sfield(in s, spec, in MEMBER_NAME, POS_NET_NAME));
+        let mut pairs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for p in 0..items(in s, processes) {
+            let address = endpoint_of(in s, item(in s, processes, p), in name.as_slice());
+            if address != NONE {
+                put_owner(inout pairs, address, p);
+            }
+        }
+        let mut endpoints: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..(pairs.len() / OWNER_PAIR_WORDS) {
+            let base = i *% OWNER_PAIR_WORDS;
+            let endpoint = word(in pairs.as_slice(), base +% OWNER_PAIR_ENDPOINT);
+            endpoints.push(endpoint);
+            owners.push(n);
+            owners.push(endpoint);
+            owners.push(word(in pairs.as_slice(), base +% OWNER_PAIR_PROCESS));
+        }
+        let mut delays: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let links = sfield(in s, spec, in "links", POS_NET_LINKS);
+        for k in 0..items(in s, links) {
+            let link = item(in s, links, k);
+            put_delay(
+                inout delays,
+                number(in s, sfield(in s, link, in "from", POS_LINK_FROM)),
+                number(in s, sfield(in s, link, in "to", POS_LINK_TO)),
+                number(in s, sfield(in s, link, in "delay_ns", POS_LINK_DELAY)),
+            );
+        }
+        let max_in_flight = number(in s, sfield(in s, spec, in "max_in_flight", POS_NET_IN_FLIGHT));
+        let max_inbox = number(in s, sfield(in s, spec, in "max_inbox", POS_NET_INBOX));
+        let max_bytes = number(
+            in s,
+            sfield(in s, spec, in "max_message_bytes", POS_NET_MESSAGE_BYTES),
+        );
+        net_limits.push(max_in_flight);
+        net_limits.push(max_inbox);
+        net_limits.push(max_bytes);
+        let made = NetBox {
+            net: net_state_new(
+                max_in_flight,
+                max_inbox,
+                max_bytes,
+                number(in s, sfield(in s, spec, in "delay_ns", POS_NET_DELAY)),
+                in delays.as_slice(),
+                in endpoints.as_slice(),
+            ),
+            ids: ChunkSeq::new[u64](),
+            tos: ChunkSeq::new[u64](),
+            texts: ChunkSeq::new[ChunkSeq[u8]](),
+        };
+        let _ = nets.insert(n, sink made);
+        net_timeout.push(number(in s, sfield(in s, spec, in "timeout_code", POS_NET_TIMEOUT)));
+        net_unreachable.push(
+            number(in s, sfield(in s, spec, in "unreachable_code", POS_NET_UNREACHABLE)),
+        );
+        net_names.push(sink name);
+    }
+    // The failure rules, as the port's table takes them.
+    let rule_list = sfield(in s, node, in MEMBER_FAILURES, POS_MODEL_FAILURES);
+    let mut rules: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for r in 0..items(in s, rule_list) {
+        let rule = item(in s, rule_list, r);
+        let target = text_of(in s, sfield(in s, rule, in "target", POS_FAILURE_TARGET));
+        let mut id = find_name(in net_names.as_slice(), in target.as_slice());
+        if id != NONE {
+            id = id +% log_names.len();
+        } else {
+            id = find_name(in log_names.as_slice(), in target.as_slice());
+        }
+        let operation = sfield(in s, rule, in "operation", POS_FAILURE_OPERATION);
+        let op = if str_is(in s, operation, in NAME_APPEND.as_bytes()) {
+            FAIL_APPEND
+        } else if str_is(in s, operation, in NAME_FLUSH.as_bytes()) {
+            FAIL_FLUSH
+        } else {
+            FAIL_SEND
+        };
+        let occurrence = number(in s, sfield(in s, rule, in "occurrence", POS_FAILURE_OCCURRENCE));
+        let code = number(in s, sfield(in s, rule, in "code", POS_FAILURE_CODE));
+        // A later rule for the same key replaces the earlier one.
+        let mut replaced = false;
+        for k in 0..(rules.len() / FAILURE_RULE_WORDS) {
+            let at = k *% FAILURE_RULE_WORDS;
+            if word(in rules.as_slice(), at) == id
+                && word(in rules.as_slice(), at +% 1) == op
+                && word(in rules.as_slice(), at +% 2) == occurrence
+            {
+                let _ = rules.try_set(at +% 3, code);
+                replaced = true;
+            }
+        }
+        if !replaced {
+            rules.push(id);
+            rules.push(op);
+            rules.push(occurrence);
+            rules.push(code);
+        }
+    }
+    Model {
+        procs,
+        table,
+        log_names,
+        log_process,
+        log_delay,
+        logs,
+        net_names,
+        net_timeout,
+        net_unreachable,
+        net_limits,
+        nets,
+        owners,
+        failures: sim_failure_table_new(in rules.as_slice()),
+        max_events,
+        max_epochs,
+        max_instances,
+    }
+}
+
+fn take_log(inout m.{logs}: Model, i: u64) -> LogBox {
+    match m.logs.remove(i) {
+        Option::Some(b) => b,
+        Option::None => log_box_new(0, 0, 0),
+    }
+}
+
+fn put_log(inout m.{logs}: Model, i: u64, sink b: LogBox) {
+    let _ = m.logs.insert(i, sink b);
+}
+
+fn take_net(inout m.{nets}: Model, i: u64) -> NetBox {
+    match m.nets.remove(i) {
+        Option::Some(b) => b,
+        Option::None => NetBox {
+            net: net_state_new(
+                0,
+                0,
+                0,
+                0,
+                in ChunkSeq::new[u64]().as_slice(),
+                in ChunkSeq::new[u64]().as_slice(),
+            ),
+            ids: ChunkSeq::new[u64](),
+            tos: ChunkSeq::new[u64](),
+            texts: ChunkSeq::new[ChunkSeq[u8]](),
+        },
+    }
+}
+
+fn put_net(inout m.{nets}: Model, i: u64, sink b: NetBox) {
+    let _ = m.nets.insert(i, sink b);
+}
+
+// The process that owns `endpoint` of network `net`.
+fn owner_of(in m: Model, net: u64, endpoint: u64) -> u64 {
+    for i in 0..(m.owners.len() / OWNER_WORDS) {
+        let at = i *% OWNER_WORDS;
+        if word(in m.owners.as_slice(), at +% OWNER_NET) == net
+            && word(in m.owners.as_slice(), at +% OWNER_ENDPOINT) == endpoint
+        {
+            return word(in m.owners.as_slice(), at +% OWNER_PROCESS);
+        }
+    }
+    NONE
+}
+
+// The failure target id of a log or network index.
+fn target_of_log(in m: Model, log: u64) -> u64 {
+    log
+}
+
+fn target_of_net(in m: Model, net: u64) -> u64 {
+    net +% m.log_names.len()
+}
+
+// Count one operation of `op` on `target` and say whether a failure rule
+// fires: the occurrence and the code to fail with, or NO_FAILURE codes.
+fn injected(inout m.{failures}: Model, target: u64, op: u64, inout code: u64) -> u64 {
+    let (occurrence, has_code, rule_code) = sim_failure_table_next(inout m.failures, target, op);
+    if has_code {
+        code = rule_code +% 1;
+    } else {
+        code = NO_FAILURE;
+    }
+    occurrence
+}
+
+// ---- Operations.
+
+pub fn push_timer(
+    inout timers: ChunkSeq[u64],
+    kind: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    at: u64,
+) {
+    timers.push(kind);
+    timers.push(a);
+    timers.push(b);
+    timers.push(c);
+    timers.push(d);
+    timers.push(e);
+    timers.push(at);
+}
+
+// The words of an error that names its target: `TARGET: `.
+fn begin_error(inout o.{code, message}: Out, in target: Slice[u8], code: u64) {
+    o.code = code;
+    o.message.clear();
+    o.message.extend(in target);
+    put_text(inout o.message, in ": ");
+}
+
+fn log_name(in m: Model, log: u64) -> ChunkSeq[u8] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match m.log_names.try_get(log) {
+        Option::Some(n) => name.extend(in n.as_slice()),
+        Option::None => {},
+    }
+    name
+}
+
+fn net_name(in m: Model, net: u64) -> ChunkSeq[u8] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match m.net_names.try_get(net) {
+        Option::Some(n) => name.extend(in n.as_slice()),
+        Option::None => {},
+    }
+    name
+}
+
+pub fn process_name(in m: Model, p: u64) -> ChunkSeq[u8] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match m.procs.try_get(p) {
+        Option::Some(n) => name.extend(in n.as_slice()),
+        Option::None => {},
+    }
+    name
+}
+
+// The bytes of `bytes` from `start` for `len`.
+fn range_of(in bytes: Slice[u8], start: u64, len: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let end = start +% len;
+    let mut i = start;
+    loop {
+        if i >= end {
+            break;
+        }
+        text.push(bytes.try_get(i).unwrap_or(0));
+        i = i +% 1;
+    }
+    text
+}
+
+fn payload_of(in b: LogBox, lsn: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match b.payloads.try_get(lsn -% 1) {
+        Option::Some(p) => text.extend(in p.as_slice()),
+        Option::None => {},
+    }
+    text
+}
+
+// Remember the payload of `lsn`.
+fn keep_payload(inout b.{payloads}: LogBox, lsn: u64, sink payload: ChunkSeq[u8]) {
+    let at = lsn -% 1;
+    if at == b.payloads.len() {
+        b.payloads.push(sink payload);
+    } else {
+        let _ = b.payloads.try_set(at, sink payload);
+    }
+}
+
+// `recover`: open the log for this epoch.
+pub fn op_wal_recover(
+    inout m: Model,
+    log: u64,
+    in task: Slice[u8],
+    epoch: u64,
+    now: u64,
+    inout o.{code, events, message, response}: Out,
+) {
+    let name = log_name(in m, log);
+    let mut b = take_log(inout m, log);
+    let discarded_from = wal_state_durable_len(in b.wal);
+    let recovery = wal_state_recover(inout b.wal);
+    if !wal_recovery_ok(in recovery) {
+        put_log(inout m, log, sink b);
+        begin_error(inout o, in name.as_slice(), STEP_MODEL);
+        put_text(inout o.message, in "AlreadyRecovered");
+        return;
+    }
+    let durable = wal_state_durable(in b.wal);
+    let records = wal_recovery_records(in recovery);
+    let count = records.len() / RECORD_WORDS;
+    b.payloads.clear();
+    for r in 0..count {
+        let at = r *% RECORD_WORDS;
+        let payload = range_of(
+            in durable.as_slice(),
+            word(in records.as_slice(), at +% RECORD_START),
+            word(in records.as_slice(), at +% RECORD_LEN),
+        );
+        keep_payload(inout b, word(in records.as_slice(), at +% RECORD_LSN), sink payload);
+    }
+    let valid = wal_recovery_valid_bytes(in recovery);
+    let (code, expected, found) = wal_recovery_damage(in recovery);
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "wal_recovered");
+    ev_str(inout t, in "log", in name.as_slice());
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "epoch", epoch);
+    ev_num(inout t, in "at_ns", now);
+    ev_num(inout t, in "records", count);
+    ev_num(inout t, in "valid_bytes", valid);
+    ev_num(inout t, in "discarded_bytes", discarded_from -% valid);
+    ev_key(inout t, in "damage");
+    put_damage(inout t, code, expected, found);
+    ev_close(inout t);
+    o.events.push(sink t);
+    put_decimal(inout o.response, count);
+    put_log(inout m, log, sink b);
+    o.code = STEP_IMMEDIATE;
+}
+
+// `append`: a record into the volatile region, or a failure.
+pub fn op_wal_append(
+    inout m: Model,
+    log: u64,
+    in task: Slice[u8],
+    now: u64,
+    in record: Slice[u8],
+    inout o.{code, events, message, response}: Out,
+) {
+    let name = log_name(in m, log);
+    let mut b = take_log(inout m, log);
+    let checked = wal_state_check_append(in b.wal, record.len());
+    if !wal_ok(checked) {
+        put_log(inout m, log, sink b);
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let bound = put_wal_error(inout message, checked);
+        begin_error(inout o, in name.as_slice(), if bound { STEP_BUDGET } else { STEP_MODEL });
+        o.message.extend(in message.as_slice());
+        return;
+    }
+    let mut code: u64 = NO_FAILURE;
+    let occurrence = injected(inout m, target_of_log(in m, log), FAIL_APPEND, inout code);
+    if code != NO_FAILURE {
+        let rule_code = code -% 1;
+        ev_injected(
+            inout o.events,
+            in name.as_slice(),
+            FAIL_APPEND,
+            occurrence,
+            rule_code,
+            in task,
+            now,
+        );
+        put_text(inout o.response, in "{\"Err\":");
+        put_decimal(inout o.response, rule_code);
+        o.response.push(CLOSE_BRACE);
+    } else {
+        let appended = wal_state_append_bytes(inout b.wal, in record);
+        if !wal_ok(appended) {
+            put_log(inout m, log, sink b);
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let _ = put_wal_error(inout message, appended);
+            begin_error(inout o, in name.as_slice(), STEP_MODEL);
+            o.message.extend(in message.as_slice());
+            return;
+        }
+        let lsn = wal_value(appended);
+        let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        kept.extend(in record);
+        keep_payload(inout b, lsn, sink kept);
+        let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        ev_open(inout t, in "wal_appended");
+        ev_str(inout t, in "log", in name.as_slice());
+        ev_str(inout t, in "task", in task);
+        ev_num(inout t, in "lsn", lsn);
+        ev_num(inout t, in "bytes", record.len());
+        ev_num(inout t, in "at_ns", now);
+        ev_close(inout t);
+        o.events.push(sink t);
+        put_text(inout o.response, in "{\"Ok\":");
+        put_decimal(inout o.response, lsn);
+        o.response.push(CLOSE_BRACE);
+    }
+    put_log(inout m, log, sink b);
+    o.code = STEP_IMMEDIATE;
+}
+
+// `flush`: the volatile records go in flight until the device answers.
+pub fn op_wal_flush(
+    inout m: Model,
+    log: u64,
+    in task: Slice[u8],
+    epoch: u64,
+    now: u64,
+    request: u64,
+    inout o.{code, events, message, timers, uses_request}: Out,
+) {
+    let name = log_name(in m, log);
+    let mut b = take_log(inout m, log);
+    let checked = wal_state_check_flush(in b.wal);
+    if !wal_ok(checked) {
+        put_log(inout m, log, sink b);
+        begin_error(inout o, in name.as_slice(), STEP_MODEL);
+        match checked {
+            WalResult::FlushInFlight => {
+                put_text(
+                    inout o.message,
+                    in "a second concurrent flush is unsupported by wal-frame-v1",
+                );
+            },
+            _ => {
+                let _ = put_wal_error(inout o.message, checked);
+            },
+        }
+        return;
+    }
+    let mut code: u64 = NO_FAILURE;
+    let occurrence = injected(inout m, target_of_log(in m, log), FAIL_FLUSH, inout code);
+    let delay = word(in m.log_delay.as_slice(), log);
+    let complete_at = now +% delay;
+    if complete_at < now {
+        put_log(inout m, log, sink b);
+        begin_error(inout o, in name.as_slice(), STEP_BUDGET);
+        put_text(inout o.message, in "flush completion overflows the virtual clock");
+        return;
+    }
+    let generation = wal_state_generation(in b.wal);
+    let begun = wal_state_begin_flush(inout b.wal, request);
+    if !wal_ok(begun) {
+        put_log(inout m, log, sink b);
+        begin_error(inout o, in name.as_slice(), STEP_MODEL);
+        let _ = put_wal_error(inout o.message, begun);
+        return;
+    }
+    let lsns = wal_state_in_flight_lsns(in b.wal);
+    o.uses_request = true;
+    if code != NO_FAILURE {
+        ev_injected(
+            inout o.events,
+            in name.as_slice(),
+            FAIL_FLUSH,
+            occurrence,
+            code -% 1,
+            in task,
+            now,
+        );
+    }
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "wal_flush_submitted");
+    ev_str(inout t, in "log", in name.as_slice());
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "request", request);
+    ev_nums(inout t, in "lsns", in lsns.as_slice());
+    ev_num(inout t, in "complete_at_ns", complete_at);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    o.events.push(sink t);
+    push_timer(inout o.timers, TIMER_FLUSH, log, request, generation, epoch, code, complete_at);
+    put_log(inout m, log, sink b);
+    o.code = STEP_PARK;
+}
+
+// `read`: the `index`th record this epoch can see.
+pub fn op_wal_read(
+    inout m: Model,
+    log: u64,
+    in task: Slice[u8],
+    now: u64,
+    index: u64,
+    inout o.{code, events, message, response}: Out,
+) {
+    let name = log_name(in m, log);
+    let b = take_log(inout m, log);
+    if !wal_state_is_recovered(in b.wal) {
+        put_log(inout m, log, sink b);
+        begin_error(inout o, in name.as_slice(), STEP_MODEL);
+        put_text(inout o.message, in "NotRecovered");
+        return;
+    }
+    let lsn = wal_state_view_lsn(in b.wal, index);
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "wal_read");
+    ev_str(inout t, in "log", in name.as_slice());
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "index", index);
+    ev_key(inout t, in "lsn");
+    if lsn == NO_LSN {
+        put_text(inout t, in "null");
+    } else {
+        put_decimal(inout t, lsn);
+    }
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    o.events.push(sink t);
+    if lsn == NO_LSN {
+        put_text(inout o.response, in "\"None\"");
+    } else {
+        put_text(inout o.response, in "{\"Some\":");
+        o.response.extend(in payload_of(in b, lsn).as_slice());
+        o.response.push(CLOSE_BRACE);
+    }
+    put_log(inout m, log, sink b);
+    o.code = STEP_IMMEDIATE;
+}
+
+// The message `id`'s payload, and forget it.
+fn take_message(inout b.{ids, texts}: NetBox, id: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..b.ids.len() {
+        if word(in b.ids.as_slice(), i) == id && id != NO_MESSAGE {
+            match b.texts.try_get(i) {
+                Option::Some(t) => text.extend(in t.as_slice()),
+                Option::None => {},
+            }
+            let _ = b.ids.try_set(i, NO_MESSAGE);
+            let _ = b.texts.try_set(i, sink ChunkSeq::new[u8]());
+            return text;
+        }
+    }
+    text
+}
+
+fn message_to(in b: NetBox, id: u64) -> u64 {
+    for i in 0..b.ids.len() {
+        if word(in b.ids.as_slice(), i) == id && id != NO_MESSAGE {
+            return word(in b.tos.as_slice(), i);
+        }
+    }
+    NONE
+}
+
+// `send`: a message into flight, or a failure, an unreachable address or a
+// drop.
+pub fn op_net_send(
+    inout m: Model,
+    net: u64,
+    process: u64,
+    in task: Slice[u8],
+    now: u64,
+    to: u64,
+    in message: Slice[u8],
+    from: u64,
+    inout o.{code, events, message, response, timers}: Out,
+) {
+    let name = net_name(in m, net);
+    let mut code: u64 = NO_FAILURE;
+    let occurrence = injected(inout m, target_of_net(in m, net), FAIL_SEND, inout code);
+    let mut b = take_net(inout m, net);
+    if code != NO_FAILURE {
+        let rule_code = code -% 1;
+        ev_injected(
+            inout o.events,
+            in name.as_slice(),
+            FAIL_SEND,
+            occurrence,
+            rule_code,
+            in task,
+            now,
+        );
+        put_text(inout o.response, in "{\"Err\":");
+        put_decimal(inout o.response, rule_code);
+        o.response.push(CLOSE_BRACE);
+        put_net(inout m, net, sink b);
+        o.code = STEP_IMMEDIATE;
+        return;
+    }
+    if !net_state_has_endpoint(in b.net, to) {
+        let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        ev_open(inout t, in "net_unreachable");
+        ev_str(inout t, in "network", in name.as_slice());
+        ev_str(inout t, in "task", in task);
+        ev_num(inout t, in "to", to);
+        ev_num(inout t, in "at_ns", now);
+        ev_close(inout t);
+        o.events.push(sink t);
+        put_text(inout o.response, in "{\"Err\":");
+        put_decimal(inout o.response, word(in m.net_unreachable.as_slice(), net));
+        o.response.push(CLOSE_BRACE);
+        put_net(inout m, net, sink b);
+        o.code = STEP_IMMEDIATE;
+        return;
+    }
+    let owner = owner_of(in m, net, to);
+    let up = sim_process_table_is_up(in m.table, owner);
+    let outcome = net_state_send(inout b.net, from, to, message.len(), now, up);
+    let mut id: u64 = 0;
+    let mut deliver_at: u64 = 0;
+    let mut dropped = false;
+    let mut reason: u8 = 0;
+    match outcome {
+        SendOutcome::PayloadTooLarge(bytes) => {
+            put_net(inout m, net, sink b);
+            begin_error(inout o, in name.as_slice(), STEP_BUDGET);
+            put_text(inout o.message, in "MessageTooLarge { bytes: ");
+            put_decimal(inout o.message, bytes);
+            put_text(inout o.message, in ", limit: ");
+            put_decimal(
+                inout o.message,
+                word(in m.net_limits.as_slice(), (net *% NET_LIMIT_WORDS) +% NET_LIMIT_BYTES),
+            );
+            put_text(inout o.message, in " }");
+            return;
+        },
+        SendOutcome::InFlightFull => {
+            put_net(inout m, net, sink b);
+            begin_error(inout o, in name.as_slice(), STEP_BUDGET);
+            put_text(inout o.message, in "InFlightFull { limit: ");
+            put_decimal(
+                inout o.message,
+                word(in m.net_limits.as_slice(), (net *% NET_LIMIT_WORDS) +% NET_LIMIT_IN_FLIGHT),
+            );
+            put_text(inout o.message, in " }");
+            return;
+        },
+        SendOutcome::InboxFull => {
+            put_net(inout m, net, sink b);
+            begin_error(inout o, in name.as_slice(), STEP_BUDGET);
+            put_text(inout o.message, in "InboxFull { endpoint: ");
+            put_decimal(inout o.message, to);
+            put_text(inout o.message, in ", limit: ");
+            put_decimal(
+                inout o.message,
+                word(in m.net_limits.as_slice(), (net *% NET_LIMIT_WORDS) +% NET_LIMIT_INBOX),
+            );
+            put_text(inout o.message, in " }");
+            return;
+        },
+        SendOutcome::QueuedInFlight(sent, at) => {
+            id = sent;
+            deliver_at = at;
+        },
+        SendOutcome::Dropped(sent, at, why) => {
+            id = sent;
+            deliver_at = at;
+            dropped = true;
+            reason = why;
+        },
+    }
+    if !dropped {
+        b.ids.push(id);
+        b.tos.push(to);
+        let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        kept.extend(in message);
+        b.texts.push(sink kept);
+    }
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "net_sent");
+    ev_str(inout t, in "network", in name.as_slice());
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "message", id);
+    ev_num(inout t, in "from", from);
+    ev_num(inout t, in "to", to);
+    ev_num(inout t, in "bytes", message.len());
+    ev_num(inout t, in "deliver_at_ns", deliver_at);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    o.events.push(sink t);
+    if dropped {
+        let mut d: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        ev_open(inout d, in "net_dropped");
+        ev_str(inout d, in "network", in name.as_slice());
+        ev_num(inout d, in "message", id);
+        ev_key(inout d, in "reason");
+        put_reason(inout d, reason);
+        ev_num(inout d, in "at_ns", now);
+        ev_close(inout d);
+        o.events.push(sink d);
+    } else {
+        push_timer(inout o.timers, TIMER_DELIVER, net, id, 0, 0, 0, deliver_at);
+    }
+    put_text(inout o.response, in "{\"Ok\":");
+    put_decimal(inout o.response, id);
+    o.response.push(CLOSE_BRACE);
+    put_net(inout m, net, sink b);
+    o.code = STEP_IMMEDIATE;
+}
+
+// `recv`: the oldest queued message, a timeout, or a wait for one.
+pub fn op_net_recv(
+    inout m: Model,
+    net: u64,
+    in task: Slice[u8],
+    epoch: u64,
+    now: u64,
+    request: u64,
+    timeout: u64,
+    endpoint: u64,
+    inout o.{code, events, message, response, timers, uses_request}: Out,
+) {
+    let name = net_name(in m, net);
+    let mut b = take_net(inout m, net);
+    let taken = net_state_take_queued(inout b.net, endpoint);
+    if taken != NO_MESSAGE {
+        let text = take_message(inout b, taken);
+        let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        ev_open(inout t, in "net_taken");
+        ev_str(inout t, in "network", in name.as_slice());
+        ev_str(inout t, in "task", in task);
+        ev_num(inout t, in "message", taken);
+        ev_num(inout t, in "at_ns", now);
+        ev_close(inout t);
+        o.events.push(sink t);
+        put_text(inout o.response, in "{\"Ok\":");
+        o.response.extend(in text.as_slice());
+        o.response.push(CLOSE_BRACE);
+        put_net(inout m, net, sink b);
+        o.code = STEP_IMMEDIATE;
+        return;
+    }
+    if timeout == 0 {
+        o.uses_request = true;
+        ev_net(inout o.events, in "recv_timed_out", in name.as_slice(), in "request", request, now);
+        put_text(inout o.response, in "{\"Err\":");
+        put_decimal(inout o.response, word(in m.net_timeout.as_slice(), net));
+        o.response.push(CLOSE_BRACE);
+        put_net(inout m, net, sink b);
+        o.code = STEP_IMMEDIATE;
+        return;
+    }
+    let timeout_at = now +% timeout;
+    if timeout_at < now {
+        put_net(inout m, net, sink b);
+        begin_error(inout o, in name.as_slice(), STEP_BUDGET);
+        put_text(inout o.message, in "receive timeout overflows the virtual clock");
+        return;
+    }
+    o.uses_request = true;
+    net_state_wait(inout b.net, endpoint, request);
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "recv_waiting");
+    ev_str(inout t, in "network", in name.as_slice());
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "request", request);
+    ev_num(inout t, in "timeout_at_ns", timeout_at);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    o.events.push(sink t);
+    push_timer(inout o.timers, TIMER_TIMEOUT, net, endpoint, request, epoch, 0, timeout_at);
+    put_net(inout m, net, sink b);
+    o.code = STEP_PARK;
+}
+
+// ---- Timers.
+
+pub fn deliver(
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values}: Out,
+    request: u64,
+    kind: u64,
+    value: u64,
+    in response: Slice[u8],
+) {
+    o.delivery_requests.push(request);
+    o.delivery_kinds.push(kind);
+    o.delivery_values.push(value);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in response);
+    o.delivery_responses.push(sink text);
+}
+
+fn err_response(code: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout text, in "{\"Err\":");
+    put_decimal(inout text, code);
+    text.push(CLOSE_BRACE);
+    text
+}
+
+// A message's link delay elapsed.
+pub fn fire_deliver(
+    inout m: Model,
+    net: u64,
+    message: u64,
+    now: u64,
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+) {
+    let name = net_name(in m, net);
+    let mut b = take_net(inout m, net);
+    let to = message_to(in b, message);
+    let owner = owner_of(in m, net, to);
+    let up = sim_process_table_is_up(in m.table, owner);
+    match net_state_arrive(inout b.net, message, up) {
+        ArriveOutcome::UnknownMessage => {},
+        ArriveOutcome::Handed(request) => {
+            let text = take_message(inout b, message);
+            let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            ev_open(inout t, in "net_delivered");
+            ev_str(inout t, in "network", in name.as_slice());
+            ev_num(inout t, in "message", message);
+            ev_num(inout t, in "request", request);
+            ev_num(inout t, in "at_ns", now);
+            ev_close(inout t);
+            o.events.push(sink t);
+            let mut response: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout response, in "{\"Ok\":");
+            response.extend(in text.as_slice());
+            response.push(CLOSE_BRACE);
+            deliver(inout o, request, RESULT_SUCCESS, text.len(), in response.as_slice());
+        },
+        ArriveOutcome::Queued => {
+            ev_net(inout o.events, in "net_queued", in name.as_slice(), in "message", message, now);
+        },
+        ArriveOutcome::Dropped(reason) => {
+            let _ = take_message(inout b, message);
+            let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            ev_open(inout t, in "net_dropped");
+            ev_str(inout t, in "network", in name.as_slice());
+            ev_num(inout t, in "message", message);
+            ev_key(inout t, in "reason");
+            put_reason(inout t, reason);
+            ev_num(inout t, in "at_ns", now);
+            ev_close(inout t);
+            o.events.push(sink t);
+        },
+    }
+    put_net(inout m, net, sink b);
+}
+
+// A receive's timeout elapsed.
+pub fn fire_timeout(
+    inout m: Model,
+    net: u64,
+    endpoint: u64,
+    request: u64,
+    epoch: u64,
+    now: u64,
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+) {
+    let name = net_name(in m, net);
+    let mut b = take_net(inout m, net);
+    let waited = net_state_cancel_wait(inout b.net, endpoint, request);
+    put_net(inout m, net, sink b);
+    if waited {
+        let code = word(in m.net_timeout.as_slice(), net);
+        ev_net(inout o.events, in "recv_timed_out", in name.as_slice(), in "request", request, now);
+        deliver(inout o, request, RESULT_ERROR, code, in err_response(code).as_slice());
+    } else {
+        ev_stale(inout o.events, in "recv_timeout", request, epoch, now);
+    }
+}
+
+// The device answered a flush.
+pub fn fire_flush(
+    inout m: Model,
+    log: u64,
+    request: u64,
+    generation: u64,
+    epoch: u64,
+    fails: u64,
+    now: u64,
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+) {
+    let name = log_name(in m, log);
+    let mut b = take_log(inout m, log);
+    if wal_state_generation(in b.wal) != generation {
+        put_log(inout m, log, sink b);
+        ev_stale(inout o.events, in "flush_completion", request, epoch, now);
+        return;
+    }
+    if fails != NO_FAILURE {
+        let code = fails -% 1;
+        let _ = wal_state_fail_flush(inout b.wal);
+        let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        ev_open(inout t, in "wal_flush_failed");
+        ev_str(inout t, in "log", in name.as_slice());
+        ev_num(inout t, in "request", request);
+        ev_num(inout t, in "code", code);
+        ev_num(inout t, in "at_ns", now);
+        ev_close(inout t);
+        o.events.push(sink t);
+        deliver(inout o, request, RESULT_ERROR, code, in err_response(code).as_slice());
+        put_log(inout m, log, sink b);
+        return;
+    }
+    let lsns = wal_state_in_flight_lsns(in b.wal);
+    let mut bytes: u64 = 0;
+    for i in 0..lsns.len() {
+        bytes = bytes
+            +% (FRAME_HEADER_BYTES +% payload_of(in b, word(in lsns.as_slice(), i)).len());
+    }
+    let _ = wal_state_complete_flush(inout b.wal);
+    let durable = wal_state_durable(in b.wal);
+    let durable_lsn = wal_state_durable_lsn(in b.wal);
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "wal_flushed");
+    ev_str(inout t, in "log", in name.as_slice());
+    ev_num(inout t, in "request", request);
+    ev_num(inout t, in "durable_lsn", durable_lsn);
+    ev_num(inout t, in "durable_bytes", durable.len());
+    ev_str(inout t, in "durable_sha256", in sim_sha256_hex(in durable.as_slice()).as_slice());
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    o.events.push(sink t);
+    let mut response: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout response, in "{\"Ok\":");
+    put_decimal(inout response, durable_lsn);
+    response.push(CLOSE_BRACE);
+    deliver(inout o, request, RESULT_SUCCESS, bytes, in response.as_slice());
+    put_log(inout m, log, sink b);
+}
+
+// The sorted order of the names in `names`: the indexes by name.
+fn name_order(in names: Slice[ChunkSeq[u8]]) -> ChunkSeq[u64] {
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut used: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for _ in 0..names.len() {
+        used.push(false);
+    }
+    for _ in 0..names.len() {
+        let mut best = NONE;
+        for i in 0..names.len() {
+            if used.try_get(i).unwrap_or(true) {
+                continue;
+            }
+            if best == NONE {
+                best = i;
+            } else {
+                match names.try_get(i) {
+                    Option::Some(a) => match names.try_get(best) {
+                        Option::Some(c) => {
+                            if text_less(in a.as_slice(), in c.as_slice()) {
+                                best = i;
+                            }
+                        },
+                        Option::None => {},
+                    },
+                    Option::None => {},
+                }
+            }
+        }
+        if best != NONE {
+            let _ = used.try_set(best, true);
+            order.push(best);
+        }
+    }
+    order
+}
+
+// A process crash: its epoch ends, its logs lose what a crash loses and its
+// endpoints their inboxes. `fault` is the fault's object in `s`.
+pub fn fire_crash(
+    inout m: Model,
+    in s: Doc,
+    process: u64,
+    in_flight: u64,
+    now: u64,
+    inout o.{code, crashed, epoch, events, message}: Out,
+) {
+    let name = process_name(in m, process);
+    let (code, epoch) = sim_process_table_crash(inout m.table, process);
+    if code != PORT_OK {
+        o.code = if code == CRASH_ALREADY_DOWN {
+            FIRE_MODEL
+        } else {
+            FIRE_EPOCH_LIMIT
+        };
+        o.message.clear();
+        put_text(inout o.message, in "process ");
+        o.message.extend(in name.as_slice());
+        put_text(inout o.message, in " is already down");
+        return;
+    }
+    o.crashed = process;
+    o.epoch = epoch;
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "crash");
+    ev_str(inout t, in "process", in name.as_slice());
+    ev_num(inout t, in "epoch", epoch);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    o.events.push(sink t);
+    let order = name_order(in m.log_names.as_slice());
+    for k in 0..order.len() {
+        let log = word(in order.as_slice(), k);
+        if word(in m.log_process.as_slice(), log) != process {
+            continue;
+        }
+        let lname = log_name(in m, log);
+        let mut persisted: u64 = 0;
+        let mut torn: u64 = 0;
+        for e in 0..entries(in s, in_flight) {
+            if str_is(in s, entry_key(in s, in_flight, e), in lname.as_slice()) {
+                let choice = entry_value(in s, in_flight, e);
+                persisted = number(
+                    in s,
+                    sfield(in s, choice, in "persisted_records", POS_CHOICE_RECORDS),
+                );
+                torn = number(in s, sfield(in s, choice, in "torn_bytes", POS_CHOICE_TORN));
+            }
+        }
+        let mut b = take_log(inout m, log);
+        let applied = wal_state_crash(inout b.wal, persisted, torn);
+        b.payloads.clear();
+        let durable = wal_state_durable(in b.wal);
+        put_log(inout m, log, sink b);
+        let mut w: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        ev_open(inout w, in "wal_crash");
+        ev_str(inout w, in "log", in lname.as_slice());
+        ev_num(inout w, in "at_ns", now);
+        ev_key(inout w, in "choice");
+        put_choice(inout w, persisted, torn);
+        ev_key(inout w, in "applied");
+        put_applied(
+            inout w,
+            applied.volatile_lost,
+            applied.in_flight_records,
+            applied.persisted_records,
+            applied.torn_bytes,
+        );
+        ev_num(inout w, in "durable_bytes", durable.len());
+        ev_str(inout w, in "durable_sha256", in sim_sha256_hex(in durable.as_slice()).as_slice());
+        ev_close(inout w);
+        o.events.push(sink w);
+    }
+}
+
+fn put_applied(inout t: ChunkSeq[u8], lost: u64, in_flight: u64, persisted: u64, torn: u64) {
+    put_text(inout t, in "{\"volatile_lost\":");
+    put_decimal(inout t, lost);
+    put_text(inout t, in ",\"in_flight_records\":");
+    put_decimal(inout t, in_flight);
+    put_text(inout t, in ",\"persisted_records\":");
+    put_decimal(inout t, persisted);
+    put_text(inout t, in ",\"torn_bytes\":");
+    put_decimal(inout t, torn);
+    t.push(CLOSE_BRACE);
+}
+
+// The crashed process's endpoints lose their queued messages and waiters.
+// `process` is its node in `s`.
+pub fn fire_crash_endpoints(
+    inout m.{net_names, nets}: Model,
+    in s: Doc,
+    process_node: u64,
+    now: u64,
+    inout o.{events}: Out,
+) {
+    let map = sfield(in s, process_node, in MEMBER_ENDPOINTS, POS_PROCESS_ENDPOINTS);
+    let mut keys: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for e in 0..entries(in s, map) {
+        keys.push(sink text_of(in s, entry_key(in s, map, e)));
+    }
+    let order = name_order(in keys.as_slice());
+    for k in 0..order.len() {
+        let at = word(in order.as_slice(), k);
+        let endpoint = number(in s, entry_value(in s, map, at));
+        let mut network = ChunkSeq::new[u8]();
+        match keys.try_get(at) {
+            Option::Some(n) => network.extend(in n.as_slice()),
+            Option::None => {},
+        }
+        let net = find_name(in m.net_names.as_slice(), in network.as_slice());
+        if net == NONE {
+            continue;
+        }
+        let mut b = take_net(inout m, net);
+        let ids = net_state_inbox(in b.net, endpoint);
+        for i in 0..ids.len() {
+            let _ = take_message(inout b, word(in ids.as_slice(), i));
+        }
+        net_state_crash(inout b.net, endpoint);
+        put_net(inout m, net, sink b);
+        if !ids.is_empty() {
+            let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            ev_open(inout t, in "inbox_discarded");
+            ev_str(inout t, in "network", in network.as_slice());
+            ev_num(inout t, in "endpoint", endpoint);
+            ev_nums(inout t, in "messages", in ids.as_slice());
+            ev_num(inout t, in "at_ns", now);
+            ev_close(inout t);
+            o.events.push(sink t);
+        }
+    }
+}
+
+// A process restart: its next epoch begins. The epoch, or false when the
+// process is up.
+pub fn fire_restart(inout m: Model, process: u64, inout o.{code, epoch, message}: Out) -> bool {
+    let (code, epoch) = sim_process_table_restart(inout m.table, process);
+    if code != PORT_OK {
+        o.code = FIRE_MODEL;
+        o.message.clear();
+        put_text(inout o.message, in "process ");
+        o.message.extend(in process_name(in m, process).as_slice());
+        put_text(inout o.message, in " is already up");
+        return false;
+    }
+    o.epoch = epoch;
+    true
+}
+
+pub fn ev_restart(
+    inout o.{events}: Out,
+    in process: Slice[u8],
+    epoch: u64,
+    now: u64,
+    in tasks: Slice[ChunkSeq[u8]],
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "restart");
+    ev_str(inout t, in "process", in process);
+    ev_num(inout t, in "epoch", epoch);
+    ev_num(inout t, in "at_ns", now);
+    ev_key(inout t, in "tasks");
+    t.push(OPEN_BRACKET);
+    for i in 0..tasks.len() {
+        if i > 0 {
+            t.push(COMMA);
+        }
+        match tasks.try_get(i) {
+            Option::Some(name) => put_string(inout t, in name.as_slice()),
+            Option::None => {},
+        }
+    }
+    t.push(CLOSE_BRACKET);
+    ev_close(inout t);
+    o.events.push(sink t);
+}
+
+// A partition (`heal` false) or heal of the link between `a` and `b`.
+pub fn fire_partition(
+    inout m: Model,
+    net: u64,
+    a: u64,
+    b: u64,
+    heal: bool,
+    now: u64,
+    inout o.{events}: Out,
+) {
+    let name = net_name(in m, net);
+    let mut nb = take_net(inout m, net);
+    let changed = if heal {
+        net_state_heal(inout nb.net, a, b)
+    } else {
+        net_state_partition(inout nb.net, a, b)
+    };
+    put_net(inout m, net, sink nb);
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if heal {
+        ev_open(inout t, in "healed");
+    } else {
+        ev_open(inout t, in "partitioned");
+    }
+    ev_str(inout t, in "network", in name.as_slice());
+    ev_num(inout t, in "a", a);
+    ev_num(inout t, in "b", b);
+    ev_bool(inout t, in "changed", changed);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    o.events.push(sink t);
+}
+
+// A task of a crashed process, lost with it.
+pub fn ev_task_lost(
+    inout o.{events}: Out,
+    in task: Slice[u8],
+    epoch: u64,
+    now: u64,
+    state: u64,
+    in effect: Slice[u8],
+    in operation: Slice[u8],
+    request: u64,
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "task_lost");
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "epoch", epoch);
+    ev_num(inout t, in "at_ns", now);
+    ev_key(inout t, in "state");
+    put_lost_state(inout t, state, in effect, in operation, request);
+    ev_close(inout t);
+    o.events.push(sink t);
+}
+
+// `LostState` as serde writes it.
+pub fn put_lost_state(
+    inout t: ChunkSeq[u8],
+    state: u64,
+    in effect: Slice[u8],
+    in operation: Slice[u8],
+    request: u64,
+) {
+    if state == LOST_NOT_STARTED {
+        put_text(inout t, in "\"not_started\"");
+    } else if state == LOST_READY {
+        put_text(inout t, in "\"ready\"");
+    } else {
+        put_text(inout t, in "{\"parked\":{\"effect\":");
+        put_string(inout t, in effect);
+        put_text(inout t, in ",\"operation\":");
+        put_string(inout t, in operation);
+        put_text(inout t, in ",\"request\":");
+        put_decimal(inout t, request);
+        put_text(inout t, in "}}");
+    }
+}
+
+pub fn ev_wait_released(inout o.{events}: Out, in task: Slice[u8], request: u64, now: u64) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ev_open(inout t, in "wait_released");
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "request", request);
+    ev_num(inout t, in "at_ns", now);
+    ev_close(inout t);
+    o.events.push(sink t);
+}
+
+// ---- The end of a session.
+
+// The durable bytes of every log as the recording writes them: the logs by
+// name, each `{"bytes_hex":..,"sha256":..}`.
+pub fn put_durable_json(inout m: Model, inout text: ChunkSeq[u8]) {
+    text.push(OPEN_BRACE);
+    let order = name_order(in m.log_names.as_slice());
+    for k in 0..order.len() {
+        let log = word(in order.as_slice(), k);
+        if k > 0 {
+            text.push(COMMA);
+        }
+        put_string(inout text, in log_name(in m, log).as_slice());
+        let durable = durable_of(inout m, log);
+        put_text(inout text, in ":{\"bytes_hex\":\"");
+        put_hex(inout text, in durable.as_slice());
+        put_text(inout text, in "\",\"sha256\":");
+        put_string(inout text, in sim_sha256_hex(in durable.as_slice()).as_slice());
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACE);
+}
+
+// The logs by name and each one's durable record as the recording writes it
+// (`{"bytes_hex":..,"sha256":..}`).
+pub fn durable_texts(
+    inout m: Model,
+    inout names: ChunkSeq[ChunkSeq[u8]],
+    inout texts: ChunkSeq[ChunkSeq[u8]],
+) {
+    let order = name_order(in m.log_names.as_slice());
+    for k in 0..order.len() {
+        let log = word(in order.as_slice(), k);
+        names.push(sink log_name(in m, log));
+        let durable = durable_of(inout m, log);
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout text, in "{\"bytes_hex\":\"");
+        put_hex(inout text, in durable.as_slice());
+        put_text(inout text, in "\",\"sha256\":");
+        put_string(inout text, in sim_sha256_hex(in durable.as_slice()).as_slice());
+        text.push(CLOSE_BRACE);
+        texts.push(sink text);
+    }
+}
+
+fn durable_of(inout m.{logs}: Model, log: u64) -> ChunkSeq[u8] {
+    let b = take_log(inout m, log);
+    let durable = wal_state_durable(in b.wal);
+    put_log(inout m, log, sink b);
+    durable
+}
+
+// The lines the command prints for the logs: `durable NAME: N bytes sha256 H`.
+pub fn put_durable_report(inout m: Model, inout text: ChunkSeq[u8]) {
+    let order = name_order(in m.log_names.as_slice());
+    for k in 0..order.len() {
+        let log = word(in order.as_slice(), k);
+        put_text(inout text, in "durable ");
+        text.extend(in log_name(in m, log).as_slice());
+        put_text(inout text, in ": ");
+        let durable = durable_of(inout m, log);
+        put_decimal(inout text, durable.len());
+        put_text(inout text, in " bytes sha256 ");
+        text.extend(in sim_sha256_hex(in durable.as_slice()).as_slice());
+        text.push(10);
+    }
+}
+
+fn put_hex(inout text: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes.try_get(i).unwrap_or(0);
+        text.push(hex_digit(b >> 4));
+        text.push(hex_digit(b & 15));
+    }
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { DIGIT_ZERO + n } else { 87 + n }
+}
+
+// ---- The scenario's faults.
+
+// A fault of the scenario: its kind, its time and what it names.
+pub struct FaultInfo {
+    pub kind: u64,
+    pub at_ns: u64,
+    // The process it names, by index, or NONE.
+    pub process: u64,
+    // The `in_flight` map of a crash.
+    pub in_flight: u64,
+    // The network it names, by index, or NONE.
+    pub network: u64,
+    pub a: u64,
+    pub b: u64,
+}
+
+pub fn fault_count(in s: Doc, node: u64) -> u64 {
+    items(in s, sfield(in s, node, in MEMBER_FAULTS, POS_MODEL_FAULTS))
+}
+
+pub fn fault_time(in s: Doc, node: u64, index: u64) -> u64 {
+    let faults = sfield(in s, node, in MEMBER_FAULTS, POS_MODEL_FAULTS);
+    number(in s, sfield(in s, item(in s, faults, index), in "at_ns", POS_FAULT_AT))
+}
+
+pub fn fault_info(in s: Doc, node: u64, in m: Model, index: u64) -> FaultInfo {
+    let faults = sfield(in s, node, in MEMBER_FAULTS, POS_MODEL_FAULTS);
+    let fault = item(in s, faults, index);
+    let body = sfield(in s, fault, in "fault", POS_FAULT_BODY);
+    let tag = entry_key(in s, body, 0);
+    let payload = entry_value(in s, body, 0);
+    let mut info = FaultInfo {
+        kind: FAULT_CRASH,
+        at_ns: number(in s, sfield(in s, fault, in "at_ns", POS_FAULT_AT)),
+        process: NONE,
+        in_flight: NONE,
+        network: NONE,
+        a: 0,
+        b: 0,
+    };
+    if str_is(in s, tag, in "crash".as_bytes()) {
+        info.kind = FAULT_CRASH;
+        info.in_flight = sfield(in s, payload, in "in_flight", POS_FAULT_IN_FLIGHT);
+    } else if str_is(in s, tag, in "restart".as_bytes()) {
+        info.kind = FAULT_RESTART;
+    } else if str_is(in s, tag, in "partition".as_bytes()) {
+        info.kind = FAULT_PARTITION;
+    } else {
+        info.kind = FAULT_HEAL;
+    }
+    if info.kind == FAULT_CRASH || info.kind == FAULT_RESTART {
+        let name = text_of(in s, sfield(in s, payload, in "process", POS_FAULT_PROCESS));
+        info.process = find_name(in m.procs.as_slice(), in name.as_slice());
+    } else {
+        let name = text_of(in s, sfield(in s, payload, in "network", POS_FAULT_NETWORK));
+        info.network = find_name(in m.net_names.as_slice(), in name.as_slice());
+        info.a = number(in s, sfield(in s, payload, in "a", POS_FAULT_A));
+        info.b = number(in s, sfield(in s, payload, in "b", POS_FAULT_B));
+    }
+    info
+}
+
+// The node of process `p` of the model, and its restart tasks.
+pub fn process_node(in s: Doc, node: u64, p: u64) -> u64 {
+    item(in s, sfield(in s, node, in MEMBER_PROCESSES, POS_MODEL_PROCESSES), p)
+}
+
+pub fn restart_tasks(in s: Doc, node: u64, p: u64) -> u64 {
+    sfield(in s, process_node(in s, node, p), in MEMBER_RESTART, POS_PROCESS_RESTART)
+}
+
+// The address of process `p` on the network `network`.
+pub fn model_endpoint(in s: Doc, node: u64, p: u64, in network: Slice[u8]) -> u64 {
+    endpoint_of(in s, process_node(in s, node, p), in network)
+}
+
+pub fn index_of(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> u64 {
+    find_name(in names, in wanted)
+}
+
+// The words after `model:` in a timer task's name.
+pub fn put_timer_name(in m: Model, in timers: Slice[u64], k: u64, inout text: ChunkSeq[u8]) {
+    let at = k *% TIMER_WORDS;
+    let kind = word(in timers, at +% TIMER_KIND);
+    put_text(inout text, in "model:");
+    if kind == TIMER_FAULT {
+        put_text(inout text, in "fault#");
+        put_decimal(inout text, word(in timers, at +% TIMER_A));
+    } else if kind == TIMER_DELIVER {
+        text.extend(in net_name(in m, word(in timers, at +% TIMER_A)).as_slice());
+        put_text(inout text, in ":deliver#");
+        put_decimal(inout text, word(in timers, at +% TIMER_B));
+    } else if kind == TIMER_TIMEOUT {
+        text.extend(in net_name(in m, word(in timers, at +% TIMER_A)).as_slice());
+        put_text(inout text, in ":timeout#");
+        put_decimal(inout text, word(in timers, at +% TIMER_C));
+    } else {
+        text.extend(in log_name(in m, word(in timers, at +% TIMER_A)).as_slice());
+        put_text(inout text, in ":flush#");
+        put_decimal(inout text, word(in timers, at +% TIMER_B));
+    }
+}

@@ -24,24 +24,24 @@ pub struct LinkParams {
 pub enum TransmitOutcome {
     TimeOverflow,
     Lost(bool, u8),
-    Delivered(bool, u64, u64, u64),
+    Arrived(bool, u64, u64, u64),
 }
 
 /// `Result<Sent, NetError>` from `Network::send`, without the payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOutcome {
-    TooLarge(u64),
+    PayloadTooLarge(u64),
     InFlightFull,
     InboxFull,
-    InFlight(u64, u64),
+    QueuedInFlight(u64, u64),
     Dropped(u64, u64, u8),
 }
 
 /// `Option<Arrival>` from `Network::arrive`, without the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArriveOutcome {
-    Unknown,
-    Delivered(u64),
+    UnknownMessage,
+    Handed(u64),
     Queued,
     Dropped(u8),
 }

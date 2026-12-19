@@ -1,0 +1,2291 @@
+// The Warp model of a version 3 scenario at run time (crates/vesper-sim-session
+// `model::warp`): the NICs, the links, the flows with their peers, the
+// datagrams in flight, and every operation a task asks of a NIC and every
+// timer that fires, each answering with the events the Rust session records
+// in its model trace (as the compact JSON serde writes them) and the timers
+// the session spawns.
+use self::mstate::{
+    Out,
+    RESULT_SUCCESS,
+    STEP_BUDGET,
+    STEP_CONSERVATION,
+    STEP_IMMEDIATE,
+    STEP_MODEL,
+    STEP_PARK,
+    TIMER_AT,
+    TIMER_KIND,
+    TIMER_WORDS,
+    deliver,
+    out_new,
+    ev_key,
+    ev_num,
+    ev_nums,
+    ev_str,
+    push_timer,
+};
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
+use @vesper-std/toml::debug::put_debug_str;
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    NULL,
+    field,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    u64_value,
+};
+use @vesper/sim-session::{
+    LinkParams,
+    LinkState,
+    TransmitOutcome,
+    WarpPeerState,
+    link_state_duplicates,
+    link_state_in_bad_state,
+    link_state_new_bytes,
+    link_state_transmit,
+    name_seed_bytes,
+    sim_warp_admit_allows,
+    sim_warp_burst_packet,
+    warp_peer_begin_ack,
+    warp_peer_delay_due,
+    warp_peer_new,
+    warp_peer_on_recv,
+};
+use self::umem::{
+    ARRIVE_DELIVERED,
+    ARRIVE_FAILED,
+    ARRIVE_NO_FILL_FRAME,
+    ARRIVE_RX_RING_FULL,
+    Accounting,
+    ERR_BUDGET,
+    ERR_CONSERVATION,
+    ERR_NONE,
+    Frame,
+    Header,
+    LeaseDesc,
+    NO_VALUE,
+    Umem,
+    View,
+    lease_acks,
+    lease_chunk,
+    lease_flow,
+    lease_launched,
+    lease_live,
+    lease_parked,
+    lease_pkt,
+    lease_pto,
+    lease_tx_len,
+    umem_accounting,
+    umem_arrive,
+    umem_check_conservation,
+    umem_check_submit,
+    umem_harvest,
+    umem_held_by,
+    umem_launch,
+    umem_leak_task,
+    umem_new,
+    umem_on_ack,
+    umem_park,
+    umem_recycle,
+    umem_retire,
+    umem_rx_len,
+    umem_split_short_header,
+    umem_submit,
+    umem_task,
+    umem_turn_around,
+    umem_view,
+};
+use self::validate::{
+    ACT_XDP_HARVEST,
+    ACT_XDP_PARK,
+    ACT_XDP_RECYCLE,
+    ACT_XDP_SPLIT_SHORT_HEADER,
+    ACT_XDP_SUBMIT,
+    ACT_XDP_TURN_AROUND,
+    ACT_XDP_VIEW,
+    ACT_XDP_WAIT_RX,
+};
+
+// The timer kinds of the Warp model, beside the model's own.
+pub const TIMER_WARP_BURST: u64 = 4;
+pub const TIMER_WARP_ARRIVE: u64 = 5;
+pub const TIMER_WARP_FAULT: u64 = 6;
+pub const TIMER_WARP_LAUNCH: u64 = 7;
+pub const TIMER_WARP_LEASE: u64 = 8;
+pub const TIMER_WARP_WAIT: u64 = 9;
+pub const TIMER_WARP_PEER: u64 = 10;
+pub const TIMER_WARP_ACK_DELAY: u64 = 11;
+pub const TIMER_WARP_LAST: u64 = TIMER_WARP_ACK_DELAY;
+
+// The lease timers and who retired a lease.
+const LEASE_TIMER_ACK: u64 = 0;
+const LEASE_TIMER_PTO: u64 = 1;
+const LEASE_TIMER_SOURCE_ACK: u64 = 2;
+
+// The positions of the members of the specs in the sequence form.
+const POS_WARP_LIMITS: u64 = 0;
+const POS_WARP_NICS: u64 = 1;
+const POS_WARP_LINKS: u64 = 2;
+const POS_WARP_FLOWS: u64 = 3;
+const POS_WARP_EVENTS: u64 = 4;
+const POS_LIMITS_IN_FLIGHT: u64 = 0;
+const POS_LIMITS_LEASES: u64 = 1;
+const POS_NIC_NAME: u64 = 0;
+const POS_NIC_FRAMES: u64 = 2;
+const POS_NIC_FRAME_BYTES: u64 = 3;
+const POS_NIC_HEADROOM: u64 = 4;
+const POS_NIC_RX_RING: u64 = 5;
+const POS_NIC_INGRESS: u64 = 6;
+const POS_NIC_EGRESS: u64 = 7;
+const POS_NIC_ACK_RETURN: u64 = 8;
+const POS_NIC_PTO: u64 = 9;
+const POS_NIC_ACK_PATH: u64 = 10;
+const POS_ACK_LINK: u64 = 0;
+const POS_ACK_EVERY: u64 = 1;
+const POS_ACK_DELAY: u64 = 2;
+const POS_ACK_RANGES: u64 = 3;
+const POS_LINK_NAME: u64 = 0;
+const POS_LINK_DELAY: u64 = 1;
+const POS_LINK_GILBERT: u64 = 2;
+const POS_LINK_LOSS: u64 = 3;
+const POS_LINK_DUPLICATE: u64 = 4;
+const POS_LINK_REORDER: u64 = 5;
+const POS_LINK_BOTTLENECK: u64 = 6;
+const POS_GE_GOOD_TO_BAD: u64 = 0;
+const POS_GE_BAD_TO_GOOD: u64 = 1;
+const POS_GE_LOSS_GOOD: u64 = 2;
+const POS_GE_LOSS_BAD: u64 = 3;
+const POS_REORDER_PPM: u64 = 0;
+const POS_REORDER_EXTRA: u64 = 1;
+const POS_BOTTLENECK_BUFFER: u64 = 0;
+const POS_BOTTLENECK_RATE: u64 = 1;
+const POS_FLOW_NAME: u64 = 0;
+const POS_FLOW_NIC: u64 = 1;
+const POS_FLOW_CID: u64 = 2;
+const POS_FLOW_ADDR: u64 = 3;
+const POS_FLOW_PORT: u64 = 4;
+const POS_FLOW_START: u64 = 5;
+const POS_FLOW_BURSTS: u64 = 6;
+const POS_FLOW_PACKETS: u64 = 7;
+const POS_FLOW_INTERVAL: u64 = 8;
+const POS_FLOW_PAYLOAD: u64 = 9;
+const POS_FLOW_FIRST_PN: u64 = 10;
+const POS_FLOW_MALFORMED: u64 = 11;
+const POS_FLOW_UNKNOWN: u64 = 12;
+const POS_EVENT_AT: u64 = 0;
+const POS_EVENT_BODY: u64 = 1;
+const POS_REBIND_FLOW: u64 = 0;
+const POS_REBIND_ADDR: u64 = 1;
+const POS_REBIND_PORT: u64 = 2;
+
+// The salt of a flow's generator seed.
+const FLOW_SEED_SALT: u64 = 0x57415250;
+// The packet-kind codes of `sim_warp_burst_packet`, and the peer actions of
+// `warp_peer_on_recv`.
+const PEER_ACTION_NONE: u8 = 0;
+const PEER_ACTION_SEND_ACK: u8 = 1;
+const PEER_ACTION_ARM_DELAY: u8 = 2;
+const PEER_ACTION_DELAY_OVERFLOW: u8 = 3;
+// The largest packet number (2^62 - 1).
+const MAX_PACKET_NUMBER: u64 = 4611686018427387903;
+
+// The loss causes of `link_state_transmit` and the packet kinds of
+// `sim_warp_burst_packet`.
+const CAUSE_GILBERT_ELLIOTT: u8 = 0;
+const CAUSE_INDEPENDENT: u8 = 1;
+const PACKET_KIND_UNKNOWN_CID: u8 = 1;
+const PACKET_KIND_TRUNCATED: u8 = 2;
+const PACKET_KIND_LONG_HEADER: u8 = 3;
+
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const QUOTE: u8 = 34;
+const LINE_FEED: u8 = 10;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const U32_MAX: u64 = 4294967295;
+
+// The state of the Warp model: a scenario without a Warp section has none
+// of it.
+pub struct Warp {
+    pub has_warp: bool,
+    seed: u64,
+    max_in_flight: u64,
+    pub nic_names: ChunkSeq[ChunkSeq[u8]],
+    // The NICs by name, as the session lists them.
+    nic_order: ChunkSeq[u64],
+    nic_ingress: ChunkSeq[u64],
+    nic_egress: ChunkSeq[u64],
+    nic_return: ChunkSeq[u64],
+    nic_pto: ChunkSeq[u64],
+    // The datagram ACK path: the link, or NONE for the timer path.
+    nic_ack_link: ChunkSeq[u64],
+    nic_ack_every: ChunkSeq[u64],
+    nic_ack_delay: ChunkSeq[u64],
+    nic_ack_ranges: ChunkSeq[u64],
+    // The `wait_rx` requests of each NIC, oldest first.
+    waiters: ChunkSeq[ChunkSeq[u64]],
+    nics: FlatTable[u64, Umem],
+    link_names: ChunkSeq[ChunkSeq[u8]],
+    links: FlatTable[u64, LinkState],
+    flow_names: ChunkSeq[ChunkSeq[u8]],
+    flow_nic: ChunkSeq[u64],
+    flow_cid: ChunkSeq[u64],
+    flow_start: ChunkSeq[u64],
+    flow_bursts: ChunkSeq[u64],
+    flow_packets: ChunkSeq[u64],
+    flow_interval: ChunkSeq[u64],
+    flow_payload: ChunkSeq[u64],
+    flow_malformed: ChunkSeq[u64],
+    flow_unknown: ChunkSeq[u64],
+    flow_rng: ChunkSeq[u64],
+    flow_addr: ChunkSeq[u64],
+    flow_port: ChunkSeq[u64],
+    flow_pn: ChunkSeq[u64],
+    peers: FlatTable[u64, WarpPeerState],
+    event_at: ChunkSeq[u64],
+    event_flow: ChunkSeq[u64],
+    event_addr: ChunkSeq[u64],
+    event_port: ChunkSeq[u64],
+    // The datagrams in flight, by packet id - 1.
+    pk_live: ChunkSeq[bool],
+    pk_nic: ChunkSeq[u64],
+    pk_addr: ChunkSeq[u64],
+    pk_port: ChunkSeq[u64],
+    pk_len: ChunkSeq[u64],
+    pk_flow: ChunkSeq[u64],
+    pk_head: ChunkSeq[ChunkSeq[u8]],
+    in_flight: u64,
+    next_packet: u64,
+    egress_in_flight: u64,
+}
+
+fn at(in c: Slice[u64], i: u64) -> u64 {
+    c.try_get(i).unwrap_or(0)
+}
+
+fn put_text(inout text: ChunkSeq[u8], in words: Str) {
+    text.extend(in words.as_bytes());
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_name(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> u64 {
+    for i in 0..names.len() {
+        let known = match names.try_get(i) {
+            Option::Some(text) => same(in text.as_slice(), in wanted),
+            Option::None => false,
+        };
+        if known {
+            return i;
+        }
+    }
+    NONE
+}
+
+fn name_of(in names: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match names.try_get(i) {
+        Option::Some(known) => text.extend(in known.as_slice()),
+        Option::None => (),
+    }
+    text
+}
+
+// The member of an object in either form serde reads.
+fn sfield(in s: Doc, node: u64, in name: Str, position: u64) -> u64 {
+    if kind(in s, node) == ARRAY {
+        if position >= items(in s, node) {
+            return NONE;
+        }
+        return item(in s, node, position);
+    }
+    field(in s, node, in name)
+}
+
+fn number(in s: Doc, node: u64) -> u64 {
+    u64_value(in s, node).unwrap_or(0)
+}
+
+fn text_of(in s: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout text, in s, node);
+    text
+}
+
+// ----------------------------------------------------------------- the spec
+
+// A scenario without a Warp section: no NICs, links or flows.
+pub fn warp_none() -> Warp {
+    Warp {
+        has_warp: false,
+        seed: 0,
+        max_in_flight: 0,
+        nic_names: ChunkSeq::new[ChunkSeq[u8]](),
+        nic_order: ChunkSeq::new[u64](),
+        nic_ingress: ChunkSeq::new[u64](),
+        nic_egress: ChunkSeq::new[u64](),
+        nic_return: ChunkSeq::new[u64](),
+        nic_pto: ChunkSeq::new[u64](),
+        nic_ack_link: ChunkSeq::new[u64](),
+        nic_ack_every: ChunkSeq::new[u64](),
+        nic_ack_delay: ChunkSeq::new[u64](),
+        nic_ack_ranges: ChunkSeq::new[u64](),
+        waiters: ChunkSeq::new[ChunkSeq[u64]](),
+        nics: flat_table_new[u64, Umem](),
+        link_names: ChunkSeq::new[ChunkSeq[u8]](),
+        links: flat_table_new[u64, LinkState](),
+        flow_names: ChunkSeq::new[ChunkSeq[u8]](),
+        flow_nic: ChunkSeq::new[u64](),
+        flow_cid: ChunkSeq::new[u64](),
+        flow_start: ChunkSeq::new[u64](),
+        flow_bursts: ChunkSeq::new[u64](),
+        flow_packets: ChunkSeq::new[u64](),
+        flow_interval: ChunkSeq::new[u64](),
+        flow_payload: ChunkSeq::new[u64](),
+        flow_malformed: ChunkSeq::new[u64](),
+        flow_unknown: ChunkSeq::new[u64](),
+        flow_rng: ChunkSeq::new[u64](),
+        flow_addr: ChunkSeq::new[u64](),
+        flow_port: ChunkSeq::new[u64](),
+        flow_pn: ChunkSeq::new[u64](),
+        peers: flat_table_new[u64, WarpPeerState](),
+        event_at: ChunkSeq::new[u64](),
+        event_flow: ChunkSeq::new[u64](),
+        event_addr: ChunkSeq::new[u64](),
+        event_port: ChunkSeq::new[u64](),
+        pk_live: ChunkSeq::new[bool](),
+        pk_nic: ChunkSeq::new[u64](),
+        pk_addr: ChunkSeq::new[u64](),
+        pk_port: ChunkSeq::new[u64](),
+        pk_len: ChunkSeq::new[u64](),
+        pk_flow: ChunkSeq::new[u64](),
+        pk_head: ChunkSeq::new[ChunkSeq[u8]](),
+        in_flight: 0,
+        next_packet: 1,
+        egress_in_flight: 0,
+    }
+}
+
+// The state of the validated Warp section `node` of the scenario `s`, over the
+// seeded with the scenario's seed.
+pub fn warp_new(in s: Doc, node: u64, seed: u64) -> Warp {
+    let mut w = warp_none();
+    w.has_warp = true;
+    w.seed = seed;
+    let limits = sfield(in s, node, in "limits", POS_WARP_LIMITS);
+    w.max_in_flight = number(in s, sfield(in s, limits, in "max_in_flight", POS_LIMITS_IN_FLIGHT));
+    let max_leases = number(in s, sfield(in s, limits, in "max_leases", POS_LIMITS_LEASES));
+    let links = sfield(in s, node, in "links", POS_WARP_LINKS);
+    for k in 0..items(in s, links) {
+        let link = item(in s, links, k);
+        let name = text_of(in s, sfield(in s, link, in "name", POS_LINK_NAME));
+        let ge = sfield(in s, link, in "gilbert_elliott", POS_LINK_GILBERT);
+        let has_ge = ge != NONE && kind(in s, ge) != NULL;
+        let reorder = sfield(in s, link, in "reorder", POS_LINK_REORDER);
+        let has_reorder = reorder != NONE && kind(in s, reorder) != NULL;
+        let bottleneck = sfield(in s, link, in "bottleneck", POS_LINK_BOTTLENECK);
+        let params = LinkParams {
+            base_delay_ns: number(in s, sfield(in s, link, in "base_delay_ns", POS_LINK_DELAY)),
+            has_gilbert_elliott: has_ge,
+            good_to_bad_ppm: wrapping_u32(number(
+                in s,
+                sfield(in s, ge, in "good_to_bad_ppm", POS_GE_GOOD_TO_BAD),
+            )),
+            bad_to_good_ppm: wrapping_u32(number(
+                in s,
+                sfield(in s, ge, in "bad_to_good_ppm", POS_GE_BAD_TO_GOOD),
+            )),
+            loss_good_ppm: wrapping_u32(number(
+                in s,
+                sfield(in s, ge, in "loss_good_ppm", POS_GE_LOSS_GOOD),
+            )),
+            loss_bad_ppm: wrapping_u32(number(
+                in s,
+                sfield(in s, ge, in "loss_bad_ppm", POS_GE_LOSS_BAD),
+            )),
+            loss_ppm: wrapping_u32(number(in s, sfield(in s, link, in "loss_ppm", POS_LINK_LOSS))),
+            duplicate_ppm: wrapping_u32(number(
+                in s,
+                sfield(in s, link, in "duplicate_ppm", POS_LINK_DUPLICATE),
+            )),
+            has_reorder,
+            reorder_ppm: wrapping_u32(number(
+                in s,
+                sfield(in s, reorder, in "ppm", POS_REORDER_PPM),
+            )),
+            reorder_extra_delay_ns: number(
+                in s,
+                sfield(in s, reorder, in "extra_delay_ns", POS_REORDER_EXTRA),
+            ),
+            buffer_packets: wrapping_u32(number(
+                in s,
+                sfield(in s, bottleneck, in "buffer_packets", POS_BOTTLENECK_BUFFER),
+            )),
+            rate_bytes_per_sec: number(
+                in s,
+                sfield(in s, bottleneck, in "rate_bytes_per_sec", POS_BOTTLENECK_RATE),
+            ),
+        };
+        let state = link_state_new_bytes(params, seed, in name.as_slice());
+        let _ = w.links.insert(k, sink state);
+        w.link_names.push(sink name);
+    }
+    let nics = sfield(in s, node, in "nics", POS_WARP_NICS);
+    for k in 0..items(in s, nics) {
+        let nic = item(in s, nics, k);
+        let name = text_of(in s, sfield(in s, nic, in "name", POS_NIC_NAME));
+        let ingress = text_of(in s, sfield(in s, nic, in "ingress", POS_NIC_INGRESS));
+        let egress = text_of(in s, sfield(in s, nic, in "egress", POS_NIC_EGRESS));
+        w.nic_ingress.push(find_name(in w.link_names.as_slice(), in ingress.as_slice()));
+        w.nic_egress.push(find_name(in w.link_names.as_slice(), in egress.as_slice()));
+        w.nic_return.push(number(in s, sfield(in s, nic, in "ack_return_ns", POS_NIC_ACK_RETURN)));
+        w.nic_pto.push(number(in s, sfield(in s, nic, in "pto_ns", POS_NIC_PTO)));
+        let ack = sfield(in s, nic, in "ack_path", POS_NIC_ACK_PATH);
+        if ack != NONE && kind(in s, ack) != NULL {
+            let link = text_of(in s, sfield(in s, ack, in "link", POS_ACK_LINK));
+            w.nic_ack_link.push(find_name(in w.link_names.as_slice(), in link.as_slice()));
+            w.nic_ack_every.push(number(in s, sfield(in s, ack, in "ack_every", POS_ACK_EVERY)));
+            w.nic_ack_delay
+                .push(number(in s, sfield(in s, ack, in "max_ack_delay_ns", POS_ACK_DELAY)));
+            w.nic_ack_ranges.push(number(in s, sfield(in s, ack, in "max_ranges", POS_ACK_RANGES)));
+        } else {
+            w.nic_ack_link.push(NONE);
+            w.nic_ack_every.push(0);
+            w.nic_ack_delay.push(0);
+            w.nic_ack_ranges.push(0);
+        }
+        let made = umem_new(
+            number(in s, sfield(in s, nic, in "frames", POS_NIC_FRAMES)),
+            number(in s, sfield(in s, nic, in "frame_bytes", POS_NIC_FRAME_BYTES)),
+            number(in s, sfield(in s, nic, in "headroom", POS_NIC_HEADROOM)),
+            number(in s, sfield(in s, nic, in "rx_ring", POS_NIC_RX_RING)),
+            max_leases,
+        );
+        match made {
+            Option::Some(umem) => {
+                let _ = w.nics.insert(k, sink umem);
+            },
+            Option::None => (),
+        }
+        w.waiters.push(ChunkSeq::new[u64]());
+        w.nic_names.push(sink name);
+    }
+    w.nic_order = order_by_name(in w.nic_names.as_slice());
+    let flows = sfield(in s, node, in "flows", POS_WARP_FLOWS);
+    for k in 0..items(in s, flows) {
+        let flow = item(in s, flows, k);
+        let name = text_of(in s, sfield(in s, flow, in "name", POS_FLOW_NAME));
+        let nic = text_of(in s, sfield(in s, flow, in "nic", POS_FLOW_NIC));
+        w.flow_nic.push(find_name(in w.nic_names.as_slice(), in nic.as_slice()));
+        w.flow_cid.push(number(in s, sfield(in s, flow, in "cid", POS_FLOW_CID)));
+        w.flow_start.push(number(in s, sfield(in s, flow, in "start_ns", POS_FLOW_START)));
+        w.flow_bursts.push(number(in s, sfield(in s, flow, in "bursts", POS_FLOW_BURSTS)));
+        w.flow_packets.push(number(in s, sfield(in s, flow, in "burst_packets", POS_FLOW_PACKETS)));
+        w.flow_interval
+            .push(number(in s, sfield(in s, flow, in "burst_interval_ns", POS_FLOW_INTERVAL)));
+        w.flow_payload.push(number(in s, sfield(in s, flow, in "payload_bytes", POS_FLOW_PAYLOAD)));
+        w.flow_malformed
+            .push(number(in s, sfield(in s, flow, in "malformed_ppm", POS_FLOW_MALFORMED)));
+        w.flow_unknown
+            .push(number(in s, sfield(in s, flow, in "unknown_cid_ppm", POS_FLOW_UNKNOWN)));
+        w.flow_rng.push(name_seed_bytes(seed ^ FLOW_SEED_SALT, in name.as_slice()));
+        w.flow_addr.push(number(in s, sfield(in s, flow, in "src_addr", POS_FLOW_ADDR)));
+        w.flow_port.push(number(in s, sfield(in s, flow, in "src_port", POS_FLOW_PORT)));
+        w.flow_pn.push(number(in s, sfield(in s, flow, in "first_pn", POS_FLOW_FIRST_PN)));
+        let _ = w.peers.insert(k, sink warp_peer_new());
+        w.flow_names.push(sink name);
+    }
+    let events = sfield(in s, node, in "events", POS_WARP_EVENTS);
+    for k in 0..items(in s, events) {
+        let event = item(in s, events, k);
+        w.event_at.push(number(in s, sfield(in s, event, in "at_ns", POS_EVENT_AT)));
+        let body = sfield(in s, event, in "event", POS_EVENT_BODY);
+        // `{"nat_rebind": {flow, addr, port}}`.
+        let rebind = field(in s, body, in "nat_rebind");
+        let flow = text_of(in s, sfield(in s, rebind, in "flow", POS_REBIND_FLOW));
+        w.event_flow.push(find_name(in w.flow_names.as_slice(), in flow.as_slice()));
+        w.event_addr.push(number(in s, sfield(in s, rebind, in "addr", POS_REBIND_ADDR)));
+        w.event_port.push(number(in s, sfield(in s, rebind, in "port", POS_REBIND_PORT)));
+    }
+    w
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn put_u(inout text: ChunkSeq[u8], n: u64) {
+    put_u64(inout text, n);
+}
+
+fn less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+// The indices of `names` in byte order of the names.
+fn order_by_name(in names: Slice[ChunkSeq[u8]]) -> ChunkSeq[u64] {
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..names.len() {
+        let mut place = order.len();
+        for k in 0..order.len() {
+            let before = match names.try_get(i) {
+                Option::Some(mine) => match names.try_get(at(in order.as_slice(), k)) {
+                    Option::Some(other) => less(in mine.as_slice(), in other.as_slice()),
+                    Option::None => false,
+                },
+                Option::None => false,
+            };
+            if before && place == order.len() {
+                place = k;
+            }
+        }
+        let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..order.len() {
+            if k == place {
+                next.push(i);
+            }
+            next.push(at(in order.as_slice(), k));
+        }
+        if place == order.len() {
+            next.push(i);
+        }
+        order = next;
+    }
+    order
+}
+
+fn checked_add(a: u64, b: u64, inout sum: u64) -> bool {
+    sum = a +% b;
+    sum >= a
+}
+
+fn max_of(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// The index of the NIC called `name`, or NONE.
+pub fn warp_nic(in w: Warp, in name: Slice[u8]) -> u64 {
+    find_name(in w.nic_names.as_slice(), in name)
+}
+
+// `NIC: text` (or just `text`) as the message of a failed step.
+fn fail(inout o.{code, message}: Out, code: u64, in nic: Slice[u8], in text: Slice[u8]) {
+    o.code = code;
+    o.message.clear();
+    if !nic.is_empty() {
+        o.message.extend(in nic);
+        put_text(inout o.message, in ": ");
+    }
+    o.message.extend(in text);
+}
+
+// A failed call of the NIC `nic`.
+fn fail_umem(inout o.{code, message}: Out, status: u64, in nic: Slice[u8], in err: Slice[u8]) {
+    let code = if status == ERR_BUDGET {
+        STEP_BUDGET
+    } else if status == ERR_CONSERVATION || status == ARRIVE_FAILED {
+        STEP_CONSERVATION
+    } else {
+        STEP_MODEL
+    };
+    fail(inout o, code, in nic, in err);
+}
+
+fn put_budget_in_flight(inout text: ChunkSeq[u8], max: u64) {
+    put_text(inout text, in "more than ");
+    put_u(inout text, max);
+    put_text(inout text, in " datagrams in flight");
+}
+
+// ------------------------------------------------------------------- events
+
+// `{"warp":{"variant":{` ... `}}}`.
+fn wopen(inout t: ChunkSeq[u8], in variant: Str) {
+    put_text(inout t, in "{\"warp\":{\"");
+    put_text(inout t, in variant);
+    put_text(inout t, in "\":{");
+}
+
+fn wclose(inout t: ChunkSeq[u8]) {
+    put_text(inout t, in "}}}");
+}
+
+fn lease_timer_text(timer: u64) -> Str {
+    if timer == LEASE_TIMER_ACK {
+        "ack"
+    } else if timer == LEASE_TIMER_PTO {
+        "pto"
+    } else {
+        "source_ack"
+    }
+}
+
+fn kind_text(code: u8) -> Str {
+    if code == PACKET_KIND_UNKNOWN_CID {
+        "unknown_cid"
+    } else if code == PACKET_KIND_TRUNCATED {
+        "truncated"
+    } else if code == PACKET_KIND_LONG_HEADER {
+        "long_header"
+    } else {
+        "valid"
+    }
+}
+
+// `"key":"value"` pieces of the transmission of a link.
+fn put_transmission(inout t: ChunkSeq[u8], outcome: TransmitOutcome) {
+    match outcome {
+        TransmitOutcome::Lost(bad, cause) => {
+            put_text(inout t, in "{\"ge_bad\":");
+            put_bool(inout t, bad);
+            put_text(inout t, in ",\"fate\":{\"lost\":{\"cause\":\"");
+            if cause == CAUSE_GILBERT_ELLIOTT {
+                put_text(inout t, in "gilbert_elliott");
+            } else if cause == CAUSE_INDEPENDENT {
+                put_text(inout t, in "independent");
+            } else {
+                put_text(inout t, in "queue_overflow");
+            }
+            put_text(inout t, in "\"}}}");
+        },
+        TransmitOutcome::Arrived(bad, queue, extra, arrive) => {
+            put_text(inout t, in "{\"ge_bad\":");
+            put_bool(inout t, bad);
+            put_text(inout t, in ",\"fate\":{\"delivered\":{\"queue_delay_ns\":");
+            put_u(inout t, queue);
+            put_text(inout t, in ",\"reorder_extra_ns\":");
+            put_u(inout t, extra);
+            put_text(inout t, in ",\"arrive_at_ns\":");
+            put_u(inout t, arrive);
+            put_text(inout t, in "}}}");
+        },
+        TransmitOutcome::TimeOverflow => put_text(inout t, in "null"),
+    }
+}
+
+fn put_bool(inout t: ChunkSeq[u8], value: bool) {
+    if value {
+        put_text(inout t, in "true");
+    } else {
+        put_text(inout t, in "false");
+    }
+}
+
+// The time at which an outcome delivers, or NO_VALUE.
+fn arrival_of(outcome: TransmitOutcome) -> u64 {
+    match outcome {
+        TransmitOutcome::Arrived(_, _, _, arrive) => arrive,
+        _ => NO_VALUE,
+    }
+}
+
+fn is_overflow(outcome: TransmitOutcome) -> bool {
+    match outcome {
+        TransmitOutcome::TimeOverflow => true,
+        _ => false,
+    }
+}
+
+fn ev_transmitted(
+    inout o.{events}: Out,
+    in link: Slice[u8],
+    packet: u64,
+    original: u64,
+    outcome: TransmitOutcome,
+    now: u64,
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "transmitted");
+    ev_str(inout t, in "link", in link);
+    ev_num(inout t, in "packet", packet);
+    ev_key(inout t, in "duplicate_of");
+    if original == NO_VALUE {
+        put_text(inout t, in "null");
+    } else {
+        put_u(inout t, original);
+    }
+    ev_key(inout t, in "transmission");
+    put_transmission(inout t, outcome);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+}
+
+// One event that names a NIC and numbers.
+fn ev_simple(
+    inout o.{events}: Out,
+    in variant: Str,
+    in nic: Slice[u8],
+    in key: Str,
+    value: u64,
+    now: u64,
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in variant);
+    ev_str(inout t, in "nic", in nic);
+    ev_num(inout t, in key, value);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+}
+
+fn ev_retired(inout o.{events}: Out, in nic: Slice[u8], lease: u64, chunk: u64, by: u64, now: u64) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "retired");
+    ev_str(inout t, in "nic", in nic);
+    ev_num(inout t, in "lease", lease);
+    ev_num(inout t, in "chunk", chunk);
+    ev_str(inout t, in "by", in lease_timer_text(by).as_bytes());
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+}
+
+fn ev_task_chunk(
+    inout o.{events}: Out,
+    in variant: Str,
+    in nic: Slice[u8],
+    in task: Slice[u8],
+    chunk: u64,
+    now: u64,
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in variant);
+    ev_str(inout t, in "nic", in nic);
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "chunk", chunk);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+}
+
+// ----------------------------------------------------------------- the links
+
+// Transmit one datagram on `link`: draw duplication, then the fate of the
+// original and of any copy. `sent` gets (packet id, arrival time or NO_VALUE)
+// for each; false when the clock overflows.
+fn send_on_link(
+    inout w.{link_names, links, next_packet}: Warp,
+    link: u64,
+    packet: u64,
+    now: u64,
+    at_ns: u64,
+    len: u64,
+    inout sent: ChunkSeq[u64],
+    inout o.{code, events, message}: Out,
+) -> bool {
+    let mut state = match w.links.remove(link) {
+        Option::Some(state) => state,
+        Option::None => return false,
+    };
+    let name = name_of(in w.link_names.as_slice(), link);
+    let duplicate = link_state_duplicates(inout state);
+    let first = link_state_transmit(inout state, now, at_ns, wrapping_u32(len));
+    let mut second = TransmitOutcome::TimeOverflow;
+    let mut copy = packet;
+    if duplicate && !is_overflow(first) {
+        copy = w.next_packet;
+        w.next_packet = w.next_packet +% 1;
+        second = link_state_transmit(inout state, now, at_ns, wrapping_u32(len));
+    }
+    let _ = w.links.insert(link, sink state);
+    if is_overflow(first) || (duplicate && is_overflow(second)) {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout text, in "virtual clock overflow");
+        fail(inout o, STEP_BUDGET, in name.as_slice(), in text.as_slice());
+        return false;
+    }
+    ev_transmitted(inout o, in name.as_slice(), packet, NO_VALUE, first, at_ns);
+    sent.push(packet);
+    sent.push(arrival_of(first));
+    if duplicate {
+        ev_transmitted(inout o, in name.as_slice(), copy, packet, second, at_ns);
+        sent.push(copy);
+        sent.push(arrival_of(second));
+    }
+    true
+}
+
+// Admit the delivered transmissions of a datagram bound for `nic`: each copy
+// is in flight until it arrives. Checked against the budget before anything
+// is retained.
+fn admit(
+    inout w.{
+        egress_in_flight,
+        in_flight,
+        max_in_flight,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port
+    }: Warp,
+    nic: u64,
+    addr: u64,
+    port: u64,
+    len: u64,
+    in head: Slice[u8],
+    flow: u64,
+    in sent: Slice[u64],
+    inout o.{code, message, timers}: Out,
+) -> bool {
+    for k in 0..(sent.len() / 2) {
+        let id = at(in sent, k *% 2);
+        let arrive = at(in sent, (k *% 2) +% 1);
+        if arrive == NO_VALUE {
+            continue;
+        }
+        if !sim_warp_admit_allows(w.in_flight, w.egress_in_flight, w.max_in_flight) {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_budget_in_flight(inout text, w.max_in_flight);
+            fail(inout o, STEP_BUDGET, in "".as_bytes(), in text.as_slice());
+            return false;
+        }
+        while w.pk_live.len() < id {
+            w.pk_live.push(false);
+            w.pk_nic.push(0);
+            w.pk_addr.push(0);
+            w.pk_port.push(0);
+            w.pk_len.push(0);
+            w.pk_flow.push(NO_VALUE);
+            w.pk_head.push(ChunkSeq::new[u8]());
+        }
+        let i = id -% 1;
+        let _ = w.pk_live.try_set(i, true);
+        let _ = w.pk_nic.try_set(i, nic);
+        let _ = w.pk_addr.try_set(i, addr);
+        let _ = w.pk_port.try_set(i, port);
+        let _ = w.pk_len.try_set(i, len);
+        let _ = w.pk_flow.try_set(i, flow);
+        let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        kept.extend(in head);
+        let _ = w.pk_head.try_set(i, sink kept);
+        w.in_flight = w.in_flight +% 1;
+        push_timer(inout o.timers, TIMER_WARP_ARRIVE, id, 0, 0, 0, 0, arrive);
+    }
+    true
+}
+
+// The peer of `flow` sends an ACK datagram for its recorded ranges over the
+// NIC's ACK link, in the flow's packet-number space.
+fn send_ack(
+    inout w.{
+        egress_in_flight,
+        flow_addr,
+        flow_cid,
+        flow_names,
+        flow_nic,
+        flow_pn,
+        flow_port,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ack_link,
+        peers,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port
+    }: Warp,
+    flow: u64,
+    now: u64,
+    inout o.{code, events, message, timers}: Out,
+) -> bool {
+    let nic = at(in w.flow_nic.as_slice(), flow);
+    let link = at(in w.nic_ack_link.as_slice(), nic);
+    let pkt_num = at(in w.flow_pn.as_slice(), flow);
+    if pkt_num > MAX_PACKET_NUMBER {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout text, in "flow ");
+        text.extend(in name_of(in w.flow_names.as_slice(), flow).as_slice());
+        put_text(inout text, in ": packet numbers exhausted");
+        fail(inout o, STEP_BUDGET, in "".as_bytes(), in text.as_slice());
+        return false;
+    }
+    let _ = w.flow_pn.try_set(flow, pkt_num +% 1);
+    let addr = at(in w.flow_addr.as_slice(), flow);
+    let port = at(in w.flow_port.as_slice(), flow);
+    let cid = at(in w.flow_cid.as_slice(), flow);
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut head: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match w.peers.remove(flow) {
+        Option::Some(peer) => {
+            let mut p = peer;
+            let (words, bytes) = warp_peer_begin_ack(inout p, cid, pkt_num, now);
+            ranges = words;
+            head = bytes;
+            let _ = w.peers.insert(flow, sink p);
+        },
+        Option::None => (),
+    }
+    let len = head.len();
+    let packet = w.next_packet;
+    w.next_packet = w.next_packet +% 1;
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "ack_sent");
+    ev_str(inout t, in "flow", in name_of(in w.flow_names.as_slice(), flow).as_slice());
+    ev_num(inout t, in "packet", packet);
+    ev_num(inout t, in "pkt_num", pkt_num);
+    ev_key(inout t, in "ranges");
+    t.push(OPEN_BRACKET);
+    for r in 0..(ranges.len() / 2) {
+        if r > 0 {
+            t.push(COMMA);
+        }
+        t.push(OPEN_BRACKET);
+        put_u(inout t, at(in ranges.as_slice(), r *% 2));
+        t.push(COMMA);
+        put_u(inout t, at(in ranges.as_slice(), (r *% 2) +% 1));
+        t.push(CLOSE_BRACKET);
+    }
+    t.push(CLOSE_BRACKET);
+    ev_num(inout t, in "len", len);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+    let mut sent: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !send_on_link(inout w, link, packet, now, now, len, inout sent, inout o) {
+        return false;
+    }
+    admit(inout w, nic, addr, port, len, in head.as_slice(), flow, in sent.as_slice(), inout o)
+}
+
+// ------------------------------------------------------------- conservation
+
+// Every NIC's frames are accounted for, in name order.
+fn conserve(inout w.{nic_names, nic_order, nics}: Warp, inout o.{code, message}: Out) {
+    for n in 0..w.nic_order.len() {
+        let k = at(in w.nic_order.as_slice(), n);
+        match w.nics.remove(k) {
+            Option::Some(taken) => {
+                let mut u = taken;
+                let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let status = umem_check_conservation(inout u, inout err);
+                let _ = w.nics.insert(k, sink u);
+                if status != ERR_NONE {
+                    fail(
+                        inout o,
+                        STEP_CONSERVATION,
+                        in name_of(in w.nic_names.as_slice(), k).as_slice(),
+                        in err.as_slice(),
+                    );
+                    return;
+                }
+            },
+            Option::None => (),
+        }
+    }
+}
+
+// ------------------------------------------------------------------- timers
+
+// The first timers: the first burst of every flow and every timed event.
+pub fn warp_initial_timers(in w: Warp, inout timers: ChunkSeq[u64]) {
+    for f in 0..w.flow_names.len() {
+        push_timer(
+            inout timers,
+            TIMER_WARP_BURST,
+            f,
+            0,
+            0,
+            0,
+            0,
+            at(in w.flow_start.as_slice(), f),
+        );
+    }
+    for e in 0..w.event_at.len() {
+        push_timer(inout timers, TIMER_WARP_FAULT, e, 0, 0, 0, 0, at(in w.event_at.as_slice(), e));
+    }
+}
+
+// The words after `model:` in the name of a Warp timer's task.
+pub fn warp_timer_name(in w: Warp, in timers: Slice[u64], k: u64, inout text: ChunkSeq[u8]) {
+    let base = k *% TIMER_WORDS;
+    let kind_of = at(in timers, base +% TIMER_KIND);
+    let a = at(in timers, base +% 1);
+    let b = at(in timers, base +% 2);
+    let c = at(in timers, base +% 3);
+    put_text(inout text, in "model:warp:");
+    if kind_of == TIMER_WARP_BURST {
+        put_text(inout text, in "flow#");
+        put_u(inout text, a);
+        put_text(inout text, in ":burst#");
+        put_u(inout text, b);
+    } else if kind_of == TIMER_WARP_ARRIVE {
+        put_text(inout text, in "arrive#");
+        put_u(inout text, a);
+    } else if kind_of == TIMER_WARP_FAULT {
+        put_text(inout text, in "event#");
+        put_u(inout text, a);
+    } else if kind_of == TIMER_WARP_PEER {
+        put_text(inout text, in "flow#");
+        put_u(inout text, a);
+        put_text(inout text, in ":peer#");
+        put_u(inout text, b);
+    } else if kind_of == TIMER_WARP_ACK_DELAY {
+        put_text(inout text, in "flow#");
+        put_u(inout text, a);
+        put_text(inout text, in ":ack_delay#");
+        put_u(inout text, b);
+    } else {
+        text.extend(in name_of(in w.nic_names.as_slice(), a).as_slice());
+        put_text(inout text, in ":");
+        if kind_of == TIMER_WARP_LAUNCH {
+            put_text(inout text, in "launch#");
+            put_u(inout text, b);
+        } else if kind_of == TIMER_WARP_WAIT {
+            put_text(inout text, in "wait#");
+            put_u(inout text, b);
+        } else {
+            if c == LEASE_TIMER_ACK {
+                put_text(inout text, in "Ack");
+            } else if c == LEASE_TIMER_PTO {
+                put_text(inout text, in "Pto");
+            } else {
+                put_text(inout text, in "SourceAck");
+            }
+            put_text(inout text, in "#");
+            put_u(inout text, b);
+        }
+    }
+}
+
+fn fire_burst(
+    inout w.{
+        egress_in_flight,
+        flow_addr,
+        flow_bursts,
+        flow_cid,
+        flow_interval,
+        flow_malformed,
+        flow_names,
+        flow_nic,
+        flow_packets,
+        flow_payload,
+        flow_pn,
+        flow_port,
+        flow_rng,
+        flow_start,
+        flow_unknown,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ingress,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port
+    }: Warp,
+    flow: u64,
+    burst: u64,
+    now: u64,
+    inout o.{code, events, message, timers}: Out,
+) {
+    let nic = at(in w.flow_nic.as_slice(), flow);
+    let ingress = at(in w.nic_ingress.as_slice(), nic);
+    let cid = at(in w.flow_cid.as_slice(), flow);
+    for _ in 0..at(in w.flow_packets.as_slice(), flow) {
+        let pkt_num = at(in w.flow_pn.as_slice(), flow);
+        let _ = w.flow_pn.try_set(flow, pkt_num +% 1);
+        let mut rng = at(in w.flow_rng.as_slice(), flow);
+        let (code, len32, head) = sim_warp_burst_packet(
+            inout rng,
+            cid,
+            pkt_num,
+            wrapping_u32(at(in w.flow_malformed.as_slice(), flow)),
+            wrapping_u32(at(in w.flow_unknown.as_slice(), flow)),
+            wrapping_u32(at(in w.flow_payload.as_slice(), flow)),
+        );
+        let _ = w.flow_rng.try_set(flow, rng);
+        let packet = w.next_packet;
+        w.next_packet = w.next_packet +% 1;
+        let addr = at(in w.flow_addr.as_slice(), flow);
+        let port = at(in w.flow_port.as_slice(), flow);
+        let len = widen_u64(len32);
+        let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        wopen(inout t, in "emitted");
+        ev_str(inout t, in "flow", in name_of(in w.flow_names.as_slice(), flow).as_slice());
+        ev_num(inout t, in "packet", packet);
+        ev_num(inout t, in "pkt_num", pkt_num);
+        ev_str(inout t, in "kind", in kind_text(code).as_bytes());
+        ev_num(inout t, in "src_addr", addr);
+        ev_num(inout t, in "src_port", port);
+        ev_num(inout t, in "len", len);
+        ev_num(inout t, in "at_ns", now);
+        wclose(inout t);
+        o.events.push(sink t);
+        let mut sent: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if !send_on_link(inout w, ingress, packet, now, now, len, inout sent, inout o) {
+            return;
+        }
+        if !admit(
+            inout w,
+            nic,
+            addr,
+            port,
+            len,
+            in head.as_slice(),
+            flow,
+            in sent.as_slice(),
+            inout o,
+        ) {
+            return;
+        }
+    }
+    if burst +% 1 < at(in w.flow_bursts.as_slice(), flow) {
+        let next = at(in w.flow_start.as_slice(), flow)
+            +% ((burst +% 1) *% at(in w.flow_interval.as_slice(), flow));
+        push_timer(inout o.timers, TIMER_WARP_BURST, flow, burst +% 1, 0, 0, 0, next);
+    }
+}
+
+fn fire_arrive(
+    inout w.{
+        in_flight,
+        nic_names,
+        nics,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port,
+        waiters
+    }: Warp,
+    id: u64,
+    now: u64,
+    inout o.{
+        code,
+        delivery_kinds,
+        delivery_requests,
+        delivery_responses,
+        delivery_values,
+        events,
+        message
+    }: Out,
+) {
+    let i = id -% 1;
+    if !w.pk_live.try_get(i).unwrap_or(false) {
+        return;
+    }
+    let nic = at(in w.pk_nic.as_slice(), i);
+    let addr = at(in w.pk_addr.as_slice(), i);
+    let port = at(in w.pk_port.as_slice(), i);
+    let len = at(in w.pk_len.as_slice(), i);
+    let flow = at(in w.pk_flow.as_slice(), i);
+    let head = name_of(in w.pk_head.as_slice(), i);
+    let _ = w.pk_live.try_set(i, false);
+    let _ = w.pk_head.try_set(i, sink ChunkSeq::new[u8]());
+    w.in_flight = w.in_flight -% 1;
+    let name = name_of(in w.nic_names.as_slice(), nic);
+    match w.nics.remove(nic) {
+        Option::Some(taken) => {
+            let mut u = taken;
+            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut chunk: u64 = 0;
+            let status = umem_arrive(
+                inout u,
+                id,
+                addr,
+                port,
+                len,
+                in head.as_slice(),
+                flow,
+                inout err,
+                inout chunk,
+            );
+            if status == ARRIVE_DELIVERED {
+                let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                wopen(inout t, in "rx_arrived");
+                ev_str(inout t, in "nic", in name.as_slice());
+                ev_num(inout t, in "packet", id);
+                ev_num(inout t, in "chunk", chunk);
+                ev_num(inout t, in "at_ns", now);
+                wclose(inout t);
+                o.events.push(sink t);
+            } else if status == ARRIVE_NO_FILL_FRAME || status == ARRIVE_RX_RING_FULL {
+                let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                wopen(inout t, in "rx_dropped");
+                ev_str(inout t, in "nic", in name.as_slice());
+                ev_num(inout t, in "packet", id);
+                let reason = if status == ARRIVE_NO_FILL_FRAME {
+                    "no_fill_frame"
+                } else {
+                    "rx_ring_full"
+                };
+                ev_str(inout t, in "reason", in reason.as_bytes());
+                ev_num(inout t, in "at_ns", now);
+                wclose(inout t);
+                o.events.push(sink t);
+            } else {
+                fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+            }
+            let rx_len = umem_rx_len(in u);
+            let _ = w.nics.insert(nic, sink u);
+            if status == ARRIVE_DELIVERED {
+                wake_first(inout w, nic, rx_len, now, inout o);
+            }
+        },
+        Option::None => (),
+    }
+}
+
+// The NIC's oldest `wait_rx` request is woken by an arrival.
+fn wake_first(
+    inout w.{nic_names, waiters}: Warp,
+    nic: u64,
+    rx_len: u64,
+    now: u64,
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+) {
+    let list = copy_words(in w.waiters.as_slice(), nic);
+    if list.is_empty() {
+        return;
+    }
+    let request = at(in list.as_slice(), 0);
+    let mut rest: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 1..list.len() {
+        rest.push(at(in list.as_slice(), k));
+    }
+    let _ = w.waiters.try_set(nic, sink rest);
+    ev_woken(inout o, in name_of(in w.nic_names.as_slice(), nic).as_slice(), request, rx_len, now);
+    deliver_rx(inout o, request, rx_len);
+}
+
+fn copy_words(in lists: Slice[ChunkSeq[u64]], i: u64) -> ChunkSeq[u64] {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    match lists.try_get(i) {
+        Option::Some(list) => words.extend(in list.as_slice()),
+        Option::None => (),
+    }
+    words
+}
+
+fn ev_woken(inout o.{events}: Out, in nic: Slice[u8], request: u64, rx_len: u64, now: u64) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "rx_woken");
+    ev_str(inout t, in "nic", in nic);
+    ev_num(inout t, in "request", request);
+    ev_num(inout t, in "rx_len", rx_len);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+}
+
+// A `wait_rx` completes with the RX occupancy.
+fn deliver_rx(
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values}: Out,
+    request: u64,
+    rx_len: u64,
+) {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u(inout text, rx_len);
+    deliver(inout o, request, RESULT_SUCCESS, rx_len, in text.as_slice());
+}
+
+fn fire_fault(
+    inout w.{event_addr, event_flow, event_port, flow_addr, flow_names, flow_port}: Warp,
+    index: u64,
+    now: u64,
+    inout o.{events}: Out,
+) {
+    let flow = at(in w.event_flow.as_slice(), index);
+    let addr = at(in w.event_addr.as_slice(), index);
+    let port = at(in w.event_port.as_slice(), index);
+    let from_addr = at(in w.flow_addr.as_slice(), flow);
+    let from_port = at(in w.flow_port.as_slice(), flow);
+    let _ = w.flow_addr.try_set(flow, addr);
+    let _ = w.flow_port.try_set(flow, port);
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "nat_rebound");
+    ev_str(inout t, in "flow", in name_of(in w.flow_names.as_slice(), flow).as_slice());
+    ev_key(inout t, in "from");
+    put_pair(inout t, from_addr, from_port);
+    ev_key(inout t, in "to");
+    put_pair(inout t, addr, port);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+}
+
+fn put_pair(inout t: ChunkSeq[u8], a: u64, b: u64) {
+    t.push(OPEN_BRACKET);
+    put_u(inout t, a);
+    t.push(COMMA);
+    put_u(inout t, b);
+    t.push(CLOSE_BRACKET);
+}
+
+// A paced reply enters the egress link at its launch time.
+fn fire_launch(
+    inout w.{
+        egress_in_flight,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ack_link,
+        nic_egress,
+        nic_names,
+        nic_return,
+        nics
+    }: Warp,
+    nic: u64,
+    lease: u64,
+    now: u64,
+    inout o.{code, events, message, timers}: Out,
+) {
+    let name = name_of(in w.nic_names.as_slice(), nic);
+    let egress = at(in w.nic_egress.as_slice(), nic);
+    let ack_return = at(in w.nic_return.as_slice(), nic);
+    let datagram_acks = at(in w.nic_ack_link.as_slice(), nic) != NONE;
+    let packet = w.next_packet;
+    w.next_packet = w.next_packet +% 1;
+    let mut parked = false;
+    let mut tx_len: u64 = 0;
+    let mut pkt: u64 = 0;
+    let mut flow: u64 = NO_VALUE;
+    match w.nics.remove(nic) {
+        Option::Some(u) => {
+            parked = lease_parked(in u, lease);
+            tx_len = lease_tx_len(in u, lease);
+            pkt = lease_pkt(in u, lease);
+            flow = lease_flow(in u, lease);
+            let _ = w.nics.insert(nic, sink u);
+        },
+        Option::None => (),
+    }
+    let mut sent: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !send_on_link(inout w, egress, packet, now, now, tx_len, inout sent, inout o) {
+        return;
+    }
+    let mut arrivals: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..(sent.len() / 2) {
+        let arrive = at(in sent.as_slice(), (k *% 2) +% 1);
+        if arrive != NO_VALUE {
+            arrivals.push(arrive);
+        }
+    }
+    let outstanding = w.in_flight +% w.egress_in_flight;
+    if outstanding +% arrivals.len() > w.max_in_flight {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_budget_in_flight(inout text, w.max_in_flight);
+        fail(inout o, STEP_BUDGET, in "".as_bytes(), in text.as_slice());
+        return;
+    }
+    w.egress_in_flight = w.egress_in_flight +% arrivals.len();
+    let mut acks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut peers: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if datagram_acks {
+        for k in 0..arrivals.len() {
+            let arrive = at(in arrivals.as_slice(), k);
+            push_timer(inout o.timers, TIMER_WARP_PEER, flow, pkt, 0, 0, 0, arrive);
+        }
+        peers.extend(in arrivals.as_slice());
+    } else {
+        for k in 0..arrivals.len() {
+            let mut ack: u64 = 0;
+            if !checked_add(at(in arrivals.as_slice(), k), ack_return, inout ack) {
+                let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_text(inout text, in "ACK time overflows");
+                fail(inout o, STEP_BUDGET, in name.as_slice(), in text.as_slice());
+                return;
+            }
+            acks.push(ack);
+        }
+        if parked {
+            for k in 0..acks.len() {
+                push_timer(
+                    inout o.timers,
+                    TIMER_WARP_LEASE,
+                    nic,
+                    lease,
+                    LEASE_TIMER_ACK,
+                    0,
+                    0,
+                    at(in acks.as_slice(), k),
+                );
+            }
+        }
+    }
+    match w.nics.remove(nic) {
+        Option::Some(taken) => {
+            let mut u = taken;
+            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let status = umem_launch(inout u, lease, in acks.as_slice(), inout err);
+            let _ = w.nics.insert(nic, sink u);
+            if status != ERR_NONE {
+                fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+                return;
+            }
+        },
+        Option::None => (),
+    }
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "launched");
+    ev_str(inout t, in "nic", in name.as_slice());
+    ev_num(inout t, in "lease", lease);
+    ev_nums(inout t, in "ack_at_ns", in acks.as_slice());
+    if !peers.is_empty() {
+        ev_nums(inout t, in "peer_at_ns", in peers.as_slice());
+    }
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+}
+
+// A delivered reply copy reaches its flow's peer (datagram ACK path).
+fn fire_peer(
+    inout w.{
+        egress_in_flight,
+        flow_addr,
+        flow_cid,
+        flow_names,
+        flow_nic,
+        flow_pn,
+        flow_port,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ack_delay,
+        nic_ack_every,
+        nic_ack_link,
+        nic_ack_ranges,
+        peers,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port
+    }: Warp,
+    flow: u64,
+    pkt_num: u64,
+    now: u64,
+    inout o.{code, events, message, timers}: Out,
+) {
+    w.egress_in_flight = w.egress_in_flight -% 1;
+    let nic = at(in w.flow_nic.as_slice(), flow);
+    let every = at(in w.nic_ack_every.as_slice(), nic);
+    let delay = at(in w.nic_ack_delay.as_slice(), nic);
+    let ranges = at(in w.nic_ack_ranges.as_slice(), nic);
+    let mut action = PEER_ACTION_NONE;
+    let mut generation: u64 = 0;
+    let mut arm_at: u64 = 0;
+    match w.peers.remove(flow) {
+        Option::Some(peer) => {
+            let mut p = peer;
+            let (a, g, when) = warp_peer_on_recv(
+                inout p,
+                pkt_num,
+                now,
+                ranges,
+                wrapping_u32(every),
+                delay,
+            );
+            action = a;
+            generation = g;
+            arm_at = when;
+            let _ = w.peers.insert(flow, sink p);
+        },
+        Option::None => (),
+    }
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "peer_received");
+    ev_str(inout t, in "flow", in name_of(in w.flow_names.as_slice(), flow).as_slice());
+    ev_num(inout t, in "pkt_num", pkt_num);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+    if action == PEER_ACTION_SEND_ACK {
+        let _ = send_ack(inout w, flow, now, inout o);
+    } else if action == PEER_ACTION_ARM_DELAY {
+        push_timer(inout o.timers, TIMER_WARP_ACK_DELAY, flow, generation, 0, 0, 0, arm_at);
+    } else if action == PEER_ACTION_DELAY_OVERFLOW {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        text.extend(in name_of(in w.flow_names.as_slice(), flow).as_slice());
+        put_text(inout text, in ": ACK delay overflows");
+        fail(inout o, STEP_BUDGET, in "".as_bytes(), in text.as_slice());
+    }
+}
+
+fn fire_ack_delay(
+    inout w.{
+        egress_in_flight,
+        flow_addr,
+        flow_cid,
+        flow_names,
+        flow_nic,
+        flow_pn,
+        flow_port,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ack_link,
+        peers,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port
+    }: Warp,
+    flow: u64,
+    generation: u64,
+    now: u64,
+    inout o.{code, events, message, timers}: Out,
+) {
+    let mut due = false;
+    match w.peers.remove(flow) {
+        Option::Some(peer) => {
+            due = warp_peer_delay_due(in peer, generation);
+            let _ = w.peers.insert(flow, sink peer);
+        },
+        Option::None => (),
+    }
+    if due {
+        let _ = send_ack(inout w, flow, now, inout o);
+    }
+}
+
+// A lease's ACK or PTO timer fired.
+fn fire_lease(
+    inout w.{egress_in_flight, nic_names, nics}: Warp,
+    nic: u64,
+    lease: u64,
+    timer: u64,
+    now: u64,
+    inout o.{code, events, message}: Out,
+) {
+    if timer == LEASE_TIMER_ACK {
+        w.egress_in_flight = w.egress_in_flight -% 1;
+    }
+    let name = name_of(in w.nic_names.as_slice(), nic);
+    match w.nics.remove(nic) {
+        Option::Some(taken) => {
+            let mut u = taken;
+            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut done = false;
+            let status = umem_retire(inout u, lease, inout err, inout done);
+            let chunk = lease_chunk(in u, lease);
+            let _ = w.nics.insert(nic, sink u);
+            if status != ERR_NONE {
+                fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+            } else if done {
+                ev_retired(inout o, in name.as_slice(), lease, chunk, timer, now);
+            } else {
+                let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                wopen(inout t, in "stale_timer");
+                ev_str(inout t, in "nic", in name.as_slice());
+                ev_num(inout t, in "lease", lease);
+                ev_str(inout t, in "timer", in lease_timer_text(timer).as_bytes());
+                ev_num(inout t, in "at_ns", now);
+                wclose(inout t);
+                o.events.push(sink t);
+            }
+        },
+        Option::None => (),
+    }
+}
+
+// A parked `wait_rx` timed out, or was already woken.
+fn fire_wait(
+    inout w.{nic_names, waiters}: Warp,
+    nic: u64,
+    request: u64,
+    now: u64,
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+) {
+    let name = name_of(in w.nic_names.as_slice(), nic);
+    let list = copy_words(in w.waiters.as_slice(), nic);
+    let mut found = false;
+    let mut rest: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..list.len() {
+        let r = at(in list.as_slice(), k);
+        if r == request && !found {
+            found = true;
+        } else {
+            rest.push(r);
+        }
+    }
+    if found {
+        let _ = w.waiters.try_set(nic, sink rest);
+        ev_simple(inout o, in "rx_wait_timed_out", in name.as_slice(), in "request", request, now);
+        deliver_rx(inout o, request, 0);
+    } else {
+        ev_simple(inout o, in "rx_wait_stale", in name.as_slice(), in "request", request, now);
+    }
+}
+
+// A Warp timer fired.
+pub fn warp_fire(
+    inout w.{
+        egress_in_flight,
+        event_addr,
+        event_flow,
+        event_port,
+        flow_addr,
+        flow_bursts,
+        flow_cid,
+        flow_interval,
+        flow_malformed,
+        flow_names,
+        flow_nic,
+        flow_packets,
+        flow_payload,
+        flow_pn,
+        flow_port,
+        flow_rng,
+        flow_start,
+        flow_unknown,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ack_delay,
+        nic_ack_every,
+        nic_ack_link,
+        nic_ack_ranges,
+        nic_egress,
+        nic_ingress,
+        nic_names,
+        nic_order,
+        nic_return,
+        nics,
+        peers,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port,
+        waiters
+    }: Warp,
+    timers: Slice[u64],
+    k: u64,
+    now: u64,
+    inout o.{
+        code,
+        delivery_kinds,
+        delivery_requests,
+        delivery_responses,
+        delivery_values,
+        events,
+        message,
+        timers
+    }: Out,
+) {
+    let base = k *% TIMER_WORDS;
+    let kind_of = at(in timers, base +% TIMER_KIND);
+    let a = at(in timers, base +% 1);
+    let b = at(in timers, base +% 2);
+    let c = at(in timers, base +% 3);
+    if kind_of == TIMER_WARP_BURST {
+        fire_burst(inout w, a, b, now, inout o);
+    } else if kind_of == TIMER_WARP_ARRIVE {
+        fire_arrive(inout w, a, now, inout o);
+    } else if kind_of == TIMER_WARP_FAULT {
+        fire_fault(inout w, a, now, inout o);
+    } else if kind_of == TIMER_WARP_LAUNCH {
+        fire_launch(inout w, a, b, now, inout o);
+    } else if kind_of == TIMER_WARP_PEER {
+        fire_peer(inout w, a, b, now, inout o);
+    } else if kind_of == TIMER_WARP_ACK_DELAY {
+        fire_ack_delay(inout w, a, b, now, inout o);
+    } else if kind_of == TIMER_WARP_LEASE {
+        fire_lease(inout w, a, b, c, now, inout o);
+    } else {
+        fire_wait(inout w, a, b, now, inout o);
+    }
+    if o.code == STEP_IMMEDIATE {
+        conserve(inout w, inout o);
+    }
+}
+
+// ---------------------------------------------------------------- operations
+
+fn arg_doc(in args: Slice[ChunkSeq[u8]], k: u64) -> Doc {
+    match args.try_get(k) {
+        Option::Some(text) => parse(in text.as_slice()),
+        Option::None => parse(in "null".as_bytes()),
+    }
+}
+
+fn num_of(in d: Doc, node: u64, in name: Str) -> u64 {
+    number(in d, field(in d, node, in name))
+}
+
+fn frame_at(in d: Doc, node: u64) -> Frame {
+    Frame {
+        chunk: num_of(in d, node, in "chunk_idx"),
+        offset: num_of(in d, node, in "data_offset"),
+        len: num_of(in d, node, in "pkt_len"),
+    }
+}
+
+fn view_at(in d: Doc, node: u64) -> View {
+    View {
+        chunk: num_of(in d, node, in "chunk_idx"),
+        generation: num_of(in d, node, in "generation"),
+        offset: num_of(in d, node, in "offset"),
+        len: num_of(in d, node, in "len"),
+    }
+}
+
+fn put_frame(inout t: ChunkSeq[u8], frame: Frame) {
+    t.push(OPEN_BRACE);
+    ev_num(inout t, in "chunk_idx", frame.chunk);
+    ev_num(inout t, in "data_offset", frame.offset);
+    ev_num(inout t, in "pkt_len", frame.len);
+    t.push(CLOSE_BRACE);
+}
+
+fn put_view(inout t: ChunkSeq[u8], view: View) {
+    t.push(OPEN_BRACE);
+    ev_num(inout t, in "chunk_idx", view.chunk);
+    ev_num(inout t, in "generation", view.generation);
+    ev_num(inout t, in "offset", view.offset);
+    ev_num(inout t, in "len", view.len);
+    t.push(CLOSE_BRACE);
+}
+
+fn ev_task(
+    inout o.{events}: Out,
+    in variant: Str,
+    in nic: Slice[u8],
+    in task: Slice[u8],
+    in key: Str,
+    value: u64,
+    now: u64,
+) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in variant);
+    ev_str(inout t, in "nic", in nic);
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in key, value);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+}
+
+// One source operation of `task` on the NIC `nic`; `request` is the id a
+// parked `wait_rx` waits on.
+fn run_op(
+    inout w: Warp,
+    nic: u64,
+    inout u: Umem,
+    action: u64,
+    in task: Slice[u8],
+    in args: Slice[ChunkSeq[u8]],
+    now: u64,
+    request: u64,
+    inout o.{code, events, message, response, timers, uses_request}: Out,
+) {
+    let name = name_of(in w.nic_names.as_slice(), nic);
+    let tid = umem_task(inout u, in task);
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let d = arg_doc(in args, 0);
+    let first = root(in d);
+    if action == ACT_XDP_HARVEST {
+        let mut found = false;
+        let mut frame = Frame { chunk: 0, offset: 0, len: 0 };
+        let mut datagram: u64 = 0;
+        let status = umem_harvest(
+            inout u,
+            tid,
+            inout err,
+            inout found,
+            inout frame,
+            inout datagram,
+        );
+        if status != ERR_NONE {
+            fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+        } else if !found {
+            put_text(inout o.response, in "\"None\"");
+        } else {
+            let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            wopen(inout t, in "harvested");
+            ev_str(inout t, in "nic", in name.as_slice());
+            ev_str(inout t, in "task", in task);
+            ev_num(inout t, in "chunk", frame.chunk);
+            ev_num(inout t, in "packet", datagram);
+            ev_num(inout t, in "at_ns", now);
+            wclose(inout t);
+            o.events.push(sink t);
+            put_text(inout o.response, in "{\"Some\":");
+            put_frame(inout o.response, frame);
+            o.response.push(CLOSE_BRACE);
+        }
+    } else if action == ACT_XDP_VIEW {
+        let mut view = View { chunk: 0, generation: 0, offset: 0, len: 0 };
+        let status = umem_view(in u, tid, frame_at(in d, first), inout err, inout view);
+        if status != ERR_NONE {
+            fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+        } else {
+            put_view(inout o.response, view);
+        }
+    } else if action == ACT_XDP_SPLIT_SHORT_HEADER {
+        let mut code: u32 = 0;
+        let mut header = Header {
+            first_byte: 0,
+            dcid: 0,
+            pkt_num: 0,
+            payload_len: 0,
+            addr: 0,
+            port: 0,
+        };
+        let status = umem_split_short_header(
+            in u,
+            tid,
+            view_at(in d, first),
+            inout err,
+            inout code,
+            inout header,
+        );
+        if status != ERR_NONE {
+            fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+        } else if code != 0 {
+            put_text(inout o.response, in "{\"Err\":");
+            put_u(inout o.response, widen_u64(code));
+            o.response.push(CLOSE_BRACE);
+        } else {
+            put_text(inout o.response, in "{\"Ok\":{");
+            ev_num(inout o.response, in "first_byte", header.first_byte);
+            ev_num(inout o.response, in "dcid", header.dcid);
+            ev_num(inout o.response, in "pkt_num_trunc", header.pkt_num);
+            ev_num(inout o.response, in "payload_len", header.payload_len);
+            ev_num(inout o.response, in "peer_addr", header.addr);
+            ev_num(inout o.response, in "peer_port", header.port);
+            put_text(inout o.response, in "}}");
+        }
+    } else if action == ACT_XDP_RECYCLE {
+        let frame = frame_at(in d, first);
+        let status = umem_recycle(inout u, tid, frame, inout err);
+        if status != ERR_NONE {
+            fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+        } else {
+            ev_task_chunk(inout o, in "recycled", in name.as_slice(), in task, frame.chunk, now);
+            put_text(inout o.response, in "null");
+        }
+    } else if action == ACT_XDP_TURN_AROUND {
+        let frame = frame_at(in d, first);
+        let length = number(in arg_doc(in args, 1), root(in arg_doc(in args, 1)));
+        if length > U32_MAX {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout text, in "tx_len exceeds u32");
+            fail(inout o, STEP_MODEL, in name.as_slice(), in text.as_slice());
+            return;
+        }
+        let mut staged = Frame { chunk: 0, offset: 0, len: 0 };
+        let status = umem_turn_around(inout u, tid, frame, length, inout err, inout staged);
+        if status != ERR_NONE {
+            fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+        } else {
+            let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            wopen(inout t, in "turned_around");
+            ev_str(inout t, in "nic", in name.as_slice());
+            ev_str(inout t, in "task", in task);
+            ev_num(inout t, in "chunk", frame.chunk);
+            ev_num(inout t, in "tx_len", length);
+            ev_num(inout t, in "at_ns", now);
+            wclose(inout t);
+            o.events.push(sink t);
+            put_frame(inout o.response, staged);
+        }
+    } else if action == ACT_XDP_SUBMIT {
+        run_submit(in w, nic, inout u, tid, in task, in args, now, inout o);
+    } else if action == ACT_XDP_PARK {
+        run_park(in w, nic, inout u, tid, in task, in d, now, inout o);
+    } else if action == ACT_XDP_WAIT_RX {
+        let timeout = number(in d, first);
+        let rx_len = umem_rx_len(in u);
+        if rx_len > 0 || timeout == 0 {
+            put_u(inout o.response, rx_len);
+        } else {
+            let mut until: u64 = 0;
+            if !checked_add(now, timeout, inout until) {
+                let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_text(inout text, in "wait timeout overflows");
+                fail(inout o, STEP_BUDGET, in name.as_slice(), in text.as_slice());
+                return;
+            }
+            let mut list = copy_words(in w.waiters.as_slice(), nic);
+            list.push(request);
+            let _ = w.waiters.try_set(nic, sink list);
+            let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            wopen(inout t, in "rx_waiting");
+            ev_str(inout t, in "nic", in name.as_slice());
+            ev_str(inout t, in "task", in task);
+            ev_num(inout t, in "request", request);
+            ev_num(inout t, in "timeout_at_ns", until);
+            ev_num(inout t, in "at_ns", now);
+            wclose(inout t);
+            o.events.push(sink t);
+            push_timer(inout o.timers, TIMER_WARP_WAIT, nic, request, 0, 0, 0, until);
+            o.code = STEP_PARK;
+            o.uses_request = true;
+        }
+    } else {
+        run_on_ack(inout u, tid, in name.as_slice(), in task, in d, now, inout o);
+    }
+}
+
+fn run_submit(
+    in w: Warp,
+    nic: u64,
+    inout u: Umem,
+    tid: u64,
+    in task: Slice[u8],
+    in args: Slice[ChunkSeq[u8]],
+    now: u64,
+    inout o.{code, events, message, response, timers}: Out,
+) {
+    let name = name_of(in w.nic_names.as_slice(), nic);
+    let d0 = arg_doc(in args, 0);
+    let frame = frame_at(in d0, root(in d0));
+    let d1 = arg_doc(in args, 1);
+    let pkt = number(in d1, root(in d1));
+    let d2 = arg_doc(in args, 2);
+    let edt = number(in d2, root(in d2));
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut tx_len: u64 = 0;
+    let checked = umem_check_submit(in u, tid, frame, pkt, inout err, inout tx_len);
+    if checked != ERR_NONE {
+        fail_umem(inout o, checked, in name.as_slice(), in err.as_slice());
+        return;
+    }
+    let launch = max_of(edt, now);
+    let mut pto_at: u64 = 0;
+    if !checked_add(launch, at(in w.nic_pto.as_slice(), nic), inout pto_at) {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout text, in "PTO time overflows");
+        fail(inout o, STEP_BUDGET, in name.as_slice(), in text.as_slice());
+        return;
+    }
+    let mut lease: u64 = 0;
+    let status = umem_submit(inout u, tid, frame, pkt, edt, pto_at, inout err, inout lease);
+    if status != ERR_NONE {
+        fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+        return;
+    }
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "submitted");
+    ev_str(inout t, in "nic", in name.as_slice());
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "lease", lease);
+    ev_num(inout t, in "chunk", frame.chunk);
+    ev_num(inout t, in "pkt_num_full", pkt);
+    ev_num(inout t, in "edt_ns", edt);
+    ev_num(inout t, in "launch_ns", launch);
+    ev_num(inout t, in "pto_at_ns", pto_at);
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+    push_timer(inout o.timers, TIMER_WARP_LAUNCH, nic, lease, 0, 0, 0, launch);
+    o.response.push(OPEN_BRACE);
+    ev_num(inout o.response, in "pkt_num_full", pkt);
+    ev_num(inout o.response, in "edt_departure_ns", edt);
+    ev_key(inout o.response, in "held_frame");
+    put_frame(inout o.response, frame);
+    o.response.push(CLOSE_BRACE);
+}
+
+fn run_park(
+    in w: Warp,
+    nic: u64,
+    inout u: Umem,
+    tid: u64,
+    in task: Slice[u8],
+    in d: Doc,
+    now: u64,
+    inout o.{code, events, message, response, timers}: Out,
+) {
+    let name = name_of(in w.nic_names.as_slice(), nic);
+    let top = root(in d);
+    let desc = LeaseDesc {
+        pkt: num_of(in d, top, in "pkt_num_full"),
+        edt: num_of(in d, top, in "edt_departure_ns"),
+        frame: frame_at(in d, field(in d, top, in "held_frame")),
+    };
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut lease: u64 = 0;
+    let mut retired: u64 = NO_VALUE;
+    let status = umem_park(inout u, tid, desc, inout err, inout lease, inout retired);
+    if status != ERR_NONE {
+        fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
+        return;
+    }
+    ev_task(inout o, in "parked", in name.as_slice(), in task, in "lease", lease, now);
+    if retired != NO_VALUE {
+        ev_retired(inout o, in name.as_slice(), lease, retired, LEASE_TIMER_SOURCE_ACK, now);
+    } else {
+        if lease_launched(in u, lease) {
+            let mut acks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            lease_acks(in u, lease, inout acks);
+            for k in 0..acks.len() {
+                push_timer(
+                    inout o.timers,
+                    TIMER_WARP_LEASE,
+                    nic,
+                    lease,
+                    LEASE_TIMER_ACK,
+                    0,
+                    0,
+                    max_of(at(in acks.as_slice(), k), now),
+                );
+            }
+        }
+        push_timer(
+            inout o.timers,
+            TIMER_WARP_LEASE,
+            nic,
+            lease,
+            LEASE_TIMER_PTO,
+            0,
+            0,
+            max_of(lease_pto(in u, lease), now),
+        );
+    }
+    put_text(inout o.response, in "null");
+}
+
+fn run_on_ack(
+    inout u: Umem,
+    tid: u64,
+    in name: Slice[u8],
+    in task: Slice[u8],
+    in d: Doc,
+    now: u64,
+    inout o.{code, events, message, response}: Out,
+) {
+    let view = view_at(in d, root(in d));
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut code: u32 = 0;
+    let mut largest: u64 = 0;
+    let mut retired: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let status = umem_on_ack(
+        inout u,
+        tid,
+        view,
+        inout err,
+        inout code,
+        inout largest,
+        inout retired,
+    );
+    if status != ERR_NONE {
+        fail_umem(inout o, status, in name, in err.as_slice());
+        return;
+    }
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wopen(inout t, in "ack_observed");
+    ev_str(inout t, in "nic", in name);
+    ev_str(inout t, in "task", in task);
+    ev_num(inout t, in "chunk", view.chunk);
+    ev_key(inout t, in "result");
+    let count = retired.len() / 2;
+    if code != 0 {
+        put_text(inout t, in "{\"Err\":");
+        put_u(inout t, widen_u64(code));
+        t.push(CLOSE_BRACE);
+    } else {
+        put_text(inout t, in "{\"Ok\":");
+        put_pair(inout t, largest, count);
+        t.push(CLOSE_BRACE);
+    }
+    ev_num(inout t, in "at_ns", now);
+    wclose(inout t);
+    o.events.push(sink t);
+    if code != 0 {
+        put_text(inout o.response, in "{\"Err\":");
+        put_u(inout o.response, widen_u64(code));
+        o.response.push(CLOSE_BRACE);
+        return;
+    }
+    for k in 0..count {
+        ev_retired(
+            inout o,
+            in name,
+            at(in retired.as_slice(), k *% 2),
+            at(in retired.as_slice(), (k *% 2) +% 1),
+            LEASE_TIMER_SOURCE_ACK,
+            now,
+        );
+    }
+    put_text(inout o.response, in "{\"Ok\":{");
+    ev_num(inout o.response, in "largest_acked", largest);
+    ev_num(inout o.response, in "retired", count);
+    put_text(inout o.response, in "}}");
+}
+
+// One source operation on the NIC `nic`.
+pub fn warp_op(
+    inout w: Warp,
+    nic: u64,
+    action: u64,
+    in task: Slice[u8],
+    in args: Slice[ChunkSeq[u8]],
+    now: u64,
+    request: u64,
+    inout o.{code, events, message, response, timers, uses_request}: Out,
+) {
+    match w.nics.remove(nic) {
+        Option::Some(taken) => {
+            let mut u = taken;
+            run_op(inout w, nic, inout u, action, in task, in args, now, request, inout o);
+            let _ = w.nics.insert(nic, sink u);
+        },
+        Option::None => (),
+    }
+    if o.code == STEP_IMMEDIATE || o.code == STEP_PARK {
+        conserve(inout w, inout o);
+    }
+}
+
+// ------------------------------------------------------------ the session end
+
+// The `Debug` text of the frames `task` still holds, `[("nic", chunk), ..]`
+// in name order; empty when it holds none.
+pub fn warp_held(
+    inout w.{nic_names, nic_order, nics}: Warp,
+    in task: Slice[u8],
+    inout text: ChunkSeq[u8],
+) -> bool {
+    let mut any = false;
+    for n in 0..w.nic_order.len() {
+        let k = at(in w.nic_order.as_slice(), n);
+        match w.nics.remove(k) {
+            Option::Some(taken) => {
+                let mut u = taken;
+                let tid = umem_task(inout u, in task);
+                let mut chunks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                umem_held_by(in u, tid, inout chunks);
+                let _ = w.nics.insert(k, sink u);
+                let name = name_of(in w.nic_names.as_slice(), k);
+                for c in 0..chunks.len() {
+                    if any {
+                        put_text(inout text, in ", ");
+                    }
+                    any = true;
+                    text.push(OPEN_PAREN);
+                    put_debug_str(inout text, in name.as_slice(), 0, name.len());
+                    put_text(inout text, in ", ");
+                    put_u(inout text, at(in chunks.as_slice(), c));
+                    text.push(CLOSE_PAREN);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    any
+}
+
+// `task` finished holding frames: drop their owners (the audit then reports
+// the leak). `audit` gets the `Debug` text of the conservation error.
+pub fn warp_leak_task(
+    inout w.{nic_names, nic_order, nics}: Warp,
+    in task: Slice[u8],
+    inout audit: ChunkSeq[u8],
+) {
+    for n in 0..w.nic_order.len() {
+        let k = at(in w.nic_order.as_slice(), n);
+        match w.nics.remove(k) {
+            Option::Some(taken) => {
+                let mut u = taken;
+                let tid = umem_task(inout u, in task);
+                umem_leak_task(inout u, tid);
+                let _ = w.nics.insert(k, sink u);
+            },
+            Option::None => (),
+        }
+    }
+    let mut o = out_new();
+    conserve(inout w, inout o);
+    if o.code != STEP_IMMEDIATE {
+        put_text(inout audit, in "Conservation(");
+        put_debug_str(inout audit, in o.message.as_slice(), 0, o.message.len());
+        audit.push(CLOSE_PAREN);
+    }
+}
+
+// The `umem NIC: ..` lines of the report, in name order.
+pub fn warp_report(inout w.{nic_names, nic_order, nics}: Warp, inout text: ChunkSeq[u8]) {
+    for n in 0..w.nic_order.len() {
+        let k = at(in w.nic_order.as_slice(), n);
+        match w.nics.remove(k) {
+            Option::Some(taken) => {
+                let mut u = taken;
+                let a = umem_accounting(inout u);
+                let _ = w.nics.insert(k, sink u);
+                put_text(inout text, in "umem ");
+                text.extend(in name_of(in w.nic_names.as_slice(), k).as_slice());
+                put_text(inout text, in ": ");
+                put_u(inout text, a.total);
+                put_text(inout text, in " frames conserved (fill ");
+                put_u(inout text, a.fill);
+                put_text(inout text, in ", rx ");
+                put_u(inout text, a.rx);
+                put_text(inout text, in ", harvested ");
+                put_u(inout text, a.harvested);
+                put_text(inout text, in ", staged ");
+                put_u(inout text, a.staged);
+                put_text(inout text, in ", leased ");
+                put_u(inout text, a.leased);
+                put_text(inout text, in ", parked ");
+                put_u(inout text, a.parked);
+                text.push(CLOSE_PAREN);
+                text.push(LINE_FEED);
+            },
+            Option::None => (),
+        }
+    }
+}

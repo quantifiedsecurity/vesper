@@ -2,8 +2,8 @@
 
 The JSON-RPC transport and the request and notification gates of the
 `vesper lsp` language server. The session loop that uses these pieces is
-[`@vesper/lsp-server`](../vesper-lsp-server/README.md). `vesper-cli-tests`
-(`tests/lsp_cli.rs`) checks the server's framed output.
+[`@vesper/lsp-server`](../vesper-lsp-server/README.md). The package `tests/cli/lsp`
+replays recorded framed sessions of the server.
 
 - `src/envelope.ves`: `parse_envelope` over `@vesper/serde`'s token tape,
   with serde_json's number rules.

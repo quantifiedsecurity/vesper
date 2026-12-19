@@ -9,10 +9,10 @@ impl Abi for crate::port::ArriveOutcome {
     const WORDS: usize = 2;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::port::ArriveOutcome::Unknown => {
+            crate::port::ArriveOutcome::UnknownMessage => {
                 out[0] = 0;
             }
-            crate::port::ArriveOutcome::Delivered(f0) => {
+            crate::port::ArriveOutcome::Handed(f0) => {
                 out[0] = 1;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -27,8 +27,8 @@ impl Abi for crate::port::ArriveOutcome {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::port::ArriveOutcome::Unknown,
-            1 => crate::port::ArriveOutcome::Delivered(Abi::get(&words[1..])),
+            0 => crate::port::ArriveOutcome::UnknownMessage,
+            1 => crate::port::ArriveOutcome::Handed(Abi::get(&words[1..])),
             2 => crate::port::ArriveOutcome::Queued,
             3 => crate::port::ArriveOutcome::Dropped(Abi::get(&words[1..])),
             tag => panic!("invalid ArriveOutcome tag {tag} from Vesper"),
@@ -62,7 +62,7 @@ impl Abi for crate::port::SendOutcome {
     const WORDS: usize = 4;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::port::SendOutcome::TooLarge(f0) => {
+            crate::port::SendOutcome::PayloadTooLarge(f0) => {
                 out[0] = 0;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -72,7 +72,7 @@ impl Abi for crate::port::SendOutcome {
             crate::port::SendOutcome::InboxFull => {
                 out[0] = 2;
             }
-            crate::port::SendOutcome::InFlight(f0, f1) => {
+            crate::port::SendOutcome::QueuedInFlight(f0, f1) => {
                 out[0] = 3;
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
@@ -87,10 +87,10 @@ impl Abi for crate::port::SendOutcome {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::port::SendOutcome::TooLarge(Abi::get(&words[1..])),
+            0 => crate::port::SendOutcome::PayloadTooLarge(Abi::get(&words[1..])),
             1 => crate::port::SendOutcome::InFlightFull,
             2 => crate::port::SendOutcome::InboxFull,
-            3 => crate::port::SendOutcome::InFlight(Abi::get(&words[1..]), Abi::get(&words[2..])),
+            3 => crate::port::SendOutcome::QueuedInFlight(Abi::get(&words[1..]), Abi::get(&words[2..])),
             4 => crate::port::SendOutcome::Dropped(Abi::get(&words[1..]), Abi::get(&words[2..]), Abi::get(&words[3..])),
             tag => panic!("invalid SendOutcome tag {tag} from Vesper"),
         }
@@ -109,7 +109,7 @@ impl Abi for crate::port::TransmitOutcome {
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
             }
-            crate::port::TransmitOutcome::Delivered(f0, f1, f2, f3) => {
+            crate::port::TransmitOutcome::Arrived(f0, f1, f2, f3) => {
                 out[0] = 2;
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
@@ -122,7 +122,7 @@ impl Abi for crate::port::TransmitOutcome {
         match words[0] {
             0 => crate::port::TransmitOutcome::TimeOverflow,
             1 => crate::port::TransmitOutcome::Lost(Abi::get(&words[1..]), Abi::get(&words[2..])),
-            2 => crate::port::TransmitOutcome::Delivered(Abi::get(&words[1..]), Abi::get(&words[2..]), Abi::get(&words[3..]), Abi::get(&words[4..])),
+            2 => crate::port::TransmitOutcome::Arrived(Abi::get(&words[1..]), Abi::get(&words[2..]), Abi::get(&words[3..]), Abi::get(&words[4..])),
             tag => panic!("invalid TransmitOutcome tag {tag} from Vesper"),
         }
     }
@@ -818,11 +818,13 @@ unsafe extern "C" {
     fn vesper_sim_link_state_duplicates(l: *mut u64) -> i64;
     fn vesper_sim_link_state_in_bad_state(l: *mut u64) -> i64;
     fn vesper_sim_link_state_new(result: *mut u64, params: *mut u64, seed: i64, name: *mut u64) -> i64;
+    fn vesper_sim_link_state_new_bytes(result: *mut u64, params: *mut u64, seed: i64, name: *mut u64) -> i64;
     fn vesper_sim_link_state_queued_at(l: *mut u64, at_ns: i64) -> i64;
     fn vesper_sim_link_state_same(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_sim_link_state_service_ns(l: *mut u64, bytes: i64) -> i64;
     fn vesper_sim_link_state_transmit(result: *mut u64, l: *mut u64, now_ns: i64, at_ns: i64, bytes: i64) -> i64;
     fn vesper_sim_name_seed(seed: i64, name: *mut u64) -> i64;
+    fn vesper_sim_name_seed_bytes(seed: i64, bytes: *mut u64) -> i64;
     fn vesper_sim_net_state_arrive(result: *mut u64, n: *mut u64, id: i64, destination_up: i64) -> i64;
     fn vesper_sim_net_state_cancel_wait(n: *mut u64, endpoint: i64, request: i64) -> i64;
     fn vesper_sim_net_state_clone(result: *mut u64, n: *mut u64) -> i64;
@@ -903,6 +905,7 @@ unsafe extern "C" {
     fn vesper_sim_wal_recovery_valid_bytes(r: *mut u64) -> i64;
     fn vesper_sim_wal_scan(result: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_sim_wal_state_append(result: *mut u64, w: *mut u64, payload: *mut u64) -> i64;
+    fn vesper_sim_wal_state_append_bytes(result: *mut u64, w: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_sim_wal_state_begin_flush(result: *mut u64, w: *mut u64, request: i64) -> i64;
     fn vesper_sim_wal_state_check_append(result: *mut u64, w: *mut u64, len: i64) -> i64;
     fn vesper_sim_wal_state_check_flush(result: *mut u64, w: *mut u64) -> i64;
@@ -1004,6 +1007,18 @@ pub fn link_state_new(params: crate::port::LinkParams, seed: u64, name: &str) ->
     unsafe { LinkState::from_words(&result[0..]) }
 }
 
+/// Calls `link_state_new_bytes` of the Vesper library `sim` (`vesper_sim_link_state_new_bytes`).
+pub fn link_state_new_bytes(params: crate::port::LinkParams, seed: u64, name: &[u8]) -> LinkState {
+    let mut result = [0u64; 17];
+    let mut arg_params = [0u64; <crate::port::LinkParams as Abi>::WORDS];
+    Abi::put(&params, &mut arg_params);
+    // SAFETY: `vesper_sim_link_state_new_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_sim_link_state_new_bytes(result.as_mut_ptr(), arg_params.as_mut_ptr(), seed as i64, view_name) });
+    unsafe { LinkState::from_words(&result[0..]) }
+}
+
 /// Calls `link_state_queued_at` of the Vesper library `sim` (`vesper_sim_link_state_queued_at`).
 pub fn link_state_queued_at(l: &LinkState, at_ns: u64) -> u32 {
     let mut arg_l = l.words;
@@ -1051,6 +1066,15 @@ pub fn name_seed(seed: u64, name: &str) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(name, |view_name| unsafe { vesper_sim_name_seed(seed as i64, view_name) });
+    raw as u64
+}
+
+/// Calls `name_seed_bytes` of the Vesper library `sim` (`vesper_sim_name_seed_bytes`).
+pub fn name_seed_bytes(seed: u64, bytes: &[u8]) -> u64 {
+    // SAFETY: `vesper_sim_name_seed_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_sim_name_seed_bytes(seed as i64, view_bytes) });
     raw as u64
 }
 
@@ -1828,6 +1852,16 @@ pub fn wal_state_append(w: &mut WalState, payload: &str) -> crate::port::WalResu
     <crate::port::WalResult as Abi>::get(&result[0..])
 }
 
+/// Calls `wal_state_append_bytes` of the Vesper library `sim` (`vesper_sim_wal_state_append_bytes`).
+pub fn wal_state_append_bytes(w: &mut WalState, bytes: &[u8]) -> crate::port::WalResult {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_sim_wal_state_append_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_sim_wal_state_append_bytes(result.as_mut_ptr(), w.words.as_mut_ptr(), view_bytes) });
+    <crate::port::WalResult as Abi>::get(&result[0..])
+}
+
 /// Calls `wal_state_begin_flush` of the Vesper library `sim` (`vesper_sim_wal_state_begin_flush`).
 pub fn wal_state_begin_flush(w: &mut WalState, request: u64) -> crate::port::WalResult {
     let mut result = [0u64; 3];
@@ -2124,6 +2158,11 @@ impl LinkState {
         link_state_new(params, seed, name)
     }
 
+    /// `link_state_new_bytes` (`vesper_sim_link_state_new_bytes`).
+    pub fn new_bytes(params: crate::port::LinkParams, seed: u64, name: &[u8]) -> LinkState {
+        link_state_new_bytes(params, seed, name)
+    }
+
     /// `link_state_queued_at` (`vesper_sim_link_state_queued_at`).
     pub fn queued_at(&self, at_ns: u64) -> u32 {
         link_state_queued_at(self, at_ns)
@@ -2268,6 +2307,11 @@ impl WalState {
     /// `wal_state_append` (`vesper_sim_wal_state_append`).
     pub fn append(&mut self, payload: &str) -> crate::port::WalResult {
         wal_state_append(self, payload)
+    }
+
+    /// `wal_state_append_bytes` (`vesper_sim_wal_state_append_bytes`).
+    pub fn append_bytes(&mut self, bytes: &[u8]) -> crate::port::WalResult {
+        wal_state_append_bytes(self, bytes)
     }
 
     /// `wal_state_begin_flush` (`vesper_sim_wal_state_begin_flush`).
