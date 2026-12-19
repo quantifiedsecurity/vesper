@@ -1,5 +1,3 @@
-#![cfg(feature = "ssa-verifier")]
-
 //! Acceptance and per-rule rejection tests for the §23.5 constant-time
 //! verifier, over real Cranelift functions built with cranelift-frontend.
 
@@ -11,7 +9,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use vesper_vault::{CtPolicy, DECLASSIFY_MARKER, VerifierFinding, verify_constant_time};
+use oracle_vault_verifier::{CtPolicy, DECLASSIFY_MARKER, VerifierFinding, verify_constant_time};
 
 fn sig(params: usize, rets: usize) -> Signature {
     let mut s = Signature::new(CallConv::SystemV);

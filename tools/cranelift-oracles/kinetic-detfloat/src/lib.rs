@@ -42,6 +42,40 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::settings;
 
+/// Symbols under which Vesper code calls the correctly rounded
+/// transcendentals of `@vesper/kinetic` (`crmath`).
+pub const CRMATH_SYMBOLS: &[&str] = &[
+    "vesper_crmath_sin",
+    "vesper_crmath_cos",
+    "vesper_crmath_atan2",
+    "vesper_crmath_exp",
+    "vesper_crmath_log",
+    "vesper_crmath_sinf",
+    "vesper_crmath_cosf",
+    "vesper_crmath_atan2f",
+    "vesper_crmath_expf",
+    "vesper_crmath_logf",
+];
+
+/// Symbols under which Vesper code calls the fast deterministic
+/// transcendentals of `@vesper/kinetic` (`fastmath`).
+pub const FASTMATH_SYMBOLS: &[&str] = &[
+    "vesper_fastmath_sin",
+    "vesper_fastmath_cos",
+    "vesper_fastmath_atan2",
+    "vesper_fastmath_exp",
+    "vesper_fastmath_log",
+    "vesper_fastmath_sinf",
+    "vesper_fastmath_cosf",
+    "vesper_fastmath_atan2f",
+    "vesper_fastmath_expf",
+    "vesper_fastmath_logf",
+];
+
+/// The canonical quiet NaN of binary32 and binary64.
+const CANONICAL_NAN_F32: u32 = 0x7fc0_0000;
+const CANONICAL_NAN_F64: u64 = 0x7ff8_0000_0000_0000;
+
 /// Shared verifier finding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierFinding {
@@ -97,11 +131,11 @@ impl DetFloatPolicy {
         self
     }
 
-    /// Allow calls to this crate's correctly rounded transcendentals by
-    /// their symbols ([`crate::crmath::SYMBOLS`]). Correct rounding fixes
+    /// Allow calls to Vesper's correctly rounded transcendentals
+    /// (`@vesper/kinetic` `crmath`) by their symbols ([`CRMATH_SYMBOLS`]). Correct rounding fixes
     /// every result, so these calls are deterministic on every target.
     pub fn with_correctly_rounded_math(mut self) -> Self {
-        for symbol in crate::crmath::SYMBOLS {
+        for symbol in CRMATH_SYMBOLS {
             if !self.allowed_float_calls.iter().any(|s| s == symbol) {
                 self.allowed_float_calls.push((*symbol).to_string());
             }
@@ -109,12 +143,12 @@ impl DetFloatPolicy {
         self
     }
 
-    /// Allow calls to this crate's fast deterministic transcendentals
-    /// ([`crate::fastmath::SYMBOLS`]). They are not correctly rounded, but
+    /// Allow calls to Vesper's fast deterministic transcendentals
+    /// (`@vesper/kinetic` `fastmath`, [`FASTMATH_SYMBOLS`]). They are not correctly rounded, but
     /// they are fixed sequences of IEEE-754 basic operations, so their bits
     /// are the same on every target.
     pub fn with_fast_deterministic_math(mut self) -> Self {
-        for symbol in crate::fastmath::SYMBOLS {
+        for symbol in FASTMATH_SYMBOLS {
             if !self.allowed_float_calls.iter().any(|s| s == symbol) {
                 self.allowed_float_calls.push((*symbol).to_string());
             }
@@ -550,22 +584,20 @@ fn nan_generating_libcall(func: &Function, data: &InstructionData) -> bool {
 }
 
 fn canonical_nan_bits(ty: Type, bits: &[u8]) -> bool {
-    #[cfg(vesper_port)]
-    {
-        crate::port::detfloat_canonical_nan_bits(ty.lane_type().bits(), bits)
-    }
-    #[cfg(not(vesper_port))]
     match ty.lane_type().bits() {
         32 => {
             let (lanes, rest) = bits.as_chunks::<4>();
-            rest.is_empty() && lanes.iter().all(|c| u32::from_le_bytes(*c) == 0x7fc0_0000)
+            rest.is_empty()
+                && lanes
+                    .iter()
+                    .all(|c| u32::from_le_bytes(*c) == CANONICAL_NAN_F32)
         }
         64 => {
             let (lanes, rest) = bits.as_chunks::<8>();
             rest.is_empty()
                 && lanes
                     .iter()
-                    .all(|c| u64::from_le_bytes(*c) == 0x7ff8_0000_0000_0000)
+                    .all(|c| u64::from_le_bytes(*c) == CANONICAL_NAN_F64)
         }
         _ => false,
     }

@@ -35,22 +35,6 @@
 #[cfg(vesper_port)]
 use std::cell::RefCell;
 
-/// Symbols under which Vesper code calls these functions. The DetFloat
-/// auditor accepts calls to them (see
-/// `crate::detfloat::DetFloatPolicy::with_correctly_rounded_math`).
-pub const SYMBOLS: &[&str] = &[
-    "vesper_crmath_sin",
-    "vesper_crmath_cos",
-    "vesper_crmath_atan2",
-    "vesper_crmath_exp",
-    "vesper_crmath_log",
-    "vesper_crmath_sinf",
-    "vesper_crmath_cosf",
-    "vesper_crmath_atan2f",
-    "vesper_crmath_expf",
-    "vesper_crmath_logf",
-];
-
 /// How often this thread's calls hit the evaluator's precision cap
 /// (expected: never). The port does not count, so its build reports 0.
 pub fn precision_cap_hits() -> u64 {

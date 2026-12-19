@@ -238,15 +238,6 @@ fn annex_f_special_values_match_the_correctly_rounded_path() {
     assert_eq!(fastmath::sin(-0.0).to_bits(), (-0.0f64).to_bits());
 }
 
-#[test]
-#[cfg(feature = "detfloat-audit")]
-fn detfloat_policy_allows_the_fast_symbols() {
-    let policy = vesper_kinetic::DetFloatPolicy::default().with_fast_deterministic_math();
-    for s in fastmath::SYMBOLS {
-        assert!(policy.allowed_float_calls.iter().any(|a| a == s), "{s}");
-    }
-}
-
 /// SHA-256 of the outputs over a fixed sweep; CI checks it on Linux
 /// x86_64, macOS AArch64 and Windows x86_64.
 const SWEEP_SHA256: &str = "28519723ef9864287c7eb635c1db175a6aed195a7fe3bb75850bb1e065e0fac3";

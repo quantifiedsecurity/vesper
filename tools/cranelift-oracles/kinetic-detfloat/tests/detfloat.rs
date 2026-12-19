@@ -1,5 +1,3 @@
-#![cfg(feature = "detfloat-audit")]
-
 //! DetFloat auditor tests on real Cranelift 0.125 IR built with
 //! `cranelift-frontend`.
 
@@ -12,7 +10,9 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use vesper_kinetic::{DetFloatPolicy, ReductionOrder, audit};
+use oracle_kinetic_detfloat::{
+    AuditError, CRMATH_SYMBOLS, DetFloatPolicy, FASTMATH_SYMBOLS, ReductionOrder, audit,
+};
 
 fn sig(params: &[types::Type], returns: &[types::Type]) -> Signature {
     let mut s = Signature::new(CallConv::SystemV);
@@ -158,10 +158,7 @@ fn correctly_rounded_math_symbols_are_allowlisted() {
     });
     let policy = DetFloatPolicy::default().with_correctly_rounded_math();
     assert_eq!(rules(&f, &policy), vec!["detfloat.libm"]);
-    assert_eq!(
-        policy.allowed_float_calls.len(),
-        vesper_kinetic::crmath::SYMBOLS.len()
-    );
+    assert_eq!(policy.allowed_float_calls.len(), CRMATH_SYMBOLS.len());
 }
 
 #[test]
@@ -503,7 +500,7 @@ fn invalid_ir_is_a_typed_error() {
     func.layout.append_block(block);
     assert!(matches!(
         audit(&func, &DetFloatPolicy::default()),
-        Err(vesper_kinetic::AuditError::InvalidIr(_))
+        Err(AuditError::InvalidIr(_))
     ));
 }
 
@@ -528,4 +525,12 @@ fn permitted_fma_libcall_results_are_still_nan_tracked() {
         rules(&f, &DetFloatPolicy::default()),
         vec!["detfloat.fma", "detfloat.nan-escape"]
     );
+}
+
+#[test]
+fn the_fast_policy_allows_the_fast_symbols() {
+    let policy = DetFloatPolicy::default().with_fast_deterministic_math();
+    for s in FASTMATH_SYMBOLS {
+        assert!(policy.allowed_float_calls.iter().any(|a| a == s), "{s}");
+    }
 }

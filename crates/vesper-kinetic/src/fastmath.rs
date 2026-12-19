@@ -35,22 +35,6 @@ pub const F64_MAX_ULP: u64 = 1;
 /// the correctly rounded result.
 pub const F32_MAX_ULP: u64 = 1;
 
-/// Symbols under which Vesper code calls these functions (the DetFloat
-/// auditor accepts them, see
-/// `crate::detfloat::DetFloatPolicy::with_fast_deterministic_math`).
-pub const SYMBOLS: &[&str] = &[
-    "vesper_fastmath_sin",
-    "vesper_fastmath_cos",
-    "vesper_fastmath_atan2",
-    "vesper_fastmath_exp",
-    "vesper_fastmath_log",
-    "vesper_fastmath_sinf",
-    "vesper_fastmath_cosf",
-    "vesper_fastmath_atan2f",
-    "vesper_fastmath_expf",
-    "vesper_fastmath_logf",
-];
-
 /// `e^x` (binary64), within [`F64_MAX_ULP`] of the correctly rounded value.
 pub fn exp(x: f64) -> f64 {
     #[cfg(vesper_port)]
