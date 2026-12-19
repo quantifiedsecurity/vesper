@@ -937,6 +937,11 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
+            vsys = [
+                "session-linux.vsys",
+                "session-macos.vsys",
+                "session-windows.vsys",
+            ],
         ),
     ],
     "crates/vesper-pulse/vesper": [

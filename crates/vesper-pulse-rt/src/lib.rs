@@ -24,6 +24,9 @@ use vesper_fiber_abi::{
 
 mod output;
 mod port;
+mod session_api;
+#[cfg(test)]
+mod session_differential;
 
 // The compiler's fiber-abi crate instantiates this adapter against the seed.
 // Compile the identical ownership protocol against the port-backed scheduler
@@ -88,6 +91,41 @@ pub unsafe extern "C" fn vesper_pulse_run_typed_v2(
     }
 }
 
+/// One session with its input already open: check the descriptor, make the
+/// fiber and let the Vesper runner drive it.
+///
+/// # Safety
+/// The caller's contract on `entry` and the sizes (see `vesper_pulse_run_v2`).
+unsafe fn run_with(
+    entry: EntryFn,
+    frame_bytes: u32,
+    effects: u32,
+    descriptor: Option<&[u8]>,
+    file: Option<File>,
+    out: &mut impl io::Write,
+) -> Result<i32, String> {
+    let outputs = descriptor
+        .map(output::Outputs::parse)
+        .transpose()
+        .map_err(|e| format!("invalid session output descriptor: {e}"))?;
+    // A session is one fiber, so no driver multiplexes its reads; opening one
+    // still reports a bad `VESPER_PULSE_DRIVER` as it always did.
+    vesper_pulse::select::open_from_env::<()>(DRIVER_ENTRIES).map_err(|e| e.to_string())?;
+    let handlers: Vec<_> = (1..=effects).map(Installation::parking).collect();
+    let evidence = EvidenceVector::install(&mut EvidenceRegistry::new(), &handlers)
+        .map_err(|e| e.to_string())?;
+    let config = FiberConfig {
+        data_bytes: frame_bytes as usize,
+        ..Default::default()
+    };
+    // SAFETY: the linker owns the entry for the entire process. The generated
+    // main takes both sizes from the same plan as the entry.
+    let fiber = unsafe { Fiber::new(entry, 0, Rc::new(evidence), Rc::new(()), config) }
+        .map_err(|e| e.to_string())?;
+    let mut session = session_api::Session::new(fiber, file);
+    output::run(&mut session, outputs.as_ref(), out)
+}
+
 unsafe fn run_session(
     entry: EntryFn,
     frame_bytes: u32,
@@ -96,39 +134,17 @@ unsafe fn run_session(
     descriptor: Option<&[u8]>,
 ) -> i32 {
     let run = || -> Result<i32, String> {
-        let outputs = descriptor
-            .map(output::Outputs::parse)
-            .transpose()
-            .map_err(|e| format!("invalid session output descriptor: {e}"))?;
-        let (driver, _) =
-            vesper_pulse::select::open_from_env(DRIVER_ENTRIES).map_err(|e| e.to_string())?;
-        let handlers: Vec<_> = (1..=effects).map(Installation::parking).collect();
-        let evidence = EvidenceVector::install(&mut EvidenceRegistry::new(), &handlers)
-            .map_err(|e| e.to_string())?;
-        let config = FiberConfig {
-            data_bytes: frame_bytes as usize,
-            ..Default::default()
-        };
-        // SAFETY: the linker owns the entry for the entire process. The
-        // generated main takes both sizes from the same plan as the entry.
-        let fiber = unsafe { Fiber::new(entry, 0, Rc::new(evidence), Rc::new(()), config) }
-            .map_err(|e| e.to_string())?;
-        let mut runtime = pulse::NativeRuntime::new(driver);
         let file = if reads != 0 { input().ok() } else { None };
-        if outputs.as_ref().is_some_and(output::Outputs::has_failures) {
-            runtime.spawn_fallible(fiber, file);
-        } else {
-            runtime.spawn(fiber, file);
-        }
-        let drained = runtime
-            .drain(usize::MAX, true)
-            .map_err(|e| e.reason.to_string())?;
-        if let Some(error) = drained.failures.into_iter().next() {
-            return Err(error);
-        }
-        match drained.completed.as_slice() {
-            [done] => output::finish(done, outputs.as_ref(), &mut io::stdout().lock()),
-            _ => Err("session did not return normally".into()),
+        // SAFETY: the caller's contract on the entry and the plan.
+        unsafe {
+            run_with(
+                entry,
+                frame_bytes,
+                effects,
+                descriptor,
+                file,
+                &mut io::stdout().lock(),
+            )
         }
     };
     match std::panic::catch_unwind(run) {

@@ -65,14 +65,14 @@ const NAMES: [&str; 14] = [
     "",
 ];
 
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(SEED_SPREAD))
     }
 
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(SEED_SPREAD);
         let mut z = self.0;
         z = (z ^ (z >> MIX_SHIFT_A)).wrapping_mul(MIX_A);
@@ -80,15 +80,15 @@ impl Rng {
         z ^ (z >> MIX_SHIFT_C)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len() as u64) as usize]
     }
 
-    fn chance(&mut self, one_in: u64) -> bool {
+    pub(crate) fn chance(&mut self, one_in: u64) -> bool {
         self.below(one_in) == 0
     }
 }
@@ -134,7 +134,7 @@ fn shape(rng: &mut Rng, depth: u64) -> OutputShape {
     }
 }
 
-fn outputs(rng: &mut Rng) -> SessionOutputs {
+pub(crate) fn outputs(rng: &mut Rng) -> SessionOutputs {
     SessionOutputs {
         result: if rng.chance(4) {
             None
@@ -462,9 +462,14 @@ fn port_matches_the_rust_renderer() {
             }
         }
     }
+    // `aspect ci flip-gate` reads exactly this four-word line.
     println!(
-        "flip-gate differential differences={} cases={} accepted={} refused={} printed={} failed={}",
-        tally.differences, tally.cases, tally.accepted, tally.refused, tally.printed, tally.failed
+        "flip-gate differential differences={} cases={}",
+        tally.differences, tally.cases
+    );
+    println!(
+        "descriptor outcomes accepted={} refused={} printed={} failed={}",
+        tally.accepted, tally.refused, tally.printed, tally.failed
     );
     assert_eq!(tally.differences, 0, "the Vesper renderer differs");
     // The run must reach every outcome, or it checks less than it says.

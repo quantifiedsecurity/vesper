@@ -1405,3 +1405,186 @@ pub fn session_finish(
             Finished { exit_code: 0, line: ChunkSeq::new[u8](), error: reason_message(e.reason) },
     }
 }
+
+// -------------------------------------------------------------------
+// Session runner
+// -------------------------------------------------------------------
+//
+// One session is one fiber, so the scheduler the Rust runtime used reduces to
+// a loop: a yield resumes at once, a read blocks on the input, an operation
+// nobody handles is an error. The fiber itself (a stack switch) stays Rust
+// behind `pulse_rt_session_*` (crates/vesper-pulse-rt/src/session_api.rs).
+
+/// What `pulse_rt_session_start` and `_resume` report.
+const KIND_PARKED: u64 = 1;
+const KIND_EXITED: u64 = 2;
+const KIND_FAULT: u64 = 3;
+
+/// How `pulse_rt_session_resume` answers a park.
+const RESUME_VALUE: u64 = 0;
+const RESUME_ERROR: u64 = 1;
+
+/// `pulse_rt_session_word` indices.
+const SESSION_OP: u64 = 0;
+const SESSION_ARG0: u64 = 1;
+const SESSION_ARG1: u64 = 2;
+const SESSION_DATA_LEN: u64 = 3;
+const SESSION_STATUS: u64 = 4;
+const SESSION_RESULT: u64 = 5;
+const SESSION_FIBER_ID: u64 = 6;
+const SESSION_EXIT_LEN: u64 = 7;
+const SESSION_ERROR_LEN: u64 = 8;
+const SESSION_STREAM: u64 = 9;
+const SESSION_HAS_FILE: u64 = 10;
+
+/// Park operations the runner answers (`abi::OP_YIELD`, `abi::OP_READ`).
+const OP_YIELD: u64 = 2;
+const OP_READ: u64 = 3;
+/// The largest read a session may ask for.
+const MAX_READ: u64 = 4096;
+
+const EIO: u64 = 5;
+const EBADF: u64 = 9;
+const EFAULT: u64 = 14;
+const EINVAL: u64 = 22;
+const ENOSYS: u64 = 38;
+
+const STATUS_CANCELLED: u64 = 2;
+
+const ERR_FIBER_PREFIX: Str = "native fiber ";
+const ERR_FIBER_FAILED: Str = " failed with code ";
+const ERR_FIBER_ABI: Str = " violated the ABI (status ";
+const ERR_FIBER_ABI_END: Str = ")";
+
+fn session_word(handle: u64, which: u64) -> u64 eff [Ffi[PulseRtSession]] {
+    PulseRtSession::pulse_rt_session_word(handle, which)
+}
+
+fn session_resume(handle: u64, kind: u64, word: u64) -> u64 eff [Ffi[PulseRtSession]] {
+    PulseRtSession::pulse_rt_session_resume(handle, kind, word)
+}
+
+// `n` zero bytes, for the runtime to copy text or a data frame into.
+fn zeroed(n: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut i = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        bytes.push(0);
+        i = i +% 1;
+    }
+    bytes
+}
+
+fn fault_text(handle: u64) -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
+    let mut text = zeroed(session_word(handle, SESSION_ERROR_LEN));
+    let _ = PulseRtSession::pulse_rt_session_error(handle, inout text.as_slice_mut());
+    text
+}
+
+fn exit_data(handle: u64) -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
+    let mut data = zeroed(session_word(handle, SESSION_EXIT_LEN));
+    let _ = PulseRtSession::pulse_rt_session_exit_data(handle, inout data.as_slice_mut());
+    data
+}
+
+// Answer a read the fiber parked on, at `offset` of a file. Returns the
+// next park (or exit) and the file offset after the read.
+fn answer_read(handle: u64, len: u64, dest: u64, data_len: u64, offset: u64) -> (u64, u64)
+    eff [Ffi[PulseRtSession]] {
+    if session_word(handle, SESSION_HAS_FILE) == 0 {
+        return (session_resume(handle, RESUME_ERROR, EBADF), offset);
+    }
+    // Reject the destination before any I/O.
+    let end = dest +% len;
+    if end < dest || end > data_len {
+        return (session_resume(handle, RESUME_ERROR, EFAULT), offset);
+    }
+    let stream = session_word(handle, SESSION_STREAM) != 0;
+    let positional = if stream { 0 } else { 1 };
+    let n = PulseRtSession::pulse_rt_session_read(handle, offset, positional, len);
+    if n < 0 {
+        return (session_resume(handle, RESUME_ERROR, wrapping_u64(0 -% n)), offset);
+    }
+    let count = wrapping_u64(n);
+    let next = offset +% count;
+    if next < offset {
+        return (session_resume(handle, RESUME_ERROR, EIO), offset);
+    }
+    let failed = PulseRtSession::pulse_rt_session_deliver(handle, dest, count);
+    if failed != 0 {
+        return (session_resume(handle, RESUME_ERROR, failed), offset);
+    }
+    let kept = if stream { offset } else { next };
+    (session_resume(handle, RESUME_VALUE, count), kept)
+}
+
+fn run_value(handle: u64, in descriptor: Slice[u8], has_descriptor: bool) -> Finished
+    eff [Fail[Refusal], Ffi[PulseRtSession]] {
+    let mut typed = false;
+    if has_descriptor {
+        typed = parse_outputs(in descriptor).failures_count != 0;
+    }
+    let mut kind = PulseRtSession::pulse_rt_session_start(handle);
+    let mut offset = 0;
+    loop {
+        if kind == KIND_FAULT {
+            return Finished { exit_code: 0, line: ChunkSeq::new[u8](), error: fault_text(handle) };
+        }
+        if kind == KIND_EXITED {
+            break;
+        }
+        let op = session_word(handle, SESSION_OP);
+        if op == OP_YIELD {
+            kind = session_resume(handle, RESUME_VALUE, 0);
+        } else if op == OP_READ {
+            let len = session_word(handle, SESSION_ARG0);
+            if len > MAX_READ {
+                kind = session_resume(handle, RESUME_ERROR, EINVAL);
+            } else {
+                let dest = session_word(handle, SESSION_ARG1);
+                let data_len = session_word(handle, SESSION_DATA_LEN);
+                let (next, at) = answer_read(handle, len, dest, data_len, offset);
+                kind = next;
+                offset = at;
+            }
+        } else {
+            kind = session_resume(handle, RESUME_ERROR, ENOSYS);
+        }
+    }
+    let status = session_word(handle, SESSION_STATUS);
+    let result = session_word(handle, SESSION_RESULT);
+    let normal = status == STATUS_COMPLETE || status == STATUS_CANCELLED;
+    if normal || (status == STATUS_FAILED && typed) {
+        let data = exit_data(handle);
+        return finish_value(in descriptor, has_descriptor, status, result, in data.as_slice());
+    }
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in ERR_FIBER_PREFIX.as_bytes());
+    push_decimal(inout error, session_word(handle, SESSION_FIBER_ID));
+    if status == STATUS_FAILED {
+        error.extend(in ERR_FIBER_FAILED.as_bytes());
+        push_decimal(inout error, result);
+    } else {
+        error.extend(in ERR_FIBER_ABI.as_bytes());
+        push_decimal(inout error, status);
+        error.extend(in ERR_FIBER_ABI_END.as_bytes());
+    }
+    Finished { exit_code: 0, line: ChunkSeq::new[u8](), error }
+}
+
+/// Drive one session's fiber from its start to its exit and report it as
+/// `session_finish` does. `handle` is the Rust side's session
+/// (`Session::handle`); `descriptor` is one the check accepted.
+pub fn session_run(handle: u64, in descriptor: Slice[u8], has_descriptor: bool) -> Finished
+    eff [Ffi[PulseRtSession]] {
+    handle Fail[Refusal] in {
+        run_value(handle, in descriptor, has_descriptor)
+    } with {
+        return v => v,
+        raise(e, _k) =>
+            Finished { exit_code: 0, line: ChunkSeq::new[u8](), error: reason_message(e.reason) },
+    }
+}
