@@ -10,21 +10,20 @@
     all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"),
 ))]
 
-use serde_json::{Value, json};
-use std::{
-    fs::File,
-    io::{self, Write},
-    rc::Rc,
-};
-use vesper_fiber_abi::abi::{OutputShape, OutputSlot, SessionOutputs, WORD_BYTES};
+use std::{fs::File, io, rc::Rc};
 #[cfg(test)]
 use vesper_fiber_abi::evidence;
+// The adapter below is compiled into this crate, so it finds these at the
+// crate root.
 use vesper_fiber_abi::{
     Fiber, FiberConfig, abi, escrow,
     evidence::{EvidenceRegistry, EvidenceVector, Installation},
     fiber,
     fiber::EntryFn,
 };
+
+mod output;
+mod port;
 
 // The compiler's fiber-abi crate instantiates this adapter against the seed.
 // Compile the identical ownership protocol against the port-backed scheduler
@@ -89,72 +88,6 @@ pub unsafe extern "C" fn vesper_pulse_run_typed_v2(
     }
 }
 
-fn fields(slots: &[OutputSlot], bytes: &[u8]) -> Result<Value, String> {
-    let mut values = serde_json::Map::new();
-    for slot in slots {
-        values.insert(slot.name.clone(), value(slot, bytes)?);
-    }
-    Ok(Value::Object(values))
-}
-
-fn value(slot: &OutputSlot, bytes: &[u8]) -> Result<Value, String> {
-    let bytes = bytes
-        .get(slot.offset as usize..)
-        .ok_or("session output out of bounds")?;
-    let word = || -> Result<u64, String> {
-        let bytes = bytes
-            .first_chunk::<WORD_BYTES>()
-            .ok_or("truncated session output")?;
-        Ok(u64::from_le_bytes(*bytes))
-    };
-    match &slot.shape {
-        OutputShape::Integer { signed, bits } => {
-            if !(1..=u64::BITS).contains(bits) {
-                return Err("invalid integer width".into());
-            }
-            let shift = u64::BITS - bits;
-            let shifted = word()? << shift;
-            Ok(if *signed {
-                Value::from((shifted as i64) >> shift)
-            } else {
-                Value::from(shifted >> shift)
-            })
-        }
-        OutputShape::Bool => Ok(Value::Bool(word()? != 0)),
-        OutputShape::Unit => Ok(Value::Null),
-        OutputShape::Product(fs) => fields(fs, bytes),
-        OutputShape::Enum(vs) => {
-            let (name, fs) = vs
-                .get(word()? as usize)
-                .ok_or("invalid session output tag")?;
-            Ok(json!({"variant": name, "fields": fields(fs, bytes)?}))
-        }
-    }
-}
-
-fn finish(done: &pulse::Completed, outputs: Option<&SessionOutputs>) -> Result<i32, String> {
-    match done.status {
-        abi::exit::COMPLETE => {
-            if let Some(slot) = outputs.and_then(|o| o.result.as_ref()) {
-                let result = value(slot, &done.data)?;
-                writeln!(io::stdout().lock(), "{result}").map_err(|e| e.to_string())?;
-                Ok(0)
-            } else {
-                Ok(done.result as i32)
-            }
-        }
-        abi::exit::FAILED => {
-            let index = done.result.checked_sub(1).ok_or("invalid failure index")? as usize;
-            let slot = outputs
-                .and_then(|o| o.failures.get(index))
-                .ok_or("unknown session failure")?;
-            let payload = value(slot, &done.data)?;
-            Err(format!("Fail[{}] {payload}", slot.name))
-        }
-        _ => Err("session did not return normally".into()),
-    }
-}
-
 unsafe fn run_session(
     entry: EntryFn,
     frame_bytes: u32,
@@ -164,7 +97,7 @@ unsafe fn run_session(
 ) -> i32 {
     let run = || -> Result<i32, String> {
         let outputs = descriptor
-            .map(serde_json::from_slice::<SessionOutputs>)
+            .map(output::Outputs::parse)
             .transpose()
             .map_err(|e| format!("invalid session output descriptor: {e}"))?;
         let (driver, _) =
@@ -182,7 +115,7 @@ unsafe fn run_session(
             .map_err(|e| e.to_string())?;
         let mut runtime = pulse::NativeRuntime::new(driver);
         let file = if reads != 0 { input().ok() } else { None };
-        if outputs.as_ref().is_some_and(|o| !o.failures.is_empty()) {
+        if outputs.as_ref().is_some_and(output::Outputs::has_failures) {
             runtime.spawn_fallible(fiber, file);
         } else {
             runtime.spawn(fiber, file);
@@ -194,7 +127,7 @@ unsafe fn run_session(
             return Err(error);
         }
         match drained.completed.as_slice() {
-            [done] => finish(done, outputs.as_ref()),
+            [done] => output::finish(done, outputs.as_ref(), &mut io::stdout().lock()),
             _ => Err("session did not return normally".into()),
         }
     };

@@ -21,10 +21,10 @@ The object, interface and binding of each library in `STAGE2_OBJECTS`
 (crates/vesper-port-harness/stage2_objects.bzl: the ports whose Stage 2
 object is byte-identical with the Rust compiler's) come from the Stage 2
 port builder (`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI)
-on x86_64 Linux, through `vesper-port-build`, which runs
-`//:vesper_shipped_compiler` instead if the builder declines (Rust retirement
-R1, #2834). A port with `edits` (a deliberately divergent object) stays with
-`//:vesper_shipped_compiler`.
+on x86_64 Linux, through the `--port-object` mode of `//:stage2_driver` (a
+Vesper program, #7783), which runs `//:vesper_shipped_compiler` instead if the
+builder declines (Rust retirement R1, #2834). A port with `edits` (a
+deliberately divergent object) stays with `//:vesper_shipped_compiler`.
 Under `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag),
 every port tries the builder first the same way (#2666). The builder itself
 is built with the flag off.
@@ -102,7 +102,7 @@ Stage2PortToolsInfo = provider(
     fields = {
         "builder": "The Wasm or precompiled port builder (a File), or None.",
         "compiler": "The shipped compiler (FilesToRunProvider).",
-        "tool": "`vesper-port-build` (FilesToRunProvider), or None.",
+        "tool": "`vesper-stage2-driver` (FilesToRunProvider), or None.",
         "wasmtime": "The pinned wasmtime CLI (FilesToRunProvider), or None.",
     },
 )
@@ -168,7 +168,7 @@ a port object's dependencies never reaches the builder.""",
         "tool": attr.label(
             executable = True,
             cfg = "exec",
-            doc = "`vesper-port-build`: the builder, then the Rust compiler where it declines.",
+            doc = "`vesper-stage2-driver`: the builder, then the shipped compiler where it declines.",
         ),
         "wasmtime": attr.label(
             executable = True,
@@ -213,6 +213,7 @@ def _vesper_port_object_impl(ctx):
                 fail("edits on a package need edit_src or edit_srcs, files of the package or its dependencies")
             root = ctx.label.name + "_tree/"
             copies = []
+            sources = []
             for f in inputs:
                 copy = ctx.actions.declare_file(root + f.short_path)
                 ctx.actions.expand_template(
@@ -221,11 +222,15 @@ def _vesper_port_object_impl(ctx):
                     substitutions = ctx.attr.edits if f in edited else {},
                 )
                 copies.append(copy)
+
+                # The driver stages each copy at the short path of the file it replaces.
+                sources.append((copy.path, f.short_path))
             input_path = ctx.label.package + "/" + root + _package_dir(info.manifest)
             input_path = ctx.bin_dir.path + "/" + input_path
             inputs = copies
         else:
             input_path = _package_dir(info.manifest)
+            sources = [(f.path, f.short_path) for f in inputs]
     else:
         src = ctx.file.src
         if ctx.attr.edits:
@@ -238,6 +243,7 @@ def _vesper_port_object_impl(ctx):
             src = edited
         inputs = [src]
         input_path = src.path
+        sources = []
     out = ctx.actions.declare_file(ctx.label.name + (".obj" if "windows" in ctx.attr.target else ".o"))
     interface = ctx.actions.declare_file(ctx.label.name + ".json")
     binding = ctx.actions.declare_file(ctx.label.name + "_binding.rs")
@@ -246,6 +252,7 @@ def _vesper_port_object_impl(ctx):
         builder = stage2.builder
         wasmtime = stage2.wasmtime.executable
         args = ctx.actions.args()
+        args.add("--port-object")
         args.add("--precompiled-builder" if builder.extension == "cwasm" else "--builder", builder)
         args.add("--wasmtime", wasmtime)
         tools = [stage2.wasmtime]
@@ -254,6 +261,22 @@ def _vesper_port_object_impl(ctx):
         args.add("--library", ctx.attr.library)
         args.add("--target", ctx.attr.target)
         args.add("--input", input_path)
+        if ctx.attr.library in STAGE2_OBJECTS:
+            # A listed port the builder cannot build is reported, not left
+            # to the shipped compiler unnoticed (#6549).
+            args.add("--listed")
+        if sources:
+            # The driver copies the package closure as regular files: a WASI
+            # preopen refuses the sandbox's symlinks. `--input` stays what
+            # the shipped compiler reads where the builder declines.
+            manifest = ctx.actions.declare_file(ctx.label.name + ".sources")
+            ctx.actions.write(
+                manifest,
+                "".join(["%s\t%s\n" % (path, short) for path, short in sources]),
+            )
+            args.add("--sources", manifest)
+            args.add("--package", _package_dir(info.manifest))
+            inputs = inputs + [manifest]
         args.add("--object", out)
         args.add("--interface", interface)
         args.add("--binding", binding)

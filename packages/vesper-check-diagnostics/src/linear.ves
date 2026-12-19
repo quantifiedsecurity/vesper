@@ -27,6 +27,7 @@ use @vesper/check-core-typing::exprs::{
     answered_function,
     checked_bounds_at,
     checked_mode_at,
+    ctor_of,
     effect_decl,
     ex_site,
     field_path,
@@ -2732,13 +2733,17 @@ fn guard_read(in ck: Ck, e: u32) -> bool {
             && guard_read(in ck, x.z);
     }
     if x.kind == E_NAME || x.kind == E_FIELD {
-        return known_scalar(in ck, ex_type(in ck, e))
+        let ty = ex_type(in ck, e);
+        return (known_scalar(in ck, ty) || guard_copy_value(in ck, ty, x.start))
             && @vesper/check-core-typing::opfacts::place_root(in ck, e) != NONE32;
     }
-    if x.kind != E_CALL || x.n != 0 || x.m != 0 {
+    if x.kind != E_CALL || x.m != 0 {
         return false;
     }
     let callee = ck.ex(x.x);
+    if x.n != 0 {
+        return guard_constructor_read(in ck, e, x, callee);
+    }
     if callee.kind != E_FIELD || !is_method(in ck, callee.y, SEQ_LEN) {
         return false;
     }
@@ -2746,6 +2751,34 @@ fn guard_read(in ck: Ck, e: u32) -> bool {
     ty != NONE32
         && (is_seq_or_slice(in ck, ty) || is_text(in ck, ty))
         && @vesper/check-core-typing::opfacts::place_root(in ck, callee.x) != NONE32
+}
+
+// Whether a guard may read a value of type `ty` at `at`: a `copy` struct or
+// enum (an `Option[u64]` field, say) is read by copy like a scalar.
+fn guard_copy_value(in ck: Ck, ty: u32, at: u64) -> bool {
+    ty != NONE32 && !is_infer(in ck, ty) && mode_at(in ck, ty, at) == TyMode::Copy
+}
+
+// A guard operand that builds a `copy` value (`Option::Some(list)`): a
+// constructor whose arguments are themselves guard reads, so nothing moves.
+fn guard_constructor_read(in ck: Ck, e: u32, call: Ex, callee: Ex) -> bool {
+    if call.y != 0
+        || callee.kind != E_NAME
+        || ctor_of(in ck, callee.y, callee.z) == NONE64
+        || !guard_copy_value(in ck, ex_type(in ck, e), call.start)
+    {
+        return false;
+    }
+    for i in 0..widen_u64(call.n) {
+        let arg = match ck.args.try_get(widen_u64(call.a) +% i) {
+            Option::Some(a) => a,
+            Option::None => return false,
+        };
+        if !guard_read(in ck, arg.expr) {
+            return false;
+        }
+    }
+    true
 }
 
 // The span and loan pass recorded by element_view_scrutinee for a call

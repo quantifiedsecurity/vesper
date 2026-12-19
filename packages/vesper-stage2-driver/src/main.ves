@@ -1,8 +1,12 @@
 // The Stage 2 build driver (#7783): `vesper-port-build --stage2-build`,
-// `--stage2-build-precompiled` and `--stage2-exe` in Vesper.
+// `--stage2-build-precompiled`, `--stage2-exe` and the port-object mode in Vesper.
 //
 //     vesper-stage2-driver --stage2-build[-precompiled] WASMTIME COMPILER PACKAGE OUTPUT SOURCES [HEAP_PAGES] [--threads=N]
 //     vesper-stage2-driver --stage2-exe WASMTIME BUILDER PACKAGE OUTPUT SOURCES
+//     vesper-stage2-driver --port-object --builder|--precompiled-builder WASM --wasmtime CLI
+//         [--vesper COMPILER] --library NAME [--target TRIPLE] --input PACKAGE-OR-FILE
+//         [--sources LIST --package DIR] [--listed] --object OUT --interface OUT --binding OUT
+//         [--rust-types PATH]
 //
 // SOURCES lists `<path>\t<short path>` lines. Bazel's sandbox symlinks every
 // input, and a WASI preopen refuses to follow a symlink, so the driver copies
@@ -16,6 +20,14 @@
 // libraries and package objects of its link plan with the host `cc`. The phase
 // loop, the generic-batch protocol and the link are the ones of
 // .aspect/lib/stage2_exe_builder.axl, which CI runs on a checkout.
+//
+// `--port-object` is one port's `vesper build --lib` (tools/bazel/vesper_port.bzl):
+// the Stage 2 port builder (@vesper/port-builder) first, and the shipped
+// compiler (`--vesper`) where the builder declines, so the three outputs never
+// mix the two. SOURCES and PACKAGE name the package closure the builder reads
+// (as for `--stage2-build`) and are required for a package directory; a `.ves`
+// file as INPUT is wrapped in a package.
+// Under VESPER_STAGE2_BACKEND=sh7 there is no fallback: a decline fails.
 
 use @vesper-std/env::{current_dir_bytes, os, os_linux, os_macos, var_bytes};
 use @vesper/tool-kit::{
@@ -48,6 +60,7 @@ use @vesper-std/fs::{
     remove_dir_all,
     remove_file,
     rename_path,
+    write_path,
 };
 use @vesper-std/process::{
     ExitStatus,
@@ -91,11 +104,12 @@ const ARG_HEAP_PAGES: u64 = 6;
 const MODE_BUILD: Str = "--stage2-build";
 const MODE_BUILD_PRECOMPILED: Str = "--stage2-build-precompiled";
 const MODE_EXE: Str = "--stage2-exe";
+const MODE_PORT_OBJECT: Str = "--port-object";
 const THREADS_OPTION: Str = "--threads=";
 const USAGE_BUILD: Str = "Stage 2 build needs Wasmtime, a compiler, a package, an output and a source list";
 const USAGE_EXE: Str = "--stage2-exe needs Wasmtime, the exe builder, a package, an output and a source list";
 const SH7_PRECOMPILED: Str = "an SH7 build needs the raw exe builder, not a precompiled one";
-const USAGE: Str = "usage: vesper-stage2-driver --stage2-build|--stage2-build-precompiled|--stage2-exe ARGUMENTS";
+const USAGE: Str = "usage: vesper-stage2-driver --stage2-build|--stage2-build-precompiled|--stage2-exe|--port-object ARGUMENTS";
 
 // The positional arguments after the mode, in order.
 const BUILD_REQUIRED: u64 = 5;
@@ -211,6 +225,60 @@ const ARCHIVE_SUFFIX: Str = ".a";
 const PREBUILT_OBJECT_SUFFIX: Str = ".o";
 const C_SOURCE_SUFFIX: Str = ".c";
 const COMPILED_PREFIX: Str = "package-object-";
+
+// ---- `--port-object` constants ----------------------------------------------
+
+const OPTION_BUILDER: Str = "--builder";
+const OPTION_PRECOMPILED_BUILDER: Str = "--precompiled-builder";
+const OPTION_WASMTIME: Str = "--wasmtime";
+const OPTION_VESPER: Str = "--vesper";
+const OPTION_LIBRARY: Str = "--library";
+const OPTION_TARGET: Str = "--target";
+const OPTION_INPUT: Str = "--input";
+const OPTION_OBJECT: Str = "--object";
+const OPTION_INTERFACE: Str = "--interface";
+const OPTION_BINDING: Str = "--binding";
+const OPTION_RUST_TYPES: Str = "--rust-types";
+const OPTION_SOURCES: Str = "--sources";
+const OPTION_PACKAGE: Str = "--package";
+const OPTION_LISTED: Str = "--listed";
+// The port builder's own flags: it stops before the object's phase, then a
+// second process builds the object, so the front ends' heap is gone before
+// the object phase's native step grows.
+const FLAG_STOP_BEFORE_OBJECT: Str = "--stop-before-object";
+const FLAG_OBJECT_ONLY: Str = "--object-only";
+const PORT_ARGV0: Str = "port-builder";
+// The tree the builder reads is /w; its outputs and status are /o/<name>.
+const PORT_OBJECT_FILE: Str = "object";
+const PORT_INTERFACE_FILE: Str = "interface";
+const PORT_BINDING_FILE: Str = "binding";
+const PORT_STATUS_FILE: Str = "status";
+// The status file's tags (packages/vesper-port-builder/src/lib.ves).
+const STATUS_TAG_EXPORT: Str = "export";
+const STATUS_TAG_OBJECT: Str = "object";
+// `OBJECT_*` of @vesper/port-builder.
+const PORT_OBJECT_NO_CALLS: u64 = 1;
+const PORT_OBJECT_NATIVE_LIB_ERROR: u64 = 2;
+const PORT_OBJECT_TRAPPED: u64 = 4;
+const PORT_OBJECT_PHASES_PENDING: u64 = 5;
+const PORT_BUILT: u64 = 0;
+// A single `.ves` file is wrapped in a package whose `src/lib.ves` it is.
+const WRAP_SOURCE_DIRECTORY: Str = "src";
+const WRAP_MANIFEST_NAME: Str = "Loom.toml";
+const WRAP_SOURCE_NAME: Str = "lib.ves";
+const WRAP_MANIFEST_HEAD: Str = "[package]\nname = \"@port/";
+const WRAP_MANIFEST_TAIL: Str = "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const UNDERSCORE: u8 = 95;
+const PORT_LISTED_SOURCE: Str = "crates/vesper-port-harness/stage2_objects.bzl";
+const PORT_VERBOSE_ENV: Str = "VESPER_PORT_BUILDER_VERBOSE";
+const PORT_VERBOSE_ON: Str = "1";
+const SERIAL_ENV: Str = "VESPER_STAGE2_SERIAL";
+// The reference compiler's `build --lib` arguments.
+const VESPER_BUILD: Str = "build";
+const VESPER_LIB: Str = "--lib";
+const VESPER_LIB_NAME: Str = "--lib-name";
+const VESPER_INTERFACE: Str = "--interface";
+const VESPER_RUST_BINDING: Str = "--rust-binding";
 
 const TARGET_SUFFIX_LINUX: Str = "unknown-linux-gnu";
 const TARGET_SUFFIX_MACOS: Str = "apple-darwin";
@@ -1477,6 +1545,542 @@ fn stage2_exe(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[
     built
 }
 
+// ---- `--port-object` ---------------------------------------------------------
+
+// What the arguments ask for. An empty value means the option was not given.
+struct PortJob {
+    builder: ChunkSeq[u8],
+    precompiled: bool,
+    wasmtime: ChunkSeq[u8],
+    vesper: ChunkSeq[u8],
+    library: ChunkSeq[u8],
+    target: ChunkSeq[u8],
+    input: ChunkSeq[u8],
+    object: ChunkSeq[u8],
+    interface: ChunkSeq[u8],
+    binding: ChunkSeq[u8],
+    rust_types: ChunkSeq[u8],
+    sources: ChunkSeq[u8],
+    package: ChunkSeq[u8],
+    listed: bool,
+}
+
+fn is_option(in flag: Slice[u8], option: Str) -> bool {
+    same(in flag, in option.as_bytes())
+}
+
+// The first required option the arguments left out, or "".
+fn missing_option(in job: PortJob) -> Str {
+    if job.library.is_empty() {
+        OPTION_LIBRARY
+    } else if job.input.is_empty() {
+        OPTION_INPUT
+    } else if job.object.is_empty() {
+        OPTION_OBJECT
+    } else if job.interface.is_empty() {
+        OPTION_INTERFACE
+    } else if job.binding.is_empty() {
+        OPTION_BINDING
+    } else {
+        ""
+    }
+}
+
+fn port_job(in args: Arguments, inout job: PortJob) -> bool eff [Ffi[StdFs]] {
+    let count = argument_count(in args);
+    let mut i: u64 = 1;
+    while i < count {
+        let flag = argument(in args, i);
+        i = i +% 1;
+        if is_option(in flag.as_slice(), OPTION_LISTED) {
+            job.listed = true;
+            continue;
+        }
+        if i >= count {
+            return fail_with("option requires a value: ", in flag.as_slice());
+        }
+        let value = argument(in args, i);
+        i = i +% 1;
+        if is_option(in flag.as_slice(), OPTION_BUILDER) {
+            job.builder = value;
+            job.precompiled = false;
+        } else if is_option(in flag.as_slice(), OPTION_PRECOMPILED_BUILDER) {
+            job.builder = value;
+            job.precompiled = true;
+        } else if is_option(in flag.as_slice(), OPTION_WASMTIME) {
+            job.wasmtime = value;
+        } else if is_option(in flag.as_slice(), OPTION_VESPER) {
+            job.vesper = value;
+        } else if is_option(in flag.as_slice(), OPTION_LIBRARY) {
+            job.library = value;
+        } else if is_option(in flag.as_slice(), OPTION_TARGET) {
+            job.target = value;
+        } else if is_option(in flag.as_slice(), OPTION_INPUT) {
+            job.input = value;
+        } else if is_option(in flag.as_slice(), OPTION_OBJECT) {
+            job.object = value;
+        } else if is_option(in flag.as_slice(), OPTION_INTERFACE) {
+            job.interface = value;
+        } else if is_option(in flag.as_slice(), OPTION_BINDING) {
+            job.binding = value;
+        } else if is_option(in flag.as_slice(), OPTION_RUST_TYPES) {
+            job.rust_types = value;
+        } else if is_option(in flag.as_slice(), OPTION_SOURCES) {
+            job.sources = value;
+        } else if is_option(in flag.as_slice(), OPTION_PACKAGE) {
+            job.package = value;
+        } else {
+            return fail_with("unknown option ", in flag.as_slice());
+        }
+    }
+    let missing = missing_option(in job);
+    if !missing.as_bytes().is_empty() {
+        return fail_with(missing, in " is required".as_bytes());
+    }
+    true
+}
+
+// The port builder's status file: `export <reason>` and `object <reason>`,
+// each once, in either order.
+pub struct PortStatus {
+    pub export: u64,
+    pub object: u64,
+}
+
+pub fn parse_port_status(in text: Slice[u8], inout status: PortStatus) -> bool {
+    let mut export_seen = false;
+    let mut object_seen = false;
+    let mut export: u64 = 0;
+    let mut object: u64 = 0;
+    let end = text.len();
+    let mut start: u64 = 0;
+    while start < end {
+        let mut stop = start;
+        while stop < end && byte_at(in text, stop) != LINE_FEED {
+            stop = stop +% 1;
+        }
+        let mut line = text[start..stop];
+        start = stop +% 1;
+        if !line.is_empty() && byte_at(in line, line.len() -% 1) == CARRIAGE_RETURN {
+            line = line[0..line.len() -% 1];
+        }
+        let mut space = line.len();
+        for i in 0..line.len() {
+            if byte_at(in line, i) == SPACE {
+                space = i;
+                break;
+            }
+        }
+        if space >= line.len() {
+            return false;
+        }
+        let tag = line[0..space];
+        let digits = line[space +% 1..line.len()];
+        let mut reason: u64 = 0;
+        if !is_digits(in digits) || !parse_decimal(in digits, inout reason) {
+            return false;
+        }
+        if is_option(in tag, STATUS_TAG_EXPORT) && !export_seen {
+            export_seen = true;
+            export = reason;
+        } else if is_option(in tag, STATUS_TAG_OBJECT) && !object_seen {
+            object_seen = true;
+            object = reason;
+        } else {
+            return false;
+        }
+    }
+    if !export_seen || !object_seen {
+        return false;
+    }
+    status.export = export;
+    status.object = object;
+    true
+}
+
+// A `.ves` file as the package whose `src/lib.ves` it is.
+fn wrap_file(in job: PortJob, in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_file(in job.input.as_slice(), inout text) {
+        return false;
+    }
+    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    manifest.extend(in WRAP_MANIFEST_HEAD.as_bytes());
+    let library = job.library.as_slice();
+    for i in 0..library.len() {
+        let byte = byte_at(in library, i);
+        manifest.push(if byte == UNDERSCORE { HYPHEN } else { byte });
+    }
+    manifest.extend(in WRAP_MANIFEST_TAIL.as_bytes());
+    let source_directory = joined(in root, WRAP_SOURCE_DIRECTORY);
+    if !make_directory(in source_directory.as_slice()) {
+        return false;
+    }
+    let manifest_path = joined(in root, WRAP_MANIFEST_NAME);
+    let source_path = joined(in source_directory.as_slice(), WRAP_SOURCE_NAME);
+    write_file(in manifest_path.as_slice(), in manifest.as_slice())
+        && write_file(in source_path.as_slice(), in text.as_slice())
+}
+
+fn write_file(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let failed: Option[IoError] = handle Fail[IoError] in {
+        write_path(in path, in data);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    match failed {
+        Option::Some(e) => io_failed(in path, e),
+        Option::None => true,
+    }
+}
+
+// One run of the port builder over the tree in `stage`, with `flag`. `status`
+// is what it said. A run that trapped in native-lib leaves a status naming
+// that, and its exports stand.
+fn run_port_builder(
+    in job: PortJob,
+    in stage: Slice[u8],
+    in guest_package: Slice[u8],
+    flag: Str,
+    inout status: PortStatus,
+    inout note: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let root = joined(in stage, ROOT_DIRECTORY);
+    let products = joined(in stage, BUILD_OUTPUT_DIRECTORY);
+    let status_path = joined(in products.as_slice(), PORT_STATUS_FILE);
+    remove_file_quiet(in status_path.as_slice());
+    let mut c = command_path(in job.wasmtime.as_slice());
+    arg(inout c, in WASMTIME_RUN);
+    // Wasmtime reserves each linear memory's address space once, so a heap
+    // that grows past it does not move (and sit resident twice, #6459). A
+    // precompiled builder is compiled with the same value.
+    arg(inout c, in WASMTIME_OPTION);
+    let option = reservation(BUILD_RESERVATION_BYTES);
+    arg_bytes(inout c, in option.as_slice());
+    if job.precompiled {
+        arg(inout c, in WASMTIME_CONFIG);
+        arg(inout c, in WASMTIME_NO_CACHE);
+        arg(inout c, in WASMTIME_ALLOW_PRECOMPILED);
+    }
+    arg(inout c, in WASMTIME_DIR);
+    let tree = mapping(in root.as_slice(), GUEST_ROOT);
+    arg_bytes(inout c, in tree.as_slice());
+    arg(inout c, in WASMTIME_DIR);
+    let outputs = mapping(in products.as_slice(), GUEST_OUT);
+    arg_bytes(inout c, in outputs.as_slice());
+    arg(inout c, in WASMTIME_ARGV0);
+    arg(inout c, in PORT_ARGV0);
+    arg_bytes(inout c, in job.builder.as_slice());
+    arg_bytes(inout c, in guest_package);
+    arg_bytes(inout c, in job.library.as_slice());
+    arg_bytes(inout c, in job.target.as_slice());
+    let guest_object = joined(in GUEST_OUT.as_bytes(), PORT_OBJECT_FILE);
+    arg_bytes(inout c, in guest_object.as_slice());
+    let guest_interface = joined(in GUEST_OUT.as_bytes(), PORT_INTERFACE_FILE);
+    arg_bytes(inout c, in guest_interface.as_slice());
+    let guest_binding = joined(in GUEST_OUT.as_bytes(), PORT_BINDING_FILE);
+    arg_bytes(inout c, in guest_binding.as_slice());
+    let guest_status = joined(in GUEST_OUT.as_bytes(), PORT_STATUS_FILE);
+    arg_bytes(inout c, in guest_status.as_slice());
+    if !job.rust_types.is_empty() {
+        arg(inout c, in OPTION_RUST_TYPES);
+        arg_bytes(inout c, in job.rust_types.as_slice());
+    }
+    arg(inout c, in flag);
+    let ran = run_command(sink c);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let have_status = read_quiet(in status_path.as_slice(), inout text);
+    let mut parsed = PortStatus { export: 0, object: 0 };
+    let usable = have_status && parse_port_status(in text.as_slice(), inout parsed);
+    if ran.ok {
+        if !usable {
+            note.extend(in "no usable status file after the port builder ran".as_bytes());
+            return false;
+        }
+        status.export = parsed.export;
+        status.object = parsed.object;
+        return true;
+    }
+    if usable && parsed.object == PORT_OBJECT_TRAPPED {
+        status.export = parsed.export;
+        status.object = parsed.object;
+        return true;
+    }
+    note.extend(in "the port builder failed (".as_bytes());
+    note.extend(in ran.detail.as_slice());
+    note.push(CLOSE_PAREN);
+    false
+}
+
+// The first line of a declined object's file: a frontend rejection or a
+// native-lib error leaves its details where the object would have gone.
+fn first_refusal(in status: PortStatus, in object: Slice[u8], inout text: ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
+    if status.object != PORT_OBJECT_NO_CALLS && status.object != PORT_OBJECT_NATIVE_LIB_ERROR {
+        return;
+    }
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_quiet(in object, inout data) {
+        return;
+    }
+    let all = data.as_slice();
+    let mut stop = all.len();
+    for i in 0..all.len() {
+        if byte_at(in all, i) == LINE_FEED {
+            stop = i;
+            break;
+        }
+    }
+    text.extend(in trimmed(in all[0..stop]));
+}
+
+// Move the staged output `name` to `destination`.
+fn place_output(in products: Slice[u8], name: Str, in destination: Slice[u8], sh7: bool) -> bool
+    eff [Ffi[StdFs]] {
+    let staged = joined(in products, name);
+    // A successful status alone cannot certify an empty file or one from a
+    // prior build.
+    if !is_file_path(in staged.as_slice()) || (sh7 && file_size(in staged.as_slice()) == 0) {
+        return fail_with(
+            "the port builder did not produce a nonempty file for ",
+            in name.as_bytes(),
+        );
+    }
+    // A bare file name has no directory to make: `parent_of` answers the
+    // whole name when there is no `/`.
+    let directory = parent_of(in destination);
+    if directory.len() < destination.len() && !make_directory(in directory) {
+        return false;
+    }
+    remove_file_quiet(in destination);
+    rename_file(in staged.as_slice(), in destination)
+}
+
+// Run the Stage 2 port builder; true when the three outputs are in place.
+// Otherwise `note` says why, and no output is left behind.
+fn try_stage2_port(
+    in job: PortJob,
+    in stage: Slice[u8],
+    sh7: bool,
+    inout note: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    // A scratch directory an interrupted build left would block this one.
+    remove_tree_quiet(in stage);
+    let root = joined(in stage, ROOT_DIRECTORY);
+    let products = joined(in stage, BUILD_OUTPUT_DIRECTORY);
+    if !make_directory(in root.as_slice()) || !make_directory(in products.as_slice()) {
+        note.extend(in "could not make the scratch directory".as_bytes());
+        return false;
+    }
+    let mut guest_package: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let staged = if job.sources.is_empty() {
+        guest_package.extend(in GUEST_ROOT.as_bytes());
+        wrap_file(in job, in root.as_slice())
+    } else {
+        guest_package = join(in GUEST_ROOT.as_bytes(), in job.package.as_slice());
+        materialize(in job.sources.as_slice(), in root.as_slice())
+    };
+    if !staged {
+        note.extend(in "could not stage the port's sources".as_bytes());
+        return false;
+    }
+    let mut status = PortStatus { export: 0, object: 0 };
+    if !run_port_builder(
+        in job,
+        in stage,
+        in guest_package.as_slice(),
+        FLAG_STOP_BEFORE_OBJECT,
+        inout status,
+        inout note,
+    ) {
+        return false;
+    }
+    // A request big enough to run as phases builds its object in a second
+    // process: the first one's memory is gone before the object phase grows.
+    if status.object == PORT_OBJECT_PHASES_PENDING && status.export == PORT_BUILT {
+        if !run_port_builder(
+            in job,
+            in stage,
+            in guest_package.as_slice(),
+            FLAG_OBJECT_ONLY,
+            inout status,
+            inout note,
+        ) {
+            return false;
+        }
+    }
+    if status.export != PORT_BUILT || status.object != PORT_BUILT {
+        note.extend(in "export reason ".as_bytes());
+        push_decimal(inout note, status.export);
+        note.extend(in ", object reason ".as_bytes());
+        push_decimal(inout note, status.object);
+        let object_file = joined(in products.as_slice(), PORT_OBJECT_FILE);
+        let mut refusal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        first_refusal(in status, in object_file.as_slice(), inout refusal);
+        if !refusal.is_empty() {
+            note.extend(in ": ".as_bytes());
+            note.extend(in refusal.as_slice());
+        }
+        return false;
+    }
+    if !place_output(in products.as_slice(), PORT_OBJECT_FILE, in job.object.as_slice(), sh7)
+        || !place_output(
+            in products.as_slice(),
+            PORT_INTERFACE_FILE,
+            in job.interface.as_slice(),
+            sh7,
+        )
+        || !place_output(in products.as_slice(), PORT_BINDING_FILE, in job.binding.as_slice(), sh7)
+    {
+        note.extend(in "the port builder's outputs could not be placed".as_bytes());
+        return false;
+    }
+    true
+}
+
+// The reference compiler's `vesper build --lib` of the same port.
+fn run_reference_compiler(in job: PortJob) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    if job.vesper.is_empty() {
+        return fail_with(OPTION_VESPER, in " is required".as_bytes());
+    }
+    let mut c = command_path(in job.vesper.as_slice());
+    arg(inout c, in VESPER_BUILD);
+    arg(inout c, in VESPER_LIB);
+    arg(inout c, in VESPER_LIB_NAME);
+    arg_bytes(inout c, in job.library.as_slice());
+    if !job.target.is_empty() {
+        arg(inout c, in OPTION_TARGET);
+        arg_bytes(inout c, in job.target.as_slice());
+    }
+    arg_bytes(inout c, in job.input.as_slice());
+    arg(inout c, in LINK_OUTPUT);
+    arg_bytes(inout c, in job.object.as_slice());
+    arg(inout c, in VESPER_INTERFACE);
+    arg_bytes(inout c, in job.interface.as_slice());
+    arg(inout c, in VESPER_RUST_BINDING);
+    arg_bytes(inout c, in job.binding.as_slice());
+    if !job.rust_types.is_empty() {
+        arg(inout c, in OPTION_RUST_TYPES);
+        arg_bytes(inout c, in job.rust_types.as_slice());
+    }
+    let ran = run_command(sink c);
+    if !ran.ok {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in job.vesper.as_slice());
+        message.extend(in " failed (".as_bytes());
+        message.extend(in ran.detail.as_slice());
+        message.push(CLOSE_PAREN);
+        return fail(in message.as_slice());
+    }
+    true
+}
+
+fn env_is(name: Str, expected: Str) -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in name) {
+        Option::Some(value) => same(in trimmed(in value.as_slice()), in expected.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn port_object(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut job = PortJob {
+        builder: ChunkSeq::new[u8](),
+        precompiled: false,
+        wasmtime: ChunkSeq::new[u8](),
+        vesper: ChunkSeq::new[u8](),
+        library: ChunkSeq::new[u8](),
+        target: ChunkSeq::new[u8](),
+        input: ChunkSeq::new[u8](),
+        object: ChunkSeq::new[u8](),
+        interface: ChunkSeq::new[u8](),
+        binding: ChunkSeq::new[u8](),
+        rust_types: ChunkSeq::new[u8](),
+        sources: ChunkSeq::new[u8](),
+        package: ChunkSeq::new[u8](),
+        listed: false,
+    };
+    if !port_job(in args, inout job) {
+        return false;
+    }
+    // The closure a package needs comes from the sources list: the driver does
+    // not read manifests, so a package without one would silently never reach
+    // the Stage 2 builder.
+    if is_dir_path(in job.input.as_slice()) && job.sources.is_empty() {
+        return fail_with(
+            OPTION_SOURCES,
+            in " is required when --input is a package directory".as_bytes(),
+        );
+    }
+    let sh7 = sh7_backend();
+    let can_build = !job.builder.is_empty() && !job.wasmtime.is_empty() && !job.target.is_empty();
+    if sh7 {
+        // An SH7 qualification judges the raw builder, and a serial interpreter
+        // must never be replaced by another engine.
+        if job.precompiled {
+            return fail_text(
+                "SH7 qualification requires the raw port builder, not a precompiled artifact"
+            );
+        }
+        if var_bytes(in SERIAL_ENV).is_some() {
+            return fail_text("VESPER_STAGE2_SERIAL is not supported by the port-object mode");
+        }
+        if !can_build {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in BACKEND_ENV.as_bytes());
+            message.extend(in "=sh7 requires --builder, --wasmtime and --target for ".as_bytes());
+            message.extend(in job.library.as_slice());
+            return fail(in message.as_slice());
+        }
+        // The previous outputs cannot certify this build.
+        remove_file_quiet(in job.object.as_slice());
+        remove_file_quiet(in job.interface.as_slice());
+        remove_file_quiet(in job.binding.as_slice());
+    }
+    if can_build {
+        let stage = suffixed(in job.object.as_slice(), SCRATCH_SUFFIX);
+        let mut note: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let built = try_stage2_port(in job, in stage.as_slice(), sh7, inout note);
+        remove_tree_quiet(in stage.as_slice());
+        if built {
+            return true;
+        }
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if sh7 {
+            message.extend(in "the Stage 2 port builder did not build ".as_bytes());
+            message.extend(in job.library.as_slice());
+            message.extend(in ", and ".as_bytes());
+            message.extend(in BACKEND_ENV.as_bytes());
+            message.extend(in "=sh7 forbids fallback: ".as_bytes());
+            message.extend(in note.as_slice());
+            return fail(in message.as_slice());
+        }
+        // A listed library always says so: its object should be Stage 2's, and
+        // a builder that cannot run at all would otherwise leave every listed
+        // port on the reference compiler unnoticed (#6549).
+        if job.listed {
+            message.extend(in "warning: ".as_bytes());
+            message.extend(in job.library.as_slice());
+            message.extend(in " is listed in ".as_bytes());
+            message.extend(in PORT_LISTED_SOURCE.as_bytes());
+            message.extend(
+                in ", but the Stage 2 port builder did not build it, so the shipped compiler does: "
+                    .as_bytes(),
+            );
+            message.extend(in note.as_slice());
+            report_error(in message.as_slice());
+        } else if env_is(PORT_VERBOSE_ENV, PORT_VERBOSE_ON) {
+            message.extend(in job.library.as_slice());
+            message.extend(in " left to the shipped compiler: ".as_bytes());
+            message.extend(in note.as_slice());
+            report_error(in message.as_slice());
+        }
+    }
+    run_reference_compiler(in job)
+}
+
 fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     if argument_count(in args) == 0 {
         report_error(in USAGE.as_bytes());
@@ -1489,6 +2093,8 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]]
         stage2_build(in args, true)
     } else if same(in mode.as_slice(), in MODE_EXE.as_bytes()) {
         stage2_exe(in args)
+    } else if same(in mode.as_slice(), in MODE_PORT_OBJECT.as_bytes()) {
+        port_object(in args)
     } else {
         report_error(in USAGE.as_bytes());
         false

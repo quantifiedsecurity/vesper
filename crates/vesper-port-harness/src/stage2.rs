@@ -8,8 +8,8 @@
 //! instead, so the outputs never mix the two compilers.
 //!
 //! [`BUILDER_ENV`] turns it on for [`crate::Port::build`];
-//! `vesper-port-build` (src/bin) does the same for
-//! tools/bazel/vesper_port.bzl under `--config=stage2-ports`. The Vesper
+//! the `--port-object` mode of packages/vesper-stage2-driver (Vesper, #7783)
+//! does the same for tools/bazel/vesper_port.bzl. The Vesper
 //! backend gate (`VESPER_STAGE2_BACKEND=sh7`) rejects declines instead of
 //! falling back.
 use backend::Backend;

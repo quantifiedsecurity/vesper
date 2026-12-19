@@ -933,6 +933,12 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-prism:bytes_package"],
         ),
     ],
+    "crates/vesper-pulse-rt": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-pulse/vesper": [
         struct(
             name = "package",
