@@ -6,12 +6,25 @@
 //! (`vesper/src/lib.ves`); it holds a [`Session`] by an opaque handle and
 //! drives the fiber through these functions only. The Rust side makes the
 //! session, owns it for the whole run and drops it afterwards.
-use crate::pulse::MAX_READ;
-use std::{fs::File, io};
-use vesper_fiber_abi::{
-    Fiber, Parked, Resumption,
-    fiber::{Exit, Outcome},
+use std::{
+    cell::RefCell,
+    fs::File,
+    io::{self, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
 };
+use vesper_fiber_abi::{
+    Fiber, FiberConfig, Parked, Resumption,
+    evidence::{EvidenceRegistry, EvidenceVector, Installation},
+    fiber::{EntryFn, Exit, Outcome},
+};
+
+/// The largest read a session may ask for; the Vesper runner enforces it.
+#[cfg(test)]
+use crate::pulse::MAX_READ;
+
+/// Slots the readiness driver this runtime used to open was sized for.
+const DRIVER_ENTRIES: u32 = 64;
 
 /// What a start or a resume reports.
 pub(crate) const KIND_PARKED: u64 = 1;
@@ -34,6 +47,7 @@ const WORD_EXIT_LEN: u64 = 7;
 const WORD_ERROR_LEN: u64 = 8;
 const WORD_STREAM: u64 = 9;
 const WORD_HAS_FILE: u64 = 10;
+const WORD_PANICKED: u64 = 11;
 
 /// The `errno` a read that could not run reports for an unreadable input.
 const EIO: u64 = 5;
@@ -57,6 +71,8 @@ pub(crate) struct Session {
     stream: bool,
     buffer: Vec<u8>,
     error: String,
+    /// A call panicked; the session ends silently with a runtime error.
+    panicked: bool,
 }
 
 impl Session {
@@ -70,11 +86,8 @@ impl Session {
             stream,
             buffer: Vec::new(),
             error: String::new(),
+            panicked: false,
         }
-    }
-
-    pub(crate) fn handle(&mut self) -> u64 {
-        std::ptr::from_mut(self) as usize as u64
     }
 
     fn settle(&mut self, outcome: Outcome) -> u64 {
@@ -112,7 +125,7 @@ unsafe fn session<'a>(handle: u64) -> &'a mut Session {
 pub unsafe extern "C" fn pulse_rt_session_start(handle: u64) -> u64 {
     // SAFETY: the caller's contract.
     let s = unsafe { session(handle) };
-    match std::mem::replace(&mut s.state, State::Gone) {
+    guarded(s, |s| match std::mem::replace(&mut s.state, State::Gone) {
         State::Fresh(fiber) => {
             let outcome = fiber.start();
             s.settle(outcome)
@@ -120,6 +133,18 @@ pub unsafe extern "C" fn pulse_rt_session_start(handle: u64) -> u64 {
         other => {
             s.state = other;
             s.fault("native session started twice".into())
+        }
+    })
+}
+
+/// Run `call`, turning a panic into a fault the runner reports as a silent
+/// runtime error (a panic must not unwind through the C caller).
+fn guarded(s: &mut Session, call: impl FnOnce(&mut Session) -> u64) -> u64 {
+    match catch_unwind(AssertUnwindSafe(|| call(&mut *s))) {
+        Ok(kind) => kind,
+        Err(_) => {
+            s.panicked = true;
+            KIND_FAULT
         }
     }
 }
@@ -132,24 +157,26 @@ pub unsafe extern "C" fn pulse_rt_session_start(handle: u64) -> u64 {
 pub unsafe extern "C" fn pulse_rt_session_resume(handle: u64, kind: u64, word: u64) -> u64 {
     // SAFETY: the caller's contract.
     let s = unsafe { session(handle) };
-    let State::Parked(k) = std::mem::replace(&mut s.state, State::Gone) else {
-        return s.fault("native session resumed while not parked".into());
-    };
-    let evidence = k.request().evidence;
-    let resumption = if kind == RESUME_ERROR {
-        Resumption::error(evidence, word)
-    } else {
-        debug_assert_eq!(kind, RESUME_VALUE);
-        Resumption::value(evidence, word)
-    };
-    match k.resume(resumption) {
-        Ok(outcome) => s.settle(outcome),
-        Err(rejected) => {
-            let reason = format!("native resume rejected: {}", rejected.error);
-            s.state = State::Parked(rejected.continuation);
-            s.fault(reason)
+    guarded(s, |s| {
+        let State::Parked(k) = std::mem::replace(&mut s.state, State::Gone) else {
+            return s.fault("native session resumed while not parked".into());
+        };
+        let evidence = k.request().evidence;
+        let resumption = if kind == RESUME_ERROR {
+            Resumption::error(evidence, word)
+        } else {
+            debug_assert_eq!(kind, RESUME_VALUE);
+            Resumption::value(evidence, word)
+        };
+        match k.resume(resumption) {
+            Ok(outcome) => s.settle(outcome),
+            Err(rejected) => {
+                let reason = format!("native resume rejected: {}", rejected.error);
+                s.state = State::Parked(rejected.continuation);
+                s.fault(reason)
+            }
         }
-    }
+    })
 }
 
 /// One number about the session; see the `WORD_*` indices.
@@ -185,6 +212,7 @@ pub unsafe extern "C" fn pulse_rt_session_word(handle: u64, which: u64) -> u64 {
         WORD_ERROR_LEN => s.error.len() as u64,
         WORD_STREAM => u64::from(s.stream),
         WORD_HAS_FILE => u64::from(s.file.is_some()),
+        WORD_PANICKED => u64::from(s.panicked),
         _ => 0,
     }
 }
@@ -240,6 +268,7 @@ pub unsafe extern "C" fn pulse_rt_session_read(
     let Some(file) = s.file.as_ref() else {
         return -(EIO as i64);
     };
+    #[cfg(test)]
     debug_assert!(len <= MAX_READ);
     s.buffer.clear();
     s.buffer.resize(len as usize, 0);
@@ -345,4 +374,170 @@ pub unsafe extern "C" fn pulse_rt_session_deliver(handle: u64, dest: u64, n: u64
     };
     frame.copy_from_slice(bytes);
     0
+}
+
+thread_local! {
+    /// Why the last open or write failed; empty when a call panicked.
+    static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// What a test runs a session against instead of the process's stdin,
+/// stdout and stderr.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Capture {
+    pub(crate) input: Option<File>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+}
+
+fn fail(text: String) -> u64 {
+    LAST_ERROR.with(|e| *e.borrow_mut() = text);
+    0
+}
+
+/// The process's stdin, duplicated so the session owns it.
+fn input() -> io::Result<File> {
+    #[cfg(test)]
+    if let Some(file) = CAPTURE.with(|c| c.borrow_mut().as_mut().map(|c| c.input.take())) {
+        return file.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        io::stdin().as_fd().try_clone_to_owned().map(File::from)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        io::stdin().as_handle().try_clone_to_owned().map(File::from)
+    }
+}
+
+/// Make a session: check the driver preference, install `effects` parking
+/// handlers, make the fiber and open the input when `reads` is not 0.
+/// Returns its handle, or 0 with the reason in `pulse_rt_last_error`.
+///
+/// # Safety
+/// `entry` must remain mapped and obey the fiber ABI v2 contract; the sizes
+/// must match its checked data layout and evidence depths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_session_open(
+    entry: u64,
+    frame_bytes: u64,
+    effects: u64,
+    reads: u64,
+) -> u64 {
+    let open = || -> Result<Box<Session>, String> {
+        // A session is one fiber, so no driver multiplexes its reads; opening
+        // one still reports a bad `VESPER_PULSE_DRIVER` as it always did.
+        vesper_pulse::select::open_from_env::<()>(DRIVER_ENTRIES).map_err(|e| e.to_string())?;
+        let handlers: Vec<_> = (1..=effects as u32).map(Installation::parking).collect();
+        let evidence = EvidenceVector::install(&mut EvidenceRegistry::new(), &handlers)
+            .map_err(|e| e.to_string())?;
+        let config = FiberConfig {
+            data_bytes: frame_bytes as usize,
+            ..Default::default()
+        };
+        // SAFETY: by this function's contract.
+        let entry: EntryFn = unsafe { std::mem::transmute::<usize, EntryFn>(entry as usize) };
+        // SAFETY: the linker owns the entry for the entire process. The
+        // generated main takes both sizes from the same plan as the entry.
+        let fiber = unsafe { Fiber::new(entry, 0, Rc::new(evidence), Rc::new(()), config) }
+            .map_err(|e| e.to_string())?;
+        let file = if reads != 0 { input().ok() } else { None };
+        Ok(Box::new(Session::new(fiber, file)))
+    };
+    match catch_unwind(open) {
+        Ok(Ok(session)) => Box::into_raw(session) as usize as u64,
+        Ok(Err(reason)) => fail(reason),
+        Err(_) => fail(String::new()),
+    }
+}
+
+/// Drop a session made by `pulse_rt_session_open`.
+///
+/// # Safety
+/// `handle` came from `pulse_rt_session_open` and is not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_session_close(handle: u64) {
+    // SAFETY: by the contract above.
+    drop(unsafe { Box::from_raw(handle as usize as *mut Session) });
+}
+
+/// Copy the text of the last open or write failure, as `exit_data` does.
+///
+/// # Safety
+/// `buf` holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_last_error(buf: *mut u8, cap: usize) -> u64 {
+    LAST_ERROR.with(|e| copy_out(e.borrow().as_bytes(), buf, cap))
+}
+
+/// Write `len` bytes of `bytes` and a newline to stdout (`stream` 1) or
+/// stderr (anything else). Returns 0, or 1 with the reason in
+/// `pulse_rt_last_error`.
+///
+/// # Safety
+/// `bytes` holds `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_write_line(stream: u64, bytes: *const u8, len: usize) -> u64 {
+    let text: &[u8] = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: by the contract above.
+        unsafe { std::slice::from_raw_parts(bytes, len) }
+    };
+    #[cfg(test)]
+    {
+        let captured = CAPTURE.with(|c| {
+            c.borrow_mut().as_mut().map(|c| {
+                let sink = if stream == STDOUT {
+                    &mut c.stdout
+                } else {
+                    &mut c.stderr
+                };
+                sink.extend_from_slice(text);
+                sink.push(b'\n');
+            })
+        });
+        if captured.is_some() {
+            return 0;
+        }
+    }
+    let written = if stream == STDOUT {
+        let mut out = io::stdout().lock();
+        out.write_all(text).and_then(|()| out.write_all(b"\n"))
+    } else {
+        let mut err = io::stderr().lock();
+        err.write_all(text).and_then(|()| err.write_all(b"\n"))
+    };
+    match written {
+        Ok(()) => 0,
+        Err(e) => {
+            fail(e.to_string());
+            1
+        }
+    }
+}
+
+/// `pulse_rt_write_line` streams.
+const STDOUT: u64 = 1;
+
+/// Copy `len` bytes at `ptr` (the compiler's descriptor) into `buf`.
+///
+/// # Safety
+/// `ptr` holds `len` readable bytes and `buf` holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_copy_bytes(ptr: u64, len: u64, buf: *mut u8, cap: usize) -> u64 {
+    if len as usize <= cap && len != 0 {
+        // SAFETY: by the contract above.
+        unsafe { std::ptr::copy_nonoverlapping(ptr as usize as *const u8, buf, len as usize) };
+    }
+    len
 }

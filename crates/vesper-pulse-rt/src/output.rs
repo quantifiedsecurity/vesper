@@ -1,21 +1,17 @@
 //! What a session reports when it ends: the output descriptor the compiler
 //! emits next to `main`, and the result or failure payload it describes. Both
 //! are read and rendered in Vesper (`vesper/src/lib.ves`, #8316). The Rust
-//! renderer they replace is the differential reference under `cfg(test)`.
-#[cfg(test)]
-use crate::pulse::Completed;
-use crate::{port::vesper as port, session_api::Session};
+//! renderer they replace is the differential reference. This module is only
+//! built for tests: it holds the Rust reference run.
+use crate::{port::vesper as port, pulse::Completed};
 use std::io::Write;
 
-#[cfg(test)]
 pub(crate) mod port_differential;
-#[cfg(test)]
 mod reference;
 
 /// A descriptor Vesper accepted.
 pub(crate) struct Outputs {
     bytes: Vec<u8>,
-    #[cfg(test)]
     failures: u64,
 }
 
@@ -29,14 +25,13 @@ impl Outputs {
         }
         Ok(Self {
             bytes: bytes.to_vec(),
-            #[cfg(test)]
             failures: check.failures,
         })
     }
 
     /// Whether the session declares failure types, and so needs the fallible
-    /// scheduler. (The Vesper runner reads this from the descriptor itself.)
-    #[cfg(test)]
+    /// scheduler. (The Vesper runner reads this from the descriptor itself; only the Rust
+    /// reference run asks.)
     pub(crate) fn has_failures(&self) -> bool {
         self.failures != 0
     }
@@ -45,7 +40,6 @@ impl Outputs {
 /// Report a session that stopped. A result with a declared shape is written
 /// to `out` as one line of JSON; without one the result word is the exit
 /// status. A failure comes back as the message of the error.
-#[cfg(test)]
 pub(crate) fn finish(
     done: &Completed,
     outputs: Option<&Outputs>,
@@ -59,18 +53,6 @@ pub(crate) fn finish(
         done.result,
         &done.data,
     );
-    report(&finished, out)
-}
-
-/// Run a session's fiber to its exit in Vesper and report it as `finish`
-/// does.
-pub(crate) fn run(
-    session: &mut Session,
-    outputs: Option<&Outputs>,
-    out: &mut impl Write,
-) -> Result<i32, String> {
-    let (descriptor, has_descriptor) = bytes(outputs);
-    let finished = port::session_run(session.handle(), descriptor, has_descriptor);
     report(&finished, out)
 }
 

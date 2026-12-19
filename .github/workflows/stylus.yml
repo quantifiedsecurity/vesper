@@ -67,10 +67,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_BUILD_JOBS: 1
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  CARGO_INCREMENTAL: 0
+  # The runner profile of linux-checks.yml (4 vCPUs, 16 GB).
+  BAZEL_FLAGS: --config=ci --config=gha --config=ci_opt
 
 jobs:
   native-stylus:
@@ -116,33 +114,26 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: ./.github/actions/aspect
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      # cargo-fmt hands every workspace target root to one rustfmt command,
-      # which is longer than Windows allows (os error 206). Formatting does
-      # not depend on the host, so the Linux leg checks it for everyone.
-      - name: Check formatting
-        if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
-      # The CLI suites run on the shipped compiler, the Stage 2-built `vesper`
-      # (#2743): one build serves every workflow that runs it.
+      # Bazel builds every crate with its own Rust toolchain and runs the CLI
+      # suites on the shipped compiler, the Stage 2-built `vesper` (#2743).
       - uses: ./.github/actions/bazel
         with:
           cache-name: stylus
           buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci prepare-runner
+      - run: aspect ci reclaim-disk
+      - run: aspect ci fetch-stage2-seed
+      # Every package's `rustfmt` test: the whole workspace, as `cargo fmt --all` was.
+      - name: Check formatting
+        run: bazel test $BAZEL_FLAGS --build_tests_only --test_summary=short --test_tag_filters=rustfmt //...
+      - name: Test the CLI suites
+        run: bazel test $BAZEL_FLAGS --test_summary=short --test_output=errors //crates/vesper-cli-tests:test/lsp_cli //crates/vesper-cli-tests:test/recovery_cli //crates/vesper-cli-tests:test/stylus_cli //crates/vesper-cli-tests:test/forge_cli
       - name: Install the pinned runtime for the receipt checker
         run: aspect ci install-wasmtime
       - name: Provide the shipped compiler
         uses: ./.github/actions/shipped-compiler
         env:
           WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
-          CARGO_BUILD_JOBS: 4
-      - name: Test the CLI suites
-        run: cargo test --locked -p vesper-cli-tests --test lsp_cli --test recovery_cli --test stylus_cli --test forge_cli
-        env:
-          VESPER: ${{ github.workspace }}/target/shipped-compiler/vesper
       - name: Execute actual formatting and stdio acceptance
         run: aspect acceptance test-stylus
         env:

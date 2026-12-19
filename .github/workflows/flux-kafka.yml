@@ -46,10 +46,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_BUILD_JOBS: 2
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  CARGO_INCREMENTAL: 0
+  # The runner profile of linux-checks.yml (4 vCPUs, 16 GB).
+  BAZEL_FLAGS: --config=ci --config=gha --config=ci_opt
   KAFKA_VERSION: 4.3.2
   KAFKA_SCALA: '2.13'
   KAFKA_SHA512: c2063485f90312bba795052df3e49b8eea337adf97f1111b946c60771c7a2f088055d2ccc7221d72fe30bd6a3f7a58348f14e14240eaddfe60446ea1c033618b
@@ -99,7 +97,6 @@ jobs:
         run: aspect ci interop-changes
       - uses: actions/checkout@v4
       - uses: ./.github/actions/aspect
-      - uses: dtolnay/rust-toolchain@stable
       - name: Select affected interoperability lane
         id: route
         if: github.event_name == 'pull_request'
@@ -111,8 +108,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: Swatinem/rust-cache@v2
-        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
       # Ported crates build their Vesper libraries with the shipped compiler,
       # the Stage 2-built `vesper` (VESPER_PORT_COMPILER, #2743); one build
       # serves every workflow that runs it.
@@ -121,6 +116,12 @@ jobs:
         with:
           cache-name: flux-kafka
           buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - name: Prepare the runner for the Bazel build
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: aspect ci prepare-runner
+      - name: Fetch the Stage 2 seed
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: aspect ci fetch-stage2-seed
       - name: Install the pinned runtime for the receipt checker
         if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
         run: aspect ci install-wasmtime
@@ -151,9 +152,11 @@ jobs:
           name: kafka-anvil
           path: ${{ runner.temp }}/kafka-anvil/
           if-no-files-found: ignore
+      # The broker comes from VESPER_KAFKA_HOME and the JVM from setup-java;
+      # Bazel starts tests with a clean environment, so name both.
       - name: Interop tests against the broker
         if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
-        run: cargo test --locked --release -p vesper-flux --test kafka -- --nocapture --test-threads=2
+        run: bazel test $BAZEL_FLAGS --test_summary=short --test_output=errors --test_env=VESPER_KAFKA_HOME --test_env=VESPER_KAFKA_REQUIRE --test_env=JAVA_HOME --test_env=PATH --test_arg=--nocapture --test_arg=--test-threads=2 //crates/vesper-flux:test/kafka
       - name: Unit tests (wire codec, record batches, compression)
         if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
-        run: cargo test --locked --release -p vesper-flux --lib
+        run: bazel test $BAZEL_FLAGS --test_summary=short --test_output=errors //crates/vesper-flux:vesper-flux_unit_test

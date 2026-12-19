@@ -189,7 +189,8 @@ def vesper_crate(
         test_target_compatible_with = {},
         test_timeouts = {},
         all_test_tags = [],
-        library_rustc_flags = []):
+        library_rustc_flags = [],
+        feature_variants = {}):
     """Declares the Cargo targets of the workspace member in this package.
 
     Args:
@@ -223,6 +224,11 @@ def vesper_crate(
         (the root package's `vesper-<tool>` binaries, SH0 lane 2).
       library_rustc_flags: extra rustc flags for the library alone, such as
         OPTIMIZED_CRATE_FLAGS for a crate that a bootstrap runs hot.
+      feature_variants: variant name to a dict with `features` (the complete
+        crate feature list), `tests` (integration tests to build against it),
+        and optional `add_deps` and `remove_deps` (labels) for the dependencies
+        its features add or drop. Each declares `:<dir>_<variant>` and
+        `:test/<test>_<variant>`.
       remote_tests: audited target names (or "*") allowed to execute remotely.
         Other Rust tests keep no-remote-exec, including when RBE is enabled.
       extra_compile_data: labels of files outside the package read at compile
@@ -493,6 +499,47 @@ def vesper_crate(
             rustc_env = dict(integration_rustc_env, **bin_env),
             **test_attrs
         )
+
+    # Feature variants: the library built with another feature set than the one
+    # Cargo's workspace resolution enables, and the integration tests that
+    # exercise it (`cargo test -p X --no-default-features --features F`).
+    for variant_name, variant in feature_variants.items():
+        if not lib:
+            fail("feature_variants needs a library")
+        removed = variant.get("remove_deps", [])
+        variant_normal = [d for d in normal if d not in removed] + variant.get("add_deps", [])
+        variant_lib = name + "_" + variant_name
+        variant_common = dict(common, crate_features = variant["features"])
+        rust_library(
+            name = variant_lib,
+            crate_name = lib["name"].replace("-", "_"),
+            srcs = srcs + ([lib["src"]] if lib["src"] not in srcs else []),
+            crate_root = lib["src"],
+            edition = lib["edition"],
+            compile_data = compile_files,
+            deps = variant_normal + build_deps,
+            rustc_env = pkg_env,
+            rustc_flags = library_rustc_flags,
+            visibility = ["//visibility:public"],
+            **dict(shipped, crate_features = variant["features"])
+        )
+        rust_targets.append(":" + variant_lib)
+        for t in tests:
+            if t["name"] not in variant["tests"]:
+                continue
+            label = "test/" + t["name"] + "_" + variant_name
+            wrapped_test(
+                label,
+                path_binaries = test_path_binaries.get(label, bin_labels + extra_test_path_binaries),
+                crate_name = t["name"].replace("-", "_"),
+                srcs = test_srcs + [t["src"]],
+                crate_root = t["src"],
+                edition = t["edition"],
+                compile_data = integration_files + extra_integration_compile_data,
+                deps = variant_normal + dev + build_deps + [":" + variant_lib],
+                rustc_env = dict(integration_rustc_env, **bin_env),
+                **variant_common
+            )
 
     # Examples may embed fixtures beside nested main.rs entrypoints. Explicit
     # library compile_data must not hide those example-owned files.

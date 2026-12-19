@@ -1852,6 +1852,16 @@ fn scalar_value(in ck: Ck, ty: u32) -> bool {
     node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name)
 }
 
+// A value of copy mode that keeps no view: a scalar, or a copy aggregate a call
+// returned (its branches are checked one by one, a place branch stays a scalar read).
+fn copy_value(in ck: Ck, e: u32) -> bool {
+    let ty = ex_type(in ck, e);
+    scalar_value(in ck, ty)
+        || (ty != NONE32
+            && mode_at(in ck, ty, ck.ex(e).start) == TyMode::Copy
+            && !borrows_view(in ck, e))
+}
+
 // A scalar sequence element is read out before a reserved loan activates.
 // An interval or a borrowed element may instead keep its base lent. Require
 // a plain place as the base; evaluation of the index is checked separately.
@@ -1896,12 +1906,12 @@ fn reads_only_in(inout ck: Ck, in uses: NameUses, root: u32, e: u32, temporary: 
     }
     // A scalar `if` and its statement-free blocks read what their condition and
     // branches read.
-    if ex.kind == E_IF && scalar_value(in ck, ex_type(in ck, e)) {
+    if ex.kind == E_IF && copy_value(in ck, e) {
         return reads_only_in(inout ck, in uses, root, ex.x, temporary)
             && reads_only_in(inout ck, in uses, root, ex.y, temporary)
             && (ex.z == NONE32 || reads_only_in(inout ck, in uses, root, ex.z, temporary));
     }
-    if ex.kind == E_BLOCK && ex.n == 0 && ex.x != NONE32 && scalar_value(in ck, ex_type(in ck, e)) {
+    if ex.kind == E_BLOCK && ex.n == 0 && ex.x != NONE32 && copy_value(in ck, e) {
         return reads_only_in(inout ck, in uses, root, ex.x, temporary);
     }
     if ex.kind != E_CALL {
@@ -2335,6 +2345,48 @@ fn disjoint_field_arg(
 }
 
 // Whether the argument `arg` (`arg_id`) of a method call on the field place
+// `receiver_id` is a `match` of such a disjoint read
+// (`self.cells.push(match self.saved.try_get(i) { Some(v) => v, None => d })`):
+// no arm names the binding and the result is a copy that keeps no view.
+fn disjoint_match_arg(
+    inout ck: Ck,
+    in uses: NameUses,
+    receiver_id: u32,
+    arg: Ex,
+    arg_id: u32,
+) -> bool {
+    if arg.kind != E_MATCH || arg.y == MATCH_WRITABLE_FLAG {
+        return false;
+    }
+    let ty = ex_type(in ck, arg_id);
+    if ty == NONE32
+        || mode_at(in ck, ty, arg.start) != TyMode::Copy
+        || borrows_view(in ck, arg_id)
+    {
+        return false;
+    }
+    let root = place_root(in ck, receiver_id);
+    if root == NONE32 {
+        return false;
+    }
+    let scrutinee = ck.ex(arg.x);
+    if !disjoint_method_arg(inout ck, in uses, receiver_id, scrutinee, arg.x) {
+        return false;
+    }
+    for a in 0..widen_u64(arg.n) {
+        let arm = match ck.arms.try_get(widen_u64(arg.a) +% a) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let body = ck.ex(arm.body);
+        if indexed_name_inside(in ck, in uses, root, body.start, body.end) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the argument `arg` (`arg_id`) of a method call on the field place
 // `receiver_id` is a method call whose `in` receiver is a field place disjoint
 // from it (`self.out.extend(in self.section.as_slice())`) and whose own
 // arguments do not name the binding.
@@ -2349,7 +2401,17 @@ fn disjoint_method_arg(
         return false;
     }
     let first = ck.ex(arg.x);
-    if first.kind != E_FIELD || receiver_pass(inout ck, arg_id, arg, first) != P_IN {
+    if first.kind != E_FIELD {
+        return false;
+    }
+    // An `inout` receiver of a disjoint field (`self.path.push(self.names.intern(..))`)
+    // is written before the reserved receiver activates, and a copy result holds no view.
+    let pass = receiver_pass(inout ck, arg_id, arg, first);
+    let ty = ex_type(in ck, arg_id);
+    let value_result = ty != NONE32
+        && mode_at(in ck, ty, arg.start) == TyMode::Copy
+        && !borrows_view(in ck, arg_id);
+    if pass != P_IN && !(pass == P_INOUT && value_result) {
         return false;
     }
     let root = place_root(in ck, receiver_id);
@@ -2474,6 +2536,7 @@ fn call_conflicts(
                             && !sibling_field_query(inout ck, callee.x, a)
                             && !disjoint_field_arg(inout ck, in uses, callee.x, a, arg.expr)
                             && !disjoint_method_arg(inout ck, in uses, callee.x, a, arg.expr)
+                            && !disjoint_match_arg(inout ck, in uses, callee.x, a, arg.expr)
                             && !(arg_pass(inout ck, ex, i, arg) != P_INOUT
                                 && reads_only(inout ck, in uses, root, arg.expr))
                             && !(place_root(in ck, arg.expr) == NONE32

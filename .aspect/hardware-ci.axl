@@ -240,15 +240,29 @@ def gpu_validation_result(output, status, tell):
         return 1
     return 0
 
+_GPU_TARGETS = ["//crates/vesper-gpu-compute/...", "//crates/vesper-kinetic/gpu/..."]
+_GPU_VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
+
 def _validate_gpu(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     path = root + "/validation.log"
-    diagnostics = scratch_dir(ctx, "vesper-vulkan-validation-") + "/stderr"
-    argv = ["test", "--locked", "-p", "vesper-gpu-compute", "-p", "vesper-kinetic-gpu", "--", "--nocapture", "--test-threads=1"]
-    status = command(ctx, "cargo", argv, root).stdout(ctx.std.fs.create(path)).stderr(ctx.std.fs.create(diagnostics)).status()
-    output = ctx.std.fs.read_to_string(path) + ctx.std.fs.read_to_string(diagnostics)
+    bazel = ctx.std.env.var("BAZEL") or "bazel"
+    flags = (ctx.std.env.var("BAZEL_FLAGS") or "").split()
+    # The test logs carry the validation layer's messages, so print all of
+    # them, and run the tests one at a time as the layer reports per device.
+    argv = ["test"] + flags + [
+        "--nocache_test_results",
+        "--test_output=all",
+        "--test_env=VK_INSTANCE_LAYERS=" + _GPU_VALIDATION_LAYER,
+        "--test_env=VESPER_GPU_REQUIRE",
+        "--test_env=VESPER_GPU_DEVICE",
+        "--test_arg=--nocapture",
+        "--test_arg=--test-threads=1",
+    ] + _GPU_TARGETS
+    result = command(ctx, bazel, argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    output = result.stdout + result.stderr
     ctx.std.fs.write(path, output)
-    return gpu_validation_result(output, exit_code(status), ctx.std.io.stdout.write)
+    return gpu_validation_result(output, exit_code(result.status), ctx.std.io.stdout.write)
 
 validate_gpu = task(
     kind = "validate-gpu",

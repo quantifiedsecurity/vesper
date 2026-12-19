@@ -7,9 +7,10 @@
 //! size, the descriptor and the input; the two runs must agree on the status
 //! or error, the line printed and every resume the fiber saw.
 use crate::{
-    DRIVER_ENTRIES, output,
+    output,
     output::port_differential::{Rng, outputs},
     pulse,
+    session_api::{CAPTURE, Capture},
 };
 use std::{
     cell::RefCell,
@@ -91,11 +92,17 @@ unsafe extern "C" fn scripted(ctx: *mut FiberContext, _: u64) -> u64 {
     }
 }
 
+/// The slots of the driver the old runtime opened.
+const DRIVER_ENTRIES: u32 = 64;
+
+/// The text the entry points print before a failure.
+const FAILURE_PREFIX: &str = "Pulse session failed: ";
+
 /// The old `run_session` body: a runtime over the Pulse scheduler and a
 /// driver.
 ///
 /// # Safety
-/// As `run_with`.
+/// The test entry follows the fiber ABI with the one evidence slot it asks for.
 unsafe fn reference_run(
     entry: EntryFn,
     frame_bytes: u32,
@@ -240,6 +247,8 @@ unsafe fn reference(
     unsafe { reference_run(entry, frame_bytes, effects, descriptor, file, out) }
 }
 
+/// The Vesper runner, through the entry points a compiled `main` calls, over
+/// the same input and a captured stdout and stderr.
 unsafe fn port(
     entry: EntryFn,
     frame_bytes: u32,
@@ -248,8 +257,41 @@ unsafe fn port(
     file: Option<File>,
     out: &mut Vec<u8>,
 ) -> Result<i32, String> {
-    // SAFETY: as `observe` says.
-    unsafe { crate::run_with(entry, frame_bytes, effects, descriptor, file, out) }
+    let reads = u32::from(file.is_some());
+    CAPTURE.with(|c| {
+        *c.borrow_mut() = Some(Capture {
+            input: file,
+            ..Default::default()
+        });
+    });
+    // SAFETY: the test entry follows the fiber ABI.
+    let status = unsafe {
+        match descriptor {
+            None => crate::vesper_pulse_run_v2(entry, frame_bytes, effects, reads),
+            Some(bytes) => crate::vesper_pulse_run_typed_v2(
+                entry,
+                frame_bytes,
+                effects,
+                reads,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            ),
+        }
+    };
+    let capture = CAPTURE
+        .with(|c| c.borrow_mut().take())
+        .expect("the capture");
+    out.extend_from_slice(&capture.stdout);
+    if capture.stderr.is_empty() {
+        return Ok(status);
+    }
+    let text = String::from_utf8_lossy(&capture.stderr).into_owned();
+    assert_eq!(status, 1, "a failure returns the runtime error");
+    Err(text
+        .strip_prefix(FAILURE_PREFIX)
+        .and_then(|t| t.strip_suffix('\n'))
+        .expect("a failure line")
+        .to_owned())
 }
 
 const READ_LENS: [u64; 9] = [0, 1, 2, 7, 64, 100, 4095, 4096, 4097];

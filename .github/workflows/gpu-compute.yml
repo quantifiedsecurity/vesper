@@ -55,11 +55,13 @@ env:
 jobs:
   lavapipe:
     runs-on: ubuntu-latest
-    # A cache miss builds the shipped compiler (about 48 minutes).
+    # A cold Bazel cache builds the Stage 2 compiler first (about 48 minutes).
     timeout-minutes: 120
     env:
       VESPER_GPU_REQUIRE: '1'
       VESPER_GPU_DEVICE: llvmpipe
+      # The runner profile of linux-checks.yml (4 vCPUs, 16 GB).
+      BAZEL_FLAGS: --config=ci --config=gha --config=ci_opt
     steps:
       # Merge gate: a pull request that cannot merge yet runs no CI.
       - name: Check out the pull request head for the merge gate
@@ -88,35 +90,22 @@ jobs:
           base-ref: ${{ github.event.pull_request.base.ref }}
           head-sha: ${{ github.event.pull_request.head.sha }}
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/aspect
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      # Crates with Vesper ports build their libraries with the shipped compiler,
-      # the Stage 2-built `vesper` (VESPER_PORT_COMPILER); one build
-      # serves every workflow that runs it.
+      # Bazel builds the crates with its own hermetic Rust toolchain and builds
+      # the Vesper libraries with the Stage 2-built `vesper` (//:vesper_shipped_compiler),
+      # so the runner needs no cargo and no separately provided compiler.
       - uses: ./.github/actions/bazel
         with:
           cache-name: gpu-compute
           buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
-      - name: Install the pinned runtime for the receipt checker
-        run: aspect ci install-wasmtime
-      - name: Provide the shipped compiler
-        uses: ./.github/actions/shipped-compiler
-        env:
-          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+      - run: aspect ci prepare-runner
+      - run: aspect ci reclaim-disk
+      - run: aspect ci fetch-stage2-seed
       - name: Install Mesa lavapipe and the Vulkan validation layers
         run: aspect ci install-vulkan
       - name: Show the Vulkan device
         run: aspect ci report-vulkan
-      - name: Check formatting
-        run: cargo fmt -p vesper-gpu-compute -p vesper-kinetic-gpu -- --check
-      - name: Clippy
-        run: cargo clippy --locked -p vesper-gpu-compute -p vesper-kinetic-gpu --all-targets -- -D warnings
-      - name: Differential tests on lavapipe
-        run: cargo test --locked -p vesper-gpu-compute -p vesper-kinetic-gpu -- --nocapture
+      # rustfmt and Clippy are Bazel test targets of the same packages.
+      - name: Format, Clippy and the differential tests on lavapipe
+        run: bazel test $BAZEL_FLAGS --test_summary=short --test_output=errors --test_env=VESPER_GPU_REQUIRE --test_env=VESPER_GPU_DEVICE //crates/vesper-gpu-compute/... //crates/vesper-kinetic/gpu/...
       - name: Same tests under the Khronos validation layer
-        env:
-          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
         run: aspect ci validate-gpu
