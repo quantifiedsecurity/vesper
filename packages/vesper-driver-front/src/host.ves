@@ -801,12 +801,10 @@ pub fn dh_session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
 // Only commands that take ownership of an AST need a working copy. Keep
 // the session's original for a retry or for lowering after a no-op rewrite.
 fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
-    session_ast_with(in s, in text, true)
+    session_ast_mode(in s, in text, true)
 }
 
-// `session_ast`; `erase_modal` projects the modal axes away. The Lean
-// projection keeps them: its ghost witnesses are proof terms, not code.
-fn session_ast_with(in s: HostSession, in text: Str, erase_modal: bool) -> Option[Ast] {
+fn session_ast_mode(in s: HostSession, in text: Str, project_runtime: bool) -> Option[Ast] {
     if s.packaged {
         return match s.merged.try_get(0) {
             Option::Some(merged) => {
@@ -834,7 +832,7 @@ fn session_ast_with(in s: HostSession, in text: Str, erase_modal: bool) -> Optio
     };
     match erased {
         Option::Some(module) => {
-            if erase_modal && has_modal(in module) {
+            if project_runtime && has_modal(in module) {
                 Option::Some(project(in module, text.len(), true))
             } else {
                 Option::Some(module)
@@ -866,7 +864,7 @@ const OPTIMIZER_VALIDATION_FAILED: Str = "optimizer validation failed: ";
 // is checked again first, where an annotation the optimizer wrote can fail
 // (`Tensor` spelled without its arguments, `check::check`'s E0761).
 fn lowering_module(in s: HostSession) -> Lowering {
-    lowering_module_of(in s, false)
+    lowering_module_of(in s, false, true)
 }
 
 // The session's parse for lowering: the module as `session_ast` parses it
@@ -874,10 +872,13 @@ fn lowering_module(in s: HostSession) -> Lowering {
 // `generators` and the source is one file, lowered by `lower_shells` (its
 // deferred shells become frames and `next` bodies); otherwise it is None,
 // which the lowering passes decline.
-fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(Ast, bool)] {
-    // The Lean extraction (`generators`) keeps the modal axes: its ghost
-    // witnesses are proof terms.
-    let mut parsed = match session_ast_with(in s, in text, !generators) {
+fn lowering_parse(
+    in s: HostSession,
+    in text: Str,
+    generators: bool,
+    project_runtime: bool,
+) -> Option[(Ast, bool)] {
+    let mut parsed = match session_ast_mode(in s, in text, project_runtime) {
         Option::Some(a) => a,
         Option::None => return Option::None,
     };
@@ -919,7 +920,7 @@ fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(
 
 // `lowering_module`, answering a single-file module with generators when
 // `generators` (the Lean extraction's world holds their frames).
-fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
+fn lowering_module_of(in s: HostSession, generators: bool, project_runtime: bool) -> Lowering {
     if s.include_tests {
         return Lowering::LowerDeclined;
     }
@@ -937,12 +938,17 @@ fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
     } else {
         text
     };
-    let (parsed, lowered_generators) = match lowering_parse(in s, in text.as_str(), generators) {
+    let (parsed, lowered_generators) = match lowering_parse(
+        in s,
+        in text.as_str(),
+        generators,
+        project_runtime,
+    ) {
         Option::Some(parse) => parse,
         Option::None => return Lowering::LowerDeclined,
     };
     let mut rewritten = false;
-    let parsed = if s.ast_optimize {
+    let parsed = if s.ast_optimize && (project_runtime || !has_modal(in parsed)) {
         let (optimized, changed) = match optimized_ast_of(
             in text.as_str(),
             sink parsed,
@@ -954,7 +960,7 @@ fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
             // table for those methods yet. Use the checked source path
             // shared with --no-opt, retaining the tensor and Pact gates.
             Option::None if generators && !lowered_generators && !s.packaged => {
-                match session_ast_with(in s, in text.as_str(), false) {
+                match session_ast_mode(in s, in text.as_str(), project_runtime) {
                     Option::Some(original) if original.confs.len() != 0 => (original, false),
                     _ => return Lowering::LowerDeclined,
                 }
@@ -971,7 +977,7 @@ fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
             rewritten = true;
             optimized
         } else {
-            match lowering_parse(in s, in text.as_str(), generators) {
+            match lowering_parse(in s, in text.as_str(), generators, project_runtime) {
                 Option::Some((a, _)) => a,
                 Option::None => return Lowering::LowerDeclined,
             }
@@ -1043,7 +1049,7 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
             return EMIT_LEAN_GENERATOR_RESULT;
         },
     }
-    let (text, parsed) = match lowering_module_of(in s, true) {
+    let (text, parsed) = match lowering_module_of(in s, true, false) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
         Lowering::LowerDeclined => return declined(inout s, WHY_LEAN_LOWERING_DECLINED),
@@ -1091,7 +1097,7 @@ fn pact_lean_words(in s: HostSession) -> PactLean {
         Option::Some(t) => t,
         Option::None => return PactLean::PactNone,
     };
-    let parsed = match session_ast_with(in s, in text.as_str(), false) {
+    let parsed = match session_ast_mode(in s, in text.as_str(), false) {
         Option::Some(a) => a,
         Option::None => return PactLean::PactNone,
     };

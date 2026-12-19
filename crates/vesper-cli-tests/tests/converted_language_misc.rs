@@ -404,7 +404,7 @@ fn untyped_value_enum_members_are_shared_across_modules() {
         ),
         (
             "src/lib.ves",
-            "use self::common::Helper;\nuse self::other::decode;\nfn main() -> (u8, u64, u64) {\n    let tag: u8 = Helper::Lookup;\n    let hit = match 6u64 { Helper::Trace => 1, _ => 0 };\n    (tag, decode(Helper::Update), hit)\n}\n",
+            "use self::common::Helper;\nuse self::other::decode;\nfn main() -> (u8, u64, u64) {\n    let tag: u8 = Helper::Lookup;\n    let hit: u64 = match 6u64 { Helper::Trace => 1, _ => 0 };\n    (tag, decode(Helper::Update), hit)\n}\n",
         ),
     ]);
     assert_eq!(run(scratch.path()), "(1, 20, 1)");

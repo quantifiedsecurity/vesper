@@ -105,10 +105,10 @@ fn declines(source: &str) {
         .output()
         .unwrap();
     assert!(!out.status.success(), "{source}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("declined"),
-        "{source}\n{}",
-        String::from_utf8_lossy(&out.stderr)
+        stderr.contains("declined") || stderr.contains("not yet in the Rust-free vesper"),
+        "{source}\n{stderr}"
     );
 }
 

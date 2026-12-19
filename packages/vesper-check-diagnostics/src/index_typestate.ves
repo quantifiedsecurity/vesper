@@ -352,23 +352,36 @@ fn impl_supported_at(in a: Ast, in states: ChunkSeq[u64], at: u64) -> bool {
             if !stateful_target {
                 return true;
             }
+            let target = type_at(in a, imp.ty);
+            let target_args = list_len(in a, target.b);
+            let mut target_has_index = false;
+            for k in 0..target_args {
+                if is_index_arg(in a, target.a, k) {
+                    target_has_index = true;
+                }
+            }
             if list_len(in a, imp.methods) == 0 {
-                let target = type_at(in a, imp.ty);
-                for k in 0..list_len(in a, target.b) {
-                    if is_index_arg(in a, target.a, k) {
+                return !target_has_index && list_len(in a, imp.generics) == 0;
+            }
+            // Bare `impl Stats` or ordinary generic `impl[T] Tagged[T]` without
+            // index arguments on the impl target.
+            if !target_has_index && target_args < arity_of(in a, target.a) {
+                let m0 = fn_node(in a, list_at(in a, imp.methods, 0));
+                let scope0 = scope_of(in a, m0);
+                for g in 0..list_len(in a, imp.generics) {
+                    if index_type(in a, scope0.name, generic_name(in a, imp.generics, g))
+                        != none()
+                    {
                         return false;
                     }
                 }
-                return list_len(in a, imp.generics) == 0;
+                return true;
             }
             for j in 0..list_len(in a, imp.methods) {
                 let m = fn_node(in a, list_at(in a, imp.methods, j));
                 let mut scope = scope_of(in a, m);
                 scope.generics = imp.generics;
-                if !only_index_binders(in a, scope)
-                    || !valid_binders(in a, scope)
-                    || !valid_type(in a, scope, imp.ty)
-                {
+                if !valid_binders(in a, scope) || !valid_type(in a, scope, imp.ty) {
                     return false;
                 }
             }
@@ -721,6 +734,7 @@ fn account(inout w.{accounted}: Walk, name: u32) {
 // binder that stands alone in a pre type takes the term of that index. False
 // when one stays unbound or a parameter is not the local's type.
 fn infer(in a: Ast, in w: Walk, f: FnNode, in touched: ChunkSeq[u64], inout sub: Sub) -> bool {
+    let scope = scope_of(in a, f);
     let mut gens = ChunkSeq::new[u32]();
     combined_generics(in a, f, inout gens);
     for i in 0..gens.len() {
@@ -729,7 +743,10 @@ fn infer(in a: Ast, in w: Walk, f: FnNode, in touched: ChunkSeq[u64], inout sub:
             Option::Some(g) => g.name,
             Option::None => none(),
         };
-        if name != none() && !contains(in sub.all, widen_u64(name)) {
+        if name != none()
+            && index_type(in a, scope.name, name) != none()
+            && !contains(in sub.all, widen_u64(name))
+        {
             sub.all.push(widen_u64(name));
         }
     }
@@ -849,7 +866,8 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
     if !method_gens.is_empty() {
         // Binders of the enclosing impl are never written at a call: with any
         // of them the call is inferred, or not followed.
-        if list_len(in a, e.b) == list_len(in a, f.generics)
+        if list_len(in a, e.b) != 0
+            && list_len(in a, e.b) == list_len(in a, f.generics)
             && list_len(in a, f.generics) == method_gens.len()
         {
             // Every written index must be well formed for its binder, in the
@@ -1624,14 +1642,16 @@ fn check_return_post_state(in a: Ast, inout w: Walk, ret_expr: ExprNode) {
             continue;
         }
         let post = type_at(in a, post_of(in a, p.ty));
-        let counts = u64_at(in w.counts, slot);
-        if post.kind != TYPE_NAMED || list_len(in a, post.b) != counts {
+        if post.kind != TYPE_NAMED || list_len(in a, post.b) != arity_of(in a, post.a) {
             unsupported(inout w);
             return;
         }
         let none_yet = empty_sub();
         let mut at = u64_at(in w.firsts, slot);
-        for j in 0..counts {
+        for j in 0..list_len(in a, post.b) {
+            if !is_index_arg(in a, post.a, j) {
+                continue;
+            }
             let mut enc = ChunkSeq::new[u64]();
             if !encode(in a, list_at(in a, post.b, j), in none_yet, inout enc) {
                 unsupported(inout w);
@@ -1674,14 +1694,16 @@ fn ends_in_post_state(in a: Ast, f: FnNode, inout w: Walk) {
             return;
         }
         let post = type_at(in a, post_of(in a, p.ty));
-        let counts = u64_at(in w.counts, slot);
-        if post.kind != TYPE_NAMED || list_len(in a, post.b) != counts {
+        if post.kind != TYPE_NAMED || list_len(in a, post.b) != arity_of(in a, post.a) {
             unsupported(inout w);
             return;
         }
         let none_yet = empty_sub();
         let mut at = u64_at(in w.firsts, slot);
-        for j in 0..counts {
+        for j in 0..list_len(in a, post.b) {
+            if !is_index_arg(in a, post.a, j) {
+                continue;
+            }
             let mut enc = ChunkSeq::new[u64]();
             if !encode(in a, list_at(in a, post.b, j), in none_yet, inout enc) {
                 unsupported(inout w);
@@ -1778,13 +1800,32 @@ fn erase(in a: Ast, in states: ChunkSeq[u64], in rewrites: ChunkSeq[u64]) -> Ast
             {
                 continue;
             }
-            if list_len(in a, imp.generics) != 0 {
-                let mut bare_imp = imp;
-                bare_imp.generics = 0;
-                w.impls.set(idx_from_raw[ImplNode](n32(i)), bare_imp);
-                for j in 0..list_len(in a, imp.methods) {
-                    let scope = scope_of(in a, fn_node(in a, list_at(in a, imp.methods, j)));
-                    stripped.push(widen_u64(scope.name));
+            if list_len(in a, imp.generics) != 0 && list_len(in a, imp.methods) != 0 {
+                let scope0 = scope_of(in a, fn_node(in a, list_at(in a, imp.methods, 0)));
+                let mut kept_gens = ChunkSeq::new[u32]();
+                let mut removed_any = false;
+                for g in 0..list_len(in a, imp.generics) {
+                    let gid = list_at(in a, imp.generics, g);
+                    if index_type(in a, scope0.name, generic_name(in a, imp.generics, g))
+                        != none()
+                    {
+                        removed_any = true;
+                    } else {
+                        kept_gens.push(gid);
+                    }
+                }
+                if removed_any {
+                    let mut bare_imp = imp;
+                    bare_imp.generics = if kept_gens.is_empty() {
+                        0
+                    } else {
+                        list_new(inout w, in kept_gens)
+                    };
+                    w.impls.set(idx_from_raw[ImplNode](n32(i)), bare_imp);
+                    for j in 0..list_len(in a, imp.methods) {
+                        let scope = scope_of(in a, fn_node(in a, list_at(in a, imp.methods, j)));
+                        stripped.push(widen_u64(scope.name));
+                    }
                 }
             }
             for j in 0..list_len(in a, imp.methods) {
