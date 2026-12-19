@@ -161,7 +161,6 @@ pub const PORTS: &[Port] = &[
     ("vesper-resonance", "resonance", VESPER, None, B),
     ("vesper-silicon", "silicon", VESPER, None, B),
     ("vesper-simpulse", "simpulse", VESPER, None, B),
-    ("vesper-span", "span", VESPER, CRATE_PORT, B),
     ("vesper-std-driver", "stddriver", VESPER, None, B),
     ("vesper-tensor", "tensor", VESPER, None, B),
     (

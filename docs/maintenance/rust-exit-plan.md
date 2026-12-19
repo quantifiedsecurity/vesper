@@ -14,7 +14,7 @@ The census sorts every crate into one class:
 | `gone` | The Vesper port is the only build. Rust that remains is boundary glue or a seed copy another Rust crate links. |
 | `flip` | Full function and 0 differences: flip to Vesper and delete the Rust. |
 | `partial` | A port exists but is unfinished. |
-| `compiler` | Rust used by compiler-adjacent crates (for example `vesper-syntax`, `vesper-core`, `vesper-span`). |
+| `compiler` | Rust used by compiler-adjacent crates (for example `vesper-syntax`, `vesper-core`, `vesper-highlight`). |
 | `unported` | No Vesper port yet. |
 | `c-api` | A Rust wrapper over a C or OS API. The goal is to call the API from Vesper through `.vsys` with no Rust in between. |
 | `rust-lib` | A wrapper over a Rust-only library that Vesper can replace. |
@@ -65,7 +65,7 @@ request.
    are argument arrays. Use an object with `argv` and `env` for
    command-specific variables, `cargo_target` and `args` for paths relative to
    Cargo's target directory, or `sequence` for commands that run in order and
-   stop at the first failure. `scripts/ci/flip-gate/vesper-span.json` is a
+   stop at the first failure. `scripts/ci/flip-gate/bench-pmu-window.json` is a
    worked example.
 2. **ABBA.** Either point `rust` and `vesper` at two commands that run the same
    workload once, and the gate alternates them Rust, Vesper, Vesper, Rust for

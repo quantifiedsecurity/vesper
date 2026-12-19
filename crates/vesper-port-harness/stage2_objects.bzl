@@ -41,7 +41,6 @@ STAGE2_OBJECTS = [
     "pilot",
     "port_build",
     "response",
-    "span",
     "warp",
     "wheel",
     "target",
