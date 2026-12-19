@@ -1,0 +1,81 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`file_system_runs_like_the_native_host`).
+// Program 0: the answer is the native host's (the JIT bound to the reference `vstd_fs_*` host, on Linux, whose errnos the shim reports).
+// deps: @vesper-std/fs
+// dir: /work
+// expect: 17797870900085804813
+// left: /work/a.txt = short
+// left: /work/b.txt = new
+// left: /work/empty.txt =
+
+fn path(in name: Str) -> ChunkSeq[u8] {
+    let mut p = ChunkSeq::new[u8]();
+    p.extend(in "/work/".as_bytes());
+    p.extend(in name.as_bytes());
+    p
+}
+fn mix(acc: u64, x: u64) -> u64 { wrapping_add(wrapping_mul(acc, 1000003), x) }
+fn zeros(n: u64) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    for _i in 0..n { b.push(0); }
+    b
+}
+fn sum(in b: Slice[u8], n: u64) -> u64 {
+    let mut t: u64 = 0;
+    for i in 0..n {
+        match b.try_get(i) {
+            Option::Some(x) => { t = wrapping_add(wrapping_mul(t, 31), widen_u64(x)); },
+            Option::None => {},
+        }
+    }
+    t
+}
+// Write `data` to `name` in `mode`: the status, error and a missing-file marker.
+fn put(in name: Str, mode: u32, in data: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let p = path(name);
+    match StdFs::vstd_fs_open(in p.as_slice(), mode, inout err) {
+        Option::Some(f) => {
+            let mut f = f;
+            let s = StdFs::vstd_fs_write(inout f, in data, inout err);
+            StdFs::vstd_fs_close(sink f);
+            mix(widen_u64(s), err)
+        },
+        Option::None => mix(77, err),
+    }
+}
+// Read `name` through a buffer of `cap` bytes: length, contents and errors.
+fn get(in name: Str, cap: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let p = path(name);
+    match StdFs::vstd_fs_open(in p.as_slice(), 0, inout err) {
+        Option::Some(f) => {
+            let mut f = f;
+            let len = StdFs::vstd_fs_file_len(in f);
+            let mut buf = zeros(cap);
+            let n = StdFs::vstd_fs_read(inout f, inout buf.as_slice_mut(), inout err);
+            let again = StdFs::vstd_fs_read(inout f, inout buf.as_slice_mut(), inout err);
+            StdFs::vstd_fs_close(sink f);
+            mix(mix(mix(mix(len, n), sum(buf.as_slice(), n)), again), err)
+        },
+        Option::None => mix(99, err),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs]] {
+    let mut acc: u64 = 0;
+    acc = mix(acc, put("a.txt", 1, "hello, wasm seed".as_bytes()));
+    acc = mix(acc, get("a.txt", 64));
+    acc = mix(acc, get("a.txt", 5));
+    acc = mix(acc, put("a.txt", 3, " and more".as_bytes()));
+    acc = mix(acc, get("a.txt", 64));
+    acc = mix(acc, put("a.txt", 1, "short".as_bytes()));
+    acc = mix(acc, get("a.txt", 64));
+    acc = mix(acc, put("a.txt", 2, "clash".as_bytes()));
+    acc = mix(acc, put("b.txt", 2, "new".as_bytes()));
+    acc = mix(acc, get("b.txt", 64));
+    acc = mix(acc, get("missing.txt", 64));
+    acc = mix(acc, put("no/such/dir.txt", 1, "x".as_bytes()));
+    acc = mix(acc, put("empty.txt", 1, "".as_bytes()));
+    acc = mix(acc, get("empty.txt", 8));
+    acc
+}

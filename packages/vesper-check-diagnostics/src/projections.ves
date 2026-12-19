@@ -29,7 +29,7 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-data::types::{TyMode, TyPass};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at};
-use self::linear::{method_fn};
+use self::linear::{ex_type, method_fn};
 use @vesper-std/arena::idx_from_raw;
 
 // Between a type and its function in a path.
@@ -321,6 +321,37 @@ pub fn argument_projection(in ck: Ck, in proj: Projections, call: u32, i: u64) -
     pi
 }
 
+// `argument_projection` of argument `i` of a method call `recv.m(..)`: the
+// projections of the parameter after the receiver that the argument binds, when
+// the receiver's type resolves the method. Used to follow a projected
+// parameter forwarded to a method (`module.import_function(inout builder, f)`).
+fn method_argument_projection(in ck: Ck, in proj: Projections, call: u32, i: u64) -> u64 {
+    let ex = ck.ex(call);
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_FIELD {
+        return NONE64;
+    }
+    let f = method_fn(in ck, ex_type(in ck, callee.x), callee.y);
+    if f == NONE32 {
+        return NONE64;
+    }
+    let sig = ck.fsig(f);
+    // The receiver is the first parameter.
+    if sig.effect != NONE32 || widen_u64(sig.param_count) != widen_u64(ex.n) +% 1 {
+        return NONE64;
+    }
+    let p = ck.param(widen_u64(sig.param_start) +% 1 +% i);
+    let arg = actual_arg(in ck, ex, i);
+    if p.projections == 0 || (arg.explicit && arg.pass != p.pass) {
+        return NONE64;
+    }
+    let pi = projected_at(in proj, p.start, p.end);
+    if pi == NONE64 || path_count(in proj, pi) != widen_u64(p.projections) {
+        return NONE64;
+    }
+    pi
+}
+
 // Only a unique direct argument with the right overall mode can be
 // diagnosed as a projection mismatch or a reborrow of a shared field.
 fn direct_argument(in ck: Ck, start: u64, end: u64, pass: u8) -> (u32, u32, u64) {
@@ -483,7 +514,10 @@ fn field_parents_with_buffers(
             let ok = callees.try_set(widen_u64(ex.x), 1);
             for j in 0..widen_u64(ex.n) {
                 if let Option::Some(arg) = ck.args.try_get(widen_u64(ex.a) +% j) {
-                    let selected = argument_projection(in ck, in proj, wrapping_u32(i), j);
+                    let mut selected = argument_projection(in ck, in proj, wrapping_u32(i), j);
+                    if selected == NONE64 {
+                        selected = method_argument_projection(in ck, in proj, wrapping_u32(i), j);
+                    }
                     let _ = selectors.try_set(widen_u64(arg.expr), selected);
                 }
             }

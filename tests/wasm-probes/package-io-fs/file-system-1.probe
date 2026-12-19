@@ -1,0 +1,155 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`file_system_runs_like_the_native_host`).
+// Program 1: the answer is the native host's (the JIT bound to the reference `vstd_fs_*` host, on Linux, whose errnos the shim reports).
+// deps: @vesper-std/fs
+// dir: /work
+// expect: 16407065768080495943
+// left: /work/d1/a-much-longer-file-name.txt = z
+// left: /work/d2/x/
+// missing: /work/d2/x/y
+
+fn path(in name: Str) -> ChunkSeq[u8] {
+    let mut p = ChunkSeq::new[u8]();
+    p.extend(in "/work/".as_bytes());
+    p.extend(in name.as_bytes());
+    p
+}
+fn mix(acc: u64, x: u64) -> u64 { wrapping_add(wrapping_mul(acc, 1000003), x) }
+fn zeros(n: u64) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    for _i in 0..n { b.push(0); }
+    b
+}
+fn sum(in b: Slice[u8], n: u64) -> u64 {
+    let mut t: u64 = 0;
+    for i in 0..n {
+        match b.try_get(i) {
+            Option::Some(x) => { t = wrapping_add(wrapping_mul(t, 31), widen_u64(x)); },
+            Option::None => {},
+        }
+    }
+    t
+}
+// Write `data` to `name` in `mode`: the status, error and a missing-file marker.
+fn put(in name: Str, mode: u32, in data: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let p = path(name);
+    match StdFs::vstd_fs_open(in p.as_slice(), mode, inout err) {
+        Option::Some(f) => {
+            let mut f = f;
+            let s = StdFs::vstd_fs_write(inout f, in data, inout err);
+            StdFs::vstd_fs_close(sink f);
+            mix(widen_u64(s), err)
+        },
+        Option::None => mix(77, err),
+    }
+}
+// Read `name` through a buffer of `cap` bytes: length, contents and errors.
+fn get(in name: Str, cap: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let p = path(name);
+    match StdFs::vstd_fs_open(in p.as_slice(), 0, inout err) {
+        Option::Some(f) => {
+            let mut f = f;
+            let len = StdFs::vstd_fs_file_len(in f);
+            let mut buf = zeros(cap);
+            let n = StdFs::vstd_fs_read(inout f, inout buf.as_slice_mut(), inout err);
+            let again = StdFs::vstd_fs_read(inout f, inout buf.as_slice_mut(), inout err);
+            StdFs::vstd_fs_close(sink f);
+            mix(mix(mix(mix(len, n), sum(buf.as_slice(), n)), again), err)
+        },
+        Option::None => mix(99, err),
+    }
+}
+
+fn dir(in name: Str, all: bool) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let p = path(name);
+    let s = StdFs::vstd_fs_create_dir(in p.as_slice(), all, inout err);
+    mix(widen_u64(s), err)
+}
+fn meta(in name: Str, follow: bool) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let p = path(name);
+    let mut m = FsMeta { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0 };
+    let s = StdFs::vstd_fs_metadata(in p.as_slice(), follow, inout m, inout err);
+    let recent: u64 = if m.mtime_s > 1700000000 { 1 } else { 0 };
+    // A directory's size depends on the file system, so it is left out.
+    let size: u64 = if m.kind == meta_kind_dir() { 0 } else { m.size };
+    mix(mix(mix(mix(widen_u64(s), err), size), widen_u64(m.kind)), recent)
+}
+fn meta_kind_dir() -> u32 { 2 }
+fn list(in name: Str, cap: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let p = path(name);
+    match StdFs::vstd_fs_read_dir(in p.as_slice(), inout err) {
+        Option::Some(d) => {
+            let mut d = d;
+            let mut total: u64 = 0;
+            let mut count: u64 = 0;
+            let mut short: u64 = 0;
+            let mut buf = zeros(cap);
+            loop {
+                let mut kind: u32 = 0;
+                let n = StdFs::vstd_fs_dir_next(inout d, inout buf.as_slice_mut(), inout kind);
+                if n < 0 { break; }
+                let len = wrapping_u64(n);
+                if len > buf.len() {
+                    short = wrapping_add(short, 1);
+                    buf = zeros(len);
+                    continue;
+                }
+                count = wrapping_add(count, 1);
+                total = wrapping_add(total, wrapping_mul(sum(buf.as_slice(), len), widen_u64(kind)));
+                // Back to the asked size, so `short` does not depend on entry order.
+                buf = zeros(cap);
+            }
+            StdFs::vstd_fs_dir_close(sink d);
+            mix(mix(mix(mix(count, total), short), err), 5)
+        },
+        Option::None => mix(66, err),
+    }
+}
+pub fn main() -> u64 eff [Ffi[StdFs]] {
+    let mut acc: u64 = 0;
+    acc = mix(acc, dir("d1", false));
+    acc = mix(acc, dir("d1", false));
+    acc = mix(acc, dir("d2/x/y", false));
+    acc = mix(acc, dir("d2/x/y", true));
+    acc = mix(acc, dir("d2/x/y", true));
+    acc = mix(acc, put("d1/f.txt", 1, "0123456789".as_bytes()));
+    acc = mix(acc, dir("d1/f.txt", true));
+    acc = mix(acc, put("d1/a-much-longer-file-name.txt", 1, "z".as_bytes()));
+    acc = mix(acc, meta("d1/f.txt", true));
+    acc = mix(acc, meta("d1", false));
+    acc = mix(acc, meta("d1/none", true));
+    acc = mix(acc, list("d1", 64));
+    acc = mix(acc, list("d1", 4));
+    acc = mix(acc, list("d2", 64));
+    acc = mix(acc, list("nowhere", 64));
+    let mut err: u64 = 0;
+    let from = path("d1/f.txt");
+    let to = path("d2/g.txt");
+    acc = mix(acc, widen_u64(StdFs::vstd_fs_rename(in from.as_slice(), in to.as_slice(), inout err)));
+    acc = mix(acc, err);
+    acc = mix(acc, get("d2/g.txt", 64));
+    acc = mix(acc, get("d1/f.txt", 64));
+    let d1 = path("d1");
+    acc = mix(acc, widen_u64(StdFs::vstd_fs_remove_dir(in d1.as_slice(), false, inout err)));
+    acc = mix(acc, err);
+    let g = path("d2/g.txt");
+    acc = mix(acc, widen_u64(StdFs::vstd_fs_remove_file(in g.as_slice(), inout err)));
+    acc = mix(acc, err);
+    acc = mix(acc, widen_u64(StdFs::vstd_fs_remove_file(in g.as_slice(), inout err)));
+    acc = mix(acc, err);
+    let y = path("d2/x/y");
+    acc = mix(acc, widen_u64(StdFs::vstd_fs_remove_dir(in y.as_slice(), false, inout err)));
+    acc = mix(acc, err);
+    acc = mix(acc, widen_u64(StdFs::vstd_fs_sync_dir(in d1.as_slice(), inout err)));
+    acc = mix(acc, err);
+    let d2 = path("d2");
+    acc = mix(acc, widen_u64(StdFs::vstd_fs_sync_dir(in d2.as_slice(), inout err)));
+    acc = mix(acc, err);
+    acc = mix(acc, StdFs::vstd_fs_parent_len(in "x/yz/w.txt".as_bytes()));
+    acc = mix(acc, StdFs::vstd_fs_parent_len(in "plain".as_bytes()));
+    acc
+}

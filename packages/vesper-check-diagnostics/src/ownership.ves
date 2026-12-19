@@ -3906,7 +3906,24 @@ fn move_conflicts(
     let end = function_end(in spans, moved.start);
     let terminal = returned && returns_from_function(in ck, moved, end);
     let reach = reach_end(in ck, e, end);
-    if !terminal && names_binding_overlapping(in ck, root, site, moved.end, reach, moved, e) {
+    // A later assignment of exactly the moved place gives it a new value: only
+    // what runs before it (and the value it reads) can use the moved place.
+    let reinit = if terminal {
+        NONE32
+    } else {
+        reinit_assign(in ck, e)
+    };
+    if reinit != NONE32 {
+        let assign = ck.ex(reinit);
+        let value = ck.ex(assign.z);
+        if names_binding_overlapping(in ck, root, site, moved.end, assign.start, moved, e)
+            || names_binding_overlapping(in ck, root, site, value.start, value.end, moved, e)
+        {
+            return true;
+        }
+    } else if !terminal
+        && names_binding_overlapping(in ck, root, site, moved.end, reach, moved, e)
+    {
         return true;
     }
     let (scope, _) = function_at(in spans, moved.start);
@@ -3933,6 +3950,96 @@ fn lent_element_site(in ck: Ck, root: u32, site: u64) -> bool {
         }
     }
     false
+}
+
+// Whether the place expression `a` names the same binding and field path as
+// `b` (`module.traps` and `module.traps`).
+fn same_place(in ck: Ck, a: u32, b: u32) -> bool {
+    let mut x = a;
+    let mut y = b;
+    for step in 0..ck.exs.len() {
+        let left = ck.ex(x);
+        let right = ck.ex(y);
+        if left.kind != right.kind {
+            return false;
+        }
+        if left.kind == E_NAME {
+            return left.x == right.x && left.y == right.y && ex_site(in ck, x) == ex_site(in ck, y);
+        }
+        if left.kind != E_FIELD || left.y != right.y {
+            return false;
+        }
+        x = left.x;
+        y = right.x;
+    }
+    false
+}
+
+// The assignment that gives the moved place `e` a new value before anything
+// can read it: a later statement of the move's own block assigning exactly
+// that place, with no `break`, `continue` or closure in between.
+fn reinit_assign(in ck: Ck, e: u32) -> u32 {
+    let moved = ck.ex(e);
+    let mut block = NONE32;
+    let mut width = NONE64;
+    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    loop {
+        if next >= ck.exs.len() {
+            break;
+        }
+        let i = next;
+        next = ck.next_enclosing(i +% 1, moved.start, moved.end);
+        let x = ck.ex(wrapping_u32(i));
+        if x.start > moved.start || x.end < moved.end || wrapping_u32(i) == e {
+            continue;
+        }
+        if x.kind == E_CLOSURE || x.kind == E_HANDLE {
+            return NONE32;
+        }
+        let span = x.end -% x.start;
+        if x.kind == E_BLOCK && span < width {
+            width = span;
+            block = wrapping_u32(i);
+        }
+    }
+    if block == NONE32 {
+        return NONE32;
+    }
+    let blk = ck.ex(block);
+    let count = widen_u64(blk.n);
+    let mut at = NONE64;
+    for j in 0..count {
+        let stmt = match ck.stmts.try_get(widen_u64(blk.a) +% j) {
+            Option::Some(x) => x,
+            Option::None => return NONE32,
+        };
+        let v = ck.ex(stmt.value);
+        if v.start <= moved.start && moved.end <= v.end {
+            at = j;
+        }
+    }
+    if at == NONE64 {
+        return NONE32;
+    }
+    for j in (at +% 1)..count {
+        let stmt = match ck.stmts.try_get(widen_u64(blk.a) +% j) {
+            Option::Some(x) => x,
+            Option::None => return NONE32,
+        };
+        let v = ck.ex(stmt.value);
+        if v.kind == E_ASSIGN && v.start >= moved.end && same_place(in ck, v.x, e) {
+            let mut i = ck.next_inside(0, moved.end, v.start);
+            while i < ck.exs.len() {
+                let kind = ck.ex_kind(wrapping_u32(i));
+                if kind == E_BREAK || kind == E_CONTINUE {
+                    return NONE32;
+                }
+                i = ck.next_inside(i +% 1, moved.end, v.start);
+            }
+            return stmt.value;
+        }
+    }
+    NONE32
 }
 
 // lower_let_else uses the same binder span for the match arm and the

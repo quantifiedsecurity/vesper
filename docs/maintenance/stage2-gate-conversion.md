@@ -59,6 +59,7 @@ Four tests are `#[ignore]`d focused runs that other tests already cover (`typed_
    New headers: `expect: nonzero`, repeated `refused:` lines (all must appear) and `package: PATH` (build a repository
    package, here `packages/vesper-tool-proof`, instead of the probe's own). `stage2_fixed_point_lists_every_package` stays:
    it checks the package tables, which a probe cannot replace (slice 6 decides how `packages/` coverage is checked).
+3c. **`wasm_seed_package_io` file-system probes** (7 of 12): done. `tests/wasm-probes/package-io-fs/` holds five file probes (two native-host file-system programs, relative paths over the `.` preopen, 17 preopens, the preopen-name overflow, `std_fs` high-level operations) and two package probes with a fixture tree (`list_dir`/`walk`; the final-symlink refusal, whose fixture files are `source.dat` and a `link.dat` symlink so that `vesper fmt` and the lint leave them alone). New probe headers: `dir: GUEST [= SUBDIR]` (a preopened directory), `left: GUEST/PATH = TEXT` (a file the run must leave) and `missing: GUEST/PATH`. Left in Rust: the three tests that need WASI arguments beyond argv0 (`std_env_high_level_ops_work_under_wasi`, `env_package_selects_wasi_arguments`, `arguments_and_environment_come_from_wasi`), because `wasmtime run --invoke` passes every trailing word to the function, plus the `H` tests and the seed-runner tests.
 4. **`cli_test_engine`, `cli_front`, `compiler_packages` CLI cases**: an "answers v1" reader in Vesper, then replay over the shipped `vesper`. Waits on a trustworthy shipped Stage 2 `vesper` (#8319, #8299).
 5. **`H` tests**: delete the vwasm differentials; keep their probe-shaped checks; move `tour` to `vesper run` when it hosts wasm.
 6. **Delete the crate**: `goldens.rs`, the recorders, `support/`, the Cargo and Bazel entries, the `stage2_gate` and `stage2_runner` tags.
@@ -187,7 +188,7 @@ and no memory-digest option for `vesper run`.
 | wasm_seed_package_io (done) | `empty_views_at_heap_end_reject_writes` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `env_package_selects_wasi_arguments` | 78 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io (done) | `fail_effect_calls_preserve_the_enclosing_obligations` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `file_system_runs_like_the_native_host` | 31 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
+| wasm_seed_package_io (done) | `file_system_runs_like_the_native_host` | 31 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `front_end_parses_under_wasmtime_and_vwasm` | 144 | H | needs vwasm, a process, wasmtime API or goldens kit |
 | wasm_seed_package_io (done) | `linear_field_floor_requires_consuming_the_aggregate` | 33 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io (done) | `linear_field_moves_account_for_the_remaining_places` | 105 | P | stage A builds a probe; asserts an answer or a refusal text |
@@ -200,8 +201,8 @@ and no memory-digest option for `vesper run`.
 | wasm_seed_package_io (done) | `nested_slice_loans_respect_call_boundaries_and_shared_reads` | 62 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io (done) | `nested_slice_loans_use_the_parent_coordinates` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io (done) | `nested_slice_loans_write_back_current_element_fields` | 113 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `preopen_name_overflow_fails_every_path` | 138 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `relative_paths_use_the_dot_preopen` | 47 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
+| wasm_seed_package_io (done) | `preopen_name_overflow_fails_every_path` | 138 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
+| wasm_seed_package_io (done) | `relative_paths_use_the_dot_preopen` | 47 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `remove_dir_all_deletes_nested_tree_under_wasi` | 82 | H | needs vwasm, a process, wasmtime API or goldens kit |
 | wasm_seed_package_io (done) | `result_propagation_stops_at_the_matching_handler` | 37 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io (done) | `scope_checks_both_children_across_return_boundaries` | 30 | P | stage A builds a probe; asserts an answer or a refusal text |
@@ -303,9 +304,9 @@ and no memory-digest option for `vesper run`.
 | wasm_seed_package_io (done) | `stage2_transfers_nested_linear_generator_items` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io (done) | `stage2_types_suspending_matches_in_copy_bounded_generic_generators` | 54 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `std_env_high_level_ops_work_under_wasi` | 103 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `std_fs_bounded_source_read_refuses_final_symlinks_under_wasi` | 86 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `std_fs_high_level_ops_work_under_wasi` | 26 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `std_fs_list_dir_and_walk_work_under_wasi` | 89 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
+| wasm_seed_package_io (done) | `std_fs_bounded_source_read_refuses_final_symlinks_under_wasi` | 86 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
+| wasm_seed_package_io (done) | `std_fs_high_level_ops_work_under_wasi` | 26 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
+| wasm_seed_package_io (done) | `std_fs_list_dir_and_walk_work_under_wasi` | 89 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io (done) | `swap_loop_exchanges_pre_update_values_and_rejects_invalid_places` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `sync_dir_invokes_descriptor_sync_and_propagates_errors` | 133 | H | needs vwasm, a process, wasmtime API or goldens kit |
 | wasm_seed_package_io (done) | `tail_arena_checked_source_specialization_preserves_both_observables` | 295 | P | stage A builds a probe; asserts an answer or a refusal text |
@@ -314,7 +315,7 @@ and no memory-digest option for `vesper run`.
 | wasm_seed_package_io (done) | `tail_arena_span_lookup_preserves_duplicate_selection_and_boundaries` | 42 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io (done) | `tail_arena_type_rows_refuse_narrowing_and_conflicts` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io (done) | `tail_arena_witness_checks_the_extracted_bump` | 443 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `too_many_preopens_fail_every_path` | 37 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
+| wasm_seed_package_io (done) | `too_many_preopens_fail_every_path` | 37 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io (done) | `tracked_containers_and_overwrites_preserve_obligations` | 60 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `wasm_backend_emits_runnable_core_under_seed_runner` | 81 | H | needs vwasm, a process, wasmtime API or goldens kit |
 | wasm_seed_package_io | `write_stdout_and_write_stderr_emit_to_wasi_streams` | 65 | H | needs vwasm, a process, wasmtime API or goldens kit |
