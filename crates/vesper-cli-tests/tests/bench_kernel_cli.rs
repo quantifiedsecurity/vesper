@@ -29,7 +29,7 @@ use @vesper/tool-bench-kit::{Config, Failure, Arm};
 use @vesper/bench-kernel::{MAX_RUNS, KernelError, Scalar, ReturnKind, WordKind, Width, load_linked, invoke, run_count, unload};
 
 fn check(in name: Str, kind: ReturnKind, expected: Result[Scalar, KernelError]) -> bool eff [Ffi[BenchImage]] {
-    let mut loaded = match load_linked(in IMAGE_PATH.as_bytes(), in name.as_bytes(), kind) {
+    let mut loaded = match load_linked(in IMAGE_PATH.as_bytes(), in name.as_bytes(), kind, false) {
         Result::Ok(owner) => owner,
         Result::Err(e) => {
             let error: Result[Scalar, KernelError] = Result::Err(e);
@@ -45,7 +45,7 @@ fn check(in name: Str, kind: ReturnKind, expected: Result[Scalar, KernelError]) 
 }
 
 fn exhaust_limit(kind: ReturnKind) -> bool eff [Ffi[BenchImage]] {
-    let mut loaded = match load_linked(in IMAGE_PATH.as_bytes(), in "vesper_demo_flag".as_bytes(), kind) {
+    let mut loaded = match load_linked(in IMAGE_PATH.as_bytes(), in "vesper_demo_flag".as_bytes(), kind, false) {
         Result::Ok(owner) => owner,
         Result::Err(_) => return false,
     };
@@ -84,7 +84,7 @@ pub fn check_kernels() -> u64 eff [Ffi[BenchImage]] {
     if !check(in "vesper_demo_flag", empty, Result::Err(KernelError::NoncanonicalUnit)) { return 10; }
     if !check(in "vesper_demo_absent", signed, Result::Err(KernelError::UnknownEntry)) { return 11; }
     if !exhaust_limit(flag) { return 12; }
-    match load_linked(in "relative".as_bytes(), in "absent".as_bytes(), signed) {
+    match load_linked(in "relative".as_bytes(), in "absent".as_bytes(), signed, false) {
         Result::Err(KernelError::ImageUnavailable) => 0,
         Result::Err(_) => 13,
         Result::Ok(image) => { let _ = unload(sink image); 14 },
@@ -95,7 +95,8 @@ fn experiment(kind: ReturnKind, epochs: usize) -> bool eff [Ffi[BenchImage], Ffi
     let mut baseline = match load_linked(
         in IMAGE_PATH.as_bytes(),
         in "vesper_demo_integer".as_bytes(),
-        ReturnKind::Word(WordKind::Signed(Width::Bits8))
+        ReturnKind::Word(WordKind::Signed(Width::Bits8)),
+        false
     ) {
         Result::Ok(k) => k,
         Result::Err(_) => return false,
@@ -103,7 +104,8 @@ fn experiment(kind: ReturnKind, epochs: usize) -> bool eff [Ffi[BenchImage], Ffi
     let candidate = match load_linked(
         in IMAGE_PATH.as_bytes(),
         in "vesper_demo_natural".as_bytes(),
-        kind
+        kind,
+        false
     ) {
         Result::Ok(k) => k,
         Result::Err(_) => {
