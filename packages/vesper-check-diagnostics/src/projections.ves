@@ -485,7 +485,7 @@ fn receiver_selector(in ck: Ck, in proj: Projections, ty: u32, selector: u64) ->
 
 // For each expression, record its enclosing field access or the direct
 // callee's projection. A local function value can shadow a free function.
-fn field_parents(
+pub fn field_parents(
     inout ck: Ck,
     in proj: Projections,
     inout selectors: ChunkSeq[u64],
@@ -508,9 +508,14 @@ fn field_parents_with_buffers(
         parents.push(NONE32);
         selectors.push(NONE64);
     }
+    // Scalar kind reads first: a record read of every expression leaks one record
+    // per expression in a function that returns a sequence.
     for i in 0..ck.exs.len() {
+        if ck.ex_kind(wrapping_u32(i)) != E_CALL {
+            continue;
+        }
         let ex = ck.ex(wrapping_u32(i));
-        if ex.kind == E_CALL && widen_u64(ex.x) < ck.exs.len() {
+        if widen_u64(ex.x) < ck.exs.len() {
             let ok = callees.try_set(widen_u64(ex.x), 1);
             for j in 0..widen_u64(ex.n) {
                 if let Option::Some(arg) = ck.args.try_get(widen_u64(ex.a) +% j) {
@@ -531,12 +536,12 @@ fn field_parents_with_buffers(
         }
     }
     for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.kind == E_FIELD
-            && widen_u64(ex.x) < ck.exs.len()
-            && callees.try_get(i).unwrap_or(0) == 0
-        {
-            let ok = parents.try_set(widen_u64(ex.x), wrapping_u32(i));
+        if ck.ex_kind(wrapping_u32(i)) != E_FIELD || callees.try_get(i).unwrap_or(0) != 0 {
+            continue;
+        }
+        let parent = widen_u64(ck.ex_x(wrapping_u32(i)));
+        if parent < ck.exs.len() {
+            let ok = parents.try_set(parent, wrapping_u32(i));
         }
     }
     parents
@@ -616,6 +621,8 @@ pub fn projections_sound(
     inout shared_assignments: ChunkSeq[u32],
     inout reborrows: ChunkSeq[u32],
     inout outside: ChunkSeq[u32],
+    in parents: ChunkSeq[u32],
+    in selectors: ChunkSeq[u64],
     lo: u64,
     hi: u64,
 ) -> bool {
@@ -657,11 +664,14 @@ pub fn projections_sound(
         return false;
     }
     // E0304: each use of the parameter reaches into a declared path.
-    let mut selectors = take_vector[u64](inout ck.work.words);
-    let parents = field_parents(inout ck, in proj, inout selectors);
     for id in 0..ck.exs.len() {
+        // Scalar reads first: a record read of every expression leaks one
+        // record per expression for each projected parameter.
+        if ck.ex_kind(wrapping_u32(id)) != E_NAME || ck.ex_x(wrapping_u32(id)) != param.name {
+            continue;
+        }
         let ex = ck.ex(wrapping_u32(id));
-        if ex.kind != E_NAME || ex.x != param.name || ex.y != 0 {
+        if ex.y != 0 {
             continue;
         }
         // A same-named parameter of another function is not a use of this one.
@@ -734,6 +744,5 @@ pub fn projections_sound(
         }
         return_vector[u32](inout ck.work.ids, sink chain);
     }
-    return_vector[u64](inout ck.work.words, sink selectors);
     true
 }
