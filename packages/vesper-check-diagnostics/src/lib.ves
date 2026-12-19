@@ -2926,19 +2926,54 @@ fn borrows_frozen(
     false
 }
 
+// `source_params` keeps a parameter node that shares its start with another as a
+// record of two words in a side list: the start, then the end.
+const PARAM_SPAN_RECORD_WORDS: u64 = 2;
+const PARAM_SPAN_END_WORD: u64 = 1;
+
 // For each checker parameter, whether it is a parameter of the source
 // (a parameter node of its AST with the same span).
 pub fn source_params(in ck: Ck, in a: Ast) -> ChunkSeq[u8] {
+    // The end (plus one) of the parameter node starting at each offset: a scan
+    // of every parameter node per checker parameter is quadratic in a package.
+    // A second node at the same start (a generated span) goes to `extra`.
+    let mut top: u64 = 0;
+    for k in 0..a.params.len() {
+        if let Option::Some(param) = a.params.at(k) {
+            if widen_u64(param.start) >= top {
+                top = widen_u64(param.start) +% 1;
+            }
+        }
+    }
+    let mut ends: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ends.resize(top, 0);
+    let mut extra: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..a.params.len() {
+        if let Option::Some(param) = a.params.at(k) {
+            let at = widen_u64(param.start);
+            let end = param.end +% 1;
+            let held = ends.try_get(at).unwrap_or(0);
+            if held == 0 || held == end {
+                let ok = ends.try_set(at, end);
+            } else {
+                extra.push(at);
+                extra.push(widen_u64(param.end));
+            }
+        }
+    }
     let mut r#out = ChunkSeq::with_capacity[u8](ck.params.len());
     for i in 0..ck.params.len() {
         let p = ck.param(i);
         let mut found: u8 = 0;
-        for k in 0..a.params.len() {
-            if let Option::Some(param) = a.params.at(k) {
-                if widen_u64(param.start) == p.start && widen_u64(param.end) == p.end {
-                    found = 1;
-                    break;
-                }
+        if p.start < top && widen_u64(ends.try_get(p.start).unwrap_or(0)) == p.end +% 1 {
+            found = 1;
+        }
+        for e in 0..extra.len() / PARAM_SPAN_RECORD_WORDS {
+            let at = e *% PARAM_SPAN_RECORD_WORDS;
+            if extra.try_get(at).unwrap_or(0) == p.start
+                && extra.try_get(at +% PARAM_SPAN_END_WORD).unwrap_or(0) == p.end
+            {
+                found = 1;
             }
         }
         r#out.push(found);

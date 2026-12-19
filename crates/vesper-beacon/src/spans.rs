@@ -281,7 +281,7 @@ impl<const QUEUE: usize> TelemetryRing<QUEUE> {
     /// No Arrow/OTLP schema, serialization compatibility, or zero-copy network claim.
     pub fn drain<const BATCH: usize>(&mut self) -> ColumnBatch<BATCH> {
         let mut rows = [crate::port::empty_row(); BATCH];
-        let n = crate::port::ring_drain(&mut self.records, &mut self.state, &mut rows) as usize;
+        let n = crate::port::ring_drain(&self.records, &mut self.state, &mut rows) as usize;
         let mut out = ColumnBatch::default();
         for row in &rows[..n] {
             out.push(crate::port::record_of(row));

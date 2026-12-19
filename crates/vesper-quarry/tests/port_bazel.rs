@@ -1,10 +1,8 @@
 //! Bazel checks of the Vesper port: the divergent builds (BUILD.bazel
 //! `PORT_DIVERGENT`, the edits of `DIVERGENT` in build.rs, one build per
 //! ported Rust module) each fail their test, and the committed binding is
-//! the one the compiler generates. Bazel passes the paths; under Cargo,
-//! build.rs checks the binding and `aspect crate quarry check` runs the
-//! divergence check, so without the variables these tests have nothing to
-//! run and pass.
+//! the one the compiler generates. Bazel passes the paths; without the
+//! variables these tests have nothing to run and pass.
 use std::process::Command;
 
 fn run(var: &str, failing: &[&str], passing: &str) {

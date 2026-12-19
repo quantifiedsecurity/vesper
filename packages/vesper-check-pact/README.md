@@ -4,7 +4,7 @@ Trait resolution of the Vesper checker, on the tables of
 [`@vesper/check-data`](../vesper-check-data/README.md). Types are `u32` ids
 of one hash-consed arena, names are interned symbols, and declarations are
 flat tables with list ranges into shared pools. Coherence and solving are
-done by `@vesper/pact` (`crates/vesper-pact/vesper`).
+done by `@vesper/pact` (`packages/vesper-pact`).
 
 | File | Contents |
 |---|---|

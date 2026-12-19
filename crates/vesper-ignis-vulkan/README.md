@@ -162,7 +162,7 @@ checks its tables against the linked emitters.
 ## Verification
 
 ```
-aspect crate ignis check
+bazel test //crates/vesper-ignis/...
 cargo +1.100.0 test --locked -p vesper-ignis -p vesper-ignis-vulkan
 cargo +1.100.0 test --locked -p vesper-oracles --test ignis_lean
 ```

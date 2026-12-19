@@ -1,9 +1,8 @@
 //! The divergence check: each deliberately wrong
 //! Vesper build, one edit per ported module, must fail that module's tests
 //! and pass a test of another module. Bazel passes the divergent test
-//! binaries (BUILD.bazel, :port_divergence_detected); under Cargo the check
-//! is `aspect crate beacon check`. Without the variables this test has
-//! nothing to run and passes.
+//! binaries (BUILD.bazel, :port_divergence_detected). Without the variables
+//! this test has nothing to run and passes.
 use std::process::Command;
 
 /// (variable, test that must fail, test that must pass)

@@ -1,8 +1,7 @@
 //! The divergence check: the Vesper build with one deliberate edit per
 //! ported module (EDITS in build.rs) must fail the test that guards each
-//! module. Bazel passes the divergent test binaries; under Cargo the check is
-//! `aspect crate ignis check`. Without the variables this test has nothing to
-//! run and passes.
+//! module. Bazel passes the divergent test binaries. Without the variables this
+//! test has nothing to run and passes.
 use std::process::Command;
 
 /// Per test binary: its variable, and the tests the divergent build must

@@ -374,10 +374,13 @@ act (`transport.send(..)`), Vesper returns the actions as a sequence of a
      `"$(execpath ...)"`. `crates/vesper-beacon/BUILD.bazel` and
      `crates/vesper-port-build/BUILD.bazel` show this. Run
      `aspect maintenance bazel sync-build-files` for a new crate.
-   - Cargo: add the crate's block to `scripts/port-harness-plan.json`, which
-     `aspect acceptance test-port-harness` runs. The `Vesper ports` jobs of the
+   - Cargo: `aspect acceptance test-port-harness` runs the suites in
+     `scripts/port-harness-plan.json`. The `Vesper ports` jobs of the
      Platforms workflow run it on Linux with a prebuilt compiler. macOS and
      Windows run only the export ABI tier (`scripts/port-abi-plan.json`).
+     A crate with a Bazel `:port_divergence_detected` test does not need a
+     plan block. SH7 qualification runs the suites in
+     `scripts/port-harness-sh7-plan.json` with the candidate compiler.
 
 ## The unit-test rule
 

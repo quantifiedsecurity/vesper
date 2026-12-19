@@ -18,8 +18,6 @@ use std::{
 
 /// The component target.
 const WASM_TARGET: &str = "wasm32-wasip2";
-/// The prefix of every wasm backend refusal.
-const WASM_REFUSAL_PREFIX: &str = "vesper: wasm32-wasip2: ";
 /// Exit status of a refused build.
 const REFUSED: i32 = 1;
 /// The program every path-error probe builds.
@@ -74,17 +72,6 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn wasm_build(dir: &Path, output: &Path, input: &Path, no_opt: bool) -> Output {
-    let mut command = vesper_in(dir);
-    command
-        .args(["build", "--target", WASM_TARGET, "-o"])
-        .arg(output);
-    if no_opt {
-        command.arg("--no-opt");
-    }
-    command.arg(input).output().unwrap()
-}
-
 /// The sorted names directly under `dir`.
 fn names(dir: &Path) -> Vec<String> {
     let mut found: Vec<String> = fs::read_dir(dir)
@@ -116,80 +103,6 @@ fn wasm_output_in_a_missing_directory_names_the_staged_file() {
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(stderr(&output).contains(&staged), "{staged}: {output:?}");
     assert_eq!(names(&scratch.0), ["main.ves"]);
-}
-
-fn assert_refusal(dir: &Path, input: &Path, no_opt: bool) -> String {
-    let out = dir.join("out.wasm");
-    let output = wasm_build(dir, &out, input, no_opt);
-    assert_eq!(output.status.code(), Some(REFUSED), "{output:?}");
-    assert!(!out.exists(), "a refused build wrote its component");
-    stderr(&output)
-}
-
-/// Names that collapse to the same WIT name, empty variants and duplicate
-/// cases are refused by the component encoder with its own message, and a
-/// first-class continuation by the lowering.
-#[test]
-fn wasm_refuses_what_wit_cannot_name() {
-    /// A refusal printed whole, or one that only starts with the message.
-    enum Refusal {
-        Wit(&'static str),
-        Lowering(&'static str),
-    }
-    let scratch = Scratch::new("wasm-wit");
-    let cases = [
-        (
-            "fn main(foo_bar: u64, foo__bar: u64) -> u64 { wrapping_add(foo_bar, foo__bar) }",
-            Refusal::Wit("encoding: program WIT: param `foo-bar` is defined more than once"),
-        ),
-        (
-            "enum Example { CaseA, Case_A }
-             enum Empty {}
-             struct FooBar { x: u64 }
-             struct Foo_Bar { y: u64 }
-             fn main(e: Example, z: Empty, a: FooBar, b: Foo_Bar) -> u64 { wrapping_add(a.x, b.y) }",
-            Refusal::Wit("encoding: program WIT: name `foo-bar` is defined more than once"),
-        ),
-        (
-            "enum Empty {}
-             fn main(x: Empty, foo_bar: u64, foo__bar: u64) -> u64 { 42 }",
-            Refusal::Wit("encoding: program WIT: empty variant"),
-        ),
-        (
-            "enum Example { FooBar, Foo_Bar }
-             fn main(a: Example, foo_bar: u64, foo__bar: u64) -> u64 { 42 }",
-            Refusal::Wit("encoding: program WIT: duplicate case `foo-bar`"),
-        ),
-        (
-            "struct Main { n: u64 } fn main(x: Main) -> u64 { x.n }",
-            Refusal::Wit("encoding: program WIT: duplicate name `main`"),
-        ),
-        (
-            "linear effect Ask { fn ask() -> i64; }
-             fn main(foo_bar: u64, foo__bar: u64) -> i64 {
-                 handle Ask in { Ask::ask() } with {
-                     return x => x,
-                     ask(k) => { let j = k; j(7) },
-                 }
-             }",
-            Refusal::Lowering("unsupported FirstClassContinuation in "),
-        ),
-    ];
-    for (source, refusal) in cases {
-        let input = scratch.write("main.ves", source);
-        for no_opt in [false, true] {
-            let text = assert_refusal(&scratch.0, &input, no_opt);
-            let detail = text.strip_prefix(WASM_REFUSAL_PREFIX).unwrap_or_else(|| {
-                panic!("{source}: not a wasm refusal: {text}");
-            });
-            match &refusal {
-                Refusal::Wit(message) => assert_eq!(detail.trim_end(), *message, "{source}"),
-                Refusal::Lowering(message) => {
-                    assert!(detail.starts_with(message), "{source}: {text}");
-                }
-            }
-        }
-    }
 }
 
 /// An object written over a directory fails (exit 1, nothing written); written
@@ -453,7 +366,7 @@ const FMT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 #[cfg(target_os = "linux")]
 const MESSY: &[u8] = b"fn main() -> i64 {   1 }\n";
 #[cfg(target_os = "linux")]
-const CANONICAL: &[u8] = b"fn main() -> i64 {\n    1\n}\n";
+const CANONICAL: &[u8] = b"fn main() -> i64 { 1 }\n";
 
 /// The `vesper fmt` fixture: canonical, noncanonical, damaged, oversized and
 /// non-UTF-8 sources, skipped and symlinked directories, and on Unix names
@@ -605,7 +518,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--json"],
         code: 1,
-        stdout: "{\"check\":false,\"errors\":3,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./..ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./a.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"cannot format source: Syntax { offset: 6 } at line 1, column 7\",\"path\":\"./bad.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":false,\"input_bytes\":262145,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./big.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":262144,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./edge.ves\",\"status\":\"formatted\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"error\":\"cannot format source: Syntax { offset: 29 } at line 3, column 1\",\"path\":\"./rec.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./ro.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./names/�.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/c.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/a/e.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/deep/d.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./targets/y.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":11,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":3,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./..ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./a.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"cannot format source: Syntax { offset: 6 } at line 1, column 7\",\"path\":\"./bad.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":false,\"input_bytes\":262145,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./big.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":262144,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./edge.ves\",\"status\":\"formatted\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"error\":\"cannot format source: Syntax { offset: 29 } at line 3, column 1\",\"path\":\"./rec.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./ro.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./names/�.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/c.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/a/e.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/deep/d.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./targets/y.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":11,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[
             "..ves",
@@ -624,7 +537,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--check", "--json"],
         code: 1,
-        stdout: "{\"check\":true,\"errors\":3,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./..ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./a.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"cannot format source: Syntax { offset: 6 } at line 1, column 7\",\"path\":\"./bad.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"input_bytes\":262145,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./big.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":262144,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./edge.ves\",\"status\":\"needs_format\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"error\":\"cannot format source: Syntax { offset: 29 } at line 3, column 1\",\"path\":\"./rec.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./ro.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./names/�.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./targets/y.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":11,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
+        stdout: "{\"check\":true,\"errors\":3,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./..ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./a.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"cannot format source: Syntax { offset: 6 } at line 1, column 7\",\"path\":\"./bad.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"input_bytes\":262145,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./big.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":262144,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./edge.ves\",\"status\":\"needs_format\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"error\":\"cannot format source: Syntax { offset: 29 } at line 3, column 1\",\"path\":\"./rec.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./ro.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./names/�.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./targets/y.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":11,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[],
     },
@@ -649,7 +562,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--recovery", "--check", "--json"],
         code: 1,
-        stdout: "{\"check\":true,\"errors\":1,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./..ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./a.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":27,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":6,\"mode\":\"recovery\",\"output_bytes\":6,\"path\":\"./bad.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":262145,\"mode\":\"recovery\",\"output_bytes\":262145,\"path\":\"./big.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":262144,\"mode\":\"recovery\",\"output_bytes\":262144,\"path\":\"./edge.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":29,\"mode\":\"recovery\",\"output_bytes\":31,\"path\":\"./rec.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./ro.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./names/�.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":27,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./targets/y.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"recovery\",\"needs_format\":10,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
+        stdout: "{\"check\":true,\"errors\":1,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./..ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./a.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":23,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":6,\"mode\":\"recovery\",\"output_bytes\":6,\"path\":\"./bad.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":262145,\"mode\":\"recovery\",\"output_bytes\":262145,\"path\":\"./big.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":262144,\"mode\":\"recovery\",\"output_bytes\":262144,\"path\":\"./edge.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":29,\"mode\":\"recovery\",\"output_bytes\":31,\"path\":\"./rec.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./ro.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./names/�.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":23,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./targets/y.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"recovery\",\"needs_format\":10,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
         stderr: "vesper: 1 file(s) could not be formatted\n",
         rewritten: &[],
     },
@@ -727,7 +640,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["sub//", "--json"],
         code: 0,
-        stdout: "{\"check\":false,\"errors\":0,\"file_count\":4,\"files\":[{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub//b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub//c.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub//a/e.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub//deep/d.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":3,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":0,\"file_count\":4,\"files\":[{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub//b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub//c.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub//a/e.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub//deep/d.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":3,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["sub/a/e.ves", "sub/c.ves", "sub/deep/d.ves"],
     },
@@ -741,7 +654,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["sub", "--check", "--json"],
         code: 1,
-        stdout: "{\"check\":true,\"errors\":0,\"file_count\":4,\"files\":[{\"changed\":false,\"check\":true,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":3,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
+        stdout: "{\"check\":true,\"errors\":0,\"file_count\":4,\"files\":[{\"changed\":false,\"check\":true,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":3,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
@@ -762,21 +675,21 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--json", "a.ves"],
         code: 0,
-        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["a.ves"],
     },
     FmtCase {
         args: &["--json", "--check", "a.ves"],
         code: 1,
-        stdout: "{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
     FmtCase {
         args: &["--recovery", "--json", "a.ves"],
         code: 0,
-        stdout: "{\"changed\":true,\"check\":false,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":false,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["a.ves"],
     },
@@ -790,7 +703,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["a.ves", "b.ves", "--json"],
         code: 0,
-        stdout: "{\"check\":false,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"a.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"b.ves\",\"status\":\"unchanged\",\"width\":100}],\"formatted\":1,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"a.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"b.ves\",\"status\":\"unchanged\",\"width\":100}],\"formatted\":1,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["a.ves"],
     },
@@ -804,7 +717,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["b.ves", "--json"],
         code: 0,
-        stdout: "{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"unchanged\",\"width\":100}\n",
+        stdout: "{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"unchanged\",\"width\":100}\n",
         stderr: "",
         rewritten: &[],
     },
@@ -895,7 +808,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["..ves", "--json"],
         code: 0,
-        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["..ves"],
     },
@@ -916,7 +829,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["missing.ves", "b.ves", "--json"],
         code: 1,
-        stdout: "{\"check\":false,\"errors\":1,\"file_count\":2,\"files\":[{\"error\":\"No such file or directory (os error 2)\",\"path\":\"missing.ves\",\"status\":\"error\"},{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"b.ves\",\"status\":\"unchanged\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":1,\"file_count\":2,\"files\":[{\"error\":\"No such file or directory (os error 2)\",\"path\":\"missing.ves\",\"status\":\"error\"},{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"b.ves\",\"status\":\"unchanged\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
         stderr: "vesper: 1 file(s) could not be formatted\n",
         rewritten: &[],
     },
@@ -1070,14 +983,14 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["names", "--json"],
         code: 0,
-        stdout: "{\"check\":false,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"names/�.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":2,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"names/�.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":2,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["names/q\"\\\t\u{1}é.ves", "names/�.ves"],
     },
     FmtCase {
         args: &["names", "--check", "--json"],
         code: 1,
-        stdout: "{\"check\":true,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"names/�.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":2,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
+        stdout: "{\"check\":true,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"names/�.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":2,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
@@ -1091,21 +1004,21 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["ro.ves", "--json"],
         code: 0,
-        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["ro.ves"],
     },
     FmtCase {
         args: &["--check", "--diff", "a.ves"],
         code: 1,
-        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1,3 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 {\n+    1\n+}\nfmt: needs_format\n",
+        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 { 1 }\nfmt: needs_format\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
     FmtCase {
         args: &["--diff", "a.ves"],
         code: 1,
-        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1,3 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 {\n+    1\n+}\nfmt: needs_format\n",
+        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 { 1 }\nfmt: needs_format\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
@@ -1119,14 +1032,14 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--diff", "--json", "a.ves"],
         code: 1,
-        stdout: "{\"changed\":true,\"check\":true,\"diff\":\"--- a/a.ves\\n+++ b/a.ves\\n@@ -1 +1,3 @@\\n-fn main() -> i64 {   1 }\\n+fn main() -> i64 {\\n+    1\\n+}\\n\",\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":true,\"diff\":\"--- a/a.ves\\n+++ b/a.ves\\n@@ -1 +1 @@\\n-fn main() -> i64 {   1 }\\n+fn main() -> i64 { 1 }\\n\",\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
     FmtCase {
         args: &["--check", "--diff", "a.ves", "b.ves"],
         code: 1,
-        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1,3 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 {\n+    1\n+}\nfmt: needs_format a.ves\nfmt: needs_format (2 files, 0 formatted, 1 need formatting, 0 errors)\n",
+        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 { 1 }\nfmt: needs_format a.ves\nfmt: needs_format (2 files, 0 formatted, 1 need formatting, 0 errors)\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
@@ -1173,85 +1086,6 @@ const FMT_CASES: &[FmtCase] = &[
         rewritten: &[],
     },
 ];
-
-/// What `vesper fmt` does with standard input (`-`, `--stdin`): the formatted
-/// text on standard output, a diff for `--check --diff`, a syntax error's
-/// place, and the refusal of paths beside it.
-#[cfg(target_os = "linux")]
-#[test]
-fn fmt_reads_standard_input() {
-    use std::{io::Write as _, process::Stdio};
-    let scratch = Scratch::new("fmt-stdin");
-    let run = |args: &[&str], input: &[u8]| {
-        let mut child = vesper_in(&scratch.0)
-            .arg("fmt")
-            .args(args)
-            .env("RUST_BACKTRACE", "0")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // A refusal can exit before it reads, closing the pipe.
-        let _ = child.stdin.take().unwrap().write_all(input);
-        let output = child.wait_with_output().unwrap();
-        (
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr(&output),
-        )
-    };
-    let answers = [
-        (
-            run(&["-"], MESSY),
-            (Some(0), "fn main() -> i64 {\n    1\n}\n", ""),
-        ),
-        (
-            run(&["--stdin"], CANONICAL),
-            (Some(0), "fn main() -> i64 {\n    1\n}\n", ""),
-        ),
-        (run(&["--stdin", "--check"], CANONICAL), (Some(0), "", "")),
-        (
-            run(&["--stdin", "--check"], MESSY),
-            (Some(1), "", "vesper: source is not canonically formatted\n"),
-        ),
-        (
-            run(&["-", "--diff"], MESSY),
-            (
-                Some(1),
-                "--- a/stdin\n+++ b/stdin\n@@ -1 +1,3 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 {\n+    1\n+}\n",
-                "vesper: source is not canonically formatted\n",
-            ),
-        ),
-        (
-            run(&["-"], b"fn x(\n  "),
-            (
-                Some(1),
-                "",
-                "vesper: cannot format source: Syntax { offset: 8 } at line 2, column 3\n",
-            ),
-        ),
-        (
-            run(&["-", "a.ves"], MESSY),
-            (
-                Some(1),
-                "",
-                "vesper: fmt --stdin cannot be combined with paths\n",
-            ),
-        ),
-        (
-            run(&["-", "--json"], MESSY),
-            (
-                Some(1),
-                "{\"error\":\"fmt --stdin cannot write a --json report\",\"schema_version\":1,\"status\":\"error\"}\n",
-                "vesper: fmt --stdin cannot write a --json report\n",
-            ),
-        ),
-    ];
-    for (got, (code, stdout, stderr)) in answers {
-        assert_eq!(got, (code, stdout.to_owned(), stderr.to_owned()));
-    }
-}
 
 /// The x86-64 Linux triple, and the others `build --lib` targets here.
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";

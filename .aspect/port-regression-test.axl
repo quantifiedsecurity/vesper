@@ -202,13 +202,14 @@ def _ports(ctx, workspace, launcher):
 
 def _harness(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
-    for path in ["/scripts/port-harness-plan.json", "/scripts/port-abi-plan.json"]:
+    for path in ["/scripts/port-harness-plan.json", "/scripts/port-harness-sh7-plan.json", "/scripts/port-abi-plan.json"]:
         write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
     plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-plan.json"))
     for module in ["port-checks.axl", "port-special-checks.axl"]:
         ctx.std.fs.remove_file(root + "/.aspect/" + module)
     stubs = [_SUITE_STUB]
-    for shard in plan:
+    sh7_plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-sh7-plan.json"))
+    for shard in plan + [sh7_plan]:
         for suite in shard:
             _, crate, kind = suite["task"]
             name = (crate + "_" + kind).replace("-", "_")
@@ -229,18 +230,18 @@ def _harness(ctx, workspace, launcher):
 
     output = run().stdout
     equal(ports(output), [item for shard in plan for item in selected(shard)])
-    equal(output.index("abi|test --locked") < output.index("beacon check|"), True)
+    equal(output.index("abi|test --locked") < output.index("aura check|"), True)
     for index, shard in enumerate(plan, start = 1):
         output = run({"VESPER_PORT_HARNESS_SHARD": str(index)}).stdout
         equal(ports(output), selected(shard))
         equal("abi|test --locked" in output, index == 1)
     equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "vesper-beacon-arrow vesper-vault"}).stdout),
-          ["beacon check", "beacon-arrow test-port", "vault check"])
+          ["beacon-arrow test-port", "vault check"])
     equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "all vesper-vault"}).stdout), ["vault check"])
     abi = run({"VESPER_PORT_HARNESS_SCOPE": "abi"}).stdout
     contains("export ABI tier done", abi)
     equal(ports(abi), [])
-    equal(ports(run({"VESPER_TEST_FAIL_PORT": "prism"}, 27).stdout), ["beacon check", "prism test-port"])
+    equal(ports(run({"VESPER_TEST_FAIL_PORT": "aura"}, 27).stdout), ["aura check"])
     invalid = "must be 1 to " + str(len(plan))
     for variables, error in [
         ({"VESPER_PORT_HARNESS_SHARD": "01"}, invalid),
@@ -268,6 +269,16 @@ def _harness(ctx, workspace, launcher):
     write_fixture(ctx, candidate, "candidate")
     sh7["VESPER_SH7_COMPILER"] = candidate
     contains("resonance test-port|" + candidate, run(sh7).stdout)
+    def with_candidate(output):
+        return [line.partition("|")[0] for line in output.splitlines() if "|" + candidate in line]
+
+    # The suites Bazel tests with the shipped compiler run only for the candidate.
+    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-prism vesper-ignis"
+    equal(with_candidate(run(sh7).stdout), ["prism test-port", "ignis check"])
+    sh7["VESPER_PORT_HARNESS_CRATES"] = "all"
+    equal(with_candidate(run(sh7).stdout), [item for shard in plan for item in selected(shard)] + selected(sh7_plan))
+    contains("ignis check|" + candidate, run(sh7).stdout)
+    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-resonance"
     sh7["VESPER_PORT_COMPILER"] = candidate
     contains("distinct from the reference", run(sh7, 1).stderr)
 

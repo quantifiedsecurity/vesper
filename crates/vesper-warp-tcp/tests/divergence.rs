@@ -1,9 +1,8 @@
 //! The divergence check: a Vesper build with one deliberate error per ported
 //! module (seq, rtt, cc, wire, conn; see `DIVERGENT_EDITS` in build.rs) must
 //! fail the tests that cover each module, and must still pass a test that
-//! touches none of them. Bazel passes the divergent test binaries; under
-//! Cargo the check is scripts/test-port-harness.sh. Without the variables
-//! these tests have nothing to run and pass.
+//! touches none of them. Bazel passes the divergent test binaries. Without the
+//! variables these tests have nothing to run and pass.
 use std::process::Command;
 
 fn check(var: &str, failing: &[&str], passing: &str) {

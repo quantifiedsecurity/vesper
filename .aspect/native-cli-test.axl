@@ -14,7 +14,9 @@ load("./lib/process.axl", "check")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 load("./wasm-fixture-test.axl", "mock_wasm_cargo")
 
-_ORACLE_ARGS = ["run", "--locked", "--quiet", "-p", "vesper-oracles", "--bin", "resource_oracle42", "--", "--fault-peer"]
+_ORACLE = "resource_oracle42"
+_ORACLE_TARGET = "//crates/vesper-oracles:bin/" + _ORACLE
+_ORACLE_ARGS = ["--fault-peer"]
 
 def _tool_fixture(ctx):
     variant, tool, cwd, executable = ctx.args.tool_args[:4]
@@ -49,7 +51,7 @@ def _tool_fixture(ctx):
         equal(tool, "cargo")
         return mock_wasm_cargo(ctx, cwd, argv)
     if variant == "oracle":
-        equal(tool, "cargo")
+        equal(tool, _ORACLE)
         equal(ctx.std.fs.exists(cwd + "/.aspect"), True)
         equal(argv[:-1], _ORACLE_ARGS)
         ctx.std.io.stdout.write(json.encode(argv) + "\n")
@@ -121,14 +123,15 @@ def _tool_fixture(ctx):
         equal(cwd, ctx.std.env.var("PLATFORM_WORKSPACE"))
         equal(ctx.std.env.var("VESPER_PORT_COMPILER"), "fixture compiler")
         equal(argv[:3], ["test", "--locked", "-p"])
-        equal(argv[3] in ["vesper-warp-shard", "vesper-warp"], True)
+        equal(argv[3], "vesper-aura")
         if "vesper-port-divergent" not in argv:
             return 0
-        if "equivalence" in argv:
-            ctx.std.io.stdout.write("test kernels_match_scalar ... FAILED\ntest rejects_bad_configs_and_inputs ... FAILED\ntest batch_semantics_examples ... FAILED\ntest reports_isa_paths ... ok\ntest generation_reuse_invalidates_old_handles ... ok\n")
-        else:
-            contains("rss", argv)
-            ctx.std.io.stdout.write("test table_hash_matches_bitwise_reference ... FAILED\ntest microsoft_verification_vectors ... FAILED\ntest rejects_bad_inputs ... ok\n")
+        failed = ["budgets_fail_before_backend_and_accepted_tree_remains_unmountable", "keyed_insert_remove_reorder_and_stale_handle_rejection",
+                  "stale_and_foreign_plans_retain_input_and_do_not_call_backend", "initial_mount_rejection_never_publishes_widgets_slots_or_registrations",
+                  "sim_aura_focus_events_atomic_wcag_gate_and_close_decision"]
+        passed = ["local_thread_claim_does_not_require_or_assert_os_main_thread", "changed_handler_disconnects_once_before_reconnect",
+                  "wcag_audit_detects_missing_labels_and_hidden_subscribed_controls"]
+        ctx.std.io.stdout.write("".join(["test " + name + " ... FAILED\n" for name in failed] + ["test " + name + " ... ok\n" for name in passed]))
         return 1
     if variant == "abba":
         equal(argv, [])
@@ -184,14 +187,17 @@ def _test(ctx):
     _test_lint_contexts()
     workspace = fixture_workspace(ctx, "vesper-native-cli-test-")
     root, cwd = workspace.root, workspace.cwd
-    launcher = fixture_launcher(ctx, workspace, "", ["cargo", "bazel", "openssl", "vesper compiler", "compiler.exe", "rust arm", "vesper arm", "wasmtime"])
+    launcher = fixture_launcher(ctx, workspace, "", ["cargo", "bazel", "openssl", "vesper compiler", "compiler.exe", "rust arm", "vesper arm", "wasmtime", _ORACLE])
 
     def run(argv, expected = 0, case = "", env = {}, tool = None):
         variables = dict(launcher, VESPER_FIXTURE_CASE = case, **env)
         return invoke_fixture(ctx, argv, cwd, expected, variables, tool)
 
+    # Bazel builds the oracle; the manifest of prebuilt executables names the fixture's stand-in.
+    write_fixture(ctx, root + "/oracle executables", _ORACLE_TARGET + " " + root + "/bin/" + _ORACLE + "\n")
+    oracle_env = {"VESPER_BAZEL_EXECUTABLES": "oracle executables", "BAZEL": "/missing-bazel"}
     for choice, tail, mode, status in [("bye-eof-stall", [], "bye_eof_stall", 0), ("fault-peer", ["--", "crash"], "crash", 7)]:
-        output = run(["fixture", "resource-oracle42", choice] + tail, status, "oracle")
+        output = run(["fixture", "resource-oracle42", choice] + tail, status, "oracle", oracle_env)
         equal(json.decode(output.stdout), _ORACLE_ARGS + [mode])
 
     binary = ctx.std.process.which("true")
@@ -294,17 +300,17 @@ def _test(ctx):
     output = invoke_fixture(ctx, ["ci", "test-native-executables"], workspace.source, env = tools)
     equal(len(output.stdout.splitlines()), 8)
     contains("fibonacci: host exit 55", output.stdout)
-    write_fixture(ctx, historical + "/crates/vesper-warp-shard/Cargo.toml", "")
+    write_fixture(ctx, historical + "/crates/vesper-aura/Cargo.toml", "")
     tools.update({
         "VESPER_FIXTURE_CASE": "historical-port",
         "VESPER_PORT_COMPILER": "fixture compiler",
-        "VESPER_PORT_HARNESS_CRATES": "vesper-warp-shard",
+        "VESPER_PORT_HARNESS_CRATES": "vesper-aura",
         "VESPER_PORT_HARNESS_SCOPE": "",
         "VESPER_PORT_HARNESS_SHARD": "1",
     })
     output = invoke_fixture(ctx, ["acceptance", "test-port-harness"], workspace.source, env = tools)
-    contains("Detected divergent warp-shard port (equivalence)", output.stdout)
-    contains("Detected divergent warp-shard port (rss)", output.stdout)
+    for area in ["view.rs", "plan.rs", "session.rs", "recording.rs", "sim_aura.rs"]:
+        contains("Detected divergent aura port (" + area + ")", output.stdout)
 
     output_path = root + "/matrix output"
     write_fixture(ctx, output_path, "previous=kept\n")

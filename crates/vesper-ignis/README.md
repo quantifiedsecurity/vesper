@@ -26,6 +26,7 @@ The `vesper-port` feature changes nothing and is kept for dependents.
 
 ## Checks
 
-`aspect crate ignis check` builds a deliberately divergent Vesper library
-(the `vesper-port-divergent` feature) and checks that the tests fail.
+`bazel test //crates/vesper-ignis:port_divergence_detected` links deliberately
+divergent Vesper libraries (one edit per module, see `BUILD.bazel`) into the
+test binaries and checks that the guarding tests fail.
 `aspect crate ignis bench-abba` runs the ABBA speed comparison.

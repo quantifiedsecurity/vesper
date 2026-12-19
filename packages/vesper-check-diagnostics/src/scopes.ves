@@ -99,6 +99,8 @@ const PROFILE_SVE2: Str = "Sve2";
 const PROFILE_RVV1: Str = "Rvv1";
 const DIGIT_NINE: u8 = 57;
 const SLASH: u8 = 47;
+const PIPE: u8 = 124;
+const COMMA: u8 = 44;
 const QUOTE: u8 = 34;
 const SEMICOLON: u8 = 59;
 const USE_KEYWORD: Str = "use";
@@ -109,6 +111,8 @@ const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const OPEN_PAREN: u8 = 40;
 const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
 const COLON: u8 = 58;
 
 fn byte_at(in s: Slice[u8], i: u64) -> u8 {
@@ -397,6 +401,37 @@ fn const_declared(in source: Slice[u8], in word: Slice[u8]) -> bool {
     false
 }
 
+// Whether the source declares a struct or enum named `word` (`pub copy struct T {`),
+// even where the module's world no longer holds it (an item of a dependency the
+// program never reaches is pruned). A use of the name is then that type, whichever
+// generic parameter of another function shares it.
+fn type_declared(in source: Slice[u8], in word: Slice[u8]) -> bool {
+    for at in 0..source.len() {
+        if at != 0
+            && byte_at(in source, at -% 1) != NEWLINE
+            && byte_at(in source, at -% 1) != SPACE
+        {
+            continue;
+        }
+        if header_names(in source, at, in STRUCT_HEADER.as_bytes(), in word)
+            || header_names(in source, at, in ENUM_HEADER.as_bytes(), in word)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `keyword` (a declaration header such as `struct `) stands at `at`, followed
+// by exactly the name `word`.
+fn header_names(in source: Slice[u8], at: u64, in keyword: Slice[u8], in word: Slice[u8]) -> bool {
+    let end = at +% keyword.len() +% word.len();
+    end < source.len()
+        && same_bytes(in source, at, in keyword)
+        && same_bytes(in source, at +% keyword.len(), in word)
+        && !ident_byte(byte_at(in source, end))
+}
+
 // Whether the word at `at` begins a line inside a type declaration: a variant
 // (`R,`) or a field name, which names itself and is no use of a generic.
 fn declares_member(in items: Ast, in source: Slice[u8], at: u64) -> bool {
@@ -431,8 +466,10 @@ fn path_member(in source: Slice[u8], at: u64) -> bool {
 const CONST_KEYWORD_SPACED: Str = "const ";
 const FN_HEADER: Str = "fn ";
 const PUB_HEADER: Str = "pub ";
+const EFF_KEYWORD: Str = "eff";
 const ENUM_HEADER: Str = "enum ";
 const STRUCT_HEADER: Str = "struct ";
+const COPY_HEADER: Str = "copy ";
 const CLOSE_PAREN_LINE: u8 = 41;
 const CLOSE_BRACE_LINE: u8 = 125;
 
@@ -461,6 +498,9 @@ fn in_pruned_item(in items: Ast, in source: Slice[u8], at: u64) -> bool {
             let mut header = start;
             if same_bytes(in source, header, in PUB_HEADER.as_bytes()) {
                 header = header +% 4;
+            }
+            if same_bytes(in source, header, in COPY_HEADER.as_bytes()) {
+                header = header +% COPY_HEADER.len();
             }
             if same_bytes(in source, header, in FN_HEADER.as_bytes()) {
                 for i in 0..items.m_items.len() {
@@ -576,6 +616,7 @@ fn outside_uses(
         if (at -% from) == word.len()
             && same_bytes(in source, from, in word)
             && !(bracketed && depth == 0)
+            && !(bracketed && !label && !row_position(in source, from))
             && !declared_at(in items, from, name, receiver)
             && !path_member(in source, from)
             && !declares_member(in items, in source, from)
@@ -590,6 +631,34 @@ fn outside_uses(
         }
     }
     uses
+}
+
+// Whether `c` is blank space between tokens: a space, a tab, a line break.
+fn is_layout(c: u8) -> bool {
+    c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN
+}
+
+// Whether the word at `from` stands where a type or row argument is spelled: after a
+// `|`, a `,` or a `[` (`RegionBox[r, T]`, `eff [A | r]`). A value of the same name
+// after an operator (`xs[a..e]`, `[h[0] +% e]`) is none.
+fn row_position(in source: Slice[u8], from: u64) -> bool {
+    let mut k = from;
+    while k > 0 && is_layout(byte_at(in source, k -% 1)) {
+        k = k -% 1;
+    }
+    if k == 0 {
+        return false;
+    }
+    let before = byte_at(in source, k -% 1);
+    before == PIPE || before == COMMA || before == OPEN_BRACKET || after_eff_keyword(in source, k)
+}
+
+// Whether the word `eff` ends just before `k`: a bare row argument (`fetch[eff r, S]`).
+fn after_eff_keyword(in source: Slice[u8], k: u64) -> bool {
+    let eff = EFF_KEYWORD.as_bytes();
+    k >= eff.len()
+        && same_bytes(in source, k -% eff.len(), in eff)
+        && (k == eff.len() || !ident_byte(byte_at(in source, k -% eff.len() -% 1)))
 }
 
 // Whether a `use` declaration of `source` renames an item to `word`
@@ -916,6 +985,9 @@ fn unscoped(
         return false;
     }
     if !tail && const_declared(in b, in word) {
+        return false;
+    }
+    if !tail && type_declared(in b, in word) {
         return false;
     }
     let self_word = SELF_TYPE.as_bytes();

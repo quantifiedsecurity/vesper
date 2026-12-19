@@ -3,7 +3,9 @@
 // @vesper/test-runner built from the AST, and its result decoded for the
 // unit tests this engine runs.
 
-use @vesper/ast::Ast;
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{Ast, ParamNode, list_at, list_len, none};
+use @vesper/test-runner::attrs::{V_BOOL, V_INT};
 use @vesper/test-runner::discover::discover;
 use @vesper/test-runner::source::{function_of, name_bytes};
 use @vesper/test-runner::words::{
@@ -84,6 +86,7 @@ struct PlanMeta {
     kind: PlanKind,
     row_kind: u64,
     extra: u64,
+    pins: u64,
 }
 
 // Keep only the decoded text until the fields can be written in spec order.
@@ -142,8 +145,12 @@ fn read_plan(inout c: Cursor, inout specs: ChunkSeq[u8]) -> PlanMeta {
     }
     let seed = next_word(inout c);
     let pins = next_word(inout c);
-    if pins != 0 {
-        return PlanMeta { kind: PlanKind::PlanOther, row_kind: KIND_UNIT, extra: 0 };
+    // The pinned cases' spellings, read past: their values come from the raw pins.
+    for _ in 0..pins {
+        let spelled = next_word(inout c);
+        for _ in 0..spelled {
+            let _ = next_text(inout c);
+        }
     }
     // fuel_limit and timeout_ms: a flag, then the value only when set.
     skip_flagged_word(inout c);
@@ -152,9 +159,9 @@ fn read_plan(inout c: Cursor, inout specs: ChunkSeq[u8]) -> PlanMeta {
     let nondeterministic = next_flag(inout c);
     let ambient = next_flag(inout c);
     if mode == MODE_UNIT {
-        PlanMeta { kind: PlanKind::PlanUnit, row_kind: KIND_UNIT, extra: 0 }
+        PlanMeta { kind: PlanKind::PlanUnit, row_kind: KIND_UNIT, extra: 0, pins }
     } else if mode == MODE_EXPECT_ERROR && has_expect_error {
-        PlanMeta { kind: PlanKind::PlanNegative, row_kind: KIND_NEGATIVE, extra: 0 }
+        PlanMeta { kind: PlanKind::PlanNegative, row_kind: KIND_NEGATIVE, extra: 0, pins }
     } else if mode == MODE_BUDGET_GATE {
         let mut bits: u64 = 0;
         if has_max_stack {
@@ -166,24 +173,149 @@ fn read_plan(inout c: Cursor, inout specs: ChunkSeq[u8]) -> PlanMeta {
         if zero_alloc {
             bits = bits | BUDGET_ZERO_ALLOC;
         }
-        PlanMeta { kind: PlanKind::PlanUnit, row_kind: KIND_BUDGET, extra: bits }
+        PlanMeta { kind: PlanKind::PlanUnit, row_kind: KIND_BUDGET, extra: bits, pins }
     } else if mode == MODE_PROPERTY {
-        PlanMeta { kind: PlanKind::PlanUnit, row_kind: KIND_PROPERTY, extra: property_cases }
+        PlanMeta { kind: PlanKind::PlanUnit, row_kind: KIND_PROPERTY, extra: property_cases, pins }
     } else if mode == MODE_SIMPULSE {
         put_word(inout specs, profile);
         put_word(inout specs, seed);
         if profile > FAULT_NAMED_LAST {
             put_text(inout specs, in custom.as_slice());
         }
-        PlanMeta { kind: PlanKind::PlanUnit, row_kind: KIND_SIMPULSE, extra: sim_schedules }
+        PlanMeta { kind: PlanKind::PlanUnit, row_kind: KIND_SIMPULSE, extra: sim_schedules, pins }
     } else {
-        PlanMeta { kind: PlanKind::PlanOther, row_kind: KIND_UNIT, extra: 0 }
+        PlanMeta { kind: PlanKind::PlanOther, row_kind: KIND_UNIT, extra: 0, pins }
     }
 }
 
 // The `@test_case` rows of a test (`raw_cases`): false when there is one.
 fn skip_raw_cases(inout c: Cursor) -> bool {
     next_word(inout c) == 0
+}
+
+// A pinned argument in a property's spec: its kind, then three words. An
+// integer is its sign flag, high word and low word; a bool is its value.
+pub const PIN_ARG_WORDS: u64 = 4;
+pub const PIN_INT: u64 = 0;
+pub const PIN_BOOL: u64 = 1;
+const PIN_UNSET: u64 = 2;
+
+// The names of the parameters of function item `index`, in order.
+fn param_names(in a: Ast, index: u64) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let f = match function_of(in a, index) {
+        Option::Some(f) => f,
+        Option::None => return names,
+    };
+    for p in 0..list_len(in a, f.params) {
+        let param = a.params.get_or(
+            idx_from_raw[ParamNode](list_at(in a, f.params, p)),
+            ParamNode {
+                name: none(),
+                pass: 0,
+                projections: 0,
+                projection_passes: 0,
+                ty: 0,
+                start: 0,
+                end: 0,
+            },
+        );
+        names.push(name_bytes(in a, param.name));
+    }
+    names
+}
+
+fn same_name(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// The raw `@test_case` pins of a property test, written to `specs` as the
+// count and then, per pin, one `PIN_ARG_WORDS` row per parameter in
+// declaration order (named arguments by their parameter). False when a pin
+// is not a literal integer or bool for each parameter.
+fn read_pins(inout c: Cursor, in a: Ast, index: u64, inout specs: ChunkSeq[u8]) -> bool {
+    let names = param_names(in a, index);
+    let count = next_word(inout c);
+    put_word(inout specs, count);
+    let mut ok = true;
+    for _ in 0..count {
+        let _start = next_word(inout c);
+        let _end = next_word(inout c);
+        let given = next_word(inout c);
+        let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..names.len() {
+            slots.push(PIN_UNSET);
+            slots.push(0);
+            slots.push(0);
+            slots.push(0);
+        }
+        if given != names.len() {
+            ok = false;
+        }
+        for j in 0..given {
+            let named = next_flag(inout c);
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if named {
+                name = next_text(inout c);
+            }
+            let _arg_start = next_word(inout c);
+            let _arg_end = next_word(inout c);
+            let tag = next_word(inout c);
+            let mut kind = PIN_UNSET;
+            let mut first: u64 = 0;
+            let mut high: u64 = 0;
+            let mut low: u64 = 0;
+            if tag == widen_u64(V_INT) {
+                kind = PIN_INT;
+                first = next_word(inout c);
+                high = next_word(inout c);
+                low = next_word(inout c);
+            } else if tag == widen_u64(V_BOOL) {
+                kind = PIN_BOOL;
+                first = next_word(inout c);
+            } else {
+                let _ = next_text(inout c);
+            }
+            let mut at = j;
+            if named {
+                at = names.len();
+                for k in 0..names.len() {
+                    match names.try_get(k) {
+                        Option::Some(param) => {
+                            if same_name(in param.as_slice(), in name.as_slice()) {
+                                at = k;
+                            }
+                        },
+                        Option::None => {},
+                    };
+                }
+            }
+            let base = at *% PIN_ARG_WORDS;
+            if at >= names.len()
+                || kind == PIN_UNSET
+                || slots.try_get(base).unwrap_or(0) != PIN_UNSET
+            {
+                ok = false;
+                continue;
+            }
+            let _ = slots.try_set(base, kind);
+            let _ = slots.try_set(base +% 1, first);
+            let _ = slots.try_set(base +% 2, high);
+            let _ = slots.try_set(base +% 3, low);
+        }
+        for k in 0..slots.len() {
+            put_word(inout specs, slots.try_get(k).unwrap_or(0));
+        }
+    }
+    ok
 }
 
 // `discover` over the parsed module `a` of `source`.
@@ -210,7 +342,13 @@ pub fn discover_unit(in input: Slice[u8], in a: Ast) -> Discovery {
             PlanKind::PlanNegative => {},
             PlanKind::PlanOther => return Discovery::FoundOtherMode,
         };
-        if !skip_raw_cases(inout c) {
+        if plan_meta.pins == 0 {
+            if !skip_raw_cases(inout c) {
+                return Discovery::FoundOtherMode;
+            }
+        } else if plan_meta.row_kind != KIND_PROPERTY
+            || !read_pins(inout c, in a, index, inout specs)
+        {
             return Discovery::FoundOtherMode;
         }
         let entry = function_name(in a, index);

@@ -70,6 +70,5 @@ const DIVERGENT: &[(&str, &str)] = &[
     // Commit tag rejected as unknown) have their edits only in
     // BUILD.bazel's PORT_DIVERGENT, which builds each module's edits alone.
     // Here every edit applies at once, and a store that cannot look up an
-    // index or commit fails the planner_spec and sql tests the harness
-    // expects to pass (`aspect crate quarry check`).
+    // index or commit fails the planner_spec and sql tests that must pass.
 ];

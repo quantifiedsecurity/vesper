@@ -147,6 +147,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-native-lib",
     "packages/vesper-native-vectorize",
     "packages/vesper-optimize",
+    "packages/vesper-pact",
     "packages/vesper-parse-words",
     "packages/vesper-place-ir",
     "packages/vesper-place-ir-lower",

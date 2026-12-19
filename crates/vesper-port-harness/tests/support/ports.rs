@@ -59,7 +59,6 @@ pub const PORTS: &[Port] = &[
         B,
     ),
     ("vesper-kinetic", "kinetic", VESPER, CRATE_PORT, B),
-    ("vesper-pact", "pact", VESPER, None, B),
     (
         "vesper-port-build",
         "port_build",

@@ -3,6 +3,14 @@
 load("./lib/process.axl", "check", "root_path")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
+_BOOTSTRAP_TARGET = "//crates/vesper-codegen-verified:bin/vesper-bootstrap"
+
+def _bootstrap_manifest(ctx, root, path):
+    # Bazel builds `vesper-bootstrap`; the manifest of prebuilt executables
+    # names the fixture's stand-in and BAZEL fails if a build is attempted.
+    write_fixture(ctx, root + "/bootstrap executables", _BOOTSTRAP_TARGET + " " + path + "\n")
+    return {"VESPER_BAZEL_EXECUTABLES": "bootstrap executables", "BAZEL": "/missing-bazel"}
+
 def _copy_executable(ctx, output, source = None):
     ctx.std.fs.create_dir_all(output.rpartition("/")[0])
     ctx.std.fs.copy(source or ctx.std.env.var("VESPER_FIXTURE_LAUNCHER"), output)
@@ -14,9 +22,6 @@ def _mock_stage1(ctx, root, cwd, tool, argv):
     if tool == "uname":
         equal(argv, ["-sm"])
         ctx.std.io.stdout.write((ctx.std.env.var("FIXTURE_HOST") or "Linux x86_64") + "\n")
-    elif tool == "cargo":
-        equal(argv, ["build", "--locked", "-p", "vesper-codegen-verified", "--bin", "vesper-bootstrap"])
-        _copy_executable(ctx, root + "/other target/debug/vesper-bootstrap")
     elif tool == "vesper":
         equal(argv[:3], ["build", "packages/vesper-stage1-runner", "-o"])
         _copy_executable(ctx, root_path(cwd, argv[3]))
@@ -106,9 +111,6 @@ def mock_bootstrap(ctx, cwd, tool, argv):
         return _mock_stage1(ctx, root, cwd, tool, argv)
     if kind == "bootstrap-stage0":
         return _mock_stage0(ctx, root, cwd, tool, argv)
-    if tool == "cargo":
-        equal(argv, ["build", "--locked", "-p", "vesper-codegen-verified", "--bin", "vesper-bootstrap"])
-        return 0
     equal(argv[0], "check-stage1-lock")
     equal(ctx.std.fs.try_append(root + "/gate.log", argv[1] + "\n"), True)
     setting = "COMMITTED_STATUS" if argv[1].rpartition("/")[2] == "stage1.lock" else "FRESH_STATUS"
@@ -117,8 +119,9 @@ def mock_bootstrap(ctx, cwd, tool, argv):
 def _stage1(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
     env = dict(launcher, FIXTURE_ROOT = root, VESPER_FIXTURE_CASE = "bootstrap-stage1", WORK = "work scratch",
-               OUT = "my lock", VESPER = "vesper dir/vesper", CARGO_TARGET_DIR = "other target",
+               OUT = "my lock", VESPER = "vesper dir/vesper",
                FIXTURE_HOST = "", REPRO_MISMATCH = "", FIXTURE_LOCK = "", OUTCOME_STATUS = "", STRICT_STATUS = "")
+    env.update(_bootstrap_manifest(ctx, root, root + "/bin/vesper-bootstrap"))
     work = root + "/work scratch"
     vesper = root + "/vesper dir/vesper"
     _copy_executable(ctx, vesper, launcher["VESPER_FIXTURE_LAUNCHER"])
@@ -137,24 +140,24 @@ def _stage1(ctx, workspace, launcher):
     contains("two measurements recorded identical locks", result.stdout)
     logged = rows()
     equal([row[0] for row in logged], [
-        "uname", "cargo", "vesper", "stage1-runner", "vesper-bootstrap", "stage1-runner", "vesper-bootstrap",
+        "uname", "vesper", "stage1-runner", "vesper-bootstrap", "stage1-runner", "vesper-bootstrap",
         "vesper-bootstrap", "vesper-bootstrap",
     ])
-    equal(logged[2][1], ["build", "packages/vesper-stage1-runner", "-o", work + "/stage1-runner"])
-    for side, offset in [("a", 3), ("b", 5)]:
+    equal(logged[1][1], ["build", "packages/vesper-stage1-runner", "-o", work + "/stage1-runner"])
+    for side, offset in [("a", 2), ("b", 4)]:
         directory = work + "/repro-" + side
         runner, record = logged[offset:offset + 2]
         equal(runner[1], [root, work + "/scratch", directory + "/evidence", vesper])
         equal(record[1], ["record-stage1", root, directory + "/evidence", "x86_64-unknown-linux-gnu", vesper,
                           "packages/vesper-stage1-runner/src/main.ves", directory + "/stage1.lock"])
-    equal(logged[7][1], ["compare-stage1-outcome", root + "/my lock", work + "/stage1.fresh.lock", "--results-fixed"])
-    equal(logged[8][1], ["check-stage1-lock", work + "/stage1.fresh.lock"])
+    equal(logged[6][1], ["compare-stage1-outcome", root + "/my lock", work + "/stage1.fresh.lock", "--results-fixed"])
+    equal(logged[7][1], ["check-stage1-lock", work + "/stage1.fresh.lock"])
     contains("ReproducibilityMismatch", run(["--reproduce", "--outcome"], 1, dict(env, REPRO_MISMATCH = "1")).stderr)
     # Recording writes the committed lock; exact mode then accepts the same measurement and refuses another.
     ctx.std.fs.write(log, "")
     run(["--record"])
     logged = rows()
-    equal([row[0] for row in logged], ["uname", "cargo", "vesper", "stage1-runner", "vesper-bootstrap"])
+    equal([row[0] for row in logged], ["uname", "vesper", "stage1-runner", "vesper-bootstrap"])
     equal(logged[-1][1][-1], work + "/stage1.fresh.lock")
     equal(ctx.std.fs.read_to_string(root + "/my lock"), "same lock")
     # A failed strict gate leaves the committed lock alone.
@@ -200,8 +203,8 @@ def _stage0(ctx, workspace, launcher):
 
 def _ratchet(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
-    env = dict(launcher, FIXTURE_ROOT = root, VESPER_FIXTURE_CASE = "bootstrap-ratchet", WORK = "gate scratch", CARGO_TARGET_DIR = "custom target")
-    _copy_executable(ctx, root + "/custom target/debug/vesper-bootstrap", launcher["VESPER_FIXTURE_LAUNCHER"])
+    env = dict(launcher, FIXTURE_ROOT = root, VESPER_FIXTURE_CASE = "bootstrap-ratchet", WORK = "gate scratch")
+    env.update(_bootstrap_manifest(ctx, root, root + "/bin/vesper-bootstrap"))
     log = root + "/gate.log"
     ctx.std.fs.write(log, "")
     for baseline, fresh, status, message in [
@@ -214,7 +217,7 @@ def _ratchet(ctx, workspace, launcher):
 
 def _test(ctx):
     workspace = fixture_workspace(ctx, "vesper-bootstrap-seed-test-")
-    launcher = fixture_launcher(ctx, workspace, "", ["cargo", "rustc", "lean", "gcc", "uname"])
+    launcher = fixture_launcher(ctx, workspace, "", ["cargo", "rustc", "lean", "gcc", "uname", "vesper-bootstrap"])
     _stage1(ctx, workspace, launcher)
     _stage0(ctx, workspace, launcher)
     _ratchet(ctx, workspace, launcher)

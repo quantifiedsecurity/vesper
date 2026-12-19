@@ -38,7 +38,6 @@ STAGE2_OBJECTS = [
     "kinetic",
     "kit",
     "lean_syntax",
-    "pact",
     "pilot",
     "port_build",
     "response",
