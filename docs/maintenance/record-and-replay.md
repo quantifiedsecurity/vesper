@@ -106,7 +106,13 @@ mismatch, not exhausted fuel.
 
 Each package under `tests/cli/` holds `data/cli.calls` and a `main` that calls
 `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
-`@vesper-test/cli` (`packages/vesper-test-cli`). A row is:
+`@vesper-test/cli` (`packages/vesper-test-cli`). `vesper-cli-tests` keeps a Rust
+test file only while some of its tests are not
+in a golden. A file is deleted when every test that runs passes on the
+recording compiler, every invocation it makes is a row under `tests/cli/`, and
+it neither runs what a build produced nor reads an output file the build wrote.
+The packages `tests/cli/extra-1` and `extra-2` hold the rows that the other
+packages lack. A row is:
 
 ```
 vesper <argv> <files> <stdin> <cwd> -> ok n<status> s<stdout> s<stderr>
