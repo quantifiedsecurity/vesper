@@ -28,7 +28,19 @@
 // - `place_ir_dump` / `place_ir_words`: the harness entries
 //   (tests/self_host_place_ir.rs).
 
-pub use self::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
+pub use self::codes::{
+    ESCROW_CACHE_LINE_BYTES,
+    ESCROW_LANDING_PAD_BYTES,
+    ESCROW_REAP_IP_OFFSET,
+    ESCROW_RESUME_IP_OFFSET,
+    Lit,
+    Op,
+    Pat,
+    PoolKind,
+    StorageKind,
+    Tag,
+    Term,
+};
 pub use self::json::{
     JsonExtras,
     json_extras_new,
@@ -1873,4 +1885,87 @@ pub fn place_ir_round_trip(in b: Slice[u8]) -> ChunkSeq[u64] {
 // `place_ir_round_trip` from the harness's `Str` input.
 pub fn place_ir_words(in input: Str) -> ChunkSeq[u64] {
     place_ir_round_trip(in input.as_bytes())
+}
+
+// ----- Chapter 6 split-frame EscrowCell layout planner -----------------------
+
+pub copy struct EscrowSlotPlan {
+    pub storage: u8,
+    pub offset: u64,
+    pub size: u64,
+}
+
+pub struct EscrowCellPlan {
+    pub resume_ip_offset: u64,
+    pub reap_ip_offset: u64,
+    pub payload_offset: u64,
+    pub payload_bytes: u64,
+    pub total_bytes: u64,
+    pub cache_lines: u64,
+    pub slots: ChunkSeq[EscrowSlotPlan],
+}
+
+fn align_up_word(bytes: u64) -> u64 {
+    let rem = bytes % WORD_BYTES;
+    if rem == 0 {
+        bytes
+    } else {
+        bytes +% (WORD_BYTES -% rem)
+    }
+}
+
+pub fn plan_escrow_subframe(in slot_sizes: Slice[u64]) -> EscrowCellPlan {
+    let mut slots = ChunkSeq::with_capacity[EscrowSlotPlan](slot_sizes.len());
+    let mut cursor = ESCROW_LANDING_PAD_BYTES;
+    for i in 0..slot_sizes.len() {
+        let raw_size = slot_sizes.try_get(i).unwrap_or(0);
+        let aligned = align_up_word(raw_size);
+        slots.push(EscrowSlotPlan {
+            storage: StorageKind::EscrowSubFrame,
+            offset: cursor,
+            size: aligned,
+        });
+        cursor = cursor +% aligned;
+    }
+    let payload_bytes = cursor -% ESCROW_LANDING_PAD_BYTES;
+    let cache_lines = if cursor == 0 {
+        0
+    } else {
+        (cursor +% (ESCROW_CACHE_LINE_BYTES -% 1)) / ESCROW_CACHE_LINE_BYTES
+    };
+    EscrowCellPlan {
+        resume_ip_offset: ESCROW_RESUME_IP_OFFSET,
+        reap_ip_offset: ESCROW_REAP_IP_OFFSET,
+        payload_offset: ESCROW_LANDING_PAD_BYTES,
+        payload_bytes,
+        total_bytes: cache_lines *% ESCROW_CACHE_LINE_BYTES,
+        cache_lines,
+        slots,
+    }
+}
+
+test {
+    fn test_escrow_cell_plan_matches_fiber_abi() -> bool {
+        let mut sizes = ChunkSeq::new[u64]();
+        sizes.push(8);
+        sizes.push(24);
+        sizes.push(32);
+        let plan = plan_escrow_subframe(in sizes.as_slice());
+        let first_ok = match plan.slots.try_get(0) {
+            Option::Some(s) =>
+                s.storage == StorageKind::EscrowSubFrame && s.offset == 16 && s.size == 8,
+            Option::None => false,
+        };
+        let third_ok = match plan.slots.try_get(2) {
+            Option::Some(s) => s.offset == 48 && s.size == 32,
+            Option::None => false,
+        };
+        first_ok
+            && third_ok
+            && plan.resume_ip_offset == 0
+            && plan.reap_ip_offset == 8
+            && plan.payload_bytes == 64
+            && plan.cache_lines == 2
+            && plan.total_bytes == 128
+    }
 }

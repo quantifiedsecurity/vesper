@@ -1,13 +1,14 @@
 // `vesper sim record <source.ves> <scenario.json> [recording.json]` and
 // `vesper sim replay <source.ves> <scenario.json> <recording.json>`
-// (crates/vesper-sim-session/src/bin/vesper-sim.rs), in Vesper. This is the
-// command front: arguments, the source and scenario files, the checked
-// program and the scenario's bound and JSON syntax. The session itself (the
-// typed scenario, SimPulse, the models and the recording) follows in later
-// slices of #8268; until then a scenario that reads is declined.
+// (crates/vesper-sim-session/src/bin/vesper-sim.rs), in Vesper: the
+// arguments, the source and scenario files, the checked program, the scenario
+// and, for a version 1 scenario, the session itself (session.ves) and its
+// recording (record.ves). The models of version 2 and 3 scenarios, `replay`
+// and `--sim` follow in later slices of #8268; until then they are declined.
 use @vesper/json-doc::json::{
     ARRAY,
     NONE,
+    OBJECT,
     STRING,
     failed,
     field,
@@ -17,12 +18,44 @@ use @vesper/json-doc::json::{
     parse,
     put_str_of,
     root,
+    u64_value,
 };
-use @vesper-std/fs::{IoError, write_stderr};
-use @vesper/sim-host::{SimStep, handle_line, sim_host_new};
-use @vesper/tool-kit::{EXIT_FAILED, io_message, json_string, read_limited, same, utf8_error};
+use @vesper-std/fs::{IoError, write_path, write_stderr};
+use @vesper/sim-host::{SimHost, SimStep, handle_line, sim_host_new};
+use @vesper/tool-kit::{
+    EXIT_FAILED,
+    EXIT_OK,
+    io_message,
+    json_string,
+    print,
+    read_limited,
+    same,
+    utf8_error,
+};
+use self::expect::{READ_DECLINED, READ_FAILED, read_recording, recorded_new};
+use self::record::{identity_json, recording_text, report_text};
 use self::scenario::{STATUS_VALID, check_scenario};
-use self::validate::{REJECTED, validate};
+use self::session::{
+    SESSION_COMPLETE,
+    SESSION_DECLINED,
+    SESSION_STOPPED,
+    scenario_seed,
+    sess_error,
+    sess_finish,
+    sess_new,
+    sess_replay_mismatch,
+    sess_run,
+};
+use self::validate::{
+    CHECKED,
+    MEMBER_MODEL,
+    POS_SCENARIO_MODEL,
+    REJECTED,
+    bindings_new,
+    sfield,
+    validate_docs,
+};
+use self::world::types_new;
 
 const MODE_RECORD: Str = "record";
 const MODE_REPLAY: Str = "replay";
@@ -38,6 +71,8 @@ const INVALID_SCENARIO: Str = "invalid scenario: ";
 const SCENARIO_TOO_BIG: Str = "scenario exceeds the 1 MiB bound";
 const UNEXPECTED_LOAD_REPLY: Str = "unexpected sim-host load reply ";
 const NOT_YET: Str = "the session of this command is not ported to Vesper yet (#8268)";
+const CANNOT_WRITE: Str = "cannot write ";
+const RECORDING_WRITTEN: Str = "recording written to ";
 const SIM_NOT_YET: Str = "--sim is not ported to Vesper yet (#8268)";
 const LOAD_REQUEST_OPEN: Str = "{\"load\":{\"source\":";
 const LOAD_REQUEST_CLOSE: Str = "}}";
@@ -57,6 +92,9 @@ const MAX_SCENARIO_BYTES: u64 = 1048576;
 // The longest source the command reads: the Rust one has no bound, so this is
 // far past any file a person writes.
 const MAX_SOURCE_BYTES: u64 = 1073741824;
+// The largest recording this reads.
+const MAX_RECORDING_BYTES: u64 = 1073741824;
+const REPLAY_MATCHED: Str = "replay matched the recording\n";
 
 // What the arguments ask for.
 enum Command {
@@ -155,6 +193,7 @@ fn read_text(
 // `CheckedProgram::new`: the program's rejection text, or empty when it loads.
 fn load_program(
     in source: Slice[u8],
+    inout host: SimHost,
     inout reply_out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
 ) -> bool {
@@ -162,7 +201,6 @@ fn load_program(
     request.extend(in LOAD_REQUEST_OPEN.as_bytes());
     json_string(inout request, in source);
     request.extend(in LOAD_REQUEST_CLOSE.as_bytes());
-    let mut host = sim_host_new();
     match handle_line(inout host, in request.as_slice()) {
         SimStep::SimReply(reply) => {
             let doc = parse(in reply.as_slice());
@@ -225,26 +263,47 @@ fn read_scenario(in text: Slice[u8], inout error: ChunkSeq[u8]) -> bool {
 }
 
 // The command over the arguments after `sim`; the process status.
-pub fn sim_command(in args: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Ffi[StdFs]] {
+pub fn sim_command(in args: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     match parse_arguments(in args) {
         Command::Sim => fail(in SIM_NOT_YET.as_bytes()),
         Command::Usage => fail(in USAGE.as_bytes()),
-        Command::Record(source, scenario, _) =>
-            session(in source.as_slice(), in scenario.as_slice(), false),
-        Command::Replay(source, scenario, _) =>
-            session(in source.as_slice(), in scenario.as_slice(), true),
+        Command::Record(source, scenario, recording) =>
+            session(in source.as_slice(), in scenario.as_slice(), false, in recording),
+        Command::Replay(source, scenario, recording) =>
+            session(in source.as_slice(), in scenario.as_slice(), true, Option::Some(recording)),
     }
 }
 
-fn session(in source_path: Slice[u8], in scenario_path: Slice[u8], replay: bool) -> u64
+// Write the text, or fail with `cannot write PATH: ERROR`.
+fn write_text(in path: Slice[u8], in data: Slice[u8], inout error: ChunkSeq[u8]) -> bool
     eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        true
+    } with {
+        return v => v,
+        raise(e, _) => {
+            error.extend(in CANNOT_WRITE.as_bytes());
+            io_message(in path, e, inout error);
+            false
+        },
+    }
+}
+
+fn session(
+    in source_path: Slice[u8],
+    in scenario_path: Slice[u8],
+    replay: bool,
+    in recording: Option[ChunkSeq[u8]],
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_text(in source_path, MAX_SOURCE_BYTES, inout source, inout error) {
         return fail(in error.as_slice());
     }
+    let mut host = sim_host_new();
     let mut facts: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !load_program(in source.as_slice(), inout facts, inout error) {
+    if !load_program(in source.as_slice(), inout host, inout facts, inout error) {
         return fail(in error.as_slice());
     }
     let mut scenario: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -260,14 +319,101 @@ fn session(in source_path: Slice[u8], in scenario_path: Slice[u8], replay: bool)
         return fail(in error.as_slice());
     }
     // A replay reads its recording before it validates the scenario.
+    let mut expected = recorded_new();
     if replay {
+        let mut recorded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        match recording {
+            Option::Some(path) => {
+                if !read_text(
+                    in path.as_slice(),
+                    MAX_RECORDING_BYTES,
+                    inout recorded,
+                    inout error,
+                ) {
+                    return fail(in error.as_slice());
+                }
+            },
+            Option::None => return fail(in USAGE.as_bytes()),
+        }
+        let read = read_recording(in recorded.as_slice(), inout expected, inout error);
+        if read == READ_FAILED {
+            return fail(in error.as_slice());
+        }
+        if read == READ_DECLINED {
+            return fail(in NOT_YET.as_bytes());
+        }
+    }
+    let f = parse(in facts.as_slice());
+    let s = parse(in scenario.as_slice());
+    if failed(in f) || failed(in s) {
         return fail(in NOT_YET.as_bytes());
     }
+    let mut t = types_new();
+    let mut bound = bindings_new();
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if validate(in facts.as_slice(), in scenario.as_slice(), inout message) == REJECTED {
+    let status = validate_docs(in f, in s, inout t, inout bound, inout message);
+    if status == REJECTED {
         error.extend(in INVALID_SCENARIO.as_bytes());
         error.extend(in message.as_slice());
         return fail(in error.as_slice());
     }
-    fail(in NOT_YET.as_bytes())
+    // A version 2 or 3 scenario has a model; its session follows.
+    let model = sfield(in s, root(in s), in MEMBER_MODEL, POS_SCENARIO_MODEL);
+    if status != CHECKED || kind(in s, model) == OBJECT || kind(in s, model) == ARRAY {
+        return fail(in NOT_YET.as_bytes());
+    }
+    let seed = scenario_seed(in s);
+    let mut z = sess_new(
+        sink f,
+        sink s,
+        sink t,
+        sink bound,
+        sink host,
+        seed,
+        sink expected,
+        replay,
+    );
+    let mut identity: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !identity_json(in z, in source.as_slice(), inout identity, inout error) {
+        if error.len() == 0 {
+            error.extend(in NOT_YET.as_bytes());
+        }
+        return fail(in error.as_slice());
+    }
+    if sess_replay_mismatch(in z, in identity.as_slice(), inout error) {
+        return fail(in error.as_slice());
+    }
+    let mut ended = sess_run(inout z);
+    if ended == SESSION_COMPLETE && replay {
+        ended = sess_finish(inout z);
+    }
+    if ended == SESSION_DECLINED {
+        return fail(in NOT_YET.as_bytes());
+    }
+    if ended == SESSION_STOPPED {
+        return fail(in sess_error(in z).as_slice());
+    }
+    let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    report_text(in z, inout report);
+    if replay {
+        report.extend(in REPLAY_MATCHED.as_bytes());
+        let _ = print(in report.as_slice());
+        return EXIT_OK;
+    }
+    match recording {
+        Option::Some(path) => {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            recording_text(in z, in identity.as_slice(), inout text);
+            if !write_text(in path.as_slice(), in text.as_slice(), inout error) {
+                let _ = print(in report.as_slice());
+                return fail(in error.as_slice());
+            }
+            report.extend(in RECORDING_WRITTEN.as_bytes());
+            report.extend(in path.as_slice());
+            report.push(LINE_FEED);
+        },
+        Option::None => {},
+    }
+    let _ = print(in report.as_slice());
+    EXIT_OK
 }

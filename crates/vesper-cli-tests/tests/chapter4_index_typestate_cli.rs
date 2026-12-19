@@ -670,11 +670,38 @@ fn a_stationary_inout_parameter_stays_where_it_began() {
 }
 
 #[test]
-fn a_body_that_may_return_early_is_not_followed() {
-    not_accepted(&with_transition(
-        "fn two[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) { self.record(); self.record(); return; }",
-        "two()",
+fn a_body_that_may_return_early_is_checked_at_every_exit() {
+    let valid = with_transition(
+        "fn two[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)], fast: bool) { if fast { self.record(); self.record(); return; } self.record(); self.record(); }",
+        "two(true)",
+    );
+    accept(&valid);
+    runs_to(&valid, "2");
+    reject(&with_transition(
+        "fn bad[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)], stop: bool) { if stop { self.record(); return; } self.record(); self.record(); }",
+        "bad(true)",
     ));
+}
+
+#[test]
+fn impl_header_index_binders_and_ghost_index_calls_are_verified() {
+    let source = "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+ghost struct DmaSlotPerm[@slot: u32, @n: u32] { tag: u64 }
+impl[@slot: u32] Stats[@slot, @0] {
+    fn boot(inout self: Stats[@slot, @0] ~> Stats[@slot, @1]) {
+        self.pkts = self.pkts +% 1;
+    }
+}
+@proof fn witness[@slot: u32](in s: Stats[@slot, @1]) -> u64 { 0 }
+fn main() -> u64 {
+    let mut s: Stats[@7, @0] = Stats { pkts: 41 };
+    s.boot();
+    let ghost _w = witness(in s);
+    s.pkts
+}
+";
+    accept(source);
+    runs_to(source, "42");
 }
 
 #[test]
@@ -690,6 +717,36 @@ fn a_state_preserving_update_is_no_transition() {
     );
     accept(&source);
     runs_to(&source, "1");
+}
+
+#[test]
+fn an_early_return_after_a_state_preserving_call_keeps_the_primitive_transition() {
+    let source = with_transition(
+        "fn settle[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @n]) {}
+    fn step[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {
+        self.settle();
+        self.pkts = self.pkts +% 1;
+        return;
+    }",
+        "step()",
+    );
+    accept(&source);
+    runs_to(&source, "1");
+}
+
+#[test]
+fn a_try_before_an_explicit_return_is_an_early_exit_of_an_advancing_body() {
+    // `maybe?` can leave before `record` runs, so the declared advance is not
+    // reached on that path even though the explicit `return` is.
+    let source = with_transition(
+        "fn step[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)], maybe: Option[u64]) -> Option[u64] {
+        let _ = maybe?;
+        self.record();
+        return Option::Some(0);
+    }",
+        "step(Option::Some(1))",
+    );
+    not_accepted(&source);
 }
 
 #[test]

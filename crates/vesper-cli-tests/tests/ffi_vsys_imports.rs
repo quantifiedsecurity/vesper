@@ -1,4 +1,4 @@
-//! `.vsys` types imported through packages. The twin `vsys_package_imports.rs`
+//! `.vsys` types imported through packages. The replay `tests/cli/exec-1`
 //! covers the plain import, its executable and its library build; this file has
 //! the rest.
 //!

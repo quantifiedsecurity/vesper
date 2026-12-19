@@ -2,7 +2,7 @@
 // comments, opaque sugar and script CLI ranges in their original positions.
 use self::{Diags, P};
 use self::diag::diags_new;
-use self::kinds::{k_affine, k_at, k_at_at, k_colon, k_copy, k_fn, k_linear, k_lower};
+use self::kinds::{k_affine, k_at, k_at_at, k_colon, k_copy, k_fn, k_linear, k_lower, k_plus};
 use self::lex::{
     lex_sugar_with_limits,
     max_diagnostics,
@@ -172,6 +172,16 @@ fn horizontal(c: u8) -> bool {
     c == SPACE || c == TAB
 }
 
+// Whether only spaces and tabs lie in `from..to`.
+fn blank_between(in bytes: Slice[u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if !horizontal(byte(in bytes, i)) {
+            return false;
+        }
+    }
+    true
+}
+
 fn erase(in bytes: Slice[u8], row: Entry, inout edits: ChunkSeq[Edit]) {
     let mut end = row.end;
     while end < bytes.len() && horizontal(byte(in bytes, end)) {
@@ -224,8 +234,13 @@ fn collect_edits(in bytes: Slice[u8], in rows: ChunkSeq[Entry]) -> ChunkSeq[Edit
             && word_at(in bytes, mark.start, bound_len) == bound_word
         {
             let mode = entry(in rows.as_slice(), mark.next);
-            if usage(mode.kind) != NO_QUALIFIER {
+            if usage(mode.kind) != NO_QUALIFIER || mode.kind == NodeKind::GenericModeAxis {
                 erase(in bytes, mark, inout edits);
+            }
+        } else if mark.kind == NodeKind::TypeModeSpec {
+            let target = spec_target(in rows.as_slice(), mark);
+            if target.previous != NO_ENTRY || target.end != 0 {
+                lift_usage_from_spec(in bytes, in rows.as_slice(), i, mark, target, inout edits);
             }
         } else if mark.kind == widen_u32(k_at()) && mark.parent == NodeKind::TypeNode {
             let previous = entry(in rows.as_slice(), mark.previous);
@@ -260,6 +275,86 @@ fn collect_edits(in bytes: Slice[u8], in rows: ChunkSeq[Entry]) -> ChunkSeq[Edit
         }
     }
     edits
+}
+
+fn spec_target(in rows: Slice[Entry], spec: Entry) -> Entry {
+    let previous = entry(in rows, spec.previous);
+    if spec.parent == NodeKind::TypeNode && previous.kind == widen_u32(k_fn()) {
+        return previous;
+    }
+    let annotation = if previous.kind == NodeKind::ScriptCliRange {
+        entry(in rows, previous.previous)
+    } else {
+        previous
+    };
+    if annotation.kind == NodeKind::TypeNode {
+        let colon = entry(in rows, annotation.previous);
+        if colon.kind == widen_u32(k_colon()) && colon.previous != NO_ENTRY {
+            return entry(in rows, colon.previous);
+        }
+    }
+    ABSENT
+}
+
+fn lift_usage_from_spec(
+    in bytes: Slice[u8],
+    in rows: Slice[Entry],
+    spec_index: u64,
+    spec: Entry,
+    target: Entry,
+    inout edits: ChunkSeq[Edit],
+) {
+    let first_idx = spec_index +% 1;
+    let marker = entry(in rows, first_idx);
+    if marker.kind != widen_u32(k_at()) && marker.kind != widen_u32(k_at_at()) {
+        return;
+    }
+    let mut cur_idx = marker.next;
+    while cur_idx != NO_ENTRY {
+        let item = entry(in rows, cur_idx);
+        let qual = usage(item.kind);
+        if qual != NO_QUALIFIER {
+            edits.push(Edit { start: target.start, end: target.start, qualifier: qual });
+            let prev = entry(in rows, item.previous);
+            let next = entry(in rows, item.next);
+            if next.kind == widen_u32(k_plus()) && next.next != NO_ENTRY {
+                let after = entry(in rows, next.next);
+                if blank_between(in bytes, item.end, next.start)
+                    && blank_between(in bytes, next.end, after.start)
+                {
+                    edits.push(Edit {
+                        start: item.start,
+                        end: after.start,
+                        qualifier: NO_QUALIFIER,
+                    });
+                } else {
+                    // A comment between the tokens stays.
+                    erase(in bytes, item, inout edits);
+                    erase(in bytes, next, inout edits);
+                }
+            } else if prev.kind == widen_u32(k_plus()) {
+                if blank_between(in bytes, prev.end, item.start) {
+                    edits.push(Edit { start: prev.start, end: item.end, qualifier: NO_QUALIFIER });
+                } else {
+                    erase(in bytes, prev, inout edits);
+                    erase(in bytes, item, inout edits);
+                }
+            } else {
+                // The qualifier was inserted above: keep only the deletions
+                // of `move_usage`, whose first edit is its own insertion.
+                let mut moved: ChunkSeq[Edit] = ChunkSeq::new[Edit]();
+                move_usage(in bytes, marker, item, target, inout moved);
+                for i in 1..moved.len() {
+                    if let Option::Some(edit) = moved.try_get(i) {
+                        edits.push(edit);
+                    }
+                }
+                let _ = spec;
+            }
+            return;
+        }
+        cur_idx = item.next;
+    }
 }
 
 const NO_EDIT: Edit = Edit { start: 0, end: 0, qualifier: NO_QUALIFIER };

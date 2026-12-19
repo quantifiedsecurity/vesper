@@ -403,12 +403,15 @@ unsafe extern "C" {
     fn vesper_simpulse_Workers_drop(value: *mut u64) -> i64;
     fn vesper_simpulse_kernel_cancel_requested(k: *mut u64, task: i64) -> i64;
     fn vesper_simpulse_kernel_complete_io(result: *mut u64, k: *mut u64, completion: i64, rk: i64, rv: i64) -> i64;
+    fn vesper_simpulse_kernel_ev(result: *mut u64, kind: i64, task: i64, completion: i64, a: i64, b: i64, rk: i64, rv: i64) -> i64;
     fn vesper_simpulse_kernel_finish(result: *mut u64, k: *mut u64, task: i64, own: i64) -> i64;
     fn vesper_simpulse_kernel_is_complete(k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_mismatch(result: *mut u64, k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_new(result: *mut u64, seed: i64) -> i64;
     fn vesper_simpulse_kernel_next_task(result: *mut u64, k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_now_ns(k: *mut u64) -> i64;
+    fn vesper_simpulse_kernel_out_at(result: *mut u64, k: *mut u64, i: i64) -> i64;
+    fn vesper_simpulse_kernel_out_len(k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_park_io(result: *mut u64, k: *mut u64, task: i64, own: i64) -> i64;
     fn vesper_simpulse_kernel_pending_count(k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_replay(result: *mut u64, seed: i64, events: *mut u64) -> i64;
@@ -458,6 +461,16 @@ pub fn kernel_complete_io(k: &mut Kernel, completion: u64, rk: u64, rv: u64) -> 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_simpulse_kernel_complete_io(result.as_mut_ptr(), k.words.as_mut_ptr(), completion as i64, rk as i64, rv as i64) };
     <Ret as Abi>::get(&result[0..])
+}
+
+/// Calls `kernel_ev` of the Vesper library `simpulse` (`vesper_simpulse_kernel_ev`).
+pub fn kernel_ev(kind: u64, task: u64, completion: u64, a: u64, b: u64, rk: u64, rv: u64) -> Ev {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_simpulse_kernel_ev` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_kernel_ev(result.as_mut_ptr(), kind as i64, task as i64, completion as i64, a as i64, b as i64, rk as i64, rv as i64) };
+    <Ev as Abi>::get(&result[0..])
 }
 
 /// Calls `kernel_finish` of the Vesper library `simpulse` (`vesper_simpulse_kernel_finish`).
@@ -518,6 +531,27 @@ pub fn kernel_now_ns(k: &Kernel) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_simpulse_kernel_now_ns(arg_k.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `kernel_out_at` of the Vesper library `simpulse` (`vesper_simpulse_kernel_out_at`).
+pub fn kernel_out_at(k: &Kernel, i: u64) -> Ev {
+    let mut result = [0u64; 7];
+    let mut arg_k = k.words;
+    // SAFETY: `vesper_simpulse_kernel_out_at` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_kernel_out_at(result.as_mut_ptr(), arg_k.as_mut_ptr(), i as i64) };
+    <Ev as Abi>::get(&result[0..])
+}
+
+/// Calls `kernel_out_len` of the Vesper library `simpulse` (`vesper_simpulse_kernel_out_len`).
+pub fn kernel_out_len(k: &Kernel) -> u64 {
+    let mut arg_k = k.words;
+    // SAFETY: `vesper_simpulse_kernel_out_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_kernel_out_len(arg_k.as_mut_ptr()) };
     raw as u64
 }
 
@@ -726,6 +760,16 @@ impl Kernel {
     /// `kernel_now_ns` (`vesper_simpulse_kernel_now_ns`).
     pub fn now_ns(&self) -> u64 {
         kernel_now_ns(self)
+    }
+
+    /// `kernel_out_at` (`vesper_simpulse_kernel_out_at`).
+    pub fn out_at(&self, i: u64) -> Ev {
+        kernel_out_at(self, i)
+    }
+
+    /// `kernel_out_len` (`vesper_simpulse_kernel_out_len`).
+    pub fn out_len(&self) -> u64 {
+        kernel_out_len(self)
     }
 
     /// `kernel_park_io` (`vesper_simpulse_kernel_park_io`).

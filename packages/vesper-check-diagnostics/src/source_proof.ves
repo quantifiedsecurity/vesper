@@ -945,8 +945,17 @@ fn enum_field_ok(in a: Ast, adt: AdtNode, info: EnumInfo, ty: u32, depth: u64) -
         return false;
     }
     let plain = base(in a, resolve(in a, held));
-    if refined_option(in a, held) || cell_type(in a, plain) || box_type(in a, plain) {
+    if cell_type(in a, plain) {
         return false;
+    }
+    if box_type(in a, plain) {
+        return depth < PRODUCT_DEPTH
+            && enum_field_ok(in a, adt, info, list_at(in a, type_at(in a, plain).b, 0), depth +% 1);
+    }
+    if refined_option(in a, held) {
+        return held == ty
+            && depth < PRODUCT_DEPTH
+            && type_shape_at(in a, held, depth +% 1).kind == V_PRODUCT;
     }
     if refined_type(in a, held) {
         // A predicate on a scalar field is proved where the variant is built and assumed
@@ -1937,6 +1946,18 @@ fn enum_item(
     if pred.state == PRED_OK {
         let no_names = ChunkSeq::new[Local]();
         if !check(in a, inout p, reach, in pred, item, in no_names, site.start, site.end) {
+            return unknown();
+        }
+    }
+    if refined_option(in a, held) {
+        let no_names = ChunkSeq::new[Local]();
+        let plain = base(in a, resolve(in a, held));
+        let ok = if box_type(in a, plain) {
+            check_box(in a, inout p, reach, item, held, in no_names, site.start, site.end)
+        } else {
+            check_option(in a, inout p, reach, item, held, in no_names, site.start, site.end)
+        };
+        if !ok {
             return unknown();
         }
     }
@@ -4403,7 +4424,8 @@ fn enum_refines_fields(in a: Ast, info: EnumInfo) -> bool {
     for v in 0..list_len(in a, adt.variants) {
         for f in 0..enum_arity(in a, adt, v) {
             if let Option::Some(field) = enum_field(in a, adt, v, f) {
-                if refined_type(in a, field.ty) {
+                let held = enum_field_ty(in a, info, field.ty);
+                if refined_type(in a, held) || refined_option(in a, held) {
                     return true;
                 }
             }
@@ -4484,6 +4506,18 @@ fn assume_enum(in a: Ast, inout p: Prover, reach: u64, v: Val, info: EnumInfo) -
                     present,
                     in pred,
                     kid(in p, v, enum_slot(in a, adt, k, f)),
+                    in no_names,
+                )
+            {
+                return false;
+            }
+            if refined_option(in a, field.ty)
+                && !assume_option(
+                    in a,
+                    inout p,
+                    present,
+                    kid(in p, v, enum_slot(in a, adt, k, f)),
+                    field.ty,
                     in no_names,
                 )
             {
@@ -4867,7 +4901,7 @@ fn block_value(
         // `let mut slot: T;` is a destination: some value until an `out`
         // call gives it one (its initializer is the storage marker).
         let mut value = if !inferred && destination_marker(in a, expr_at(in a, stmt.value)) {
-            fresh_val(inout p, declared)
+            fresh_typed(in a, inout p, stmt.ty, 0)
         } else {
             evaluate(in a, inout p, inout fr, in entry, stmt.value, declared, depth)
         };
@@ -7144,7 +7178,7 @@ pub fn refinements_placed(in a: Ast) -> bool {
                     for k in 0..list_len(in a, adt.variants) {
                         for f in 0..enum_arity(in a, adt, k) {
                             if let Option::Some(field) = enum_field(in a, adt, k, f) {
-                                mark_placed(inout placed, field.ty);
+                                mark_read(in a, inout placed, field.ty);
                             }
                         }
                     }

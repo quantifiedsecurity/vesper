@@ -69,11 +69,14 @@ use @vesper/sundance::terms::{
     prove,
 };
 use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
+use self::index_binders::{generic_name, index_type};
 use self::pact_ast::{clone_expr, cloner_new, function_node_named};
 use self::resource_grades::{
     ESCROW_MEM,
     REAPER_GRADES,
     ceiling,
+    ceiling_by_symbol,
+    custom_reaper_name,
     quarantine_name,
     quarantine_rows,
     reaper_grade,
@@ -934,6 +937,36 @@ fn charge(
             return;
         }
     }
+    let mut custom_grades = ChunkSeq::new[u32]();
+    collect_custom_reaper_symbols(in a, row, inout custom_grades);
+    collect_custom_reaper_symbols(in a, f.effects, inout custom_grades);
+    for i in floor..p.live.len() {
+        if let Option::Some(t) = p.live.try_get(i) {
+            if t.active {
+                if let Option::Some(r) = function(in a, reaper(in a, t.owner)) {
+                    collect_custom_reaper_symbols(in a, r.effects, inout custom_grades);
+                }
+            }
+        }
+    }
+    for g in 0..custom_grades.len() {
+        let sym = custom_grades.try_get(g).unwrap_or(none());
+        let mut ops = scaled(inout p, at, ceiling_by_symbol(in a, row, sym), scale);
+        for i in floor..p.live.len() {
+            if let Option::Some(t) = p.live.try_get(i) {
+                if t.active {
+                    if let Option::Some(r) = function(in a, reaper(in a, t.owner)) {
+                        ops = add_grade(inout p, at, ops, ceiling_by_symbol(in a, r.effects, sym));
+                    }
+                }
+            }
+        }
+        let operations = ceiling_by_symbol(in a, f.effects, sym);
+        if ops > operations {
+            fail(inout p, at, GateReason::QuarantinePeak(sym, ops, operations));
+            return;
+        }
+    }
 }
 
 fn scaled(inout p: Proof, at: ExprNode, value: u64, scale: u64) -> u64 {
@@ -1231,29 +1264,91 @@ fn argument(inout p.{ast.args}: Proof, pass: u8, expr: u32) -> u32 {
 
 // A flat product of words has neither padding nor borrowed pointers.
 // Use the same extent for quarantine accounting and packet admission.
-fn record_bytes(in a: Ast, owner: u32) -> u64 {
+const MAX_RECORD_NESTING: u64 = 8;
+
+fn collect_custom_reaper_symbols(in a: Ast, row: u32, inout out_syms: ChunkSeq[u32]) {
+    if let Option::Some(r) = a.effects.at(widen_u64(row)) {
+        for i in 0..list_len(in a, r.instances) {
+            let id = list_at(in a, r.instances, i);
+            if let Option::Some(e) = a.effect_nodes.at(widen_u64(id)) {
+                if custom_reaper_name(in a, e.name) {
+                    let mut present = false;
+                    for k in 0..out_syms.len() {
+                        if out_syms.try_get(k) == Option::Some(e.name) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if !present {
+                        out_syms.push(e.name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn packet_scalar_word(in a: Ast, ty: u32) -> bool {
+    name_is(in a, ty, in WORD_TYPE)
+        || name_is(in a, ty, in "i64")
+        || name_is(in a, ty, in "usize")
+        || name_is(in a, ty, in "isize")
+        || name_is(in a, ty, in "u32")
+        || name_is(in a, ty, in "i32")
+        || name_is(in a, ty, in "u16")
+        || name_is(in a, ty, in "i16")
+        || name_is(in a, ty, in "u8")
+        || name_is(in a, ty, in "i8")
+        || name_is(in a, ty, in "bool")
+}
+
+fn adt_only_index_generics(in a: Ast, adt_name: u32, generics: u32) -> bool {
+    for i in 0..list_len(in a, generics) {
+        if index_type(in a, adt_name, generic_name(in a, generics, i)) == none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_bytes_depth(in a: Ast, owner: u32, depth: u64) -> u64 {
+    if depth >= MAX_RECORD_NESTING {
+        return 0;
+    }
     for i in 0..a.adts.len() {
         if let Option::Some(t) = a.adts.at(i) {
-            if t.name != owner || t.is_enum || list_len(in a, t.generics) != 0 {
+            if t.name != owner || t.is_enum || !adt_only_index_generics(in a, t.name, t.generics) {
                 continue;
             }
             if let Option::Some(v) = a.variants.at(widen_u64(list_at(in a, t.variants, 0))) {
                 let count = list_len(in a, v.fields);
+                let mut total: u64 = 0;
                 for j in 0..count {
                     match a.fields.at(widen_u64(list_at(in a, v.fields, j))) {
                         Option::Some(field) => {
-                            if !name_is(in a, type_name(in a, field.ty), in WORD_TYPE) {
+                            let fty = type_name(in a, field.ty);
+                            let fbytes = if packet_scalar_word(in a, fty) {
+                                DOUBLE_BYTES
+                            } else {
+                                record_bytes_depth(in a, fty, depth +% 1)
+                            };
+                            if fbytes == 0 {
                                 return 0;
                             }
+                            total = total +% fbytes;
                         },
                         Option::None => return 0,
                     }
                 }
-                return count *% DOUBLE_BYTES;
+                return total;
             }
         }
     }
     0
+}
+
+fn record_bytes(in a: Ast, owner: u32) -> u64 {
+    record_bytes_depth(in a, owner, 0)
 }
 
 fn packet_fits(in a: Ast, owner: u32, r: FnNode) -> bool {
@@ -1262,7 +1357,7 @@ fn packet_fits(in a: Ast, owner: u32, r: FnNode) -> bool {
     for i in 1..list_len(in a, r.params) {
         let q = param(in a, r.params, i);
         let n = type_name(in a, q.ty);
-        let width = if name_is(in a, n, in WORD_TYPE) {
+        let width = if packet_scalar_word(in a, n) {
             DOUBLE_BYTES
         } else {
             record_bytes(in a, n)
@@ -1272,8 +1367,25 @@ fn packet_fits(in a: Ast, owner: u32, r: FnNode) -> bool {
         }
         payload = payload +% width;
     }
-    // bind_stage2 reserves a second payload-sized region for tickets.
     ticket != 0 && ticket <= payload
+}
+
+fn handle_uses_fission_reap(in a: Ast, handle_expr: ExprNode) -> bool {
+    for i in 1..list_len(in a, handle_expr.e) {
+        if let Option::Some(cl) = a.clauses.at(widen_u64(list_at(in a, handle_expr.e, i))) {
+            let body = expr_at(in a, cl.body);
+            for k in 0..a.exprs.len() {
+                let x = expr_at(in a, n32(k));
+                if x.start >= body.start && x.end <= body.end && x.kind == EX_CALL {
+                    let target = expr_at(in a, x.a);
+                    if target.kind == EX_FIELD && name_is(in a, target.b, in REAP) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 // One outer handler owns the lease. Closed functions also keep
@@ -1298,11 +1410,7 @@ fn word_worker(in a: Ast, f: FnNode) -> bool {
     for i in 0..list_len(in a, f.params) {
         let q = param(in a, f.params, i);
         let ty = type_name(in a, q.ty);
-        if q.pass != TyPass::In
-            || (!name_is(in a, ty, in WORD_TYPE)
-                && !name_is(in a, ty, in "bool")
-                && record_bytes(in a, ty) == 0)
-        {
+        if q.pass != TyPass::In || (!packet_scalar_word(in a, ty) && record_bytes(in a, ty) == 0) {
             return false;
         }
     }
@@ -1312,7 +1420,10 @@ fn word_worker(in a: Ast, f: FnNode) -> bool {
         if x.start < f.start || x.end > f.end {
             continue;
         }
-        if (x.kind == EX_HANDLE && n32(i) != block.b) || x.kind == EX_TRY || x.kind == EX_CLOSURE {
+        if (x.kind == EX_HANDLE && n32(i) != block.b && handle_uses_fission_reap(in a, x))
+            || x.kind == EX_TRY
+            || x.kind == EX_CLOSURE
+        {
             return false;
         }
         if x.kind != EX_CALL || x.start < h.start {

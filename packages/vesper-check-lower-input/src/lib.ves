@@ -798,24 +798,50 @@ fn typed(in source: Str, inout code: u64) -> Option[Typed] {
     typed_for_lowering(in source, false, false, inout code)
 }
 
+fn verification_module(in source: Str, in a: Ast, inout code: u64) -> Option[Ast] {
+    let prepared = if has_contracts(in a) || needs_emit_effect(in a) {
+        match prepare_contracts_and_emit(in a) {
+            Option::Some(m) => m,
+            Option::None => {
+                code = DECLINED_WORLD;
+                return Option::None;
+            },
+        }
+    } else {
+        ast_clone_in_heap(in a)
+    };
+    match elaborate(in prepared, source.len(), false) {
+        Fission::FissionOrdinary => Option::Some(prepared),
+        Fission::FissionChecked(module) => Option::Some(module),
+        Fission::FissionRejected(_, _) => {
+            code = DECLINED_WORLD;
+            Option::None
+        },
+    }
+}
+
 fn typed_for_lowering(
     in source: Str,
     verification: bool,
     verification_regions: bool,
     inout code: u64,
 ) -> Option[Typed] {
+    let a = lower_source(in source).ast;
     if !verification {
-        let a = lower_source(in source).ast;
         return typed_lowering_of(in source, in a, inout code);
     }
-    let typing = verification_typing_input_words(in source);
+    let elaborated = match verification_module(in source, in a, inout code) {
+        Option::Some(m) => m,
+        Option::None => return Option::None,
+    };
+    let typing = @vesper/check-world::verification_typing_input_words_of(in source, in elaborated);
     if word_at(in typing.as_slice(), 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
     }
     // The world `check::check` collects, as check-world's typing input
     // does: with the Beacon prelude when the module names `Trace`.
-    let w = checked_collected(in source);
+    let w = checked_collected_of(in elaborated);
     let answers = ChunkSeq::new[u64]();
     let answer_texts = ChunkSeq::new[u8]();
     typed_from(

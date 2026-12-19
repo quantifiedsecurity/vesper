@@ -30,6 +30,8 @@ use @vesper/ast::{
     Ast,
     ExprNode,
     FnNode,
+    GenericNode,
+    ImplNode,
     TypeNode,
     EX_BINARY,
     EX_BLOCK,
@@ -40,7 +42,11 @@ use @vesper/ast::{
     EX_NAME,
     EX_TUPLE,
     EX_UNARY,
+    GHOST_ARG_OPERATOR,
+    GHOST_EXPR_OPERATOR,
     GHOST_INDEX_EXPR_NAME,
+    GHOST_LET_OPERATOR,
+    GHOST_TYPE_NAME,
     LIT_INT,
     STRONG_UPDATE_TYPE_NAME,
     TYPE_NAMED,
@@ -157,6 +163,10 @@ struct Walk {
     // The slots a call advanced to a new state.
     advanced: ChunkSeq[u64],
     owner: FnNode,
+    fn_params: u32,
+    inout_params: ChunkSeq[u64],
+    has_transition_calls: bool,
+    returned: bool,
     fn_start: u32,
     fn_end: u32,
     status: u8,
@@ -207,19 +217,43 @@ fn is_update(in a: Ast, ty: u32) -> bool {
         && list_len(in a, type_at(in a, ty).b) == STRONG_UPDATE_ARGS
 }
 
-fn pre_of(in a: Ast, ty: u32) -> u32 {
-    if is_update(in a, ty) {
-        list_at(in a, type_at(in a, ty).b, BEFORE_ARG)
+fn unwrap_ghost_type(in a: Ast, ty: u32) -> u32 {
+    let g = spelled(in a, in GHOST_TYPE_NAME);
+    if g != none() && type_name(in a, ty) == g && list_len(in a, type_at(in a, ty).b) == 1 {
+        list_at(in a, type_at(in a, ty).b, 0)
     } else {
         ty
     }
 }
 
-fn post_of(in a: Ast, ty: u32) -> u32 {
-    if is_update(in a, ty) {
-        list_at(in a, type_at(in a, ty).b, AFTER_ARG)
+fn unwrap_ghost_expr(in a: Ast, id: u32) -> u32 {
+    let e = expr_at(in a, id);
+    if e.kind == EX_UNARY
+        && e.a != none()
+        && (e.a == spelled(in a, in GHOST_ARG_OPERATOR)
+            || e.a == spelled(in a, in GHOST_EXPR_OPERATOR)
+            || e.a == spelled(in a, in GHOST_LET_OPERATOR))
+    {
+        return unwrap_ghost_expr(in a, e.b);
+    }
+    id
+}
+
+fn pre_of(in a: Ast, ty: u32) -> u32 {
+    let unwrapped = unwrap_ghost_type(in a, ty);
+    if is_update(in a, unwrapped) {
+        unwrap_ghost_type(in a, list_at(in a, type_at(in a, unwrapped).b, BEFORE_ARG))
     } else {
-        ty
+        unwrapped
+    }
+}
+
+fn post_of(in a: Ast, ty: u32) -> u32 {
+    let unwrapped = unwrap_ghost_type(in a, ty);
+    if is_update(in a, unwrapped) {
+        unwrap_ghost_type(in a, list_at(in a, type_at(in a, unwrapped).b, AFTER_ARG))
+    } else {
+        unwrapped
     }
 }
 
@@ -296,17 +330,46 @@ fn impl_index_of(in a: Ast, f: FnNode) -> u64 {
     a.impls.len()
 }
 
-// Whether impl number `at` declares only ordinary generics (no index binder
-// of its own: those would be bounds of its methods).
-fn impl_ordinary_at(in a: Ast, at: u64) -> bool {
+// Combined generics of a method (its enclosing impl's generics plus its own),
+// or `f.generics` for a free function.
+fn combined_generics(in a: Ast, f: FnNode, inout out_ids: ChunkSeq[u32]) {
+    let at = impl_index_of(in a, f);
+    if let Option::Some(imp) = a.impls.at(at) {
+        for g in 0..list_len(in a, imp.generics) {
+            out_ids.push(list_at(in a, imp.generics, g));
+        }
+    }
+    for g in 0..list_len(in a, f.generics) {
+        out_ids.push(list_at(in a, f.generics, g));
+    }
+}
+
+// Whether impl number `at` has valid index binders and a valid target type.
+fn impl_supported_at(in a: Ast, in states: ChunkSeq[u64], at: u64) -> bool {
     match a.impls.at(at) {
         Option::Some(imp) => {
-            for j in 0..list_len(in a, imp.methods) {
-                let scope = scope_of(in a, fn_node(in a, list_at(in a, imp.methods, j)));
-                for g in 0..list_len(in a, imp.generics) {
-                    if index_type(in a, scope.name, generic_name(in a, imp.generics, g)) != none() {
+            let stateful_target = contains(in states, widen_u64(type_name(in a, imp.ty)));
+            if !stateful_target {
+                return true;
+            }
+            if list_len(in a, imp.methods) == 0 {
+                let target = type_at(in a, imp.ty);
+                for k in 0..list_len(in a, target.b) {
+                    if is_index_arg(in a, target.a, k) {
                         return false;
                     }
+                }
+                return list_len(in a, imp.generics) == 0;
+            }
+            for j in 0..list_len(in a, imp.methods) {
+                let m = fn_node(in a, list_at(in a, imp.methods, j));
+                let mut scope = scope_of(in a, m);
+                scope.generics = imp.generics;
+                if !only_index_binders(in a, scope)
+                    || !valid_binders(in a, scope)
+                    || !valid_type(in a, scope, imp.ty)
+                {
+                    return false;
                 }
             }
             true
@@ -315,9 +378,9 @@ fn impl_ordinary_at(in a: Ast, at: u64) -> bool {
     }
 }
 
-// Whether `f` is a method of an impl whose generics are all ordinary.
-fn plain_impl_method(in a: Ast, f: FnNode) -> bool {
-    impl_ordinary_at(in a, impl_index_of(in a, f))
+// Whether `f` is a method of a supported impl.
+fn supported_impl_method(in a: Ast, in states: ChunkSeq[u64], f: FnNode) -> bool {
+    impl_supported_at(in a, in states, impl_index_of(in a, f))
 }
 
 // `f` as the index checks scope it: the binders of a method belong to
@@ -658,8 +721,17 @@ fn account(inout w.{accounted}: Walk, name: u32) {
 // binder that stands alone in a pre type takes the term of that index. False
 // when one stays unbound or a parameter is not the local's type.
 fn infer(in a: Ast, in w: Walk, f: FnNode, in touched: ChunkSeq[u64], inout sub: Sub) -> bool {
-    for i in 0..list_len(in a, f.generics) {
-        sub.all.push(widen_u64(generic_name(in a, f.generics, i)));
+    let mut gens = ChunkSeq::new[u32]();
+    combined_generics(in a, f, inout gens);
+    for i in 0..gens.len() {
+        let gid = u32_at(in gens, i);
+        let name = match a.generics.get(idx_from_raw[GenericNode](gid)) {
+            Option::Some(g) => g.name,
+            Option::None => none(),
+        };
+        if name != none() && !contains(in sub.all, widen_u64(name)) {
+            sub.all.push(widen_u64(name));
+        }
     }
     let mut k: u64 = 0;
     while k < touched.len() {
@@ -708,7 +780,7 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
     {
         receiver = expr_at(in a, target.a).a;
         id = method_named(in a, n32(u64_at(in w.adts, find(in w, receiver))), target.b);
-        if id == none() || !plain_impl_method(in a, fn_node(in a, id)) {
+        if id == none() || !supported_impl_method(in a, in states, fn_node(in a, id)) {
             unsupported(inout w);
             return;
         }
@@ -746,7 +818,8 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
     }
     for i in 0..n {
         let arg = argument(in a, list_at(in a, e.c, i));
-        let x = expr_at(in a, arg.expr);
+        let raw_arg = unwrap_ghost_expr(in a, arg.expr);
+        let x = expr_at(in a, raw_arg);
         if x.kind == EX_NAME && tracked(in w, x.a) {
             if !known || slot_touched(in touched, find(in w, x.a)) {
                 unsupported(inout w);
@@ -764,15 +837,21 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
                 return;
             }
         }
-        visit(in a, in states, inout w, arg.expr);
+        visit(in a, in states, inout w, raw_arg);
     }
     if touched.is_empty() {
         return;
     }
+    let mut method_gens = ChunkSeq::new[u32]();
+    combined_generics(in a, f, inout method_gens);
     // The callee's generics: written out, or read off the states.
     let mut sub = empty_sub();
-    if list_len(in a, f.generics) != 0 {
-        if list_len(in a, e.b) == list_len(in a, f.generics) {
+    if !method_gens.is_empty() {
+        // Binders of the enclosing impl are never written at a call: with any
+        // of them the call is inferred, or not followed.
+        if list_len(in a, e.b) == list_len(in a, f.generics)
+            && list_len(in a, f.generics) == method_gens.len()
+        {
             // Every written index must be well formed for its binder, in the
             // caller's scope (the gates' own rule), before it is erased.
             for i in 0..list_len(in a, f.generics) {
@@ -838,7 +917,7 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
         if !is_receiver {
             let arg = argument(in a, list_at(in a, e.c, position -% skip));
             arg_pass = arg.pass;
-            shown = expr_at(in a, arg.expr);
+            shown = expr_at(in a, unwrap_ghost_expr(in a, arg.expr));
         }
         let p = param_node(in a, list_at(in a, f.params, position));
         let pre = type_at(in a, pre_of(in a, p.ty));
@@ -952,6 +1031,12 @@ fn visit(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id: u32) {
         for i in 0..list_len(in a, e.a) {
             visit(in a, in states, inout w, list_at(in a, e.a, i));
         }
+    } else if e.kind == EX_RETURN_KIND {
+        visit(in a, in states, inout w, e.a);
+        if w.status == STATUS_OK {
+            check_return_post_state(in a, inout w, e);
+        }
+        w.returned = true;
     } else if e.kind == EX_UNARY {
         visit(in a, in states, inout w, e.b);
     } else if e.kind == EX_BINARY {
@@ -1011,14 +1096,34 @@ fn same_states(in w: Walk, in x: ChunkSeq[u64], in y: ChunkSeq[u64], n: u64) -> 
 // same state (an absent `else` ends in the state before).
 fn branches(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
     visit(in a, in states, inout w, e.a);
+    if w.returned {
+        return;
+    }
     let before = snapshot(in w);
     let n = before.len();
     visit(in a, in states, inout w, e.b);
+    let then_returned = w.returned;
     let then_end = snapshot(in w);
     w.firsts = before;
+    w.returned = false;
     visit(in a, in states, inout w, e.c);
+    let else_returned = w.returned;
     let else_end = snapshot(in w);
     if w.status != STATUS_OK {
+        return;
+    }
+    if then_returned && else_returned {
+        w.returned = true;
+        w.firsts = then_end;
+        return;
+    }
+    w.returned = false;
+    if then_returned {
+        w.firsts = else_end;
+        return;
+    }
+    if else_returned {
+        w.firsts = then_end;
         return;
     }
     if !same_states(in w, in then_end, in else_end, n) {
@@ -1060,8 +1165,10 @@ fn arms(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
         return;
     }
     let mut first = ChunkSeq::new[u64]();
+    let mut have_live = false;
     for i in 0..count {
         w.firsts = copy_of(in before);
+        w.returned = false;
         if pattern_binds_followed(in a, in w, list_at(in a, e.b, i *% PAIR_WORDS)) {
             unsupported(inout w);
             return;
@@ -1086,15 +1193,24 @@ fn arms(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
         if w.status != STATUS_OK {
             return;
         }
+        if w.returned {
+            continue;
+        }
         let end = snapshot(in w);
-        if i == 0 {
+        if !have_live {
             first = end;
+            have_live = true;
         } else if !same_states(in w, in first, in end, n) {
             unsupported(inout w);
             return;
         }
     }
-    w.firsts = first;
+    if have_live {
+        w.returned = false;
+        w.firsts = first;
+    } else {
+        w.returned = true;
+    }
 }
 
 // `while c { body }` is `loop { if c { body } else { break } }`: the body must
@@ -1193,24 +1309,31 @@ fn leaves_early(in a: Ast, id: u32) -> bool {
 fn block(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
     let mark = w.names.len();
     for i in 0..list_len(in a, e.a) {
+        if w.returned {
+            break;
+        }
         let st = stmt_at(in a, list_at(in a, e.a, i));
-        visit(in a, in states, inout w, st.value);
+        let val_id = unwrap_ghost_expr(in a, st.value);
+        visit(in a, in states, inout w, val_id);
+        let let_ty = unwrap_ghost_type(in a, st.ty);
         if st.kind == STMT_LET
-            && st.ty != none()
-            && contains(in states, widen_u64(type_name(in a, st.ty)))
+            && let_ty != none()
+            && contains(in states, widen_u64(type_name(in a, let_ty)))
         {
             let pat = pat_at(in a, st.pat);
             if pat.kind != PAT_BIND || tracked(in w, pat.a) {
                 unsupported(inout w);
                 return;
             }
-            follow(in a, inout w, pat.a, st.ty);
+            follow(in a, inout w, pat.a, let_ty);
         } else if st.kind == STMT_LET && tracked_pattern(in a, in w, st.pat) {
             unsupported(inout w);
             return;
         }
     }
-    visit(in a, in states, inout w, e.b);
+    if !w.returned {
+        visit(in a, in states, inout w, unwrap_ghost_expr(in a, e.b));
+    }
     // The block's locals leave scope.
     let mut names = ChunkSeq::new[u64]();
     let mut adts = ChunkSeq::new[u64]();
@@ -1288,8 +1411,88 @@ fn stateful(in a: Ast) -> Option[ChunkSeq[u64]] {
     Option::Some(states)
 }
 
+// Whether some update parameter named `name` of the module's functions
+// changes its indices (a `~>` to the same indices leaves them as they were).
+fn callee_may_advance(in a: Ast, name: u32) -> bool {
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, n32(i));
+        if f.name != name {
+            continue;
+        }
+        for j in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, j));
+            if is_update(in a, unwrap_ghost_type(in a, p.ty))
+                && update_changes_indices(in a, p.ty)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn update_changes_indices(in a: Ast, ty: u32) -> bool {
+    let inner = unwrap_ghost_type(in a, ty);
+    let pre = type_at(in a, pre_of(in a, inner));
+    let post = type_at(in a, post_of(in a, inner));
+    if list_len(in a, pre.b) != list_len(in a, post.b) {
+        return true;
+    }
+    let none_yet = empty_sub();
+    for j in 0..list_len(in a, pre.b) {
+        let mut before = ChunkSeq::new[u64]();
+        let mut after = ChunkSeq::new[u64]();
+        if !encode(in a, list_at(in a, pre.b, j), in none_yet, inout before)
+            || !encode(in a, list_at(in a, post.b, j), in none_yet, inout after)
+            || before.len() != after.len()
+        {
+            return true;
+        }
+        for k in 0..before.len() {
+            if u64_at(in before, k) != u64_at(in after, k) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // The status of one function's walk, and how many stateful type nodes it
 // placed.
+fn body_calls_followed(in a: Ast, f: FnNode, in followed_names: ChunkSeq[u64]) -> bool {
+    if f.body == none() || followed_names.is_empty() {
+        return false;
+    }
+    let body = expr_at(in a, f.body);
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.kind != EX_CALL || x.start < body.start || x.end > body.end {
+            continue;
+        }
+        let target = expr_at(in a, x.a);
+        if target.kind == EX_FIELD {
+            let recv = expr_at(in a, target.a);
+            if recv.kind == EX_NAME
+                && contains(in followed_names, widen_u64(recv.a))
+                && callee_may_advance(in a, target.b)
+            {
+                return true;
+            }
+        }
+        for k in 0..list_len(in a, x.c) {
+            let arg = argument(in a, list_at(in a, x.c, k));
+            let ax = expr_at(in a, unwrap_ghost_expr(in a, arg.expr));
+            if ax.kind == EX_NAME
+                && contains(in followed_names, widen_u64(ax.a))
+                && (target.kind != EX_NAME || callee_may_advance(in a, target.a))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn walk_fn(in a: Ast, in states: ChunkSeq[u64], f: FnNode, inout placed: u64) -> Walk {
     let scope = scope_of(in a, f);
     let mut w = Walk {
@@ -1304,22 +1507,23 @@ fn walk_fn(in a: Ast, in states: ChunkSeq[u64], f: FnNode, inout placed: u64) ->
         rewrites: ChunkSeq::new[u64](),
         advanced: ChunkSeq::new[u64](),
         owner: scope,
+        fn_params: f.params,
+        inout_params: ChunkSeq::new[u64](),
+        has_transition_calls: false,
+        returned: false,
         fn_start: f.start,
         fn_end: f.end,
         status: STATUS_OK,
         start: 0,
         end: 0,
     };
-    // The `inout` parameters followed: slot and position, alternating.
-    let mut inout_params = ChunkSeq::new[u64]();
+    let mut inout_names = ChunkSeq::new[u64]();
     for j in 0..list_len(in a, f.params) {
         let p = param_node(in a, list_at(in a, f.params, j));
         let pre = pre_of(in a, p.ty);
         if type_name(in a, pre) != none() && contains(in states, widen_u64(type_name(in a, pre))) {
-            // A method's binders go with the erasure, so they must be only
-            // index binders of an impl that has none of its own.
             if impl_index_of(in a, f) != a.impls.len()
-                && (!plain_impl_method(in a, f)
+                && (!supported_impl_method(in a, in states, f)
                     || !only_index_binders(in a, scope)
                     || !valid_binders(in a, scope))
             {
@@ -1328,10 +1532,11 @@ fn walk_fn(in a: Ast, in states: ChunkSeq[u64], f: FnNode, inout placed: u64) ->
             }
             follow(in a, inout w, p.name, pre);
             if p.pass == PASS_INOUT && w.status == STATUS_OK {
-                inout_params.push(find(in w, p.name));
-                inout_params.push(j);
+                w.inout_params.push(find(in w, p.name));
+                w.inout_params.push(j);
+                inout_names.push(widen_u64(p.name));
             }
-            if is_update(in a, p.ty) {
+            if is_update(in a, unwrap_ghost_type(in a, p.ty)) {
                 w.placed = w.placed +% 1;
                 if p.pass != PASS_INOUT || !valid_type(in a, scope, post_of(in a, p.ty)) {
                     unsupported(inout w);
@@ -1339,6 +1544,7 @@ fn walk_fn(in a: Ast, in states: ChunkSeq[u64], f: FnNode, inout placed: u64) ->
             }
         }
     }
+    w.has_transition_calls = body_calls_followed(in a, f, in inout_names);
     if f.body != none() && w.status == STATUS_OK {
         visit(in a, in states, inout w, f.body);
     }
@@ -1356,21 +1562,24 @@ fn walk_fn(in a: Ast, in states: ChunkSeq[u64], f: FnNode, inout placed: u64) ->
             unsupported(inout w);
         }
     }
-    if w.status == STATUS_OK {
-        ends_in_post_state(in a, f, in inout_params, inout w);
+    if w.status == STATUS_OK && !w.returned {
+        ends_in_post_state(in a, f, inout w);
+    } else if w.status == STATUS_OK {
+        // A `?` leaves the function before the explicit `return` is reached.
+        reject_early_exits_after_advance(in a, f, inout w);
     }
     placed = placed +% w.placed;
     w
 }
 
-// Whether a `?` or `return` sits inside the expression.
-fn returns_early(in a: Ast, id: u32) -> bool {
+// Whether a `?` sits inside the expression outside any inner closure.
+fn tries_early(in a: Ast, id: u32) -> bool {
     let body = expr_at(in a, id);
     for i in 0..a.exprs.len() {
         let x = expr_at(in a, n32(i));
         if x.start >= body.start
             && x.end <= body.end
-            && (x.kind == EX_TRY_KIND || x.kind == EX_RETURN_KIND)
+            && x.kind == EX_TRY_KIND
             && !inside_closure(in a, id, x.start, x.end)
         {
             return true;
@@ -1402,16 +1611,65 @@ fn inside_closure(in a: Ast, id: u32, start: u32, end: u32) -> bool {
 // calls are all the walk can see, so a body that returns early is not
 // followed. A body that moves nothing is a primitive transition: indices are
 // not tied to runtime fields, so its signature is what states it.
-fn ends_in_post_state(in a: Ast, f: FnNode, in inout_params: ChunkSeq[u64], inout w: Walk) {
+fn check_return_post_state(in a: Ast, inout w: Walk, ret_expr: ExprNode) {
+    if !w.has_transition_calls {
+        return;
+    }
     let mut k: u64 = 0;
-    while k < inout_params.len() {
-        let slot = u64_at(in inout_params, k);
-        let p = param_node(in a, list_at(in a, f.params, u64_at(in inout_params, k +% 1)));
+    while k < w.inout_params.len() {
+        let slot = u64_at(in w.inout_params, k);
+        let p = param_node(in a, list_at(in a, w.fn_params, u64_at(in w.inout_params, k +% 1)));
+        k = k +% PAIR_WORDS;
+        if !is_update(in a, unwrap_ghost_type(in a, p.ty)) && !contains(in w.advanced, slot) {
+            continue;
+        }
+        let post = type_at(in a, post_of(in a, p.ty));
+        let counts = u64_at(in w.counts, slot);
+        if post.kind != TYPE_NAMED || list_len(in a, post.b) != counts {
+            unsupported(inout w);
+            return;
+        }
+        let none_yet = empty_sub();
+        let mut at = u64_at(in w.firsts, slot);
+        for j in 0..counts {
+            let mut enc = ChunkSeq::new[u64]();
+            if !encode(in a, list_at(in a, post.b, j), in none_yet, inout enc) {
+                unsupported(inout w);
+                return;
+            }
+            if !term_equal(in w.pool, at, in enc) {
+                w.status = STATUS_VIOLATION;
+                w.start = widen_u64(ret_expr.start);
+                w.end = widen_u64(ret_expr.end);
+                return;
+            }
+            at = at +% term_len(in w.pool, at);
+        }
+    }
+}
+
+fn reject_early_exits_after_advance(in a: Ast, f: FnNode, inout w: Walk) {
+    let mut k: u64 = 0;
+    while k < w.inout_params.len() {
+        let slot = u64_at(in w.inout_params, k);
+        k = k +% PAIR_WORDS;
+        if contains(in w.advanced, slot) && f.body != none() && tries_early(in a, f.body) {
+            unsupported(inout w);
+            return;
+        }
+    }
+}
+
+fn ends_in_post_state(in a: Ast, f: FnNode, inout w: Walk) {
+    let mut k: u64 = 0;
+    while k < w.inout_params.len() {
+        let slot = u64_at(in w.inout_params, k);
+        let p = param_node(in a, list_at(in a, f.params, u64_at(in w.inout_params, k +% 1)));
         k = k +% PAIR_WORDS;
         if !contains(in w.advanced, slot) {
             continue;
         }
-        if f.body != none() && returns_early(in a, f.body) {
+        if f.body != none() && tries_early(in a, f.body) {
             unsupported(inout w);
             return;
         }
@@ -1516,9 +1774,18 @@ fn erase(in a: Ast, in states: ChunkSeq[u64], in rewrites: ChunkSeq[u64]) -> Ast
     for i in 0..a.impls.len() {
         if let Option::Some(imp) = a.impls.at(i) {
             if !contains(in states, widen_u64(type_name(in a, imp.ty)))
-                || !impl_ordinary_at(in a, i)
+                || !impl_supported_at(in a, in states, i)
             {
                 continue;
+            }
+            if list_len(in a, imp.generics) != 0 {
+                let mut bare_imp = imp;
+                bare_imp.generics = 0;
+                w.impls.set(idx_from_raw[ImplNode](n32(i)), bare_imp);
+                for j in 0..list_len(in a, imp.methods) {
+                    let scope = scope_of(in a, fn_node(in a, list_at(in a, imp.methods, j)));
+                    stripped.push(widen_u64(scope.name));
+                }
             }
             for j in 0..list_len(in a, imp.methods) {
                 let id = list_at(in a, imp.methods, j);
@@ -1589,16 +1856,8 @@ pub fn typestate(in a: Ast) -> Typestate {
     // The target of an impl without generics is a place erasure handles.
     for i in 0..a.impls.len() {
         if let Option::Some(imp) = a.impls.at(i) {
-            let target = type_at(in a, imp.ty);
-            let mut ordinary_target = true;
-            for k in 0..list_len(in a, target.b) {
-                if is_index_arg(in a, target.a, k) {
-                    ordinary_target = false;
-                }
-            }
             if contains(in states, widen_u64(type_name(in a, imp.ty)))
-                && impl_ordinary_at(in a, i)
-                && ordinary_target
+                && impl_supported_at(in a, in states, i)
             {
                 placed = placed +% 1;
             }

@@ -174,3 +174,21 @@ fn migrate_rejects_bad_inputs_with_typed_messages() {
     }
     assert!(!Path::new(out).join("macro.ves").exists());
 }
+
+#[test]
+fn migrate_usage_modes_handles_four_axis_bounds_and_mixed_specs() {
+    let temp = Temp::new();
+    let src = temp.write(
+        "four_axis.ves",
+        "copy struct Hook { callback: fn @copy + uncontended(u64) -> u64 @@copy + pinned, }\n\
+         fn send[T: mod portable + mod uncontended](value: T) -> T { value }\n\
+         trait Scope { type Guard: mod lifo; }\n",
+    );
+    let o = vesper(&["migrate", "--usage-modes", &src]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    let expected = "copy struct Hook { copy callback: copy fn @uncontended(u64) -> u64 @@pinned, }\n\
+         fn send[T: portable + uncontended](value: T) -> T { value }\n\
+         trait Scope { type Guard: lifo; }\n";
+    assert_eq!(out, expected);
+}

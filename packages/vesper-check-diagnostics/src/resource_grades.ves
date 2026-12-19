@@ -14,8 +14,55 @@ use @vesper/ast::{
     type_name,
 };
 use @vesper/ast::lower::lower_source;
+use @vesper/check-collect::name_text;
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 pub use @vesper/check-data::names::{ESCROW_MEM, REAPER_GRADES, reaper_grade};
+
+const REAP_SUFFIX: Str = "Reap";
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const CUSTOM_REAPER_BASE: u64 = 3;
+const CUSTOM_REAPER_SLOTS: u64 = 56;
+
+pub fn custom_reaper_name(in a: Ast, name: u32) -> bool {
+    if name == none() {
+        return false;
+    }
+    let text = name_text(in a, name);
+    let bytes = text.as_bytes();
+    let suffix = REAP_SUFFIX.as_bytes();
+    if bytes.len() <= suffix.len() {
+        return false;
+    }
+    let first = bytes.try_get(0).unwrap_or(0);
+    if first < ASCII_UPPER_A || first > ASCII_UPPER_Z {
+        return false;
+    }
+    let base = bytes.len() -% suffix.len();
+    for i in 0..suffix.len() {
+        if bytes.try_get(base +% i) != suffix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn ceiling_by_symbol(in a: Ast, row: u32, wanted: u32) -> u64 {
+    if wanted != none() {
+        if let Option::Some(r) = a.effects.at(widen_u64(row)) {
+            for i in 0..list_len(in a, r.instances) {
+                let id = list_at(in a, r.instances, i);
+                if let Option::Some(e) = a.effect_nodes.at(widen_u64(id)) {
+                    if e.name == wanted {
+                        return bound(in a, e, symbol(in a, in BOUNDED_EFFECT_GRADE_NAME))
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+    0
+}
 
 pub fn symbol(in a: Ast, in name: Str) -> u32 {
     match a.names.lookup(in name) {
@@ -94,14 +141,25 @@ fn quarantine_index(in a: Ast, name: u32) -> Option[u64] {
             return Option::Some(i);
         }
     }
+    if custom_reaper_name(in a, name) {
+        return Option::Some(CUSTOM_REAPER_BASE +% (widen_u64(name) % CUSTOM_REAPER_SLOTS));
+    }
     Option::None
 }
 
 // Whether some reaper grade in the row has a positive ceiling.
 pub fn reaps(in a: Ast, row: u32) -> bool {
-    for i in 0..REAPER_GRADES {
-        if ceiling(in a, row, in reaper_grade(i)) != 0 {
-            return true;
+    if let Option::Some(r) = a.effects.at(widen_u64(row)) {
+        let marker = symbol(in a, in BOUNDED_EFFECT_GRADE_NAME);
+        for i in 0..list_len(in a, r.instances) {
+            let id = list_at(in a, r.instances, i);
+            if let Option::Some(e) = a.effect_nodes.at(widen_u64(id)) {
+                if let Option::Some(idx) = quarantine_index(in a, e.name) {
+                    if idx != REAPER_GRADES && bound(in a, e, marker).unwrap_or(0) != 0 {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -113,16 +171,20 @@ pub fn quarantine_rows(in a: Ast, inout result: Option[GateDiagnostic]) -> bool 
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             if let Option::Some(row) = a.effects.at(widen_u64(f.effects)) {
-                // One bit per quarantine grade already seen in this row.
-                let mut seen: u64 = 0;
+                let mut seen_names = ChunkSeq::new[u32]();
                 for j in 0..list_len(in a, row.instances) {
                     let index = list_at(in a, row.instances, j);
                     if let Option::Some(effect) = a.effect_nodes.at(widen_u64(index)) {
                         if let Option::Some(grade) = quarantine_index(in a, effect.name) {
                             found = true;
-                            let bit = wrapping_shl_u64(1, wrapping_u32(grade));
-                            let duplicate = (seen & bit) != 0;
-                            seen = seen | bit;
+                            let mut duplicate = false;
+                            for s_idx in 0..seen_names.len() {
+                                if seen_names.try_get(s_idx) == Option::Some(effect.name) {
+                                    duplicate = true;
+                                    break;
+                                }
+                            }
+                            seen_names.push(effect.name);
                             if !duplicate {
                                 if let Option::Some(_) = bound(in a, effect, marker) {
                                     continue;

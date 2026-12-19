@@ -1,0 +1,1855 @@
+// `Session::record` and `Session::run` of crates/vesper-sim-session/src/
+// session.rs for a version 1 scenario: the source tasks run on the reference
+// evaluator (@vesper/sim-host in this process, one machine per task) under the
+// SimPulse kernel (@vesper/simpulse), every external operation routed through
+// the scenario's action for it, and every event written down the way the
+// Rust session writes it (the SimPulse journal, the source trace, the
+// outputs). `record.ves` turns the result into the recording and the report.
+//
+// A value this port cannot answer for (a float that is not an integer, a
+// value that does not conform to its type) stops the session with the
+// declined status; the caller then reports that the session is not ported.
+use self::decode::{DECLINED, DECODED, decode, float_bits};
+use @vesper-std/toml::debug::put_debug_str;
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    NULL,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    i64_value,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper/sim-host::{SimHost, SimStep, handle_line};
+use @vesper/simpulse::{
+    Ev,
+    Kernel,
+    Next,
+    Ret,
+    kernel_cancel_requested,
+    kernel_complete_io,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_mismatch,
+    kernel_new,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_out_at,
+    kernel_out_len,
+    kernel_park_io,
+    kernel_replay,
+    kernel_request_cancel,
+    kernel_schedule_io,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_unconsumed,
+    kernel_yield_task,
+};
+use @vesper/tool-kit::{push_decimal, same};
+use self::expect::{Recorded, identity_mismatch, put_debug_journal, put_debug_source};
+use self::validate::{
+    ACT_CANCEL_REQUESTED,
+    ACT_CLOCK,
+    ACT_EXTERNAL,
+    ACT_SCRIPT,
+    ACT_SLEEP,
+    ACT_YIELD,
+    BIND_ACTION,
+    BIND_EFFECT_FROM,
+    BIND_EFFECT_TO,
+    BIND_KIDS,
+    BIND_OPERATION_FROM,
+    BIND_OPERATION_TO,
+    BIND_PARAMS,
+    BIND_RESULT,
+    BIND_WORDS,
+    Bindings,
+    KID_PASS,
+    KID_TYPE,
+    KID_WORDS,
+    MEMBER_ADTS,
+    MEMBER_ARGUMENTS,
+    MEMBER_BINDINGS,
+    MEMBER_CANCEL,
+    MEMBER_DURATION,
+    MEMBER_ENTRY,
+    MEMBER_FUNCTIONS,
+    MEMBER_LOADED,
+    MEMBER_PARAMS,
+    MEMBER_RESULT,
+    MEMBER_SCRIPT,
+    MEMBER_TASKS,
+    MEMBER_TY,
+    POS_BINDING_ACTION,
+    POS_BINDING_EFFECT,
+    POS_BINDING_OPERATION,
+    POS_CANCEL_AFTER,
+    POS_ENTRY_ARGUMENTS,
+    POS_ENTRY_EFFECT,
+    POS_ENTRY_OPERATION,
+    POS_ENTRY_RESPONSE,
+    POS_ENTRY_WRITES,
+    POS_SCENARIO_BINDINGS,
+    POS_SCENARIO_TASKS,
+    POS_TASK_ARGUMENTS,
+    POS_TASK_CANCEL,
+    POS_TASK_ENTRY,
+    POS_TASK_NAME,
+    POS_TASK_SCRIPT,
+    POS_WRITE_ARGUMENT,
+    POS_WRITE_VALUE,
+    bindings_find,
+    col,
+    sfield,
+    text_of,
+    validate_docs,
+};
+use self::wire::from_wire;
+use self::world::{Types, import, pass_of, types_new, vars_new};
+
+// What a session ended in.
+pub const SESSION_COMPLETE: u64 = 0;
+// An error that interrupted it; `Sess.error` holds the command's message.
+pub const SESSION_STOPPED: u64 = 1;
+// A value or an error this port cannot answer for.
+pub const SESSION_DECLINED: u64 = 2;
+
+// What one step of the session ended in.
+const STEP_OK: u64 = 0;
+const STEP_STOP: u64 = 1;
+const STEP_DECLINED: u64 = 2;
+
+// `STEPS_PER_CALL` of bin/vesper-sim.rs is a budget the command renews, so it
+// bounds nothing; the dispatch limit of the scenario does.
+
+// The owner of a task: not started, parked on a SimPulse transition, or done.
+const OWNER_START: u64 = 0;
+const OWNER_PARKED: u64 = 1;
+const OWNER_DONE: u64 = 2;
+
+// What a parked task waits for.
+const WAIT_YIELD: u64 = 0;
+const WAIT_TIMER: u64 = 1;
+const WAIT_SCRIPT: u64 = 2;
+const WAIT_EXTERNAL: u64 = 3;
+
+// `Ret.code` of the kernel: ok.
+// The version of the SimPulse journal (`JOURNAL_VERSION`).
+const JOURNAL_VERSION: u64 = 1;
+const KERNEL_OK: u64 = 0;
+// `Code::ReplayMismatch` of the kernel.
+const KERNEL_REPLAY_MISMATCH: u64 = 10;
+// The wake reasons of the kernel (`Wake`).
+const WAKE_START: u64 = 0;
+const WAKE_YIELD: u64 = 1;
+const WAKE_TIMER: u64 = 2;
+const WAKE_IO: u64 = 3;
+// The result kinds of the kernel (`rk`): success with its bytes, an error with
+// its code sign-extended, or cancelled.
+const RESULT_SUCCESS: u64 = 0;
+const RESULT_ERROR: u64 = 1;
+const RESULT_CANCELLED: u64 = 2;
+// The kinds of a SimPulse event (`EvKind`).
+const EV_SPAWN: u64 = 0;
+const EV_DISPATCH: u64 = 1;
+const EV_YIELD: u64 = 2;
+const EV_SLEEP: u64 = 3;
+const EV_SUBMIT_IO: u64 = 4;
+const EV_CLOCK_ADVANCE: u64 = 5;
+const EV_TIMER_ELAPSED: u64 = 6;
+const EV_IO_COMPLETED: u64 = 7;
+const EV_CANCEL_REQUESTED: u64 = 8;
+// `Ev.b` of a SubmitIo whose completion is scheduled.
+const SUBMIT_SCHEDULED: u64 = 1;
+// `Cancel::Yes` of `kernel_cancel_requested`.
+const CANCEL_YES: u64 = 1;
+
+// The members of the replies of the host (`REPLY_*` of machine.rs).
+const REPLY_ERROR: Str = "error";
+const REPLY_COMPLETE: Str = "complete";
+const REPLY_SUSPENDED: Str = "suspended";
+const REPLY_WRITTEN: Str = "written";
+const MEMBER_EFFECT: Str = "effect";
+const MEMBER_OPERATION: Str = "operation";
+const MEMBER_ARGUMENTS_REPLY: Str = "arguments";
+const MEMBER_OUTCOME: Str = "outcome";
+const MEMBER_DELAY: Str = "delay_ns";
+const MEMBER_BYTES: Str = "bytes";
+const MEMBER_CODE: Str = "code";
+const MEMBER_AFTER: Str = "after_submissions";
+const OUTCOME_SUCCESS: Str = "success";
+const OUTCOME_ERROR: Str = "error";
+const OUTCOME_CANCELLED: Str = "cancelled";
+
+// The positions of a script entry's delay and outcome in its sequence form,
+// and of the members of the scenario's limits and runtime.
+const POS_ENTRY_DELAY: u64 = 3;
+const POS_ENTRY_OUTCOME: u64 = 4;
+const POS_SCENARIO_LIMITS: u64 = 3;
+const POS_SCENARIO_RUNTIME: u64 = 4;
+const POS_LIMIT_OPERATIONS: u64 = 0;
+const POS_LIMIT_VIRTUAL: u64 = 1;
+const POS_LIMIT_DISPATCHES: u64 = 2;
+const POS_RUNTIME_FUEL: u64 = 0;
+const POS_RUNTIME_OPTIMIZE: u64 = 1;
+const POS_PAYLOAD: u64 = 0;
+const POS_SEED: u64 = 2;
+const MEMBER_SEED: Str = "seed";
+const MEMBER_LIMITS: Str = "limits";
+const MEMBER_RUNTIME: Str = "runtime";
+const MEMBER_FUEL: Str = "fuel";
+const MEMBER_OPTIMIZE: Str = "optimize";
+const MEMBER_MAX_OPERATIONS: Str = "max_operations_per_task";
+const MEMBER_MAX_VIRTUAL: Str = "max_virtual_ns";
+const MEMBER_MAX_DISPATCHES: Str = "max_dispatches";
+
+// The bits of the `u64` a duration or a clock reading is.
+const WIRE_UINT_OPEN: Str = "{\"u\":[";
+const WIRE_UINT_BITS: Str = ",64]}";
+const WIRE_BOOL_TRUE: Str = "{\"b\":true}";
+const WIRE_BOOL_FALSE: Str = "{\"b\":false}";
+const WIRE_UNIT: Str = "{\"t\":[]}";
+const UNIT_TEXT: Str = "null";
+const UINT_WORDS: u64 = 2;
+const UINT_VALUE: u64 = 0;
+const UINT_BITS: u64 = 1;
+const U64_BITS: u64 = 64;
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const QUOTE: u8 = 34;
+const MINUS: u8 = 45;
+// The width of an `i32`, to read an error code back from its sign extension.
+const I32_RANGE: u64 = 4294967296;
+const I32_SIGN: u64 = 2147483648;
+
+// One session: the checked world and the scenario it runs, the SimPulse
+// kernel, the host's machines, and per source task (the instances, in
+// scenario order, SimPulse task `i + 1` each) its state.
+pub struct Sess {
+    f: Doc,
+    s: Doc,
+    t: Types,
+    bound: Bindings,
+    adts: u64,
+    functions: u64,
+    kernel: Kernel,
+    host: SimHost,
+    max_operations: u64,
+    max_virtual: u64,
+    max_dispatches: u64,
+    fuel: u64,
+    optimize: bool,
+    names: ChunkSeq[ChunkSeq[u8]],
+    nodes: ChunkSeq[u64],
+    owner: ChunkSeq[u64],
+    wait: ChunkSeq[u64],
+    wait_step: ChunkSeq[u64],
+    completion: ChunkSeq[u64],
+    pending_binding: ChunkSeq[u64],
+    pending_arguments: ChunkSeq[ChunkSeq[u8]],
+    script_at: ChunkSeq[u64],
+    operations: ChunkSeq[u64],
+    submissions: ChunkSeq[u64],
+    outputs: ChunkSeq[ChunkSeq[u8]],
+    has_output: ChunkSeq[bool],
+    // Each event, as compact JSON, in the order it happened.
+    trace: ChunkSeq[ChunkSeq[u8]],
+    journal: ChunkSeq[ChunkSeq[u8]],
+    dispatches: u64,
+    waits: u64,
+    // The command's message when the session stops.
+    error: ChunkSeq[u8],
+    // What a replay checks the run against, and how far it has got in the
+    // recorded source trace.
+    expected: Recorded,
+    replaying: bool,
+    trace_cursor: u64,
+}
+
+// The scenario's seed.
+pub fn scenario_seed(in s: Doc) -> u64 {
+    u64_value(in s, sfield(in s, root(in s), in MEMBER_SEED, POS_SEED)).unwrap_or(0)
+}
+
+pub fn sess_error(in z: Sess) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in z.error.as_slice());
+    text
+}
+
+pub fn sess_now(in z: Sess) -> u64 {
+    kernel_now_ns(in z.kernel)
+}
+
+pub fn sess_names(in z: Sess) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..z.names.len() {
+        copy.push(sink sess_text(in z.names, i));
+    }
+    copy
+}
+
+// Entry `i` of `texts`, copied.
+pub fn sess_text(in texts: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match texts.try_get(i) {
+        Option::Some(kept) => text.extend(in kept.as_slice()),
+        Option::None => {},
+    }
+    text
+}
+
+pub fn sess_outputs(in z: Sess) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..z.outputs.len() {
+        copy.push(sink sess_text(in z.outputs, i));
+    }
+    copy
+}
+
+pub fn sess_has_output(in z: Sess, i: u64) -> bool {
+    z.has_output.try_get(i).unwrap_or(false)
+}
+
+pub fn sess_trace(in z: Sess) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..z.trace.len() {
+        copy.push(sink sess_text(in z.trace, i));
+    }
+    copy
+}
+
+pub fn sess_journal(in z: Sess) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..z.journal.len() {
+        copy.push(sink sess_text(in z.journal, i));
+    }
+    copy
+}
+
+pub fn sess_waits(in z: Sess) -> u64 {
+    z.waits
+}
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+fn put_member(inout out_text: ChunkSeq[u8], in name: Str) {
+    out_text.push(QUOTE);
+    put_text(inout out_text, in name);
+    out_text.push(QUOTE);
+    out_text.push(COLON);
+}
+
+fn bump(inout column: ChunkSeq[u64], i: u64) -> u64 {
+    let next = column.try_get(i).unwrap_or(0) +% 1;
+    let _ = column.try_set(i, next);
+    next
+}
+
+fn get(in column: Slice[u64], i: u64) -> u64 {
+    column.try_get(i).unwrap_or(0)
+}
+
+fn set(inout column: ChunkSeq[u64], i: u64, value: u64) {
+    let _ = column.try_set(i, value);
+}
+
+// An `i32` printed from its sign extension.
+fn put_code(inout out_text: ChunkSeq[u8], rv: u64) {
+    let low = rv % I32_RANGE;
+    if low >= I32_SIGN {
+        out_text.push(MINUS);
+        put_u64(inout out_text, I32_RANGE -% low);
+    } else {
+        put_u64(inout out_text, low);
+    }
+}
+
+// The result of an I/O operation as `IoResult` serializes.
+fn put_result(inout out_text: ChunkSeq[u8], rk: u64, rv: u64) {
+    if rk == RESULT_SUCCESS {
+        put_text(inout out_text, in "{\"Success\":{\"bytes\":");
+        put_u64(inout out_text, rv);
+        put_text(inout out_text, in "}}");
+    } else if rk == RESULT_ERROR {
+        put_text(inout out_text, in "{\"Error\":{\"code\":");
+        put_code(inout out_text, rv);
+        put_text(inout out_text, in "}}");
+    } else {
+        put_text(inout out_text, in "\"Cancelled\"");
+    }
+}
+
+// The members of a SimPulse event that every kind shares.
+fn put_task_at(inout out_text: ChunkSeq[u8], e: Ev, in at_name: Str) {
+    put_member(inout out_text, in "task");
+    put_u64(inout out_text, e.task);
+    out_text.push(COMMA);
+    put_member(inout out_text, in at_name);
+    put_u64(inout out_text, e.a);
+}
+
+// `TraceEvent` as serde writes it.
+fn put_event(inout out_text: ChunkSeq[u8], e: Ev) {
+    out_text.push(OPEN_BRACE);
+    if e.kind == EV_SPAWN {
+        put_member(inout out_text, in "Spawn");
+        out_text.push(OPEN_BRACE);
+        put_task_at(inout out_text, e, in "at_ns");
+    } else if e.kind == EV_DISPATCH {
+        put_member(inout out_text, in "Dispatch");
+        out_text.push(OPEN_BRACE);
+        put_task_at(inout out_text, e, in "at_ns");
+        out_text.push(COMMA);
+        put_member(inout out_text, in "round");
+        put_u64(inout out_text, e.b);
+    } else if e.kind == EV_YIELD {
+        put_member(inout out_text, in "Yield");
+        out_text.push(OPEN_BRACE);
+        put_task_at(inout out_text, e, in "at_ns");
+    } else if e.kind == EV_SLEEP {
+        put_member(inout out_text, in "Sleep");
+        out_text.push(OPEN_BRACE);
+        put_member(inout out_text, in "task");
+        put_u64(inout out_text, e.task);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "completion");
+        put_u64(inout out_text, e.completion);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "deadline_ns");
+        put_u64(inout out_text, e.a);
+    } else if e.kind == EV_SUBMIT_IO {
+        put_member(inout out_text, in "SubmitIo");
+        out_text.push(OPEN_BRACE);
+        put_member(inout out_text, in "task");
+        put_u64(inout out_text, e.task);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "completion");
+        put_u64(inout out_text, e.completion);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "scheduled");
+        if e.b == SUBMIT_SCHEDULED {
+            out_text.push(OPEN_BRACKET);
+            put_u64(inout out_text, e.a);
+            out_text.push(COMMA);
+            put_result(inout out_text, e.rk, e.rv);
+            out_text.push(CLOSE_BRACKET);
+        } else {
+            put_text(inout out_text, in "null");
+        }
+    } else if e.kind == EV_CLOCK_ADVANCE {
+        put_member(inout out_text, in "ClockAdvance");
+        out_text.push(OPEN_BRACE);
+        put_member(inout out_text, in "from_ns");
+        put_u64(inout out_text, e.a);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "to_ns");
+        put_u64(inout out_text, e.b);
+    } else if e.kind == EV_TIMER_ELAPSED {
+        put_member(inout out_text, in "TimerElapsed");
+        out_text.push(OPEN_BRACE);
+        put_member(inout out_text, in "task");
+        put_u64(inout out_text, e.task);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "completion");
+        put_u64(inout out_text, e.completion);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "at_ns");
+        put_u64(inout out_text, e.a);
+    } else if e.kind == EV_IO_COMPLETED {
+        put_member(inout out_text, in "IoCompleted");
+        out_text.push(OPEN_BRACE);
+        put_member(inout out_text, in "task");
+        put_u64(inout out_text, e.task);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "completion");
+        put_u64(inout out_text, e.completion);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "at_ns");
+        put_u64(inout out_text, e.a);
+        out_text.push(COMMA);
+        put_member(inout out_text, in "result");
+        put_result(inout out_text, e.rk, e.rv);
+    } else if e.kind == EV_CANCEL_REQUESTED {
+        put_member(inout out_text, in "CancelRequested");
+        out_text.push(OPEN_BRACE);
+        put_task_at(inout out_text, e, in "at_ns");
+    } else {
+        put_member(inout out_text, in "Finish");
+        out_text.push(OPEN_BRACE);
+        put_task_at(inout out_text, e, in "at_ns");
+    }
+    out_text.push(CLOSE_BRACE);
+    out_text.push(CLOSE_BRACE);
+}
+
+// Append the events the last kernel call committed to the journal.
+fn sync(inout journal: ChunkSeq[ChunkSeq[u8]], in kernel: Kernel) {
+    let count = kernel_out_len(in kernel);
+    for i in 0..count {
+        let e = kernel_out_at(in kernel, i);
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_event(inout text, e);
+        journal.push(sink text);
+    }
+}
+
+// The task name of instance `i`, as the text of a JSON string.
+fn put_name(inout out_text: ChunkSeq[u8], in z: Sess, i: u64) {
+    match z.names.try_get(i) {
+        Option::Some(name) => put_string(inout out_text, in name.as_slice()),
+        Option::None => put_string(inout out_text, in "".as_bytes()),
+    }
+}
+
+// A source event: `{"KIND":{"task":NAME,"at_ns":AT` and the members after.
+fn open_event(inout out_text: ChunkSeq[u8], in kind_name: Str, in z: Sess, i: u64) {
+    out_text.push(OPEN_BRACE);
+    put_member(inout out_text, in kind_name);
+    out_text.push(OPEN_BRACE);
+    put_member(inout out_text, in "task");
+    put_name(inout out_text, in z, i);
+    out_text.push(COMMA);
+    put_member(inout out_text, in "at_ns");
+    put_u64(inout out_text, kernel_now_ns(in z.kernel));
+}
+
+fn close_event(inout out_text: ChunkSeq[u8]) {
+    out_text.push(CLOSE_BRACE);
+    out_text.push(CLOSE_BRACE);
+}
+
+// `SessionError` interrupts the run: `Debug` of the error, behind the words
+// the command puts before it.
+fn stop(inout error: ChunkSeq[u8], in kernel: Kernel, in detail: Slice[u8]) -> u64 {
+    error.clear();
+    put_text(inout error, in "interrupted at ");
+    put_u64(inout error, kernel_now_ns(in kernel));
+    put_text(inout error, in " ns with owners retained: ");
+    error.extend(in detail);
+    STEP_STOP
+}
+
+// `Debug` of an error that names a task: `Variant { task: "NAME" ...`.
+fn put_task_error(inout detail: ChunkSeq[u8], in variant: Str, in z: Sess, i: u64) {
+    put_text(inout detail, in variant);
+    put_text(inout detail, in " { task: ");
+    match z.names.try_get(i) {
+        Option::Some(name) => put_debug_str(inout detail, in name.as_slice(), 0, name.len()),
+        Option::None => {},
+    }
+}
+
+fn stop_task(inout z: Sess, in variant: Str, i: u64) -> u64 {
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_task_error(inout detail, in variant, in z, i);
+    put_text(inout detail, in " }");
+    stop(inout z.error, in z.kernel, in detail.as_slice())
+}
+
+// The scenario's task `i`.
+fn task_node(in z: Sess, i: u64) -> u64 {
+    z.nodes.try_get(i).unwrap_or(NONE)
+}
+
+// A request to the host, and its reply as a document; false when the host
+// declined or ended.
+fn call(inout host: SimHost, in request: Slice[u8], inout reply: ChunkSeq[u8]) -> bool {
+    match handle_line(inout host, in request) {
+        SimStep::SimReply(text) => {
+            reply.extend(in text.as_slice());
+            true
+        },
+        _ => false,
+    }
+}
+
+// The type of parameter `i` of the entry function `function`.
+fn param_type(inout t: Types, in f: Doc, function: u64, i: u64) -> u64 {
+    let params = field(in f, function, in MEMBER_PARAMS);
+    let no_vars = vars_new();
+    import(inout t, in f, field(in f, item(in f, params, i), in MEMBER_TY), in no_vars)
+}
+
+// The wire form of the arguments of task `i`: `[A,B]`.
+fn task_arguments(inout z: Sess, i: u64, inout wire: ChunkSeq[u8]) -> bool {
+    let node = task_node(in z, i);
+    let entry = text_of(in z.s, sfield(in z.s, node, in MEMBER_ENTRY, POS_TASK_ENTRY));
+    let function = field_of(in z.f, z.functions, in entry.as_slice());
+    let given = sfield(in z.s, node, in MEMBER_ARGUMENTS, POS_TASK_ARGUMENTS);
+    wire.push(OPEN_BRACKET);
+    for a in 0..items(in z.s, given) {
+        if a > 0 {
+            wire.push(COMMA);
+        }
+        let ty = param_type(inout z.t, in z.f, function, a);
+        let mut encoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = decode(
+            in z.f,
+            z.adts,
+            inout z.t,
+            ty,
+            in z.s,
+            item(in z.s, given, a),
+            0,
+            true,
+            true,
+            inout wire,
+            inout encoded,
+            inout error,
+        );
+        if status != DECODED {
+            return false;
+        }
+    }
+    wire.push(CLOSE_BRACKET);
+    true
+}
+
+// The member `name` of the object `node` of the facts.
+fn field_of(in f: Doc, node: u64, in name: Slice[u8]) -> u64 {
+    for i in 0..entries(in f, node) {
+        if str_is(in f, entry_key(in f, node, i), in name) {
+            return entry_value(in f, node, i);
+        }
+    }
+    NONE
+}
+
+// The result type of the entry function of task `i`.
+fn task_result(inout z: Sess, i: u64) -> u64 {
+    let node = task_node(in z, i);
+    let entry = text_of(in z.s, sfield(in z.s, node, in MEMBER_ENTRY, POS_TASK_ENTRY));
+    let function = field_of(in z.f, z.functions, in entry.as_slice());
+    let no_vars = vars_new();
+    import(inout z.t, in z.f, field(in z.f, function, in MEMBER_RESULT), in no_vars)
+}
+
+// `Runtime::begin_external`: the begin request of task `i`.
+fn begin_request(inout z: Sess, i: u64, inout request: ChunkSeq[u8]) -> bool {
+    let node = task_node(in z, i);
+    let entry = text_of(in z.s, sfield(in z.s, node, in MEMBER_ENTRY, POS_TASK_ENTRY));
+    let mut arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !task_arguments(inout z, i, inout arguments) {
+        return false;
+    }
+    put_text(inout request, in "{\"begin\":{\"machine\":");
+    put_u64(inout request, i);
+    put_text(inout request, in ",\"entry\":");
+    put_string(inout request, in entry.as_slice());
+    put_text(inout request, in ",\"arguments\":");
+    request.extend(in arguments.as_slice());
+    put_text(inout request, in ",\"fuel\":");
+    put_u64(inout request, z.fuel);
+    put_text(inout request, in ",\"optimize\":");
+    if z.optimize {
+        put_text(inout request, in TRUE_TEXT);
+    } else {
+        put_text(inout request, in FALSE_TEXT);
+    }
+    put_text(inout request, in "}}");
+    true
+}
+
+fn resume_request(i: u64, in wire: Slice[u8], inout request: ChunkSeq[u8]) {
+    put_text(inout request, in "{\"resume\":{\"machine\":");
+    put_u64(inout request, i);
+    put_text(inout request, in ",\"value\":");
+    request.extend(in wire);
+    put_text(inout request, in "}}");
+}
+
+// A replay's recording must be of this run: the identity, the seed and the
+// journal's version. True with the command's error in `message` when not.
+pub fn sess_replay_mismatch(
+    in z: Sess,
+    in identity: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool {
+    if !z.replaying {
+        return false;
+    }
+    if identity_mismatch(in identity, in z.expected, inout message) {
+        return true;
+    }
+    if z.expected.seed != scenario_seed(in z.s) {
+        put_text(inout message, in "Recording(\"journal seed differs\")");
+        return true;
+    }
+    if z.expected.journal_version != JOURNAL_VERSION {
+        put_text(inout message, in "Simulator(UnsupportedVersion(");
+        put_u64(inout message, z.expected.journal_version);
+        put_text(inout message, in "))");
+        return true;
+    }
+    false
+}
+
+// What a kernel error ends the run in: a replay's mismatch with the recorded
+// journal is the command's error (`interrupt`: behind the words of an
+// interrupted run), anything else is declined.
+fn kernel_error(
+    inout error: ChunkSeq[u8],
+    in kernel: Kernel,
+    in expected: Recorded,
+    replaying: bool,
+    code: u64,
+    value: u64,
+    interrupt: bool,
+) -> u64 {
+    if !replaying || code != KERNEL_REPLAY_MISMATCH {
+        return STEP_DECLINED;
+    }
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout detail, in "Simulator(ReplayMismatch { index: ");
+    put_u64(inout detail, value);
+    put_text(inout detail, in ", expected: ");
+    match expected.events.try_get(value) {
+        Option::Some(recorded) => {
+            put_text(inout detail, in "Some(");
+            put_debug_journal(inout detail, recorded);
+            detail.push(CLOSE_PAREN);
+        },
+        Option::None => put_text(inout detail, in "None"),
+    }
+    put_text(inout detail, in ", actual: ");
+    put_debug_journal(inout detail, kernel_mismatch(in kernel));
+    put_text(inout detail, in " })");
+    if interrupt {
+        return stop(inout error, in kernel, in detail.as_slice());
+    }
+    error.clear();
+    error.extend(in detail.as_slice());
+    STEP_STOP
+}
+
+fn kernel_fail(inout z.{error, expected, kernel, replaying}: Sess, r: Ret, interrupt: bool) -> u64 {
+    kernel_error(
+        inout z.error,
+        in z.kernel,
+        in z.expected,
+        z.replaying,
+        r.code,
+        r.value,
+        interrupt,
+    )
+}
+
+// A source event, recorded; a replay first checks it against the recorded
+// trace.
+fn emit(
+    inout z.{error, expected.trace, kernel, replaying, trace, trace_cursor}: Sess,
+    sink event: ChunkSeq[u8],
+) -> u64 {
+    if z.replaying {
+        let at = z.trace_cursor;
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let matches = match z.expected.trace.try_get(at) {
+            Option::Some(recorded) => same(in recorded.as_slice(), in event.as_slice()),
+            Option::None => false,
+        };
+        if !matches {
+            put_text(inout detail, in "TraceMismatch { index: ");
+            put_u64(inout detail, at);
+            put_text(inout detail, in ", expected: ");
+            match z.expected.trace.try_get(at) {
+                Option::Some(recorded) => {
+                    put_text(inout detail, in "Some(");
+                    put_debug_source(inout detail, in recorded.as_slice());
+                    detail.push(CLOSE_PAREN);
+                },
+                Option::None => put_text(inout detail, in "None"),
+            }
+            put_text(inout detail, in ", actual: ");
+            put_debug_source(inout detail, in event.as_slice());
+            put_text(inout detail, in " }");
+            return stop(inout z.error, in z.kernel, in detail.as_slice());
+        }
+        z.trace_cursor = at +% 1;
+    }
+    z.trace.push(sink event);
+    STEP_OK
+}
+
+// The end of a replay: the whole recording must have been consumed, and the
+// outputs must be the recorded ones.
+fn finish_checks(inout z: Sess) -> u64 {
+    if !z.replaying {
+        return STEP_OK;
+    }
+    let unconsumed = kernel_unconsumed(in z.kernel);
+    if unconsumed != 0 {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "Simulator(ReplayUnconsumed { remaining: ");
+        put_u64(inout detail, unconsumed);
+        put_text(inout detail, in " })");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    let left = z.expected.trace.len() -% z.trace_cursor;
+    if left != 0 {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "TraceUnconsumed { remaining: ");
+        put_u64(inout detail, left);
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    let mut best = NONE;
+    for i in 0..z.names.len() {
+        if !z.has_output.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let name = sess_text(in z.names, i);
+        if output_matches(in z, in name.as_slice(), i) {
+            continue;
+        }
+        if best == NONE
+            || name_less(in name.as_slice(), in sess_text(in z.names, best).as_slice())
+        {
+            best = i;
+        }
+    }
+    let mut task: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if best != NONE {
+        task = sess_text(in z.names, best);
+    } else {
+        // A recorded output no task produced (the recorded keys are sorted).
+        for k in 0..z.expected.out_keys.len() {
+            let key = sess_text(in z.expected.out_keys, k);
+            let mut produced = false;
+            for i in 0..z.names.len() {
+                if z.has_output.try_get(i).unwrap_or(false)
+                    && same(in sess_text(in z.names, i).as_slice(), in key.as_slice())
+                {
+                    produced = true;
+                }
+            }
+            if !produced {
+                task = key;
+                break;
+            }
+        }
+        if task.is_empty() && !all_produced(in z) {
+            return STEP_DECLINED;
+        }
+    }
+    if best != NONE || !task.is_empty() {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "OutputMismatch { task: ");
+        put_debug_str(inout detail, in task.as_slice(), 0, task.len());
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    STEP_OK
+}
+
+pub fn sess_finish(inout z: Sess) -> u64 {
+    let step = finish_checks(inout z);
+    if step == STEP_STOP {
+        SESSION_STOPPED
+    } else if step == STEP_DECLINED {
+        SESSION_DECLINED
+    } else {
+        SESSION_COMPLETE
+    }
+}
+
+// Whether the recorded output of task `i` is the one it produced.
+fn output_matches(in z: Sess, in name: Slice[u8], i: u64) -> bool {
+    for k in 0..z.expected.out_keys.len() {
+        if same(in sess_text(in z.expected.out_keys, k).as_slice(), in name) {
+            return same(
+                in sess_text(in z.expected.out_values, k).as_slice(),
+                in sess_text(in z.outputs, i).as_slice(),
+            );
+        }
+    }
+    false
+}
+
+// Whether every recorded output belongs to a task that produced one.
+fn all_produced(in z: Sess) -> bool {
+    for k in 0..z.expected.out_keys.len() {
+        let key = sess_text(in z.expected.out_keys, k);
+        let mut produced = false;
+        for i in 0..z.names.len() {
+            if z.has_output.try_get(i).unwrap_or(false)
+                && same(in sess_text(in z.names, i).as_slice(), in key.as_slice())
+            {
+                produced = true;
+            }
+        }
+        if !produced {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `a` orders before `b` byte by byte (`String`'s order).
+fn name_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+// Spawn the tasks: SimPulse task `i + 1` is task `i` of the scenario.
+fn spawn_tasks(
+    inout z.{
+        completion,
+        error,
+        expected,
+        has_output,
+        journal,
+        kernel,
+        names,
+        nodes,
+        operations,
+        outputs,
+        owner,
+        pending_arguments,
+        pending_binding,
+        replaying,
+        s,
+        script_at,
+        submissions,
+        wait,
+        wait_step,
+    }: Sess,
+) -> u64 {
+    let tasks = sfield(in z.s, root(in z.s), in MEMBER_TASKS, POS_SCENARIO_TASKS);
+    for i in 0..items(in z.s, tasks) {
+        let r = kernel_spawn(inout z.kernel);
+        sync(inout z.journal, in z.kernel);
+        if r.code != KERNEL_OK {
+            return kernel_error(
+                inout z.error,
+                in z.kernel,
+                in z.expected,
+                z.replaying,
+                r.code,
+                r.value,
+                false,
+            );
+        }
+        let node = item(in z.s, tasks, i);
+        z.names.push(sink text_of(in z.s, sfield(in z.s, node, in "name", POS_TASK_NAME)));
+        z.nodes.push(node);
+        z.owner.push(OWNER_START);
+        z.wait.push(0);
+        z.wait_step.push(0);
+        z.completion.push(0);
+        z.pending_binding.push(0);
+        z.pending_arguments.push(sink ChunkSeq::new[u8]());
+        z.script_at.push(0);
+        z.operations.push(0);
+        z.submissions.push(0);
+        z.outputs.push(sink ChunkSeq::new[u8]());
+        z.has_output.push(false);
+    }
+    STEP_OK
+}
+
+// A session over the facts `f` of the checked program, whose host `host`
+// holds it, and the scenario `s`: validated, then its tasks spawned.
+pub fn sess_new(
+    sink f: Doc,
+    sink s: Doc,
+    sink t: Types,
+    sink bound: Bindings,
+    sink host: SimHost,
+    seed: u64,
+    sink expected: Recorded,
+    replaying: bool,
+) -> Sess {
+    let world = field(in f, root(in f), in MEMBER_LOADED);
+    let adts = field(in f, world, in MEMBER_ADTS);
+    let functions = field(in f, world, in MEMBER_FUNCTIONS);
+    let limits = sfield(in s, root(in s), in MEMBER_LIMITS, POS_SCENARIO_LIMITS);
+    let runtime = sfield(in s, root(in s), in MEMBER_RUNTIME, POS_SCENARIO_RUNTIME);
+    let max_operations = u64_value(
+        in s,
+        sfield(in s, limits, in MEMBER_MAX_OPERATIONS, POS_LIMIT_OPERATIONS),
+    )
+        .unwrap_or(0);
+    let max_virtual = u64_value(
+        in s,
+        sfield(in s, limits, in MEMBER_MAX_VIRTUAL, POS_LIMIT_VIRTUAL),
+    )
+        .unwrap_or(0);
+    let max_dispatches = u64_value(
+        in s,
+        sfield(in s, limits, in MEMBER_MAX_DISPATCHES, POS_LIMIT_DISPATCHES),
+    )
+        .unwrap_or(0);
+    let fuel = u64_value(in s, sfield(in s, runtime, in MEMBER_FUEL, POS_RUNTIME_FUEL))
+        .unwrap_or(0);
+    let optimize = is_true(in s, sfield(in s, runtime, in MEMBER_OPTIMIZE, POS_RUNTIME_OPTIMIZE));
+    Sess {
+        f,
+        s,
+        t,
+        bound,
+        adts,
+        functions,
+        kernel: if replaying {
+            kernel_replay(seed, in expected.events.as_slice())
+        } else {
+            kernel_new(seed)
+        },
+        host,
+        max_operations,
+        max_virtual,
+        max_dispatches,
+        fuel,
+        optimize,
+        names: ChunkSeq::new[ChunkSeq[u8]](),
+        nodes: ChunkSeq::new[u64](),
+        owner: ChunkSeq::new[u64](),
+        wait: ChunkSeq::new[u64](),
+        wait_step: ChunkSeq::new[u64](),
+        completion: ChunkSeq::new[u64](),
+        pending_binding: ChunkSeq::new[u64](),
+        pending_arguments: ChunkSeq::new[ChunkSeq[u8]](),
+        script_at: ChunkSeq::new[u64](),
+        operations: ChunkSeq::new[u64](),
+        submissions: ChunkSeq::new[u64](),
+        outputs: ChunkSeq::new[ChunkSeq[u8]](),
+        has_output: ChunkSeq::new[bool](),
+        trace: ChunkSeq::new[ChunkSeq[u8]](),
+        journal: ChunkSeq::new[ChunkSeq[u8]](),
+        dispatches: 0,
+        waits: 0,
+        error: ChunkSeq::new[u8](),
+        expected,
+        replaying,
+        trace_cursor: 0,
+    }
+}
+
+// Run the session to its end.
+pub fn sess_run(inout z: Sess) -> u64 {
+    let spawned = spawn_tasks(inout z);
+    if spawned == STEP_STOP {
+        return SESSION_STOPPED;
+    }
+    if spawned != STEP_OK {
+        return SESSION_DECLINED;
+    }
+    loop {
+        if kernel_is_complete(in z.kernel) {
+            return SESSION_COMPLETE;
+        }
+        if z.dispatches >= z.max_dispatches {
+            let status = stop(inout z.error, in z.kernel, in "DispatchLimit".as_bytes());
+            if status == STEP_STOP {
+                return SESSION_STOPPED;
+            }
+        }
+        let next = kernel_next_task(inout z.kernel);
+        sync(inout z.journal, in z.kernel);
+        if next.code != KERNEL_OK {
+            let failed = kernel_error(
+                inout z.error,
+                in z.kernel,
+                in z.expected,
+                z.replaying,
+                next.code,
+                next.task,
+                true,
+            );
+            if failed == STEP_STOP {
+                return SESSION_STOPPED;
+            }
+            return SESSION_DECLINED;
+        }
+        if next.task == 0 {
+            // Only externally completed operations are pending.
+            z.error.clear();
+            push_decimal(inout z.error, z.waits);
+            put_text(
+                inout z.error,
+                in " operations wait for external completions, which this command cannot supply",
+            );
+            return SESSION_STOPPED;
+        }
+        z.dispatches = z.dispatches +% 1;
+        let now = kernel_now_ns(in z.kernel);
+        let status = if now > z.max_virtual {
+            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout detail, in "VirtualTimeLimit { at_ns: ");
+            put_u64(inout detail, now);
+            put_text(inout detail, in " }");
+            stop(inout z.error, in z.kernel, in detail.as_slice())
+        } else {
+            dispatch(inout z, next)
+        };
+        if status == STEP_STOP {
+            return SESSION_STOPPED;
+        }
+        if status == STEP_DECLINED {
+            return SESSION_DECLINED;
+        }
+    }
+    SESSION_COMPLETE
+}
+
+// The delivery a parked task gets: its response in the wire form and in the
+// canonical one, its writes, and the outcome that carried them.
+struct Delivery {
+    wire: ChunkSeq[u8],
+    response: ChunkSeq[u8],
+    // The writes as `[index, value]` pairs, and the wire form of each.
+    writes: ChunkSeq[u8],
+    write_indexes: ChunkSeq[u64],
+    write_wires: ChunkSeq[ChunkSeq[u8]],
+    outcome: ChunkSeq[u8],
+    cancelled: bool,
+}
+
+fn delivery_new() -> Delivery {
+    Delivery {
+        wire: ChunkSeq::new[u8](),
+        response: ChunkSeq::new[u8](),
+        writes: ChunkSeq::new[u8](),
+        write_indexes: ChunkSeq::new[u64](),
+        write_wires: ChunkSeq::new[ChunkSeq[u8]](),
+        outcome: ChunkSeq::new[u8](),
+        cancelled: false,
+    }
+}
+
+// The outcome of a script entry: the `IoResult` pair of the kernel and its
+// text as `Outcome` serializes.
+fn read_outcome(in s: Doc, entry: u64, inout rk: u64, inout rv: u64, inout text: ChunkSeq[u8]) {
+    let node = sfield(in s, entry, in MEMBER_OUTCOME, POS_ENTRY_OUTCOME);
+    if kind(in s, node) == STRING {
+        rk = RESULT_CANCELLED;
+        rv = 0;
+        text.push(QUOTE);
+        put_text(inout text, in OUTCOME_CANCELLED);
+        text.push(QUOTE);
+        return;
+    }
+    let tag = entry_key(in s, node, 0);
+    if str_is(in s, tag, in OUTCOME_CANCELLED.as_bytes()) {
+        rk = RESULT_CANCELLED;
+        rv = 0;
+        text.push(QUOTE);
+        put_text(inout text, in OUTCOME_CANCELLED);
+        text.push(QUOTE);
+        return;
+    }
+    let payload = entry_value(in s, node, 0);
+    if str_is(in s, tag, in OUTCOME_SUCCESS.as_bytes()) {
+        rk = RESULT_SUCCESS;
+        rv = u64_value(in s, outcome_field(in s, payload, in MEMBER_BYTES)).unwrap_or(0);
+        put_text(inout text, in "{\"success\":{\"bytes\":");
+        put_u64(inout text, rv);
+        put_text(inout text, in "}}");
+    } else {
+        rk = RESULT_ERROR;
+        let code = outcome_field(in s, payload, in MEMBER_CODE);
+        // An `i32` code: its sign extension, and its text.
+        let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        match u64_value(in s, code) {
+            Option::Some(n) => {
+                rv = n;
+                put_u64(inout shown, n);
+            },
+            Option::None => {
+                match negative_code(in s, code) {
+                    Option::Some(n) => {
+                        rv = wrapping_u64(n);
+                        shown.push(MINUS);
+                        put_u64(inout shown, 0 -% wrapping_u64(n));
+                    },
+                    Option::None => {},
+                }
+            },
+        }
+        put_text(inout text, in "{\"error\":{\"code\":");
+        text.extend(in shown.as_slice());
+        put_text(inout text, in "}}");
+    }
+}
+
+fn negative_code(in s: Doc, node: u64) -> Option[i64] {
+    i64_value(in s, node)
+}
+
+// The member of an outcome's payload, in either form serde reads.
+fn outcome_field(in s: Doc, payload: u64, in name: Str) -> u64 {
+    if kind(in s, payload) == ARRAY {
+        return item(in s, payload, POS_PAYLOAD);
+    }
+    field(in s, payload, in name)
+}
+
+// Script entry `step` of task `i`, delivered: decode its response and writes
+// against the binding's checked types. False when a value declines.
+fn read_delivery(
+    inout z: Sess,
+    i: u64,
+    step: u64,
+    binding: u64,
+    inout d: Delivery,
+    inout rk: u64,
+    inout rv: u64,
+) -> bool {
+    let node = task_node(in z, i);
+    let script = sfield(in z.s, node, in MEMBER_SCRIPT, POS_TASK_SCRIPT);
+    let entry = item(in z.s, script, step);
+    let at = binding *% BIND_WORDS;
+    let result = col(in z.bound, at +% BIND_RESULT);
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = decode(
+        in z.f,
+        z.adts,
+        inout z.t,
+        result,
+        in z.s,
+        sfield(in z.s, entry, in "response", POS_ENTRY_RESPONSE),
+        0,
+        true,
+        true,
+        inout d.wire,
+        inout d.response,
+        inout error,
+    );
+    if status != DECODED {
+        return false;
+    }
+    let first = col(in z.bound, at +% BIND_KIDS);
+    let writes = sfield(in z.s, entry, in "writes", POS_ENTRY_WRITES);
+    d.writes.push(OPEN_BRACKET);
+    for w in 0..items(in z.s, writes) {
+        let write = item(in z.s, writes, w);
+        let argument = u64_value(in z.s, sfield(in z.s, write, in "argument", POS_WRITE_ARGUMENT))
+            .unwrap_or(0);
+        let ty = z.bound.kids.try_get(((first +% argument) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
+        let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut canonical: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = decode(
+            in z.f,
+            z.adts,
+            inout z.t,
+            ty,
+            in z.s,
+            sfield(in z.s, write, in "value", POS_WRITE_VALUE),
+            0,
+            true,
+            true,
+            inout wire,
+            inout canonical,
+            inout failure,
+        );
+        if status != DECODED {
+            return false;
+        }
+        if w > 0 {
+            d.writes.push(COMMA);
+        }
+        d.writes.push(OPEN_BRACKET);
+        put_u64(inout d.writes, argument);
+        d.writes.push(COMMA);
+        d.writes.extend(in canonical.as_slice());
+        d.writes.push(CLOSE_BRACKET);
+        d.write_indexes.push(argument);
+        d.write_wires.push(sink wire);
+    }
+    d.writes.push(CLOSE_BRACKET);
+    read_outcome(in z.s, entry, inout rk, inout rv, inout d.outcome);
+    d.cancelled = rk == RESULT_CANCELLED;
+    true
+}
+
+// What the wake of a task is delivered as, or STEP_STOP's unexpected wake.
+fn dispatch(inout z: Sess, next: Next) -> u64 {
+    let i = next.task -% 1;
+    let owner = get(in z.owner.as_slice(), i);
+    if owner == OWNER_START && next.wk == WAKE_START {
+        let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        open_event(inout event, in "start", in z, i);
+        close_event(inout event);
+        let emitted = emit(inout z, sink event);
+        if emitted != STEP_OK {
+            return emitted;
+        }
+        let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !begin_request(inout z, i, inout request) {
+            return STEP_DECLINED;
+        }
+        set(inout z.owner, i, OWNER_PARKED);
+        let mut reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !call(inout z.host, in request.as_slice(), inout reply) {
+            return STEP_DECLINED;
+        }
+        return drive(inout z, next.task, in reply.as_slice());
+    }
+    if owner != OWNER_PARKED {
+        return stop_task(inout z, in "UnexpectedWake", i);
+    }
+    let wait = get(in z.wait.as_slice(), i);
+    let pending = get(in z.completion.as_slice(), i);
+    let mut d = delivery_new();
+    let mut rk: u64 = RESULT_SUCCESS;
+    let mut rv: u64 = 0;
+    let mut delivered = false;
+    let mut with_outcome = false;
+    if wait == WAIT_YIELD && next.wk == WAKE_YIELD {
+        put_text(inout d.wire, in WIRE_UNIT);
+        put_text(inout d.response, in UNIT_TEXT);
+        put_text(inout d.writes, in "[]");
+        delivered = true;
+    } else if wait == WAIT_TIMER && next.wk == WAKE_TIMER && next.wc == pending {
+        put_text(inout d.wire, in WIRE_UNIT);
+        put_text(inout d.response, in UNIT_TEXT);
+        put_text(inout d.writes, in "[]");
+        delivered = true;
+    } else if wait == WAIT_SCRIPT && next.wk == WAKE_IO && next.wc == pending {
+        let step = get(in z.wait_step.as_slice(), i);
+        let binding = get(in z.pending_binding.as_slice(), i);
+        if !read_delivery(inout z, i, step, binding, inout d, inout rk, inout rv) {
+            return STEP_DECLINED;
+        }
+        if rk == next.wrk && rv == next.wrv {
+            delivered = true;
+            with_outcome = true;
+        }
+    }
+    if !delivered {
+        return stop_task(inout z, in "UnexpectedWake", i);
+    }
+    if with_outcome && d.cancelled && !next.cancel {
+        return stop_task(inout z, in "CancelledWithoutRequest", i);
+    }
+    let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    open_event(inout event, in "resume", in z, i);
+    event.push(COMMA);
+    put_member(inout event, in "response");
+    event.extend(in d.response.as_slice());
+    event.push(COMMA);
+    put_member(inout event, in "writes");
+    event.extend(in d.writes.as_slice());
+    event.push(COMMA);
+    put_member(inout event, in "outcome");
+    if with_outcome {
+        event.extend(in d.outcome.as_slice());
+    } else {
+        put_text(inout event, in "null");
+    }
+    close_event(inout event);
+    let emitted = emit(inout z, sink event);
+    if emitted != STEP_OK {
+        return emitted;
+    }
+    for w in 0..d.write_indexes.len() {
+        let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout request, in "{\"write\":{\"machine\":");
+        put_u64(inout request, i);
+        put_text(inout request, in ",\"index\":");
+        put_u64(inout request, get(in d.write_indexes.as_slice(), w));
+        put_text(inout request, in ",\"value\":");
+        match d.write_wires.try_get(w) {
+            Option::Some(wire) => request.extend(in wire.as_slice()),
+            Option::None => {},
+        }
+        put_text(inout request, in "}}");
+        let mut reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !call(inout z.host, in request.as_slice(), inout reply) {
+            return STEP_DECLINED;
+        }
+        let doc = parse(in reply.as_slice());
+        if failed(in doc) || field(in doc, root(in doc), in REPLY_WRITTEN) == NONE {
+            return STEP_DECLINED;
+        }
+    }
+    if z.waits > 0 {
+        z.waits = z.waits -% 1;
+    }
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    resume_request(i, in d.wire.as_slice(), inout request);
+    let mut reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !call(inout z.host, in request.as_slice(), inout reply) {
+        return STEP_DECLINED;
+    }
+    drive(inout z, next.task, in reply.as_slice())
+}
+
+// A machine's execution reached through `begin` or `resume`, driven until it
+// parks on SimPulse, completes, or fails.
+fn drive(inout z: Sess, task: u64, in first_reply: Slice[u8]) -> u64 {
+    let i = task -% 1;
+    let mut reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    reply.extend(in first_reply);
+    loop {
+        let doc = parse(in reply.as_slice());
+        if failed(in doc) {
+            return STEP_DECLINED;
+        }
+        let at_ns = kernel_now_ns(in z.kernel);
+        let message = field(in doc, root(in doc), in REPLY_ERROR);
+        if message != NONE {
+            // A failed `begin_external` or `resume` ends the session.
+            z.error.clear();
+            put_text(inout z.error, in "terminal failure in task ");
+            z.error.extend(in sess_text(in z.names, i).as_slice());
+            put_text(inout z.error, in " at ");
+            put_u64(inout z.error, at_ns);
+            put_text(inout z.error, in " ns: ");
+            put_str_of(inout z.error, in doc, message);
+            return STEP_STOP;
+        }
+        let done = field(in doc, root(in doc), in REPLY_COMPLETE);
+        if done != NONE {
+            return complete_task(inout z, i, task, in doc, done);
+        }
+        let request = field(in doc, root(in doc), in REPLY_SUSPENDED);
+        if request == NONE {
+            return STEP_DECLINED;
+        }
+        let mut next_reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = operation(inout z, i, task, in doc, request, inout next_reply);
+        if status != STEP_OK {
+            return status;
+        }
+        if next_reply.is_empty() {
+            return STEP_OK;
+        }
+        reply = next_reply;
+    }
+    STEP_OK
+}
+
+// The task's value arrived: its output event, and the task finished.
+fn complete_task(inout z: Sess, i: u64, task: u64, in doc: Doc, value: u64) -> u64 {
+    let result = task_result(inout z, i);
+    let mut encoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = from_wire(
+        in z.f,
+        z.adts,
+        inout z.t,
+        result,
+        in doc,
+        value,
+        0,
+        inout encoded,
+        inout error,
+    );
+    if status != DECODED {
+        return STEP_DECLINED;
+    }
+    let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    open_event(inout event, in "output", in z, i);
+    event.push(COMMA);
+    put_member(inout event, in "value");
+    event.extend(in encoded.as_slice());
+    close_event(inout event);
+    let emitted = emit(inout z, sink event);
+    if emitted != STEP_OK {
+        return emitted;
+    }
+    let _ = z.outputs.try_set(i, sink encoded);
+    let _ = z.has_output.try_set(i, true);
+    set(inout z.owner, i, OWNER_DONE);
+    let r = kernel_finish(inout z.kernel, task, true);
+    sync(inout z.journal, in z.kernel);
+    if r.code != KERNEL_OK {
+        return kernel_fail(inout z, r, true);
+    }
+    // A script entry left over is an error once the task is done.
+    let script = sfield(in z.s, task_node(in z, i), in MEMBER_SCRIPT, POS_TASK_SCRIPT);
+    let remaining = items(in z.s, script) -% get(in z.script_at.as_slice(), i);
+    if remaining != 0 {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_task_error(inout detail, in "UnconsumedScript", in z, i);
+        put_text(inout detail, in ", remaining: ");
+        put_u64(inout detail, remaining);
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    STEP_OK
+}
+
+// The binding of `effect::operation`, or NONE.
+fn find_binding(in z: Sess, in effect: Slice[u8], in operation: Slice[u8]) -> u64 {
+    bindings_find(in z.bound, in effect, in operation)
+}
+
+// An external operation the machine of task `i` waits on: route it by the
+// binding's action. `next_reply` is the host's reply when the operation
+// resumed at once (clock, cancellation flag), empty when the task parked.
+fn operation(
+    inout z: Sess,
+    i: u64,
+    task: u64,
+    in doc: Doc,
+    request: u64,
+    inout next_reply: ChunkSeq[u8],
+) -> u64 {
+    let mut effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout effect, in doc, field(in doc, request, in MEMBER_EFFECT));
+    let mut op: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout op, in doc, field(in doc, request, in MEMBER_OPERATION));
+    let binding = find_binding(in z, in effect.as_slice(), in op.as_slice());
+    if binding == NONE {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_task_error(inout detail, in "UnboundOperation", in z, i);
+        put_text(inout detail, in ", effect: ");
+        put_debug_str(inout detail, in effect.as_slice(), 0, effect.len());
+        put_text(inout detail, in ", operation: ");
+        put_debug_str(inout detail, in op.as_slice(), 0, op.len());
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    let at = binding *% BIND_WORDS;
+    let action = col(in z.bound, at +% BIND_ACTION);
+    let count = col(in z.bound, at +% BIND_PARAMS);
+    let first = col(in z.bound, at +% BIND_KIDS);
+    let given = field(in doc, request, in MEMBER_ARGUMENTS_REPLY);
+    if items(in doc, given) != count {
+        return STEP_DECLINED;
+    }
+    let mut arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    arguments.push(OPEN_BRACKET);
+    for a in 0..count {
+        if a > 0 {
+            arguments.push(COMMA);
+        }
+        let ty = z.bound.kids.try_get(((first +% a) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = from_wire(
+            in z.f,
+            z.adts,
+            inout z.t,
+            ty,
+            in doc,
+            item(in doc, given, a),
+            0,
+            inout arguments,
+            inout error,
+        );
+        if status != DECODED {
+            return STEP_DECLINED;
+        }
+    }
+    arguments.push(CLOSE_BRACKET);
+    // The duration a sleep asks for.
+    let mut duration: u64 = 0;
+    if action == ACT_SLEEP {
+        match sleep_duration(in z, in effect.as_slice(), in op.as_slice(), in doc, given) {
+            Option::Some(n) => duration = n,
+            Option::None => return STEP_DECLINED,
+        }
+    }
+    let ops = bump(inout z.operations, i);
+    if ops > z.max_operations {
+        return stop_task(inout z, in "OperationLimit", i);
+    }
+    let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    open_event(inout event, in "operation", in z, i);
+    event.push(COMMA);
+    put_member(inout event, in "effect");
+    put_string(inout event, in effect.as_slice());
+    event.push(COMMA);
+    put_member(inout event, in "operation");
+    put_string(inout event, in op.as_slice());
+    event.push(COMMA);
+    put_member(inout event, in "arguments");
+    event.extend(in arguments.as_slice());
+    close_event(inout event);
+    let emitted = emit(inout z, sink event);
+    if emitted != STEP_OK {
+        return emitted;
+    }
+    let at_ns = kernel_now_ns(in z.kernel);
+    if action == ACT_CLOCK || action == ACT_CANCEL_REQUESTED {
+        // The response is known at once: resume the machine with it.
+        let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if action == ACT_CLOCK {
+            put_text(inout wire, in WIRE_UINT_OPEN);
+            put_u64(inout wire, at_ns);
+            put_text(inout wire, in WIRE_UINT_BITS);
+            put_u64(inout shown, at_ns);
+        } else if kernel_cancel_requested(in z.kernel, task) == CANCEL_YES {
+            put_text(inout wire, in WIRE_BOOL_TRUE);
+            put_text(inout shown, in TRUE_TEXT);
+        } else {
+            put_text(inout wire, in WIRE_BOOL_FALSE);
+            put_text(inout shown, in FALSE_TEXT);
+        }
+        let mut resume_event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        open_event(inout resume_event, in "resume", in z, i);
+        resume_event.push(COMMA);
+        put_member(inout resume_event, in "response");
+        resume_event.extend(in shown.as_slice());
+        resume_event.push(COMMA);
+        put_member(inout resume_event, in "writes");
+        put_text(inout resume_event, in "[]");
+        resume_event.push(COMMA);
+        put_member(inout resume_event, in "outcome");
+        put_text(inout resume_event, in "null");
+        close_event(inout resume_event);
+        let emitted = emit(inout z, sink resume_event);
+        if emitted != STEP_OK {
+            return emitted;
+        }
+        let mut resume: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        resume_request(i, in wire.as_slice(), inout resume);
+        if !call(inout z.host, in resume.as_slice(), inout next_reply) {
+            return STEP_DECLINED;
+        }
+        return STEP_OK;
+    }
+    set(inout z.pending_binding, i, binding);
+    let _ = z.pending_arguments.try_set(i, sink arguments);
+    if action == ACT_YIELD {
+        set(inout z.wait, i, WAIT_YIELD);
+        let r = kernel_yield_task(inout z.kernel, task, true);
+        sync(inout z.journal, in z.kernel);
+        if r.code != KERNEL_OK {
+            return kernel_fail(inout z, r, true);
+        }
+        z.waits = z.waits +% 1;
+        return STEP_OK;
+    }
+    if action == ACT_SLEEP {
+        set(inout z.wait, i, WAIT_TIMER);
+        let r = kernel_sleep(inout z.kernel, task, true, duration);
+        sync(inout z.journal, in z.kernel);
+        if r.code != KERNEL_OK {
+            return kernel_fail(inout z, r, true);
+        }
+        set(inout z.completion, i, r.value);
+        z.waits = z.waits +% 1;
+        return STEP_OK;
+    }
+    if action == ACT_SCRIPT {
+        return script_operation(inout z, i, task, in effect.as_slice(), in op.as_slice());
+    }
+    if action == ACT_EXTERNAL {
+        set(inout z.wait, i, WAIT_EXTERNAL);
+        let r = kernel_park_io(inout z.kernel, task, true);
+        sync(inout z.journal, in z.kernel);
+        if r.code != KERNEL_OK {
+            return kernel_fail(inout z, r, true);
+        }
+        set(inout z.completion, i, r.value);
+        z.waits = z.waits +% 1;
+        return submitted(inout z, i, task);
+    }
+    STEP_DECLINED
+}
+
+// The `u64` of the sleep's duration argument in the wire form.
+fn sleep_duration(
+    in z: Sess,
+    in effect: Slice[u8],
+    in op: Slice[u8],
+    in doc: Doc,
+    given: u64,
+) -> Option[u64] {
+    let mut index = NONE;
+    let declared = sfield(in z.s, root(in z.s), in MEMBER_BINDINGS, POS_SCENARIO_BINDINGS);
+    for b in 0..items(in z.s, declared) {
+        let node = item(in z.s, declared, b);
+        let e = text_of(in z.s, sfield(in z.s, node, in "effect", POS_BINDING_EFFECT));
+        let o = text_of(in z.s, sfield(in z.s, node, in MEMBER_OPERATION, POS_BINDING_OPERATION));
+        if same(in e.as_slice(), in effect) && same(in o.as_slice(), in op) {
+            let action = sfield(in z.s, node, in "action", POS_BINDING_ACTION);
+            if kind(in z.s, action) == OBJECT {
+                let payload = entry_value(in z.s, action, 0);
+                let at = if kind(in z.s, payload) == ARRAY {
+                    item(in z.s, payload, POS_PAYLOAD)
+                } else {
+                    field(in z.s, payload, in MEMBER_DURATION)
+                };
+                index = u64_value(in z.s, at).unwrap_or(NONE);
+            }
+        }
+    }
+    if index == NONE {
+        return Option::None;
+    }
+    let wire = item(in doc, given, index);
+    let body = entry_value(in doc, wire, 0);
+    if kind(in doc, body) != ARRAY || items(in doc, body) != UINT_WORDS {
+        return Option::None;
+    }
+    if u64_value(in doc, item(in doc, body, UINT_BITS)).unwrap_or(0) != U64_BITS {
+        return Option::None;
+    }
+    u64_value(in doc, item(in doc, body, UINT_VALUE))
+}
+
+// The scripted completion of the operation `effect::op` of task `i`.
+fn script_operation(
+    inout z: Sess,
+    i: u64,
+    task: u64,
+    in effect: Slice[u8],
+    in op: Slice[u8],
+) -> u64 {
+    let cursor = get(in z.script_at.as_slice(), i);
+    let script = sfield(in z.s, task_node(in z, i), in MEMBER_SCRIPT, POS_TASK_SCRIPT);
+    if cursor >= items(in z.s, script) {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_task_error(inout detail, in "MissingScript", in z, i);
+        put_text(inout detail, in ", effect: ");
+        put_debug_str(inout detail, in effect, 0, effect.len());
+        put_text(inout detail, in ", operation: ");
+        put_debug_str(inout detail, in op, 0, op.len());
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    let entry = item(in z.s, script, cursor);
+    let binding = get(in z.pending_binding.as_slice(), i);
+    // The arguments the entry expects, in the canonical form.
+    let at = binding *% BIND_WORDS;
+    let first = col(in z.bound, at +% BIND_KIDS);
+    let count = col(in z.bound, at +% BIND_PARAMS);
+    let given = sfield(in z.s, entry, in MEMBER_ARGUMENTS, POS_ENTRY_ARGUMENTS);
+    let mut expected_arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    expected_arguments.push(OPEN_BRACKET);
+    for a in 0..count {
+        if a > 0 {
+            expected_arguments.push(COMMA);
+        }
+        let ty = z.bound.kids.try_get(((first +% a) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
+        let mut no_wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let status = decode(
+            in z.f,
+            z.adts,
+            inout z.t,
+            ty,
+            in z.s,
+            item(in z.s, given, a),
+            0,
+            true,
+            false,
+            inout no_wire,
+            inout expected_arguments,
+            inout error,
+        );
+        if status != DECODED {
+            return STEP_DECLINED;
+        }
+    }
+    expected_arguments.push(CLOSE_BRACKET);
+    let expected_effect = text_of(
+        in z.s,
+        sfield(in z.s, entry, in MEMBER_EFFECT, POS_ENTRY_EFFECT),
+    );
+    let expected_operation = text_of(
+        in z.s,
+        sfield(in z.s, entry, in MEMBER_OPERATION, POS_ENTRY_OPERATION),
+    );
+    let actual_arguments = sess_text(in z.pending_arguments, i);
+    if !same(in expected_effect.as_slice(), in effect)
+        || !same(in expected_operation.as_slice(), in op)
+        || !same(in expected_arguments.as_slice(), in actual_arguments.as_slice())
+    {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_task_error(inout detail, in "ScriptMismatch", in z, i);
+        put_text(inout detail, in ", index: ");
+        put_u64(inout detail, cursor);
+        put_text(inout detail, in ", expected: ");
+        let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        shown.extend(in expected_effect.as_slice());
+        put_text(inout shown, in "::");
+        shown.extend(in expected_operation.as_slice());
+        shown.extend(in expected_arguments.as_slice());
+        put_debug_str(inout detail, in shown.as_slice(), 0, shown.len());
+        put_text(inout detail, in ", actual: ");
+        let mut actual: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        actual.extend(in effect);
+        put_text(inout actual, in "::");
+        actual.extend(in op);
+        actual.extend(in actual_arguments.as_slice());
+        put_debug_str(inout detail, in actual.as_slice(), 0, actual.len());
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    let delay = u64_value(in z.s, sfield(in z.s, entry, in MEMBER_DELAY, POS_ENTRY_DELAY))
+        .unwrap_or(0);
+    let mut rk: u64 = RESULT_SUCCESS;
+    let mut rv: u64 = 0;
+    let mut ignored: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    read_outcome(in z.s, entry, inout rk, inout rv, inout ignored);
+    set(inout z.wait, i, WAIT_SCRIPT);
+    set(inout z.wait_step, i, cursor);
+    let r = kernel_schedule_io(inout z.kernel, task, true, delay, rk, rv);
+    sync(inout z.journal, in z.kernel);
+    if r.code != KERNEL_OK {
+        return kernel_fail(inout z, r, true);
+    }
+    set(inout z.completion, i, r.value);
+    let _ = bump(inout z.script_at, i);
+    z.waits = z.waits +% 1;
+    submitted(inout z, i, task)
+}
+
+// The scenario's cancellation policy after a parked submission.
+fn submitted(inout z: Sess, i: u64, task: u64) -> u64 {
+    let subs = bump(inout z.submissions, i);
+    let cancel = sfield(in z.s, task_node(in z, i), in MEMBER_CANCEL, POS_TASK_CANCEL);
+    if kind(in z.s, cancel) != OBJECT && kind(in z.s, cancel) != ARRAY {
+        return STEP_OK;
+    }
+    let after = u64_value(in z.s, sfield(in z.s, cancel, in MEMBER_AFTER, POS_CANCEL_AFTER))
+        .unwrap_or(0);
+    if after != subs {
+        return STEP_OK;
+    }
+    let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    open_event(inout event, in "cancel_requested", in z, i);
+    close_event(inout event);
+    let emitted = emit(inout z, sink event);
+    if emitted != STEP_OK {
+        return emitted;
+    }
+    let r = kernel_request_cancel(inout z.kernel, task);
+    sync(inout z.journal, in z.kernel);
+    if r.code != KERNEL_OK {
+        return kernel_fail(inout z, r, true);
+    }
+    STEP_OK
+}

@@ -32,6 +32,8 @@ use @vesper/check-diagnostics::{
 };
 use @vesper/check-diagnostics::callbacks::callback_source;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
+use @vesper/check-diagnostics::ghost::project;
+use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::source_contracts::contract_erased;
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
@@ -582,12 +584,19 @@ fn check_report(
 fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     // The driver only holds the parse for plain files. For a sugar file
     // collect main and the interface from the same expanded AST we checked.
-    if arg.is_empty() && !s.packaged && !s.expansion.is_empty() && !s.include_tests {
+    if arg.is_empty() && !s.packaged && !s.include_tests {
         let text = match session_text(in s) {
             Option::Some(t) => t,
             Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
         };
-        let parsed = lower_source(in text.as_str()).ast;
+        let parsed = if !s.expansion.is_empty() {
+            lower_source(in text.as_str()).ast
+        } else {
+            match session_ast(in s, in text.as_str()) {
+                Option::Some(module) => module,
+                Option::None => return declined(inout s, WHY_WORLD_NO_DECLARATIONS),
+            }
+        };
         if has_generator(in parsed) {
             return declined(inout s, WHY_WORLD_GENERATORS);
         }
@@ -792,6 +801,12 @@ pub fn dh_session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
 // Only commands that take ownership of an AST need a working copy. Keep
 // the session's original for a retry or for lowering after a no-op rewrite.
 fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
+    session_ast_with(in s, in text, true)
+}
+
+// `session_ast`; `erase_modal` projects the modal axes away. The Lean
+// projection keeps them: its ghost witnesses are proof terms, not code.
+fn session_ast_with(in s: HostSession, in text: Str, erase_modal: bool) -> Option[Ast] {
     if s.packaged {
         return match s.merged.try_get(0) {
             Option::Some(merged) => {
@@ -812,10 +827,20 @@ fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
     } else {
         ast
     };
-    match destinations(in ast) {
+    let erased = match destinations(in ast) {
         Destinations::OutAbsent => contract_erased(sink ast),
         Destinations::OutChecked(lowered) => contract_erased(sink lowered),
         _ => Option::None,
+    };
+    match erased {
+        Option::Some(module) => {
+            if erase_modal && has_modal(in module) {
+                Option::Some(project(in module, text.len(), true))
+            } else {
+                Option::Some(module)
+            }
+        },
+        Option::None => Option::None,
     }
 }
 
@@ -850,7 +875,9 @@ fn lowering_module(in s: HostSession) -> Lowering {
 // deferred shells become frames and `next` bodies); otherwise it is None,
 // which the lowering passes decline.
 fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(Ast, bool)] {
-    let mut parsed = match session_ast(in s, in text) {
+    // The Lean extraction (`generators`) keeps the modal axes: its ghost
+    // witnesses are proof terms.
+    let mut parsed = match session_ast_with(in s, in text, !generators) {
         Option::Some(a) => a,
         Option::None => return Option::None,
     };
@@ -927,7 +954,7 @@ fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
             // table for those methods yet. Use the checked source path
             // shared with --no-opt, retaining the tensor and Pact gates.
             Option::None if generators && !lowered_generators && !s.packaged => {
-                match session_ast(in s, in text.as_str()) {
+                match session_ast_with(in s, in text.as_str(), false) {
                     Option::Some(original) if original.confs.len() != 0 => (original, false),
                     _ => return Lowering::LowerDeclined,
                 }
@@ -1064,7 +1091,7 @@ fn pact_lean_words(in s: HostSession) -> PactLean {
         Option::Some(t) => t,
         Option::None => return PactLean::PactNone,
     };
-    let parsed = match session_ast(in s, in text.as_str()) {
+    let parsed = match session_ast_with(in s, in text.as_str(), false) {
         Option::Some(a) => a,
         Option::None => return PactLean::PactNone,
     };

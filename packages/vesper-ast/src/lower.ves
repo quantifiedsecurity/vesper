@@ -475,6 +475,7 @@ pub struct L {
     // The first position past the source: synthetic nodes number from here.
     span_base: u64,
     constant_lowering: ConstantLowering,
+    value_enums: ChunkSeq[u32],
 }
 
 // ---------------------------------------------------------------- helpers
@@ -2270,7 +2271,7 @@ fn declaration(inout l: L) -> u32 {
         let gs = generics(inout l);
         own_type_bounds(inout l, name);
         if eat(inout l, k_colon()) {
-            return value_enum(inout l, name);
+            return value_enum(inout l, name, start);
         }
         expect(inout l, k_l_brace());
         let m = mark(in l);
@@ -2618,6 +2619,8 @@ fn owner_type(inout l: L, name: u32, generics: u32) -> u32 {
     named(inout l, name, args)
 }
 
+// The marker call name `$region:<bytes>` a region scope lowers to.
+const REGION_CAPACITY_PREFIX: Str = "$region:";
 const REAP_PREFIX: Str = "$reap$";
 const FUNCTION_ITEM: u8 = 2;
 
@@ -3894,10 +3897,19 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
     }
 }
 
+// A packed value-enum record: name, representation type, start, end, visibility.
+const VALUE_ENUM_NAME_WORD: u64 = 0;
+const VALUE_ENUM_REPR_WORD: u64 = 1;
+const VALUE_ENUM_START_WORD: u64 = 2;
+const VALUE_ENUM_END_WORD: u64 = 3;
+const VALUE_ENUM_PUBLIC_WORD: u64 = 4;
+const VALUE_ENUM_WORDS: u64 = 5;
+const VALUE_ENUM_PUBLIC_FLAG: u32 = 1;
+
 // `Parser::value_enum`: the rest of `enum Name: T { A = e, B, .. }` after
 // its `:`, as one constant `const$Name::A` per member. Returns the first
 // member's item (or NONE) and leaves the others in `l.extra`.
-fn value_enum(inout l: L, name: u32) -> u32 {
+fn value_enum(inout l: L, name: u32, enum_start: u64) -> u32 {
     // `enum Name: _ { .. }`: untyped members (result type Infer).
     let untyped = at_word(in l, 0, w_underscore());
     let repr = if untyped {
@@ -4010,7 +4022,78 @@ fn value_enum(inout l: L, name: u32) -> u32 {
         }
     }
     expect(inout l, k_r_brace());
+    if !untyped {
+        l.value_enums.push(name);
+        l.value_enums.push(repr);
+        l.value_enums.push(n32(enum_start));
+        l.value_enums.push(n32(l.last));
+        l.value_enums.push(
+            if l.decl_public {
+                VALUE_ENUM_PUBLIC_FLAG
+            } else {
+                0
+            }
+        );
+    }
     first
+}
+
+fn has_nominal_or_alias_decl(in ast: Ast, name: u32) -> bool {
+    for i in 0..ast.adts.len() {
+        if let Option::Some(adt) = ast.adts.at(i) {
+            if adt.name == name {
+                return true;
+            }
+        }
+    }
+    for i in 0..ast.type_aliases.len() {
+        if let Option::Some(alias) = ast.type_aliases.at(i) {
+            if alias.name == name {
+                return true;
+            }
+        }
+    }
+    for i in 0..ast.effect_decls.len() {
+        if let Option::Some(eff_decl) = ast.effect_decls.at(i) {
+            if eff_decl.name == name {
+                return true;
+            }
+        }
+    }
+    for i in 0..ast.traits.len() {
+        if let Option::Some(tr) = ast.traits.at(i) {
+            if tr.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn register_typed_value_enum_aliases(inout l: L) {
+    let total = l.value_enums.len() / VALUE_ENUM_WORDS;
+    for i in 0..total {
+        let base = i *% VALUE_ENUM_WORDS;
+        let name = u32_at(in l.value_enums, base +% VALUE_ENUM_NAME_WORD);
+        let repr = u32_at(in l.value_enums, base +% VALUE_ENUM_REPR_WORD);
+        let start = u32_at(in l.value_enums, base +% VALUE_ENUM_START_WORD);
+        let end = u32_at(in l.value_enums, base +% VALUE_ENUM_END_WORD);
+        let public = u32_at(in l.value_enums, base +% VALUE_ENUM_PUBLIC_WORD)
+            == VALUE_ENUM_PUBLIC_FLAG;
+        let mut count: u64 = 0;
+        for j in 0..total {
+            if u32_at(in l.value_enums, j *% VALUE_ENUM_WORDS +% VALUE_ENUM_NAME_WORD) == name {
+                count = count +% 1;
+            }
+        }
+        if count == 1 && !has_nominal_or_alias_decl(in l.ast, name) {
+            let _ = l.ast.type_aliases
+                .alloc(TypeAliasNode { name, params: 0, ty: repr, start, end });
+            if public {
+                l.ast.m_public.push(name);
+            }
+        }
+    }
 }
 
 // The written-pass encoding is biased, not a two-bit field.
@@ -6269,6 +6352,161 @@ fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u3
 
 // `region r { body }` / `region r(cap = capacity) { body }` as a handler of the
 // built-in `Region` effect.
+const SCOPED_EXACT_CALLEE: Str = "Region::scoped_exact";
+const MAX_REGION_CAPACITY: u64 = 1073741824;
+const CLOSURE_EXPR_KIND: u8 = 15;
+const DECIMAL_ZERO_BYTE: u8 = 48;
+const DECIMAL_NINE_BYTE: u8 = 57;
+const DECIMAL_RADIX: u64 = 10;
+
+fn parse_decimal_capacity(in text: Slice[u8]) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut acc: u64 = 0;
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b < DECIMAL_ZERO_BYTE || b > DECIMAL_NINE_BYTE {
+            return 0;
+        }
+        acc = acc *% DECIMAL_RADIX +% widen_u64(b -% DECIMAL_ZERO_BYTE);
+        if acc > MAX_REGION_CAPACITY {
+            return 0;
+        }
+    }
+    acc
+}
+
+fn type_arg_capacity(in l: L, ty_id: u32) -> u64 {
+    let node = type_at(in l.ast, ty_id);
+    if node.kind == TYPE_INT_LITERAL {
+        let v = lit_at(in l.ast, node.a);
+        if v.kind == LIT_INT && !v.neg && v.hi == 0 && v.bits > 0 && v.bits <= MAX_REGION_CAPACITY {
+            return v.bits;
+        }
+    }
+    if node.kind == TYPE_NAMED && list_len(in l.ast, node.b) == 0 {
+        let mut s = String::new();
+        let _ = l.ast.names.resolve_into(symbol_from_id(node.a), inout s);
+        let parsed = parse_decimal_capacity(in s.as_bytes());
+        if parsed > 0 {
+            return parsed;
+        }
+    }
+    if node.kind == TYPE_NAMED && list_len(in l.ast, node.b) == 1 {
+        let inner = type_at(in l.ast, list_at(in l.ast, node.b, 0));
+        if inner.kind == TYPE_PART_I_EXPR {
+            let e = ex(in l, inner.a);
+            if e.kind == EX_LITERAL {
+                let v = lit_at(in l.ast, e.a);
+                if v.kind == LIT_INT
+                    && !v.neg
+                    && v.hi == 0
+                    && v.bits > 0
+                    && v.bits <= MAX_REGION_CAPACITY
+                {
+                    return v.bits;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn expr_arg_capacity(in l: L, arg_id: u32) -> u64 {
+    if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
+        let e = ex(in l, arg.expr);
+        if e.kind == EX_LITERAL {
+            let v = lit_at(in l.ast, e.a);
+            if v.kind == LIT_INT
+                && !v.neg
+                && v.hi == 0
+                && v.bits > 0
+                && v.bits <= MAX_REGION_CAPACITY
+            {
+                return v.bits;
+            }
+        }
+    }
+    0
+}
+
+fn mk_call_or_scoped_region(
+    inout l: L,
+    start: u64,
+    end: u64,
+    callee: u32,
+    types: u32,
+    call_args: u32,
+) -> u32 {
+    let target = ex(in l, callee);
+    if target.kind == EX_NAME
+        && l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_EXACT_CALLEE)
+    {
+        let mut cap_bytes: u64 = 0;
+        let mut closure_arg = none();
+        if list_len(in l.ast, types) == 1 && list_len(in l.ast, call_args) == 1 {
+            cap_bytes = type_arg_capacity(in l, list_at(in l.ast, types, 0));
+            closure_arg = list_at(in l.ast, call_args, 0);
+        } else if list_len(in l.ast, types) == 0 && list_len(in l.ast, call_args) == 2 {
+            cap_bytes = expr_arg_capacity(in l, list_at(in l.ast, call_args, 0));
+            closure_arg = list_at(in l.ast, call_args, 1);
+        }
+        if cap_bytes > 0 && closure_arg != none() {
+            if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](closure_arg)) {
+                let mut clos = ex(in l, arg.expr);
+                if clos.kind == EX_BINARY
+                    && clos.a == l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id()
+                {
+                    clos = ex(in l, clos.b);
+                }
+                if clos.kind == CLOSURE_EXPR_KIND && list_len(in l.ast, clos.a) == 1 {
+                    if let Option::Some(param) = l.ast.params
+                        .get(idx_from_raw[ParamNode](list_at(in l.ast, clos.a, 0)))
+                    {
+                        let body_expr = ex(in l, clos.e);
+                        let body = if body_expr.kind == EX_BLOCK {
+                            clos.e
+                        } else {
+                            mk(
+                                inout l,
+                                EX_BLOCK,
+                                w(body_expr.start),
+                                w(body_expr.end),
+                                0,
+                                clos.e,
+                                none(),
+                            )
+                        };
+                        l.buf.clear();
+                        l.buf.push_str(in REGION_CAPACITY_PREFIX);
+                        push_decimal(inout l.buf, cap_bytes);
+                        let marker = intern_buf(inout l);
+                        let ret = identity_return(inout l, marker, body, false, l.s.ret);
+                        let cm = mark(in l);
+                        push(inout l, ret);
+                        let clauses = list_from(inout l, cm);
+                        let rg = l.s.region;
+                        let eff_node = effect_node(inout l, param.name, rg, 0);
+                        return mk5(
+                            inout l,
+                            HANDLER_EXPR_KIND,
+                            start,
+                            end,
+                            eff_node,
+                            none(),
+                            none(),
+                            body,
+                            clauses,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    mk(inout l, EX_CALL, start, end, callee, types, call_args)
+}
+
 fn region(inout l: L) -> u32 {
     let start = cur_start(in l);
     bump(inout l);
@@ -6289,7 +6527,7 @@ fn region(inout l: L) -> u32 {
         }
         expect(inout l, k_r_paren());
         l.buf.clear();
-        l.buf.push_str(in "$region:");
+        l.buf.push_str(in REGION_CAPACITY_PREFIX);
         push_decimal(inout l.buf, capacity);
         marker = intern_buf(inout l);
     }
@@ -6722,7 +6960,7 @@ fn postfix(inout l: L) -> u32 {
             let a = args(inout l);
             expect(inout l, k_r_paren());
             let end = l.last;
-            e = mk(inout l, 6, start, end, e, 0, a);
+            e = mk_call_or_scoped_region(inout l, start, end, e, 0, a);
         } else if k == k_l_bracket() {
             let base = ex(in l, e);
             let typed_member = base.kind == 2
@@ -6746,7 +6984,7 @@ fn postfix(inout l: L) -> u32 {
                 let a = args(inout l);
                 expect(inout l, k_r_paren());
                 let end = l.last;
-                e = mk(inout l, 6, start, end, callee, types, a);
+                e = mk_call_or_scoped_region(inout l, start, end, callee, types, a);
             } else if nth(in l, 1) == k_question() {
                 bump(inout l);
                 let marker = cur_start(in l);
@@ -6788,7 +7026,7 @@ fn postfix(inout l: L) -> u32 {
                 let a = args(inout l);
                 expect(inout l, k_r_paren());
                 let end = l.last;
-                e = mk(inout l, 6, start, end, e, types, a);
+                e = mk_call_or_scoped_region(inout l, start, end, e, types, a);
             }
         } else if k == k_dot() {
             bump(inout l);
@@ -7804,6 +8042,7 @@ fn lower_permanent(
         tests: false,
         span_base: raw.span_base,
         constant_lowering,
+        value_enums: ChunkSeq::new[u32](),
     };
     let ast_after = stage2_heap_mark();
     ast_perm = stage2_heap_swap(s_ast);
@@ -8266,6 +8505,7 @@ fn lower_core_bytes_limited(
         tests: include_tests,
         span_base,
         constant_lowering,
+        value_enums: ChunkSeq::new[u32](),
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -8386,6 +8626,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         tests: include_tests,
         span_base,
         constant_lowering: ConstantLowering::Standalone,
+        value_enums: ChunkSeq::new[u32](),
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -8530,6 +8771,11 @@ fn run(inout l: L) {
         }
     }
     if !l.p.surface {
+        // Package resolution binds a value enum's name itself (`bind_group`):
+        // an alias of that name would answer `E::Missing` as an unknown name.
+        if !l.value_enums.is_empty() && l.constant_lowering == ConstantLowering::Standalone {
+            register_typed_value_enum_aliases(inout l);
+        }
         if !l.ast.constants.is_empty() && l.constant_lowering != ConstantLowering::ExpandedPackage {
             fold_local_constants(inout l);
         }

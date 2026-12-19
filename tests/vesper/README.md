@@ -75,6 +75,6 @@ diagnostic's message) joins `primary` and `related`.
 (a missing conformance, a bad trait declaration, a type that may not appear in a field) cannot
 be a `test { }` case. Those programs live in `tests/reject/<family>/*.ves`. Each starts with
 comment lines, one of them `// expect: E0xxx`, and
-`crates/vesper-cli-tests/tests/reject_fixtures.rs` requires `vesper check --json` to fail with
-that code among its diagnostics. The test lists each family's fixture count, so a lost file
-fails CI.
+the replay `tests/cli/fixtures` requires `vesper check --json` to answer as recorded, with
+that code among its diagnostics. A fixture with no recorded row fails the replay, and a lost
+file makes its row differ.

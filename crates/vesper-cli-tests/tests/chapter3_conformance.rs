@@ -478,7 +478,6 @@ fn tier3_ghost_lean_witness_retention() {
 // ============================================================================
 
 #[test]
-#[ignore = "the Stage 2 checker rejects this valid program (#8421)"]
 fn tier4_combined_capsule_lifo_and_ghost_pipeline() {
     let source = r#"pinned + uncontended struct SlotArena {
     root: u64,
@@ -535,7 +534,6 @@ fn main() -> u64 {
 }
 
 #[test]
-#[ignore = "the Stage 2 checker rejects this valid program (#8421)"]
 fn tier4_enum_variant_modal_join_and_generic_crossing() {
     let rejected_source = r#"pinned struct LocalNode {
     id: u64,
@@ -660,7 +658,6 @@ fn main() -> u64 {
 }
 
 #[test]
-#[ignore = "the Stage 2 checker rejects this valid program (#8421)"]
 fn tier4_sealed_arena_handoff_through_generic_worker() {
     let source = r#"pinned + uncontended struct SlotArena {
     head: u64,

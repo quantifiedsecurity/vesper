@@ -94,6 +94,28 @@ const TRUE_TEXT: Str = "true";
 const FALSE_TEXT: Str = "false";
 // The words of a name or value range in the lists a variant's fields build.
 const RANGE_WORDS: u64 = 2;
+// The tagged forms of the host's value wire (`Value::to_wire`).
+const WIRE_UNIT: Str = "{\"t\":[]}";
+const WIRE_TUPLE_OPEN: Str = "{\"t\":[";
+const WIRE_TUPLE_CLOSE: Str = "]}";
+const WIRE_UINT_OPEN: Str = "{\"u\":[";
+const WIRE_CLOSE_PAIR: Str = "]}";
+const WIRE_INT_OPEN: Str = "{\"i\":";
+const WIRE_FLOAT_OPEN: Str = "{\"f\":";
+const WIRE_BOOL_OPEN: Str = "{\"b\":";
+const WIRE_STRING_OPEN: Str = "{\"str\":";
+const WIRE_CLOSE: Str = "}";
+const WIRE_DATA_OPEN: Str = "{\"d\":[";
+const WIRE_DATA_CLOSE: Str = "},false]}";
+const BITS_U8: u64 = 8;
+const BITS_U32: u64 = 32;
+const BITS_U64: u64 = 64;
+// IEEE 754 binary64: the sign bit and the hidden bit (the significand's
+// leading one, which is also the exponent field's unit).
+const FLOAT_SIGN: u64 = 9223372036854775808;
+const FLOAT_HIDDEN: u64 = 4503599627370496;
+// The exponent field of a significand that is the integer itself.
+const FLOAT_INTEGER_EXPONENT: u64 = 1075;
 const RANGE_FROM: u64 = 0;
 const RANGE_TO: u64 = 1;
 
@@ -143,7 +165,7 @@ fn is_name(in name: ChunkSeq[u8], in expected: Str) -> bool {
 }
 
 // Whether the range `a` of `pool` orders before the range `b`.
-fn range_before(in pool: Slice[u8], a_from: u64, a_to: u64, b_from: u64, b_to: u64) -> bool {
+pub fn range_before(in pool: Slice[u8], a_from: u64, a_to: u64, b_from: u64, b_to: u64) -> bool {
     let a_len = a_to -% a_from;
     let b_len = b_to -% b_from;
     let shared = if a_len < b_len { a_len } else { b_len };
@@ -157,6 +179,36 @@ fn range_before(in pool: Slice[u8], a_from: u64, a_to: u64, b_from: u64, b_to: u
     a_len < b_len
 }
 
+// The binary64 bit pattern of the integer `n` (at most 2^53, so exact), or
+// of its negation.
+pub fn float_bits(negative: bool, n: u64) -> u64 {
+    let sign = if negative { FLOAT_SIGN } else { 0 };
+    if n == 0 {
+        return sign;
+    }
+    let mut significand = n;
+    let mut exponent = FLOAT_INTEGER_EXPONENT;
+    while significand >= FLOAT_HIDDEN *% 2 {
+        significand = significand / 2;
+        exponent = exponent +% 1;
+    }
+    while significand < FLOAT_HIDDEN {
+        significand = significand *% 2;
+        exponent = exponent -% 1;
+    }
+    sign +% (exponent *% FLOAT_HIDDEN) +% (significand -% FLOAT_HIDDEN)
+}
+
+// `"name":value` appended to the wire fields, after a comma unless first.
+fn put_wire_field(inout fields: ChunkSeq[u8], index: u64, in name: Slice[u8], in value: Slice[u8]) {
+    if index > 0 {
+        fields.push(COMMA);
+    }
+    put_string(inout fields, in name);
+    fields.push(COLON);
+    fields.extend(in value);
+}
+
 // `decode` then `encode` of `s[node]` as a value of type `ty`: the canonical
 // JSON appended to `encoded`, or in `error` why not.
 pub fn decode(
@@ -168,6 +220,8 @@ pub fn decode(
     node: u64,
     depth: u64,
     print: bool,
+    wired: bool,
+    inout wire: ChunkSeq[u8],
     inout encoded: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
 ) -> u64 {
@@ -179,6 +233,7 @@ pub fn decode(
     if is_unit(in t, ty) {
         if k == NULL {
             put_text(inout encoded, in NULL_TEXT);
+            put_text(inout wire, in WIRE_UNIT);
             return DECODED;
         }
         return mismatch(inout error, in t, ty, in s, node);
@@ -188,9 +243,11 @@ pub fn decode(
             return mismatch(inout error, in t, ty, in s, node);
         }
         encoded.push(OPEN_BRACKET);
+        put_text(inout wire, in WIRE_TUPLE_OPEN);
         for i in 0..arity(in t, ty) {
             if i > 0 {
                 encoded.push(COMMA);
+                wire.push(COMMA);
             }
             let status = decode(
                 in f,
@@ -201,6 +258,8 @@ pub fn decode(
                 item(in s, node, i),
                 depth +% 1,
                 print,
+                wired,
+                inout wire,
                 inout encoded,
                 inout error,
             );
@@ -209,6 +268,7 @@ pub fn decode(
             }
         }
         encoded.push(CLOSE_BRACKET);
+        put_text(inout wire, in WIRE_TUPLE_CLOSE);
         return DECODED;
     }
     if !is_named(in t, ty) {
@@ -225,10 +285,13 @@ pub fn decode(
         match u64_value(in s, node) {
             Option::Some(n) => {
                 let mut limit: u64 = U64_MAX;
+                let mut bits: u64 = BITS_U64;
                 if is_name(in name, in TYPE_U8) {
                     limit = U8_MAX;
+                    bits = BITS_U8;
                 } else if is_name(in name, in TYPE_U32) {
                     limit = U32_MAX;
+                    bits = BITS_U32;
                 }
                 if n > limit {
                     put_u64(inout error, n);
@@ -237,6 +300,11 @@ pub fn decode(
                     return MISMATCH;
                 }
                 put_u64(inout encoded, n);
+                put_text(inout wire, in WIRE_UINT_OPEN);
+                put_u64(inout wire, n);
+                wire.push(COMMA);
+                put_u64(inout wire, bits);
+                put_text(inout wire, in WIRE_CLOSE_PAIR);
                 return DECODED;
             },
             Option::None => return mismatch(inout error, in t, ty, in s, node),
@@ -245,14 +313,19 @@ pub fn decode(
     if is_name(in name, in TYPE_I64) {
         match signed_value(in s, node) {
             Option::Some(n) => {
+                put_text(inout wire, in WIRE_INT_OPEN);
                 if n < 0 {
                     encoded.push(MINUS);
+                    wire.push(MINUS);
                 }
                 if n < 0 {
                     put_u64(inout encoded, 0 -% wrapping_u64(n));
+                    put_u64(inout wire, 0 -% wrapping_u64(n));
                 } else {
                     put_u64(inout encoded, wrapping_u64(n));
+                    put_u64(inout wire, wrapping_u64(n));
                 }
+                put_text(inout wire, in WIRE_CLOSE);
                 return DECODED;
             },
             Option::None => return mismatch(inout error, in t, ty, in s, node),
@@ -265,12 +338,15 @@ pub fn decode(
         // Any number is an `f64`; only writing one needs its shortest printing.
         match u64_value(in s, node) {
             Option::Some(n) => {
-                if print && n > FLOAT_EXACT {
+                if (print || wired) && n > FLOAT_EXACT {
                     return DECLINED;
                 }
                 put_u64(inout encoded, n);
                 encoded.push(DOT);
                 encoded.push(ZERO);
+                put_text(inout wire, in WIRE_FLOAT_OPEN);
+                put_u64(inout wire, float_bits(false, n));
+                put_text(inout wire, in WIRE_CLOSE);
                 return DECODED;
             },
             Option::None => {},
@@ -278,17 +354,20 @@ pub fn decode(
         match negative_value(in s, node) {
             Option::Some(n) => {
                 let magnitude = 0 -% wrapping_u64(n);
-                if print && magnitude > FLOAT_EXACT {
+                if (print || wired) && magnitude > FLOAT_EXACT {
                     return DECLINED;
                 }
                 encoded.push(MINUS);
                 put_u64(inout encoded, magnitude);
                 encoded.push(DOT);
                 encoded.push(ZERO);
+                put_text(inout wire, in WIRE_FLOAT_OPEN);
+                put_u64(inout wire, float_bits(true, magnitude));
+                put_text(inout wire, in WIRE_CLOSE);
                 return DECODED;
             },
             Option::None => {
-                if print {
+                if print || wired {
                     return DECLINED;
                 }
                 return DECODED;
@@ -299,11 +378,15 @@ pub fn decode(
         if k != BOOL {
             return mismatch(inout error, in t, ty, in s, node);
         }
+        put_text(inout wire, in WIRE_BOOL_OPEN);
         if is_true(in s, node) {
             put_text(inout encoded, in TRUE_TEXT);
+            put_text(inout wire, in TRUE_TEXT);
         } else {
             put_text(inout encoded, in FALSE_TEXT);
+            put_text(inout wire, in FALSE_TEXT);
         }
+        put_text(inout wire, in WIRE_CLOSE);
         return DECODED;
     }
     if is_name(in name, in TYPE_STRING) {
@@ -313,6 +396,9 @@ pub fn decode(
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_str_of(inout text, in s, node);
         put_string(inout encoded, in text.as_slice());
+        put_text(inout wire, in WIRE_STRING_OPEN);
+        put_string(inout wire, in text.as_slice());
+        put_text(inout wire, in WIRE_CLOSE);
         return DECODED;
     }
     if is_name(in name, in TYPE_NEVER) {
@@ -329,6 +415,8 @@ pub fn decode(
         node,
         depth,
         print,
+        wired,
+        inout wire,
         inout encoded,
         inout error,
     )
@@ -346,6 +434,8 @@ fn decode_adt(
     node: u64,
     depth: u64,
     print: bool,
+    wired: bool,
+    inout wire: ChunkSeq[u8],
     inout encoded: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
 ) -> u64 {
@@ -413,6 +503,9 @@ fn decode_adt(
     let named = is_true(in f, field(in f, variant, in MEMBER_NAMED));
     // The payload text, and whether there is one.
     let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // The fields as the wire form holds them: `"name":value` in declaration
+    // order.
+    let mut wire_fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_body = false;
     if payload == NONE {
         if count != 0 {
@@ -464,6 +557,7 @@ fn decode_adt(
             }
             let field_ty = import(inout t, in f, field(in f, declared, in MEMBER_TY), in vars);
             let from = values.len();
+            let mut fw: ChunkSeq[u8] = ChunkSeq::new[u8]();
             let status = decode(
                 in f,
                 adts,
@@ -473,12 +567,15 @@ fn decode_adt(
                 found,
                 depth +% 1,
                 print,
+                wired,
+                inout fw,
                 inout values,
                 inout error,
             );
             if status != DECODED {
                 return status;
             }
+            put_wire_field(inout wire_fields, i, in field_name.as_slice(), in fw.as_slice());
             name_ranges.push(names.len());
             names.extend(in field_name.as_slice());
             name_ranges.push(names.len());
@@ -536,6 +633,7 @@ fn decode_adt(
             field(in f, item(in f, fields, 0), in MEMBER_TY),
             in vars,
         );
+        let mut fw: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let status = decode(
             in f,
             adts,
@@ -545,12 +643,17 @@ fn decode_adt(
             payload,
             depth +% 1,
             print,
+            wired,
+            inout fw,
             inout body,
             inout error,
         );
         if status != DECODED {
             return status;
         }
+        let mut only: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout only, in f, field(in f, item(in f, fields, 0), in MEMBER_NAME));
+        put_wire_field(inout wire_fields, 0, in only.as_slice(), in fw.as_slice());
         has_body = true;
     } else {
         if kind(in s, payload) != ARRAY || items(in s, payload) != count {
@@ -567,6 +670,7 @@ fn decode_adt(
                 field(in f, item(in f, fields, i), in MEMBER_TY),
                 in vars,
             );
+            let mut fw: ChunkSeq[u8] = ChunkSeq::new[u8]();
             let status = decode(
                 in f,
                 adts,
@@ -576,16 +680,29 @@ fn decode_adt(
                 item(in s, payload, i),
                 depth +% 1,
                 print,
+                wired,
+                inout fw,
                 inout body,
                 inout error,
             );
             if status != DECODED {
                 return status;
             }
+            let mut positional: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_str_of(inout positional, in f, field(in f, item(in f, fields, i), in MEMBER_NAME));
+            put_wire_field(inout wire_fields, i, in positional.as_slice(), in fw.as_slice());
         }
         body.push(CLOSE_BRACKET);
         has_body = true;
     }
+    put_text(inout wire, in WIRE_DATA_OPEN);
+    put_string(inout wire, in name);
+    wire.push(COMMA);
+    put_string(inout wire, in tag.as_slice());
+    wire.push(COMMA);
+    wire.push(OPEN_BRACE);
+    wire.extend(in wire_fields.as_slice());
+    put_text(inout wire, in WIRE_DATA_CLOSE);
     if is_enum {
         if has_body {
             encoded.push(OPEN_BRACE);

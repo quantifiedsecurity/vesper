@@ -1,0 +1,976 @@
+// The recording and the report of `vesper-sim record` for a version 1
+// scenario: `ExecutionIdentity::compute` (crates/vesper-sim-session/src/
+// identity.rs), `Recording::to_json` (`serde_json::to_string_pretty`) and the
+// lines `bin/vesper-sim.rs` prints.
+//
+// The identity binds the executable to the recording. The executable is this
+// one (it hosts the evaluator itself), so its digest stands for both the
+// session adapter and the compiler; where the host has no path to its
+// executable (WASI), the file `VESPER_SIM_EXECUTABLE` names stands in for it.
+use self::decode::range_before;
+use @vesper-std/env::{current_exe_bytes, var_bytes};
+use @vesper-std/fs::IoError;
+use @vesper/check-pact::sha256::sha256_hex;
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    OBJECT,
+    STRING,
+    entry_key,
+    entry_value,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper/tool-kit::{push_decimal, read_limited, same};
+use self::jsonval::put_display;
+use self::session::{
+    Sess,
+    sess_has_output,
+    sess_journal,
+    sess_names,
+    sess_now,
+    sess_outputs,
+    sess_trace,
+};
+use self::validate::{
+    ACT_CANCEL_REQUESTED,
+    ACT_CLOCK,
+    ACT_EXTERNAL,
+    ACT_SCRIPT,
+    ACT_SLEEP,
+    ACT_YIELD,
+    BIND_ACTION,
+    BIND_EFFECT_FROM,
+    BIND_EFFECT_TO,
+    BIND_KIDS,
+    BIND_OPERATION_FROM,
+    BIND_OPERATION_TO,
+    BIND_PARAMS,
+    BIND_RESULT,
+    BIND_WORDS,
+    KID_PASS,
+    KID_TYPE,
+    KID_WORDS,
+    MEMBER_ACTION,
+    MEMBER_ARGUMENTS,
+    MEMBER_BINDINGS,
+    MEMBER_CANCEL,
+    MEMBER_ENTRY,
+    MEMBER_OPERATION,
+    MEMBER_PARAMS,
+    MEMBER_RESULT,
+    MEMBER_SCRIPT,
+    MEMBER_TASKS,
+    POS_BINDING_ACTION,
+    POS_BINDING_EFFECT,
+    POS_BINDING_OPERATION,
+    POS_CANCEL_AFTER,
+    POS_ENTRY_ARGUMENTS,
+    POS_ENTRY_EFFECT,
+    POS_ENTRY_OPERATION,
+    POS_ENTRY_RESPONSE,
+    POS_ENTRY_WRITES,
+    POS_SCENARIO_BINDINGS,
+    POS_SCENARIO_TASKS,
+    POS_TASK_ARGUMENTS,
+    POS_TASK_CANCEL,
+    POS_TASK_ENTRY,
+    POS_TASK_NAME,
+    POS_TASK_SCRIPT,
+    POS_WRITE_ARGUMENT,
+    POS_WRITE_VALUE,
+    col,
+    sfield,
+    text_of,
+};
+use self::world::{put_param_name, put_type_name, range_extend};
+
+pub const RECORDING_FORMAT: Str = "vesper-sim-recording";
+pub const RECORDING_VERSION: u64 = 2;
+// `SEMANTICS` and `MODEL_SEMANTICS` of the Rust session.
+const SEMANTICS: Str = "vesper-reference-cek+simpulse-journal-v1+sim-session-v2";
+const MODEL_SEMANTICS: Str = "vesper-sim-models-v1(process-epochs-v1,wal-frame-v1,net-v1)";
+// The journal's version (`JOURNAL_VERSION`).
+const JOURNAL_VERSION: u64 = 1;
+// The environment variable that names the executable where the host has none.
+const EXECUTABLE_ENV: Str = "VESPER_SIM_EXECUTABLE";
+// `DIGEST_CHUNK_BYTES`: the pieces a file is hashed in.
+const DIGEST_CHUNK_BYTES: u64 = 8388608;
+// The executables this reads, at most (a compiler is far smaller).
+const MAX_EXECUTABLE_BYTES: u64 = 4294967296;
+
+const MEMBER_FORMAT: Str = "format";
+const MEMBER_VERSION: Str = "version";
+const MEMBER_SEED: Str = "seed";
+const MEMBER_LIMITS: Str = "limits";
+const MEMBER_RUNTIME: Str = "runtime";
+const MEMBER_OUTCOME: Str = "outcome";
+const MEMBER_DELAY: Str = "delay_ns";
+const POS_SCENARIO_FORMAT: u64 = 0;
+const POS_SCENARIO_VERSION: u64 = 1;
+const POS_SCENARIO_SEED: u64 = 2;
+const POS_SCENARIO_LIMITS: u64 = 3;
+const POS_SCENARIO_RUNTIME: u64 = 4;
+const POS_ENTRY_DELAY: u64 = 3;
+const POS_ENTRY_OUTCOME: u64 = 4;
+const POS_BINDING_PARAMS_AT: u64 = 2;
+const POS_BINDING_RESULT_AT: u64 = 3;
+const POS_PAYLOAD: u64 = 0;
+const POS_LIMIT_OPERATIONS: u64 = 0;
+const POS_LIMIT_VIRTUAL: u64 = 1;
+const POS_LIMIT_DISPATCHES: u64 = 2;
+const POS_RUNTIME_FUEL: u64 = 0;
+const POS_RUNTIME_OPTIMIZE: u64 = 1;
+
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+// The indent of `to_string_pretty`.
+const INDENT_WIDTH: u64 = 2;
+
+fn put_text(inout text: ChunkSeq[u8], in words: Str) {
+    text.extend(in words.as_bytes());
+}
+
+fn put_member(inout text: ChunkSeq[u8], in name: Str) {
+    put_string(inout text, in name.as_bytes());
+    text.push(COLON);
+}
+
+// `serde_json::to_string_pretty` of the compact JSON `compact`: two spaces of
+// indent, `"key": value`, and `[]` and `{}` for the empty ones.
+pub fn pretty(in compact: Slice[u8], inout text: ChunkSeq[u8]) {
+    let mut depth: u64 = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let count = compact.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let b = compact.try_get(i).unwrap_or(0);
+        if in_string {
+            text.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == BACKSLASH {
+                escaped = true;
+            } else if b == QUOTE {
+                in_string = false;
+            }
+        } else if b == QUOTE {
+            in_string = true;
+            text.push(b);
+        } else if b == OPEN_BRACE || b == OPEN_BRACKET {
+            let after = compact.try_get(i +% 1).unwrap_or(0);
+            if after == CLOSE_BRACE || after == CLOSE_BRACKET {
+                text.push(b);
+                text.push(after);
+                i = i +% 1;
+            } else {
+                text.push(b);
+                depth = depth +% 1;
+                newline(inout text, depth);
+            }
+        } else if b == CLOSE_BRACE || b == CLOSE_BRACKET {
+            depth = depth -% 1;
+            newline(inout text, depth);
+            text.push(b);
+        } else if b == COMMA {
+            text.push(b);
+            newline(inout text, depth);
+        } else if b == COLON {
+            text.push(b);
+            text.push(SPACE);
+        } else {
+            text.push(b);
+        }
+        i = i +% 1;
+    }
+}
+
+fn newline(inout text: ChunkSeq[u8], depth: u64) {
+    text.push(LINE_FEED);
+    for _ in 0..(depth *% INDENT_WIDTH) {
+        text.push(SPACE);
+    }
+}
+
+// SHA-256 over the SHA-256 of each piece of `bytes`, in order
+// (`file_digest`), as hex.
+fn file_digest(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut joined: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut from: u64 = 0;
+    let mut first = true;
+    loop {
+        if from >= bytes.len() {
+            break;
+        }
+        let mut to = from +% DIGEST_CHUNK_BYTES;
+        if to > bytes.len() {
+            to = bytes.len();
+        }
+        let mut piece: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        range_extend(inout piece, in bytes, from, to);
+        if !first {
+            joined.push(COMMA);
+        }
+        first = false;
+        joined.extend(in sha256_hex(in piece.as_slice()).as_slice());
+        from = to;
+    }
+    let mut whole: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout whole, bytes.len());
+    whole.push(COLON);
+    whole.extend(in joined.as_slice());
+    whole.push(LINE_FEED);
+    sha256_hex(in whole.as_slice())
+}
+
+// The path of the executable: the running one, else the one the environment
+// names.
+fn executable_path(inout path: ChunkSeq[u8], inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdEnv]] {
+    let found = handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    match found {
+        Option::Some(bytes) => {
+            path.extend(in bytes.as_slice());
+            return true;
+        },
+        Option::None => {},
+    }
+    match var_bytes(in EXECUTABLE_ENV) {
+        Option::Some(bytes) => {
+            path.extend(in bytes.as_slice());
+            true
+        },
+        Option::None => {
+            put_text(
+                inout error,
+                in "cannot locate the embedding executable: this host has no path to it; set VESPER_SIM_EXECUTABLE",
+            );
+            false
+        },
+    }
+}
+
+// `executable_sha256`.
+fn executable_sha256(inout hex: ChunkSeq[u8], inout error: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !executable_path(inout path, inout error) {
+        return false;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match read_limited(in path.as_slice(), MAX_EXECUTABLE_BYTES, inout bytes) {
+        Option::Some(_) => {
+            put_text(inout error, in "cannot read ");
+            error.extend(in path.as_slice());
+            put_text(inout error, in " for its digest");
+            return false;
+        },
+        Option::None => {},
+    }
+    let digest = file_digest(in bytes);
+    let mut both: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    both.extend(in digest.as_slice());
+    both.push(LINE_FEED);
+    both.extend(in digest.as_slice());
+    both.push(LINE_FEED);
+    hex.extend(in sha256_hex(in both.as_slice()).as_slice());
+    true
+}
+
+// A raw JSON value of the scenario in the compact text serde writes it.
+fn put_raw(inout text: ChunkSeq[u8], in s: Doc, node: u64) -> bool {
+    put_display(inout text, in s, node)
+}
+
+// The text of the node as a JSON string.
+fn put_str(inout text: ChunkSeq[u8], in s: Doc, node: u64) {
+    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout raw, in s, node);
+    put_string(inout text, in raw.as_slice());
+}
+
+fn put_number_of(inout text: ChunkSeq[u8], in s: Doc, node: u64) {
+    put_u64(inout text, u64_value(in s, node).unwrap_or(0));
+}
+
+// The `Outcome` of a script entry as serde writes it: `"cancelled"`, or
+// `{"success":{"bytes":N}}` and `{"error":{"code":N}}`, the payload in either
+// form.
+fn put_outcome(inout text: ChunkSeq[u8], in s: Doc, node: u64) -> bool {
+    if kind(in s, node) == STRING {
+        return put_raw(inout text, in s, node);
+    }
+    let tag = entry_key(in s, node, 0);
+    if str_is(in s, tag, in OUTCOME_CANCELLED.as_bytes()) {
+        text.push(QUOTE);
+        put_text(inout text, in OUTCOME_CANCELLED);
+        text.push(QUOTE);
+        return true;
+    }
+    let payload = entry_value(in s, node, 0);
+    text.push(OPEN_BRACE);
+    put_str(inout text, in s, tag);
+    text.push(COLON);
+    text.push(OPEN_BRACE);
+    if str_is(in s, tag, in OUTCOME_SUCCESS.as_bytes()) {
+        put_member(inout text, in "bytes");
+    } else {
+        put_member(inout text, in "code");
+    }
+    let value = if kind(in s, payload) == ARRAY {
+        item(in s, payload, POS_PAYLOAD)
+    } else {
+        entry_value(in s, payload, 0)
+    };
+    let ok = put_raw(inout text, in s, value);
+    text.push(CLOSE_BRACE);
+    text.push(CLOSE_BRACE);
+    ok
+}
+
+// The `Json` list of the nodes `list`.
+fn put_raw_list(inout text: ChunkSeq[u8], in s: Doc, list: u64) -> bool {
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, list) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        if !put_raw(inout text, in s, item(in s, list, i)) {
+            return false;
+        }
+    }
+    text.push(CLOSE_BRACKET);
+    true
+}
+
+// `serde_json::to_value(scenario)` of the scenario `s` as compact text, every
+// object's members in key order: the canonical form (`canonical`), so the
+// digest of this text is the digest of the canonical one.
+fn scenario_json(in s: Doc, inout text: ChunkSeq[u8]) -> bool {
+    let top = root(in s);
+    text.push(OPEN_BRACE);
+    put_member(inout text, in "bindings");
+    let bindings = sfield(in s, top, in MEMBER_BINDINGS, POS_SCENARIO_BINDINGS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, bindings) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let node = item(in s, bindings, i);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "action");
+        put_action(inout text, in s, sfield(in s, node, in MEMBER_ACTION, POS_BINDING_ACTION));
+        text.push(COMMA);
+        put_member(inout text, in "effect");
+        put_str(inout text, in s, sfield(in s, node, in "effect", POS_BINDING_EFFECT));
+        text.push(COMMA);
+        put_member(inout text, in "operation");
+        put_str(inout text, in s, sfield(in s, node, in MEMBER_OPERATION, POS_BINDING_OPERATION));
+        text.push(COMMA);
+        put_member(inout text, in "params");
+        let params = sfield(in s, node, in MEMBER_PARAMS, POS_BINDING_PARAMS_AT);
+        text.push(OPEN_BRACKET);
+        for p in 0..items(in s, params) {
+            if p > 0 {
+                text.push(COMMA);
+            }
+            put_str(inout text, in s, item(in s, params, p));
+        }
+        text.push(CLOSE_BRACKET);
+        text.push(COMMA);
+        put_member(inout text, in "result");
+        put_str(inout text, in s, sfield(in s, node, in MEMBER_RESULT, POS_BINDING_RESULT_AT));
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "format");
+    put_str(inout text, in s, sfield(in s, top, in MEMBER_FORMAT, POS_SCENARIO_FORMAT));
+    text.push(COMMA);
+    put_member(inout text, in "limits");
+    put_limits(inout text, in s);
+    text.push(COMMA);
+    put_member(inout text, in "runtime");
+    put_runtime(inout text, in s);
+    text.push(COMMA);
+    put_member(inout text, in "seed");
+    put_number_of(inout text, in s, sfield(in s, top, in MEMBER_SEED, POS_SCENARIO_SEED));
+    text.push(COMMA);
+    put_member(inout text, in "tasks");
+    let tasks = sfield(in s, top, in MEMBER_TASKS, POS_SCENARIO_TASKS);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, tasks) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        if !put_task(inout text, in s, item(in s, tasks, i)) {
+            return false;
+        }
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(COMMA);
+    put_member(inout text, in "version");
+    put_number_of(inout text, in s, sfield(in s, top, in MEMBER_VERSION, POS_SCENARIO_VERSION));
+    text.push(CLOSE_BRACE);
+    true
+}
+
+// A binding's action as `Action` serializes: a unit variant is its name, the
+// sleep is `{"sleep":{"duration_argument":N}}`.
+fn put_action(inout text: ChunkSeq[u8], in s: Doc, node: u64) {
+    if kind(in s, node) == STRING {
+        put_str(inout text, in s, node);
+        return;
+    }
+    let value = entry_value(in s, node, 0);
+    if str_is(in s, entry_key(in s, node, 0), in SLEEP_NAME.as_bytes()) {
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "sleep");
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "duration_argument");
+        let at = if kind(in s, value) == ARRAY {
+            item(in s, value, POS_PAYLOAD)
+        } else {
+            field(in s, value, in "duration_argument")
+        };
+        put_number_of(inout text, in s, at);
+        text.push(CLOSE_BRACE);
+        text.push(CLOSE_BRACE);
+    } else {
+        put_str(inout text, in s, entry_key(in s, node, 0));
+    }
+}
+
+fn put_limits(inout text: ChunkSeq[u8], in s: Doc) {
+    let limits = sfield(in s, root(in s), in MEMBER_LIMITS, POS_SCENARIO_LIMITS);
+    text.push(OPEN_BRACE);
+    put_member(inout text, in "max_dispatches");
+    put_number_of(
+        inout text,
+        in s,
+        sfield(in s, limits, in "max_dispatches", POS_LIMIT_DISPATCHES),
+    );
+    text.push(COMMA);
+    put_member(inout text, in "max_operations_per_task");
+    put_number_of(
+        inout text,
+        in s,
+        sfield(in s, limits, in "max_operations_per_task", POS_LIMIT_OPERATIONS),
+    );
+    text.push(COMMA);
+    put_member(inout text, in "max_virtual_ns");
+    put_number_of(inout text, in s, sfield(in s, limits, in "max_virtual_ns", POS_LIMIT_VIRTUAL));
+    text.push(CLOSE_BRACE);
+}
+
+fn put_runtime(inout text: ChunkSeq[u8], in s: Doc) {
+    let runtime = sfield(in s, root(in s), in MEMBER_RUNTIME, POS_SCENARIO_RUNTIME);
+    text.push(OPEN_BRACE);
+    put_member(inout text, in "fuel");
+    put_number_of(inout text, in s, sfield(in s, runtime, in "fuel", POS_RUNTIME_FUEL));
+    text.push(COMMA);
+    put_member(inout text, in "optimize");
+    if is_true(in s, sfield(in s, runtime, in "optimize", POS_RUNTIME_OPTIMIZE)) {
+        put_text(inout text, in "true");
+    } else {
+        put_text(inout text, in "false");
+    }
+    text.push(CLOSE_BRACE);
+}
+
+// A task as `TaskSpec` serializes (a version 1 task has no process), its
+// members in key order.
+fn put_task(inout text: ChunkSeq[u8], in s: Doc, node: u64) -> bool {
+    text.push(OPEN_BRACE);
+    put_member(inout text, in "arguments");
+    if !put_raw_list(
+        inout text,
+        in s,
+        sfield(in s, node, in MEMBER_ARGUMENTS, POS_TASK_ARGUMENTS),
+    ) {
+        return false;
+    }
+    text.push(COMMA);
+    put_member(inout text, in "cancel");
+    let cancel = sfield(in s, node, in MEMBER_CANCEL, POS_TASK_CANCEL);
+    if kind(in s, cancel) == OBJECT || kind(in s, cancel) == ARRAY {
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "after_submissions");
+        put_number_of(
+            inout text,
+            in s,
+            sfield(in s, cancel, in "after_submissions", POS_CANCEL_AFTER),
+        );
+        text.push(CLOSE_BRACE);
+    } else {
+        put_text(inout text, in "null");
+    }
+    text.push(COMMA);
+    put_member(inout text, in "entry");
+    put_str(inout text, in s, sfield(in s, node, in MEMBER_ENTRY, POS_TASK_ENTRY));
+    text.push(COMMA);
+    put_member(inout text, in "name");
+    put_str(inout text, in s, sfield(in s, node, in "name", POS_TASK_NAME));
+    text.push(COMMA);
+    put_member(inout text, in "script");
+    let script = sfield(in s, node, in MEMBER_SCRIPT, POS_TASK_SCRIPT);
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in s, script) {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let entry = item(in s, script, i);
+        text.push(OPEN_BRACE);
+        put_member(inout text, in "arguments");
+        if !put_raw_list(
+            inout text,
+            in s,
+            sfield(in s, entry, in MEMBER_ARGUMENTS, POS_ENTRY_ARGUMENTS),
+        ) {
+            return false;
+        }
+        text.push(COMMA);
+        put_member(inout text, in "delay_ns");
+        put_number_of(inout text, in s, sfield(in s, entry, in MEMBER_DELAY, POS_ENTRY_DELAY));
+        text.push(COMMA);
+        put_member(inout text, in "effect");
+        put_str(inout text, in s, sfield(in s, entry, in "effect", POS_ENTRY_EFFECT));
+        text.push(COMMA);
+        put_member(inout text, in "operation");
+        put_str(inout text, in s, sfield(in s, entry, in MEMBER_OPERATION, POS_ENTRY_OPERATION));
+        text.push(COMMA);
+        put_member(inout text, in "outcome");
+        if !put_outcome(
+            inout text,
+            in s,
+            sfield(in s, entry, in MEMBER_OUTCOME, POS_ENTRY_OUTCOME),
+        ) {
+            return false;
+        }
+        text.push(COMMA);
+        put_member(inout text, in "response");
+        if !put_raw(inout text, in s, sfield(in s, entry, in "response", POS_ENTRY_RESPONSE)) {
+            return false;
+        }
+        text.push(COMMA);
+        put_member(inout text, in "writes");
+        let writes = sfield(in s, entry, in "writes", POS_ENTRY_WRITES);
+        text.push(OPEN_BRACKET);
+        for w in 0..items(in s, writes) {
+            if w > 0 {
+                text.push(COMMA);
+            }
+            let write = item(in s, writes, w);
+            text.push(OPEN_BRACE);
+            put_member(inout text, in "argument");
+            put_number_of(inout text, in s, sfield(in s, write, in "argument", POS_WRITE_ARGUMENT));
+            text.push(COMMA);
+            put_member(inout text, in "value");
+            if !put_raw(inout text, in s, sfield(in s, write, in "value", POS_WRITE_VALUE)) {
+                return false;
+            }
+            text.push(CLOSE_BRACE);
+        }
+        text.push(CLOSE_BRACKET);
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+    text.push(CLOSE_BRACE);
+    true
+}
+
+// The bindings as `ExecutionIdentity::compute` lists them: by effect and
+// operation, each with its checked parameters and result.
+fn bindings_json(in z: Sess, in s: Doc, inout text: ChunkSeq[u8]) {
+    let count = z.bound.cols.len() / BIND_WORDS;
+    let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for _ in 0..count {
+        done.push(false);
+    }
+    text.push(OPEN_BRACKET);
+    for emitted in 0..count {
+        let mut best = count;
+        for i in 0..count {
+            if !done.try_get(i).unwrap_or(true)
+                && (best == count || binding_before(in z, i, best))
+            {
+                best = i;
+            }
+        }
+        let _ = done.try_set(best, true);
+        if emitted > 0 {
+            text.push(COMMA);
+        }
+        let at = best *% BIND_WORDS;
+        text.push(OPEN_BRACE);
+        let mut effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        range_extend(
+            inout effect,
+            in z.bound.text,
+            col(in z.bound, at +% BIND_EFFECT_FROM),
+            col(in z.bound, at +% BIND_EFFECT_TO),
+        );
+        let mut operation: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        range_extend(
+            inout operation,
+            in z.bound.text,
+            col(in z.bound, at +% BIND_OPERATION_FROM),
+            col(in z.bound, at +% BIND_OPERATION_TO),
+        );
+        put_member(inout text, in "action");
+        put_bound_action(
+            inout text,
+            in z,
+            in s,
+            best,
+            in effect.as_slice(),
+            in operation.as_slice(),
+        );
+        text.push(COMMA);
+        put_member(inout text, in "effect");
+        put_string(inout text, in effect.as_slice());
+        text.push(COMMA);
+        put_member(inout text, in "operation");
+        put_string(inout text, in operation.as_slice());
+        text.push(COMMA);
+        put_member(inout text, in "params");
+        text.push(OPEN_BRACKET);
+        let first = col(in z.bound, at +% BIND_KIDS);
+        for p in 0..col(in z.bound, at +% BIND_PARAMS) {
+            if p > 0 {
+                text.push(COMMA);
+            }
+            let pass = z.bound.kids.try_get(((first +% p) *% KID_WORDS) +% KID_PASS).unwrap_or(0);
+            let ty = z.bound.kids.try_get(((first +% p) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_param_name(inout name, pass, in z.t, ty);
+            put_string(inout text, in name.as_slice());
+        }
+        text.push(CLOSE_BRACKET);
+        text.push(COMMA);
+        put_member(inout text, in "result");
+        let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_type_name(inout result, in z.t, col(in z.bound, at +% BIND_RESULT));
+        put_string(inout text, in result.as_slice());
+        text.push(CLOSE_BRACE);
+    }
+    text.push(CLOSE_BRACKET);
+}
+
+// Whether binding `a` orders before binding `b`.
+fn binding_before(in z: Sess, a: u64, b: u64) -> bool {
+    let ai = a *% BIND_WORDS;
+    let bi = b *% BIND_WORDS;
+    let pool = z.bound.text.as_slice();
+    let effect_a_from = col(in z.bound, ai +% BIND_EFFECT_FROM);
+    let effect_a_to = col(in z.bound, ai +% BIND_EFFECT_TO);
+    let effect_b_from = col(in z.bound, bi +% BIND_EFFECT_FROM);
+    let effect_b_to = col(in z.bound, bi +% BIND_EFFECT_TO);
+    if range_before(in pool, effect_a_from, effect_a_to, effect_b_from, effect_b_to) {
+        return true;
+    }
+    if range_before(in pool, effect_b_from, effect_b_to, effect_a_from, effect_a_to) {
+        return false;
+    }
+    range_before(
+        in pool,
+        col(in z.bound, ai +% BIND_OPERATION_FROM),
+        col(in z.bound, ai +% BIND_OPERATION_TO),
+        col(in z.bound, bi +% BIND_OPERATION_FROM),
+        col(in z.bound, bi +% BIND_OPERATION_TO),
+    )
+}
+
+const SLEEP_NAME: Str = "sleep";
+const OUTCOME_SUCCESS: Str = "success";
+const OUTCOME_CANCELLED: Str = "cancelled";
+const NAME_CLOCK: Str = "clock";
+const NAME_YIELD: Str = "yield";
+const NAME_CANCEL_REQUESTED: Str = "cancel_requested";
+const NAME_SCRIPT: Str = "script";
+const NAME_EXTERNAL: Str = "external";
+
+// The action of binding `index` as `Action` serializes.
+fn put_bound_action(
+    inout text: ChunkSeq[u8],
+    in z: Sess,
+    in s: Doc,
+    index: u64,
+    in effect: Slice[u8],
+    in operation: Slice[u8],
+) {
+    let action = col(in z.bound, (index *% BIND_WORDS) +% BIND_ACTION);
+    if action == ACT_CLOCK {
+        put_string(inout text, in NAME_CLOCK.as_bytes());
+    } else if action == ACT_YIELD {
+        put_string(inout text, in NAME_YIELD.as_bytes());
+    } else if action == ACT_CANCEL_REQUESTED {
+        put_string(inout text, in NAME_CANCEL_REQUESTED.as_bytes());
+    } else if action == ACT_SCRIPT {
+        put_string(inout text, in NAME_SCRIPT.as_bytes());
+    } else if action == ACT_EXTERNAL {
+        put_string(inout text, in NAME_EXTERNAL.as_bytes());
+    } else if action == ACT_SLEEP {
+        // The duration argument is in the scenario's own binding.
+        let bindings = sfield(in s, root(in s), in MEMBER_BINDINGS, POS_SCENARIO_BINDINGS);
+        for i in 0..items(in s, bindings) {
+            let node = item(in s, bindings, i);
+            let e = text_of(in s, sfield(in s, node, in "effect", POS_BINDING_EFFECT));
+            let o = text_of(in s, sfield(in s, node, in MEMBER_OPERATION, POS_BINDING_OPERATION));
+            if same(in e.as_slice(), in effect) && same(in o.as_slice(), in operation) {
+                put_action(
+                    inout text,
+                    in s,
+                    sfield(in s, node, in MEMBER_ACTION, POS_BINDING_ACTION),
+                );
+            }
+        }
+    }
+}
+
+// The identity of a recording as compact JSON, in `ExecutionIdentity`'s
+// order of members.
+pub fn identity_json(
+    in z: Sess,
+    in source: Slice[u8],
+    inout text: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut executable: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !executable_sha256(inout executable, inout error) {
+        return false;
+    }
+    let mut scenario: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !scenario_json(in z.s, inout scenario) {
+        return false;
+    }
+    let mut bindings: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bindings_json(in z, in z.s, inout bindings);
+    let mut options: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout options, in "{\"limits\":");
+    put_limits(inout options, in z.s);
+    put_text(inout options, in ",\"runtime\":");
+    put_runtime(inout options, in z.s);
+    options.push(CLOSE_BRACE);
+    text.push(OPEN_BRACE);
+    put_member(inout text, in "executable_sha256");
+    put_string(inout text, in executable.as_slice());
+    text.push(COMMA);
+    put_member(inout text, in "semantics");
+    put_string(inout text, in SEMANTICS.as_bytes());
+    text.push(COMMA);
+    put_member(inout text, in "model_semantics");
+    put_string(inout text, in MODEL_SEMANTICS.as_bytes());
+    text.push(COMMA);
+    put_member(inout text, in "source_sha256");
+    put_string(inout text, in sha256_hex(in source).as_slice());
+    text.push(COMMA);
+    put_member(inout text, in "scenario_sha256");
+    put_digest(inout text, in scenario.as_slice());
+    text.push(COMMA);
+    put_member(inout text, in "bindings_sha256");
+    put_digest(inout text, in bindings.as_slice());
+    text.push(COMMA);
+    put_member(inout text, in "options_sha256");
+    put_digest(inout text, in options.as_slice());
+    text.push(COMMA);
+    put_member(inout text, in "seed");
+    put_number_of(
+        inout text,
+        in z.s,
+        sfield(in z.s, root(in z.s), in MEMBER_SEED, POS_SCENARIO_SEED),
+    );
+    text.push(CLOSE_BRACE);
+    true
+}
+
+// The digest of the compact JSON `json`, whose members are in key order, as a
+// string.
+fn put_digest(inout text: ChunkSeq[u8], in json: Slice[u8]) {
+    put_string(inout text, in sha256_hex(in json).as_slice());
+}
+
+// A list of compact events as a JSON array.
+fn put_list(inout text: ChunkSeq[u8], in events: Slice[ChunkSeq[u8]]) {
+    text.push(OPEN_BRACKET);
+    for i in 0..events.len() {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        match events.try_get(i) {
+            Option::Some(event) => text.extend(in event.as_slice()),
+            Option::None => {},
+        }
+    }
+    text.push(CLOSE_BRACKET);
+}
+
+// `Recording::to_json`: the recording of a completed version 1 session.
+pub fn recording_text(in z: Sess, in identity: Slice[u8], inout text: ChunkSeq[u8]) {
+    let mut compact: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    compact.push(OPEN_BRACE);
+    put_member(inout compact, in "format");
+    put_string(inout compact, in RECORDING_FORMAT.as_bytes());
+    compact.push(COMMA);
+    put_member(inout compact, in "version");
+    put_u64(inout compact, RECORDING_VERSION);
+    compact.push(COMMA);
+    put_member(inout compact, in "identity");
+    compact.extend(in identity);
+    compact.push(COMMA);
+    put_member(inout compact, in "journal");
+    compact.push(OPEN_BRACE);
+    put_member(inout compact, in "version");
+    put_u64(inout compact, JOURNAL_VERSION);
+    compact.push(COMMA);
+    put_member(inout compact, in "seed");
+    put_number_of(
+        inout compact,
+        in z.s,
+        sfield(in z.s, root(in z.s), in MEMBER_SEED, POS_SCENARIO_SEED),
+    );
+    compact.push(COMMA);
+    put_member(inout compact, in "events");
+    let journal = sess_journal(in z);
+    put_list(inout compact, in journal.as_slice());
+    compact.push(CLOSE_BRACE);
+    compact.push(COMMA);
+    put_member(inout compact, in "trace");
+    let trace = sess_trace(in z);
+    put_list(inout compact, in trace.as_slice());
+    compact.push(COMMA);
+    put_member(inout compact, in "outputs");
+    put_outputs(inout compact, in z);
+    compact.push(COMMA);
+    put_member(inout compact, in "model_trace");
+    put_text(inout compact, in "[]");
+    compact.push(COMMA);
+    put_member(inout compact, in "durable");
+    put_text(inout compact, in "{}");
+    compact.push(COMMA);
+    put_member(inout compact, in "lost");
+    put_text(inout compact, in "[]");
+    compact.push(CLOSE_BRACE);
+    pretty(in compact.as_slice(), inout text);
+}
+
+// The outputs by task name (a `BTreeMap`).
+fn put_outputs(inout text: ChunkSeq[u8], in z: Sess) {
+    let names = sess_names(in z);
+    let outputs = sess_outputs(in z);
+    let count = names.len();
+    let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for i in 0..count {
+        done.push(!sess_has_output(in z, i));
+    }
+    text.push(OPEN_BRACE);
+    let mut emitted: u64 = 0;
+    loop {
+        let mut best = count;
+        for i in 0..count {
+            if !done.try_get(i).unwrap_or(true)
+                && (best == count || name_before(in names.as_slice(), i, best))
+            {
+                best = i;
+            }
+        }
+        if best == count {
+            break;
+        }
+        let _ = done.try_set(best, true);
+        if emitted > 0 {
+            text.push(COMMA);
+        }
+        emitted = emitted +% 1;
+        match names.try_get(best) {
+            Option::Some(name) => put_string(inout text, in name.as_slice()),
+            Option::None => {},
+        }
+        text.push(COLON);
+        match outputs.try_get(best) {
+            Option::Some(value) => text.extend(in value.as_slice()),
+            Option::None => {},
+        }
+    }
+    text.push(CLOSE_BRACE);
+}
+
+fn name_before(in names: Slice[ChunkSeq[u8]], a: u64, b: u64) -> bool {
+    match names.try_get(a) {
+        Option::Some(left) => match names.try_get(b) {
+            Option::Some(right) => order(in left.as_slice(), in right.as_slice()),
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+// Whether `left` orders before `right` as bytes.
+fn order(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    let shared = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    for i in 0..shared {
+        let x = left.try_get(i).unwrap_or(0);
+        let y = right.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    left.len() < right.len()
+}
+
+// The lines `bin/vesper-sim.rs` prints for a completed version 1 session.
+pub fn report_text(in z: Sess, inout text: ChunkSeq[u8]) {
+    let names = sess_names(in z);
+    let outputs = sess_outputs(in z);
+    let mut events: u64 = 0;
+    for i in 0..names.len() {
+        if sess_has_output(in z, i) {
+            match names.try_get(i) {
+                Option::Some(name) => text.extend(in name.as_slice()),
+                Option::None => {},
+            }
+            text.push(COLON);
+            text.push(SPACE);
+            match outputs.try_get(i) {
+                Option::Some(value) => text.extend(in value.as_slice()),
+                Option::None => {},
+            }
+            text.push(LINE_FEED);
+        }
+    }
+    put_text(inout text, in "virtual time: ");
+    put_u64(inout text, sess_now(in z));
+    put_text(inout text, in " ns\nsource events: ");
+    events = sess_trace(in z).len();
+    put_u64(inout text, events);
+    text.push(LINE_FEED);
+}

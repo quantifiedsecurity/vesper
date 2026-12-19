@@ -1,0 +1,93 @@
+// Chapter 6 §6.5 Pulse fission showcase: multi-grade reaper accounting
+// (IoReap, RdmaReap, and custom TimerReap), sub-word scalar parameters,
+// nested packet structs, and EscrowMem quarantine ceiling.
+effect Pulse {
+    fn suspend() -> u64;
+}
+
+struct Endpoint {
+    addr: u64,
+    port: u16,
+}
+
+struct IoBuf {
+    target: Endpoint,
+    bytes: u32,
+}
+
+linear struct IoTicket {
+    tag: u64,
+    reap(sink self, escrow buf: IoBuf) eff [IoReap @<= 1] {
+        let IoTicket { tag } = self;
+    }
+}
+
+linear struct RdmaTicket {
+    qp: u64,
+    reap(sink self, escrow slot: u64) eff [RdmaReap @<= 1] {
+        let RdmaTicket { qp } = self;
+    }
+}
+
+linear struct TimerTicket {
+    deadline_ns: u64,
+    reap(sink self, escrow arm: u64) eff [TimerReap @<= 1] {
+        let TimerTicket { deadline_ns } = self;
+    }
+}
+
+fn post_io(escrow buf: IoBuf) -> IoTicket {
+    IoTicket { tag: 10 }
+}
+
+fn claim_io(sink t: IoTicket, escrow buf: IoBuf) -> u64 {
+    let IoTicket { tag } = t;
+    tag
+}
+
+fn post_rdma(escrow slot: u64) -> RdmaTicket {
+    RdmaTicket { qp: 20 }
+}
+
+fn claim_rdma(sink t: RdmaTicket, escrow slot: u64) -> u64 {
+    let RdmaTicket { qp } = t;
+    qp
+}
+
+fn arm_timer(escrow arm: u64) -> TimerTicket {
+    TimerTicket { deadline_ns: 12 }
+}
+
+fn disarm_timer(sink t: TimerTicket, escrow arm: u64) -> u64 {
+    let TimerTicket { deadline_ns } = t;
+    deadline_ns
+}
+
+fn pulse_worker(port: u16, bytes: u32, timed_out: bool) -> u64
+    eff [IoReap @<= 1, RdmaReap @<= 1, TimerReap @<= 1, EscrowMem @<= 64] {
+    handle Pulse in {
+        let buf = IoBuf { target: Endpoint { addr: 1, port }, bytes };
+        let rdma_slot = 0u64;
+        let timer_slot = 0u64;
+        let io = post_io(escrow buf);
+        let rdma = post_rdma(escrow rdma_slot);
+        let timer = arm_timer(escrow timer_slot);
+        let bonus = Pulse::suspend();
+        claim_io(sink io, escrow buf)
+            +% claim_rdma(sink rdma, escrow rdma_slot)
+            +% disarm_timer(sink timer, escrow timer_slot)
+            +% bonus
+    } with {
+        return completed => completed,
+        suspend(k) => if timed_out {
+            k.reap();
+            0u64
+        } else {
+            k.resume(0u64)
+        },
+    }
+}
+
+fn main() -> u64 eff [IoReap @<= 1, RdmaReap @<= 1, TimerReap @<= 1, EscrowMem @<= 64] {
+    pulse_worker(443u16, 4096u32, true) +% pulse_worker(443u16, 4096u32, false)
+}

@@ -1,9 +1,9 @@
 diff --git a/crates/vesper-port-harness/src/bin/vesper-cli-record.rs b/crates/vesper-port-harness/src/bin/vesper-cli-record.rs
 new file mode 100644
-index 00000000..5df3ddf4
+index 00000000..9132c692
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-cli-record.rs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,194 @@
 +//! Records the cli tests (used only at the `rust-compiler-final` tag):
 +//!
 +//!   vesper-cli-record <shim> <real vesper> <repo> <out file> <test binary>...
@@ -24,22 +24,114 @@ index 00000000..5df3ddf4
 +
 +const TEST_SECONDS: u64 = 120;
 +const POLL_MILLIS: u64 = 50;
++// The system tools the shim stands in for beside the compiler.
++const WRAPPED_TOOLS: [&str; 2] = ["cc", "ar"];
++const WRAPPERS_VARIABLE: &str = "VESPER_CLI_WRAPPERS";
++const PATH_VARIABLE: &str = "PATH";
++const WRAPPERS_SUFFIX: &str = "bin";
++const CHAIN_MARK: &str = " c";
++const ARROW: &str = " -> ";
++const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
++const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
++
++fn fnv(bytes: &[u8]) -> u64 {
++    bytes.iter().fold(FNV_OFFSET, |h, b| {
++        (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME)
++    })
++}
++
++/// Turns the rows one test recorded into rows of the golden. The shim marks a
++/// row with the scratch directory and step it ran in (`c<directory>.<step>`
++/// before the arrow). A directory with one run is a plain row. A directory
++/// with several is a session: its rows keep their step and take the hash of
++/// the session's rows as its id (`c<id>.<step>`), so equal sessions of two
++/// tests are one.
++fn sessions(text: &str) -> String {
++    let mut by_directory: Vec<(String, Vec<&str>)> = Vec::new();
++    let mut alone = String::new();
++    for row in text.lines() {
++        let Some(arrow) = row.find(ARROW) else {
++            continue;
++        };
++        // A row outside any scratch directory has no session.
++        let Some(mark) = row[..arrow].rfind(CHAIN_MARK) else {
++            alone.push_str(row);
++            alone.push('\n');
++            continue;
++        };
++        let directory = row[mark + CHAIN_MARK.len()..arrow]
++            .rsplit_once('.')
++            .map_or("", |(d, _)| d)
++            .to_string();
++        match by_directory.iter_mut().find(|(d, _)| *d == directory) {
++            Some((_, rows)) => rows.push(row),
++            None => by_directory.push((directory, vec![row])),
++        }
++    }
++    let mut out = alone;
++    for (_, rows) in by_directory {
++        let bare: Vec<String> = rows
++            .iter()
++            .map(|row| {
++                let arrow = row.find(ARROW).unwrap();
++                let mark = row[..arrow].rfind(CHAIN_MARK).unwrap();
++                format!("{}{}", &row[..mark], &row[arrow..])
++            })
++            .collect();
++        if rows.len() == 1 {
++            out.push_str(&bare[0]);
++            out.push('\n');
++            continue;
++        }
++        let id = fnv(bare.join("\n").as_bytes());
++        for (row, plain) in rows.iter().zip(&bare) {
++            let arrow = row.find(ARROW).unwrap();
++            let mark = row[..arrow].rfind(CHAIN_MARK).unwrap();
++            let step = row[mark..arrow].rsplit_once('.').map_or("", |(_, s)| s);
++            let (head, tail) = plain.split_at(plain.find(ARROW).unwrap());
++            out.push_str(&format!("{head}{CHAIN_MARK}{id:016x}.{step}{tail}\n"));
++        }
++    }
++    out
++}
 +
 +fn main() {
 +    let args: Vec<String> = std::env::args().skip(1).collect();
 +    if args.len() < 5 {
-+        eprintln!("usage: vesper-cli-record <shim> <real vesper> <repo> <out file> <test binary>...");
++        eprintln!(
++            "usage: vesper-cli-record <shim> <real vesper> <repo> <out file> <test binary>..."
++        );
 +        std::process::exit(2);
 +    }
 +    let (shim, real, repo, out) = (&args[0], &args[1], &args[2], Path::new(&args[3]));
 +    let provenance = std::env::var("VESPER_RECORD_PROVENANCE").unwrap_or_default();
-+    fs::write(out, format!("#golden calls v1 cli\n#provenance {provenance}\n")).unwrap();
++    fs::write(
++        out,
++        format!("#golden calls v1 cli\n#provenance {provenance}\n"),
++    )
++    .unwrap();
++    let wrappers = out.with_extension(WRAPPERS_SUFFIX);
++    let _ = fs::remove_dir_all(&wrappers);
++    fs::create_dir_all(&wrappers).unwrap();
++    for tool in WRAPPED_TOOLS {
++        fs::copy(shim, wrappers.join(tool)).unwrap();
++    }
++    let path = std::env::var_os(PATH_VARIABLE).unwrap_or_default();
++    let mut dirs = vec![fs::canonicalize(&wrappers).unwrap()];
++    dirs.extend(std::env::split_paths(&path));
++    let test_path = std::env::join_paths(dirs).unwrap();
 +    let crate_dir = PathBuf::from(repo).join("crates/vesper-cli-tests");
 +    let (mut kept, mut dropped, mut rows, mut test_number) = (0usize, 0usize, 0usize, 0usize);
 +    for binary in &args[4..] {
-+        let listed = Command::new(binary).args(["--list", "--format", "terse"]).current_dir(&crate_dir).output().unwrap();
++        let listed = Command::new(binary)
++            .args(["--list", "--format", "terse"])
++            .current_dir(&crate_dir)
++            .output()
++            .unwrap();
 +        for line in String::from_utf8_lossy(&listed.stdout).lines() {
-+            let Some(name) = line.strip_suffix(": test") else { continue };
++            let Some(name) = line.strip_suffix(": test") else {
++                continue;
++            };
 +            // One recording file per test, so a descendant that outlives a timed-out
 +            // test can only write to a file nobody reads.
 +            test_number += 1;
@@ -52,6 +144,8 @@ index 00000000..5df3ddf4
 +                .env("VESPER_CLI_REAL", real)
 +                .env("VESPER_CLI_REPO", repo)
 +                .env("VESPER_CLI_RECORD_OUT", &scratch)
++                .env(WRAPPERS_VARIABLE, fs::canonicalize(&wrappers).unwrap())
++                .env(PATH_VARIABLE, &test_path)
 +                // Its own process group, so a timeout reaches the shim and the compiler too.
 +                .process_group(0)
 +                .stdout(Stdio::null())
@@ -64,7 +158,9 @@ index 00000000..5df3ddf4
 +                    break status.success();
 +                }
 +                if start.elapsed() > Duration::from_secs(TEST_SECONDS) {
-+                    let _ = Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
++                    let _ = Command::new("kill")
++                        .args(["-KILL", &format!("-{}", child.id())])
++                        .status();
 +                    let _ = child.kill();
 +                    let _ = child.wait();
 +                    break false;
@@ -73,6 +169,7 @@ index 00000000..5df3ddf4
 +            };
 +            if passed {
 +                if let Ok(text) = fs::read_to_string(&scratch) {
++                    let text = sessions(&text);
 +                    rows += text.lines().count();
 +                    kept += 1;
 +                    let mut f = OpenOptions::new().append(true).open(out).unwrap();
@@ -82,55 +179,133 @@ index 00000000..5df3ddf4
 +                dropped += 1;
 +            }
 +            let _ = fs::remove_file(&scratch);
++            let mut state = scratch.as_os_str().to_os_string();
++            state.push(".state");
++            let _ = fs::remove_dir_all(state);
 +            let skipped = format!("{}.skipped", scratch.display());
 +            if let Ok(note) = fs::read(&skipped) {
-+                let mut f = OpenOptions::new().create(true).append(true).open(format!("{}.skipped", out.display())).unwrap();
++                let mut f = OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(format!("{}.skipped", out.display()))
++                    .unwrap();
 +                f.write_all(&note).unwrap();
 +            }
 +            let _ = fs::remove_file(&skipped);
 +        }
 +    }
-+    eprintln!("vesper-cli-record: {kept} passing tests recorded {rows} rows, {dropped} tests failed or timed out");
++    eprintln!(
++        "vesper-cli-record: {kept} passing tests recorded {rows} rows, {dropped} tests failed or timed out"
++    );
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
 new file mode 100644
-index 00000000..38f343cc
+index 00000000..4811e978
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
-@@ -0,0 +1,211 @@
-+//! Command-line recorder (used only at the `rust-compiler-final` tag): a
-+//! stand-in for the `vesper` the cli tests run. It runs the real compiler
-+//! with the same arguments, working directory, stdin and environment, passes
-+//! its output and status through, and appends one "calls v1" row per run:
+@@ -0,0 +1,745 @@
++//! Command-line recorder (used only at the `rust-compiler-final` tag or a
++//! checkout of main): a stand-in for the programs a cli test runs. One binary
++//! plays three parts, chosen by its own file name:
 +//!
-+//!   vesper <argv> <files> <stdin> <cwd> -> ok n<exit> s<stdout> s<stderr>
++//! - `vesper-cli-shim`, the compiler: `VESPER=<this binary>`. It runs the real
++//!   compiler (`VESPER_CLI_REAL`) with the same arguments, working directory,
++//!   stdin and environment, passes its output and status through, and appends
++//!   one "calls v1" row per run:
 +//!
-+//! where `cwd` is `$R` when the run started in the repository root and `$S`
-+//! when it started in the scratch directory.
++//!   `vesper <argv> <files> <stdin> <cwd> c<chain> -> ok n<exit> s<stdout> s<stderr> o<outputs>`
++//!
++//! - `cc` or `ar`, copied into the directory `VESPER_CLI_WRAPPERS` that heads
++//!   the test's `PATH`: the same for the system tool, as an `exec` row.
++//! - any other name: a stub that replaces an executable the compiler built.
++//!   The built program moves to `<name>.vesper-real`, and a test that runs it
++//!   runs the stub, which records an `exec` row for the program.
++//!
++//! An `exec` row's argv starts with the `NAME=value` variables the test set for
++//! the program (names beginning `VESPER_`), then the program.
++//!
++//! `cwd` is `$R` when the run started in the repository root, `$S/<dir>` in a directory below the scratch root, and `$S` when it
++//! started in the scratch directory. The test's scratch directory is the first
++//! directory under the temp directory that an argument, the program's own path
++//! or the working directory names. The path is written `$S` and the repository
++//! `$R`. The `files` of the first run in a scratch directory are all its files
++//! (each up to `MAX_FILE`, all up to `MAX_TOTAL`); a later run records only the
++//! files that changed since the previous run ended, which are the ones the test
++//! wrote in between. `chain` numbers the runs of one scratch directory; the
++//! record driver turns a directory with several runs into a session.
++//! `outputs` holds the files the run created or changed: a text file's content,
++//! or for a binary file its first four bytes and the symbol-like strings in it.
++//! A run that does not fit is not recorded and is noted in `<file>.skipped`.
 +//!
 +//! Set `VESPER=<this binary>`, `VESPER_CLI_REAL=<the real compiler>`,
 +//! `VESPER_CLI_REPO=<the repository root>` and `VESPER_CLI_RECORD_OUT=<file>`
-+//! (which must already hold the header). The working directory is recorded as
-+//! `$R` (the repository) or `$S`, so relative arguments stay as they are. The test's scratch directory is the
-+//! first directory under the temp directory that an argument or the working
-+//! directory names: its files (each up to `MAX_FILE`, all up to `MAX_TOTAL`)
-+//! are snapshotted before the run, and its path is written as `$S`; the
-+//! repository path is written as `$R`. A run that does not fit is not recorded and is noted in
-+//! `<file>.skipped`.
++//! (which must already hold the header).
 +
++use std::collections::BTreeSet;
 +use std::fmt::Write as _;
 +use std::fs::{self, OpenOptions};
 +use std::io::{Read, Write};
 +use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::PermissionsExt;
 +use std::os::unix::process::ExitStatusExt;
 +use std::path::{Path, PathBuf};
 +use std::process::{Command, Stdio};
 +
 +const MAX_FILE: u64 = 256 * 1024;
++const MAX_READ: u64 = 1024 * 1024;
 +const MAX_TOTAL: usize = 1024 * 1024;
++const TEXT_OUTPUT_LIMIT: usize = 64 * 1024;
 +const SIGNAL_BASE: i32 = 128;
++/// The prefix of the environment variables a test sets for a program it runs.
++const TEST_VARIABLE_PREFIX: &str = "VESPER_";
++/// Prefixes of the variables the recorder itself sets or reads.
++const HARNESS_PREFIXES: [&str; 3] = ["VESPER_CLI_", "VESPER_RECORD_", "VESPER_PORT_"];
 +const SCRATCH_MARK: &[u8] = b"$S";
 +const REPO_MARK: &[u8] = b"$R";
++const SHIM_NAME: &str = "vesper-cli-shim";
++const REAL_SUFFIX: &str = ".vesper-real";
++const WRAPPERS_VARIABLE: &str = "VESPER_CLI_WRAPPERS";
++const PATH_VARIABLE: &str = "PATH";
++const STATE_SUFFIX: &str = ".state";
++const STEP_WIDTH: usize = 6;
++const EXEC_BITS: u32 = 0o111;
++const KIND_TEXT: u8 = b't';
++const KIND_BINARY: u8 = b'b';
++const KIND_ANY: u8 = b'x';
++const HEAD_BYTES: usize = 4;
++/// An ELF header up to and including `e_machine`, and a Mach-O header up to its CPU type.
++const ELF_HEAD_BYTES: usize = 20;
++const MACHO_HEAD_BYTES: usize = 8;
++/// The archive index: a big-endian symbol count, then that many offsets, then the names.
++const ARCHIVE_COUNT_WIDTH: usize = 4;
++/// The widths of the integer fields of an ELF header and section header.
++const ELF_HALF: usize = 2;
++const ELF_WORD: usize = 4;
++const ELF_XWORD: usize = 8;
++const ARCHIVE_OFFSET_WIDTH: usize = 4;
++const NEEDLE_MIN: usize = 5;
++const NEEDLE_MAX: usize = 48;
++const NEEDLE_COUNT: usize = 96;
++const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
++const ELF_CLASS_OFFSET: usize = 4;
++const ELF_CLASS_64: u8 = 2;
++const ELF_SECTION_TABLE_OFFSET: usize = 0x28;
++const ELF_SECTION_SIZE_OFFSET: usize = 0x3a;
++const ELF_SECTION_COUNT_OFFSET: usize = 0x3c;
++const ELF_SECTION_NAMES_OFFSET: usize = 0x3e;
++const SECTION_OFFSET: usize = 0x18;
++const SECTION_LENGTH: usize = 0x20;
++/// The sections whose strings are the program's own names.
++const NAME_SECTIONS: [&str; 4] = [".strtab", ".dynstr", ".rodata", ".rodata.str1.1"];
++const ARCHIVE_MAGIC: &[u8] = b"!<arch>\n";
++const ARCHIVE_HEADER: usize = 60;
++const ARCHIVE_SIZE_AT: usize = 48;
++const ARCHIVE_SIZE_LEN: usize = 10;
++const MACHO_MAGIC: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
++const SIGNAL_ABORT: i32 = 6;
++const SHARED_LIBRARY_SUFFIXES: [&str; 2] = [".so", ".dylib"];
++const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
++const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 +
 +fn hex(bytes: &[u8]) -> String {
 +    let mut out = String::with_capacity(bytes.len() * 2 + 1);
@@ -139,6 +314,12 @@ index 00000000..38f343cc
 +        let _ = write!(out, "{b:02x}");
 +    }
 +    out
++}
++
++fn fnv(bytes: &[u8]) -> u64 {
++    bytes.iter().fold(FNV_OFFSET, |h, b| {
++        (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME)
++    })
 +}
 +
 +fn replace(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -179,87 +360,405 @@ index 00000000..38f343cc
 +    fn text(self) -> &'static str {
 +        match self {
 +            Unsupported::TooLarge => "scratch directory too large",
-+            Unsupported::FilesystemSemantics => "scratch directory holds a symlink or a read-only file",
++            Unsupported::FilesystemSemantics => {
++                "scratch directory holds a symlink or a read-only file"
++            }
 +        }
 +    }
 +}
 +
-+fn snapshot(root: &Path) -> Result<Vec<(String, Vec<u8>)>, Unsupported> {
-+    fn walk(dir: &Path, root: &Path, total: &mut usize, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), Unsupported> {
-+        let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
++/// One file of a scratch directory.
++struct Entry {
++    rel: String,
++    len: u64,
++    hash: u64,
++    /// The content, when the file is at most `MAX_READ` bytes.
++    data: Option<Vec<u8>>,
++    executable: bool,
++    /// A symlink or a read-only file.
++    awkward: bool,
++}
++
++fn scan(root: &Path) -> Vec<Entry> {
++    fn walk(dir: &Path, root: &Path, out: &mut Vec<Entry>) {
++        let Ok(entries) = fs::read_dir(dir) else {
++            return;
++        };
 +        let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
 +        entries.sort_by_key(|e| e.file_name());
 +        for e in entries {
 +            let path = e.path();
-+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
++            let Ok(meta) = fs::symlink_metadata(&path) else {
++                continue;
++            };
++            let rel = path
++                .strip_prefix(root)
++                .unwrap()
++                .to_string_lossy()
++                .to_string();
 +            if meta.file_type().is_symlink() {
-+                return Err(Unsupported::FilesystemSemantics);
-+            }
-+            if meta.is_dir() {
-+                walk(&path, root, total, out)?;
++                out.push(Entry {
++                    rel,
++                    len: 0,
++                    hash: 0,
++                    data: None,
++                    executable: false,
++                    awkward: true,
++                });
++            } else if meta.is_dir() {
++                walk(&path, root, out);
 +            } else if meta.is_file() {
-+                if meta.permissions().readonly() {
-+                    return Err(Unsupported::FilesystemSemantics);
-+                }
-+                if meta.len() > MAX_FILE {
-+                    return Err(Unsupported::TooLarge);
-+                }
-+                let Ok(data) = fs::read(&path) else { continue };
-+                *total += data.len();
-+                if *total > MAX_TOTAL {
-+                    return Err(Unsupported::TooLarge);
-+                }
-+                let rel = path.strip_prefix(root).unwrap().to_string_lossy().to_string();
-+                out.push((rel, data));
++                let Ok(content) = fs::read(&path) else {
++                    continue;
++                };
++                let mode = meta.permissions().mode();
++                out.push(Entry {
++                    rel,
++                    len: meta.len(),
++                    hash: fnv(&content),
++                    data: if meta.len() <= MAX_READ {
++                        Some(content)
++                    } else {
++                        None
++                    },
++                    executable: mode & EXEC_BITS != 0,
++                    awkward: meta.permissions().readonly(),
++                });
 +            }
 +        }
-+        Ok(())
 +    }
 +    let mut out = Vec::new();
-+    let mut total = 0;
-+    walk(root, root, &mut total, &mut out).map(|()| out)
++    walk(root, root, &mut out);
++    out
++}
++
++/// The state a scratch directory was left in by the previous run: step number
++/// and the (length, hash) of each file.
++struct State {
++    step: usize,
++    files: Vec<(String, u64, u64)>,
++}
++
++fn state_path(out_path: &Path, root: &Path) -> PathBuf {
++    let mut name = out_path.as_os_str().to_os_string();
++    name.push(STATE_SUFFIX);
++    PathBuf::from(name).join(format!("{:016x}", fnv(root.as_os_str().as_bytes())))
++}
++
++fn load_state(path: &Path) -> Option<State> {
++    let text = fs::read_to_string(path).ok()?;
++    let mut lines = text.lines();
++    let step = lines.next()?.parse().ok()?;
++    let mut files = Vec::new();
++    for line in lines {
++        let mut parts = line.rsplitn(3, '\t');
++        let hash = parts.next()?.parse().ok()?;
++        let len = parts.next()?.parse().ok()?;
++        files.push((parts.next()?.to_string(), len, hash));
++    }
++    Some(State { step, files })
++}
++
++fn save_state(path: &Path, step: usize, entries: &[Entry]) {
++    let mut text = format!("{step}\n");
++    for e in entries.iter().filter(|e| !e.awkward || e.data.is_some()) {
++        let _ = writeln!(text, "{}\t{}\t{}", e.rel, e.len, e.hash);
++    }
++    if let Some(parent) = path.parent() {
++        let _ = fs::create_dir_all(parent);
++    }
++    let _ = fs::write(path, text);
++}
++
++fn changed(e: &Entry, before: &[(String, u64, u64)]) -> bool {
++    !before
++        .iter()
++        .any(|(rel, len, hash)| *rel == e.rel && *len == e.len && *hash == e.hash)
++}
++
++fn is_program(path: &Path, e: &Entry) -> bool {
++    if !e.executable || SHARED_LIBRARY_SUFFIXES.iter().any(|s| e.rel.ends_with(s)) {
++        return false;
++    }
++    let mut head = [0u8; HEAD_BYTES];
++    let Ok(mut file) = fs::File::open(path.join(&e.rel)) else {
++        return false;
++    };
++    file.read_exact(&mut head).is_ok() && (head == ELF_MAGIC || head == MACHO_MAGIC)
++}
++
++fn is_symbol_byte(b: u8) -> bool {
++    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'@')
++}
++
++/// The identifier-like names in `data` (a symbol table or a string table).
++fn names_in(data: &[u8], found: &mut BTreeSet<Vec<u8>>) {
++    let mut at = 0;
++    while at < data.len() {
++        if is_symbol_byte(data[at]) {
++            let end = data[at..]
++                .iter()
++                .position(|b| !is_symbol_byte(*b))
++                .map_or(data.len(), |n| at + n);
++            let name = &data[at..end];
++            if (NEEDLE_MIN..=NEEDLE_MAX).contains(&name.len())
++                && (name[0].is_ascii_alphabetic() || name[0] == b'_')
++            {
++                found.insert(name.to_vec());
++            }
++            at = end;
++        } else {
++            at += 1;
++        }
++    }
++}
++
++fn le_u16(data: &[u8], at: usize) -> Option<usize> {
++    Some(u16::from_le_bytes(data.get(at..at + ELF_HALF)?.try_into().ok()?) as usize)
++}
++
++fn le_u32(data: &[u8], at: usize) -> Option<usize> {
++    Some(u32::from_le_bytes(data.get(at..at + ELF_WORD)?.try_into().ok()?) as usize)
++}
++
++fn le_u64(data: &[u8], at: usize) -> Option<usize> {
++    Some(u64::from_le_bytes(data.get(at..at + ELF_XWORD)?.try_into().ok()?) as usize)
++}
++
++/// The bytes of the sections of a 64-bit little-endian ELF file that hold the
++/// program's own names and strings; the compiler's version note, the debug
++/// sections and the code are left out.
++fn elf_name_sections(data: &[u8]) -> Option<Vec<&[u8]>> {
++    if data.get(..ELF_MAGIC.len())? != ELF_MAGIC || *data.get(ELF_CLASS_OFFSET)? != ELF_CLASS_64 {
++        return None;
++    }
++    let table = le_u64(data, ELF_SECTION_TABLE_OFFSET)?;
++    let size = le_u16(data, ELF_SECTION_SIZE_OFFSET)?;
++    let count = le_u16(data, ELF_SECTION_COUNT_OFFSET)?;
++    let names = le_u16(data, ELF_SECTION_NAMES_OFFSET)?;
++    let header = |i: usize| -> Option<(usize, usize, usize)> {
++        let at = table + i * size;
++        Some((
++            le_u32(data, at)?,
++            le_u64(data, at + SECTION_OFFSET)?,
++            le_u64(data, at + SECTION_LENGTH)?,
++        ))
++    };
++    let (_, names_at, names_len) = header(names)?;
++    let name_table = data.get(names_at..names_at.checked_add(names_len)?)?;
++    let mut parts = Vec::new();
++    for i in 0..count {
++        let (name, at, len) = header(i)?;
++        let label = name_table.get(name..)?;
++        let label = &label[..label.iter().position(|b| *b == 0)?];
++        if NAME_SECTIONS.iter().any(|s| s.as_bytes() == label) {
++            parts.push(data.get(at..at.checked_add(len)?)?);
++        }
++    }
++    Some(parts)
++}
++
++/// The symbol names of an archive's index (the first member, `/`).
++fn archive_names(data: &[u8], found: &mut BTreeSet<Vec<u8>>) -> bool {
++    if !data.starts_with(ARCHIVE_MAGIC) {
++        return false;
++    }
++    let member = ARCHIVE_MAGIC.len();
++    let Some(size) = data
++        .get(member + ARCHIVE_SIZE_AT..member + ARCHIVE_SIZE_AT + ARCHIVE_SIZE_LEN)
++        .and_then(|d| std::str::from_utf8(d).ok())
++        .and_then(|d| d.trim().parse::<usize>().ok())
++    else {
++        return true;
++    };
++    let body = member + ARCHIVE_HEADER;
++    let Some(index) = data.get(body..body + size) else {
++        return true;
++    };
++    if let Some(count) = index
++        .get(..ARCHIVE_COUNT_WIDTH)
++        .map(|d| u32::from_be_bytes(d.try_into().unwrap()) as usize)
++        && let Some(names) = index.get(ARCHIVE_COUNT_WIDTH + count * ARCHIVE_OFFSET_WIDTH..)
++    {
++        names_in(names, found);
++    }
++    true
++}
++
++/// The first bytes of a binary file, then the names the program defines or
++/// uses (sorted, no more than `NEEDLE_COUNT`, spread over the whole set). The
++/// compiler's version strings are not among them.
++fn fingerprint(data: &[u8]) -> Vec<u8> {
++    let mut found = BTreeSet::new();
++    if !archive_names(data, &mut found) {
++        match elf_name_sections(data) {
++            Some(parts) => parts.iter().for_each(|p| names_in(p, &mut found)),
++            None => names_in(data, &mut found),
++        }
++    }
++    let all: Vec<_> = found.into_iter().collect();
++    let step = all.len().div_ceil(NEEDLE_COUNT).max(1);
++    let head = if data.starts_with(&ELF_MAGIC) {
++        ELF_HEAD_BYTES
++    } else if data.starts_with(&MACHO_MAGIC) {
++        MACHO_HEAD_BYTES
++    } else {
++        HEAD_BYTES
++    };
++    let mut out = data[..head.min(data.len())].to_vec();
++    for needle in all.iter().step_by(step) {
++        out.push(0);
++        out.extend_from_slice(needle);
++    }
++    out
++}
++
++fn path_without_wrappers() -> Option<std::ffi::OsString> {
++    let wrappers = PathBuf::from(std::env::var_os(WRAPPERS_VARIABLE)?);
++    let path = std::env::var_os(PATH_VARIABLE)?;
++    let kept: Vec<PathBuf> = std::env::split_paths(&path)
++        .filter(|p| *p != wrappers)
++        .collect();
++    std::env::join_paths(kept).ok()
++}
++
++fn find_tool(name: &str, own_dir: &Path) -> Option<PathBuf> {
++    let path = std::env::var_os(PATH_VARIABLE)?;
++    std::env::split_paths(&path)
++        .filter(|dir| dir != own_dir)
++        .map(|dir| dir.join(name))
++        .find(|p| p.is_file())
++}
++
++/// The part this binary plays.
++enum Role {
++    Compiler,
++    Tool,
++    Stub,
++}
++
++fn make_stub(program: &Path, shim: &Path) {
++    let mut moved = program.as_os_str().to_os_string();
++    moved.push(REAL_SUFFIX);
++    if fs::rename(program, &moved).is_ok() {
++        let _ = fs::copy(shim, program);
++    }
 +}
 +
 +fn main() {
-+    let real = std::env::var_os("VESPER_CLI_REAL").expect("VESPER_CLI_REAL");
++    let exe = std::env::current_exe().unwrap();
++    let name = exe.file_name().unwrap().to_string_lossy().to_string();
++    let role = if name == SHIM_NAME {
++        Role::Compiler
++    } else if exe
++        .parent()
++        .is_some_and(|d| std::env::var_os(WRAPPERS_VARIABLE).is_some_and(|w| Path::new(&w) == d))
++    {
++        Role::Tool
++    } else {
++        Role::Stub
++    };
++    let real: PathBuf = match role {
++        Role::Compiler => {
++            PathBuf::from(std::env::var_os("VESPER_CLI_REAL").expect("VESPER_CLI_REAL"))
++        }
++        Role::Tool => find_tool(&name, exe.parent().unwrap()).expect("the real tool on PATH"),
++        Role::Stub => {
++            let mut moved = exe.as_os_str().to_os_string();
++            moved.push(REAL_SUFFIX);
++            PathBuf::from(moved)
++        }
++    };
 +    let record = std::env::var_os("VESPER_CLI_RECORD_OUT");
-+    let repo = fs::canonicalize(std::env::var_os("VESPER_CLI_REPO").expect("VESPER_CLI_REPO")).unwrap();
++    let repo =
++        fs::canonicalize(std::env::var_os("VESPER_CLI_REPO").expect("VESPER_CLI_REPO")).unwrap();
 +    let tmp = fs::canonicalize(std::env::temp_dir()).unwrap();
 +    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 +    let cwd = std::env::current_dir().unwrap();
 +
 +    // The scratch directory.
 +    let mut roots: Vec<PathBuf> = Vec::new();
-+    for candidate in args.iter().map(|a| PathBuf::from(a)).chain(std::iter::once(cwd.clone())) {
++    // Only a built program's own path names its scratch directory: a tool is installed elsewhere.
++    let own = matches!(role, Role::Stub).then(|| exe.clone());
++    for candidate in args
++        .iter()
++        .map(PathBuf::from)
++        .chain(own)
++        .chain(std::iter::once(cwd.clone()))
++    {
 +        // The repository is not a scratch directory, even when it sits under the temp directory.
 +        if candidate.starts_with(&repo) {
 +            continue;
 +        }
-+        if let Some(root) = scratch_of(&candidate, &tmp) {
-+            if !roots.contains(&root) {
-+                roots.push(root);
-+            }
++        if let Some(root) = scratch_of(&candidate, &tmp)
++            && !roots.contains(&root)
++        {
++            roots.push(root);
 +        }
 +    }
 +    let mut stdin = Vec::new();
 +    let _ = std::io::stdin().read_to_end(&mut stdin);
 +    let usable = roots.len() <= 1;
-+    let files = roots.first().map(|r| snapshot(r));
++    let root = roots.first().cloned();
++    let before = root.as_ref().map(|r| scan(r));
++    let state_file = record
++        .as_ref()
++        .zip(root.as_ref())
++        .map(|(out, r)| state_path(Path::new(out), r));
++    let previous = state_file.as_ref().and_then(|p| load_state(p));
 +
-+    let mut child = Command::new(&real)
++    let mut command = Command::new(&real);
++    command
 +        .args(&args)
 +        .current_dir(&cwd)
 +        .stdin(Stdio::piped())
 +        .stdout(Stdio::piped())
-+        .stderr(Stdio::piped())
-+        .spawn()
-+        .expect("spawn the real compiler");
++        .stderr(Stdio::piped());
++    if let Some(path) = path_without_wrappers() {
++        command.env(PATH_VARIABLE, path);
++    }
++    let mut child = command.spawn().expect("spawn the real program");
 +    {
 +        let mut input = child.stdin.take().unwrap();
 +        let _ = input.write_all(&stdin);
 +    }
 +    let output = child.wait_with_output().expect("wait");
-+    let exit = output.status.code().unwrap_or_else(|| SIGNAL_BASE + output.status.signal().unwrap_or(0));
++    let signal = output.status.signal();
++    let exit = output
++        .status
++        .code()
++        .unwrap_or_else(|| SIGNAL_BASE + signal.unwrap_or(0));
++
++    // A program the compiler or the C compiler built is replaced by a stub, so that the test's
++    // run of it is recorded too.
++    let mut after = root.as_ref().map(|r| scan(r));
++    if let (Role::Compiler | Role::Tool, Some(root), Some(entries), Some(prior)) =
++        (&role, &root, &after, &before)
++    {
++        let prior_state: Vec<_> = prior
++            .iter()
++            .map(|e| (e.rel.clone(), e.len, e.hash))
++            .collect();
++        let mut stubbed = false;
++        for e in entries
++            .iter()
++            .filter(|e| changed(e, &prior_state) && is_program(root, e))
++        {
++            make_stub(&root.join(&e.rel), &exe);
++            stubbed = true;
++        }
++        if stubbed {
++            after = Some(scan(root));
++        }
++    }
++
++    if let (Some(state_file), Some(entries)) = (&state_file, &after) {
++        save_state(
++            state_file,
++            previous.as_ref().map_or(0, |s| s.step) + 1,
++            entries,
++        );
++    }
 +    std::io::stdout().write_all(&output.stdout).unwrap();
 +    std::io::stderr().write_all(&output.stderr).unwrap();
 +
@@ -272,40 +771,181 @@ index 00000000..38f343cc
 +                .open(format!("{}.skipped", Path::new(&out_path).display()))
 +                .and_then(|mut f| f.write_all(note.as_bytes()));
 +        };
-+        if !usable {
++        // A system tool or a built program outside any scratch directory (a version probe) is not a row.
++        let probe = !matches!(role, Role::Compiler) && root.is_none();
++        let root_bytes: Vec<u8> = root
++            .as_ref()
++            .map(|r| r.as_os_str().as_bytes().to_vec())
++            .unwrap_or_default();
++        let repo_bytes = repo.as_os_str().as_bytes().to_vec();
++        let norm = |data: &[u8]| {
++            replace(
++                &replace(data, &root_bytes, SCRATCH_MARK),
++                &repo_bytes,
++                REPO_MARK,
++            )
++        };
++        let prior_state: Vec<(String, u64, u64)> = previous
++            .as_ref()
++            .map(|s| s.files.clone())
++            .unwrap_or_default();
++        let delta: Vec<&Entry> = before
++            .iter()
++            .flatten()
++            .filter(|e| previous.is_none() || changed(e, &prior_state))
++            .filter(|e| !e.rel.ends_with(REAL_SUFFIX) && !(e.executable && e.data.is_none()))
++            .collect();
++        let mut total = 0usize;
++        let mut problem = None;
++        for e in &delta {
++            total += e.len as usize;
++            if e.awkward {
++                problem = Some(Unsupported::FilesystemSemantics);
++            } else if e.len > MAX_FILE || total > MAX_TOTAL {
++                problem = Some(Unsupported::TooLarge);
++            }
++        }
++        if probe {
++        } else if !usable {
 +            skipped("several scratch directories");
-+        } else if let Some(Err(why)) = &files {
++        } else if let Some(why) = problem {
 +            skipped(why.text());
 +        } else {
-+            let root_bytes: Vec<u8> = roots.first().map(|r| r.as_os_str().as_bytes().to_vec()).unwrap_or_default();
-+            let repo_bytes = repo.as_os_str().as_bytes().to_vec();
-+            let norm = |data: &[u8]| replace(&replace(data, &root_bytes, SCRATCH_MARK), &repo_bytes, REPO_MARK);
 +            let mut argv = Vec::new();
++            if !matches!(role, Role::Compiler) {
++                // The variables a test set for the program come first, as `NAME=value`.
++                let mut set: Vec<(String, String)> = std::env::vars()
++                    .filter(|(k, _)| {
++                        k.starts_with(TEST_VARIABLE_PREFIX)
++                            && !HARNESS_PREFIXES.iter().any(|p| k.starts_with(p))
++                            && k != "VESPER"
++                    })
++                    .collect();
++                set.sort();
++                for (k, v) in set {
++                    argv.extend_from_slice(format!("{k}={v}").as_bytes());
++                    argv.push(0);
++                }
++                let program = if matches!(role, Role::Tool) {
++                    name.clone().into_bytes()
++                } else {
++                    norm(exe.as_os_str().as_bytes())
++                };
++                argv.extend_from_slice(&program);
++                argv.push(0);
++            }
 +            for a in &args {
-+                let bytes = a.as_bytes();
-+                argv.extend_from_slice(&norm(bytes));
++                argv.extend_from_slice(&norm(a.as_bytes()));
 +                argv.push(0);
 +            }
 +            let mut packed = Vec::new();
-+            for (rel, data) in files.and_then(|f| f.ok()).unwrap_or_default() {
-+                packed.extend_from_slice(rel.as_bytes());
++            for e in &delta {
++                packed.extend_from_slice(e.rel.as_bytes());
 +                packed.push(0);
-+                packed.extend_from_slice(data.len().to_string().as_bytes());
++                packed.extend_from_slice(e.len.to_string().as_bytes());
 +                packed.push(0);
-+                packed.extend_from_slice(&data);
++                packed.extend_from_slice(e.data.as_deref().unwrap_or_default());
 +            }
-+            let row = format!(
-+                "vesper {} {} {} {} -> ok n{:x} {} {}\n",
++            let mut outputs = Vec::new();
++            for e in after.iter().flatten().filter(|e| {
++                changed(
++                    e,
++                    &before
++                        .iter()
++                        .flatten()
++                        .map(|b| (b.rel.clone(), b.len, b.hash))
++                        .collect::<Vec<_>>(),
++                )
++            }) {
++                // The real program behind a stub is the recorder's own file.
++                if e.rel.ends_with(REAL_SUFFIX) {
++                    continue;
++                }
++                let skipped = e.awkward || (e.executable && is_program(root.as_ref().unwrap(), e));
++                let data = match &e.data {
++                    Some(data) if !skipped => data,
++                    _ => {
++                        // The file changed, and its content is not kept.
++                        outputs.extend_from_slice(e.rel.as_bytes());
++                        outputs.extend_from_slice(&[0, KIND_ANY, 0]);
++                        outputs.extend_from_slice(b"0");
++                        outputs.push(0);
++                        continue;
++                    }
++                };
++                let text = std::str::from_utf8(data).is_ok() && !data.contains(&0);
++                let (kind, content) = if text {
++                    if data.len() > TEXT_OUTPUT_LIMIT {
++                        (KIND_ANY, Vec::new())
++                    } else {
++                        (KIND_TEXT, norm(data))
++                    }
++                } else {
++                    (KIND_BINARY, fingerprint(data))
++                };
++                outputs.extend_from_slice(e.rel.as_bytes());
++                outputs.push(0);
++                outputs.push(kind);
++                outputs.push(0);
++                outputs.extend_from_slice(content.len().to_string().as_bytes());
++                outputs.push(0);
++                outputs.extend_from_slice(&content);
++            }
++            let step = previous.as_ref().map_or(0, |s| s.step) + 1;
++            // A run outside any scratch directory has no session to belong to.
++            let chain = if root.is_some() {
++                format!(
++                    " c{}.{step:0STEP_WIDTH$}",
++                    hex(&root_bytes).trim_start_matches('s')
++                )
++            } else {
++                String::new()
++            };
++            let start_mark: Vec<u8> = if cwd == repo {
++                REPO_MARK.to_vec()
++            } else if root.as_ref().is_some_and(|r| cwd.starts_with(r)) {
++                norm(cwd.as_os_str().as_bytes())
++            } else {
++                SCRATCH_MARK.to_vec()
++            };
++            let function = if matches!(role, Role::Compiler) {
++                "vesper"
++            } else {
++                "exec"
++            };
++            let mut row = format!(
++                "{function} {} {} {} {}{chain} -> ok n{:x} {} {}",
 +                hex(&argv),
 +                hex(&packed),
 +                hex(&stdin),
-+                hex(if cwd == repo { REPO_MARK } else { SCRATCH_MARK }),
++                hex(&start_mark),
 +                exit,
 +                hex(&norm(&output.stdout)),
 +                hex(&norm(&output.stderr))
 +            );
-+            let _ = OpenOptions::new().create(true).append(true).open(&out_path).and_then(|mut f| f.write_all(row.as_bytes()));
++            // A run in a scratch directory always says which files it wrote, none included.
++            if root.is_some() {
++                let _ = write!(row, " o{}", hex(&outputs).trim_start_matches('s'));
++            }
++            row.push('\n');
++            let _ = OpenOptions::new()
++                .create(true)
++                .append(true)
++                .open(&out_path)
++                .and_then(|mut f| f.write_all(row.as_bytes()));
 +        }
++    }
++    // A program that ended by a signal ends the stub the same way.
++    if matches!(role, Role::Stub)
++        && let Some(sig) = signal
++    {
++        if sig == SIGNAL_ABORT {
++            std::process::abort();
++        }
++        let _ = Command::new("kill")
++            .arg(format!("-{sig}"))
++            .arg(std::process::id().to_string())
++            .status();
 +    }
 +    std::process::exit(exit);
 +}

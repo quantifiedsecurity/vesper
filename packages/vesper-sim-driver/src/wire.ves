@@ -1,0 +1,553 @@
+// `value::encode` of crates/vesper-sim-session/src/value.rs over the host's
+// wire form (`Value::to_wire` of machine.rs): a value the evaluator reports,
+// checked against its type and written in the canonical form `decode` reads
+// (an object's members in key order, an enum as its name or `{name: payload}`).
+//
+// A value whose answer needs more than this document model has is declined:
+// a float that is not an integer below 2^53 (it needs its shortest printing),
+// and a value that does not conform to its type (its text is the evaluator's
+// `Display`).
+use self::decode::{DECLINED, DECODED, MISMATCH};
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    NUMBER,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    put_str_of,
+    put_string,
+    put_u64,
+    str_is,
+    u64_value,
+};
+use @vesper/tool-kit::same;
+use self::jsonval::negative_value;
+use self::world::{
+    Types,
+    add_name,
+    arg,
+    arity,
+    import,
+    is_named,
+    is_tuple,
+    is_unit,
+    member,
+    name_range,
+    range_extend,
+    vars_new,
+    vars_push,
+};
+
+// The tags of the host's wire form.
+const TAG_INT: Str = "i";
+const TAG_UINT: Str = "u";
+const TAG_FLOAT: Str = "f";
+const TAG_BOOL: Str = "b";
+const TAG_STRING: Str = "str";
+const TAG_TUPLE: Str = "t";
+const TAG_DATA: Str = "d";
+
+// `sim_valid_value_depth`: the deepest value nesting a scenario may have.
+const MAX_DEPTH: u64 = 64;
+
+const TYPE_U8: Str = "u8";
+const TYPE_U32: Str = "u32";
+const TYPE_U64: Str = "u64";
+const TYPE_I64: Str = "i64";
+const TYPE_F64: Str = "f64";
+const TYPE_BOOL: Str = "bool";
+const TYPE_STRING: Str = "String";
+
+const BITS_U8: u64 = 8;
+const BITS_U32: u64 = 32;
+const BITS_U64: u64 = 64;
+
+const MEMBER_VARIANTS: Str = "variants";
+const MEMBER_FIELDS: Str = "fields";
+const MEMBER_GENERICS: Str = "generics";
+const MEMBER_IS_ENUM: Str = "is_enum";
+const MEMBER_NAMED: Str = "named";
+const MEMBER_NAME: Str = "name";
+const MEMBER_TY: Str = "ty";
+
+// The members of a `d` body: the type, the constructor, the fields and the
+// resource-identity flag.
+const DATA_WORDS: u64 = 4;
+const DATA_TYPE: u64 = 0;
+const DATA_CONSTRUCTOR: u64 = 1;
+const DATA_FIELDS: u64 = 2;
+const DATA_TRACKED: u64 = 3;
+// The members of a `u` body: the number and its width.
+const UINT_WORDS: u64 = 2;
+const UINT_VALUE: u64 = 0;
+const UINT_BITS: u64 = 1;
+
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const MINUS: u8 = 45;
+const DOT: u8 = 46;
+const ZERO: u8 = 48;
+const NULL_TEXT: Str = "null";
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+// The words of a name or value range in the lists a variant's fields build.
+const RANGE_WORDS: u64 = 2;
+const RANGE_FROM: u64 = 0;
+const RANGE_TO: u64 = 1;
+
+// binary64: the sign bit, the hidden bit (the significand's leading one, which
+// is also the exponent field's unit), the exponent field's width and the
+// exponent of a significand that is the integer itself.
+const FLOAT_SIGN: u64 = 9223372036854775808;
+const FLOAT_HIDDEN: u64 = 4503599627370496;
+const FLOAT_EXPONENTS: u64 = 2048;
+const FLOAT_INTEGER_EXPONENT: u64 = 1075;
+const FLOAT_NON_FINITE: u64 = 2047;
+const FLOAT_ZERO_TEXT: Str = "0.0";
+const FLOAT_NEGATIVE_ZERO_TEXT: Str = "-0.0";
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+fn is_name(in name: ChunkSeq[u8], in expected: Str) -> bool {
+    same(in name.as_slice(), in expected.as_bytes())
+}
+
+// The name of the named type `ty`, as bytes.
+fn type_name_of(in t: Types, ty: u64) -> ChunkSeq[u8] {
+    let mut to: u64 = 0;
+    let from = name_range(in t, ty, inout to);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    range_extend(inout name, in t.text, from, to);
+    name
+}
+
+// Whether the range `a` of `pool` orders before the range `b`.
+fn range_before(in pool: Slice[u8], a_from: u64, a_to: u64, b_from: u64, b_to: u64) -> bool {
+    let a_len = a_to -% a_from;
+    let b_len = b_to -% b_from;
+    let shared = if a_len < b_len { a_len } else { b_len };
+    for i in 0..shared {
+        let x = pool.try_get(a_from +% i).unwrap_or(0);
+        let y = pool.try_get(b_from +% i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a_len < b_len
+}
+
+// The text of the `f64` whose bit pattern is `bits`, when it is an integer
+// below 2^53 (`N.0`): false for any other.
+fn put_float(inout encoded: ChunkSeq[u8], bits: u64) -> bool {
+    let negative = bits >= FLOAT_SIGN;
+    let exponent = (bits / FLOAT_HIDDEN) % FLOAT_EXPONENTS;
+    let fraction = bits % FLOAT_HIDDEN;
+    if exponent == 0 && fraction == 0 {
+        if negative {
+            put_text(inout encoded, in FLOAT_NEGATIVE_ZERO_TEXT);
+        } else {
+            put_text(inout encoded, in FLOAT_ZERO_TEXT);
+        }
+        return true;
+    }
+    if exponent == 0 || exponent == FLOAT_NON_FINITE || exponent > FLOAT_INTEGER_EXPONENT {
+        return false;
+    }
+    let mut significand = FLOAT_HIDDEN +% fraction;
+    let mut shift = FLOAT_INTEGER_EXPONENT -% exponent;
+    while shift > 0 {
+        if significand % 2 != 0 {
+            return false;
+        }
+        significand = significand / 2;
+        shift = shift -% 1;
+    }
+    if negative {
+        encoded.push(MINUS);
+    }
+    put_u64(inout encoded, significand);
+    encoded.push(DOT);
+    encoded.push(ZERO);
+    true
+}
+
+// The one member of the wire object `node`: its tag and its body.
+fn tagged(in w: Doc, node: u64, inout body: u64) -> ChunkSeq[u8] {
+    let mut tag: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if kind(in w, node) != OBJECT || entries(in w, node) != 1 {
+        body = NONE;
+        return tag;
+    }
+    put_str_of(inout tag, in w, entry_key(in w, node, 0));
+    body = entry_value(in w, node, 0);
+    tag
+}
+
+fn has_tag(in tag: ChunkSeq[u8], in expected: Str) -> bool {
+    same(in tag.as_slice(), in expected.as_bytes())
+}
+
+// The wire value `w[node]` as a value of type `ty`, in canonical form
+// appended to `encoded`.
+pub fn from_wire(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    in w: Doc,
+    node: u64,
+    depth: u64,
+    inout encoded: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> u64 {
+    if depth > MAX_DEPTH {
+        put_text(inout error, in "value nesting exceeds the scenario limit");
+        return MISMATCH;
+    }
+    let mut body: u64 = NONE;
+    let tag = tagged(in w, node, inout body);
+    if body == NONE {
+        return DECLINED;
+    }
+    if is_unit(in t, ty) {
+        if has_tag(in tag, in TAG_TUPLE) && kind(in w, body) == ARRAY && items(in w, body) == 0 {
+            put_text(inout encoded, in NULL_TEXT);
+            return DECODED;
+        }
+        return DECLINED;
+    }
+    if is_tuple(in t, ty) {
+        if !has_tag(in tag, in TAG_TUPLE)
+            || kind(in w, body) != ARRAY
+            || items(in w, body) != arity(in t, ty)
+        {
+            return DECLINED;
+        }
+        encoded.push(OPEN_BRACKET);
+        for i in 0..arity(in t, ty) {
+            if i > 0 {
+                encoded.push(COMMA);
+            }
+            let status = from_wire(
+                in f,
+                adts,
+                inout t,
+                arg(in t, ty, i),
+                in w,
+                item(in w, body, i),
+                depth +% 1,
+                inout encoded,
+                inout error,
+            );
+            if status != DECODED {
+                return status;
+            }
+        }
+        encoded.push(CLOSE_BRACKET);
+        return DECODED;
+    }
+    if !is_named(in t, ty) {
+        return DECLINED;
+    }
+    let name = type_name_of(in t, ty);
+    let is_u8 = is_name(in name, in TYPE_U8);
+    let is_u32 = is_name(in name, in TYPE_U32);
+    let is_u64 = is_name(in name, in TYPE_U64);
+    if is_u8 || is_u32 || is_u64 {
+        if !has_tag(in tag, in TAG_UINT)
+            || kind(in w, body) != ARRAY
+            || items(in w, body) != UINT_WORDS
+        {
+            return DECLINED;
+        }
+        let mut bits = BITS_U64;
+        if is_u8 {
+            bits = BITS_U8;
+        } else if is_u32 {
+            bits = BITS_U32;
+        }
+        let given = u64_value(in w, item(in w, body, UINT_BITS)).unwrap_or(0);
+        match u64_value(in w, item(in w, body, UINT_VALUE)) {
+            Option::Some(n) => {
+                if given != bits {
+                    return DECLINED;
+                }
+                put_u64(inout encoded, n);
+                return DECODED;
+            },
+            Option::None => return DECLINED,
+        }
+    }
+    if is_name(in name, in TYPE_I64) {
+        if !has_tag(in tag, in TAG_INT) {
+            return DECLINED;
+        }
+        match u64_value(in w, body) {
+            Option::Some(n) => {
+                put_u64(inout encoded, n);
+                return DECODED;
+            },
+            Option::None => {},
+        }
+        match negative_value(in w, body) {
+            Option::Some(n) => {
+                encoded.push(MINUS);
+                put_u64(inout encoded, 0 -% wrapping_u64(n));
+                return DECODED;
+            },
+            Option::None => return DECLINED,
+        }
+    }
+    if is_name(in name, in TYPE_F64) {
+        if !has_tag(in tag, in TAG_FLOAT) {
+            return DECLINED;
+        }
+        match u64_value(in w, body) {
+            Option::Some(bits) => {
+                if put_float(inout encoded, bits) {
+                    return DECODED;
+                }
+                return DECLINED;
+            },
+            Option::None => return DECLINED,
+        }
+    }
+    if is_name(in name, in TYPE_BOOL) {
+        if !has_tag(in tag, in TAG_BOOL) || kind(in w, body) != BOOL {
+            return DECLINED;
+        }
+        if is_true(in w, body) {
+            put_text(inout encoded, in TRUE_TEXT);
+        } else {
+            put_text(inout encoded, in FALSE_TEXT);
+        }
+        return DECODED;
+    }
+    if is_name(in name, in TYPE_STRING) {
+        if !has_tag(in tag, in TAG_STRING) || kind(in w, body) != STRING {
+            return DECLINED;
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout text, in w, body);
+        put_string(inout encoded, in text.as_slice());
+        return DECODED;
+    }
+    if !has_tag(in tag, in TAG_DATA) {
+        return DECLINED;
+    }
+    from_wire_adt(
+        in f,
+        adts,
+        inout t,
+        ty,
+        in name.as_slice(),
+        in w,
+        body,
+        depth,
+        inout encoded,
+        inout error,
+    )
+}
+
+// An ADT's value as `encode_at` writes it.
+fn from_wire_adt(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    in name: Slice[u8],
+    in w: Doc,
+    body: u64,
+    depth: u64,
+    inout encoded: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> u64 {
+    if kind(in w, body) != ARRAY || items(in w, body) != DATA_WORDS {
+        return DECLINED;
+    }
+    if is_true(in w, item(in w, body, DATA_TRACKED)) {
+        put_text(
+            inout error,
+            in "tracked resource identity cannot cross an uninstrumented JSON boundary",
+        );
+        return MISMATCH;
+    }
+    if !str_is(in w, item(in w, body, DATA_TYPE), in name) {
+        return DECLINED;
+    }
+    let adt = member(in f, adts, in name);
+    if adt == NONE {
+        return DECLINED;
+    }
+    let generics = field(in f, adt, in MEMBER_GENERICS);
+    if items(in f, generics) != arity(in t, ty) {
+        return DECLINED;
+    }
+    let mut vars = vars_new();
+    for g in 0..items(in f, generics) {
+        let mut to: u64 = 0;
+        let from = add_name(inout t, in f, item(in f, generics, g), inout to);
+        vars_push(inout vars, from, to, arg(in t, ty, g));
+    }
+    let is_enum = is_true(in f, field(in f, adt, in MEMBER_IS_ENUM));
+    let variants = field(in f, adt, in MEMBER_VARIANTS);
+    let constructor = item(in w, body, DATA_CONSTRUCTOR);
+    let mut variant = NONE;
+    for v in 0..items(in f, variants) {
+        if variant == NONE {
+            let mut declared: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_str_of(inout declared, in f, field(in f, item(in f, variants, v), in MEMBER_NAME));
+            if str_is(in w, constructor, in declared.as_slice()) {
+                variant = item(in f, variants, v);
+            }
+        }
+    }
+    if variant == NONE {
+        return DECLINED;
+    }
+    let fields = field(in f, variant, in MEMBER_FIELDS);
+    let count = items(in f, fields);
+    let given = item(in w, body, DATA_FIELDS);
+    if kind(in w, given) != OBJECT || entries(in w, given) != count {
+        return DECLINED;
+    }
+    let named = is_true(in f, field(in f, variant, in MEMBER_NAMED));
+    // The fields in declaration order, then written in name order when the
+    // variant is named.
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut name_ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut values: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut value_ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let declared = item(in f, fields, i);
+        let mut field_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout field_name, in f, field(in f, declared, in MEMBER_NAME));
+        let mut found = NONE;
+        for n in 0..entries(in w, given) {
+            if str_is(in w, entry_key(in w, given, n), in field_name.as_slice()) {
+                found = entry_value(in w, given, n);
+            }
+        }
+        if found == NONE {
+            return DECLINED;
+        }
+        let field_ty = import(inout t, in f, field(in f, declared, in MEMBER_TY), in vars);
+        let from = values.len();
+        let status = from_wire(
+            in f,
+            adts,
+            inout t,
+            field_ty,
+            in w,
+            found,
+            depth +% 1,
+            inout values,
+            inout error,
+        );
+        if status != DECODED {
+            return status;
+        }
+        name_ranges.push(names.len());
+        names.extend(in field_name.as_slice());
+        name_ranges.push(names.len());
+        value_ranges.push(from);
+        value_ranges.push(values.len());
+    }
+    let mut payload: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if count == 0 {} else if named {
+        let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+        for _ in 0..count {
+            done.push(false);
+        }
+        payload.push(OPEN_BRACE);
+        for emitted in 0..count {
+            let mut best = NONE;
+            for i in 0..count {
+                if !done.try_get(i).unwrap_or(true) {
+                    if best == NONE {
+                        best = i;
+                    } else if range_before(
+                        in names.as_slice(),
+                        name_ranges.try_get((i *% RANGE_WORDS) +% RANGE_FROM).unwrap_or(0),
+                        name_ranges.try_get((i *% RANGE_WORDS) +% RANGE_TO).unwrap_or(0),
+                        name_ranges.try_get((best *% RANGE_WORDS) +% RANGE_FROM).unwrap_or(0),
+                        name_ranges.try_get((best *% RANGE_WORDS) +% RANGE_TO).unwrap_or(0),
+                    ) {
+                        best = i;
+                    }
+                }
+            }
+            let _ = done.try_set(best, true);
+            if emitted > 0 {
+                payload.push(COMMA);
+            }
+            let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            range_extend(
+                inout key,
+                in names,
+                name_ranges.try_get((best *% RANGE_WORDS) +% RANGE_FROM).unwrap_or(0),
+                name_ranges.try_get((best *% RANGE_WORDS) +% RANGE_TO).unwrap_or(0),
+            );
+            put_string(inout payload, in key.as_slice());
+            payload.push(COLON);
+            range_extend(
+                inout payload,
+                in values,
+                value_ranges.try_get((best *% RANGE_WORDS) +% RANGE_FROM).unwrap_or(0),
+                value_ranges.try_get((best *% RANGE_WORDS) +% RANGE_TO).unwrap_or(0),
+            );
+        }
+        payload.push(CLOSE_BRACE);
+    } else if count == 1 {
+        payload.extend(in values.as_slice());
+    } else {
+        payload.push(OPEN_BRACKET);
+        for i in 0..count {
+            if i > 0 {
+                payload.push(COMMA);
+            }
+            range_extend(
+                inout payload,
+                in values,
+                value_ranges.try_get((i *% RANGE_WORDS) +% RANGE_FROM).unwrap_or(0),
+                value_ranges.try_get((i *% RANGE_WORDS) +% RANGE_TO).unwrap_or(0),
+            );
+        }
+        payload.push(CLOSE_BRACKET);
+    }
+    let mut tag: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout tag, in w, constructor);
+    if is_enum {
+        if count == 0 {
+            put_string(inout encoded, in tag.as_slice());
+        } else {
+            encoded.push(OPEN_BRACE);
+            put_string(inout encoded, in tag.as_slice());
+            encoded.push(COLON);
+            encoded.extend(in payload.as_slice());
+            encoded.push(CLOSE_BRACE);
+        }
+    } else if count == 0 {
+        encoded.push(OPEN_BRACE);
+        encoded.push(CLOSE_BRACE);
+    } else {
+        encoded.extend(in payload.as_slice());
+    }
+    DECODED
+}

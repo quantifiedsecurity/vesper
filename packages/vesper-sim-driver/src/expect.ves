@@ -1,0 +1,1138 @@
+// The recording a replay is checked against (crates/vesper-sim-session
+// `Recording::from_json`), read as the strict map form serde writes: the
+// journal's events, the source trace as the compact texts the session writes
+// for the same events, the outputs, and the identity. A recording of any
+// other shape (the positional array form, a missing or unknown member, a
+// model trace, a float) is declined: this port answers what a well-formed
+// recording of a version 1 session says. Also the `Debug` texts of the
+// events a mismatch names.
+use self::jsonval::{member_count, member_key, member_value, members, put_display};
+use @vesper-std/toml::debug::put_debug_str;
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    NULL,
+    NUMBER,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    i64_value,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper/simpulse::{Ev, kernel_ev};
+
+// What `read_recording` found.
+pub const READ_OK: u64 = 0;
+pub const READ_FAILED: u64 = 1;
+pub const READ_DECLINED: u64 = 2;
+
+// `RECORDING_FORMAT` and `RECORDING_VERSION`.
+const RECORDING_FORMAT: Str = "vesper-sim-recording";
+const RECORDING_VERSION: u64 = 2;
+const UNSUPPORTED: Str = "Recording(\"unsupported recording ";
+const UNSUPPORTED_VERSION: Str = " version ";
+
+// The members of a recording, of its journal and of its identity.
+const RECORDING_MEMBERS: Str = "format,version,identity,journal,trace,outputs,model_trace,durable,lost";
+const IDENTITY_MEMBERS: Str = "executable_sha256,semantics,model_semantics,source_sha256,scenario_sha256,bindings_sha256,options_sha256,seed";
+const JOURNAL_MEMBERS: Str = "version,seed,events";
+const MEMBER_FORMAT: Str = "format";
+const MEMBER_VERSION: Str = "version";
+const MEMBER_IDENTITY: Str = "identity";
+const MEMBER_JOURNAL: Str = "journal";
+const MEMBER_TRACE: Str = "trace";
+const MEMBER_OUTPUTS: Str = "outputs";
+const MEMBER_MODEL_TRACE: Str = "model_trace";
+const MEMBER_DURABLE: Str = "durable";
+const MEMBER_LOST: Str = "lost";
+const MEMBER_SEED: Str = "seed";
+const MEMBER_EVENTS: Str = "events";
+const MEMBER_TASK: Str = "task";
+const MEMBER_AT: Str = "at_ns";
+const MEMBER_ROUND: Str = "round";
+const MEMBER_COMPLETION: Str = "completion";
+const MEMBER_DEADLINE: Str = "deadline_ns";
+const MEMBER_SCHEDULED: Str = "scheduled";
+const MEMBER_FROM: Str = "from_ns";
+const MEMBER_TO: Str = "to_ns";
+const MEMBER_RESULT: Str = "result";
+const MEMBER_BYTES: Str = "bytes";
+const MEMBER_CODE: Str = "code";
+const MEMBER_EFFECT: Str = "effect";
+const MEMBER_OPERATION: Str = "operation";
+const MEMBER_ARGUMENTS: Str = "arguments";
+const MEMBER_RESPONSE: Str = "response";
+const MEMBER_WRITES: Str = "writes";
+const MEMBER_OUTCOME: Str = "outcome";
+const MEMBER_VALUE: Str = "value";
+
+// The `TraceEvent` variants, by the kind word a kernel event carries.
+const EV_SPAWN: u64 = 0;
+const EV_DISPATCH: u64 = 1;
+const EV_YIELD: u64 = 2;
+const EV_SLEEP: u64 = 3;
+const EV_SUBMIT_IO: u64 = 4;
+const EV_CLOCK_ADVANCE: u64 = 5;
+const EV_TIMER_ELAPSED: u64 = 6;
+const EV_IO_COMPLETED: u64 = 7;
+const EV_CANCEL_REQUESTED: u64 = 8;
+const EV_FINISH: u64 = 9;
+// `Ev.b` of a scheduled `SubmitIo`.
+const SCHEDULED: u64 = 1;
+// The kinds of an I/O result.
+const RESULT_SUCCESS: u64 = 0;
+const RESULT_ERROR: u64 = 1;
+const RESULT_CANCELLED: u64 = 2;
+// An `i32` code.
+const I32_MAX: u64 = 2147483647;
+const I32_MIN_MAGNITUDE: u64 = 2147483648;
+const U32_MAX: u64 = 4294967295;
+// The words of a journal event's I/O result.
+const I32_RANGE: u64 = 4294967296;
+const I32_SIGN: u64 = 2147483648;
+// `scheduled` is `(time, result)`.
+const SCHEDULED_WORDS: u64 = 2;
+const SCHEDULED_TIME: u64 = 0;
+const SCHEDULED_RESULT: u64 = 1;
+// A write is `(index, value)`.
+const WRITE_WORDS: u64 = 2;
+const WRITE_INDEX: u64 = 0;
+const WRITE_VALUE: u64 = 1;
+// The identity's members that are strings: all but the seed.
+const IDENTITY_STRINGS: u64 = 7;
+
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const MINUS: u8 = 45;
+const SPACE: u8 = 32;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+
+// What a replay checks the session against.
+pub struct Recorded {
+    pub events: ChunkSeq[Ev],
+    pub trace: ChunkSeq[ChunkSeq[u8]],
+    pub out_keys: ChunkSeq[ChunkSeq[u8]],
+    pub out_values: ChunkSeq[ChunkSeq[u8]],
+    // The identity's eight members as text, in `ExecutionIdentity`'s order.
+    pub identity: ChunkSeq[ChunkSeq[u8]],
+    pub seed: u64,
+    pub journal_version: u64,
+}
+
+pub fn recorded_new() -> Recorded {
+    Recorded {
+        events: ChunkSeq::new[Ev](),
+        trace: ChunkSeq::new[ChunkSeq[u8]](),
+        out_keys: ChunkSeq::new[ChunkSeq[u8]](),
+        out_values: ChunkSeq::new[ChunkSeq[u8]](),
+        identity: ChunkSeq::new[ChunkSeq[u8]](),
+        seed: 0,
+        journal_version: 0,
+    }
+}
+
+fn put_text(inout text: ChunkSeq[u8], in words: Str) {
+    text.extend(in words.as_bytes());
+}
+
+fn put_member(inout text: ChunkSeq[u8], in name: Str) {
+    put_string(inout text, in name.as_bytes());
+    text.push(COLON);
+}
+
+// The decoded text of a string node.
+fn text_of(in d: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout text, in d, node);
+    text
+}
+
+// The member `name` of `node`, or NONE.
+fn member(in d: Doc, node: u64, in name: Str) -> u64 {
+    for i in 0..entries(in d, node) {
+        if str_is(in d, entry_key(in d, node, i), in name.as_bytes()) {
+            return entry_value(in d, node, i);
+        }
+    }
+    NONE
+}
+
+// Whether `node` is an object whose members are exactly the comma-separated
+// `names`, each once.
+fn exact(in d: Doc, node: u64, in names: Str) -> bool {
+    if kind(in d, node) != OBJECT {
+        return false;
+    }
+    let bytes = names.as_bytes();
+    let mut count: u64 = 0;
+    let mut start: u64 = 0;
+    for at in 0..bytes.len() {
+        if bytes.try_get(at).unwrap_or(0) == COMMA {
+            if !has_one(in d, node, in bytes, start, at) {
+                return false;
+            }
+            count = count +% 1;
+            start = at +% 1;
+        }
+    }
+    if !has_one(in d, node, in bytes, start, bytes.len()) {
+        return false;
+    }
+    count = count +% 1;
+    entries(in d, node) == count
+}
+
+// Whether exactly one member of `node` is named `names[a..b]`.
+fn has_one(in d: Doc, node: u64, in names: Slice[u8], a: u64, b: u64) -> bool {
+    let mut found: u64 = 0;
+    for i in 0..entries(in d, node) {
+        if str_is(in d, entry_key(in d, node, i), in names[a..b]) {
+            found = found +% 1;
+        }
+    }
+    found == 1
+}
+
+// An unsigned integer member of at most `max`.
+fn number_of(in d: Doc, node: u64, max: u64) -> Option[u64] {
+    if kind(in d, node) != NUMBER {
+        return Option::None;
+    }
+    match u64_value(in d, node) {
+        Option::Some(n) => {
+            if n > max {
+                Option::None
+            } else {
+                Option::Some(n)
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn natural(in d: Doc, node: u64) -> Option[u64] {
+    if kind(in d, node) != NUMBER {
+        return Option::None;
+    }
+    u64_value(in d, node)
+}
+
+// The one member of a single-member object: its key and value nodes.
+fn single(in d: Doc, node: u64) -> bool {
+    kind(in d, node) == OBJECT && entries(in d, node) == 1
+}
+
+// An `IoResult` as the kernel holds it: the kind and the value word. False
+// for any other shape.
+fn read_result(in d: Doc, node: u64, inout rk: u64, inout rv: u64) -> bool {
+    if kind(in d, node) == STRING {
+        if str_is(in d, node, in "Cancelled".as_bytes()) {
+            rk = RESULT_CANCELLED;
+            rv = 0;
+            return true;
+        }
+        return false;
+    }
+    if !single(in d, node) {
+        return false;
+    }
+    let tag = entry_key(in d, node, 0);
+    let body = entry_value(in d, node, 0);
+    if str_is(in d, tag, in "Success".as_bytes()) {
+        if !exact(in d, body, in MEMBER_BYTES) {
+            return false;
+        }
+        match natural(in d, member(in d, body, in MEMBER_BYTES)) {
+            Option::Some(bytes) => {
+                rk = RESULT_SUCCESS;
+                rv = bytes;
+                return true;
+            },
+            Option::None => return false,
+        }
+    }
+    if str_is(in d, tag, in "Error".as_bytes()) {
+        if !exact(in d, body, in MEMBER_CODE) {
+            return false;
+        }
+        let code = member(in d, body, in MEMBER_CODE);
+        if kind(in d, code) != NUMBER {
+            return false;
+        }
+        match u64_value(in d, code) {
+            Option::Some(n) => {
+                if n > I32_MAX {
+                    return false;
+                }
+                rk = RESULT_ERROR;
+                rv = n;
+                return true;
+            },
+            Option::None => {},
+        }
+        match i64_value(in d, code) {
+            Option::Some(n) => {
+                let magnitude = 0 -% wrapping_u64(n);
+                if magnitude > I32_MIN_MAGNITUDE {
+                    return false;
+                }
+                rk = RESULT_ERROR;
+                rv = wrapping_u64(n);
+                return true;
+            },
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+// The member `name` of `body` as an unsigned integer (0 when it is not one;
+// `numbers` has checked).
+fn word(in d: Doc, body: u64, in name: Str) -> u64 {
+    natural(in d, member(in d, body, in name)).unwrap_or(0)
+}
+
+// Whether every one of the comma-separated `names` is an unsigned integer
+// member of `body`.
+fn numbers(in d: Doc, body: u64, in names: Str) -> bool {
+    let bytes = names.as_bytes();
+    let mut start: u64 = 0;
+    for at in 0..(bytes.len() +% 1) {
+        if at == bytes.len() || bytes.try_get(at).unwrap_or(0) == COMMA {
+            let mut found = false;
+            for i in 0..entries(in d, body) {
+                if str_is(in d, entry_key(in d, body, i), in bytes[start..at]) {
+                    found = natural(in d, entry_value(in d, body, i)).is_some();
+                }
+            }
+            if !found {
+                return false;
+            }
+            start = at +% 1;
+        }
+    }
+    true
+}
+
+// One journal event (`TraceEvent`, externally tagged), appended to `events`.
+// False for any other shape.
+fn read_event(in d: Doc, node: u64, inout events: ChunkSeq[Ev]) -> bool {
+    if !single(in d, node) {
+        return false;
+    }
+    let tag = entry_key(in d, node, 0);
+    let body = entry_value(in d, node, 0);
+    if str_is(in d, tag, in "Spawn".as_bytes()) {
+        if !exact(in d, body, in "task,at_ns") || !numbers(in d, body, in "task,at_ns") {
+            return false;
+        }
+        events.push(kernel_ev(
+            EV_SPAWN,
+            word(in d, body, in MEMBER_TASK),
+            0,
+            word(in d, body, in MEMBER_AT),
+            0,
+            0,
+            0,
+        ));
+        return true;
+    }
+    if str_is(in d, tag, in "Dispatch".as_bytes()) {
+        if !exact(in d, body, in "task,at_ns,round")
+            || !numbers(in d, body, in "task,at_ns,round")
+        {
+            return false;
+        }
+        events.push(kernel_ev(
+            EV_DISPATCH,
+            word(in d, body, in MEMBER_TASK),
+            0,
+            word(in d, body, in MEMBER_AT),
+            word(in d, body, in MEMBER_ROUND),
+            0,
+            0,
+        ));
+        return true;
+    }
+    let which = if str_is(in d, tag, in "Yield".as_bytes()) {
+        EV_YIELD
+    } else if str_is(in d, tag, in "Finish".as_bytes()) {
+        EV_FINISH
+    } else if str_is(in d, tag, in "CancelRequested".as_bytes()) {
+        EV_CANCEL_REQUESTED
+    } else {
+        NONE
+    };
+    if which != NONE {
+        if !exact(in d, body, in "task,at_ns") || !numbers(in d, body, in "task,at_ns") {
+            return false;
+        }
+        events.push(kernel_ev(
+            which,
+            word(in d, body, in MEMBER_TASK),
+            0,
+            word(in d, body, in MEMBER_AT),
+            0,
+            0,
+            0,
+        ));
+        return true;
+    }
+    if str_is(in d, tag, in "Sleep".as_bytes()) {
+        if !exact(in d, body, in "task,completion,deadline_ns")
+            || !numbers(in d, body, in "task,completion,deadline_ns")
+        {
+            return false;
+        }
+        events.push(kernel_ev(
+            EV_SLEEP,
+            word(in d, body, in MEMBER_TASK),
+            word(in d, body, in MEMBER_COMPLETION),
+            word(in d, body, in MEMBER_DEADLINE),
+            0,
+            0,
+            0,
+        ));
+        return true;
+    }
+    if str_is(in d, tag, in "SubmitIo".as_bytes()) {
+        if !exact(in d, body, in "task,completion,scheduled")
+            || !numbers(in d, body, in "task,completion")
+        {
+            return false;
+        }
+        let task = word(in d, body, in MEMBER_TASK);
+        let completion = word(in d, body, in MEMBER_COMPLETION);
+        let scheduled = member(in d, body, in MEMBER_SCHEDULED);
+        if kind(in d, scheduled) == NULL {
+            events.push(kernel_ev(EV_SUBMIT_IO, task, completion, 0, 0, 0, 0));
+            return true;
+        }
+        if kind(in d, scheduled) != ARRAY || items(in d, scheduled) != SCHEDULED_WORDS {
+            return false;
+        }
+        let mut rk: u64 = 0;
+        let mut rv: u64 = 0;
+        if !read_result(in d, item(in d, scheduled, SCHEDULED_RESULT), inout rk, inout rv) {
+            return false;
+        }
+        let time = item(in d, scheduled, SCHEDULED_TIME);
+        if natural(in d, time).is_none() {
+            return false;
+        }
+        events.push(kernel_ev(
+            EV_SUBMIT_IO,
+            task,
+            completion,
+            natural(in d, time).unwrap_or(0),
+            SCHEDULED,
+            rk,
+            rv,
+        ));
+        return true;
+    }
+    if str_is(in d, tag, in "ClockAdvance".as_bytes()) {
+        if !exact(in d, body, in "from_ns,to_ns") || !numbers(in d, body, in "from_ns,to_ns") {
+            return false;
+        }
+        events.push(kernel_ev(
+            EV_CLOCK_ADVANCE,
+            0,
+            0,
+            word(in d, body, in MEMBER_FROM),
+            word(in d, body, in MEMBER_TO),
+            0,
+            0,
+        ));
+        return true;
+    }
+    if str_is(in d, tag, in "TimerElapsed".as_bytes()) {
+        if !exact(in d, body, in "task,completion,at_ns")
+            || !numbers(in d, body, in "task,completion,at_ns")
+        {
+            return false;
+        }
+        events.push(kernel_ev(
+            EV_TIMER_ELAPSED,
+            word(in d, body, in MEMBER_TASK),
+            word(in d, body, in MEMBER_COMPLETION),
+            word(in d, body, in MEMBER_AT),
+            0,
+            0,
+            0,
+        ));
+        return true;
+    }
+    if str_is(in d, tag, in "IoCompleted".as_bytes()) {
+        if !exact(in d, body, in "task,completion,at_ns,result")
+            || !numbers(in d, body, in "task,completion,at_ns")
+        {
+            return false;
+        }
+        let mut rk: u64 = 0;
+        let mut rv: u64 = 0;
+        if !read_result(in d, member(in d, body, in MEMBER_RESULT), inout rk, inout rv) {
+            return false;
+        }
+        events.push(kernel_ev(
+            EV_IO_COMPLETED,
+            word(in d, body, in MEMBER_TASK),
+            word(in d, body, in MEMBER_COMPLETION),
+            word(in d, body, in MEMBER_AT),
+            0,
+            rk,
+            rv,
+        ));
+        return true;
+    }
+    false
+}
+
+// `{"KIND":{"task":T,"at_ns":N` of a source event, as the session writes it.
+fn open_source(inout text: ChunkSeq[u8], in d: Doc, body: u64, in kind_name: Str) -> bool {
+    let task = member(in d, body, in MEMBER_TASK);
+    if kind(in d, task) != STRING || natural(in d, member(in d, body, in MEMBER_AT)).is_none() {
+        return false;
+    }
+    text.push(OPEN_BRACE);
+    put_member(inout text, in kind_name);
+    text.push(OPEN_BRACE);
+    put_member(inout text, in MEMBER_TASK);
+    put_string(inout text, in text_of(in d, task).as_slice());
+    text.push(COMMA);
+    put_member(inout text, in MEMBER_AT);
+    put_u64(inout text, word(in d, body, in MEMBER_AT));
+    true
+}
+
+// An outcome (`null`, `"cancelled"`, `{"success":{"bytes":N}}` or
+// `{"error":{"code":N}}`) as the session writes it.
+fn put_outcome_text(inout text: ChunkSeq[u8], in d: Doc, node: u64) -> bool {
+    if kind(in d, node) == NULL {
+        put_text(inout text, in "null");
+        return true;
+    }
+    if kind(in d, node) == STRING {
+        if str_is(in d, node, in "cancelled".as_bytes()) {
+            put_text(inout text, in "\"cancelled\"");
+            return true;
+        }
+        return false;
+    }
+    if !single(in d, node) {
+        return false;
+    }
+    let tag = entry_key(in d, node, 0);
+    let body = entry_value(in d, node, 0);
+    if str_is(in d, tag, in "success".as_bytes()) {
+        if !exact(in d, body, in MEMBER_BYTES) {
+            return false;
+        }
+        match natural(in d, member(in d, body, in MEMBER_BYTES)) {
+            Option::Some(bytes) => {
+                put_text(inout text, in "{\"success\":{\"bytes\":");
+                put_u64(inout text, bytes);
+                put_text(inout text, in "}}");
+                return true;
+            },
+            Option::None => return false,
+        }
+    }
+    if str_is(in d, tag, in "error".as_bytes()) {
+        if !exact(in d, body, in MEMBER_CODE) {
+            return false;
+        }
+        let code = member(in d, body, in MEMBER_CODE);
+        if kind(in d, code) != NUMBER {
+            return false;
+        }
+        match u64_value(in d, code) {
+            Option::Some(n) => {
+                if n > I32_MAX {
+                    return false;
+                }
+                put_text(inout text, in "{\"error\":{\"code\":");
+                put_u64(inout text, n);
+                put_text(inout text, in "}}");
+                return true;
+            },
+            Option::None => {},
+        }
+        match i64_value(in d, code) {
+            Option::Some(n) => {
+                let magnitude = 0 -% wrapping_u64(n);
+                if magnitude > I32_MIN_MAGNITUDE {
+                    return false;
+                }
+                put_text(inout text, in "{\"error\":{\"code\":-");
+                put_u64(inout text, magnitude);
+                put_text(inout text, in "}}");
+                return true;
+            },
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+// One source event (`SourceEvent`, externally tagged in snake case) as the
+// compact text the session writes for it. False for any other shape.
+fn read_source(in d: Doc, node: u64, inout text: ChunkSeq[u8]) -> bool {
+    if !single(in d, node) {
+        return false;
+    }
+    let tag = entry_key(in d, node, 0);
+    let body = entry_value(in d, node, 0);
+    if str_is(in d, tag, in "start".as_bytes()) {
+        if !exact(in d, body, in "task,at_ns") || !open_source(inout text, in d, body, in "start") {
+            return false;
+        }
+    } else if str_is(in d, tag, in "cancel_requested".as_bytes()) {
+        if !exact(in d, body, in "task,at_ns")
+            || !open_source(inout text, in d, body, in "cancel_requested")
+        {
+            return false;
+        }
+    } else if str_is(in d, tag, in "operation".as_bytes()) {
+        if !exact(in d, body, in "task,at_ns,effect,operation,arguments")
+            || !open_source(inout text, in d, body, in "operation")
+        {
+            return false;
+        }
+        let effect = member(in d, body, in MEMBER_EFFECT);
+        let operation = member(in d, body, in MEMBER_OPERATION);
+        if kind(in d, effect) != STRING || kind(in d, operation) != STRING {
+            return false;
+        }
+        text.push(COMMA);
+        put_member(inout text, in MEMBER_EFFECT);
+        put_string(inout text, in text_of(in d, effect).as_slice());
+        text.push(COMMA);
+        put_member(inout text, in MEMBER_OPERATION);
+        put_string(inout text, in text_of(in d, operation).as_slice());
+        text.push(COMMA);
+        put_member(inout text, in MEMBER_ARGUMENTS);
+        if !put_display(inout text, in d, member(in d, body, in MEMBER_ARGUMENTS)) {
+            return false;
+        }
+    } else if str_is(in d, tag, in "output".as_bytes()) {
+        if !exact(in d, body, in "task,at_ns,value")
+            || !open_source(inout text, in d, body, in "output")
+        {
+            return false;
+        }
+        text.push(COMMA);
+        put_member(inout text, in MEMBER_VALUE);
+        if !put_display(inout text, in d, member(in d, body, in MEMBER_VALUE)) {
+            return false;
+        }
+    } else if str_is(in d, tag, in "resume".as_bytes()) {
+        if !exact(in d, body, in "task,at_ns,response,writes,outcome")
+            || !open_source(inout text, in d, body, in "resume")
+        {
+            return false;
+        }
+        text.push(COMMA);
+        put_member(inout text, in MEMBER_RESPONSE);
+        if !put_display(inout text, in d, member(in d, body, in MEMBER_RESPONSE)) {
+            return false;
+        }
+        text.push(COMMA);
+        put_member(inout text, in MEMBER_WRITES);
+        let writes = member(in d, body, in MEMBER_WRITES);
+        if kind(in d, writes) != ARRAY {
+            return false;
+        }
+        text.push(OPEN_BRACKET);
+        for w in 0..items(in d, writes) {
+            let write = item(in d, writes, w);
+            if kind(in d, write) != ARRAY || items(in d, write) != WRITE_WORDS {
+                return false;
+            }
+            match natural(in d, item(in d, write, WRITE_INDEX)) {
+                Option::Some(index) => {
+                    if w > 0 {
+                        text.push(COMMA);
+                    }
+                    text.push(OPEN_BRACKET);
+                    put_u64(inout text, index);
+                    text.push(COMMA);
+                    if !put_display(inout text, in d, item(in d, write, WRITE_VALUE)) {
+                        return false;
+                    }
+                    text.push(CLOSE_BRACKET);
+                },
+                Option::None => return false,
+            }
+        }
+        text.push(CLOSE_BRACKET);
+        text.push(COMMA);
+        put_member(inout text, in MEMBER_OUTCOME);
+        if !put_outcome_text(inout text, in d, member(in d, body, in MEMBER_OUTCOME)) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    text.push(CLOSE_BRACE);
+    text.push(CLOSE_BRACE);
+    true
+}
+
+// The member `index` of the identity as text: a string's own text, the seed's
+// decimal digits.
+fn read_identity(in d: Doc, node: u64, inout identity: ChunkSeq[ChunkSeq[u8]]) -> bool {
+    if !exact(in d, node, in IDENTITY_MEMBERS) {
+        return false;
+    }
+    for i in 0..entries(in d, node) {
+        let value = entry_value(in d, node, i);
+        let key = entry_key(in d, node, i);
+        let mut slot: u64 = 0;
+        // The key's place in the order the compare checks them.
+        let names = IDENTITY_MEMBERS.as_bytes();
+        let mut start: u64 = 0;
+        let mut at: u64 = 0;
+        loop {
+            if at > names.len() {
+                break;
+            }
+            if at == names.len() || names.try_get(at).unwrap_or(0) == COMMA {
+                if str_is(in d, key, in names[start..at]) {
+                    break;
+                }
+                slot = slot +% 1;
+                start = at +% 1;
+            }
+            at = at +% 1;
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if slot < IDENTITY_STRINGS {
+            if kind(in d, value) != STRING {
+                return false;
+            }
+            put_str_of(inout text, in d, value);
+        } else {
+            match natural(in d, value) {
+                Option::Some(n) => put_u64(inout text, n),
+                Option::None => return false,
+            }
+        }
+        // `identity` is filled by slot: pad up to it first.
+        while identity.len() <= slot {
+            identity.push(sink ChunkSeq::new[u8]());
+        }
+        let _ = identity.try_set(slot, sink text);
+    }
+    true
+}
+
+// `Recording::from_json` of a recording of the shape this reads. On
+// READ_FAILED, `message` is the command's error.
+pub fn read_recording(in text: Slice[u8], inout rec: Recorded, inout message: ChunkSeq[u8]) -> u64 {
+    let d = parse(in text);
+    if failed(in d) {
+        return READ_DECLINED;
+    }
+    let top = root(in d);
+    if !exact(in d, top, in RECORDING_MEMBERS) {
+        return READ_DECLINED;
+    }
+    let format = member(in d, top, in MEMBER_FORMAT);
+    let version = match number_of(in d, member(in d, top, in MEMBER_VERSION), U32_MAX) {
+        Option::Some(n) => n,
+        Option::None => return READ_DECLINED,
+    };
+    if kind(in d, format) != STRING {
+        return READ_DECLINED;
+    }
+    if !read_identity(in d, member(in d, top, in MEMBER_IDENTITY), inout rec.identity) {
+        return READ_DECLINED;
+    }
+    let journal = member(in d, top, in MEMBER_JOURNAL);
+    if !exact(in d, journal, in JOURNAL_MEMBERS) {
+        return READ_DECLINED;
+    }
+    match number_of(in d, member(in d, journal, in MEMBER_VERSION), U32_MAX) {
+        Option::Some(n) => rec.journal_version = n,
+        Option::None => return READ_DECLINED,
+    }
+    match natural(in d, member(in d, journal, in MEMBER_SEED)) {
+        Option::Some(n) => rec.seed = n,
+        Option::None => return READ_DECLINED,
+    }
+    let events = member(in d, journal, in MEMBER_EVENTS);
+    if kind(in d, events) != ARRAY {
+        return READ_DECLINED;
+    }
+    for i in 0..items(in d, events) {
+        if !read_event(in d, item(in d, events, i), inout rec.events) {
+            return READ_DECLINED;
+        }
+    }
+    let trace = member(in d, top, in MEMBER_TRACE);
+    if kind(in d, trace) != ARRAY {
+        return READ_DECLINED;
+    }
+    for i in 0..items(in d, trace) {
+        let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_source(in d, item(in d, trace, i), inout event) {
+            return READ_DECLINED;
+        }
+        rec.trace.push(sink event);
+    }
+    let outputs = member(in d, top, in MEMBER_OUTPUTS);
+    if kind(in d, outputs) != OBJECT {
+        return READ_DECLINED;
+    }
+    let pairs = members(in d, outputs);
+    for i in 0..member_count(in pairs.as_slice()) {
+        let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !put_display(inout value, in d, member_value(in pairs.as_slice(), i)) {
+            return READ_DECLINED;
+        }
+        rec.out_keys.push(sink text_of(in d, member_key(in pairs.as_slice(), i)));
+        rec.out_values.push(sink value);
+    }
+    // A version 1 session has no model events, durable logs or lost tasks.
+    if kind(in d, member(in d, top, in MEMBER_MODEL_TRACE)) != ARRAY
+        || items(in d, member(in d, top, in MEMBER_MODEL_TRACE)) != 0
+        || kind(in d, member(in d, top, in MEMBER_DURABLE)) != OBJECT
+        || entries(in d, member(in d, top, in MEMBER_DURABLE)) != 0
+        || kind(in d, member(in d, top, in MEMBER_LOST)) != ARRAY
+        || items(in d, member(in d, top, in MEMBER_LOST)) != 0
+    {
+        return READ_DECLINED;
+    }
+    let shown = text_of(in d, format);
+    if !same(in shown.as_slice(), in RECORDING_FORMAT.as_bytes()) || version != RECORDING_VERSION {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "unsupported recording ");
+        detail.extend(in shown.as_slice());
+        put_text(inout detail, in UNSUPPORTED_VERSION);
+        put_u64(inout detail, version);
+        put_text(inout message, in "Recording(");
+        put_debug_str(inout message, in detail.as_slice(), 0, detail.len());
+        message.push(CLOSE_PAREN);
+        return READ_FAILED;
+    }
+    READ_OK
+}
+
+// `ExecutionIdentity::compare`: the first of the identity's members, in
+// their order, whose recorded text is not the current one, as the command's
+// error. `current` is the compact identity JSON.
+pub fn identity_mismatch(
+    in current: Slice[u8],
+    in rec: Recorded,
+    inout message: ChunkSeq[u8],
+) -> bool {
+    let d = parse(in current);
+    let top = root(in d);
+    let names = IDENTITY_MEMBERS.as_bytes();
+    let mut start: u64 = 0;
+    let mut slot: u64 = 0;
+    for at in 0..(names.len() +% 1) {
+        if at == names.len() || names.try_get(at).unwrap_or(0) == COMMA {
+            let mut now: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            for i in 0..entries(in d, top) {
+                if str_is(in d, entry_key(in d, top, i), in names[start..at]) {
+                    let value = entry_value(in d, top, i);
+                    if slot < IDENTITY_STRINGS {
+                        put_str_of(inout now, in d, value);
+                    } else {
+                        put_u64(inout now, u64_value(in d, value).unwrap_or(0));
+                    }
+                }
+            }
+            let mut recorded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            match rec.identity.try_get(slot) {
+                Option::Some(kept) => recorded.extend(in kept.as_slice()),
+                Option::None => {},
+            }
+            if !same(in recorded.as_slice(), in now.as_slice()) {
+                put_text(inout message, in "Identity(IdentityMismatch { field: ");
+                put_debug_str(inout message, in names, start, at);
+                put_text(inout message, in ", recorded: ");
+                put_debug_str(inout message, in recorded.as_slice(), 0, recorded.len());
+                put_text(inout message, in ", current: ");
+                put_debug_str(inout message, in now.as_slice(), 0, now.len());
+                put_text(inout message, in " })");
+                return true;
+            }
+            slot = slot +% 1;
+            start = at +% 1;
+        }
+    }
+    false
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------- Debug texts
+
+// `Debug` of a `TraceEvent`.
+pub fn put_debug_journal(inout text: ChunkSeq[u8], e: Ev) {
+    if e.kind == EV_SPAWN {
+        put_text(inout text, in "Spawn { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_field(inout text, in "at_ns", e.a);
+    } else if e.kind == EV_DISPATCH {
+        put_text(inout text, in "Dispatch { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_field(inout text, in "at_ns", e.a);
+        put_field(inout text, in "round", e.b);
+    } else if e.kind == EV_YIELD {
+        put_text(inout text, in "Yield { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_field(inout text, in "at_ns", e.a);
+    } else if e.kind == EV_SLEEP {
+        put_text(inout text, in "Sleep { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_text(inout text, in ", completion: ");
+        put_id(inout text, in "CompletionId", e.completion);
+        put_field(inout text, in "deadline_ns", e.a);
+    } else if e.kind == EV_SUBMIT_IO {
+        put_text(inout text, in "SubmitIo { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_text(inout text, in ", completion: ");
+        put_id(inout text, in "CompletionId", e.completion);
+        put_text(inout text, in ", scheduled: ");
+        if e.b == SCHEDULED {
+            put_text(inout text, in "Some((");
+            put_u64(inout text, e.a);
+            put_text(inout text, in ", ");
+            put_debug_result(inout text, e.rk, e.rv);
+            put_text(inout text, in "))");
+        } else {
+            put_text(inout text, in "None");
+        }
+    } else if e.kind == EV_CLOCK_ADVANCE {
+        put_text(inout text, in "ClockAdvance { from_ns: ");
+        put_u64(inout text, e.a);
+        put_field(inout text, in "to_ns", e.b);
+    } else if e.kind == EV_TIMER_ELAPSED {
+        put_text(inout text, in "TimerElapsed { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_text(inout text, in ", completion: ");
+        put_id(inout text, in "CompletionId", e.completion);
+        put_field(inout text, in "at_ns", e.a);
+    } else if e.kind == EV_IO_COMPLETED {
+        put_text(inout text, in "IoCompleted { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_text(inout text, in ", completion: ");
+        put_id(inout text, in "CompletionId", e.completion);
+        put_field(inout text, in "at_ns", e.a);
+        put_text(inout text, in ", result: ");
+        put_debug_result(inout text, e.rk, e.rv);
+    } else if e.kind == EV_CANCEL_REQUESTED {
+        put_text(inout text, in "CancelRequested { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_field(inout text, in "at_ns", e.a);
+    } else {
+        put_text(inout text, in "Finish { task: ");
+        put_id(inout text, in "TaskId", e.task);
+        put_field(inout text, in "at_ns", e.a);
+    }
+    put_text(inout text, in " }");
+}
+
+// `Name(N)`.
+fn put_id(inout text: ChunkSeq[u8], in name: Str, n: u64) {
+    put_text(inout text, in name);
+    text.push(OPEN_PAREN);
+    put_u64(inout text, n);
+    text.push(CLOSE_PAREN);
+}
+
+// `, NAME: N`.
+fn put_field(inout text: ChunkSeq[u8], in name: Str, n: u64) {
+    put_text(inout text, in ", ");
+    put_text(inout text, in name);
+    put_text(inout text, in ": ");
+    put_u64(inout text, n);
+}
+
+// `Debug` of an `IoResult`.
+fn put_debug_result(inout text: ChunkSeq[u8], rk: u64, rv: u64) {
+    if rk == RESULT_SUCCESS {
+        put_text(inout text, in "Success { bytes: ");
+        put_u64(inout text, rv);
+        put_text(inout text, in " }");
+    } else if rk == RESULT_ERROR {
+        put_text(inout text, in "Error { code: ");
+        let low = rv % I32_RANGE;
+        if low >= I32_SIGN {
+            text.push(MINUS);
+            put_u64(inout text, I32_RANGE -% low);
+        } else {
+            put_u64(inout text, low);
+        }
+        put_text(inout text, in " }");
+    } else {
+        put_text(inout text, in "Cancelled");
+    }
+}
+
+// `Debug` of a `serde_json::Value`.
+fn put_debug_json(inout text: ChunkSeq[u8], in d: Doc, node: u64) {
+    let k = kind(in d, node);
+    if k == NULL {
+        put_text(inout text, in "Null");
+    } else if k == BOOL {
+        put_text(inout text, in "Bool(");
+        let _ = put_display(inout text, in d, node);
+        text.push(CLOSE_PAREN);
+    } else if k == NUMBER {
+        put_text(inout text, in "Number(");
+        let _ = put_display(inout text, in d, node);
+        text.push(CLOSE_PAREN);
+    } else if k == STRING {
+        let bytes = text_of(in d, node);
+        put_text(inout text, in "String(");
+        put_debug_str(inout text, in bytes.as_slice(), 0, bytes.len());
+        text.push(CLOSE_PAREN);
+    } else if k == ARRAY {
+        put_text(inout text, in "Array [");
+        for i in 0..items(in d, node) {
+            if i > 0 {
+                put_text(inout text, in ", ");
+            }
+            put_debug_json(inout text, in d, item(in d, node, i));
+        }
+        text.push(CLOSE_BRACKET);
+    } else {
+        put_text(inout text, in "Object {");
+        let pairs = members(in d, node);
+        for i in 0..member_count(in pairs.as_slice()) {
+            if i > 0 {
+                put_text(inout text, in ", ");
+            }
+            let key = text_of(in d, member_key(in pairs.as_slice(), i));
+            put_debug_str(inout text, in key.as_slice(), 0, key.len());
+            put_text(inout text, in ": ");
+            put_debug_json(inout text, in d, member_value(in pairs.as_slice(), i));
+        }
+        text.push(CLOSE_BRACE);
+    }
+}
+
+// `, NAME: ` and a string's `Debug`.
+fn put_debug_member(inout text: ChunkSeq[u8], in name: Str, in d: Doc, node: u64) {
+    let bytes = text_of(in d, node);
+    put_text(inout text, in ", ");
+    put_text(inout text, in name);
+    put_text(inout text, in ": ");
+    put_debug_str(inout text, in bytes.as_slice(), 0, bytes.len());
+}
+
+// `Debug` of a `SourceEvent`, from the compact text the session writes.
+pub fn put_debug_source(inout text: ChunkSeq[u8], in event: Slice[u8]) {
+    let d = parse(in event);
+    let top = root(in d);
+    let tag = entry_key(in d, top, 0);
+    let body = entry_value(in d, top, 0);
+    let task = member(in d, body, in MEMBER_TASK);
+    let at = u64_value(in d, member(in d, body, in MEMBER_AT)).unwrap_or(0);
+    if str_is(in d, tag, in "start".as_bytes()) {
+        put_text(inout text, in "Start { task: ");
+    } else if str_is(in d, tag, in "operation".as_bytes()) {
+        put_text(inout text, in "Operation { task: ");
+    } else if str_is(in d, tag, in "resume".as_bytes()) {
+        put_text(inout text, in "Resume { task: ");
+    } else if str_is(in d, tag, in "cancel_requested".as_bytes()) {
+        put_text(inout text, in "CancelRequested { task: ");
+    } else {
+        put_text(inout text, in "Output { task: ");
+    }
+    let name = text_of(in d, task);
+    put_debug_str(inout text, in name.as_slice(), 0, name.len());
+    put_field(inout text, in "at_ns", at);
+    if str_is(in d, tag, in "operation".as_bytes()) {
+        put_debug_member(inout text, in "effect", in d, member(in d, body, in MEMBER_EFFECT));
+        put_debug_member(inout text, in "operation", in d, member(in d, body, in MEMBER_OPERATION));
+        put_text(inout text, in ", arguments: ");
+        put_debug_json(inout text, in d, member(in d, body, in MEMBER_ARGUMENTS));
+    } else if str_is(in d, tag, in "output".as_bytes()) {
+        put_text(inout text, in ", value: ");
+        put_debug_json(inout text, in d, member(in d, body, in MEMBER_VALUE));
+    } else if str_is(in d, tag, in "resume".as_bytes()) {
+        put_text(inout text, in ", response: ");
+        put_debug_json(inout text, in d, member(in d, body, in MEMBER_RESPONSE));
+        put_text(inout text, in ", writes: [");
+        let writes = member(in d, body, in MEMBER_WRITES);
+        for w in 0..items(in d, writes) {
+            if w > 0 {
+                put_text(inout text, in ", ");
+            }
+            let write = item(in d, writes, w);
+            text.push(OPEN_PAREN);
+            put_u64(inout text, u64_value(in d, item(in d, write, WRITE_INDEX)).unwrap_or(0));
+            put_text(inout text, in ", ");
+            put_debug_json(inout text, in d, item(in d, write, WRITE_VALUE));
+            text.push(CLOSE_PAREN);
+        }
+        put_text(inout text, in "], outcome: ");
+        let outcome = member(in d, body, in MEMBER_OUTCOME);
+        if kind(in d, outcome) == NULL {
+            put_text(inout text, in "None");
+        } else {
+            put_text(inout text, in "Some(");
+            if kind(in d, outcome) == STRING {
+                put_text(inout text, in "Cancelled");
+            } else {
+                let result = entry_value(in d, outcome, 0);
+                if str_is(in d, entry_key(in d, outcome, 0), in "success".as_bytes()) {
+                    put_text(inout text, in "Success { bytes: ");
+                    put_u64(
+                        inout text,
+                        u64_value(in d, member(in d, result, in MEMBER_BYTES)).unwrap_or(0),
+                    );
+                } else {
+                    put_text(inout text, in "Error { code: ");
+                    let code = member(in d, result, in MEMBER_CODE);
+                    match u64_value(in d, code) {
+                        Option::Some(n) => put_u64(inout text, n),
+                        Option::None => {
+                            let _ = put_display(inout text, in d, code);
+                        },
+                    }
+                }
+                put_text(inout text, in " }");
+            }
+            text.push(CLOSE_PAREN);
+        }
+    }
+    put_text(inout text, in " }");
+}

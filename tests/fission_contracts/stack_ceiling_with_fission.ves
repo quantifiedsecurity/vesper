@@ -1,0 +1,55 @@
+// A Stack ceiling coexists with continuation fission (#8162): source
+// contract verification measures Stack on the fission-elaborated module.
+effect Checkpoint {
+    fn poll() -> u64;
+}
+
+fn classify(fail: bool) -> Result[u64, u64] {
+    if fail {
+        Result::Err[u64, u64](8u64)
+    } else {
+        Result::Ok[u64, u64](42u64)
+    }
+}
+
+linear struct Ticket {
+    id: u64,
+    reap(sink self, escrow page: u64) eff [IoReap @<= 1] {
+        let Ticket { id } = self;
+    }
+}
+
+fn submit(escrow page: u64) -> Ticket {
+    Ticket { id: 7 }
+}
+
+fn claim(sink ticket: Ticket, escrow page: u64) -> u64 {
+    let Ticket { id } = ticket;
+    id
+}
+
+fn run_with_ceiling(cancel: bool) -> u64 eff [Stack @<= 512, IoReap @<= 1, EscrowMem @<= 8] {
+    let extra = match classify(cancel) {
+        Result::Ok(v) => v,
+        Result::Err(code) => code,
+    };
+    let outcome = handle Checkpoint in {
+        let page = 0u64;
+        let ticket = submit(escrow page);
+        let polled = Checkpoint::poll();
+        claim(sink ticket, escrow page) +% polled
+    } with {
+        return value => value,
+        poll(k) => if cancel {
+            k.reap();
+            0u64
+        } else {
+            k.resume(35u64)
+        },
+    };
+    outcome +% extra
+}
+
+fn main() -> u64 eff [Stack @<= 1024, IoReap @<= 1, EscrowMem @<= 8] {
+    run_with_ceiling(true) +% run_with_ceiling(false)
+}

@@ -698,3 +698,25 @@ fn main() -> u64 { half(0) }",
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn nonzero_u64_alias_and_typed_value_enum_in_type_position() {
+    accepted_source(
+        "type NonZeroU64 = { v: u64 | v != 0 };
+fn make(x: u64) -> Option[NonZeroU64] {
+    if x == 0 { return Option::None; }
+    Option::Some(x)
+}
+fn main() -> u64 {
+    match make(7) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}",
+    );
+    accepted_source(
+        "enum OpCode: u8 { Nop = 0, Add = 1, Sub = 2 }
+fn decode(op: OpCode) -> u8 { op }
+fn main() -> u8 { decode(OpCode::Add) }",
+    );
+}

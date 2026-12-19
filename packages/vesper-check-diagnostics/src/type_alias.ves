@@ -16,23 +16,31 @@
 use @vesper-std/arena::{arena_new, idx_from_raw};
 use @vesper/ast::{
     Ast,
+    EX_BINARY,
+    EX_LITERAL,
+    EX_NAME,
     EffectNode,
     EffectsNode,
     FUNCTION_PARAM_TYPE,
     FUNCTION_PARAM_WORDS,
+    LIT_INT,
+    SUBSET_REFINEMENT_TYPE_NAME,
     TYPE_FUNCTION,
     TYPE_INFER,
     TYPE_NAMED,
+    TYPE_PART_I_EXPR,
     TYPE_ROW,
     TYPE_TUPLE,
     TypeAliasNode,
     TypeNode,
     ast_clone_in_heap,
+    expr_at,
     field_at,
     fn_node_at,
     item_at,
     list_at,
     list_len,
+    lit_at,
     none,
     param_at,
     variant_at,
@@ -1127,10 +1135,13 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
     if x.failed {
         return answer_of(sink x);
     }
-    // Each alias body is blanked in turn: a node it shares with another is
-    // visited once per body, not once per path to it.
     for k in 0.. copy.type_aliases.len() {
         let alias = alias_at(in copy, k);
+        if name_text(in copy, alias.name).as_str() == RESERVED_NONZERO_U64
+            && (list_len(in copy, alias.params) != 0 || !valid_nonzero_u64_alias(in copy, alias.ty))
+        {
+            return AliasExpansion::AliasUnmodeled;
+        }
         let names = param_names(in copy, alias);
         let mut seen = ChunkSeq::new[u8]();
         for _ in 0.. copy.types.len() {
@@ -1139,8 +1150,6 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
         let parameter_count = names.len();
         if parameter_count != 0 {
             let _ = blank_parameters(inout copy, in names, inout seen, alias.ty, 0);
-            // The arguments of the uses inside this body: the use may have
-            // replaced its node and left them unreachable from `alias.ty`.
             for i in 0..x.orphan_root.len() {
                 if x.orphan_owner.try_get(i).unwrap_or(NO_TOP) == k {
                     let root = x.orphan_root.try_get(i).unwrap_or(none());
@@ -1149,6 +1158,7 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
             }
         }
     }
+    blank_unreachable_alias_types(inout copy, in sites.root, in sites.kind);
     for i in 0..x.collide.len() {
         if x.collide.try_get(i).unwrap_or(0) != 0 {
             copy.shadowed.push(n32(i));
@@ -1156,6 +1166,159 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
     }
     copy.type_aliases = arena_new[TypeAliasNode]();
     AliasExpansion::AliasExpanded(copy)
+}
+
+const RESERVED_NONZERO_U64: Str = "NonZeroU64";
+const RESERVED_U64_SCALAR: Str = "u64";
+const RESERVED_NE_OP: Str = "!=";
+const SUBSET_ARITY: u64 = 3;
+const SUBSET_BASE_INDEX: u64 = 0;
+const SUBSET_BINDER_INDEX: u64 = 1;
+const SUBSET_PRED_INDEX: u64 = 2;
+
+fn is_zero_int_lit(in a: Ast, id: u32) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in a, e.a);
+    lit.kind == LIT_INT && !lit.neg && lit.hi == 0 && lit.bits == 0
+}
+
+fn valid_nonzero_u64_alias(in a: Ast, ty: u32) -> bool {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED
+        || name_text(in a, node.a).as_str() != SUBSET_REFINEMENT_TYPE_NAME
+        || list_len(in a, node.b) != SUBSET_ARITY
+    {
+        return false;
+    }
+    let base_node = type_at(in a, list_at(in a, node.b, SUBSET_BASE_INDEX));
+    if base_node.kind != TYPE_NAMED
+        || list_len(in a, base_node.b) != 0
+        || name_text(in a, base_node.a).as_str() != RESERVED_U64_SCALAR
+    {
+        return false;
+    }
+    let binder_node = type_at(in a, list_at(in a, node.b, SUBSET_BINDER_INDEX));
+    let pred_part = type_at(in a, list_at(in a, node.b, SUBSET_PRED_INDEX));
+    if binder_node.kind != TYPE_NAMED || pred_part.kind != TYPE_PART_I_EXPR {
+        return false;
+    }
+    let pred = expr_at(in a, pred_part.a);
+    if pred.kind != EX_BINARY || name_text(in a, pred.a).as_str() != RESERVED_NE_OP {
+        return false;
+    }
+    let left = expr_at(in a, pred.b);
+    let right = expr_at(in a, pred.c);
+    (left.kind == EX_NAME && left.a == binder_node.a && is_zero_int_lit(in a, pred.c))
+        || (right.kind == EX_NAME && right.a == binder_node.a && is_zero_int_lit(in a, pred.b))
+}
+
+fn mark_live_type(in a: Ast, t: u32, inout live: ChunkSeq[bool], depth: u64) {
+    if t == none() || depth >= MAX_DEPTH || widen_u64(t) >= live.len() {
+        return;
+    }
+    if live.try_get(widen_u64(t)).unwrap_or(true) {
+        return;
+    }
+    let _ = live.try_set(widen_u64(t), true);
+    let next = depth +% 1;
+    let node = type_at(in a, t);
+    if node.kind == TYPE_NAMED {
+        for i in 0..list_len(in a, node.b) {
+            mark_live_type(in a, list_at(in a, node.b, i), inout live, next);
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, node.a) {
+            mark_live_type(in a, list_at(in a, node.a, i), inout live, next);
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        let params = list_len(in a, node.a) / FUNCTION_PARAM_WORDS;
+        for i in 0..params {
+            let word = i *% FUNCTION_PARAM_WORDS +% FUNCTION_PARAM_TYPE;
+            mark_live_type(in a, list_at(in a, node.a, word), inout live, next);
+        }
+        mark_live_type(in a, node.b, inout live, next);
+        mark_live_effects(in a, node.c, inout live, next);
+    } else if node.kind == TYPE_ROW {
+        mark_live_effects(in a, node.a, inout live, next);
+    }
+}
+
+fn mark_live_effects(in a: Ast, effects: u32, inout live: ChunkSeq[bool], depth: u64) {
+    if effects == none() || depth >= MAX_DEPTH {
+        return;
+    }
+    let node = a.effects
+        .get_or(idx_from_raw[EffectsNode](effects), EffectsNode { instances: 0, tail: none() });
+    for i in 0..list_len(in a, node.instances) {
+        let effect = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, node.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        for j in 0..list_len(in a, effect.args) {
+            mark_live_type(in a, list_at(in a, effect.args, j), inout live, depth +% 1);
+        }
+    }
+}
+
+fn blank_dead_subtree(inout a: Ast, t: u32, in live: ChunkSeq[bool], depth: u64) {
+    if t == none() || depth >= MAX_DEPTH || widen_u64(t) >= live.len() {
+        return;
+    }
+    let node = type_at(in a, t);
+    let next = depth +% 1;
+    if node.kind == TYPE_NAMED {
+        for i in 0..list_len(in a, node.b) {
+            blank_dead_subtree(inout a, list_at(in a, node.b, i), in live, next);
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, node.a) {
+            blank_dead_subtree(inout a, list_at(in a, node.a, i), in live, next);
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        let params = list_len(in a, node.a) / FUNCTION_PARAM_WORDS;
+        for i in 0..params {
+            let word = i *% FUNCTION_PARAM_WORDS +% FUNCTION_PARAM_TYPE;
+            blank_dead_subtree(inout a, list_at(in a, node.a, word), in live, next);
+        }
+        blank_dead_subtree(inout a, node.b, in live, next);
+    }
+    if !live.try_get(widen_u64(t)).unwrap_or(false) {
+        let _ = a.types.set(
+            idx_from_raw[TypeNode](t),
+            TypeNode { kind: TYPE_INFER, a: 0, b: 0, c: 0, d: 0 },
+        );
+    }
+}
+
+fn blank_unreachable_alias_types(
+    inout a: Ast,
+    in site_roots: ChunkSeq[u32],
+    in site_kinds: ChunkSeq[u8],
+) {
+    let mut live = ChunkSeq::new[bool]();
+    for _ in 0..a.types.len() {
+        live.push(false);
+    }
+    for i in 0..site_roots.len() {
+        let root = u32_at(in site_roots, i);
+        if site_kinds.try_get(i).unwrap_or(SITE_TYPE) == SITE_EFFECTS {
+            mark_live_effects(in a, root, inout live, 0);
+        } else {
+            mark_live_type(in a, root, inout live, 0);
+        }
+    }
+    for i in 0..a.constants.len() {
+        if let Option::Some(c) = a.constants.try_get(i) {
+            mark_live_type(in a, c.ty, inout live, 0);
+        }
+    }
+    for k in 0..a.type_aliases.len() {
+        let alias = alias_at(in a, k);
+        blank_dead_subtree(inout a, alias.ty, in live, 0);
+    }
 }
 
 fn answer_of(sink x: Expander) -> AliasExpansion {

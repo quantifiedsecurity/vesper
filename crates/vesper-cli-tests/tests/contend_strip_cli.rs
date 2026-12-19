@@ -2,7 +2,7 @@
 //! `tests/accept/contend_strip/*.ves` states a contract that holds only if the
 //! checker keeps the facts the rule keeps, and `vesper check` must accept it.
 //! The programs it must refuse are the family `contend_strip` in
-//! `tests/reject` (`reject_fixtures.rs`).
+//! `tests/reject`, replayed by `tests/cli/fixtures`.
 mod support;
 
 use serde_json::Value;

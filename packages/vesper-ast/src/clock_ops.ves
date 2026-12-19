@@ -19,6 +19,7 @@ use self::{
     EX_UNARY,
     EX_NAME,
     EX_FIELD,
+    EX_LITERAL,
     TYPE_NAMED,
     TYPE_TUPLE,
     TYPE_FUNCTION,
@@ -30,11 +31,12 @@ use self::{
     GHOST_EXPR_OPERATOR,
     GHOST_LET_OPERATOR,
     GHOST_DECL_NAME,
+    GHOST_TYPE_NAME,
 };
 use @vesper-std/arena::idx_from_raw;
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{inc, n32, u32_at, w};
-use self::contracts::{Problem, Reason, clock_bound, failure, named, singleton, spells};
+use self::contracts::{LATER_ARITY, Problem, Reason, clock_bound, failure, named, singleton, spells};
 use self::generator_types::{COPY_AST_MODE, generator_local_mode};
 use self::generators::{
     AFFINE_AST_MODE,
@@ -159,17 +161,209 @@ fn type_mentions_symbol(in a: Ast, id: u32, symbol: u32) -> bool {
     false
 }
 
+fn unwrap_ghost_param_type(in a: Ast, id: u32) -> (bool, u32) {
+    let ty = type_at(in a, id);
+    if ty.kind == TYPE_NAMED
+        && spells(in a, ty.a, in GHOST_TYPE_NAME)
+        && list_len(in a, ty.b) == 1
+    {
+        (true, list_at(in a, ty.b, 0))
+    } else {
+        (false, id)
+    }
+}
+
+fn is_direct_later_witness(
+    in a: Ast,
+    f_is_proof: bool,
+    call: ExprNode,
+    param: ParamNode,
+    clock: u32,
+) -> bool {
+    if list_len(in a, call.c) != 1 {
+        return false;
+    }
+    let Option::Some(arg) = a.args.at(w(list_at(in a, call.c, 0))) else {
+        return false;
+    };
+    let mut arg_expr = expr_at(in a, arg.expr);
+    if arg_expr.kind == EX_UNARY && spells(in a, arg_expr.a, in GHOST_ARG_OPERATOR) {
+        arg_expr = expr_at(in a, arg_expr.b);
+    }
+    if arg_expr.kind != EX_NAME || arg_expr.a != param.name {
+        return false;
+    }
+    let (param_erased, inner_id) = unwrap_ghost_param_type(in a, param.ty);
+    if !f_is_proof && !param_erased {
+        return false;
+    }
+    let inner = type_at(in a, inner_id);
+    inner.kind == TYPE_NAMED
+        && spells(in a, inner.a, in LATER_TYPE_NAME)
+        && list_len(in a, inner.b) == LATER_ARITY
+        && type_name(in a, list_at(in a, inner.b, 0)) == clock
+        && !type_mentions_symbol(in a, list_at(in a, inner.b, 1), clock)
+}
+
+fn fn_is_proof_decl(in a: Ast, f: FnNode) -> bool {
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(w(u32_at(in a.m_bounds, i))) {
+            if b.owner == f.name {
+                if let Option::Some(tr) = a.trait_refs.at(w(b.trait_ref)) {
+                    if spells(in a, tr.name, in GHOST_DECL_NAME) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether every call of the function `f`, whose witness parameter `Later[k, T]`
+// it forces, supplies a witness valid at every clock index: `f` is private and
+// only ever called by name as `f[j](..)`, where `j` is a clock the caller
+// quantifies freshly (no ambient assumption mentions it) and the witness is
+// `delay[j](v)` of a literal or a parameter that does not mention `j`.
+fn witness_calls_closed(in a: Ast, f: FnNode, clock: u32) -> bool {
+    for i in 0..a.m_public.len() {
+        if u32_at(in a.m_public, i) == f.name {
+            return false;
+        }
+    }
+    let mut position: u64 = 0;
+    for i in 0..list_len(in a, f.params) {
+        if let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) {
+            if type_mentions_symbol(in a, param.ty, clock) {
+                position = i;
+                break;
+            }
+        }
+    }
+    let mut sites: u64 = 0;
+    let mut names: u64 = 0;
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_NAME && e.a == f.name && !local_callee(in a, e) {
+            names = names +% 1;
+        }
+        if e.kind != EX_CALL {
+            continue;
+        }
+        let op = expr_at(in a, e.a);
+        if op.kind != EX_INDEX {
+            continue;
+        }
+        let target = expr_at(in a, op.a);
+        if target.kind != EX_NAME || target.a != f.name {
+            continue;
+        }
+        if !closed_witness_call(in a, f, e, op, position) {
+            return false;
+        }
+        sites = sites +% 1;
+    }
+    sites == names
+}
+
+fn closed_witness_call(in a: Ast, f: FnNode, call: ExprNode, op: ExprNode, position: u64) -> bool {
+    let Option::Some(caller) = scope(in a, call) else {
+        return false;
+    };
+    if caller.name == f.name || list_len(in a, call.c) != list_len(in a, f.params) {
+        return false;
+    }
+    let written = expr_at(in a, op.b);
+    if written.kind != EX_NAME || !fresh_clock_with(in a, caller, call, written.a, false) {
+        return false;
+    }
+    let Option::Some(arg) = a.args.at(w(list_at(in a, call.c, position))) else {
+        return false;
+    };
+    let mut value = expr_at(in a, arg.expr);
+    if value.kind == EX_UNARY && spells(in a, value.a, in GHOST_ARG_OPERATOR) {
+        value = expr_at(in a, value.b);
+    }
+    if value.kind != EX_CALL || list_len(in a, value.c) != 1 {
+        return false;
+    }
+    if !delays_on_clock(in a, value, written.a) {
+        return false;
+    }
+    let Option::Some(inner) = a.args.at(w(list_at(in a, value.c, 0))) else {
+        return false;
+    };
+    clock_free_value(in a, caller, expr_at(in a, inner.expr), written.a)
+}
+
+// Whether `value` is a call of `delay` on `clock`: as written, `delay[k](..)`,
+// or as `clock_calls` has already rewritten it, `$clock_delay` with the clock
+// as its type argument.
+fn delays_on_clock(in a: Ast, value: ExprNode, clock: u32) -> bool {
+    let op = expr_at(in a, value.a);
+    if op.kind == EX_NAME {
+        return spells(in a, op.a, in MAKE)
+            && list_len(in a, value.b) == 1
+            && type_name(in a, list_at(in a, value.b, 0)) == clock;
+    }
+    if op.kind != EX_INDEX {
+        return false;
+    }
+    let name = expr_at(in a, op.a);
+    let written = expr_at(in a, op.b);
+    name.kind == EX_NAME
+        && spells(in a, name.a, in DELAY)
+        && written.kind == EX_NAME
+        && written.a == clock
+}
+
+// A literal, or a parameter of `f` whose type does not mention `clock`.
+fn clock_free_value(in a: Ast, f: FnNode, value: ExprNode, clock: u32) -> bool {
+    if value.kind == EX_LITERAL {
+        return true;
+    }
+    if value.kind != EX_NAME {
+        return false;
+    }
+    for i in 0..list_len(in a, f.params) {
+        if let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) {
+            if param.name == value.a {
+                return !type_mentions_symbol(in a, param.ty, clock);
+            }
+        }
+    }
+    false
+}
+
 // At `@0`, forcing `Later[k, T]` is sound iff `k: clock` is universally
-// quantified on `f` and absent from every ambient assumption in scope.
+// quantified on `f` and absent from every ambient assumption in scope. The one
+// exception is a `@proof` function's own witness parameter `Later[k, T]`,
+// which the function forces directly: its every call must then supply a
+// clock-closed witness (`witness_calls_closed`), validity at every index
+// (`lean/ClockQuotientSafety.lean`, `force_clock_closed`).
 fn fresh_ghost_clock(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> bool {
+    fresh_clock_with(in a, f, call, clock, false)
+        || (fresh_clock_with(in a, f, call, clock, true) && witness_calls_closed(in a, f, clock))
+}
+
+fn fresh_clock_with(in a: Ast, f: FnNode, call: ExprNode, clock: u32, witness: bool) -> bool {
     if !clock_bound(in a, f.name, clock) {
         return false;
     }
+    let is_proof = fn_is_proof_decl(in a, f);
+    let mut witnesses: u64 = 0;
     for i in 0..list_len(in a, f.params) {
         let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) else {
             return false;
         };
         if type_mentions_symbol(in a, param.ty, clock) {
+            if witness
+                && witnesses == 0
+                && is_direct_later_witness(in a, is_proof, call, param, clock)
+            {
+                witnesses = witnesses +% 1;
+                continue;
+            }
             return false;
         }
     }

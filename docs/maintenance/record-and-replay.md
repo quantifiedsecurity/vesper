@@ -108,11 +108,11 @@ Each package under `tests/cli/` holds `data/cli.calls` and a `main` that calls
 `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
 `@vesper-test/cli` (`packages/vesper-test-cli`). `vesper-cli-tests` keeps a Rust
 test file only while some of its tests are not
-in a golden. A file is deleted when every test that runs passes on the
-recording compiler, every invocation it makes is a row under `tests/cli/`, and
-it neither runs what a build produced nor reads an output file the build wrote.
-The packages `tests/cli/extra-1` and `extra-2` hold the rows that the other
-packages lack. A row is:
+in a golden. A file is deleted when every test of it passes on the
+recording compiler and every invocation it makes (the compiler, a C compiler
+or archiver, a program the build produced) is a row under `tests/cli/`, with
+the files the runs wrote. The packages `tests/cli/extra-1`, `extra-2` and
+`exec-1` hold the rows that the other packages lack. A row is:
 
 ```
 vesper <argv> <files> <stdin> <cwd> -> ok n<status> s<stdout> s<stderr>
@@ -124,6 +124,52 @@ The replay makes a fresh scratch directory, writes the files, runs `$VESPER`
 there with the same arguments and working directory, and requires the same
 status, stdout and stderr. A row that differs is named on standard error
 (`cli row 7 differs`).
+
+### Programs and output files
+
+A row may run something other than the compiler, and may record the files
+that a run wrote.
+
+```
+exec <argv> <files> <stdin> <cwd> c<id>.<step> -> ok n<status> s<stdout> s<stderr> o<outputs>
+```
+
+- `exec` runs `argv[0]`: a `$S/...` path (a program the build produced) or a
+  bare tool name such as `cc` or `ar`, found on `PATH`. Leading
+  `NAME=value` words set environment variables for the program. A tool row
+  compares the exit status only, because toolchains word their messages
+  differently.
+- `c<id>.<step>` chains the rows of one test. The rows share one scratch
+  directory and replay in step order, and each row's `files` holds only what
+  changed since the previous row ended.
+- `cwd` is `$R` for the repository, `$S` for the scratch directory and
+  `$S/<dir>` for a directory below it.
+- `o<outputs>` lists the files the run created or changed: for each, its
+  path, a kind letter, a decimal length and the content, ended by NUL bytes.
+  Kind `t` is text and must equal the recording. Kind `b` is a binary (an
+  object, an executable, an archive) and must begin with the recorded magic
+  (for an ELF file through `e_machine`, for a Mach-O file through its CPU
+  type, so a wrong target fails) and hold each recorded name: the symbols and strings of the file, not
+  the compiler's version notes. Kind `x` is a file that must exist and whose
+  content is not kept (a built program). Interfaces, lock files and manifests
+  are text. A row with an `o` token, empty or not, also requires that no other
+  file in the scratch directory was created or changed, so a lock file that
+  must stay as it was, or must not appear, is checked.
+
+A run that did not exit by itself (a signal, a timeout) never matches a
+recorded status. A session whose steps are not consecutive from 1 fails the
+replay.
+
+A program that a build produced is recorded as a stub that runs the real
+program, so a test that builds an executable and runs it yields a session:
+the build row, then one `exec` row for the executable.
+
+### Fixture directories
+
+Some tests run every file of a fixture directory. `tests/cli/fixtures` holds
+their rows and lists the directories. `fixtures_have_rows` fails with
+`fixture has no row` when a `.ves` file in a listed directory is named by no
+row, so a new fixture must come with a recorded row.
 
 These packages are built into executables rather than run by `vesper test`,
 because a unit test has no environment, file or process host. The task builds
@@ -159,8 +205,11 @@ The recorders are patches to the tag, not part of main:
   generated binding so every `pub fn` reports its arguments and result, and
   adds `vesper-glue`, which trims, merges and generates replay glue.
 - `tools/goldens/rust-cli-recorder.patch` adds `vesper-cli-shim`, which stands
-  in for the compiler and appends one row per run, and `vesper-cli-record`,
-  which runs every test with the shim and keeps the rows of tests that pass.
+  in for the compiler, for `cc` and `ar`, and for the programs a build
+  produces, and appends one row per run, and `vesper-cli-record`, which runs
+  every test with the shim, groups the rows of a test into a session and keeps
+  the rows of tests that pass. Give both tools absolute paths: the tests run
+  in `crates/vesper-cli-tests`.
 
 To record a library at the tag:
 

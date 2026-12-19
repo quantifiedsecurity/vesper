@@ -188,6 +188,33 @@ fn a_shared_or_pattern_body_reports_each_diagnostic_once() {
     );
 }
 
+/// From `nested_pattern_products_have_a_budget` (#6998).
+#[test]
+fn nested_or_pattern_products_have_a_budget() {
+    let zeros = vec!["0"; 20].join(", ");
+    let choices = vec!["0 | 1"; 20].join(", ");
+    let source = format!("fn main() -> u64 {{ match ({zeros}) {{ ({choices}) => 7, _ => 0 }} }}");
+    rejects(&source, "E0214");
+}
+
+/// From `alternatives_cannot_open_secrets_outside_const_time` (#6998).
+#[test]
+fn or_pattern_alternatives_reject_protected_wrappers_outside_const_time() {
+    rejects(
+        "copy struct Secret[T] { value: T } fn f(s: Option[Secret[u64]]) -> u64 { match s { Option::Some(Secret { value }) | Option::Some(Secret { value }) => value, Option::None => 0 } } fn main() -> u64 { 0 }",
+        "E0707",
+    );
+}
+
+/// From `alternatives_check_tensor_shapes_before_erasure` (#6998).
+#[test]
+fn or_pattern_alternatives_check_tensor_shapes_before_erasure() {
+    rejects(
+        "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]) } fn select(sink value: Shape) -> Tensor[F32, [2]] { match value { Shape::A(t) | Shape::B(t) => t } } fn main() -> u64 { 0 }",
+        "E0763",
+    );
+}
+
 // ---- value_enums ---------------------------------------------------------------------------
 
 /// From `value_enum_syntax_errors`.
@@ -343,6 +370,44 @@ fn one_enum_name_cannot_import_two_enums() {
         let found = package_codes(scratch.path());
         assert!(found.iter().any(|c| c == "E0113"), "{lib}: {found:?}");
     }
+}
+
+/// From `untyped_members_must_be_literals` and `untyped_members_get_the_declaration_checks` (#6998).
+#[test]
+fn untyped_value_enum_members_enforce_literal_and_declaration_checks() {
+    rejects(
+        "fn f() -> u64 { 3 } enum E: _ { A = f() } fn main() -> u64 { E::A }",
+        "E1541",
+    );
+    rejects(
+        "enum E: _ { A = 1, A = 2 } fn main() -> u64 { E::A }",
+        "E0100",
+    );
+    rejects(
+        "struct E { x: u64 } enum E: _ { A = 1 } fn main() -> u64 { 0 }",
+        "E1542",
+    );
+}
+
+/// From `untyped_members_are_shared_across_modules` (#6998).
+#[test]
+fn untyped_value_enum_members_are_shared_across_modules() {
+    let scratch = Scratch::new(&[
+        ("Loom.toml", &manifest("@demo/untyped", "")),
+        (
+            "src/common.ves",
+            "pub enum Helper: _ { Lookup = 1, Update, Trace = 6 }\n",
+        ),
+        (
+            "src/other.ves",
+            "use self::common::Helper;\npub fn decode(x: u8) -> u64 { match x { Helper::Update => 20, _ => 0 } }\n",
+        ),
+        (
+            "src/lib.ves",
+            "use self::common::Helper;\nuse self::other::decode;\nfn main() -> (u8, u64, u64) {\n    let tag: u8 = Helper::Lookup;\n    let hit = match 6u64 { Helper::Trace => 1, _ => 0 };\n    (tag, decode(Helper::Update), hit)\n}\n",
+        ),
+    ]);
+    assert_eq!(run(scratch.path()), "(1, 20, 1)");
 }
 
 // ---- loops ---------------------------------------------------------------------------------
