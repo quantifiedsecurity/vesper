@@ -1371,6 +1371,8 @@ impl<'a> Parser<'a> {
                     name,
                     bound: Mode::Copy,
                     row: false,
+                    default_effects: None,
+                    default_type: None,
                 });
                 if !self.eat(K::Comma) {
                     break;
@@ -1385,6 +1387,8 @@ impl<'a> Parser<'a> {
             }
             let name = self.ident();
             let mut bound = Mode::Linear;
+            let mut default_effects = None;
+            let mut default_type = None;
             if self.eat(K::Colon) {
                 if let Some(regions) = regions.as_deref_mut()
                     && row
@@ -1415,6 +1419,13 @@ impl<'a> Parser<'a> {
                     self.builder.finish_node();
                 } else if row {
                     self.expect(K::Eff);
+                    if self.eat(K::Eq) {
+                        if self.eat(K::Eff) || self.at(K::LBracket) {
+                            default_effects = Some(self.effect_row());
+                        } else {
+                            self.error("expected an effect row '[...]' after '='");
+                        }
+                    }
                 } else if self.at_word(0, "dim") {
                     // `N: dim` (§28.2): a tensor dimension parameter. Its kind
                     // is recovered from use by `vesper::tensor_types`.
@@ -1472,7 +1483,16 @@ impl<'a> Parser<'a> {
             } else if row {
                 self.error("effect row parameters require ': eff'");
             }
-            out.push(Generic { name, bound, row });
+            if !row && !clock && self.eat(K::Eq) {
+                default_type = Some(self.ty());
+            }
+            out.push(Generic {
+                name,
+                bound,
+                row,
+                default_effects,
+                default_type,
+            });
             if !self.eat(K::Comma) || self.pos == before {
                 break;
             }
@@ -3771,12 +3791,20 @@ impl<'a> Parser<'a> {
                     let row = if self.at(K::LBracket) {
                         self.effect_row()
                     } else {
-                        Effects {
-                            instances: vec![],
-                            tail: Some(self.lower()),
-                        }
+                        let first = self.lower();
+                        let mut instances = vec![];
+                        let tail = self.push_row_tail(&mut instances, first);
+                        Effects { instances, tail }
                     };
                     args.push(Type::Row(row));
+                } else if self.at(K::Upper) && self.nth(1) == K::Eq {
+                    let assoc_name = self.upper();
+                    self.bump_token();
+                    let bound_ty = self.ty();
+                    args.push(Type::Named(
+                        ASSOC_EQ_TYPE.into(),
+                        vec![Type::named(&assoc_name), bound_ty],
+                    ));
                 } else if self.at(K::Lower)
                     && !argument_type_name(self.text(0))
                     && !self.at_path_root()
@@ -3786,24 +3814,22 @@ impl<'a> Parser<'a> {
                     if self.eat(K::Colon) {
                         let name = self.upper();
                         let types = self.type_args();
+                        let mut instances = vec![Effect {
+                            label: Some(label),
+                            name,
+                            args: types,
+                        }];
                         let tail = if self.eat(K::Pipe) {
-                            Some(self.lower())
+                            let first = self.lower();
+                            self.push_row_tail(&mut instances, first)
                         } else {
                             None
                         };
-                        args.push(Type::Row(Effects {
-                            instances: vec![Effect {
-                                label: Some(label),
-                                name,
-                                args: types,
-                            }],
-                            tail,
-                        }));
+                        args.push(Type::Row(Effects { instances, tail }));
                     } else {
-                        args.push(Type::Row(Effects {
-                            instances: vec![],
-                            tail: Some(label),
-                        }));
+                        let mut instances = vec![];
+                        let tail = self.push_row_tail(&mut instances, label);
+                        args.push(Type::Row(Effects { instances, tail }));
                     }
                 } else if self.at(K::At) && self.nth(1) == K::LParen {
                     self.trivia();
@@ -3825,17 +3851,18 @@ impl<'a> Parser<'a> {
                 } else {
                     let t = self.ty();
                     if self.eat(K::Pipe) {
-                        let tail = Some(self.lower());
+                        let first = self.lower();
                         if let Type::Named(name, types) = t {
-                            args.push(Type::Row(Effects {
-                                instances: vec![Effect {
-                                    label: None,
-                                    name,
-                                    args: types,
-                                }],
-                                tail,
-                            }));
+                            let mut instances = vec![Effect {
+                                label: None,
+                                name,
+                                args: types,
+                            }];
+                            let tail = self.push_row_tail(&mut instances, first);
+                            args.push(Type::Row(Effects { instances, tail }));
                         } else {
+                            let mut discarded = vec![];
+                            let _ = self.push_row_tail(&mut discarded, first);
                             self.error("an effect row requires an effect name");
                             args.push(t);
                         }
@@ -3867,16 +3894,40 @@ impl<'a> Parser<'a> {
         }
         self.effect_row()
     }
+    fn push_row_tail(&mut self, instances: &mut Vec<Effect>, first: String) -> Option<String> {
+        let mut current = first;
+        while self.eat(K::Pipe) {
+            let next = self.lower();
+            if current != next
+                && !instances.iter().any(|e| {
+                    e.name == ROW_VAR_EFFECT && e.label.as_deref() == Some(current.as_str())
+                })
+            {
+                instances.push(Effect {
+                    label: Some(current),
+                    name: ROW_VAR_EFFECT.into(),
+                    args: vec![],
+                });
+            }
+            current = next;
+        }
+        instances.retain(|e| {
+            !(e.name == ROW_VAR_EFFECT && e.label.as_deref() == Some(current.as_str()))
+        });
+        Some(current)
+    }
     fn effect_row(&mut self) -> Effects {
         self.expect(K::LBracket);
         let mut out = Effects::default();
         while !self.at(K::RBracket) && !self.at(K::Eof) {
             if self.eat(K::Pipe) {
-                out.tail = Some(self.lower());
+                let first = self.lower();
+                out.tail = self.push_row_tail(&mut out.instances, first);
                 break;
             }
             if self.at(K::Lower) && self.nth(1) != K::Colon && !self.at_path_root() {
-                out.tail = Some(self.lower());
+                let first = self.lower();
+                out.tail = self.push_row_tail(&mut out.instances, first);
                 break;
             }
             let label = if self.at(K::Lower) && !self.at_path_root() {

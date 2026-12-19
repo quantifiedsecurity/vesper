@@ -305,7 +305,7 @@ the unsynced operations of each file survives in order, and the last surviving
 write per file is torn at a seeded byte). `crash_after(n)` makes the
 `n+1`-th mutating operation fail with `Crashed`. This models a page cache; it
 says nothing about whether a real filesystem, kernel or disk honours `fsync`.
-Quarry does not reuse `vesper-sim-session`'s `wal-frame-v1` model: that model
+Quarry does not reuse the `wal-frame-v1` model of `@vesper/sim-session`: that model
 logs checked source values for the CEK evaluator, not byte pages.
 
 ### Log format

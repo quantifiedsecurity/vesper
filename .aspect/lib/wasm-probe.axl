@@ -20,6 +20,10 @@ the probe checks:
   preopens, in this order), `dir: GUEST = SUBDIR` preopens a copy of SUBDIR of the probe's directory instead.
 - `left: GUEST/PATH = TEXT` requires the file at PATH under a preopen to hold exactly TEXT after the run
   (a PATH that ends in `/` must be a directory), `missing: GUEST/PATH` that nothing is there.
+- `stdout: TEXT` and `stderr: TEXT` require the guest to have written exactly TEXT (`\n` stands for a line feed, `\\` for a
+  backslash) to its standard output, not counting the answer line that Wasmtime prints last, and to its standard error.
+- `same: PROBE` requires the probe to build to the same component bytes as the probe PROBE (a `.probe` file path under
+  tests/wasm-probes, without the extension).
 - `runs: GUEST/PATH = N` requires the component the run left at PATH to build into a program whose `main` answers N.
 - `deps: @vesper/NAME` adds the compiler package packages/vesper-NAME as a dependency,
   `deps: @vesper-std/NAME` the library packages/vesper-std/NAME, and `deps: PACKAGE=PATH`
@@ -46,9 +50,12 @@ DIR = "dir"
 LEFT = "left"
 MISSING = "missing"
 RUNS = "runs"
+SAME = "same"
+STDOUT = "stdout"
+STDERR = "stderr"
 NONZERO = "nonzero"
-_VALUE_TAGS = [EXPECT, GAP, FUEL, HEAP, PACKAGE]
-_LIST_TAGS = [DEPS, REFUSED_TAG, DIR, LEFT, MISSING, RUNS]
+_VALUE_TAGS = [EXPECT, GAP, FUEL, HEAP, PACKAGE, STDOUT, STDERR]
+_LIST_TAGS = [DEPS, REFUSED_TAG, DIR, LEFT, MISSING, RUNS, SAME]
 _COMPILER_PREFIX = "@vesper/"
 _LIBRARY_PREFIX = "@vesper-std/"
 _COMPILER_PACKAGE_DIRECTORY = "packages/vesper-"
@@ -56,8 +63,8 @@ _LIBRARY_DIRECTORY = "packages/vesper-std/"
 _PATH_SEPARATOR = "="
 
 def parse_probe(text: str, comments: bool = True) -> dict:
-    """The directives of a probe: expect, gap, fuel, heap, package (each str or None); refused, deps, dir, left, missing, runs (lists)."""
-    probe = {EXPECT: None, REFUSED_TAG: [], GAP: None, FUEL: None, HEAP: None, PACKAGE: None, DEPS: [], DIR: [], LEFT: [], MISSING: [], RUNS: []}
+    """The directives of a probe: expect, gap, fuel, heap, package, stdout, stderr (each str or None); refused, deps, dir, left, missing, runs, same (lists)."""
+    probe = {EXPECT: None, REFUSED_TAG: [], GAP: None, FUEL: None, HEAP: None, PACKAGE: None, STDOUT: None, STDERR: None, DEPS: [], DIR: [], LEFT: [], MISSING: [], RUNS: [], SAME: []}
     for line in text.splitlines():
         line = line.strip()
         if comments:
@@ -107,11 +114,33 @@ def manifest(stem: str, deps: list[str]) -> str:
         text += '"%s" = { version = "^0.1", path = "/repo/%s" }\n' % (dep.partition(_PATH_SEPARATOR)[0], dependency_directory(dep))
     return text
 
+def answer_line(stdout: str) -> tuple:
+    """The (printed text, answer) of a run's standard output: Wasmtime prints the answer on the last line."""
+    body = stdout.removesuffix("\n")
+    cut = body.rfind("\n") + 1
+    return (body[:cut], body[cut:].strip())
+
+def unescape(text: str) -> str:
+    """`text` with `\\n` read as a line feed and `\\\\` as a backslash."""
+    return text.replace("\\\\", "\x00").replace("\\n", "\n").replace("\x00", "\\")
+
+def show(text: str) -> str:
+    """`text` on one line, with line feeds written out."""
+    return text.replace("\n", "\\n")
+
+def judge_streams(probe: dict, printed: str, errors: str) -> str:
+    """The failure message when the guest's printed text or standard error is not what `stdout:` or `stderr:` says, or the empty string."""
+    if probe[STDOUT] != None and printed != unescape(probe[STDOUT]):
+        return "wrote %s to stdout, not %s" % (show(printed), show(unescape(probe[STDOUT])))
+    if probe[STDERR] != None and errors != unescape(probe[STDERR]):
+        return "wrote %s to stderr, not %s" % (show(errors), show(unescape(probe[STDERR])))
+    return ""
+
 def outcome(refusal: str, ran_ok: bool, printed: str) -> str:
     """What a probe did: the refusal text with its prefix, the answer, or `trap`."""
     if refusal.strip():
         return REFUSED + refusal.strip()
-    return printed.strip() if ran_ok else TRAP
+    return answer_line(printed)[1] if ran_ok else TRAP
 
 def judge(probe: dict, got: str) -> str:
     """The failure message of a probe that got `got`, or the empty string."""

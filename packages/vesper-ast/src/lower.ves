@@ -234,6 +234,7 @@ use @vesper/front::words::{
 };
 use self::{
     ABSENT_CHILD,
+    ASSOC_EQ_TYPE_NAME,
     AdtNode,
     ArgNode,
     AssocBindNode,
@@ -304,6 +305,7 @@ use self::{
     QUOTIENT_TYPE_NAME,
     RANGE_EXCLUSIVE,
     RANGE_INCLUSIVE,
+    ROW_VAR_EFFECT_NAME,
     STRONG_UPDATE_TYPE_NAME,
     SUBSET_REFINEMENT_TYPE_NAME,
     StmtNode,
@@ -331,6 +333,8 @@ use self::{
     lit_at,
     none,
     pat_at,
+    set_generic_default_effects,
+    set_generic_default_type,
     type_at,
     type_name,
 };
@@ -1589,6 +1593,8 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
         let region = regions && row && nth(in l, 1) == k_colon() && at_region_bound(in l, 2);
         let name = ident(inout l);
         let mut bound: u8 = 2;
+        let mut default_effs: u32 = none();
+        let mut default_ty: u32 = none();
         if eat(inout l, k_colon()) {
             if region {
                 bump(inout l);
@@ -1608,6 +1614,11 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                 l.pending.push(b.raw());
             } else if row {
                 expect(inout l, k_eff());
+                if eat(inout l, k_eq()) {
+                    if eat(inout l, k_eff()) || at(in l, k_l_bracket()) {
+                        default_effs = effect_row(inout l);
+                    }
+                }
             } else if at_word(in l, 0, w_dim()) {
                 bump(inout l);
             } else {
@@ -1657,10 +1668,19 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                 }
             }
         }
+        if !row && !clock && !region && eat(inout l, k_eq()) {
+            default_ty = ty(inout l);
+        }
         if region {
             l.regions.push(name);
         } else {
             let g = l.ast.generics.alloc(GenericNode { name, bound, row });
+            if default_effs != none() {
+                set_generic_default_effects(inout l.ast, g.raw(), default_effs);
+            }
+            if default_ty != none() {
+                set_generic_default_type(inout l.ast, g.raw(), default_ty);
+            }
             push(inout l, g.raw());
         }
         if !eat(inout l, k_comma()) || l.pos == before {
@@ -4783,11 +4803,26 @@ fn type_args(inout l: L) -> u32 {
             let effs = if at(in l, k_l_bracket()) {
                 effect_row(inout l)
             } else {
-                let tail = lower(inout l);
-                effects_node(inout l, 0, tail)
+                let em = mark(in l);
+                let first = lower(inout l);
+                let tail = push_row_tail(inout l, em, first);
+                let inst = list_from(inout l, em);
+                effects_node(inout l, inst, tail)
             };
             let t = mkt(inout l, 4, effs, 0, 0, 0);
             push(inout l, t);
+        } else if at(in l, k_upper()) && nth(in l, 1) == k_eq() {
+            let assoc_name = upper(inout l);
+            bump(inout l);
+            let bound_ty = ty(inout l);
+            let assoc_ty = named(inout l, assoc_name, 0);
+            let pm = mark(in l);
+            push(inout l, assoc_ty);
+            push(inout l, bound_ty);
+            let pair_args = list_from(inout l, pm);
+            let marker = l.ast.names.intern(in ASSOC_EQ_TYPE_NAME).id();
+            let eq_ty = named(inout l, marker, pair_args);
+            push(inout l, eq_ty);
         } else if at(in l, k_lower())
             && !is_argument_word(tword(in l, cur))
             && !at_path_root(in l)
@@ -4798,20 +4833,24 @@ fn type_args(inout l: L) -> u32 {
             if eat(inout l, k_colon()) {
                 let name = upper(inout l);
                 let types = type_args(inout l);
-                let tail = if eat(inout l, k_pipe()) {
-                    lower(inout l)
-                } else {
-                    none()
-                };
                 let e = effect_node(inout l, label, name, types);
                 let em = mark(in l);
                 push(inout l, e);
+                let tail = if eat(inout l, k_pipe()) {
+                    let first = lower(inout l);
+                    push_row_tail(inout l, em, first)
+                } else {
+                    none()
+                };
                 let inst = list_from(inout l, em);
                 let effs = effects_node(inout l, inst, tail);
                 let t = mkt(inout l, 4, effs, 0, 0, 0);
                 push(inout l, t);
             } else {
-                let effs = effects_node(inout l, 0, label);
+                let em = mark(in l);
+                let tail = push_row_tail(inout l, em, label);
+                let inst = list_from(inout l, em);
+                let effs = effects_node(inout l, inst, tail);
                 let t = mkt(inout l, 4, effs, 0, 0, 0);
                 push(inout l, t);
             }
@@ -4836,17 +4875,21 @@ fn type_args(inout l: L) -> u32 {
         } else {
             let t = ty(inout l);
             if eat(inout l, k_pipe()) {
-                let tail = lower(inout l);
+                let first = lower(inout l);
                 let tn = type_at(in l.ast, t);
                 if tn.kind == 1 {
                     let e = effect_node(inout l, none(), tn.a, tn.b);
                     let em = mark(in l);
                     push(inout l, e);
+                    let tail = push_row_tail(inout l, em, first);
                     let inst = list_from(inout l, em);
                     let effs = effects_node(inout l, inst, tail);
                     let r = mkt(inout l, 4, effs, 0, 0, 0);
                     push(inout l, r);
                 } else {
+                    let em = mark(in l);
+                    let _ = push_row_tail(inout l, em, first);
+                    l.stk.truncate(em);
                     push(inout l, t);
                 }
             } else {
@@ -4868,6 +4911,49 @@ pub fn effects(inout l: L) -> u32 {
     effect_row(inout l)
 }
 
+fn has_row_var_on_stack(in l: L, from: u64, marker: u32, var_sym: u32) -> bool {
+    for i in from..l.stk.len() {
+        let en = l.ast.effect_nodes.get_or(
+            idx_from_raw[EffectNode](u32_at(in l.stk, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        if en.name == marker && en.label == var_sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_row_tail(inout l: L, from: u64, first: u32) -> u32 {
+    let mut cur_var = first;
+    while eat(inout l, k_pipe()) {
+        let next_var = lower(inout l);
+        let marker = l.ast.names.intern(in ROW_VAR_EFFECT_NAME).id();
+        if cur_var != next_var && !has_row_var_on_stack(in l, from, marker, cur_var) {
+            let e = effect_node(inout l, cur_var, marker, 0);
+            push(inout l, e);
+        }
+        cur_var = next_var;
+    }
+    if l.stk.len() > from {
+        let marker = l.ast.names.intern(in ROW_VAR_EFFECT_NAME).id();
+        let mut write = from;
+        for i in from..l.stk.len() {
+            let id = u32_at(in l.stk, i);
+            let en = l.ast.effect_nodes.get_or(
+                idx_from_raw[EffectNode](id),
+                EffectNode { label: none(), name: none(), args: 0 },
+            );
+            if !(en.name == marker && en.label == cur_var) {
+                let _ = l.stk.try_set(write, id);
+                write = inc(write);
+            }
+        }
+        l.stk.truncate(write);
+    }
+    cur_var
+}
+
 fn effect_row(inout l: L) -> u32 {
     expect(inout l, k_l_bracket());
     let m = mark(in l);
@@ -4877,11 +4963,13 @@ fn effect_row(inout l: L) -> u32 {
             break;
         }
         if eat(inout l, k_pipe()) {
-            tail = lower(inout l);
+            let first = lower(inout l);
+            tail = push_row_tail(inout l, m, first);
             break;
         }
         if at(in l, k_lower()) && nth(in l, 1) != k_colon() && !at_path_root(in l) {
-            tail = lower(inout l);
+            let first = lower(inout l);
+            tail = push_row_tail(inout l, m, first);
             break;
         }
         let label = if at(in l, k_lower()) && !at_path_root(in l) {
@@ -8387,6 +8475,67 @@ test {
             }
         }
         true
+    }
+
+    const EXPECTED_CH7_2_ITEMS: u64 = 2;
+    const EXPECTED_CH7_2_ROW_MARKER_INSTANCES: u64 = 1;
+    const EXPECTED_CH7_2_POS_ARGS: u64 = 1;
+    const EXPECTED_CH7_2_ASSOC_ARGS: u64 = 1;
+    const FIRST_INDEX: u64 = 0;
+
+    fn test_ch7_2_trait_default_row_assoc_bound_and_multirow_union_lower() -> bool {
+        let source = "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { init }";
+        let lowered = lower_source(in source);
+        if lowered.p.d.code.len() != 0
+            || lowered.desync != 0
+            || lowered.ast.m_items.len() != EXPECTED_CH7_2_ITEMS
+        {
+            return false;
+        }
+        let tr = match lowered.ast.traits.get(idx_from_raw[TraitNode](0)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let gid = list_at(in lowered.ast, tr.generics, FIRST_INDEX);
+        let def_eff = @vesper/ast::generic_default_effects(in lowered.ast, gid);
+        if def_eff == none() {
+            return false;
+        }
+        let assoc_id = list_at(in lowered.ast, tr.assoc, FIRST_INDEX);
+        let assoc = match lowered.ast.assoc_decls.get(idx_from_raw[AssocDeclNode](assoc_id)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if assoc.bound != TyMode::Linear {
+            return false;
+        }
+        let fold_fn = fn_at(in lowered, 1);
+        let effs = match lowered.ast.effects.get(idx_from_raw[EffectsNode](fold_fn.effects)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if effs.tail == none()
+            || list_len(in lowered.ast, effs.instances) != EXPECTED_CH7_2_ROW_MARKER_INSTANCES
+        {
+            return false;
+        }
+        let bnd = match lowered.ast.bounds.get(idx_from_raw[BoundNode](0)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let tref = match lowered.ast.trait_refs.get(idx_from_raw[TraitRefNode](bnd.trait_ref)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let (assoc_name, _rhs) = @vesper/ast::trait_ref_assoc_at(
+            in lowered.ast,
+            tref.args,
+            FIRST_INDEX,
+        );
+        @vesper/ast::trait_ref_pos_count(in lowered.ast, tref.args) == EXPECTED_CH7_2_POS_ARGS
+            && @vesper/ast::trait_ref_assoc_count(in lowered.ast, tref.args)
+                == EXPECTED_CH7_2_ASSOC_ARGS
+            && lowered.ast.names.symbol_eq(symbol_from_id(assoc_name), in "Item")
     }
 }
 

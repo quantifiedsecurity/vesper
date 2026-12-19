@@ -35,7 +35,7 @@ use self::build::{
 };
 use self::cfg::fun;
 use self::fn_input::Fns;
-use self::input::{Effect, Effects, Op, Param};
+use self::input::{Effect, Effects, Op, PactConf, PactDecls, PactTrait, Param};
 use self::ty::{emit_ty, spells, ty_check};
 
 const NONE32: u32 = 4294967295;
@@ -954,4 +954,259 @@ pub fn recursive_structs(in builder: B, in types: Types, in world: World) -> Chu
         }
     }
     r#out
+}
+
+const PACT_NAMED_INSTANCE: u64 = 1;
+const PACT_ANONYMOUS_INSTANCE: u64 = 0;
+const PACT_NO_DEFAULT: u64 = 0;
+const PACT_NAMED_BINDER: u64 = 1;
+const PACT_MONAD_BINDER_COUNT: u64 = 2;
+
+fn trait_uses_monad(in pact: PactDecls, trait_name: u32) -> bool {
+    for i in 0..pact.traits.len() {
+        let tr = pact.trait_at(i);
+        if tr.name == trait_name {
+            return tr.has_monad;
+        }
+    }
+    false
+}
+
+fn emit_pact_trait_app(
+    inout builder: B,
+    in types: Types,
+    in pact: PactDecls,
+    trait_name: u32,
+    self_ty: u32,
+    arg_start: u32,
+    arg_count: u32,
+    with_monad: bool,
+    box_active: bool,
+) {
+    let extra_monad: u64 = if with_monad { 1 } else { 0 };
+    let total_args = (1 +% w(arg_count)) +% extra_monad;
+    let mark = builder.app(total_args);
+    builder.sref(trait_name);
+    builder.args(mark);
+    builder.arg();
+    emit_ty(inout builder, in types, self_ty, box_active);
+    for k in 0..w(arg_count) {
+        builder.arg();
+        emit_ty(inout builder, in types, pact.type_arg(add(w(arg_start), k)), box_active);
+    }
+    if with_monad {
+        builder.arg();
+        builder.named(in "m");
+    }
+}
+
+// Each Pact `trait` extracted as a Lean 4 `class` declaration:
+// `class Trait (Self : Type) (A : Type) .. [(m : Type → Type)] where
+//    Assoc : Type
+//    method : P1 → .. → [m] R`.
+pub fn pact_trait_classes(
+    inout builder: B,
+    in types: Types,
+    in world: World,
+    in pact: PactDecls,
+) -> u64 {
+    let trait_count = pact.traits.len();
+    for i in 0..trait_count {
+        let tr = pact.trait_at(i);
+        builder.check(tr.name, in "name");
+        for g in 0..w(tr.gen_count) {
+            builder.check(pact.trait_gen(tr, g), in "identifier");
+        }
+        for a in 0..w(tr.assoc_count) {
+            builder.check(pact.trait_assoc(tr, a), in "identifier");
+        }
+        for m in 0..w(tr.method_count) {
+            let method = pact.trait_method(tr, m);
+            builder.check(method.name, in "identifier");
+            for p in 0..w(method.param_count) {
+                let pm = pact.method_param(method, p);
+                ty_check(inout builder, in types, pm.ty, world.box_active);
+            }
+            ty_check(inout builder, in types, method.result, world.box_active);
+            for p in 0..w(method.param_count) {
+                let pm = pact.method_param(method, p);
+                if pm.pass == TyPass::Inout {
+                    ty_check(inout builder, in types, pm.ty, world.box_active);
+                }
+            }
+        }
+        builder.w(D_TYPE);
+        builder.w(TD_CLASS);
+        builder.name(tr.name);
+        let monad_binder: u64 = if tr.has_monad { 1 } else { 0 };
+        builder.w((1 +% w(tr.gen_count)) +% monad_binder);
+        builder.binder(B_EXPLICIT, in "Self");
+        builder.type0();
+        for g in 0..w(tr.gen_count) {
+            builder.w(B_EXPLICIT);
+            builder.w(PACT_NAMED_BINDER);
+            builder.ident(pact.trait_gen(tr, g));
+            builder.type0();
+        }
+        if tr.has_monad {
+            builder.binder(B_EXPLICIT, in "m");
+            builder.monad_ty();
+        }
+        builder.w(w(tr.assoc_count) +% w(tr.method_count));
+        for a in 0..w(tr.assoc_count) {
+            builder.ident(pact.trait_assoc(tr, a));
+            builder.type0();
+            builder.w(PACT_NO_DEFAULT);
+        }
+        for m in 0..w(tr.method_count) {
+            let method = pact.trait_method(tr, m);
+            builder.ident(method.name);
+            for p in 0..w(method.param_count) {
+                builder.w(T_ARROW);
+                emit_ty(inout builder, in types, pact.method_param(method, p).ty, world.box_active);
+            }
+            if method.effectful {
+                let mark = builder.app(1);
+                builder.named(in "m");
+                builder.args(mark);
+                builder.arg();
+            }
+            let mut results: u64 = 1;
+            for p in 0..w(method.param_count) {
+                if pact.method_param(method, p).pass == TyPass::Inout {
+                    results = results +% 1;
+                }
+            }
+            if results > 1 {
+                builder.w(T_PRODUCT);
+                builder.w(results);
+            }
+            emit_ty(inout builder, in types, method.result, world.box_active);
+            for p in 0..w(method.param_count) {
+                let pm = pact.method_param(method, p);
+                if pm.pass == TyPass::Inout {
+                    emit_ty(inout builder, in types, pm.ty, world.box_active);
+                }
+            }
+            builder.w(PACT_NO_DEFAULT);
+        }
+    }
+    trait_count
+}
+
+// Each Pact canonical `impl` (anonymous `instance`) or named `model`
+// (`instance ModelName`) extracted as a Lean 4 `instance` declaration.
+pub fn pact_conf_instances(
+    inout builder: B,
+    in types: Types,
+    in world: World,
+    in pact: PactDecls,
+) -> u64 {
+    let conf_count = pact.confs.len();
+    for i in 0..conf_count {
+        let cf = pact.conf_at(i);
+        if cf.has_model {
+            builder.check(cf.model_name, in "name");
+        }
+        for g in 0..w(cf.gen_count) {
+            builder.check(pact.conf_gen(cf, g), in "identifier");
+        }
+        for k in 0..w(cf.where_count) {
+            let wh = pact.conf_where(cf, k);
+            builder.check(wh.trait_name, in "name");
+            ty_check(inout builder, in types, wh.self_ty, world.box_active);
+            for a in 0..w(wh.arg_count) {
+                ty_check(
+                    inout builder,
+                    in types,
+                    pact.type_arg(add(w(wh.arg_start), a)),
+                    world.box_active,
+                );
+            }
+        }
+        builder.check(cf.trait_name, in "name");
+        ty_check(inout builder, in types, cf.self_ty, world.box_active);
+        for a in 0..w(cf.arg_count) {
+            ty_check(
+                inout builder,
+                in types,
+                pact.type_arg(add(w(cf.arg_start), a)),
+                world.box_active,
+            );
+        }
+        for a in 0..w(cf.assoc_count) {
+            let bind = pact.conf_assoc(cf, a);
+            builder.check(bind.name, in "identifier");
+            ty_check(inout builder, in types, bind.ty, world.box_active);
+        }
+        for m in 0..w(cf.method_count) {
+            let mbind = pact.conf_method(cf, m);
+            builder.check(mbind.name, in "identifier");
+            builder.check(mbind.target_fn, in "name");
+        }
+        let needs_monad = trait_uses_monad(in pact, cf.trait_name);
+        let monad_binders: u64 = if needs_monad {
+            PACT_MONAD_BINDER_COUNT
+        } else {
+            0
+        };
+        builder.w(D_INSTANCE);
+        if cf.has_model {
+            builder.w(PACT_NAMED_INSTANCE);
+            builder.name(cf.model_name);
+        } else {
+            builder.w(PACT_ANONYMOUS_INSTANCE);
+        }
+        builder.w((w(cf.gen_count) +% monad_binders) +% w(cf.where_count));
+        for g in 0..w(cf.gen_count) {
+            builder.w(B_IMPLICIT);
+            builder.w(PACT_NAMED_BINDER);
+            builder.ident(pact.conf_gen(cf, g));
+            builder.type0();
+        }
+        if needs_monad {
+            builder.implicit_type_m();
+            builder.monad_instance();
+        }
+        for k in 0..w(cf.where_count) {
+            let wh = pact.conf_where(cf, k);
+            let wh_monad = trait_uses_monad(in pact, wh.trait_name);
+            builder.instance_binder();
+            emit_pact_trait_app(
+                inout builder,
+                in types,
+                in pact,
+                wh.trait_name,
+                wh.self_ty,
+                wh.arg_start,
+                wh.arg_count,
+                wh_monad,
+                world.box_active,
+            );
+        }
+        emit_pact_trait_app(
+            inout builder,
+            in types,
+            in pact,
+            cf.trait_name,
+            cf.self_ty,
+            cf.arg_start,
+            cf.arg_count,
+            needs_monad,
+            world.box_active,
+        );
+        builder.w(T_RECORD);
+        builder.w(w(cf.assoc_count) +% w(cf.method_count));
+        for a in 0..w(cf.assoc_count) {
+            let bind = pact.conf_assoc(cf, a);
+            builder.ident(bind.name);
+            emit_ty(inout builder, in types, bind.ty, world.box_active);
+        }
+        for m in 0..w(cf.method_count) {
+            let mbind = pact.conf_method(cf, m);
+            builder.ident(mbind.name);
+            builder.sref(mbind.target_fn);
+        }
+    }
+    conf_count
 }

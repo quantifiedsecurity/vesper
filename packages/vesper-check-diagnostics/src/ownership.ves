@@ -4053,6 +4053,9 @@ fn move_conflicts(
     if moved.kind == E_NAME && moved.start == site && let_else_transfer(in ck, e, moved) {
         return false;
     }
+    if moved.kind == E_NAME && reinitializes_whole_binding(in ck, e, moved, root, site) {
+        return false;
+    }
     let end = function_end(in spans, moved.start);
     let terminal = returned && returns_from_function(in ck, moved, end);
     let reach = reach_end(in ck, e, end);
@@ -4219,6 +4222,47 @@ fn let_else_transfer(in ck: Ck, e: u32, moved: Ex) -> bool {
             && body.end <= moved.start
             && ck.kid(widen_u64(body.a)) == e
             && pattern_binds(in ck, arm.pat, moved.x)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn reinitializes_whole_binding(in ck: Ck, e: u32, moved: Ex, root: u32, site: u64) -> bool {
+    if site == NONE64 || moved.kind != E_NAME || moved.y != 0 {
+        return false;
+    }
+    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    while next < ck.exs.len() {
+        let idx = wrapping_u32(next);
+        let assign_ex = ck.ex(idx);
+        next = ck.next_enclosing(next +% 1, moved.start, moved.end);
+        if assign_ex.kind != E_ASSIGN || assign_ex.y != 0 {
+            continue;
+        }
+        let target = ck.ex(assign_ex.x);
+        if target.kind != E_NAME
+            || target.y != 0
+            || target.x != root
+            || ex_site(in ck, assign_ex.x) != site
+        {
+            continue;
+        }
+        let rhs = ck.ex(assign_ex.z);
+        let mut direct = assign_ex.z == e;
+        if !direct && rhs.kind == E_CALL {
+            for k in 0..widen_u64(rhs.n) {
+                let arg = arg_at(in ck, widen_u64(rhs.a) +% k);
+                if arg.expr == e {
+                    direct = true;
+                }
+            }
+        }
+        if direct
+            && !names_binding_overlapping(in ck, root, site, rhs.start, moved.start, moved, e)
+            && !names_binding_overlapping(in ck, root, site, moved.end, rhs.end, moved, e)
+            && !captured_later(in ck, root, rhs.start, rhs.end)
         {
             return true;
         }

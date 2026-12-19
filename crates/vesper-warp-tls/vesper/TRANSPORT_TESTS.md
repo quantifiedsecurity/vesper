@@ -22,7 +22,7 @@ The default feature is `rustls-compat`.
 | `vesper-warp::endpoint` and `stream::StreamSet` | `channel`, `listener`, `route`, `mux`, `recovery`, `@vesper/prism-h3-warp::streams` | The application endpoint implements reliable stream and datagram delivery. `raw.ves` handles the unreliable Echo and Discard modes with a paced FIFO. The mapped XDP adapter can hold raw frames through ACK or loss. `launch.ves` shares raw launch reservations and listener turns across connections. The Rust endpoint also stages reliable sends and owns NIC submissions. |
 | Prism `Transport`, `ClientConnection`, `ServerConnection`, Prism services and WebTransport | `ScheduledTransport`, `@vesper/prism-h3-warp`, `@vesper/prism-h3-linux` | The standalone feature removes the installed Warp adapter. The default feature offers that adapter. The public Rust API retains its trait and host adapters. |
 | `vesper-chorus/src/warpnet.rs` | `@vesper/chorus-warp` verifies both peer identities and carries VCS1 on scheduled unidirectional streams. `:warp_differential` checks exact frames, session monitor delivery, credit stalls, loss and STOP_SENDING. | The installed WarpNet owns host placement, mailboxes, the fault schedule and the software NIC. Its Rust Warp imports remain. |
-| `vesper-sim-session/src/model/umem.rs` | `@vesper/warp-xdp` exercises mapped queues | The simulation uses SoftXsk, conservation accounting and fault injection. Mapped queue replay does not replace that API. |
+| `packages/vesper-sim-driver/src/umem.ves` | `@vesper/warp-xdp` exercises mapped queues | The simulation uses SoftXsk, conservation accounting and fault injection. Mapped queue replay does not replace that API. |
 
 ## TLS and QUIC
 

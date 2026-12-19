@@ -25,6 +25,7 @@ use self::mono_check::{
     CxPool,
     MonoDiags,
     MonoTables,
+    check_conf_assoc_constraints,
     check_obligations,
     close_bounded,
     closed,
@@ -32,6 +33,7 @@ use self::mono_check::{
     finish_diag,
     get_call_cx,
     get_fn_cx,
+    infer_callee_from_bounds,
     is_dyn_generic,
     push_diag,
     read_box_coercions,
@@ -47,6 +49,7 @@ use self::resolve::{
     generated_name_for_conf,
     put_bytes,
     put_sym_bytes,
+    row_arg_in_env,
     select_in_cx,
     sig_at,
     sym_starts_with,
@@ -55,7 +58,20 @@ use self::resolve::{
 };
 use self::session::{PactSession, session_open_reader};
 use self::session_input::{put_num, put_str, read_q_names, read_q_types};
-use self::tyops::{Sy, key_segment, mentions, same_type};
+use self::tyops::{
+    Sy,
+    assoc_eq_name,
+    assoc_eq_ty,
+    binding_of,
+    conform_type,
+    is_assoc_eq,
+    key_segment,
+    mentions,
+    row_arg,
+    same_type,
+    tref_pos_arg,
+    tref_pos_count,
+};
 
 const K_NAMED: u8 = TyKind::Named;
 const K_ROW: u8 = TyKind::Row;
@@ -340,32 +356,83 @@ fn find_inst(in plan: PlanState, origin: u32, in tys: ChunkSeq[u32], in evs: Chu
     NONE32
 }
 
-fn split_stub_sym(inout names: Names, symbol: u32) -> (bool, u32, u32) {
+const STUB_PREFIX_LEN: u64 = 6;
+const STUB_KIND_PLAIN: u8 = 0;
+const STUB_KIND_BOUND: u8 = 1;
+const STUB_KIND_WHERE: u8 = 2;
+const ASCII_DOLLAR: u8 = 36;
+const ASCII_W: u8 = 119;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+
+fn parse_stub_decimal(in names: Names, symbol: u32, start: u64, end: u64) -> (bool, u64) {
+    if start >= end {
+        return (false, 0);
+    }
+    let mut value: u64 = 0;
+    for i in start..end {
+        let byte = names.byte(symbol, i);
+        if byte < ASCII_ZERO || byte > ASCII_NINE {
+            return (false, 0);
+        }
+        value = value *% DECIMAL_BASE +% widen_u64(byte -% ASCII_ZERO);
+    }
+    (true, value)
+}
+
+fn split_stub_sym(inout names: Names, symbol: u32) -> (bool, u32, u32, u8, u64) {
     if !sym_starts_with(in names, symbol, "bound$") {
-        return (false, NONE32, NONE32);
+        return (false, NONE32, NONE32, STUB_KIND_PLAIN, 0);
     }
     let sym_len = names.size(symbol);
     let mut sep = NONE64;
-    for i in 6..sym_len {
-        if names.byte(symbol, i) == 36 {
+    for i in STUB_PREFIX_LEN..sym_len {
+        if names.byte(symbol, i) == ASCII_DOLLAR {
             sep = i;
             break;
         }
     }
     if sep == NONE64 {
-        return (false, NONE32, NONE32);
+        return (false, NONE32, NONE32, STUB_KIND_PLAIN, 0);
     }
+    let mut tag_sep = NONE64;
+    for i in add(sep, 1)..sym_len {
+        if add(i, 1) < sym_len
+            && names.byte(symbol, i) == ASCII_DOLLAR
+            && names.byte(symbol, add(i, 1)) == ASCII_DOLLAR
+        {
+            tag_sep = i;
+            break;
+        }
+    }
+    let method_end = if tag_sep == NONE64 { sym_len } else { tag_sep };
     let mut trait_bytes = ChunkSeq::with_capacity[u8](sep);
-    for i in 6..sep {
+    for i in STUB_PREFIX_LEN..sep {
         trait_bytes.push(names.byte(symbol, i));
     }
-    let mut method_bytes = ChunkSeq::with_capacity[u8](sym_len);
-    for i in add(sep, 1)..sym_len {
+    let mut method_bytes = ChunkSeq::with_capacity[u8](method_end);
+    for i in add(sep, 1)..method_end {
         method_bytes.push(names.byte(symbol, i));
     }
     let trait_sym = names.intern(in trait_bytes.as_slice());
     let method_sym = names.intern(in method_bytes.as_slice());
-    (true, trait_sym, method_sym)
+    if tag_sep == NONE64 {
+        return (true, trait_sym, method_sym, STUB_KIND_PLAIN, 0);
+    }
+    let payload_start = add(tag_sep, 2);
+    if payload_start < sym_len && names.byte(symbol, payload_start) == ASCII_W {
+        let (ok, idx) = parse_stub_decimal(in names, symbol, add(payload_start, 1), sym_len);
+        if ok {
+            return (true, trait_sym, method_sym, STUB_KIND_WHERE, idx);
+        }
+    } else {
+        let (ok, idx) = parse_stub_decimal(in names, symbol, payload_start, sym_len);
+        if ok {
+            return (true, trait_sym, method_sym, STUB_KIND_BOUND, idx);
+        }
+    }
+    (true, trait_sym, method_sym, STUB_KIND_PLAIN, 0)
 }
 
 fn select_evidence(
@@ -382,6 +449,23 @@ fn select_evidence(
     span_end: u64,
     inout errors: MonoDiags,
 ) -> (bool, u64) {
+    let tr_idx = find_trait_idx(in sess.decls, trait_name);
+    let mut pos_args = ChunkSeq::new[u32]();
+    for i in 0..args.len() {
+        let arg = args.try_get(i).unwrap_or(0);
+        if !is_assoc_eq(in sess.ctx.types, sess.syms, arg) {
+            let mut norm = arg;
+            if arg != sess.ctx.types.infer && tr_idx != NONE64 {
+                let trait_row = trait_at(in sess.decls, tr_idx);
+                if pos_args.len() < w(trait_row.gen_count)
+                    && gen_at(in sess.decls.gens, add(w(trait_row.gen_start), pos_args.len())).row
+                {
+                    norm = row_arg_in_env(inout sess.ctx.types, in context.env_params, arg);
+                }
+            }
+            pos_args.push(norm);
+        }
+    }
     if origin_idx != NONE64 {
         let bound_start = w(u32_at(in mono.fn_bound_start, origin_idx));
         let bound_count = w(u32_at(in mono.fn_bound_count, origin_idx));
@@ -401,26 +485,76 @@ fn select_evidence(
             }
             let targ_start = w(u32_at(in mono.bnd_arg_start, bound_idx));
             let targ_count = w(u32_at(in mono.bnd_arg_count, bound_idx));
-            if targ_count != args.len() {
+            let mut bnd_pos = ChunkSeq::new[u32]();
+            for ai in 0..targ_count {
+                let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
+                if !is_assoc_eq(in sess.ctx.types, sess.syms, raw_arg) {
+                    let mut sub_arg = substitute(inout sess.ctx.types, raw_arg, in origin_vars);
+                    if tr_idx != NONE64 {
+                        let trait_row = trait_at(in sess.decls, tr_idx);
+                        if bnd_pos.len() < w(trait_row.gen_count)
+                            && gen_at(
+                                in sess.decls.gens,
+                                add(w(trait_row.gen_start), bnd_pos.len()),
+                            )
+                                .row
+                        {
+                            sub_arg = row_arg_in_env(
+                                inout sess.ctx.types,
+                                in context.env_params,
+                                sub_arg,
+                            );
+                        }
+                    }
+                    bnd_pos.push(sub_arg);
+                }
+            }
+            if bnd_pos.len() != pos_args.len() {
                 continue;
             }
             let mut ok = true;
-            for ai in 0..targ_count {
-                let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
-                let subst_arg = substitute(inout sess.ctx.types, raw_arg, in origin_vars);
-                let actual_arg = args.try_get(ai).unwrap_or(0);
+            for ai in 0..bnd_pos.len() {
+                let subst_arg = u32_at(in bnd_pos, ai);
+                let actual_arg = u32_at(in pos_args, ai);
                 if !same_type(in sess.ctx.types, sess.syms, subst_arg, actual_arg) {
                     ok = false;
                     break;
                 }
             }
             if ok {
-                return (true, u64_at(in origin_ev, bi));
+                let conf_idx = u64_at(in origin_ev, bi);
+                if !check_conf_assoc_constraints(
+                    inout sess,
+                    conf_idx,
+                    trait_name,
+                    ty,
+                    in pos_args.as_slice(),
+                    in args,
+                    span_start,
+                    span_end,
+                    inout errors,
+                ) {
+                    return (false, 0);
+                }
+                return (true, conf_idx);
             }
         }
     }
-    let outcome = select_in_cx(inout sess, in context, trait_name, ty, 0, in args);
+    let outcome = select_in_cx(inout sess, in context, trait_name, ty, 0, in pos_args.as_slice());
     if outcome.status == ST_OK {
+        if !check_conf_assoc_constraints(
+            inout sess,
+            outcome.val,
+            trait_name,
+            ty,
+            in pos_args.as_slice(),
+            in args,
+            span_start,
+            span_end,
+            inout errors,
+        ) {
+            return (false, 0);
+        }
         return (true, outcome.val);
     }
     let mut trait_text = ChunkSeq::new[u8]();
@@ -642,18 +776,26 @@ fn conformance_target(
         w(conf.gen_count),
         inout conf_vars,
     );
+    let mut pos_args = ChunkSeq::new[u32]();
+    for ai in 0..args.len() {
+        let a_ty = u32_at(in args, ai);
+        if !is_assoc_eq(in sess.ctx.types, sess.syms, a_ty) {
+            pos_args.push(a_ty);
+        }
+    }
     let tref = tref_at(in sess.decls, w(conf.tref));
-    let targ_count = if w(tref.arg_count) < args.len() {
-        w(tref.arg_count)
+    let conf_pos_n = tref_pos_count(in sess.ctx.types, sess.syms, in sess.decls, tref);
+    let targ_count = if conf_pos_n < pos_args.len() {
+        conf_pos_n
     } else {
-        args.len()
+        pos_args.len()
     };
     for ai in 0..targ_count {
-        let actual = u32_at(in args, ai);
+        let actual = u32_at(in pos_args, ai);
         if !closed(in sess.ctx.types, actual) {
             continue;
         }
-        let pattern = u32_at(in sess.decls.words, add(w(tref.arg_start), ai));
+        let pattern = tref_pos_arg(in sess.ctx.types, sess.syms, in sess.decls, tref, ai);
         let _m2 = match_type(
             in sess.ctx.types,
             sess.syms,
@@ -1213,16 +1355,102 @@ fn plan_body(
             );
         }
         let callee_sym = u32_at(in mono.fn_names, callee);
-        let (is_stub, trait_sym, method_sym) = split_stub_sym(inout sess.ctx.names, callee_sym);
+        let (is_stub, trait_sym, method_sym, stub_kind, stub_tag_idx) = split_stub_sym(
+            inout sess.ctx.names,
+            callee_sym,
+        );
         if is_stub {
-            let named_self = vars.get(sess.ctx.names.intern(in "Self".as_bytes()));
-            // `$Self` is the stub's receiver parameter name.
-            let dollar_self = vars.get(sess.ctx.names.intern(in "$Self".as_bytes()));
-            let self_ty = if dollar_self != NONE32 {
-                dollar_self
+            let tr_idx = find_trait_idx(in sess.decls, trait_sym);
+            let mut self_ty = NONE32;
+            let mut args = ChunkSeq::new[u32]();
+            if stub_kind == STUB_KIND_BOUND && stub_tag_idx < sess.decls.bounds.len() {
+                let bsyn = sess.decls.bound_syn(stub_tag_idx);
+                let bound_param = vars.get(bsyn.param);
+                self_ty = if bound_param != NONE32 {
+                    bound_param
+                } else {
+                    let named_param = sess.ctx.types.named0(bsyn.param);
+                    let sub_param = substitute(inout sess.ctx.types, named_param, in origin_vars);
+                    default_type(inout sess.ctx.types, sub_param)
+                };
+                if tr_idx != NONE64 {
+                    let trait_row = trait_at(in sess.decls, tr_idx);
+                    let tref = tref_at(in sess.decls, w(bsyn.tref));
+                    let pos_n = tref_pos_count(in sess.ctx.types, sess.syms, in sess.decls, tref);
+                    let count = if pos_n < w(trait_row.gen_count) {
+                        pos_n
+                    } else {
+                        w(trait_row.gen_count)
+                    };
+                    for gi in 0..count {
+                        let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), gi));
+                        let raw_arg = tref_pos_arg(
+                            in sess.ctx.types,
+                            sess.syms,
+                            in sess.decls,
+                            tref,
+                            gi,
+                        );
+                        let sub_raw = substitute(inout sess.ctx.types, raw_arg, in origin_vars);
+                        let sub_arg = if trait_gen.row {
+                            row_arg(inout sess.ctx.types, sub_raw)
+                        } else {
+                            sub_raw
+                        };
+                        args.push(default_type(inout sess.ctx.types, sub_arg));
+                    }
+                }
+            } else if stub_kind == STUB_KIND_WHERE && stub_tag_idx < sess.decls.wheres.len() {
+                let wh = sess.decls.where_row(stub_tag_idx);
+                let sub_wh_ty = substitute(inout sess.ctx.types, wh.ty, in origin_vars);
+                self_ty = default_type(inout sess.ctx.types, sub_wh_ty);
+                if tr_idx != NONE64 {
+                    let trait_row = trait_at(in sess.decls, tr_idx);
+                    let tref = tref_at(in sess.decls, w(wh.tref));
+                    let pos_n = tref_pos_count(in sess.ctx.types, sess.syms, in sess.decls, tref);
+                    let count = if pos_n < w(trait_row.gen_count) {
+                        pos_n
+                    } else {
+                        w(trait_row.gen_count)
+                    };
+                    for gi in 0..count {
+                        let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), gi));
+                        let raw_arg = tref_pos_arg(
+                            in sess.ctx.types,
+                            sess.syms,
+                            in sess.decls,
+                            tref,
+                            gi,
+                        );
+                        let sub_raw = substitute(inout sess.ctx.types, raw_arg, in origin_vars);
+                        let sub_arg = if trait_gen.row {
+                            row_arg(inout sess.ctx.types, sub_raw)
+                        } else {
+                            sub_raw
+                        };
+                        args.push(default_type(inout sess.ctx.types, sub_arg));
+                    }
+                }
             } else {
-                named_self
-            };
+                let named_self = vars.get(sess.ctx.names.intern(in "Self".as_bytes()));
+                // `$Self` is the stub's receiver parameter name.
+                let dollar_self = vars.get(sess.ctx.names.intern(in "$Self".as_bytes()));
+                self_ty = if dollar_self != NONE32 {
+                    dollar_self
+                } else {
+                    named_self
+                };
+                if tr_idx != NONE64 {
+                    let trait_row = trait_at(in sess.decls, tr_idx);
+                    let infer_ty = sess.ctx.types.infer;
+                    args.resize(w(trait_row.gen_count), 0);
+                    for gi in 0..w(trait_row.gen_count) {
+                        let generic = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), gi));
+                        let arg = vars.get(generic.name);
+                        let _ = args.try_set(gi, if arg != NONE32 { arg } else { infer_ty });
+                    }
+                }
+            }
             let mut self_name = NONE32;
             if self_ty != NONE32 {
                 let self_node = sess.ctx.types.node(self_ty);
@@ -1236,21 +1464,8 @@ fn plan_body(
             plan.sc_trait.push(trait_sym);
             plan.sc_method.push(method_sym);
             plan.sc_self.push(self_name);
-            if self_ty == NONE32 {
+            if self_ty == NONE32 || tr_idx == NONE64 {
                 continue;
-            }
-            let tr_idx = find_trait_idx(in sess.decls, trait_sym);
-            if tr_idx == NONE64 {
-                continue;
-            }
-            let trait_row = trait_at(in sess.decls, tr_idx);
-            let infer_ty = sess.ctx.types.infer;
-            let mut args = ChunkSeq::with_capacity[u32](w(trait_row.gen_count));
-            args.resize(w(trait_row.gen_count), 0);
-            for gi in 0..w(trait_row.gen_count) {
-                let generic = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), gi));
-                let arg = vars.get(generic.name);
-                let _ = args.try_set(gi, if arg != NONE32 { arg } else { infer_ty });
             }
             let context = get_call_cx(in pool, in mono, origin_idx, call_idx);
             let (ok, conf_idx) = select_evidence(
@@ -1295,11 +1510,28 @@ fn plan_body(
             let _ = local_target.try_set(rewrite_count, target);
             rewrite_count = rewrite_count +% 1;
         } else if u8_at(in bounded, callee) != 0 {
+            let context = get_call_cx(in pool, in mono, origin_idx, call_idx);
+            infer_callee_from_bounds(inout sess, in mono, in context, callee, inout vars);
             let mut any_open = false;
-            for vi in 0..vars.vals.len() {
-                if !closed(in sess.ctx.types, u32_at(in vars.vals, vi)) {
+            let callee_gen_start = w(u32_at(in mono.fn_gen_start, callee));
+            let callee_gen_count = w(u32_at(in mono.fn_gen_count, callee));
+            for gi in 0..callee_gen_count {
+                let gname = u32_at(in mono.gen_names, add(callee_gen_start, gi));
+                if is_dyn_generic(in sess.ctx.names, gname) {
+                    continue;
+                }
+                let bound_val = vars.get(gname);
+                if bound_val == NONE32 || !closed(in sess.ctx.types, bound_val) {
                     any_open = true;
                     break;
+                }
+            }
+            if !any_open {
+                for vi in 0..vars.vals.len() {
+                    if !closed(in sess.ctx.types, u32_at(in vars.vals, vi)) {
+                        any_open = true;
+                        break;
+                    }
                 }
             }
             if any_open {
@@ -1316,7 +1548,6 @@ fn plan_body(
                 );
                 continue;
             }
-            let context = get_call_cx(in pool, in mono, origin_idx, call_idx);
             let callee_ev = callee_evidence(
                 inout sess,
                 in mono,

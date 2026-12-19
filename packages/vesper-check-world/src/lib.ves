@@ -50,12 +50,19 @@ use @vesper/ast::{
     TraitRefNode,
     VariantNode,
     WhereNode,
+    ast_clone_in_heap,
     expr_at,
+    find_local_trait_node,
+    generic_default_effects,
+    is_assoc_eq_type,
     list_at,
     list_len,
     lit_at,
+    needs_model_brands,
     none,
     pat_at,
+    saturate_trait_defaults,
+    trait_ref_pos_count,
     type_at,
 };
 use @vesper/ast::generators::{GENERATOR_BORROW_DELEGATE, GENERATOR_DELEGATE, GENERATOR_YIELD};
@@ -2215,6 +2222,15 @@ fn declaration_generics(inout e.{names}: Enc, in a: Ast, list: u32, inout words:
     generics(inout e, in a, list, inout words);
 }
 
+fn declaration_row_type(inout e: Enc, in a: Ast, effects_id: u32) -> u64 {
+    let mut effects = take_vector[u64](inout e.vectors.words);
+    effects.push(TY_ROW);
+    row(inout e, in a, effects_id, inout effects);
+    let interned = intern_type(inout e, in effects);
+    return_vector[u64](inout e.vectors.words, sink effects);
+    interned
+}
+
 fn declaration_trait_ref(
     inout e: Enc,
     in a: Ast,
@@ -2224,9 +2240,46 @@ fn declaration_trait_ref(
     let r = a.trait_refs.get(idx_from_raw[TraitRefNode](id))?;
     words.push(opt_ast_name(inout e, in a, r.package));
     words.push(ast_name(inout e, in a, r.name));
-    words.push(list_len(in a, r.args));
-    for i in 0..list_len(in a, r.args) {
-        words.push(ty(inout e, in a, list_at(in a, r.args, i), in off()));
+    let raw_count = list_len(in a, r.args);
+    let pos_count = trait_ref_pos_count(in a, r.args);
+    let mut extra_defaults: u64 = 0;
+    let mut tr_generics: u32 = 0;
+    if r.package == none() {
+        let tr_id = find_local_trait_node(in a, r.name);
+        if tr_id != none() {
+            if let Option::Some(tr) = a.traits.get(idx_from_raw[TraitNode](tr_id)) {
+                let gen_count = list_len(in a, tr.generics);
+                if pos_count < gen_count {
+                    let mut all_defaulted = true;
+                    for k in pos_count..gen_count {
+                        if generic_default_effects(in a, list_at(in a, tr.generics, k)) == none() {
+                            all_defaulted = false;
+                        }
+                    }
+                    if all_defaulted {
+                        extra_defaults = gen_count -% pos_count;
+                        tr_generics = tr.generics;
+                    }
+                }
+            }
+        }
+    }
+    words.push(raw_count +% extra_defaults);
+    for i in 0..raw_count {
+        let arg = list_at(in a, r.args, i);
+        if !is_assoc_eq_type(in a, arg) {
+            words.push(ty(inout e, in a, arg, in off()));
+        }
+    }
+    for k in 0..extra_defaults {
+        let def_eff = generic_default_effects(in a, list_at(in a, tr_generics, pos_count +% k));
+        words.push(declaration_row_type(inout e, in a, def_eff));
+    }
+    for i in 0..raw_count {
+        let arg = list_at(in a, r.args, i);
+        if is_assoc_eq_type(in a, arg) {
+            words.push(ty(inout e, in a, arg, in off()));
+        }
     }
     declaration_span(inout words, r.start, r.end);
     Option::Some(())
@@ -2409,7 +2462,7 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
 // The caller supplies the frontend's prepared AST, after any builtin-trait
 // injection or function-object lowering. Encoding declarations does not
 // check function bodies or prove trait dispatch.
-pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
+fn encode_pact_declaration_words(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
     let w = collected_of(in module);
     let mut e = enc_new(false, false, false, false);
     let mut r#out = ChunkSeq::new[u64]();
@@ -2420,6 +2473,15 @@ pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Opti
     finish(inout e, 0, inout r#out);
 
     Option::Some(r#out)
+}
+
+pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
+    if module.traits.is_empty() && !needs_model_brands(in module) {
+        return encode_pact_declaration_words(in module, in identity);
+    }
+    let mut normalized = ast_clone_in_heap(in module);
+    saturate_trait_defaults(inout normalized);
+    encode_pact_declaration_words(in normalized, in identity)
 }
 
 // `Frontend`'s session limits (`SolverConfig::default`) and the package
@@ -2522,7 +2584,7 @@ fn session_meta_words(
 // The input of a Pact session over `module` (`pact_words::session_input`):
 // the declaration section of `pact_declaration_input_words_of` followed by
 // the session metadata. `None` outside what the declaration encoder reads.
-pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
+fn encode_pact_session_words(in module: Ast) -> Option[ChunkSeq[u64]] {
     let w = collected_of(in module);
     let prelude = collected_of(in lower_source(in "").ast);
     let mut e = enc_new(false, false, false, false);
@@ -2535,6 +2597,15 @@ pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
     finish(inout e, 0, inout r#out);
 
     Option::Some(r#out)
+}
+
+pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
+    if module.traits.is_empty() && !needs_model_brands(in module) {
+        return encode_pact_session_words(in module);
+    }
+    let mut normalized = ast_clone_in_heap(in module);
+    saturate_trait_defaults(inout normalized);
+    encode_pact_session_words(in normalized)
 }
 
 // Standalone counterpart for a source whose traits are already explicit.

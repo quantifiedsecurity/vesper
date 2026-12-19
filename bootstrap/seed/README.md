@@ -7,8 +7,7 @@ with no Rust toolchain and no Wasmtime.
 
 The committed compiler seed itself is in [`../stage2-seed`](../stage2-seed/README.md)
 and runs under the pinned Wasmtime CLI. `vwasm` is an independent second
-runner that the Stage 2 gate (`crates/vesper-stage2-gate`) checks Wasmtime
-against.
+runner for what the Vesper Wasm backend emits.
 
 ## What it runs
 
@@ -26,18 +25,10 @@ built for the runner use the portable effect lowering.
 
 ## Checks that use it
 
-The gate's tests build the runner from source with the host C compiler
-(`$CC`, else `cc`; MSVC's `cl.exe` on Windows) and run it on what the current
-`@vesper/stage2` builds:
-
-- `tests/seed_runner.rs` runs every single-file corpus program (from
-  `tests/fixtures` and `examples`) with a parameterless `main` in both
-  Wasmtime and `vwasm`. They must agree on trap or return, the result bits,
-  stdout, and a digest of the whole linear memory. The same file builds the
-  Stage 1 front end (`packages/vesper-compiler`) and checks that `vwasm`
-  reproduces every result in [`bootstrap/stage1.lock`](../stage1.lock).
-- `tests/wasm_seed_package_io.rs` runs the standard I/O libraries over WASI
-  under both runners.
+`tests/wasm_seed_package_io.rs` in `crates/vesper-stage2-gate` builds `vwasm`
+from source with the host C compiler (`$CC`, else `cc`; MSVC's `cl.exe` on
+Windows) and runs the Stage 1 front end, as built by the current
+`@vesper/stage2`, over the front-end corpus under both Wasmtime and `vwasm`.
 
 ## Build and run
 

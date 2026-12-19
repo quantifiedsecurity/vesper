@@ -50,19 +50,47 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     AdtNode,
+    AssocBindNode,
+    AssocDeclNode,
     Ast,
+    ConfNode,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
+    FUNCTION_PARAM_TYPE,
+    FUNCTION_PARAM_WORDS,
+    FnNode,
+    GenericNode,
     ItemNode,
     ListRef,
+    PROJECTION_TYPE_NAME,
     ParamNode,
     StmtNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
+    TYPE_ROW,
+    TYPE_TUPLE,
+    TraitNode,
+    TraitRefNode,
     TypeNode,
+    WhereNode,
     ast_clone_in_heap,
+    effects_at,
     expr_at,
+    find_local_trait_node,
+    fn_node_at,
+    is_bracket_row_arg_type,
+    list_at,
+    list_len,
     none,
+    param_at,
     pat_at,
+    push_symbol,
+    saturate_trait_defaults,
+    symbol_eq,
+    symbol_eq_bytes,
+    trait_ref_pos_at,
+    trait_ref_pos_count,
     type_at,
 };
 use @vesper/ast::contracts::{
@@ -159,7 +187,12 @@ use @vesper/check-diagnostics::out_dest::{
     destinations,
     destinations_with_formals,
 };
-use @vesper/check-diagnostics::pact_ast::NO_BUILTINS;
+use @vesper/check-diagnostics::pact_ast::{
+    NO_BUILTINS,
+    SELF_PARAM,
+    SELF_TYPE,
+    conformance_function_name,
+};
 use @vesper/check-diagnostics::telemetry::telemetry_rows;
 use @vesper/check-diagnostics::trace::{
     TRACE_BEACON_ONLY,
@@ -4521,5 +4554,430 @@ pub fn lean_lower_input_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
         return Option::None;
     }
     // The stream after the status word, as the host's emit step sends it.
+    Option::Some(le_bytes(in words, 1))
+}
+
+pub const PACT_LEAN_SECTION_MAGIC: u64 = 0x50414354_4c45414e;
+const PACT_ITEM_TRAIT: u8 = 5;
+const PACT_ITEM_CONF: u8 = 6;
+const PACT_TY_NAMED: u64 = 1;
+const PACT_TY_TUPLE: u64 = 2;
+const PACT_TY_FN: u64 = 3;
+const PACT_TY_INFER: u64 = 5;
+const PACT_PROJECTION_ARITY: u64 = 3;
+const PACT_PROJECTION_BASE: u64 = 0;
+const PACT_PROJECTION_ASSOC: u64 = 2;
+const PACT_MAX_TYPE_DEPTH: u64 = 64;
+const PACT_PAD_MASK: u64 = 7;
+
+fn put_pact_bytes(inout words: ChunkSeq[u64], in bytes: Slice[u8]) {
+    let len = bytes.len();
+    words.push(len);
+    let word_count = (len +% PACT_PAD_MASK) / WORD_BYTES;
+    for w_idx in 0..word_count {
+        let base = w_idx *% WORD_BYTES;
+        let mut packed: u64 = 0;
+        for b_idx in 0..WORD_BYTES {
+            let pos = base +% b_idx;
+            if pos < len {
+                let byte_val = widen_u64(bytes.try_get(pos).unwrap_or(0));
+                packed = packed | (byte_val << (wrapping_u32(b_idx) *% BYTE_BITS));
+            }
+        }
+        words.push(packed);
+    }
+}
+
+fn put_pact_sym(in a: Ast, sym: u32, inout words: ChunkSeq[u64]) {
+    let mut buf = ChunkSeq::new[u8]();
+    push_symbol(in a, sym, inout buf);
+    put_pact_bytes(inout words, in buf.as_slice());
+}
+
+fn lookup_conf_assoc_ty(in a: Ast, conf_assoc_list: u32, assoc_sym: u32) -> u32 {
+    if conf_assoc_list == none() {
+        return none();
+    }
+    for i in 0..list_len(in a, conf_assoc_list) {
+        let bid = list_at(in a, conf_assoc_list, i);
+        if let Option::Some(bind) = a.assoc_binds.get(idx_from_raw[AssocBindNode](bid)) {
+            if symbol_eq_bytes_ast(in a, bind.name, assoc_sym) {
+                return bind.ty;
+            }
+        }
+    }
+    none()
+}
+
+fn symbol_eq_bytes_ast(in a: Ast, left: u32, right: u32) -> bool {
+    if left == right {
+        return true;
+    }
+    let mut right_bytes = ChunkSeq::new[u8]();
+    push_symbol(in a, right, inout right_bytes);
+    symbol_eq_bytes(in a, left, in right_bytes.as_slice())
+}
+
+fn put_pact_type(
+    in a: Ast,
+    ty_id: u32,
+    conf_assoc_list: u32,
+    depth: u64,
+    inout words: ChunkSeq[u64],
+) {
+    if ty_id == none() || depth >= PACT_MAX_TYPE_DEPTH {
+        words.push(PACT_TY_INFER);
+        return;
+    }
+    let n = type_at(in a, ty_id);
+    if n.kind == TYPE_NAMED {
+        if symbol_eq(in a, n.a, in PROJECTION_TYPE_NAME)
+            && list_len(in a, n.b) == PACT_PROJECTION_ARITY
+        {
+            let base_ty = type_at(in a, list_at(in a, n.b, PACT_PROJECTION_BASE));
+            let assoc_ty = type_at(in a, list_at(in a, n.b, PACT_PROJECTION_ASSOC));
+            if assoc_ty.kind == TYPE_NAMED {
+                if base_ty.kind == TYPE_NAMED && symbol_eq(in a, base_ty.a, in SELF_TYPE) {
+                    let bound_ty = lookup_conf_assoc_ty(in a, conf_assoc_list, assoc_ty.a);
+                    if bound_ty != none() {
+                        put_pact_type(in a, bound_ty, conf_assoc_list, depth +% 1, inout words);
+                        return;
+                    }
+                }
+                words.push(PACT_TY_NAMED);
+                put_pact_sym(in a, assoc_ty.a, inout words);
+                words.push(0);
+                return;
+            }
+        }
+        words.push(PACT_TY_NAMED);
+        put_pact_sym(in a, n.a, inout words);
+        let arity = list_len(in a, n.b);
+        let count_at = words.len();
+        words.push(0);
+        let mut emitted: u64 = 0;
+        for i in 0..arity {
+            let child = list_at(in a, n.b, i);
+            if type_at(in a, child).kind == TYPE_ROW || is_bracket_row_arg_type(in a, child) {
+                continue;
+            }
+            put_pact_type(in a, child, conf_assoc_list, depth +% 1, inout words);
+            emitted = emitted +% 1;
+        }
+        let _ = words.try_set(count_at, emitted);
+        return;
+    }
+    if n.kind == TYPE_TUPLE {
+        words.push(PACT_TY_TUPLE);
+        let arity = list_len(in a, n.a);
+        words.push(arity);
+        for i in 0..arity {
+            put_pact_type(in a, list_at(in a, n.a, i), conf_assoc_list, depth +% 1, inout words);
+        }
+        return;
+    }
+    if n.kind == TYPE_FUNCTION {
+        words.push(PACT_TY_FN);
+        let pair_words = list_len(in a, n.a);
+        let param_count = pair_words / FUNCTION_PARAM_WORDS;
+        words.push(param_count);
+        for i in 0..param_count {
+            let base = i *% FUNCTION_PARAM_WORDS;
+            let pass = widen_u64(list_at(in a, n.a, base));
+            let pty = list_at(in a, n.a, base +% FUNCTION_PARAM_TYPE);
+            words.push(pass);
+            put_pact_type(in a, pty, conf_assoc_list, depth +% 1, inout words);
+        }
+        put_pact_type(in a, n.b, conf_assoc_list, depth +% 1, inout words);
+        return;
+    }
+    words.push(PACT_TY_INFER);
+}
+
+fn trait_param_is_row(in a: Ast, trait_name: u32, pos_index: u64, arg_ty: u32) -> bool {
+    if type_at(in a, arg_ty).kind == TYPE_ROW || is_bracket_row_arg_type(in a, arg_ty) {
+        return true;
+    }
+    let tr_id = find_local_trait_node(in a, trait_name);
+    if tr_id != none() {
+        if let Option::Some(tr) = a.traits.get(idx_from_raw[TraitNode](tr_id)) {
+            if pos_index < list_len(in a, tr.generics) {
+                let gid = list_at(in a, tr.generics, pos_index);
+                if let Option::Some(g) = a.generics.get(idx_from_raw[GenericNode](gid)) {
+                    return g.row;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn lowered_has_function(in lowered_mod: Ast, in target_bytes: Slice[u8]) -> bool {
+    for i in 0..lowered_mod.fns.len() {
+        let f = fn_node_at(in lowered_mod, wrapping_u32(i));
+        if symbol_eq_bytes(in lowered_mod, f.name, in target_bytes) {
+            return true;
+        }
+    }
+    false
+}
+
+fn append_pact_lean_section(
+    in orig: Ast,
+    in lowered_mod: Ast,
+    source_len: u64,
+    inout words: ChunkSeq[u64],
+) {
+    if orig.traits.is_empty() && orig.confs.is_empty() {
+        return;
+    }
+    let mut sat = ast_clone_in_heap(in orig);
+    saturate_trait_defaults(inout sat);
+
+    let mut trait_ids = ChunkSeq::new[u32]();
+    let mut conf_ids = ChunkSeq::new[u32]();
+    for i in 0..sat.m_items.len() {
+        let item_id = sat.m_items.try_get(i).unwrap_or(none());
+        if let Option::Some(item) = sat.items.get(idx_from_raw[ItemNode](item_id)) {
+            if item.kind == PACT_ITEM_TRAIT {
+                if let Option::Some(tr) = sat.traits.get(idx_from_raw[TraitNode](item.node)) {
+                    if widen_u64(tr.start) < source_len {
+                        trait_ids.push(item.node);
+                    }
+                }
+            } else if item.kind == PACT_ITEM_CONF {
+                if let Option::Some(cf) = sat.confs.get(idx_from_raw[ConfNode](item.node)) {
+                    if widen_u64(cf.start) < source_len {
+                        if let Option::Some(tref) = sat.trait_refs
+                            .get(idx_from_raw[TraitRefNode](cf.trait_ref))
+                        {
+                            let mut all_present = true;
+                            for m in 0..list_len(in sat, cf.methods) {
+                                let mf = fn_node_at(in sat, list_at(in sat, cf.methods, m));
+                                match conformance_function_name(in sat, cf, tref.name, mf.name) {
+                                    Option::Some(fname) => {
+                                        if !lowered_has_function(
+                                            in lowered_mod,
+                                            in fname.as_bytes(),
+                                        ) {
+                                            all_present = false;
+                                        }
+                                    },
+                                    Option::None => {
+                                        all_present = false;
+                                    },
+                                }
+                            }
+                            if all_present {
+                                conf_ids.push(item.node);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if trait_ids.is_empty() && conf_ids.is_empty() {
+        return;
+    }
+
+    words.push(PACT_LEAN_SECTION_MAGIC);
+    words.push(trait_ids.len());
+    for i in 0..trait_ids.len() {
+        let tid = trait_ids.try_get(i).unwrap_or(0);
+        let tr = match sat.traits.get(idx_from_raw[TraitNode](tid)) {
+            Option::Some(t) => t,
+            Option::None => continue,
+        };
+        put_pact_sym(in sat, tr.name, inout words);
+        let mut type_gens = ChunkSeq::new[u32]();
+        let mut has_row_gen = false;
+        for g in 0..list_len(in sat, tr.generics) {
+            let gid = list_at(in sat, tr.generics, g);
+            if let Option::Some(gn) = sat.generics.get(idx_from_raw[GenericNode](gid)) {
+                if gn.row {
+                    has_row_gen = true;
+                } else {
+                    type_gens.push(gn.name);
+                }
+            }
+        }
+        let mut any_method_eff = false;
+        let method_total = list_len(in sat, tr.methods);
+        for m in 0..method_total {
+            let mf = fn_node_at(in sat, list_at(in sat, tr.methods, m));
+            let effs = effects_at(in sat, mf.effects);
+            if list_len(in sat, effs.instances) != 0 || effs.tail != none() {
+                any_method_eff = true;
+            }
+        }
+        let has_monad: u64 = if has_row_gen || any_method_eff { 1 } else { 0 };
+        words.push(has_monad);
+        words.push(type_gens.len());
+        for g in 0..type_gens.len() {
+            put_pact_sym(in sat, type_gens.try_get(g).unwrap_or(0), inout words);
+        }
+        let assoc_total = list_len(in sat, tr.assoc);
+        words.push(assoc_total);
+        for a_idx in 0..assoc_total {
+            let aid = list_at(in sat, tr.assoc, a_idx);
+            if let Option::Some(ad) = sat.assoc_decls.get(idx_from_raw[AssocDeclNode](aid)) {
+                put_pact_sym(in sat, ad.name, inout words);
+            }
+        }
+        words.push(method_total);
+        for m in 0..method_total {
+            let mf = fn_node_at(in sat, list_at(in sat, tr.methods, m));
+            put_pact_sym(in sat, mf.name, inout words);
+            let effs = effects_at(in sat, mf.effects);
+            let meff: u64 = if list_len(in sat, effs.instances) != 0 || effs.tail != none() {
+                1
+            } else {
+                0
+            };
+            words.push(meff);
+            let ptotal = list_len(in sat, mf.params);
+            words.push(ptotal);
+            for p in 0..ptotal {
+                let pm = param_at(in sat, list_at(in sat, mf.params, p));
+                words.push(widen_u64(pm.pass));
+                let pty_node = type_at(in sat, pm.ty);
+                if p == 0
+                    && (pty_node.kind != TYPE_NAMED
+                        && pty_node.kind != TYPE_TUPLE
+                        && pty_node.kind != TYPE_FUNCTION)
+                    && symbol_eq(in sat, pm.name, in SELF_PARAM)
+                {
+                    words.push(PACT_TY_NAMED);
+                    put_pact_bytes(inout words, in SELF_TYPE.as_bytes());
+                    words.push(0);
+                } else {
+                    put_pact_type(in sat, pm.ty, none(), 0, inout words);
+                }
+            }
+            put_pact_type(in sat, mf.result, none(), 0, inout words);
+        }
+    }
+
+    words.push(conf_ids.len());
+    for i in 0..conf_ids.len() {
+        let cid = conf_ids.try_get(i).unwrap_or(0);
+        let cf = match sat.confs.get(idx_from_raw[ConfNode](cid)) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        let tref = match sat.trait_refs.get(idx_from_raw[TraitRefNode](cf.trait_ref)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let has_model = cf.model != none();
+        words.push(if has_model { 1 } else { 0 });
+        if has_model {
+            put_pact_sym(in sat, cf.model, inout words);
+        }
+        let mut type_gens = ChunkSeq::new[u32]();
+        for g in 0..list_len(in sat, cf.generics) {
+            let gid = list_at(in sat, cf.generics, g);
+            if let Option::Some(gn) = sat.generics.get(idx_from_raw[GenericNode](gid)) {
+                if !gn.row {
+                    type_gens.push(gn.name);
+                }
+            }
+        }
+        words.push(type_gens.len());
+        for g in 0..type_gens.len() {
+            put_pact_sym(in sat, type_gens.try_get(g).unwrap_or(0), inout words);
+        }
+        let where_total = list_len(in sat, cf.wheres);
+        words.push(where_total);
+        for k in 0..where_total {
+            let wid = list_at(in sat, cf.wheres, k);
+            if let Option::Some(wh) = sat.wheres.get(idx_from_raw[WhereNode](wid)) {
+                if let Option::Some(wtref) = sat.trait_refs
+                    .get(idx_from_raw[TraitRefNode](wh.trait_ref))
+                {
+                    put_pact_sym(in sat, wtref.name, inout words);
+                    put_pact_type(in sat, wh.ty, cf.assoc, 0, inout words);
+                    let wpos = trait_ref_pos_count(in sat, wtref);
+                    let wcount_at = words.len();
+                    words.push(0);
+                    let mut wemitted: u64 = 0;
+                    for p_idx in 0..wpos {
+                        let warg = trait_ref_pos_at(in sat, wtref, p_idx);
+                        if !trait_param_is_row(in sat, wtref.name, p_idx, warg) {
+                            put_pact_type(in sat, warg, cf.assoc, 0, inout words);
+                            wemitted = wemitted +% 1;
+                        }
+                    }
+                    let _ = words.try_set(wcount_at, wemitted);
+                }
+            }
+        }
+        put_pact_sym(in sat, tref.name, inout words);
+        put_pact_type(in sat, cf.self_ty, cf.assoc, 0, inout words);
+        let pos_total = trait_ref_pos_count(in sat, tref);
+        let arg_count_at = words.len();
+        words.push(0);
+        let mut arg_emitted: u64 = 0;
+        for p_idx in 0..pos_total {
+            let arg = trait_ref_pos_at(in sat, tref, p_idx);
+            if !trait_param_is_row(in sat, tref.name, p_idx, arg) {
+                put_pact_type(in sat, arg, cf.assoc, 0, inout words);
+                arg_emitted = arg_emitted +% 1;
+            }
+        }
+        let _ = words.try_set(arg_count_at, arg_emitted);
+        let assoc_total = list_len(in sat, cf.assoc);
+        words.push(assoc_total);
+        for a_idx in 0..assoc_total {
+            let bid = list_at(in sat, cf.assoc, a_idx);
+            if let Option::Some(bind) = sat.assoc_binds.get(idx_from_raw[AssocBindNode](bid)) {
+                put_pact_sym(in sat, bind.name, inout words);
+                put_pact_type(in sat, bind.ty, cf.assoc, 0, inout words);
+            }
+        }
+        let method_total = list_len(in sat, cf.methods);
+        words.push(method_total);
+        for m in 0..method_total {
+            let mf = fn_node_at(in sat, list_at(in sat, cf.methods, m));
+            put_pact_sym(in sat, mf.name, inout words);
+            if let Option::Some(fname) = conformance_function_name(in sat, cf, tref.name, mf.name) {
+                put_pact_bytes(inout words, in fname.as_bytes());
+            } else {
+                put_pact_sym(in sat, mf.name, inout words);
+            }
+        }
+    }
+}
+
+// Like `lean_lower_input_words_of`, additionally appending the opt-in
+// `PACT_LEAN_SECTION_MAGIC` trailer so `@vesper/lean-extract` emits Lean 4
+// `class` definitions for `trait`s and `instance` definitions for canonical
+// `impl`s and named `model`s (§7.3).
+pub fn lean_lower_input_words_with_pact_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    if let Option::Some(m) = pact_lowering_module(in source, in a) {
+        let mut words = lean_lower_input_words_pact(in m);
+        if word_at(in words.as_slice(), 0) == PRODUCED {
+            append_pact_lean_section(in m.original, in m.module, source.len(), inout words);
+        }
+        return words;
+    }
+    let mut words = lean_lower_input_words_of(in source, in a);
+    if word_at(in words.as_slice(), 0) == PRODUCED {
+        append_pact_lean_section(in a, in a, source.len(), inout words);
+    }
+    words
+}
+
+pub fn lean_lower_input_words_with_pact(in source: Str) -> ChunkSeq[u64] {
+    let a = lower_source(in source).ast;
+    lean_lower_input_words_with_pact_of(in source, in a)
+}
+
+pub fn lean_lower_input_bytes_with_pact(in source: Str) -> Option[ChunkSeq[u8]] {
+    let words = lean_lower_input_words_with_pact(in source);
+    if word_at(in words.as_slice(), 0) != PRODUCED {
+        return Option::None;
+    }
     Option::Some(le_bytes(in words, 1))
 }

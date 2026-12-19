@@ -47,6 +47,9 @@ pub const PROJECTION_SUBJECT: u64 = 0;
 pub const PROJECTION_TRAIT: u64 = 1;
 pub const PROJECTION_MEMBER: u64 = 2;
 pub const DYN_TYPE_NAME: Str = "dyn";
+pub const CANONICAL_TYPE_NAME: Str = "Canonical";
+pub const CANONICAL_BRAND_PREFIX: Str = "Canonical$";
+pub const BRANDED_COLLECTION_PREFIX: Str = "$branded$";
 pub const STRONG_UPDATE_TYPE_NAME: Str = "$strong_update";
 pub const SUBSET_REFINEMENT_TYPE_NAME: Str = "$subset_refinement";
 pub const PATTERN_REFINEMENT_TYPE_NAME: Str = "$pattern_refinement";
@@ -174,6 +177,9 @@ pub const TYPE_PART_I_EXPR: u8 = 7;
 pub const TYPE_PART_I_PATTERN: u8 = 8;
 pub const FUNCTION_PARAM_WORDS: u64 = 2;
 pub const FUNCTION_PARAM_TYPE: u64 = 1;
+pub const ROW_VAR_EFFECT_NAME: Str = "$row";
+pub const ASSOC_EQ_TYPE_NAME: Str = "$assoc_eq";
+pub const GENERIC_DEFAULT_WORDS: u64 = 2;
 
 // Modes are 0 Copy, 1 Affine, 2 Linear (3 for an absent `Option[Mode]`);
 // passes are 0 In, 1 Inout, 2 Sink.
@@ -475,6 +481,10 @@ pub struct Ast {
     // The names of aliases a generic parameter hides, left by alias
     // expansion: the source text still spells them where no type node does.
     shadowed: ChunkSeq[u32],
+    // `(generic_id, effects_id)` pairs for row parameters declaring `= [...]` (§7.2).
+    generic_defaults: ChunkSeq[u32],
+    // `(generic_id, type_id)` pairs for type/brand parameters declaring `= Type` (§7.3).
+    generic_type_defaults: ChunkSeq[u32],
 }
 
 pub fn ast_new() -> Ast { ast_with_name_capacity(0) }
@@ -524,6 +534,8 @@ pub fn ast_with_name_capacity(count: u64) -> Ast {
         m_uses: ChunkSeq::new[u32](),
         m_public: ChunkSeq::new[u32](),
         shadowed: ChunkSeq::new[u32](),
+        generic_defaults: ChunkSeq::new[u32](),
+        generic_type_defaults: ChunkSeq::new[u32](),
     }
 }
 
@@ -1079,6 +1091,8 @@ pub fn ast_clone_in_heap(in a: Ast) -> Ast {
         m_uses: copy_seq[u32](in a.m_uses),
         m_public: copy_seq[u32](in a.m_public),
         shadowed: copy_seq[u32](in a.shadowed),
+        generic_defaults: copy_seq[u32](in a.generic_defaults),
+        generic_type_defaults: copy_seq[u32](in a.generic_type_defaults),
     }
 }
 
@@ -1114,6 +1128,1171 @@ impl Ast {
         self.pool.extend(in words);
         self.lists.alloc(ListRef { first, len: wrapping_u32(words.len()) }).raw()
     }
+}
+
+pub fn generic_default_effects(in a: Ast, generic_id: u32) -> u32 {
+    let mut k: u64 = 0;
+    while (k +% 1) < a.generic_defaults.len() {
+        if a.generic_defaults.try_get(k).unwrap_or(none()) == generic_id {
+            return a.generic_defaults.try_get(k +% 1).unwrap_or(none());
+        }
+        k = k +% GENERIC_DEFAULT_WORDS;
+    }
+    none()
+}
+
+pub fn set_generic_default_effects(inout a: Ast, generic_id: u32, effects_id: u32) {
+    a.generic_defaults.push(generic_id);
+    a.generic_defaults.push(effects_id);
+}
+
+pub fn generic_default_type(in a: Ast, generic_id: u32) -> u32 {
+    let mut k: u64 = 0;
+    while (k +% 1) < a.generic_type_defaults.len() {
+        if a.generic_type_defaults.try_get(k).unwrap_or(none()) == generic_id {
+            return a.generic_type_defaults.try_get(k +% 1).unwrap_or(none());
+        }
+        k = k +% GENERIC_DEFAULT_WORDS;
+    }
+    none()
+}
+
+pub fn set_generic_default_type(inout a: Ast, generic_id: u32, ty_id: u32) {
+    a.generic_type_defaults.push(generic_id);
+    a.generic_type_defaults.push(ty_id);
+}
+
+const ASSOC_EQ_ARITY: u64 = 2;
+const CANONICAL_ARITY: u64 = 2;
+const COLLECTION_BASE_ARITY: u64 = 2;
+const BRANDED_COLLECTION_ARITY: u64 = 3;
+const FIRST_TYPE_ARG: u64 = 0;
+const SECOND_TYPE_ARG: u64 = 1;
+const THIRD_TYPE_ARG: u64 = 2;
+const ITEM_KIND_ADT: u8 = 1;
+const ITEM_KIND_TRAIT: u8 = 5;
+const ITEM_KIND_CONF: u8 = 6;
+const MODE_COPY_RAW: u8 = 0;
+const MODE_LINEAR_RAW: u8 = 2;
+const MAX_BRAND_TYPE_DEPTH: u64 = 64;
+const DOLLAR_BYTE: u8 = 36;
+const COLON_BYTE: u8 = 58;
+const ASCII_ZERO_BYTE: u8 = 48;
+const DECIMAL_RADIX: u64 = 10;
+const CACHE_BTREE_BASE_NAME: Str = "CacheBTree";
+const FLAT_TABLE_BASE_NAME: Str = "FlatTable";
+const ORD_BASE_NAME: Str = "Ord";
+const HASH_BASE_NAME: Str = "Hash";
+const BRAND_PARAM_PREFIX: Str = "$brand_param_";
+const PROJECTION_MARKER_NAME: Str = "$projection";
+const ANY_TRAIT_MARKER_NAME: Str = "$any";
+const DYN_MARKER_NAME: Str = "dyn";
+const SHAPE_MARKER_NAME: Str = "[]";
+const PROJECTION_TRAIT_ARG: u64 = 1;
+const PROJECTION_ARITY: u64 = 3;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+
+fn symbol_starts_lower(in a: Ast, sym: u32) -> bool {
+    let (start, end) = a.names.span(symbol_from_id(sym));
+    if end <= start {
+        return false;
+    }
+    let first = a.names.text_byte(start).unwrap_or(0);
+    first >= ASCII_LOWER_A && first <= ASCII_LOWER_Z
+}
+
+pub fn is_bracket_row_arg_type(in a: Ast, ty: u32) -> bool {
+    let n = type_at(in a, ty);
+    if n.kind != TYPE_NAMED || !symbol_eq(in a, n.a, in SHAPE_MARKER_NAME) {
+        return false;
+    }
+    let elem_count = list_len(in a, n.b);
+    for i in 0..elem_count {
+        let elem = type_at(in a, list_at(in a, n.b, i));
+        if elem.kind != TYPE_NAMED || symbol_eq(in a, elem.a, in SHAPE_MARKER_NAME) {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_bracket_row_arg_in_place(inout a: Ast, arg_id: u32) {
+    if !is_bracket_row_arg_type(in a, arg_id) {
+        return;
+    }
+    let arg_node = type_at(in a, arg_id);
+    let elem_count = list_len(in a, arg_node.b);
+    let effs = if elem_count == 0 {
+        a.effects.alloc(EffectsNode { instances: 0, tail: none() }).raw()
+    } else if elem_count == 1 {
+        let elem0 = type_at(in a, list_at(in a, arg_node.b, 0));
+        if list_len(in a, elem0.b) == 0 && symbol_starts_lower(in a, elem0.a) {
+            a.effects.alloc(EffectsNode { instances: 0, tail: elem0.a }).raw()
+        } else {
+            let eff_node = a.effect_nodes
+                .alloc(EffectNode { label: none(), name: elem0.a, args: elem0.b })
+                .raw();
+            let mark = a.list_mark();
+            a.list_word(eff_node);
+            let inst_list = a.finish_list(mark);
+            a.effects.alloc(EffectsNode { instances: inst_list, tail: none() }).raw()
+        }
+    } else {
+        let mut eff_ids = ChunkSeq::with_capacity[u32](elem_count);
+        for i in 0..elem_count {
+            let elem = type_at(in a, list_at(in a, arg_node.b, i));
+            let eff_node = a.effect_nodes
+                .alloc(EffectNode { label: none(), name: elem.a, args: elem.b })
+                .raw();
+            eff_ids.push(eff_node);
+        }
+        let mark = a.list_mark();
+        for i in 0..eff_ids.len() {
+            a.list_word(eff_ids.try_get(i).unwrap_or(none()));
+        }
+        let inst_list = a.finish_list(mark);
+        a.effects.alloc(EffectsNode { instances: inst_list, tail: none() }).raw()
+    };
+    a.types.set(
+        idx_from_raw[TypeNode](arg_id),
+        TypeNode { kind: TYPE_ROW, a: effs, b: 0, c: 0, d: 0 },
+    );
+}
+
+pub fn is_assoc_eq_type(in a: Ast, ty: u32) -> bool {
+    let n = type_at(in a, ty);
+    n.kind == TYPE_NAMED
+        && symbol_eq(in a, n.a, in ASSOC_EQ_TYPE_NAME)
+        && list_len(in a, n.b) == ASSOC_EQ_ARITY
+}
+
+pub fn assoc_eq_binding(in a: Ast, ty: u32) -> (u32, u32) {
+    let n = type_at(in a, ty);
+    let assoc_ty = type_at(in a, list_at(in a, n.b, 0));
+    (assoc_ty.a, list_at(in a, n.b, 1))
+}
+
+pub fn find_local_trait_node(in a: Ast, name: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item_id = a.m_items.try_get(i).unwrap_or(none());
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](item_id),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind == ITEM_KIND_TRAIT {
+            if let Option::Some(tr) = a.traits.get(idx_from_raw[TraitNode](item.node)) {
+                if tr.name == name {
+                    return item.node;
+                }
+            }
+        }
+    }
+    none()
+}
+
+pub fn trait_ref_pos_count(in a: Ast, args_list: u32) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..list_len(in a, args_list) {
+        if !is_assoc_eq_type(in a, list_at(in a, args_list, i)) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+pub fn trait_ref_pos_at(in a: Ast, args_list: u32, pos_idx: u64) -> u32 {
+    let mut seen: u64 = 0;
+    for i in 0..list_len(in a, args_list) {
+        let arg = list_at(in a, args_list, i);
+        if !is_assoc_eq_type(in a, arg) {
+            if seen == pos_idx {
+                return arg;
+            }
+            seen = seen +% 1;
+        }
+    }
+    none()
+}
+
+pub fn trait_ref_assoc_count(in a: Ast, args_list: u32) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..list_len(in a, args_list) {
+        if is_assoc_eq_type(in a, list_at(in a, args_list, i)) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+pub fn trait_ref_assoc_at(in a: Ast, args_list: u32, assoc_idx: u64) -> (u32, u32) {
+    let mut seen: u64 = 0;
+    for i in 0..list_len(in a, args_list) {
+        let arg = list_at(in a, args_list, i);
+        if is_assoc_eq_type(in a, arg) {
+            if seen == assoc_idx {
+                return assoc_eq_binding(in a, arg);
+            }
+            seen = seen +% 1;
+        }
+    }
+    (none(), none())
+}
+
+pub fn find_local_adt_node(in a: Ast, name: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item_id = a.m_items.try_get(i).unwrap_or(none());
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](item_id),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind == ITEM_KIND_ADT {
+            if let Option::Some(adt) = a.adts.get(idx_from_raw[AdtNode](item.node)) {
+                if adt.name == name {
+                    return item.node;
+                }
+            }
+        }
+    }
+    none()
+}
+
+pub fn symbol_base_eq(in a: Ast, sym: u32, in target: Str) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let (start, end) = a.names.span(symbol_from_id(sym));
+    if end < start {
+        return false;
+    }
+    let mut base_start = start;
+    for idx in start..end {
+        let b = a.names.text_byte(idx).unwrap_or(0);
+        if b == DOLLAR_BYTE || b == COLON_BYTE {
+            base_start = idx +% 1;
+        }
+    }
+    let tb = target.as_bytes();
+    if (end -% base_start) != tb.len() {
+        return false;
+    }
+    for i in 0..tb.len() {
+        if a.names.text_byte(base_start +% i).unwrap_or(0) != tb.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn symbol_has_prefix(in a: Ast, sym: u32, in prefix: Str) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let (start, end) = a.names.span(symbol_from_id(sym));
+    let pb = prefix.as_bytes();
+    if end < start || (end -% start) < pb.len() {
+        return false;
+    }
+    for i in 0..pb.len() {
+        if a.names.text_byte(start +% i).unwrap_or(0) != pb.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+const DECIMAL_DIGITS: Str = "0123456789";
+
+fn push_u64_digits(inout dst: String, n: u64) {
+    if n == 0 {
+        dst.push_str(in "0");
+        return;
+    }
+    let mut digits = ChunkSeq::new[u64]();
+    let mut v = n;
+    while v > 0 {
+        digits.push(v % DECIMAL_RADIX);
+        v = v / DECIMAL_RADIX;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        let d = digits.try_get(k).unwrap_or(0);
+        dst.push_str(in DECIMAL_DIGITS[d..(d +% 1)]);
+    }
+}
+
+fn prefixed_ast_symbol(inout a: Ast, in prefix: Str, sym: u32) -> u32 {
+    let mut buf = String::new();
+    buf.push_str(in prefix);
+    let _ = a.names.resolve_into(symbol_from_id(sym), inout buf);
+    a.names.intern(in buf.as_str()).id()
+}
+
+fn brand_param_symbol(inout a: Ast, index: u64) -> u32 {
+    let mut buf = String::new();
+    buf.push_str(in BRAND_PARAM_PREFIX);
+    push_u64_digits(inout buf, index);
+    a.names.intern(in buf.as_str()).id()
+}
+
+fn ast_effects_equal(in a: Ast, left: u32, right: u32) -> bool {
+    if left == right {
+        return true;
+    }
+    if left == none() || right == none() {
+        return false;
+    }
+    let le = a.effects
+        .get_or(idx_from_raw[EffectsNode](left), EffectsNode { instances: 0, tail: none() });
+    let re = a.effects
+        .get_or(idx_from_raw[EffectsNode](right), EffectsNode { instances: 0, tail: none() });
+    if le.tail != re.tail || list_len(in a, le.instances) != list_len(in a, re.instances) {
+        return false;
+    }
+    for i in 0..list_len(in a, le.instances) {
+        let li = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, le.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        let ri = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, re.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        if li.label != ri.label
+            || li.name != ri.name
+            || list_len(in a, li.args) != list_len(in a, ri.args)
+        {
+            return false;
+        }
+        for j in 0..list_len(in a, li.args) {
+            if !ast_types_equal(in a, list_at(in a, li.args, j), list_at(in a, ri.args, j)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn ast_types_equal(in a: Ast, left: u32, right: u32) -> bool {
+    if left == right {
+        return true;
+    }
+    if left == none() || right == none() {
+        return false;
+    }
+    let ln = type_at(in a, left);
+    let rn = type_at(in a, right);
+    if ln.kind != rn.kind {
+        return false;
+    }
+    if ln.kind == TYPE_NAMED {
+        if ln.a != rn.a || list_len(in a, ln.b) != list_len(in a, rn.b) {
+            return false;
+        }
+        for i in 0..list_len(in a, ln.b) {
+            if !ast_types_equal(in a, list_at(in a, ln.b, i), list_at(in a, rn.b, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ln.kind == TYPE_TUPLE {
+        if list_len(in a, ln.a) != list_len(in a, rn.a) {
+            return false;
+        }
+        for i in 0..list_len(in a, ln.a) {
+            if !ast_types_equal(in a, list_at(in a, ln.a, i), list_at(in a, rn.a, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ln.kind == TYPE_FUNCTION {
+        if ln.d != rn.d || list_len(in a, ln.a) != list_len(in a, rn.a) {
+            return false;
+        }
+        let pairs = list_len(in a, ln.a) / FUNCTION_PARAM_WORDS;
+        for i in 0..pairs {
+            let base = i *% FUNCTION_PARAM_WORDS;
+            if list_at(in a, ln.a, base) != list_at(in a, rn.a, base) {
+                return false;
+            }
+            if !ast_types_equal(
+                in a,
+                list_at(in a, ln.a, base +% FUNCTION_PARAM_TYPE),
+                list_at(in a, rn.a, base +% FUNCTION_PARAM_TYPE),
+            ) {
+                return false;
+            }
+        }
+        return ast_types_equal(in a, ln.b, rn.b) && ast_effects_equal(in a, ln.c, rn.c);
+    }
+    if ln.kind == TYPE_ROW {
+        return ast_effects_equal(in a, ln.a, rn.a);
+    }
+    ln.a == rn.a
+}
+
+fn clone_effects_with_subst(
+    inout a: Ast,
+    effs_id: u32,
+    in param_syms: ChunkSeq[u32],
+    in arg_tys: ChunkSeq[u32],
+    depth: u64,
+) -> u32 {
+    if effs_id == none() || depth >= MAX_BRAND_TYPE_DEPTH {
+        return effs_id;
+    }
+    let en = a.effects
+        .get_or(idx_from_raw[EffectsNode](effs_id), EffectsNode { instances: 0, tail: none() });
+    let count = list_len(in a, en.instances);
+    let mut cloned_insts = ChunkSeq::with_capacity[u32](count);
+    for i in 0..count {
+        let inst = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, en.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        let ac = list_len(in a, inst.args);
+        let mut cloned_args = ChunkSeq::with_capacity[u32](ac);
+        for j in 0..ac {
+            let raw_arg = list_at(in a, inst.args, j);
+            let cloned_arg = clone_type_with_subst(
+                inout a,
+                raw_arg,
+                in param_syms,
+                in arg_tys,
+                depth +% 1,
+            );
+            cloned_args.push(cloned_arg);
+        }
+        let args_list = a.append_list(in cloned_args.as_slice());
+        let new_inst = a.effect_nodes
+            .alloc(EffectNode { label: inst.label, name: inst.name, args: args_list })
+            .raw();
+        cloned_insts.push(new_inst);
+    }
+    let inst_list = a.append_list(in cloned_insts.as_slice());
+    a.effects.alloc(EffectsNode { instances: inst_list, tail: en.tail }).raw()
+}
+
+fn clone_type_with_subst(
+    inout a: Ast,
+    ty_id: u32,
+    in param_syms: ChunkSeq[u32],
+    in arg_tys: ChunkSeq[u32],
+    depth: u64,
+) -> u32 {
+    if ty_id == none() || depth >= MAX_BRAND_TYPE_DEPTH {
+        return ty_id;
+    }
+    let n = type_at(in a, ty_id);
+    if n.kind == TYPE_NAMED {
+        let count = list_len(in a, n.b);
+        if count == 0 {
+            for p in 0..param_syms.len() {
+                if param_syms.try_get(p).unwrap_or(none()) == n.a {
+                    let empty_syms = ChunkSeq::new[u32]();
+                    let empty_tys = ChunkSeq::new[u32]();
+                    return clone_type_with_subst(
+                        inout a,
+                        arg_tys.try_get(p).unwrap_or(none()),
+                        in empty_syms,
+                        in empty_tys,
+                        depth +% 1,
+                    );
+                }
+            }
+            return a.types.alloc(TypeNode { kind: n.kind, a: n.a, b: 0, c: n.c, d: n.d }).raw();
+        }
+        if symbol_eq(in a, n.a, in CANONICAL_TYPE_NAME) && count == CANONICAL_ARITY {
+            let tr_id = list_at(in a, n.b, FIRST_TYPE_ARG);
+            let tr_node = type_at(in a, tr_id);
+            let tr_ac = list_len(in a, tr_node.b);
+            let mut tr_args = ChunkSeq::with_capacity[u32](tr_ac);
+            for j in 0..tr_ac {
+                let raw_tr_arg = list_at(in a, tr_node.b, j);
+                let cloned_tr_arg = clone_type_with_subst(
+                    inout a,
+                    raw_tr_arg,
+                    in param_syms,
+                    in arg_tys,
+                    depth +% 1,
+                );
+                tr_args.push(cloned_tr_arg);
+            }
+            let tr_args_list = a.append_list(in tr_args.as_slice());
+            let new_tr = a.types.alloc(TypeNode {
+                kind: tr_node.kind,
+                a: tr_node.a,
+                b: tr_args_list,
+                c: tr_node.c,
+                d: tr_node.d,
+            })
+                .raw();
+            let raw_self = list_at(in a, n.b, SECOND_TYPE_ARG);
+            let new_self = clone_type_with_subst(
+                inout a,
+                raw_self,
+                in param_syms,
+                in arg_tys,
+                depth +% 1,
+            );
+            let mut pair_args = ChunkSeq::with_capacity[u32](CANONICAL_ARITY);
+            pair_args.push(new_tr);
+            pair_args.push(new_self);
+            let pair_list = a.append_list(in pair_args.as_slice());
+            return a.types.alloc(TypeNode { kind: n.kind, a: n.a, b: pair_list, c: n.c, d: n.d })
+                .raw();
+        }
+        let mut cloned_args = ChunkSeq::with_capacity[u32](count);
+        for i in 0..count {
+            let raw_arg = list_at(in a, n.b, i);
+            let cloned_arg = clone_type_with_subst(
+                inout a,
+                raw_arg,
+                in param_syms,
+                in arg_tys,
+                depth +% 1,
+            );
+            cloned_args.push(cloned_arg);
+        }
+        let args_list = a.append_list(in cloned_args.as_slice());
+        return a.types.alloc(TypeNode { kind: n.kind, a: n.a, b: args_list, c: n.c, d: n.d }).raw();
+    }
+    if n.kind == TYPE_TUPLE {
+        let count = list_len(in a, n.a);
+        let mut cloned_elems = ChunkSeq::with_capacity[u32](count);
+        for i in 0..count {
+            let raw_elem = list_at(in a, n.a, i);
+            let cloned_elem = clone_type_with_subst(
+                inout a,
+                raw_elem,
+                in param_syms,
+                in arg_tys,
+                depth +% 1,
+            );
+            cloned_elems.push(cloned_elem);
+        }
+        let elems_list = a.append_list(in cloned_elems.as_slice());
+        return a.types.alloc(TypeNode { kind: n.kind, a: elems_list, b: n.b, c: n.c, d: n.d })
+            .raw();
+    }
+    if n.kind == TYPE_FUNCTION {
+        let words = list_len(in a, n.a);
+        let pairs = words / FUNCTION_PARAM_WORDS;
+        let mut cloned_params = ChunkSeq::with_capacity[u32](words);
+        for i in 0..pairs {
+            let base = i *% FUNCTION_PARAM_WORDS;
+            cloned_params.push(list_at(in a, n.a, base));
+            let raw_pty = list_at(in a, n.a, base +% FUNCTION_PARAM_TYPE);
+            let cloned_pty = clone_type_with_subst(
+                inout a,
+                raw_pty,
+                in param_syms,
+                in arg_tys,
+                depth +% 1,
+            );
+            cloned_params.push(cloned_pty);
+        }
+        let params_list = a.append_list(in cloned_params.as_slice());
+        let res = clone_type_with_subst(inout a, n.b, in param_syms, in arg_tys, depth +% 1);
+        let effs = clone_effects_with_subst(inout a, n.c, in param_syms, in arg_tys, depth +% 1);
+        return a.types.alloc(TypeNode { kind: n.kind, a: params_list, b: res, c: effs, d: n.d })
+            .raw();
+    }
+    if n.kind == TYPE_ROW {
+        let effs = clone_effects_with_subst(inout a, n.a, in param_syms, in arg_tys, depth +% 1);
+        return a.types.alloc(TypeNode { kind: n.kind, a: effs, b: n.b, c: n.c, d: n.d }).raw();
+    }
+    a.types.alloc(n).raw()
+}
+
+fn ensure_synthetic_brand_adt(inout a: Ast, brand_sym: u32, arity: u64) {
+    if find_local_adt_node(in a, brand_sym) != none() {
+        return;
+    }
+    let mut gen_ids = ChunkSeq::with_capacity[u32](arity);
+    for i in 0..arity {
+        let p_sym = brand_param_symbol(inout a, i);
+        let g_id = a.generics
+            .alloc(GenericNode { name: p_sym, bound: MODE_LINEAR_RAW, row: false })
+            .raw();
+        gen_ids.push(g_id);
+    }
+    let generics_list = a.append_list(in gen_ids.as_slice());
+    let variant_id = a.variants
+        .alloc(VariantNode { name: brand_sym, fields: 0, named: true })
+        .raw();
+    let mut var_ids = ChunkSeq::with_capacity[u32](1);
+    var_ids.push(variant_id);
+    let variants_list = a.append_list(in var_ids.as_slice());
+    let adt_id = a.adts.alloc(AdtNode {
+        name: brand_sym,
+        mode: MODE_COPY_RAW,
+        generics: generics_list,
+        variants: variants_list,
+        is_enum: false,
+        tiled: false,
+        tile_width: 0,
+        wire: false,
+        start: 0,
+        end: 0,
+    })
+        .raw();
+    let item_id = a.items.alloc(ItemNode { kind: ITEM_KIND_ADT, node: adt_id }).raw();
+    a.m_items.push(item_id);
+}
+
+fn ensure_branded_collection_adt(inout a: Ast, orig_sym: u32) -> u32 {
+    let orig_adt_id = find_local_adt_node(in a, orig_sym);
+    if orig_adt_id == none() {
+        return none();
+    }
+    let branded_sym = prefixed_ast_symbol(inout a, in BRANDED_COLLECTION_PREFIX, orig_sym);
+    if find_local_adt_node(in a, branded_sym) != none() {
+        return branded_sym;
+    }
+    let orig = match a.adts.get(idx_from_raw[AdtNode](orig_adt_id)) {
+        Option::Some(v) => v,
+        Option::None => return none(),
+    };
+    let orig_gc = list_len(in a, orig.generics);
+    let mut gen_ids = ChunkSeq::with_capacity[u32](orig_gc +% 1);
+    for i in 0..orig_gc {
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](list_at(in a, orig.generics, i)),
+            GenericNode { name: none(), bound: MODE_LINEAR_RAW, row: false },
+        );
+        let gid = a.generics.alloc(g).raw();
+        gen_ids.push(gid);
+    }
+    let brand_p = brand_param_symbol(inout a, orig_gc);
+    let brand_gid = a.generics
+        .alloc(GenericNode { name: brand_p, bound: MODE_LINEAR_RAW, row: false })
+        .raw();
+    gen_ids.push(brand_gid);
+    let generics_list = a.append_list(in gen_ids.as_slice());
+    let empty_syms = ChunkSeq::new[u32]();
+    let empty_tys = ChunkSeq::new[u32]();
+    let vc = list_len(in a, orig.variants);
+    let mut var_ids = ChunkSeq::with_capacity[u32](vc);
+    for vi in 0..vc {
+        let v = a.variants.get_or(
+            idx_from_raw[VariantNode](list_at(in a, orig.variants, vi)),
+            VariantNode { name: none(), fields: 0, named: true },
+        );
+        let fc = list_len(in a, v.fields);
+        let mut field_ids = ChunkSeq::with_capacity[u32](fc);
+        for fi in 0..fc {
+            let f = a.fields.get_or(
+                idx_from_raw[FieldNode](list_at(in a, v.fields, fi)),
+                FieldNode { name: none(), ty: none(), modality: 3, temperature: 0 },
+            );
+            let cloned_ty = clone_type_with_subst(inout a, f.ty, in empty_syms, in empty_tys, 0);
+            let new_fid = a.fields.alloc(FieldNode {
+                name: f.name,
+                ty: cloned_ty,
+                modality: f.modality,
+                temperature: f.temperature,
+            })
+                .raw();
+            field_ids.push(new_fid);
+        }
+        let fields_list = a.append_list(in field_ids.as_slice());
+        let vname = if !orig.is_enum && v.name == orig.name {
+            branded_sym
+        } else {
+            v.name
+        };
+        let new_vid = a.variants
+            .alloc(VariantNode { name: vname, fields: fields_list, named: v.named })
+            .raw();
+        var_ids.push(new_vid);
+    }
+    let variants_list = a.append_list(in var_ids.as_slice());
+    let adt_id = a.adts.alloc(AdtNode {
+        name: branded_sym,
+        mode: orig.mode,
+        generics: generics_list,
+        variants: variants_list,
+        is_enum: orig.is_enum,
+        tiled: orig.tiled,
+        tile_width: orig.tile_width,
+        wire: orig.wire,
+        start: 0,
+        end: 0,
+    })
+        .raw();
+    let item_id = a.items.alloc(ItemNode { kind: ITEM_KIND_ADT, node: adt_id }).raw();
+    a.m_items.push(item_id);
+    branded_sym
+}
+
+fn is_canonical_brand_ast(in a: Ast, brand_ty: u32, in expected_trait: Str, key_ty: u32) -> bool {
+    let bn = type_at(in a, brand_ty);
+    if bn.kind != TYPE_NAMED {
+        return false;
+    }
+    let count = list_len(in a, bn.b);
+    if symbol_eq(in a, bn.a, in CANONICAL_TYPE_NAME) && count == CANONICAL_ARITY {
+        let tr_ty = type_at(in a, list_at(in a, bn.b, FIRST_TYPE_ARG));
+        let self_ty = list_at(in a, bn.b, SECOND_TYPE_ARG);
+        return tr_ty.kind == TYPE_NAMED
+            && list_len(in a, tr_ty.b) == 0
+            && symbol_base_eq(in a, tr_ty.a, in expected_trait)
+            && ast_types_equal(in a, self_ty, key_ty);
+    }
+    if count == 1
+        && symbol_has_prefix(in a, bn.a, in CANONICAL_BRAND_PREFIX)
+        && symbol_base_eq(in a, bn.a, in expected_trait)
+    {
+        return ast_types_equal(in a, list_at(in a, bn.b, FIRST_TYPE_ARG), key_ty);
+    }
+    false
+}
+
+pub fn needs_model_brands(in a: Ast) -> bool {
+    if !a.generic_type_defaults.is_empty() {
+        return true;
+    }
+    if a.names.lookup(in CANONICAL_TYPE_NAME).is_some() {
+        return true;
+    }
+    let mut model_syms = ChunkSeq::new[u32]();
+    for i in 0..a.confs.len() {
+        if let Option::Some(c) = a.confs.at(i) {
+            if c.model != none() {
+                model_syms.push(c.model);
+            }
+        }
+    }
+    for i in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(i));
+        if n.kind == TYPE_NAMED {
+            let arity = list_len(in a, n.b);
+            if arity == BRANDED_COLLECTION_ARITY
+                && (symbol_base_eq(in a, n.a, in CACHE_BTREE_BASE_NAME)
+                    || symbol_base_eq(in a, n.a, in FLAT_TABLE_BASE_NAME))
+            {
+                return true;
+            }
+            if arity == 0 {
+                for m in 0..model_syms.len() {
+                    if model_syms.try_get(m).unwrap_or(none()) == n.a {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn set_flag(inout flags: ChunkSeq[u8], idx: u32, val: u8) {
+    let pos = widen_u64(idx);
+    while flags.len() <= pos {
+        flags.push(0);
+    }
+    let _ = flags.try_set(pos, val);
+}
+
+fn flag_at(in flags: ChunkSeq[u8], idx: u32) -> u8 {
+    flags.try_get(widen_u64(idx)).unwrap_or(0)
+}
+
+fn visit_brand_type(
+    inout a: Ast,
+    ty_id: u32,
+    in skip_head: ChunkSeq[u8],
+    inout visited: ChunkSeq[u8],
+    depth: u64,
+) {
+    if ty_id == none() || depth >= MAX_BRAND_TYPE_DEPTH || flag_at(in visited, ty_id) != 0 {
+        return;
+    }
+    set_flag(inout visited, ty_id, 1);
+    let n0 = type_at(in a, ty_id);
+    if n0.kind == TYPE_NAMED {
+        let count0 = list_len(in a, n0.b);
+        if symbol_eq(in a, n0.a, in CANONICAL_TYPE_NAME) && count0 == CANONICAL_ARITY {
+            let tr_id = list_at(in a, n0.b, FIRST_TYPE_ARG);
+            let tr_node = type_at(in a, tr_id);
+            let tr_ac = list_len(in a, tr_node.b);
+            for j in 0..tr_ac {
+                let child = list_at(in a, tr_node.b, j);
+                visit_brand_type(inout a, child, in skip_head, inout visited, depth +% 1);
+            }
+            let self_child = list_at(in a, n0.b, SECOND_TYPE_ARG);
+            visit_brand_type(inout a, self_child, in skip_head, inout visited, depth +% 1);
+        } else {
+            for i in 0..count0 {
+                let child = list_at(in a, n0.b, i);
+                visit_brand_type(inout a, child, in skip_head, inout visited, depth +% 1);
+            }
+        }
+    } else if n0.kind == TYPE_TUPLE {
+        let elem_count = list_len(in a, n0.a);
+        for i in 0..elem_count {
+            let child = list_at(in a, n0.a, i);
+            visit_brand_type(inout a, child, in skip_head, inout visited, depth +% 1);
+        }
+    } else if n0.kind == TYPE_FUNCTION {
+        let pairs = list_len(in a, n0.a) / FUNCTION_PARAM_WORDS;
+        for i in 0..pairs {
+            let child = list_at(in a, n0.a, (i *% FUNCTION_PARAM_WORDS) +% FUNCTION_PARAM_TYPE);
+            visit_brand_type(inout a, child, in skip_head, inout visited, depth +% 1);
+        }
+        visit_brand_type(inout a, n0.b, in skip_head, inout visited, depth +% 1);
+    }
+    if flag_at(in skip_head, ty_id) != 0 {
+        return;
+    }
+    let n = type_at(in a, ty_id);
+    if n.kind != TYPE_NAMED {
+        return;
+    }
+    let count = list_len(in a, n.b);
+    if symbol_eq(in a, n.a, in CANONICAL_TYPE_NAME) && count == CANONICAL_ARITY {
+        let tr_id = list_at(in a, n.b, FIRST_TYPE_ARG);
+        let self_ty = list_at(in a, n.b, SECOND_TYPE_ARG);
+        let tr_node = type_at(in a, tr_id);
+        if tr_node.kind == TYPE_NAMED {
+            let brand_sym = prefixed_ast_symbol(inout a, in CANONICAL_BRAND_PREFIX, tr_node.a);
+            let tr_ac = list_len(in a, tr_node.b);
+            let mut new_args = ChunkSeq::with_capacity[u32](1 +% tr_ac);
+            new_args.push(self_ty);
+            for j in 0..tr_ac {
+                new_args.push(list_at(in a, tr_node.b, j));
+            }
+            let new_list = a.append_list(in new_args.as_slice());
+            ensure_synthetic_brand_adt(inout a, brand_sym, 1 +% tr_ac);
+            a.types.set(
+                idx_from_raw[TypeNode](ty_id),
+                TypeNode { kind: TYPE_NAMED, a: brand_sym, b: new_list, c: n.c, d: n.d },
+            );
+            // Clear the now-unreferenced trait-name TypeNode (e.g. `Ord` from
+            // `Canonical[Ord, K]`) so whole-arena type walks (`unscoped_generic`)
+            // do not mistake the trait name for an unknown ADT.
+            a.types.set(
+                idx_from_raw[TypeNode](tr_id),
+                TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 },
+            );
+        }
+        return;
+    }
+    if count == BRANDED_COLLECTION_ARITY
+        && (symbol_base_eq(in a, n.a, in CACHE_BTREE_BASE_NAME)
+            || symbol_base_eq(in a, n.a, in FLAT_TABLE_BASE_NAME))
+    {
+        let is_btree = symbol_base_eq(in a, n.a, in CACHE_BTREE_BASE_NAME);
+        let key_ty = list_at(in a, n.b, FIRST_TYPE_ARG);
+        let val_ty = list_at(in a, n.b, SECOND_TYPE_ARG);
+        let brand_ty = list_at(in a, n.b, THIRD_TYPE_ARG);
+        let canonical = if is_btree {
+            is_canonical_brand_ast(in a, brand_ty, in ORD_BASE_NAME, key_ty)
+        } else {
+            is_canonical_brand_ast(in a, brand_ty, in HASH_BASE_NAME, key_ty)
+        };
+        if canonical {
+            let mut two = ChunkSeq::with_capacity[u32](COLLECTION_BASE_ARITY);
+            two.push(key_ty);
+            two.push(val_ty);
+            let two_list = a.append_list(in two.as_slice());
+            a.types.set(
+                idx_from_raw[TypeNode](ty_id),
+                TypeNode { kind: TYPE_NAMED, a: n.a, b: two_list, c: n.c, d: n.d },
+            );
+        } else {
+            let branded_sym = ensure_branded_collection_adt(inout a, n.a);
+            if branded_sym != none() {
+                a.types.set(
+                    idx_from_raw[TypeNode](ty_id),
+                    TypeNode { kind: TYPE_NAMED, a: branded_sym, b: n.b, c: n.c, d: n.d },
+                );
+            }
+        }
+        return;
+    }
+    let adt_id = find_local_adt_node(in a, n.a);
+    if adt_id == none() {
+        return;
+    }
+    let adt = match a.adts.get(idx_from_raw[AdtNode](adt_id)) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let gen_count = list_len(in a, adt.generics);
+    if count >= gen_count {
+        return;
+    }
+    for k in count..gen_count {
+        let gid = list_at(in a, adt.generics, k);
+        if generic_default_type(in a, gid) == none()
+            && generic_default_effects(in a, gid) == none()
+        {
+            return;
+        }
+    }
+    let mut param_syms = ChunkSeq::with_capacity[u32](gen_count);
+    let mut arg_tys = ChunkSeq::with_capacity[u32](gen_count);
+    for k in 0..count {
+        let gid = list_at(in a, adt.generics, k);
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](gid),
+            GenericNode { name: none(), bound: 0, row: false },
+        );
+        param_syms.push(g.name);
+        arg_tys.push(list_at(in a, n.b, k));
+    }
+    for k in count..gen_count {
+        let gid = list_at(in a, adt.generics, k);
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](gid),
+            GenericNode { name: none(), bound: 0, row: false },
+        );
+        let def_ty = generic_default_type(in a, gid);
+        let inst_ty = if def_ty != none() {
+            let cloned = clone_type_with_subst(inout a, def_ty, in param_syms, in arg_tys, 0);
+            visit_brand_type(inout a, cloned, in skip_head, inout visited, depth +% 1);
+            cloned
+        } else {
+            let def_eff = generic_default_effects(in a, gid);
+            let cloned_eff = clone_effects_with_subst(
+                inout a,
+                def_eff,
+                in param_syms,
+                in arg_tys,
+                0,
+            );
+            a.types.alloc(TypeNode { kind: TYPE_ROW, a: cloned_eff, b: 0, c: 0, d: 0 }).raw()
+        };
+        param_syms.push(g.name);
+        arg_tys.push(inst_ty);
+    }
+    let full_list = a.append_list(in arg_tys.as_slice());
+    a.types.set(
+        idx_from_raw[TypeNode](ty_id),
+        TypeNode { kind: TYPE_NAMED, a: n.a, b: full_list, c: n.c, d: n.d },
+    );
+}
+
+pub fn elaborate_model_brands(inout a: Ast) {
+    if !needs_model_brands(in a) {
+        return;
+    }
+    let orig_types_len = a.types.len();
+    let mut skip_head = ChunkSeq::with_capacity[u8](orig_types_len);
+    for i in 0..orig_types_len {
+        skip_head.push(0);
+    }
+    for i in 0..orig_types_len {
+        let n = type_at(in a, wrapping_u32(i));
+        if n.kind == TYPE_NAMED {
+            let arity = list_len(in a, n.b);
+            if symbol_eq(in a, n.a, in PROJECTION_MARKER_NAME) && arity == PROJECTION_ARITY {
+                set_flag(inout skip_head, list_at(in a, n.b, PROJECTION_TRAIT_ARG), 1);
+                set_flag(inout skip_head, list_at(in a, n.b, THIRD_TYPE_ARG), 1);
+            } else if symbol_eq(in a, n.a, in DYN_MARKER_NAME) && arity == 1 {
+                set_flag(inout skip_head, list_at(in a, n.b, FIRST_TYPE_ARG), 1);
+            } else if symbol_eq(in a, n.a, in ASSOC_EQ_TYPE_NAME) && arity == ASSOC_EQ_ARITY {
+                set_flag(inout skip_head, list_at(in a, n.b, FIRST_TYPE_ARG), 1);
+            } else if symbol_eq(in a, n.a, in CANONICAL_TYPE_NAME) && arity == CANONICAL_ARITY {
+                set_flag(inout skip_head, list_at(in a, n.b, FIRST_TYPE_ARG), 1);
+            }
+        }
+    }
+    let mut model_syms = ChunkSeq::new[u32]();
+    for i in 0..a.confs.len() {
+        if let Option::Some(c) = a.confs.at(i) {
+            if c.model != none() {
+                model_syms.push(c.model);
+            }
+        }
+    }
+    for m in 0..model_syms.len() {
+        let msym = model_syms.try_get(m).unwrap_or(none());
+        let mut referenced = false;
+        for i in 0..orig_types_len {
+            let tid = wrapping_u32(i);
+            if flag_at(in skip_head, tid) == 0 {
+                let n = type_at(in a, tid);
+                if n.kind == TYPE_NAMED && list_len(in a, n.b) == 0 && n.a == msym {
+                    referenced = true;
+                    break;
+                }
+            }
+        }
+        if referenced {
+            ensure_synthetic_brand_adt(inout a, msym, 0);
+        }
+    }
+    let mut visited = ChunkSeq::with_capacity[u8](orig_types_len);
+    for i in 0..orig_types_len {
+        visit_brand_type(inout a, wrapping_u32(i), in skip_head, inout visited, 0);
+    }
+}
+
+pub fn saturate_trait_args_list(inout a: Ast, trait_name: u32, args_list: u32) -> u32 {
+    let tr_id = find_local_trait_node(in a, trait_name);
+    if tr_id == none() {
+        return args_list;
+    }
+    let tr = match a.traits.get(idx_from_raw[TraitNode](tr_id)) {
+        Option::Some(t) => t,
+        Option::None => return args_list,
+    };
+    let pos_count = trait_ref_pos_count(in a, args_list);
+    let gen_count = list_len(in a, tr.generics);
+    let common = if pos_count < gen_count {
+        pos_count
+    } else {
+        gen_count
+    };
+    for k in 0..common {
+        if let Option::Some(g) = a.generics
+            .get(idx_from_raw[GenericNode](list_at(in a, tr.generics, k)))
+        {
+            if g.row {
+                let arg_id = trait_ref_pos_at(in a, args_list, k);
+                normalize_bracket_row_arg_in_place(inout a, arg_id);
+            }
+        }
+    }
+    if pos_count >= gen_count {
+        return args_list;
+    }
+    for k in pos_count..gen_count {
+        let gid = list_at(in a, tr.generics, k);
+        if generic_default_effects(in a, gid) == none()
+            && generic_default_type(in a, gid) == none()
+        {
+            return args_list;
+        }
+    }
+    let mut param_syms = ChunkSeq::with_capacity[u32](gen_count);
+    let mut pos_tys = ChunkSeq::with_capacity[u32](gen_count);
+    for k in 0..pos_count {
+        let gid = list_at(in a, tr.generics, k);
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](gid),
+            GenericNode { name: none(), bound: 0, row: false },
+        );
+        param_syms.push(g.name);
+        pos_tys.push(trait_ref_pos_at(in a, args_list, k));
+    }
+    let mut default_tys = ChunkSeq::new[u32]();
+    for k in pos_count..gen_count {
+        let gid = list_at(in a, tr.generics, k);
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](gid),
+            GenericNode { name: none(), bound: 0, row: false },
+        );
+        let def_ty = generic_default_type(in a, gid);
+        let next_ty = if def_ty != none() {
+            clone_type_with_subst(inout a, def_ty, in param_syms, in pos_tys, 0)
+        } else {
+            let def_eff = generic_default_effects(in a, gid);
+            a.types.alloc(TypeNode { kind: TYPE_ROW, a: def_eff, b: 0, c: 0, d: 0 }).raw()
+        };
+        param_syms.push(g.name);
+        pos_tys.push(next_ty);
+        default_tys.push(next_ty);
+    }
+    let total = list_len(in a, args_list);
+    let mark = a.list_mark();
+    for i in 0..total {
+        let arg = list_at(in a, args_list, i);
+        if !is_assoc_eq_type(in a, arg) {
+            a.list_word(arg);
+        }
+    }
+    for i in 0..default_tys.len() {
+        a.list_word(default_tys.try_get(i).unwrap_or(none()));
+    }
+    for i in 0..total {
+        let arg = list_at(in a, args_list, i);
+        if is_assoc_eq_type(in a, arg) {
+            a.list_word(arg);
+        }
+    }
+    a.finish_list(mark)
+}
+
+pub fn saturate_trait_defaults(inout a: Ast) {
+    if !a.traits.is_empty() {
+        let tref_count = a.trait_refs.len();
+        for i in 0..tref_count {
+            let id = wrapping_u32(i);
+            if let Option::Some(r) = a.trait_refs.get(idx_from_raw[TraitRefNode](id)) {
+                if r.package == none() {
+                    let saturated = saturate_trait_args_list(inout a, r.name, r.args);
+                    if saturated != r.args {
+                        a.trait_refs.set(
+                            idx_from_raw[TraitRefNode](id),
+                            TraitRefNode {
+                                package: r.package,
+                                name: r.name,
+                                args: saturated,
+                                start: r.start,
+                                end: r.end,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let orig_types_len = a.types.len();
+        for i in 0..orig_types_len {
+            let n = type_at(in a, wrapping_u32(i));
+            if n.kind == TYPE_NAMED
+                && symbol_eq(in a, n.a, in PROJECTION_MARKER_NAME)
+                && list_len(in a, n.b) == PROJECTION_ARITY
+            {
+                let trait_ty_id = list_at(in a, n.b, PROJECTION_TRAIT_ARG);
+                let trait_ty = type_at(in a, trait_ty_id);
+                if trait_ty.kind == TYPE_NAMED
+                    && !symbol_eq(in a, trait_ty.a, in ANY_TRAIT_MARKER_NAME)
+                {
+                    let saturated = saturate_trait_args_list(inout a, trait_ty.a, trait_ty.b);
+                    if saturated != trait_ty.b {
+                        a.types.set(
+                            idx_from_raw[TypeNode](trait_ty_id),
+                            TypeNode {
+                                kind: trait_ty.kind,
+                                a: trait_ty.a,
+                                b: saturated,
+                                c: trait_ty.c,
+                                d: trait_ty.d,
+                            },
+                        );
+                    }
+                }
+            } else if n.kind == TYPE_NAMED
+                && symbol_eq(in a, n.a, in DYN_MARKER_NAME)
+                && list_len(in a, n.b) == 1
+            {
+                let trait_ty_id = list_at(in a, n.b, 0);
+                let trait_ty = type_at(in a, trait_ty_id);
+                if trait_ty.kind == TYPE_NAMED {
+                    let saturated = saturate_trait_args_list(inout a, trait_ty.a, trait_ty.b);
+                    if saturated != trait_ty.b {
+                        a.types.set(
+                            idx_from_raw[TypeNode](trait_ty_id),
+                            TypeNode {
+                                kind: trait_ty.kind,
+                                a: trait_ty.a,
+                                b: saturated,
+                                c: trait_ty.c,
+                                d: trait_ty.d,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    elaborate_model_brands(inout a);
 }
 
 pub fn list_len(in a: Ast, list: u32) -> u64 {

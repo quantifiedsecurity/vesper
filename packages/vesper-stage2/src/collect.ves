@@ -25,9 +25,15 @@ use @vesper/ast::{
     TypeNode as AstTypeNode,
     VariantNode,
     WhereNode,
+    assoc_eq_binding,
+    generic_default_effects,
+    generic_default_type,
+    is_assoc_eq_type,
+    is_bracket_row_arg_type,
     list_at,
     list_len,
     none as ast_none,
+    type_at,
 };
 use @vesper/ast::lower::lower_source;
 use @vesper/check-data::names::{Names, names_new};
@@ -106,8 +112,11 @@ use @vesper/check-data::world::{
 use @vesper/check-names-packages::AssembledModule;
 use @vesper/preludes::regions_source;
 use self::traits::{
+    AdtDefaultRow,
+    AdtOriginRow,
     AssociatedBinding,
     AssociatedDecl,
+    BoundAssocRow,
     BoundRow,
     ConfRow,
     ModelUseRow,
@@ -115,6 +124,7 @@ use self::traits::{
     ProjectionSite,
     TraitInfo,
     TraitRow,
+    ensure_branded_collection_adts,
     generated_name,
     index_trait_rows,
     inst_at,
@@ -125,7 +135,9 @@ use self::traits::{
     mark_stub,
     mono_plan_new,
     normalize_associated,
+    normalize_brand_type,
     projection_owner,
+    saturate_all_trait_defaults,
     stub_name,
     stub_of,
     thunk_at,
@@ -1078,6 +1090,51 @@ fn collect_program_with(
                             span_zero: a.start == 0 && a.end == 0,
                         });
                         set_by_symbol(inout world.by_name, aname, inc32(adt_idx));
+                        tr.adt_origins.push(AdtOriginRow { name: aname, mod_idx: n32(mi) });
+                        if gn > 0 {
+                            let mut has_adt_def = false;
+                            for gi in 0..w(gn) {
+                                let gid = list_at(in m.ast, a.generics, gi);
+                                if generic_default_type(in m.ast, gid) != ast_none()
+                                    || generic_default_effects(in m.ast, gid) != ast_none()
+                                {
+                                    has_adt_def = true;
+                                    break;
+                                }
+                            }
+                            if has_adt_def {
+                                let d0 = n32(tr.adt_gen_defaults.len());
+                                for gi in 0..w(gn) {
+                                    let gid = list_at(in m.ast, a.generics, gi);
+                                    let dt = generic_default_type(in m.ast, gid);
+                                    let de = generic_default_effects(in m.ast, gid);
+                                    let dty = if dt != ast_none() {
+                                        lower_ty(
+                                            in m.ast,
+                                            dt,
+                                            inout names,
+                                            inout types,
+                                            inout cache,
+                                            inout tmp,
+                                        )
+                                    } else if de != ast_none() {
+                                        let row = lower_effects(
+                                            in m.ast,
+                                            de,
+                                            inout names,
+                                            inout types,
+                                            inout cache,
+                                            inout tmp,
+                                        );
+                                        types.row_type(row)
+                                    } else {
+                                        NONE32
+                                    };
+                                    tr.adt_gen_defaults.push(dty);
+                                }
+                                tr.adt_defaults.push(AdtDefaultRow { name: aname, d0, dn: gn });
+                            }
+                        }
                     } else if item.kind == 2 {
                         let fn_node = match m.ast.fns.get(idx_from_raw[FnNode](item.node)) {
                             Option::Some(v) => v,
@@ -1206,6 +1263,7 @@ fn collect_program_with(
                             n32(mi),
                             inout names,
                             inout types,
+                            inout world,
                             inout cache,
                             inout tmp,
                             inout fn_generics,
@@ -1270,6 +1328,7 @@ fn collect_program_with(
     // Instantiate generic consumers before replacing their object types.
     if traits {
         index_trait_rows(inout tr);
+        saturate_all_trait_defaults(inout tr, inout types);
         for fi in 0..fns.len() {
             if let Option::Some(f) = fns.try_get(fi) {
                 if f.gn == 0 {
@@ -2034,6 +2093,7 @@ fn collect_program_with(
         on: n32(eff_ops.len()) -% fs_oa,
     });
 
+    ensure_branded_collection_adts(inout names, inout world);
     let aliases = collect_aliases(in mods, inout names, inout types);
     world.index_constructors();
     let mut program = CollectedProgram {
@@ -2056,6 +2116,7 @@ fn collect_program_with(
         mono: plan,
     };
     normalize_collected_aliases(inout program);
+    normalize_program_brands(inout program);
     normalize_function_types(
         in program.tr,
         in program.mono,
@@ -2065,6 +2126,139 @@ fn collect_program_with(
         inout program.params,
     );
     program
+}
+
+fn normalize_program_brands(inout program: CollectedProgram) {
+    for fi in 0..program.fns.len() {
+        if let Option::Some(f0) = program.fns.try_get(fi) {
+            let mut f = f0;
+            let r1 = normalize_brand_type(
+                in program.tr,
+                inout program.names,
+                inout program.types,
+                in program.world,
+                f.result,
+            );
+            if r1 != f.result {
+                f.result = r1;
+                let _ = program.fns.try_set(fi, f);
+            }
+            for pi in 0..w(f.pn) {
+                let idx = w(f.pa) +% pi;
+                if let Option::Some(p0) = program.params.try_get(idx) {
+                    let t1 = normalize_brand_type(
+                        in program.tr,
+                        inout program.names,
+                        inout program.types,
+                        in program.world,
+                        p0.ty,
+                    );
+                    if t1 != p0.ty {
+                        let mut p = p0;
+                        p.ty = t1;
+                        let _ = program.params.try_set(idx, p);
+                    }
+                }
+            }
+        }
+    }
+    for ci in 0..program.tr.confs.len() {
+        if let Option::Some(c0) = program.tr.confs.try_get(ci) {
+            let s1 = normalize_brand_type(
+                in program.tr,
+                inout program.names,
+                inout program.types,
+                in program.world,
+                c0.self_ty,
+            );
+            let t1 = if c0.trait_type == NONE32 {
+                NONE32
+            } else {
+                normalize_brand_type(
+                    in program.tr,
+                    inout program.names,
+                    inout program.types,
+                    in program.world,
+                    c0.trait_type,
+                )
+            };
+            if s1 != c0.self_ty || t1 != c0.trait_type {
+                let mut c = c0;
+                c.self_ty = s1;
+                c.trait_type = t1;
+                let _ = program.tr.confs.try_set(ci, c);
+            }
+        }
+    }
+    for bi in 0..program.tr.bound_assocs.len() {
+        if let Option::Some(ba0) = program.tr.bound_assocs.try_get(bi) {
+            let t1 = normalize_brand_type(
+                in program.tr,
+                inout program.names,
+                inout program.types,
+                in program.world,
+                ba0.ty,
+            );
+            if t1 != ba0.ty {
+                let mut ba = ba0;
+                ba.ty = t1;
+                let _ = program.tr.bound_assocs.try_set(bi, ba);
+            }
+        }
+    }
+    for ai in 0..program.tr.associated.len() {
+        if let Option::Some(a0) = program.tr.associated.try_get(ai) {
+            let t1 = normalize_brand_type(
+                in program.tr,
+                inout program.names,
+                inout program.types,
+                in program.world,
+                a0.ty,
+            );
+            if t1 != a0.ty {
+                let mut a = a0;
+                a.ty = t1;
+                let _ = program.tr.associated.try_set(ai, a);
+            }
+        }
+    }
+    for ai in 0..program.world.adts.len() {
+        let adt = program.world.adt(n32(ai));
+        for vi in 0..w(adt.vn) {
+            let variant = program.world.variant(w(adt.va) +% vi);
+            for fi in 0..w(variant.fc) {
+                let idx = w(variant.fa) +% fi;
+                let mut field = program.world.field(idx);
+                let t1 = normalize_brand_type(
+                    in program.tr,
+                    inout program.names,
+                    inout program.types,
+                    in program.world,
+                    field.ty,
+                );
+                if t1 != field.ty {
+                    field.ty = t1;
+                    let _ = program.world.fields.try_set(idx, field);
+                }
+            }
+        }
+    }
+    for ci in 0..program.constants.len() {
+        if let Option::Some(c0) = program.constants.try_get(ci) {
+            let t1 = normalize_brand_type(
+                in program.tr,
+                inout program.names,
+                inout program.types,
+                in program.world,
+                c0.ty,
+            );
+            if t1 != c0.ty {
+                let mut c = c0;
+                c.ty = t1;
+                let _ = program.constants.try_set(ci, c);
+            }
+        }
+    }
 }
 
 fn collect_aliases(
@@ -2326,7 +2520,7 @@ fn normalize_function_types(
     inout fns: ChunkSeq[FnInfo],
     inout params: ChunkSeq[ParamInfo],
 ) {
-    if tr.associated.is_empty() {
+    if tr.associated.is_empty() && tr.bound_assocs.is_empty() {
         return;
     }
     for fi in 0..fns.len() {
@@ -2346,7 +2540,7 @@ fn normalize_function_types(
             in names,
             inout types,
             f.result,
-            ProjectionSite { span: offset | w(f.start), conf },
+            ProjectionSite { span: offset | w(f.start), conf, owner_fn: origin },
         );
         if result != f.result {
             f.result = result;
@@ -2361,7 +2555,7 @@ fn normalize_function_types(
                         in names,
                         inout types,
                         p.ty,
-                        ProjectionSite { span: offset | w(p.start), conf },
+                        ProjectionSite { span: offset | w(p.start), conf, owner_fn: origin },
                     );
                     if ty != p.ty {
                         let mut normalized = p;
@@ -2388,7 +2582,15 @@ fn collect_trait(
     inout fn_generics: ChunkSeq[Generic],
     inout params: ChunkSeq[ParamInfo],
     inout fns: ChunkSeq[FnInfo],
-    inout tr.{assoc_decls, is_stub, methods, stubs, trait_generics, traits}: TraitInfo,
+    inout tr.{
+        assoc_decls,
+        is_stub,
+        methods,
+        stubs,
+        trait_gen_defaults,
+        trait_generics,
+        traits
+    }: TraitInfo,
 ) {
     let t = match ast.traits.get(idx_from_raw[TraitNode](node)) {
         Option::Some(v) => v,
@@ -2454,9 +2656,8 @@ fn collect_trait(
     let g0 = n32(tr.trait_generics.len());
     let gn = list_len(in ast, t.generics);
     for i in 0..gn {
-        let generic = match ast.generics
-            .get(idx_from_raw[GenericNode](list_at(in ast, t.generics, i)))
-        {
+        let gid = list_at(in ast, t.generics, i);
+        let generic = match ast.generics.get(idx_from_raw[GenericNode](gid)) {
             Option::Some(g) => Generic {
                 name: translate_sym(in ast, g.name, inout names, inout cache, inout tmp),
                 bound: g.bound,
@@ -2464,9 +2665,87 @@ fn collect_trait(
             },
             Option::None => Generic { name: NONE32, bound: TyMode::Copy, row: true },
         };
+        let def_ty_id = generic_default_type(in ast, gid);
+        let def_eff_id = generic_default_effects(in ast, gid);
+        let def_ty = if def_ty_id != ast_none() {
+            lower_ty(in ast, def_ty_id, inout names, inout types, inout cache, inout tmp)
+        } else if def_eff_id != ast_none() {
+            let row = lower_effects(
+                in ast,
+                def_eff_id,
+                inout names,
+                inout types,
+                inout cache,
+                inout tmp,
+            );
+            types.row_type(row)
+        } else {
+            NONE32
+        };
         tr.trait_generics.push(generic);
+        tr.trait_gen_defaults.push(def_ty);
     }
-    tr.traits.push(TraitRow { name: tname, m0, mn: n32(tr.methods.len()) -% m0, g0, gn: n32(gn) });
+    tr.traits.push(TraitRow {
+        name: tname,
+        mod_idx,
+        m0,
+        mn: n32(tr.methods.len()) -% m0,
+        g0,
+        gn: n32(gn),
+    });
+}
+
+fn lower_bracket_row_arg(
+    in ast: Ast,
+    arg_id: u32,
+    inout names: Names,
+    inout types: Types,
+    inout cache: ChunkSeq[u32],
+    inout tmp: String,
+) -> u32 {
+    let node = type_at(in ast, arg_id);
+    let count = list_len(in ast, node.b);
+    let mut es = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    if count == 0 {
+        let row = types.mk_row(in es, in args, 0);
+        return types.row_type(row);
+    }
+    if count == 1 {
+        let elem0 = type_at(in ast, list_at(in ast, node.b, 0));
+        if list_len(in ast, elem0.b) == 0 {
+            let (s0, s1) = ast.names.span(symbol_from_id(elem0.a));
+            let first = if s1 > s0 {
+                ast.names.text_byte(s0).unwrap_or(0)
+            } else {
+                0
+            };
+            if first >= 97 && first <= 122 {
+                let tsym = translate_sym(in ast, elem0.a, inout names, inout cache, inout tmp);
+                let row = types.mk_row(in es, in args, inc32(tsym));
+                return types.row_type(row);
+            }
+        }
+    }
+    for i in 0..count {
+        let elem = type_at(in ast, list_at(in ast, node.b, i));
+        let nm = translate_sym(in ast, elem.a, inout names, inout cache, inout tmp);
+        let a0 = n32(args.len());
+        let ac = list_len(in ast, elem.b);
+        for j in 0..ac {
+            args.push(lower_ty(
+                in ast,
+                list_at(in ast, elem.b, j),
+                inout names,
+                inout types,
+                inout cache,
+                inout tmp,
+            ));
+        }
+        es.push(EffNode { label: 0, name: nm, a: a0, n: n32(ac) });
+    }
+    let row = types.mk_row(in es, in args, 0);
+    types.row_type(row)
 }
 
 fn lower_trait_application(
@@ -2484,16 +2763,51 @@ fn lower_trait_application(
     }
     let mut args = ChunkSeq::new[u32]();
     for i in 0..n {
-        args.push(lower_ty(
-            in ast,
-            list_at(in ast, tref.args, i),
-            inout names,
-            inout types,
-            inout cache,
-            inout tmp,
-        ));
+        let arg_id = list_at(in ast, tref.args, i);
+        if is_assoc_eq_type(in ast, arg_id) {
+            continue;
+        }
+        if is_bracket_row_arg_type(in ast, arg_id) {
+            args.push(lower_bracket_row_arg(
+                in ast,
+                arg_id,
+                inout names,
+                inout types,
+                inout cache,
+                inout tmp,
+            ));
+        } else {
+            args.push(lower_ty(in ast, arg_id, inout names, inout types, inout cache, inout tmp));
+        }
+    }
+    if args.is_empty() {
+        return NONE32;
     }
     types.named(base, in args)
+}
+
+fn collect_trait_assoc_eqs(
+    in ast: Ast,
+    tref: TraitRefNode,
+    owner: u32,
+    param: u32,
+    trait_name: u32,
+    inout names: Names,
+    inout types: Types,
+    inout cache: ChunkSeq[u32],
+    inout tmp: String,
+    inout bound_assocs: ChunkSeq[BoundAssocRow],
+) {
+    let n = list_len(in ast, tref.args);
+    for i in 0..n {
+        let arg_id = list_at(in ast, tref.args, i);
+        if is_assoc_eq_type(in ast, arg_id) {
+            let (assoc_sym, rhs_id) = assoc_eq_binding(in ast, arg_id);
+            let assoc = translate_sym(in ast, assoc_sym, inout names, inout cache, inout tmp);
+            let ty = lower_ty(in ast, rhs_id, inout names, inout types, inout cache, inout tmp);
+            bound_assocs.push(BoundAssocRow { owner, param, trait_name, assoc, ty });
+        }
+    }
 }
 
 // A canonical conformance (`Item::Conformance`): each method becomes the
@@ -2506,12 +2820,22 @@ fn collect_conformance(
     mod_idx: u32,
     inout names: Names,
     inout types: Types,
+    inout world: World,
     inout cache: ChunkSeq[u32],
     inout tmp: String,
     inout fn_generics: ChunkSeq[Generic],
     inout params: ChunkSeq[ParamInfo],
     inout fns: ChunkSeq[FnInfo],
-    inout tr.{associated, bounds, cf_fn, cf_method, conf_gens, confs, specialized}: TraitInfo,
+    inout tr.{
+        associated,
+        bound_assocs,
+        bounds,
+        cf_fn,
+        cf_method,
+        conf_gens,
+        confs,
+        specialized
+    }: TraitInfo,
 ) {
     let c = match ast.confs.get(idx_from_raw[ConfNode](node)) {
         Option::Some(v) => v,
@@ -2637,6 +2961,18 @@ fn collect_conformance(
                 trait_name,
                 trait_type: bound_type,
             });
+            collect_trait_assoc_eqs(
+                in ast,
+                wref,
+                gname,
+                types.name(wty),
+                trait_name,
+                inout names,
+                inout types,
+                inout cache,
+                inout tmp,
+                inout tr.bound_assocs,
+            );
             mark_for_instantiation(inout tr, gname);
         }
     }
@@ -2667,9 +3003,28 @@ fn collect_conformance(
             }
         }
     }
+    if model != NONE32 && u32_at(in world.by_name, w(model)) == 0 {
+        let va = n32(world.variants.len());
+        let fa = n32(world.fields.len());
+        world.variants.push(Variant { name: model, fa, fc: 0, named: true });
+        let adt_idx = n32(world.adts.len());
+        world.adts.push(Adt {
+            name: model,
+            mode: MODE_COPY,
+            ga: n32(world.generics.len()),
+            gn: 0,
+            va,
+            vn: 1,
+            is_enum: false,
+            tile: 0,
+            span_zero: true,
+        });
+        set_by_symbol(inout world.by_name, model, inc32(adt_idx));
+    }
     tr.confs.push(ConfRow {
         trait_name: tname0,
         trait_type,
+        mod_idx,
         model,
         self_ty,
         g0,
@@ -2733,7 +3088,7 @@ fn collect_bounds(
     inout types: Types,
     inout cache: ChunkSeq[u32],
     inout tmp: String,
-    inout tr.{bounds, invalid_profile, isa_params, specialized}: TraitInfo,
+    inout tr.{bound_assocs, bounds, invalid_profile, isa_params, specialized}: TraitInfo,
 ) {
     for i in 0..ast.m_bounds.len() {
         let b = match ast.bounds.get(idx_from_raw[BoundNode](u32_at(in ast.m_bounds, i))) {
@@ -2760,6 +3115,7 @@ fn collect_bounds(
             mark_for_instantiation(inout tr, owner);
             continue;
         }
+        let param = translate_sym(in ast, b.param, inout names, inout cache, inout tmp);
         let trait_type = lower_trait_application(
             in ast,
             tref,
@@ -2769,12 +3125,19 @@ fn collect_bounds(
             inout cache,
             inout tmp,
         );
-        tr.bounds.push(BoundRow {
+        tr.bounds.push(BoundRow { owner, param, trait_name, trait_type });
+        collect_trait_assoc_eqs(
+            in ast,
+            tref,
             owner,
-            param: translate_sym(in ast, b.param, inout names, inout cache, inout tmp),
+            param,
             trait_name,
-            trait_type,
-        });
+            inout names,
+            inout types,
+            inout cache,
+            inout tmp,
+            inout tr.bound_assocs,
+        );
         mark_for_instantiation(inout tr, owner);
     }
 }

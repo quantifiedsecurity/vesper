@@ -35,6 +35,10 @@ use self::tyops::{
     row_arg,
     same_type,
     trait_has_assoc,
+    tref_assoc_at,
+    tref_assoc_count,
+    tref_pos_arg,
+    tref_pos_count,
 };
 
 const NONE32: u32 = 4294967295;
@@ -372,13 +376,14 @@ fn trait_vars(
     let mut vars = vars_new();
     vars.set(syms.self_ty, conf.self_ty);
     let tref = decls.tref(w(conf.tref));
-    let mut arg_count = trait_row.gen_count;
-    if tref.arg_count < arg_count {
-        arg_count = tref.arg_count;
+    let pos_count = tref_pos_count(in types, syms, in decls, tref);
+    let mut arg_count = w(trait_row.gen_count);
+    if pos_count < arg_count {
+        arg_count = pos_count;
     }
-    for i in 0..w(arg_count) {
+    for i in 0..arg_count {
         let generic = decls.gen(add(w(trait_row.gen_start), i));
-        let arg = decls.word(add(w(tref.arg_start), i));
+        let arg = tref_pos_arg(in types, syms, in decls, tref, i);
         if generic.row {
             let row_ty = row_arg(inout types, arg);
             vars.set(generic.name, row_ty);
@@ -525,14 +530,21 @@ fn validate_conformance(
 ) {
     let syms = fe.syms;
     let tref = decls.tref(w(conf.tref));
-    if tref.arg_count != trait_row.gen_count {
+    if tref_assoc_count(in ctx.types, syms, in decls, tref) != 0 {
+        head(inout r#out, "E0601", tref.span_start, tref.span_end);
+        put(inout r#out, "associated type bindings are not permitted in an impl trait reference");
+        endl(inout r#out);
+        return;
+    }
+    let pos_count = tref_pos_count(in ctx.types, syms, in decls, tref);
+    if pos_count != w(trait_row.gen_count) {
         head(inout r#out, "E0601", tref.span_start, tref.span_end);
         put(inout r#out, "trait '");
         nm(inout r#out, in ctx.names, trait_row.name);
         put(inout r#out, "' takes ");
         num(inout r#out, w(trait_row.gen_count));
         put(inout r#out, " arguments, found ");
-        num(inout r#out, w(tref.arg_count));
+        num(inout r#out, pos_count);
         endl(inout r#out);
         return;
     }
@@ -545,7 +557,7 @@ fn validate_conformance(
     }
     for i in 0..w(trait_row.gen_count) {
         let generic = decls.gen(add(w(trait_row.gen_start), i));
-        let arg = decls.word(add(w(tref.arg_start), i));
+        let arg = tref_pos_arg(in ctx.types, syms, in decls, tref, i);
         if !generic.row && contains_projection(in ctx.types, syms, arg) {
             continue;
         }
@@ -561,6 +573,23 @@ fn validate_conformance(
                 mode_text(inout r#out, generic.bound);
                 endl(inout r#out);
             }
+        }
+    }
+    for wi in 0..w(conf.where_count) {
+        let where_decl = decls.where_row(add(w(conf.where_start), wi));
+        let where_tref = decls.tref(w(where_decl.tref));
+        let wkey = where_key(in decls, in fe, where_tref);
+        if wkey != NONE32 {
+            validate_tref_assocs(
+                in ctx,
+                in decls,
+                syms,
+                decls.trait_row(w(wkey)),
+                where_tref,
+                in bounds,
+                inout scratch.seen,
+                inout r#out,
+            );
         }
     }
     // Associated types: exactly the trait's, each within its bound.
@@ -976,9 +1005,78 @@ fn bound_head(inout r#out: ChunkSeq[u8], in names: Names, param: u32, tref: TRef
     nm(inout r#out, in names, tref.name);
 }
 
+fn validate_tref_assocs(
+    in ctx.{names, types, world}: Ctx,
+    in decls: Decls,
+    syms: Sy,
+    trait_row: TraitRow,
+    tref: TRef,
+    in owner_bounds: Bounds,
+    inout seen: ChunkSeq[u32],
+    inout r#out: ChunkSeq[u8],
+) {
+    seen.clear();
+    let assoc_n = tref_assoc_count(in ctx.types, syms, in decls, tref);
+    for ai in 0..assoc_n {
+        let (assoc_name, assoc_ty) = tref_assoc_at(in ctx.types, syms, in decls, tref, ai);
+        let mut assoc_idx = NONE32;
+        for j in 0..w(trait_row.assoc_count) {
+            if assoc_idx == NONE32
+                && decls.assoc(add(w(trait_row.assoc_start), j)).name == assoc_name
+            {
+                assoc_idx = n32(add(w(trait_row.assoc_start), j));
+            }
+        }
+        if assoc_idx == NONE32 {
+            head(inout r#out, "E0601", tref.span_start, tref.span_end);
+            put(inout r#out, "'");
+            nm(inout r#out, in ctx.names, assoc_name);
+            put(inout r#out, "' is not an associated type of '");
+            nm(inout r#out, in ctx.names, trait_row.name);
+            put(inout r#out, "'");
+            endl(inout r#out);
+            continue;
+        }
+        if !insert32(inout seen, assoc_name) {
+            head(inout r#out, "E0601", tref.span_start, tref.span_end);
+            put(inout r#out, "associated type '");
+            nm(inout r#out, in ctx.names, assoc_name);
+            put(inout r#out, "' is given twice");
+            endl(inout r#out);
+        }
+        let assoc_decl = decls.assoc(w(assoc_idx));
+        if !contains_projection(in ctx.types, syms, assoc_ty) {
+            let bind_mode = mode_of(
+                in ctx.types,
+                in ctx.names,
+                in ctx.world,
+                assoc_ty,
+                in owner_bounds,
+            );
+            if bind_mode > assoc_decl.bound {
+                head(inout r#out, "E0606", tref.span_start, tref.span_end);
+                put(inout r#out, "associated type ");
+                nm(inout r#out, in ctx.names, assoc_name);
+                put(inout r#out, " = ");
+                display(in ctx.types, in ctx.names, assoc_ty, inout r#out);
+                put(inout r#out, " exceeds its modal bound mod ");
+                mode_text(inout r#out, assoc_decl.bound);
+                endl(inout r#out);
+            }
+        }
+    }
+}
+
 // `Frontend::collect_bound` (the diagnostics; the bound tables are the
 // monomorphizer's, a later part of this port).
-fn collect_bound(in ctx: Ctx, in decls: Decls, in fe: Fe, i: u64, inout r#out: ChunkSeq[u8]) {
+fn collect_bound(
+    in ctx: Ctx,
+    in decls: Decls,
+    in fe: Fe,
+    i: u64,
+    inout seen: ChunkSeq[u32],
+    inout r#out: ChunkSeq[u8],
+) {
     let syms = fe.syms;
     let bound = decls.bound_syn(i);
     let tref = decls.tref(w(bound.tref));
@@ -996,11 +1094,15 @@ fn collect_bound(in ctx: Ctx, in decls: Decls, in fe: Fe, i: u64, inout r#out: C
         return;
     }
     let fn_slot = at_symbol(in fe.fn_of, bound.owner);
+    let mut owner_bounds = bounds_new();
     let mut found = false;
     if fn_slot != 0 {
         let fn_row = decls.fn_row(w(fn_slot -% 1));
         for j in 0..w(fn_row.gen_count) {
             let generic = decls.gen(add(w(fn_row.gen_start), j));
+            if !generic.row {
+                owner_bounds.set(generic.name, generic.bound);
+            }
             if !found && generic.name == bound.param && !generic.row {
                 found = true;
             }
@@ -1020,6 +1122,9 @@ fn collect_bound(in ctx: Ctx, in decls: Decls, in fe: Fe, i: u64, inout r#out: C
         let adt = ctx.world.adt(adt_idx);
         for j in 0..w(adt.gn) {
             let generic = ctx.world.generic(add(w(adt.ga), j));
+            if !generic.row {
+                owner_bounds.set(generic.name, generic.bound);
+            }
             if !found && generic.name == bound.param && !generic.row {
                 found = true;
             }
@@ -1042,16 +1147,45 @@ fn collect_bound(in ctx: Ctx, in decls: Decls, in fe: Fe, i: u64, inout r#out: C
         return;
     }
     let trait_row = decls.trait_row(w(key));
-    if trait_row.gen_count != tref.arg_count {
+    let pos_count = tref_pos_count(in ctx.types, syms, in decls, tref);
+    if w(trait_row.gen_count) != pos_count {
         head(inout r#out, "E0601", tref.span_start, tref.span_end);
         put(inout r#out, "trait '");
         nm(inout r#out, in ctx.names, trait_row.name);
         put(inout r#out, "' takes ");
         num(inout r#out, w(trait_row.gen_count));
         put(inout r#out, " arguments, found ");
-        num(inout r#out, w(tref.arg_count));
+        num(inout r#out, pos_count);
         endl(inout r#out);
+        return;
     }
+    for ai in 0..pos_count {
+        let generic = decls.gen(add(w(trait_row.gen_start), ai));
+        let arg = tref_pos_arg(in ctx.types, syms, in decls, tref, ai);
+        if !generic.row && !contains_projection(in ctx.types, syms, arg) {
+            let arg_mode = mode_of(in ctx.types, in ctx.names, in ctx.world, arg, in owner_bounds);
+            if arg_mode > generic.bound {
+                head(inout r#out, "E0606", tref.span_start, tref.span_end);
+                put(inout r#out, "trait argument ");
+                display(in ctx.types, in ctx.names, arg, inout r#out);
+                put(inout r#out, " for '");
+                nm(inout r#out, in ctx.names, generic.name);
+                put(inout r#out, "' exceeds its modal bound mod ");
+                mode_text(inout r#out, generic.bound);
+                endl(inout r#out);
+            }
+        }
+    }
+    validate_tref_assocs(
+        in ctx,
+        in decls,
+        syms,
+        trait_row,
+        tref,
+        in owner_bounds,
+        inout seen,
+        inout r#out,
+    );
 }
 
 // --------------------------------------------------------------- lowering
@@ -1274,13 +1408,14 @@ fn lower_err(
         return true;
     }
     let tref = decls.tref(w(conf.tref));
-    let mut arg_count = trait_row.gen_count;
-    if tref.arg_count < arg_count {
-        arg_count = tref.arg_count;
+    let pos_count = tref_pos_count(in ctx.types, syms, in decls, tref);
+    let mut arg_count = w(trait_row.gen_count);
+    if pos_count < arg_count {
+        arg_count = pos_count;
     }
-    for i in 0..w(arg_count) {
+    for i in 0..arg_count {
         let generic = decls.gen(add(w(trait_row.gen_start), i));
-        let arg = decls.word(add(w(tref.arg_start), i));
+        let arg = tref_pos_arg(in ctx.types, syms, in decls, tref, i);
         if trait_arg_err(
             inout ctx,
             in decls,
@@ -1316,18 +1451,19 @@ fn lower_err(
             return true;
         }
         let where_trait = decls.trait_row(w(key));
-        if where_trait.gen_count != where_tref.arg_count {
+        let where_pos_count = tref_pos_count(in ctx.types, syms, in decls, where_tref);
+        if w(where_trait.gen_count) != where_pos_count {
             put(inout err, "trait '");
             nm(inout err, in ctx.names, where_trait.name);
             put(inout err, "' takes ");
             num(inout err, w(where_trait.gen_count));
             put(inout err, " arguments, found ");
-            num(inout err, w(where_tref.arg_count));
+            num(inout err, where_pos_count);
             return true;
         }
-        for j in 0..w(where_tref.arg_count) {
+        for j in 0..where_pos_count {
             let generic = decls.gen(add(w(where_trait.gen_start), j));
-            let arg = decls.word(add(w(where_tref.arg_start), j));
+            let arg = tref_pos_arg(in ctx.types, syms, in decls, where_tref, j);
             if trait_arg_err(
                 inout ctx,
                 in decls,
@@ -1336,6 +1472,20 @@ fn lower_err(
                 conf.gen_count,
                 generic,
                 arg,
+                inout err,
+            ) {
+                return true;
+            }
+        }
+        for j in 0..tref_assoc_count(in ctx.types, syms, in decls, where_tref) {
+            let (_, assoc_ty) = tref_assoc_at(in ctx.types, syms, in decls, where_tref, j);
+            if dto_err(
+                in ctx,
+                in decls,
+                in fe,
+                conf.gen_start,
+                conf.gen_count,
+                assoc_ty,
                 inout err,
             ) {
                 return true;
@@ -1357,19 +1507,20 @@ fn lower_err(
 // --------------------------------------------------------------- the pass
 
 // `impl_key`: `Trait.Self` (trait arguments and types by `key_segment`).
-fn impl_key(in ctx: Ctx, in decls: Decls, conf: Conf, inout r#out: ChunkSeq[u8]) {
+fn impl_key(in ctx: Ctx, in decls: Decls, syms: Sy, conf: Conf, inout r#out: ChunkSeq[u8]) {
     let tref = decls.tref(w(conf.tref));
+    let pos_count = tref_pos_count(in ctx.types, syms, in decls, tref);
     nm(inout r#out, in ctx.names, tref.name);
-    if tref.arg_count > 0 {
+    if pos_count > 0 {
         put(inout r#out, "-0-");
-        for i in 0..w(tref.arg_count) {
+        for i in 0..pos_count {
             if i > 0 {
                 put(inout r#out, "-1-");
             }
             key_segment(
                 in ctx.types,
                 in ctx.names,
-                decls.word(add(w(tref.arg_start), i)),
+                tref_pos_arg(in ctx.types, syms, in decls, tref, i),
                 inout r#out,
             );
         }
@@ -1457,7 +1608,7 @@ pub fn declaration_pass(inout ctx: Ctx, in decls: Decls, inout fe: Fe, inout r#o
             conf.model_name
         } else {
             let mut key_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            impl_key(in ctx, in decls, conf, inout key_bytes);
+            impl_key(in ctx, in decls, syms, conf, inout key_bytes);
             ctx.names.intern(in key_bytes[0..key_bytes.len()])
         };
         let mut overlap = false;
@@ -1513,7 +1664,7 @@ pub fn declaration_pass(inout ctx: Ctx, in decls: Decls, inout fe: Fe, inout r#o
         }
     }
     for i in 0..decls.bounds.len() {
-        collect_bound(in ctx, in decls, in fe, i, inout r#out);
+        collect_bound(in ctx, in decls, in fe, i, inout scratch.seen, inout r#out);
     }
     for i in 0..decls.items.len() {
         let item = decls.item(i);

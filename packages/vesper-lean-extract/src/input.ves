@@ -4,7 +4,9 @@
 // (pass, type) and result. The harness world has effect names only.
 
 use @vesper/check-data::input::Reader;
-use @vesper/check-data::util::{add, n32, u32_at};
+use @vesper/check-data::names::Names;
+use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::util::{add, le_word_at, n32, u32_at, u8_at, w};
 use @vesper/place-ir-lower::lower::L;
 use self::fn_input::sym;
 
@@ -146,6 +148,401 @@ pub fn effects_from_lowering(in low: L) -> Effects {
             gn: n32(ef.generic_count),
             op_start,
             op_count: n32(ef.op_count),
+        });
+    }
+    r#out
+}
+
+pub const PACT_LEAN_SECTION_MAGIC: u64 = 0x50414354_4c45414e;
+const PACT_WORD_BYTES: u64 = 8;
+const PACT_PAD_MASK: u64 = 7;
+const PACT_TY_NAMED: u64 = 1;
+const PACT_TY_TUPLE: u64 = 2;
+const PACT_TY_FN: u64 = 3;
+const PACT_MAX_TYPE_DEPTH: u64 = 64;
+
+pub copy struct PactMethod {
+    name: u32,
+    param_start: u32,
+    param_count: u32,
+    result: u32,
+    effectful: bool,
+}
+
+pub copy struct PactTrait {
+    name: u32,
+    gen_start: u32,
+    gen_count: u32,
+    has_monad: bool,
+    assoc_start: u32,
+    assoc_count: u32,
+    method_start: u32,
+    method_count: u32,
+}
+
+pub copy struct PactAssocBind {
+    name: u32,
+    ty: u32,
+}
+
+pub copy struct PactMethodBind {
+    name: u32,
+    target_fn: u32,
+}
+
+pub copy struct PactWhere {
+    trait_name: u32,
+    self_ty: u32,
+    arg_start: u32,
+    arg_count: u32,
+}
+
+pub copy struct PactConf {
+    has_model: bool,
+    model_name: u32,
+    gen_start: u32,
+    gen_count: u32,
+    where_start: u32,
+    where_count: u32,
+    trait_name: u32,
+    self_ty: u32,
+    arg_start: u32,
+    arg_count: u32,
+    assoc_start: u32,
+    assoc_count: u32,
+    method_start: u32,
+    method_count: u32,
+}
+
+pub struct PactDecls {
+    traits: ChunkSeq[PactTrait],
+    confs: ChunkSeq[PactConf],
+    gens: ChunkSeq[u32],
+    assocs: ChunkSeq[u32],
+    methods: ChunkSeq[PactMethod],
+    params: ChunkSeq[Param],
+    type_args: ChunkSeq[u32],
+    wheres: ChunkSeq[PactWhere],
+    assoc_binds: ChunkSeq[PactAssocBind],
+    method_binds: ChunkSeq[PactMethodBind],
+}
+
+pub fn empty_pact_decls() -> PactDecls {
+    PactDecls {
+        traits: ChunkSeq::new[PactTrait](),
+        confs: ChunkSeq::new[PactConf](),
+        gens: ChunkSeq::new[u32](),
+        assocs: ChunkSeq::new[u32](),
+        methods: ChunkSeq::new[PactMethod](),
+        params: ChunkSeq::new[Param](),
+        type_args: ChunkSeq::new[u32](),
+        wheres: ChunkSeq::new[PactWhere](),
+        assoc_binds: ChunkSeq::new[PactAssocBind](),
+        method_binds: ChunkSeq::new[PactMethodBind](),
+    }
+}
+
+impl PactDecls {
+    pub fn trait_at(in self, i: u64) -> PactTrait {
+        match self.traits.try_get(i) {
+            Option::Some(t) => t,
+            Option::None => PactTrait {
+                name: 0,
+                gen_start: 0,
+                gen_count: 0,
+                has_monad: false,
+                assoc_start: 0,
+                assoc_count: 0,
+                method_start: 0,
+                method_count: 0,
+            },
+        }
+    }
+
+    pub fn conf_at(in self, i: u64) -> PactConf {
+        match self.confs.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => PactConf {
+                has_model: false,
+                model_name: 0,
+                gen_start: 0,
+                gen_count: 0,
+                where_start: 0,
+                where_count: 0,
+                trait_name: 0,
+                self_ty: 0,
+                arg_start: 0,
+                arg_count: 0,
+                assoc_start: 0,
+                assoc_count: 0,
+                method_start: 0,
+                method_count: 0,
+            },
+        }
+    }
+
+    pub fn trait_gen(in self, tr: PactTrait, i: u64) -> u32 {
+        u32_at(in self.gens, add(w(tr.gen_start), i))
+    }
+
+    pub fn trait_assoc(in self, tr: PactTrait, i: u64) -> u32 {
+        u32_at(in self.assocs, add(w(tr.assoc_start), i))
+    }
+
+    pub fn trait_method(in self, tr: PactTrait, i: u64) -> PactMethod {
+        match self.methods.try_get(add(w(tr.method_start), i)) {
+            Option::Some(m) => m,
+            Option::None =>
+                PactMethod { name: 0, param_start: 0, param_count: 0, result: 0, effectful: false },
+        }
+    }
+
+    pub fn method_param(in self, m: PactMethod, i: u64) -> Param {
+        match self.params.try_get(add(w(m.param_start), i)) {
+            Option::Some(p) => p,
+            Option::None => Param { pass: 0, ty: 0 },
+        }
+    }
+
+    pub fn conf_gen(in self, cf: PactConf, i: u64) -> u32 {
+        u32_at(in self.gens, add(w(cf.gen_start), i))
+    }
+
+    pub fn conf_where(in self, cf: PactConf, i: u64) -> PactWhere {
+        match self.wheres.try_get(add(w(cf.where_start), i)) {
+            Option::Some(wh) => wh,
+            Option::None => PactWhere { trait_name: 0, self_ty: 0, arg_start: 0, arg_count: 0 },
+        }
+    }
+
+    pub fn type_arg(in self, i: u64) -> u32 {
+        u32_at(in self.type_args, i)
+    }
+
+    pub fn conf_assoc(in self, cf: PactConf, i: u64) -> PactAssocBind {
+        match self.assoc_binds.try_get(add(w(cf.assoc_start), i)) {
+            Option::Some(ab) => ab,
+            Option::None => PactAssocBind { name: 0, ty: 0 },
+        }
+    }
+
+    pub fn conf_method(in self, cf: PactConf, i: u64) -> PactMethodBind {
+        match self.method_binds.try_get(add(w(cf.method_start), i)) {
+            Option::Some(mb) => mb,
+            Option::None => PactMethodBind { name: 0, target_fn: 0 },
+        }
+    }
+}
+
+fn read_pact_sym(inout reader: Reader, in bytes: Slice[u8], inout names: Names) -> u32 {
+    let len = reader.word(in bytes);
+    let start = reader.pos;
+    let end = if add(start, len) <= bytes.len() {
+        add(start, len)
+    } else {
+        bytes.len()
+    };
+    let symbol = names.intern(in bytes[start..end]);
+    let padded = ((len +% PACT_PAD_MASK) / PACT_WORD_BYTES) *% PACT_WORD_BYTES;
+    reader.pos = add(start, padded);
+    symbol
+}
+
+fn read_pact_type(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout names: Names,
+    inout types: Types,
+    depth: u64,
+) -> u32 {
+    if depth >= PACT_MAX_TYPE_DEPTH {
+        return types.infer;
+    }
+    let tag = reader.word(in bytes);
+    if tag == PACT_TY_NAMED {
+        let name_sym = read_pact_sym(inout reader, in bytes, inout names);
+        let arity = reader.word(in bytes);
+        let mut args = ChunkSeq::with_capacity[u32](arity);
+        for _ in 0..arity {
+            let child = read_pact_type(
+                inout reader,
+                in bytes,
+                inout names,
+                inout types,
+                add(depth, 1),
+            );
+            args.push(child);
+        }
+        return types.named(name_sym, in args);
+    }
+    if tag == PACT_TY_TUPLE {
+        let arity = reader.word(in bytes);
+        let mut args = ChunkSeq::with_capacity[u32](arity);
+        for _ in 0..arity {
+            let child = read_pact_type(
+                inout reader,
+                in bytes,
+                inout names,
+                inout types,
+                add(depth, 1),
+            );
+            args.push(child);
+        }
+        return types.mk(TyKind::Tuple, 0, 0, in args, 0, 0, 0);
+    }
+    if tag == PACT_TY_FN {
+        let arity = reader.word(in bytes);
+        let mut passes = ChunkSeq::with_capacity[u8](arity);
+        let mut args = ChunkSeq::with_capacity[u32](arity);
+        for _ in 0..arity {
+            let pass = wrapping_u8(reader.word(in bytes));
+            let child = read_pact_type(
+                inout reader,
+                in bytes,
+                inout names,
+                inout types,
+                add(depth, 1),
+            );
+            passes.push(pass);
+            args.push(child);
+        }
+        let ret = read_pact_type(inout reader, in bytes, inout names, inout types, add(depth, 1));
+        return types.mk_with(TyKind::Fn, 0, 0, in args, in passes, ret, types.empty_row, 0);
+    }
+    types.infer
+}
+
+pub fn read_optional_pact_decls(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout names: Names,
+    inout types: Types,
+) -> PactDecls {
+    if add(reader.pos, PACT_WORD_BYTES) > bytes.len() {
+        return empty_pact_decls();
+    }
+    if le_word_at(in bytes, reader.pos) != PACT_LEAN_SECTION_MAGIC {
+        return empty_pact_decls();
+    }
+    let _ = reader.word(in bytes);
+    let mut r#out = empty_pact_decls();
+    let trait_count = reader.word(in bytes);
+    for _ in 0..trait_count {
+        let name = read_pact_sym(inout reader, in bytes, inout names);
+        let has_monad = reader.word(in bytes) != 0;
+        let gen_start = n32(r#out.gens.len());
+        let gen_count = reader.word(in bytes);
+        for _ in 0..gen_count {
+            let g = read_pact_sym(inout reader, in bytes, inout names);
+            r#out.gens.push(g);
+        }
+        let assoc_start = n32(r#out.assocs.len());
+        let assoc_count = reader.word(in bytes);
+        for _ in 0..assoc_count {
+            let a = read_pact_sym(inout reader, in bytes, inout names);
+            r#out.assocs.push(a);
+        }
+        let method_start = n32(r#out.methods.len());
+        let method_count = reader.word(in bytes);
+        for _ in 0..method_count {
+            let mname = read_pact_sym(inout reader, in bytes, inout names);
+            let effectful = reader.word(in bytes) != 0;
+            let param_start = n32(r#out.params.len());
+            let param_count = reader.word(in bytes);
+            for _ in 0..param_count {
+                let pass = wrapping_u8(reader.word(in bytes));
+                let pty = read_pact_type(inout reader, in bytes, inout names, inout types, 0);
+                r#out.params.push(Param { pass, ty: pty });
+            }
+            let res_ty = read_pact_type(inout reader, in bytes, inout names, inout types, 0);
+            r#out.methods.push(PactMethod {
+                name: mname,
+                param_start,
+                param_count: n32(param_count),
+                result: res_ty,
+                effectful,
+            });
+        }
+        r#out.traits.push(PactTrait {
+            name,
+            gen_start,
+            gen_count: n32(gen_count),
+            has_monad,
+            assoc_start,
+            assoc_count: n32(assoc_count),
+            method_start,
+            method_count: n32(method_count),
+        });
+    }
+    let conf_count = reader.word(in bytes);
+    for _ in 0..conf_count {
+        let has_model = reader.word(in bytes) != 0;
+        let model_name = if has_model {
+            read_pact_sym(inout reader, in bytes, inout names)
+        } else {
+            0
+        };
+        let gen_start = n32(r#out.gens.len());
+        let gen_count = reader.word(in bytes);
+        for _ in 0..gen_count {
+            let g = read_pact_sym(inout reader, in bytes, inout names);
+            r#out.gens.push(g);
+        }
+        let where_start = n32(r#out.wheres.len());
+        let where_count = reader.word(in bytes);
+        for _ in 0..where_count {
+            let wtrait = read_pact_sym(inout reader, in bytes, inout names);
+            let wself = read_pact_type(inout reader, in bytes, inout names, inout types, 0);
+            let warg_start = n32(r#out.type_args.len());
+            let warg_count = reader.word(in bytes);
+            for _ in 0..warg_count {
+                let warg = read_pact_type(inout reader, in bytes, inout names, inout types, 0);
+                r#out.type_args.push(warg);
+            }
+            r#out.wheres.push(PactWhere {
+                trait_name: wtrait,
+                self_ty: wself,
+                arg_start: warg_start,
+                arg_count: n32(warg_count),
+            });
+        }
+        let trait_name = read_pact_sym(inout reader, in bytes, inout names);
+        let self_ty = read_pact_type(inout reader, in bytes, inout names, inout types, 0);
+        let arg_start = n32(r#out.type_args.len());
+        let arg_count = reader.word(in bytes);
+        for _ in 0..arg_count {
+            let arg = read_pact_type(inout reader, in bytes, inout names, inout types, 0);
+            r#out.type_args.push(arg);
+        }
+        let assoc_start = n32(r#out.assoc_binds.len());
+        let assoc_count = reader.word(in bytes);
+        for _ in 0..assoc_count {
+            let aname = read_pact_sym(inout reader, in bytes, inout names);
+            let aty = read_pact_type(inout reader, in bytes, inout names, inout types, 0);
+            r#out.assoc_binds.push(PactAssocBind { name: aname, ty: aty });
+        }
+        let method_start = n32(r#out.method_binds.len());
+        let method_count = reader.word(in bytes);
+        for _ in 0..method_count {
+            let mname = read_pact_sym(inout reader, in bytes, inout names);
+            let target_fn = read_pact_sym(inout reader, in bytes, inout names);
+            r#out.method_binds.push(PactMethodBind { name: mname, target_fn });
+        }
+        r#out.confs.push(PactConf {
+            has_model,
+            model_name,
+            gen_start,
+            gen_count: n32(gen_count),
+            where_start,
+            where_count: n32(where_count),
+            trait_name,
+            self_ty,
+            arg_start,
+            arg_count: n32(arg_count),
+            assoc_start,
+            assoc_count: n32(assoc_count),
+            method_start,
+            method_count: n32(method_count),
         });
     }
     r#out

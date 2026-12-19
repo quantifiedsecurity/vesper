@@ -765,6 +765,106 @@ pub fn emit_stream[T, S: Stream[T]](inout source: S) eff [Emit[T]] {
     }
 }
 
+pub trait Source[r: eff = []] {
+    type Item: mod linear;
+
+    fn next(inout self) -> Option[Self::Item] eff [r];
+}
+
+pub fn fold_source[S, T, Acc, r1: eff, r2: eff](
+    inout src: S,
+    sink init: Acc,
+    f: fn(sink Acc, sink T) -> Acc eff [r2],
+) -> Acc eff [r1 | r2] where S: Source[r1, Item = T], {
+    let mut acc = init;
+    loop {
+        match src.next() {
+            Option::Some(item) => {
+                acc = f(sink acc, sink item);
+            },
+            Option::None => break acc,
+        }
+    }
+}
+
+pub copy struct RangeSource {
+    current: u64,
+    end: u64,
+}
+
+pub fn range_source(start: u64, end: u64) -> RangeSource {
+    RangeSource { current: start, end }
+}
+
+impl Source for RangeSource {
+    type Item = u64;
+
+    fn next(inout self) -> Option[u64] {
+        if self.current < self.end {
+            let value = self.current;
+            self.current = wrapping_add(value, 1);
+            Option::Some(value)
+        } else {
+            Option::None
+        }
+    }
+}
+
+pub linear struct LinearOnceSource[T: mod linear] {
+    item: Option[T],
+}
+
+pub fn linear_once_source[T: mod linear](sink item: T) -> LinearOnceSource[T] {
+    LinearOnceSource { item: Option::Some(item) }
+}
+
+impl [T: mod linear] Source for LinearOnceSource[T] {
+    type Item = T;
+
+    fn next(inout self) -> Option[T] {
+        replace(inout self.item, sink Option::None)
+    }
+}
+
+pub affine struct SeqSource[T: mod copy] {
+    items: ChunkSeq[T],
+    index: u64,
+}
+
+pub fn seq_source[T: mod copy](sink items: ChunkSeq[T]) -> SeqSource[T] {
+    SeqSource { items, index: 0 }
+}
+
+impl [T: mod copy] Source for SeqSource[T] {
+    type Item = T;
+
+    fn next(inout self) -> Option[T] {
+        match self.items.try_get(self.index) {
+            Option::Some(item) => {
+                self.index = wrapping_add(self.index, 1);
+                Option::Some(item)
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+pub affine struct StreamSource[T, S: mod affine] {
+    inner: S,
+}
+
+pub fn stream_source[T, S: mod affine + Stream[T]](sink inner: S) -> StreamSource[T, S] {
+    StreamSource { inner }
+}
+
+impl [T: mod affine, S: mod affine + Stream[T]] Source for StreamSource[T, S] {
+    type Item = T;
+
+    fn next(inout self) -> Option[T] {
+        self.inner.next()
+    }
+}
+
 test {
     fn test_sources_are_fused() -> bool {
         let mut zero = empty[i64]();
@@ -994,5 +1094,27 @@ test {
             && combined.try_get(1) == Option::Some(22)
             && combined.try_get(2) == Option::Some(20)
             && combined.try_get(3) == Option::Some(21)
+    }
+
+    fn sum_u64(sink acc: u64, sink item: u64) -> u64 {
+        wrapping_add(acc, item)
+    }
+
+    fn consume_linear_receipt(sink acc: i64, sink item: LinearReceipt) -> i64 {
+        let LinearReceipt { amount } = item;
+        wrapping_add(acc, amount)
+    }
+
+    fn test_colorless_source_and_fold_source() -> bool {
+        let mut r = range_source(1, 7);
+        let pure_total = fold_source(inout r, 21, sum_u64);
+        let mut lin = linear_once_source(sink LinearReceipt { amount: 42 });
+        let lin_total = fold_source(inout lin, 0, consume_linear_receipt);
+        let LinearOnceSource { item } = lin;
+        let drained = match item {
+            Option::Some(LinearReceipt { amount: _ }) => false,
+            Option::None => true,
+        };
+        pure_total == 42 && lin_total == 42 && drained
     }
 }

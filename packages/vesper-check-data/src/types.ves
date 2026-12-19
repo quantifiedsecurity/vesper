@@ -168,6 +168,7 @@ pub struct Types {
     s_i64: u32,
     s_i128: u32,
     s_unit: u32,
+    s_row_var: u32,
     unit: u32,
     infer: u32,
     empty_row: u32,
@@ -203,6 +204,7 @@ pub fn types_sized(inout names: Names, type_slots: u64, row_slots: u64) -> Types
         s_i64: names.intern(in "i64".as_bytes()),
         s_i128: names.intern(in "i128".as_bytes()),
         s_unit: names.intern(in "Unit".as_bytes()),
+        s_row_var: names.intern(in "$row".as_bytes()),
         unit: 0,
         infer: 0,
         empty_row: 0,
@@ -424,6 +426,7 @@ impl Types {
             s_i64,
             s_i128,
             s_unit,
+            s_row_var,
             unit,
             infer,
             empty_row,
@@ -446,6 +449,7 @@ impl Types {
             s_i64,
             s_i128,
             s_unit,
+            s_row_var,
             unit,
             infer,
             empty_row,
@@ -502,9 +506,20 @@ impl Types {
             s_i64: self.s_i64,
             s_i128: self.s_i128,
             s_unit: self.s_unit,
+            s_row_var: self.s_row_var,
             unit: self.unit,
             infer: self.infer,
             empty_row: self.empty_row,
+        }
+    }
+
+    pub fn is_row_var_effect(in self, eff_name: u32) -> bool {
+        self.s_row_var != NONE32 && eff_name == self.s_row_var
+    }
+
+    pub fn refresh_row_var(inout self, in names: Names) {
+        if self.s_row_var == NONE32 {
+            self.s_row_var = names.lookup(in "$row".as_bytes());
         }
     }
 
@@ -1222,8 +1237,8 @@ fn canonical_type_row(inout types: Types, row_id: u32, inout args: ChunkSeq[u32]
 }
 
 copy struct RowMatch {
-    pattern: u32,
-    actual: u32,
+    pattern_row: u32,
+    actual_row: u32,
 }
 
 // A substitution `vars`: generic name symbols and their types, in pairs.
@@ -1311,7 +1326,10 @@ fn bind_type_shape(
         }
     }
     if kind == TyKind::Row && types.kind(actual) == TyKind::Row {
-        rows.push(RowMatch { pattern, actual });
+        rows.push(RowMatch {
+            pattern_row: types.node(pattern).r2,
+            actual_row: types.node(actual).r2,
+        });
         return true;
     }
     if pattern == actual {
@@ -1322,6 +1340,44 @@ fn bind_type_shape(
     }
     if kind == TyKind::Named && types.name(pattern) != types.name(actual) {
         return false;
+    }
+    if kind == TyKind::Fn {
+        let pnode = types.node(pattern);
+        let anode = types.node(actual);
+        if pnode.mode != anode.mode {
+            return false;
+        }
+        for i in 0..types.arity(pattern) {
+            if types.param_pass(pattern, i) != types.param_pass(actual, i) {
+                return false;
+            }
+            if !bind_type_shape(
+                in types,
+                types.arg(pattern, i),
+                types.arg(actual, i),
+                in parameters,
+                first,
+                count,
+                inout vars,
+                inout rows,
+            ) {
+                return false;
+            }
+        }
+        if !bind_type_shape(
+            in types,
+            pnode.r,
+            anode.r,
+            in parameters,
+            first,
+            count,
+            inout vars,
+            inout rows,
+        ) {
+            return false;
+        }
+        rows.push(RowMatch { pattern_row: pnode.r2, actual_row: anode.r2 });
+        return true;
     }
     if kind != TyKind::Named && kind != TyKind::Tuple {
         return false;
@@ -1345,15 +1401,17 @@ fn bind_row_remainder(
     inout vars: Vars,
     inout work.{ids, bytes}: WorkVectors,
 ) -> bool {
-    let pattern = types.row(types.node(pair.pattern).r2);
+    let pattern = types.row(pair.pattern_row);
     let parameter = pattern.tail -% 1;
+    let actual_ty = types.row_type(pair.actual_row);
     if !is_bind_parameter(in parameters.as_slice(), first, count, parameter) {
-        return substitute_with(inout types, pair.pattern, in vars, inout work) == pair.actual;
+        let pattern_ty = types.row_type(pair.pattern_row);
+        return substitute_with(inout types, pattern_ty, in vars, inout work) == actual_ty;
     }
     if pattern.n == 0 {
-        return bind_parameter(inout vars, parameter, pair.actual);
+        return bind_parameter(inout vars, parameter, actual_ty);
     }
-    let actual = types.row(types.node(pair.actual).r2);
+    let actual = types.row(pair.actual_row);
     let mut matched = ChunkSeq::new[bool]();
     matched.resize(w(actual.n), false);
     let mut args = take_vector[u32](inout work.ids);
@@ -1524,6 +1582,55 @@ pub fn substitute_row(inout types: Types, row_id: u32, in vars: Vars) -> u32 {
     substitute_row_with(inout types, row_id, in vars, inout work)
 }
 
+fn push_unique_open_var(inout open_vars: ChunkSeq[u32], var_1based: u32) {
+    if var_1based == 0 {
+        return;
+    }
+    for i in 0..open_vars.len() {
+        if u32_at(in open_vars, i) == var_1based {
+            return;
+        }
+    }
+    open_vars.push(var_1based);
+}
+
+fn splice_substituted_row_var(
+    in types: Types,
+    in vars: Vars,
+    var_1based: u32,
+    inout effs: ChunkSeq[EffNode],
+    inout args: ChunkSeq[u32],
+    inout open_vars: ChunkSeq[u32],
+) {
+    if var_1based == 0 {
+        return;
+    }
+    let bound = vars.get(var_1based -% 1);
+    if bound != NONE32 && types.kind(bound) == TyKind::Row {
+        let inner = types.row(types.node(bound).r2);
+        for i in 0..w(inner.n) {
+            let eff = types.effect_at(add(w(inner.a), i));
+            if types.is_row_var_effect(eff.name) {
+                push_unique_open_var(inout open_vars, eff.label);
+                continue;
+            }
+            let arg_start = n32(args.len());
+            for j in 0..w(eff.n) {
+                args.push(u32_at(in types.items, add(w(eff.a), j)));
+            }
+            push_unique(
+                in types,
+                inout effs,
+                in args,
+                EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n },
+            );
+        }
+        push_unique_open_var(inout open_vars, inner.tail);
+    } else {
+        push_unique_open_var(inout open_vars, var_1based);
+    }
+}
+
 fn substitute_row_with(
     inout types: Types,
     row_id: u32,
@@ -1533,8 +1640,20 @@ fn substitute_row_with(
     let row = types.row(row_id);
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
     let mut args = take_vector[u32](inout work.ids);
+    let mut open_vars = take_vector[u32](inout work.ids);
     for i in 0..w(row.n) {
         let eff = types.effect_at(add(w(row.a), i));
+        if types.is_row_var_effect(eff.name) {
+            splice_substituted_row_var(
+                in types,
+                in vars,
+                eff.label,
+                inout effs,
+                inout args,
+                inout open_vars,
+            );
+            continue;
+        }
         let arg_start = n32(args.len());
         for j in 0..w(eff.n) {
             let arg = u32_at(in types.items, add(w(eff.a), j));
@@ -1548,28 +1667,29 @@ fn substitute_row_with(
             EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n },
         );
     }
-    let mut tail = row.tail;
-    if row.tail != 0 {
-        let bound = vars.get(row.tail -% 1);
-        if bound != NONE32 && types.kind(bound) == TyKind::Row {
-            let inner = types.row(types.node(bound).r2);
-            for i in 0..w(inner.n) {
-                let eff = types.effect_at(add(w(inner.a), i));
-                let arg_start = n32(args.len());
-                for j in 0..w(eff.n) {
-                    args.push(u32_at(in types.items, add(w(eff.a), j)));
-                }
-                push_unique(
-                    in types,
-                    inout effs,
-                    in args,
-                    EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n },
-                );
-            }
-            tail = inner.tail;
+    splice_substituted_row_var(
+        in types,
+        in vars,
+        row.tail,
+        inout effs,
+        inout args,
+        inout open_vars,
+    );
+    let mut tail: u32 = 0;
+    if !open_vars.is_empty() {
+        let last = open_vars.len() -% 1;
+        for i in 0..last {
+            effs.push(EffNode {
+                label: u32_at(in open_vars, i),
+                name: types.s_row_var,
+                a: n32(args.len()),
+                n: 0,
+            });
         }
+        tail = u32_at(in open_vars, last);
     }
     let id = types.mk_row(in effs, in args, tail);
+    return_vector[u32](inout work.ids, sink open_vars);
     return_vector[u32](inout work.ids, sink args);
     id
 }

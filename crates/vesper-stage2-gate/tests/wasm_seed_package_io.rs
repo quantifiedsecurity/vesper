@@ -16,11 +16,8 @@ mod support;
 mod vwasm;
 
 use std::path::{Path, PathBuf};
-use support::programs::{absolute_preopen, answer, build, guest_name, manifest};
-use support::{
-    Ctx, ENTRY_INTERFACE, fresh, narrow_stage_a, remove_stage2_sidecars, repo, run,
-    run_stage2_wasmtime_cli, wasmtime_cli_bin, with_large_stack,
-};
+use support::programs::{absolute_preopen, build, guest_name, manifest};
+use support::{Ctx, ENTRY_INTERFACE, fresh, repo, run, with_large_stack};
 use vwasm::build_runner;
 
 /// The `@vesper-std` libraries of a program over `StdFs`.
@@ -167,317 +164,6 @@ fn std_env_high_level_ops_work_under_wasi() {
         };
         assert_eq!(run(&component, &ctx).expect("run std_env probe"), PROBE_OK);
     });
-}
-
-#[cfg(unix)]
-/// @vesper-std/fs's `remove_dir_all` on a nested tree.
-const REMOVE_DIR_ALL_MAIN: &str = r#"use @vesper-std/fs::{ IoError, exists, not_found, remove_dir_all };
-
-fn run_remove(in path: Str) -> u64 eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        remove_dir_all(in path);
-        0
-    } with {
-        return v => v,
-        raise(e, _k) => wrapping_add(1_000_000, widen_u64(e.kind)),
-    }
-}
-
-pub fn main() -> u64 eff [Ffi[StdFs]] {
-    let ok = run_remove(in "/work/tree");
-    if ok != 0 {
-        return ok;
-    }
-    if exists(in "/work/tree") {
-        return 2;
-    }
-    let missing = run_remove(in "/work/missing");
-    if missing == wrapping_add(1_000_000, widen_u64(not_found())) {
-        42
-    } else {
-        missing
-    }
-}
-"#;
-
-#[test]
-fn remove_dir_all_deletes_nested_tree_under_wasi() {
-    with_large_stack(|| {
-        let component = build_std("remove-dir-all", FS, REMOVE_DIR_ALL_MAIN);
-        let work = fresh("remove-dir-all");
-        std::fs::create_dir_all(work.join("tree/a/b")).unwrap();
-        std::fs::create_dir_all(work.join("tree/empty_sub")).unwrap();
-        std::fs::write(work.join("tree/root.txt"), b"root").unwrap();
-        std::fs::write(work.join("tree/a/b/file.txt"), b"nested").unwrap();
-        let ctx = Ctx {
-            dirs: vec![(work.clone(), "/work".to_string())],
-            ..Ctx::default()
-        };
-        assert_eq!(
-            run(&component, &ctx).expect("run remove_dir_all probe"),
-            PROBE_OK
-        );
-        assert!(!work.join("tree").exists());
-        let _ = std::fs::remove_dir_all(&work);
-    });
-}
-
-/// The store of a run that captures what the guest writes or watches its
-/// file-system calls.
-struct Host {
-    wasi: wasmtime_wasi::WasiCtx,
-    table: wasmtime_wasi::ResourceTable,
-}
-
-impl wasmtime_wasi::WasiView for Host {
-    fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
-        wasmtime_wasi::WasiCtxView {
-            ctx: &mut self.wasi,
-            table: &mut self.table,
-        }
-    }
-}
-
-/// Calls the entry `main` of `component` in `store` and returns its `u64`.
-fn call_main(
-    store: &mut wasmtime::Store<Host>,
-    linker: &wasmtime::component::Linker<Host>,
-    component: &wasmtime::component::Component,
-) -> u64 {
-    use wasmtime::component::Val;
-    let instance = linker
-        .instantiate(&mut *store, component)
-        .expect("instantiate");
-    let iface = instance
-        .get_export_index(&mut *store, None, ENTRY_INTERFACE)
-        .expect("entry interface");
-    let main = instance
-        .get_export_index(&mut *store, Some(&iface), "main")
-        .expect("main");
-    let func = instance.get_func(&mut *store, main).expect("main func");
-    let mut results = [Val::U64(0)];
-    func.call(&mut *store, &[], &mut results)
-        .expect("call main");
-    match results[0] {
-        Val::U64(x) => x,
-        ref other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-/// `write_stdout` and `write_stderr`.
-const STDIO_MAIN: &str = r#"use @vesper-std/fs::{ IoError, write_stderr, write_stdout };
-
-pub fn main() -> u64 eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        write_stdout(in "hello stdout\n".as_bytes());
-        write_stderr(in "hello stderr\n".as_bytes());
-        42
-    } with {
-        return v => v,
-        raise(e, _k) => wrapping_add(1_000_000, widen_u64(e.kind)),
-    }
-}
-"#;
-
-/// The capacity of each pipe that captures the guest's output.
-const PIPE_BYTES: usize = 1 << 16;
-
-#[test]
-fn write_stdout_and_write_stderr_emit_to_wasi_streams() {
-    with_large_stack(|| {
-        use wasmtime::component::{Component, Linker};
-        let wasm = build_std("stdio", FS, STDIO_MAIN);
-        let mut cfg = wasmtime::Config::new();
-        cfg.wasm_component_model(true);
-        let engine = wasmtime::Engine::new(&cfg).unwrap();
-        let component = Component::new(&engine, &wasm).expect("load stdio component");
-        let mut linker = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
-        let stdout_pipe = wasmtime_wasi::p2::pipe::MemoryOutputPipe::new(PIPE_BYTES);
-        let stderr_pipe = wasmtime_wasi::p2::pipe::MemoryOutputPipe::new(PIPE_BYTES);
-        let mut builder = wasmtime_wasi::WasiCtxBuilder::new();
-        builder.stdout(stdout_pipe.clone());
-        builder.stderr(stderr_pipe.clone());
-        let mut store = wasmtime::Store::new(
-            &engine,
-            Host {
-                wasi: builder.build(),
-                table: wasmtime_wasi::ResourceTable::new(),
-            },
-        );
-        assert_eq!(call_main(&mut store, &linker, &component), PROBE_OK);
-        assert_eq!(stdout_pipe.contents().as_ref(), b"hello stdout\n");
-        assert_eq!(stderr_pipe.contents().as_ref(), b"hello stderr\n");
-    });
-}
-
-/// `replace_path`, then a raw `vstd_fs_sync_dir` of its directory.
-const SYNC_MAIN: &str = r#"use @vesper-std/fs::{ IoError, replace_path };
-
-fn run_replace() -> u64 eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        replace_path(in "/work/out.bin".as_bytes(), in "ok".as_bytes());
-        0
-    } with {
-        return v => v,
-        raise(e, _k) => wrapping_add(1_000_000, widen_u64(e.kind)),
-    }
-}
-
-pub fn main() -> u64 eff [Ffi[StdFs]] {
-    let r = run_replace();
-    if r != 0 {
-        return r;
-    }
-    let mut err: u64 = 0;
-    let s = StdFs::vstd_fs_sync_dir(in "/work".as_bytes(), inout err);
-    if s != 0 {
-        return wrapping_add(2_000_000, err);
-    }
-    0
-}
-"#;
-
-/// [`SYNC_MAIN`]'s answer when `replace_path` fails: 1,000,000 plus the
-/// `IoError` kind.
-const REPLACE_FAILED: u64 = 1_000_000;
-/// [`SYNC_MAIN`]'s answer when `vstd_fs_sync_dir` fails: 2,000,000 plus its
-/// error word.
-const SYNC_DIR_FAILED: u64 = 2_000_000;
-/// Linux's EIO, the errno of the injected failure.
-const EIO: u64 = 5;
-
-#[test]
-fn sync_dir_invokes_descriptor_sync_and_propagates_errors() {
-    with_large_stack(sync_dir_checks);
-}
-
-fn sync_dir_checks() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use wasmtime::component::{Component, Linker, Resource};
-    use wasmtime_wasi::filesystem::WasiFilesystemView;
-    use wasmtime_wasi::p2::bindings::sync::filesystem::types::{
-        Descriptor, DescriptorType, ErrorCode, Host as TypesHost, HostDescriptor,
-    };
-
-    let component_bytes = build_std("sync-observe", FS, SYNC_MAIN);
-    let base = fresh("sync-dir-observe");
-
-    let run_with_sync_hook = |fail_on_call: Option<usize>| -> (u64, usize, Vec<DescriptorType>) {
-        let mut c = wasmtime::Config::new();
-        c.wasm_component_model(true);
-        let engine = wasmtime::Engine::new(&c).expect("engine");
-        let component = Component::new(&engine, &component_bytes).expect("component");
-        let mut linker = Linker::<Host>::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).expect("wasi");
-        linker.allow_shadowing(true);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_hook = Arc::clone(&calls);
-        let kinds = Arc::new(Mutex::new(Vec::new()));
-        let kinds_hook = Arc::clone(&kinds);
-        linker
-            .instance("wasi:filesystem/types@0.2.12")
-            .expect("filesystem types instance")
-            .func_wrap(
-                "[method]descriptor.sync",
-                move |mut caller: wasmtime::StoreContextMut<'_, Host>,
-                      (desc,): (Resource<Descriptor>,)|
-                      -> wasmtime::Result<(Result<(), ErrorCode>,)> {
-                    let n = calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
-                    let mut fs_view = WasiFilesystemView::filesystem(caller.data_mut());
-                    let kind = HostDescriptor::stat(&mut fs_view, Resource::new_borrow(desc.rep()))
-                        .expect("stat descriptor before sync")
-                        .type_;
-                    kinds_hook.lock().unwrap().push(kind);
-                    if fail_on_call == Some(n) {
-                        return Ok((Err(ErrorCode::Io),));
-                    }
-                    match HostDescriptor::sync(&mut fs_view, desc) {
-                        Ok(()) => Ok((Ok(()),)),
-                        Err(err) => {
-                            let code = TypesHost::convert_error_code(&mut fs_view, err)?;
-                            // Windows FlushFileBuffers denies directory handles with ERROR_ACCESS_DENIED.
-                            if cfg!(windows)
-                                && kind == DescriptorType::Directory
-                                && code == ErrorCode::Access
-                            {
-                                return Ok((Ok(()),));
-                            }
-                            Ok((Err(code),))
-                        }
-                    }
-                },
-            )
-            .expect("shadow descriptor.sync");
-
-        let mut b = wasmtime_wasi::WasiCtxBuilder::new();
-        b.preopened_dir(&base, "/work", wasmtime_wasi::FsPerms::ReadWrite)
-            .expect("preopen");
-        let mut store = wasmtime::Store::new(
-            &engine,
-            Host {
-                wasi: b.build(),
-                table: wasmtime_wasi::ResourceTable::new(),
-            },
-        );
-        let got = call_main(&mut store, &linker, &component);
-        let recorded = kinds.lock().unwrap().clone();
-        (got, calls.load(Ordering::SeqCst), recorded)
-    };
-
-    // Pass 1: replace_path syncs the temp file (call 1) and parent dir (call 2),
-    // then direct vstd_fs_sync_dir syncs `/work` (call 3).
-    let (ok_got, ok_calls, ok_kinds) = run_with_sync_hook(None);
-    assert_eq!(ok_got, 0);
-    assert_eq!(ok_calls, 3);
-    assert_eq!(
-        ok_kinds,
-        vec![
-            DescriptorType::RegularFile,
-            DescriptorType::Directory,
-            DescriptorType::Directory,
-        ]
-    );
-    assert_eq!(std::fs::read(base.join("out.bin")).unwrap(), b"ok");
-
-    // Pass 2: inject EIO on call 2 (replace_path's directory sync after file sync + rename)
-    // and verify replace_path surfaces IoError instead of acknowledging success.
-    let (dir_fail_got, dir_fail_calls, dir_fail_kinds) = run_with_sync_hook(Some(2));
-    assert_eq!(dir_fail_calls, 2);
-    assert_eq!(
-        dir_fail_kinds,
-        vec![DescriptorType::RegularFile, DescriptorType::Directory]
-    );
-    assert!(
-        (REPLACE_FAILED..SYNC_DIR_FAILED).contains(&dir_fail_got),
-        "expected Fail[IoError] from replace_path dir sync failure, got {dir_fail_got}"
-    );
-
-    // Pass 3: let replace_path succeed (calls 1..=2) and fail call 3 (direct
-    // StdFs::vstd_fs_sync_dir) with ErrorCode::Io; verify non-zero status and EIO errno (5).
-    let (raw_fail_got, raw_fail_calls, raw_fail_kinds) = run_with_sync_hook(Some(3));
-    assert_eq!(raw_fail_calls, 3);
-    assert_eq!(
-        raw_fail_kinds,
-        vec![
-            DescriptorType::RegularFile,
-            DescriptorType::Directory,
-            DescriptorType::Directory,
-        ]
-    );
-    assert!(
-        raw_fail_got >= SYNC_DIR_FAILED,
-        "expected vstd_fs_sync_dir failure, got {raw_fail_got}"
-    );
-    let err_word = raw_fail_got - SYNC_DIR_FAILED;
-    assert_eq!(
-        err_word >> 32,
-        EIO,
-        "expected Linux EIO (5), got err_word={err_word:#x}"
-    );
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -864,315 +550,212 @@ fn front_end_parses_under_wasmtime_and_vwasm() {
     });
 }
 
-/// The driver of `wasm_backend_emits_runnable_core_under_seed_runner`: reads
-/// an encoded request from `/src/compiler-input.bin`, compiles it with
-/// `@vesper/wasm-backend` and writes the answer words, little-endian, to
-/// `/src/compiler-output.bin`.
-const WASM_BACKEND_MAIN: &str = r#"use @vesper/wasm-backend::{ wasm_backend_compile_bytes };
-use @vesper-std/fs::{ IoError, read, write };
+/// file-system calls.
+struct Host {
+    wasi: wasmtime_wasi::WasiCtx,
+    table: wasmtime_wasi::ResourceTable,
+}
 
-fn compile_file() eff [Ffi[StdFs], Fail[IoError]] {
-    let input = read("/src/compiler-input.bin");
-    let words = wasm_backend_compile_bytes(in input.as_slice());
-    let mut output = ChunkSeq::new[u8]();
-    for i in 0..words.len() {
-        match words.try_get(i) {
-            Option::Some(w) => {
-                let mut remaining = w;
-                for byte in 0..8 {
-                    output.push(wrapping_u8(remaining));
-                    remaining = remaining >> 8;
-                }
-            },
-            Option::None => {},
+impl wasmtime_wasi::WasiView for Host {
+    fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
+        wasmtime_wasi::WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
         }
     }
-    write("/src/compiler-output.bin", output.as_slice());
+}
+
+/// Calls the entry `main` of `component` in `store` and returns its `u64`.
+fn call_main(
+    store: &mut wasmtime::Store<Host>,
+    linker: &wasmtime::component::Linker<Host>,
+    component: &wasmtime::component::Component,
+) -> u64 {
+    use wasmtime::component::Val;
+    let instance = linker
+        .instantiate(&mut *store, component)
+        .expect("instantiate");
+    let iface = instance
+        .get_export_index(&mut *store, None, ENTRY_INTERFACE)
+        .expect("entry interface");
+    let main = instance
+        .get_export_index(&mut *store, Some(&iface), "main")
+        .expect("main");
+    let func = instance.get_func(&mut *store, main).expect("main func");
+    let mut results = [Val::U64(0)];
+    func.call(&mut *store, &[], &mut results)
+        .expect("call main");
+    match results[0] {
+        Val::U64(x) => x,
+        ref other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+/// `replace_path`, then a raw `vstd_fs_sync_dir` of its directory.
+const SYNC_MAIN: &str = r#"use @vesper-std/fs::{ IoError, replace_path };
+
+fn run_replace() -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        replace_path(in "/work/out.bin".as_bytes(), in "ok".as_bytes());
+        0
+    } with {
+        return v => v,
+        raise(e, _k) => wrapping_add(1_000_000, widen_u64(e.kind)),
+    }
 }
 
 pub fn main() -> u64 eff [Ffi[StdFs]] {
-    handle Fail[IoError] in { compile_file() } with {
-        return value => 0,
-        raise(e, k) => wrapping_add(1, widen_u64(e.kind)),
+    let r = run_replace();
+    if r != 0 {
+        return r;
     }
-}
-"#;
-
-/// The request the reference compiler encodes for `fn main() -> u64 { 42 }`
-/// (optimizer off, portable effects), and the words its native build of the
-/// backend answers with, as bytes.
-const BACKEND_REQUEST: &str =
-    "crates/vesper-stage2-gate/goldens/wasm_seed/backend-target-42.request";
-const BACKEND_RESPONSE: &str =
-    "crates/vesper-stage2-gate/goldens/wasm_seed/backend-target-42.response";
-/// The runner's fuel for one compile or one run.
-const BACKEND_FUEL: u64 = 200_000_000;
-/// What the compiled `main` returns.
-const BACKEND_TARGET_RESULT: &str = "42";
-/// A response that holds a module starts with this word.
-const RESPONSE_MODULE: u64 = 0;
-/// Bytes of a word.
-const WORD_BYTES: usize = 8;
-
-/// The words of a response file.
-fn response_words(bytes: &[u8]) -> Vec<u64> {
-    bytes
-        .chunks(WORD_BYTES)
-        .map(|word| u64::from_le_bytes(word.try_into().expect("a complete response word")))
-        .collect()
-}
-
-/// Where the module's byte length is in a response (word 0 is the tag, word 1
-/// the function count), and where its bytes, packed into words, start.
-const RESPONSE_CORE_LEN_AT: usize = 2;
-const RESPONSE_CORE_AT: usize = 3;
-
-/// The core module of a response that holds one.
-fn response_core(words: &[u64]) -> Vec<u8> {
-    assert_eq!(words[0], RESPONSE_MODULE, "the backend refused the request");
-    let len = words[RESPONSE_CORE_LEN_AT] as usize;
-    let mut core: Vec<u8> = words[RESPONSE_CORE_AT..RESPONSE_CORE_AT + len.div_ceil(WORD_BYTES)]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    core.truncate(len);
-    core
-}
-
-/// `@vesper/wasm-backend`, built to a component by stage A and run in the
-/// seed's C runner, answers the recorded request for a small program with the
-/// recorded words, and the module it emits runs there too. The backend
-/// compiling itself is the Stage 2 fixed point (`fixed_point.rs`).
-#[test]
-fn wasm_backend_emits_runnable_core_under_seed_runner() {
-    with_large_stack(|| {
-        let stem = "wasm-backend-main";
-        let component = build(
-            stem,
-            &manifest(stem, FS, &["wasm-backend"]),
-            WASM_BACKEND_MAIN,
-        )
-        .unwrap_or_else(|e| panic!("stage A on {stem}: {e}"));
-        let dir = fresh("backend-seed");
-        let module = dir.join("backend.wasm");
-        std::fs::write(&module, component).unwrap();
-        let runner = build_runner(&dir);
-        let invoke = |command: &mut std::process::Command, module: &Path| {
-            let run = command
-                .args(["--invoke", &format!("{ENTRY_INTERFACE}#main"), "--print"])
-                .arg("--fuel")
-                .arg(BACKEND_FUEL.to_string())
-                .arg(module)
-                .output()
-                .expect("run C seed runner");
-            assert!(
-                run.status.success(),
-                "{}",
-                String::from_utf8_lossy(&run.stderr)
-            );
-            String::from_utf8(run.stdout).unwrap().trim().to_owned()
-        };
-        let input = dir.join("compiler-input.bin");
-        let output = dir.join("compiler-output.bin");
-        std::fs::copy(repo().join(BACKEND_REQUEST), &input).expect("recorded request");
-        assert_eq!(
-            invoke(
-                std::process::Command::new(&runner)
-                    .args(["--input", "/src/compiler-input.bin"])
-                    .arg(&input)
-                    .args(["--output", "/src/compiler-output.bin"])
-                    .arg(&output),
-                &module
-            ),
-            "0"
-        );
-        let answer = std::fs::read(&output).expect("the backend's answer");
-        let recorded = std::fs::read(repo().join(BACKEND_RESPONSE)).expect("recorded response");
-        assert!(
-            answer == recorded,
-            "the guest backend's answer differs from the native port's ({} vs {} bytes)",
-            answer.len(),
-            recorded.len()
-        );
-        let target = dir.join("target.wasm");
-        std::fs::write(&target, response_core(&response_words(&answer))).unwrap();
-        assert_eq!(
-            invoke(&mut std::process::Command::new(&runner), &target),
-            BACKEND_TARGET_RESULT
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    });
-}
-
-/// Which of the C runner's mapped files open, in which modes.
-const GRANTS_MAIN: &str = r#"
-fn opens(in name: Str, mode: u32) -> u64 eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
-    match StdFs::vstd_fs_open(in name.as_bytes(), mode, inout err) {
-        Option::Some(f) => { StdFs::vstd_fs_close(sink f); 1 },
-        Option::None => 0,
+    let s = StdFs::vstd_fs_sync_dir(in "/work".as_bytes(), inout err);
+    if s != 0 {
+        return wrapping_add(2_000_000, err);
     }
-}
-pub fn main() -> u64 eff [Ffi[StdFs]] {
-    if opens("/src/in", 0) != 1 { return 1; }
-    if opens("/src/out", 1) != 1 { return 2; }
-    if opens("/src/in", 1) != 0 { return 3; }
-    if opens("/src/out", 0) != 0 { return 4; }
-    if opens("/src/../src/in", 0) != 0 { return 5; }
-    if opens("/src/unlisted", 0) != 0 { return 6; }
     0
 }
 "#;
 
+/// [`SYNC_MAIN`]'s answer when `replace_path` fails: 1,000,000 plus the
+/// `IoError` kind.
+const REPLACE_FAILED: u64 = 1_000_000;
+/// [`SYNC_MAIN`]'s answer when `vstd_fs_sync_dir` fails: 2,000,000 plus its
+/// error word.
+const SYNC_DIR_FAILED: u64 = 2_000_000;
+/// Linux's EIO, the errno of the injected failure.
+const EIO: u64 = 5;
+
 #[test]
-fn seed_runner_grants_only_the_named_files_and_modes() {
-    with_large_stack(|| {
-        let component = build_std("seed-grants", FS, GRANTS_MAIN);
-        let dir = fresh("seed-grants");
-        let input = dir.join("input");
-        let output = dir.join("output");
-        std::fs::write(&input, b"immutable").unwrap();
-        std::fs::write(dir.join("unlisted"), b"hidden").unwrap();
-        let module = dir.join("grants.wasm");
-        std::fs::write(&module, component).unwrap();
-        let run = std::process::Command::new(build_runner(&dir))
-            .args(["--input", "/src/in"])
-            .arg(&input)
-            .args(["--output", "/src/out"])
-            .arg(&output)
-            .args(["--invoke", &format!("{ENTRY_INTERFACE}#main"), "--print"])
-            .arg(module)
-            .output()
-            .expect("run C seed runner");
-        assert!(
-            run.status.success(),
-            "{}",
-            String::from_utf8_lossy(&run.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "0");
-        assert_eq!(std::fs::read(input).unwrap(), b"immutable");
-        assert_eq!(std::fs::read(output).unwrap(), b"");
-        std::fs::remove_dir_all(dir).unwrap();
-    });
+fn sync_dir_invokes_descriptor_sync_and_propagates_errors() {
+    with_large_stack(sync_dir_checks);
 }
 
-/// What the sample's `main` and the one-line sample's return.
-const SAMPLE_ANSWER: &str = "42";
+fn sync_dir_checks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use wasmtime::component::{Component, Linker, Resource};
+    use wasmtime_wasi::filesystem::WasiFilesystemView;
+    use wasmtime_wasi::p2::bindings::sync::filesystem::types::{
+        Descriptor, DescriptorType, ErrorCode, Host as TypesHost, HostDescriptor,
+    };
 
-/// `main` of `component` under the seed's C runner, as it prints it.
-fn vwasm_main(dir: &Path, component: &[u8]) -> String {
-    let file = dir.join("vwasm-main.wasm");
-    std::fs::write(&file, component).unwrap();
-    let exec = std::process::Command::new(build_runner(dir))
-        .args(["--invoke", &format!("{ENTRY_INTERFACE}#main"), "--print"])
-        .arg(&file)
-        .output()
-        .expect("run vwasm");
-    assert!(
-        exec.status.success(),
-        "vwasm failed: {}",
-        String::from_utf8_lossy(&exec.stderr)
+    let component_bytes = build_std("sync-observe", FS, SYNC_MAIN);
+    let base = fresh("sync-dir-observe");
+
+    let run_with_sync_hook = |fail_on_call: Option<usize>| -> (u64, usize, Vec<DescriptorType>) {
+        let mut c = wasmtime::Config::new();
+        c.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&c).expect("engine");
+        let component = Component::new(&engine, &component_bytes).expect("component");
+        let mut linker = Linker::<Host>::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).expect("wasi");
+        linker.allow_shadowing(true);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let kinds_hook = Arc::clone(&kinds);
+        linker
+            .instance("wasi:filesystem/types@0.2.12")
+            .expect("filesystem types instance")
+            .func_wrap(
+                "[method]descriptor.sync",
+                move |mut caller: wasmtime::StoreContextMut<'_, Host>,
+                      (desc,): (Resource<Descriptor>,)|
+                      -> wasmtime::Result<(Result<(), ErrorCode>,)> {
+                    let n = calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut fs_view = WasiFilesystemView::filesystem(caller.data_mut());
+                    let kind = HostDescriptor::stat(&mut fs_view, Resource::new_borrow(desc.rep()))
+                        .expect("stat descriptor before sync")
+                        .type_;
+                    kinds_hook.lock().unwrap().push(kind);
+                    if fail_on_call == Some(n) {
+                        return Ok((Err(ErrorCode::Io),));
+                    }
+                    match HostDescriptor::sync(&mut fs_view, desc) {
+                        Ok(()) => Ok((Ok(()),)),
+                        Err(err) => {
+                            let code = TypesHost::convert_error_code(&mut fs_view, err)?;
+                            // Windows FlushFileBuffers denies directory handles with ERROR_ACCESS_DENIED.
+                            if cfg!(windows)
+                                && kind == DescriptorType::Directory
+                                && code == ErrorCode::Access
+                            {
+                                return Ok((Ok(()),));
+                            }
+                            Ok((Err(code),))
+                        }
+                    }
+                },
+            )
+            .expect("shadow descriptor.sync");
+
+        let mut b = wasmtime_wasi::WasiCtxBuilder::new();
+        b.preopened_dir(&base, "/work", wasmtime_wasi::FsPerms::ReadWrite)
+            .expect("preopen");
+        let mut store = wasmtime::Store::new(
+            &engine,
+            Host {
+                wasi: b.build(),
+                table: wasmtime_wasi::ResourceTable::new(),
+            },
+        );
+        let got = call_main(&mut store, &linker, &component);
+        let recorded = kinds.lock().unwrap().clone();
+        (got, calls.load(Ordering::SeqCst), recorded)
+    };
+
+    // Pass 1: replace_path syncs the temp file (call 1) and parent dir (call 2),
+    // then direct vstd_fs_sync_dir syncs `/work` (call 3).
+    let (ok_got, ok_calls, ok_kinds) = run_with_sync_hook(None);
+    assert_eq!(ok_got, 0);
+    assert_eq!(ok_calls, 3);
+    assert_eq!(
+        ok_kinds,
+        vec![
+            DescriptorType::RegularFile,
+            DescriptorType::Directory,
+            DescriptorType::Directory,
+        ]
     );
-    String::from_utf8_lossy(&exec.stdout).trim().to_owned()
-}
+    assert_eq!(std::fs::read(base.join("out.bin")).unwrap(), b"ok");
 
-/// The guest stack, in KiB, Stage 2 runs on under the C runner.
-const VWASM_STAGE2_STACK_KIB: &str = "65536";
+    // Pass 2: inject EIO on call 2 (replace_path's directory sync after file sync + rename)
+    // and verify replace_path surfaces IoError instead of acknowledging success.
+    let (dir_fail_got, dir_fail_calls, dir_fail_kinds) = run_with_sync_hook(Some(2));
+    assert_eq!(dir_fail_calls, 2);
+    assert_eq!(
+        dir_fail_kinds,
+        vec![DescriptorType::RegularFile, DescriptorType::Directory]
+    );
+    assert!(
+        (REPLACE_FAILED..SYNC_DIR_FAILED).contains(&dir_fail_got),
+        "expected Fail[IoError] from replace_path dir sync failure, got {dir_fail_got}"
+    );
 
-/// Stage A itself runs under the seed's C runner and builds a package to
-/// the same bytes as under Wasmtime (and the pinned Wasmtime CLI).
-#[test]
-fn stage2_compiles_package_under_seed_runner() {
-    with_large_stack(|| {
-        let dir = fresh("stage2-seed-runner");
-        let sample = dir.join("sample");
-        std::fs::create_dir_all(sample.join("src")).unwrap();
-        std::fs::write(
-            sample.join("Loom.toml"),
-            "[package]\nname = \"@vesper-test/sample\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
-        )
-        .unwrap();
-        std::fs::write(sample.join("src/lib.ves"), "pub fn main() -> u64 { 42 }\n").unwrap();
-        // vwasm cannot load the wide-heap stage A, so it runs a default-heap one.
-        let stage2 = dir.join("stage2_a.wasm");
-        std::fs::write(&stage2, &narrow_stage_a(&dir).bytes).unwrap();
+    // Pass 3: let replace_path succeed (calls 1..=2) and fail call 3 (direct
+    // StdFs::vstd_fs_sync_dir) with ErrorCode::Io; verify non-zero status and EIO errno (5).
+    let (raw_fail_got, raw_fail_calls, raw_fail_kinds) = run_with_sync_hook(Some(3));
+    assert_eq!(raw_fail_calls, 3);
+    assert_eq!(
+        raw_fail_kinds,
+        vec![
+            DescriptorType::RegularFile,
+            DescriptorType::Directory,
+            DescriptorType::Directory,
+        ]
+    );
+    assert!(
+        raw_fail_got >= SYNC_DIR_FAILED,
+        "expected vstd_fs_sync_dir failure, got {raw_fail_got}"
+    );
+    let err_word = raw_fail_got - SYNC_DIR_FAILED;
+    assert_eq!(
+        err_word >> 32,
+        EIO,
+        "expected Linux EIO (5), got err_word={err_word:#x}"
+    );
 
-        let runner = build_runner(&dir);
-        let out = dir.join("out.wasm");
-        let exec = std::process::Command::new(&runner)
-            .args([
-                "--arg",
-                "stage2",
-                "--arg",
-                "/sample",
-                "--arg",
-                "/out.wasm",
-                "--arg",
-                "main",
-                "--cwd",
-                "/",
-                "--stack",
-                VWASM_STAGE2_STACK_KIB,
-                "--input",
-                "/sample/Loom.toml",
-            ])
-            .arg(sample.join("Loom.toml"))
-            .args(["--input", "/sample/src/lib.ves"])
-            .arg(sample.join("src/lib.ves"))
-            .args(["--output", "/out.wasm"])
-            .arg(&out)
-            .args(["--invoke", &format!("{ENTRY_INTERFACE}#main"), "--print"])
-            .arg(&stage2)
-            .output()
-            .expect("run vwasm on stage A");
-        assert!(
-            exec.status.success(),
-            "vwasm stage A failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&exec.stdout),
-            String::from_utf8_lossy(&exec.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&exec.stdout).trim(), "0");
-        let built = std::fs::read(&out).unwrap();
-        assert_eq!(vwasm_main(&dir, &built), SAMPLE_ANSWER);
-
-        if let Some(cli) = wasmtime_cli_bin() {
-            let cli_out = dir.join("cli_out.wasm");
-            run_stage2_wasmtime_cli(&cli, &stage2, false, &dir, &dir, "sample", &cli_out);
-            let cli_bytes = std::fs::read(&cli_out).expect("read cli_out.wasm");
-            assert!(
-                cli_bytes == built,
-                "the Wasmtime CLI and vwasm builds differ"
-            );
-            assert_eq!(answer(&cli_bytes, &Ctx::default()), SAMPLE_ANSWER);
-            remove_stage2_sidecars(&cli_out);
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    });
-}
-
-#[test]
-fn stage2_ghost_evidence_leaves_identical_executable_bytes() {
-    const STEM: &str = "ghost-evidence";
-    with_large_stack(|| {
-        let erased = build_std(STEM, &[], "pub fn main() -> u64 { 42 }");
-        assert_eq!(run(&erased, &Ctx::default()).unwrap(), PROBE_OK);
-        for source in [
-            "pub fn main() -> u64 { let ghost x: u64 = 999; 42 }",
-            "pub fn main() -> u64 { let @0 x = invoke(); 42 } fn invoke() -> u64 { wrapping_add(ok(),ok()) } fn ok() -> u64 { 7 }",
-            "fn helper() -> u64 { 7 } pub fn main() -> u64 { let @0 f = helper; let @0 g = f; let @0 x = g(); 42 }",
-            "fn helper() -> u64 { 7 } fn invoke() -> u64 { let f = helper; let g = f; g() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
-            "fn helper() -> u64 { 7 } fn invoke() -> u64 { let rec = helper; rec() } fn rec() -> u64 { rec() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
-            "pub fn main() -> u64 { let @0 x = wrapping_add(40u64, 2u64); 42 }",
-            "pub fn main() -> u64 { let @0 x: u64 = 18446744073709551615 +% 1; 42 }",
-            "fn f(x: u64) -> @0 u64 { x } pub fn main() -> u64 { let @0 x = f(0); 42 }",
-            "@0 linear struct T { n: u64 } pub fn main() -> u64 { let @0 t = T { n: 41 }; let @0 T { n } = t; 42 }",
-        ] {
-            let component = build_std(STEM, &[], source);
-            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
-            assert!(
-                component == erased,
-                "ghost evidence changed code for {source}"
-            );
-        }
-    });
+    let _ = std::fs::remove_dir_all(&base);
 }

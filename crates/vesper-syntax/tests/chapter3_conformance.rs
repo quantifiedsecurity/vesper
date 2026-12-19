@@ -81,7 +81,10 @@ fn normative_ll2_grammar_chapter3_productions_are_conflict_free() {
     assert!(has_production(
         &grammar,
         "ParamBound",
-        &[Symbol::NonTerminal("Path")]
+        &[
+            Symbol::NonTerminal("Path"),
+            Symbol::NonTerminal("TypeArgsOpt")
+        ]
     ));
     assert!(has_production(
         &grammar,

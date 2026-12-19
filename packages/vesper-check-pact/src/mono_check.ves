@@ -9,31 +9,54 @@ use @vesper/check-data::types::{
     TyKind,
     TypeNode,
     Types,
+    Vars,
     default_type,
     display,
     substitute,
     vars_new,
 };
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
-use self::decl::Gen;
+use self::decl::{Decls, Gen};
 use self::resolve::{
     CxHeader,
+    QAssocEq,
+    conf_at,
     failure_msg,
+    find_trait_idx,
+    gen_at,
     has_infer,
     put_bytes,
     put_sym_bytes,
     read_cx_header,
+    row_arg_in_env,
     select_in_cx,
     sym_starts_with,
+    trait_at,
+    tref_at,
 };
 use self::session::{PactSession, session_open_reader};
 use self::session_input::{QArg, QGoal, put_str, read_q_names, read_q_types, sym};
-use self::tyops::mentions;
+use self::tyops::{
+    Sy,
+    assoc_eq_name,
+    assoc_eq_ty,
+    binding_of,
+    conform_type,
+    is_assoc_eq,
+    mentions,
+    row_arg,
+    same_type,
+    tref_pos_arg,
+    tref_pos_count,
+};
 
 const K_FN: u8 = TyKind::Fn;
 const K_LIT: u8 = TyKind::Lit;
 const K_NAMED: u8 = TyKind::Named;
+const K_ROW: u8 = TyKind::Row;
 const K_TUPLE: u8 = TyKind::Tuple;
+const ASCII_DOLLAR: u8 = 36;
+const SYNTH_ASSOC_PREFIX: Str = "$assoc$";
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -65,6 +88,9 @@ pub struct CxPool {
     arg_start: ChunkSeq[u32],
     arg_count: ChunkSeq[u32],
     args: ChunkSeq[QArg],
+    assoc_start: ChunkSeq[u32],
+    assoc_count: ChunkSeq[u32],
+    assoc_assumptions: ChunkSeq[QAssocEq],
     scopes_start: ChunkSeq[u32],
     scopes_count: ChunkSeq[u32],
     scope_at: ChunkSeq[u32],
@@ -279,6 +305,14 @@ fn get_cx(in pool: CxPool, fn_idx: u64) -> CxHeader {
         };
         args.push(arg);
     }
+    let assoc_start = w(u32_at(in pool.assoc_start, fn_idx));
+    let assoc_count = w(u32_at(in pool.assoc_count, fn_idx));
+    let mut assoc_assumptions = ChunkSeq::with_capacity[QAssocEq](assoc_count);
+    for i in 0..assoc_count {
+        if let Option::Some(v) = pool.assoc_assumptions.try_get(add(assoc_start, i)) {
+            assoc_assumptions.push(v);
+        }
+    }
     let scope_start = w(u32_at(in pool.scopes_start, fn_idx));
     let scope_count = w(u32_at(in pool.scopes_count, fn_idx));
     let mut scope_at = ChunkSeq::with_capacity[u32](scope_count);
@@ -293,7 +327,7 @@ fn get_cx(in pool: CxPool, fn_idx: u64) -> CxHeader {
     for i in 0..model_count {
         scope_models.push(u32_at(in pool.scope_models, add(model_start, i)));
     }
-    CxHeader { env_params, assumptions, args, scope_at, scope_len, scope_models }
+    CxHeader { env_params, assumptions, args, assoc_assumptions, scope_at, scope_len, scope_models }
 }
 
 // The context header of function `fn_idx` (its generics and their bounds).
@@ -321,6 +355,7 @@ pub fn get_call_cx(in pool: CxPool, in mono: MonoTables, fn_idx: u64, call_idx: 
         env_params: base.env_params,
         assumptions: base.assumptions,
         args: base.args,
+        assoc_assumptions: base.assoc_assumptions,
         scope_at,
         scope_len,
         scope_models,
@@ -439,6 +474,459 @@ fn fn_mentions_generic(in types: Types, in mono: MonoTables, fn_idx: u64, ty: u3
     false
 }
 
+fn match_conf_gen(
+    in types: Types,
+    syms: Sy,
+    in decls: Decls,
+    pattern: u32,
+    actual: u32,
+    gen_start: u64,
+    gen_count: u64,
+    inout vars: Vars,
+) -> bool {
+    let pnode = types.node(pattern);
+    let anode = types.node(actual);
+    if pnode.kind == K_NAMED && pnode.n == 0 {
+        let mut is_gen = false;
+        for i in 0..gen_count {
+            if gen_at(in decls.gens, add(gen_start, i)).name == pnode.name {
+                is_gen = true;
+                break;
+            }
+        }
+        if is_gen {
+            let bound = vars.get(pnode.name);
+            if bound == NONE32 {
+                vars.set(pnode.name, actual);
+                return true;
+            }
+            return same_type(in types, syms, bound, actual);
+        }
+    }
+    if pnode.kind == K_NAMED && anode.kind == K_NAMED {
+        if pnode.name != anode.name || pnode.n != anode.n {
+            return false;
+        }
+        for i in 0..w(pnode.n) {
+            if !match_conf_gen(
+                in types,
+                syms,
+                in decls,
+                u32_at(in types.items, add(w(pnode.a), i)),
+                u32_at(in types.items, add(w(anode.a), i)),
+                gen_start,
+                gen_count,
+                inout vars,
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if pnode.kind == K_TUPLE && anode.kind == K_TUPLE {
+        if pnode.n != anode.n {
+            return false;
+        }
+        for i in 0..w(pnode.n) {
+            if !match_conf_gen(
+                in types,
+                syms,
+                in decls,
+                u32_at(in types.items, add(w(pnode.a), i)),
+                u32_at(in types.items, add(w(anode.a), i)),
+                gen_start,
+                gen_count,
+                inout vars,
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if pnode.kind == TyKind::Row && anode.kind == TyKind::Row {
+        return true;
+    }
+    same_type(in types, syms, pattern, actual)
+}
+
+pub fn check_conf_assoc_constraints(
+    inout sess: PactSession,
+    conf_idx: u64,
+    trait_name: u32,
+    self_ty: u32,
+    in pos_args: Slice[u32],
+    in raw_args: Slice[u32],
+    span_start: u64,
+    span_end: u64,
+    inout errors: MonoDiags,
+) -> bool {
+    let mut has_assoc = false;
+    for i in 0..raw_args.len() {
+        if is_assoc_eq(in sess.ctx.types, sess.syms, raw_args.try_get(i).unwrap_or(0)) {
+            has_assoc = true;
+            break;
+        }
+    }
+    if !has_assoc {
+        return true;
+    }
+    let tr_idx = find_trait_idx(in sess.decls, trait_name);
+    if tr_idx == NONE64 {
+        return true;
+    }
+    let trait_row = trait_at(in sess.decls, tr_idx);
+    let conf = conf_at(in sess.decls, conf_idx);
+    let mut conf_vars = vars_new();
+    let _m1 = match_conf_gen(
+        in sess.ctx.types,
+        sess.syms,
+        in sess.decls,
+        conf.self_ty,
+        self_ty,
+        w(conf.gen_start),
+        w(conf.gen_count),
+        inout conf_vars,
+    );
+    let tref = tref_at(in sess.decls, w(conf.tref));
+    let conf_pos_n = tref_pos_count(in sess.ctx.types, sess.syms, in sess.decls, tref);
+    let limit = if conf_pos_n < pos_args.len() {
+        conf_pos_n
+    } else {
+        pos_args.len()
+    };
+    for ai in 0..limit {
+        let actual_arg = pos_args.try_get(ai).unwrap_or(0);
+        if closed(in sess.ctx.types, actual_arg) {
+            let pattern = tref_pos_arg(in sess.ctx.types, sess.syms, in sess.decls, tref, ai);
+            let _m2 = match_conf_gen(
+                in sess.ctx.types,
+                sess.syms,
+                in sess.decls,
+                pattern,
+                actual_arg,
+                w(conf.gen_start),
+                w(conf.gen_count),
+                inout conf_vars,
+            );
+        }
+    }
+    conf_vars.set(sess.syms.self_ty, self_ty);
+    let mut stack = ChunkSeq::new[u32]();
+    for i in 0..raw_args.len() {
+        let raw_arg = raw_args.try_get(i).unwrap_or(0);
+        if !is_assoc_eq(in sess.ctx.types, sess.syms, raw_arg) {
+            continue;
+        }
+        let aname = assoc_eq_name(in sess.ctx.types, raw_arg);
+        let expected = default_type(inout sess.ctx.types, assoc_eq_ty(in sess.ctx.types, raw_arg));
+        if !closed(in sess.ctx.types, expected) {
+            continue;
+        }
+        let bound_ty = binding_of(in sess.decls, conf, aname);
+        if bound_ty == NONE32 {
+            continue;
+        }
+        stack.clear();
+        let conformed = conform_type(
+            inout sess.ctx.types,
+            in sess.decls,
+            sess.syms,
+            trait_row,
+            conf,
+            bound_ty,
+            in conf_vars,
+            inout stack,
+        );
+        let sub_conformed = substitute(inout sess.ctx.types, conformed, in conf_vars);
+        let actual = default_type(inout sess.ctx.types, sub_conformed);
+        if !same_type(in sess.ctx.types, sess.syms, actual, expected) {
+            let message_start = errors.msg_bytes.len();
+            put_str(inout errors.msg_bytes, "associated type '");
+            put_sym_bytes(in sess.ctx.names, aname, inout errors.msg_bytes);
+            put_str(inout errors.msg_bytes, "' of '");
+            put_sym_bytes(in sess.ctx.names, trait_name, inout errors.msg_bytes);
+            put_str(inout errors.msg_bytes, "' for ");
+            display(in sess.ctx.types, in sess.ctx.names, self_ty, inout errors.msg_bytes);
+            put_str(inout errors.msg_bytes, " is ");
+            display(in sess.ctx.types, in sess.ctx.names, actual, inout errors.msg_bytes);
+            put_str(inout errors.msg_bytes, ", but bound requires ");
+            display(in sess.ctx.types, in sess.ctx.names, expected, inout errors.msg_bytes);
+            push_unique_diag(inout errors, CODE_E0608, span_start, span_end, message_start);
+            return false;
+        }
+    }
+    true
+}
+
+fn has_callee_gen(in mono: MonoTables, callee_idx: u64, name: u32) -> bool {
+    let gen_start = w(u32_at(in mono.fn_gen_start, callee_idx));
+    let gen_count = w(u32_at(in mono.fn_gen_count, callee_idx));
+    for gi in 0..gen_count {
+        if u32_at(in mono.gen_names, add(gen_start, gi)) == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn bind_callee_pattern(
+    in types: Types,
+    in mono: MonoTables,
+    callee_idx: u64,
+    pattern: u32,
+    actual: u32,
+    inout vars: Vars,
+) {
+    let pnode = types.node(pattern);
+    let anode = types.node(actual);
+    if pnode.kind == K_NAMED && pnode.n == 0 && has_callee_gen(in mono, callee_idx, pnode.name) {
+        let cur = vars.get(pnode.name);
+        if cur == NONE32 || !closed(in types, cur) {
+            vars.set(pnode.name, actual);
+        }
+        return;
+    }
+    if pnode.kind == K_ROW && anode.kind == K_ROW {
+        let prow = types.row(pnode.r2);
+        if prow.n == 0 && prow.tail != 0 && has_callee_gen(in mono, callee_idx, prow.tail -% 1) {
+            let rname = prow.tail -% 1;
+            let cur = vars.get(rname);
+            if cur == NONE32 || !closed(in types, cur) {
+                vars.set(rname, actual);
+            }
+        }
+        return;
+    }
+    if pnode.kind == K_NAMED
+        && anode.kind == K_NAMED
+        && pnode.name == anode.name
+        && pnode.n == anode.n
+    {
+        for i in 0..w(pnode.n) {
+            bind_callee_pattern(
+                in types,
+                in mono,
+                callee_idx,
+                u32_at(in types.items, add(w(pnode.a), i)),
+                u32_at(in types.items, add(w(anode.a), i)),
+                inout vars,
+            );
+        }
+    } else if pnode.kind == K_TUPLE && anode.kind == K_TUPLE && pnode.n == anode.n {
+        for i in 0..w(pnode.n) {
+            bind_callee_pattern(
+                in types,
+                in mono,
+                callee_idx,
+                u32_at(in types.items, add(w(pnode.a), i)),
+                u32_at(in types.items, add(w(anode.a), i)),
+                inout vars,
+            );
+        }
+    }
+}
+
+pub fn infer_callee_from_bounds(
+    inout sess: PactSession,
+    in mono: MonoTables,
+    in context: CxHeader,
+    callee_idx: u64,
+    inout vars: Vars,
+) {
+    let gen_start = w(u32_at(in mono.fn_gen_start, callee_idx));
+    let gen_count = w(u32_at(in mono.fn_gen_count, callee_idx));
+    let mut needs_infer = false;
+    for gi in 0..gen_count {
+        let gname = u32_at(in mono.gen_names, add(gen_start, gi));
+        if is_dyn_generic(in sess.ctx.names, gname) {
+            continue;
+        }
+        let val = vars.get(gname);
+        if val == NONE32 || !closed(in sess.ctx.types, val) {
+            needs_infer = true;
+            break;
+        }
+    }
+    if !needs_infer {
+        return;
+    }
+    let infer_ty = sess.ctx.types.infer;
+    let bound_start = w(u32_at(in mono.fn_bound_start, callee_idx));
+    let bound_count = w(u32_at(in mono.fn_bound_count, callee_idx));
+    for bi in 0..bound_count {
+        let bound_idx = add(bound_start, bi);
+        let trait_name = u32_at(in mono.bnd_trait, bound_idx);
+        let tr_idx = find_trait_idx(in sess.decls, trait_name);
+        if tr_idx == NONE64 {
+            continue;
+        }
+        let trait_row = trait_at(in sess.decls, tr_idx);
+        let raw_bnd_ty = u32_at(in mono.bnd_ty, bound_idx);
+        let sub_bnd_ty = substitute(inout sess.ctx.types, raw_bnd_ty, in vars);
+        let sub_self = default_type(inout sess.ctx.types, sub_bnd_ty);
+        if !closed(in sess.ctx.types, sub_self) {
+            continue;
+        }
+        let targ_start = w(u32_at(in mono.bnd_arg_start, bound_idx));
+        let targ_count = w(u32_at(in mono.bnd_arg_count, bound_idx));
+        let mut raw_pos = ChunkSeq::new[u32]();
+        let mut query_pos = ChunkSeq::new[u32]();
+        for ai in 0..targ_count {
+            let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
+            if !is_assoc_eq(in sess.ctx.types, sess.syms, raw_arg) {
+                raw_pos.push(raw_arg);
+                let mut open_gen = false;
+                for gi in 0..gen_count {
+                    let gname = u32_at(in mono.gen_names, add(gen_start, gi));
+                    let gval = vars.get(gname);
+                    if (gval == NONE32 || !closed(in sess.ctx.types, gval))
+                        && (mentions(in sess.ctx.types, raw_arg, gname)
+                            || (sess.ctx.types.node(raw_arg).kind == K_ROW
+                                && sess.ctx.types.row(sess.ctx.types.node(raw_arg).r2).tail
+                                    == n32(add(w(gname), 1))))
+                    {
+                        open_gen = true;
+                        break;
+                    }
+                }
+                if open_gen {
+                    query_pos.push(infer_ty);
+                } else {
+                    let sub_arg = substitute(inout sess.ctx.types, raw_arg, in vars);
+                    query_pos.push(default_type(inout sess.ctx.types, sub_arg));
+                }
+            }
+        }
+        let outcome = select_in_cx(
+            inout sess,
+            in context,
+            trait_name,
+            sub_self,
+            0,
+            in query_pos.as_slice(),
+        );
+        if outcome.status != ST_OK {
+            continue;
+        }
+        let conf = conf_at(in sess.decls, outcome.val);
+        let mut conf_vars = vars_new();
+        let _m1 = match_conf_gen(
+            in sess.ctx.types,
+            sess.syms,
+            in sess.decls,
+            conf.self_ty,
+            sub_self,
+            w(conf.gen_start),
+            w(conf.gen_count),
+            inout conf_vars,
+        );
+        conf_vars.set(sess.syms.self_ty, sub_self);
+        let conf_tref = tref_at(in sess.decls, w(conf.tref));
+        let conf_pos_n = tref_pos_count(in sess.ctx.types, sess.syms, in sess.decls, conf_tref);
+        let limit = if conf_pos_n < raw_pos.len() {
+            conf_pos_n
+        } else {
+            raw_pos.len()
+        };
+        for ai in 0..limit {
+            let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), ai));
+            let conf_raw = tref_pos_arg(in sess.ctx.types, sess.syms, in sess.decls, conf_tref, ai);
+            let conf_norm = if trait_gen.row {
+                row_arg(inout sess.ctx.types, conf_raw)
+            } else {
+                conf_raw
+            };
+            let sub_conf_norm = substitute(inout sess.ctx.types, conf_norm, in conf_vars);
+            let conf_inst = default_type(inout sess.ctx.types, sub_conf_norm);
+            if closed(in sess.ctx.types, conf_inst) {
+                bind_callee_pattern(
+                    in sess.ctx.types,
+                    in mono,
+                    callee_idx,
+                    u32_at(in raw_pos, ai),
+                    conf_inst,
+                    inout vars,
+                );
+            }
+        }
+        let mut stack = ChunkSeq::new[u32]();
+        for ai in 0..targ_count {
+            let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
+            if !is_assoc_eq(in sess.ctx.types, sess.syms, raw_arg) {
+                continue;
+            }
+            let aname = assoc_eq_name(in sess.ctx.types, raw_arg);
+            let bnd_assoc_ty = assoc_eq_ty(in sess.ctx.types, raw_arg);
+            let conf_bind = binding_of(in sess.decls, conf, aname);
+            if conf_bind == NONE32 {
+                continue;
+            }
+            stack.clear();
+            let conformed = conform_type(
+                inout sess.ctx.types,
+                in sess.decls,
+                sess.syms,
+                trait_row,
+                conf,
+                conf_bind,
+                in conf_vars,
+                inout stack,
+            );
+            let sub_conformed = substitute(inout sess.ctx.types, conformed, in conf_vars);
+            let conf_assoc_inst = default_type(inout sess.ctx.types, sub_conformed);
+            if closed(in sess.ctx.types, conf_assoc_inst) {
+                bind_callee_pattern(
+                    in sess.ctx.types,
+                    in mono,
+                    callee_idx,
+                    bnd_assoc_ty,
+                    conf_assoc_inst,
+                    inout vars,
+                );
+            }
+        }
+        let bnd_node = sess.ctx.types.node(raw_bnd_ty);
+        if bnd_node.kind == K_NAMED && bnd_node.n == 0 {
+            for ai in 0..w(trait_row.assoc_count) {
+                let adecl = sess.decls.assoc(add(w(trait_row.assoc_start), ai));
+                let mut synth = ChunkSeq::new[u8]();
+                put_str(inout synth, in SYNTH_ASSOC_PREFIX);
+                put_sym_bytes(in sess.ctx.names, bnd_node.name, inout synth);
+                synth.push(ASCII_DOLLAR);
+                put_sym_bytes(in sess.ctx.names, trait_name, inout synth);
+                synth.push(ASCII_DOLLAR);
+                put_sym_bytes(in sess.ctx.names, adecl.name, inout synth);
+                let synth_sym = sess.ctx.names.lookup(in synth.as_slice());
+                if synth_sym != NONE32 && has_callee_gen(in mono, callee_idx, synth_sym) {
+                    let conf_bind = binding_of(in sess.decls, conf, adecl.name);
+                    if conf_bind != NONE32 {
+                        stack.clear();
+                        let conformed = conform_type(
+                            inout sess.ctx.types,
+                            in sess.decls,
+                            sess.syms,
+                            trait_row,
+                            conf,
+                            conf_bind,
+                            in conf_vars,
+                            inout stack,
+                        );
+                        let sub_conformed = substitute(
+                            inout sess.ctx.types,
+                            conformed,
+                            in conf_vars,
+                        );
+                        let conf_assoc_inst = default_type(inout sess.ctx.types, sub_conformed);
+                        if closed(in sess.ctx.types, conf_assoc_inst) {
+                            vars.set(synth_sym, conf_assoc_inst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn check_one_obligation(
     inout sess: PactSession,
     in mono: MonoTables,
@@ -452,8 +940,40 @@ fn check_one_obligation(
     message_start: u64,
     inout errors: MonoDiags,
 ) {
-    let outcome = select_in_cx(inout sess, in context, trait_name, ty, 0, in args);
-    if outcome.status == ST_OK || (outcome.status == ST_ERR && outcome.val == 5) {
+    let tr_idx = find_trait_idx(in sess.decls, trait_name);
+    let mut pos_args = ChunkSeq::new[u32]();
+    for i in 0..args.len() {
+        let arg = args.try_get(i).unwrap_or(0);
+        if !is_assoc_eq(in sess.ctx.types, sess.syms, arg) {
+            let mut norm = arg;
+            if arg != sess.ctx.types.infer && tr_idx != NONE64 {
+                let trait_row = trait_at(in sess.decls, tr_idx);
+                if pos_args.len() < w(trait_row.gen_count)
+                    && gen_at(in sess.decls.gens, add(w(trait_row.gen_start), pos_args.len())).row
+                {
+                    norm = row_arg_in_env(inout sess.ctx.types, in context.env_params, arg);
+                }
+            }
+            pos_args.push(norm);
+        }
+    }
+    let outcome = select_in_cx(inout sess, in context, trait_name, ty, 0, in pos_args.as_slice());
+    if outcome.status == ST_OK {
+        errors.msg_bytes.truncate(message_start);
+        let _ = check_conf_assoc_constraints(
+            inout sess,
+            outcome.val,
+            trait_name,
+            ty,
+            in pos_args.as_slice(),
+            in args,
+            span_start,
+            span_end,
+            inout errors,
+        );
+        return;
+    }
+    if outcome.status == ST_ERR && outcome.val == 5 {
         errors.msg_bytes.truncate(message_start);
         return;
     }
@@ -623,61 +1143,81 @@ pub fn check_obligations(
             }
             let bound_start = w(u32_at(in mono.fn_bound_start, callee));
             let bound_count = w(u32_at(in mono.fn_bound_count, callee));
-            for bi in 0..bound_count {
-                let bound_idx = add(bound_start, bi);
-                let trait_name = u32_at(in mono.bnd_trait, bound_idx);
-                let ty = substitute(
-                    inout sess.ctx.types,
-                    u32_at(in mono.bnd_ty, bound_idx),
-                    in vars,
-                );
-                let targ_start = w(u32_at(in mono.bnd_arg_start, bound_idx));
-                let targ_count = w(u32_at(in mono.bnd_arg_count, bound_idx));
-                let mut args = ChunkSeq::with_capacity[u32](targ_count);
-                args.resize(targ_count, 0);
-                for ai in 0..targ_count {
-                    let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
-                    let _ = args.try_set(ai, substitute(inout sess.ctx.types, raw_arg, in vars));
+            if bound_count != 0 {
+                let context = get_call_cx(in pool, in mono, fi, call_idx);
+                infer_callee_from_bounds(inout sess, in mono, in context, callee, inout vars);
+                let mut query_vars = vars_new();
+                for kv in 0..vars.keys.len() {
+                    query_vars.set(u32_at(in vars.keys, kv), u32_at(in vars.vals, kv));
                 }
-                let message_start = errors.msg_bytes.len();
-                errors.msg_bytes.push(39);
-                put_sym_bytes(
-                    in sess.ctx.names,
-                    u32_at(in mono.fn_names, callee),
-                    inout errors.msg_bytes,
-                );
-                put_str(inout errors.msg_bytes, "' requires ");
-                display(in sess.ctx.types, in sess.ctx.names, ty, inout errors.msg_bytes);
-                put_str(inout errors.msg_bytes, ": ");
-                put_sym_bytes(in sess.ctx.names, trait_name, inout errors.msg_bytes);
-                if !closed(in sess.ctx.types, ty) {
-                    put_str(
-                        inout errors.msg_bytes,
-                        ", but the type argument cannot be inferred; annotate the arguments",
+                let callee_gen_start = w(u32_at(in mono.fn_gen_start, callee));
+                let callee_gen_count = w(u32_at(in mono.fn_gen_count, callee));
+                for gi in 0..callee_gen_count {
+                    let gname = u32_at(in mono.gen_names, add(callee_gen_start, gi));
+                    if !is_dyn_generic(in sess.ctx.names, gname)
+                        && query_vars.get(gname) == NONE32
+                    {
+                        query_vars.set(gname, sess.ctx.types.infer);
+                    }
+                }
+                for bi in 0..bound_count {
+                    let bound_idx = add(bound_start, bi);
+                    let trait_name = u32_at(in mono.bnd_trait, bound_idx);
+                    let ty = substitute(
+                        inout sess.ctx.types,
+                        u32_at(in mono.bnd_ty, bound_idx),
+                        in vars,
                     );
-                    finish_diag(
-                        inout errors,
-                        CODE_E0607,
+                    let targ_start = w(u32_at(in mono.bnd_arg_start, bound_idx));
+                    let targ_count = w(u32_at(in mono.bnd_arg_count, bound_idx));
+                    let mut args = ChunkSeq::with_capacity[u32](targ_count);
+                    args.resize(targ_count, 0);
+                    for ai in 0..targ_count {
+                        let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
+                        let _ = args.try_set(
+                            ai,
+                            substitute(inout sess.ctx.types, raw_arg, in query_vars),
+                        );
+                    }
+                    let message_start = errors.msg_bytes.len();
+                    errors.msg_bytes.push(39);
+                    put_sym_bytes(
+                        in sess.ctx.names,
+                        u32_at(in mono.fn_names, callee),
+                        inout errors.msg_bytes,
+                    );
+                    put_str(inout errors.msg_bytes, "' requires ");
+                    display(in sess.ctx.types, in sess.ctx.names, ty, inout errors.msg_bytes);
+                    put_str(inout errors.msg_bytes, ": ");
+                    put_sym_bytes(in sess.ctx.names, trait_name, inout errors.msg_bytes);
+                    if !closed(in sess.ctx.types, ty) {
+                        put_str(
+                            inout errors.msg_bytes,
+                            ", but the type argument cannot be inferred; annotate the arguments",
+                        );
+                        finish_diag(
+                            inout errors,
+                            CODE_E0607,
+                            call_span_start,
+                            call_span_end,
+                            message_start,
+                        );
+                        continue;
+                    }
+                    check_one_obligation(
+                        inout sess,
+                        in mono,
+                        in context,
+                        fi,
+                        trait_name,
+                        ty,
+                        in args.as_slice(),
                         call_span_start,
                         call_span_end,
                         message_start,
+                        inout errors,
                     );
-                    continue;
                 }
-                let context = get_call_cx(in pool, in mono, fi, call_idx);
-                check_one_obligation(
-                    inout sess,
-                    in mono,
-                    in context,
-                    fi,
-                    trait_name,
-                    ty,
-                    in args.as_slice(),
-                    call_span_start,
-                    call_span_end,
-                    message_start,
-                    inout errors,
-                );
             }
         }
         let walk_start = w(u32_at(in mono.fn_walk_start, fi));
@@ -786,6 +1326,9 @@ pub fn read_mono_tables(
     let mut cp_arg_start = ChunkSeq::with_capacity[u32](fn_count);
     let mut cp_arg_count = ChunkSeq::with_capacity[u32](fn_count);
     let mut cp_args = ChunkSeq::new[QArg]();
+    let mut cp_assoc_start = ChunkSeq::with_capacity[u32](fn_count);
+    let mut cp_assoc_count = ChunkSeq::with_capacity[u32](fn_count);
+    let mut cp_assoc_assumptions = ChunkSeq::new[QAssocEq]();
     let mut cp_scopes_start = ChunkSeq::with_capacity[u32](fn_count);
     let mut cp_scopes_count = ChunkSeq::with_capacity[u32](fn_count);
     let mut cp_scope_at = ChunkSeq::new[u32]();
@@ -826,6 +1369,9 @@ pub fn read_mono_tables(
         cp_arg_start.push(n32(cp_args.len()));
         cp_arg_count.push(n32(context.args.len()));
         cp_args.extend(in context.args.as_slice());
+        cp_assoc_start.push(n32(cp_assoc_assumptions.len()));
+        cp_assoc_count.push(n32(context.assoc_assumptions.len()));
+        cp_assoc_assumptions.extend(in context.assoc_assumptions.as_slice());
         cp_scopes_start.push(n32(cp_scope_at.len()));
         cp_scopes_count.push(n32(context.scope_at.len()));
         cp_scope_at.extend(in context.scope_at.as_slice());
@@ -965,6 +1511,9 @@ pub fn read_mono_tables(
             arg_start: cp_arg_start,
             arg_count: cp_arg_count,
             args: cp_args,
+            assoc_start: cp_assoc_start,
+            assoc_count: cp_assoc_count,
+            assoc_assumptions: cp_assoc_assumptions,
             scopes_start: cp_scopes_start,
             scopes_count: cp_scopes_count,
             scope_at: cp_scope_at,

@@ -59,9 +59,11 @@ use @vesper/ast::{
     UseNode,
     ast_clone_in_heap,
     ast_new,
+    elaborate_model_brands,
     expr_at,
     list_at,
     list_len,
+    needs_model_brands,
     none,
     symbol_eq,
 };
@@ -4679,8 +4681,12 @@ fn checked_core(
         };
     }
     let inject_emit = standalone && needs_emit_effect(in a);
-    if has_contracts(in a) || inject_emit {
+    let model_brands = needs_model_brands(in a);
+    if has_contracts(in a) || inject_emit || model_brands {
         let mut prepared = ast_clone_in_heap(in a);
+        if model_brands {
+            elaborate_model_brands(inout prepared);
+        }
         if inject_emit {
             ensure_emit_effect(inout prepared);
         }
@@ -5353,9 +5359,55 @@ fn checked_pass2(
         inout d,
     );
     if reason.is_empty() && !d.rows.is_empty() {
-        return reason_text(in REASON_MONOMORPHIZE);
+        if !relocate_pass2_diags(in inst, source.len(), inout d) {
+            return reason_text(in REASON_MONOMORPHIZE);
+        }
     }
     reason
+}
+
+fn relocate_pass2_offset(in inst: Instantiated, source_len: u64, offset: u64) -> u64 {
+    for i in 0..inst.region_base.len() {
+        let lo = widen_u64(u32_at(in inst.region_lo, i));
+        let base = widen_u64(u32_at(in inst.region_base, i));
+        let length = widen_u64(u32_at(in inst.region_len, i));
+        if offset >= base && offset <= (base +% length) {
+            return lo +% (offset -% base);
+        }
+    }
+    if offset <= source_len { offset } else { NONE64 }
+}
+
+fn relocate_pass2_diags(
+    in inst: Instantiated,
+    source_len: u64,
+    inout d.{rels, rows}: Diags,
+) -> bool {
+    for i in 0..d.rows.len() {
+        let mut row = diag_at(in d.rows.as_slice(), i);
+        let start = relocate_pass2_offset(in inst, source_len, row.start);
+        let end = relocate_pass2_offset(in inst, source_len, row.end);
+        if start == NONE64 || end == NONE64 {
+            return false;
+        }
+        row.start = start;
+        row.end = end;
+        let _ = d.rows.try_set(i, row);
+    }
+    for i in 0..d.rels.len() {
+        if let Option::Some(rel) = d.rels.try_get(i) {
+            let mut updated = rel;
+            let start = relocate_pass2_offset(in inst, source_len, rel.start);
+            let end = relocate_pass2_offset(in inst, source_len, rel.end);
+            if start == NONE64 || end == NONE64 {
+                return false;
+            }
+            updated.start = start;
+            updated.end = end;
+            let _ = d.rels.try_set(i, updated);
+        }
+    }
+    true
 }
 
 // The AST optimizer rewrites the module *after* Pact elaboration. Recheck
@@ -8066,6 +8118,51 @@ test {
             )
             && !clean_through_ownership(
                 in "fn take(in data: Option[ChunkSeq[u8]]) -> ChunkSeq[u8] { match data { Option::Some(data) => data, Option::None => ChunkSeq::new[u8](), } }"
+            )
+    }
+
+    fn test_ch7_2_fold_source_copy_affine_linear_and_effects() -> bool {
+        clean_through_ownership(
+            in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } copy struct Counter { cur: u64, end: u64 } impl Source for Counter { type Item = u64; fn next(inout self) -> Option[u64] { if self.cur < self.end { let v = self.cur; self.cur = v +% 1; Option::Some(v) } else { Option::None } } } fn add_u64(sink a: u64, sink b: u64) -> u64 { a +% b } fn main() -> u64 { let mut c = Counter { cur: 1, end: 4 }; fold_source(inout c, 36, add_u64) }"
+        )
+            && clean_through_ownership(
+                in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } affine struct Packet { val: u64 } affine struct Bag { sum: u64 } copy struct OnePacket { done: bool } impl Source for OnePacket { type Item = Packet; fn next(inout self) -> Option[Packet] { if self.done { Option::None } else { self.done = true; Option::Some(Packet { val: 42 }) } } } fn bag_add(sink b: Bag, sink p: Packet) -> Bag { Bag { sum: b.sum +% p.val } } fn main() -> u64 { let mut s = OnePacket { done: false }; let out_bag = fold_source(inout s, sink Bag { sum: 0 }, bag_add); out_bag.sum }"
+            )
+            && clean_through_ownership(
+                in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } linear struct Token { val: u64 } linear struct Ledger { sum: u64 } copy struct OneToken { done: bool } impl Source for OneToken { type Item = Token; fn next(inout self) -> Option[Token] { if self.done { Option::None } else { self.done = true; Option::Some(Token { val: 42 }) } } } fn absorb(sink l: Ledger, sink t: Token) -> Ledger { let Ledger { sum } = l; let Token { val } = t; Ledger { sum: sum +% val } } fn main() -> u64 { let mut s = OneToken { done: false }; let settled = fold_source(inout s, sink Ledger { sum: 0 }, absorb); let Ledger { sum } = settled; sum }"
+            )
+            && clean_through_ownership(
+                in "effect Tick { fn tick() -> u64; } effect Audit { fn note(x: u64); } pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } copy struct TickSrc { left: u64 } impl Source[[Tick]] for TickSrc { type Item = u64; fn next(inout self) -> Option[u64] eff [Tick] { if self.left == 0 { Option::None } else { self.left = self.left -% 1; Option::Some(Tick::tick()) } } } fn audit_add(sink acc: u64, sink item: u64) -> u64 eff [Audit] { Audit::note(item); acc +% item } fn run() -> u64 eff [Tick, Audit] { let mut s = TickSrc { left: 2 }; fold_source(inout s, 0, audit_add) }"
+            )
+            && clean_through_ownership(
+                in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } fn head_item[S, T, r: eff](inout src: S) -> Option[S::Item] eff [r] where S: Source[r, Item = T] { src.next() }"
+            )
+    }
+
+    fn test_ch7_2_negative_pact_and_linearity_diagnostics() -> bool {
+        has_single_error(
+            in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } fn bad[S](inout src: S) where S: Source[Missing = u64] {}",
+            in "E0601",
+        )
+            && has_single_error(
+                in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } fn bad[S](inout src: S) where S: Source[Item = u64, Item = u64] {}",
+                in "E0601",
+            )
+            && has_single_error(
+                in "pub trait CopySource[r: eff = []] { type Item: mod copy; fn next(inout self) -> Option[Self::Item] eff [r]; } linear struct Token { id: u64 } fn bad[S](inout src: S) where S: CopySource[Item = Token] {}",
+                in "E0606",
+            )
+            && has_single_error(
+                in "pub trait CopySource[r: eff = []] { type Item: mod copy; fn next(inout self) -> Option[Self::Item] eff [r]; } linear struct Token { id: u64 } copy struct BadSrc {} impl CopySource for BadSrc { type Item = Token; fn next(inout self) -> Option[Token] { Option::None } }",
+                in "E0606",
+            )
+            && has_single_error(
+                in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } copy struct BoolSrc {} impl Source for BoolSrc { type Item = bool; fn next(inout self) -> Option[bool] { Option::None } } fn need_u64[S](inout src: S) -> Option[u64] where S: Source[Item = u64] { src.next() } fn main() -> u64 { let mut s = BoolSrc {}; let _ = need_u64(inout s); 0 }",
+                in "E0608",
+            )
+            && has_single_error(
+                in "linear struct Guard { id: u64 } fn release(sink g: Guard) -> u64 { let Guard { id } = g; id } fn run_open[r1: eff, r2: eff](both: fn() eff [r1 | r2]) -> u64 eff [r1 | r2] { let g = Guard { id: 7 }; both(); release(sink g) }",
+                in "E0402",
             )
     }
 }

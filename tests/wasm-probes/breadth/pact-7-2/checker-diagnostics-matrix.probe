@@ -1,0 +1,83 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_breadth.rs (`colorless_modal_and_effect_polymorphic_checker_and_formatter`).
+// @vesper/check-diagnostics accepts the copy, linear and effect-polymorphic folds (bits 1, 2, 4) and reports
+// E0601, E0606 on a bound, E0606 on an impl, E0608 and E0402 as the single diagnostic (bits 8 to 128).
+// deps: @vesper/check-data
+// deps: @vesper/check-diagnostics
+// fuel: 18446744073709551615
+// expect: 255
+use @vesper/check-data::util::{ stage2_heap_mark, stage2_heap_reset };
+use @vesper/check-diagnostics::{ CheckedFields, DeferredFields, checked_fields, checked_fields_deferred };
+const CODE_OFFSET: u64 = 16;
+const CODE_LEN: u64 = 5;
+const CODE_END: u64 = 21;
+fn is_clean(in src: Str) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = match checked_fields_deferred(in src) {
+        DeferredFields::CleanModule(_) => true,
+        DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 0,
+        _ => false,
+    };
+    stage2_heap_reset(mark);
+    ok
+}
+fn has_code(in src: Str, in code: Str) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = match checked_fields(in src) {
+        CheckedFields::Fields(count, bytes) => {
+            let mut matched = count == 1 && bytes.len() >= CODE_END;
+            if matched {
+                let want = code.as_bytes();
+                for i in 0..CODE_LEN {
+                    if bytes.try_get(wrapping_add(CODE_OFFSET, i)) != want.try_get(i) {
+                        matched = false;
+                    }
+                }
+            }
+            matched
+        },
+        _ => false,
+    };
+    stage2_heap_reset(mark);
+    ok
+}
+fn main() -> u64 {
+    let p_copy = is_clean(
+        in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } copy struct Counter { cur: u64, end: u64 } impl Source for Counter { type Item = u64; fn next(inout self) -> Option[u64] { if self.cur < self.end { let v = self.cur; self.cur = wrapping_add(v, 1); Option::Some(v) } else { Option::None } } } fn add_u64(sink a: u64, sink b: u64) -> u64 { wrapping_add(a, b) } fn main() -> u64 { let mut c = Counter { cur: 1, end: 4 }; fold_source(inout c, 36, add_u64) }"
+    );
+    let p_linear = is_clean(
+        in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } linear struct Token { val: u64 } linear struct Ledger { sum: u64 } copy struct OneToken { done: bool } impl Source for OneToken { type Item = Token; fn next(inout self) -> Option[Token] { if self.done { Option::None } else { self.done = true; Option::Some(Token { val: 42 }) } } } fn absorb(sink l: Ledger, sink t: Token) -> Ledger { let Ledger { sum } = l; let Token { val } = t; Ledger { sum: wrapping_add(sum, val) } } fn main() -> u64 { let mut s = OneToken { done: false }; let settled = fold_source(inout s, sink Ledger { sum: 0 }, absorb); let Ledger { sum } = settled; sum }"
+    );
+    let p_eff = is_clean(
+        in "effect Tick { fn tick() -> u64; } effect Audit { fn note(x: u64); } pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } copy struct TickSrc { left: u64 } impl Source[[Tick]] for TickSrc { type Item = u64; fn next(inout self) -> Option[u64] eff [Tick] { if self.left == 0 { Option::None } else { self.left = wrapping_sub(self.left, 1); Option::Some(Tick::tick()) } } } fn audit_add(sink acc: u64, sink item: u64) -> u64 eff [Audit] { Audit::note(item); wrapping_add(acc, item) } fn run() -> u64 eff [Tick, Audit] { let mut s = TickSrc { left: 2 }; fold_source(inout s, 0, audit_add) }"
+    );
+    let n_601 = has_code(
+        in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } fn bad[S](inout src: S) where S: Source[Missing = u64] {}",
+        in "E0601"
+    );
+    let n_606_bnd = has_code(
+        in "pub trait CopySource[r: eff = []] { type Item: mod copy; fn next(inout self) -> Option[Self::Item] eff [r]; } linear struct Token { id: u64 } fn bad[S](inout src: S) where S: CopySource[Item = Token] {}",
+        in "E0606"
+    );
+    let n_606_impl = has_code(
+        in "pub trait CopySource[r: eff = []] { type Item: mod copy; fn next(inout self) -> Option[Self::Item] eff [r]; } linear struct Token { id: u64 } copy struct BadSrc {} impl CopySource for BadSrc { type Item = Token; fn next(inout self) -> Option[Token] { Option::None } }",
+        in "E0606"
+    );
+    let n_608 = has_code(
+        in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } copy struct BoolSrc {} impl Source for BoolSrc { type Item = bool; fn next(inout self) -> Option[bool] { Option::None } } fn need_u64[S](inout src: S) -> Option[u64] where S: Source[Item = u64] { src.next() } fn main() -> u64 { let mut s = BoolSrc {}; let _ = need_u64(inout s); 0 }",
+        in "E0608"
+    );
+    let n_402 = has_code(
+        in "linear struct Guard { id: u64 } fn release(sink g: Guard) -> u64 { let Guard { id } = g; id } fn run_open[r1: eff, r2: eff](both: fn() eff [r1 | r2]) -> u64 eff [r1 | r2] { let g = Guard { id: 7 }; both(); release(sink g) }",
+        in "E0402"
+    );
+    let mut mask: u64 = 0;
+    if p_copy { mask = mask | 1; }
+    if p_linear { mask = mask | 2; }
+    if p_eff { mask = mask | 4; }
+    if n_601 { mask = mask | 8; }
+    if n_606_bnd { mask = mask | 16; }
+    if n_606_impl { mask = mask | 32; }
+    if n_608 { mask = mask | 64; }
+    if n_402 { mask = mask | 128; }
+    mask
+}

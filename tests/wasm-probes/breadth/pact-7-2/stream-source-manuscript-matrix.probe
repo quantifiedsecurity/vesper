@@ -1,0 +1,178 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_breadth.rs (`chapter7_2_stream_source_and_manuscript_matrix`).
+// @vesper-std/stream sources: range, linear once, seq, stream, a user ChunkSeq source and an effectful TCP frame
+// source folded into a WriteTxn under Storage, Cancel, Net and Fail handlers.
+// deps: @vesper-std/stream
+// fuel: 18446744073709551615
+// expect: 42
+use @vesper-std/stream::{
+    LinearOnceSource, Source, counter, fold_source, linear_once_source, range_source, seq_source, stream_source, take
+};
+
+effect Net {
+    fn recv_frame() -> u64;
+}
+
+effect Cancel {
+    fn is_cancelled() -> bool;
+}
+
+effect Storage {
+    fn append_wal(bytes: u64);
+}
+
+copy struct IoError {
+    code: u64,
+}
+
+linear struct Token {
+    weight: u64,
+}
+
+linear struct Ledger {
+    sum: u64,
+}
+
+copy struct TileSample {
+    value: u64,
+}
+
+struct TiledSource {
+    seq: ChunkSeq[TileSample],
+    idx: u64,
+}
+
+impl Source for TiledSource {
+    type Item = u64;
+
+    fn next(inout self) -> Option[u64] {
+        if self.idx < self.seq.len() {
+            let i = self.idx;
+            self.idx = wrapping_add(i, 1);
+            match self.seq.try_get(i) {
+                Option::Some(row) => Option::Some(row.value),
+                Option::None => Option::None,
+            }
+        } else {
+            Option::None
+        }
+    }
+}
+
+linear struct TcpFrame {
+    payload: u64,
+}
+
+struct WriteTxn {
+    committed: u64,
+}
+
+copy struct TcpFrameSource {
+    remaining: u64,
+}
+
+impl Source[[Net, Cancel]] for TcpFrameSource {
+    type Item = TcpFrame;
+
+    fn next(inout self) -> Option[TcpFrame] eff [Net, Cancel] {
+        if Cancel::is_cancelled() || self.remaining == 0 {
+            Option::None
+        } else {
+            self.remaining = wrapping_sub(self.remaining, 1);
+            Option::Some(TcpFrame { payload: Net::recv_frame() })
+        }
+    }
+}
+
+fn add_u64(sink acc: u64, sink item: u64) -> u64 {
+    wrapping_add(acc, item)
+}
+
+fn add_i64_to_u64(sink acc: u64, sink item: i64) -> u64 {
+    wrapping_add(acc, wrapping_u64(item))
+}
+
+fn absorb_token(sink ledger: Ledger, sink tok: Token) -> Ledger {
+    let Ledger { sum } = ledger;
+    let Token { weight } = tok;
+    Ledger { sum: wrapping_add(sum, weight) }
+}
+
+fn commit_frame(
+    sink txn: WriteTxn,
+    sink frame: TcpFrame
+) -> WriteTxn eff [Storage, Fail[IoError]] {
+    let WriteTxn { committed } = txn;
+    let TcpFrame { payload } = frame;
+    if payload == 0 {
+        Fail::raise(IoError { code: 1 })
+    } else {
+        Storage::append_wal(payload);
+        WriteTxn { committed: wrapping_add(committed, payload) }
+    }
+}
+
+fn sum_any_u64_source[S](inout src: S) -> u64
+where
+    S: Source[Item = u64]
+{
+    fold_source(inout src, 0, add_u64)
+}
+
+fn main() -> u64 {
+    let mut r = range_source(1, 4);
+    let s1 = sum_any_u64_source(inout r);
+
+    let mut once_tok = linear_once_source(sink Token { weight: 6 });
+    let settled = fold_source(inout once_tok, sink Ledger { sum: 0 }, absorb_token);
+    let LinearOnceSource { item: rem_tok } = once_tok;
+    let _drained: bool = match rem_tok {
+        Option::Some(Token { weight: _w }) => false,
+        Option::None => true,
+    };
+    let Ledger { sum: s2 } = settled;
+
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(4);
+    xs.push(5);
+    let mut seq_src = seq_source(sink xs);
+    let s3 = sum_any_u64_source(inout seq_src);
+
+    let mut st_src = stream_source(sink take(counter(2), 2));
+    let s4 = fold_source(inout st_src, 0, add_i64_to_u64);
+
+    let mut tiles = ChunkSeq::new[TileSample]();
+    tiles.push(TileSample { value: 3 });
+    tiles.push(TileSample { value: 3 });
+    let mut tile_src = TiledSource { seq: tiles, idx: 0 };
+    let s5 = sum_any_u64_source(inout tile_src);
+
+    let mut tcp = TcpFrameSource { remaining: 2 };
+    let s6 = handle Storage in {
+        handle Cancel in {
+            handle Net in {
+                handle Fail[IoError] in {
+                    let txn = fold_source(inout tcp, sink WriteTxn { committed: 0 }, commit_frame);
+                    let WriteTxn { committed } = txn;
+                    committed
+                } with {
+                    return ok => ok,
+                    raise(_err, _k) => 0,
+                }
+            } with {
+                return v => v,
+                recv_frame(k) => k(5),
+            }
+        } with {
+            return v => v,
+            is_cancelled(k) => k(false),
+        }
+    } with {
+        return v => v,
+        append_wal(_b, k) => k(()),
+    };
+
+    wrapping_add(
+        wrapping_add(wrapping_add(s1, s2), wrapping_add(s3, s4)),
+        wrapping_add(s5, s6)
+    )
+}

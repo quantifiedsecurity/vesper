@@ -723,7 +723,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-sim-driver",
-        "`vesper sim record|replay` of the Rust-free `vesper` (#8268): the command front of crates/vesper-sim-session's session driver (arguments, files, the checked program through @vesper/sim-host, the scenario's bound and JSON syntax), built under Stage 2 inside @vesper/cli and compared with the Rust `vesper-sim` on its errors by the cli test cases",
+        "`vesper sim record|replay|--sim` of the Rust-free `vesper`: the session driver (arguments, files, the checked program through @vesper/sim-host, the scenario decode and validation, the sessions of version 1 to 3 scenarios and the source fibers of `vesper test --sim`), built under Stage 2 inside @vesper/cli and compared with the recorded answers of the original `vesper-sim` by the cli test cases",
     ),
     (
         "vesper-sim-host",

@@ -1,6 +1,6 @@
 //! `vesper sim record|replay`: the command front of the session driver in
-//! Vesper (#8268). The answers are those of crates/vesper-sim-session's
-//! `vesper-sim` binary for the same arguments and files.
+//! Vesper. The answers are the recorded ones of the original `vesper-sim`
+//! binary for the same arguments and files (tests/fixtures/sim/*.jsonl).
 mod support;
 
 use std::{

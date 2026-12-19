@@ -435,12 +435,18 @@ fn member_count(in d: Doc, node: u64, in name: Slice[u8]) -> u64 {
     count
 }
 
+// Whether a member of this kind may be left out of its object: a list of
+// peers, and the `Option` kinds, which serde reads as `None` when absent.
+fn may_be_absent(k: u8) -> bool {
+    k == KIND_PEERS || k == KIND_OPTION || k == KIND_DAMAGE
+}
+
 // How many members an object with `spec`'s members has: all of them, less
-// the absent `KIND_PEERS` ones; 0 when one of those is repeated.
+// the absent optional ones; 0 when one of those is repeated.
 fn spec_present(in d: Doc, node: u64, in spec: Slice[u8]) -> u64 {
     let mut present: u64 = 0;
     for k in 0..spec_count(in spec) {
-        if spec_kind(in spec, k) == KIND_PEERS {
+        if may_be_absent(spec_kind(in spec, k)) {
             let count = member_count(
                 in d,
                 node,
@@ -457,8 +463,9 @@ fn spec_present(in d: Doc, node: u64, in spec: Slice[u8]) -> u64 {
     present
 }
 
-// An object with exactly the members of `spec`, in declaration order. A
-// `KIND_PEERS` member may be absent, and is left out when empty.
+// An object with exactly the members of `spec`, in declaration order. An
+// optional member may be absent: a list of peers is then left out, any other
+// reads as null.
 pub fn canon_fields(in d: Doc, node: u64, in spec: Slice[u8], inout text: ChunkSeq[u8]) -> bool {
     if kind(in d, node) != OBJECT || entries(in d, node) != spec_present(in d, node, in spec) {
         return false;
@@ -468,11 +475,11 @@ pub fn canon_fields(in d: Doc, node: u64, in spec: Slice[u8], inout text: ChunkS
     for k in 0..spec_count(in spec) {
         let name = spec[spec_name_from(in spec, k)..spec_name_to(in spec, k)];
         let value = member_once(in d, node, in name);
-        let optional = spec_kind(in spec, k) == KIND_PEERS;
-        if value == NONE && !optional {
+        let peers = spec_kind(in spec, k) == KIND_PEERS;
+        if value == NONE && !may_be_absent(spec_kind(in spec, k)) {
             return false;
         }
-        let left_out = optional
+        let left_out = peers
             && (value == NONE || (kind(in d, value) == ARRAY && items(in d, value) == 0));
         if !left_out {
             if written > 0 {
@@ -480,7 +487,9 @@ pub fn canon_fields(in d: Doc, node: u64, in spec: Slice[u8], inout text: ChunkS
             }
             put_string(inout text, in name);
             text.push(COLON);
-            if !canon_value(in d, value, spec_kind(in spec, k), inout text) {
+            if value == NONE {
+                put_text(inout text, in "null");
+            } else if !canon_value(in d, value, spec_kind(in spec, k), inout text) {
                 return false;
             }
             written = written +% 1;
@@ -837,7 +846,12 @@ fn debug_fields(
         put_text(inout detail, in ": ");
         let value = member_once(in d, node, in field);
         if value == NONE {
-            put_text(inout detail, in "[]");
+            // An absent peer list is empty, any other absent member `None`.
+            if spec_kind(in spec, k) == KIND_PEERS {
+                put_text(inout detail, in "[]");
+            } else {
+                put_text(inout detail, in "None");
+            }
         } else {
             debug_value(inout detail, in d, value, spec_kind(in spec, k));
         }

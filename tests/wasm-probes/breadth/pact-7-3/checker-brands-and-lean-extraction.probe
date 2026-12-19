@@ -1,0 +1,113 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_breadth.rs (`chapter7_3_model_brands_coherence_and_lean_extraction`).
+// @vesper/check-diagnostics on model brands and ADT bounds (bits 1 to 8), and @vesper/lean-extract printing a trait
+// as a class and a canonical impl and a named model as instances (bits 16 and 32).
+// deps: @vesper/check-data
+// deps: @vesper/check-diagnostics
+// deps: @vesper/check-lower-input
+// deps: @vesper/lean-extract
+// fuel: 18446744073709551615
+// expect: 63
+use @vesper/check-data::util::{ stage2_heap_mark, stage2_heap_reset };
+use @vesper/check-diagnostics::{ CheckedFields, DeferredFields, checked_fields, checked_fields_deferred };
+use @vesper/check-lower-input::{ lean_lower_input_bytes_with_pact };
+use @vesper/lean-extract::{ extract_text_bytes_from_lowering };
+
+const CODE_OFFSET: u64 = 16;
+const CODE_LEN: u64 = 5;
+const CODE_END: u64 = 21;
+
+fn is_clean(in src: Str) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = match checked_fields_deferred(in src) {
+        DeferredFields::CleanModule(_) => true,
+        DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 0,
+        _ => false,
+    };
+    stage2_heap_reset(mark);
+    ok
+}
+
+fn has_code(in src: Str, in code: Str) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = match checked_fields(in src) {
+        CheckedFields::Fields(count, bytes) => {
+            let mut matched = count >= 1 && bytes.len() >= CODE_END;
+            if matched {
+                let want = code.as_bytes();
+                for i in 0..CODE_LEN {
+                    if bytes.try_get(wrapping_add(CODE_OFFSET, i)) != want.try_get(i) {
+                        matched = false;
+                    }
+                }
+            }
+            matched
+        },
+        _ => false,
+    };
+    stage2_heap_reset(mark);
+    ok
+}
+
+fn bytes_contains(in hay: Slice[u8], in needle_str: Str) -> bool {
+    let needle = needle_str.as_bytes();
+    if needle.len() == 0 {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let limit = wrapping_add(wrapping_sub(hay.len(), needle.len()), 1);
+    for start in 0..limit {
+        let mut eq = true;
+        for j in 0..needle.len() {
+            if hay.try_get(wrapping_add(start, j)) != needle.try_get(j) {
+                eq = false;
+                break;
+            }
+        }
+        if eq {
+            return true;
+        }
+    }
+    false
+}
+
+fn main() -> u64 {
+    let ok_brand_eq = is_clean(
+        in "pub struct Tree[K, V, M = Canonical[Ord, K]] { k: K, v: V } fn f(in t: Tree[u64, u64, Canonical[Ord, u64]]) -> u64 { t.v } fn g(in t: Tree[u64, u64]) -> u64 { f(in t) }"
+    );
+    let ok_brand_mismatch = has_code(
+        in "pub struct Tree[K, V, M = Canonical[Ord, K]] { k: K, v: V } pub model Rev: Ord for u64 { fn cmp(in self, in other: u64) -> Ordering { other.cmp(in self) } } fn f(in t: Tree[u64, u64]) -> u64 { t.v } fn g(in t: Tree[u64, u64, Rev]) -> u64 { f(in t) }",
+        in "E0200"
+    );
+    let ok_adt_bound = is_clean(
+        in "pub trait Key { fn id(in self) -> u64; } copy struct K1 { x: u64 } impl Key for K1 { fn id(in self) -> u64 { self.x } } struct Holder[K: Key] { key: K } fn read(in h: Holder[K1]) -> u64 { h.key.id() }"
+    );
+    let bad_adt_bound = has_code(
+        in "pub trait Key { fn id(in self) -> u64; } copy struct Bad { x: u64 } struct Holder[K: Key] { key: K } fn make(b: Bad) -> Holder[Bad] { Holder { key: b } }",
+        in "E0608"
+    );
+
+    let lean_src = "copy struct Uuid { bits: u64 }\npub trait WireCodec {\n    type Wire: mod copy;\n    fn encode(in self) -> Self::Wire;\n    fn tag(in self) -> u64;\n}\nimpl WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn tag(in self) -> u64 { 1 }\n}\npub model BigEndianUuidCodec: WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn tag(in self) -> u64 { 2 }\n}\nfn main() -> u64 { 0 }\n";
+    let mut lean_class_ok = false;
+    let mut lean_inst_ok = false;
+    if let Option::Some(input_bytes) = lean_lower_input_bytes_with_pact(in lean_src) {
+        let (ok, lean_bytes) = extract_text_bytes_from_lowering(in input_bytes.as_slice());
+        if ok {
+            let slice = lean_bytes.as_slice();
+            lean_class_ok = bytes_contains(in slice, in "class «WireCodec» («Self» : Type) where")
+                && bytes_contains(in slice, in "«Wire» : Type");
+            lean_inst_ok = bytes_contains(in slice, in "instance   : («WireCodec» «Uuid») :=")
+                && bytes_contains(in slice, in "instance «BigEndianUuidCodec»  : («WireCodec» «Uuid») :=");
+        }
+    }
+
+    let mut mask: u64 = 0;
+    if ok_brand_eq { mask = mask | 1; }
+    if ok_brand_mismatch { mask = mask | 2; }
+    if ok_adt_bound { mask = mask | 4; }
+    if bad_adt_bound { mask = mask | 8; }
+    if lean_class_ok { mask = mask | 16; }
+    if lean_inst_ok { mask = mask | 32; }
+    mask
+}

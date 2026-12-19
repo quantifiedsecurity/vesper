@@ -197,6 +197,7 @@ use self::tables::{int_fits, int_kind};
 use self::traits::{
     BoxCo,
     GenCall,
+    ProjectionSite,
     TraitCall,
     TraitCallSite,
     TraitCalls,
@@ -208,9 +209,12 @@ use self::traits::{
     conf_fn,
     fn_of as find_fn,
     has_bound_method,
+    infer_bound_trait_generics,
+    is_brand_mismatch,
     is_object,
     mentions_generic,
     needs_instance,
+    normalize_associated,
     prepare_row_captures,
     select_conf,
     select_conf_application,
@@ -891,7 +895,7 @@ fn inferred_function_item_with_buffers(
         Option::Some(f) => f,
         Option::None => return expected,
     };
-    if f.generic_count != 0 || f.effects != tc.types.empty_row {
+    if f.generic_count != 0 {
         return expected;
     }
     for i in 0..f.param_count {
@@ -4319,6 +4323,9 @@ fn check_fn_call_with_buffers(
                 check_region_call_argument(inout tc, pm.ty, at, a.ex(av));
                 check_exclusive_type(inout tc, pm, pm.ty, at, a.ex(av));
                 check_text_argument(inout tc, f.name, pm.ty, at, a.ex(av));
+                if is_brand_mismatch(in tc.tr, in tc.names, in tc.types, pm.ty, at) {
+                    note_callable_fault(inout tc, a.ex(av));
+                }
                 constrain_literals(inout tc, in a, av, pm.ty);
             } else {
                 let _at = check_expr(inout tc, in a, av, tc.infer_ty);
@@ -4433,6 +4440,9 @@ fn check_fn_call_with_buffers(
                     check_region_call_argument(inout tc, target, at, a.ex(av));
                     check_exclusive_type(inout tc, pm, target, at, a.ex(av));
                     check_text_argument(inout tc, f.name, target, at, a.ex(av));
+                    if is_brand_mismatch(in tc.tr, in tc.names, in tc.types, target, at) {
+                        note_callable_fault(inout tc, a.ex(av));
+                    }
                     constrain_literals(inout tc, in a, av, target);
                 },
                 Option::None => {
@@ -4446,6 +4456,18 @@ fn check_fn_call_with_buffers(
     check_projected_call(inout tc, in a, f, receiver, receiver_ty, e, in arg_types);
     if tc.world.box_active && e.m == 0 {
         refine_nullary_arguments(inout tc, in a, f, e, p_off, in vars);
+    }
+    if tc.tr.active && infer_remaining {
+        infer_bound_trait_generics(
+            in tc.tr,
+            in tc.names,
+            inout tc.types,
+            tc.cur_fn,
+            f.name,
+            in gnames,
+            e.s0,
+            inout vars,
+        );
     }
     if f.generic_count > 0 {
         let v0 = tc.pairs.len();
@@ -9532,6 +9554,21 @@ fn trait_call(
             f.result = poll.stub_result;
             f.effects = poll.stub_effects;
         }
+    }
+    if stub {
+        let self_sym = tc.names.lookup(in "Self".as_bytes());
+        let mut sv = vars_new();
+        if self_sym != NONE32 {
+            sv.set(self_sym, recv);
+        }
+        let sub_res = substitute(inout tc.types, f.result, in sv);
+        f.result = normalize_associated(
+            in tc.tr,
+            in tc.names,
+            inout tc.types,
+            sub_res,
+            ProjectionSite { span: e.s0, conf: NONE64, owner_fn: tc.cur_fn },
+        );
     }
     tc.trait_calls.calls.push(TraitCall {
         s0: e.s0,

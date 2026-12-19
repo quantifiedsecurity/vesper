@@ -52,11 +52,15 @@ use @vesper/ast::{
     VariantNode,
     ast_clone_in_heap,
     expr_at,
+    find_local_trait_node,
+    is_bracket_row_arg_type,
     list_at,
     list_len,
     lit_at,
     none,
     pat_at,
+    trait_ref_pos_at,
+    trait_ref_pos_count,
     type_at,
     type_name,
 };
@@ -3032,7 +3036,7 @@ pub fn needs_other_frontend_with_projections(in source: Str, in a: Ast) -> bool 
 // `Eq`/`Ord`/`Hash` prelude (`builtin_traits::prelude`'s items): the
 // builtin names are the module's own declarations, not a request for them.
 pub fn needs_other_frontend_with_builtins(in source: Str, in a: Ast) -> bool {
-    other_frontend(in source, in a, true, false, false, false)
+    other_frontend(in source, in a, true, true, false, false)
 }
 
 // `needs_other_frontend_with_builtins` for a module the caller lowers through
@@ -3046,7 +3050,7 @@ pub fn needs_other_frontend_with_builtins_and_tensors(
     in a: Ast,
     inject_telemetrable: bool,
 ) -> bool {
-    other_frontend(in source, in a, true, false, true, inject_telemetrable)
+    other_frontend(in source, in a, true, true, true, inject_telemetrable)
 }
 
 // The prefix of the hidden type parameter `dyn_trait::lower` makes of a `dyn`
@@ -3077,6 +3081,80 @@ fn dyn_params_lowered(in a: Ast) -> bool {
     false
 }
 
+const PROJ_ARITY: u64 = 3;
+const PROJ_TRAIT_SLOT: u64 = 1;
+
+fn mark_allowed_trait_row_brackets(
+    in a: Ast,
+    trait_name: u32,
+    args_list: u32,
+    inout allowed: ChunkSeq[u8],
+) {
+    let tr_id = find_local_trait_node(in a, trait_name);
+    if tr_id == none() {
+        return;
+    }
+    let tr = match a.traits.get(idx_from_raw[TraitNode](tr_id)) {
+        Option::Some(t) => t,
+        Option::None => return,
+    };
+    let pos_count = trait_ref_pos_count(in a, args_list);
+    let gen_count = list_len(in a, tr.generics);
+    let common = if pos_count < gen_count {
+        pos_count
+    } else {
+        gen_count
+    };
+    for k in 0..common {
+        if let Option::Some(g) = a.generics
+            .get(idx_from_raw[GenericNode](list_at(in a, tr.generics, k)))
+        {
+            if g.row {
+                let arg_id = trait_ref_pos_at(in a, args_list, k);
+                if is_bracket_row_arg_type(in a, arg_id) {
+                    let _ = allowed.try_set(widen_u64(arg_id), 1);
+                }
+            }
+        }
+    }
+}
+
+fn has_non_trait_row_shape_type(in a: Ast) -> bool {
+    let mut allowed = ChunkSeq::with_capacity[u8](a.types.len());
+    allowed.resize(a.types.len(), 0);
+    for i in 0..a.trait_refs.len() {
+        if let Option::Some(r) = a.trait_refs.get(idx_from_raw[TraitRefNode](wrapping_u32(i))) {
+            if r.package == none() {
+                mark_allowed_trait_row_brackets(in a, r.name, r.args, inout allowed);
+            }
+        }
+    }
+    for t in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(t));
+        if n.kind == T_NAMED
+            && name_is(in a, n.a, "$projection")
+            && list_len(in a, n.b) == PROJ_ARITY
+        {
+            let trait_ty = type_at(in a, list_at(in a, n.b, PROJ_TRAIT_SLOT));
+            if trait_ty.kind == T_NAMED && !name_is(in a, trait_ty.a, "$any") {
+                mark_allowed_trait_row_brackets(in a, trait_ty.a, trait_ty.b, inout allowed);
+            }
+        } else if n.kind == T_NAMED && name_is(in a, n.a, "dyn") && list_len(in a, n.b) == 1 {
+            let trait_ty = type_at(in a, list_at(in a, n.b, 0));
+            if trait_ty.kind == T_NAMED {
+                mark_allowed_trait_row_brackets(in a, trait_ty.a, trait_ty.b, inout allowed);
+            }
+        }
+    }
+    for t in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(t));
+        if n.kind == T_NAMED && name_is(in a, n.a, "[]") && allowed.try_get(t).unwrap_or(0) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn other_frontend(
     in source: Str,
     in a: Ast,
@@ -3095,15 +3173,22 @@ fn other_frontend(
     // module the `dyn` lowering rewrote (@vesper/check-diagnostics
     // `dyn_lower`, which declines any boxed object) keeps the dyn types of
     // the parameters it replaced in the type arena, unreferenced.
+    let mut saw_shape_marker = false;
     for t in 0..a.types.len() {
         let n = type_at(in a, wrapping_u32(t));
-        if n.kind == T_NAMED
-            && ((name_is(in a, n.a, "dyn") && !dyn_params_lowered(in a))
+        if n.kind == T_NAMED {
+            if (name_is(in a, n.a, "dyn") && !dyn_params_lowered(in a))
                 || (!projections_resolved && name_is(in a, n.a, "$projection"))
-                || (!tensors_lowered && name_is(in a, n.a, "[]")))
-        {
-            return true;
+            {
+                return true;
+            }
+            if !tensors_lowered && name_is(in a, n.a, "[]") {
+                saw_shape_marker = true;
+            }
         }
+    }
+    if saw_shape_marker && has_non_trait_row_shape_type(in a) {
+        return true;
     }
     // A module that declares one of the tensor prelude's names is not one
     // `tensor_types::active` elaborates (the lowered tensor modules are such).

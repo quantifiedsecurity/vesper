@@ -31,7 +31,10 @@ use self::session::{PactSession, SolveOutcome, session_open_reader, solve_spec};
 use self::session_input::{QArg, QGoal, QuerySpec, put_num, put_str, put_sym, query_maps, sym};
 use self::tyops::{
     Sy,
+    assoc_eq_name,
+    assoc_eq_ty,
     contains_projection,
+    is_assoc_eq,
     is_projection,
     key_segment,
     mentions,
@@ -42,6 +45,10 @@ use self::tyops::{
     row_arg,
     same_type,
     trait_has_assoc,
+    tref_assoc_at,
+    tref_assoc_count,
+    tref_pos_arg,
+    tref_pos_count,
 };
 
 const NONE32: u32 = 4294967295;
@@ -631,10 +638,16 @@ fn sig_contains_projection(in types: Types, syms: Sy, in decls: Decls, sig: Sig)
     false
 }
 
+const STUB_BOUND_SEP: Str = "$$";
+const STUB_WHERE_PREFIX: Str = "$$w";
+const SYNTH_ASSOC_PREFIX: Str = "$assoc$";
+
 fn bound_stub(
     in sess: PactSession,
     tr_idx: u64,
     method: u32,
+    fn_name: u32,
+    receiver: u32,
     span_start: u64,
     span_end: u64,
     dyn_mode: bool,
@@ -670,7 +683,7 @@ fn bound_stub(
         msg.push(39);
         return finish_diag(sink msg, body);
     }
-    if sig_contains_projection(in sess.ctx.types, sess.syms, in sess.decls, sig) {
+    if dyn_mode && sig_contains_projection(in sess.ctx.types, sess.syms, in sess.decls, sig) {
         let mut msg = diag_prefix("E0607", span_start, span_end);
         let body = msg.len();
         msg.push(39);
@@ -679,7 +692,7 @@ fn bound_stub(
         put_sym(inout msg, in sess.ctx.names, method);
         put_str(
             inout msg,
-            "' mentions an associated type; calling it on a bounded type parameter is not supported yet",
+            "' mentions an associated type; calling it on a trait object is not supported yet",
         );
         return finish_diag(sink msg, body);
     }
@@ -692,13 +705,60 @@ fn bound_stub(
     put_sym(inout r#out, in sess.ctx.names, trait_row.name);
     r#out.push(36);
     put_sym(inout r#out, in sess.ctx.names, method);
+    if !dyn_mode && (trait_row.gen_count > 0 || trait_row.assoc_count > 0) {
+        let recv_node = node_at(in sess.ctx.types, receiver);
+        let mut tagged = false;
+        if recv_node.kind == K_NAMED && recv_node.n == 0 {
+            for bi in 0..sess.decls.bounds.len() {
+                let b = sess.decls.bound_syn(bi);
+                if b.owner == fn_name
+                    && b.param == recv_node.name
+                    && tref_at(in sess.decls, w(b.tref)).name == trait_row.name
+                {
+                    put_str(inout r#out, in STUB_BOUND_SEP);
+                    put_num(inout r#out, bi);
+                    tagged = true;
+                    break;
+                }
+            }
+        }
+        if !tagged {
+            let mut scratch_target = ChunkSeq::new[u8]();
+            for ci in 0..sess.decls.confs.len() {
+                let conf = conf_at(in sess.decls, ci);
+                if conf_has_generated_fn(in sess, conf, fn_name, inout scratch_target) {
+                    for wi in 0..w(conf.where_count) {
+                        let where_idx = add(w(conf.where_start), wi);
+                        let wh = where_at(in sess.decls, where_idx);
+                        if same_type(in sess.ctx.types, sess.syms, wh.ty, receiver)
+                            && tref_at(in sess.decls, w(wh.tref)).name == trait_row.name
+                        {
+                            put_str(inout r#out, in STUB_WHERE_PREFIX);
+                            put_num(inout r#out, where_idx);
+                            tagged = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
     ResolveOutcome { status: ST_OK, text: r#out }
+}
+
+pub copy struct QAssocEq {
+    pub self_ty: u32,
+    pub trait_name: u32,
+    pub assoc_name: u32,
+    pub assoc_ty: u32,
 }
 
 pub struct CxHeader {
     pub env_params: ChunkSeq[Gen],
     pub assumptions: ChunkSeq[QGoal],
     pub args: ChunkSeq[QArg],
+    pub assoc_assumptions: ChunkSeq[QAssocEq],
     pub scope_at: ChunkSeq[u32],
     pub scope_len: ChunkSeq[u32],
     pub scope_models: ChunkSeq[u32],
@@ -713,13 +773,30 @@ copy struct GenericBound {
     arg_count: u32,
 }
 
+pub fn row_arg_in_env(inout types: Types, in env_params: ChunkSeq[Gen], raw_ty: u32) -> u32 {
+    let node = node_at(in types, raw_ty);
+    if node.kind == K_NAMED && node.n == 0 {
+        for i in 0..env_params.len() {
+            let g = gen_at(in env_params, i);
+            if g.row && g.name == node.name {
+                let no_effs = ChunkSeq::new[EffNode]();
+                let no_args = ChunkSeq::new[u32]();
+                let open_row = types.mk_row(in no_effs, in no_args, node.name +% 1);
+                return types.row_type(open_row);
+            }
+        }
+    }
+    row_arg(inout types, raw_ty)
+}
+
 fn add_gen_bounds(
-    inout sess.{ctx.types, decls}: PactSession,
+    inout sess.{ctx.types, decls, syms}: PactSession,
     in env_params: ChunkSeq[Gen],
     in bounds: ChunkSeq[GenericBound],
     in bound_arg_tys: ChunkSeq[u32],
     inout assumptions: ChunkSeq[QGoal],
     inout args: ChunkSeq[QArg],
+    inout assoc_assumptions: ChunkSeq[QAssocEq],
 ) {
     for bound in bounds.as_slice() {
         let parameter = gen_at(in env_params, w(bound.generic));
@@ -733,21 +810,39 @@ fn add_gen_bounds(
         }
         let trait_row = trait_at(in sess.decls, tr_idx);
         let arg_tys_at = w(bound.arg_start);
-        let arg_count = w(bound.arg_count);
-        if w(trait_row.gen_count) != arg_count {
+        let raw_count = w(bound.arg_count);
+        let mut pos_count: u64 = 0;
+        for ai in 0..raw_count {
+            let raw_ty = u32_at(in bound_arg_tys, add(arg_tys_at, ai));
+            if !is_assoc_eq(in sess.ctx.types, sess.syms, raw_ty) {
+                pos_count = pos_count +% 1;
+            }
+        }
+        if w(trait_row.gen_count) != pos_count {
             continue;
         }
         let self_ty = sess.ctx.types.named0(parameter.name);
         let arg_start = n32(args.len());
-        for ai in 0..arg_count {
-            let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), ai));
+        let mut pos_idx: u64 = 0;
+        for ai in 0..raw_count {
             let raw_ty = u32_at(in bound_arg_tys, add(arg_tys_at, ai));
-            let arg_ty = if trait_gen.row {
-                row_arg(inout sess.ctx.types, raw_ty)
+            if is_assoc_eq(in sess.ctx.types, sess.syms, raw_ty) {
+                assoc_assumptions.push(QAssocEq {
+                    self_ty,
+                    trait_name,
+                    assoc_name: assoc_eq_name(in sess.ctx.types, raw_ty),
+                    assoc_ty: assoc_eq_ty(in sess.ctx.types, raw_ty),
+                });
             } else {
-                raw_ty
-            };
-            args.push(QArg { is_row: trait_gen.row, ty: arg_ty });
+                let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), pos_idx));
+                let arg_ty = if trait_gen.row {
+                    row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
+                } else {
+                    raw_ty
+                };
+                args.push(QArg { is_row: trait_gen.row, ty: arg_ty });
+                pos_idx = pos_idx +% 1;
+            }
         }
         assumptions.push(QGoal {
             self_ty,
@@ -807,6 +902,7 @@ pub fn read_cx_header(
 
     let mut assumptions = ChunkSeq::new[QGoal]();
     let mut args = ChunkSeq::new[QArg]();
+    let mut assoc_assumptions = ChunkSeq::new[QAssocEq]();
 
     // If `fn_name` is a generated conformance function, prepend `conf`'s where clauses.
 
@@ -819,20 +915,53 @@ pub fn read_cx_header(
                 let tr_idx = find_trait_idx(in sess.decls, tref.name);
                 if tr_idx != NONE64 {
                     let trait_row = trait_at(in sess.decls, tr_idx);
-                    if w(trait_row.gen_count) == w(tref.arg_count) {
+                    let pos_count = tref_pos_count(
+                        in sess.ctx.types,
+                        sess.syms,
+                        in sess.decls,
+                        tref,
+                    );
+                    if w(trait_row.gen_count) == pos_count {
                         let arg_start = n32(args.len());
-                        for ai in 0..w(tref.arg_count) {
+                        for ai in 0..pos_count {
                             let trait_gen = gen_at(
                                 in sess.decls.gens,
                                 add(w(trait_row.gen_start), ai),
                             );
-                            let raw_ty = u32_at(in sess.decls.words, add(w(tref.arg_start), ai));
+                            let raw_ty = tref_pos_arg(
+                                in sess.ctx.types,
+                                sess.syms,
+                                in sess.decls,
+                                tref,
+                                ai,
+                            );
                             let arg_ty = if trait_gen.row {
-                                row_arg(inout sess.ctx.types, raw_ty)
+                                row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
                             } else {
                                 raw_ty
                             };
                             args.push(QArg { is_row: trait_gen.row, ty: arg_ty });
+                        }
+                        let assoc_n = tref_assoc_count(
+                            in sess.ctx.types,
+                            sess.syms,
+                            in sess.decls,
+                            tref,
+                        );
+                        for ai in 0..assoc_n {
+                            let (aname, aty) = tref_assoc_at(
+                                in sess.ctx.types,
+                                sess.syms,
+                                in sess.decls,
+                                tref,
+                                ai,
+                            );
+                            assoc_assumptions.push(QAssocEq {
+                                self_ty: where_decl.ty,
+                                trait_name: tref.name,
+                                assoc_name: aname,
+                                assoc_ty: aty,
+                            });
                         }
                         assumptions.push(QGoal {
                             self_ty: where_decl.ty,
@@ -849,31 +978,50 @@ pub fn read_cx_header(
     }
 
     let call_bound_count = reader.word(in bytes);
+    let mut raw_call_args = ChunkSeq::new[u32]();
     for _ in 0..call_bound_count {
         let bound_ty = u32_at(in tmap, reader.word(in bytes));
         let trait_sym = sym(in nmap, reader.word(in bytes));
         let arg_count = reader.word(in bytes);
+        raw_call_args.clear();
+        for _ in 0..arg_count {
+            raw_call_args.push(u32_at(in tmap, reader.word(in bytes)));
+        }
         let tr_idx = find_trait_idx(in sess.decls, trait_sym);
-        let arg_start = n32(args.len());
-        let mut ok = tr_idx != NONE64;
-        if ok {
+        if tr_idx != NONE64 {
             let trait_row = trait_at(in sess.decls, tr_idx);
-            if w(trait_row.gen_count) != arg_count {
-                ok = false;
-            }
-            for ai in 0..arg_count {
-                let raw_ty = u32_at(in tmap, reader.word(in bytes));
-                if ok {
-                    let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), ai));
-                    let arg_ty = if trait_gen.row {
-                        row_arg(inout sess.ctx.types, raw_ty)
-                    } else {
-                        raw_ty
-                    };
-                    args.push(QArg { is_row: trait_gen.row, ty: arg_ty });
+            let mut pos_count: u64 = 0;
+            for ai in 0..raw_call_args.len() {
+                if !is_assoc_eq(in sess.ctx.types, sess.syms, u32_at(in raw_call_args, ai)) {
+                    pos_count = pos_count +% 1;
                 }
             }
-            if ok {
+            if w(trait_row.gen_count) == pos_count {
+                let arg_start = n32(args.len());
+                let mut pos_idx: u64 = 0;
+                for ai in 0..raw_call_args.len() {
+                    let raw_ty = u32_at(in raw_call_args, ai);
+                    if is_assoc_eq(in sess.ctx.types, sess.syms, raw_ty) {
+                        assoc_assumptions.push(QAssocEq {
+                            self_ty: bound_ty,
+                            trait_name: trait_sym,
+                            assoc_name: assoc_eq_name(in sess.ctx.types, raw_ty),
+                            assoc_ty: assoc_eq_ty(in sess.ctx.types, raw_ty),
+                        });
+                    } else {
+                        let trait_gen = gen_at(
+                            in sess.decls.gens,
+                            add(w(trait_row.gen_start), pos_idx),
+                        );
+                        let arg_ty = if trait_gen.row {
+                            row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
+                        } else {
+                            raw_ty
+                        };
+                        args.push(QArg { is_row: trait_gen.row, ty: arg_ty });
+                        pos_idx = pos_idx +% 1;
+                    }
+                }
                 assumptions.push(QGoal {
                     self_ty: bound_ty,
                     trait_name: trait_sym,
@@ -881,10 +1029,6 @@ pub fn read_cx_header(
                     arg_start,
                     arg_count: trait_row.gen_count,
                 });
-            }
-        } else {
-            for _ in 0..arg_count {
-                let _ = reader.word(in bytes);
             }
         }
     }
@@ -896,6 +1040,7 @@ pub fn read_cx_header(
         in scratch.bound_arg_tys,
         inout assumptions,
         inout args,
+        inout assoc_assumptions,
     );
 
     let scope_count = reader.word(in bytes);
@@ -911,7 +1056,7 @@ pub fn read_cx_header(
         }
     }
 
-    CxHeader { env_params, assumptions, args, scope_at, scope_len, scope_models }
+    CxHeader { env_params, assumptions, args, assoc_assumptions, scope_at, scope_len, scope_models }
 }
 
 pub fn select_in_cx(
@@ -933,9 +1078,9 @@ pub fn select_in_cx(
         for i in 0..w(trait_row.gen_count) {
             let param = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), i));
             let mut ty = targs.try_get(i).unwrap_or(0);
-            if i < targs.len() {
+            if i < targs.len() && ty != sess.ctx.types.infer {
                 if param.row {
-                    ty = row_arg(inout sess.ctx.types, ty);
+                    ty = row_arg_in_env(inout sess.ctx.types, in context.env_params, ty);
                 }
             } else {
                 let mut text = ChunkSeq::new[u8]();
@@ -1061,7 +1206,16 @@ fn resolve_call_one(
         for ki in 0..keys.len() {
             let ti = w(u32_at(in keys, ki));
             if trait_at(in sess.decls, ti).name == obj_trait && brand == NONE32 {
-                return bound_stub(in sess, ti, method, span_start, span_end, true);
+                return bound_stub(
+                    in sess,
+                    ti,
+                    method,
+                    fn_name,
+                    receiver,
+                    span_start,
+                    span_end,
+                    true,
+                );
             }
         }
         let mut msg = diag_prefix("E0608", span_start, span_end);
@@ -1128,7 +1282,7 @@ fn resolve_call_one(
         let is_dyn = receiver_node.kind == K_NAMED
             && receiver_node.n == 0
             && sym_starts_with(in sess.ctx.names, receiver_node.name, "__dyn__");
-        return bound_stub(in sess, ti, method, span_start, span_end, is_dyn);
+        return bound_stub(in sess, ti, method, fn_name, receiver, span_start, span_end, is_dyn);
     }
 
     if bounded_traits.len() > 0 {
@@ -1423,6 +1577,7 @@ fn sess_sy_dummy() -> Sy {
         self_param: NONE32,
         projection: NONE32,
         any_trait: NONE32,
+        assoc_eq: NONE32,
         never: NONE32,
         unit: NONE32,
         empty: NONE32,
@@ -1818,6 +1973,47 @@ fn normalize_rec(
                 return (false, 0, finish_diag(sink msg, body));
             }
             if selection.val == 5 {
+                for ai in 0..context.assoc_assumptions.len() {
+                    if let Option::Some(entry) = context.assoc_assumptions.try_get(ai) {
+                        if entry.trait_name == trait_row.name
+                            && entry.assoc_name == assoc
+                            && same_type(in sess.ctx.types, sess.syms, entry.self_ty, self_ty)
+                        {
+                            stack.push(sink what);
+                            let (res_ok, res_ty, res_err) = normalize_rec(
+                                inout sess,
+                                in fe,
+                                in context,
+                                entry.assoc_ty,
+                                span_start,
+                                span_end,
+                                inout stack,
+                            );
+                            let _ = stack.pop();
+                            return (res_ok, res_ty, res_err);
+                        }
+                    }
+                }
+                let self_node = node_at(in sess.ctx.types, self_ty);
+                if self_node.kind == K_NAMED && self_node.n == 0 {
+                    for gi in 0..context.assumptions.len() {
+                        if let Option::Some(goal) = context.assumptions.try_get(gi) {
+                            if goal.trait_name == trait_row.name
+                                && same_type(in sess.ctx.types, sess.syms, goal.self_ty, self_ty)
+                            {
+                                let mut synth_name = ChunkSeq::new[u8]();
+                                put_str(inout synth_name, in SYNTH_ASSOC_PREFIX);
+                                put_sym(inout synth_name, in sess.ctx.names, self_node.name);
+                                synth_name.push(36);
+                                put_sym(inout synth_name, in sess.ctx.names, trait_row.name);
+                                synth_name.push(36);
+                                put_sym(inout synth_name, in sess.ctx.names, assoc);
+                                let sym_id = sess.ctx.names.intern(in synth_name.as_slice());
+                                return (true, sess.ctx.types.named0(sym_id), none_outcome());
+                            }
+                        }
+                    }
+                }
                 let mut msg = diag_prefix("E0607", span_start, span_end);
                 let body = msg.len();
                 put_str(inout msg, "unsupported projection ");
@@ -2266,7 +2462,7 @@ pub fn signature_failure(
 }
 
 fn scope_context(
-    inout sess.{ctx.names, ctx.types, decls}: PactSession,
+    inout sess.{ctx.names, ctx.types, decls, syms}: PactSession,
     in env: ResolveEnv,
 ) -> CxHeader {
     let mut env_params = ChunkSeq::new[Gen]();
@@ -2289,6 +2485,7 @@ fn scope_context(
     }
     let mut assumptions = ChunkSeq::new[QGoal]();
     let mut args = ChunkSeq::new[QArg]();
+    let mut assoc_assumptions = ChunkSeq::new[QAssocEq]();
     add_gen_bounds(
         inout sess,
         in env_params,
@@ -2296,6 +2493,7 @@ fn scope_context(
         in bound_arg_tys,
         inout assumptions,
         inout args,
+        inout assoc_assumptions,
     );
     // Each `use model` is a scope of its own, naming the one model.
     let mut scope_at = ChunkSeq::new[u32]();
@@ -2306,7 +2504,7 @@ fn scope_context(
         scope_len.push(SCOPE_MODELS);
         scope_models.push(sess.ctx.names.intern(in m.as_bytes()));
     }
-    CxHeader { env_params, assumptions, args, scope_at, scope_len, scope_models }
+    CxHeader { env_params, assumptions, args, assoc_assumptions, scope_at, scope_len, scope_models }
 }
 
 // Entrypoint for `check_pact_resolve` (`[session_input][n_queries, queries...]`).

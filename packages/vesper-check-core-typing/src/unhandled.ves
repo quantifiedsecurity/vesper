@@ -17,6 +17,7 @@ use self::exprs::{
     is_capability_effect,
     is_handler_request,
     is_latent_request,
+    is_trait_bound_row_generic,
     lookup_alias,
     open_type,
     request_label,
@@ -143,12 +144,41 @@ pub fn unhandled(inout ck: Ck, request: Inst) {
 // `unhandled` for a request at the span `start..end`: Rust's E0401 there,
 // with its latent or escaped handler capability. A fresh handler of the
 // same effect cannot supply the capability captured by an earlier one.
+pub fn sig_has_row_var(in ck: Ck, sig: FnSig, row_var_1based: u32) -> bool {
+    if row_var_1based == 0 {
+        return false;
+    }
+    if sig.row_tail == row_var_1based {
+        return true;
+    }
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) && inst.label == row_var_1based {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn sig_is_open_row(in ck: Ck, sig: FnSig) -> bool {
+    if sig.row_tail != 0 {
+        return true;
+    }
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn unhandled_at(inout ck: Ck, request: Inst, start: u64, end: u64) {
     if declared(inout ck, request) || ck.dead != 0 {
         return;
     }
     let plain = request.label == 0;
-    if ck.fsig(ck.current).row_tail != 0
+    if sig_is_open_row(in ck, ck.fsig(ck.current))
         || !(plain
             || labeled_region(in ck, request)
             || is_latent_request(in ck, request.label)
@@ -218,18 +248,25 @@ pub fn callee_rows_unported(
     in capability: ChunkSeq[u8],
     in vars: Vars,
 ) {
+    let sig_open = sig_is_open_row(in ck, sig);
     if sig.row_tail != 0 {
-        bound_row_unported(inout ck, sig, call, in vars);
+        bound_named_row_unported(inout ck, sig, call, sig.row_tail, in vars);
     }
     for i in 0..w(sig.inst_count) {
         if u8_at(in capability, i) != 0 {
             continue;
         }
         let written = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(written.name) {
+            if written.label != 0 {
+                bound_named_row_unported(inout ck, sig, call, written.label, in vars);
+            }
+            continue;
+        }
         // A region label the call does not rename selects the caller's
         // capability of that name: a single region of another name cannot.
         if labeled_region(in ck, written) {
-            if sig.row_tail != 0 && !declared(inout ck, written) {
+            if sig_open && !declared(inout ck, written) {
                 put_row(inout ck, written.name);
             } else {
                 unhandled_at(inout ck, written, call.start, call.end);
@@ -279,7 +316,7 @@ pub fn callee_rows_unported(
             let outcome = row_outcome(in ck, request);
             // The order of a row variable's instances among the callee's
             // own is not followed: those rows stay a `U` row.
-            if outcome != ROW_PROVIDED && sig.row_tail != 0 {
+            if outcome != ROW_PROVIDED && sig_open {
                 put_row(inout ck, request.name);
             } else if outcome == ROW_MISMATCH {
                 mismatch(inout ck, request, call);
@@ -304,16 +341,25 @@ pub fn callee_rows_unported(
 // labeled with an alias this chain does not know are Rust's E0406 or a
 // capability it does not follow: the `U` row. An instance labeled with a
 // capability of the checked function is provided by its declaration.
-fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
-    let bound = vars.get(sig.row_tail -% 1);
-    // A row variable the call binds to nothing is the checked function's own
-    // when it spells the same name: `apply` observes it as the function's
-    // tail, and reports E0406 (declined here) for any other name.
-    if bound == NO_NAME && sig.row_tail == ck.fsig(ck.current).row_tail {
+fn bound_named_row_unported(
+    inout ck: Ck,
+    sig: FnSig,
+    call: Ex,
+    callee_row_var: u32,
+    in vars: Vars,
+) {
+    let bound = vars.get(callee_row_var -% 1);
+    // A row variable the call binds to nothing is permitted when the checked
+    // function's own row declares the same row variable, or when a trait bound
+    // on the callee determines it during Pass 2 monomorphization.
+    if bound == NO_NAME
+        && (sig_has_row_var(in ck, ck.fsig(ck.current), callee_row_var)
+            || is_trait_bound_row_generic(in ck, sig, callee_row_var))
+    {
         return;
     }
     if bound == NO_NAME {
-        cannot_infer_row(inout ck, sig.row_tail, call.start, call.end);
+        cannot_infer_row(inout ck, callee_row_var, call.start, call.end);
         return;
     }
     if ck.ctx.types.node(bound).kind != TyKind::Row {
@@ -321,14 +367,20 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
         return;
     }
     let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
-    // A tail of the bound row is the checked function's own row variable
-    // (a row argument written `eff [r]` inside it), which its row holds.
-    if row.tail != 0 && row.tail != ck.fsig(ck.current).row_tail {
+    // A tail of the bound row must appear in the checked function's own row.
+    if row.tail != 0 && !sig_has_row_var(in ck, ck.fsig(ck.current), row.tail) {
         open_row(inout ck, sig);
         return;
     }
     for i in 0..w(row.n) {
         let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        if ck.ctx.types.is_row_var_effect(eff.name) {
+            if !sig_has_row_var(in ck, ck.fsig(ck.current), eff.label) {
+                open_row(inout ck, sig);
+                return;
+            }
+            continue;
+        }
         if is_capability_effect(in ck, eff.name) {
             continue;
         }
@@ -390,7 +442,7 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
 pub fn declared_effect_rows(inout ck: Ck, sig: FnSig, start: u64, end: u64) {
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
-        if is_capability_effect(in ck, inst.name) {
+        if ck.ctx.types.is_row_var_effect(inst.name) || is_capability_effect(in ck, inst.name) {
             continue;
         }
         let decl = effect_decl(in ck, inst.name);
@@ -479,7 +531,7 @@ fn missing(inout ck: Ck, request: Inst, call: Ex) {
     if ck.dead != 0 {
         return;
     }
-    if ck.fsig(ck.current).row_tail != 0 {
+    if sig_is_open_row(in ck, ck.fsig(ck.current)) {
         put_row(inout ck, request.name);
         return;
     }

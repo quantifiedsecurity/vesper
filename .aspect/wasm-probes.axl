@@ -11,7 +11,7 @@ Stage A is built once and precompiled, so a probe costs milliseconds.
 
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed_if_pointer")
-load("./lib/wasm-probe.axl", "DEPS", "DIR", "DIRECTORY_MARKER", "FUEL", "HEAP", "LEFT", "MISSING", "PACKAGE", "REFUSED", "RUNS", "PROBE_ROOT", "SOURCE_EXTENSION", "TRAP", "judge", "locate", "manifest", "outcome", "parse_probe", "probe_paths", "split_assignment")
+load("./lib/wasm-probe.axl", "DEPS", "DIR", "DIRECTORY_MARKER", "FUEL", "HEAP", "LEFT", "MISSING", "PACKAGE", "REFUSED", "RUNS", "SAME", "PROBE_ROOT", "STDERR", "STDOUT", "SOURCE_EXTENSION", "TRAP", "answer_line", "judge", "judge_streams", "locate", "manifest", "outcome", "parse_probe", "probe_paths", "split_assignment")
 
 _USAGE = "usage: aspect acceptance test-wasm-probes -- [--stage2 STAGE2_WASM] [--only TEXT]"
 _STAGE2_PACKAGE = "packages/vesper-stage2"
@@ -156,16 +156,33 @@ def _build(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: s
         refusal = "Stage 2 wrote no component"
     return refusal.strip()
 
-def _run(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: str, fuel: str, heap: str | None, package: str | None, preopens: list[tuple]) -> str:
+def _run(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: str, fuel: str, heap: str | None, package: str | None, preopens: list[tuple]) -> tuple:
+    """Build and run the probe in `case`: (what it did, what the guest printed, what it wrote to standard error)."""
     component = case + "/" + _COMPONENT
     refusal = _build(ctx, wasmtime, root, precompiled, case, heap, package)
     if refusal:
-        return outcome(refusal, False, "")
+        return (outcome(refusal, False, ""), "", "")
     mounts = []
     for host, guest in preopens:
         mounts += ["--dir", host + "::" + guest]
     ran = command(ctx, wasmtime, ["run", "-W", "fuel=" + fuel] + mounts + ["--invoke", _ENTRY, component], root).stdout("piped").stderr("piped").spawn().wait_with_output()
-    return outcome("", ran.status.success, ran.stdout)
+    return (outcome("", ran.status.success, ran.stdout), answer_line(ran.stdout)[0], ran.stderr)
+
+def _same_bytes(ctx: TaskContext, root: str, first: str, second: str) -> bool:
+    return command(ctx, "cmp", ["-s", "--", first, second], root).status().success
+
+def _same_failures(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: str, probe: dict) -> list[str]:
+    """What is wrong with the `same:` lines of a probe built in `case`: each named probe must build to the same bytes."""
+    failures = []
+    for other in probe[SAME]:
+        other_case = case + "-same-" + other.replace("/", "-")
+        other_probe = _prepare(ctx, root, other_case, other, PROBE_ROOT + "/" + other + SOURCE_EXTENSION)
+        refusal = _build(ctx, wasmtime, root, precompiled, other_case, other_probe[HEAP], other_probe[PACKAGE])
+        if refusal:
+            failures.append("%s is refused: %s" % (other, refusal))
+        elif not _same_bytes(ctx, root, case + "/" + _COMPONENT, other_case + "/" + _COMPONENT):
+            failures.append("builds to different bytes than %s" % other)
+    return failures
 
 def _test_wasm_probes(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
@@ -193,9 +210,12 @@ def _test_wasm_probes(ctx: TaskContext) -> int:
         case = work + "/case-" + name.replace("/", "-")
         probe = _prepare(ctx, root, case, name, path)
         preopens = _preopens(ctx, case, probe[DIR])
-        message = judge(probe, _run(ctx, wasmtime, root, precompiled, case, probe[FUEL] or _FUEL, probe[HEAP], probe[PACKAGE], preopens))
+        did, printed, errors = _run(ctx, wasmtime, root, precompiled, case, probe[FUEL] or _FUEL, probe[HEAP], probe[PACKAGE], preopens)
+        message = judge(probe, did)
         if not message:
-            message = "; ".join(_left_behind(ctx, wasmtime, root, probe[FUEL] or _FUEL, probe, preopens))
+            message = judge_streams(probe, printed, errors)
+        if not message:
+            message = "; ".join(_left_behind(ctx, wasmtime, root, probe[FUEL] or _FUEL, probe, preopens) + _same_failures(ctx, wasmtime, root, precompiled, case, probe))
         if message:
             failures.append("%s: %s" % (name, message))
             ctx.std.io.stdout.write("FAIL %s: %s\n" % (name, message))
@@ -209,9 +229,6 @@ test_wasm_probes = task(
     implementation = _test_wasm_probes,
     args = {"tool_args": args.trailing_var_args(description = "Optional --stage2 STAGE2_WASM and --only TEXT.")},
 )
-
-def _same_bytes(ctx: TaskContext, root: str, first: str, second: str) -> bool:
-    return command(ctx, "cmp", ["-s", "--", first, second], root).status().success
 
 def _fixed_point_chain(ctx: TaskContext, wasmtime: str, root: str, work: str, given: str) -> list[tuple]:
     """The precompiled Stage 2 chain as (label, cwasm): A built by the seed, and B built by A when the seed is stale.

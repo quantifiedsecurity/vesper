@@ -15,11 +15,16 @@ use @vesper/ast::{
     ImplNode,
     ItemNode,
     ModelUseNode,
+    TraitNode,
     TraitRefNode,
     WhereNode,
+    find_local_trait_node,
+    generic_default_effects,
+    is_assoc_eq_type,
     list_at,
     list_len,
     none,
+    trait_ref_pos_count,
     type_at,
     type_name,
 };
@@ -82,39 +87,94 @@ pub fn push_env_arg(in a: Ast, t: u32, inout args: ChunkSeq[EnvArg]) -> bool {
         return true;
     }
     if n.kind == TYPE_ROW {
-        // The effects' arguments, each effect, then the row.
-        let row = a.effects
-            .get_or(idx_from_raw[EffectsNode](n.a), EffectsNode { instances: 0, tail: none() });
-        for i in 0..list_len(in a, row.instances) {
-            let eff = a.effect_nodes.get_or(
-                idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
-                EffectNode { label: none(), name: none(), args: 0 },
-            );
-            for j in 0..list_len(in a, eff.args) {
-                if !push_env_arg(in a, list_at(in a, eff.args, j), inout args) {
-                    return false;
-                }
-            }
-            let label = if eff.label == none() {
-                String::new()
-            } else {
-                name_text(in a, eff.label)
-            };
-            args.push(env_effect_node(
-                name_text(in a, eff.name),
-                sink label,
-                list_len(in a, eff.args),
-            ));
-        }
-        let tail = if row.tail == none() {
-            String::new()
-        } else {
-            name_text(in a, row.tail)
-        };
-        args.push(env_row_node(sink tail, list_len(in a, row.instances)));
-        return true;
+        return push_env_row(in a, n.a, inout args);
     }
     false
+}
+
+fn push_env_row(in a: Ast, effects_id: u32, inout args: ChunkSeq[EnvArg]) -> bool {
+    let row = if effects_id == none() {
+        EffectsNode { instances: 0, tail: none() }
+    } else {
+        a.effects.get_or(
+            idx_from_raw[EffectsNode](effects_id),
+            EffectsNode { instances: 0, tail: none() },
+        )
+    };
+    for i in 0..list_len(in a, row.instances) {
+        let eff = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        for j in 0..list_len(in a, eff.args) {
+            if !push_env_arg(in a, list_at(in a, eff.args, j), inout args) {
+                return false;
+            }
+        }
+        let label = if eff.label == none() {
+            String::new()
+        } else {
+            name_text(in a, eff.label)
+        };
+        args.push(env_effect_node(name_text(in a, eff.name), sink label, list_len(in a, eff.args)));
+    }
+    let tail = if row.tail == none() {
+        String::new()
+    } else {
+        name_text(in a, row.tail)
+    };
+    args.push(env_row_node(sink tail, list_len(in a, row.instances)));
+    true
+}
+
+fn push_env_trait_ref_args(in a: Ast, r: TraitRefNode, inout args: ChunkSeq[EnvArg]) -> bool {
+    let raw_count = list_len(in a, r.args);
+    let pos_count = trait_ref_pos_count(in a, r.args);
+    let mut extra_defaults: u64 = 0;
+    let mut tr_generics: u32 = 0;
+    if r.package == none() {
+        let tr_id = find_local_trait_node(in a, r.name);
+        if tr_id != none() {
+            if let Option::Some(tr) = a.traits.get(idx_from_raw[TraitNode](tr_id)) {
+                let gen_count = list_len(in a, tr.generics);
+                if pos_count < gen_count {
+                    let mut all_defaulted = true;
+                    for k in pos_count..gen_count {
+                        if generic_default_effects(in a, list_at(in a, tr.generics, k)) == none() {
+                            all_defaulted = false;
+                        }
+                    }
+                    if all_defaulted {
+                        extra_defaults = gen_count -% pos_count;
+                        tr_generics = tr.generics;
+                    }
+                }
+            }
+        }
+    }
+    for ai in 0..raw_count {
+        let arg = list_at(in a, r.args, ai);
+        if !is_assoc_eq_type(in a, arg) {
+            if !push_env_arg(in a, arg, inout args) {
+                return false;
+            }
+        }
+    }
+    for k in 0..extra_defaults {
+        let def_eff = generic_default_effects(in a, list_at(in a, tr_generics, pos_count +% k));
+        if !push_env_row(in a, def_eff, inout args) {
+            return false;
+        }
+    }
+    for ai in 0..raw_count {
+        let arg = list_at(in a, r.args, ai);
+        if is_assoc_eq_type(in a, arg) {
+            if !push_env_arg(in a, arg, inout args) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // `ItemNode::kind` of a function.
@@ -157,10 +217,8 @@ fn scope_of(in a: Ast, in generic_ids: ChunkSeq[u32], in function: ChunkSeq[u8])
             );
             if node.name == b.param {
                 let mut args = ChunkSeq::new[EnvArg]();
-                for ai in 0..list_len(in a, r.args) {
-                    if !push_env_arg(in a, list_at(in a, r.args, ai), inout args) {
-                        return env_empty();
-                    }
+                if !push_env_trait_ref_args(in a, r, inout args) {
+                    return env_empty();
                 }
                 env.bounds.push(EnvBound { generic: g, trait_name: name_text(in a, r.name), args });
             }
@@ -309,10 +367,8 @@ fn conformance_scope(in a: Ast, id: u32) -> ResolveEnv {
             );
             if node.name == t.a {
                 let mut args = ChunkSeq::new[EnvArg]();
-                for ai in 0..list_len(in a, r.args) {
-                    if !push_env_arg(in a, list_at(in a, r.args, ai), inout args) {
-                        return env_empty();
-                    }
+                if !push_env_trait_ref_args(in a, r, inout args) {
+                    return env_empty();
                 }
                 env.bounds.push(EnvBound { generic: g, trait_name: name_text(in a, r.name), args });
             }

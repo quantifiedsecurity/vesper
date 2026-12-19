@@ -1,11 +1,9 @@
 // The process, log and network models of a version 2 scenario at run time
-// (crates/vesper-sim-session/src/model/mod.rs `ModelState`, the operations of
-// src/session/model_ops.rs): the state, every operation a task asks of it and
-// every timer that fires, each answering with the events the Rust session
-// records in its model trace (as the compact JSON serde writes them) and the
-// effects the session applies to SimPulse. The WAL, the network, the process
-// table and the failure table are @vesper/sim-session's twins of the Rust
-// state machines; this file keeps what the Rust wrappers keep beside them
+// : the state, every operation a task asks of it and every timer that fires,
+// each answering with the events the session records in its model trace (as
+// the compact JSON serde writes them) and the effects the session applies to
+// SimPulse. The WAL, the network, the process table and the failure table are
+// @vesper/sim-session's state machines; this file keeps what they do not hold
 // (the payloads of the records and messages) and the names.
 use self::decode::{DECODED, decode};
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
@@ -693,12 +691,14 @@ fn put_owner(inout pairs: ChunkSeq[u64], endpoint: u64, process: u64) {
 // The value of `name` in a map-valued member `endpoints`, or NONE.
 fn endpoint_of(in s: Doc, process: u64, in network: Slice[u8]) -> u64 {
     let map = sfield(in s, process, in MEMBER_ENDPOINTS, POS_PROCESS_ENDPOINTS);
+    // A repeated network keeps its last address, as the map Rust reads does.
+    let mut address = NONE;
     for i in 0..entries(in s, map) {
         if str_is(in s, entry_key(in s, map, i), in network) {
-            return number(in s, entry_value(in s, map, i));
+            address = number(in s, entry_value(in s, map, i));
         }
     }
-    NONE
+    address
 }
 
 // The model of the scenario whose `model` section is `node` of `s`.
@@ -1801,12 +1801,27 @@ pub fn fire_crash_endpoints(
     let order = name_order(in keys.as_slice());
     for k in 0..order.len() {
         let at = word(in order.as_slice(), k);
-        let endpoint = number(in s, entry_value(in s, map, at));
         let mut network = ChunkSeq::new[u8]();
         match keys.try_get(at) {
             Option::Some(n) => network.extend(in n.as_slice()),
             Option::None => {},
         }
+        // A repeated network keeps its last address.
+        let mut superseded = false;
+        for later in (at +% 1)..keys.len() {
+            match keys.try_get(later) {
+                Option::Some(n) => {
+                    if same_text(in n.as_slice(), in network.as_slice()) {
+                        superseded = true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if superseded {
+            continue;
+        }
+        let endpoint = number(in s, entry_value(in s, map, at));
         let net = find_name(in m.net_names.as_slice(), in network.as_slice());
         if net == NONE {
             continue;

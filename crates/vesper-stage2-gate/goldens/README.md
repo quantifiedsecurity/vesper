@@ -31,7 +31,7 @@ repeatable.
 
 ## `wasm_seed/`: what the wasm builds of the compiler's packages answer
 
-`tests/wasm_seed_package_io.rs` compares two things with recorded answers:
+`tests/wasm_seed_package_io.rs` compares the front end's parse tables with recorded digests:
 
 - `front-parse-tables.digests`: for each file of the front end's corpus
   (`examples`, `packages/vesper-front/src`), the digest of the parse tables
@@ -41,8 +41,6 @@ repeatable.
   digest; the test fails if fewer than `MIN_FRONT_TABLES_BOUND` files still
   match. `VESPER_GOLDEN_BLESS=1` records every file's tables from the build
   under test.
-- `backend-target-42.request` and `.response`: the encoded request for
-  `fn main() -> u64 { 42 }` and the words (little-endian) the native build of
-  `@vesper/wasm-backend` answered. The wasm build of the backend, run in the
-  seed's C runner, must answer the same bytes; the module in the answer must
-  run and return 42.
+
+The recorded request and response of the wasm backend are in
+`tests/wasm-probes/package-io-fs/wasm-backend-answers-the-recorded-request/tree`.

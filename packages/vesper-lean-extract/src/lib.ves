@@ -74,9 +74,18 @@ use self::head::{
     effect_lifts,
     has_fail_model,
     instance_needs,
+    pact_conf_instances,
+    pact_trait_classes,
     recursive_structs,
 };
-use self::input::{Effects, effects_from_lowering, read_effects};
+use self::input::{
+    Effects,
+    PactDecls,
+    effects_from_lowering,
+    empty_pact_decls,
+    read_effects,
+    read_optional_pact_decls,
+};
 use self::markers::{MacroMarkers, emit_markers, empty_markers};
 use self::module::{K_NONCOMPUTABLE, defs_new, emit_ordered, order, references_symbol, take_module};
 use self::prelude::{
@@ -123,7 +132,15 @@ fn head(in input: Str) -> B {
     lean_builder.name_fixed(in "Vesper");
     let count_at = lean_builder.hole();
     let needs = ChunkSeq::new[u32]();
-    let decl_count = head_decls(inout lean_builder, in types, in world, in effects, in needs);
+    let empty_pact = empty_pact_decls();
+    let decl_count = head_decls(
+        inout lean_builder,
+        in types,
+        in world,
+        in effects,
+        in empty_pact,
+        in needs,
+    );
     lean_builder.fill(count_at, decl_count);
     lean_builder
 }
@@ -150,6 +167,7 @@ fn head_decls(
     in types: Types,
     in world: World,
     in effects: Effects,
+    in pact: PactDecls,
     in needs: ChunkSeq[u32],
 ) -> u64 {
     handler_cps(inout lean_builder);
@@ -168,6 +186,7 @@ fn head_decls(
         fail_models(inout lean_builder);
         decl_count = decl_count +% FAIL_MODEL_DECLARATIONS;
     }
+    decl_count = decl_count +% pact_trait_classes(inout lean_builder, in types, in world, in pact);
     decl_count
 }
 
@@ -599,6 +618,12 @@ fn marked_module(in bytes: Slice[u8], full: bool, in markers: MacroMarkers) -> C
     let lifted = lift_closures(inout low, world_fn_count);
     let mut fns = fns_from_lowering(in low, in lifted, world_fn_count);
     read_calls(inout fns, inout reader, in bytes, in low.ctx.nmap, in low.ctx.tmap);
+    let pact = read_optional_pact_decls(
+        inout reader,
+        in bytes,
+        inout low.ctx.names,
+        inout low.ctx.types,
+    );
     let ast = ast_from_lowering(inout low, world_fn_count);
     let effects = effects_from_lowering(in low);
     let all_contracts = contracts_from_lowering(inout low, world_fn_count);
@@ -608,6 +633,7 @@ fn marked_module(in bytes: Slice[u8], full: bool, in markers: MacroMarkers) -> C
         sink fns,
         sink ast,
         in effects,
+        in pact,
         in all_contracts,
         full,
         true,
@@ -629,12 +655,14 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let effects = read_effects(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let all_contracts = read_contracts(inout reader, in bytes, in input_ctx.nmap);
     let markers = empty_markers();
+    let empty_pact = empty_pact_decls();
     let r#out = module_bytes_core(
         sink input_ctx,
         sink program,
         sink fns,
         sink ast,
         in effects,
+        in empty_pact,
         in all_contracts,
         full,
         false,
@@ -649,6 +677,7 @@ fn module_bytes_core(
     sink fns: Fns,
     sink ast: Ast,
     in effects: Effects,
+    in pact: PactDecls,
     in all_contracts: Contracts,
     full: bool,
     from_lowering: bool,
@@ -686,7 +715,14 @@ fn module_bytes_core(
     }
     // the head
     let needs = instance_needs(in lean_builder, in types, in world, in program, in fns);
-    let head_count = head_decls(inout lean_builder, in types, in world, in effects, in needs);
+    let head_count = head_decls(
+        inout lean_builder,
+        in types,
+        in world,
+        in effects,
+        in pact,
+        in needs,
+    );
     if lean_builder.failed {
         put_error(inout r#out, in lean_builder.err.as_slice());
         return r#out;
@@ -969,6 +1005,12 @@ fn module_bytes_core(
         false,
         NONE,
     );
+    let instance_count = pact_conf_instances(
+        inout lean_builder,
+        in types,
+        in ctx.env.world,
+        in pact,
+    );
     for k in 0..contract_words.len() {
         lean_builder.w(u64_at(in contract_words, k));
     }
@@ -986,7 +1028,10 @@ fn module_bytes_core(
         put_error(inout r#out, in lean_builder.err.as_slice());
         return r#out;
     }
-    let decl_count = add(add(head_count, contract_count), add(exec_count, fuel_count));
+    let decl_count = add(
+        add(add(head_count, instance_count), contract_count),
+        add(exec_count, fuel_count),
+    );
     lean_builder.fill(module_count_at, add(decl_count, marker_count));
     let pool = match String::from_utf8(in lean_builder.names.text.as_slice()) {
         Option::Some(s) => s,
@@ -1026,12 +1071,21 @@ fn module_bytes_core(
         false,
         K_NONCOMPUTABLE,
     );
+    let proof_instance_count = pact_conf_instances(
+        inout lean_builder,
+        in types,
+        in ctx.env.world,
+        in pact,
+    );
     for k in 0..contract_words.len() {
         lean_builder.w(u64_at(in contract_words, k));
     }
     lean_builder.fill(
         proof_count_at,
-        add(add(head_count, contract_count), add(proof_exec_count, proof_fuel_count)),
+        add(
+            add(add(head_count, proof_instance_count), contract_count),
+            add(proof_exec_count, proof_fuel_count),
+        ),
     );
     let pool2 = match String::from_utf8(in lean_builder.names.text.as_slice()) {
         Option::Some(s) => s,

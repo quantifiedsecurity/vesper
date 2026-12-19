@@ -6,13 +6,16 @@
 
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{EffNode, TyKind, Types, Vars, substitute_row};
-use @vesper/check-data::util::{add, n32, u32_at, w};
-use self::decl::{Conf, Decls, TraitRow};
+use @vesper/check-data::util::{add, n32, push_decimal, u32_at, w};
+use self::decl::{Conf, Decls, TRef, TraitRow};
 
 const NONE32: u32 = 4294967295;
 const LABELLED_EFFECT_SEGMENT: Str = "6-";
 // The key of a row with no effects and no tail, as Rust's `key_segment` spells it.
 const EMPTY_ROW_SEGMENT: Str = "4-0-2";
+const FUNCTION_KEY_PREFIX: Str = "7-";
+const ASSOC_EQ_MARKER: Str = "$assoc_eq";
+const ASSOC_EQ_ARITY: u32 = 2;
 
 // Names the frontend compares against, interned once.
 pub copy struct Sy {
@@ -20,6 +23,7 @@ pub copy struct Sy {
     self_param: u32,
     projection: u32,
     any_trait: u32,
+    assoc_eq: u32,
     never: u32,
     unit: u32,
     empty: u32,
@@ -31,6 +35,7 @@ pub fn sy_new(inout names: Names) -> Sy {
         self_param: names.intern(in "self".as_bytes()),
         projection: names.intern(in "$projection".as_bytes()),
         any_trait: names.intern(in "$any".as_bytes()),
+        assoc_eq: names.intern(in ASSOC_EQ_MARKER.as_bytes()),
         never: names.intern(in "Never".as_bytes()),
         unit: names.intern(in "Unit".as_bytes()),
         empty: names.intern(in "".as_bytes()),
@@ -85,6 +90,78 @@ pub fn proj_trait_ty(in types: Types, ty: u32) -> u32 {
 
 pub fn proj_assoc(in types: Types, ty: u32) -> u32 {
     types.node(types.arg(ty, 2)).name
+}
+
+// `$assoc_eq[Assoc, Ty]`: an associated-type equality constraint on a trait ref.
+pub fn is_assoc_eq(in types: Types, syms: Sy, ty: u32) -> bool {
+    let node = types.node(ty);
+    if node.kind != TyKind::Named || node.name != syms.assoc_eq || node.n != ASSOC_EQ_ARITY {
+        return false;
+    }
+    let assoc_node = types.node(types.arg(ty, 0));
+    assoc_node.kind == TyKind::Named && assoc_node.n == 0
+}
+
+pub fn assoc_eq_name(in types: Types, ty: u32) -> u32 {
+    types.node(types.arg(ty, 0)).name
+}
+
+pub fn assoc_eq_ty(in types: Types, ty: u32) -> u32 {
+    types.arg(ty, 1)
+}
+
+pub fn tref_pos_count(in types: Types, syms: Sy, in decls: Decls, tref: TRef) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..w(tref.arg_count) {
+        if !is_assoc_eq(in types, syms, decls.word(add(w(tref.arg_start), i))) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+pub fn tref_pos_arg(in types: Types, syms: Sy, in decls: Decls, tref: TRef, idx: u64) -> u32 {
+    let mut seen: u64 = 0;
+    for i in 0..w(tref.arg_count) {
+        let arg = decls.word(add(w(tref.arg_start), i));
+        if !is_assoc_eq(in types, syms, arg) {
+            if seen == idx {
+                return arg;
+            }
+            seen = seen +% 1;
+        }
+    }
+    0
+}
+
+pub fn tref_assoc_count(in types: Types, syms: Sy, in decls: Decls, tref: TRef) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..w(tref.arg_count) {
+        if is_assoc_eq(in types, syms, decls.word(add(w(tref.arg_start), i))) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+pub fn tref_assoc_at(
+    in types: Types,
+    syms: Sy,
+    in decls: Decls,
+    tref: TRef,
+    idx: u64,
+) -> (u32, u32) {
+    let mut seen: u64 = 0;
+    for i in 0..w(tref.arg_count) {
+        let arg = decls.word(add(w(tref.arg_start), i));
+        if is_assoc_eq(in types, syms, arg) {
+            if seen == idx {
+                return (assoc_eq_name(in types, arg), assoc_eq_ty(in types, arg));
+            }
+            seen = seen +% 1;
+        }
+    }
+    (NONE32, 0)
 }
 
 // `*t == Type::named("Self")`.
@@ -149,8 +226,15 @@ pub fn contains_projection(in types: Types, syms: Sy, ty: u32) -> bool {
 
 fn row_mentions(in types: Types, row_id: u32, name: u32) -> bool {
     let row = types.row(row_id);
+    let target = n32(add(w(name), 1));
+    if row.tail == target {
+        return true;
+    }
     for i in 0..w(row.n) {
         let row_effect = types.effect_at(add(w(row.a), i));
+        if types.is_row_var_effect(row_effect.name) && row_effect.label == target {
+            return true;
+        }
         for j in 0..w(row_effect.n) {
             if mentions(in types, u32_at(in types.items, add(w(row_effect.a), j)), name) {
                 return true;
@@ -565,6 +649,51 @@ fn segment_list(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq
     }
 }
 
+fn row_key_segment(in types: Types, in names: Names, row_id: u32, inout r#out: ChunkSeq[u8]) {
+    let row = types.row(row_id);
+    if row.n == 0 && row.tail == 0 {
+        push_bytes(inout r#out, EMPTY_ROW_SEGMENT);
+        return;
+    }
+    push_bytes(inout r#out, "4-0-");
+    let mut first = true;
+    for i in 0..w(row.n) {
+        let row_effect = types.effect_at(add(w(row.a), i));
+        if !first {
+            push_bytes(inout r#out, "-1-");
+        }
+        first = false;
+        if row_effect.label != 0 {
+            push_bytes(inout r#out, LABELLED_EFFECT_SEGMENT);
+            write_label_identity(in names, row_effect.label -% 1, inout r#out);
+            push_bytes(inout r#out, "-");
+        }
+        names.write(row_effect.name, inout r#out);
+        if row_effect.n > 0 {
+            push_bytes(inout r#out, "-0-");
+            for j in 0..w(row_effect.n) {
+                if j > 0 {
+                    push_bytes(inout r#out, "-1-");
+                }
+                key_segment(
+                    in types,
+                    in names,
+                    u32_at(in types.items, add(w(row_effect.a), j)),
+                    inout r#out,
+                );
+            }
+            push_bytes(inout r#out, "-2");
+        }
+    }
+    if row.tail != 0 {
+        if !first {
+            push_bytes(inout r#out, "-1-");
+        }
+        names.write(row.tail -% 1, inout r#out);
+    }
+    push_bytes(inout r#out, "-2");
+}
+
 // `key_segment`: the injective impl-key encoding of a type.
 pub fn key_segment(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq[u8]) {
     let node = types.node(ty);
@@ -588,47 +717,27 @@ pub fn key_segment(in types: Types, in names: Names, ty: u32, inout r#out: Chunk
         return;
     }
     if node.kind == TyKind::Row {
-        let row = types.row(node.r2);
-        if row.n == 0 && row.tail == 0 {
-            push_bytes(inout r#out, EMPTY_ROW_SEGMENT);
-            return;
-        }
-        push_bytes(inout r#out, "4-0-");
-        let mut first = true;
-        for i in 0..w(row.n) {
-            let row_effect = types.effect_at(add(w(row.a), i));
-            if !first {
+        row_key_segment(in types, in names, node.r2, inout r#out);
+        return;
+    }
+    if node.kind == TyKind::Fn {
+        push_bytes(inout r#out, FUNCTION_KEY_PREFIX);
+        push_decimal(inout r#out, widen_u64(node.mode));
+        push_bytes(inout r#out, "-0-");
+        for i in 0..w(node.n) {
+            if i > 0 {
                 push_bytes(inout r#out, "-1-");
             }
-            first = false;
-            if row_effect.label != 0 {
-                push_bytes(inout r#out, LABELLED_EFFECT_SEGMENT);
-                write_label_identity(in names, row_effect.label -% 1, inout r#out);
-                push_bytes(inout r#out, "-");
-            }
-            names.write(row_effect.name, inout r#out);
-            if row_effect.n > 0 {
-                push_bytes(inout r#out, "-0-");
-                for j in 0..w(row_effect.n) {
-                    if j > 0 {
-                        push_bytes(inout r#out, "-1-");
-                    }
-                    key_segment(
-                        in types,
-                        in names,
-                        u32_at(in types.items, add(w(row_effect.a), j)),
-                        inout r#out,
-                    );
-                }
-                push_bytes(inout r#out, "-2");
-            }
+            push_decimal(inout r#out, widen_u64(types.param_pass(ty, i)));
+            push_bytes(inout r#out, "-");
+            key_segment(in types, in names, types.arg(ty, i), inout r#out);
         }
-        if row.tail != 0 {
-            if !first {
-                push_bytes(inout r#out, "-1-");
-            }
-            names.write(row.tail -% 1, inout r#out);
+        if node.n > 0 {
+            push_bytes(inout r#out, "-1-");
         }
+        key_segment(in types, in names, node.r, inout r#out);
+        push_bytes(inout r#out, "-1-");
+        row_key_segment(in types, in names, node.r2, inout r#out);
         push_bytes(inout r#out, "-2");
         return;
     }

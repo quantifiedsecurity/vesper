@@ -699,12 +699,27 @@ fn put_bool(inout t: ChunkSeq[u8], value: bool) {
     }
 }
 
-// The time at which an outcome delivers, or NO_VALUE.
-fn arrival_of(outcome: TransmitOutcome) -> u64 {
+// The packed transmissions of `send_on_link`: (packet id, delivered, arrival
+// time). A time is any u64, so delivery is a word of its own.
+const SENT_WORDS: u64 = 3;
+const SENT_PACKET: u64 = 0;
+const SENT_DELIVERED: u64 = 1;
+const SENT_ARRIVAL: u64 = 2;
+
+// The time at which an outcome delivers, and whether it does.
+fn arrival_of(outcome: TransmitOutcome) -> (bool, u64) {
     match outcome {
-        TransmitOutcome::Arrived(_, _, _, arrive) => arrive,
-        _ => NO_VALUE,
+        TransmitOutcome::Arrived(_, _, _, arrive) => (true, arrive),
+        _ => (false, 0),
     }
+}
+
+// Record one transmission of `packet` in `sent`.
+fn push_sent(inout sent: ChunkSeq[u64], packet: u64, outcome: TransmitOutcome) {
+    let (delivered, arrive) = arrival_of(outcome);
+    sent.push(packet);
+    sent.push(if delivered { 1 } else { 0 });
+    sent.push(arrive);
 }
 
 fn is_overflow(outcome: TransmitOutcome) -> bool {
@@ -790,7 +805,7 @@ fn ev_task_chunk(
 // ----------------------------------------------------------------- the links
 
 // Transmit one datagram on `link`: draw duplication, then the fate of the
-// original and of any copy. `sent` gets (packet id, arrival time or NO_VALUE)
+// original and of any copy. `sent` gets (packet id, delivered, arrival time)
 // for each; false when the clock overflows.
 fn send_on_link(
     inout w.{link_names, links, next_packet}: Warp,
@@ -824,12 +839,10 @@ fn send_on_link(
         return false;
     }
     ev_transmitted(inout o, in name.as_slice(), packet, NO_VALUE, first, at_ns);
-    sent.push(packet);
-    sent.push(arrival_of(first));
+    push_sent(inout sent, packet, first);
     if duplicate {
         ev_transmitted(inout o, in name.as_slice(), copy, packet, second, at_ns);
-        sent.push(copy);
-        sent.push(arrival_of(second));
+        push_sent(inout sent, copy, second);
     }
     true
 }
@@ -859,10 +872,11 @@ fn admit(
     in sent: Slice[u64],
     inout o.{code, message, timers}: Out,
 ) -> bool {
-    for k in 0..(sent.len() / 2) {
-        let id = at(in sent, k *% 2);
-        let arrive = at(in sent, (k *% 2) +% 1);
-        if arrive == NO_VALUE {
+    for k in 0..(sent.len() / SENT_WORDS) {
+        let base = k *% SENT_WORDS;
+        let id = at(in sent, base +% SENT_PACKET);
+        let arrive = at(in sent, base +% SENT_ARRIVAL);
+        if at(in sent, base +% SENT_DELIVERED) == 0 {
             continue;
         }
         if !sim_warp_admit_allows(w.in_flight, w.egress_in_flight, w.max_in_flight) {
@@ -1402,10 +1416,10 @@ fn fire_launch(
         return;
     }
     let mut arrivals: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for k in 0..(sent.len() / 2) {
-        let arrive = at(in sent.as_slice(), (k *% 2) +% 1);
-        if arrive != NO_VALUE {
-            arrivals.push(arrive);
+    for k in 0..(sent.len() / SENT_WORDS) {
+        let base = k *% SENT_WORDS;
+        if at(in sent.as_slice(), base +% SENT_DELIVERED) != 0 {
+            arrivals.push(at(in sent.as_slice(), base +% SENT_ARRIVAL));
         }
     }
     let outstanding = w.in_flight +% w.egress_in_flight;

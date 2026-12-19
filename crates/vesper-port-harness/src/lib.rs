@@ -905,8 +905,7 @@ pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
 
 /// The `vesper` executable ports are compiled with: [`COMPILER_ENV`]. CI
 /// builds the shipped compiler once (`bazel build //:vesper_shipped`) and
-/// passes it here. Crates that also run it, such as `vesper-sim-session`,
-/// call this from build.rs.
+/// passes it here. Crates that also run it call this from build.rs.
 pub fn compiler() -> Result<PathBuf, String> {
     let Some(path) = std::env::var_os(COMPILER_ENV) else {
         return Err(format!(

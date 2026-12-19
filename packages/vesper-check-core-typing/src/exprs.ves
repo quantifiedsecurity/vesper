@@ -176,6 +176,8 @@ use self::unhandled::{
     failure_here,
     open_row,
     resolved,
+    sig_has_row_var,
+    sig_is_open_row,
     undeclared,
     unhandled,
     unhandled_at,
@@ -3271,6 +3273,26 @@ pub fn capability_source(in ck: Ck, label: u32) -> u32 {
         }
         return NONE32;
     }
+    if starts_with(in text, LATENT_PREFIX) {
+        let mut part = ChunkSeq::new[u8]();
+        let mut colons: u64 = 0;
+        for i in 0..text.len() {
+            let c = u8_at(in text, i);
+            if c == COLON {
+                colons = inc(colons);
+            } else if colons == LATENT_LABEL_FIELD {
+                part.push(c);
+            }
+        }
+        if part.is_empty() {
+            return 0;
+        }
+        let inner = ck.ctx.names.lookup(in part.as_slice());
+        if inner == NONE32 {
+            return NONE32;
+        }
+        return inner +% 1;
+    }
     if !starts_with(in text, FNCAP_PREFIX) {
         return NONE32;
     }
@@ -3467,6 +3489,10 @@ fn relabel_row(
     for i in 0..w(row.n) {
         let eff = ck.ctx.types.effect_at(add(w(row.a), i));
         let arg_start = n32(args.len());
+        if ck.ctx.types.is_row_var_effect(eff.name) {
+            effs.push(EffNode { label: eff.label, name: eff.name, a: arg_start, n: 0 });
+            continue;
+        }
         for j in 0..w(eff.n) {
             let t = item(in ck.ctx.types, add(w(eff.a), j));
             if mode == RELABEL_RENAME {
@@ -3638,13 +3664,15 @@ fn resolve_label(inout ck: Ck, inst: Inst, in args: ChunkSeq[u32]) -> u32 {
         if ck.skip {
             return 0;
         }
-        for i in 0..total_caps(in ck) {
-            if cap_at(in ck, i).name == inst.name && cap_label(inout ck, i) == target {
-                return target;
+        if target != 0 {
+            for i in 0..total_caps(in ck) {
+                if cap_at(in ck, i).name == inst.name && cap_label(inout ck, i) == target {
+                    return target;
+                }
             }
+            ck.skip = true;
+            return 0;
         }
-        ck.skip = true;
-        return 0;
     }
     let current = ck.fsig(ck.current);
     let total = add(ck.handler_caps.len(), w(current.inst_count));
@@ -3765,6 +3793,9 @@ fn capability_target(inout ck: Ck, sig: FnSig, param_ty: u32, in context: Vars) 
     let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            continue;
+        }
         let start = n32(args.len());
         for j in 0..w(inst.arg_count) {
             let t = u32_at(in ck.inst_args, add(w(inst.arg_start), j));
@@ -3794,6 +3825,9 @@ fn region_target(inout ck: Ck, sig: FnSig, ty: u32) -> u32 {
     let mut to: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            continue;
+        }
         let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         for j in 0..w(inst.arg_count) {
             args.push(u32_at(in ck.inst_args, add(w(inst.arg_start), j)));
@@ -3875,6 +3909,10 @@ fn function_value(inout ck: Ck, sig: FnSig) -> u32 {
     let mut to: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            effs.push(EffNode { label: inst.label, name: inst.name, a: n32(args.len()), n: 0 });
+            continue;
+        }
         let latent = latent_capability(inout ck, sig.name, i, inst);
         from.push(function_capability(inout ck, sig.name, i));
         to.push(latent);
@@ -5972,7 +6010,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let sig = ck.fsig(ex.a);
     let infer_row = ex.y != 0;
-    if sig.row_tail != 0 {
+    if sig_is_open_row(in ck, sig) {
         // A row variable in a closure's row: not handled.
         ck.skip = true;
         return hole;
@@ -6070,6 +6108,9 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     put_u64(inout origin, ex.start);
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            continue;
+        }
         let found = active_cap(inout ck, inst);
         if ck.skip {
             return hole;
@@ -6256,8 +6297,11 @@ fn require_named(inout ck: Ck, in name: Str, in args: ChunkSeq[u32]) {
 // The row a call binds the callee's row variable to, when it has no tail:
 // `Checker::apply` requires its instances of the caller after the callee's
 // own. NONE32 when the call binds none (the handler's effects stay unknown).
-fn plain_bound_row(in ck: Ck, sig: FnSig, in vars: Vars) -> u32 {
-    let bound = vars.get(sig.row_tail -% 1);
+fn plain_bound_named_row(in ck: Ck, row_var_1based: u32, in vars: Vars) -> u32 {
+    if row_var_1based == 0 {
+        return NONE32;
+    }
+    let bound = vars.get(row_var_1based -% 1);
     if bound == NONE32 || ck.ctx.types.node(bound).kind != TyKind::Row {
         return NONE32;
     }
@@ -6265,28 +6309,164 @@ fn plain_bound_row(in ck: Ck, sig: FnSig, in vars: Vars) -> u32 {
     if row.tail != 0 {
         return NONE32;
     }
+    for i in 0..w(row.n) {
+        if ck.ctx.types.is_row_var_effect(ck.ctx.types.effect_at(add(w(row.a), i)).name) {
+            return NONE32;
+        }
+    }
     bound
+}
+
+fn require_bound_row_effects(inout ck: Ck, bound: u32) {
+    let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+    for i in 0..w(row.n) {
+        let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        let start = n32(ck.inst_args.len());
+        for j in 0..w(eff.n) {
+            ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
+        }
+        let mut label = 0;
+        if eff.label != 0 {
+            label = request_label(inout ck, eff.label);
+            if ck.skip {
+                return;
+            }
+        }
+        let request = Inst { name: eff.name, label, arg_start: start, arg_count: eff.n };
+        require_effect(inout ck, request);
+    }
+}
+
+pub const ROW_BOUND_BY_TRAIT: u8 = 3;
+const BOUND_STUB_PREFIX: Str = "bound$";
+const BOUND_STUB_TAG_INFIX: Str = "$$";
+
+pub fn is_trait_bound_row_generic(in ck: Ck, sig: FnSig, row_var_1based: u32) -> bool {
+    if row_var_1based == 0 {
+        return false;
+    }
+    let target = row_var_1based -% 1;
+    for i in 0..w(sig.generic_count) {
+        let g = ck.gen(add(w(sig.generic_start), i));
+        if g.row && g.name == target && g.bound == ROW_BOUND_BY_TRAIT {
+            return true;
+        }
+    }
+    false
+}
+
+fn row_covered_by_enclosing(in ck: Ck, row_var_1based: u32, in vars: Vars) -> bool {
+    if row_var_1based == 0 {
+        return true;
+    }
+    let bound = vars.get(row_var_1based -% 1);
+    if bound == NONE32 {
+        return is_trait_bound_row_generic(in ck, ck.fsig(ck.current), row_var_1based)
+            || sig_has_row_var(in ck, ck.fsig(ck.current), row_var_1based);
+    }
+    if ck.ctx.types.node(bound).kind != TyKind::Row {
+        return false;
+    }
+    let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+    if row.tail != 0 && !sig_has_row_var(in ck, ck.fsig(ck.current), row.tail) {
+        return false;
+    }
+    for i in 0..w(row.n) {
+        let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        if ck.ctx.types.is_row_var_effect(eff.name)
+            && !sig_has_row_var(in ck, ck.fsig(ck.current), eff.label)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn require_non_var_row_effects(inout ck: Ck, row_var_1based: u32, in vars: Vars) {
+    if row_var_1based == 0 {
+        return;
+    }
+    let bound = vars.get(row_var_1based -% 1);
+    if bound == NONE32 || ck.ctx.types.node(bound).kind != TyKind::Row {
+        return;
+    }
+    let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+    for i in 0..w(row.n) {
+        let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        if ck.ctx.types.is_row_var_effect(eff.name) {
+            continue;
+        }
+        let start = n32(ck.inst_args.len());
+        for j in 0..w(eff.n) {
+            ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
+        }
+        let mut label = 0;
+        if eff.label != 0 {
+            label = request_label(inout ck, eff.label);
+            if ck.skip {
+                return;
+            }
+        }
+        let request = Inst { name: eff.name, label, arg_start: start, arg_count: eff.n };
+        require_effect(inout ck, request);
+    }
 }
 
 // `apply`'s requirement of the callee's row, its arguments substituted.
 fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
     let mut bound = NONE32;
     if sig.row_tail != 0 {
-        // A row variable's instances (`vars[row]`): followed only for a
-        // plain bound row; otherwise outside a closure they only leave the
-        // handler's effects unknown.
         if !ck.frames.is_empty() {
             ck.skip = true;
             return;
         }
-        bound = plain_bound_row(in ck, sig, in vars);
+        bound = plain_bound_named_row(in ck, sig.row_tail, in vars);
         if bound == NONE32 {
-            mark_unknown(inout ck);
-            open_row(inout ck, sig);
+            if vars.get(sig.row_tail -% 1) == NONE32
+                && is_trait_bound_row_generic(in ck, sig, sig.row_tail)
+            {
+                // Deferred to Pass 2 monomorphization.
+            } else if row_covered_by_enclosing(in ck, sig.row_tail, in vars) {
+                require_non_var_row_effects(inout ck, sig.row_tail, in vars);
+                if ck.skip {
+                    return;
+                }
+            } else {
+                mark_unknown(inout ck);
+                open_row(inout ck, sig);
+            }
         }
     }
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            if !ck.frames.is_empty() {
+                ck.skip = true;
+                return;
+            }
+            let extra = plain_bound_named_row(in ck, inst.label, in vars);
+            if extra == NONE32 {
+                if vars.get(inst.label -% 1) == NONE32
+                    && is_trait_bound_row_generic(in ck, sig, inst.label)
+                {
+                    // Deferred to Pass 2 monomorphization.
+                } else if row_covered_by_enclosing(in ck, inst.label, in vars) {
+                    require_non_var_row_effects(inout ck, inst.label, in vars);
+                    if ck.skip {
+                        return;
+                    }
+                } else {
+                    mark_unknown(inout ck);
+                    open_row(inout ck, sig);
+                }
+            } else {
+                require_bound_row_effects(inout ck, extra);
+                if ck.skip {
+                    return;
+                }
+            }
+            continue;
+        }
         let start = n32(ck.inst_args.len());
         for j in 0..w(inst.arg_count) {
             let t = u32_at(in ck.inst_args, add(w(inst.arg_start), j));
@@ -6302,23 +6482,7 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
         require_effect(inout ck, request);
     }
     if bound != NONE32 {
-        let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
-        for i in 0..w(row.n) {
-            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
-            let start = n32(ck.inst_args.len());
-            for j in 0..w(eff.n) {
-                ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
-            }
-            let mut label = 0;
-            if eff.label != 0 {
-                label = request_label(inout ck, eff.label);
-                if ck.skip {
-                    return;
-                }
-            }
-            let request = Inst { name: eff.name, label, arg_start: start, arg_count: eff.n };
-            require_effect(inout ck, request);
-        }
+        require_bound_row_effects(inout ck, bound);
     }
 }
 
@@ -8350,7 +8514,16 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     let target_ex = ck.ex(ex.x);
-    if ex.b != OUT_INITIALIZE && mode(in ck, expected) == TyMode::Linear {
+    let target_bind = binding(in ck, bind_index);
+    let reinitializes_consumed = path.is_empty()
+        && ex.y == 0
+        && target_bind.mutable
+        && target_bind.pass == P_SINK
+        && expr_consumes_name(in ck, ex.z, root);
+    if ex.b != OUT_INITIALIZE
+        && mode(in ck, expected) == TyMode::Linear
+        && !reinitializes_consumed
+    {
         error(
             inout ck,
             "E0302 assignment cannot discard an existing linear value",
@@ -8362,6 +8535,52 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let checked_result = ck.ctx.types.unit;
     return_vector[u32](inout ck.work.ids, sink path);
     checked_result
+}
+
+// Whether `expr_id` unconditionally consumes local binding `name` via an
+// explicit `sink` argument or owned value expression before returning.
+fn expr_consumes_name(in ck: Ck, expr_id: u32, name: u32) -> bool {
+    if expr_id == NONE32 {
+        return false;
+    }
+    let e = ck.ex(expr_id);
+    if e.kind == E_NAME && e.y == 0 && e.x == name {
+        return true;
+    }
+    if e.kind == E_CALL {
+        for i in 0..w(e.n) {
+            let arg = ck.arg(add(w(e.a), i));
+            let arg_ex = ck.ex(arg.expr);
+            if arg.explicit
+                && arg.pass == P_SINK
+                && arg_ex.kind == E_NAME
+                && arg_ex.y == 0
+                && arg_ex.x == name
+            {
+                return true;
+            }
+            if (!arg.explicit || arg.pass == P_SINK)
+                && arg_ex.kind != E_NAME
+                && expr_consumes_name(in ck, arg.expr, name)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == E_BLOCK {
+        for i in 0..w(e.n) {
+            let s = ck.stmt(add(w(e.a), i));
+            if s.value != NONE32 && expr_consumes_name(in ck, s.value, name) {
+                return true;
+            }
+        }
+        return e.x != NONE32 && expr_consumes_name(in ck, e.x, name);
+    }
+    if e.kind == E_IF && e.z != NONE32 {
+        return expr_consumes_name(in ck, e.y, name) && expr_consumes_name(in ck, e.z, name);
+    }
+    false
 }
 
 // `Checker::array_assign` and `array_method_call`'s `set`, as
@@ -8583,29 +8802,41 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 ck.skip = true;
                 return hole;
             }
-            // The checked function's own row variable stays open in the
-            // handler's effects (`Checker::apply` observes the tail); any
-            // other row variable's instances leave them unknown.
-            if row.tail == ck.fsig(ck.current).row_tail {
+            if sig_has_row_var(in ck, ck.fsig(ck.current), row.tail) {
                 observe_tail(inout ck, row.tail);
             } else {
                 mark_unknown(inout ck);
             }
         }
-        // Outside a closure and a handler the result's latent labels are
-        // renamed to the capabilities the effects resolve to
-        // (`rename_capabilities`), which the result's later uses compare.
         if !followed && has_effectful_fn(in ck, node.r) {
             unported_argument(inout ck);
         }
         // The row variable of a function value outside a closure and a
-        // handler: the reference checker accepts it where it is the checked function's own
-        // row's tail (`allowed.tail`), and reports E0406 elsewhere.
-        if !followed && row.tail != 0 && row.tail != ck.fsig(ck.current).row_tail {
+        // handler: the reference checker accepts it where it is one of the checked
+        // function's own row variables, and reports E0406 elsewhere.
+        if !followed && row.tail != 0 && !sig_has_row_var(in ck, ck.fsig(ck.current), row.tail) {
             cannot_infer_row(inout ck, row.tail, ex.start, ex.end);
         }
         for i in 0..w(row.n) {
             let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+            if ck.ctx.types.is_row_var_effect(eff.name) {
+                if followed {
+                    if !ck.frames.is_empty() {
+                        ck.skip = true;
+                        return hole;
+                    }
+                    if sig_has_row_var(in ck, ck.fsig(ck.current), eff.label) {
+                        observe_tail(inout ck, eff.label);
+                    } else {
+                        mark_unknown(inout ck);
+                    }
+                } else if eff.label != 0
+                    && !sig_has_row_var(in ck, ck.fsig(ck.current), eff.label)
+                {
+                    cannot_infer_row(inout ck, eff.label, ex.start, ex.end);
+                }
+                continue;
+            }
             let start = n32(ck.inst_args.len());
             for j in 0..w(eff.n) {
                 ck.inst_args.push(item(in ck.ctx.types, add(w(eff.a), j)));
@@ -8756,6 +8987,9 @@ fn erased_capability(inout ck: Ck, sig: FnSig, param_ty: u32, actual: u32) -> bo
     }
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            continue;
+        }
         let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         for j in 0..w(inst.arg_count) {
             args.push(u32_at(in ck.inst_args, add(w(inst.arg_start), j)));
@@ -9856,6 +10090,26 @@ pub fn fn_generics(in ck: Ck, sig: FnSig) -> ChunkSeq[u32] {
     generics
 }
 
+fn is_bound_specialized_stub(in names: Names, sym: u32) -> bool {
+    if !names.has_prefix(sym, in BOUND_STUB_PREFIX.as_bytes()) {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    names.write(sym, inout text);
+    let infix = BOUND_STUB_TAG_INFIX.as_bytes();
+    if text.len() < (BOUND_STUB_PREFIX.len() +% infix.len()) {
+        return false;
+    }
+    for i in BOUND_STUB_PREFIX.len()..(text.len() -% infix.len() +% 1) {
+        if u8_at(in text, i) == infix.try_get(0).unwrap_or(0)
+            && u8_at(in text, add(i, 1)) == infix.try_get(1).unwrap_or(0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // `Checker::apply` for an effect-free function; `receiver` is the method
 // receiver's expression, or NONE32.
 fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 {
@@ -9874,7 +10128,21 @@ fn apply_specialized(
     let known = ck.ctx.world.k;
     let generics = fn_generics(in ck, sig);
     let mut vars = vars_new();
-    if expected != hole {
+    let bound_specialized = is_bound_specialized_stub(in ck.ctx.names, sig.name);
+    if bound_specialized {
+        let no_effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
+        let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for i in 0..w(sig.generic_count) {
+            let g = ck.gen(add(w(sig.generic_start), i));
+            if g.row {
+                let open_row = ck.ctx.types.mk_row(in no_effs, in no_args, inc32w(g.name));
+                vars.set(g.name, ck.ctx.types.row_type(open_row));
+            } else {
+                vars.set(g.name, ck.ctx.types.named0(g.name));
+            }
+        }
+    }
+    if expected != hole && !bound_specialized {
         infer(inout ck.ctx.types, known, sig.result, expected, in generics, inout vars);
     }
     if trait_ty != NONE32 {
@@ -9940,6 +10208,9 @@ fn apply_specialized(
     let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            continue;
+        }
         let start = n32(args.len());
         for j in 0..w(inst.arg_count) {
             let t = u32_at(in ck.inst_args, add(w(inst.arg_start), j));
@@ -10348,6 +10619,10 @@ fn bound_written_row(inout ck: Ck, ty: u32) -> u32 {
     let mut changed = false;
     for i in 0..w(row.n) {
         let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        if ck.ctx.types.is_row_var_effect(eff.name) {
+            effs.push(EffNode { label: eff.label, name: eff.name, a: n32(args.len()), n: 0 });
+            continue;
+        }
         let request_start = n32(ck.inst_args.len());
         for j in 0..w(eff.n) {
             ck.inst_args.push(item(in ck.ctx.types, add(w(eff.a), j)));
@@ -10417,6 +10692,18 @@ fn apply_args_loaned(
     // rows whatever the arguments infer (the arguments only have to fit).
     let mut fixed_names: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut fixed_rows: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    if is_bound_specialized_stub(in ck.ctx.names, sig.name) {
+        for i in 0..w(sig.generic_count) {
+            let g = ck.gen(add(w(sig.generic_start), i));
+            if g.row {
+                let preset = vars.get(g.name);
+                if preset != NONE32 {
+                    fixed_names.push(g.name);
+                    fixed_rows.push(preset);
+                }
+            }
+        }
+    }
     for i in 0..w(sig.generic_count) {
         if explicit >= types.len() {
             break;
@@ -11008,6 +11295,9 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     leave_regions(inout ck);
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
+        if ck.ctx.types.is_row_var_effect(inst.name) {
+            continue;
+        }
         if inst.label != 0 {
             let cap = function_capability(inout ck, sig.name, i);
             ck.alias_from.push(inst.label);
@@ -11019,7 +11309,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     // label names, unless another own capability spells it too.
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
-        if inst.label == 0 {
+        if inst.label == 0 || ck.ctx.types.is_row_var_effect(inst.name) {
             continue;
         }
         let source = capability_source(in ck, inst.label);
@@ -11030,6 +11320,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         for k in 0..w(sig.inst_count) {
             let other = ck.inst(add(w(sig.inst_start), k));
             if k != i
+                && !ck.ctx.types.is_row_var_effect(other.name)
                 && (other.label == source || capability_source(in ck, other.label) == source)
             {
                 unique = false;

@@ -9,11 +9,13 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
+    ASSOC_EQ_TYPE_NAME,
     AdtNode,
     ArgNode,
     AssocBindNode,
     AssocDeclNode,
     Ast,
+    CANONICAL_TYPE_NAME,
     ClauseNode,
     ConfNode,
     DYN_TYPE_NAME,
@@ -53,6 +55,8 @@ use @vesper/ast::{
     VariantNode,
     WhereNode,
     expr_at,
+    generic_default_effects,
+    generic_default_type,
     list_at,
     list_len,
     lit_at,
@@ -667,6 +671,24 @@ fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
             trait_type(inout loader, inout ast, list_at(in ast, node.b, 0), start, end);
             return;
         }
+        if list_len(in ast, node.b) == 2
+            && sym_starts(in loader, name, in ASSOC_EQ_TYPE_NAME)
+            && sym_len(in loader, name) == ASSOC_EQ_TYPE_NAME.len()
+        {
+            let rhs_ty = list_at(in ast, node.b, 1);
+            ty(inout loader, inout ast, rhs_ty, start, end);
+            return;
+        }
+        if list_len(in ast, node.b) == 2
+            && sym_starts(in loader, name, in CANONICAL_TYPE_NAME)
+            && sym_len(in loader, name) == CANONICAL_TYPE_NAME.len()
+        {
+            let tr_arg = list_at(in ast, node.b, 0);
+            let self_arg = list_at(in ast, node.b, 1);
+            trait_type(inout loader, inout ast, tr_arg, start, end);
+            ty(inout loader, inout ast, self_arg, start, end);
+            return;
+        }
         if list_len(in ast, node.b) == 0
             && has(in loader.types, name)
             && definition(in loader, start, end) == none()
@@ -771,6 +793,23 @@ fn generics(inout loader.{ast_to_global, interner, types}: St, in ast: Ast, list
     for i in 0..list_len(in ast, list) {
         let name = tr(inout loader, in ast, generic_name(in ast, list_at(in ast, list, i)));
         loader.types.push(name);
+    }
+}
+
+fn rename_generic_defaults(inout loader: St, inout ast: Ast, list: u32, start: u32, end: u32) {
+    if ast.generic_defaults.is_empty() && ast.generic_type_defaults.is_empty() {
+        return;
+    }
+    for i in 0..list_len(in ast, list) {
+        let gid = list_at(in ast, list, i);
+        let def_eff = generic_default_effects(in ast, gid);
+        if def_eff != ast_none() {
+            effects(inout loader, inout ast, def_eff, start, end);
+        }
+        let def_ty = generic_default_type(in ast, gid);
+        if def_ty != ast_none() {
+            ty(inout loader, inout ast, def_ty, start, end);
+        }
     }
 }
 
@@ -1130,6 +1169,7 @@ fn function(inout loader: St, inout ast: Ast, fn_id: u32, outer: u32, name: u32)
     let value_mark = loader.values.len();
     generics(inout loader, in ast, outer);
     generics(inout loader, in ast, node.generics);
+    rename_generic_defaults(inout loader, inout ast, node.generics, node.start, node.end);
     for i in 0..list_len(in ast, node.params) {
         let param_id = list_at(in ast, node.params, i);
         param(inout loader, inout ast, param_id);
@@ -1246,6 +1286,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         adt.name = own_name(inout loader, inout ast, old);
         let mark = loader.types.len();
         generics(inout loader, in ast, adt.generics);
+        rename_generic_defaults(inout loader, inout ast, adt.generics, adt.start, adt.end);
         for i in 0..list_len(in ast, adt.variants) {
             let variant_id = list_at(in ast, adt.variants, i);
             let mut variant = ast.variants.get_or(
@@ -1301,6 +1342,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         decl.name = own_name(inout loader, inout ast, decl.name);
         let mark = loader.types.len();
         generics(inout loader, in ast, decl.generics);
+        rename_generic_defaults(inout loader, inout ast, decl.generics, decl.start, decl.end);
         fns(inout loader, inout ast, decl.ops, 0);
         loader.types.truncate(mark);
         decl.start = sh(in loader, decl.start);
@@ -1320,6 +1362,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
             start = method.start;
             end = method.end;
         }
+        rename_generic_defaults(inout loader, inout ast, impl_node.generics, start, end);
         ty(inout loader, inout ast, impl_node.ty, start, end);
         fns(inout loader, inout ast, impl_node.methods, impl_node.generics);
         loader.types.truncate(mark);
@@ -1346,6 +1389,13 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         let mark = loader.types.len();
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, trait_node.generics);
+        rename_generic_defaults(
+            inout loader,
+            inout ast,
+            trait_node.generics,
+            trait_node.start,
+            trait_node.end,
+        );
         for i in 0..list_len(in ast, trait_node.assoc) {
             let assoc = assoc_decl_at(in ast, list_at(in ast, trait_node.assoc, i));
             let assoc_name = tr(inout loader, in ast, assoc.name);
@@ -1371,6 +1421,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         let mark = loader.types.len();
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, conf.generics);
+        rename_generic_defaults(inout loader, inout ast, conf.generics, conf.start, conf.end);
         trait_ref(inout loader, inout ast, conf.trait_ref);
         ty(inout loader, inout ast, conf.self_ty, conf.start, conf.end);
         for i in 0..list_len(in ast, conf.wheres) {
