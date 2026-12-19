@@ -1,12 +1,7 @@
-//! The vendor RP2040 SVD: parse, access classes, hazards (trace and
-//! Cranelift IR) and the generated typestate accessors.
+//! The vendor RP2040 SVD: parse, access classes, hazards (trace) and the
+//! generated typestate accessors.
 
-mod common;
-
-use common::{Mmio, mmio_fn};
-use vesper_silicon::hazard::{
-    MmioOp, MmioPolicy, RULE_RC_READ, RULE_RMW_W1C, check_function, check_ops,
-};
+use vesper_silicon::hazard::{MmioOp, RULE_RC_READ, RULE_RMW_W1C, check_ops};
 use vesper_silicon::mmio::{BusError, ConsumeWrite, Reg, SimBus};
 use vesper_silicon::pac::{PacOptions, generate_rust};
 use vesper_silicon::svd::{DeviceModel, FieldAccess, RegisterClass};
@@ -143,31 +138,6 @@ fn hazards_on_real_registers_in_traces() {
         "{f:?}"
     );
     assert!(f[0].message.contains("OVER") && f[0].message.contains("UNDER"));
-}
-
-#[test]
-fn hazards_on_real_registers_in_cranelift_ir() {
-    let m = model();
-    let fcs = m.register("ADC.FCS").unwrap().address;
-    let fifo = m.register("ADC.FIFO").unwrap().address;
-    let f = mmio_fn(
-        "adc_irq",
-        &[
-            Mmio::Rmw(fcs, 1),
-            Mmio::Load(fifo),
-            Mmio::StoreConst(fcs, 1 << 10),
-        ],
-    );
-    let r = check_function(&f, &m, &MmioPolicy::default());
-    let rules: Vec<_> = r.findings.iter().map(|x| x.rule).collect();
-    assert_eq!(rules, [RULE_RMW_W1C, RULE_RC_READ], "{:?}", r.findings);
-    // Declaring the function a consumer of ADC.FIFO accepts the pop.
-    let mut pol = MmioPolicy::default();
-    pol.consumers
-        .insert("ADC.FIFO".into(), vec!["adc_irq".into()]);
-    let r = check_function(&f, &m, &pol);
-    assert_eq!(r.findings.len(), 1, "{:?}", r.findings);
-    assert_eq!(r.mmio_accesses, 4);
 }
 
 #[test]

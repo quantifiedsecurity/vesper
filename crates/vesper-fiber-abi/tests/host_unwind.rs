@@ -1,7 +1,7 @@
 //! Walk across both stacks without ever dereferencing the stale scheduler SP.
 #![cfg(vesper_direct_fibers)]
 use vesper_fiber_abi::{Fiber, Parked, Resumption, evidence::EvidenceRegistry, unwind::Stop};
-use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
+use vesper_native_encoder_tests::{fiber::Prototype, prototype};
 
 const FRAME_LIMIT: usize = 32;
 
@@ -40,12 +40,12 @@ fn start_from_host(fiber: Fiber) -> (Parked, Vec<u64>) {
 
 #[test]
 fn parked_backtrace_crosses_the_real_switch_once() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
-    let table = jit.cfi().clone().with_host().unwrap();
+    let proto = Prototype::load();
+    let table = proto.cfi().clone().with_host().unwrap();
     let evidence = prototype::pulse_read_evidence(&mut EvidenceRegistry::new())
         .unwrap()
         .0;
-    let mut fiber = jit.spawn_deep(7, evidence).unwrap();
+    let mut fiber = proto.spawn_deep(7, evidence).unwrap();
     fiber.capture_scheduler(true);
     let (parked, reference) = start_from_host(fiber);
     let trace = parked.backtrace(&table, FRAME_LIMIT).unwrap();

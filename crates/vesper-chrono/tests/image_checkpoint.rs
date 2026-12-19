@@ -70,7 +70,7 @@ mod native {
     };
     use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
     use vesper_fiber_abi::{FiberConfig, ImageError, Resumption};
-    use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
+    use vesper_native_encoder_tests::{fiber::Prototype, prototype};
 
     /// Fixed-address tests free a reservation and then map the same range
     /// again; serialize them so another test's mapping cannot take it in
@@ -120,75 +120,81 @@ mod native {
     #[test]
     fn byte_image_restore_needs_no_re_execution() {
         let _serial = serial();
-        for opt in [OptLevel::None, OptLevel::Speed] {
-            let jit = JitPrototype::new(opt).unwrap();
-            let (ev, clock) = evidence();
-            let config = fixed();
-            let spawn = |arg| jit.spawn_pulse_read_with(arg, ev.clone(), config).unwrap();
-            let expected = prototype::expected_pulse_read(ARG, 1001, &INBOX);
+        let proto = Prototype::load();
+        let (ev, clock) = evidence();
+        let config = fixed();
+        let spawn = |arg| {
+            proto
+                .spawn_pulse_read_with(arg, ev.clone(), config)
+                .unwrap()
+        };
+        let expected = prototype::expected_pulse_read(ARG, 1001, &INBOX);
 
-            let mut a = parked(RecordedActivation::start(spawn(ARG)).unwrap());
-            let tracking = a.take_dirty_stack_pages().is_ok();
-            let c1 = checkpoint_support::round_trip(a.checkpoint().unwrap());
-            assert!(c1.image.is_some());
-            let a = parked(resume_value(a, 0));
-            let c2 = checkpoint_support::round_trip(a.checkpoint().unwrap());
-            assert!(c2.image.is_some());
-            assert_eq!(finish_read(a), expected, "{opt:?} live");
-            assert_eq!(unsafe { *clock }, 1);
+        let mut a = parked(RecordedActivation::start(spawn(ARG)).unwrap());
+        let tracking = a.take_dirty_stack_pages().is_ok();
+        let c1 = checkpoint_support::round_trip(a.checkpoint().unwrap());
+        assert!(c1.image.is_some());
+        let a = parked(resume_value(a, 0));
+        let c2 = checkpoint_support::round_trip(a.checkpoint().unwrap());
+        assert!(c2.image.is_some());
+        assert_eq!(finish_read(a), expected, "live");
+        assert_eq!(unsafe { *clock }, 1);
 
-            // From park 2 and from park 1: same result, and the
-            // tail-resumptive Clock handler never runs again.
-            let r = c2.restore_image(spawn(ARG)).unwrap();
-            assert_eq!(r.stack_displacement, 0);
-            assert_eq!(r.activation.journal(), c2.journal.as_slice());
-            assert_eq!(r.activation.checkpoint().unwrap().data, c2.data);
-            assert_eq!(finish_read(r.activation), expected, "{opt:?} image park 2");
-            let mut r = c1.restore_image(spawn(ARG)).unwrap();
+        // From park 2 and from park 1: same result, and the
+        // tail-resumptive Clock handler never runs again.
+        let r = c2.restore_image(spawn(ARG)).unwrap();
+        assert_eq!(r.stack_displacement, 0);
+        assert_eq!(r.activation.journal(), c2.journal.as_slice());
+        assert_eq!(r.activation.checkpoint().unwrap().data, c2.data);
+        assert_eq!(finish_read(r.activation), expected, "image park 2");
+        let mut r = c1.restore_image(spawn(ARG)).unwrap();
+        if tracking {
+            assert!(r.activation.take_dirty_stack_pages().unwrap().is_empty());
+        }
+        let mut resumed = parked(resume_value(r.activation, 0));
+        if tracking {
+            assert!(!resumed.take_dirty_stack_pages().unwrap().is_empty());
+        }
+        assert_eq!(finish_read(resumed), expected);
+        #[cfg(vesper_watch)]
+        {
+            let mut restored = c1.restore_image_vesper(spawn(ARG)).unwrap().activation;
             if tracking {
-                assert!(r.activation.take_dirty_stack_pages().unwrap().is_empty());
+                assert!(restored.take_dirty_stack_pages().unwrap().is_empty());
+            } else {
+                assert!(restored.take_dirty_stack_pages().is_err());
             }
-            let mut resumed = parked(resume_value(r.activation, 0));
+            let mut resumed = parked(resume_value(restored, 0));
             if tracking {
                 assert!(!resumed.take_dirty_stack_pages().unwrap().is_empty());
             }
             assert_eq!(finish_read(resumed), expected);
-            #[cfg(vesper_watch)]
-            {
-                let mut restored = c1.restore_image_vesper(spawn(ARG)).unwrap().activation;
-                if tracking {
-                    assert!(restored.take_dirty_stack_pages().unwrap().is_empty());
-                } else {
-                    assert!(restored.take_dirty_stack_pages().is_err());
-                }
-                let mut resumed = parked(resume_value(restored, 0));
-                if tracking {
-                    assert!(!resumed.take_dirty_stack_pages().unwrap().is_empty());
-                }
-                assert_eq!(finish_read(resumed), expected);
-            }
-            assert_eq!(unsafe { *clock }, 1, "{opt:?}: a direct handler re-ran");
-
-            // Re-execution of the same checkpoint does run it again, which
-            // is the difference byte images remove.
-            let r = c2.restore(spawn(ARG), AddressPolicy::Reexecuted).unwrap();
-            assert_eq!(unsafe { *clock }, 2);
-            assert_ne!(finish_read(r.activation), expected);
         }
+        assert_eq!(unsafe { *clock }, 1, "a direct handler re-ran");
+
+        // Re-execution of the same checkpoint does run it again, which
+        // is the difference byte images remove.
+        let r = c2.restore(spawn(ARG), AddressPolicy::Reexecuted).unwrap();
+        assert_eq!(unsafe { *clock }, 2);
+        assert_ne!(finish_read(r.activation), expected);
     }
 
     #[test]
     fn a_different_argument_or_code_is_detected() {
         let _serial = serial();
-        let jit = JitPrototype::new(OptLevel::Speed).unwrap();
-        // Map everything else first: a JIT module created after the live
+        let proto = Prototype::load();
+        // Map everything else first: a linked prototype created after the live
         // fiber exits could land in its released range.
-        let other = JitPrototype::new(OptLevel::None).unwrap();
+        let other = Prototype::load();
         let (ev, _) = evidence();
         let config = fixed();
         let a = parked(
-            RecordedActivation::start(jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap())
-                .unwrap(),
+            RecordedActivation::start(
+                proto
+                    .spawn_pulse_read_with(ARG, ev.clone(), config)
+                    .unwrap(),
+            )
+            .unwrap(),
         );
         let a = parked(resume_value(a, 0));
         let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
@@ -196,7 +202,8 @@ mod native {
 
         let err = c
             .restore_image(
-                jit.spawn_pulse_read_with(ARG + 1, ev.clone(), config)
+                proto
+                    .spawn_pulse_read_with(ARG + 1, ev.clone(), config)
                     .unwrap(),
             )
             .unwrap_err();
@@ -224,7 +231,7 @@ mod native {
         let mut registry = EvidenceRegistry::new();
         let nested = prototype::nested_evidence(&mut registry).unwrap();
         let err = c
-            .restore_image(jit.spawn_nested_with(ARG, nested, config).unwrap())
+            .restore_image(proto.spawn_nested_with(ARG, nested, config).unwrap())
             .unwrap_err();
         assert!(
             matches!(
@@ -235,16 +242,19 @@ mod native {
         );
         let (other_ev, _) = evidence();
         let err = c
-            .restore_image(jit.spawn_pulse_read_with(ARG, other_ev, config).unwrap())
+            .restore_image(proto.spawn_pulse_read_with(ARG, other_ev, config).unwrap())
             .unwrap_err();
         assert_eq!(err, CheckpointError::Image(ImageError::EvidenceMismatch));
         // Hold the captured range so that the other base is elsewhere.
-        let holder = jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap();
+        let holder = proto
+            .spawn_pulse_read_with(ARG, ev.clone(), config)
+            .unwrap();
         let elsewhere = fixed();
         drop(holder);
         let err = c
             .restore_image(
-                jit.spawn_pulse_read_with(ARG, ev.clone(), elsewhere)
+                proto
+                    .spawn_pulse_read_with(ARG, ev.clone(), elsewhere)
                     .unwrap(),
             )
             .unwrap_err();
@@ -262,20 +272,32 @@ mod native {
         let mid = image.len() / 2;
         image[mid] ^= 1;
         let err = bad
-            .restore_image(jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap())
+            .restore_image(
+                proto
+                    .spawn_pulse_read_with(ARG, ev.clone(), config)
+                    .unwrap(),
+            )
             .unwrap_err();
         assert_eq!(err, CheckpointError::Image(ImageError::BadSeal));
         // An image of another park.
         let mut swapped = c.clone();
         swapped.generation += 2;
         let err = swapped
-            .restore_image(jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap())
+            .restore_image(
+                proto
+                    .spawn_pulse_read_with(ARG, ev.clone(), config)
+                    .unwrap(),
+            )
             .unwrap_err();
         assert_eq!(err, CheckpointError::ImageMismatch("generation"));
 
         // The matching template still restores.
         let r = c
-            .restore_image(jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap())
+            .restore_image(
+                proto
+                    .spawn_pulse_read_with(ARG, ev.clone(), config)
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(finish_read(r.activation), expected);
 
@@ -286,10 +308,13 @@ mod native {
         };
         // (The template is mapped first: the floating stack could otherwise
         // take the released fixed range.)
-        let template = jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap();
+        let template = proto
+            .spawn_pulse_read_with(ARG, ev.clone(), config)
+            .unwrap();
         let a = parked(
             RecordedActivation::start(
-                jit.spawn_pulse_read_with(ARG, ev.clone(), floating)
+                proto
+                    .spawn_pulse_read_with(ARG, ev.clone(), floating)
                     .unwrap(),
             )
             .unwrap(),
@@ -304,7 +329,7 @@ mod native {
     #[test]
     fn image_checkpoints_survive_a_snapshot_epoch_round_trip() {
         let _serial = serial();
-        let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+        let proto = Prototype::load();
         // Large allocations first: a malloc'd mapping made after the live
         // fiber exits could land in its released range.
         let mut recorder = FlightRecorder::new(RecorderConfig {
@@ -315,8 +340,12 @@ mod native {
         let (ev, clock) = evidence();
         let config = fixed();
         let a = parked(
-            RecordedActivation::start(jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap())
-                .unwrap(),
+            RecordedActivation::start(
+                proto
+                    .spawn_pulse_read_with(ARG, ev.clone(), config)
+                    .unwrap(),
+            )
+            .unwrap(),
         );
         let a = parked(resume_value(a, 0));
         let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
@@ -330,7 +359,11 @@ mod native {
             checkpoint_from_bundle(&bundle, epoch, &CheckpointLimits::default()).unwrap();
         assert_eq!(back, c);
         let r = back
-            .restore_image(jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap())
+            .restore_image(
+                proto
+                    .spawn_pulse_read_with(ARG, ev.clone(), config)
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(finish_read(r.activation), expected);
         assert_eq!(unsafe { *clock }, 1);

@@ -3,9 +3,9 @@
 mod common;
 
 use common::{branchy, func};
+use oracle_silicon_clif::atomic::*;
+use oracle_silicon_clif::stack::Program;
 use vesper_silicon::Arch;
-use vesper_silicon::atomic::*;
-use vesper_silicon::stack::Program;
 
 fn policy() -> AtomicPolicy {
     AtomicPolicy {

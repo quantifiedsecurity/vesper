@@ -1,17 +1,13 @@
 //! Vesper Silicon (§26): host-side verifiers and protocol models for
 //! bare-metal code.
 //!
-//! * [`stack`]: worst-case stack depth over real Cranelift 0.125 functions
-//!   compiled for x86_64, AArch64 and riscv64, with frames read from the emitted
-//!   machine code, recursion and unresolved-call rejection, and
-//!   `@stack_limit` budgets per root.
-//! * [`atomic`]: IrqGuard / sleep-in-atomic / ISR-suspension / lock-order
-//!   checks over the same functions and call graph.
+//! * [`prologue`]: the stack bytes of an activation, read from the prologue
+//!   of emitted x86_64, AArch64 or riscv64 machine code.
 //! * [`svd`] and [`hazard`]: a CMSIS-SVD register model (parsed by
 //!   `svd-parser`; exercised on the vendor RP2040 SVD) and MMIO hazard
 //!   checks (W1C read-modify-write, plain reads of read-to-clear or
 //!   read-side-effect registers, writes to read-only fields) over operation
-//!   traces and over Cranelift loads/stores.
+//!   traces.
 //! * [`pac`]: generation of host-side typestate accessor modules (Rust text)
 //!   from the register model.
 //! * [`dtb`]: flattened-devicetree input (versions 16 and 17) for memory
@@ -57,7 +53,6 @@
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 
 pub mod aia;
-pub mod atomic;
 pub mod ccache;
 pub mod dma;
 pub mod dtb;
@@ -69,7 +64,6 @@ pub mod ledger;
 pub mod mmio;
 pub mod pac;
 pub mod prologue;
-pub mod stack;
 pub mod svd;
 
 // The build script links the Vesper port in vesper/ and sets
@@ -95,8 +89,8 @@ pub fn port_live_allocations() -> i64 {
 pub enum Arch {
     X86_64,
     Aarch64,
-    /// riscv64 (RV64GC as Cranelift 0.125 targets it; the compressed
-    /// encodings only when enabled with `has_zca`/`has_zcd`).
+    /// riscv64 (RV64GC; the compressed encodings only when enabled with
+    /// `has_zca`/`has_zcd`).
     Riscv64,
 }
 
@@ -104,7 +98,7 @@ pub enum Arch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifierFinding {
     pub function: String,
-    /// Cranelift instruction index (or trace op index) when there is one.
+    /// Instruction index (or trace op index) when there is one.
     pub inst: Option<u32>,
     pub rule: &'static str,
     pub message: String,

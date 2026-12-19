@@ -258,6 +258,7 @@ impl Tape {
     fn pulse_read(&mut self) -> u64 {
         const AGGREGATE: u64 = 0;
         const LOCAL: u64 = 1;
+        const POINTER: u64 = 2;
         const FIRST: u64 = 0;
         const SECOND: u64 = WORD as u64;
         const THIRD: u64 = SECOND + size_of::<u32>() as u64;
@@ -269,8 +270,12 @@ impl Tape {
         const LOCAL_SCALE: u64 = 1000;
 
         // Two typed stack places survive both parks. Clock mutates the
-        // second by address through the installed direct handler.
+        // second by address through the installed direct handler. A third
+        // place holds that address, so the suspended stack has a word that
+        // points back into itself (as a saved frame pointer would) and the
+        // final read goes through it.
         self.emit(STACK_SLOT, AGGREGATE_SIZE, ALIGNMENT, 0);
+        self.emit(STACK_SLOT, WORD as u64, ALIGNMENT, 0);
         self.emit(STACK_SLOT, WORD as u64, ALIGNMENT, 0);
         let three = self.constant(3);
         let product = self.emit(MUL, ARGUMENT, three, WORD_BITS);
@@ -286,6 +291,7 @@ impl Tape {
         let five = self.constant(5);
         self.emit(STACK_STORE_QWORD, five, LOCAL, 0);
         let addr = self.emit(STACK_ADDRESS, LOCAL, 0, 0);
+        self.emit(STACK_STORE_QWORD, addr, POINTER, 0);
         let data = self.data();
         self.counter(data, 1);
         let evidence = self.emit(LOAD, CONTEXT, offsets::CTX_EVIDENCE as u64, WORD_BITS);
@@ -327,7 +333,8 @@ impl Tape {
         // This aggregate's product is finite and in range, so both hosts
         // can use the common signed conversion operation.
         let d = self.emit(FLOAT_TO_SIGNED_SAT, d, WORD_BITS, WORD_BITS);
-        let local = self.emit(STACK_LOAD, LOCAL, 0, WORD_BITS);
+        let pointer = self.emit(STACK_LOAD, POINTER, 0, WORD_BITS);
+        let local = self.emit(LOAD, pointer, 0, WORD_BITS);
         let scale = self.constant(LOCAL_SCALE);
         let place = self.emit(MUL, local, scale, WORD_BITS);
         let mut result = scalar;

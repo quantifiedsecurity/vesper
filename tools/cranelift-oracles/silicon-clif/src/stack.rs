@@ -27,8 +27,8 @@ use cranelift_codegen::ir::{ExternalName, Function, Inst, InstructionData, UserF
 use cranelift_codegen::isa::{self, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 
-use crate::prologue::{self, MeasuredPrologue};
-use crate::{Arch, VerifierFinding};
+use vesper_silicon::prologue::{self, MeasuredPrologue};
+use vesper_silicon::{Arch, VerifierFinding};
 
 /// Index of a function in a [`CallGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

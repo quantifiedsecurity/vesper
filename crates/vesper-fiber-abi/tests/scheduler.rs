@@ -11,7 +11,7 @@ use vesper_fiber_abi::escrow::PulseWorkerShard;
 use vesper_fiber_abi::evidence::EvidenceRegistry;
 use vesper_fiber_abi::pulse::NativeRuntime;
 use vesper_fiber_abi::pulse::{Completed, NativeTask};
-use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
+use vesper_native_encoder_tests::{fiber::Prototype, prototype};
 use vesper_pulse::driver::DriverKind;
 use vesper_pulse::io_driver::Request;
 use vesper_pulse::scheduler::{Driver, Finished, PollError, Scheduler};
@@ -97,7 +97,7 @@ fn worker_barrier_covers_normal_failure_and_cancel_edges() {
     const RUN_BUDGET: usize = 12;
     const READ_ERROR: i32 = 5;
     const FIRST_RESULT: u64 = 91;
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     for status in [exit::COMPLETE, exit::FAILED, exit::CANCELLED] {
@@ -107,7 +107,7 @@ fn worker_barrier_covers_normal_failure_and_cancel_edges() {
         }
         let shard = PulseWorkerShard::admit_batch(PAYLOAD, SLOTS, PAYLOAD, TICKETS).unwrap();
         let mut runtime = NativeRuntime::with_escrow(driver, shard);
-        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let fiber = proto.spawn_pulse_read(1, evidence.clone()).unwrap();
         let mut owner = Some((fiber, Some(dev_null())));
         assert!(
             runtime
@@ -166,13 +166,13 @@ fn worker_barrier_covers_normal_failure_and_cancel_edges() {
 fn worker_claims_complete_batches_without_compensation() {
     const MAX_TICKETS: usize = 2;
     const RUN_BUDGET: usize = 12;
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let shard = PulseWorkerShard::admit_batch(1, 1, 1, MAX_TICKETS).unwrap();
     let mut runtime = NativeRuntime::with_escrow(FixtureDriver::new(&[0; 8]), shard);
     for count in 0..=MAX_TICKETS {
-        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let fiber = proto.spawn_pulse_read(1, evidence.clone()).unwrap();
         let (_, token) = runtime
             .spawn_with_escrow_batch(
                 &mut Some((fiber, Some(dev_null()))),
@@ -202,14 +202,14 @@ fn worker_claims_complete_batches_without_compensation() {
 fn cancelled_worker_keeps_the_ring_through_retried_shutdown() {
     use std::task::Poll;
     const FIBERS: usize = 32;
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let shard = PulseWorkerShard::admit(1, FIBERS, FIBERS).unwrap();
     let mut runtime = NativeRuntime::with_escrow(FixtureDriver::new(&[]), shard);
     let mut tokens = Vec::new();
     for index in 0..FIBERS {
-        let fiber = jit
+        let fiber = proto
             .spawn_pulse_read(index as u64, evidence.clone())
             .unwrap();
         let (_, token) = runtime
@@ -260,54 +260,52 @@ fn drain<D: Driver<NativeTask>>(s: &mut Scheduler<NativeTask, D>) -> (Vec<Comple
 #[test]
 fn scheduler_interleaves_native_fibers_through_yield_and_io() {
     let payload = [10u8, 20, 30, 40, 50, 60, 70, 80];
-    for opt in [OptLevel::None, OptLevel::Speed] {
-        let jit = JitPrototype::new(opt).unwrap();
-        let mut registry = EvidenceRegistry::new();
-        let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
-        let mut driver = FixtureDriver::new(&payload);
-        driver.relocate_while_pending = true;
-        let mut s = Scheduler::new(driver);
-        for arg in [1u64, 2, 3] {
-            s.spawn(NativeTask::new(
-                jit.spawn_pulse_read(arg, evidence.clone()).unwrap(),
-                Some(dev_null()),
-            ));
-        }
-        // First three ticks start every fiber; all park on yield before any
-        // performs I/O, so the scheduler genuinely interleaves them.
-        for _ in 0..3 {
-            s.tick(false).unwrap();
-        }
-        assert_eq!(s.driver().submitted, 0);
-        let (done, failed) = drain(&mut s);
-        assert!(failed.is_empty(), "{failed:?}");
-        assert_eq!(s.driver().submitted, 3);
-        let mut results: Vec<u64> = done.iter().map(|c| c.result).collect();
-        results.sort();
-        let expected: Vec<u64> = [1u64, 2, 3]
-            .iter()
-            .enumerate()
-            .map(|(i, a)| prototype::expected_pulse_read(*a, 1001 + i as u64, &payload))
-            .collect();
-        assert_eq!(results, expected, "{opt:?}");
-        for c in &done {
-            assert_eq!(c.status, exit::COMPLETE);
-            assert_eq!(c.word(0), prototype::PULSE_READ_COUNTER);
-            assert_eq!(&c.data[prototype::INBOX..prototype::INBOX + 8], &payload);
-        }
+    let proto = Prototype::load();
+    let mut registry = EvidenceRegistry::new();
+    let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
+    let mut driver = FixtureDriver::new(&payload);
+    driver.relocate_while_pending = true;
+    let mut s = Scheduler::new(driver);
+    for arg in [1u64, 2, 3] {
+        s.spawn(NativeTask::new(
+            proto.spawn_pulse_read(arg, evidence.clone()).unwrap(),
+            Some(dev_null()),
+        ));
+    }
+    // First three ticks start every fiber; all park on yield before any
+    // performs I/O, so the scheduler genuinely interleaves them.
+    for _ in 0..3 {
+        s.tick(false).unwrap();
+    }
+    assert_eq!(s.driver().submitted, 0);
+    let (done, failed) = drain(&mut s);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(s.driver().submitted, 3);
+    let mut results: Vec<u64> = done.iter().map(|c| c.result).collect();
+    results.sort();
+    let expected: Vec<u64> = [1u64, 2, 3]
+        .iter()
+        .enumerate()
+        .map(|(i, a)| prototype::expected_pulse_read(*a, 1001 + i as u64, &payload))
+        .collect();
+    assert_eq!(results, expected, "SH7");
+    for c in &done {
+        assert_eq!(c.status, exit::COMPLETE);
+        assert_eq!(c.word(0), prototype::PULSE_READ_COUNTER);
+        assert_eq!(&c.data[prototype::INBOX..prototype::INBOX + 8], &payload);
     }
 }
 
 #[test]
 fn io_errors_resume_the_error_edge() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let mut driver = FixtureDriver::new(&[]);
     driver.error = Some(5);
     let mut s = Scheduler::new(driver);
     s.spawn(NativeTask::new(
-        jit.spawn_pulse_read(1, evidence).unwrap(),
+        proto.spawn_pulse_read(1, evidence).unwrap(),
         Some(dev_null()),
     ));
     let (done, failed) = drain(&mut s);
@@ -318,14 +316,14 @@ fn io_errors_resume_the_error_edge() {
 
 #[test]
 fn oversized_completion_is_an_io_error_instead_of_a_partial_success() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let mut driver = FixtureDriver::new(&[1; 8]);
     driver.completion_bytes = Some(9);
     let mut s = Scheduler::new(driver);
     s.spawn(NativeTask::new(
-        jit.spawn_pulse_read(1, evidence).unwrap(),
+        proto.spawn_pulse_read(1, evidence).unwrap(),
         Some(dev_null()),
     ));
     let (done, failed) = drain(&mut s);
@@ -336,12 +334,12 @@ fn oversized_completion_is_an_io_error_instead_of_a_partial_success() {
 
 #[test]
 fn missing_file_resumes_with_ebadf_without_submitting() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let mut s = Scheduler::new(FixtureDriver::new(&[1]));
     s.spawn(NativeTask::new(
-        jit.spawn_pulse_read(1, evidence).unwrap(),
+        proto.spawn_pulse_read(1, evidence).unwrap(),
         None,
     ));
     let (_, failed) = drain(&mut s);
@@ -351,12 +349,12 @@ fn missing_file_resumes_with_ebadf_without_submitting() {
 
 #[test]
 fn unsupported_operations_resume_with_enosys() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let evidence = prototype::nested_evidence(&mut registry).unwrap();
     let mut s = Scheduler::new(FixtureDriver::new(&[]));
     s.spawn(NativeTask::new(
-        jit.spawn_nested(1, evidence).unwrap(),
+        proto.spawn_nested(1, evidence).unwrap(),
         None,
     ));
     let (done, failed) = drain(&mut s);
@@ -367,13 +365,13 @@ fn unsupported_operations_resume_with_enosys() {
 
 #[test]
 fn cancellation_resumes_each_parked_fiber_exactly_once() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, clock_calls) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let mut s = Scheduler::new(FixtureDriver::new(&[1; 8]));
     for arg in 0..3 {
         s.spawn(NativeTask::new(
-            jit.spawn_pulse_read(arg, evidence.clone()).unwrap(),
+            proto.spawn_pulse_read(arg, evidence.clone()).unwrap(),
             Some(dev_null()),
         ));
     }
@@ -407,12 +405,12 @@ fn cancellation_resumes_each_parked_fiber_exactly_once() {
 
 #[test]
 fn unstarted_fiber_cancelled_in_queue_never_runs() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, clock_calls) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let mut s = Scheduler::new(FixtureDriver::new(&[]));
     s.spawn(NativeTask::new(
-        jit.spawn_pulse_read(0, evidence.clone()).unwrap(),
+        proto.spawn_pulse_read(0, evidence.clone()).unwrap(),
         None,
     ));
     s.cancel_all().unwrap();
@@ -449,7 +447,7 @@ fn kernel_round_trip_on_every_host_driver() {
         .unwrap()
         .write_all(&[2, 7, 1, 8, 2, 8, 1, 8])
         .unwrap();
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     // The shared Clock handler counts every call across drivers.
@@ -458,7 +456,7 @@ fn kernel_round_trip_on_every_host_driver() {
         now += 2;
         let mut s = Scheduler::new(driver);
         s.spawn(NativeTask::new(
-            jit.spawn_pulse_read(4, evidence.clone()).unwrap(),
+            proto.spawn_pulse_read(4, evidence.clone()).unwrap(),
             Some(File::open(&path).unwrap()),
         ));
         let (done, failed) = drain(&mut s);
@@ -470,7 +468,7 @@ fn kernel_round_trip_on_every_host_driver() {
         );
         // The null file reads as end of file on every driver.
         s.spawn(NativeTask::new(
-            jit.spawn_pulse_read(4, evidence.clone()).unwrap(),
+            proto.spawn_pulse_read(4, evidence.clone()).unwrap(),
             Some(dev_null()),
         ));
         let (done, failed) = drain(&mut s);

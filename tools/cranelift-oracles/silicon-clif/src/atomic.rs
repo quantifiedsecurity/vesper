@@ -22,8 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{Block, Function};
 
-use crate::VerifierFinding;
 use crate::stack::{CallGraph, CallSite, Program, call_site, tarjan};
+use vesper_silicon::VerifierFinding;
 
 /// One spinlock, identified by its acquire/release symbols.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -9,7 +9,7 @@ use vesper_fiber_abi::abi::exit;
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
 use vesper_fiber_abi::fiber::abandoned_fibers;
 use vesper_fiber_abi::{ContinuationTable, Outcome, Parked, ResumeError, Resumption};
-use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
+use vesper_native_encoder_tests::{fiber::Prototype, prototype};
 
 fn parked(o: Outcome) -> Parked {
     match o {
@@ -18,17 +18,17 @@ fn parked(o: Outcome) -> Parked {
     }
 }
 
-fn setup() -> (JitPrototype, Rc<EvidenceVector>, *const u64) {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+fn setup() -> (Prototype, Rc<EvidenceVector>, *const u64) {
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, clock) = prototype::pulse_read_evidence(&mut registry).unwrap();
-    (jit, evidence, clock)
+    (proto, evidence, clock)
 }
 
 #[test]
 fn cancel_before_start_runs_no_generated_code() {
-    let (jit, evidence, clock) = setup();
-    let fiber = jit.spawn_pulse_read(3, evidence.clone()).unwrap();
+    let (proto, evidence, clock) = setup();
+    let fiber = proto.spawn_pulse_read(3, evidence.clone()).unwrap();
     let id = fiber.id();
     let e = fiber.cancel();
     assert_eq!(e.fiber_id, id);
@@ -40,67 +40,65 @@ fn cancel_before_start_runs_no_generated_code() {
 
 #[test]
 fn cancellation_edge_that_reparks_returns_the_live_owner() {
-    for opt in [OptLevel::None, OptLevel::Speed] {
-        let jit = JitPrototype::new(opt).unwrap();
-        let mut registry = EvidenceRegistry::new();
-        let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
-        let async_id = evidence.identity(1).unwrap();
+    let proto = Prototype::load();
+    let mut registry = EvidenceRegistry::new();
+    let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
+    let async_id = evidence.identity(1).unwrap();
 
-        let k = parked(jit.spawn_cancel_repark(evidence.clone()).unwrap().start());
-        let first = k.token();
-        // Cancelling does not complete the fiber: it parks again in cleanup
-        // and the caller still owns it, at a newer generation.
-        let mut k = parked(k.cancel());
-        assert!(k.token().generation > first.generation);
-        assert_eq!(k.request().op, prototype::OP_YIELD);
-        assert_eq!(k.request().evidence, async_id);
-        assert_eq!(
-            u64::from_le_bytes(k.data()[8..16].try_into().unwrap()),
-            prototype::CANCEL_NOTE
-        );
-        // The re-parked data frame is still movable while owned.
-        k.relocate_data();
-        let e = k
-            .resume(Resumption::value(async_id, 0))
-            .unwrap()
-            .exited()
-            .unwrap();
-        assert_eq!(e.status, exit::CANCELLED, "{opt:?}");
-        assert_eq!(e.result, 1 + prototype::CLEANUP_DONE);
-        assert_eq!(e.parks, 2);
+    let k = parked(proto.spawn_cancel_repark(evidence.clone()).unwrap().start());
+    let first = k.token();
+    // Cancelling does not complete the fiber: it parks again in cleanup
+    // and the caller still owns it, at a newer generation.
+    let mut k = parked(k.cancel());
+    assert!(k.token().generation > first.generation);
+    assert_eq!(k.request().op, prototype::OP_YIELD);
+    assert_eq!(k.request().evidence, async_id);
+    assert_eq!(
+        u64::from_le_bytes(k.data()[8..16].try_into().unwrap()),
+        prototype::CANCEL_NOTE
+    );
+    // The re-parked data frame is still movable while owned.
+    k.relocate_data();
+    let e = k
+        .resume(Resumption::value(async_id, 0))
+        .unwrap()
+        .exited()
+        .unwrap();
+    assert_eq!(e.status, exit::CANCELLED, "SH7");
+    assert_eq!(e.result, 1 + prototype::CLEANUP_DONE);
+    assert_eq!(e.parks, 2);
 
-        // Cancelling the cleanup park as well takes the abortive edge.
-        let k = parked(jit.spawn_cancel_repark(evidence.clone()).unwrap().start());
-        let k = parked(k.cancel());
-        let e = k.cancel().exited().unwrap();
-        assert_eq!(e.status, exit::CANCELLED);
-        assert_eq!(e.result, 1);
-        assert_eq!(e.word(1), prototype::CANCEL_TWICE_NOTE);
+    // Cancelling the cleanup park as well takes the abortive edge.
+    let k = parked(proto.spawn_cancel_repark(evidence.clone()).unwrap().start());
+    let k = parked(k.cancel());
+    let e = k.cancel().exited().unwrap();
+    assert_eq!(e.status, exit::CANCELLED);
+    assert_eq!(e.result, 1);
+    assert_eq!(e.word(1), prototype::CANCEL_TWICE_NOTE);
 
-        // Answering without cancelling completes normally.
-        let k = parked(jit.spawn_cancel_repark(evidence).unwrap().start());
-        let e = k
-            .resume(Resumption::value(async_id, 0))
-            .unwrap()
-            .exited()
-            .unwrap();
-        assert_eq!((e.status, e.result), (exit::COMPLETE, 11));
-    }
+    // Answering without cancelling completes normally.
+    let k = parked(proto.spawn_cancel_repark(evidence).unwrap().start());
+    let e = k
+        .resume(Resumption::value(async_id, 0))
+        .unwrap()
+        .exited()
+        .unwrap();
+    assert_eq!((e.status, e.result), (exit::COMPLETE, 11));
 }
 
 #[test]
 fn table_cancel_all_keeps_reparked_owners_and_rejects_stale_tokens() {
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     let async_id = evidence.identity(1).unwrap();
     let mut table = ContinuationTable::new();
     let plain = table.insert(parked(
-        jit.spawn_pulse_read(1, evidence.clone()).unwrap().start(),
+        proto.spawn_pulse_read(1, evidence.clone()).unwrap().start(),
     ));
     let a = table.insert(parked(
-        jit.spawn_cancel_repark(evidence.clone()).unwrap().start(),
+        proto.spawn_cancel_repark(evidence.clone()).unwrap().start(),
     ));
     let b = table.insert(parked(
-        jit.spawn_cancel_repark(evidence.clone()).unwrap().start(),
+        proto.spawn_cancel_repark(evidence.clone()).unwrap().start(),
     ));
 
     let report = table.cancel_all();
@@ -163,10 +161,10 @@ fn table_cancel_all_keeps_reparked_owners_and_rejects_stale_tokens() {
 
 #[test]
 fn dropping_a_reparked_cancellation_is_counted_never_completed() {
-    let (jit, evidence, _) = setup();
-    let code = jit.code_liveness();
-    let k = parked(jit.spawn_cancel_repark(evidence.clone()).unwrap().start());
-    drop(jit);
+    let (proto, evidence, _) = setup();
+    let code = proto.code_liveness();
+    let k = parked(proto.spawn_cancel_repark(evidence.clone()).unwrap().start());
+    drop(proto);
     // The parked fiber keeps code and evidence alive.
     assert!(code.upgrade().is_some());
     let evidence_shares = Rc::strong_count(&evidence);

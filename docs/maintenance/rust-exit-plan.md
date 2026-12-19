@@ -26,7 +26,6 @@ Rust that is meant to stay:
 
 | Crate | Why |
 | --- | --- |
-| `vesper-cranelift-sys` | Cranelift is a Rust library with no C API. |
 | `vesper-crypto-sys` | Vetted crypto and TLS libraries are called, never reimplemented. |
 | `vesper-codegen-verified` | The diverse double-compiling auditor needs an implementation independent of the compiler it audits. |
 | `vesper-oracles` | The `*42` arithmetic, resource, Lean and lexer oracles are diverse test oracles for the same reason. |

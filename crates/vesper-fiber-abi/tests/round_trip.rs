@@ -1,4 +1,4 @@
-//! Direct park/resume round trips of Cranelift-generated code on the host.
+//! Direct park/resume round trips of the machine-code prototype on the host.
 //!
 //! Runs wherever direct fibers are implemented (Linux x86_64/AArch64, macOS
 //! AArch64, Windows x86_64); it needs no Pulse scheduler.
@@ -10,10 +10,8 @@ use vesper_fiber_abi::abi::{
 use vesper_fiber_abi::data::POISON;
 use vesper_fiber_abi::evidence::EvidenceRegistry;
 use vesper_fiber_abi::{ContinuationTable, Outcome, Parked, ResumeError, Resumption};
-use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
+use vesper_native_encoder_tests::{fiber::Prototype, prototype};
 use vesper_pulse::frames::FrameStack;
-
-const OPTS: [OptLevel; 2] = [OptLevel::None, OptLevel::Speed];
 
 #[cfg(not(windows))]
 #[test]
@@ -148,100 +146,96 @@ fn parked(o: Outcome) -> Parked {
 
 #[test]
 fn live_scalar_aggregate_and_places_survive_two_parks_and_two_moves() {
-    for opt in OPTS {
-        let jit = JitPrototype::new(opt).unwrap();
-        let mut registry = EvidenceRegistry::new();
-        let (evidence, clock_calls) = prototype::pulse_read_evidence(&mut registry).unwrap();
-        let async_id = evidence.identity(1).unwrap();
-        let net_id = evidence.identity(2).unwrap();
-        let arg = 17;
-        let fiber = jit.spawn_pulse_read(arg, evidence.clone()).unwrap();
-        assert_eq!(fiber.state(), FiberState::Created);
+    let proto = Prototype::load();
+    let mut registry = EvidenceRegistry::new();
+    let (evidence, clock_calls) = prototype::pulse_read_evidence(&mut registry).unwrap();
+    let async_id = evidence.identity(1).unwrap();
+    let net_id = evidence.identity(2).unwrap();
+    let arg = 17;
+    let fiber = proto.spawn_pulse_read(arg, evidence.clone()).unwrap();
+    assert_eq!(fiber.state(), FiberState::Created);
 
-        // Park 1: Async::yield_now. The pre-park place write is visible.
-        let mut k = parked(fiber.start());
-        assert_eq!(
-            k.request(),
-            ParkRequest {
-                evidence: async_id,
-                op: prototype::OP_YIELD,
-                flags: 0,
-                arg0: 0,
-                arg1: 0
-            }
-        );
-        assert_eq!(word(k.data(), prototype::COUNTER), 1);
-        // The tail-resumptive Clock handler ran inline exactly once.
-        assert_eq!(unsafe { *clock_calls }, 1);
-        let first_base = k.data_base();
-        k.relocate_data();
-        assert_ne!(k.data_base(), first_base);
+    // Park 1: Async::yield_now. The pre-park place write is visible.
+    let mut k = parked(fiber.start());
+    assert_eq!(
+        k.request(),
+        ParkRequest {
+            evidence: async_id,
+            op: prototype::OP_YIELD,
+            flags: 0,
+            arg0: 0,
+            arg1: 0
+        }
+    );
+    assert_eq!(word(k.data(), prototype::COUNTER), 1);
+    // The tail-resumptive Clock handler ran inline exactly once.
+    assert_eq!(unsafe { *clock_calls }, 1);
+    let first_base = k.data_base();
+    k.relocate_data();
+    assert_ne!(k.data_base(), first_base);
 
-        // Park 2: Net::read_some(len = 8, dest = inbox).
-        let mut k = parked(k.resume(Resumption::value(async_id, 0)).unwrap());
-        let request = k.request();
-        assert_eq!(request.evidence, net_id);
-        assert_eq!(request.op, prototype::OP_READ);
-        assert_eq!(
-            (request.arg0, request.arg1),
-            (prototype::READ_LEN, prototype::INBOX as u64)
-        );
-        assert_eq!(word(k.data(), prototype::COUNTER), 11);
-        // Deliver into the mutable inbox place while parked (completion DMA).
-        let inbox = [3u8, 1, 4, 1, 5, 9, 2, 6];
-        k.data_mut()[prototype::INBOX..prototype::INBOX + 8].copy_from_slice(&inbox);
-        // Move the suspended data through vesper-pulse frame storage.
-        let second_base = k.data_base();
-        let mut frames = FrameStack::new(32).unwrap();
-        k.relocate_data_through(&mut frames).unwrap();
-        assert_ne!(k.data_base(), second_base);
-        assert_eq!(frames.depth(), 0);
+    // Park 2: Net::read_some(len = 8, dest = inbox).
+    let mut k = parked(k.resume(Resumption::value(async_id, 0)).unwrap());
+    let request = k.request();
+    assert_eq!(request.evidence, net_id);
+    assert_eq!(request.op, prototype::OP_READ);
+    assert_eq!(
+        (request.arg0, request.arg1),
+        (prototype::READ_LEN, prototype::INBOX as u64)
+    );
+    assert_eq!(word(k.data(), prototype::COUNTER), 11);
+    // Deliver into the mutable inbox place while parked (completion DMA).
+    let inbox = [3u8, 1, 4, 1, 5, 9, 2, 6];
+    k.data_mut()[prototype::INBOX..prototype::INBOX + 8].copy_from_slice(&inbox);
+    // Move the suspended data through vesper-pulse frame storage.
+    let second_base = k.data_base();
+    let mut frames = FrameStack::new(32).unwrap();
+    k.relocate_data_through(&mut frames).unwrap();
+    assert_ne!(k.data_base(), second_base);
+    assert_eq!(frames.depth(), 0);
 
-        let e = k
-            .resume(Resumption::value(net_id, 8))
-            .unwrap()
-            .exited()
-            .unwrap();
-        assert_eq!(e.status, exit::COMPLETE, "{opt:?}");
-        assert_eq!(e.result, prototype::expected_pulse_read(arg, 1001, &inbox));
-        assert_eq!(e.word(0), prototype::PULSE_READ_COUNTER);
-        assert_eq!(e.parks, 2);
-        assert_eq!(e.data_relocations, 2);
-    }
+    let e = k
+        .resume(Resumption::value(net_id, 8))
+        .unwrap()
+        .exited()
+        .unwrap();
+    assert_eq!(e.status, exit::COMPLETE, "SH7");
+    assert_eq!(e.result, prototype::expected_pulse_read(arg, 1001, &inbox));
+    assert_eq!(e.word(0), prototype::PULSE_READ_COUNTER);
+    assert_eq!(e.parks, 2);
+    assert_eq!(e.data_relocations, 2);
 }
 
 #[test]
 fn suspended_physical_stack_contains_self_pointers() {
     // saved_sp alone cannot relocate a native stack: frame pointers and other
     // saved words in the suspended stack point back into the same stack.
-    for opt in OPTS {
-        let jit = JitPrototype::new(opt).unwrap();
-        let mut registry = EvidenceRegistry::new();
-        let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
-        let k = parked(jit.spawn_pulse_read(1, evidence).unwrap().start());
-        let ctx = unsafe { &*k.fiber().context_ptr() };
-        assert_eq!(ctx.state, FiberState::Parked as u32);
-        let stack = ctx.stack_base..ctx.stack_base + ctx.stack_len;
-        assert!(stack.contains(&ctx.saved_sp));
-        let self_pointers = k.stack_self_pointers();
-        assert!(
-            !self_pointers.is_empty(),
-            "{opt:?}: expected saved frame pointers into the fiber stack"
-        );
-        for (at, value) in &self_pointers {
-            assert!(stack.contains(at) && stack.contains(value));
-        }
+    let proto = Prototype::load();
+    let mut registry = EvidenceRegistry::new();
+    let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
+    let k = parked(proto.spawn_pulse_read(1, evidence).unwrap().start());
+    let ctx = unsafe { &*k.fiber().context_ptr() };
+    assert_eq!(ctx.state, FiberState::Parked as u32);
+    let stack = ctx.stack_base..ctx.stack_base + ctx.stack_len;
+    assert!(stack.contains(&ctx.saved_sp));
+    let self_pointers = k.stack_self_pointers();
+    assert!(
+        !self_pointers.is_empty(),
+        "expected saved frame pointers into the fiber stack"
+    );
+    for (at, value) in &self_pointers {
+        assert!(stack.contains(at) && stack.contains(value));
     }
 }
 
 #[test]
 fn stale_data_base_across_a_park_observes_relocation() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     // Without relocation the invalid fixture happens to read the right value.
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let async_id = evidence.identity(1).unwrap();
-    let mut k = parked(jit.spawn_stale_base(evidence.clone()).unwrap().start());
+    let mut k = parked(proto.spawn_stale_base(evidence.clone()).unwrap().start());
     k.data_mut()[..8].copy_from_slice(&77u64.to_le_bytes());
     let e = k
         .resume(Resumption::value(async_id, 0))
@@ -250,7 +244,7 @@ fn stale_data_base_across_a_park_observes_relocation() {
         .unwrap();
     assert_eq!(e.result, 77);
     // With relocation the stale base reads the poisoned retired allocation.
-    let mut k = parked(jit.spawn_stale_base(evidence).unwrap().start());
+    let mut k = parked(proto.spawn_stale_base(evidence).unwrap().start());
     k.data_mut()[..8].copy_from_slice(&77u64.to_le_bytes());
     k.relocate_data();
     let e = k
@@ -264,11 +258,11 @@ fn stale_data_base_across_a_park_observes_relocation() {
 
 #[test]
 fn error_resumption_takes_the_error_edge_with_live_state() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let (async_id, net_id) = (evidence.identity(1).unwrap(), evidence.identity(2).unwrap());
-    let k = parked(jit.spawn_pulse_read(5, evidence).unwrap().start());
+    let k = parked(proto.spawn_pulse_read(5, evidence).unwrap().start());
     let mut k = parked(k.resume(Resumption::value(async_id, 0)).unwrap());
     k.relocate_data();
     let e = k
@@ -285,11 +279,11 @@ fn error_resumption_takes_the_error_edge_with_live_state() {
 
 #[test]
 fn cancellation_resumes_once_and_runs_cleanup() {
-    let jit = JitPrototype::new(OptLevel::None).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let async_id = evidence.identity(1).unwrap();
-    let mut k = parked(jit.spawn_pulse_read(5, evidence).unwrap().start());
+    let mut k = parked(proto.spawn_pulse_read(5, evidence).unwrap().start());
     k.relocate_data();
     let e = k
         .resume(Resumption::cancelled(async_id))
@@ -304,27 +298,27 @@ fn cancellation_resumes_once_and_runs_cleanup() {
 
 #[test]
 fn dropping_a_parked_continuation_delivers_cancellation() {
-    let jit = JitPrototype::new(OptLevel::None).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, clock_calls) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let before = vesper_fiber_abi::fiber::abandoned_fibers();
-    let k = parked(jit.spawn_pulse_read(5, evidence.clone()).unwrap().start());
+    let k = parked(proto.spawn_pulse_read(5, evidence.clone()).unwrap().start());
     drop(k);
     // The cancellation edge exits without parking again: nothing abandoned.
     assert_eq!(vesper_fiber_abi::fiber::abandoned_fibers(), before);
     assert_eq!(unsafe { *clock_calls }, 1);
     // A never-started fiber can be dropped without running.
-    drop(jit.spawn_pulse_read(5, evidence.clone()).unwrap());
+    drop(proto.spawn_pulse_read(5, evidence.clone()).unwrap());
     assert_eq!(unsafe { *clock_calls }, 1);
 }
 
 #[test]
 fn wrong_evidence_is_rejected_and_ownership_returned() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let (clock_id, async_id) = (evidence.identity(0).unwrap(), evidence.identity(1).unwrap());
-    let k = parked(jit.spawn_pulse_read(5, evidence).unwrap().start());
+    let k = parked(proto.spawn_pulse_read(5, evidence).unwrap().start());
     let rejected = k.resume(Resumption::value(clock_id, 0)).unwrap_err();
     assert_eq!(
         rejected.error,
@@ -342,12 +336,12 @@ fn wrong_evidence_is_rejected_and_ownership_returned() {
 
 #[test]
 fn repeated_and_stale_raw_resumes_are_rejected() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let (async_id, net_id) = (evidence.identity(1).unwrap(), evidence.identity(2).unwrap());
     let mut table = ContinuationTable::new();
-    let first = table.insert(parked(jit.spawn_pulse_read(9, evidence).unwrap().start()));
+    let first = table.insert(parked(proto.spawn_pulse_read(9, evidence).unwrap().start()));
 
     // A forged generation for the same fiber is stale.
     let forged = vesper_fiber_abi::RawContinuation {
@@ -398,12 +392,12 @@ fn repeated_and_stale_raw_resumes_are_rejected() {
 
 #[test]
 fn nested_handlers_of_one_effect_have_distinct_identities() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let evidence = prototype::nested_evidence(&mut registry).unwrap();
     let (outer, inner) = prototype::nested_identities(&evidence);
     assert_ne!(outer, inner);
-    let k = parked(jit.spawn_nested(4, evidence.clone()).unwrap().start());
+    let k = parked(proto.spawn_nested(4, evidence.clone()).unwrap().start());
     // The innermost installation answers the unqualified operation.
     assert_eq!(k.request().evidence, inner);
     assert_eq!(k.request().arg0, 4);
@@ -432,12 +426,12 @@ fn nested_handlers_of_one_effect_have_distinct_identities() {
 
 #[test]
 fn continuation_handles_move_between_owners() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
     let (async_id, net_id) = (evidence.identity(1).unwrap(), evidence.identity(2).unwrap());
     let mut queue: Vec<Parked> = (0..4)
-        .map(|i| parked(jit.spawn_pulse_read(i, evidence.clone()).unwrap().start()))
+        .map(|i| parked(proto.spawn_pulse_read(i, evidence.clone()).unwrap().start()))
         .collect();
     // Resume in reverse order, moving each continuation through a Box.
     let mut second: Vec<Box<Parked>> = vec![];
@@ -472,13 +466,13 @@ fn continuation_handles_move_between_owners() {
 
 #[test]
 fn code_stays_mapped_until_the_last_fiber_is_gone() {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
-    let liveness = jit.code_liveness();
+    let proto = Prototype::load();
+    let liveness = proto.code_liveness();
     let mut registry = EvidenceRegistry::new();
     let evidence = prototype::nested_evidence(&mut registry).unwrap();
     let (outer, inner) = prototype::nested_identities(&evidence);
-    let k = parked(jit.spawn_nested(1, evidence).unwrap().start());
-    drop(jit);
+    let k = parked(proto.spawn_nested(1, evidence).unwrap().start());
+    drop(proto);
     assert!(
         liveness.upgrade().is_some(),
         "parked stack returns into the code"
@@ -502,7 +496,7 @@ fn park_outside_a_running_fiber_is_an_abi_violation() {
     // Call a generated entry directly on this thread with a context that is
     // not Running. vesper_fiber_park refuses (returns null) without switching
     // and generated code exits with ABI_VIOLATION.
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let evidence = prototype::nested_evidence(&mut registry).unwrap();
     let mut data = [0u64; 6];
@@ -528,7 +522,7 @@ fn park_outside_a_running_fiber_is_an_abi_violation() {
             stack_base: 0,
             stack_len: 0,
         });
-        let status = unsafe { (jit.nested_entry())(&mut *ctx, 0) };
+        let status = unsafe { (proto.nested_entry())(&mut *ctx, 0) };
         assert_eq!(status, exit::ABI_VIOLATION);
         assert_eq!(ctx.state, state as u32);
     }
@@ -555,7 +549,7 @@ fn park_outside_a_running_fiber_is_an_abi_violation() {
         stack_len: 0,
     });
     assert_eq!(
-        unsafe { (jit.nested_entry())(&mut *ctx, 0) },
+        unsafe { (proto.nested_entry())(&mut *ctx, 0) },
         exit::ABI_VIOLATION
     );
 }
@@ -563,7 +557,7 @@ fn park_outside_a_running_fiber_is_an_abi_violation() {
 #[test]
 fn evidence_validation_checks_only_required_depths() {
     use vesper_fiber_abi::evidence::{EvidenceVector, Installation};
-    use vesper_fiber_codegen::prototype::{EFFECT_ASK, EFFECT_CLOCK, Requirements};
+    use vesper_native_encoder_tests::prototype::{EFFECT_ASK, EFFECT_CLOCK, Requirements};
 
     let mut registry = EvidenceRegistry::new();
     let none = Requirements { effects: &[] };
@@ -590,7 +584,7 @@ fn evidence_validation_checks_only_required_depths() {
 #[test]
 fn parking_entries_reject_direct_evidence_at_either_depth() {
     use vesper_fiber_abi::evidence::{EvidenceVector, Installation};
-    use vesper_fiber_codegen::prototype::{EFFECT_ASK, NESTED_EVIDENCE};
+    use vesper_native_encoder_tests::prototype::{EFFECT_ASK, NESTED_EVIDENCE};
 
     unsafe extern "C" fn direct(_: *mut u8, _: u32, argument: u64) -> u64 {
         argument
@@ -612,19 +606,10 @@ fn parking_entries_reject_direct_evidence_at_either_depth() {
 
 #[test]
 fn evidence_requirements_are_checked_before_spawning() {
-    let jit = JitPrototype::new(OptLevel::None).unwrap();
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let nested = prototype::nested_evidence(&mut registry).unwrap();
-    assert!(jit.spawn_pulse_read(0, nested).is_err());
+    assert!(proto.spawn_pulse_read(0, nested).is_err());
     let (pulse, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
-    assert!(jit.spawn_nested(0, pulse).is_err());
-}
-
-#[test]
-fn generated_clif_calls_the_park_import() {
-    let jit = JitPrototype::new(OptLevel::None).unwrap();
-    let text = jit.clif();
-    assert!(text.contains("call fn0"), "{text}");
-    assert!(text.contains("call_indirect"), "{text}");
-    assert!(text.contains("stack_store"), "{text}");
+    assert!(proto.spawn_nested(0, pulse).is_err());
 }

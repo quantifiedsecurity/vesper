@@ -2,7 +2,7 @@
 //! The executable and its CFI are generated together. A spawned fiber
 //! retains ownership of the linked image until it exits.
 
-use crate::binding;
+use crate::{binding, prototype};
 use std::io;
 use std::rc::Rc;
 use vesper_fiber_abi::{
@@ -165,6 +165,123 @@ impl Prototype {
 
     pub fn code_liveness(&self) -> std::rc::Weak<Executable> {
         Rc::downgrade(&self.image)
+    }
+
+    /// The owner of this prototype's machine code (what fibers share).
+    pub fn code(&self) -> Rc<dyn std::any::Any> {
+        self.image.clone()
+    }
+
+    /// DWARF CFI of every generated function, at its final address.
+    pub fn cfi(&self) -> &CfiTable {
+        &self.cfi
+    }
+
+    /// The linked entry of function `id`.
+    pub fn entry(&self, id: usize) -> EntryFn {
+        // SAFETY: every entry was encoded with the runtime's C entry
+        // signature and stays mapped while `self.image` is alive.
+        unsafe { std::mem::transmute::<*const u8, EntryFn>(self.image.function(id).unwrap()) }
+    }
+
+    pub fn pulse_read_entry(&self) -> EntryFn {
+        self.entry(PULSE)
+    }
+
+    pub fn nested_entry(&self) -> EntryFn {
+        self.entry(NESTED)
+    }
+
+    /// Spawn `id` over caller-owned evidence. The vector must have the
+    /// shape `prototype::PULSE_READ_EVIDENCE` (`NESTED_EVIDENCE` for
+    /// [`NESTED`]) and `config.data_bytes` must cover the entry's frame.
+    pub fn spawn_over(
+        &self,
+        id: usize,
+        arg: u64,
+        evidence: Rc<EvidenceVector>,
+        config: FiberConfig,
+    ) -> io::Result<Fiber> {
+        let (shape, required) = match id {
+            NESTED => (prototype::NESTED_EVIDENCE, prototype::DATA_BYTES),
+            ENTRY => (prototype::PULSE_READ_EVIDENCE, prototype::DEEP_DATA_BYTES),
+            PULSE | STALE | CLEANUP => (prototype::PULSE_READ_EVIDENCE, prototype::DATA_BYTES),
+            _ => panic!("function {id} is not a fiber entry"),
+        };
+        shape.check(&evidence).map_err(io::Error::other)?;
+        if config.data_bytes < required {
+            return Err(io::Error::other(format!(
+                "fixture data frame is {required} bytes"
+            )));
+        }
+        // SAFETY: the entry is linked code with the runtime's C ABI; the
+        // evidence depths were checked above and the fiber owns the image
+        // through exit.
+        unsafe { Fiber::new(self.entry(id), arg, evidence, self.image.clone(), config) }
+    }
+
+    fn standard(data_bytes: usize) -> FiberConfig {
+        FiberConfig {
+            data_bytes,
+            ..Default::default()
+        }
+    }
+
+    pub fn spawn_pulse_read(&self, arg: u64, evidence: Rc<EvidenceVector>) -> io::Result<Fiber> {
+        let config = Self::standard(prototype::DATA_BYTES);
+        self.spawn_over(PULSE, arg, evidence, config)
+    }
+
+    pub fn spawn_pulse_read_with(
+        &self,
+        arg: u64,
+        evidence: Rc<EvidenceVector>,
+        config: FiberConfig,
+    ) -> io::Result<Fiber> {
+        self.spawn_over(PULSE, arg, evidence, config)
+    }
+
+    pub fn spawn_nested(&self, arg: u64, evidence: Rc<EvidenceVector>) -> io::Result<Fiber> {
+        let config = Self::standard(prototype::DATA_BYTES);
+        self.spawn_over(NESTED, arg, evidence, config)
+    }
+
+    pub fn spawn_nested_with(
+        &self,
+        arg: u64,
+        evidence: Rc<EvidenceVector>,
+        config: FiberConfig,
+    ) -> io::Result<Fiber> {
+        self.spawn_over(NESTED, arg, evidence, config)
+    }
+
+    /// The deliberately invalid fixture that keeps the data base live
+    /// across a park.
+    pub fn spawn_stale_base(&self, evidence: Rc<EvidenceVector>) -> io::Result<Fiber> {
+        let config = Self::standard(prototype::DATA_BYTES);
+        self.spawn_over(STALE, 0, evidence, config)
+    }
+
+    /// The lifecycle fixture whose cancellation edge parks again.
+    pub fn spawn_cancel_repark(&self, evidence: Rc<EvidenceVector>) -> io::Result<Fiber> {
+        let config = Self::standard(prototype::DATA_BYTES);
+        self.spawn_over(CLEANUP, 0, evidence, config)
+    }
+
+    /// The deep-call fixture (`deep_entry` calls `deep_mid` calls
+    /// `deep_leaf`, which parks on `Async::yield_now`).
+    pub fn spawn_deep(&self, arg: u64, evidence: Rc<EvidenceVector>) -> io::Result<Fiber> {
+        let config = Self::standard(prototype::DEEP_DATA_BYTES);
+        self.spawn_over(ENTRY, arg, evidence, config)
+    }
+
+    pub fn spawn_deep_with(
+        &self,
+        arg: u64,
+        evidence: Rc<EvidenceVector>,
+        config: FiberConfig,
+    ) -> io::Result<Fiber> {
+        self.spawn_over(ENTRY, arg, evidence, config)
     }
 
     /// A fixed-stack image can only be restored at its original address.

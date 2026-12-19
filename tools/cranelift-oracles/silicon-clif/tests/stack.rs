@@ -3,10 +3,10 @@
 mod common;
 
 use common::{ceil_user, func};
-use vesper_silicon::Arch;
-use vesper_silicon::stack::{
+use oracle_silicon_clif::stack::{
     Program, RULE_BUDGET, RULE_EXTERNAL, RULE_INDIRECT, RULE_RECURSION, StackPolicy, StackRoot,
 };
+use vesper_silicon::Arch;
 
 const ISAS: [Arch; 3] = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64];
 
@@ -249,15 +249,18 @@ fn external_calls_and_lowering_libcalls_need_bounds() {
 fn unknown_root_and_unsupported_isa_are_typed_errors() {
     let p = Program::compile(Arch::X86_64, tree()).unwrap();
     let r = p.check_stack(&policy("nope", 1));
-    assert_eq!(r.findings[0].rule, vesper_silicon::stack::RULE_UNKNOWN_ROOT);
+    assert_eq!(
+        r.findings[0].rule,
+        oracle_silicon_clif::stack::RULE_UNKNOWN_ROOT
+    );
     assert!(matches!(
         Program::compile_with_isa_flags(Arch::Riscv64, &[("no_such_flag", "true")], tree()),
-        Err(vesper_silicon::stack::StackError::IsaSetup(_))
+        Err(oracle_silicon_clif::stack::StackError::IsaSetup(_))
     ));
     let dup = vec![func("x", 0, &[], false), func("x", 0, &[], false)];
     assert!(matches!(
         Program::compile(Arch::X86_64, dup),
-        Err(vesper_silicon::stack::StackError::DuplicateFunction(_))
+        Err(oracle_silicon_clif::stack::StackError::DuplicateFunction(_))
     ));
 }
 

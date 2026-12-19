@@ -23,8 +23,9 @@
 //!   memory written through raw pointers.
 //!
 //! The [`abi`] and [`evidence`] modules document the layouts and ownership
-//! rules. The compiler uses the emitter in `vesper-cranelift-sys`.
-//! The park/resume prototype lives in `vesper-fiber-codegen`.
+//! rules. The tests run on the machine-code park/resume prototype of
+//! `vesper-native-encoder-tests`; its Cranelift twin is in
+//! `tools/cranelift-oracles/fiber-codegen`.
 pub mod abi;
 pub mod data;
 pub mod escrow;

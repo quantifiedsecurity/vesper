@@ -12,7 +12,7 @@ use vesper_fiber_abi::switch::SWITCH_FRAME_BYTES;
 use vesper_fiber_abi::{
     Fiber, FiberConfig, FiberImage, FrameAbi, ImageError, Outcome, Parked, Resumption,
 };
-use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
+use vesper_native_encoder_tests::{fiber::Prototype, prototype};
 
 /// Fixed-address tests free a reservation and then map the same range
 /// again; serialize them so another test's mapping cannot take it in between.
@@ -51,9 +51,10 @@ fn resume(k: Parked, value: u64) -> Outcome {
 }
 
 /// Run to the read park (park 2) and deliver the inbox.
-fn to_read(jit: &JitPrototype, ev: &Rc<EvidenceVector>, config: FiberConfig) -> Parked {
+fn to_read(proto: &Prototype, ev: &Rc<EvidenceVector>, config: FiberConfig) -> Parked {
     let k = parked(
-        jit.spawn_pulse_read_with(ARG, ev.clone(), config)
+        proto
+            .spawn_pulse_read_with(ARG, ev.clone(), config)
             .unwrap()
             .start(),
     );
@@ -71,151 +72,149 @@ fn finish(k: Parked) -> u64 {
     e.result
 }
 
-fn opts() -> [OptLevel; 2] {
-    [OptLevel::None, OptLevel::Speed]
-}
-
 #[test]
 fn stack_image_and_register_frame_describe_the_parked_fiber() {
     let _serial = serial();
-    for opt in opts() {
-        let jit = JitPrototype::new(opt).unwrap();
-        for config in [
-            FiberConfig {
-                data_bytes: prototype::DATA_BYTES,
-                ..Default::default()
-            },
-            fixed(),
-        ] {
-            let (ev, _) = evidence();
-            let k = to_read(&jit, &ev, config);
-            let (base, top) = k.fiber().stack_range();
-            let image = k.stack_image();
-            assert_eq!(image.top, top);
-            assert!(image.saved_sp >= base && image.saved_sp < top);
-            assert_eq!(image.saved_sp % 16, 0);
-            assert_eq!(image.bytes.len() as u64, top - image.saved_sp);
-            assert!(image.bytes.len() >= SWITCH_FRAME_BYTES);
-            // The self-pointing words the relocation check reports are the
-            // image's words at the same addresses.
-            for (at, value) in k.stack_self_pointers() {
-                assert_eq!(image.word_at(at), Some(value));
-            }
-            let frame = k.register_frame();
-            assert_eq!(frame.abi, FrameAbi::HOST);
-            assert_eq!(Some(&frame), image.register_frame().as_ref());
-            assert_ne!(frame.return_address, 0);
-            // `vesper_fiber_park` has no frame of its own (it tail-jumps into
-            // the switch), so the switch returns straight into the generated
-            // code that called it.
-            assert_eq!(
-                jit.cfi()
-                    .function_at(frame.return_address - 1)
-                    .map(|f| f.name.as_str()),
-                Some(vesper_fiber_codegen::prototype::PULSE_READ_SYMBOL),
-                "{opt:?}: return address {:#x}",
-                frame.return_address
-            );
-            match frame.abi {
-                FrameAbi::SysVX86_64 | FrameAbi::WindowsX64 => {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        let env = vesper_fiber_abi::fpenv::FpEnv::DEFAULT;
-                        assert_eq!(frame.get("mxcsr").unwrap() & 0xffc0, u64::from(env.mxcsr));
-                        assert_eq!(frame.get("x87_cw"), Some(u64::from(env.x87_control)));
-                    }
-                }
-                FrameAbi::Aarch64 => {
-                    assert_eq!(frame.get("fpcr"), Some(0));
-                    assert_eq!(frame.general.len(), 12);
-                    assert_eq!(frame.vector.len(), 8);
-                }
-            }
-            if frame.abi == FrameAbi::WindowsX64 {
-                assert_eq!(frame.get("stack_base"), Some(top));
-                assert_eq!(frame.get("stack_limit"), Some(base));
-            }
-            assert_eq!(
-                k.fiber().is_fixed_address(),
-                config.fixed_stack_base.is_some()
-            );
-            assert_eq!(finish(k), prototype::expected_pulse_read(ARG, 1001, &INBOX));
+    let proto = Prototype::load();
+    for config in [
+        FiberConfig {
+            data_bytes: prototype::DATA_BYTES,
+            ..Default::default()
+        },
+        fixed(),
+    ] {
+        let (ev, _) = evidence();
+        let k = to_read(&proto, &ev, config);
+        let (base, top) = k.fiber().stack_range();
+        let image = k.stack_image();
+        assert_eq!(image.top, top);
+        assert!(image.saved_sp >= base && image.saved_sp < top);
+        assert_eq!(image.saved_sp % 16, 0);
+        assert_eq!(image.bytes.len() as u64, top - image.saved_sp);
+        assert!(image.bytes.len() >= SWITCH_FRAME_BYTES);
+        // The self-pointing words the relocation check reports are the
+        // image's words at the same addresses.
+        for (at, value) in k.stack_self_pointers() {
+            assert_eq!(image.word_at(at), Some(value));
         }
+        let frame = k.register_frame();
+        assert_eq!(frame.abi, FrameAbi::HOST);
+        assert_eq!(Some(&frame), image.register_frame().as_ref());
+        assert_ne!(frame.return_address, 0);
+        // `vesper_fiber_park` has no frame of its own (it tail-jumps into
+        // the switch), so the switch returns straight into the generated
+        // code that called it.
+        assert_eq!(
+            proto
+                .cfi()
+                .function_at(frame.return_address - 1)
+                .map(|f| f.name.as_str()),
+            Some(vesper_native_encoder_tests::prototype::PULSE_READ_SYMBOL),
+            "return address {:#x}",
+            frame.return_address
+        );
+        match frame.abi {
+            FrameAbi::SysVX86_64 | FrameAbi::WindowsX64 => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let env = vesper_fiber_abi::fpenv::FpEnv::DEFAULT;
+                    assert_eq!(frame.get("mxcsr").unwrap() & 0xffc0, u64::from(env.mxcsr));
+                    assert_eq!(frame.get("x87_cw"), Some(u64::from(env.x87_control)));
+                }
+            }
+            FrameAbi::Aarch64 => {
+                assert_eq!(frame.get("fpcr"), Some(0));
+                assert_eq!(frame.general.len(), 12);
+                assert_eq!(frame.vector.len(), 8);
+            }
+        }
+        if frame.abi == FrameAbi::WindowsX64 {
+            assert_eq!(frame.get("stack_base"), Some(top));
+            assert_eq!(frame.get("stack_limit"), Some(base));
+        }
+        assert_eq!(
+            k.fiber().is_fixed_address(),
+            config.fixed_stack_base.is_some()
+        );
+        assert_eq!(finish(k), prototype::expected_pulse_read(ARG, 1001, &INBOX));
     }
 }
 
 #[test]
 fn image_restores_at_the_same_address_without_re_execution() {
     let _serial = serial();
-    for opt in opts() {
-        let jit = JitPrototype::new(opt).unwrap();
-        let (ev, clock) = evidence();
-        let expected = prototype::expected_pulse_read(ARG, 1001, &INBOX);
-        let config = fixed();
-        let k = to_read(&jit, &ev, config);
-        let (reservation, _) = k.fiber().reservation();
-        assert_eq!(Some(reservation as usize), config.fixed_stack_base);
-        let image = k.image().unwrap();
-        assert_eq!(image.reservation().0, reservation);
-        assert_eq!(image.fiber_id(), k.fiber_id());
-        assert_eq!(image.generation(), k.token().generation);
-        assert_eq!(image.park(), k.request());
-        assert_eq!(image.parks(), 2);
-        assert_eq!(
-            &image.data()[prototype::INBOX..prototype::INBOX + 8],
-            &INBOX
-        );
-        assert_eq!(image.entry_arg(), ARG);
-        assert_eq!(image.stack(), &k.stack_image());
+    let proto = Prototype::load();
+    let (ev, clock) = evidence();
+    let expected = prototype::expected_pulse_read(ARG, 1001, &INBOX);
+    let config = fixed();
+    let k = to_read(&proto, &ev, config);
+    let (reservation, _) = k.fiber().reservation();
+    assert_eq!(Some(reservation as usize), config.fixed_stack_base);
+    let image = k.image().unwrap();
+    assert_eq!(image.reservation().0, reservation);
+    assert_eq!(image.fiber_id(), k.fiber_id());
+    assert_eq!(image.generation(), k.token().generation);
+    assert_eq!(image.park(), k.request());
+    assert_eq!(image.parks(), 2);
+    assert_eq!(
+        &image.data()[prototype::INBOX..prototype::INBOX + 8],
+        &INBOX
+    );
+    assert_eq!(image.entry_arg(), ARG);
+    assert_eq!(image.stack(), &k.stack_image());
 
-        // While the original is parked its reservation is in use: a template
-        // at the same base cannot be created, and nothing is replaced.
-        let err = jit
+    // While the original is parked its reservation is in use: a template
+    // at the same base cannot be created, and nothing is replaced.
+    let err = proto
+        .spawn_pulse_read_with(ARG, ev.clone(), config)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+
+    // The live run finishes; the Clock handler ran once.
+    assert_eq!(finish(k), expected, "live");
+    assert_eq!(unsafe { *clock }, 1);
+
+    // Restore twice from the same image onto fresh templates at the
+    // released address: same result, and the direct Clock handler is
+    // not run again (no re-execution).
+    for round in 0..2 {
+        let template = proto
             .spawn_pulse_read_with(ARG, ev.clone(), config)
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
-
-        // The live run finishes; the Clock handler ran once.
-        assert_eq!(finish(k), expected, "{opt:?} live");
-        assert_eq!(unsafe { *clock }, 1);
-
-        // Restore twice from the same image onto fresh templates at the
-        // released address: same result, and the direct Clock handler is
-        // not run again (no re-execution).
-        for round in 0..2 {
-            let template = jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap();
-            let template_id = template.id();
-            let k = Fiber::from_image(template, &image).unwrap();
-            assert_eq!(k.fiber_id(), template_id);
-            assert_eq!(k.fiber().state(), FiberState::Parked);
-            assert_eq!(k.token().generation, image.generation());
-            assert_eq!(k.request(), image.park());
-            assert_eq!(k.stack_image(), *image.stack());
-            assert_eq!(k.data(), image.data());
-            let e = resume(k, 8).exited().unwrap();
-            assert_eq!(e.result, expected, "{opt:?} restore {round}");
-            assert_eq!(e.parks, 2, "the restored fiber keeps its park count");
-            assert_eq!(unsafe { *clock }, 1, "{opt:?}: the Clock handler re-ran");
-        }
-
-        // The data frame may move after a restore, as after any park.
-        let template = jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap();
-        let mut k = Fiber::from_image(template, &image).unwrap();
-        let before = k.data_base();
-        k.relocate_data();
-        assert_ne!(k.data_base(), before);
-        assert_eq!(finish(k), expected);
+            .unwrap();
+        let template_id = template.id();
+        let k = Fiber::from_image(template, &image).unwrap();
+        assert_eq!(k.fiber_id(), template_id);
+        assert_eq!(k.fiber().state(), FiberState::Parked);
+        assert_eq!(k.token().generation, image.generation());
+        assert_eq!(k.request(), image.park());
+        assert_eq!(k.stack_image(), *image.stack());
+        assert_eq!(k.data(), image.data());
+        let e = resume(k, 8).exited().unwrap();
+        assert_eq!(e.result, expected, "restore {round}");
+        assert_eq!(e.parks, 2, "the restored fiber keeps its park count");
+        assert_eq!(unsafe { *clock }, 1, "the Clock handler re-ran");
     }
+
+    // The data frame may move after a restore, as after any park.
+    let template = proto
+        .spawn_pulse_read_with(ARG, ev.clone(), config)
+        .unwrap();
+    let mut k = Fiber::from_image(template, &image).unwrap();
+    let before = k.data_base();
+    k.relocate_data();
+    assert_ne!(k.data_base(), before);
+    assert_eq!(finish(k), expected);
 }
 
 #[test]
 fn image_from_the_first_park_resumes_through_both_parks() {
     let _serial = serial();
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let (ev, clock) = evidence();
     let config = fixed();
     let k = parked(
-        jit.spawn_pulse_read_with(ARG, ev.clone(), config)
+        proto
+            .spawn_pulse_read_with(ARG, ev.clone(), config)
             .unwrap()
             .start(),
     );
@@ -223,7 +222,9 @@ fn image_from_the_first_park_resumes_through_both_parks() {
     let mut k = parked(resume(k, 0));
     k.data_mut()[prototype::INBOX..prototype::INBOX + 8].copy_from_slice(&INBOX);
     let expected = finish(k);
-    let template = jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap();
+    let template = proto
+        .spawn_pulse_read_with(ARG, ev.clone(), config)
+        .unwrap();
     let k = Fiber::from_image(template, &image).unwrap();
     let mut k = parked(resume(k, 0));
     // A different delivery after the restore point takes effect.
@@ -238,14 +239,14 @@ fn image_from_the_first_park_resumes_through_both_parks() {
 #[test]
 fn mismatched_templates_are_rejected_and_handed_back() {
     let _serial = serial();
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
-    // Map everything else first: a JIT module created after the live fiber
+    let proto = Prototype::load();
+    // Map everything else first: a linked prototype created after the live fiber
     // exits could land in its released range.
-    let other_jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let other_proto = Prototype::load();
     let (other_ev, _) = evidence();
     let (ev, _) = evidence();
     let config = fixed();
-    let k = to_read(&jit, &ev, config);
+    let k = to_read(&proto, &ev, config);
     let image = k.image().unwrap();
     let expected = finish(k);
 
@@ -257,7 +258,8 @@ fn mismatched_templates_are_rejected_and_handed_back() {
 
     // A different entry argument (the case re-execution could not detect).
     let e = reject(
-        jit.spawn_pulse_read_with(ARG + 1, ev.clone(), config)
+        proto
+            .spawn_pulse_read_with(ARG + 1, ev.clone(), config)
             .unwrap(),
     )
     .0;
@@ -273,17 +275,24 @@ fn mismatched_templates_are_rejected_and_handed_back() {
     // address owned by a different code `Rc`.
     let mut registry = EvidenceRegistry::new();
     let nested_ev = prototype::nested_evidence(&mut registry).unwrap();
-    let e = reject(jit.spawn_nested_with(ARG, nested_ev, config).unwrap()).0;
+    let e = reject(proto.spawn_nested_with(ARG, nested_ev, config).unwrap()).0;
     assert!(matches!(e, ImageError::EntryMismatch { .. }), "{e:?}");
     let other_owner: Rc<dyn std::any::Any> = Rc::new(());
-    // SAFETY: the entry is owned by `jit`, which outlives this fiber; the
+    // SAFETY: the entry is owned by `proto`, which outlives this fiber; the
     // fiber is never started (it is rejected and dropped while Created).
     let foreign = unsafe {
-        Fiber::new(jit.pulse_read_entry(), ARG, ev.clone(), other_owner, config).unwrap()
+        Fiber::new(
+            proto.pulse_read_entry(),
+            ARG,
+            ev.clone(),
+            other_owner,
+            config,
+        )
+        .unwrap()
     };
     assert_eq!(reject(foreign).0, ImageError::CodeMismatch);
     let e = reject(
-        other_jit
+        other_proto
             .spawn_pulse_read_with(ARG, ev.clone(), config)
             .unwrap(),
     )
@@ -291,7 +300,7 @@ fn mismatched_templates_are_rejected_and_handed_back() {
     assert!(matches!(e, ImageError::EntryMismatch { .. }), "{e:?}");
 
     // A different (equally shaped) evidence vector.
-    let e = reject(jit.spawn_pulse_read_with(ARG, other_ev, config).unwrap()).0;
+    let e = reject(proto.spawn_pulse_read_with(ARG, other_ev, config).unwrap()).0;
     assert_eq!(e, ImageError::EvidenceMismatch);
 
     // A different data-frame size, stack size and address.
@@ -299,25 +308,34 @@ fn mismatched_templates_are_rejected_and_handed_back() {
         data_bytes: prototype::DATA_BYTES + 8,
         ..config
     };
-    let e = reject(jit.spawn_pulse_read_with(ARG, ev.clone(), bigger).unwrap()).0;
+    let e = reject(
+        proto
+            .spawn_pulse_read_with(ARG, ev.clone(), bigger)
+            .unwrap(),
+    )
+    .0;
     assert!(matches!(e, ImageError::DataSize { .. }), "{e:?}");
     let smaller_stack = FiberConfig {
         stack_size: config.stack_size / 2,
         ..config
     };
     let e = reject(
-        jit.spawn_pulse_read_with(ARG, ev.clone(), smaller_stack)
+        proto
+            .spawn_pulse_read_with(ARG, ev.clone(), smaller_stack)
             .unwrap(),
     )
     .0;
     assert!(matches!(e, ImageError::StackSize { .. }), "{e:?}");
     // Hold the captured range so that the other base is elsewhere.
-    let holder = jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap();
+    let holder = proto
+        .spawn_pulse_read_with(ARG, ev.clone(), config)
+        .unwrap();
     let elsewhere = fixed();
     drop(holder);
     assert_ne!(elsewhere.fixed_stack_base, config.fixed_stack_base);
     let e = reject(
-        jit.spawn_pulse_read_with(ARG, ev.clone(), elsewhere)
+        proto
+            .spawn_pulse_read_with(ARG, ev.clone(), elsewhere)
             .unwrap(),
     )
     .0;
@@ -327,19 +345,22 @@ fn mismatched_templates_are_rejected_and_handed_back() {
         ..config
     };
     let e = reject(
-        jit.spawn_pulse_read_with(ARG, ev.clone(), floating)
+        proto
+            .spawn_pulse_read_with(ARG, ev.clone(), floating)
             .unwrap(),
     )
     .0;
     assert_eq!(e, ImageError::NotFixedAddress);
 
     // A fiber without a fixed address cannot be imaged.
-    let floating_k = to_read(&jit, &ev, floating);
+    let floating_k = to_read(&proto, &ev, floating);
     assert_eq!(floating_k.image().unwrap_err(), ImageError::NotFixedAddress);
     drop(floating_k);
 
     // After all those rejections the matching template still restores.
-    let template = jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap();
+    let template = proto
+        .spawn_pulse_read_with(ARG, ev.clone(), config)
+        .unwrap();
     assert_eq!(
         finish(Fiber::from_image(template, &image).unwrap()),
         expected
@@ -353,11 +374,13 @@ fn mismatched_templates_are_rejected_and_handed_back() {
         config.stack_size,
     )
     .unwrap();
-    drop(jit);
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    drop(proto);
+    let proto = Prototype::load();
     drop(hold);
     let e = *Fiber::from_image(
-        jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap(),
+        proto
+            .spawn_pulse_read_with(ARG, ev.clone(), config)
+            .unwrap(),
         &image,
     )
     .unwrap_err();
@@ -374,10 +397,10 @@ fn mismatched_templates_are_rejected_and_handed_back() {
 #[test]
 fn encoded_images_round_trip_and_reject_damage_and_foreign_threads() {
     let _serial = serial();
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let proto = Prototype::load();
     let (ev, _) = evidence();
     let config = fixed();
-    let k = to_read(&jit, &ev, config);
+    let k = to_read(&proto, &ev, config);
     let image = k.image().unwrap();
     let expected = finish(k);
     let bytes = image.encode();
@@ -397,7 +420,9 @@ fn encoded_images_round_trip_and_reject_damage_and_foreign_threads() {
     );
     // Map the template before spawning a thread: the thread's stack could
     // otherwise take the released fixed range.
-    let template = jit.spawn_pulse_read_with(ARG, ev.clone(), config).unwrap();
+    let template = proto
+        .spawn_pulse_read_with(ARG, ev.clone(), config)
+        .unwrap();
     // Sealed per thread: another thread (or process) cannot decode it.
     let copy = bytes.clone();
     let foreign = std::thread::spawn(move || FiberImage::decode(&copy).unwrap_err())

@@ -11,16 +11,16 @@ use std::rc::Rc;
 use vesper_fiber_abi::abi::exit;
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
 use vesper_fiber_abi::pulse::{CancelPoint, Incomplete, NativeRuntime, NativeTask, TaskOwner};
-use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
+use vesper_native_encoder_tests::{fiber::Prototype, prototype};
 use vesper_pulse::io_driver::Request;
 use vesper_pulse::scheduler::{Driver, Event, Finished, PollError, Resume, Step};
 use vesper_pulse::select::{self, AnyDriver};
 
-fn setup() -> (JitPrototype, Rc<EvidenceVector>, *const u64) {
-    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+fn setup() -> (Prototype, Rc<EvidenceVector>, *const u64) {
+    let proto = Prototype::load();
     let mut registry = EvidenceRegistry::new();
     let (evidence, clock) = prototype::pulse_read_evidence(&mut registry).unwrap();
-    (jit, evidence, clock)
+    (proto, evidence, clock)
 }
 
 fn dev_null() -> File {
@@ -119,7 +119,7 @@ impl Driver<NativeTask> for DelayedDriver {
 }
 
 fn fixed_read(
-    jit: &JitPrototype,
+    proto: &Prototype,
     evidence: &Rc<EvidenceVector>,
 ) -> (vesper_fiber_abi::Fiber, vesper_fiber_abi::FiberConfig) {
     // A probe releases its mapping. Only retry a real collision with a
@@ -133,7 +133,7 @@ fn fixed_read(
             }
             .at_free_fixed_base()
             .unwrap();
-            match jit.spawn_pulse_read_with(1, evidence.clone(), config) {
+            match proto.spawn_pulse_read_with(1, evidence.clone(), config) {
                 Ok(fiber) => Some((fiber, config)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
                 Err(e) => panic!("fixed stack: {e}"),
@@ -152,17 +152,17 @@ fn assert_stack_reserved(config: vesper_fiber_abi::FiberConfig) {
 
 #[test]
 fn cancellation_before_start_after_yield_and_during_io_is_distinct() {
-    let (jit, evidence, clock) = setup();
-    let code = jit.code_liveness();
+    let (proto, evidence, clock) = setup();
+    let code = proto.code_liveness();
     let mut rt = NativeRuntime::new(DelayedDriver {
         delay: 3,
         payload: vec![1; 8],
         ..Default::default()
     });
-    let (fiber, config) = fixed_read(&jit, &evidence);
+    let (fiber, config) = fixed_read(&proto, &evidence);
     let io_fiber = rt.spawn(fiber, Some(dev_null()));
     let yield_fiber = rt.spawn(
-        jit.spawn_pulse_read(2, evidence.clone()).unwrap(),
+        proto.spawn_pulse_read(2, evidence.clone()).unwrap(),
         Some(dev_null()),
     );
     // Start both (each parks on yield), then the first submits its read.
@@ -171,12 +171,12 @@ fn cancellation_before_start_after_yield_and_during_io_is_distinct() {
     }
     assert_eq!(rt.driver().pending(), 1);
     let unstarted = rt.spawn(
-        jit.spawn_pulse_read(3, evidence.clone()).unwrap(),
+        proto.spawn_pulse_read(3, evidence.clone()).unwrap(),
         Some(dev_null()),
     );
     rt.cancel().unwrap();
     assert_eq!(rt.driver().acks, 1);
-    drop(jit);
+    drop(proto);
 
     // A small budget resolves the queued tasks but not the in-flight read.
     let incomplete = rt.drain(2, false).unwrap_err();
@@ -191,7 +191,7 @@ fn cancellation_before_start_after_yield_and_during_io_is_distinct() {
     assert_eq!(rt.driver().released, 0);
     assert!(code.upgrade().is_some());
     assert_eq!(rt.live(), vec![io_fiber]);
-    // SYS-01: even after the cancel acknowledgement and dropping the JIT,
+    // SYS-01: even after the cancel acknowledgement and dropping the prototype,
     // the stack must remain reserved until the read's own completion.
     assert_stack_reserved(config);
     // Cancelling again is idempotent per task.
@@ -236,12 +236,12 @@ fn cancellation_reaps_even_an_empty_batch_only_after_actual_exit() {
     thread_local! {
         static REAPED: Cell<usize> = const { Cell::new(0) };
     }
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     for at in [CancelPoint::BeforeStart, CancelPoint::AfterYield] {
         REAPED.set(0);
         let shard = PulseWorkerShard::admit(1, 1, 1).unwrap();
         let mut rt = NativeRuntime::with_escrow(DelayedDriver::default(), shard);
-        let fiber = jit.spawn_cancel_repark(evidence.clone()).unwrap();
+        let fiber = proto.spawn_cancel_repark(evidence.clone()).unwrap();
         let (id, token) = rt
             .spawn_with_escrow_batch(
                 &mut Some((fiber, None)),
@@ -282,16 +282,16 @@ fn cancellation_reaps_even_an_empty_batch_only_after_actual_exit() {
 
 #[test]
 fn drain_budget_returns_reparked_owners_that_later_complete() {
-    let (jit, evidence, _) = setup();
-    let code = jit.code_liveness();
+    let (proto, evidence, _) = setup();
+    let code = proto.code_liveness();
     let mut rt = NativeRuntime::new(DelayedDriver::default());
     let ids = [
-        rt.spawn(jit.spawn_cancel_repark(evidence.clone()).unwrap(), None),
-        rt.spawn(jit.spawn_cancel_repark(evidence.clone()).unwrap(), None),
+        rt.spawn(proto.spawn_cancel_repark(evidence.clone()).unwrap(), None),
+        rt.spawn(proto.spawn_cancel_repark(evidence.clone()).unwrap(), None),
     ];
     rt.tick(false).unwrap();
     rt.tick(false).unwrap();
-    drop(jit);
+    drop(proto);
     // Two ticks deliver both cancellations; both re-park in cleanup.
     let incomplete = rt.shutdown(2, false).unwrap_err();
     let Incomplete::BudgetExhausted { pending } = &incomplete.reason else {
@@ -321,14 +321,14 @@ fn drain_budget_returns_reparked_owners_that_later_complete() {
 
 #[test]
 fn a_failed_driver_cancel_is_retried_then_never_repeated() {
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     let mut rt = NativeRuntime::new(DelayedDriver {
         delay: 2,
         fail_cancel: 1,
         ..Default::default()
     });
     let id = rt.spawn(
-        jit.spawn_pulse_read(1, evidence.clone()).unwrap(),
+        proto.spawn_pulse_read(1, evidence.clone()).unwrap(),
         Some(dev_null()),
     );
     for _ in 0..2 {
@@ -435,11 +435,11 @@ fn retry_after_failed_cancel_cannot_target_a_new_cleanup_read() {
 
 #[test]
 fn clean_shutdown_of_an_idle_runtime_and_spawn_after_cancel() {
-    let (jit, evidence, clock) = setup();
+    let (proto, evidence, clock) = setup();
     let mut rt = NativeRuntime::new(DelayedDriver::default());
     rt.cancel().unwrap();
     let late = rt.spawn(
-        jit.spawn_pulse_read(1, evidence.clone()).unwrap(),
+        proto.spawn_pulse_read(1, evidence.clone()).unwrap(),
         Some(dev_null()),
     );
     let drained = rt.drain(4, false).unwrap();
@@ -454,13 +454,13 @@ fn clean_shutdown_of_an_idle_runtime_and_spawn_after_cancel() {
 
 #[test]
 fn typed_and_untyped_failures_each_record_one_exit_before_routing() {
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     for typed in [false, true] {
         let mut rt = NativeRuntime::new(DelayedDriver {
             fail_submit: 1,
             ..Default::default()
         });
-        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let fiber = proto.spawn_pulse_read(1, evidence.clone()).unwrap();
         let id = if typed {
             rt.spawn_fallible(fiber, Some(dev_null()))
         } else {
@@ -483,7 +483,7 @@ fn typed_and_untyped_failures_each_record_one_exit_before_routing() {
 
 #[test]
 fn submission_and_completion_errors_keep_every_owner() {
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     // Submission error: the request comes back and the fiber takes its
     // error edge (EAGAIN = 11). Nothing is lost or reported complete.
     let mut rt = NativeRuntime::new(DelayedDriver {
@@ -491,7 +491,7 @@ fn submission_and_completion_errors_keep_every_owner() {
         ..Default::default()
     });
     let id = rt.spawn(
-        jit.spawn_pulse_read(1, evidence.clone()).unwrap(),
+        proto.spawn_pulse_read(1, evidence.clone()).unwrap(),
         Some(dev_null()),
     );
     let drained = rt.drain(16, false).unwrap();
@@ -506,7 +506,7 @@ fn submission_and_completion_errors_keep_every_owner() {
         ..Default::default()
     });
     let id = rt.spawn(
-        jit.spawn_pulse_read(1, evidence.clone()).unwrap(),
+        proto.spawn_pulse_read(1, evidence.clone()).unwrap(),
         Some(dev_null()),
     );
     for _ in 0..2 {
@@ -531,7 +531,10 @@ fn submission_and_completion_errors_keep_every_owner() {
         delay: 1,
         ..Default::default()
     });
-    let id = rt.spawn(jit.spawn_pulse_read(1, evidence).unwrap(), Some(dev_null()));
+    let id = rt.spawn(
+        proto.spawn_pulse_read(1, evidence).unwrap(),
+        Some(dev_null()),
+    );
     for _ in 0..2 {
         rt.tick(false).unwrap();
     }
@@ -544,9 +547,9 @@ fn submission_and_completion_errors_keep_every_owner() {
 
 #[test]
 fn io_cannot_resume_a_yield_even_during_cancellation() {
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     for cancelled in [false, true] {
-        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let fiber = proto.spawn_pulse_read(1, evidence.clone()).unwrap();
         let task = NativeTask::new(fiber, Some(dev_null()));
         let Step::Yield(task) = task.resume(Event::Start) else {
             panic!("expected initial yield");
@@ -572,11 +575,11 @@ fn yield_cannot_complete_a_read_even_during_cancellation() {
     use std::task::Poll;
     use vesper_fiber_abi::escrow::PulseWorkerShard;
 
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     for event in [Event::Yield, Event::Cancelled(Box::new(Event::Yield))] {
         let shard = PulseWorkerShard::admit(1, 1, 1).unwrap();
         let mut rt = NativeRuntime::with_escrow(DelayedDriver::default(), shard);
-        let (fiber, config) = fixed_read(&jit, &evidence);
+        let (fiber, config) = fixed_read(&proto, &evidence);
         let (id, ticket) = rt
             .spawn_with_escrow(
                 &mut Some((fiber, Some(dev_null()))),
@@ -641,7 +644,7 @@ fn dropping_a_retained_task_in_worker_callbacks_preserves_its_barrier() {
     const SLOTS: usize = 2;
     const PAYLOAD: usize = 1;
     const RESULT: u64 = 42;
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     for drop_in_prepare in [true, false] {
         let shard = PulseWorkerShard::admit(PAYLOAD, SLOTS, PAYLOAD * SLOTS).unwrap();
         let mut rt = NativeRuntime::with_escrow(
@@ -651,7 +654,7 @@ fn dropping_a_retained_task_in_worker_callbacks_preserves_its_barrier() {
             },
             shard,
         );
-        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let fiber = proto.spawn_pulse_read(1, evidence.clone()).unwrap();
         let (id, ticket) = rt
             .spawn_with_escrow(
                 &mut Some((fiber, Some(dev_null()))),
@@ -669,7 +672,7 @@ fn dropping_a_retained_task_in_worker_callbacks_preserves_its_barrier() {
         assert_eq!(retained.task.fiber_id(), id);
         assert!(HELD.replace(Some(retained.task)).is_none());
 
-        let other = jit.spawn_pulse_read(2, evidence.clone()).unwrap();
+        let other = proto.spawn_pulse_read(2, evidence.clone()).unwrap();
         rt.spawn_with_escrow_batch(
             &mut Some((other, None)),
             0,
@@ -702,13 +705,16 @@ fn dropping_a_retained_task_in_worker_callbacks_preserves_its_barrier() {
 
 #[test]
 fn faulted_tasks_are_retained_and_recoverable() {
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     let async_id = evidence.identity(1).unwrap();
     let mut rt = NativeRuntime::new(DelayedDriver {
         restart_on_submit: true,
         ..Default::default()
     });
-    let id = rt.spawn(jit.spawn_pulse_read(1, evidence).unwrap(), Some(dev_null()));
+    let id = rt.spawn(
+        proto.spawn_pulse_read(1, evidence).unwrap(),
+        Some(dev_null()),
+    );
     let incomplete = rt.drain(16, false).unwrap_err();
     let Incomplete::Retained { fiber_ids } = &incomplete.reason else {
         panic!("{:?}", incomplete.reason)
@@ -733,12 +739,15 @@ fn faulted_tasks_are_retained_and_recoverable() {
 
 #[test]
 fn a_driver_that_drops_requests_is_reported_as_lost() {
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     let mut rt = NativeRuntime::new(DelayedDriver {
         drop_on_submit: true,
         ..Default::default()
     });
-    let id = rt.spawn(jit.spawn_pulse_read(1, evidence).unwrap(), Some(dev_null()));
+    let id = rt.spawn(
+        proto.spawn_pulse_read(1, evidence).unwrap(),
+        Some(dev_null()),
+    );
     let incomplete = rt.drain(16, false).unwrap_err();
     let Incomplete::Lost { fiber_ids } = &incomplete.reason else {
         panic!("{:?}", incomplete.reason)
@@ -750,10 +759,10 @@ fn a_driver_that_drops_requests_is_reported_as_lost() {
 fn unscoped_tasks_keep_the_v1_in_flight_cancellation_contract() {
     // NativeTask::new outside a runtime: an in-flight read cancelled by the
     // driver arrives as ECANCELED on the error edge (unchanged behaviour).
-    let (jit, evidence, _) = setup();
+    let (proto, evidence, _) = setup();
     let mut s = vesper_pulse::scheduler::Scheduler::new(DelayedDriver::default());
     s.spawn(NativeTask::new(
-        jit.spawn_pulse_read(1, evidence).unwrap(),
+        proto.spawn_pulse_read(1, evidence).unwrap(),
         Some(dev_null()),
     ));
     for _ in 0..2 {
@@ -789,7 +798,7 @@ fn quiet_pipe() -> (File, File) {
 
 #[test]
 fn kernel_cancellation_during_io_on_every_host_driver() {
-    // Other tests map JIT code and stacks concurrently. A new mapping may
+    // Other tests map prototype code and stacks concurrently. A new mapping may
     // legitimately take the just-released address before we can reuse it.
     // Keep the exact-address assertion in a process with no sibling tests.
     const PROBE: &str = "VESPER_KERNEL_CANCEL_PROBE";
@@ -828,9 +837,9 @@ fn kernel_cancellation_during_io_on_every_host_driver() {
         // A pipe nobody writes to: the read stays in the kernel until
         // cancelled.
         let (reader, writer) = quiet_pipe();
-        let (jit, evidence, _) = setup();
+        let (proto, evidence, _) = setup();
         let mut rt = NativeRuntime::new(driver);
-        let (fiber, config) = fixed_read(&jit, &evidence);
+        let (fiber, config) = fixed_read(&proto, &evidence);
         let id = rt.spawn(fiber, Some(reader));
         for _ in 0..4 {
             rt.tick(false).unwrap();

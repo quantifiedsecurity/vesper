@@ -1,15 +1,19 @@
 //! The seed-copy guard ("Crates the compiler links" in
 //! docs/maintenance/porting-a-crate.md). No port-backed package,
 //! that is no package whose build script runs this harness, may be in the
-//! normal or build dependency closure of the Rust the shipped compiler links
-//! (`vesper-cranelift-sys`, the Cranelift shim) or of the
+//! normal or build dependency closure of the Rust that native executables
+//! link (`vesper-native-link` and `vesper-fiber-abi`) or of the
 //! verified backend (`vesper-codegen-verified`, which links no Vesper-built
 //! code at all). Bazel checks the same on its own graph
 //! (crates/vesper-port-harness/BUILD.bazel, `:compiler_closure_has_no_ports`).
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const ROOTS: [&str; 2] = ["vesper-cranelift-sys", "vesper-codegen-verified"];
+const ROOTS: [&str; 3] = [
+    "vesper-native-link",
+    "vesper-fiber-abi",
+    "vesper-codegen-verified",
+];
 
 fn metadata() -> Option<Value> {
     // Cargo sets CARGO for the tests it runs; Bazel does not, and runs the
@@ -134,7 +138,7 @@ fn guard_fails_when_the_linked_rust_reaches_a_port() {
         eprintln!("skipped: not run by Cargo");
         return;
     };
-    // The deliberate violation: point the Cranelift shim fiber ABI crate's dependency on the
+    // The deliberate violation: point the fiber ABI crate's dependency on the
     // Pulse seed at the port-backed package instead.
     let names = names(&meta);
     let id = |name: &str| {
@@ -158,5 +162,5 @@ fn guard_fails_when_the_linked_rust_reaches_a_port() {
         .find(|d| d["pkg"] == seed.as_str())
         .expect("vesper-fiber-abi depends on vesper-pulse-seed");
     dep["pkg"] = Value::String(port);
-    assert_eq!(violations(&meta, "vesper-cranelift-sys"), ["vesper-pulse"]);
+    assert_eq!(violations(&meta, "vesper-fiber-abi"), ["vesper-pulse"]);
 }
