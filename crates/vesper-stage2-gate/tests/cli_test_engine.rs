@@ -40,6 +40,8 @@ const GOLDEN_FAMILY: &str = "test";
 const ONLY_ENV: &str = "VESPER_TEST_ENGINE_ONLY";
 /// The Anvil package, whose tests all run under the engine.
 const ANVIL_PACKAGE: &str = "packages/vesper-anvil";
+/// The `VESPER_TEST_ENGINE_ONLY` value that runs just that case.
+const ANVIL_PACKAGE_SELECTOR: &str = "anvil_package";
 const ANVIL_PACKAGE_SUMMARY: &str = "tests: 27 passed, 0 failed (0 file error(s))\n";
 const ANVIL_PACKAGE_FUEL: u64 = 400_000_000_000;
 /// Prints the Rust-free answers without comparing them (development).
@@ -740,7 +742,7 @@ test {
                 );
             }
         }
-        if only.is_none() || only.as_deref() == Some("anvil_package") {
+        if only.is_none() || only.as_deref() == Some(ANVIL_PACKAGE_SELECTOR) {
             // The Anvil package's own unit tests: its manifest depends on
             // @vesper/sim-session, loaded from the repository.
             let argv = ["vesper", "test", ANVIL_PACKAGE, "--no-cache"]

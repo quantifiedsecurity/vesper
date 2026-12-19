@@ -297,8 +297,10 @@ copy struct LoopPlace {
     body_start: u64,
     body_end: u64,
     // The span the loop's lowered match scrutinee gets when the loop lends
-    // its elements, or NONE64.
+    // its elements, or NONE64 (also when its numbering is not modelled).
     origin: u64,
+    // Whether the loop lends its elements.
+    lent: bool,
 }
 
 fn arg_at(in ck: Ck, i: u64) -> Arg {
@@ -1333,7 +1335,7 @@ fn mark_unique_move(in ck: Ck, inout returns: ChunkSeq[u8], container: Ex, opera
 
 // Only a complete explicit record supplies every value here. An omitted
 // field could evaluate a default outside the recorded initializer operands.
-fn mark_returned_record(in ck: Ck, inout returns: ChunkSeq[u8], e: u32, value: Ex) {
+fn mark_returned_record(in ck: Ck, inout returns: ChunkSeq[u8], e: u32, value: Ex, outer: Ex) {
     let variant = match ordinary_record(in ck, ex_type(in ck, e)) {
         Option::Some(v) => v,
         Option::None => return,
@@ -1356,7 +1358,7 @@ fn mark_returned_record(in ck: Ck, inout returns: ChunkSeq[u8], e: u32, value: E
         }
     }
     for i in 0..count {
-        mark_unique_move(in ck, inout returns, value, ck.kid(widen_u64(value.a) +% i));
+        mark_unique_move(in ck, inout returns, outer, ck.kid(widen_u64(value.a) +% i));
     }
 }
 
@@ -1370,7 +1372,14 @@ fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
         return;
     }
     if value.kind == E_STRUCT {
-        mark_returned_record(in ck, inout returns, e, value);
+        mark_returned_record(in ck, inout returns, e, value, value);
+        return;
+    }
+    // Each arm of a returned `match` is returned in turn.
+    if value.kind == E_MATCH {
+        for i in 0..widen_u64(value.n) {
+            mark_return_operands(in ck, inout returns, ck.arm(widen_u64(value.a) +% i).body);
+        }
         return;
     }
     // A tuple has no defaults. A unique bare operand of a direct
@@ -1387,6 +1396,27 @@ fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
         return;
     }
     let callee = ck.ex(value.x);
+    // A constructor (`Result::Ok(Inv { .. })`) hands its operands to the
+    // value returned: a bare name or a complete record among them leaves the
+    // frame with it.
+    if callee.kind == E_NAME
+        && fn_index(in ck, callee.x) == NONE32
+        && constructor(in ck.ctx.world, NONE32, callee.z) != NONE64
+    {
+        for i in 0..widen_u64(value.n) {
+            let arg = arg_at(in ck, widen_u64(value.a) +% i);
+            if widen_u64(arg.expr) >= ck.exs.len() {
+                continue;
+            }
+            let operand = ck.ex(arg.expr);
+            if operand.kind == E_NAME {
+                mark_unique_move(in ck, inout returns, value, arg.expr);
+            } else if operand.kind == E_STRUCT {
+                mark_returned_record(in ck, inout returns, arg.expr, operand, value);
+            }
+        }
+        return;
+    }
     if callee.kind != E_NAME || callee.y != 0 || fn_index(in ck, callee.x) == NONE32 {
         return;
     }
@@ -2201,6 +2231,11 @@ fn match_borrows_write_with_buffers(
     inout written: ChunkSeq[u32],
 ) -> bool {
     if (!writable && copy_place(in ck, scrutinee)) || place_root(in ck, scrutinee) != wr.root {
+        return false;
+    }
+    // A binding of the same name (an arm's binder) is another place.
+    let held_site = root_site(in ck, scrutinee);
+    if held_site != NONE64 && wr.site != NONE64 && held_site != wr.site {
         return false;
     }
     field_chain(in ck, scrutinee, inout held);
@@ -3200,6 +3235,7 @@ fn push_loop_place(
     place: u32,
     body: Ex,
     origin: u64,
+    lent: bool,
     inout loop_places: ChunkSeq[LoopPlace],
 ) -> bool {
     let root = @vesper/check-core-typing::opfacts::place_root(in ck, place);
@@ -3219,6 +3255,7 @@ fn push_loop_place(
         body_start: body.start,
         body_end: body.end,
         origin,
+        lent,
     });
     true
 }
@@ -3390,7 +3427,7 @@ fn loop_place_findings_with_buffers(
                 Option::None => continue,
             };
             if name.start >= wr.start && name.end <= wr.end {
-                if place.origin != NONE64 || name.start != wr.start || name.end != wr.end {
+                if place.lent || name.start != wr.start || name.end != wr.end {
                     return false;
                 }
                 write = true;
@@ -3416,10 +3453,15 @@ fn loop_place_findings_with_buffers(
             return false;
         }
     }
+    // A finding of a lent loop names the span of its lowered match: where
+    // that numbering is not modelled, the finding cannot be reported.
+    if place.lent && place.origin == NONE64 && !accessed.is_empty() {
+        return false;
+    }
     for k in 0..accessed.len() {
         let start = spans.try_get(k *% 2).unwrap_or(NONE64);
         let end = spans.try_get((k *% 2) +% 1).unwrap_or(NONE64);
-        let lent = place.origin != NONE64;
+        let lent = place.lent;
         found.push(FailUnwind {
             kind: FINDING_LOOP_PLACE,
             // The place the loop iterates; the place accessed is `name`.
@@ -3839,6 +3881,11 @@ fn move_conflicts(
     if matched && lent && is_param_site(in spans, root, root_site(in ck, e)) {
         return false;
     }
+    // So does one on a field of a lent loop element, an implicit shared
+    // parameter: `lent_uses_ok` has vetted what the arms bind.
+    if matched && lent_element_site(in ck, root, site) {
+        return false;
+    }
     if !matched
         && (lent
             || borrowed_view(in ck, root, root_site(in ck, e))
@@ -3864,6 +3911,28 @@ fn move_conflicts(
     }
     let (scope, _) = function_at(in spans, moved.start);
     move_blocked(in ck, e, root, terminal, scope, loops)
+}
+
+// Whether `site` is the binder of the element a lent `for` loop binds.
+fn lent_element_site(in ck: Ck, root: u32, site: u64) -> bool {
+    if site == NONE64 {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        if ck.ex_kind(wrapping_u32(i)) != E_FOR {
+            continue;
+        }
+        let each = ck.ex(wrapping_u32(i));
+        if each.kind != E_FOR || !lent_iter(in ck, each.x, each.y) {
+            continue;
+        }
+        if let Option::Some(binding) = ck.pat_extras.try_get(widen_u64(each.y)) {
+            if binding.name == root && binding.start == site {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // lower_let_else uses the same binder span for the match arm and the
@@ -5007,9 +5076,7 @@ pub fn maybe_ownership_error(
                 && loop_place_touched(inout ck, ex.x, body.start, body.end)
             {
                 let origin = lent_origin(in ck, wrapping_u32(i), ex.x, after);
-                if origin == NONE64
-                    || !push_loop_place(in ck, ex.x, body, origin, inout loop_places)
-                {
+                if !push_loop_place(in ck, ex.x, body, origin, true, inout loop_places) {
                     declined_expr = wrapping_u32(i);
                     return OWNERSHIP_LOOP_PLACE;
                 }
@@ -5034,7 +5101,7 @@ pub fn maybe_ownership_error(
                 let body = ck.ex(ex.z);
                 let place = iterated_place(in ck, ex.x);
                 if loop_place_touched(inout ck, place, body.start, body.end)
-                    && !push_loop_place(in ck, place, body, NONE64, inout loop_places)
+                    && !push_loop_place(in ck, place, body, NONE64, false, inout loop_places)
                 {
                     declined_expr = wrapping_u32(i);
                     return OWNERSHIP_LOOP_PLACE;
@@ -5320,7 +5387,8 @@ pub fn maybe_ownership_error(
         }
         let mut k = ck.next_enclosing(0, wr.start, wr.end);
         while k < count {
-            let m = ck.ex(wrapping_u32(k));
+            let here = wrapping_u32(k);
+            let m = ck.ex(here);
             k = ck.next_enclosing(k +% 1, wr.start, wr.end);
             if m.kind != E_MATCH {
                 continue;
@@ -5341,6 +5409,7 @@ pub fn maybe_ownership_error(
                 scrutinee = ck.ex(s.x).x;
             }
             if match_borrows_write(inout ck, scrutinee, wr, m.y == MATCH_WRITABLE_FLAG) {
+                declined_expr = here;
                 return OWNERSHIP_MATCH;
             }
         }

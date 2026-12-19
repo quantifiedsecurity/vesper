@@ -541,6 +541,7 @@ const NO_INTERVAL: u32 = 0;
 // `pass_word(Pass::Inout)` of the stream.
 const PASS_IN: u8 = 0;
 const PASS_INOUT: u8 = 1;
+const PASS_SINK: u8 = 2;
 // `FailUnwind.use_start` of a frozen finding whose argument also carried a
 // pass-mode mismatch (E0308): Rust's row for it comes first.
 const FROZEN_AFTER_MISMATCH: u64 = 1;
@@ -2757,6 +2758,11 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
         if arg.pass == PASS_INOUT || capability {
             return true;
         }
+        // An explicit `sink` operand of a place intrinsic (`replace`, `swap`)
+        // moves its value: it lends nothing.
+        if f == NONE32 && !method && fn_ty == NONE32 && arg.explicit && arg.pass == PASS_SINK {
+            continue;
+        }
         if method {
             if method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x)) {
                 return true;
@@ -2783,11 +2789,14 @@ fn borrows_frozen(
     inout ck: Ck,
     in binders: FrozenBinders,
     inout found: ChunkSeq[FailUnwind],
+    inout declined_at: u32,
 ) -> bool {
     if binders.names.is_empty() {
         return false;
     }
     for i in 0..ck.exs.len() {
+        // Where a decline happened, for `VESPER_DECLINE_WHY`.
+        declined_at = wrapping_u32(i);
         let ex = ex_at(in ck, i);
         if !ck.rejected_clauses.is_empty() {
             let mut rejected = false;
@@ -6725,8 +6734,22 @@ fn checked_typed(
     }
     let binders = frozen_binders(inout ck, in source, in a);
     let mut frozen_found = ChunkSeq::new[FailUnwind]();
-    if borrows_frozen(inout ck, in binders, inout frozen_found) {
-        return reason_text(in REASON_FROZEN);
+    let mut frozen_at = NONE32;
+    if borrows_frozen(inout ck, in binders, inout frozen_found, inout frozen_at) {
+        let mut why = reason_text(in REASON_FROZEN);
+        if d.defer_world && frozen_at != NONE32 {
+            let ex = ck.ex(frozen_at);
+            why.extend(in " at bytes ".as_bytes());
+            push_decimal(inout why, ex.start);
+            why.extend(in "..".as_bytes());
+            push_decimal(inout why, ex.end);
+            let text = source.as_bytes();
+            if ex.start < ex.end && ex.end <= text.len() {
+                why.extend(in " ".as_bytes());
+                why.extend(in text[ex.start..ex.end]);
+            }
+        }
+        return why;
     }
     if !frozen_found.is_empty() {
         // The linear proof's findings come per function; one order for
@@ -6991,7 +7014,10 @@ fn pass1_ownership_rows(
     }
     let binders = frozen_binders(inout ck, in source, in a);
     let prior = unwinds.len();
-    if borrows_frozen(inout ck, in binders, inout unwinds) || unwinds.len() != prior {
+    let mut frozen_at = NONE32;
+    if borrows_frozen(inout ck, in binders, inout unwinds, inout frozen_at)
+        || unwinds.len() != prior
+    {
         return false;
     }
     finish_rows(inout d, in ck, in unwinds, in a, false);
