@@ -1,14 +1,27 @@
 use @vesper-std/arena::idx_from_raw;
-use @vesper/ast::{Ast, FnNode, PAT_CONSTRUCTOR, PatNode, VariantNode, list_at, list_len, none};
+use @vesper/ast::{
+    Ast,
+    FnNode,
+    ImplNode,
+    PAT_CONSTRUCTOR,
+    PatNode,
+    VariantNode,
+    list_at,
+    list_len,
+    none,
+    type_name,
+};
+use @vesper/check-collect::name_text;
 use @vesper/check-data::util::{n32, u32_at};
 use self::ghost::{PAIR_WORDS, erased, package_name};
 use self::ghost_purity::ghost_result_of_runtime;
 use self::ghost_transfer::runtime_slot;
-use self::modes_4axis::{ERASED, bound};
+use self::modes_4axis::{ERASED, bound, symbol};
 use self::unknown_types::{adt_node, field_node, fn_node, param_node, variant_node};
 
 const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
+const METHOD_SEPARATOR: Str = "::";
 
 pub fn ghost_field(in a: Ast, name: u32, field: u32) -> bool {
     for i in 0..a.adts.len() {
@@ -60,7 +73,7 @@ fn names_contain(in names: ChunkSeq[u32], name: u32) -> bool {
 pub fn erase_items(
     in a: Ast,
     in declarations: Ast,
-    inout b.{fns, list_spare, lists, m_bounds, m_items, pats, pool, variants}: Ast,
+    inout b.{fns, impls, list_spare, lists, m_bounds, m_items, pats, pool, variants}: Ast,
 ) {
     b.m_items.clear();
     // The names of the erased items: their trait bounds go with them.
@@ -83,6 +96,33 @@ pub fn erase_items(
                 continue;
             }
             b.m_items.push(id);
+        }
+    }
+    // An erased method leaves its impl like an erased function leaves the module:
+    // its body names the erased receiver, which the runtime projection no longer has.
+    for i in 0..a.impls.len() {
+        if let Option::Some(imp) = a.impls.at(i) {
+            let methods_mark = b.list_mark();
+            for j in 0..list_len(in a, imp.methods) {
+                let id = list_at(in a, imp.methods, j);
+                if erased(in a, fn_node(in a, id).result) && !ghost_result_of_runtime(in a, id) {
+                    // A method's bounds are owned by `Type::method`.
+                    let mut qualified = name_text(in a, type_name(in a, imp.ty));
+                    qualified.push_str(in METHOD_SEPARATOR);
+                    qualified.push_str(in name_text(in a, fn_node(in a, id).name).as_str());
+                    let owner = symbol(in a, qualified.as_str());
+                    if owner != none() {
+                        dropped.push(owner);
+                    }
+                } else {
+                    b.list_word(id);
+                }
+            }
+            let methods = b.finish_list(methods_mark);
+            b.impls.set(
+                idx_from_raw[ImplNode](n32(i)),
+                ImplNode { ty: imp.ty, generics: imp.generics, methods },
+            );
         }
     }
     b.m_bounds.clear();
