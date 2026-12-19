@@ -1,9 +1,9 @@
 //! Tier 0: lossless classification of arbitrary or incomplete snippets.
 //!
 //! The classes come from the Vesper classifier (`vesper/src/lib.ves`) over
-//! the token stream and the parse of `@vesper/front`; the Rust reference it
-//! was ported from lives in `tier0_reference.rs` and is built only without
-//! `cfg(vesper_port)`, by the frozen seed package.
+//! the token stream and the parse of `@vesper/front`; the Rust reference
+//! lives in `tier0_reference.rs` and is built only without
+//! `cfg(vesper_port)`, by the Rust build in seed/ and the wasm32 guest.
 #[cfg(vesper_port)]
 use crate::{ChromaError, HighlightSpan, verify_lossless_spans};
 

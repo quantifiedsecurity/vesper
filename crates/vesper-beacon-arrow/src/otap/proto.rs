@@ -3,10 +3,9 @@
 //! enum values follow the upstream file; this module carries no gRPC service
 //! stubs.
 //!
-//! The protobuf wire codec is the Vesper port (`vesper/src/proto.ves`,
-//! Rust-exit SH6 lane 18, #1413): it writes the bytes prost writes and
-//! accepts what prost accepts. This module only sizes buffers and copies the
-//! scanned fields out.
+//! The protobuf wire codec is the Vesper port (`vesper/src/proto.ves`): it
+//! writes the bytes prost writes and accepts what prost accepts. This module
+//! only sizes buffers and copies the scanned fields out.
 
 use crate::binding;
 

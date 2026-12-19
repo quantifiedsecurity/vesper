@@ -3,7 +3,7 @@
 //! and converts their results and failures back to the crate's own types.
 //! Each parser fills `w` with the integer fields it reads and `d` with the
 //! byte arrays, both in reading order; [`Fields`] reads them back in the
-//! same order. The Rust bodies these replace are the seed copy's.
+//! same order.
 use crate::cca::{
     CCA_REMS, CcaCollection, CcaEndorsement, CcaPlatformClaims, CcaPlatformProfile, CcaRealmClaims,
     CcaRealmProfile, CcaSwComponent, CcaTbbRotpk, CcaToken, CoseAlg, CoseSign1, P384_SEC1_LEN,

@@ -1,8 +1,6 @@
 //! Scalar source contracts (`{ v: T | phi }` and `inout T ~> U`), proved by the
-//! Vesper checker's solver (#7550). They replace the scalar solver cases of
-//! `tests/source_contracts.rs`, which needed Bitwuzla and the Rust compiler:
-//! `vesper check` accepts a program whose obligations all hold and reports
-//! E1599 for one that has a counterexample, as the Rust checker did.
+//! Vesper checker's solver: `vesper check` accepts a program whose
+//! obligations all hold and reports E1599 for one that has a counterexample.
 mod support;
 use serde_json::Value;
 use std::{
@@ -43,8 +41,8 @@ impl Source {
 
     /// `vesper check --json`: whether it accepted, and the diagnostic codes.
     fn codes(&self) -> (bool, Vec<String>) {
-        // Run the same assertions on the composed Stage 2 CLI before a
-        // native bootstrap is available. Grant only this case's directory.
+        // With the composed Stage 2 CLI component named, run the same
+        // assertions on it under wasmtime. Grant only this case's directory.
         let mut cmd = if let Some(component) = std::env::var_os(COMPOSED_CLI) {
             let mut cmd = Command::new(
                 std::env::var_os(WASMTIME).expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
@@ -429,7 +427,7 @@ const ARRAY_RESULT: &str = "11";
 #[test]
 fn programs_with_contracts_run_once_the_proof_holds() {
     // The solver's proof erases the contracts, so the evaluator runs the
-    // underlying program (#8150).
+    // underlying program.
     assert_eq!(run(STATE), (true, STATE_RESULT.to_owned()));
     assert_eq!(run(ARRAY), (true, ARRAY_RESULT.to_owned()));
     // A program the proof rejects never runs.

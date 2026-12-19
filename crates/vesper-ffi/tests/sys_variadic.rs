@@ -1,7 +1,7 @@
-//! Variadic C functions in `.vsys` (`fn f(fixed.., ..., variadic..)`,
-//! SH6 lane 13, #1408): the parameters after `...` are the variadic
-//! arguments every call passes, each word-sized. Apple arm64 passes them on
-//! the stack, so the signature pads the eight integer argument registers.
+//! Variadic C functions in `.vsys` (`fn f(fixed.., ..., variadic..)`): the
+//! parameters after `...` are the variadic arguments every call passes, each
+//! word-sized. Apple arm64 passes them on the stack, so the signature pads
+//! the eight integer argument registers.
 use vesper_ffi::sys::*;
 
 fn source(triple: &str, abi: &str, body: &str) -> String {

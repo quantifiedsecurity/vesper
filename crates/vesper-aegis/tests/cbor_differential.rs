@@ -1,5 +1,5 @@
 //! The port's CBOR decoder (vesper/src/cbor.ves) against ciborium, the
-//! decoder it replaced and which coset still links (SH6 lane 8, #1403):
+//! decoder coset links:
 //! the same accept or reject, the same value and the same length used, on
 //! edge cases, the CCA and CoRIM vendor samples and the byte strings
 //! inside them with 2,000 mutations each, and 200,000 random inputs.

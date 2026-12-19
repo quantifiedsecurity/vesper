@@ -1,9 +1,9 @@
-//! Differential check of the ported front end (port wave P3b lane 6,
-//! #1068): seeded random choreography sources, valid and malformed, are
+//! Differential check of the ported front end: seeded random choreography
+//! sources, valid and malformed, are
 //! parsed, projected, checked for duality and explored, and the `Debug`
 //! text of every result is folded into one FNV-1a digest. The Vesper library
-//! must produce the digest pinned here, which the replaced Rust
-//! implementation computed (before #1068 deleted it).
+//! must produce the digest pinned here, which a Rust implementation of the
+//! same front end computed.
 use vesper_chorus::check::{ExploreLimits, explore, explore_locals};
 use vesper_chorus::{
     Choreography, GBranch, GlobalChor, RoleId, are_dual, parse_choreography, project_all,

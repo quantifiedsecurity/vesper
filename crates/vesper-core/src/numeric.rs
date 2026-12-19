@@ -170,9 +170,9 @@ pub enum IntegerKind {
     I16,
     I32,
     Isize,
-    /// `i128` (SH2 lane 2, #1174): two 64-bit words.
+    /// `i128`: two 64-bit words.
     I128,
-    /// `u128` (SH2 lane 2, #1174): two 64-bit words.
+    /// `u128`: two 64-bit words.
     U128,
 }
 /// Every one-word integer kind, in source spelling order. The 128-bit kinds
@@ -189,7 +189,7 @@ pub const INTEGER_KINDS: [IntegerKind; 10] = [
     IntegerKind::I64,
     IntegerKind::Isize,
 ];
-/// The two-word integer kinds `i128` and `u128` (SH2 lane 2, #1174).
+/// The two-word integer kinds `i128` and `u128`.
 ///
 /// Their values are exact in the `i128` domain of this module except `u128`
 /// values above `i128::MAX`: for `u128`, [`IntegerKind::max`] is

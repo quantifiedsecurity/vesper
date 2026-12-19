@@ -1,18 +1,17 @@
 //! `@vesper-std/arena`, `graph`, `intern` and `sort` at the sizes the
-//! evaluator cannot run (moved from the root tests std_arena, std_graph,
-//! std_intern and std_sort, #6846), and every std package checked on its own.
+//! evaluator cannot run, and every std package checked on its own.
 //!
 //! The programs are the Vesper modules packages/vesper-std/tests/src/*_model.ves,
 //! whose `@case` tests run the small sizes on the evaluator
 //! (`vesper test packages/vesper-std/tests`, imported_source_tests.rs). Here
 //! each module becomes the `main.ves` of a temporary driver package, with a
-//! `main` that runs the large sizes and compares them with the value the Rust
-//! model computed (arena: a recursive evaluation; graph: petgraph; intern: a
-//! `HashMap`; sort: `sort_unstable`, `sort_by_key`, `total_cmp`); `vesper
-//! build` links it into an executable whose exit status is 0 when every
-//! value matches, else the number of the first that does not. The models are
-//! not in the tree; the values were recorded from them at commit 72f569d
-//! (tests/std_*.rs), and the evaluator tests hold the small sizes' values.
+//! `main` that runs the large sizes and compares them with values recorded
+//! from Rust reference models (arena: a recursive evaluation; graph:
+//! petgraph; intern: a `HashMap`; sort: `sort_unstable`, `sort_by_key`,
+//! `total_cmp`); `vesper build` links it into an executable whose exit status
+//! is 0 when every value matches, else the number of the first that does
+//! not. The models are not in the tree; the evaluator tests hold the small
+//! sizes' values.
 //! The Strata conformance traces too heavy for the evaluator replay here.
 mod support;
 
@@ -63,8 +62,8 @@ const SORT_HELPERS: u64 = 11_640_522_255_910_037_753;
 /// The exit status of a driver whose values all match.
 const ALL_MATCH: i32 = 0;
 
-/// The Strata conformance traces of #847 (crates/vesper-alloc/tests/fixtures/
-/// strata/) the evaluator is too slow to replay: the trace file's stem, the
+/// The Strata conformance traces (crates/vesper-alloc/tests/fixtures/strata/)
+/// the evaluator is too slow to replay: the trace file's stem, the
 /// arguments of `map_trace(seed, ops, space, mode)` or `seq_trace(seed, ops)`,
 /// and the FNV-1a 64 hash of the trace without its `#` lines.
 const MAP_TRACES: [(&str, [u64; 4], u64); 4] = [
@@ -304,7 +303,7 @@ fn conformance_traces_replay_identically_as_an_executable() {
 /// Every std package checks on its own, within a capability ceiling of at
 /// most `Fail` and `Alloc`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn every_std_package_checks_on_its_own_within_the_ceiling() {
     let std = support::repo_root().join("packages/vesper-std");

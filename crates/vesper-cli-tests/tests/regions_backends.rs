@@ -1,13 +1,12 @@
-//! Source Strata regions on every backend (design §15, wave eight lane 8):
-//! the evaluator, the native JIT and AOT executables built with `vesper
-//! build` agree on region programs with aggregate payloads, on the bytes a
-//! region charges (`vesper.region.accounting/1`) and on run-time faults;
-//! escape attempts are rejected with the existing diagnostics; and the Lean
-//! model of the region rules (`lean/StrataRegions.lean`) checks.
+//! Source Strata regions on every backend (design §15): the evaluator, the
+//! native JIT and AOT executables built with `vesper build` agree on region
+//! programs with aggregate payloads, on the bytes a region charges
+//! (`vesper.region.accounting/1`) and on run-time faults; escape attempts are
+//! rejected with the existing diagnostics; and the Lean model of the region
+//! rules (`lean/StrataRegions.lean`) checks.
 //!
-//! The Lean theorems are about the model of the rules, not about the Rust
-//! checker or the backends; the backend agreement here is tested on these
-//! programs only.
+//! The Lean theorems are about the model of the rules, not about the checker or
+//! the backends; the backend agreement here is tested on these programs only.
 mod support;
 use std::path::PathBuf;
 use std::process::Command;

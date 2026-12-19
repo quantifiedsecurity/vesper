@@ -39,10 +39,10 @@ scope, and nothing else to be scoped as a comment, string or number.
 
 ## GitHub
 
-GitHub highlights `.ves` with Rust's grammar for now, through
-`*.ves linguist-language=Rust` in the root `.gitattributes`. Linguist only
-adds a new language once its extension is in wide use on GitHub (about 2,000
+GitHub highlights `.ves` with Rust's grammar, through
+`*.ves linguist-language=Rust` in the root `.gitattributes`. Linguist adds a
+new language only once its extension is in wide use on GitHub (about 2,000
 `.ves` files indexed in the last year, spread over many users, with the
 language's own author's repositories filtered out), and it vendors grammars
-from a repository under an approved open source license. Until then this
-grammar is for editors.
+from a repository under an approved open source license. This grammar is for
+editors.

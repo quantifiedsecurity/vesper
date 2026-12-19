@@ -1,6 +1,6 @@
 //! A linker that records what it is asked to link, for tests that compare a
 //! build for another target (one the host's `cc` cannot link) with the
-//! Rust-free `vesper`'s.
+//! native `vesper`'s.
 //!
 //! `vesper build --linker vesper-link-record` runs it twice over: once per
 //! package object to compile (`-c <file> -o <object>`) and once for the link
@@ -9,7 +9,7 @@
 //! run under the directory named by `RECORD_DIR_ENV`:
 //!
 //! * a compile appends its arguments, one line, to `COMPILES_FILE`;
-//! * the link copies its first argument (the Rust compiler's object) to
+//! * the link copies its first argument (the compiled object) to
 //!   `LINK_OBJECT_FILE` and writes its arguments, one per line, to
 //!   `LINK_ARGS_FILE`.
 

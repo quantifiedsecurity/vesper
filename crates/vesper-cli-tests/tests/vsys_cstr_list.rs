@@ -1,7 +1,7 @@
-//! `nocapture in argv: CStrList` (SH6 lane 13, #1408, gap G2): one source
-//! `Slice[u8]` of NUL-ended strings becomes C's NULL-terminated
-//! `char *const argv[]`, in the JIT, the evaluator's host and an executable
-//! that spawns a process with `posix_spawnp`.
+//! `nocapture in argv: CStrList`: one source `Slice[u8]` of NUL-ended strings
+//! becomes C's NULL-terminated `char *const argv[]`, in the JIT, the
+//! evaluator's host and an executable that spawns a process with
+//! `posix_spawnp`.
 mod support;
 
 fn host_jit() -> bool {

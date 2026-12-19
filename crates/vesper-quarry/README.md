@@ -1,6 +1,11 @@
 # Quarry host SQL, page core and durable store
 
-> **Frozen for the Vesper port** (port wave P1 lane 7, [#904](https://github.com/robot-head/vesper/issues/904)): the Rust SQL front end, optimizer, row executor and catalog take bug fixes only. `--features vesper-port` runs them from the Loom package in `vesper/`.
+The SQL front end, optimizer, row executor, access planner and vectorized
+executor, and most of the page, WAL, B+Tree and MVCC logic, are the Loom
+package `@vesper/quarry` in `vesper/src/`. The Rust in `src/` is the public
+API, file and device I/O, and the adapters in `src/port.rs` that call the
+Vesper code. The `vesper-port` feature changes nothing and is kept for
+callers.
 
 `vesper-quarry` is a bounded host library implementing the catalog, query
 checking, relational optimization, reference row execution, vectorized
@@ -10,8 +15,8 @@ record store, and a transactional B+Tree table store with MVCC snapshot
 isolation (`store::Store`) of [manuscript §35](../../docs/manuscript/README.md). Its only dependency is
 `vesper-simd` (for the selection-mask counting kernel). It is **not** a source
 `@sql` macro, WASI component, or compiler integration: source `@sql` remains a
-Forge-macro step, and nothing here is reachable from Vesper source yet. The
-older `durable::Db` holds opaque records; `store::Store` holds typed SQL tables
+Forge-macro step, and nothing here is reachable from Vesper source. `durable::Db`
+holds opaque records; `store::Store` holds typed SQL tables
 and runs `PreparedQuery` plans over committed snapshots.
 
 Run the self-checking example from the repository root:
@@ -20,8 +25,7 @@ Run the self-checking example from the repository root:
 cargo run -p vesper-quarry --example quarry
 ```
 
-Before registration, use `cargo run --manifest-path crates/vesper-quarry/Cargo.toml
---example quarry` (on one line). The example prepares a real SQL query, executes
+The example prepares a real SQL query, executes
 it before and after optimization, checks exact rows and outer-join nullability,
 and prints logical work counters. These counters are not timing benchmarks.
 
@@ -395,10 +399,8 @@ the WAL rule each makes the test fail.
 
 `vector::VectorEngine` plus `PreparedQuery::execute_vectorized` and
 `PreparedQuery::aggregate_vectorized` run checked plans over batches of rows
-(default 1,024 rows, configurable 1–65,536). The executor is the Vesper port
-in `vesper/src/vector.ves` (SH6 lane 6, #1999); the Rust executor it
-replaced (`src/vector.rs` column batches and `src/vector/join.rs`) was
-deleted. A relation is a list of tuples of input row positions, one per
+(default 1,024 rows, configurable 1–65,536). The executor is
+`vesper/src/vector.ves`. A relation is a list of tuples of input row positions, one per
 binding, so cells are read in place from the encoded data and no value is
 copied; predicates evaluate as whole-batch loops into three-valued byte
 masks (Kleene AND/OR/NOT, IS [NOT] NULL, NULL constants), and comparisons of
@@ -431,11 +433,11 @@ and bytes as `(offset, len)` lanes into one arena, and a 16-bit null mask per
 column. Re-executing into a warmed set of the same shape allocates no tiles
 and grows no arena (asserted by `allocated_tiles`/`arena_capacity`, not by a
 counting allocator, so no zero-allocation claim is made). The tiles are
-filled in Rust from the rows the port returns. Aggregates (`vector::Aggregate`): `CountRows`,
+filled in Rust from the rows the Vesper executor returns. Aggregates (`vector::Aggregate`): `CountRows`,
 `Count`, `Sum` (U64/I64 exact, `Overflow` iff the exact total does not fit;
 F64 in row order), `Min`, `Max` (first wins among equals), with
 `vector::aggregate_rows` as the row-at-a-time reference. SQL has no aggregate
-syntax yet, so aggregates are host calls over a query's output columns.
+syntax, so aggregates are host calls over a query's output columns.
 
 `tests/vector.rs` compares 39 predicates × 5 projections, unoptimized and
 optimized, under five engine/batch configurations (including batch size 1 and
@@ -515,13 +517,14 @@ Not built: latch coupling or concurrency inside one `Store` (callers serialize
 through `&mut` or `SharedStore`), leaf merge or rebalancing (empty leaves are
 freed), secondary indexes, serializable isolation, rows over 4,096 bytes.
 
-## Planner and online DDL specification (for the Vesper port)
+## Planner and online DDL specification
 
-Index selection in the SQL planner and online DDL are specified, not
-implemented, in Rust: see [`spec/planner-ddl.md`](spec/planner-ddl.md). The
+[`spec/planner-ddl.md`](spec/planner-ddl.md) specifies index selection in
+the SQL planner and online DDL. Access-path selection is implemented in
+Vesper (`PreparedQuery::access_plan`); online DDL is not implemented. The
 conformance cases live in `tests/fixtures/planner/` and are checked by
-`tests/planner_spec.rs`, which also runs a port given by `QUARRY_PORT_CMD`
-differentially against `golden.txt`.
+`tests/planner_spec.rs`, which can also run an external implementation given
+by `QUARRY_PORT_CMD` against `golden.txt`.
 
 `FsDevice::open_with(dir, DirectMode::Prefer)` opens the data file a second
 time with `O_DIRECT` (Linux x86_64, x86, riscv64, aarch64, arm) and uses it

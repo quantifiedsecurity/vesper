@@ -1,5 +1,5 @@
-//! The Rust MMIO transport the Vesper register file replaced (SH6 lane 14,
-//! #1409), kept only as the reference of src/port_reference_tests/mmio.rs.
+//! A Rust MMIO transport, used only as the reference of
+//! src/port_reference_tests/mmio.rs.
 #![allow(dead_code)]
 
 use super::*;

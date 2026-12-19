@@ -1,11 +1,9 @@
-//! `.vsys` imports carried by packages, `bool` and C strings (self-hosting
-//! SH1 lane 7, #1150).
+//! `.vsys` imports carried by packages, `bool` and C strings.
 //!
 //! * A package names its `.vsys` files in its manifest (`[package] vsys`);
 //!   `packages::load` reads them for every package in the graph, so a
 //!   dependency carries its own imports to libraries and executables.
-//! * `bool` parameters and results cross as one byte (this already worked
-//!   on main; the test keeps it working).
+//! * `bool` parameters and results cross as one byte.
 //! * `nocapture in s: CStr` passes a terminated copy of a `Slice[u8]` and
 //!   refuses one holding a NUL; `-> ForeignVal[T] errno` pairs the result
 //!   with the OS error code; `ForeignVal[NonNull[H]]` has no error arm.
@@ -127,7 +125,7 @@ fn run(c: &mut Command) -> String {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 // Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
 #[cfg_attr(
     any(
@@ -156,7 +154,7 @@ fn cli_checks_jits_and_runs_an_executable_over_std_fs() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn cli_reports_a_dependency_error_at_its_file() {
     let t = Temp::new("err");
@@ -220,7 +218,7 @@ fn a_library_build_links_a_carried_import_by_name() {
 
 /// `vesper build` links an executable with the static library a dependency's
 /// `.vsys` names: a C `probe_not` archived as `libprobe.a`. Unix hosts with
-/// `cc` and `ar` (Windows executables with imports are not linked yet).
+/// `cc` and `ar`.
 #[test]
 fn build_links_an_executable_with_a_dependency_library() {
     if cfg!(windows) || !host_jit() {

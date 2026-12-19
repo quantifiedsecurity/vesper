@@ -1,6 +1,5 @@
-//! P3b gaps lane 8 (#1093): a library package exports submodule items
-//! through `pub use` in its root module (Flux gap 2), names `.vsys`
-//! libraries from every module (Kinetic gap 5), and reports the errors of
+//! A library package exports submodule items through `pub use` in its root
+//! module, names `.vsys` libraries from every module, and reports the errors of
 //! a `.vsys` package build at their own file and line.
 mod support;
 use std::{path::PathBuf, process::Command};

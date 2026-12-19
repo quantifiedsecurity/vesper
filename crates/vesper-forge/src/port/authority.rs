@@ -2,7 +2,7 @@
 //! graph, the policies and a resolved fragment to the kernels
 //! `fg_requirements` (transitive requirements, `authority.ves`) and
 //! `fg_gate` (the emitted-code authority gate, `gate.ves`) of the Vesper
-//! library `forge` (self-hosting wave SH1 lane 14, #1157).
+//! library `forge`.
 //!
 //! The adapters number what the kernels compare (authorities, effects,
 //! policies, ceilings and expansions) and turn the kernels' records back

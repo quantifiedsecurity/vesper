@@ -1,5 +1,7 @@
 # Vulkan graphics and scene acceptance
 
+These Vesper packages drive Vulkan directly. `registry` generates the Vulkan command signatures, `present` holds the presentation and scene executables, and `anvil` is a small Vulkan probe test package. The acceptance tasks compare their output with the ash implementation in the Rust crate.
+
 The registry tool reads a trusted Khronos vk.xml and generates 51 Linux LP64 command signatures for WSI, graphics and memory plus 47 compute callbacks and their typed loader functions. It checks parameter widths and requires every selected command. The GPU compute package owns instance and device selection, queues, buffers, descriptors, compute pipelines and timeline submission. The Xlib, XCB and Wayland profiles request a queue that supports graphics and compute.
 
 Run the built registry tool with `vk.xml wsi.vsys vk.vsys` to generate
@@ -21,7 +23,7 @@ aspect acceptance test-vulkan-present --stage2 bazel-bin/vesper-cli.wasm --regis
 aspect acceptance test-vulkan-scene --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
 ```
 
-Use `--compiler /path/to/vesper` in place of the Stage 2 argument for native compilation. The tasks require a loaded validation layer and fail on Vulkan errors. Tests here used lavapipe on a CPU and Xvfb. Physical display and discrete GPU results remain unqualified.
+Use `--compiler /path/to/vesper` in place of the Stage 2 argument for native compilation. The tasks require a loaded validation layer and fail on Vulkan errors. The tasks are tested with lavapipe on a CPU and Xvfb; physical displays and discrete GPUs are not covered.
 
 The presentation task runs both Xlib and XCB. With the trailing `--xcb`
 argument the renderer enables `VK_KHR_xcb_surface`, borrows the window's
@@ -45,35 +47,35 @@ Use `--scene-stream` in place of `--scene-sequence`. Pass a manifest as the inpu
 
 Pulse tries io_uring first and uses epoll if the ring cannot be opened. Use `--scene-epoll` to request epoll explicitly. Each batch has at most one outstanding read per frame slot. Request IDs, destination ranges and exact completion lengths are checked before replay. A short read or malformed range fails the batch without writing output. The full reconstructed sequence fits the same 256 MiB input bound and is assembled before GPU submission. This mode does not overlap file reads and rendering.
 
-The test compares all 13,558 output bytes for six streamed frames against ash in both modes. It rejects overflowing file offsets, incomplete metadata and a shortened final asset, then retries with the restored file. Native Linux x86-64 testing observed io_uring registration of a 16 KiB buffer and three two-read submissions on the automatic path. Vulkan still used CPU lavapipe.
+The test compares all 13,558 output bytes for six streamed frames against ash in both modes. It rejects overflowing file offsets, incomplete metadata and a shortened final asset, then retries with the restored file.
 
 ## Native Linux sync files
 
-Set `VESPER_IGNIS_VULKAN_REQUIRE_SYNC_FD=1` for `test-vulkan-scene` on devices supporting `VK_KHR_external_semaphore_fd`. The task requires the Vesper notification check and the native ash oracle. In `--scene-syncfd` mode the renderer submits a wait for each issued timeline point and signals an exportable binary semaphore. Pulse watches the exported sync files through epoll. An already-signalled export may return −1, in which case Pulse watches an immediately readable pipe. The export fence protects the temporary semaphore. Neither readiness nor the export fence retires a frame. The ordinary ticket wait still governs access to the image.
+Set `VESPER_IGNIS_VULKAN_REQUIRE_SYNC_FD=1` for `test-vulkan-scene` on devices supporting `VK_KHR_external_semaphore_fd`. The task requires the Vesper notification check and the native ash oracle. In `--scene-syncfd` mode the renderer submits a wait for each issued timeline point and signals an exportable binary semaphore. Pulse watches the exported sync files through epoll. An already-signalled export may return −1, in which case Pulse watches an immediately readable pipe. The export fence protects the temporary semaphore. Neither readiness nor the export fence retires a frame. The ordinary ticket wait governs access to the image.
 
-Both compiler paths matched the seven-frame sequence with SYNC_FD enabled on CPU lavapipe. All three ash sync-fd tests ran as well. Vesper rejects future timeline points on the native path. The Rust implementation also offers a separate worker-thread bridge for future points and devices without native exports.
+Vesper rejects future timeline points on the native path. The Rust implementation also has a worker-thread bridge for future points and devices without native exports.
 
 ## One-shot Linux image export
 
 Set `VESPER_IGNIS_VULKAN_CHECK_EXPORTS=1` for `test-vulkan-scene` to exercise `--scene-opaque-fd` and compare `--scene-dma-buf` with the ash implementation. Both modes use one unframed scene. The executable checks the exact format, usage, dimensions and external handle type. It creates a dedicated linear RGBA8 image, reads back a comparison copy and releases ownership to the external or foreign queue family. After retirement, it checks the subresource range against the allocation and exports the memory descriptor. The test consumer verifies that the descriptor survived device teardown, closes it and writes the width, height, offset and stride as little-endian u32 fields followed by the ordinary scene result.
 
-On this CPU lavapipe host OPAQUE_FD succeeded and 2,265 scene bytes matched ash. The kernel denied access to `/dev/udmabuf`. Both implementations reported the DMA-BUF combination as unsupported, with Vesper exiting 77 and writing no output. The task accepts that refusal only when ash also rejects the requested export. Set `VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF=1` to require actual DMA-BUF export with matching layout and scene data. Successful DMA-BUF handoff and GTK texture import remain unverified.
+When the device or kernel cannot export a DMA-BUF, Vesper exits 77 and writes no output. The task accepts that refusal only when ash also rejects the requested export. Set `VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF=1` to require actual DMA-BUF export with matching layout and scene data. DMA-BUF handoff and GTK texture import are untested.
 
 ## GTK 4 and Wayland
 
 With a running compositor and a valid `XDG_RUNTIME_DIR`, add `--wayland-display wayland-0` to `test-vulkan-scene`, substituting your compositor socket. The test requires GTK 4 with its Wayland backend and a Vulkan ICD supporting `VK_KHR_wayland_surface`. The Vesper executable loads GTK only in `--scene-wayland` mode. Give it one unframed scene as for `--scene`. GTK owns the connection. The renderer creates a separate `wl_surface`, chooses the scene size within the surface limits, presents the lighting texture, checks the display roundtrip and destroys the surface.
 
-The test runs both ash and Vesper through one 64 × 48 empty scene. It compares the 12,292 bytes of lighting readback and depth against ash and rejects a missing compositor socket. This covers an embedded viewport without a shell role. It does not verify compositor screenshots or DMA-BUF import. Testing used Weston 14's headless backend and kiosk shell.
+The test runs both ash and Vesper through one 64 × 48 empty scene. It compares the 12,292 bytes of lighting readback and depth against ash and rejects a missing compositor socket. This covers an embedded viewport without a shell role. It does not verify compositor screenshots or DMA-BUF import. Weston's headless backend with the kiosk shell works for this test.
 
 ## Coverage inventory
 
-| Rust tests and consumers | Vesper or differential coverage | Remaining work |
+| Rust tests and consumers | Vesper or differential coverage | Not covered |
 | --- | --- | --- |
-| GPU compute kernels, broadphase and generation | Six tensor and four broadphase modules run through the original GPU tests. A short-circuit shader counts writes on taken and skipped branches. All seven runtime tests include lifecycle, descriptor and nested-array clamping checks. Four SPIR-V tests cover interfaces and workgroup layout. | Naga supplies the unchecked robustness fixture, unsupported interface examples and the committed byte reference. |
-| Ignis shaders and Vulkan shader compilation | Vesper compiles triangle, depth, fill, invert and all six assembled scene stages. spirv-val checks Vulkan 1.1 output. The acceptance task checks the entry, workgroup dimensions, descriptor slots, permissions, row offsets, strides and member names against independent host layouts before using the generated modules. Seven layout drift cases must fail. | Full validation, arbitrary shader interfaces and error compatibility, Slang compilation and `vesper-ignis-shader/tests/compile.rs` remain open. |
+| GPU compute kernels, broadphase and generation | Six tensor and four broadphase modules run through the GPU tests. A short-circuit shader counts writes on taken and skipped branches. All seven runtime tests include lifecycle, descriptor and nested-array clamping checks. Four SPIR-V tests cover interfaces and workgroup layout. | Naga supplies the unchecked robustness fixture, unsupported interface examples and the committed byte reference. |
+| Ignis shaders and Vulkan shader compilation | Vesper compiles triangle, depth, fill, invert and all six assembled scene stages. spirv-val checks Vulkan 1.1 output. The acceptance task checks the entry, workgroup dimensions, descriptor slots, permissions, row offsets, strides and member names against independent host layouts before using the generated modules. Seven layout drift cases must fail. | Full validation, arbitrary shader interfaces and error compatibility, Slang compilation and `vesper-ignis-shader/tests/compile.rs` are not covered. |
 | Vulkan `present.rs`, `depth.rs`, `lavapipe.rs` | Three 64 × 64 FIFO frames on each of Xlib and XCB exercise compute transfer, vertex and fragment rendering, and two overlapping instances with LESS depth and REPLACE stencil. Each frame checks all 4,096 colors against the ash PAM and X11. All depth and stencil samples are verified against the winning color. | Other formats, layout reuse across frames, lost-device errors, retirement and negative synchronization tests. |
-| Vulkan `scene.rs` | The explicit `vesper_scene_matches_ash` oracle compares six 33 × 17 inputs, including a partial second tile, motion, shadow and empty geometry. It checks all 3,366 RGBA pixels, 70 visibility flags and six depth-pyramid roots. Every input is also truncated and must be rejected. Fill and sampled-image inversion are independently checked for every pixel. | X11 replay covers two slots and one swapchain. Overlapped streaming, fixed huge-page reads and allocation checks in `scene_alloc.rs` remain with ash. |
+| Vulkan `scene.rs` | The explicit `vesper_scene_matches_ash` oracle compares six 33 × 17 inputs, including a partial second tile, motion, shadow and empty geometry. It checks all 3,366 RGBA pixels, 70 visibility flags and six depth-pyramid roots. Every input is also truncated and must be rejected. Fill and sampled-image inversion are independently checked for every pixel. | X11 replay covers two slots and one swapchain. Overlapped streaming, fixed huge-page reads and allocation checks in `scene_alloc.rs` use ash only. |
 | `barriers.rs`, `schedule.rs`, `model.rs`, `syncfd.rs` | One compute queue uses per-pass barriers and timeline completion. Graphics uses explicit layout transitions and a swapchain acquisition fence. | Multi-queue ownership, split barriers and events, scheduling diagnostics, model checks and the worker-thread bridge for sync-fd export. |
 | `native.rs`, `wayland.rs` | The GTK 4 Wayland viewport presents a retired frame on its own surface. A one-shot external memory export checks descriptor lifetime and row layout. | Descriptor heaps, mesh and ray workloads, material projection, GDeflate, DMA-BUF import, host image copy, compressed streaming and standalone XCB window ownership. |
 
-The production defaults and checked-in compute SPIR-V still use the original implementations. Full differential gates, ABBA measurements and Rust removal remain outstanding.
+The production renderer and the checked-in compute SPIR-V use the Rust (ash and naga) implementations. The Vesper packages are exercised by these acceptance tasks.

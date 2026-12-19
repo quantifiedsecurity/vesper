@@ -1,8 +1,14 @@
 # vesper-span
 
-Dependency-free, safe Rust source coordinates and checked editor data. There is
+Source coordinates and checked editor data. There is
 no filesystem access, compiler execution, rendering, serialization, provenance
 inference, or performance claim.
+
+The line table, coordinate conversions and the edit and diagnostic checks run
+in the Vesper package `@vesper/span` in `vesper/`, called through
+`port/binding.rs`; `src/` holds the public Rust types and the encodings the
+Vesper functions read. `replay/` (`@vesper/span-replay`) replays a recorded
+golden of calls against the Vesper package alone.
 
 `LineIndex::new(Arc<str>, Limits)` retains an immutable source snapshot. `text()`
 borrows it; `offset(Position)` maps a zero-based UTF-16 line/character to a byte
@@ -39,7 +45,7 @@ requires a nonempty code/message and at least one primary label; fixes require
 nonempty IDs/titles/edit lists. All spans refer to that same source, and each fix
 is an independent alternative. Counts, metadata, text and work are aggregated
 across the batch. `data()` exposes immutable checked data. This does not alter
-old compiler diagnostics, establish causal or semantic evidence, or guarantee a
+compiler diagnostics, establish causal or semantic evidence, or guarantee a
 fix compiles or preserves SemVer.
 
 Limits are logical payload/operation budgets, not process RSS, allocator

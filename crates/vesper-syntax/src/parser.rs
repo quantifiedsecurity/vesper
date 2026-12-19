@@ -420,12 +420,10 @@ pub fn parse(source: &str) -> Parse {
     (parse_table().parse)(source)
 }
 
-/// The swap-in point of `parse` (self-hosting SH1 lane 12, #1155): the
-/// hybrid Stage 2 build (crates/vesper-hybrid) installs a table whose
-/// `parse` is served by the Vesper front end and AST, from its static
-/// constructor. Nothing in the default compiler installs one, so [`parse`]
-/// is [`RUST_PARSE`]. An installed `parse` must return exactly what
-/// [`rust_parse`] returns (the hybrid's tests check it).
+/// The swap-in point of `parse`: [`install_parse`] replaces the table for
+/// the process. Nothing in the repository installs one, so [`parse`] is
+/// [`RUST_PARSE`]. An installed `parse` must return exactly what
+/// [`rust_parse`] returns.
 #[derive(Clone, Copy)]
 pub struct ParseTable {
     /// [`parse`].

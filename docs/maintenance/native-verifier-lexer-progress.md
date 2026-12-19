@@ -1,6 +1,6 @@
 # Source argument for lexer progress
 
-The corpus postcondition on `lex_step(s)` is `!result.done ==> result.pos > s.pos`. In v2 the native checker could not establish this from the scanner callees. The current implementation obtains the candidate state from `lex_one` and returns it when its EOF flag is set or its signed byte offset exceeds the input offset. A stalled active token raises a lexical diagnostic at the input offset.
+The corpus postcondition on `lex_step(s)` is `!result.done ==> result.pos > s.pos`. The implementation obtains the candidate state from `lex_one` and returns it when its EOF flag is set or its signed byte offset exceeds the input offset. A stalled active token raises a lexical diagnostic at the input offset.
 
 The native verifier type-checks and ownership-checks the ordinary compilation unit formed from the complete lexer and cursor modules and the injected input accessors. The proof itself allows the scanner call to return any well-typed candidate, independently of the byte stream. It binds the two signed positions, checks that the success edge returns the tested candidate, and checks that the other edge propagates an explicit error. There is no subtraction or addition in the comparison. This proves progress on every normal return. The scanner argument below explains why the stall diagnostic is unreachable on ordinary inputs. [Native rule](../../packages/vesper-verify-source/src/guarded_record.ves)
 
@@ -29,7 +29,3 @@ For `lex_at(i)`, the EOF branch constructs a token ending at `i`. Every other su
 Finally, `lex_one` returns an already-finished state unchanged. On an active state, exceeding the token budget raises a diagnostic. The remaining branch sets the candidate's position to the returned token's end and its done flag to the EOF test. A false done flag therefore selects exactly the strict-progress cases above.
 
 The named scanners, token construction and lexer step can be reviewed in the [lexer](../../packages/vesper-compiler/src/lexer.ves) and [cursor](../../packages/vesper-compiler/src/cursor.ves).
-
-## Lean extraction
-
-The Rust CLI reached the extraction stage on the five Stage 1 sources in manifest order with the generated empty-input accessors. It rejected the unit with `Lean extraction requires a pure CFG for iterative control flow and a tail expression for returns`. Restricting the unit to the scanner's transitive call dependencies reached a separate refusal, `unsupported Lean binary operator "&"`, in the character validation code. Each generated accessor describes one concrete input. A proof over all lexer inputs also needs a shared model for the immutable byte source.

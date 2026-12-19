@@ -1,6 +1,5 @@
-//! Lent handles (self-hosting SH4 lane 1, #1275): a Rust host lends its
-//! live `FunctionBuilder` and module to a Vesper hook for one call, and
-//! takes them back.
+//! Lent handles: a Rust host lends its live `FunctionBuilder` and module to a
+//! Vesper hook for one call, and takes them back.
 //!
 //! The host calls [`lend`] with the builder it is emitting into, its module,
 //! the request (an opcode and argument words) and the hook. The hook gets
@@ -79,7 +78,7 @@ pub fn lend<R>(
 
 /// [`lend`] of a module of `kind`: [`ModuleKind::Jit`] makes
 /// `vcl_module_kind` answer JIT and `vcl_define_function` normalize
-/// references as the Rust backend's JIT definitions do. (A freestanding
+/// references as for any JIT definition. (A freestanding
 /// object module is told apart by its target, so `kind` is
 /// [`ModuleKind::Object`] for one.)
 pub fn lend_as<R>(

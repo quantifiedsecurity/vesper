@@ -1,7 +1,7 @@
-//! The port-backed package's link to the Vesper port in `vesper/` (port wave
-//! P3b lane 8, #1070): the generated binding, the crate types it converts
+//! The port-backed package's link to the Vesper port in `vesper/`: the
+//! generated binding, the crate types it converts
 //! (`--rust-types crate::port`).
-//! Compiled only with cfg(vesper_port); the seed package never sees it.
+//! Compiled only with cfg(vesper_port).
 
 #[allow(clippy::all, dead_code, unsafe_code)]
 #[rustfmt::skip]

@@ -1,4 +1,4 @@
-//! Pilot crate for the Vesper port harness (port wave P0 lane 6, #878).
+//! Pilot crate for the Vesper port harness.
 //!
 //! The public API below has two implementations: Rust (`src/reference.rs`,
 //! the default) and Vesper (`vesper/pilot.ves`, under the `vesper-port`

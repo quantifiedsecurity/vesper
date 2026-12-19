@@ -1,8 +1,7 @@
-//! Worst-case stack over a static call graph (wave-five `CallGraph` shape).
+//! Worst-case stack over a static call graph.
 //!
 //! eBPF has no indirect calls apart from tail calls, which this crate does
-//! not support, so every edge is direct. Integration B merges this with the
-//! Cranelift stack analyzer of lane 3.
+//! not support, so every edge is direct.
 
 use std::fmt;
 

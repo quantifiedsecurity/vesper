@@ -1,24 +1,24 @@
-// @vesper/cli: the `vesper` command line with no Rust in it (Stage 2
-// retirement slice 4g, #2831). Stage 2 builds this package into a native
-// executable through @vesper/exe-builder, and the host links it against
-// the C library (`cc <object> -o vesper -lm`) and, since `build` (#2918),
-// the Cranelift shim (vesper-cranelift-sys). For wasm32-wasip2 it is
+// @vesper/cli: the `vesper` command line. Stage 2 builds this package
+// into a native executable through @vesper/exe-builder, and the host
+// links it against the C library (`cc <object> -o vesper -lm`) and the
+// Cranelift shim (vesper-cranelift-sys). For wasm32-wasip2 it is
 // composed with the Cranelift component (`//:vesper-cli.wasm`).
 //
-// It answers what runs in Vesper without the Rust CLI around it: no
-// arguments and `--help` print the help, and `--version` the banner, byte
-// for byte as `vesper` does (@vesper/driver::cli). Every command says it
-// is not here yet and exits with 1, except `build` of a package's native
-// executable (build.ves, #2918), `build` of a single source file (checked
-// by the compile commands' front, then built as a one-module package,
-// #5726) and `check`, `run`, `jit` and `emit` through the compile
-// commands' front (front.ves, #2922), which answers what its Vesper host
-// runs and says the rest is not here yet. `fmt`, `graph`, `ebpf check` (with
-// `--load`, ebpf.ves, #6620) and the hand-off to `vesper-<tool>` programs
-// run in Vesper end to end through @vesper/cli-commands, as the hybrid's
-// driver runs them (#2906); the verified build and the `lsp`
-// loop join as they leave the Rust engines. `sim-host` serves its JSON line
-// protocol over standard input and output (sim_host.ves, #6622).
+// No arguments and `--help` print the help, and `--version` the banner
+// (@vesper/driver::cli). `build` makes a package's native executable
+// (build.ves), or builds a single source file as a one-module package
+// once the compile commands' front has checked it; `check`, `run`, `jit`
+// and `emit` go through that front (front.ves), which answers what its
+// Vesper host runs and says the rest is not here yet. `fmt`, `graph`,
+// `verify`, `proof-audit`, `ebpf check` (with `--load`, ebpf.ves) and
+// the hand-off to `vesper-<tool>` programs run through
+// @vesper/cli-commands; `doc`, `forge`, `lint` and `test` parse their
+// options in @vesper/cli-engine-commands and run their engines through
+// this package's @vesper/driver-engines override. `lsp` serves the
+// Vesper session of @vesper/lsp-server, `sim-host` serves its JSON line
+// protocol over standard input and output (sim_host.ves), and a script
+// runs through the launcher (script.ves). A command that is not the
+// compiler's runs its `vesper-<tool>`.
 use @vesper/driver::{Args, args_new, args_push, eq};
 use @vesper-std/env::{arg_bytes, arg_count, os_name, var_bytes};
 use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
@@ -53,8 +53,8 @@ use self::sim_host::{SimRun, run_sim_host};
 use self::tool_facts::run_tool_facts;
 use self::verify_extract::run_extract;
 
-// Exit statuses: Rust's for a failed command, and for a panicking `main`
-// (a failed print, as `print!` panics).
+// Exit statuses: 1 for a failed command, and 101 for a panicking `main`
+// (a failed print).
 const EXIT_OK: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 const EXIT_PANIC: u64 = 101;
@@ -64,38 +64,38 @@ const ARG_COMMAND: u64 = 1;
 const NOT_YET: Str = ": not yet in the Rust-free vesper (#2831)\n";
 const ERROR_PREFIX: Str = "vesper: ";
 const BUILD: Str = "build";
-// The compile commands the front answers (front.ves, #2922).
+// The compile commands the front answers (front.ves).
 const CHECK: Str = "check";
 const EMIT: Str = "emit";
 const RUN: Str = "run";
 const JIT: Str = "jit";
-// The commands whose option parsing is Vesper but whose engines are still
-// the Rust compiler's (@vesper/cli-engine-commands, #2921): their `--help`
-// and usage errors answer as `vesper` does, and the engine says it is not
-// here yet (@vesper/cli's @vesper/driver-engines override).
+// The commands whose options @vesper/cli-engine-commands parses and whose
+// engines are this package's @vesper/driver-engines override: their
+// `--help` and usage errors come from the option parser, and an engine
+// the override does not have says it is not here yet.
 const DOC: Str = "doc";
 const FORGE: Str = "forge";
 const LINT: Str = "lint";
 const TEST: Str = "test";
-// The commands that run in Vesper end to end (@vesper/cli-commands, #2906).
+// The commands that run in Vesper end to end (@vesper/cli-commands).
 const FMT: Str = "fmt";
 const GRAPH: Str = "graph";
 const VERIFY: Str = "verify";
 const PROOF_AUDIT: Str = "proof-audit";
 // The hidden command the tool binaries ask the compiler for (tool_facts.ves).
 const TOOL_FACTS: Str = "tool-facts";
-// `verify --refute` runs the `vesper-refute` tool (it links Crucible), as the
-// hybrid's driver does (@vesper/driver-commands).
+// `verify --refute` runs the `vesper-refute` tool (it links Crucible), as
+// @vesper/driver-commands does too.
 const REFUTE_OPTION: Str = "--refute";
 const EBPF: Str = "ebpf";
-// `vesper lsp`: the Vesper session of @vesper/lsp-server (#6625). The Rust
-// server's lens configuration reads this variable (background proof runs);
-// the Vesper session does not, so a process that sets it is declined.
+// `vesper lsp`: the Vesper session of @vesper/lsp-server. This variable
+// configures background proof runs for the lenses, which the session does
+// not support, so a process that sets it is declined.
 const LSP: Str = "lsp";
 const LENS_BACKGROUND_ENV: Str = "VESPER_LENS_BACKGROUND_MS";
-// The hidden evaluator host `vesper-sim` starts (sim_host.ves, #6622).
+// The hidden evaluator host `vesper-sim` starts (sim_host.ves).
 const SIM_HOST: Str = "sim-host";
-// `vesper sim record|replay`: the SimPulse session driver (@vesper/sim-driver, #8268).
+// `vesper sim record|replay`: the SimPulse session driver (@vesper/sim-driver).
 const SIM: Str = "sim";
 const MIGRATE: Str = "migrate";
 const CALL_MODES: Str = "--call-modes";
@@ -200,7 +200,7 @@ fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 }
 
 // `vesper lsp`: serve the client on stdin and stdout. A session the Vesper
-// session cannot answer yet ends with its decline, and a failure prints as
+// session cannot answer ends with its decline, and a failure prints as
 // `vesper` prints it.
 fn lsp_command() -> u64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[IoError]] {
@@ -265,8 +265,8 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
     run_test(in args)
 }
 
-// The exit status of the engine command `name`: a failed print panics as
-// Rust's `print!` does (@vesper/cli-commands::print_panic).
+// The exit status of the engine command `name`: a failed print panics
+// (@vesper/cli-commands::print_panic).
 fn engine_command(in name: Slice[u8]) -> u64
     eff [
         Ffi[StdFs],
@@ -288,8 +288,8 @@ fn engine_command(in name: Slice[u8]) -> u64
 
 // The exit status of the Vesper command `name` (`FMT`, `GRAPH`, `VERIFY`,
 // `PROOF_AUDIT` or `EBPF`): a
-// failed print panics as Rust's `print!` does, and a hand-back to the Rust
-// CLI (`delegate`, as for an argument that is not UTF-8) is not here yet.
+// failed print panics, and a command handed back (`delegate`, as for an
+// argument that is not UTF-8) is not here yet.
 fn shared_command(in name: Slice[u8]) -> u64
     eff [
         Ffi[StdFs],
@@ -334,8 +334,8 @@ fn shared_command(in name: Slice[u8]) -> u64
     wrapping_u64(code)
 }
 
-// The exit status of `vesper tool-facts ...`: a failed print panics as Rust's
-// `print!` does, and a kind with no Vesper engine yet is not here yet.
+// The exit status of `vesper tool-facts ...`: a failed print panics, and
+// a kind with no Vesper engine is not here yet.
 fn tool_facts_command() -> u64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Fail[IoError]] {
     let args = command_args();
@@ -353,7 +353,7 @@ fn tool_facts_command() -> u64
 
 // The exit status of a command that is not the compiler's: an option is an
 // unknown command, and anything else runs its `vesper-<tool>` (or is
-// unknown), as the hybrid's driver does (`tool_commands::dispatch`).
+// unknown).
 fn tool_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
@@ -413,7 +413,7 @@ fn route() -> u64
         if is_single_file_build(in args) {
             return front_command();
         }
-        // A package is checked first, as the Rust CLI does (#7112).
+        // A package is checked before it is built.
         if let Option::Some(code) = check_package_build(in args) {
             return wrapping_u64(code);
         }

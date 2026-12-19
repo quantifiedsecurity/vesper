@@ -1,4 +1,4 @@
-//! Wave seven lane 7 (issue #330): the rest of the Warp connection
+//! The rest of the Warp connection
 //! lifecycle, one test (or more) per RFC 9000 rule, over SoftNic with UDP
 //! addresses as metadata:
 //!

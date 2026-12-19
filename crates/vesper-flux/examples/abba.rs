@@ -1,6 +1,5 @@
-//! ABBA benchmark of the Rust and Vesper builds of vesper-flux (port wave
-//! P3b lane 7, #1069): the `incremental_join` and `checkpoint_resume`
-//! examples scaled up.
+//! ABBA benchmark of two builds of vesper-flux: the `incremental_join` and
+//! `checkpoint_resume` examples scaled up.
 //!
 //! - `join`: a filtered, mapped equijoin of two width-2 inputs, run for
 //!   [`JOIN_TICKS`] ticks of 64-row insert/retract deltas over 256 keys;
@@ -34,21 +33,19 @@
 //!   coordinator, join and sync, heartbeat, offsets, fetch with one batch,
 //!   produce, the transaction calls), every request framed and every
 //!   response decoded. The Rust arm is this example built with the
-//!   `abba-reference` feature, which runs the round on the Rust codecs the
-//!   port replaced.
+//!   `abba-reference` feature, which runs the round on the Rust reference
+//!   codecs.
 //!
 //! - `circuit_plan`: [`PLAN_ROUNDS`] rounds of differentiating and
 //!   cluster-planning one seeded circuit of about 1500 operators. The Vesper
 //!   arm is this example built with the `vesper-planner` feature.
 //!
-//! The two arms are two builds of this example, in separate worker
-//! processes: before #1069 replaced the Rust kernels they were the Rust
-//! build and the `vesper-port` build (docs/parallel-results/port-p3b-flux.md);
-//! now build it at two revisions to compare them. Each worker runs one batch
-//! of the workload per request on stdin; the driver times each request with
-//! `vesper-bench`'s `run_abba`, so both arms carry the same pipe round trip.
-//! Every batch returns a digest of its results, and the driver checks that
-//! both builds agree.
+//! The two arms are two builds of this example, in separate worker processes:
+//! builds at two revisions, or with and without the workload's feature. Each
+//! worker runs one batch of the workload per request on stdin; the driver times
+//! each request with `vesper-bench`'s `run_abba`, so both arms carry the same
+//! pipe round trip. Every batch returns a digest of its results, and the driver
+//! checks that both builds agree.
 //!
 //! ```text
 //! abba worker <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire|circuit_plan>                 # one arm

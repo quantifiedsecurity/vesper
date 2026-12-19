@@ -1,11 +1,7 @@
-//! Driver edge cases that crates/vesper-hybrid/tests held as differentials
-//! against the Rust compiler (#6802, slice H3b of #6798), written as plain
-//! expectations so they outlive it: the output-path and write errors of
-//! `build --target wasm32-wasip2`, the refusals the wasm backend prints, the
-//! write error of `emit`, a full stdout, `fmt` and `verify` usage text, and
-//! how `vesper <tool>` finds a `vesper-<tool>` program. Every expectation is
-//! what the Rust compiler printed when the hybrid's tests compared against
-//! it, so the Stage 2 vesper under test keeps the same behavior.
+//! Driver edge cases as plain expectations: the output-path and write errors
+//! of `build --target wasm32-wasip2`, the refusals the wasm backend prints,
+//! the write error of `emit`, a full stdout, `fmt` and `verify` usage text,
+//! and how `vesper <tool>` finds a `vesper-<tool>` program.
 //!
 //! The broader corpus differentials (`check`, `emit`, package load, library
 //! builds) are covered by crates/vesper-stage2-gate/tests/cli_front.rs and
@@ -343,8 +339,8 @@ fn wasm_refuses_a_function_past_the_block_limit() {
 }
 
 /// An object written over a directory fails (exit 1, nothing written); written
-/// to a file it is an ELF object. Rust prints the OS error, `Is a directory`;
-/// Stage 2 names the output and says it could not write the object.
+/// to a file it is an ELF object. The error names the output and says it
+/// could not write the object.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn emit_object_reports_write_errors_and_writes_an_object() {
@@ -386,8 +382,7 @@ fn emit_cst_to_a_full_stdout_fails() {
 }
 
 /// The text commands fail when their output cannot be written: no silent
-/// success on a full stdout. (Rust panics with exit 101 and the OS error;
-/// Stage 2 exits 101 without a message.)
+/// success on a full stdout.
 #[cfg(target_os = "linux")]
 #[test]
 fn text_commands_to_a_full_stdout_fail() {

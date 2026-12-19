@@ -1,11 +1,11 @@
-//! The port-backed build's glue (port wave P1 lane 8, #905): the generated
+//! The port-backed build's glue: the generated
 //! binding of the Vesper package in `vesper/`, the `Libm` shim it imports,
 //! and the conversions the forwarding functions share.
 //!
 //! The export ABI has no `f32`, so an `f32` crosses as its bit pattern: a
 //! `u32` scalar, and `&[u32]` for `&[f32]`, lent in place
 //! (`bits`, `bits_mut`). Every forwarding function maps the port's
-//! `Fault` to the [`Error`] the Rust build returns at that call.
+//! `Fault` to the [`Error`] the crate's API documents for that call.
 use crate::Error;
 
 #[rustfmt::skip]
@@ -16,8 +16,8 @@ pub(crate) mod binding;
 pub(crate) use binding::Fault;
 
 /// The `.vsys` library `Libm` that `vesper/src/lib.ves` imports: the
-/// platform `f32::exp`, so the port's softmax and SwiGLU equal the Rust
-/// build's bit for bit (the Rust build documents no cross-ISA claim for
+/// platform `f32::exp`, so the port's softmax and SwiGLU equal Rust code on
+/// the same platform bit for bit (Rust documents no cross-ISA claim for
 /// `exp`).
 pub(crate) mod shim {
     #[allow(unsafe_code)]
@@ -196,8 +196,8 @@ pub(crate) fn must<T, E: IntoFailure>(r: Result<T, E>) -> T {
     }
 }
 
-/// A port result as the crate's [`Error`]: `fault` gives the Rust build's
-/// error for each `Fault`.
+/// A port result as the crate's [`Error`]: `fault` gives the crate's error
+/// for each `Fault`.
 pub(crate) fn check<T, E: IntoFailure>(
     r: Result<T, E>,
     fault: impl FnOnce(Fault) -> Error,

@@ -8,9 +8,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// The engine every unit test reports: the Rust-free `vesper test` always
-/// runs them on the evaluator (the retired Rust CLI chose a JIT for scalar
-/// tests).
+/// The engine every unit test reports: `vesper test` runs them on the
+/// evaluator.
 const EVALUATOR: &str = "evaluator";
 
 struct Temp(PathBuf);
@@ -183,9 +182,8 @@ fn test_passing() -> bool {
 }
 
 /// A test file the checker rejects is reported as a file error: the report
-/// keeps the error text after the engine has finished with it (#7528: the
-/// report held a stale handle and the native vesper died with
-/// "ChunkSeq fault: out of memory").
+/// keeps the error text after the engine has finished with it, rather than
+/// a stale handle that faults the native vesper.
 #[test]
 fn a_file_with_a_semantic_error_reports_the_error_instead_of_faulting() {
     let temp = Temp::new(&[(
@@ -232,7 +230,7 @@ fn directory_discovery_uses_loom_manifest_and_skips_non_test_helpers() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn package_tests_resolve_imports_for_cases_and_anvil_modes() {
     let temp = Temp::new(&[
@@ -328,7 +326,7 @@ fn package_tests_resolve_imports_for_cases_and_anvil_modes() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn package_tests_call_vsys_from_a_path_dependency() {
     let temp = Temp::new(&[
@@ -442,7 +440,7 @@ const NOISE: &str = "NOISE-FROM-A-TEST";
 const BUFFERED_NOISE: &str = "BUFFERED-NOISE-FROM-A-TEST";
 
 // What a library prints during a test must not reach the JSON report on
-// stdout (#7964): it goes to stderr under `--json`.
+// stdout: it goes to stderr under `--json`.
 #[test]
 fn host_test_output_stays_out_of_the_json_report() {
     let temp = Temp::new(&[
@@ -492,7 +490,7 @@ fn host_test_output_stays_out_of_the_json_report() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn bad_imported_case_arguments_are_reported_at_the_row() {
     let temp = Temp::new(&[
@@ -518,7 +516,7 @@ fn bad_imported_case_arguments_are_reported_at_the_row() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn mutation_gate_kills_strong_suite_and_fails_on_surviving_mutant() {
     let strong = r#"
@@ -606,7 +604,7 @@ fn test_add_positive_weak() -> bool eff [Fail[ArithOverflow]] {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn mutation_gate_replays_tests_against_a_dependency() {
     let temp = Temp::new(&[
@@ -678,7 +676,7 @@ fn test_ok() -> bool {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn mutation_gate_collects_and_tests_trait_impl_and_model_methods() {
     let strong = r#"
@@ -847,7 +845,7 @@ fn check_source_unit_tests(suites: &[(&str, usize)]) {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn standard_library_core_and_byte_source_unit_tests_pass() {
     check_source_unit_tests(&[
@@ -863,7 +861,7 @@ fn standard_library_core_and_byte_source_unit_tests_pass() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn standard_library_collection_source_unit_tests_pass() {
     check_source_unit_tests(&[
@@ -879,7 +877,7 @@ fn standard_library_collection_source_unit_tests_pass() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn frontend_source_unit_tests_pass() {
     check_source_unit_tests(&[
@@ -889,7 +887,7 @@ fn frontend_source_unit_tests_pass() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn ported_crate_source_unit_tests_pass() {
     check_source_unit_tests(&[
@@ -932,7 +930,7 @@ test {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn test_blocks_keep_private_helpers_and_cases_in_the_module() {
     let source = r#"
@@ -960,7 +958,7 @@ test {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn package_test_mode_only_enables_blocks_in_the_root_package() {
     let temp = Temp::new(&[

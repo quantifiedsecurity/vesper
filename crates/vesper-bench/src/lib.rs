@@ -11,12 +11,10 @@
 //! virtual-speedup profiler for instrumented host threads. [`wire`] is the
 //! 64-byte padding-free `PmuSampleWire` record with explicit availability.
 //!
-//! This package links the Vesper port in `vesper/` in every build (port wave
-//! P3a lane 5, #1040): the statistics, contracts, wire format and the pure
-//! folds of the drivers forward to it. The clock, the callback run loop,
-//! layout shims and the causal profiler's threads stay Rust. The Rust build
-//! of the same API is the frozen seed copy (`seed/`, `vesper-bench-seed`),
-//! which the compiler links and the differential tests compare against.
+//! This package links the Vesper port in `vesper/` in every build: the
+//! statistics, contracts, wire format and the pure folds of the drivers
+//! forward to it. The clock, the callback run loop, layout shims and the
+//! causal profiler's threads are Rust.
 // The port is linked through the generated binding, which calls the C ABI.
 #![deny(unsafe_code)]
 mod arithmetic;
@@ -52,8 +50,8 @@ pub use walsh::*;
 mod port_binding;
 mod port;
 
-/// Which build this is: `"vesper"` for the port-backed package `vesper-bench`,
-/// `"rust"` for the seed copy `vesper-bench-seed` that the compiler links.
+/// Which build this is: `"vesper"`, the port-backed package `vesper-bench`
+/// (a Rust build of the same sources would report `"rust"`).
 pub const IMPLEMENTATION: &str = "vesper";
 
 /// Live sequence allocations of the Vesper port (for leak tests).

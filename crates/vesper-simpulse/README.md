@@ -1,8 +1,8 @@
 # SimPulse deterministic kernel
 
-> **Frozen for the Vesper port** (port wave P1 lane 5, [#902](https://github.com/robot-head/vesper/issues/902)) since 2026-11-18: the Rust kernel takes bug fixes only. The package `vesper-simpulse` runs the Vesper port in `vesper/`; the compiler and the crates it links use the Rust seed copy `vesper-simpulse-seed` (`seed/`). `vesper-chorus` and `vesper-flux` use the port. See `docs/parallel-results/port-p1-simpulse.md`.
+The kernel is the Vesper package in `vesper/`; the Rust in `src/` is the public API and the token and payload ownership around it, forwarding to the Vesper build through `src/ported.rs`.
 
-This crate supplies the first execution-model-independent part of [manuscript §14.6](../../docs/manuscript/README.md): seeded task selection, a virtual clock, completion ownership, cancellation requests, and versioned event replay. It executes no Vesper instructions or host system calls.
+This crate supplies the execution-model-independent part of [manuscript §14.6](../../docs/manuscript/README.md): seeded task selection, a virtual clock, completion ownership, cancellation requests, and versioned event replay. It executes no Vesper instructions or host system calls.
 
 ```rust
 use vesper_simpulse::{Simulator, WakeReason};
@@ -39,6 +39,6 @@ The virtual clock starts at zero and advances only when no task can run and no t
 
 To replay a run, construct `Simulator::replay(journal)`, execute the same embedding actions with new owned payloads, then call `finish_replay()`. Replay re-computes seeded scheduling choices and checks every committed event. Batch validation occurs before advancing time or moving payloads; a mismatch leaves the simulator intact. `finish_replay()` verifies consumption of the recorded prefix; separately check `is_complete()` if the journal is intended to describe a terminated program. Version 1 fixes the PRNG, task ordering, and event schema. JSON parsing rejects unsupported versions and unknown fields. Journals carry no payloads or pointers and provide reproducibility, not authentication.
 
-The embedder must return every checked-out token. Rust can still drop a token, panic, or retain it forever; this API is not itself a proof of Vesper's linear exhaustion theorem. The language checker and eventual runtime adapter must enforce the stronger source-level protocol.
+The embedder must return every checked-out token. Rust can drop a token, panic, or retain it forever; this API is not itself a proof of Vesper's linear exhaustion theorem. The language checker and a runtime adapter must enforce the stronger source-level protocol.
 
-The crate does not yet implement production Pulse adapters, native stack switching, the `vesper test --sim` command, DPOR/backtracking, network partitions, WAL crash consistency, or telemetry.
+The crate does not implement production Pulse adapters, native stack switching, the `vesper test --sim` command, DPOR/backtracking, network partitions, WAL crash consistency, or telemetry.

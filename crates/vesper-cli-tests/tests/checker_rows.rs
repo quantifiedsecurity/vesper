@@ -1,16 +1,14 @@
-//! Checker rows of struct updates (`C { a: 1, ..base }`, #7033) and of moves of
-//! projected places (#7057), recorded once from the Rust compiler's
-//! `vesper check FILE --json` and compared with the compiler under test (#7542).
+//! Checker rows of struct updates (`C { a: 1, ..base }`) and of moves of
+//! projected places, recorded once from the Rust compiler's
+//! `vesper check FILE --json` and compared with the compiler under test.
 //!
-//! They replace `tests/self_host_struct_updates.rs` and
-//! `tests/self_host_projected_moves.rs`, which compared the Vesper checker with
-//! the Rust checker live and so need the Rust compiler to run. Each case's
-//! `rows` are what the Rust compiler printed for its `source`: the code,
-//! message, span, related spans and help of every diagnostic, in order.
+//! Each case's `rows` are what the Rust compiler printed for its `source`:
+//! the code, message, span, related spans and help of every diagnostic, in
+//! order.
 //!
-//! A case marked [`Gate::Known`] is one the Vesper checker chain declined
-//! when the live differential was written (its `must_answer` flag was false).
-//! The test reports a difference for it and does not fail: flip the case to
+//! A case marked [`Gate::Known`] is one the Vesper checker chain is not
+//! required to answer.
+//! The test reports a difference for it and does not fail: mark the case
 //! [`Gate::Exact`] once the Rust-free `vesper check` answers it.
 mod support;
 use serde_json::Value;

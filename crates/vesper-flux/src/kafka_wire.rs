@@ -1254,8 +1254,7 @@ mod tests {
         }
     }
 
-    /// The Rust record encoder the port replaced (`encode_record` before
-    /// #1401's kafka_wire encoder part), kept as the differential reference.
+    /// A Rust record encoder, kept as the differential reference.
     fn reference_record(out: &mut W, delta: i64, r: &KafkaRecord, base_ts: i64) -> KResult<()> {
         let mut body = W::new(false);
         body.i8(0);

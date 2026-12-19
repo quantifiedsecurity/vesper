@@ -1,4 +1,4 @@
-//! The Vesper build (port wave P1 lane 13, #910): the public API forwards
+//! The Vesper build: the public API forwards
 //! to the Loom package in vesper/ through the committed binding in port/binding.rs.
 //! These wrappers keep the Rust-only parts: the thread-confined owners
 //! (`UiThread` checks, `PhantomData<Rc<()>>`), the generic `Backend`
@@ -77,16 +77,15 @@ mod tests {
         peak
     }
 
-    // Native code does not free a dropped local sequence yet, so the port
-    // keeps every allocation in a handle; this checks that dropping the
-    // handles returns the live count to where it started.
+    // Checks that a full session cycle and dropping its handles return the
+    // port's live allocation count to where it started.
     #[test]
     fn port_frees_every_allocation_it_makes() {
         let _serial = super::PORT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let ui = UiThread::claim_current();
         let before = live_allocations();
         let backend = RecordingBackend::new(&ui, Limits::default());
-        // Empty sequences allocate nothing (#1021), so the counter is
+        // Empty sequences allocate nothing, so the counter is
         // checked once the session holds a committed tree.
         assert!(cycle(&ui, backend) > before, "the counter does not count");
         let mut sim = SimAura::with_wcag_gate(&ui, Limits::default());

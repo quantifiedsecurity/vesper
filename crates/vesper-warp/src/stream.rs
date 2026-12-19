@@ -1,4 +1,4 @@
-//! RFC 9000 §2-4 streams with §13.3 retransmission (wave five, issue #133).
+//! RFC 9000 §2-4 streams with §13.3 retransmission.
 //!
 //! Sans-IO and allocation-free once a connection's streams are warm:
 //!
@@ -585,7 +585,7 @@ pub enum SentFrame {
     /// HANDSHAKE_DONE (server only, RFC 9001 §4.1.2): resent until
     /// acknowledged.
     HandshakeDone,
-    /// NEW_CONNECTION_ID with this sequence number (wave six): resent
+    /// NEW_CONNECTION_ID with this sequence number: resent
     /// until acknowledged.
     NewConnectionId {
         seq: u64,
@@ -749,7 +749,7 @@ pub struct StreamSet {
     rr: usize,
     stats: StreamStats,
     /// Connection-level control frames carried by the stream layer's
-    /// retransmission machinery (wave six, issue #247).
+    /// retransmission machinery.
     new_cids: [Option<NewCidFrame>; MAX_CID_FRAMES],
     retire_cids: [Option<(u64, bool)>; MAX_CID_FRAMES],
     new_token: Option<TokenFrame>,
@@ -934,7 +934,7 @@ impl StreamSet {
         self.find(id).map(|i| self.streams[i].priority)
     }
 
-    // -- connection-level control frames (wave six) --------------------------
+    // -- connection-level control frames --------------------------
 
     /// Queues NEW_CONNECTION_ID (RFC 9000 §19.15); false when
     /// [`MAX_CID_FRAMES`] are already outstanding or the ID is invalid.
@@ -999,7 +999,7 @@ impl StreamSet {
             || self.new_token.is_some()
     }
 
-    // -- 0-RTT (wave six) ----------------------------------------------------
+    // -- 0-RTT ----------------------------------------------------
 
     /// 0-RTT was rejected (RFC 9000 §7.4.1): every stream is forgotten and
     /// the connection starts its stream state afresh under the server's
@@ -1865,7 +1865,7 @@ impl StreamSet {
         }
     }
 
-    /// Every recorded packet was lost at once (wave six): a client whose
+    /// Every recorded packet was lost at once: a client whose
     /// 0-RTT packets a Retry discarded queues their frames again.
     pub fn on_all_packets_lost(&mut self) {
         while let Some(&(pn, _)) = self.sent.front() {

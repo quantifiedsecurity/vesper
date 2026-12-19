@@ -40,9 +40,9 @@ pub(super) fn check(exe: &Path, compiler: &Path) {
         (&aggregate, "main", "42\n"),
         (&wide_constants, "main", "42\n"),
     ];
-    // The published Stage 2 native JIT refuses these definitions. Its
-    // replacement must preserve mutable element aliases, dispatch boxed
-    // trait methods and display narrow and Unit results as Rust does.
+    // The Cranelift-backed Stage 2 native JIT refuses these definitions.
+    // The SH7 JIT must preserve mutable element aliases, dispatch boxed
+    // trait methods and display narrow and Unit results as the reference does.
     if Backend::from_environment().unwrap() == Backend::Sh7 {
         cases.extend([
             (&float_views, "main", "42\n"),

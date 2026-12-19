@@ -1,9 +1,9 @@
 //! Congestion-control adapters between the packet core's RFC 9002 recovery
-//! (lane 1) and BBRv3 (lane 2), and from TCP (lane 7) to BBRv3.
+//! and BBRv3 (vesper-warp-bbr), and from TCP (vesper-warp-tcp) to BBRv3.
 //!
-//! The wave-four contract fixes one event vocabulary, but each lane defines
-//! its own copy of the types, so this module converts between them and adds
-//! what neither lane owns:
+//! The Warp contract fixes one event vocabulary, but each crate defines its
+//! own copy of the types, so this module converts between them and adds
+//! what neither crate owns:
 //!
 //! * the per-packet [`PacketDeliveryState`] snapshot BBR returns on send and
 //!   needs back on acknowledgement or loss (the contract assigns its
@@ -23,7 +23,7 @@ use vesper_warp_tcp::cc as tcp;
 
 use crate::{PN_SPACES, PnSpace, recovery};
 
-/// Lane 1 → lane 2 conversion of a sent packet.
+/// Packet core → BBRv3 conversion of a sent packet.
 pub const fn bbr_sent(p: recovery::SentPacket) -> bbr::SentPacket {
     bbr::SentPacket {
         pn: p.pn,
@@ -34,7 +34,7 @@ pub const fn bbr_sent(p: recovery::SentPacket) -> bbr::SentPacket {
     }
 }
 
-/// Lane 1 → lane 2 conversion of an RTT sample.
+/// Packet core → BBRv3 conversion of an RTT sample.
 pub const fn bbr_rtt(s: recovery::RttSample) -> bbr::RttSample {
     bbr::RttSample {
         latest_ns: s.latest_ns,
@@ -44,7 +44,7 @@ pub const fn bbr_rtt(s: recovery::RttSample) -> bbr::RttSample {
     }
 }
 
-/// Lane 7 → lane 2 conversion of an RTT sample.
+/// TCP → BBRv3 conversion of an RTT sample.
 pub const fn bbr_rtt_from_tcp(s: tcp::RttSample) -> bbr::RttSample {
     bbr::RttSample {
         latest_ns: s.latest_ns,
@@ -96,8 +96,8 @@ struct Snapshot {
 }
 
 /// Snapshots in increasing packet-number order, removed out of order and
-/// compacted from the front (the same tombstone discipline as lane 1's
-/// sent-packet list, so it never holds more entries than recovery tracks).
+/// compacted from the front (the same tombstone discipline as the packet
+/// core's sent-packet list, so it never holds more entries than recovery tracks).
 #[derive(Debug, Clone)]
 struct Snapshots {
     entries: VecDeque<Snapshot>,
@@ -186,18 +186,18 @@ const APP_SNAPSHOTS: usize = 0;
 const INITIAL_SNAPSHOTS: usize = 1;
 const HANDSHAKE_SNAPSHOTS: usize = 2;
 
-/// BBRv3 driven by lane 1's [`recovery::LossRecovery`] events.
+/// BBRv3 driven by the packet core's [`recovery::LossRecovery`] events.
 ///
 /// Per ACK frame: [`QuicBbr::begin_ack`], every event the recovery sink
 /// produced in order through [`QuicBbr::on_event`], then
 /// [`QuicBbr::end_ack`] with the ACK's RTT sample. Recovery emits ECN-CE
 /// and losses before acknowledgements, so BBR sees `EcnCe` before the same
-/// ACK's rate sample, as lane 2 requires. Timeout-driven losses go straight
-/// through [`QuicBbr::on_event`].
+/// ACK's rate sample, as vesper-warp-bbr requires. Timeout-driven losses go
+/// straight through [`QuicBbr::on_event`].
 ///
-/// Wave six (issue #247): Initial and Handshake packets are in BBR's flight
-/// too, with their own snapshot buffers (their packet numbers overlap the
-/// application space's): use the `*_in` methods with their space.
+/// Initial and Handshake packets are in BBR's flight too, with their own
+/// snapshot buffers (their packet numbers overlap the application space's):
+/// use the `*_in` methods with their space.
 #[derive(Debug, Clone)]
 pub struct QuicBbr {
     bbr: Bbrv3,
@@ -351,7 +351,7 @@ impl QuicBbr {
     }
 
     /// Keys for `space` were discarded (RFC 9002 §6.4): its packets leave
-    /// BBR's flight. BBRv3 (lane 2) has no input for "removed without
+    /// BBR's flight. BBRv3 (vesper-warp-bbr) has no input for "removed without
     /// acknowledgement or loss", so they are delivered as one batch with
     /// no RTT sample; a discarded space holds at most a few packets.
     /// Returns how many were released.
@@ -430,7 +430,7 @@ impl QuicBbr {
                         bytes: packet.bytes,
                     },
                     state,
-                    // Lane 1 never acknowledges a packet it declared lost.
+                    // The packet core never acknowledges a packet it declared lost.
                     previously_lost: false,
                 });
                 Ok(())
@@ -501,7 +501,7 @@ pub struct TcpBbrStats {
     pub unknown: u64,
 }
 
-/// BBRv3 behind lane 7's [`tcp::CongestionController`] trait.
+/// BBRv3 behind vesper-warp-tcp's [`tcp::CongestionController`] trait.
 ///
 /// Differences from the QUIC adapter, all forced by the TCP interface:
 /// * TCP reports its RTT sample *after* that ACK's `Acked` events, so each

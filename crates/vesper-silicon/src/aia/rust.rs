@@ -1,5 +1,5 @@
-//! The Rust build of [`ImsicFile`] and [`AplicDomain`] (the seed copy's,
-//! and the default). The port-backed package uses `port.rs` instead, which
+//! The Rust build of [`ImsicFile`] and [`AplicDomain`], used without
+//! `cfg(vesper_port)`. The port-backed build uses `port.rs` instead, which
 //! forwards to the Vesper port (vesper/src/aia.ves).
 
 use super::*;

@@ -1,6 +1,5 @@
-// The seed build (the compiler's copy) stays no_std and safe. The
-// port-backed build links the Vesper port through the generated binding,
-// which allocates its failure record and calls the C ABI.
+// The port-backed build denies unsafe code outside the generated binding to
+// the Vesper port, which allocates its failure record and calls the C ABI.
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 //! Bounded host-library foundations for Beacon, independent of compiler/runtime effects.
 //!
@@ -32,9 +31,8 @@ mod port_binding;
 #[cfg(vesper_port)]
 mod port;
 
-/// Which build this is: `"vesper"` for the port-backed package
-/// `vesper-beacon`, `"rust"` for the seed copy `vesper-beacon-seed` that the
-/// compiler links.
+/// Which build this is: `"vesper"`, the port-backed package `vesper-beacon`
+/// (a Rust build of the same sources would report `"rust"`).
 pub const IMPLEMENTATION: &str = "vesper";
 
 /// Payload intentionally has no `Debug`, formatting, or telemetry encoding implementation.

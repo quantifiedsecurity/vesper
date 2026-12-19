@@ -4235,9 +4235,9 @@ pub fn encode_windows_function(
 /// A program's words and its linear fallback's words.
 pub type ProgramWords = (Vec<u64>, Option<Vec<u64>>);
 
-/// A hosted program's words for the Vesper port's differential (SH7 slice
-/// 6, #2216): the primary words and the linear fallback, with no module
-/// declarations. `x86_isa` is the x86-64 target when `aarch64` is false.
+/// A hosted program's words for the Vesper backend's differential: the
+/// primary words and the linear fallback, with no module declarations.
+/// `x86_isa` is the x86-64 target when `aarch64` is false.
 pub fn hosted_program_words(
     function: &Function,
     x86_isa: Option<&dyn TargetIsa>,

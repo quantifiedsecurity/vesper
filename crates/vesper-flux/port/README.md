@@ -1,10 +1,10 @@
-# Kafka port verification
+# Flux Kafka packages and verification
 
-Flux already routes Kafka request framing, response parsing, consumer protocol and record wire formats through Vesper. The Rust client defaults to Rust compression, TLS and SASL. The `vesper-kafka-codecs` feature selects Vesper compression and decompression for Kafka record batches. The candidate tests exercise the following packages.
+Flux routes Kafka request framing, response parsing, the consumer protocol and record wire formats through Vesper. The production Kafka driver is the Rust client, which uses Rust compression, TLS and SASL by default; the `vesper-kafka-codecs` feature selects Vesper compression and decompression for Kafka record batches. The Vesper Kafka packages under [`../vesper`](../vesper) are listed below. Apart from the codecs, they run only in the tests and live checks described here.
 
 | Package | Scope |
 | --- | --- |
-| `@vesper/flux-wire` and `@vesper/flux-records` | Shared Kafka control messages, consumer protocol, CRC-32C, record batches and record codecs. The main Flux package retains the existing Rust binding. |
+| `@vesper/flux-wire` and `@vesper/flux-records` | Shared Kafka control messages, consumer protocol, CRC-32C, record batches and record codecs. The main Flux package keeps its own Rust binding. |
 | `@vesper/flux-client` | Broker and coordinator lookup, connection caching, leader election waits, retries, per-partition idempotent sequences, transactions, read-committed filtering, group membership, assignment, heartbeats and offset commits. |
 | `@vesper/flux-compression` | Pure Vesper Snappy raw decoding and Xerial framing, LZ4 frames, gzip and DEFLATE, and Zstandard frames with optional raw or trained dictionaries. All decoders take a decompressed byte limit. |
 | `@vesper/flux-sasl` | Kafka PLAIN and non-channel-bound SCRAM-SHA-256/512. The caller sets the PBKDF2 work limit. |
@@ -21,7 +21,7 @@ store, original broker name and current Unix time in seconds to
 moves the store into the connection on success. Rebuild it for each attempt.
 Warp and Aegis validate the path and broker identity before Flux verifies
 the handshake signature. No system trust store is loaded. The pinned
-constructors retain their original behavior.
+constructors authenticate only the pinned leaf and key.
 
 `channel_connect` tries the resolved addresses in order under one TCP timeout, sets TCP_NODELAY, negotiates broker API versions and optionally performs SASL. TLS or Kafka setup failure closes the connection and returns the error without trying another peer.
 
@@ -42,10 +42,10 @@ Enable `vesper-spine-policy` to accumulate whole signed batches, choose
 geometric merges, and select the next node to rewrite when a manifest
 would exceed the restore limits. The Vesper accumulator charges work
 before inserting each row. Its two-word weights let a subtraction negate
-the minimum signed 64-bit value before cancellations. The host still
+the minimum signed 64-bit value before cancellations. The host
 validates executor identity, reads and writes CAS objects, and publishes
-the checkpoint only after validation. The default uses the row-at-a-time
-adapter and Rust policy until the full parity gate passes.
+the checkpoint only after validation. Without the feature Flux uses the
+row-at-a-time adapter and the Rust policy.
 
 Run `cargo test -p vesper-flux --release --features vesper-spine-policy --lib --test checkpoints --test durable`
 and repeat without the feature. The differential tests cover 1,500 seeded
@@ -60,7 +60,7 @@ views. Neither benchmark includes CAS access.
 
 `@vesper/flux-client` supports the group and fixed-assignment epoch index formats. The storage host creates and syncs the header, then syncs the parent directory. On reopening it passes the complete file to `group_index_open` or `source_index_open`, truncates to the returned `keep` length and syncs any change. For a new epoch, the host appends the frame at `keep`, syncs it and calls the matching `accept` function with the same bytes. A failed write requires reopening and recovery before another append.
 
-The index tests independently build the little-endian headers, positions, ownership spans and BLAKE3 checksums. They cover every prefix of two sample files, rollback, corrupted frames, retention, rejoining with unpublished local positions and release only through a committed epoch. These tests exercise in-memory file images. Durability under power loss still needs verification with the storage host.
+The index tests independently build the little-endian headers, positions, ownership spans and BLAKE3 checksums. They cover every prefix of two sample files, rollback, corrupted frames, retention, rejoining with unpublished local positions and release only through a committed epoch. These tests exercise in-memory file images, not durability under power loss.
 
 ## Kafka sink batches
 
@@ -69,14 +69,13 @@ rows by output partition. The Vesper planner counts destinations, computes
 exclusive ends and places each row in the next free slot of its partition.
 It preserves input order and marks each full batch and final partial batch.
 The adapter uses these indices to borrow the original cells. The host
-continues to own transactional delivery, record encoding calls and LSN checks.
+owns transactional delivery, record encoding calls and LSN checks.
 
 `output_plan_matches_partition_scans_and_batch_boundaries` compares 160
 combinations of input size, key column, partition count and batch cap against
-the independent Rust hash and scan. `output_plan_abba` measures ordering
-and row traversal for 4,096 rows with a batch cap of 64, excluding network
-and encoding. On CPU 6 the seven-sample Vesper/Rust elapsed time ratios
-were 8.891×, 0.801× and 0.119× at 1, 16 and 128 partitions respectively.
+the independent Rust hash and scan. `output_plan_abba` times ordering
+and row traversal for 4,096 rows with a batch cap of 64 at 1, 16 and 128
+partitions, excluding network and encoding.
 
 ## Kafka sink recovery
 
@@ -90,16 +89,16 @@ All other successful results append the common epoch after the sequence numbers,
 so even the maximum unsigned epoch remains representable.
 
 `sink_progress_recovery_matches_ordered_partition_map` compares one, two,
-seven and 1,024 partitions with the original recovery loop. The mixed-error
+seven and 1,024 partitions with the Rust recovery loop. The mixed-error
 case checks that a later foreign circuit takes precedence over the out-of-range
 ID on that same row. The live `sink_progress_never_duplicates` test restarts
 the sink, verifies that no epoch is published twice and rejects foreign progress.
-Kafka I/O and the publication transaction still use the existing host client.
+Kafka I/O and the publication transaction use the Rust host client.
 
 ## Quarry recovery
 
 Enable `vesper-quarry-scan` to validate recovered records in Vesper.
-Quarry still runs its own rollback and returns the physical record IDs.
+Quarry runs its own rollback and returns the physical record IDs.
 The scan borrows each record, keeps only its epoch, kind and width for
 validation, then returns the commit record index and output count.
 The Rust loader is the default and the comparison oracle.
@@ -138,7 +137,7 @@ per arm. Each arm checks the recovered record and all outputs outside the timer.
 
 ## Local checks
 
-With `vesper-kafka-codecs`, the source and sink use the same Vesper batch codecs as the standalone client. Rust remains the independent compression oracle in tests. The Xerial decoder distinguishes truncated framing from corrupt Snappy blocks and preserves the expansion limit when a prior block exceeds it.
+With `vesper-kafka-codecs`, the source and sink use the same Vesper batch codecs as the standalone client. Rust is the independent compression oracle in tests. The Xerial decoder distinguishes truncated framing from corrupt Snappy blocks and preserves the expansion limit when a prior block exceeds it.
 
 Run the crate unit tests for compression differentials and replay. The opt-in timing test measures encode plus decode on the same deterministic payload in Rust, Vesper, Vesper, Rust order.
 
@@ -193,28 +192,31 @@ after the SCRAM-SHA-512 transaction, verifies that the old connection
 fails, then starts Kafka again on the same storage. The Vesper channel
 fetches committed and uncommitted records separately before and after
 restart, checking the abort marker, stable offset and high watermark.
-Controller failover, coordinator migration, CA trust, application configuration, checkpoint publication and full source and sink recovery remain separate qualification requirements. Keep the production tests in `tests/kafka.rs` running against a real broker.
+The live tests do not cover controller failover, coordinator migration, CA trust, application configuration, checkpoint publication or full source and sink recovery; the production tests in `tests/kafka.rs` cover the Rust driver against a real broker.
 
 The live channel test creates each topic through Vesper. After transaction
 verification it deletes the prefix before the first transactional batch,
 checks both isolation levels with ListOffsets and reads the retained
 transactions again. A negative deletion offset fails locally without
 advancing the correlation ID. SCRAM-SHA-512 runs this check after restart.
-The candidate reopens a synced two-epoch source index and releases only
+The test reopens a synced two-epoch source index and releases only
 the checkpointed first epoch. Torn, missing and out-of-range positions
-fail before network I/O. Production integration still needs to supply the
-checkpoint and the corresponding topic and partition for each binding.
+fail before network I/O. The Vesper client is not connected to the
+production checkpoint or source bindings.
 
-## Qualification still required
+## Coverage compared with the production tests
 
-The 13 client tests and two live tests are candidate checks. The 11 production Kafka tests cover additional application behavior. The following groups identify the remaining comparisons before switching the Rust driver.
+The Vesper client has 13 client tests and two live tests. The 11 production
+Kafka tests in `tests/kafka.rs` run the Rust driver and cover behavior the
+Vesper client is not tested on:
 
-| Production tests in `tests/kafka.rs` | Remaining comparison |
+| Production tests in `tests/kafka.rs` | Not covered by the Vesper client tests |
 | --- | --- |
-| `tls_and_sasl_mechanisms`, `compression_interop`, `kafka_source_and_sink_round_trip_over_tls_and_scram` | Run full source and sink jobs using the Vesper client, including configuration, bootstrap and version negotiation, CA and hostname verification, invalid credentials, peer codec reads and timeout/error mapping. |
-| `flux_crash_and_restart_against_a_real_broker`, `broker_crash_and_restart` | Exercise real reconnects, coordinator migration, metadata refresh, retry deadlines and recovery of on-disk indices across process and broker restarts. |
-| `transactions_fence_zombies_and_delayed_requests`, `sink_progress_never_duplicates` | Live Kafka rejects the delayed registration of a superseded producer with PRODUCER_FENCED. Vesper rejects the next attempt locally and the new epoch completes abort and commit. Kafka also rejects a prepared batch with INVALID_PRODUCER_EPOCH after replacement. The Vesper channel rejects redelivery and commit locally. Both isolation levels exclude the delayed batch, including after restart. Remaining cases include failure between output and offsets and publication replay from Quarry. |
-| `release_deletes_only_committed_records`, `malformed_records_gaps_and_index_recovery`, `malformed_records_go_to_the_dead_letter_topic` | Connect release to the production checkpoint and source bindings. Replay bounded source epochs, CDC gaps and dead-letter publication under truncation and restart. |
-| `consumer_group_rebalances_at_checkpoints` | Run multiple members through ownership transfer and checkpoint publication with both output and input progress in the same transaction. |
+| `tls_and_sasl_mechanisms`, `compression_interop`, `kafka_source_and_sink_round_trip_over_tls_and_scram` | Full source and sink jobs, including configuration, bootstrap and version negotiation, CA and hostname verification, invalid credentials, peer codec reads and timeout and error mapping. |
+| `flux_crash_and_restart_against_a_real_broker`, `broker_crash_and_restart` | Real reconnects, coordinator migration, metadata refresh, retry deadlines and recovery of on-disk indices across process and broker restarts. |
+| `transactions_fence_zombies_and_delayed_requests`, `sink_progress_never_duplicates` | Failure between output and offsets, and publication replay from Quarry. The live tests do cover producer fencing: Kafka rejects a superseded producer's delayed registration with PRODUCER_FENCED and a replaced batch with INVALID_PRODUCER_EPOCH, the Vesper channel rejects the next attempt, redelivery and commit locally, and both isolation levels exclude the delayed batch, including after restart. |
+| `release_deletes_only_committed_records`, `malformed_records_gaps_and_index_recovery`, `malformed_records_go_to_the_dead_letter_topic` | Release through the production checkpoint and source bindings, and replay of bounded source epochs, CDC gaps and dead-letter publication under truncation and restart. |
+| `consumer_group_rebalances_at_checkpoints` | Multiple members through ownership transfer and checkpoint publication with both output and input progress in the same transaction. |
 
-The production host still owns durable I/O, Quarry transactions, source caching and job orchestration. Keep the Rust implementation, its dependencies and the existing fault-injection suites until the full differential and flip gates pass.
+The Rust host owns durable I/O, Quarry transactions, source caching and job
+orchestration.

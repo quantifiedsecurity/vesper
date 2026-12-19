@@ -1,15 +1,14 @@
 //! The auditor's own copy of the builder-attestation rules it checks.
 //!
-//! The gate used to link the frozen Rust seeds of `vesper-loom-calculus`
-//! (the package-name rule), `vesper-loom-cas` (object and derivation ids) and
-//! `vesper-loom-trust` (the attestation types, signing message and Ed25519
-//! quorum verifier). Those seeds go when the Rust compiler retires (#1397),
-//! and the auditor must not call the Vesper libraries instead: diverse
-//! double-compiling needs an implementation that the compiler under audit
-//! did not build. So this module carries the subset the gate uses, written
-//! to the same rules. `tests/trust_vectors.rs` pins it to the seeds' outputs
-//! (signing bytes, object ids, accepted and rejected bundles) through frozen
-//! vectors, so a change to either side shows up as a test failure.
+//! The rules are those of `vesper-loom-calculus` (the package-name rule),
+//! `vesper-loom-cas` (object and derivation ids) and `vesper-loom-trust` (the
+//! attestation types, signing message and Ed25519 quorum verifier). The
+//! auditor must not call the Vesper libraries: diverse double-compiling
+//! needs an implementation that the compiler under audit did not build. So
+//! this module carries the subset the gate uses, written to the same rules.
+//! `tests/trust_vectors.rs` pins it to recorded outputs (signing bytes,
+//! object ids, accepted and rejected bundles) through frozen vectors, so a
+//! change to either side shows up as a test failure.
 //!
 //! Wire formats (all frozen at schema version 1):
 //! - package names: `@org/name` or the reserved `std/name`, each component

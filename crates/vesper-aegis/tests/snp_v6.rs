@@ -1,8 +1,8 @@
-//! Wave-eight: AMD SEV-SNP attestation report version 6.
+//! AMD SEV-SNP attestation report version 6.
 //!
-//! No real version-6 report is published anywhere this lane could reach
-//! (Project Oak, Trustee, go-sev-guest, VirTEE `sev`/`snpguest`, Contrast,
-//! the Veraison and Intel/AMD repositories were searched; see the report).
+//! No real version-6 report is published in the sources the other vendor
+//! samples come from (Project Oak, Trustee, go-sev-guest, VirTEE
+//! `sev`/`snpguest`, Contrast, the Veraison and Intel/AMD repositories).
 //! So the version-6 layout is checked three ways:
 //!
 //! - real Genoa and Turin version-5 reports (Project Oak) relabelled as

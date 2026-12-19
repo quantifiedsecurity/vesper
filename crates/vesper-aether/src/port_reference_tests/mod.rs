@@ -1,5 +1,5 @@
-//! Differential and ABBA tests of the flipped aether modules (SH6 lane 14,
-//! #1409) against their Rust references, which exist only under
+//! Differential and ABBA tests of the Vesper-only aether modules against
+//! their Rust references, which exist only under
 //! `#[cfg(test)]`: hot sets, packed-ring capture, seccomp evaluation,
 //! vsock, net and block devices and the MMIO register file. The ABBA
 //! timings are ignored. Run them with

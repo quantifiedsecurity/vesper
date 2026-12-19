@@ -1,17 +1,18 @@
-//! The end-to-end §35.3 Warp data path (wave-four integration, issue #45).
+//! The end-to-end §35.3 Warp data path.
 //!
-//! [`WarpEndpoint`] wires every wave-four lane into one core-local,
-//! sans-IO, allocation-free endpoint over an AF_XDP-shaped UMEM driver:
+//! [`WarpEndpoint`] wires every Warp crate into one core-local, sans-IO,
+//! allocation-free endpoint over an AF_XDP-shaped UMEM driver (each step
+//! names the `vesper-warp-*` crate that does it; `core` is this crate):
 //!
 //! ```text
-//! harvest (lane 3) → header split (lane 1) → CID lookup in the shard
-//! (lane 6) → header-protection removal (lane 5) → full PN decode from the
-//! tile's largest received PN (lane 1) → AEAD open with the full-PN nonce
-//! (lane 5) → frames, ACK processing, RFC 9002 events (lane 1) → BBRv3 via
-//! the event adapter (lane 2, [`crate::cc`]) → turn-around in place (lane 3)
-//! → seal under a linear nonce ticket (lane 5) → BBRv3 EDT schedule
-//! (lane 2) → software EDT launch queue (lane 4) → paced submit (lane 3) →
-//! lease parked until ACK or PTO (lane 4).
+//! harvest (umem) → header split (core) → CID lookup in the shard (shard)
+//! → header-protection removal (crypto) → full PN decode from the tile's
+//! largest received PN (core) → AEAD open with the full-PN nonce (crypto)
+//! → frames, ACK processing, RFC 9002 events (core) → BBRv3 via the event
+//! adapter (bbr, [`crate::cc`]) → turn-around in place (umem) → seal under
+//! a linear nonce ticket (crypto) → BBRv3 EDT schedule (bbr) → software EDT
+//! launch queue (wheel) → paced submit (umem) → lease parked until ACK or
+//! PTO (wheel).
 //! ```
 //!
 //! [`WarpEndpoint::poll_and_step_quic_rx_one`] is the §35.3 function. The
@@ -27,8 +28,8 @@
 //! turn-around) before an error is returned, so no `?` runs while it is
 //! live. Leases are retired only on acknowledgement or loss.
 //!
-//! Streams (wave five, issue #133): in [`StreamMode::Reliable`] (the
-//! default) every connection has a [`StreamSet`]. Received STREAM,
+//! Streams: in [`StreamMode::Reliable`] (the default) every connection has
+//! a [`StreamSet`]. Received STREAM,
 //! RESET_STREAM, STOP_SENDING, MAX_*, *_BLOCKED and CRYPTO frames go to
 //! it; the application writes and reads through
 //! [`WarpEndpoint::stream_write`] and [`WarpEndpoint::stream_read`];
@@ -40,16 +41,16 @@
 //! stream ranges are retransmitted (RFC 9000 §13.3) and acknowledged ones
 //! free buffer space. PTO probes carry stream data when there is some. A
 //! peer violation closes the connection with CONNECTION_CLOSE carrying the
-//! RFC 9000 error code. [`StreamMode::Raw`] keeps the wave-four behaviour:
+//! RFC 9000 error code. [`StreamMode::Raw`] keeps the raw behaviour:
 //! STREAM frames go to the [`Responder`] and [`WarpEndpoint::send_stream`]
 //! sends unreliable raw frames.
 //!
-//! Handshake (wave five, issue #135): [`WarpEndpoint::connect`] (client)
-//! and [`WarpEndpoint::listen`] (server) open connections with lane 12's
+//! Handshake: [`WarpEndpoint::connect`] (client) and
+//! [`WarpEndpoint::listen`] (server) open connections with vesper-warp-tls's
 //! TLS 1.3 handshake instead of caller-supplied secrets. Initial and
 //! Handshake packets use long headers with their own packet-number
 //! spaces, keys, ACKs, loss detection and PTO probes in the connection's
-//! RFC 9002 recovery; their CRYPTO data travels through lane 13's
+//! RFC 9002 recovery; their CRYPTO data travels through the stream layer's
 //! per-space CRYPTO buffers, so lost handshake bytes are retransmitted as
 //! ranges. Keys are installed and discarded per space (RFC 9001 §4.9),
 //! the server enforces the 3× anti-amplification limit until the client's
@@ -76,7 +77,7 @@
 //! and pacing, application CONNECTION_CLOSE ([`WarpEndpoint::close`]),
 //! closing and draining periods (3×PTO) that free the slot, RFC 9218
 //! stream priorities, and 0-RTT with resumption, anti-replay (server
-//! side, in lane 12) and clean rejection. The caller supplies UDP
+//! side, in vesper-warp-tls) and clean rejection. The caller supplies UDP
 //! addresses with [`WarpEndpoint::set_rx_source`]; the [`TxTap`] reports
 //! destinations.
 //!
@@ -95,11 +96,10 @@
 //! arrived at with [`WarpEndpoint::set_rx_destination`]; the [`TxTap`]
 //! reports the source with [`TxTap::on_transmit_via`].
 //!
-//! What this is not: no hardware
-//! EDT, RSS or crypto offload. With
-//! [`SoftNic`](vesper_warp_umem::SoftNic) the "NIC" is lane 3's
-//! deterministic model; with lane 3's gated AF_XDP backend it is a real
-//! socket, which this crate's tests do not exercise.
+//! What this is not: no hardware EDT, RSS or crypto offload. With
+//! [`SoftNic`](vesper_warp_umem::SoftNic) the "NIC" is vesper-warp-umem's
+//! deterministic model; with its gated AF_XDP backend it is a real socket,
+//! which this crate's tests do not exercise.
 
 use std::fmt;
 
@@ -235,9 +235,9 @@ const GREASE_VERSION: u32 = 0x1a2a_3a4a;
 /// Which §35.3 CID lookup to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CidLookup {
-    /// Lane 6's open-addressed hash index (O(1) average).
+    /// vesper-warp-shard's open-addressed hash index (O(1) average).
     Index,
-    /// Lane 6's `lookup_cid_simd` 16-lane tile scan (O(tiles)).
+    /// vesper-warp-shard's `lookup_cid_simd` 16-lane tile scan (O(tiles)).
     TileScan,
 }
 
@@ -247,7 +247,7 @@ pub enum StreamMode {
     /// RFC 9000 streams: reassembly, flow control and retransmission.
     #[default]
     Reliable,
-    /// Wave-four behaviour: received STREAM frames go to the [`Responder`]
+    /// Raw behaviour: received STREAM frames go to the [`Responder`]
     /// and [`WarpEndpoint::send_stream`] sends one raw, unreliable frame.
     Raw,
 }
@@ -299,7 +299,7 @@ pub struct EndpointConfig {
     /// Completion-ring entries harvested per [`WarpEndpoint::poll`].
     pub completion_batch: u32,
     /// Retry, tokens, stateless reset, connection IDs, migration and
-    /// buffering (wave six, issue #247).
+    /// buffering.
     pub lifecycle: LifecycleConfig,
 }
 
@@ -571,7 +571,7 @@ impl Responder for Discard {
 pub trait TxTap {
     fn on_transmit(&mut self, conn: SlotHandle, pn: u64, edt_ns: u64, datagram: &[u8]);
 
-    /// [`TxTap::on_transmit`] with the datagram's destination (wave six):
+    /// [`TxTap::on_transmit`] with the datagram's destination:
     /// the connection's path, or a path being validated. `None` when the
     /// caller supplies no addresses. Defaults to `on_transmit`.
     fn on_transmit_to(
@@ -587,7 +587,7 @@ pub trait TxTap {
     }
 
     /// [`TxTap::on_transmit_to`] with the local address the datagram leaves
-    /// from (wave seven): `None` for the connection's original address,
+    /// from: `None` for the connection's original address,
     /// else a server's preferred address (RFC 9000 §9.6). Defaults to
     /// `on_transmit_to`.
     fn on_transmit_via(
@@ -686,7 +686,6 @@ pub struct EndpointStats {
     pub amplification_blocked: u64,
     /// Connection events dropped because the queue was full.
     pub connection_events_dropped: u64,
-    // Wave six (issue #247).
     pub retries_sent: u64,
     pub retries_received: u64,
     pub version_negotiations_sent: u64,
@@ -717,7 +716,6 @@ pub struct EndpointStats {
     pub slots_freed: u64,
     pub zero_rtt_packets_sent: u64,
     pub zero_rtt_packets_received: u64,
-    // Wave seven (issue #330).
     /// 1-RTT packets coalesced after long-header packets in one datagram.
     pub short_coalesced_sent: u64,
     /// The peer retired the connection ID the table was keyed by and the
@@ -737,7 +735,7 @@ pub struct EndpointStats {
     pub mtu_revalidations: u64,
 }
 
-/// A connection's non-tile state. The tile (lane 6) holds the hot scalars:
+/// A connection's non-tile state. The tile (vesper-warp-shard) holds the hot scalars:
 /// largest received PN, next PN, BBR bandwidth/min-RTT, cwnd, bytes in
 /// flight, next EDT, idle deadline and the peer CID.
 struct Conn {
@@ -767,7 +765,6 @@ struct Conn {
     error: Option<ConnectionError>,
     /// When CONNECTION_CLOSE was last sent (closing state, RFC 9000 §10.2.1).
     close_sent_ns: Option<u64>,
-    // Wave six (issue #247).
     /// When closing or draining ends and the slot is freed.
     close_deadline_ns: Option<u64>,
     /// Idle timeout in force: ours, or the smaller of ours and the peer's
@@ -804,7 +801,6 @@ struct Conn {
     non_probing_rx: bool,
     /// The peer's `disable_active_migration`.
     peer_disables_migration: bool,
-    // Wave seven (issue #330).
     /// A packet was received and no ack-eliciting packet sent since: the
     /// next one restarts the idle timer (RFC 9000 §10.1).
     idle_restart_armed: bool,
@@ -910,7 +906,6 @@ pub struct WarpEndpoint<B: XskBackend, R: Responder, T: TxTap = ()> {
     rx_copy: Box<[u8]>,
     /// In-order CRYPTO bytes on their way to TLS.
     tls_buf: Box<[u8]>,
-    // Wave six (issue #247).
     /// The remote address of harvested datagrams, set by the caller.
     rx_from: Option<PeerAddr>,
     token_key: TokenKey,
@@ -943,7 +938,6 @@ pub struct WarpEndpoint<B: XskBackend, R: Responder, T: TxTap = ()> {
     /// Destination of the next packet built, when not the connection's
     /// path (path validation).
     next_to: Option<Option<PeerAddr>>,
-    // Wave seven (issue #330).
     /// The local address harvested datagrams arrived at, set by the caller.
     rx_to: Option<PeerAddr>,
     /// Local address of the next packet built, when not the path's.
@@ -1255,7 +1249,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         Ok(handle)
     }
 
-    // ----- lifecycle (wave six, issue #247) ------------------------------
+    // ----- lifecycle ------------------------------
 
     /// The remote address of the datagrams harvested from now on (the
     /// caller's driver knows it; UMEM frames carry only the QUIC datagram).
@@ -1264,8 +1258,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         self.rx_from = from;
     }
 
-    /// The local address the datagrams harvested from now on arrived at
-    /// (wave seven). A server needs it to notice clients moving to its
+    /// The local address the datagrams harvested from now on arrived at.
+    /// A server needs it to notice clients moving to its
     /// `preferred_address`; `None` (the default) is the original address.
     pub fn set_rx_destination(&mut self, to: Option<PeerAddr>) {
         self.rx_to = to;
@@ -2649,7 +2643,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         Ok((slot, pn))
     }
 
-    // ----- handshake (issue #135) ---------------------------------------
+    // ----- handshake ---------------------------------------
 
     /// Opens a client connection with a TLS 1.3 handshake (RFC 9001): we
     /// receive on `local_cid` (`cid_len` bytes) and send the first Initial
@@ -3467,7 +3461,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                     if !hs.zero_rtt_params && c.streams.set_peer_params(peer_params(&p)).is_err() {
                         return Err(self.fail_handshake(slot, TRANSPORT_PARAMETER_ERROR, now_ns));
                     }
-                    // Values above 20 are rejected by lane 12's decoder.
+                    // Values above 20 are rejected by vesper-warp-tls's decoder.
                     c.peer_ack_exponent =
                         u8::try_from(p.ack_delay_exponent).unwrap_or(MAX_ACK_DELAY_EXPONENT);
                     hs.peer_params_applied = true;
@@ -4713,7 +4707,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
     }
 
     /// Writes the connection's receive, recovery and BBR scalars back to
-    /// its tile (lane 6's hot fields).
+    /// its tile (vesper-warp-shard's hot fields).
     fn write_tile(&mut self, h: SlotHandle) {
         let Some(Some(c)) = self.conns.get(h.index() as usize) else {
             return;
@@ -4770,7 +4764,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             CidLookup::TileScan => self.table.lookup_cid_simd(dcid),
         };
         found.ok().flatten().or_else(|| {
-            // Connection IDs issued after the handshake (wave six).
+            // Connection IDs issued after the handshake.
             self.alt_cids
                 .iter()
                 .find(|(c, _)| c.as_bytes() == dcid)
@@ -4834,7 +4828,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             }
         };
 
-        // 1. Header split (lane 1), up to the protected PN boundary.
+        // 1. Header split (packet core), up to the protected PN boundary.
         let split = match self.xsk.view_frame_bytes(&frame) {
             Err(e) => Err(DropReason::Umem(e)),
             Ok(bytes) => match self.parser.parse(bytes) {
@@ -4856,7 +4850,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             Err(reason) => return self.drop_rx(frame, reason),
         };
 
-        // 2. CID lookup in the shard's tiles (lane 6).
+        // 2. CID lookup in the shard's tiles (vesper-warp-shard).
         let Some(slot) = self.lookup(&dcid[..dcid_len]) else {
             // A stateless reset for one of ours, or a packet for a
             // connection we lost: answer that with a reset (RFC 9000 §10.3).
@@ -4889,9 +4883,9 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             return self.drop_rx(frame, DropReason::UnknownServerAddress);
         }
 
-        // 3-5. Header-protection removal (lane 5), full PN decode from the
-        // tile's largest received PN (lane 1), AEAD open with the full-PN
-        // nonce (lane 5).
+        // 3-5. Header-protection removal (vesper-warp-crypto), full PN decode from the
+        // tile's largest received PN (packet core), AEAD open with the full-PN
+        // nonce (vesper-warp-crypto).
         let conn = self.conns[slot.index() as usize]
             .as_mut()
             .expect("checked above");
@@ -4938,8 +4932,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             Err(reason) => return self.drop_rx(frame, reason),
         };
 
-        // 6. Frames (lane 1): ACKs drive RFC 9002 recovery, whose events
-        // pass through the BBRv3 adapter (lane 2); STREAM frames go to the
+        // 6. Frames (packet core): ACKs drive RFC 9002 recovery, whose events
+        // pass through the BBRv3 adapter (vesper-warp-bbr); STREAM frames go to the
         // application, whose reply frames collect in `app_out`.
         self.events.clear();
         let rx = self.rx_context(PacketType::OneRtt);
@@ -4960,7 +4954,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             self.config.stream_mode,
             rx,
         );
-        // Retire the leases recovery resolved (lanes 3, 4).
+        // Retire the leases recovery resolved (vesper-warp-umem, vesper-warp-wheel).
         let acked_any = self
             .events
             .iter()
@@ -5022,7 +5016,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         }
 
         // 7. Reply in the received frame: ACK plus the application's frames,
-        // sealed, EDT-scheduled, submitted and parked (lanes 2-5).
+        // sealed, EDT-scheduled, submitted and parked (vesper-warp-crypto,
+        // -bbr, -umem and -wheel).
         let mut data_len = app_len;
         if data_len > 0 && !self.conn(slot)?.cc.can_send() {
             self.stats.cwnd_limited_replies += 1;
@@ -5818,7 +5813,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         }
 
         // The received frame turned around in place (same chunk and data
-        // offset), or a fresh frame (lane 3).
+        // offset), or a fresh frame (vesper-warp-umem).
         let mut frame = match rx {
             Some(rx) => match self.xsk.turn_around_tx_in_place(rx, total as u16) {
                 Ok(tx) => tx,
@@ -5833,7 +5828,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             },
         };
 
-        // Seal under a linear nonce ticket for exactly this PN (lane 5).
+        // Seal under a linear nonce ticket for exactly this PN (vesper-warp-crypto).
         let conn = self.conns[slot.index() as usize]
             .as_mut()
             .expect("live: checked by write_plaintext");
@@ -5869,8 +5864,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             return Err((None, e));
         }
 
-        // EDT schedule (lane 2) and the send record (lanes 1, 2). ACK-only
-        // packets are not paced and not in flight.
+        // EDT schedule (vesper-warp-bbr) and the send record (recovery and
+        // BBRv3). ACK-only packets are not paced and not in flight.
         // ACK-only packets are not paced, but they keep wire order behind
         // the connection's queued packets: overtaking them would make the
         // peer acknowledge a higher packet number first, and the
@@ -5963,7 +5958,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
     }
 
     /// Submits now if the departure time has come, else waits in the EDT
-    /// launch queue (lane 4), the software stand-in for NIC launch time.
+    /// launch queue (vesper-warp-wheel), the software stand-in for NIC launch time.
     fn launch_or_queue(&mut self, staged: Staged, now_ns: u64) {
         self.release_launches(now_ns);
         if staged.edt_ns <= now_ns {
@@ -6003,7 +5998,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         n
     }
 
-    /// `submit_paced_tx` (lane 3) then `park_for_ack_or_pto` (lane 4).
+    /// `submit_paced_tx` (vesper-warp-umem) then `park_for_ack_or_pto` (vesper-warp-wheel).
     fn submit(&mut self, staged: Staged, now_ns: u64) {
         let Staged {
             conn,
@@ -6100,8 +6095,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
 
 impl<B: XskBackend, R: Responder, T: TxTap> Drop for WarpEndpoint<B, R, T> {
     /// Returns every queued frame and parked lease to the driver, so the
-    /// wheels are empty (lane 4 counts entries dropped in a non-empty
-    /// wheel as leaks).
+    /// wheels are empty (vesper-warp-wheel counts entries dropped in a
+    /// non-empty wheel as leaks).
     fn drop(&mut self) {
         let Self {
             xsk,
@@ -6182,7 +6177,8 @@ fn open_bytes(
             reconstruct(u, largest_rx_pn)
         })
         .map_err(DropReason::Crypto)?;
-    // Lane 1 reads the now-unprotected PN field; it must agree with lane 5.
+    // The header reads the now-unprotected PN field; it must agree with
+    // vesper-warp-crypto.
     let u = header
         .packet_number_field(packet)
         .map_err(DropReason::Header)?;
@@ -6232,7 +6228,7 @@ struct RxContext {
     ty: PacketType,
     /// Where the datagram came from.
     from: Option<PeerAddr>,
-    /// The local address it arrived at (wave seven).
+    /// The local address it arrived at.
     to: Option<PeerAddr>,
     /// Our `active_connection_id_limit`.
     cid_limit: usize,
@@ -6436,8 +6432,8 @@ fn on_new_cid(
     Ok(())
 }
 
-/// One ACK frame: RFC 9002 recovery (lane 1) and its events through the
-/// BBRv3 adapter (lane 2). Events are kept in `events` for lease retirement.
+/// One ACK frame: RFC 9002 recovery (packet core) and its events through the
+/// BBRv3 adapter (vesper-warp-bbr). Events are kept in `events` for lease retirement.
 fn on_ack_frame(
     conn: &mut Conn,
     events: &mut Vec<CongestionEvent>,
@@ -6537,7 +6533,7 @@ fn local_transport_params(
     }
 }
 
-/// The peer's transport parameters beyond the stream limits (wave six):
+/// The peer's transport parameters beyond the stream limits:
 /// idle timeout, `max_ack_delay`, `max_udp_payload_size`, connection-ID
 /// limit, migration, and the reset token of its handshake connection ID.
 fn apply_lifecycle_params(
@@ -6595,7 +6591,7 @@ fn apply_lifecycle_params(
     }
 }
 
-/// Packet-number reconstruction for lane 5's opener: lane 1's RFC 9000 A.3
+/// Packet-number reconstruction for vesper-warp-crypto's opener: the packet core's RFC 9000 A.3
 /// decode from the tile's largest received packet number.
 fn reconstruct(u: &Unprotected, largest: Option<u64>) -> Option<u64> {
     let len = PnLen::new(u8::try_from(u.pn_len).ok()?)?;

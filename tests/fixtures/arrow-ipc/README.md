@@ -1,7 +1,8 @@
 # Independent Arrow IPC fixtures
 
-Originally generated and decoded on 2026-11-12 using **Apache Arrow pyarrow
-20.0.0**. The Aspect task assembles the original messages from
+The fixtures were generated and decoded with **Apache Arrow pyarrow 20.0.0**.
+`@vesper/grammar`'s IPC reader is tested against them. The Aspect task
+assembles the messages from
 `wire-metadata.json`, independently encodes the values and validity bitmaps,
 and uses the `lz4` command for compressed frames. It reproduces each stream
 and `expected.json` byte for byte without calling Vesper. The manifest records

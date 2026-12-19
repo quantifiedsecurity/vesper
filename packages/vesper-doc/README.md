@@ -1,6 +1,6 @@
 # Checked API documentation
 
-`@vesper/doc` renders typed documentation metadata, and `@vesper/doc-engine` builds it, in Vesper. Together they back `vesper doc`: typed metadata, static rendering and offline search. The Rust `vesper-doc` crate that preceded them was retired in #7780; its sources are in the git history before that.
+`@vesper/doc` renders typed documentation metadata, and `@vesper/doc-engine` builds it. Together they back `vesper doc`: typed metadata, static rendering and offline search.
 
 Documentation concepts ([manuscript §§19.2–19.3](../../docs/manuscript/README.md)):
 
@@ -18,9 +18,6 @@ Documentation concepts ([manuscript §§19.2–19.3](../../docs/manuscript/READM
 The shipped `vesper doc` runs the checked engine in
 [`@vesper/doc-engine`](../vesper-doc-engine) and the renderers in this package. Its data
 types alone cannot establish that a caller has checked the source.
-
-See the [Stage 2 guide](../../docs/parallel-results/codex-docs-alias-links.md)
-for package baselines, cross-file links, offline search and proof bundles.
 
 Run from the repository root:
 
@@ -73,7 +70,7 @@ as states without a terminal path. Reverse reachability means **a terminal path
 exists**; cycles may coexist with that path. It is not an all-path ownership or
 termination proof.
 
-Layouts are copied from the current native layout implementation: eight-byte
+Layouts follow the native layout implementation: eight-byte
 alignment, eight-byte scalar slots, and an eight-byte enum tag. They are not
 padding-free wire/tiled layouts. Generic or excessive layout expansion is
 reported unavailable. Private generated Pact functions are excluded using
@@ -82,16 +79,16 @@ its search limitation.
 
 Default source budget is 128 KiB with 16,384 lexer tokens, nesting 48, weighted unfinished expression
 segments 256, 128 function tokens and 64 conditional tokens. The facade prechecks
-nominal dependency expansion before the existing checker and rejects recursive
+nominal dependency expansion before the checker and rejects recursive
 user nominal dependencies conservatively. Metadata defaults are 256 items
 (including fields/variants/operations), 8192 structural type/effect nodes, type depth 48, and 2 MiB
 output; queries have a 32 KiB input limit. Configurable hard ceilings are in
 `Limits::validate`. These are input/metadata/output bounds, not a claim that the
-existing checker has a general execution-fuel or exact RSS guarantee.
+checker has a general execution-fuel or exact RSS guarantee.
 
 Rendering escapes all source/doc content. Module/item comments come from actual
 lexer comment tokens; strings cannot forge comments. Raw source spans/text retain
-all doc-comment tokens, including field/variant comments whose current AST lacks
+all doc-comment tokens, including field/variant comments whose AST lacks
 a dedicated span. No attachment to those fields is guessed. No audited artifact-bound
 proof evidence is accepted, so the output says unverified. This is static host
 documentation and CLI/library search, without WASM, proof certificates, mode

@@ -1,12 +1,11 @@
 //! Link the Vesper port of `vesper-loom-cas` (the Loom package in `vesper`)
 //! and set `cfg(vesper_port)`, so `src/` forwards to it (see
-//! `docs/maintenance/porting-a-crate.md` and `Cargo.toml`). The seed package
-//! (`seed/`) has no build script, so it builds the frozen Rust CAS engine.
+//! `docs/maintenance/porting-a-crate.md` and `Cargo.toml`).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let port = vesper_port_harness::Port::new("loom_cas", "vesper").binding("port/binding.rs");
     // The divergent build applies one module's edit, picked by
-    // VESPER_CAS_DIVERGE (port/test-port.sh runs each).
+    // VESPER_CAS_DIVERGE (`aspect crate loom-cas test-port` runs each).
     #[cfg(feature = "vesper-port-divergent")]
     let port = {
         println!("cargo:rerun-if-env-changed=VESPER_CAS_DIVERGE");

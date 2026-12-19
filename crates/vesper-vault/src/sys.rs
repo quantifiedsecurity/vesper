@@ -1,7 +1,7 @@
-//! The one module where this crate allows `unsafe` (wave-five contracts,
-//! lane 1): the AArch64 `DIT` register. Locked secret pages come from
-//! `vesper_crypto_sys::pages`, the one place the repository maps secret
-//! memory, so Vault's Rust no longer touches `mlock` or `madvise`.
+//! The one module where this crate allows `unsafe`: the AArch64 `DIT`
+//! register. Locked secret pages come from `vesper_crypto_sys::pages`, the
+//! one place the repository maps secret memory, so Vault's Rust does not
+//! touch `mlock` or `madvise`.
 #![allow(unsafe_code)]
 
 pub use vesper_crypto_sys::pages::Protection;

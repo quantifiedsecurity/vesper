@@ -1,5 +1,5 @@
-//! Every byte at every position of the word-at-a-time scans (SH6 lane 5,
-//! #1400): field names (`tchar`), field values (controls) and request
+//! Every byte at every position of the word-at-a-time scans: field names
+//! (`tchar`), field values (controls) and request
 //! targets, checked against the RFC grammars written out here. The scans read
 //! eight bytes at a time, so the positions cover the first two words, the
 //! tail after them and both sides of each word boundary.

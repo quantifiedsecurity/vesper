@@ -288,9 +288,7 @@ pub fn build_reference(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
 /// source *before* the packet, returning the action, the new counter value
 /// (if the packet is counted) and whether an alert is due. Used by the
 /// fixture tests; the Lean model in `lean/EbpfFirewall.lean` states the
-/// same decision. It runs the Vesper port (`vesper/src/mitigator.ves`,
-/// #2230); the Rust model is in the seed copy
-/// (`seed/src/engine/mitigator.rs`).
+/// same decision. It runs the Vesper port (`vesper/src/mitigator.ves`).
 pub fn reference_decision(
     packet: &[u8],
     prior_count: Option<u64>,

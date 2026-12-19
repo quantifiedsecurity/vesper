@@ -1,9 +1,10 @@
-//! The sample driver of self-hosting SH0 lane 3 (#1125), compiled ahead of
+//! The sample driver, compiled ahead of
 //! time and linked into this test (feature `vesper-port`): it walks a
 //! package's `src/**`, reads every `.ves` file, spawns `cc --version` and
 //! writes its report atomically, through @vesper-std/fs, process and env.
 //! The report must equal the one computed here with `std`. CI runs it on
-//! Linux, macOS and Windows (scripts/test-port-harness.sh, ABI tier).
+//! Linux, macOS and Windows (`aspect acceptance test-port-harness`, ABI
+//! tier).
 #![cfg(vesper_port)]
 
 use std::fmt::Write as _;

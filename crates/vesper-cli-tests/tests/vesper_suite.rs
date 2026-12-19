@@ -1,11 +1,10 @@
-//! The Vesper test suite (Rust-exit wave SH6 lane 19, #1414): every `.ves`
-//! file under tests/vesper/ passes `vesper test --engines all`, and each
-//! converted family still has the cases its `converted.json` records.
+//! The Vesper test suite: every `.ves` file under tests/vesper/ passes `vesper
+//! test --engines all`, and each converted family still has the cases its
+//! `converted.json` records.
 //!
 //! This is the only Rust in the suite: it runs the CLI so that `cargo test`
 //! and `bazel test` run the Vesper tests on every CI platform. The cases
-//! themselves are Vesper sources (tests/vesper/README.md); once the Rust
-//! compiler retires, CI runs the same command directly.
+//! themselves are Vesper sources (tests/vesper/README.md).
 
 mod support;
 
@@ -129,7 +128,7 @@ fn run_suite() -> Value {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn every_vesper_test_passes_on_every_engine() {
     let report = run_suite();
@@ -162,8 +161,8 @@ fn every_vesper_test_passes_on_every_engine() {
             "{family}: the converter wrote {} cases (converted.json); the suite ran a different number",
             data["cases"]
         );
-        // The Rust file a family came from either still exists (both suites
-        // run until the flip prunes it) or names no test kept in Rust.
+        // The Rust file a family was converted from either exists or names
+        // no test kept in Rust.
         let from = root().join(data["from"].as_str().unwrap());
         assert!(
             from.is_file() || data["kept_in_rust"].as_array().unwrap().is_empty(),

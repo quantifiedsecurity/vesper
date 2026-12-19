@@ -1,6 +1,5 @@
 //! `bool`, C strings, OS error codes, non-NULL handle results and enums
-//! through `.vsys` packages (self-hosting SH1 lane 7, #1150), moved off the
-//! Rust `vsys_packages` test (#6851, part of #6801).
+//! through `.vsys` packages.
 //!
 //! * `tests/ffi/vsys_values` is an executable over `c/values.c` that exits 0
 //!   when every result is right: `bool` crosses as one byte; `nocapture in s:
@@ -11,10 +10,6 @@
 //! * A package names its `.vsys` files in its manifest (`[package] vsys`),
 //!   and a dependency carries its own imports to the executables that use
 //!   it; the manifest's paths are checked.
-//!
-//! Not moved: the JIT and evaluator-host agreement (dropped), and the
-//! `isolated(mpk)` grant the evaluator host must not turn into a direct call
-//! (`Handler::IsolatedMpk` is a Rust `Imports` option).
 #[path = "support/ffi.rs"]
 mod ffi;
 mod support;

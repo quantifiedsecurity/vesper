@@ -44,7 +44,7 @@ impl FrameState for Submitted {
     const NAME: &'static str = "Submitted";
 }
 
-/// Packet numbers are below 2^62 (shared wave-four vocabulary, RFC 9000 §17.1).
+/// Packet numbers are below 2^62 (shared Warp vocabulary, RFC 9000 §17.1).
 pub const MAX_PACKET_NUMBER_EXCLUSIVE: u64 = 1 << 62;
 
 /// Records dropped owners. Shared between a driver and its live owners;
@@ -150,8 +150,8 @@ impl<S: FrameState> Drop for UmemFrame<S> {
 /// The lease is the in-flight packet: it owns the submitted frame until the
 /// packet is acknowledged or declared lost (`Xsk::retire`). The chunk returns
 /// to the free list once the lease is retired *and* the NIC has reported the
-/// transmit complete, in either order. Parking it in a timing wheel is lane
-/// 4's job. The held frame is in the `Submitted` state rather than
+/// transmit complete, in either order. vesper-warp-wheel parks it in a
+/// timing wheel. The held frame is in the `Submitted` state rather than
 /// `TxStaged` so that it cannot be written or submitted twice.
 #[must_use = "an in-flight packet is linear: retire it on ack or loss"]
 #[derive(Debug)]

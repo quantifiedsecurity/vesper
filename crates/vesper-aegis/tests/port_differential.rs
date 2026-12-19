@@ -1,17 +1,14 @@
-//! The Vesper build against the last Rust implementation (SH6 lane 8,
-//! #1403; the differential of port wave P3a lane 8, #1043): every ported
+//! The Vesper build against the last Rust implementation: every ported
 //! parser and the policy check give the same result, success or the same
 //! typed error, on the vendor samples and on 4,000 mutations of each.
 //!
-//! The Rust parsers were deleted when the port became the only build, so
-//! each test folds the `Debug` text of every result, in order, into a
-//! SHA-256 digest and compares it with the digest the Rust build gave on
-//! the same inputs, recorded in `tests/data/port_differential.sha256` at
-//! the last commit with the Rust implementation (see the lane report,
-//! docs/parallel-results/rust-exit-aegis.md). The inputs are generated
-//! from fixed seeds, so the digest covers exactly the cases the paired
-//! differential compared. `AEGIS_DIFFERENTIAL_RECORD=1` prints the
-//! digests instead of checking them.
+//! The crate has no Rust parsers, so each test folds the `Debug` text of
+//! every result, in order, into a SHA-256 digest and compares it with the
+//! digest the Rust build gave on the same inputs, recorded in
+//! `tests/data/port_differential.sha256` at the last commit with the Rust
+//! implementation. The inputs are generated from fixed seeds, so the digest
+//! covers exactly the cases the paired differential compared.
+//! `AEGIS_DIFFERENTIAL_RECORD=1` prints the digests instead of checking them.
 
 use std::path::PathBuf;
 use vesper_aegis as port;
@@ -324,8 +321,8 @@ fn timestamps_agree() {
     r.check();
 }
 
-/// One claims/policy pair, built from the draws (a macro, as it was when
-/// it built the pair in both crates).
+/// One claims/policy pair, built from the draws (a macro over the crate
+/// path `$k`).
 macro_rules! policy_case {
     ($k:ident, $r:expr) => {{
         use $k::claims::{SnpTcbVersion, SupplyChainEvidence, TeeArch};

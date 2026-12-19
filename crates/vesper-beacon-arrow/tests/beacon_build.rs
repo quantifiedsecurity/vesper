@@ -1,7 +1,5 @@
-//! vesper-beacon-arrow is outside the compiler's dependency closure, so it
-//! depends on the `vesper-beacon` package, not the seed copy the compiler
-//! links (seed-copy rule, docs/maintenance/porting-a-crate.md). That
-//! package is the Vesper port in every build (port wave P1 lane 4, #901).
+//! vesper-beacon-arrow depends on the `vesper-beacon` package, which is the
+//! Vesper port in every build.
 use vesper_beacon::FastLogHistogram;
 
 #[test]

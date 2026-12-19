@@ -1,8 +1,8 @@
-//! The port-backed build (port wave P3a lane 3, #1038): program validation,
-//! solving, coherence, query canonicalization and derivation checking run in
-//! the Vesper package `vesper/`. This module encodes the DTOs as words for
-//! it and rebuilds the crate's own types from its result words. The types,
-//! their `Display` and `Debug` text and the folds stay Rust.
+//! The port-backed build: program validation, solving, coherence, query
+//! canonicalization and derivation checking run in the Vesper package
+//! `vesper/`. This module encodes the DTOs as words for it and rebuilds the
+//! crate's own types from its result words. The types, their `Display` and
+//! `Debug` text and the folds are Rust.
 //!
 //! # Input words
 //!

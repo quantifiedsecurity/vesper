@@ -2,8 +2,12 @@
 
 `vesper_ffi::sys::parse(source, Limits::default())` parses and validates one
 library descriptor without running build scripts, package tools, a C compiler,
-or foreign code. This API is independent of `WireLayout`: native C scalar
-signatures and byte-oriented wire representations have different contracts.
+or foreign code. On host targets the parsing runs in the Vesper `.vsys`
+parser [`@vesper/vsys`](../../packages/vesper-vsys), linked through the
+`@vesper/ffi` package in [`vesper/`](vesper); Rust decodes the canonical
+bytes it returns into the descriptor types. This API is independent of
+`WireLayout`: native C scalar signatures and byte-oriented wire
+representations have different contracts.
 
 ```text
 sys library Codec (
@@ -62,11 +66,11 @@ A mismatch or an unlisted target fails. Cross-target descriptors do not depend
 on host endianness or `usize`. `Target::is_host` is only an inspection helper and additionally requires a
 64-bit little-endian host data model; x86_64 GNU x32 and AArch64 ILP32 are not
 compatible hosts.
-`static` and `dynamic` are the only link modes. This milestone records C calling
+`static` and `dynamic` are the only link modes. The descriptor records C calling
 conventions and signed scalar carriers; it does not assign registers/stack
-slots or produce a trampoline. A later code generator must implement the
-specified target's complete C calling convention, including narrow integer
-extension rules. Function symbols are undecorated C names for the C toolchain.
+slots or produce a trampoline. The code generator that emits the call must
+implement the specified target's complete C calling convention, including
+narrow integer extension rules. Function symbols are undecorated C names for the C toolchain.
 
 Declarations are `enum Name: unsigned_scalar { Variant = value, ... }`,
 `wire struct Name { field: type, ... }` or
@@ -152,8 +156,8 @@ Vesper exposes `Ptr[T]` and `NullablePtr[T]` results as
 original address in `raw`. An address carries no ownership or permission
 to dereference it. Use a `nocapture` borrow to pass a pointee to C.
 
-`linear extern type H;` and `affine extern type H;` declare opaque handles
-(#1065): one pointer-sized word the library owns. A handle parameter is
+`linear extern type H;` and `affine extern type H;` declare opaque handles:
+one pointer-sized word the library owns. A handle parameter is
 `in h: H`, `inout h: H` or `sink h: H` (no `nocapture`: the callee receives
 the word itself, `AbiType::Pointer`); `sink` marks a finalizer, and a linear
 type without one is rejected. A handle result is `ForeignVal[H]` (null is
@@ -222,11 +226,11 @@ link mode/name/artifact digest, optional header/pkg-config metadata, every enum
 and variant, ordered parameters including access/nocapture/element types, and
 return-validity contracts, single-pointer direction/nullability/pointee,
 slice nullability and wire-struct elements (as a separate `nocapture-slice/2`
-tag, so integer non-null slices keep their earlier bytes), and,
+tag, so integer non-null slices keep their base-schema bytes), and,
 only when present, a trailing `wire-structs` section with every field.
 Enum/function/wire-struct declarations and enum variants sort
 by name; parameter order remains significant. Descriptors that use no wire
-structs keep the canonical bytes, and identities, of the earlier schema. Every byte field is prefixed by
+structs keep the canonical bytes, and identities, of the base schema. Every byte field is prefixed by
 its little-endian u32 length; collection counts are framed little-endian u64
 fields, and optional strings have explicit some/none tags. Whitespace, comments,
 option order and declaration order do not affect identity. Parser budgets do

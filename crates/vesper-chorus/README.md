@@ -1,8 +1,19 @@
 # vesper-chorus
 
-Host library for [manuscript §34](../../docs/manuscript/README.md) (Vesper Chorus): choreographies, endpoint
+Host library for [manuscript §37](../../docs/manuscript/README.md) (Vesper Chorus): choreographies, endpoint
 projection, linear session channels, a Raft-style replication model under
 SimPulse, and a software RDMA lease model.
+
+The decisions are Vesper, in the `@vesper/chorus` package under
+[`vesper/src`](vesper/src), which `build.rs` links into every build: the
+choreography front end (parsing, well-formedness, endpoint projection with
+merging, binary duality and the bounded asynchronous explorer), the SimNet
+core, the session monitor and auditor, the Raft wire codecs, checker and
+cluster, and the replicated-log core. The Rust in `src/` provides the public
+API and typestate `Session` types, the `DurableLog` and `Disk` file glue, the
+transports' trait glue, and the Warp QUIC and TLS links of `warpnet`, which
+use the Warp crates. [`vesper/warp`](vesper/warp/README.md) holds the Vesper
+Warp transport test packages.
 
 - `parse_choreography` reads the textual global protocol (roles, messages
   `A -> B: Label(T);`, choices `A -> B { L(T) { .. } .. }`, local actions
@@ -99,5 +110,4 @@ fn twice(s: Session<Send<B, Ping, End>>) {
 Limits: Rust ownership plus run-time auditing stands in for the Vesper
 source typing of `Session[P]`; it is not an implementation of those rules.
 There is no `@choreography` macro, no Paxos, no real network or kernel NIC
-(Warp runs on its software NIC, with fixed per-link keys instead of its TLS
-handshake) and no real RDMA NIC.
+(Warp runs on its software NIC) and no real RDMA NIC.

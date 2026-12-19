@@ -1,7 +1,6 @@
-//! `.vsys` types imported through packages (self-hosting SH5 lane 3,
-//! #1326), moved off the Rust `vsys_package_imports` test (#6851, part of
-//! #6801). The twin `vsys_package_imports.rs` covers the plain import, its
-//! executable and its library build; this file has the rest.
+//! `.vsys` types imported through packages. The twin `vsys_package_imports.rs`
+//! covers the plain import, its executable and its library build; this file has
+//! the rest.
 //!
 //! A package that names a `.vsys` library in its manifest carries it to every
 //! package that depends on it, and its types (extern types, enums) keep their
@@ -12,11 +11,8 @@
 //! package name the one nominal type; and an importer may not declare the
 //! name it imports. The real `@vesper/cranelift` handles import this way.
 //!
-//! Not moved: that a root `pub use` of a library type is not one of the
-//! package's exported items (`Package::module.public_items` is a Rust API),
-//! and the JIT runs with Rust stand-in symbols (the executable run of the
-//! plain import is in the twin; the shared-type graph runs here over a C
-//! library).
+//! The executable run of the plain import is in the twin; the shared-type
+//! graph runs here over a C library.
 #[path = "support/ffi.rs"]
 mod ffi;
 mod support;
@@ -233,7 +229,7 @@ fn an_imported_type_collides_with_a_declared_one() {
 
 /// The wrappers of an imported library's handle drop it on every path the
 /// checker accepts: an importer's function may take a `sink` handle and
-/// finalize it through the dependency (SH4 lane 1, gap 1).
+/// finalize it through the dependency.
 #[test]
 fn a_package_drops_an_imported_handle() {
     let t = Temp::new("drop");
@@ -252,8 +248,7 @@ fn a_package_drops_an_imported_handle() {
 
 /// Programs over the imported linear `Counter` handle, each the body of
 /// `main` in `@t/app`, and the code the checker refuses it with, or `None`
-/// when it checks (#2701: the linear rules the `@vesper/cranelift` handles
-/// used to be tested with).
+/// when it checks.
 const LINEAR_HANDLE_CASES: &[(&str, &str, Option<&str>)] = &[
     (
         "leaked handle",
@@ -350,8 +345,8 @@ fn linear_rules_hold_for_an_imported_handle() {
     }
 }
 
-/// An SH4 package over the SH7 backend checks as a real dependency,
-/// unedited: `@vesper/codegen-base`.
+/// A compiler package over its native backend checks as a real dependency,
+/// unedited: `@vesper/codegen-base` over `@vesper/cranelift-native`.
 #[test]
 fn codegen_base_checks_over_its_backend_dependency() {
     let dir = support::repo_root().join("packages/vesper-codegen-base");

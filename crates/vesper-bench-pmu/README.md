@@ -18,14 +18,39 @@ exists and the `rdpmc` sysfs setting. RDPMC and kpc windows record the
 observer's `Instant` interval as enabled/running time; RDPMC additionally
 requires the page's cumulative enabled and running times to be equal.
 
-The section below describes the group-read provider.
+## Vesper and Rust
+
+The Rust crate owns the public provider API, native host integration, the
+RDPMC and kpc providers, and `CountingAllocator`. The counter math lives in
+Vesper packages under [`vesper/`](vesper):
+
+- `@vesper/bench-pmu` ([`vesper/src`](vesper/src), with a Linux variant in
+  `vesper/src-linux`) holds hardware-counter math, generic event encodings,
+  sysfs format parsing, perf group-read decoding and the perf mmap seqlock
+  reads. `build.rs` links its event encoder, `@vesper/bench-pmu-port`
+  (`port/events_port`), into the crate. The opt-in
+  `resolve_event_vesper` resolves sysfs events through Vesper; the default
+  resolver is Rust. The extended-event decoder accepts the kernel group
+  header and one through eight value/ID pairs and checks the whole input
+  before writing caller storage.
+- `@vesper/bench-alloc` ([`vesper/alloc`](vesper/alloc)) folds
+  counting-allocator evidence for the measuring thread. The host allocator
+  and live thread accounting are Rust.
+- [`vesper/rdpmc`](vesper/rdpmc/README.md) and
+  [`vesper/kpc`](vesper/kpc/README.md) are Linux RDPMC and macOS kperf
+  counter windows exercised by host acceptance tasks.
+  [`vesper/rdpmc/compare`](vesper/rdpmc/compare/README.md) compares the Rust
+  and Vesper observers on pinned hardware counters.
+
+## Group-read provider
+
 `PerfGroup::open()` creates one current-thread cycles/instructions perf-event
 group, then the safe `WindowObserver` implementation enables/disables it around
 each actual ABBA window. No external command, privilege adjustment or clock
 fallback is used. This crate depends on `vesper-bench`; the safe benchmark core
 has no platform dependency and retains `forbid(unsafe_code)`.
 
-The initial ABI profile is **little-endian 64-bit Linux x86_64/aarch64**.
+The group-read ABI profile is **little-endian 64-bit Linux x86_64/aarch64**.
 Other targets return structured `UnavailableReason::UnsupportedPlatform`.
 Actual Linux permission denial, absent events, unscheduled intervals, OS errors,
 invalid group reads, identity violations and counter regressions also return

@@ -336,7 +336,7 @@ access. The Rust adapter does this on drop.
 On Linux x86-64, selecting both Cargo features `kvm` and `vesper-port`
 routes the existing `host::probe_kvm`, `host::run_port_write_guest` and
 `host::run_pvh_guest` functions through the [native ABI](../kvm-abi/src/lib.ves).
-With only `kvm`, Cargo uses the original Rust implementation. The ABI
+With only `kvm`, Cargo uses the Rust implementation. The ABI
 is a separately built object. Bazel exposes it through
 `//crates/vesper-aether:aether_kvm` on Linux x86-64.
 
@@ -585,7 +585,7 @@ page and visit order, keeping scratch storage proportional to batch size
 even for a large guest. It checks the first fault after reaching the
 limit, as the Rust constructor does. `hotset_encode` validates the full
 set and output capacity before writing a byte. Decoded sets retain their
-64-bit page counts. Both builds already use Vesper for decoding and run
+64-bit page counts. Both builds use Vesper for decoding and run
 coalescing.
 
 Run the ABI tests with a configured port compiler.
@@ -655,60 +655,14 @@ short-buffer rejection and verify unused output capacity is untouched.
 The separate CLI tests also work with the Rust host selected and compare
 the process boundary independently.
 
-## ABBA measurements
+## ABBA benchmarks
 
-On 2026-12-15 the release tests ran on logical CPU 6 of an AMD EPYC
-4344P under Linux 7.0.0-44-generic. Each row shows the upper median
-of 30 paired Vesper/Rust time ratios and the harness's 95% median
-interval. Smaller ratios are faster. The Vesper code was built with
-the shipped native Stage 2 compiler except for the second userfaultfd
-run, which used the Rust reference compiler. The Rust baseline used
-Rust 1.100.0 throughout.
+The ignored `abba_*` tests compare the Vesper and Rust implementations in
+paired windows and report the median Vesper/Rust time ratio with a 95%
+interval. Smaller ratios are faster. Pin them to one logical CPU, as below.
+[.aspect/rust-census.axl](../../../../.aspect/rust-census.axl) records the
+current ratios.
 
-| Workload | Vesper/Rust | 95% interval |
-| --- | ---: | ---: |
-| Live userfaultfd resolution | 1.059 | 1.011–1.112 |
-| Live userfaultfd resolution, reference compiler | 1.046 | 1.037–1.049 |
-| Live MINOR reader thread, 256 first touches | 0.998 | 0.992–1.004 |
-| Live dynamic MISSING session, 256 first touches | 1.046 | 1.035–1.050 |
-| Live resident MISSING reader thread, 256 first touches | 1.009 | 1.003–1.012 |
-| Seal a resident 2 MiB memfd | 1.010 | 0.999–1.015 |
-| Prefetch a resident 2 MiB batch | 2.796 | 2.733–2.871 |
-| Write and read 4 KiB through atomic bytes | 9.91 | 9.82–9.97 |
-| Stage a 2 MiB COPY batch | 1.25 | 1.21–1.30 |
-| Clone entropy mixing | 20.61 | 19.18–29.05 |
-| Fork epochs and nonces | 10.92 | 10.15–11.37 |
-| Write and read a 16-page clone overlay | 1.00 | 0.99–1.00 |
-| Snapshot map validation and index construction | 1.82 | 1.80–1.85 |
-| Snapshot fault lookup, 256 shuffled slots across four VMs | 1.74 | 1.73–1.75 |
-| Snapshot manifest encoding | 8.04 | 7.96–8.10 |
-| Hot-set bundle validation | 2.27 | 2.25–2.29 |
-| Record and encode a hot set | 0.51 | 0.45–0.53 |
-| Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
-| PVH parse | 8.442 | 8.233–8.564 |
-| PVH load into reusable RAM | 1.66 | 1.64–1.69 |
-| PVH boot image with fresh RAM and full 2 MiB copy | 7.43 | 7.19–7.66 |
-| Build a PVH ELF | 0.71 | 0.69–1.34 |
-| Slot plan | 11.316 | 10.492–11.588 |
-| Construct slot plans from a snapshot | 4.58 | 4.48–4.66 |
-| Guest memory lookup | 5.43 | 5.39–5.48 |
-| Guest memory transfers | 2.41 | 2.38–2.42 |
-| VMGenID wire format | 27.63 | 26.83–28.07 |
-| VMGenID publication, 256 increasing epochs with notification acknowledgement | 1.37 | 1.34–1.39 |
-| Vsock wire format | 31.26 | 30.80–31.63 |
-| Virtqueue | 1.358 | 1.319–6.039 |
-| Hot set | 2.888 | 2.778–2.986 |
-| Packed capture | 2.595 | 2.528–2.694 |
-| Seccomp compile | 1.765 | 1.744–1.776 |
-| Seccomp evaluate | 5.080 | 3.255–5.233 |
-| Block device | 1.068 | 1.035–1.102 |
-| MMIO transport | 1.013 | 1.007–1.019 |
-| Net device | 0.969 | 0.268–1.284 |
-| Vsock device | 1.024 | 1.015–1.039 |
-
-The host was also running builds. The wide intervals for virtqueue,
-seccomp evaluation and net reflect timing variability. No guest ran
-during these benchmarks. The host refused access to `/dev/kvm`.
 Both MISSING cases alternate copies and zero pages. The dynamic
 case mixes owned and borrowed pages. The resident case borrows all
 copy sources and includes table creation in the timing. All three
@@ -776,9 +730,9 @@ workloads with the same port compiler and CPU affinity.
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch --skip abba_guest_transfer --skip abba_vmgenid_publish --skip abba_load_pvh --skip abba_slot_construction --skip abba_build_pvh
 ```
 
-## Port coverage and remaining work
+## Test coverage and known gaps
 
-| Surface | Current coverage | What still needs a host |
+| Surface | Coverage | What needs a live host |
 | --- | --- | --- |
 | KVM probe and built-in guests | [kvm.rs](../../tests/kvm.rs) covers the probe, port bytes, PVH boot and the PVH block driver in replay. The [ABI tests](../../src/port/kvm.rs) cover the probe and the first two guests. | Run all three guests on accessible Linux x86-64 KVM. |
 | Caller-provided PVH images and VirtIO | [boot.rs](../../tests/boot.rs) compares initialized RAM and exercises user-mode demand replay. The host CLI replays MMIO, queue completion and interrupt paths. | Run the guest drivers with KVM and check their output and device reports. Guest kernel faults require an unrestricted userfaultfd. |
@@ -807,24 +761,21 @@ cross-VM checks. Neither measures a running guest. The other existing
 ABBA workloads exercise device models, guest memory, codecs and seccomp
 independently of KVM.
 
-The generated bindings and Rust reference implementations support
-comparison during the transition. The Rust API still owns descriptors,
-the lifetime of mapped memory, worker scheduling for dynamic fills, unwind guards,
-page sources and callback buffers. It translates results and
-reconstructs verified plans. These adapters remain necessary for current
-Rust callers. They do not establish a Vesper-only consumer path.
+## Rust that remains
 
-The default Linux implementation still uses `kvm-ioctls` and
-`kvm-bindings`. Linux AArch64 userfaultfd and the separate Windows
-WHPX backend remain Rust. The Vesper hardware RNG packages cover
-RDRAND and RNDR on their supported targets. The Linux x86-64 Vesper port
-also gathers OS entropy and mixes both sources. Other platforms still
-use Rust for that step. Fork and CAS orchestration, VMM thread setup
-and seccomp installation still involve Rust. These production paths need separate
-migration and qualification before their dependencies can be removed.
+The generated bindings and Rust reference implementations exist for
+comparison tests. The Rust API owns descriptors, the lifetime of mapped
+memory, worker scheduling for dynamic fills, unwind guards, page sources
+and callback buffers. It translates results and reconstructs verified
+plans for Rust callers.
+
+The default Linux implementation uses `kvm-ioctls` and `kvm-bindings`.
+Linux AArch64 userfaultfd and the separate Windows WHPX backend are Rust.
+The Vesper hardware RNG packages cover RDRAND and RNDR on their supported
+targets. On Linux x86-64 the Vesper path also gathers OS entropy and mixes
+both sources; other platforms use Rust for that step. Fork and CAS
+orchestration, VMM thread setup and seccomp installation involve Rust.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
 reference suites for its differential run. Its ABBA list excludes the
-Linux host. Before switching the host default, add the host differential
-suites and runner to the gate, qualify the remaining hardware paths,
-link the host ABI in the default crate and check downstream builds.
+Linux host, and the default crate does not link the host ABI.

@@ -1,7 +1,7 @@
 //! A native host that runs a Stage 2 core module on shared memories and WASI
-//! threads (#6876, part of #6872).
+//! threads.
 //!
-//! Stage 2 is a WASI 0.2 component today, and `wasmtime run`'s `-S threads`
+//! Stage 2 is a WASI 0.2 component, and `wasmtime run`'s `-S threads`
 //! forces preview2 off, so the pinned CLI cannot run it with threads. A
 //! component's first core module, however, needs nothing from the component
 //! model: it imports the canonical-ABI-lowered WASI functions as plain core
@@ -11,7 +11,7 @@
 //! memory per thread, `wasi:thread-spawn`, bulk decommit, and a trap protocol
 //! that never leaves thread 0 parked on a dead worker.
 //!
-//! The runner links no Vesper code generator: Stage 2 builders use the SH7
+//! The runner links no Vesper code generator: Stage 2 builders use the native
 //! backend inside the guest, and Wasmtime only executes the Wasm.
 
 pub mod component;

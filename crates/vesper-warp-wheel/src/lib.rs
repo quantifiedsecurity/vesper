@@ -33,15 +33,14 @@
 //! assert!(wheel.is_empty());
 //! ```
 //!
-//! # Two builds
+//! # Implementation
 //!
-//! The crate is being ported to Vesper (port wave P1 lane 3, #900). By
-//! default the Rust implementation in `src/reference/` runs. With the
-//! `vesper-port` feature, the same public API forwards to the Vesper build
-//! of the files in `vesper/src/` through the generated `port/binding.rs`: Vesper
-//! keeps the scheduling state and entry indices, and the thin wrappers in
-//! `src/port/` keep the payloads (a token slab), feed returned sequences to
-//! the `drain` sinks and keep the virtual clock's value.
+//! The public API forwards to the Vesper build of the files in `vesper/src/`
+//! through the generated `port/binding.rs`: Vesper keeps the scheduling state
+//! and entry indices, and the thin wrappers in `src/port/` keep the payloads
+//! (a token slab), feed returned sequences to the `drain` sinks and keep the
+//! virtual clock's value. The `vesper-port` feature is a no-op kept for
+//! callers and port checks.
 //!
 //! This crate is a software scheduling model. It makes no claim about kernel
 //! timers, NIC launch-time (EDT/`SO_TXTIME`) offload or interrupt-free pacing.

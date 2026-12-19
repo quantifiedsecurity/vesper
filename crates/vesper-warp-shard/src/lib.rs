@@ -22,12 +22,10 @@
 //! # Implementation
 //!
 //! The table, its CID index, the batch update, the lane kernels and the
-//! Toeplitz hashes run in the Vesper port in `vesper/src/` (Rust exit SH6
-//! lane 4, #1399), through the generated `port/binding.rs`. The wrappers in
-//! `src/port/` keep the caller's `BuildHasher` (they hash CIDs and pass the
-//! hash in), the ISA choice and the conversions between the crate's types
-//! and words. The Rust implementation that the port was checked against was
-//! deleted when the port became the default.
+//! Toeplitz hashes run in the Vesper package in `vesper/src/`, through the
+//! generated `port/binding.rs`. The wrappers in `src/port/` keep the
+//! caller's `BuildHasher` (they hash CIDs and pass the hash in), the ISA
+//! choice and the conversions between the crate's types and words.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]

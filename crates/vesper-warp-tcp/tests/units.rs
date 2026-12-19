@@ -1,7 +1,5 @@
-//! The crate's former in-module unit tests (seq, rtt, cc, wire), translated
-//! to the public API so that they run against both builds (port wave P1
-//! lane 11, #908; see docs/maintenance/porting-a-crate.md, "The unit-test
-//! rule").
+//! Unit tests of seq, rtt, cc and wire, written against the public API (see
+//! docs/maintenance/porting-a-crate.md, "The unit-test rule").
 
 use vesper_warp_tcp::cc::{
     AckedPacket, CongestionController, CongestionEvent, LostPacket, NewReno,

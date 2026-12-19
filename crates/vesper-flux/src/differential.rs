@@ -1,13 +1,13 @@
 //! Differential tests of the Vesper accumulator, CDC decoder and input-log
-//! codec against the Rust code they replaced (the last Rust commit's
-//! `zset::Accumulator`, `Executor::ingest_cdc` record loop and `log.rs`
-//! codec, kept here as the reference). Every case runs both and compares
-//! the outcome, the sets, the bytes and the work left.
+//! codec against Rust references of `zset::Accumulator`, the
+//! `Executor::ingest_cdc` record loop and the `log.rs` codec, kept here. Every
+//! case runs both and compares the outcome, the sets, the bytes and the work
+//! left.
 use crate::zset::Accumulator;
 use crate::{Budget, CdcHeader, CdcPolicy, Error, Limits, Row, SourceBinding, WeightPolicy, ZSet};
 use std::collections::BTreeMap;
 
-/// The Rust accumulator as it was before the port (one per input).
+/// The Rust reference accumulator (one per input).
 struct Reference {
     width: usize,
     limits: Limits,
@@ -164,7 +164,7 @@ fn accumulator_matches_the_rust_accumulator() {
     }
 }
 
-/// `Executor::ingest_cdc`'s record loop as it was before the port.
+/// A Rust reference of `Executor::ingest_cdc`'s record loop.
 fn reference_ingest(
     bytes: &[u8],
     policy: &CdcPolicy,

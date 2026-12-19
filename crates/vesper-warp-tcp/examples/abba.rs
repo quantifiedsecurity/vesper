@@ -1,9 +1,9 @@
-//! ABBA benchmark of the Rust and Vesper builds (port wave P1 lane 11,
-//! #908): segment encode/decode and the harness transfer loop.
+//! ABBA benchmark of two builds of vesper-warp-tcp: segment encode/decode
+//! and the harness transfer loop.
 //!
-//! The two builds are one crate compiled with and without `vesper-port`, so
-//! they cannot share a process. Each arm is a worker process (this example
-//! built one way or the other) that runs one batch of the workload per
+//! The two builds are one crate compiled two ways, so they cannot share a
+//! process. Each arm is a worker process (this example built one way or the
+//! other) that runs one batch of the workload per
 //! request on stdin; the driver times each request with `vesper-bench`'s
 //! `run_abba`, so both arms carry the same pipe round trip. A batch is long
 //! (milliseconds) next to that round trip. Every batch returns a digest of

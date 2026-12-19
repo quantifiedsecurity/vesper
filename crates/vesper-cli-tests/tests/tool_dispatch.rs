@@ -1,6 +1,6 @@
-//! `vesper <tool>` dispatch to `vesper-<tool>` binaries (self-hosting SH0
-//! lane 2, #1124): same arguments, streams and exit status; a clear error when
-//! the binary is missing; unknown commands keep the compiler's error.
+//! `vesper <tool>` dispatch to `vesper-<tool>` binaries: same arguments,
+//! streams and exit status; a clear error when the binary is missing; unknown
+//! commands keep the compiler's error.
 mod support;
 
 use std::{

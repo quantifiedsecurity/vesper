@@ -3,7 +3,7 @@
 //! [`Program::compile`] compiles every function with `cranelift-codegen`
 //! 0.125 for x86_64, AArch64 or riscv64, measures each activation's stack bytes from
 //! the emitted prologue (see [`crate::prologue`]), cross-checks that number
-//! against Cranelift's own frame layout, and builds the wave-five
+//! against Cranelift's own frame layout, and builds the shared
 //! [`CallGraph`] from the IR's `call`, `call_indirect`, `return_call` and
 //! `return_call_indirect` instructions plus libcall relocations in the
 //! machine code. [`Program::check_stack`] then rejects recursion (any
@@ -60,7 +60,7 @@ pub struct ExternalCall {
     pub inst: Option<u32>,
 }
 
-/// The wave-five call-graph contract: defined functions with per-function
+/// The shared call-graph contract: defined functions with per-function
 /// frame bytes, resolved direct edges, and the two unresolved edge kinds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallGraph {

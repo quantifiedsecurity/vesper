@@ -1,6 +1,6 @@
 //! Session channels over Vesper Warp QUIC streams (design §25.2 on §35).
 //!
-//! [`WarpNet`] places `nodes` simulated hosts on lane 3's software NIC
+//! [`WarpNet`] places `nodes` simulated hosts on the Warp software NIC
 //! (`SoftNic`) and joins every pair of hosts with one Warp QUIC connection
 //! (two [`WarpEndpoint`]s, reliable RFC 9000 streams, RFC 9002 recovery,
 //! BBRv3, 1-RTT packet protection). The wire between the two NICs is a
@@ -42,7 +42,7 @@
 //! whose handshake fails or does not finish within
 //! [`WarpNetConfig::handshake_steps`] makes [`WarpNet::new`] fail with
 //! [`WarpNetError::Handshake`]. After the handshake, the lifecycle of the
-//! wave-six Warp endpoint applies: [`WarpNet::key_update`] runs an RFC 9001
+//! Warp endpoint applies: [`WarpNet::key_update`] runs an RFC 9001
 //! §6 key update under live session traffic, and [`WarpNet::close_link`]
 //! sends CONNECTION_CLOSE, after which sessions on that link fail with
 //! [`NetFail::Closed`] on both hosts.

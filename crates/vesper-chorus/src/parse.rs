@@ -86,7 +86,7 @@ impl std::error::Error for ParseError {}
 /// Parse and check a choreography.
 ///
 /// The lexer, parser, builder and checks are the Vesper library in
-/// `vesper/src/parse.ves` (port wave P3b lane 6, #1068).
+/// `vesper/src/parse.ves`.
 pub fn parse_choreography(src: &str) -> Result<Choreography, ParseError> {
     crate::port::parse_choreography(src)
 }

@@ -1,7 +1,7 @@
 //! Safe bounded source coordinates. Labels are supplied data, not proof of causality.
 //! No I/O, compiler execution, or clamping is performed.
-// The seed build (the compiler's copy) stays safe. The port-backed build
-// links the Vesper port through the generated binding, which calls the C ABI.
+// Without cfg(vesper_port) the crate is safe Rust. The port-backed build links
+// the Vesper package through the generated binding, which calls the C ABI.
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 
 use std::{fmt, mem::size_of, sync::Arc};
@@ -16,9 +16,8 @@ mod port_binding;
 #[cfg(vesper_port)]
 mod port;
 
-/// Which build this is: `"vesper"` for the port-backed package
-/// `vesper-span`, `"rust"` for the seed copy `vesper-span-seed` that the
-/// compiler links.
+/// Which build this is: `"vesper"` when build.rs links the Vesper package
+/// (`cfg(vesper_port)`), `"rust"` otherwise.
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 /// Live allocations of the port's runtime, for leak tests.
@@ -283,7 +282,7 @@ impl SourceEdits {
     #[cfg(vesper_port)]
     pub fn apply(&self) -> Result<String, Error> {
         // Whole edits of valid UTF-8 at char boundaries: the port builds a
-        // `String`, which the binding does not validate again (#1502).
+        // `String`, which the binding does not validate again.
         Ok(port::edits_apply(
             &self.source,
             &self.replace.0,

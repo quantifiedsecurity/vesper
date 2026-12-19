@@ -1,6 +1,6 @@
-//! Malformed and truncated input never panics, on either build: every byte
-//! string is a typed error, an incomplete frame or a request (port wave P1
-//! lane 14, #911). The inputs are deterministic mutations of valid requests.
+//! Malformed and truncated input never panics: every byte string is a typed
+//! error, an incomplete frame or a request. The inputs are deterministic
+//! mutations of valid requests.
 use vesper_prism::{
     Decoder, Error, Limits,
     connection::{Connection, ConnectionError, ConnectionLimits, RequestEvent, Response},

@@ -1,16 +1,16 @@
-// @vesper/lsp-server: the `vesper lsp` loop of src/lsp.rs (`serve_with`,
-// `dispatch`) in Vesper (#1828 part 15a), over the ported transport and
+// @vesper/lsp-server: the `vesper lsp` loop (`serve_with`,
+// `dispatch`), over the transport and
 // gates of @vesper/lsp. The loop owns the client stream: it reads each
 // frame, answers a body the envelope refuses, drops `$/cancelRequest` and
 // client responses, runs the request and notification gates of the session
 // and answers their refusals, and hands every frame that passes them to
 // the checked-document engine seam (`lsp_engine_*` of
-// @vesper/driver-engines, crates/vesper-hybrid/src/lsp_engine.rs), whose
-// frames it writes. The engine is the Rust session until the checker runs in Vesper.
+// @vesper/driver-engines), or to the Vesper session (`native`), whose
+// frames it writes.
 //
 // The loop is single-threaded: each frame is handled before the next is
 // read, so a cancellation only ever names an answered request (which the
-// protocol lets the server ignore). `serve_live` (part 15b) reads the
+// protocol lets the server ignore). `serve_live` reads the
 // client through the host as bytes arrive and, while it waits, runs the
 // debounce timers the engine armed.
 use @vesper/lsp::{
@@ -104,7 +104,7 @@ const STREAM_AT: u64 = LimitWord::Count * Le::WordBytes;
 // The most records the proof ledger keeps: a session that runs more
 // `vesper.proofAudit` commands ends with its decline.
 const MAX_PROOF_RECORDS: u64 = 4096;
-// The accepted opens and changes after which the Rust session resets its
+// The accepted opens and changes after which the session resets its
 // database and every open document reopens (`RESET_REVISIONS`).
 const RESET_REVISIONS: u64 = 64;
 // `lsp_session_request`'s answers: the session declines the request, answers
@@ -134,15 +134,15 @@ const READ_END: i64 = 0;
 const READ_WAITED: i64 = -1;
 const WAIT_FOREVER: i64 = -1;
 
-// The text of a session the Vesper session cannot answer yet (#6625), as
-// `refused` words it for the other engines of the Rust-free `vesper`; the
+// The text of a session the Vesper session cannot answer, as
+// `refused` words it for the other engines of `vesper`; the
 // replay differential counts a session that ends with it as declined.
 const UNAVAILABLE: Str = "`vesper lsp` is not available in the Rust-free vesper yet";
 const DECLINED: Str = "`vesper lsp` is not available in the Rust-free vesper yet: this request needs the Vesper session (#6625)";
 
 // `initialize`'s `serverInfo.version`: the CLI's (`cli_version` of
-// @vesper/driver, `env!("CARGO_PKG_VERSION")`); tests/self_host_lsp_core.rs
-// compares it with `vesper::lsp::SERVER_VERSION`.
+// @vesper/driver, `env!("CARGO_PKG_VERSION")`).
+// Keep it equal to the CLI's version.
 const SERVER_VERSION: Str = "0.1.0";
 
 // A notification of `textDocument/publishDiagnostics` before its params
@@ -198,7 +198,7 @@ copy enum Next {
     NextFailed,
 }
 
-// The live loop's client (#1828 part 16a): the streams it reads and
+// The live loop's client: the streams it reads and
 // writes, how many bytes it reads at a time, and whether every other read
 // waits out a deadline of 0 instead, so the engine ticks between reads
 // (`ticks`, for the differential; `ticked` is the read that did).
@@ -208,8 +208,8 @@ copy struct Client {
     chunk: u64,
     ticks: bool,
     ticked: bool,
-    // Whether the Vesper session answers the engine seam, not the Rust
-    // one behind the `lsp_engine_*` hooks (#6625).
+    // Whether the Vesper session answers the engine seam, not the engine
+    // behind the `lsp_engine_*` hooks.
     native: bool,
 }
 
@@ -229,7 +229,7 @@ struct Server {
     snapshots: Documents,
     checked_docs: Documents,
     // The documents `textDocument/formatting` reads: the same opens and
-    // changes as `snapshots`, kept up to 1 MiB each (#8358) where every other
+    // changes as `snapshots`, kept up to 1 MiB each where every other
     // feature declines or refuses a document over 128 KiB.
     formatting_docs: Documents,
     // The recovery mirror's record of each open document (mirrors.ves) and
@@ -377,13 +377,13 @@ fn refuse_request(
 
 // `window/logMessage` for a notification the gate refused (a notification
 // never receives a response). Gate messages are short ASCII, well inside
-// the 4,096 characters Rust keeps.
+// the 4,096 characters a log message keeps.
 fn refuse_note(inout s.{error, r#out}: Server, r: Refusal, limits: Plimits) -> Next {
     let message = refusal_message(r);
     log_note(inout s, in message.as_bytes(), limits)
 }
 
-// `window/logMessage` of type warning with `message`, as the Rust server
+// `window/logMessage` of type warning with `message`, as the server
 // writes for a notification its session refused.
 fn log_note(inout s.{error, r#out}: Server, in message: Slice[u8], limits: Plimits) -> Next {
     let mut pool: ChunkSeq[u8] = ChunkSeq::new();
@@ -649,7 +649,7 @@ fn engine(
 
 // The Vesper session's answer to a frame that passed the gates: the
 // `initialize` result, and a decline for everything that needs the
-// checked document (#6625, slice 1).
+// checked document.
 fn session_answer(
     inout s.{
         payload,
@@ -911,10 +911,10 @@ fn is_manifest(in uri: Slice[u8]) -> bool {
     method_is(in uri[(slash +% 1)..uri.len()], in MANIFEST_NAME)
 }
 
-// Reopens the recovery mirror of every open document, as the Rust session
+// Reopens the recovery mirror of every open document, as the session
 // does when it resets its database (after `RESET_REVISIONS` accepted opens
 // and changes, and with every close); false when the session cannot tell
-// what Rust records.
+// what the engine records.
 fn reset_mirrors(inout s.{mirrors, revisions, snapshots}: Server) -> bool {
     s.mirrors.truncate(0);
     s.revisions = 0;
@@ -956,8 +956,8 @@ fn accept_mirror(
 }
 
 // The Vesper session's answer to a document notification that passed the
-// gates (#6625, slice 2b): the mirror takes the change as the store accepts
-// it, and the notification publishes what the Rust session would. A
+// gates: the mirror takes the change as the store accepts
+// it, and the notification publishes the document's diagnostics. A
 // notification the store rejects, a manifest and a document the publish seam
 // declines end the session with its decline.
 fn native_document(
@@ -997,14 +997,14 @@ fn native_document(
     let before = stored_version(in s.snapshots, in doc, in body, env.params);
     if method_is(in s.method.as_slice(), in "textDocument/didClose") {
         if before == Option::None {
-            // The store refuses the close as Rust's does.
+            // The store refuses the close.
             let mut refused = ChunkSeq::new[u8]();
             put_not_open(inout refused);
             return log_note(inout s, in refused.as_slice(), limits);
         }
         observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
         forget(inout s.checked_docs, in doc, in body, env.params);
-        // Closing resets the Rust session's database, which reopens the
+        // Closing resets the session's database, which reopens the
         // documents that remain.
         if !reset_mirrors(inout s) {
             return fail(inout s, in DECLINED);
@@ -1027,7 +1027,7 @@ fn native_document(
         env.params,
         inout refused,
     ) {
-        // Rust's session refuses the open or change, keeps the document as it
+        // The session refuses the open or change, keeps the document as it
         // was and logs the store's error.
         return log_note(inout s, in refused.as_slice(), limits);
     }
@@ -1146,7 +1146,7 @@ fn frame(
     s.method.truncate(0);
     decoded(in doc, in body, env.method, inout s.method);
     if env.kind == Envelope::Request {
-        // `workspace/executeCommand` skips the request gate in Rust too
+        // `workspace/executeCommand` skips the request gate
         // (`handle_work`): the session checks that it is running, then the
         // `vesper.proofAudit` arguments against its open documents.
         if method_is(in s.method[0..s.method.len()], "workspace/executeCommand") {
@@ -1361,7 +1361,7 @@ pub fn serve(
     serve_stream(false, in stream, limits, inout r#out, inout error)
 }
 
-// `serve` with the Vesper session answering the engine seam (#6625).
+// `serve` with the Vesper session answering the engine seam.
 pub fn serve_native(
     in stream: Slice[u8],
     limits: Plimits,
@@ -1729,7 +1729,7 @@ pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] 
 }
 
 // Task "session": `lsp_server_run` with the Vesper session answering the
-// engine seam (#6625).
+// engine seam.
 pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
@@ -1764,9 +1764,9 @@ pub fn serve_stdio(inout error: ChunkSeq[u8]) -> bool
     serve_live(client, default_limits(), inout error)
 }
 
-// `vesper lsp` of the Rust-free `vesper`: the Vesper session serves the
-// client on stdin and stdout, and declines what it cannot answer yet
-// (#6625).
+// `vesper lsp`: the Vesper session serves the
+// client on stdin and stdout, and declines what it cannot answer
+// (see `refused`).
 pub fn serve_stdio_native(inout error: ChunkSeq[u8]) -> bool
     eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let client = Client {

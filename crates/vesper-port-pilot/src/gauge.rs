@@ -1,6 +1,5 @@
-//! The pilot's export ABI v3 library (`vesper/gauge.ves`, Stage 1 perf
-//! lane 4, #934): state kept in Rust storage with the Vesper layout and lent
-//! to Vesper in place.
+//! The pilot's export ABI v3 library (`vesper/gauge.ves`): state kept in
+//! Rust storage with the Vesper layout and lent to Vesper in place.
 //!
 //! [`Meter`] and [`Samples`] are the pattern a port follows to drop the
 //! boundary copies: in the Vesper build they hold the binding's `#[repr(C)]`

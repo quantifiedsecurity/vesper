@@ -1,15 +1,14 @@
-//! Rust exit gap wave 1 lane 10 (#1508): the standard I/O libraries
-//! (`.vsys` `StdEnv` of @vesper-std/env and `StdFs` of @vesper-std/fs) in
-//! `@vesper/wasm-backend`, lowered over WASI 0.2
-//! (packages/vesper-wasm-backend/src/host.ves), and Stage 2 run as a
-//! library and under the seed's C runner. Stage A (today's
+//! The standard I/O libraries (`.vsys` `StdEnv` of @vesper-std/env and
+//! `StdFs` of @vesper-std/fs) in `@vesper/wasm-backend`, lowered over WASI
+//! 0.2 (packages/vesper-wasm-backend/src/host.ves), and Stage 2 run as a
+//! library and under the seed's C runner. Stage A (the current
 //! `@vesper/stage2`, built by the committed seed) builds every program, and
 //! Wasmtime runs it with fresh preopened directories, arguments and
-//! environment variables. Moved from the root package (#2904), where the
-//! Rust front end fed the backend: the file-system programs' answers are
-//! the native host's (the JIT bound to the reference `vstd_fs_*` host, on
-//! Linux, whose errnos the shim reports) and the heap programs' are the
-//! Rust evaluator's, recorded at the move.
+//! environment variables. The recorded answers come from the reference
+//! compiler (the Rust compiler at the `rust-compiler-final` tag): the
+//! file-system programs' from its native host (the JIT bound to the
+//! reference `vstd_fs_*` host, on Linux, whose errnos the shim reports) and
+//! the heap programs' from its evaluator.
 #[path = "support/goldens.rs"]
 mod goldens;
 mod support;
@@ -691,9 +690,8 @@ fn front_corpus() -> Vec<std::path::PathBuf> {
 }
 
 /// The recorded digests of `@vesper/front`'s parse tables: what the native
-/// run of the same package gave under the Rust compiler
-/// (`front_end_parses_like_native` of the root package's
-/// tests/wasm_seed_rust_differential.rs, #7079), for each corpus file.
+/// run of the same package gives under the reference compiler, for each
+/// corpus file.
 const FRONT_TABLES_GOLDEN: &str =
     "crates/vesper-stage2-gate/goldens/wasm_seed/front-parse-tables.digests";
 /// The first line of that file.
@@ -798,11 +796,11 @@ fn check_front_tables(corpus: &[PathBuf], base: &Path) {
 /// parses.
 const MIN_FRONT_CORPUS: usize = 10;
 
-/// Lane 10 step 3 (#1508): a compiler package built to wasm. A package over
+/// A compiler package built to wasm. A package over
 /// `@vesper/front` and `@vesper-std/fs` reads each corpus file, parses it
 /// and writes the parse tables; the seed's C runner, granted one input and
 /// one output, writes the same tables as Wasmtime. The tables equal the
-/// digests the native run gave under the Rust compiler
+/// digests the native run gives under the reference compiler
 /// ([`FRONT_TABLES_GOLDEN`]).
 #[test]
 fn front_end_parses_under_wasmtime_and_vwasm() {
@@ -900,11 +898,9 @@ pub fn main() -> u64 eff [Ffi[StdFs]] {
 }
 "#;
 
-/// The request the Rust compiler encoded for `fn main() -> u64 { 42 }`
-/// (`wasm_input` of the root package, optimizer off, portable effects), and
-/// the words the native port of the backend answered with, as bytes
-/// (#7079). Recorded from `wasm_backend_emits_runnable_core_under_seed_runner`
-/// of the root package's tests/wasm_seed_rust_differential.rs.
+/// The request the reference compiler encodes for `fn main() -> u64 { 42 }`
+/// (optimizer off, portable effects), and the words its native build of the
+/// backend answers with, as bytes.
 const BACKEND_REQUEST: &str =
     "crates/vesper-stage2-gate/goldens/wasm_seed/backend-target-42.request";
 const BACKEND_RESPONSE: &str =
@@ -944,10 +940,9 @@ fn response_core(words: &[u64]) -> Vec<u8> {
 }
 
 /// `@vesper/wasm-backend`, built to a component by stage A and run in the
-/// seed's C runner, answers the Rust-encoded request for a small program with
-/// the words the native port gave, and the module it emits runs there too
-/// (#7079). The backend compiling itself, which the root package's test also
-/// did, is the Stage 2 fixed point (`fixed_point.rs`).
+/// seed's C runner, answers the recorded request for a small program with the
+/// recorded words, and the module it emits runs there too. The backend
+/// compiling itself is the Stage 2 fixed point (`fixed_point.rs`).
 #[test]
 fn wasm_backend_emits_runnable_core_under_seed_runner() {
     with_large_stack(|| {

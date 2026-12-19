@@ -1,12 +1,15 @@
 # Strata collection conformance traces
 
 These traces are the executable specification of `CacheBTree[K, V]` and
-`ChunkSeq[T]` (manuscript §13.5). Both collections are to be implemented in
-Vesper source; a port passes when it replays every trace and produces exactly
-the recorded result for every line. The Rust test
-`tests/collections_conformance.rs` regenerates each file from its seed with a
-standard-library oracle and fails if the checked-in bytes differ
-(`VESPER_BLESS=1` rewrites them; review the diff before committing).
+`ChunkSeq[T]` (manuscript §13.5). An implementation passes when it replays every
+trace and produces exactly the recorded result for every line.
+
+The Rust test `tests/collections_conformance.rs` regenerates each file from its
+seed with a standard-library oracle and fails if the checked-in bytes differ
+(`VESPER_BLESS=1` rewrites them; review the diff before committing). The Vesper
+implementations in `@vesper-std/collections` (`CacheBTree` and `RadixSeq`) are
+checked against the same traces by `packages/vesper-std/tests` and
+`crates/vesper-cli-tests/tests/std_models.rs`.
 
 Format: one operation per line, `OP ARGS => RESULT`. `#` lines are comments.
 All numbers are unsigned decimal `u64`. `none` is an absent value.

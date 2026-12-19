@@ -1,8 +1,8 @@
 //! Which machine-code backend built a Stage 2 object, and how the gate
-//! judges the object (SH7 switch gate, #6826 of #2216).
+//! judges the object (the SH7 switch gate).
 //!
-//! Until the switch, Stage 2 emits native code through Cranelift, and an
-//! object is correct when it is byte-identical with the Rust compiler's
+//! By default Stage 2 emits native code through Cranelift, and an object
+//! is correct when it is byte-identical with the reference compiler's
 //! (also Cranelift). The SH7 backend (packages/vesper-cranelift-native)
 //! can never reproduce Cranelift's bytes, so an SH7 object is judged by
 //! behaviour: the port crates' tests and the linked-program differentials
@@ -23,7 +23,7 @@ mod component;
 /// Names the backend the builder under test emits with: [`BACKEND_CRANELIFT`]
 /// (the default when unset or empty) or [`BACKEND_SH7`].
 pub const BACKEND_ENV: &str = "VESPER_STAGE2_BACKEND";
-/// Cranelift: objects must equal the Rust compiler's byte for byte.
+/// Cranelift: objects must equal the reference compiler's byte for byte.
 pub const BACKEND_CRANELIFT: &str = "cranelift";
 /// The Vesper backend: objects are judged by behaviour and coverage.
 pub const BACKEND_SH7: &str = "sh7";
@@ -74,7 +74,7 @@ impl Backend {
         }
     }
 
-    /// Whether an object must equal the Rust compiler's, byte for byte. An
+    /// Whether an object must equal the reference compiler's, byte for byte. An
     /// SH7 object is judged by what the tests run on it and by
     /// [`Coverage`] instead.
     pub fn objects_equal_rust(self) -> bool {
@@ -123,8 +123,8 @@ impl Backend {
 /// What the builder did with one library's object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectStatus {
-    /// An object was written: the sizes of the reference (Rust compiler,
-    /// Cranelift) object and of this one. Recorded, not enforced.
+    /// An object was written: the sizes of the reference (Cranelift) object
+    /// and of this one. Recorded, not enforced.
     Built { reference: u64, stage2: u64 },
     /// The builder declined, with the first line of its reason.
     Declined { reason: String },

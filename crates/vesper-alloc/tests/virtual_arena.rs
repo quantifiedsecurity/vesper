@@ -224,7 +224,7 @@ fn a_large_reservation_is_lazily_backed() {
     a.reset();
 }
 
-// ----- wave nine: platform reservations, 2 MiB hint, region chunks --------
+// ----- platform reservations, 2 MiB hint, region chunks -------------------
 
 #[test]
 fn the_platform_reservation_path_is_used_and_commits_lazily() {

@@ -1,9 +1,9 @@
-//! Case converted from tests/element_borrows.rs that the Vesper test suite (tests/vesper) cannot hold.
-//! The program and expectation are the Rust test's; it runs through the evaluator only.
+//! A case that the Vesper test suite (tests/vesper) cannot hold. It runs
+//! through the evaluator only.
 //!
-//! `vesper test --engines all` also runs it under the unoptimized JIT, where the
-//! shipped hybrid answers `false` (a codegen gap), so the case lives here until
-//! that engine agrees.
+//! `vesper test --engines all` also runs it under the unoptimized JIT, which
+//! answers `false` (a codegen gap), so the case lives here until that engine
+//! agrees.
 
 mod support;
 use std::{

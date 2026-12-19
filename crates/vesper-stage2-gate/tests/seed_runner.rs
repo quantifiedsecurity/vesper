@@ -1,9 +1,6 @@
-//! The bootstrap seed's C wasm runner (`bootstrap/seed/runner/vwasm.c`,
-//! frozen, SH6 lane 2, #1397) against Wasmtime on what Stage 2 builds, with
-//! no Rust compiler: stage A (today's `@vesper/stage2`, built by the
-//! committed seed) builds every program. Moved from the root package's
-//! tests/stage2_seed_runner.rs, whose programs the Rust wasm backend built
-//! (#2861).
+//! The bootstrap seed's C wasm runner (`bootstrap/seed/runner/vwasm.c`)
+//! against Wasmtime on what Stage 2 builds: stage A (the current
+//! `@vesper/stage2`, built by the committed seed) builds every program.
 //!
 //! - Every single-file program of the corpus (`tests/fixtures`, `examples`)
 //!   with a parameterless `main` that stage A builds runs twice, on the
@@ -42,7 +39,7 @@ const CORPUS_DIRS: [&str; 2] = ["tests/fixtures", "examples"];
 const MAX_CORPUS_BYTES: u64 = 1 << 20;
 /// The fewest corpus programs that must be compared.
 const MIN_COMPARED: usize = 50;
-/// Region fixtures accepted by the Rust Wasm backend. Keep their compilation
+/// Region fixtures stage A must build. Keep their compilation
 /// mandatory even though the runner differential skips other Stage 2 refusals.
 const REGION_FIXTURES: &[&str] = &[
     "accounting.ves",

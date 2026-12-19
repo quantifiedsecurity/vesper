@@ -1,8 +1,8 @@
-//! Wave-seven OTAP columns: resources and scopes with attributes, span kind,
+//! OTAP columns: resources and scopes with attributes, span kind,
 //! trace state, dropped counts, events and links, histogram sum/min/max and
 //! data-point attributes, logs; upstream delta and quasi-delta id encodings;
-//! dictionaries of the new columns; automatic batch splitting; and the PII
-//! boundary across every new attribute set.
+//! dictionaries of these columns; automatic batch splitting; and the PII
+//! boundary across every one of these attribute sets.
 
 use arrow_array::{
     types::UInt8Type, ArrayRef, DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray,

@@ -1,7 +1,6 @@
-//! Wave-five integration A (issue #135): connections opened through
-//! `WarpEndpoint` with lane 12's TLS 1.3 handshake over lane 13's CRYPTO
-//! buffers, with no caller-supplied secrets, then carrying reliable
-//! streams over lossy, reordering links.
+//! Connections opened through `WarpEndpoint` with vesper-warp-tls's TLS 1.3
+//! handshake over the stream layer's CRYPTO buffers, with no caller-supplied
+//! secrets, then carrying reliable streams over lossy, reordering links.
 
 mod common;
 
@@ -488,7 +487,7 @@ fn every_handshake_datagram_lost_once_is_recovered() {
             net.step();
         }
         assert!(net.confirmed(), "victim {victim}");
-        // Coalesced Initial and Handshake packets (wave six) can make the
+        // Coalesced Initial and Handshake packets can make the
         // whole handshake fewer datagrams than victims.
         assert_eq!(net.dropped, u64::from(seen > victim), "victim {victim}");
         assert_established(&net);
@@ -518,7 +517,7 @@ fn untrusted_certificate_closes_with_a_crypto_error() {
     for _ in 0..40 {
         net.step();
     }
-    // Wave six: after the closing (client) and draining (server) periods
+    // After the closing (client) and draining (server) periods
     // both slots are freed; the error is still reported.
     assert!(net.client.connection(net.c_conn).is_none());
     assert!(net.events[0].contains(&ConnectionEvent::Closed {
@@ -856,8 +855,8 @@ fn handshake_seed_sweep() {
             assert_established(&net);
             transfer(&mut net, seed, 4_000, 4_000, 5_000);
         }
-        // 40% loss with 20% reordering, data phase included: the seed-246
-        // stall was BBRv3's pacing schedule running tens of seconds ahead.
+        // 40% loss with 20% reordering, data phase included: seed 246 guards
+        // against BBRv3's pacing schedule running tens of seconds ahead.
         let mut net = Net::new(seed, 400_000, 200_000);
         net.handshake(5_000);
         assert_established(&net);

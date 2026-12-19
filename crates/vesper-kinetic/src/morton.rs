@@ -39,8 +39,7 @@ impl std::fmt::Display for MortonError {
 impl std::error::Error for MortonError {}
 
 // The port-backed build calls the Vesper port (vesper/src/morton.ves, by
-// lookup tables); the seed build calls the frozen magic-bits engine in
-// seed/src/engine/morton.rs.
+// lookup tables).
 
 /// Bit of a packed port result that marks a failure.
 #[cfg(vesper_port)]
@@ -161,8 +160,8 @@ pub fn decode_fast(code: u32) -> Result<(u16, u16, u16), MortonError> {
     Ok(decode_masked(code))
 }
 
-/// The only module in this crate that uses `unsafe` (allowed by the wave-five
-/// contracts for lane 10: optional `std::arch` SIMD). Each intrinsic call is
+/// The only module in this crate that uses `unsafe` (optional `std::arch`
+/// SIMD). Each intrinsic call is
 /// guarded by runtime detection of the BMI2 feature it requires.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]

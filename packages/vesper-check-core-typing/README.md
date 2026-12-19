@@ -1,52 +1,42 @@
 # @vesper/check-core-typing
 
-The core typing of `src/check.rs` in Vesper (self-hosting wave SH2, lane 7,
-#1179), built on [`@vesper/check-data`](../vesper-check-data/README.md).
-Rust stays the default checker; nothing here replaces Rust code. The lane
-lands in several PRs; this is what has been ported so far.
+The core typing pass of the Vesper checker: type relations, patterns and
+exhaustiveness, expression typing, effect handlers, regions, and the integer
+facts that decide which operations may fail. It is built on the tables of
+[`@vesper/check-data`](../vesper-check-data/README.md) and only computes over
+its input (capability ceiling `Fail`, `Alloc`). `@vesper/stage2`,
+`@vesper/check-diagnostics`, `@vesper/check-lower-input` and
+`@vesper/place-ir-lower` use it.
 
-| File | Rust (`src/check.rs`) | Vesper |
-|---|---|---|
-| `src/ints.ves` | `numeric::IntegerKind::{fits, default_for}` | `Lit` (sign + u64 magnitude), `fits`, `default_fits`, `lit_cmp` |
-| `src/relations.ves` | `compatible`, `effects_include`, `refine_annotation`, `unresolved`, `union_effects`, `join_types`, `infer` | same names (`union_effects` is `union_rows`) |
-| `src/patterns.ves` | `is_uninhabited`, `matrix_covered`, `Checker::irrefutable`, `Checker::coverage` | `Pats` (flat pattern table), `Matrix`, `is_uninhabited`, `matrix_covered`, `irrefutable`, `arms_cover` |
-| `src/exprs.ves` | `Checker::{expr, expr_expected, call, apply, apply_args, construct, field_path, bind_mode}` and the block, `if`, `match`, unary and binary rules | `Ck` (checker state over a pre-order expression table), `check_exprs` |
-| `src/methods.ves` | `strings::check` (`string_method_call`, `string_comparison`, `text_receiver_type`), `seq::check` (`seq_method_call` for `len`, `push`, `pop`, `get`, `set`, `try_get`, `last`, `try_set`, `clear`, `truncate`, `reserve`; `seq_call` for `ChunkSeq::new` and `with_capacity`), `Checker::{receiver_type, peek_type}`, string literal types | `string_method`, `seq_method`, `seq_new`, `receiver_type` |
-| `src/lib.ves` | | the differential's tasks |
+| File | Contents |
+|---|---|
+| `src/ints.ves` | Integer literal values (a sign and a 128-bit magnitude) and the `fits` / default-kind rules |
+| `src/relations.ves` | `compatible`, `effects_include`, `refine_annotation`, `unresolved`, `union_rows`, `join_types` and `infer` |
+| `src/patterns.ves` | `is_uninhabited`, `matrix_covered`, `irrefutable` and match coverage (E0212) |
+| `src/exprs.ves` | Expression typing over a pre-order expression table (`Ck`, `check_exprs`) |
+| `src/methods.ves` | String literals, the primitive `String`/`Str` and sequence methods, string comparisons, receiver types |
+| `src/handlers.ves`, `src/handler_groups.ves` | The handler rule: handled body, return and operation clauses, continuation rows and outgoing effects |
+| `src/regions.ves` | Region types, region operations `r.op(args)` and region annotations |
+| `src/floats.ves` | Float intrinsics: math, conversions and bit reinterpretation |
+| `src/intrinsics.ves` | Integer and place intrinsics (`wrapping_*`, rotations, `swap`, `replace`) |
+| `src/vectors.ves` | The reserved `Vec::`, `Mask::` and `Isa::` intrinsics |
+| `src/fact_domain.ves` | The integer fact domain shared with `@vesper/stage2`'s fact walk |
+| `src/opfacts.ves` | Operations that may raise `Fail[RuntimeError]` or `Fail[ArithOverflow]` |
+| `src/callfacts.ves` | Result ranges of calls, which bound a call's value for `opfacts.ves` |
+| `src/moves.ves` | The places closures and handlers move, for the Place IR lowering input |
+| `src/str_results.ves` | Functions returning `Str` must return static text (E1530) |
+| `src/unhandled.ves` | Marks effect requirements whose diagnostics core typing does not produce |
+| `src/report.ves` | Diagnostics as text rows |
+| `src/lib.ves` | The entries (`core_typing_relations`, `core_typing_patterns`, `core_typing_exprs`) |
 
-Types are ids of the check-data arena: Rust's `clone` of a type is a copy
-here and `==` is one compare. Patterns are rows of one flat table; pattern
-0 is the wildcard that specialization fills missing payloads with.
+Types are ids of the check-data arena, so copying a type is a word copy and
+`==` is one compare. Patterns are rows of one flat table; pattern 0 is the
+wildcard that specialization fills missing payloads with.
 
-Integer literals are a sign and a 64-bit magnitude for now; literal
-typing (`src/integer_widths/literal_typing.rs`) comes in a later part, on
-the `i128` support from SH2 lane 2 (#1219).
+## Limitations
 
-The expression checker skips a function whose body uses a construct it
-does not have yet (loops, closures, trait methods, sequence views and bulk
-or byte operations, handlers, regions, tiled sequences, vectors and other
-foreign types, effectful callees, intrinsics).
-
-## Tests
-
-`tests/self_host_check_core_typing.rs`, with lane 4's harness, over every
-checked corpus world:
-
-- `relations_match_rust`: `compatible` both ways, `unresolved`,
-  `join_types` (type and E0200 count) and `refine_annotation` of type pairs
-  (each type and its four next types in `Debug` order, its mirror, and
-  literals against literals, integer kinds and world types), and `infer`
-  over every generic function's signature.
-- `patterns_match_rust`: `is_uninhabited` of every world type, coverage of
-  every `match` (and its mutants: each arm dropped, a constructor pattern
-  missing a field), `irrefutable` of every arm and destructuring `let`.
-- `mutants_make_coverage_fail`: the mutants make E0212 and refutable
-  patterns occur.
-- `unoptimized_agrees`: the JIT with the optimizer off gives the same texts.
-- `speed_relations_and_patterns` (ignored; `CHECK_HARNESS_SPEED=1`): ABBA.
-
-`tests/self_host_check_core_typing_exprs.rs`:
-
-- `expression_types_match_rust`: for every function the port checks, every
-  expression type Rust recorded in `world.types` inside the function's
-  span, with a coverage floor.
+The expression checker reports a function it cannot type as skipped, and
+`unhandled.ves` marks functions whose effect diagnostics (E0400, E0401,
+E0406) may be incomplete, so consumers know where its results stop. The
+`Isa[P]` requirements of vector intrinsics and the region flow rule (E0796)
+are checked elsewhere.

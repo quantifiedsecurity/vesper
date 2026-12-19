@@ -1,26 +1,25 @@
-//! The Rust-free `vesper` (packages/vesper-cli) against the answers the
-//! shipped Rust compiler gave on the front-end commands (hybrid deletion E2,
-//! #2922, part of #1397; goldens #6801).
+//! `vesper` (packages/vesper-cli) against the answers of the reference
+//! compiler (the Rust compiler at the `rust-compiler-final` tag) on the
+//! front-end commands.
 //!
-//! Stage B (today's Stage 2 built by itself, as `//:vesper-cli.wasm` is
-//! built) builds `@vesper/cli` into a component, which runs in process under
-//! Wasmtime until Stage 2 links it natively (crates/vesper-port-harness/tests/
-//! stage2_executable.rs). Each case runs with the same arguments in the
-//! repository root. An answer that says the command is not in the Rust-free
-//! `vesper` yet is a decline; every other answer must equal the recorded one
-//! byte for byte: exit status, stdout and stderr (crates/vesper-stage2-gate/
-//! goldens/cli_front, format in goldens/README.md). No Rust compiler is built
-//! or run by the check; `record_cli_front_goldens` records the answers from a
-//! Rust `vesper` (`VESPER_GOLDEN_RECORD`).
+//! Stage B (Stage 2 built by itself, as `//:vesper-cli.wasm` is built) builds
+//! `@vesper/cli` into a component, which runs in process under Wasmtime.
+//! Each case runs with the same arguments in the repository root. An answer
+//! that says the command is not in `vesper` yet is a decline; every other
+//! answer must equal the recorded one byte for byte: exit status, stdout and
+//! stderr (crates/vesper-stage2-gate/goldens/cli_front, format in
+//! goldens/README.md). The check builds and runs no Rust compiler;
+//! `record_cli_front_goldens` records the answers from a Rust `vesper`
+//! (`VESPER_GOLDEN_RECORD`).
 //!
 //! The cases are every single-file `.ves` source under the corpus roots
 //! (outside a package), as `check`, `check --json`, `lint` and `doc` (each
-//! with and without `--json`), `forge check|expand|lean|migrate` (#6623),
+//! with and without `--json`), `forge check|expand|lean|migrate`,
 //! `emit --emit cst` and `emit --emit interface` (with and without
 //! `--package`), and each one with a syntax error appended. Beside them run
 //! the option and usage cases of `lint`, `forge`, `doc` and `test`
-//! ([`OPTION_CASES`], @vesper/cli-engine-commands, #2921), whose engines the
-//! Rust-free `vesper` still refuses (also a decline), and the helper checks
+//! ([`OPTION_CASES`], @vesper/cli-engine-commands), whose engines `vesper`
+//! still refuses (also a decline), and the helper checks
 //! (rewritten IR, tensor, eBPF, wasm, export refusals, `--tee`, verified
 //! codegen, call modes, forge inputs, tool-facts), whose answers are the
 //! `helper-*` families.
@@ -37,7 +36,7 @@ use std::process::Command;
 use support::cli::Answer;
 use support::*;
 
-/// The Rust-free `vesper`, relative to the repository.
+/// `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
 const STAGE_LOG_SUFFIX: &str = ".stage";
 const FRONT_RESET_SUCCESS: &str = "front_reset=ok";
@@ -51,7 +50,7 @@ const COMMAND_NOT_YET: &str = ": not yet in the Rust-free vesper (#2831)";
 const ENGINE_REFUSED: &str = "` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)";
 /// Help, option and usage cases that run without an engine. The common CLI
 /// help is printed directly and by compile commands. The command-specific
-/// options are handled by @vesper/cli-engine-commands (#2921).
+/// options are handled by @vesper/cli-engine-commands.
 const OPTION_CASES: &[&[&str]] = &[
     &[],
     &["--help"],
@@ -130,14 +129,14 @@ const OPTION_CASES: &[&[&str]] = &[
 /// The directories whose single-file sources are cases.
 const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
 /// The directories whose package subdirectories are cases of the package
-/// load (#4224): `check` loads the package first, and the driver reports a
+/// load: `check` loads the package first, and the driver reports a
 /// manifest or I/O error of the load in Vesper.
 const PACKAGE_ROOTS: &[&str] = &[
     "tests/fixtures/packages/reject",
     "tests/fixtures/packages/accept",
 ];
 /// Repository packages that import `.vsys` libraries: their `check` must be
-/// answered, not declined, and as the shipped compiler answers it (#6504).
+/// answered, not declined, and as the reference compiler answers it.
 const VSYS_PACKAGES: &[&str] = &["packages/vesper-driver-engines", "packages/vesper-std/fs"];
 /// Sources past this size are left out (the front end's display profile
 /// prints them raw, which the syntax cases already cover).
@@ -145,63 +144,22 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// Appended to a source for its syntax-error case: an item that does not
 /// parse.
 const SYNTAX_ERROR: &str = "\nfn broken( {\n";
-/// The progress meter: at least this many cases must be answered (not
-/// declined), all of them as the shipped compiler answers. Raise it as the
-/// front end grows. It was 3463 until #3029 (checked diagnostics) made the
-/// checker decline three sources it used to answer, each in 4 cases:
-/// lockstep/reject_type_mismatch.ves, lockstep/reject_unknown_operation.ves
-/// and self_host_check/linear_temporary.ves (all under tests/fixtures). It is
-/// 5150 since error-free programs answer `check` (#3934) and `emit hir
-/// --no-ast-opt`, and 7141 since `emit --emit ir` answers (#4084). The AST
-/// 7272 since the package load answers its manifest and I/O errors (#4224), and
-/// 7672 since the wasm build reads packages at all (an OS, a lexical
-/// `canonicalize`, #4321), and 7686 since the Vesper checker answers the
-/// packages whose diagnostics it computes (the merged module), and 7714 since
-/// the post-checks run over it too, and 7859 since `emit hir` and `emit ir`
-/// answer packages (and the gate runs those cases), and 7863 since a graph
-/// with sugar regions answers, and 7869 since its diagnostics print against
-/// the expanded text as the compiler's do, and 9543 since `emit hir` writes
-/// the parse as it is without the AST optimizer (untyped `let`s included) and
-/// the optimizer's `let` annotations spell function and effect-row types
-/// (#6519), and 11537 since `emit --emit lean` answers (#6558: 997 of the
-/// 1,074 sources, with and without `--no-ast-opt`), and 11563 since the
-/// extractor's 13 remaining sources answer as Rust does (#6583: or-patterns,
-/// slice intervals, and Rust's own refusals as the command's error), and
-/// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
-/// cases), and 12357 measured once wide literals, region rewinds and open-row
-/// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074), and
-/// 12368 once element views do (`emit --emit lean` 1024), 12413 once an
-/// element of a sequence or slice place is lent `inout` (#6699), and 12550
-/// since `lint` of a standalone file answers when the analysis finds nothing
-/// but the field shorthand lint (#6616: 248 of the 1,074 cases), and 15199
-/// since `forge` answers the input stages and the strict macro parse (#6623:
-/// 2,580 of the 4,296 corpus cases, with every `forge` option case), and
-/// about 17,000 once `doc` of a standalone file answers every error before it
-/// writes the page (#6617: 900 of 1,075 cases each, with and without `--json`),
-/// and 20,798 once `lint` of a standalone file answers the preflight,
-/// syntax and check errors (#7003, slice 4 of #6616: 957 of 1,106 cases each,
-/// with and without `--json`), and 20,940 once `lint` also answers
-/// `surface_expansion`'s refusals (#7012: 1,028 of the 1,106 cases each), and
-/// 20,956 once its facts cover generic functions and ADTs (1,036 of 1,106).
-/// The AST
-/// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
-/// 1,008 sources' cases, measured before #4084). The default
-/// `emit --emit ir` answers a program the AST optimizer leaves unchanged
-/// (#4222; +150 on the 7141 base).
+/// The floor on answered cases: at least this many cases must be answered
+/// (not declined), all of them as the reference compiler answers. Raise it as
+/// the front end grows.
 const MIN_ANSWERED: usize = 20916;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
-/// equal-cost term other than the shipped compiler's (the `egg` extraction
-/// order between equal-cost terms, which the Vesper search does not emulate;
-/// the same four sources as `OPTIMIZE_EQUAL_COST_TIES` of
-/// crates/vesper-hybrid/tests/driver.rs). Their stdout may differ from the
-/// shipped compiler's; the exit status and stderr may not.
+/// equal-cost term other than the reference compiler's (the `egg` extraction
+/// order between equal-cost terms, which the Vesper search does not
+/// emulate). Their stdout may differ from the reference compiler's; the exit
+/// status and stderr may not.
 const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
     "examples/traits/shapes.ves",
     "tests/fixtures/bounded_generics/nested.ves",
     "tests/fixtures/native_handlers/shared_locals.ves",
     "tests/fixtures/wide_literals.ves",
 ];
-/// The tensor programs `run` answers as the shipped compiler does: none runs
+/// The tensor programs `run` answers as the reference compiler does: none runs
 /// (the AST optimizer annotates a `let` with the lowered `Tensor`, which the
 /// re-check rejects, or the program has no `main`), so the answer is the
 /// optimizer-validation or entry error; `build --lib` answers the same
@@ -247,14 +205,12 @@ const EXPORT_REFUSALS: &[(&str, &str)] = &[
 ];
 /// Every refusal above answers.
 const MIN_EXPORT_REFUSALS: usize = 9;
-/// The eBPF programs `build --target bpf` compiles (#6558, slice C): the
-/// fixtures of tests/self_host_ebpf_backend.rs.
+/// The eBPF programs `build --target bpf` compiles.
 const BPF_FIXTURES: &str = "tests/fixtures/ebpf_backend";
-/// The programs of those fixtures the Rust-free `vesper` must build.
+/// The programs of those fixtures `vesper` must build.
 const MIN_BPF_ANSWERS: usize = 3;
 
-/// The wasm backend's own fixtures and the target `build` compiles them for
-/// (#6558, slice E).
+/// The wasm backend's own fixtures and the target `build` compiles them for.
 const WASM_FIXTURES: &str = "tests/fixtures/wasm_backend";
 /// The Rust wasm backend's refusal of a construct it does not lower (an IR
 /// operation, an integer `bit_xor`, `usize`, `u128`, ...), which the Vesper
@@ -262,8 +218,8 @@ const WASM_FIXTURES: &str = "tests/fixtures/wasm_backend";
 const RUST_WASM_UNSUPPORTED_OPERATION: &str = "wasm32-wasip2: unsupported ";
 /// Sources whose component is run-equal, not byte-equal, to the Rust
 /// backend's: the Vesper backend reclaims region memory and lowers runtime
-/// sequence operations differently (tests/self_host_wasm_backend.rs compares
-/// those modules by running them). The build must still succeed with the
+/// sequence operations differently, so those modules compare by running
+/// them. The build must still succeed with the
 /// same output text.
 const WASM_RUN_EQUAL_SOURCES: &[&str] = &[
     "tests/fixtures/regions/accounting.ves",
@@ -285,16 +241,15 @@ const WASM_TARGET: &str = "wasm32-wasip2";
 const WASM_CORPUS_STRIDE: usize = 1;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
-/// A package with `.vsys` imports: `build --tee` refuses it as the shipped
+/// A package with `.vsys` imports: `build --tee` refuses it as the reference
 /// compiler does (a link and a measurement cannot run under WASI, so the
-/// refusals are what the gate compares, #6619).
+/// refusals are what the gate compares).
 const VSYS_PACKAGE: &str = "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
-/// The programs `build --codegen verified` compiles (#6558, slice D): the
-/// fixtures of tests/self_host_verified_codegen.rs.
+/// The programs `build --codegen verified` compiles.
 const VERIFIED_FIXTURES: &str = "tests/fixtures/verified_codegen";
-/// The programs of those fixtures the Rust-free `vesper` must build.
+/// The programs of those fixtures `vesper` must build.
 const MIN_VERIFIED_ANSWERS: usize = 21;
 /// The `--codegen` flags that name no generator, or a refused combination.
 const VERIFIED_FLAG_CASES: &[&[&str]] = &[
@@ -307,7 +262,7 @@ const VERIFIED_FLAG_CASES: &[&[&str]] = &[
         "mips-unknown-linux-gnu",
     ],
 ];
-/// The sources `migrate --call-modes` rewrites (#6659): the corpus files that
+/// The sources `migrate --call-modes` rewrites: the corpus files that
 /// name plain call arguments, with their `inout` and `sink` markers removed,
 /// and the shapes of src/migrate_commands.rs' own tests.
 const CALL_MODE_SOURCES: &[&str] = &[
@@ -343,7 +298,7 @@ fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
     "fn broken( {",
     "fn bad() -> u64 { true }",
 ];
-/// At least this many call-mode cases answer as the shipped compiler does and
+/// At least this many call-mode cases answer as the reference compiler does and
 /// change their source (a decline is not counted).
 const MIN_CALL_MODE_REWRITES: usize = 20;
 /// At least this many of them rewrite a module of a package.
@@ -405,9 +360,9 @@ const FORGE_LONG_IDENTIFIER: usize = 300;
 /// The most bytes a source or policy file may hold, and one more.
 const FORGE_MAX_SOURCE_BYTES: usize = 131072;
 const FORGE_MAX_POLICY_BYTES: usize = 65536;
-/// Sources that `forge` binds, checks and derives itself (#6623 slices 2 and
-/// 3): each outcome of the stages after the macro parse, by name; the
-/// `macro_*` ones are expanded first.
+/// Sources that `forge` binds, checks and derives itself: each outcome of the
+/// stages after the macro parse, by name; the `macro_*` ones are expanded
+/// first.
 const FORGE_PLAIN_SOURCES: &[(&str, &str)] = &[
     ("plain_ok", "fn main() -> i64 { 42 }\n"),
     ("plain_blank", "\n\n  \n"),
@@ -1240,7 +1195,7 @@ fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
 "#,
     ),
 ];
-/// Input cases the Rust-free `vesper forge` must answer (not decline).
+/// Input cases `vesper forge` must answer (not decline).
 const MIN_FORGE_INPUT_ANSWERS: usize = 1388;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
@@ -1259,8 +1214,8 @@ const FAMILY_FORGE_INPUTS: &str = "helper-forge-inputs";
 const FAMILY_DOC_JSON_INPUTS: &str = "helper-doc-json";
 const FAMILY_TEE: &str = "helper-tee";
 const FAMILY_VERIFIED: &str = "helper-verified";
-/// The bootstrap's switch for the verified executable's result protocol
-/// (#6898): the Rust-free `vesper` honours it, the Rust CLI ignores it.
+/// The bootstrap's switch for the verified executable's result protocol:
+/// `vesper` honours it, the reference compiler ignores it.
 const VERIFIED_PROTOCOL_VARIABLE: &str = "VESPER_VERIFIED_PROTOCOL";
 const VERIFIED_PROTOCOL_WORDS: &str = "words";
 /// A program whose result does not fit an exit status, and that result.
@@ -1274,7 +1229,7 @@ const FAMILY_CALL_MODES: &str = "helper-call-modes";
 const FAMILY_TOOL_FACTS: &str = "helper-tool-facts";
 /// The `chroma` cases whose facts hold a budget fallback (rows with no
 /// answer: only the keys matter).
-/// The answers of `tool-facts top` (#7073).
+/// The answers of `tool-facts top`.
 const FAMILY_TOOL_FACTS_TOP: &str = "helper-tool-facts-top";
 const FAMILY_TOOL_FACTS_REFUSALS: &str = "helper-tool-facts-refusals";
 /// A `build --target T` family is this prefix and T.
@@ -1519,7 +1474,7 @@ fn check_rewritten_ir(judge: &mut Judge) {
     judge.assert_family("rewritten IR", FAMILY_REWRITTEN_IR, 0);
 }
 
-/// `run` and `build --lib` of each valid tensor fixture answer as the shipped
+/// `run` and `build --lib` of each valid tensor fixture answer as the reference
 /// compiler or decline.
 fn check_tensor_programs(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
@@ -1544,7 +1499,7 @@ fn check_tensor_programs(judge: &mut Judge) {
     judge.assert_family("tensor", FAMILY_TENSOR, MIN_TENSOR_ANSWERS);
 }
 
-/// `build --lib` of each [`EXPORT_REFUSALS`] library answers as the shipped
+/// `build --lib` of each [`EXPORT_REFUSALS`] library answers as the reference
 /// compiler does.
 fn check_export_refusals(judge: &mut Judge) {
     let dir = judge.dir;
@@ -1740,7 +1695,7 @@ fn forge_input_cases(repo: &Path, dir: &Path) -> Vec<Vec<String>> {
     cases
 }
 
-/// `forge` of the input-stage cases answers as the shipped compiler does, or
+/// `forge` of the input-stage cases answers as the reference compiler does, or
 /// declines.
 fn check_forge_inputs(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
@@ -1763,9 +1718,9 @@ fn check_forge_inputs(judge: &mut Judge) {
 
 /// The actions every forge program runs.
 const FORGE_ACTIONS: [&str; 4] = ["check", "expand", "lean", "migrate"];
-/// The family of the macro programs of the root forge tests (#7079).
+/// The family of the macro programs of the root forge tests.
 const FAMILY_FORGE_PROGRAMS: &str = "helper-forge-programs";
-/// Program cases the Rust-free `vesper forge` must answer (not decline).
+/// Program cases `vesper forge` must answer (not decline).
 const MIN_FORGE_PROGRAM_ANSWERS: usize = 284;
 
 /// The arguments of every `forge` case over the macro programs of the root
@@ -1809,7 +1764,7 @@ fn forge_program_cases(dir: &Path) -> Vec<Vec<String>> {
 }
 
 /// `forge` over the macro programs of the root forge tests answers as the
-/// shipped compiler did, or declines (#7079).
+/// reference compiler did, or declines.
 fn check_forge_programs(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let work = dir.join("forge-programs");
@@ -1833,8 +1788,8 @@ fn check_forge_programs(judge: &mut Judge) {
     );
 }
 
-/// Standalone reports exercising documentation metadata and diagnostics
-/// (#6617). Both HTML and JSON answers are pinned for every input.
+/// Standalone reports exercising documentation metadata and diagnostics.
+/// Both HTML and JSON answers are pinned for every input.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -1987,7 +1942,7 @@ fn check_doc_json(judge: &mut Judge) {
     );
 }
 
-/// `build --tee` of a package with `.vsys` imports is refused as the shipped
+/// `build --tee` of a package with `.vsys` imports is refused as the reference
 /// compiler refuses it, and builds nothing.
 fn check_tee_refusals(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
@@ -2014,7 +1969,7 @@ fn check_tee_refusals(judge: &mut Judge) {
 
 /// Sources `build --target bpf` rejects with diagnostics: a syntax error and
 /// a type error, each answered with the diagnostics' count and codes as the
-/// shipped compiler words them.
+/// reference compiler words them.
 const BPF_REJECTS: &[(&str, &str)] = &[
     ("syntax.ves", "fn main( -> i64 { 0 }\n"),
     (
@@ -2039,7 +1994,7 @@ impl Holder {
 }
 fn main() -> XdpAction { if Holder::bump(1) == 2 { XdpAction::Pass } else { XdpAction::Drop } }"#,
 )];
-/// The accepted programs the Rust-free `vesper` must build.
+/// The accepted programs `vesper` must build.
 const MIN_BPF_ACCEPTED_ANSWERS: usize = 1;
 const BPF_OUT_OF_SUBSET: &[(&str, &str)] = &[
     (
@@ -2140,20 +2095,20 @@ fn helper() -> u64 { 1 }"#,
              fn main() -> XdpAction { if id(1) == 1 { XdpAction::Pass } else { XdpAction::Drop } }"#,
     ),
 ];
-/// The rejected sources the Rust-free `vesper` must answer.
+/// The rejected sources `vesper` must answer.
 const MIN_BPF_REJECT_ANSWERS: usize = 2;
-/// The out-of-subset programs the Rust-free `vesper` must answer.
+/// The out-of-subset programs `vesper` must answer.
 const MIN_BPF_SUBSET_ANSWERS: usize = 18;
 
 /// `build --target bpf` of the source at `path` (relative to the repository,
-/// or absolute) answers as the shipped compiler does, with the same object
+/// or absolute) answers as the reference compiler does, with the same object
 /// bytes, or declines: whether it answered.
 fn check_bpf_source(judge: &mut Judge, path: &str) -> bool {
     check_target_source(judge, path, "bpf")
 }
 
-/// Whether the shipped compiler's answer is the Rust wasm backend's refusal of
-/// an IR operation it does not lower.
+/// Whether the reference compiler's answer is its wasm backend's refusal of an
+/// IR operation it does not lower.
 fn refused_by_rust_wasm_backend(row: &goldens::Row) -> bool {
     row.code == 1
         && matches!(&row.stderr, goldens::Stream::Inline(stderr)
@@ -2161,7 +2116,7 @@ fn refused_by_rust_wasm_backend(row: &goldens::Row) -> bool {
                 .is_ok_and(|stderr| stderr.contains(RUST_WASM_UNSUPPORTED_OPERATION)))
 }
 
-/// `build --target <target>` of the source at `path` answers as the shipped
+/// `build --target <target>` of the source at `path` answers as the reference
 /// compiler does, with the same output bytes, or declines: whether it
 /// answered.
 fn check_target_source(judge: &mut Judge, path: &str, target: &str) -> bool {
@@ -2181,7 +2136,7 @@ fn check_target_source(judge: &mut Judge, path: &str, target: &str) -> bool {
     // component: those sources are compared by answer, not by bytes.
     let by_bytes = !(target == WASM_TARGET && WASM_RUN_EQUAL_SOURCES.contains(&path));
     // The Vesper wasm backend lowers an operation the Rust backend refused
-    // (a gap of the Rust backend, not a difference of the port).
+    // (a gap of the reference backend, not a difference of `vesper`).
     let waive = |ours: &Answer, row: &goldens::Row| {
         target == WASM_TARGET && ours.code == 0 && refused_by_rust_wasm_backend(row)
     };
@@ -2235,8 +2190,8 @@ fn without_markers(source: &str) -> String {
     out
 }
 
-/// Whether `answer` is the hand-off of a declined `migrate`: the Rust-free
-/// `vesper` runs `vesper-migrate` for what it does not migrate yet, which the
+/// Whether `answer` is the hand-off of a declined `migrate`: `vesper`
+/// runs `vesper-migrate` for what it does not migrate yet, which the
 /// local harness cannot find.
 fn is_migrate_hand_off(answer: &Answer) -> bool {
     String::from_utf8_lossy(&answer.stderr).contains("is provided by the `vesper-migrate` tool")
@@ -2338,7 +2293,7 @@ fn copy_package(from: &Path, to: &Path) {
 /// `migrate --call-modes FILE` (printing, and with `--write`) of each
 /// [`CALL_MODE_SOURCES`] source, of each corpus file with its markers
 /// removed, and of the source modules of copies of the package fixtures
-/// with theirs removed answers as the shipped compiler does, with the same
+/// with theirs removed answers as the reference compiler does, with the same
 /// rewritten file, or hands the file off.
 fn check_call_modes(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
@@ -2424,7 +2379,7 @@ fn check_call_modes(judge: &mut Judge) {
 }
 
 /// `build --target bpf` of each eBPF fixture, and of the rejected sources,
-/// answers as the shipped compiler does, or declines.
+/// answers as the reference compiler does, or declines.
 fn check_bpf_programs(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let mut answered = 0;
@@ -2519,7 +2474,7 @@ fn is_decline(answer: &Answer, args: &[String]) -> bool {
 }
 
 /// `build --target wasm32-wasip2` of the wasm backend's fixtures and of every
-/// `WASM_CORPUS_STRIDE`th corpus source answers as the shipped compiler does,
+/// `WASM_CORPUS_STRIDE`th corpus source answers as the reference compiler does,
 /// with the same component bytes, or declines.
 fn check_wasm_programs(judge: &mut Judge) {
     let repo = judge.repo;
@@ -2543,7 +2498,7 @@ fn check_wasm_programs(judge: &mut Judge) {
 }
 
 /// `build --codegen verified` of each verified-codegen fixture, and of the
-/// refused flag combinations, answers as the shipped compiler does with the
+/// refused flag combinations, answers as the reference compiler does with the
 /// same executable bytes, or declines.
 fn check_verified_programs(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
@@ -2876,8 +2831,8 @@ const GROWTH_REFUSAL_KIND: &str = "\"budget\"";
 const GROWTH_BINDINGS: &[usize] = &[3, 9, 10, 11, 12, 14, 15, 16, 25];
 
 /// Sources of the tuple growth envelope (`tuple_growth.rs`): each name and
-/// text. Those the shipped compiler refuses with a `budget` fallback must be
-/// answered by the Rust-free `chroma`, not declined.
+/// text. Those the reference compiler refuses with a `budget` fallback must be
+/// answered by `chroma`, not declined.
 fn growth_fixtures() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for &n in GROWTH_BINDINGS {
@@ -3005,7 +2960,7 @@ fn fallback_span(json: &str) -> Option<(usize, usize)> {
     Some((start.parse().ok()?, end.parse().ok()?))
 }
 
-/// `vesper tool-facts` answers as the shipped compiler: the exit status,
+/// `vesper tool-facts` answers as the reference compiler: the exit status,
 /// both streams and the facts file, over the argument cases and `publish`
 /// of every corpus source (and its syntax-error twin).
 fn check_tool_facts(judge: &mut Judge) {
@@ -3056,7 +3011,7 @@ fn check_tool_facts(judge: &mut Judge) {
         );
     }
     // `lint`: the facts of each source (and of its syntax-error twin) from a
-    // list of one path. A source the Rust-free `vesper` does not answer hands
+    // list of one path. A source `vesper` does not answer hands
     // the whole command back, which the judge counts as a decline.
     let lists = fixtures.join(TOOL_FACTS_LISTS_DIR);
     std::fs::create_dir_all(&lists).unwrap();
@@ -3087,7 +3042,7 @@ fn check_tool_facts(judge: &mut Judge) {
         inputs.push((name, path));
     }
     // The `chroma` cases the Rust compiler answers with a `budget` fallback
-    // for a growth fixture: declining them would hide a refusal this port
+    // for a growth fixture: declining them would hide a refusal `vesper`
     // misses. Recorded as the rows of their own family.
     let mut refusals: std::collections::BTreeSet<String> = if judge.checking() {
         judge
@@ -3707,7 +3662,7 @@ fn check_tool_facts_top(judge: &mut Judge) {
     );
 }
 
-/// What a helper check settles each command against: the Rust-free `vesper`
+/// What a helper check settles each command against: `vesper`
 /// and the recorded answers (check), or the reference compiler that the
 /// answers are recorded from (record), or a second run of the reference that
 /// must repeat the recording (repeat). Paths under the repository and the
@@ -3736,7 +3691,7 @@ struct Settle<'f> {
     outputs: Vec<PathBuf>,
     /// The comparison with the row (default: the whole answer).
     compare: Option<goldens::Compare>,
-    /// Answers of the Rust-free `vesper` that count as declines besides its
+    /// Answers of `vesper` that count as declines besides its
     /// refusals.
     declined: Option<&'f dyn Fn(&Answer) -> bool>,
     /// Rows whose comparison is waived (the answer still counts).
@@ -3834,7 +3789,7 @@ impl<'a> Judge<'a> {
     }
 
     /// Runs `args` in `cwd` on this judge's side and settles the answer with
-    /// the row of `family`. `None`: the Rust-free `vesper` declined it.
+    /// the row of `family`. `None`: `vesper` declined it.
     fn run(
         &mut self,
         family: &str,
@@ -5539,7 +5494,7 @@ fn cli_front_answers_as_recorded() {
 }
 
 /// Records the Rust compiler's answers to every case of the main loop and of
-/// the helper checks, answered or declined by the Rust-free `vesper`:
+/// the helper checks, answered or declined by `vesper`:
 /// `VESPER_GOLDEN_RECORD=<its vesper>` and `VESPER_GOLDEN_PROVENANCE`. Runs
 /// every case a second time in another scratch directory and requires the same
 /// answers, so no recorded answer holds a path or a time. Does nothing without
@@ -5577,16 +5532,14 @@ fn record_cli_front_goldens() {
     }
 }
 
-/// The valid corpus sources (the shipped compiler's `check` exits 0) whose
-/// `check` the Rust-free `vesper` still declines, each owned by a checker lane
-/// (`VALID_DECLINES` of tests/self_host_check_post_checks.rs gives the cause).
-/// A valid program must never decline: the list only shrinks, and the test
-/// fails both when a source joins it and when one leaves it without being
-/// removed.
+/// The valid corpus sources (the reference compiler's `check` exits 0) whose
+/// `check` `vesper` still declines. A valid program must never decline: the
+/// list only shrinks, and the test fails both when a source joins it and when
+/// one leaves it without being removed.
 const CHECK_VALID_DECLINES: &[&str] = &[];
 
 /// The `lean_extract` fixtures with generators that `emit --emit lean` answers
-/// in the Rust-free `vesper` (#6944): each answer is a Lean module.
+/// in `vesper`: each answer is a Lean module.
 const LEAN_GENERATOR_ANSWERS: &[&str] = &[
     "failing_generator",
     "generator_captured_callback",
@@ -5609,7 +5562,7 @@ const LEAN_GENERATOR_ANSWERS: &[&str] = &[
 ];
 
 /// The `bounded_generics` fixtures whose generators are created and polled
-/// under different handlers (#6996): the answer keeps each instance under the
+/// under different handlers: the answer keeps each instance under the
 /// capability it was created with, so the Lean module evaluates to 42.
 const LEAN_SCOPED_GENERATOR_ANSWERS: &[&str] = &[
     "generator_scoped_pair",
@@ -5619,7 +5572,7 @@ const LEAN_SCOPED_GENERATOR_ANSWERS: &[&str] = &[
 
 /// The answers whose generator takes an effectful callback: the module models
 /// it first-order, as a code enum the frame holds and an invoke effect the
-/// polls interpret (#6973).
+/// polls interpret.
 const LEAN_CALLBACK_ANSWERS: &[&str] =
     &["generator_captured_callback", "generator_residual_callback"];
 
@@ -5627,7 +5580,7 @@ const LEAN_CALLBACK_ANSWERS: &[&str] =
 const LEAN_CALLBACK_MODEL: &str = "Effect_Generator_Invoke_readings";
 
 /// The fixtures with generators it still declines: none since the linear
-/// generator's by-value `for` checks (#6554).
+/// generator's by-value `for` checks.
 const LEAN_GENERATOR_DECLINES: &[&str] = &[];
 
 /// Valid variants of the callback fixtures that the first-order model does not
@@ -5651,7 +5604,8 @@ const LEAN_CALLBACK_DECLINED_VARIANTS: &[(&str, &str, &str, &str)] = &[
 /// The first line of every Lean module the extraction writes.
 const LEAN_MODULE_HEAD: &str = "import «Std»";
 
-// Compare the two deployed CLI entry points. Rust pays process startup and
+// Time `vesper forge` against the reference executable named by
+// VESPER_FORGE_BENCH_REFERENCE, if set. The reference pays process startup and
 // Stage 2 pays component instantiation. Neither timing includes compilation.
 fn measure_forge_cli(cli: &Compiler) {
     const EPOCHS: usize = 12;
@@ -5692,7 +5646,7 @@ fn measure_forge_cli(cli: &Compiler) {
 }
 
 // These execution and verification tests exercise the Stage 2 pipeline
-// directly. Only the Forge commands below have a Rust CLI oracle.
+// directly. Only the Forge commands below have a reference CLI oracle.
 fn check_catalog_routes(cli: &Compiler, dir: &Path) {
     const INPUT: &str = "catalog.ves";
     let run = |command: &str, source: &str, flags: &[&str]| {

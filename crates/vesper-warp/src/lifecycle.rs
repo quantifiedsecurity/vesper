@@ -1,5 +1,5 @@
-//! Connection lifecycle pieces for [`WarpEndpoint`](crate::endpoint::WarpEndpoint)
-//! (wave six, issue #247): addresses, address-validation tokens (Retry and
+//! Connection lifecycle pieces for [`WarpEndpoint`](crate::endpoint::WarpEndpoint):
+//! addresses, address-validation tokens (Retry and
 //! NEW_TOKEN, RFC 9000 §8.1), stateless reset tokens (§10.3), connection
 //! ID bookkeeping (§5.1) and path validation state (§8.2, §9).
 //!
@@ -8,7 +8,7 @@
 //! ([`WarpEndpoint::set_rx_source`](crate::endpoint::WarpEndpoint::set_rx_source))
 //! and the destination of a sent one is reported to the
 //! [`TxTap`](crate::endpoint::TxTap). With no addresses supplied, a
-//! connection has no path to validate or migrate and behaves as before.
+//! connection has no path to validate or migrate.
 //!
 //! Cryptography: tokens are sealed with AES-256-GCM (`aes-gcm`), reset
 //! tokens are HMAC-SHA-256 (`hkdf`'s `hmac` with `sha2`), keys come from
@@ -71,7 +71,6 @@ pub struct LifecycleConfig {
     /// Datagrams held while the keys to open them are not installed yet
     /// (RFC 9001 §5.7), endpoint-wide. 0 drops them.
     pub buffered_datagrams: u8,
-    // Wave seven (issue #330).
     /// Server: advertise these addresses in `preferred_address` (RFC 9000
     /// §9.6, §18.2) with a connection ID of sequence 1, and move a client
     /// that validates one there.
@@ -404,7 +403,6 @@ pub(crate) struct PathProbe {
     pub fallback: Option<Option<PeerAddr>>,
     /// When the last PATH_CHALLENGE was sent.
     pub sent_ns: u64,
-    // Wave seven (issue #330).
     /// Our local address the challenge leaves from (server: its preferred
     /// address), `None` for the path's own.
     pub local: Option<PeerAddr>,
@@ -527,8 +525,8 @@ mod tests {
         assert!(!token_eq(&t, &u));
     }
 
-    /// `cargo test --release --lib -- --ignored --nocapture measure_tokens`
-    /// (with and without `vesper-port`): one Retry token sealed and opened,
+    /// `cargo test --release --lib -- --ignored --nocapture measure_tokens`:
+    /// one Retry token sealed and opened,
     /// and one reset token derived and compared, per iteration.
     #[test]
     #[ignore]

@@ -84,8 +84,8 @@ pub enum CongestionEvent {
     AppLimited,
 }
 
-/// A congestion controller. The wave-four integration wires BBRv3 behind this
-/// trait; [`NewReno`] is the standalone RFC 5681 controller.
+/// A congestion controller. vesper-warp wires BBRv3 behind this trait
+/// (`TcpBbr`); [`NewReno`] is the standalone RFC 5681 controller.
 pub trait CongestionController {
     /// The sender MSS became known (after the handshake). Default: ignore.
     fn on_mss(&mut self, _smss: u32) {}

@@ -1,4 +1,4 @@
-//! Wave-six lane 14: path-less `vesper lint` / `vesper test --doc`, hermetic
+//! Path-less `vesper lint` / `vesper test --doc`, hermetic
 //! SimPulse doctests, §40.3 diagrams and proof badges through the real CLI.
 mod support;
 use serde_json::Value;

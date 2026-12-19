@@ -1,10 +1,10 @@
 # HTTP/3 interop probe
 
 The pinned `h3` 0.0.8 client uses Quinn 0.11.9 and rustls 0.23.46 on
-loopback UDP. It first calls the existing Warp software NIC through a
+loopback UDP. It first calls the Warp software NIC through a
 UDP bridge. On Linux it repeats the requests against an independent
 Vesper Warp server and checks every status, header and response body
-against the first run. Other platforms run the reference peer only.
+against the first run. Other platforms run only the Warp software NIC peer.
 
 The Vesper server binds its own socket. It authenticates the handshake,
 retains a coalesced first application packet, drives the scheduled UDP
@@ -26,9 +26,6 @@ embedded certificates are the public Warp test fixtures. The loopback
 server handles the fixed probe routes and is not a general JSON service.
 
 The probe has its own lockfile to keep its independent client libraries
-out of the workspace and CI builds. Refreshing the existing path
-dependencies pulled in the `region` closure already used by the workspace
-crypto boundary and removed the obsolete Loom CAS seed closure. The
-test harness reuses the same locked versions of `vesper-crypto-sys`,
+out of the workspace and CI builds. The test harness reuses the same locked versions of `vesper-crypto-sys`,
 `vesper-port-abi` and `vesper-port-harness`. The dependency audit reads
 this lockfile.

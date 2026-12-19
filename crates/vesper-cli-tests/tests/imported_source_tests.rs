@@ -8,7 +8,7 @@ use serde_json::Value;
 const TEST_FUEL: &str = "4000000";
 
 /// The evaluator fuel of the std package tests: the model tests (arena, graph,
-/// intern, sort; #6846) run whole programs; the heaviest needs under 20 million
+/// intern, sort) run whole programs; the heaviest needs under 20 million
 /// steps, so this leaves 10 times that.
 const MODEL_FUEL: &str = "200000000";
 
@@ -35,7 +35,7 @@ fn run_suites_with_fuel(suites: &[(&str, u64)], fuel: &str) {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn standard_library_packages() {
     run_suites(&[
@@ -49,28 +49,28 @@ fn standard_library_packages() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn standard_library_models() {
     run_suites_with_fuel(&[("packages/vesper-std/tests", 16)], MODEL_FUEL);
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn front_end() {
     run_suites(&[("packages/vesper-front/src/lib.ves", 36)]);
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn ast_lowering() {
     run_suites(&[("packages/vesper-ast/src/lib.ves", 15)]);
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn ported_crate_packages() {
     run_suites(&[

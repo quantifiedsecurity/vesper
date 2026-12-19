@@ -1,13 +1,13 @@
 //! Which build ran the other tests, and that the port leaks nothing: the
-//! port-backed package `vesper-bench` says "vesper", the seed package
-//! `vesper-bench-seed` says "rust".
+//! port-backed package `vesper-bench` says "vesper", a Rust build says
+//! "rust".
 use vesper_bench::{
     IMPLEMENTATION, PairedSample, analyze_pairs, hodges_lehmann_paired, port_live_allocations,
     signed_rank_confidence_set,
 };
 
-// The port-backed package says "vesper"; the seed package, the frozen Rust
-// build, says "rust" and has no sequences to leak.
+// The port-backed package says "vesper"; a Rust build says "rust" and has no
+// sequences to leak.
 #[test]
 fn the_package_names_its_build() {
     assert!(matches!(IMPLEMENTATION, "vesper" | "rust"));

@@ -1,8 +1,9 @@
-//! A C-ABI shim over Cranelift 0.125 (self-hosting wave SH0, lane 4, #1126).
+//! A C-ABI shim over Cranelift 0.125.
 //!
-//! Stage 2 no longer calls this crate: its native path is SH7
-//! (`packages/vesper-cranelift-native`). It stays only as the Rust Cranelift
-//! reference the manually invoked oracle crates compare SH7 against (#3607).
+//! Stage 2 does not call this crate: its native path is
+//! `packages/vesper-cranelift-native`. The shim is the Rust Cranelift
+//! reference that the manually invoked oracle crates compare that package
+//! against.
 //!
 //! Design:
 //! - Four opaque handles, each a `linear extern type` on the Vesper side:
@@ -41,8 +42,7 @@ pub mod windows_unwind;
 /// IR directly (the comparison tests).
 pub use {cranelift_codegen, cranelift_frontend, cranelift_module, cranelift_object};
 /// The JIT and host-detection crates exist only outside a Wasm sandbox:
-/// under `wasm32-wasip2` (the Cranelift component that Stage 2 calls, #2210)
-/// there is no host to detect and no code to map.
+/// under `wasm32-wasip2` there is no host to detect and no code to map.
 #[cfg(not(target_family = "wasm"))]
 pub use {cranelift_native, vesper_native_link};
 
@@ -226,10 +226,10 @@ pub struct Module {
     /// JIT or object: what the backend is, or what the host says a lent
     /// module is ([`lend::lend_as`]).
     jit: bool,
-    /// Read-back of the last compiled or defined function (SH5 lane 2,
-    /// #1325): its relocations (five words each, [`extras::reloc_words`]),
-    /// call sites (return offset and frame offset words), frame size and,
-    /// with `keep_clif`, its CLIF text.
+    /// Read-back of the last compiled or defined function: its relocations
+    /// (five words each, [`extras::reloc_words`]), call sites (return offset
+    /// and frame offset words), frame size and, with `keep_clif`, its CLIF
+    /// text.
     last_relocs: Vec<u64>,
     last_call_sites: Vec<u64>,
     last_frame_size: u64,
@@ -246,7 +246,7 @@ pub type Trampolines = HashMap<(u32, u64), u32>;
 
 /// What kind of module a handle is (`vcl_module_kind`): Cranelift's
 /// modules only differ in how they link, which a lowering must know to
-/// choose linkage and colocation as the Rust backend does.
+/// choose linkage and colocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ModuleKind {
@@ -960,8 +960,8 @@ impl<T> Arguments<T> {
 }
 
 /// Decode directly to the operands the instruction needs. Report [`INVALID`]
-/// as an error in all builds, including the Wasm component where a panic
-/// cannot be caught (#2210).
+/// as an error in all builds, including Wasm, where a panic cannot be
+/// caught.
 fn arguments<T: Copy>(
     ptr: *const u32,
     len: usize,
@@ -1068,8 +1068,8 @@ fn isa_for<'a>(
         let (k, v) = line
             .split_once('=')
             .ok_or_else(|| format!("flag '{line}' is not key=value"))?;
-        // A shared flag, else one of the ISA's own (`has_zca` on RISC-V,
-        // SH4 lane 14): a name neither knows keeps the shared error.
+        // A shared flag, else one of the ISA's own (`has_zca` on RISC-V): a
+        // name neither knows keeps the shared error.
         if let Err(e) = fb.set(k.trim(), v.trim()) {
             isa_builder
                 .set(k.trim(), v.trim())
@@ -1448,10 +1448,9 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
     })
 }
 
-/// What the Rust backend does to a JIT definition before compiling it
-/// (`DefinitionLinkage::Jit.normalize_references` in src/native.rs): JIT
-/// allocations need not be within a 32-bit displacement of one another, so
-/// no function or symbol reference is colocated.
+/// Prepare a JIT definition before compiling it: JIT allocations need not be
+/// within a 32-bit displacement of one another, so no function or symbol
+/// reference is colocated.
 fn normalize_jit_references(function: &mut ir::Function) {
     for target in function.dfg.ext_funcs.values_mut() {
         target.colocated = false;
@@ -2259,7 +2258,7 @@ fn unary(fb: &mut FunctionBuilder<'static>, op: u32, x: ir::Value) -> Result<ir:
         c::NEAREST => i.nearest(x),
         c::VANY_TRUE => i.vany_true(x),
         c::VALL_TRUE => i.vall_true(x),
-        // SH5 lane 2 (#1325): the vector float conversions.
+        // The vector float conversions.
         c::FVPROMOTE_LOW => i.fvpromote_low(x),
         c::FVDEMOTE => i.fvdemote(x),
         _ => return Err(unknown("unary", op)),
@@ -3268,7 +3267,7 @@ pub unsafe extern "C" fn vcl_trap_if(b: *mut Builder, c: u32, if_nonzero: bool, 
 }
 
 // ---------------------------------------------------------------------------
-// JIT modules (SH4 lane 1, #1275).
+// JIT modules.
 
 /// Create a JIT module for the host with Cranelift `flags`, binding each
 /// name of `symbols` (one per line) to the address at the same index of
@@ -3613,7 +3612,7 @@ pub unsafe extern "C" fn vcl_import_data_colocated(
 }
 
 // ---------------------------------------------------------------------------
-// Builder extras the compiler uses (SH4 lane 1, #1275).
+// Builder extras the compiler uses.
 
 /// Attach source location `loc` to the instructions emitted from now on.
 #[unsafe(no_mangle)]

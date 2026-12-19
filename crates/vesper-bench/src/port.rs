@@ -1,6 +1,6 @@
 //! The port build's side of the boundary (`cfg(vesper_port)`, feature
 //! `vesper-port`): the port-only records of the Vesper library in
-//! `vesper/` (port wave P3a lane 5, #1040), and the conversions between
+//! `vesper/`, and the conversions between
 //! them and the crate's public types. The generated binding
 //! (`port/binding.rs`) names these as `crate::port::*`.
 //!

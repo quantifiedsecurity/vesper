@@ -1,18 +1,13 @@
-//! `.vsys` types imported through packages (self-hosting SH5 lane 3,
-//! #1326).
+//! `.vsys` types imported through packages.
 //!
 //! A package that names a `.vsys` library in its manifest (`[package]
-//! vsys`) carries it to every package that depends on it (SH1 lane 7). The
-//! library's functions are named `Lib::f(..)` with no import. Its types
-//! (extern types, wire structs, enums) keep their global names too, and a
-//! `use` of the carrying package's root may now name them:
-//! `use @vesper/cranelift::{Builder};` used to fail with E0111. Every
-//! importer names the same nominal type, through any number of
-//! re-exports, aliases or qualified paths.
-//!
-//! The repros come from the SH4 reports (lane 1, `self-host-codegen-swap.md`
-//! gap 1; lane 9, `self-host-codegen-seq.md` gap 5; lane 11,
-//! `self-host-codegen-numeric.md` gap 4).
+//! vsys`) carries it to every package that depends on it. The library's
+//! functions are named `Lib::f(..)` with no import. Its types (extern
+//! types, wire structs, enums) keep their global names too, and a `use` of
+//! the carrying package's root may name them, as in
+//! `use @vesper/cranelift::{Builder};`. Every importer names the same
+//! nominal type, through any number of re-exports, aliases or qualified
+//! paths.
 mod support;
 use std::{fs, path::PathBuf, process::Command};
 
@@ -87,7 +82,7 @@ pub fn close(sink c: Counter) -> u64 eff [Ffi[Probe]] {
 }
 ";
 
-/// `@t/app` imports `Counter` and `Step` from `@t/counter` (the SH4 repro:
+/// `@t/app` imports `Counter` and `Step` from `@t/counter` (the shape of
 /// `use @vesper/cranelift::{Builder};`) and writes its own functions over
 /// them.
 const APP_MAIN: &str = "\
@@ -149,8 +144,7 @@ fn run(c: &mut Command) -> String {
 }
 
 /// `vesper check` of the executable, and `vesper build` linking it with a
-/// C `libprobe.a` (Unix hosts with `cc` and `ar`; Windows executables with
-/// imports are not linked yet, SH1 lane 7 gap 2).
+/// C `libprobe.a` (Unix hosts with `cc` and `ar`).
 #[test]
 fn cli_checks_and_builds_an_executable_that_imports_a_type() {
     let t = Temp::new("cli");

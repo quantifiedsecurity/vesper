@@ -1,7 +1,5 @@
 //! The QPACK data tables and the Required Insert Count encoding, through the
-//! public API (SH6 lane 5, #1400). These were unit tests of the Rust
-//! implementation's private items (`CODES`, `STATIC_TABLE`, `encode_ric` and
-//! `decode_ric`) before the Vesper port became the only build.
+//! public API.
 use vesper_prism_h3::qpack::{
     Decoded, Decoder, DecoderConfig, Encoder, EncoderConfig, Field, huffman,
 };

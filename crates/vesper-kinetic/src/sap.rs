@@ -33,9 +33,7 @@
 //! CI or on the development host, so nothing here claims GPU execution.
 
 // The port-backed build forwards `sortable`, `SweepAndPrune::build` and
-// `SweepAndPrune::overlapping_pairs` to the Vesper port (`vesper/src/sap.ves`);
-// the frozen Rust engine lives in `seed/src/engine/sap.rs` for the
-// compiler's closure (SH6 lane 9, #1404).
+// `SweepAndPrune::overlapping_pairs` to the Vesper port (`vesper/src/sap.ves`).
 
 use crate::lbvh::Aabb;
 

@@ -1,4 +1,4 @@
-//! Wave six lane 5 (issue #247): the connection lifecycle end to end over
+//! The connection lifecycle end to end over
 //! SoftNic, with addresses: Retry, Version Negotiation, NEW_TOKEN,
 //! stateless reset, connection IDs, path validation and migration, idle
 //! timeout, close and drain, 0-RTT accepted and rejected, buffered

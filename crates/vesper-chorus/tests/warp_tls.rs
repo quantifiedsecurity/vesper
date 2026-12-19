@@ -1,4 +1,4 @@
-//! Wave seven lane 16 (issue #339): Chorus sessions over Warp connections
+//! Chorus sessions over Warp connections
 //! opened by the real TLS 1.3 handshake (mutual authentication against the
 //! test PKI in `tests/fixtures/pki`), and the connection lifecycle under
 //! session traffic: key updates and CONNECTION_CLOSE.

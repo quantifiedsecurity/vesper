@@ -1,5 +1,4 @@
-"""Bazel side of the Vesper port harness (port wave P0 lane 6, #878; packages
-and the seed-copy rule from port wave P1 lane 2, #899).
+"""Bazel side of the Vesper port harness: Loom packages and port objects.
 
 `vesper_package` declares a Loom package: its `Loom.toml`, its `src/**/*.ves`
 and the packages it names as path dependencies. `vesper_port_object` runs the
@@ -18,16 +17,15 @@ Two ways to link the object:
   crates/vesper-port-pilot/BUILD.bazel does.
 
 The object, interface and binding of each library in `STAGE2_OBJECTS`
-(crates/vesper-port-harness/stage2_objects.bzl: the ports whose Stage 2
-object is byte-identical with the Rust compiler's) come from the Stage 2
-port builder (`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI)
-on x86_64 Linux, through the `--port-object` mode of `//:stage2_driver` (a
-Vesper program, #7783), which runs `//:vesper_shipped_compiler` instead if the
-builder declines (Rust retirement R1, #2834). A port with `edits` (a
-deliberately divergent object) stays with `//:vesper_shipped_compiler`.
+(crates/vesper-port-harness/stage2_objects.bzl) come from the Stage 2 port
+builder (`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI) on
+x86_64 Linux, through the `--port-object` mode of `//:stage2_driver`, which
+runs `//:vesper_shipped_compiler` instead if the builder declines. A port
+with `edits` (a deliberately divergent object) is built by
+`//:vesper_shipped_compiler`.
 Under `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag),
-every port tries the builder first the same way (#2666). The builder itself
-is built with the flag off.
+every port tries the builder first the same way. The builder itself is built
+with the flag off.
 
 Port objects must never be dependencies of `//:vesper` or of
 `//crates/vesper-codegen-verified`; crates/vesper-port-harness/BUILD.bazel
@@ -181,16 +179,14 @@ a port object's dependencies never reaches the builder.""",
 def _package_dir(manifest):
     return manifest.dirname
 
-# A `heavy` library's compile peaks near 11.2 GB resident (hybrid_driver, 12
-# minutes on one core), more than a BuildBuddy executor gives an action: the
-# remote runs were killed after 12 to 40 minutes, after up to 12 minutes in the
-# executor queue, in four checks at once. It runs in the check's own VM
-# instead (28 GB), and Bazel reserves this much of the VM's local budget for it
-# so the tests beside it keep their share. 14 GiB, not 12: with 12 GiB the
-# 18 GiB budget left room for one 6 GiB self-host test beside the compile, and
-# that pair (the compile at 11 to 12.7 GiB resident, the test over its tag) was
-# Killed in "Self-host differentials" on main (bf869380) and on #6413 and #6417
-# (2026-12-07, #6424). Now the budget holds the compile and nothing tagged 6 GiB.
+# A `heavy` library's compile peaks near 11.2 GB resident (about 12 minutes
+# on one core), more than a BuildBuddy executor gives an action, so it runs in
+# the check's own VM (28 GB), and Bazel reserves this much of the VM's local
+# budget for it so the tests beside it keep their share. 14 GiB, not 12: the
+# compile reaches 11 to 12.7 GiB resident, and with 12 GiB reserved the
+# 18 GiB budget would leave room for a 6 GiB self-host test beside it, which
+# the pair outgrows. With 14 GiB the budget holds the compile and nothing
+# tagged 6 GiB.
 HEAVY_COMPILE_MEMORY_MIB = 14336
 HEAVY_COMPILE_CPUS = 1
 NO_REMOTE_EXEC = "no-remote-exec"
@@ -358,10 +354,9 @@ def _exec_object_impl(ctx):
 # Builds `src` once, in an exec configuration, and forwards its files. A Cargo
 # build script's data is built in the exec configuration while the crate's
 # binary and tests build it in the target one, so a `heavy` object used as
-# build-script data compiled twice: on 2026-12-05 `hybrid_driver` ran its
-# 1000 s, 12 GiB compile two times in a row in "Test all targets", with the
-# local memory budget (18 GiB) allowing only one at a time. Reached through this
-# rule both configurations share the one exec-configuration action (#5901).
+# build-script data would compile twice (a 1000 s, 12 GiB compile, with the
+# local memory budget of 18 GiB allowing only one at a time). Reached through
+# this rule both configurations share the one exec-configuration action.
 vesper_exec_object = rule(
     implementation = _exec_object_impl,
     doc = "The files and output groups of `src`, built once in the exec configuration.",

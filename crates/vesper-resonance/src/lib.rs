@@ -57,12 +57,11 @@ mod port_binding;
 #[cfg(vesper_port)]
 mod port;
 
-/// Which build this is: `"vesper"` for the port-backed package
-/// `vesper-resonance`, `"rust"` for the Rust seed copy `vesper-resonance-seed`
-/// that the compiler links.
+/// Which build this is: `"vesper"` when the Vesper port is linked
+/// (`cfg(vesper_port)`), `"rust"` otherwise.
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
-/// One verifier diagnostic (wave-five shared vocabulary).
+/// One verifier diagnostic (shared verifier vocabulary).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifierFinding {
     /// Function the finding is reported against (the realtime root's callee

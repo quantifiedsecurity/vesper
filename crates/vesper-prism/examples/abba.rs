@@ -1,7 +1,6 @@
-//! ABBA comparison of the replaced Rust implementation (baseline) and the
-//! Vesper port (candidate), port parity wave lane 3 (#951). The Rust
-//! implementation now lives only in history (SH6 lane 5, #1400), so this
-//! example is built twice, once at a commit that still has it, and, in
+//! ABBA comparison of the Rust implementation (baseline) and the Vesper port
+//! (candidate). The Rust implementation is at an older commit, so this
+//! example is built twice, once at that commit, and, in
 //! `compare` mode, runs the two executables as separate processes in Rust,
 //! port, port, Rust order per epoch, then analyzes the paired totals with
 //! vesper-bench. Run `aspect crate prism bench-abba`.

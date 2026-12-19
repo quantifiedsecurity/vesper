@@ -1,6 +1,6 @@
-//! The `vesper-port` build: the SQL front end, catalog DDL replay,
-//! optimizer and row executor run in Vesper (`vesper/src/lib.ves`), reached
-//! through the generated `port/binding.rs` (port wave P1 lane 7, #904).
+//! The Vesper build: the SQL front end, catalog DDL replay, optimizer and
+//! row executor run in Vesper (`vesper/src/lib.ves`), reached through the
+//! generated `port/binding.rs`.
 //!
 //! The crate's types stay in Rust (the vectorized executor and the store
 //! read them), so this module only encodes inputs as flat word streams plus
@@ -19,8 +19,7 @@
 //!   `Filter [1, predicate, input]`, `Join [2, kind, lhs, rhs, on]`.
 //!
 //! `prepare` passes its catalog as slices of the Vesper build's own
-//! `CTab`/`CCol` mirrors instead (export ABI v3 lends them in place; port
-//! parity lane 7, #955).
+//! `CTab`/`CCol` mirrors instead (export ABI v3 lends them in place).
 //!
 //! `Q` handles own their Vesper allocations and are freed on drop.
 #![allow(unsafe_code)]

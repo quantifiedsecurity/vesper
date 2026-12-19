@@ -22,7 +22,7 @@ pub use project::{LBranch, LocalType, ProjectionError, are_dual, project, projec
 
 /// Which build of the ported entry points (parsing, well-formedness,
 /// projection, duality, exploration) this is. The Vesper library is the
-/// only build since port wave P3b lane 6 (#1068).
+/// only build.
 pub const IMPLEMENTATION: &str = "vesper";
 
 /// Live sequence allocations of the Vesper library, for leak tests.

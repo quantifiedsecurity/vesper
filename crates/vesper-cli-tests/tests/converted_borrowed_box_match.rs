@@ -1,5 +1,5 @@
-//! Cases converted from tests/borrowed_box_match.rs that the Vesper test suite (tests/vesper) cannot hold.
-//! Programs and expectations are the Rust test's; they run through the `vesper` binary.
+//! Cases that the Vesper test suite (tests/vesper) cannot hold. Programs and
+//! expectations match the Rust compiler's; they run through the `vesper` binary.
 
 mod support;
 use std::{

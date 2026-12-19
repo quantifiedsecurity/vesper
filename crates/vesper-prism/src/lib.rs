@@ -23,8 +23,7 @@ pub mod target;
 use std::fmt;
 
 // The implementation: the Vesper port (the packages in vesper/) behind thin
-// forwarding adapters. It replaced the Rust implementation in SH6 lane 5
-// (#1400); that implementation is in git history before this change.
+// forwarding adapters.
 mod forward;
 pub use forward::decoder::Decoder;
 

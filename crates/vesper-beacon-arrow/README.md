@@ -1,26 +1,25 @@
 # Beacon Arrow IPC and OTAP adapter
 
 Two allocating host exporters live here. The `otap` module (below) speaks the
-OpenTelemetry Arrow Protocol. The original top-level API writes a complete
+OpenTelemetry Arrow Protocol. The top-level API writes a complete
 standard Apache Arrow IPC **stream** (schema message, one record batch including
 empty batches, EOS) with a custom, versioned span schema `vesper.beacon.spans/1`;
-that API is unchanged and is not OTAP. The dependency-free `no_std` Beacon core stays
-separate. No zero-allocation, SIMD, fiber/evidence propagation, DMA alignment,
+that API is not OTAP. The Beacon core (`vesper-beacon`) stays separate. No zero-allocation, SIMD, fiber/evidence propagation, DMA alignment,
 canonical-byte uniqueness, or performance claim is made.
 
 Direct production dependencies are pinned Apache `arrow-array`, `arrow-schema`,
 and `arrow-ipc` **56.2.0** (`arrow-buffer` 56.2.1), plus `prost` 0.14.6 for the
 OTAP protobuf messages and `hmac` 0.12.1 / `sha2` 0.10.9 for PII fingerprints. `arrow-ipc` is built
-with only its `zstd` feature (OTAP buffer compression; the original
+with only its `zstd` feature (OTAP buffer compression; the
 top-level API writes uncompressed streams), with `zstd` 0.13.4 and
 `flatbuffers` 25.12.19 for Beacon's own bounded decompression, `ciborium`
 0.2.2 for structured attribute values and `loona-hpack` 0.4.3 for gRPC
 headers. A different implementation, `arrow2` **0.18.0** with `io_ipc`,
 is a development dependency for independent decoding and the self-checking
-example. Root registration and the shared lock file are coordinator-owned.
+example.
 
-The span stream is written by the Vesper package in `vesper/` (Rust-exit
-wave SH6, lane 18, #1413), linked through `port/binding.rs`. It lays the
+The span stream is written by the Vesper package in `vesper/`, linked through
+`port/binding.rs`. It lays the
 stream out byte for byte as the pinned `arrow-ipc` 56 `StreamWriter` does
 (64-byte alignment, metadata V5); `tests/span_stream_differential.rs` keeps
 the arrow-rs writer as the oracle. The Rust side only plans and fills the
@@ -98,9 +97,9 @@ values. Tests independently compare all columns/code metadata for success,
 every error code, cancellation, every typed attribute, empty/partial batches,
 bitmap boundaries and the hard row ceiling. Descriptor tests check lengths,
 null counts, 64-byte offsets and body bounds. This is interoperability evidence,
-not a general untrusted Arrow validator or a Grammar ([manuscript §30](../../docs/manuscript/README.md)) implementation.
+not a general untrusted Arrow validator or a Grammar ([manuscript §33](../../docs/manuscript/README.md)) implementation.
 
-## Vesper OTAP candidates
+## Vesper OTAP packages
 
 The receiver uses Vesper to track the main signal and related records in a
 single pass. It checks the final signal after reading the IPC records so
@@ -109,8 +108,8 @@ bytes and expanded compressed buffers. Decoded strings, binary cells and
 repeated groups share a separate per-batch copy budget.
 
 Additional Loom packages run alongside the Rust OTAP implementation.
-Rust still plans columns, manages schemas and dictionaries, and supplies the
-production client and server. The following tests exercise the candidates
+Rust plans columns, manages schemas and dictionaries, and supplies the
+production client and server. The following tests exercise the Vesper packages
 directly through their generated native bindings.
 
 * `vesper/ipc` handles V5 streams with the OTAP eight-byte alignment. Keep a
@@ -167,7 +166,7 @@ directly through their generated native bindings.
   server excludes that stream, `call_feed` returns `RECONNECT`. After
   GOAWAY, opening the next stream also returns `RECONNECT`. Create a new
   call on a fresh TLS connection in either case. The caller owns replay
-  decisions. Concurrent streams are still unsupported.
+  decisions. Concurrent streams are unsupported.
   Pass received plaintext to `call_feed` and send the bytes from `call_drain`.
   For a protected server, use `call_feed_authorized` on every read with
   the same nonempty comma-separated list of validated RFC 6750 tokens.
@@ -258,19 +257,19 @@ Run the optional real collector test with the absolute path to an
 `otelcol-contrib` binary accessible to the test. This test starts a loopback
 receiver, sends an OTAP log built from scalar cells and three OTLP exports,
 and checks the acknowledgements and exported JSON for all four records.
-It was exercised with Collector Contrib 0.165.0.
+It targets Collector Contrib 0.165.0.
 
 ```sh
 bazel test --config=stage2-ports //crates/vesper-beacon-arrow:ipc_differential //crates/vesper-beacon-arrow:otlp_differential
 bazel test --config=stage2-ports //crates/vesper-beacon-arrow:grpc_differential --test_env=VESPER_OTELCOL --test_arg=--include-ignored
 ```
 
-The production Rust path still maps application models to columns and OTLP
+The production Rust path maps application models to columns and OTLP
 fields, coordinates generation IDs across payload streams and implements the
-general gRPC client and server. Remaining comparisons include full record
-construction and dictionary reconstruction across the application corpus,
-server admission and response streaming, concurrent streams,
-TLS trust and authentication, and reconnection and deadlines.
+general gRPC client and server. The differential tests do not cover full
+record construction and dictionary reconstruction across the application
+corpus, server admission and response streaming, concurrent streams, TLS trust
+and authentication, or reconnection and deadlines.
 
 ## OTAP (`vesper_beacon_arrow::otap`)
 
@@ -293,7 +292,7 @@ base-2 exponential histograms (`ExpHistogramPoint`, from
 `vesper_beacon::ExponentialHistogram`, 160 buckets, scale 20 down to -10)
 into `EXP_HISTOGRAM_DATA_POINTS`, each with `_ATTRS`, `_EXEMPLARS` and
 `_EXEMPLAR_ATTRS` payloads; consecutive points with the same metric key share
-one metric row (`MetricsEncoder::encode` still takes histograms only). `LogsEncoder::encode` produces `LOGS`
+one metric row (`MetricsEncoder::encode` takes histograms only). `LogsEncoder::encode` produces `LOGS`
 (+`LOG_ATTRS`) with severity, body (`AnyValue` struct), trace/span ids, flags
 and event name. `encode_spans`/`encode_histograms`/`encode_logs` wrap a flat
 slice in one default resource and scope. Explicit bounds are each Beacon bin's
@@ -408,14 +407,14 @@ runs against a real OpenTelemetry Collector when `VESPER_OTELCOL` names an
 Beacon OTAP and OTLP into the collector, and the collector's `otelarrow`
 exporter into Beacon's server, with default compression, every metric kind,
 exemplars and structured attributes, then both directions again over TLS
-with `bearertokenauth`. Without the variable it is skipped. All of it
-passed against OpenTelemetry Collector Contrib 0.165.0. The gRPC server
+with `bearertokenauth`. Without the variable it is skipped. It targets
+OpenTelemetry Collector Contrib 0.165.0. The gRPC server
 HPACK-decodes each batch's `headers` in stream order with one dynamic table
 per stream (`HeaderPolicy::Decode`, bounded table and decoded size) into
 `DecodedBatch::header_fields`; `HeaderPolicy::KeepRaw` keeps them raw, and
 the plain decoder still rejects them by default.
 
-**PII redaction (§31.4).** `SpanAttributes::insert` (alias `Attributes`, used for resource, scope,
+**PII redaction (§34.4).** `SpanAttributes::insert` (alias `Attributes`, used for resource, scope,
 event, link, data-point and log attributes and log bodies) accepts only
 `vesper_beacon::Telemetrable` values: scalars, `&'static str` vocabulary and
 `Redacted`. `Secret<T>`, `Pii<T>` and runtime strings are not `Telemetrable`
@@ -426,9 +425,9 @@ HMAC-SHA256 as `[REDACTED:hmac-sha256:<16 hex>]`, a deliberate keyed
 declassification. Tests search every encoded byte for the raw values and check
 that redacted output is byte-identical for different PII inputs.
 `lean/BeaconRedaction.lean` proves non-interference for a model of this
-boundary and of the dictionary stream (see the report).
+boundary and of the dictionary stream.
 
-Source `Trace` effect propagation (§31.2) remains a compiler step; nothing here
+Source `Trace` effect propagation (§34.2) is a compiler step; nothing here
 reads the evidence vector or fiber context.
 
 ```sh
@@ -437,5 +436,4 @@ cargo run -p vesper-beacon-arrow --example otap_export -- /tmp/otap-streams
 
 The example exports spans with a redacted e-mail over loopback TCP, checks the
 receiver saw no `@`, encodes a histogram, and optionally writes each payload
-stream to `<schema_id>.arrows` for another Arrow reader. PyArrow 26.0.1
-(Arrow C++) read all four streams, including the delta dictionaries.
+stream to `<schema_id>.arrows` for another Arrow reader, such as PyArrow.

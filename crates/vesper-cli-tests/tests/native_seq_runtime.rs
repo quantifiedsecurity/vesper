@@ -1,7 +1,7 @@
-//! The native sequence runtime (port gaps lane 1, #984): one allocation for
-//! a header and its first elements, growth out of the inline room, separate
-//! buffers for large capacities, `reserve`, strings, and sequences moved
-//! into a handle and dropped.
+//! The native sequence runtime: one allocation for a header and its first
+//! elements, growth out of the inline room, separate buffers for large
+//! capacities, `reserve`, strings, and sequences moved into a handle and
+//! dropped.
 //!
 //! Every program runs in the evaluator and the Cranelift JIT (optimizer on
 //! and off): the JIT must free every allocation itself and never free one
@@ -170,7 +170,7 @@ pub fn moved() -> u64 {
 }
 
 /// A nested enum must keep the containing product's drop slot, including
-/// the sibling sequence when the active variant is empty (#7955).
+/// the sibling sequence when the active variant is empty.
 #[test]
 fn optional_payload_and_sibling_are_released_on_return() {
     let source = r#"
@@ -237,7 +237,7 @@ pub fn forward(flag: u64) -> u64 {
 }
 
 /// Sequences moved into a struct and out of a function: the library's live
-/// allocation counter sees none for an empty sequence (#1021), one per
+/// allocation counter sees none for an empty sequence, one per
 /// sequence with inline room, two once a sequence has grown out of it, and
 /// none after the drop.
 const HANDLES: &str = r#"
@@ -312,7 +312,7 @@ fn library_counts_and_frees_every_allocation() {
 }
 
 /// Failed UTF-8 decoding releases the reserved output even after a valid
-/// prefix has already filled it (#8092). Valid output stays readable.
+/// prefix has already filled it. Valid output stays readable.
 #[test]
 fn utf8_decoder_releases_failed_output() {
     let source = r#"

@@ -2105,6 +2105,17 @@ fn mutable_element_view(in ck: Ck, receiver: u32, method: u32, ex: Ex) -> bool {
         && views_element(in ck, ex)
 }
 
+// Whether the callee expression `e` names a function-typed value no function of
+// the module is named like: a local bound outside the handler clause being walked.
+fn captured_function_value(in ck: Ck, e: u32) -> bool {
+    let callee = ck.ex(e);
+    if callee.y != 0 || fn_index(in ck, callee.x) != NONE32 || op_index(in ck, callee.x) != NONE32 {
+        return false;
+    }
+    let ty = ex_type(in ck, e);
+    ty != NONE32 && ck.ctx.types.kind(ty) == TyKind::Fn
+}
+
 fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     let callee = ck.ex(ex.x);
     if callee.kind == E_FIELD {
@@ -2260,6 +2271,10 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         if local != NONE64 {
             // A value call: a lent function is read, any other is moved.
             walk(inout ck, inout st, ex.x, bound_at(in st, local).owned);
+            fn_ty = ex_type(in ck, ex.x);
+        } else if captured_function_value(in ck, ex.x) {
+            // A function value a handler clause captures from outside it: the
+            // clause's own bindings do not hold it, and it is copy.
             fn_ty = ex_type(in ck, ex.x);
         } else {
             f = fn_index(in ck, callee.x);
@@ -3396,6 +3411,16 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     st.frame_floor = frame_floor;
 }
 
+// Whether `ty` is a `copy fn` type: a stateful handler clause may snapshot such
+// a value it captures, as it does a scalar.
+fn copy_function_type(in ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Fn && node.mode == TyMode::Copy
+}
+
 pub fn known_scalar(in ck: Ck, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
@@ -4103,7 +4128,7 @@ fn proof_run(
             lin,
             drop,
             capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
-                && known_scalar(in ck, p.ty),
+                && (known_scalar(in ck, p.ty) || copy_function_type(in ck, p.ty)),
             owned: p.pass == P_SINK,
             consumed: false,
             start: p.start,

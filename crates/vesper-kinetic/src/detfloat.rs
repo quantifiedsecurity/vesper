@@ -42,7 +42,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::settings;
 
-/// Shared wave-five verifier finding.
+/// Shared verifier finding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierFinding {
     pub function: String,

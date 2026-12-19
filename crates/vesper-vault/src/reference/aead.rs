@@ -1,4 +1,4 @@
-//! Frozen Rust §23.3 AEAD framing, sealer state, and Doom-principle opener
+//! Reference Rust §23.3 AEAD framing, sealer state, and Doom-principle opener
 //! backed by RustCrypto `aes-gcm` and `chacha20poly1305`.
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};

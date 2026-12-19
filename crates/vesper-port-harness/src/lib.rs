@@ -1,6 +1,5 @@
-//! Build-script helper for Rust crates with a Vesper port (port wave P0
-//! lane 6, #878; build modes and the seed-copy rule from port wave P1
-//! lane 2, #899; recipe in `docs/maintenance/porting-a-crate.md`).
+//! Build-script helper for Rust crates with a Vesper port (recipe in
+//! `docs/maintenance/porting-a-crate.md`).
 //!
 //! A crate's `build.rs` calls [`Port::build`]. It gets a C-ABI object for
 //! the crate's Vesper reimplementation, archives it into a static library,
@@ -14,10 +13,9 @@
 //! package provides links without a Rust crate for it.
 //!
 //! The port is a Loom package directory (`Loom.toml` plus `src/**/*.ves`,
-//! with path dependencies) or a single `.ves` file. This crate does not
-//! link the `vesper` library, so a crate the compiler itself depends on can
-//! use it without a Cargo dependency cycle. The object comes from, in
-//! order:
+//! with path dependencies) or a single `.ves` file. This crate links no
+//! compiler crate, so a crate the compiler depends on can use it without a
+//! Cargo dependency cycle. The object comes from, in order:
 //!
 //! 1. [`OBJECT_ENV`]: a prebuilt object (Bazel builds it with
 //!    `vesper_port_object` and passes it, with the generated binding in
@@ -29,9 +27,7 @@
 //!    With [`stage2::BUILDER_ENV`] set, the Stage 2 port builder runs
 //!    first, and the compiler only builds the ports it declines.
 //! 3. Otherwise there is no compiler: the build stops and says to set
-//!    [`COMPILER_ENV`]. The Rust compiler that a nested
-//!    `cargo build -p vesper` used to build left the repository with the
-//!    tag `rust-compiler-final`; build the shipped one with
+//!    [`COMPILER_ENV`]. Build the shipped compiler with
 //!    `bazel build //:vesper_shipped` and point [`COMPILER_ENV`] at its
 //!    `vesper`.
 //!
@@ -80,11 +76,10 @@ pub const CFG: &str = "vesper_port";
 pub const CHECK_ONLY_ENV: &str = "VESPER_PORT_CHECK_ONLY";
 /// Set by `cargo clippy` for the whole build, build scripts included.
 /// Clippy links nothing, so a port object would go unused; skipping the
-/// compile keeps `cargo clippy` on a crate with many ports (vesper-hybrid
-/// has one per swapped module) within a cloud session's time. Bazel's
-/// clippy targets get prebuilt objects and are unaffected, and every
-/// `cargo build` or `cargo test` still compiles the ports and checks the
-/// bindings.
+/// compile keeps `cargo clippy` on a crate with many ports within a cloud
+/// session's time. Bazel's clippy targets get prebuilt objects and are
+/// unaffected, and every `cargo build` or `cargo test` still compiles the
+/// ports and checks the bindings.
 pub const CLIPPY_ENV: &str = "CLIPPY_ARGS";
 /// The [`CHECK_ONLY_ENV`] value that turns check-only builds on.
 const CHECK_ONLY_ON: &str = "1";
@@ -274,7 +269,7 @@ impl Port {
             // The inputs only drive `rerun-if-changed`. A build that links a
             // prebuilt object or compiles no port needs no source directory,
             // and Bazel's build-script directory has no package beside the
-            // crate (a hybrid module that lives in packages/, #6811).
+            // crate (a module that lives in packages/).
             Err(_) if check_only || prebuilt_object.is_some() => {}
             Err(e) => return Err(e),
         }
@@ -818,7 +813,7 @@ fn copy_closure(source: &Path, scratch: &Path) -> Result<ClosureCopy, String> {
             walk(&package.join("src"), &mut files)?;
         }
         // And the text its sources `include_str` from beside `src/`, such
-        // as @vesper/preludes' `preludes/` (#2285).
+        // as @vesper/preludes' `preludes/`.
         for dir in data_dirs(package)? {
             walk(&dir, &mut files)?;
         }

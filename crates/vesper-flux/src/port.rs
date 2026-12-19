@@ -1,7 +1,7 @@
 //! The Vesper build of the Z-set kernels, the frontier, the accumulator
 //! and the CDC decoder: thin adapters
-//! from the crate's types to the Vesper library `flux` (`vesper/`, port wave
-//! P3b lane 7, #1069) through the generated binding (`port/binding.rs`).
+//! from the crate's types to the Vesper library `flux` (`vesper/`) through
+//! the generated binding (`port/binding.rs`).
 //! A set's cells are lent in place; each kernel returns the new set's cells.
 
 use crate::zset::ZSet;

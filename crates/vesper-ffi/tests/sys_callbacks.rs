@@ -1,9 +1,8 @@
-//! Callback types and `#[link_name]` in `.vsys` (§16.3, SH4 lane 13,
-//! #1287): `callback Name(..) -> ForeignVal[R];` declares a C function
-//! pointer type, which is a copyable handle and whose call is the library
-//! function `Name` taking the pointer first; `#[link_name = "sym"]` lets
-//! several typed declarations import one C symbol, as loaders such as
-//! `vkGetInstanceProcAddr` and `dlsym` need.
+//! Callback types and `#[link_name]` in `.vsys` (§16.3): `callback Name(..) ->
+//! ForeignVal[R];` declares a C function pointer type, which is a copyable
+//! handle and whose call is the library function `Name` taking the pointer
+//! first; `#[link_name = "sym"]` lets several typed declarations import one C
+//! symbol, as loaders such as `vkGetInstanceProcAddr` and `dlsym` need.
 use vesper_ffi::sys::*;
 
 fn library(link: &str, body: &str) -> Result<LibraryDescriptor, Error> {

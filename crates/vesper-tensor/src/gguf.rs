@@ -295,10 +295,8 @@ impl Gguf {
     pub fn from_vec(bytes: Vec<u8>) -> Result<Self, Error> {
         Self::parse(Mapping::from_vec(bytes))
     }
-    /// Checks the header and lays out the tensors. The package
-    /// `vesper-tensor` reads the header with the Vesper port
-    /// (`vesper/src/store.ves`); the seed copy the compiler links runs the
-    /// frozen Rust reader in `seed/src/engine/gguf.rs`.
+    /// Checks the header and lays out the tensors. The header is read by the
+    /// Vesper package (`vesper/src/store.ves`).
     pub fn parse(mapping: Arc<Mapping>) -> Result<Self, Error> {
         #[cfg(vesper_port)]
         {

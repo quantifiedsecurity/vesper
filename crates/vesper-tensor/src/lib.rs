@@ -22,12 +22,9 @@
 //! `memmap2::Mmap::map` call) and, in the port-backed build, the generated
 //! binding and its `Libm` shim (`src/port.rs`).
 //!
-//! Two packages build this source (the seed-copy rule of
-//! `docs/maintenance/porting-a-crate.md`, port wave P1 lane 8, #905):
-//! `vesper-tensor-seed` is the Rust build that the compiler and every other
-//! dependent link, and `vesper-tensor` forwards the element and block
-//! formats, the quantizers, sampling and the FP32 kernels to the Vesper port
-//! in `vesper/` ([`IMPLEMENTATION`]).
+//! With `cfg(vesper_port)`, which build.rs sets, the crate forwards the
+//! element and block formats, the quantizers, sampling and the FP32 kernels
+//! to the Vesper package in `vesper/` ([`IMPLEMENTATION`]).
 #![deny(unsafe_code)]
 
 pub mod attention;
@@ -49,8 +46,8 @@ pub mod tokenizer;
 #[cfg(vesper_port)]
 mod port;
 
-/// Which build this is: `"vesper"` for the port-backed package
-/// `vesper-tensor`, `"rust"` for the seed copy `vesper-tensor-seed`.
+/// Which build this is: `"vesper"` when build.rs links the Vesper package
+/// (`cfg(vesper_port)`), `"rust"` otherwise.
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

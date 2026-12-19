@@ -1,0 +1,212 @@
+# Known gaps
+
+The manuscript mixes proposed designs, implemented components and Lean 4
+models. This file lists the gaps that remain between what the manuscript
+describes and what the implementation and proofs establish. Each Lean model
+proves properties of its stated fragment only; the warnings in the manuscript
+mark these limits but do not close them.
+
+[Appendix A](content.typ) and the Chapter 1 evidence table (Appendix A.1) name
+the theorems that are checked and the assumptions they rely on. `aspect
+manuscript verify` checks that cited declarations exist and pass the axiom
+audit. It does not check that the prose claims match the proofs; reviewers
+still compare stated claims and assumptions with the proofs by hand.
+
+## Whole-language soundness
+
+- The separate calculi (`MetatheoryAppendix`, `MetatheoryFull`,
+  `Metatheory/Closures`, `Metatheory/Polymorphism`, `MetatheoryPlaces`) each
+  prove progress, preservation and resource properties for their own model.
+  They are not one proof of all features together, and none covers the native
+  runtime.
+- The `MetatheoryAppendix` fragment covers variables, literals, mint, consume,
+  fail and let only: no higher-order functions, ADTs, heap, borrowing,
+  handlers, recursion or ghost erasure.
+- The heap-field lens, capsule admission, ghost, handler and place results
+  are not integrated into a single calculus with dependent heap updates,
+  graded effects, guarded proof recursion, quotients, ordered contexts,
+  solver limits and SemVer, ABI and model-brand rules.
+- `PlacePolymorphismBridge` does not merge heap-stored closures, captured
+  borrows, allocation or source elaboration into either calculus.
+- Correspondence between source programs and the Lean models is open
+  wherever a proof scope names a gap.
+
+## Part I: core language (Chapters 1–7)
+
+**Modes and crossings.** The modal restriction and crossing proofs cover
+decoded declarations, masks and signatures through the extracted transfer
+functions. Parser correspondence, placement of the scope operations
+throughout traversal, method resolution and the remaining crossings are not
+proved.
+
+**Projections and loans.** Separation is proved for registered arguments
+through the emitted conflict scan. Still open: aligning the scan's order pairs
+and conflict flags with checker state; registration and release of loans from
+typed scrutinees; proof that every receiver and operand form enters the scan;
+deriving expression rows from the parser with stable slot resolution, layout
+and access coverage; and relating every source loan and control-flow join to
+actual byte offsets and machine bounds. One explicit mutable view can still
+update two sibling fields.
+
+**Scoped memory and worker access.** The Wasm access proofs assume correct
+operands, stable descriptors and backing storage. Symbol decoding, selection
+of calls and operands, local lifetime, allocation stability, and preservation
+of access coverage and independence through each backend's layout, lowering
+and scheduling are open.
+
+**Handlers.** `HandlerGrades.evaluator_matches_cps` covers finite one-shot
+clauses. Arbitrary captures, handler state and scheduler cancellation are not
+covered. Source grade inference, full dependent-heap calls and integration
+with linear handler state are open. The handler-evidence slot model is
+proved; the actual allocation, aliasing and unwind sequences on each target
+are not checked. The native prototype needs a parking clock at each required
+depth.
+
+**Refinements.** The Sundance checker handles direct, deterministic scalar
+expressions and scalar loop invariants. General qualifier inference, the
+translation to circuits and a proof of source encoding are open. No general
+refinement solver is implemented.
+
+**Strong updates.** `UpdateCorrespondence` assumes path accuracy,
+authorization and value representation. Deriving those obligations from
+dependent source calls and connecting permissions to the heap model are open.
+
+**Ghost code.** Erasure is proved for checked annotations and closed,
+terminating ghost computations. Proof that source checking establishes
+relevance and termination, and that every backend preserves traces, is open.
+Captured ghost tokens and dependent heap typing are outside the bridge, and
+the instrumentation is not a source elaboration.
+
+**Ordered contexts and capsules.** Source event emission, solver integration
+and combined operational soundness for ordered (LIFO) contexts are open.
+Capsule admission checks explicit evidence; deriving that evidence from a real
+heap graph is open. Clock quotients: source elaboration and binding
+certificates to implementation bodies are open.
+
+**Linear exhaustion.** Stage 2 tracks declared linear types through records,
+projections, closures and branches. General container indices, latent effects
+and the typing and execution evidence needed to apply exhaustion to compiled
+programs are open.
+
+**Grammar (Chapter 2).** The LL(2) checker and Lean parser proofs cover the
+encoded productions. The full parser, general diagnostic formatting and
+dispatch, and item recovery are not proved. Preservation of the exported
+grammar tables through export and execution, and equivalence over the full
+grammar including error recovery and contextual tokens, are open. Not every
+manuscript example has a parser test.
+
+**Generators (Chapter 5).** General correspondence for all generator bodies
+is open. In standalone Stage 2, dynamic trait iteration, general linear
+captures and items, inferred and non-copy inline captures, generic enclosing
+scopes and generic receivers lack lowering support. Full type inference,
+suspension in other expression positions and general iterator loops are
+open. The TextMate grammar does not recognize a bare `yield;`.
+
+**Continuation fission (Chapter 6).** This chapter is a proposed extension.
+`lean/ContinuationFission.lean` assumes installed loans and a correct terminal
+acknowledgement from the I/O boundary. The grammar, production lowering,
+hardware completion guarantees, detachment timing and quarantine admission
+bounds are open.
+
+**Macros (Chapter 7).** Forge checks mount grants and cached requests, and
+`ForgeCorrespondence` proves the invocation gate given host status. Host state
+transitions, table construction and one authority boundary through
+transitive builds, macros, editor invocations and execution are not proved.
+Macro provenance and FFI authority need further evidence.
+
+## Part II: compiler, verification and packages (Chapters 8–12)
+
+**Extraction and proof admission (Chapter 9).** `ArenaCorrespondence`
+compares extracted and modeled monads; relating general extractor output to
+accepted source programs is open. The sequential extractor model is not
+proved to match the emitted Lean text in general. The input proof starts from
+a parsed JSON tree; parsing the text, including duplicate keys, is outside
+it. Dominance of definitions over uses and constructor field typing are not
+checked. General translation of source bodies into handler templates is open.
+Termination, extraction correctness, publication integration and native
+executable correspondence need separate justification. A zero-`sorryAx`
+count alone does not establish correctness.
+
+**Code generation (Chapter 10).** The arena allocator evidence certifies one
+exported implementation (`allocate_once`) against both linked targets. Open
+obligations include local initialization and register preservation through
+whole-graph lowering; producer dispatch, operand selection, request decoding,
+nonzero coercions and translation to native code; storage and reload through
+plan temporaries; the decoder, stack mapping and physical register assignment
+during clause traversal; source inference and name registration for the
+operator index; faithfulness of the scanner projection for all helper
+effects, scanner termination and agreement with native instructions; the
+remaining lexer branches, runtime slicing and parser dispatch; binding the
+optimizer and lookups to the shipped binary; and proof that general lowering
+preserves result, charge and alignment for all requests, including dynamic
+ones.
+
+**Guarded code-generation certificates.** Each RV64 scratch input still needs
+a source trace satisfying the postcondition. Execution of the external stub
+and the operating system is outside the proofs. For failing arithmetic rows on
+AArch64 and x86-64 the proof decodes the branch from the abstract inputs, not
+from executed flags. General correspondence with the compilers' emitted
+images is open. `CodegenComposition` and `CodegenControlFlow` do not prove
+lowering, discharge the invariant for compiler output, or cover calls, frame
+layout, physical addresses, byte encodings or hardware semantics.
+
+**Bootstrap and DDC.** The Stage 2 fixed point is checked; a full
+Wheeler-style diverse double-compiling comparison is a design target. A Path B
+that consumes `PlaceIr` or Lean definitions extracted by Stage 0 still trusts
+the Stage 0 front end. Executable refinement for the actual compiler, and
+coverage of all release artifacts, are open.
+
+**Packages (Chapter 11).** The Loom closure and ceiling proofs cover the
+emitted worklist and table decisions. Not verified: system lookup
+construction, spelling order, system name syntax, external semver ordering,
+input offsets, candidate and feature-table ordering, full root traversal,
+scheduling and target resolution across packages, active graph construction,
+diagnostic text and order, and native execution. The full launcher path for
+cross-platform scripts is not verified.
+
+**Compatibility (Chapter 12).** Source compatibility is separate from layout
+and binary compatibility. Complete ABI contracts, model-brand transport and
+full SemVer proof transport are open.
+
+## Part III: runtime (Chapters 13–17)
+
+**Fiber parking and I/O requests.** The park emitter proofs cover request
+emission and byte-buffer copyback. Scalar writeback and execution, deriving
+the live binding across lowering, response execution and native effects,
+deriving the input invariants from earlier lowering, and connecting every
+return, failure and cancellation edge to the scheduler's actual pending
+operation, scope and owners are open.
+
+**Cancellation and escrow.** The lookup and overlap proofs assume complete
+alias rows. Complete capture and owner resolution through lowering, and the
+invariant at every accepted suspension site (including aliases into mutable
+state), are open.
+
+**Fiber stacks.** The reservation and first-frame proofs hold under ABI,
+symbol and caller-placement assumptions. Proof that the scheduler and drivers
+supply those frames, leases and completions on every target is open.
+
+**Systems requirements.** DMA cancellation and stack lifetime handling, region
+escape and rewind safety, native-code isolation, snapshot transport teardown,
+attestation and constant-time protections, and the remaining hardware,
+alignment, SIMD, SMP and eBPF requirements are not implemented and verified.
+The manuscript's warnings do not implement these controls.
+
+## Parts IV–VII: tools and libraries
+
+- Lint autofix verification is proposed. `projection_narrowing_preserves_disjointness`
+  does not establish that a production autofix meets its subset premise.
+- RDMA revocation and partition behavior, GPU backend fallbacks,
+  deterministic floating point, UI targets, database latching and bounded
+  stream state, migration alias handling and the other domain-specific
+  constraints need design and tests.
+
+## Publication
+
+- Prose claims need owner review; the source checker validates only cited
+  declaration signatures and replays cited proof artifacts.
+- Illustrative code and crate or package references need an
+  implementation-by-implementation audit.
+- The bibliography needs a source-by-source check of links and claims.
+- The publication checks validate structure, code preservation and cited
+  proofs, not technical claims.

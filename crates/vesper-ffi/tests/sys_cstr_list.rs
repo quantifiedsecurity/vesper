@@ -1,5 +1,5 @@
-//! `nocapture in argv: CStrList` (SH6 lane 13, #1408, gap G2): a
-//! NULL-terminated `char *const argv[]` built from one byte slice.
+//! `nocapture in argv: CStrList`: a NULL-terminated `char *const argv[]` built
+//! from one byte slice.
 use vesper_ffi::sys::*;
 
 fn parse_body(body: &str) -> Result<LibraryDescriptor, Error> {
@@ -62,7 +62,7 @@ fn the_cstr_list_name_is_reserved() {
     }
 }
 
-// `-> ForeignVal[Option[CStr]]` (gap G1): a C string result.
+// `-> ForeignVal[Option[CStr]]`: a C string result.
 #[test]
 fn a_c_string_result_is_one_pointer() {
     let lib =

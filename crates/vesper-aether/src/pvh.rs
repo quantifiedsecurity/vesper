@@ -271,8 +271,8 @@ pub fn parse_pvh_elf(elf: &[u8], memory: &GuestMemory) -> Result<PvhImage, PvhEr
     Ok(PvhImage { entry, segments })
 }
 
-/// The Rust implementation of [`parse_pvh_elf`], kept for the differential
-/// and ABBA tests until the port flips.
+/// The Rust implementation of [`parse_pvh_elf`], for the differential
+/// and ABBA tests.
 #[doc(hidden)]
 pub fn parse_pvh_elf_reference(elf: &[u8], memory: &GuestMemory) -> Result<PvhImage, PvhError> {
     if elf.len() < ELF_HEADER_BYTES {

@@ -1,6 +1,6 @@
-//! Differential suite comparing the Vesper Part 3b HTTP/3 connection, client,
-//! and WebTransport/session implementation against the frozen Rust baseline
-//! (`0f5a9eba`).
+//! Differential suite comparing the Vesper HTTP/3 connection, client, and
+//! WebTransport/session implementation against golden digests recorded from
+//! the Rust baseline at commit `0f5a9eba`.
 //!
 //! Each test feeds identical deterministic inputs into `ServerConnection`,
 //! `ClientConnection`, and `Session` APIs, folds every observable result

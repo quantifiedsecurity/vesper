@@ -1,4 +1,4 @@
-//! "0 Alloc" (wave-four contract): the warmed-up end-to-end path performs
+//! "0 Alloc" (Warp contract): the warmed-up end-to-end path performs
 //! no heap allocation. A counting global allocator measures this test's
 //! thread while two endpoints exchange stream data, echoes and ACKs:
 //! harvest, header split, CID lookup, header-protection removal, PN
@@ -46,7 +46,7 @@ static GLOBAL: Counting = Counting;
 fn steady_state_round_trips_allocate_nothing() {
     let config = EndpointConfig {
         initial_rtt_ns: 20 * MS,
-        // The wave-four raw path: the Responder sees STREAM frames.
+        // The raw path: the Responder sees STREAM frames.
         stream_mode: StreamMode::Raw,
         ..EndpointConfig::default()
     };

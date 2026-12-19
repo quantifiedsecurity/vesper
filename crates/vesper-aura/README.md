@@ -1,16 +1,22 @@
 # Aura reconciliation core
 
-> **Implemented in Vesper ([#979](https://github.com/robot-head/vesper/issues/979)):**
-> the logic is the Loom package in `vesper/`, linked through the export ABI by
-> `build.rs`; `src/` keeps the public Rust types and thin wrappers. The Vesper
-> port replaced the Rust implementation after it passed the same tests and ran
-> the ABBA workloads in 0.42x to 0.85x of its time; see
-> [the parity report](../../docs/parallel-results/port-parity-aura.md) and
-> [the port report](../../docs/parallel-results/port-p1-aura.md).
+This host library implements the bounded keyed view runtime of
+[manuscript §40.2](../../docs/manuscript/README.md), an executable recording
+backend and the headless SimAura backend of §40.6.
 
-This host library implements a bounded keyed view runtime and
-an executable recording backend. It is an initial library milestone for design
-[manuscript §37.2](../../docs/manuscript/README.md), not a Vesper compiler feature or a native UI toolkit.
+The logic is the Loom package `@vesper/aura` in [`vesper/`](vesper), which
+`build.rs` links through the export ABI. Validation, reconciliation, the session
+state machine, the recording backend, SimAura and the WinUI 3 projection
+(`vesper/src/winui.ves`) all live there. The Rust in `src/` keeps the public
+types and thin wrappers that encode a `ViewTree` or `Transaction` as words and
+decode the results.
+
+Native backends built on this core:
+
+- GTK 4: [`vesper-aura-gtk`](../vesper-aura-gtk/README.md).
+- SwiftUI on macOS: [`@vesper/aura-swiftui`](../../packages/vesper-aura-swiftui/README.md).
+- WinUI 3 on Windows: the WinUI projection in this package, shown by the
+  kitchen-sink example below.
 
 ## Examples
 
@@ -37,7 +43,7 @@ children. Node vector storage order is immaterial; child order is meaningful.
 
 All kinds accept `Enabled`/`Visible` Boolean properties and nonnegative `Width`
 integers. Properties may be absent; the core prescribes no native toolkit
-defaults. Strings are UTF-8 Rust strings; this milestone imposes no semantics on
+defaults. Strings are UTF-8 Rust strings; the core imposes no semantics on
 NUL, Unicode normalization, rich text, pixel units, or native string conversion.
 Handler keys are trusted embedding-host callback identities, not function
 pointers, captured closures, compiler messages or registered OS delegates.
@@ -76,7 +82,7 @@ metadata and is not O(delta). Patches themselves are sparse: unchanged values
 and subscriptions emit nothing; reorders use child moves, and changed values
 emit exactly one `SetSlot`. No frame-rate or allocation-performance claim is made.
 
-## Backend contract and future Swift host
+## Backend contract
 
 `Backend::apply` must atomically apply the complete immutable `Transaction`.
 An error must leave retained state, registrations, revision and notifications
@@ -88,10 +94,8 @@ Patches detach moved children, disconnect removed subscriptions, unbind removed
 slots and destroy removed widgets before attaching/reordering the new topology.
 `BindSlot` establishes an initial value. `SetSlot` changes one property and
 requires exactly that slot's notification only after successful commit. A
-future Swift adapter can bind its leaf observations to these slots and map
-opaque `SlotId` values to its own bounded compact IDs. There is no C wire format,
-Swift host, ObservationRegistrar integration or actual native notification call
-in this milestone.
+native backend can bind its leaf observations to these slots and map opaque
+`SlotId` values to its own bounded compact IDs.
 
 `RecordingBackend` actually executes these operations against retained widget,
 slot and live-subscription maps. It preserves independently mutated widget
@@ -121,5 +125,5 @@ returns the still-live session and failed plan. A pending close must first be
 resolved. Dropping a close decision leaves the session pending rather than
 silently deciding; Rust permits Drop, so this API is not source-language linear
 exhaustion or an exact-once guarantee for arbitrary application code that drops
-its owners. There is no Pulse co-scheduling, compiler `UiThread` effect, lens
-elaboration, virtualized table, accessibility proof or native platform binding.
+its owners. The core has no Pulse co-scheduling, compiler `UiThread` effect,
+lens elaboration, virtualized table or accessibility proof.

@@ -71,7 +71,7 @@ use crate::intc::{MEIP, SEIP};
 use crate::irq::{Cpu, IsrCtx};
 use crate::ledger::Ledger;
 
-// The port-backed package's DeviceTree::parse (port wave P3a lane 7, #1042).
+// The port-backed build's DeviceTree::parse.
 #[cfg(vesper_port)]
 #[path = "dtb/port.rs"]
 mod port;
@@ -276,8 +276,8 @@ pub enum DtbError {
         node: String,
         controller: String,
     },
-    /// Kept for compatibility: `interrupt-map-pass-thru` is now applied
-    /// (see [`DeviceTree::map_interrupt`]) and this is no longer returned.
+    /// Never returned: `interrupt-map-pass-thru` is applied (see
+    /// [`DeviceTree::map_interrupt`]); the variant stays for compatibility.
     UnsupportedInterruptNexus {
         node: String,
         nexus: String,

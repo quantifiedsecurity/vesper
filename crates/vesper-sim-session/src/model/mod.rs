@@ -33,11 +33,11 @@ use wal::{CrashApplied, TailDamage, Wal, WalLimits, WalRecord};
 pub const MODEL_SEMANTICS: &str = "vesper-sim-models-v1(process-epochs-v1,wal-frame-v1,net-v1)";
 /// Model semantics of scenario version 3 (with a `warp` section).
 ///
-/// `vesper-sim-models-v2(…,umem-v1,datagram-v1)` (the private frame model of
-/// wave four) is no longer produced: a recording that names it fails replay
-/// with an identity mismatch on `model_semantics`.
+/// `vesper-sim-models-v2(…,umem-v1,datagram-v1)` (the private frame model)
+/// is never produced: a recording that names it fails replay with an
+/// identity mismatch on `model_semantics`.
 pub const WARP_MODEL_SEMANTICS: &str = "vesper-sim-models-v3(process-epochs-v1,wal-frame-v1,net-v1,umem-softnic-v1,datagram-v1,ack-path-v1)";
-/// The wave-four Warp model semantics, rejected on replay.
+/// The retired v2 Warp model semantics, rejected on replay.
 pub const RETIRED_WARP_MODEL_SEMANTICS: &str =
     "vesper-sim-models-v2(process-epochs-v1,wal-frame-v1,net-v1,umem-v1,datagram-v1)";
 

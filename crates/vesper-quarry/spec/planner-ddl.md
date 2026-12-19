@@ -1,22 +1,22 @@
-# Quarry planner and online DDL: specification for the Vesper port
+# Quarry planner and online DDL specification
 
-Status: specification and conformance tests only. The owner decided on
-2026-11-16 that Quarry's planner and DDL logic will be written in Vesper
-source, not grown further in Rust. This file is what that port must
-implement. `tests/planner_spec.rs` and `tests/fixtures/planner/` are its
-acceptance tests. Manuscript authority: the §24 chapter of
-`docs/manuscript/content.typ` (legacy numbering; see `docs/section-map.md`).
+This file specifies Quarry's index-selecting access planner and its online
+DDL protocol. Manuscript authority: the Quarry chapter of the
+[manuscript](../../../docs/manuscript/README.md).
 
-The Rust crate implements none of the planner below. It does have the
-pieces the port reuses or differentially tests against:
+Status:
 
-- the checked SQL front end (`HermeticCatalog::prepare`);
-- the predicate-pushing optimizer (`PreparedQuery::optimized`);
-- the row and vectorized executors;
-- the MVCC table store with secondary indexes (`Store::lookup`,
-  `Store::lookup_range`);
-- quiescent `create_index` and `execute_ddl`, which need no active
-  transactions.
+- Access paths and the cost model (sections 1 and 2) are implemented in
+  Vesper (`vesper/src/paths.ves`, `vesper/src/stats.ves`) and exposed as
+  `PreparedQuery::access_plan`. `tests/planner_spec.rs` and
+  `tests/fixtures/planner/` are the conformance tests.
+- Online DDL (section 4) is not implemented. `create_index`, `drop_index`
+  and `execute_ddl` run only when no transaction is active.
+
+The planner builds on the checked SQL front end (`HermeticCatalog::prepare`),
+the predicate-pushing optimizer (`PreparedQuery::optimized`), the row and
+vectorized executors, and the MVCC table store with secondary indexes
+(`Store::lookup`, `Store::lookup_range`).
 
 ## 1. Access paths
 
@@ -126,9 +126,10 @@ Indexes: `p_id`, `p_age`, `p_city`, `o_owner`, `o_amount`.
 Each case in `cases.txt` states its plan and query. `golden.txt` records
 the plan line and the exact result rows (the vectorized executor is the
 reference; the row executor must agree wherever it fits its work budget).
-A port passes when, run as `QUARRY_PORT_CMD <path to cases.txt>`, it
-prints `golden.txt` byte for byte. Its plans come from its own planner,
-and its rows come from executing those plans.
+An external implementation passes when, run as
+`QUARRY_PORT_CMD <path to cases.txt>`, it prints `golden.txt` byte for byte.
+Its plans come from its own planner, and its rows come from executing those
+plans.
 
 Rendering format, per case:
 
@@ -142,9 +143,8 @@ rows: COUNT
 
 ## 4. Online DDL and index builds
 
-Today `create_index`, `drop_index` and `execute_ddl` return `State` while
-any transaction is active. The port must run them online, under the
-following protocol.
+`create_index`, `drop_index` and `execute_ddl` return `State` while any
+transaction is active. Running them online follows this protocol.
 
 ### Online CREATE TABLE and DROP TABLE
 
@@ -183,11 +183,7 @@ restarts (at most twice). After that it builds from a full walk under the
 writer mutex, which is always correct but blocks writers. Report the
 time the writer mutex was held.
 
-A draft Rust version of this protocol (uncompiled, not merged) is in the
-project files at `wip/quarry-online-ddl-draft.patch` and
-`wip/quarry-online-ddl-draft-online.rs`, as a reference for the port.
-
-### Acceptance tests the port must add
+### Acceptance tests for online DDL
 
 - While four writer threads update, delete and insert rows, an index
   build completes. Afterwards `check()` passes and every lookup equals a
@@ -200,9 +196,9 @@ project files at `wip/quarry-online-ddl-draft.patch` and
 - The crash enumeration covers a build: recovery at every crash point
   yields either no index or an exact one.
 
-## 5. Out of scope here (deferred to the port)
+## 5. Not implemented
 
-The following are deferred to the port:
+The following are outside this specification and not implemented:
 
 - parallel I/O for scans;
 - TPC-C-like and range-scan benchmarks;

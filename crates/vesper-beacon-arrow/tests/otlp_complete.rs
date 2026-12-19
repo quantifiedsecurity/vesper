@@ -1,4 +1,4 @@
-//! Wave-nine Beacon completion (OTAP/OTLP side): structured attribute
+//! Beacon's OTAP/OTLP side: structured attribute
 //! values (maps, slices, bytes) through the PII boundary and CBOR `ser`
 //! columns; gauges, sums, exponential histograms and exemplars; Arrow IPC
 //! zstd buffer compression; and the HPACK header decoder.

@@ -274,7 +274,7 @@ fn starfive_visionfive2_nested_ranges_and_pcie_intc() {
 fn starfive_visionfive1_noncoherent_without_zicbom_uses_the_ccache() {
     // The JH7100 SoC bus is dma-noncoherent and its U74 harts have no
     // Zicbom: Linux maintains it with the SiFive cache controller's FLUSH64
-    // register (wave eight lane 26 models it; it used to be a refusal).
+    // register (modelled by the `ccache` module).
     let p = Platform::from_dtb(VF1).unwrap();
     assert_eq!(
         p.dma_coherence("/soc/serial@12440000").unwrap(),

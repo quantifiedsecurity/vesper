@@ -1,5 +1,17 @@
 # Bounded paired callback measurements
 
+The statistics, contracts and pure folds of this crate are Vesper, in the
+`@vesper/bench` package under [`vesper/src`](vesper/src): the exact
+signed-rank probability and its confidence sets and gates, the Hodges–Lehmann
+and Walsh estimates, exact paired differences, the Mann–Whitney ranks and
+probabilities, the median-ratio interval, `PairedSample`, the `@bench`
+attribute parser and contract gate, the `PmuSampleWire` record, layout plans,
+and the configuration check and epoch fold of the runner. `build.rs` links the
+package into every build and the Rust API in `src/` forwards to it. The Rust
+code runs the callbacks, owns the clock and host memory, and provides the
+public types. The `vesper-port` feature is accepted for dependents and changes
+nothing.
+
 `run_abba(config, &mut baseline, &mut candidate)` executes real `BenchCase`
 callbacks using `std::time::Instant`. A measured epoch contains four windows in
 fixed **A/B/B/A** order. Every window prepares its owned inputs and output-vector
@@ -118,20 +130,20 @@ integer width. Statistical work/data is bounded by 64 epochs.
 
 ## Unavailable evidence and helpers
 
-There is no PMU backend in this slice. Hardware cycles, instructions, L1/LLC
-misses, branch misses, SIMD retired operations and TMA slots remain structured
+This crate has no PMU backend; hardware counters come from
+[`vesper-bench-pmu`](../vesper-bench-pmu/README.md) through `run_abba_observed`
+and a `WindowObserver`. Without one, hardware cycles, instructions, L1/LLC
+misses, branch misses, SIMD retired operations and TMA slots are structured
 `NoPmuProvider` evidence. Allocation and compiler-vectorization requirements
-likewise remain unavailable. `evaluate_evidence_requirement` always returns
+are likewise unavailable. `evaluate_evidence_requirement` always returns
 `Inconclusive`; no caller boolean or wall-clock value can make these gates pass.
-No Linux perf permission/counter metadata, RDPMC, macOS KPC or AArch64 PMCCNTR
-access is implemented or claimed.
 
 `modular_counter_delta(start,end,width)` is only checked arithmetic for an
 explicit 1..=64-bit model. Raw values must fit the width. Its residue equals a
 true continuously-running counter increment only if that increment is below
 2^width and the counter was not reset/reconfigured. Endpoints cannot distinguish
 zero from one or more full-modulus wraps. Counter metadata, multiplexing, scaling
-and hardware permissions require a future real provider; 48 bits is not universal.
+and hardware permissions belong to a real provider; 48 bits is not universal.
 
 `layout_offset_bytes(seed,epoch)` is a deterministic modular offset generator of
 64-byte values in [0,4096). It changes no code padding, executable mapping,
@@ -220,10 +232,9 @@ nanoseconds divided by total operations, rounded up. Clients supporting
 `workspace/codeLens/refresh` receive a refresh request. Editing the source
 invalidates the timing.
 
-Lens uses its own executable by default. For the Stage 2 CLI, which still
-lacks `tool-facts bench` (#6650), set `VESPER_LENS_COMPILER` in the server
-environment to the absolute path of a trusted, bench-capable `vesper`
-installed with `vesper-bench`.
+Lens uses its own executable by default. Set `VESPER_LENS_COMPILER` in the
+server environment to the absolute path of another trusted `vesper` to run
+benchmarks with it instead.
 
 ## Verifying hardware measurements
 
@@ -239,8 +250,6 @@ The Linux canonical protocol job also runs the provider probe. If it can
 read counters, all three CLI runs must provide measurements. Set the
 GitHub Actions variable or local environment variable `VESPER_REQUIRE_PMU=1`
 to require hardware coverage even when the probe cannot open counters.
-The canonical job uses the Rust compiler for the benchmark service while
-the Stage 2 implementation is pending.
 
 ## Tied paired signed-rank confidence sets
 

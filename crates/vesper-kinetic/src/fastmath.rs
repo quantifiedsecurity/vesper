@@ -25,9 +25,7 @@
 //! half a binary32 ULP plus the (much smaller) binary64 error; they almost
 //! always return the correctly rounded value.
 
-// The port-backed build calls the Vesper port (vesper/src/fastmath.ves);
-// the seed build calls the frozen Rust engine in
-// seed/src/engine/fastmath.rs.
+// The port-backed build calls the Vesper port (vesper/src/fastmath.ves).
 
 /// Largest distance, in binary64 ULPs (steps between adjacent floats), from
 /// a binary64 function's result to the correctly rounded result.

@@ -1,5 +1,5 @@
-//! ABBA benchmark of vesper-warp-crypto (Rust-exit SH6 lane 17, #1412):
-//! the Rust implementation (the last Rust revision) against the Vesper port.
+//! ABBA benchmark of vesper-warp-crypto: a Rust build against the Vesper
+//! build.
 //!
 //! - `one_rtt`: [`ONE_RTT_PACKETS`] round trips of 1,200-byte 1-RTT packets
 //!   per cipher suite, with a client key update every 64 (derivation,

@@ -1,17 +1,20 @@
 # Workspace libraries
 
-The workspace members, dependency versions, and features are defined in
-[Cargo.toml](../Cargo.toml). Each crate documents its implemented APIs and
-examples in its README and Rust module documentation.
+The crates under `crates/` are the members of the Cargo workspace defined in
+[Cargo.toml](../Cargo.toml). The workspace is virtual: the shipped compiler and
+CLI are Vesper packages under [`packages/`](../packages), built by the
+self-hosted bootstrap in [`bootstrap/`](../bootstrap).
+
+Most crates hold a Vesper library under `vesper/` next to the Rust that remains:
+boundary glue and public Rust types, OS and hardware bindings, and test
+harnesses that compare the Vesper code against a Rust or external reference.
+Each crate's README says which parts are Vesper and which Rust remains.
+[`.aspect/rust-census.axl`](../.aspect/rust-census.axl) records the status of
+every crate.
 
 The [manuscript](../docs/manuscript/README.md) is the sole language and platform
 specification. Library documentation describes the implementation in this
-checkout; it should link to the manuscript for language requirements.
-
-The root `vesper` package contains the compiler, evaluator, native and Lean
-backends, and CLI. Shared source types live in `vesper-core`, parsing in
-`vesper-syntax`, and runtime scheduling in `vesper-pulse`. The root package
-reexports the original module paths for these components.
+checkout and links to the manuscript for language requirements.
 
 ## Build and test
 
@@ -19,7 +22,7 @@ From the repository root:
 
 ```sh
 bazel test //crates/vesper-core/...
-cargo test --locked -p vesper-core
+cargo +1.100.0 test --locked -p vesper-core
 ```
 
 Use the corresponding package name to check another crate. See

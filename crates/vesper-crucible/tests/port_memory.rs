@@ -1,6 +1,5 @@
 //! The port-backed package links the Vesper port, and every tape, parse,
 //! shrinker, fuzzer and schedule search the port allocates is given back.
-//! (Port package only: the seed copy does not list this test.)
 mod common;
 
 use common::{build, cells_key, random_program_ext};

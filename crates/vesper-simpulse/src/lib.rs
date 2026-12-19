@@ -14,9 +14,8 @@ use std::{
 pub(crate) const JOURNAL_VERSION: u32 = 1;
 static NEXT_SIMULATOR: AtomicU64 = AtomicU64::new(1);
 
-// The package vesper-simpulse schedules in the Vesper port in vesper/: its
-// build script links the port object. See "Crates the compiler links" in
-// docs/maintenance/porting-a-crate.md.
+// vesper-simpulse schedules in the Vesper package in vesper/: its build
+// script links the port object. See docs/maintenance/porting-a-crate.md.
 #[allow(clippy::all, dead_code)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
@@ -25,7 +24,7 @@ mod ported;
 pub use binding::{Dispatch, Workers};
 pub use ported::Simulator;
 
-/// Which build this is: always `"vesper"`; the Rust seed copy is gone.
+/// Which build this is: always `"vesper"`.
 pub const IMPLEMENTATION: &str = "vesper";
 
 /// Allocations the Vesper library holds now (leak tests only).

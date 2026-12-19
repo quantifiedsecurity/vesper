@@ -19,8 +19,7 @@
 //!   value equal the previous row's, absolute otherwise), event `parent_id`
 //!   (keyed on the event name) and link `parent_id` (keyed on the trace id).
 //!
-//! The decoder also accepts the wave-six `encoding=plain` marker (absolute
-//! ids). See [`IdEncoding`].
+//! The decoder also accepts the `encoding=plain` marker (absolute ids). See [`IdEncoding`].
 
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use std::{collections::HashMap, sync::Arc};
@@ -41,7 +40,7 @@ pub enum IdEncoding {
     /// Upstream transport encodings (delta and quasi-delta), no metadata.
     /// This is what the collector's `otelarrow` receiver understands.
     Transport,
-    /// Absolute ids marked `encoding=plain` (the wave-six format). Readers
+    /// Absolute ids marked `encoding=plain`. Readers
     /// that ignore the metadata, such as the upstream Go decoder, misread
     /// these ids, so use this only between Beacon peers.
     Plain,

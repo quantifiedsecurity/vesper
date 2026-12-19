@@ -1,23 +1,23 @@
-//! `vesper test` of the Rust-free `vesper` (packages/vesper-cli, whose
-//! `@vesper/test-engine` runs the unit tests of a standalone file on the
-//! Vesper evaluator, #6606) against the answers the Rust compiler gave,
-//! recorded in crates/vesper-stage2-gate/goldens/cli_test_engine/ (#6801).
+//! `vesper test` (packages/vesper-cli, whose `@vesper/test-engine` runs the
+//! unit tests of a standalone file on the Vesper evaluator) against the
+//! answers of the reference compiler (the Rust compiler at the
+//! `rust-compiler-final` tag), recorded in
+//! crates/vesper-stage2-gate/goldens/cli_test_engine/.
 //!
 //! Stage B builds `@vesper/cli` into a component that runs in process under
 //! Wasmtime, as in `cli_front.rs`. Each case runs with the same arguments in
-//! a scratch directory. An answer that says `vesper test` is not in the
-//! Rust-free `vesper` yet is a decline; every other answer must equal the
-//! recorded one byte for byte: exit status, stdout and stderr. One documented
-//! exception was applied when the answers were recorded: the Rust-free
-//! `vesper` has no JIT, so it reports every test on the `evaluator` engine
-//! with no `fallback_reason` (Matt, 2026-12-08); the recorded Rust answers
-//! have the compiler's `jit` engine and its fallback reasons rewritten the
-//! same way ([`without_jit`]).
+//! a scratch directory. An answer that says `vesper test` is not in `vesper`
+//! yet is a decline; every other answer must equal the recorded one byte for
+//! byte: exit status, stdout and stderr. One exception applies to the
+//! recorded answers: `vesper` has no JIT, so it reports every test on the
+//! `evaluator` engine with no `fallback_reason`; the recorded answers have
+//! the reference compiler's `jit` engine and its fallback reasons rewritten
+//! the same way ([`without_jit`]).
 //!
-//! To re-record from the Rust compiler (the tag `rust-compiler-final`), run
+//! To re-record from the reference compiler, run
 //! `record_cli_test_engine_goldens` with `VESPER_GOLDEN_RECORD=<its vesper>`
 //! and `VESPER_GOLDEN_PROVENANCE`; to accept a deliberate change of the
-//! Rust-free answers, run the main test with `VESPER_GOLDEN_BLESS=1`
+//! answers, run the main test with `VESPER_GOLDEN_BLESS=1`
 //! (tests/support/goldens.rs).
 //!
 //! The cases are the sources of [`SOURCES`] with their options, every
@@ -44,9 +44,9 @@ const ANVIL_PACKAGE: &str = "packages/vesper-anvil";
 const ANVIL_PACKAGE_SELECTOR: &str = "anvil_package";
 const ANVIL_PACKAGE_SUMMARY: &str = "tests: 27 passed, 0 failed (0 file error(s))\n";
 const ANVIL_PACKAGE_FUEL: u64 = 400_000_000_000;
-/// Prints the Rust-free answers without comparing them (development).
+/// Prints the answers of `vesper` without comparing them (development).
 const SHOW_ENV: &str = "VESPER_TEST_ENGINE_SHOW";
-/// The Rust-free `vesper`, relative to the repository.
+/// `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
 /// The rest of the engine refusal after `vesper test`.
 const TEST_REFUSED: &str = "vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n";
@@ -62,18 +62,18 @@ const MAX_SHOWN: usize = 8;
 /// The fewest answered (not declined) cases the gate accepts: the
 /// slice-1 sources under their options.
 const MIN_ANSWERED: usize = 20;
-/// The engine the shipped compiler reports for a test its JIT runs, and the
-/// one the Rust-free `vesper` reports for every test.
+/// The engine the reference compiler reports for a test its JIT runs, and the
+/// one `vesper` reports for every test.
 const JIT_ENGINE: &str = "jit";
 const EVALUATOR_ENGINE: &str = "evaluator";
 const FALLBACK_KEY: &str = ",\"fallback_reason\":\"";
 
-/// Sources whose answers are not the Rust compiler's, which had the bug each
+/// Sources whose answers are not the reference compiler's, which has the bug each
 /// one covers (so they have no recorded answer): the source's name, its text
 /// and the stdout `vesper test` prints for it (all tests pass).
 const FIXED_SOURCES: &[(&str, &str, &str)] = &[
-    // 128-bit parameters and results: the shipped compiler's JIT panicked on
-    // them; the Rust-free `vesper` runs them on the evaluator.
+    // 128-bit parameters and results: the reference compiler's JIT panics on
+    // them; `vesper` runs them on the evaluator.
     (
         "wide.ves",
         r#"
@@ -99,7 +99,7 @@ test {
 "#,
         "wide.ves:11:5: PASS test_widen (ok) [evaluator]\nwide.ves:16:5: PASS test_ident (ok) [evaluator]\ntests: 2 passed, 0 failed (0 file error(s))\n",
     ),
-    // #6934: the annotated local retains its unsigned kind at run time.
+    // The annotated local retains its unsigned kind at run time.
     (
         "tuple_local.ves",
         r#"fn pair() -> (u64, u64) {
@@ -117,7 +117,7 @@ test {
         "tuple_local.ves:6:5: PASS returned_pair (ok) [evaluator]\ntests: 1 passed, 0 failed (0 file error(s))\n",
     ),
     // A tuple literal beside a typed tuple takes its element types: the
-    // shipped compiler compared `(u8, u8)` with `(i64, i64)` and said false.
+    // reference compiler compares `(u8, u8)` with `(i64, i64)` and says false.
     (
         "tuple_bytes.ves",
         r#"
@@ -412,7 +412,7 @@ fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
     }
 }
 
-/// The reference's answer as the Rust-free `vesper` gives it: tests on the
+/// The reference's answer as `vesper` gives it: tests on the
 /// `evaluator` engine, no fallback reasons.
 fn without_jit(answer: Answer) -> Answer {
     let Ok(text) = String::from_utf8(answer.stdout.clone()) else {
@@ -456,7 +456,7 @@ fn show(answer: &Answer) -> String {
     )
 }
 
-/// The Rust-free `vesper` declined `vesper test`.
+/// `vesper` declined `vesper test`.
 fn is_decline(answer: &Answer) -> bool {
     answer.code == 1 && answer.stdout.is_empty() && answer.stderr == TEST_REFUSED.as_bytes()
 }
@@ -887,8 +887,8 @@ test {
     });
 }
 
-/// Records the Rust compiler's answers to every case (answered or declined
-/// by the Rust-free `vesper`): `VESPER_GOLDEN_RECORD=<its vesper>` and
+/// Records the reference compiler's answers to every case (answered or declined
+/// by `vesper`): `VESPER_GOLDEN_RECORD=<its vesper>` and
 /// `VESPER_GOLDEN_PROVENANCE`. Runs the cases a second time in another
 /// scratch directory and requires the same answers, so no recorded answer
 /// holds a path or a time. Does nothing without the variable.

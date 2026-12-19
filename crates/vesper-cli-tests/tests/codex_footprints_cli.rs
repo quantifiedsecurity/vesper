@@ -1,4 +1,4 @@
-//! Wave-eight lane 17 (§40): may-use footprints and inferred effect rows,
+//! Doc pages (§40): may-use footprints and inferred effect rows,
 //! mode-crossing tables, capability badges, the package-wide search index
 //! (impls, Pact models, generic instantiation), one-step `.olean` publishing
 //! and per-package doctest modules.
@@ -15,11 +15,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-// The page script both pages embed: the signature matcher the Rust `vesper-doc` crate
-// was checked against.
+// The page script both pages embed: the signature matcher.
 const SEARCH_JS: &str = include_str!("../../../packages/vesper-doc/data/search.js");
-// What that crate's matcher answered for every query below, recorded before it was
-// retired (#7780): `[{"query", "hits"}]`, `hits` null for a malformed query.
+// What the Rust `vesper-doc` crate's matcher answered for every query below:
+// `[{"query", "hits"}]`, `hits` null for a malformed query.
 const SEARCH_RECORDED: &str =
     include_str!("../fixtures/doc/golden/codex-package-search-results.json");
 const ACCOUNT: &str = include_str!("../fixtures/doc/examples/footprints/account.ves");

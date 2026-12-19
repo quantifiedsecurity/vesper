@@ -1,6 +1,6 @@
 //! The small ported functions no other test file pins down: map validation,
 //! the helper and license tables, the kind numbers, and every outcome of the
-//! stack bound. Runs against both builds (port wave P3a lane 6, #1041).
+//! stack bound.
 
 use vesper_ebpf::callgraph::{CallGraph, FnId, FnNode, StackError, check_stack};
 use vesper_ebpf::helpers as h;

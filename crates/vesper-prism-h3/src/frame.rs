@@ -195,8 +195,8 @@ pub fn stream_type(buf: &[u8]) -> Option<(u64, usize)> {
 }
 
 // ---------------------------------------------------------------------
-// The Vesper build (port wave P3b lane 5, #1067): the writers and the
-// reader forward to vesper/src/frame.ves through the binding.
+// The Vesper build: the writers and the reader forward to
+// vesper/src/frame.ves through the binding.
 // ---------------------------------------------------------------------
 
 use crate::qpack::port::binding as port;

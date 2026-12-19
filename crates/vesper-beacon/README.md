@@ -1,8 +1,17 @@
 # Beacon bounded host foundation
 
-Dependency-free `no_std`, safe Rust. This is an independently executable host
-library for [manuscript §31](../../docs/manuscript/README.md); it does not integrate compiler effects, Pulse,
-Prism, fibers, the evidence vector, Forge schemas, or OTLP/Arrow transport.
+A bounded host tracing library for [manuscript §34](../../docs/manuscript/README.md):
+W3C `traceparent`, a span pool, a telemetry ring and two fixed-size histograms.
+It does not integrate compiler effects, Pulse, Prism, fibers, the evidence
+vector, Forge schemas, or OTLP/Arrow transport.
+
+The logic is Vesper, in [`vesper/src/lib.ves`](vesper/src/lib.ves). `build.rs`
+links it into every build, and every public Rust function in `src/` forwards to
+it: both histograms, the traceparent parser and formatter, the span pool and the
+telemetry ring. The Rust crate keeps all state in its own fixed-size arrays and
+lends them to Vesper in place (export ABI v3). The `vesper-port` feature is
+accepted for dependents and changes nothing; `vesper-port-divergent` builds a
+deliberately wrong Vesper library that the tests must catch.
 
 `parse_traceparent_55` accepts exactly the v00 field value, with lowercase hex,
 three hyphens, and nonzero trace/span IDs. It rejects whitespace, multiple header
@@ -60,7 +69,8 @@ Run `cargo run --manifest-path crates/vesper-beacon/Cargo.toml --example bounded
 The self-checking example parses actual header bytes, completes an error child,
 recovers a parent from queue backpressure, attributes explicit cancellation,
 drains owned columns, and records a
-trace-linked latency exemplar. There are no performance claims or benchmarks.
+trace-linked latency exemplar. `tests/abba.rs` holds the ABBA timing
+workloads.
 
 `Pii<T>` tags a value as personally identifiable, like `Secret<T>` without
 Debug/Clone. `Telemetrable` marks the values an exporter may encode without a
@@ -78,22 +88,3 @@ callback. The callback borrows the current ring, preventing mutation between
 prefix selection and successful removal; errors leave the FIFO intact. Arrow
 dependencies, schema/serialization and logical export budgets stay in the adapter.
 
-## Seed copy and port
-
-Frozen for port wave P1 lane 4 ([#901](https://github.com/robot-head/vesper/issues/901)):
-the Rust code takes bug fixes only while the Vesper port catches up.
-
-Port wave P1 (#899) split this crate into two packages built from the same
-sources. The compiler and every crate in its dependency closure link
-`vesper-beacon-seed` (`seed/`), the frozen Rust build, under the same library
-name. See "Crates the compiler links" in `docs/maintenance/porting-a-crate.md`.
-
-`vesper-beacon` links the Vesper port in `vesper/` (lane 4, #901) in every
-build, and every public function forwards to it: both histograms, the
-traceparent parser and formatter, the span pool and the telemetry ring. The
-crate keeps all state in its own fixed-size arrays and lends them to Vesper in
-place (export ABI v3), so the port allocates nothing either. The `vesper-port`
-feature is a no-op kept for dependents. The Rust histograms moved to the seed
-(`seed/src/engine/`) when they flipped, with the speed bar waived (histogram
-2.81x and exponential 1.84x of Rust, issue #4274); speed work continues in
-#4210.

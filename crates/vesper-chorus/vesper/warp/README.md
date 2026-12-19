@@ -3,7 +3,8 @@
 `@vesper/chorus-warp` carries VCS1 on reliable unidirectional QUIC streams.
 The application owns the mapping from authenticated hosts to session roles,
 one monitor per local role and the bodies held for out-of-order delivery.
-The existing Rust WarpNet API and default transport are unchanged.
+It is an opt-in transport for Chorus simulations; the crate's default
+transport is the Rust `warpnet::WarpNet`.
 
 ## Connect
 
@@ -15,7 +16,7 @@ Call `attach` with the same encoded local parameters and the stream and
 packet budgets. Reserve enough stream slots for both the advertised
 incoming limits and the local writers. The adapter requires a verified
 peer certificate and a client proof. It rejects resumed connections.
-The HTTP/3 entry point continues to require `h3`.
+The HTTP/3 entry point requires `h3`.
 
 Drive `scheduled_send`, `scheduled_receive` and `scheduled_timeout` on the
 returned endpoint and its channel until `endpoint_ready`. Keep driving
@@ -264,8 +265,8 @@ can reclaim its transmit lease immediately.
 
 ## Verification
 
-[Coverage by reference test](TRANSPORT_TESTS.md) tracks the remaining
-WarpNet and replicated-log comparisons.
+[Coverage by reference test](TRANSPORT_TESTS.md) maps the Rust WarpNet and
+replicated-log tests to their Vesper counterparts.
 
 `//crates/vesper-chorus:warp_differential` passes public test certificates
 and independent wire examples to two Vesper peers. The test drops the

@@ -1,7 +1,7 @@
 //! Deterministic virtual time.
 //!
 //! Library code in this crate never reads a real clock: every operation takes
-//! `now_ns: u64` from the caller (wave-four shared vocabulary). [`VirtualClock`]
+//! `now_ns: u64` from the caller (shared Warp vocabulary). [`VirtualClock`]
 //! is a convenience source of such values for tests and simulations. It never
 //! sleeps, spawns threads or consults the operating system.
 
@@ -64,6 +64,6 @@ impl Clock for VirtualClock {
     }
 }
 
-// The Vesper build (forwarding the checks to the Vesper port in vesper/src/).
+// The checks forward to the Vesper package in vesper/src/.
 #[path = "port/clock.rs"]
 mod imp;

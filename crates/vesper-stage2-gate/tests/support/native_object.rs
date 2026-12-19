@@ -1,6 +1,6 @@
 //! Stage 2 builds @vesper/stage2-native and checks the architecture,
 //! symbols and relocations of its ELF, Mach-O, and COFF objects. A C caller
-//! links and exercises the x86-64 Linux entries (SH7, #2209).
+//! links and exercises the x86-64 Linux entries.
 use super::support::*;
 use std::path::Path;
 

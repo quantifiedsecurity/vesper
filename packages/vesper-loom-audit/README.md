@@ -1,3 +1,5 @@
+# @vesper/loom-audit
+
 Offline audits of a **caller-selected local catalog** against the exact reachable
 Vesper and native selections in a calculus-validated `Solution`. Package paths
 are declared dependency reachability, not call-graph/CVE exploitability, observed
@@ -53,7 +55,7 @@ findings are emitted at or above the policy's explicit severity threshold.
 
 Limits bound serialized input bytes, JSON string/node/depth, packages, roots,
 declared edges, catalog entries/ranges, license tokens/depth, retained path
-nodes/depth, finding count, and logical work. Existing calculus validation is
+nodes/depth, finding count, and logical work. Calculus validation is
 preceded by a conservative size-derived work estimate; it is not instruction or
 wall-clock metering. JSON recursion protection remains enabled. License limits
 have hard depth/token ceilings to avoid unchecked recursive parsing/evaluation.
@@ -66,5 +68,5 @@ vesper audit \
 ```
 
 `vesper audit` emits a versioned JSON report and exits 0 for clean and 1 for findings,
-unknown results and invalid input or budget errors (see docs/package-audits.md). No network is used.
-See the example fixtures under `examples/` for catalog and policy schemas.
+unknown results and invalid input or budget errors (see [package audits](../../docs/package-audits.md)).
+No network is used. See the fixtures under [`examples/`](examples) for catalog and policy schemas.

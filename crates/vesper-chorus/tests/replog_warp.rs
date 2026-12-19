@@ -1,5 +1,5 @@
 //! A Raft-style replicated log over typed sessions on lossy Warp links
-//! (wave six lane 17 acceptance).
+//! (acceptance tests).
 
 mod common;
 

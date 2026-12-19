@@ -1,7 +1,6 @@
-//! Typed sessions over Warp QUIC streams on the software NIC (wave six lane
-//! 17): the same typestate and monitor checks as the in-memory channels,
-//! n-ary choices, fan-out/fan-in, lossy links, abandonment and malformed
-//! peer bytes.
+//! Typed sessions over Warp QUIC streams on the software NIC: the same
+//! typestate and monitor checks as the in-memory channels, n-ary choices,
+//! fan-out/fan-in, lossy links, abandonment and malformed peer bytes.
 
 mod common;
 

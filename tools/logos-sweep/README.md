@@ -3,7 +3,7 @@
 `tools/logos42` replays three fixed closures with the pinned
 [Logos](../logos42/README.md) checker, under a sealed receipt and a tamper
 suite. This sweep reuses that same sealed root to replay **every** module under
-`lean/` (plus the archived Lean4Lean helper sources they import) and the §11
+`lean/` (plus the Lean4Lean helper sources they import) and the §11
 extraction fixtures in `tests/fixtures/lean_extract` (extracted module plus its
 proof script), so that no audited model rests on Lean's own kernel alone.
 
@@ -11,15 +11,17 @@ proof script), so that no audited model rests on Lean's own kernel alone.
 # after aspect ci prepare-logos42 -- ROOT
 VESPER_LEAN="$(elan which lean)" aspect ci logos-sweep -- ROOT report.json
 # or directly
+cargo +1.100.0 build --locked -p vesper-oracles --bin logos42
 aspect maintenance logos-sweep sweep -- --root ROOT --driver target/debug/logos42 \
-  --vesper target/debug/vesper --lean "$(elan which lean)" --report report.json
+  --vesper bazel-bin/shipped/vesper --lean "$(elan which lean)" --report report.json
 ```
 
 CI runs it in `.github/workflows/logos-sweep.yml`: nightly on main, and on PRs
 that touch Lean models, the extractor, extraction fixtures, the Logos tooling
 or the Lean toolchain. It takes about 40 minutes on a GitHub runner, so it is
 not part of the required BuildBuddy checks; the fixed three-closure
-`logos42_acceptance` suite still runs on every PR.
+`logos42_acceptance` suite runs in the Native and acceptance scripts check
+([platform validation](../../docs/ci-platforms.md)).
 
 ## What it does
 

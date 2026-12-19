@@ -1,7 +1,7 @@
 //! Differential and ABBA flip-gate tests for `@vesper/beacon-arrow::proto`,
-//! the protobuf wire codec of the OTAP service messages (Rust-exit SH6 lane
-//! 18, #1413). The reference is prost: the messages below are the prost
-//! derives the crate used before the port, and every case must encode to the
+//! the protobuf wire codec of the OTAP service messages. The reference is
+//! prost: the messages below are prost derives of the same messages, and
+//! every case must encode to the
 //! same bytes and decode to the same message, or fail on both sides.
 use std::hint::black_box;
 use std::time::Instant;
@@ -27,7 +27,7 @@ const ABBA_OPS_PER_WINDOW: usize = 256;
 const ABBA_PAYLOADS: usize = 12;
 const ABBA_RECORD_BYTES: usize = 4096;
 
-/// The prost messages the crate used before the port.
+/// The prost derives of the OTAP service messages, the reference.
 mod reference {
     #[derive(Clone, PartialEq, prost::Message)]
     pub struct BatchArrowRecords {

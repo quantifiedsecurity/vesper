@@ -2,8 +2,8 @@
 //!
 //! With the Vesper port linked (`cfg(vesper_port)`) the driver is the Vesper
 //! one in `vesper/src-linux/lib.ves`, which calls libc directly; the Rust
-//! driver stays as `reference`, the differential's other side and the
-//! compiler's seed copy (#4497).
+//! driver is `reference`, the differential's other side and the
+//! compiler's seed copy.
 mod reference;
 pub use reference::EpollDriver as ReferenceEpollDriver;
 #[cfg(vesper_port)]

@@ -1,6 +1,5 @@
 //! A record of the builder calls a function was built with, for the
-//! differential of `@vesper/cranelift-native` (packages/vesper-cranelift-native,
-//! SH7 slice 6, #2216).
+//! differential of `@vesper/cranelift-native` (packages/vesper-cranelift-native).
 //!
 //! While [`start`] is in effect on a thread, every builder made there with
 //! `vcl_builder_new` keeps the calls made on it as words, and when it is

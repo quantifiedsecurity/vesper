@@ -1,6 +1,6 @@
-# Warp TLS candidate
+# Warp TLS in Vesper
 
-[Issue #7823](https://github.com/robot-head/vesper/issues/7823) tracks this Vesper implementation. Warp's installed Rust endpoint keeps the default `rustls-compat` API until differential testing covers all profiles.
+`@vesper/warp-tls` is a Vesper implementation of QUIC TLS 1.3 for Vesper Warp. The `vesper-warp-tls` crate's default `rustls-compat` feature keeps the rustls-based API; the `vesper-endpoint` feature selects this implementation.
 
 ## Direct use
 
@@ -374,6 +374,6 @@ On Linux, loopback tests use real UDP with an independent Quinn endpoint. They d
 
 The package checker needs `warp_keys.vsys` to match the lifecycle declarations in `crates/vesper-warp/vesper/src/lib.ves`. Only the sans-I/O functions are reachable in the generated object. The reference evaluator loads both WarpKeys and Crypto even when lifecycle functions are unused.
 
-The optional `parameter_round_trip_abba` test times decode and canonical re-encode on client and server fixtures. Run it with `-c opt --test_arg=--ignored --test_arg=parameter_round_trip_abba --test_arg=--nocapture --test_output=all` on the same target. Two optimized native runs on 2026-12-15 measured median Vesper/Rust ratios of 1.033× and 1.143× on one CPU. Each run used seven samples of 100,000 client and server pairs per leg. The census records the final run. This measurement excludes the handshake and packet processing.
+The optional `parameter_round_trip_abba` test times decode and canonical re-encode on client and server fixtures. Run it with `-c opt --test_arg=--ignored --test_arg=parameter_round_trip_abba --test_arg=--nocapture --test_output=all` on the same target. Each leg runs 100,000 client and server pairs. The measurement excludes the handshake and packet processing.
 
-The test-only self-signed Ed25519 certificate is for `warp.test` at the fixed fixture time. Its seed is public test data. Keep the Rust implementation and all Rust tests until the remaining profiles and error paths have matching differential coverage.
+The test-only self-signed Ed25519 certificate is for `warp.test` at the fixed fixture time. Its seed is public test data. The rustls implementation stays the default because some profiles and error paths lack differential coverage.

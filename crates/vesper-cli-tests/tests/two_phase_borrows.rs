@@ -1,10 +1,9 @@
-//! Two-phase borrows (§4.3, port gaps lane 3, #986): the `inout` receiver
-//! loan of a builtin or method call is reserved while the call's arguments
-//! are evaluated and activated only at the call. Arguments may read the
-//! receiver's place and see its value before the call; writes, moves and
-//! `inout` borrows of it in the arguments stay refused (`E0410` in the Place
-//! IR check, `E0301` in the checker). The evaluator, both JIT
-//! configurations and an executable agree.
+//! Two-phase borrows (§4.3): the `inout` receiver loan of a builtin or method
+//! call is reserved while the call's arguments are evaluated and activated only
+//! at the call. Arguments may read the receiver's place and see its value
+//! before the call; writes, moves and `inout` borrows of it in the arguments
+//! stay refused (`E0410` in the Place IR check, `E0301` in the checker). The
+//! evaluator, both JIT configurations and an executable agree.
 mod support;
 use std::{
     fs,

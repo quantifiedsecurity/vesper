@@ -9,9 +9,9 @@ Call `child.wait()` to wait for a child without consuming the handle. The
 caller must still call `release(sink child)` on every path, including when
 waiting fails.
 
-The free functions remain available. Their first argument must use the
+The free functions are also available. Their first argument must use the
 mode shown below for the selected target. For example, native callers
-can continue to use `wait(inout child)`. On WASI the signature takes
+can use `wait(inout child)`. On WASI the signature takes
 `in child` because WASI cannot create or reap a process. Use `child.wait()`
 in shared code.
 

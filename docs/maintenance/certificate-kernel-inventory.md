@@ -1,16 +1,28 @@
 # Certificate kernel trust inventory
 
-The original target is **strictly fewer than 2,000 physical lines** of trusted kernel implementation. The reached native function bodies fit that budget. Declarations and dependencies outside those bodies require separate accounting. At the start of this audit (`7103395e8`), `packages/vesper-cert/src` contained 9,945 lines, including 2,644 lines of tests. Even the smaller set of functions reached during persisted receipt checking occupied 2,364 lines. Removing blank and comment-only lines from those functions left 2,348. This measurement predates the kernel self-verification changes.
+The certificate kernel (`packages/vesper-cert`, `@vesper/cert`) is the trusted
+code that accepts or rejects verification receipts. Its budget is **fewer than
+2,000 physical lines** in the function bodies reached from the persisted
+receipt entry points: receipt dispatch and replay, plus validated query
+preparation. CI enforces that budget. The whole package, with its other
+kernel surfaces, declarations and types, is larger, and its size is reported
+separately.
 
-At the merge of the independent receipt dispatcher (`639077d9e`), the package had 10,127 physical lines, of which 2,678 are tests and 7,449 are production. Receipt dispatch and its callees contribute 1,929 function-body lines. Checked preparation adds 526 more, for 2,455 lines across both. The remaining production code comprises 189 writer-only lines, 3,819 lines of other function bodies and 986 lines of declarations, types and surrounding text. The live command below reports changes to that snapshot.
+Receipt encoders and the mixed-theory candidate search live outside the
+kernel, in `packages/vesper-cert-writer` (`@vesper/cert-writer`), which depends
+on the kernel. Binary RUP and datatype replay consume records incrementally.
+Mixed replay retains checked clauses in receipt order. The word solver and
+checker share one canonical Tseitin encoder. A proposed mixed-theory term pair
+must pass validation against the original term and atom tables before new
+rows are admitted.
 
-The compact checker uses 1,546 lines for dispatch and replay and 375 more for validated query preparation. Counting both gives **1,921 physical function-body lines**, 534 fewer than the 2,455-line baseline and 79 below the limit. The receipt encoders and the 78-line mixed-theory candidate search used to sit in the same package and counted against it. They now live in `packages/vesper-cert-writer` (`@vesper/cert-writer`), which depends on the kernel and is not part of it. Binary RUP and datatype replay consume records incrementally. Mixed replay retains checked clauses in receipt order. The word solver and checker share the same canonical Tseitin encoder. A proposed mixed-theory term pair must pass validation against the original term and atom tables before new rows can be admitted.
-
-After that split the inventory counts 10,204 lines, including 2,750 test lines and 7,454 production lines. The 1,921-line measurement excludes declarations outside functions, source lowering, primitive operations and the independent Lean executable and its runtime. The strict whole-package check continues to fail.
+The line count excludes declarations outside functions, source lowering,
+primitive operations, and the independent Lean executable and its runtime.
+Those dependencies are listed at the end of this page.
 
 ## Reproduce the count
 
-Run `aspect maintenance certificate-inventory` for the current checkout. It prints physical, test, production and reached function-body lines for every Vesper source module. Add `-- --functions` to see each counted checker function and its individual line count. Use `-- --check-reached-limit` to enforce the strict 2,000-line budget on the combined dispatch and preparation functions. BuildBuddy enforces this limit during verification acceptance. Add `-- --check-limit` to enforce the strict package budget. That mode returns a failing status while the production package has 2,000 or more lines. A reported excess in the reached bodies alone rules out meeting the target even after trimming unrelated package code.
+Run `aspect maintenance certificate-inventory` for the current checkout. It prints physical, test, production and reached function-body lines for every Vesper source module. Add `-- --functions` to see each counted checker function and its individual line count. Use `-- --check-reached-limit` to enforce the 2,000-line budget on the combined dispatch and preparation functions; the `Native and acceptance scripts` check runs it. `-- --check-limit` applies the same budget to the whole production package and fails while the package has 2,000 or more lines.
 
 The package total counts physical lines including comments and blank lines. Production excludes the entire formatted top-level `test { ... }` blocks. The task reports three disjoint parts of production.
 

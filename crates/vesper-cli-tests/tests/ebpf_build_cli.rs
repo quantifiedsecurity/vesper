@@ -1,6 +1,6 @@
-//! The compiler eBPF target from the command line (§27, §7; lane 26,
-//! #349): `vesper build --target bpf` writes an object `vesper ebpf check`
-//! accepts, and an out-of-subset source fails with its rule id.
+//! The compiler eBPF target from the command line (§27, §7): `vesper build
+//! --target bpf` writes an object `vesper ebpf check` accepts, and an
+//! out-of-subset source fails with its rule id.
 mod support;
 
 const PRELUDE: &str = "copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }

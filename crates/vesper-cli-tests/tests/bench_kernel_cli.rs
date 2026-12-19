@@ -1,12 +1,9 @@
-//! A compiler-emitted library loaded through `@vesper/bench-kernel` (#7074),
+//! A compiler-emitted library loaded through `@vesper/bench-kernel`,
 //! run as a standalone executable: all three scalar return ABIs, the run-count
 //! limit and the ABBA windows of `@vesper/tool-bench-kit`.
 //!
-//! This is `tests/bench_kernel_port.rs` against the compiler under test
-//! (#7542). That test linked the Rust compiler and ran the driver on its JIT
-//! with host symbols for `dlopen`; the Rust-free compiler has no JIT, so the
-//! driver is built as an executable with a `main` and `dlopen` comes from the
-//! `.vsys` import of the package.
+//! The Rust-free compiler has no JIT, so the driver is built as an executable
+//! with a `main` and `dlopen` comes from the `.vsys` import of the package.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 mod support;
 use std::{fs, process::Command};

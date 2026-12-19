@@ -1,20 +1,20 @@
-//! Stage 2's native executables against `vesper build` (Stage 2 retirement
-//! slice 4e, #2752): each fixture package under tests/stage2_executable is
+//! Stage 2's native executables against `vesper build`: each fixture
+//! package under tests/stage2_executable is
 //! built into an object by `vesper-exe-builder.wasm` (packages/vesper-exe-builder
 //! built by Stage 2 and composed with the Cranelift component) under the
 //! pinned wasmtime CLI, and linked as `vesper build` links one
-//! (`cc <object> -o <path> -lm`). The Rust compiler builds the same package
+//! (`cc <object> -o <path> -lm`). The reference compiler builds the same package
 //! with `vesper build` and `vesper emit --emit object`. The objects must be
 //! byte-identical, and the two executables must exit with the same status
 //! and print the same output.
 //!
 //! Inputs: [`stage2::EXE_BUILDER_ENV`] (the composed component, from
 //! `//:vesper-exe-builder.wasm`), the wasmtime CLI ([`stage2::wasmtime`])
-//! and [`vesper_port_harness::COMPILER_ENV`] (the Rust compiler). Bazel
+//! and [`vesper_port_harness::COMPILER_ENV`] (the reference compiler). Bazel
 //! passes all three. Without the builder or the compiler, the test says so
 //! and passes outside Bazel and SH7 qualification.
 //!
-//! `VESPER_STAGE2_BACKEND=sh7` (the SH7 switch gate, #6826) drops the
+//! `VESPER_STAGE2_BACKEND=sh7` (the SH7 switch gate) drops the
 //! byte comparison of `stage2_executables_match_rust`' objects, which the
 //! Vesper backend can never reproduce, and keeps the behaviour comparison
 //! of the linked executables; see [`Backend`].
@@ -101,7 +101,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("generic_inline", true),
 ];
 /// Fixtures with `.vsys` operations: the exe builder's link plan names the
-/// libraries and the package objects the executable links (#2918). `vesper
+/// libraries and the package objects the executable links. `vesper
 /// emit --emit object` does not take `.vsys` imports, so only the two
 /// executables are compared.
 const FOREIGN_FIXTURES: &[(&str, bool)] = &[
@@ -120,7 +120,7 @@ const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 const BATCH_FIXTURE: &str = "vsys_blake3";
 const BOX_EXIT_FIXTURE: &str = "box_fail_exit";
 // Stage 2 specializes this scalar handler before native emission. Qualify
-// its linked result against the Rust compiler's general handler lowering.
+// its linked result against the reference compiler's general handler lowering.
 const STATEFUL_FIXTURE: &str = "stateful_handlers";
 /// `vesper build`'s linker on this target.
 const LINKER: &str = "cc";
@@ -361,7 +361,7 @@ fn compare(
     }
     let rust_object = dir.join("rust.o");
     // The SH7 backend's objects differ from Cranelift's by design: the two
-    // executables' exit status and output are the check (#6826).
+    // executables' exit status and output are the check.
     let backend = Backend::from_environment()?;
     let compare_objects = compare_objects && backend.objects_equal_rust();
     if compare_objects {
@@ -559,9 +559,9 @@ const EBPF_LOAD_ARGUMENTS: &[&[&str]] = &[
     &["--stack-budget", "8", "--load"],
 ];
 
-/// `vesper ebpf check --load` (#6620): the native Rust-free `vesper` loads
+/// `vesper ebpf check --load`: the native Stage 2 `vesper` loads
 /// into the running kernel through `@vesper/ebpf-load`, or reports that
-/// `bpf(2)` is unavailable, as the Rust compiler's `kernel_load` does.
+/// `bpf(2)` is unavailable, as the reference compiler's `kernel_load` does.
 fn check_ebpf_load(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("ebpf-load");
     std::fs::create_dir_all(&dir).unwrap();
@@ -593,7 +593,7 @@ fn check_ebpf_load(exe: &Path, compiler: &Path, scratch: &Path) {
     }
 }
 
-/// The sources of `vesper verify --extract` (#6621): a program with a
+/// The sources of `vesper verify --extract`: a program with a
 /// contract, a program with structs and its Lean proofs, and sources with
 /// syntax and type errors. SH7 must match the full rejection documents.
 const EXTRACT_CONTRACT: &str = "fn answer() -> u64 { 7 }\nfn ensures_answer(r: u64) -> bool { r == 7 }\nfn main() -> u64 { answer() }\n";
@@ -627,8 +627,8 @@ fn extract_lean() -> Option<String> {
         .then_some(selected)
 }
 
-/// `vesper verify SOURCE --extract` (#6621): the native Rust-free `vesper`
-/// extracts, compiles, replays and audits through Lean as the Rust compiler
+/// `vesper verify SOURCE --extract`: the native Stage 2 `vesper`
+/// extracts, compiles, replays and audits through Lean as the reference compiler
 /// does, in text, `--json` and `--emit-lean`, with proofs, selected theorems
 /// and contract bindings; the failures that need no Lean always compare.
 fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
@@ -765,15 +765,15 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 /// The least cases of `check_verify_extract` that need no Lean and that the
-/// Rust-free `vesper` must answer (not decline).
+/// Stage 2 `vesper` must answer (not decline).
 const VERIFY_EXTRACT_MIN_COMPARED: usize = 4;
 
-/// Targets `.vsys` libraries support (Rust `VSYS_TARGETS`), built with the
+/// Targets `.vsys` libraries support (`VSYS_TARGETS`), built with the
 /// recording linker instead of the host's, which cannot link the others:
 /// the Linux x86-64 host's own (so the fixtures also compare there) and the
 /// targets that are not the host's, with the fixtures built for each. riscv64
 /// has the fixtures that need no per-target `std` descriptor (none exist for
-/// it: Rust refuses `vsys_argc` and `vsys_stdout` there too).
+/// it: the reference refuses `vsys_argc` and `vsys_stdout` there too).
 const CROSS_TARGETS: &[(&str, &[&str])] = &[
     (TRIPLE, ALL_FOREIGN_FIXTURES),
     (foreign_object::ARM_LINUX, ALL_FOREIGN_FIXTURES),
@@ -864,7 +864,7 @@ fn compare_cross(
     )?;
     let ours = std::fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
     let theirs = std::fs::read(record.join(LINK_OBJECT_FILE)).map_err(|e| format!("{e}"))?;
-    // An ELF executable's functions each get a section from the Rust
+    // An ELF executable's functions each get a section from the reference
     // compiler (`function_sections`) and share one `.text` in Stage 2's.
     if Backend::from_environment()? == Backend::Sh7 {
         foreign_object::compare(triple, &ours, &theirs)?;
@@ -973,8 +973,7 @@ fn stage2_cross_target_vsys_builds_match_rust() {
     println!("flip-gate differential differences=0 cases={builds}");
 }
 
-/// The Rust-free `vesper` (packages/vesper-cli, Stage 2 retirement slice
-/// 4g, #2831), relative to this crate.
+/// The Stage 2 `vesper` (packages/vesper-cli), relative to this crate.
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 const SH7_CLI_PACKAGE: &str = "../../target/sh7/packages/vesper-cli";
 const SH7_CLI_OUTPUT: &str = "../../target/flip-gate/vesper-sh7";
@@ -982,12 +981,12 @@ const EXPORT_SH7: &str = "VESPER_SH7_EXPORT_CLI";
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 
-/// What the Rust-free `vesper` prints for a command it does not answer yet.
+/// What the Stage 2 `vesper` prints for a command it does not answer yet.
 const SCRIPT_NOT_YET_TEXT: &str = "not yet in the Rust-free vesper";
-/// The least script cases that the Rust-free `vesper` must answer (not decline).
+/// The least script cases that the Stage 2 `vesper` must answer (not decline).
 const SCRIPT_MIN_COMPARED: usize = 49;
-/// Dependency-free scripts (#6624): exit status, output and the launcher's
-/// errors match the Rust compiler's.
+/// Dependency-free scripts: exit status, output and the launcher's
+/// errors match the reference compiler's.
 const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
     ("seven.ves", b"fn main() -> i64 { 7 }\n"),
     ("wide.ves", b"fn main() -> i64 { 300 }\n"),
@@ -999,7 +998,7 @@ const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
     ("takes.ves", b"fn main(x: i64) -> i64 { x }\n"),
     ("nomain.ves", b"fn helper() -> i64 { 1 }\n"),
     ("broken.ves", b"fn main( -> i64 { 1 }\n"),
-    // The loom fence (slice 2): the keys a dependency-free script uses...
+    // The loom fence: the keys a dependency-free script uses...
     (
         "fence.ves",
         b"//! ```loom\n//! edition = \"2026\"\n//! ```\nfn main() -> i64 { 5 }\n",
@@ -1024,7 +1023,7 @@ const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
         "fence_crlf.ves",
         b"//! ```loom\r\n//! edition = \"2026\"\r\n//! ```\r\nfn main() -> i64 { 3 }\r\n",
     ),
-    // ...its errors, and what it leaves to the Rust launcher.
+    // ...its errors, and what it leaves to the reference launcher.
     (
         "fence_edition.ves",
         b"//! ```loom\n//! edition = \"2025\"\n//! ```\nfn main() -> i64 { 6 }\n",
@@ -1054,7 +1053,7 @@ const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
     ("not_utf8.ves", b"fn main() -> i64 { 6 }\n// \xff\n"),
     ("lock.ves", b"fn main() -> i64 { 2 }\n"),
     ("lock.ves.lock", b"x"),
-    // Path dependencies (slice 3): a chain of two libraries, one with a
+    // Path dependencies: a chain of two libraries, one with a
     // capability ceiling, and scripts that use them.
     (
         "deps/lib1/Loom.toml",
@@ -1098,9 +1097,9 @@ const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
         "dep_undeclared.ves",
         b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 { two() }\n",
     ),
-    // Locks (slice 4): inline and companion, by source digest (the
+    // Locks: inline and companion, by source digest (the
     // interface digest of a lock that `resolve --embed` writes is left to
-    // the Rust launcher).
+    // the reference launcher).
     (
         "lock_nomif.ves",
         b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
@@ -1269,7 +1268,7 @@ const SCRIPT_CASES: &[&[&str]] = &[
     &["run", "--locked", "dep_unused.ves"],
 ];
 
-/// Sources for `vesper jit FILE` (#6757): `main` values of each kind, an entry
+/// Sources for `vesper jit FILE`: `main` values of each kind, an entry
 /// that takes arguments, a missing entry, a named entry, and a fault.
 const JIT_FIXTURES: &[(&str, &[u8])] = &[
     ("jit_seven.ves", b"fn main() -> i64 { 7 }\n"),
@@ -1302,11 +1301,11 @@ const JIT_CASES: &[&[&str]] = &[
     &["jit", "jit_seven.ves", "jit_wide.ves"],
     &["jit"],
 ];
-/// The least `jit` cases that the Rust-free `vesper` must answer (not decline).
+/// The least `jit` cases that the Stage 2 `vesper` must answer (not decline).
 const JIT_MIN_COMPARED: usize = 9;
 
-/// `vesper jit SOURCE.ves` (#6757): the native Rust-free `vesper` runs a
-/// source file on the evaluator and prints the value as the Rust compiler's
+/// `vesper jit SOURCE.ves`: the native Stage 2 `vesper` runs a
+/// source file on the evaluator and prints the value as the reference compiler's
 /// JIT does, with its entry errors. SH7 must answer every case.
 fn check_jit_source(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("jit-source");
@@ -1335,8 +1334,8 @@ fn check_jit_source(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 
-/// Scripts for `vesper resolve --embed` (#6921), run over the dependency
-/// packages of `SCRIPT_FIXTURES`: the fence the Rust launcher writes, byte
+/// Scripts for `vesper resolve --embed`, run over the dependency
+/// packages of `SCRIPT_FIXTURES`: the fence the reference launcher writes, byte
 /// for byte, for line endings, shebangs, doc headers, and dependency forms.
 const EMBED_FIXTURES: &[(&str, &[u8])] = &[
     ("e_plain.ves", b"fn main() -> i64 { 7 }\n"),
@@ -1389,8 +1388,8 @@ const EMBED_FIXTURES: &[(&str, &[u8])] = &[
 /// must be answered rather than declined.
 const EMBED_MIN_COMPARED: usize = 10;
 
-/// `vesper resolve --embed SCRIPT.ves`: the native Rust-free `vesper`
-/// rewrites each script as the Rust compiler does (a decline is skipped).
+/// `vesper resolve --embed SCRIPT.ves`: the native Stage 2 `vesper`
+/// rewrites each script as the reference compiler does (a decline is skipped).
 fn check_embed(exe: &Path, compiler: &Path, scratch: &Path) {
     let make = |name: &str| {
         let dir = scratch.join(name);
@@ -1452,7 +1451,7 @@ fn check_embed(exe: &Path, compiler: &Path, scratch: &Path) {
 }
 
 /// `vesper [--aot|--jit|--sandbox] SCRIPT.ves` and `run|jit` of a script: the
-/// native Rust-free `vesper` answers as the Rust compiler does. Some of the
+/// native Stage 2 `vesper` answers as the reference compiler does. Some of the
 /// inputs select the sandbox through the manifest alone.
 fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("script");
@@ -1491,8 +1490,8 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 
-/// Scripts of `check_std_script` (#6624 slice 5): standard scripting imports,
-/// which the Rust-free `vesper` builds natively and runs.
+/// Scripts of `check_std_script`: standard scripting imports,
+/// which the Stage 2 `vesper` builds natively and runs.
 const STD_SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
     (
         "hello.ves",
@@ -1577,12 +1576,12 @@ const STD_SCRIPT_CASES: &[&[&str]] = &[
     &["cmd_empty.ves"],
     &["cmd_pipe.ves"],
 ];
-/// The fewest standard-import cases the Rust-free `vesper` must run.
+/// The fewest standard-import cases the Stage 2 `vesper` must run.
 const STD_SCRIPT_MIN_COMPARED: usize = 15;
 
 /// Scripts that import the standard scripting libraries: the native
-/// Rust-free `vesper` builds and runs them with the script's path as its
-/// program name, as the Rust compiler's default tier does.
+/// Stage 2 `vesper` builds and runs them with the script's path as its
+/// program name, as the reference compiler's default tier does.
 fn check_std_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/vesper-std");
     if !std_dir.join("fs/Loom.toml").is_file() {
@@ -1630,11 +1629,11 @@ fn check_std_script(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 
-/// The Rust Wasmtime host the sandbox tier runs scripts with (the shim that
-/// stays Rust, `vesper-script-sandbox` of crates/vesper-loom-sandbox).
+/// The Rust Wasmtime host the sandbox tier runs scripts with (the Rust shim
+/// `vesper-script-sandbox` of crates/vesper-loom-sandbox).
 const SANDBOX_HOST_ENV: &str = "VESPER_SCRIPT_SANDBOX_HOST";
 
-/// Pure scripts of `check_sandbox_script` (#6624 slice 7).
+/// Pure scripts of `check_sandbox_script`.
 const SANDBOX_FIXTURES: &[(&str, &[u8])] = &[
     ("sb_seven.ves", b"fn main() -> i64 { 5 }\n"),
     ("sb_unit.ves", b"fn main() {}\n"),
@@ -1708,7 +1707,7 @@ const SANDBOX_CASES: &[(&[&str], bool)] = &[
     (&["run", "--sandbox", "--locked", "sb_fed.ves"], false),
     (&["sb_fed.ves"], true),
 ];
-/// The fewest sandbox cases the Rust-free `vesper` must run.
+/// The fewest sandbox cases the Stage 2 `vesper` must run.
 const SANDBOX_MIN_COMPARED: usize = 16;
 
 /// Install the same host for both compilers, including the ordinary launcher
@@ -1735,7 +1734,7 @@ fn sandbox_path(scratch: &Path) -> Option<std::ffi::OsString> {
     )
 }
 
-/// The sandbox tier and agent mode. Run the same component host as Rust.
+/// The sandbox tier and agent mode. Run the same component host as the reference.
 fn check_sandbox_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let Some(path) = sandbox_path(scratch) else {
         eprintln!("skipped the sandbox scripts: set {SANDBOX_HOST_ENV}");
@@ -1832,8 +1831,8 @@ fn run_with_input(command: &mut Command, stream: &str) -> Result<std::process::O
         .map_err(|e| format!("{command:?}: {e}"))
 }
 
-/// `vesper sim-host` (#6622): the native Rust-free `vesper` reads its
-/// requests from standard input and must answer every stream like Rust.
+/// `vesper sim-host`: the native Stage 2 `vesper` reads its
+/// requests from standard input and must answer every stream like the reference.
 fn check_sim_host(exe: &Path, compiler: &Path) {
     let mut compared = 0;
     let sessions = [sim_host_session(true), sim_host_session(false)];
@@ -1882,7 +1881,7 @@ fn stage2_builds_the_rust_free_vesper() {
     let scratch = scratch_dir.path();
     // On this compiler-sized graph, a Windows-specific function set fills
     // the checker's retained-row slab during trait planning. A bad rollover
-    // used to corrupt an earlier generic caller and trap before parking.
+    // would corrupt an earlier generic caller and trap before parking.
     let windows = scratch.join("windows-request");
     let windows_object = windows.join("vesper.o");
     let parked = stage2::park_executable_request(&stage2::ExeRequest {
@@ -1993,7 +1992,7 @@ fn stage2_builds_the_rust_free_vesper() {
     println!("flip-gate differential differences=0 cases=1");
 }
 
-/// The Rust-free `vesper` built for wasm32-wasip2. SH7 requires the raw
+/// The Stage 2 `vesper` built for wasm32-wasip2. SH7 requires the raw
 /// component without Cranelift, independently of the native CLI.
 const STAGE2_CLI_ENV: &str = "VESPER_STAGE2_CLI";
 /// Where the scratch directory is preopened in the guest.
@@ -2001,17 +2000,17 @@ const GUEST_ROOT: &str = "/w";
 
 /// The fixture packages `rust_free_run_matches_reference` runs.
 const RUN_FIXTURES: [&str; 3] = ["hello", "fib", "unit"];
-/// Where the Rust-free `vesper` writes the package of a single source file
+/// Where the Stage 2 `vesper` writes the package of a single source file
 /// (its `TMPDIR`), under the scratch directory, since only that is preopened.
 const GUEST_TEMP: &str = "tmp";
-/// What the Rust-free `vesper build` says under WASI, which starts no
+/// What the Stage 2 `vesper build` says under WASI, which starts no
 /// process: the object is written, and the link is the host's. The
 /// wasmtime CLI exits 0 whatever `main` returns (`wasi:cli/run` carries no
 /// exit code from Stage 2's components), so only the output is compared.
 const NO_LINKER: &str = "vesper: could not invoke native linker 'cc': ";
 /// `vesper build`'s object beside the executable (`with_extension`).
 const OBJECT_EXTENSION: &str = "vesper.o";
-/// A capability verifier the Rust CLI runs (`Realtime`). The Rust-free
+/// A capability verifier the reference CLI runs (`Realtime`). The Stage 2
 /// `vesper build` reports a diagnostic and leaves no object.
 const DECLINED: &str = "declined_realtime";
 /// How each declined build begins its message.
@@ -2019,7 +2018,7 @@ const DECLINED_MESSAGE: &str = "vesper: ";
 /// What a `.vsys` build says under WASI when a package object needs the
 /// host's C compiler.
 const NO_ASSEMBLER: &str = "vesper: could not invoke assembler 'cc': ";
-/// `.vsys` fixtures whose object the Rust-free `vesper build` writes: the
+/// `.vsys` fixtures whose object the Stage 2 `vesper build` writes: the
 /// link plan is the host's, so `build` ends at the missing process (a
 /// native linker, or the compiler for a package's C objects).
 const VSYS_FIXTURES: &[(&str, &str)] = &[
@@ -2038,7 +2037,7 @@ const BUILD_ARGUMENT_ERRORS: &[&[&str]] = &[
     &["build", "--emit", "ir", "--tee"],
 ];
 
-/// `vesper <args>` from the Rust-free `vesper` under wasmtime, with
+/// `vesper <args>` from the Stage 2 `vesper` under wasmtime, with
 /// `scratch` preopened as [`GUEST_ROOT`].
 fn stage2_cli(
     wasmtime: &Path,
@@ -2433,7 +2432,7 @@ fn rust_free_run_matches_reference() {
     let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
-    // The Rust-free vesper reads its input through a WASI preopen, which
+    // The Stage 2 vesper reads its input through a WASI preopen, which
     // refuses the absolute symlinks of Bazel's runfiles: run copies.
     let inputs = tempfile::Builder::new()
         .prefix("vesper-stage2-run-")
@@ -2497,7 +2496,7 @@ fn rust_free_run_matches_reference() {
 }
 
 /// `main`s whose shape only `build` checks (no arguments, an integer or Unit
-/// result): `emit --emit object|clif` compiles them all (#6666).
+/// result): `emit --emit object|clif` compiles them all.
 const EMIT_MAINS: [(&str, &str); 4] = [
     ("float", "fn main() -> f64 { 7.5 % 2.0 }\n"),
     ("argument", "fn main(x: i64) -> i64 { x }\n"),
@@ -2572,7 +2571,7 @@ fn rust_free_emit_compiles_any_main() {
                 );
             }
         }
-        // `build` still refuses a `main` of the wrong shape, as Rust does.
+        // `build` still refuses a `main` of the wrong shape, as the reference does.
         if name == INTEGER_MAIN {
             continue;
         }
@@ -2690,7 +2689,7 @@ fn usage_mode_preview_matches_rust_under_wasi() {
     assert_eq!(std::fs::read(&input).unwrap(), source);
 }
 
-/// Runs the Rust-free `vesper build` on a fixture it declines.
+/// Runs the Stage 2 `vesper build` on a fixture it declines.
 fn cli_declines(
     wasmtime: &Path,
     cli: &Path,
@@ -2729,7 +2728,7 @@ fn cli_declines(
     Ok(())
 }
 
-/// Builds and links one fixture with the Rust-free `vesper build`.
+/// Builds and links one fixture with the Stage 2 `vesper build`.
 fn cli_executable(
     wasmtime: &Path,
     cli: &Path,
@@ -2779,7 +2778,7 @@ fn cli_executable(
     Ok((object, stage2_exe))
 }
 
-/// Compares the object and executable with the Rust compiler's.
+/// Compares the object and executable with the reference compiler's.
 fn cli_compare(
     wasmtime: &Path,
     cli: &Path,
@@ -2929,8 +2928,8 @@ fn rust_free_vesper_build_matches_rust() {
     report_cli_comparisons(FIXTURES.len());
 }
 
-/// Single source files under tests/stage2_executable/single that the Rust-free
-/// `vesper build` builds (#5726), and whether their exit status is defined
+/// Single source files under tests/stage2_executable/single that the Stage 2
+/// `vesper build` builds, and whether their exit status is defined
 /// (a Unit `main` leaves the return register as it is, so only its object is
 /// compared).
 const SINGLE_FILES: &[(&str, bool)] = &[
@@ -2942,7 +2941,7 @@ const SINGLE_FILES: &[(&str, bool)] = &[
 /// Single source files both `vesper`s refuse with the same message and
 /// status (no `main`, a `main` with a parameter).
 const SINGLE_FILE_ERRORS: &[&str] = &["no_main", "main_with_argument"];
-/// How a program the Rust-free `vesper`'s checker cannot decide yet is
+/// How a program the Stage 2 `vesper`'s checker cannot decide yet is
 /// declined: its answer contains this, and no object is left behind.
 const SINGLE_FILE_DECLINE: &str = "not yet in the Rust-free vesper";
 /// The package a single source file is built as is written under `TMPDIR`
@@ -3109,7 +3108,7 @@ fn rust_free_vesper_builds_single_files_like_rust() {
     report_cli_comparisons(SINGLE_FILES.len() + SINGLE_FILE_ERRORS.len());
 }
 
-/// Library fixtures for `vesper build --lib` (#2918): one ABI v1 library
+/// Library fixtures for `vesper build --lib`: one ABI v1 library
 /// and one ABI v2 library (structs and slices).
 const LIB_FIXTURES: &[&str] = &["lib_scalar", "lib_aggregates"];
 /// The three outputs of `vesper build --lib`, by file name.
@@ -3212,8 +3211,8 @@ fn cli_lib_compare(
 }
 
 /// A library whose `pub fn` opens a stateful handler: `build --lib --no-opt`
-/// lowers it flat (#6391), so its object is not Rust's, but the build must
-/// succeed and answer the interface and summary Rust does.
+/// lowers it flat, so its object is not the reference's, but the build must
+/// succeed and answer the interface and summary the reference does.
 const HANDLER_LIBRARY: &str = "pub linear effect Counter {\n    fn next() -> i64;\n}\n\nfn tick(n: i64) -> i64 eff [c: Counter] {\n    wrapping_add(c.next(), n)\n}\n\npub fn count_once() -> i64 {\n    handle c: Counter state k = 0 in {\n        tick(5)\n    } with {\n        return (value, k) => wrapping_add(value, k),\n        next(k, resume) => resume(k, wrapping_add(k, 1)),\n    }\n}\n";
 
 #[test]
@@ -3297,7 +3296,7 @@ fn rust_free_vesper_build_lib_matches_rust() {
             Err(e) => failures.push(format!("{name}: {e}")),
         }
     }
-    // `build --lib` of a package without `-o` says so as the Rust CLI does.
+    // `build --lib` of a package without `-o` says so as the reference CLI does.
     let name = LIB_FIXTURES[0];
     let package = vesper_port_harness::copy_package(
         &fixtures().join(name),
@@ -3383,7 +3382,7 @@ fn rust_free_vesper_emit_object_matches_rust() {
             failures.push(format!("link plan left behind: {}", link_plan.display()));
         }
     }
-    // `emit --emit object` without `-o` reports the same error as Rust.
+    // `emit --emit object` without `-o` reports the same error as the reference.
     let ours_no_out = stage2_cli(
         &wasmtime,
         &cli,
@@ -3508,7 +3507,7 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
 
 /// The optimizer flag sets `emit --emit object|clif` takes (`build` refuses
 /// the split flags): the default, the AST optimizer off, the IR optimizer
-/// off, and both off. The Rust-free object path never runs the AST optimizer,
+/// off, and both off. The Stage 2 object path never runs the AST optimizer,
 /// so only the IR optimizer's setting changes its output.
 const OPTIMIZER_FLAGS: &[&[&str]] = &[&[], &["--no-ast-opt"], &["--no-ir-opt"], &["--no-opt"]];
 

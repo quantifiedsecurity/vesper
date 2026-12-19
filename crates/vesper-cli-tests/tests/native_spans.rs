@@ -1,7 +1,7 @@
-//! Wave-seven lane 23 (#346): source locations on emitted Cranelift
-//! instructions, the native fuel bound, the capability-passing ABI, generic
-//! ConstTime instances, NaN canonicalisation in the batch backend and native
-//! coverage for `verify --refute` and `fuzz --differential`.
+//! Source locations on emitted Cranelift instructions, the native fuel bound,
+//! the capability-passing ABI, generic ConstTime instances, NaN
+//! canonicalisation in the batch backend and native coverage for `verify
+//! --refute` and `fuzz --differential`.
 mod support;
 use std::{
     fs,

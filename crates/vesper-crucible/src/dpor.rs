@@ -24,7 +24,7 @@
 //! against [`explore_exhaustive`] (same set of distinct outcomes, fewer
 //! executions).
 //!
-//! Wave-seven extensions:
+//! Extensions:
 //!
 //! * **Preemption bounding** (`ExploreConfig::preemption_bound`): only
 //!   schedules with at most `k` preemptions are explored (Musuvathi and

@@ -1,4 +1,4 @@
-//! Frozen Rust §23.1.4 hybrid X25519MLKEM768 backed by `libcrux-ml-kem`,
+//! Reference Rust §23.1.4 hybrid X25519MLKEM768 backed by `libcrux-ml-kem`,
 //! `x25519-dalek`, and `getrandom`.
 
 use libcrux_ml_kem::mlkem768::{

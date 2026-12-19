@@ -10,16 +10,15 @@
 //! # Method
 //!
 //! Each call evaluates the function in exact integer fixed-point arithmetic
-//! (vesper/src/bignum.ves in the port build, `num-bigint` in the seed
-//! build) with a rigorous absolute error bound, then rounds both ends of the
-//! error interval. When both ends round to the same float, that float is the
-//! correctly rounded result (rounding is monotone). Otherwise the
-//! precision is doubled and the evaluation repeated (Ziv's strategy, as in
+//! (vesper/src/bignum.ves) with a rigorous absolute error bound, then rounds
+//! both ends of the error interval. When both ends round to the same float,
+//! that float is the correctly rounded result (rounding is monotone). Otherwise
+//! the precision is doubled and the evaluation repeated (Ziv's strategy, as in
 //! MPFR). No hardware floating-point instruction influences the result: the
 //! inputs are decoded into integers, every intermediate is an integer, and the
 //! final rounding is integer code. The only exact cases (`exp(0)`, `log(1)`,
-//! `sin(0)`, `cos(0)` and the Annex F specials) are handled before the loop;
-//! by the Lindemann–Weierstrass theorem every other finite input has a
+//! `sin(0)`, `cos(0)` and the Annex F specials) are handled before the loop; by
+//! the Lindemann–Weierstrass theorem every other finite input has a
 //! transcendental, hence non-dyadic, result, so the loop terminates.
 //!
 //! This is a multiprecision evaluator, not a port of CORE-MATH: binding
@@ -31,8 +30,7 @@
 //! cross-architecture output hash.
 
 // The port-backed build calls the Vesper port (vesper/src/crmath.ves over
-// vesper/src/bignum.ves); the seed build calls the frozen Rust evaluator in
-// seed/src/engine/crmath.rs (SH6 lane 9, #1404).
+// vesper/src/bignum.ves).
 
 #[cfg(vesper_port)]
 use std::cell::RefCell;

@@ -1,4 +1,4 @@
-//! Facts across calls (self-hosting wave SH3 lane 6, #1245).
+//! Facts across calls.
 //!
 //! - A function whose returns are all bounded has a result range, which its
 //!   call sites use as the bounds of the call: `128 / bits(x)` needs no

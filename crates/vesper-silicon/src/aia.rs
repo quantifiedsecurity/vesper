@@ -293,7 +293,7 @@ pub struct Msi {
 }
 
 // The register models: the Rust build, or the forwarding twins of the
-// port-backed package (port wave P3a lane 7, #1042).
+// port-backed build.
 #[cfg(vesper_port)]
 #[path = "aia/port.rs"]
 mod imp;

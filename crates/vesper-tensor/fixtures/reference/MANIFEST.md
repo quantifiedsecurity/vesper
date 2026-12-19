@@ -1,11 +1,9 @@
-# Tensor reference fixtures (spec side of #604)
+# Tensor reference fixtures
 
 These files are the acceptance vectors for the Tensor number formats and the
 GPT-2 tokenizer. Every expected value was produced by an independent
 implementation, never by vesper-tensor. `tests/reference_fixtures.rs` checks
-the Rust crate against them today. The future Vesper-source port of the
-Tensor formats must reproduce the same bytes and bits before the Rust code is
-deleted. `manifest.json` records the peers, their versions, shapes, and the
+the crate against them. `manifest.json` records the peers, their versions, shapes, and the
 GPT-2 cases in readable form. `aspect crate tensor make-reference` regenerates
 the fixtures.
 
@@ -31,17 +29,16 @@ All multi-byte values are little-endian. Matrices are row-major.
 `manifest.json` also has `ordinary_ids`, which are tiktoken's `encode_ordinary`
 results. There `<|endoftext|>` in text is plain text, not token 50256.
 
-## What a port must show
+## What an implementation must show
 
 1. **Q4_K**: `quantize(bf16 rows)` equals `.q4k` byte for byte. This needs
    llama.cpp's `make_qkx2_quants` with FP32 arithmetic in C source order and
-   no fused multiply-add. The Rust crate now does this
-   (`formats::quantize_q4_k`, all 576 super-blocks here and all 3,456 of the
-   full tensor).
+   no fused multiply-add. `formats::quantize_q4_k` does this for all 576 super-blocks here and all
+   3,456 of the full tensor.
 2. **Q8_0 / Q4_0 weights**: equal gguf-py's bytes.
 3. **Q8 activations**: Q8_K and Q8_0 activation bytes equal, and every dot
    product's FP32 bits equal GGML's *generic* kernels. GGML's AVX2 and NEON
-   kernels reorder the FP32 sums, so they are not the reference. A SIMD port
+   kernels reorder the FP32 sums, so they are not the reference. A SIMD implementation
    must keep integer sums exact and the per-block FP32 order shown in the test.
 4. **FP8 scaling**: scales and codes equal the files for all three rules and
    both element formats.

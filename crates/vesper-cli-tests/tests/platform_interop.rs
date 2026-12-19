@@ -1,12 +1,12 @@
-//! Platform interop (Rust-exit gap wave 1, lane 7, #1504).
+//! Platform interop.
 //!
-//! * Per-target imports (runtime glue G4): a manifest `.vsys` path with
-//!   `@OS@`, `@ARCH@` or `@TARGET@` imports a different file per object
-//!   target, and a target without one is an error naming the expected path.
+//! * Per-target imports: a manifest `.vsys` path with `@OS@`, `@ARCH@` or
+//!   `@TARGET@` imports a different file per object target, and a target
+//!   without one is an error naming the expected path.
 //! * `vesper jit`, `run` and `test` bind libraries other than the standard
-//!   I/O host (G5): the C library from the process, any other link name
-//!   loaded from `--link-search` or the system's search path.
-//! * Windows executables with `.vsys` imports (G11) link with link.exe.
+//!   I/O host: the C library from the process, any other link name loaded
+//!   from `--link-search` or the system's search path.
+//! * Windows executables with `.vsys` imports link with link.exe.
 //! * More CPU instructions in `@vesper-std/cpu`: protection keys
 //!   (`rdpkru`/`wrpkru`, `POR_EL0`) and fences.
 mod support;
@@ -129,7 +129,7 @@ fn libc_app(t: &Temp) -> PathBuf {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 // Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
 #[cfg_attr(
     any(
@@ -155,7 +155,7 @@ fn jit_and_run_bind_the_c_library_from_the_process() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn a_library_that_does_not_load_is_refused_before_running() {
     let t = Temp::new("missing");
@@ -199,7 +199,7 @@ fn a_library_that_does_not_load_is_refused_before_running() {
 /// A shared library built with the system C compiler, loaded by `vesper
 /// jit` from `--link-search`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 // Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
 #[cfg_attr(
     any(
@@ -299,7 +299,7 @@ fn jit_loads_a_shared_library_from_link_search() {
     assert!(err.contains("resolves to different functions"), "{err}");
 }
 
-/// G11: an executable with `.vsys` imports builds for Windows. It links
+/// An executable with `.vsys` imports builds for Windows. It links
 /// only on a Windows host (or with an `lld-link` and the MSVC libraries);
 /// elsewhere the build gets as far as the linker.
 #[test]
@@ -336,7 +336,7 @@ fn executables_link_the_c_library_on_unix() {
     assert_eq!(status.code(), Some(36));
 }
 
-// ---- Assembly objects (G10) -------------------------------------------
+// ---- Assembly objects -------------------------------------------------
 
 /// `twice_plus(x, y) = 2 * x + y` in each target's assembly.
 const TWICE_ASM: [(&str, &str); 4] = [
@@ -379,7 +379,7 @@ fn objects_app(t: &Temp, objects: &str) -> PathBuf {
 
 const PER_TARGET_OBJECTS: &str = "[\"asm/twice-@TARGET@.s\", \"asm/twice-@TARGET@.asm\"]";
 
-/// G10: `vesper build` assembles each target's source and links it in
+/// `vesper build` assembles each target's source and links it in
 /// place of the static library.
 #[test]
 fn executables_link_package_assembly() {
@@ -430,7 +430,7 @@ fn executables_link_a_package_c_source() {
 /// The JIT and the evaluator do not load package objects; they say so
 /// rather than looking for a `twice_asm` library.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 // Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
 #[cfg_attr(
     any(
@@ -469,7 +469,7 @@ fn masm_source_is_refused_for_other_targets() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Refused until the engine lands (#1996); remove this mark then.
 // Hosts outside `host_jit()` skip the body, so only the `.vsys` hosts expect the refusal.
 #[cfg_attr(
     any(
@@ -497,10 +497,10 @@ fn test_runner_refuses_a_called_assembly_backed_library() {
     );
 }
 
-// ---- Per-target .vsys constants (#1504 part 3) ----------------------------
+// ---- Per-target .vsys constants -------------------------------------------
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn reading_constants_does_not_load_or_link_the_library() {
     let t = Temp::new("consts-only");

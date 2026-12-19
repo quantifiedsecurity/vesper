@@ -14,8 +14,7 @@ under the MIT licence of [llama2.c](https://github.com/karpathy/llama2.c)
 hidden 172, 5 layers, 8 query heads, 4 KV heads (grouped-query attention),
 vocabulary 512, context 512, classifier shared with the token embedding.
 
-Hugging Face is not reachable from the cloud host this was prepared on, so the
-files were taken from two independent public GitHub mirrors that carry
+The committed files were taken from two independent public GitHub mirrors that carry
 byte-identical copies (git blob `cfebf5a594edee35c18c88b12ef45de3b6d9aaa9` and
 `be175e5ee3902928bcbaa538d4a62e462fe56414`): `irhamuba/qiubit-research`
 (`weights/`, commit `3527c5a9`) and `wbrown/tinyoai` (`assets/`, commit

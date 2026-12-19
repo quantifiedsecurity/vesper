@@ -1,4 +1,6 @@
-# Code card rendering
+# @vesper/shot-core
+
+Code card rendering for `vesper-shot`, as SVG and PNG.
 
 The SVG and PNG paths share a display list and shaped advances. Source offsets
 are UTF-8 byte positions in logical order. Titles, labels and individual code
@@ -29,9 +31,9 @@ The data license is in `data/unicode-license.txt`.
 
 ## Regression checks
 
-`cargo test -p vesper-cli-tests --test shot_cards` builds the Vesper fixture
-client. It checks glyphs, byte clusters, advances and positions, compares
+`cargo +1.100.0 test --locked -p vesper-cli-tests --test shot_cards` builds the
+Vesper fixture client. It checks glyphs, byte clusters, advances and positions, compares
 whole SVG files, and independently decodes and hashes PNG pixels. The
 multilingual glyph references use HarfBuzz with kerning disabled, numeric
-glyph IDs and UTF-8 clusters. The original three cards retain the Rust
-renderer's reference bytes and hashes.
+glyph IDs and UTF-8 clusters. Three cards are also compared with fixed
+reference bytes and hashes.

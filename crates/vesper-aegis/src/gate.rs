@@ -7,8 +7,7 @@
 //! slots, Vault nonce tickets and frames, and a receive-side replay check.
 //! After warm-up, `process_attested_enclave_req` performs no heap
 //! allocation (`tests/zero_alloc.rs` measures this with a counting
-//! allocator). The deprecated gate with gate-held ChaCha20-Poly1305 keys
-//! (`EnclaveGate`, kept until the end of wave six) is gone.
+//! allocator).
 
 use crate::error::TeeError;
 use crate::host::{

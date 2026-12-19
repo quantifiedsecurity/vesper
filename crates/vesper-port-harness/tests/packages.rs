@@ -1,4 +1,4 @@
-//! Package inputs (port wave P1 lane 2, #899): the closure, the
+//! Package inputs: the closure, the
 //! rerun-if-changed inputs and edited copies of a package with a path
 //! dependency.
 use std::path::{Path, PathBuf};

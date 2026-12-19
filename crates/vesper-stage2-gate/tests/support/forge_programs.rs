@@ -1,20 +1,13 @@
-//! The macro programs of the root forge tests (tests/forge_authority.rs,
-//! forge_lower.rs, forge_tuples.rs, #7079), as `vesper forge` cases.
-//!
-//! Those tests called the Rust compiler's `forge_frontend` library with a
-//! program and asserted on the Rust structures it returned, so they leave
-//! with the Rust compiler. What they decided about each program is visible in
-//! the shipped command's answer: the stage that refused it (`check`'s
-//! `rejected` JSON names it), the diagnostic codes and messages, the
-//! expanded source and its source map. `cli_front` runs `forge check`,
+//! Macro programs as `vesper forge` cases. `cli_front` runs `forge check`,
 //! `expand`, `lean` and `migrate` over each program (and each grant policy)
-//! and compares the Rust-free `vesper` with the answers recorded from the
-//! Rust compiler (goldens/cli_front/helper-forge-programs.answers).
+//! and compares `vesper` with the answers recorded from the reference
+//! compiler (goldens/cli_front/helper-forge-programs.answers): the stage that
+//! refused a program (`check`'s `rejected` JSON names it), the diagnostic
+//! codes and messages, the expanded source and its source map.
 //!
-//! Each constant below names the Rust test it came from. A grant `(label,
+//! The comment above each program names the case it covers. A grant `(label,
 //! macro, effects, ceiling)` is the policy file
-//! `{"macro_emits":[{"name":macro,"effects":effects}],"caller_ceiling":ceiling}`:
-//! the Rust tests built the same `MacroPolicy` and `CallerCeiling` by hand.
+//! `{"macro_emits":[{"name":macro,"effects":effects}],"caller_ceiling":ceiling}`.
 
 /// One grant policy: what a macro may emit and what its callers may hold.
 pub struct Grant {
@@ -161,8 +154,7 @@ pub const PROGRAMS: &[Program] = &[
         "fn helper()->u64{let alias=other;alias()} fn other()->u64{42} macro make()->expr{quote{0}} fn main()->u64 {make!()}\n",
     ),
     // source_and_postcheck_limits_fail_without_partial_bundle_and_stage_budget_is_shared
-    // (the same program the limits were tried on; the limits themselves are
-    // the Rust library's)
+    // (the program the limits are tried on)
     plain(
         "authority_limits_program",
         "fn helper()->u64{42} macro make()->expr{quote{helper()}} fn main()->u64 {make!()}\n",

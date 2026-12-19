@@ -1,5 +1,5 @@
-//! Cases converted from tests/capability_effects.rs that the Vesper test suite (tests/vesper) cannot hold.
-//! Programs and expectations are the Rust test's; they run through the `vesper` binary.
+//! Cases that the Vesper test suite (tests/vesper) cannot hold. Programs and
+//! expectations match the Rust compiler's; they run through the `vesper` binary.
 
 mod support;
 use std::{
@@ -10,8 +10,7 @@ use std::{
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// The rejection half of tests/multi_effect_handlers.rs. The qualified
-/// positive case still exercises all the backends in the root test.
+/// Handler heads whose operations have more than one owner are rejected.
 #[test]
 fn handler_heads_require_unique_operation_owners() {
     const QUALIFIED: &str = r#"copy enum LeftError { Hit }

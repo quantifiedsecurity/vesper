@@ -1,8 +1,8 @@
 //! The differential and ABBA benchmark for the SNP collateral checks of
-//! [`super::verify_snp_collateral`] that moved to the port
+//! [`super::verify_snp_collateral`] that the port implements
 //! (`amd_check_report_product`, `amd_check_signing_key` and
-//! `amd_check_cert_binding` in `vesper/src/amd_policy.ves`): the Rust they
-//! replaced, kept here as the reference, against the port on every
+//! `amd_check_cert_binding` in `vesper/src/amd_policy.ves`): a Rust
+//! reference implementation, kept here, against the port on every
 //! processor code, every low flag byte and a sweep of certificate bindings.
 
 use super::*;

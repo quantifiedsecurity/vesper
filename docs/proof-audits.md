@@ -8,7 +8,7 @@ Compile a local proof module with the pinned toolchain, then audit its artifact:
 mkdir -p /tmp/vesper-proofs
 cp lean/Foundations.lean /tmp/vesper-proofs/Model.lean
 (cd /tmp/vesper-proofs && lean -o Model.olean Model.lean)
-cargo run -- proof-audit Model --root /tmp/vesper-proofs \
+vesper proof-audit Model --root /tmp/vesper-proofs \
   --theorem Vesper.Foundations.join_comm \
   --theorem Vesper.Foundations.linear_exactly_once --json
 ```
@@ -29,7 +29,7 @@ The default allowed-axiom set is empty. `--allow-axiom Example.assumption` expli
 
 JSON reports include schema version 1, acceptance, kernel-replay status, theorem types/axioms, checked-constant count, the copied artifact inventory and its BLAKE3 digest, actual resolved import parts/digests, the auditor digest, and the real Lean binary version/digest. The inventory records implementation inputs, so changing an imported definition changes it even when theorem statements remain unchanged. Type representations are diagnostic Lean expressions, not canonical public interface hashes.
 
-Every report has `cache_eligible: false`. The command does not establish namespace/source provenance, bind the full native toolchain/OS environment, authenticate a distribution, or produce the specification's complete `ProofArtifactV1`. These local audit reports must not be used as reusable package proof certificates. Source elaboration, compiler-correctness proofs and trusted registry publication remain separate work.
+Every report has `cache_eligible: false`. The command does not establish namespace/source provenance, bind the full native toolchain/OS environment, authenticate a distribution, or produce the specification's complete `ProofArtifactV1`. These local audit reports must not be used as reusable package proof certificates. Source elaboration, compiler-correctness proofs and trusted registry publication are outside this command.
 
 ## Execution limits
 
@@ -55,9 +55,9 @@ For recursion, verification uses a total proof projection: original recursive ex
 
 For a source function `answer` with an `ensures_answer` predicate, the selected theorem must prove `Vesper.«answer$contract»`. Once any contract binding is supplied, missing or unknown contracts are rejected. The compiler generates a wrapper for each binding; after kernel replay the auditor inspects its actual expression type, requiring exactly the emitted contract constant with no extra hypotheses. A theorem of `True`, an extra conditional premise, or an implicitly abstracted section instance cannot satisfy this check. The JSON `checked_contracts` map records accepted bindings separately from the proposition inventory.
 
-For supported functions, `requires_f` takes the original inputs. `ensures_f` takes those inputs, the return value (including unit), then the final values of all `inout` parameters in declaration order. For example, `replace(inout x: u64, value: u64) -> u64` uses `ensures_replace(before: u64, value: u64, result: u64, after: u64) -> bool`. The post-state comes from the extracted function's returned state tuple. See the [inout contract report](parallel-results/lean-extractor-inout-contracts.md) for examples and effect restrictions.
+For supported functions, `requires_f` takes the original inputs. `ensures_f` takes those inputs, the return value (including unit), then the final values of all `inout` parameters in declaration order. For example, `replace(inout x: u64, value: u64) -> u64` uses `ensures_replace(before: u64, value: u64, result: u64, after: u64) -> bool`. The post-state comes from the extracted function's returned state tuple.
 
-For type-generic functions, the contract universally quantifies the type parameters before the value parameters. Requires/ensures predicates must declare matching type parameters and mode bounds in order; their names may differ. Explicit instantiation also supports phantom type parameters. A proof for only one concrete type cannot satisfy this universal contract. See the [generic contract report](parallel-results/lean-extractor-generic-contracts.md) for examples and restrictions.
+For type-generic functions, the contract universally quantifies the type parameters before the value parameters. Requires/ensures predicates must declare matching type parameters and mode bounds in order; their names may differ. Explicit instantiation also supports phantom type parameters. A proof for only one concrete type cannot satisfy this universal contract.
 
 The input witness must prove `Vesper.«answer$admissible»`: an existential over every source type and value parameter, satisfying `requires_answer` when present (otherwise `True`). For a generic function this establishes one admissible type/input combination, not inhabitation of every type. A zero-parameter function must establish its precondition directly. The same exact-type and no-extra-hypotheses checks apply to these witnesses, recorded in `checked_preconditions`. Missing witnesses and contradictory preconditions cannot pass explicit contract admission. The axiom policy for this mode is restricted to subsets of `propext`, `Classical.choice`, and `Quot.sound`; the general standalone auditor still supports explicitly declared mathematical assumptions.
 
@@ -117,6 +117,6 @@ declarations outside its eligible set.
 
 The extraction inventory covers the fixture and proof pairs, shared proof
 scripts and selected production declarations in `.aspect/logos-sweep.axl`.
-Its named modules are recorded under `extracted_fixture_modules`. Generator
-execution tests in `tests/lean_ir_ast.rs` and proofs run only by
-`inventory-native-contracts -- --refinements` are separate checks.
+Its named modules are recorded under `extracted_fixture_modules`. Proofs run
+only by `aspect ci inventory-native-contracts -- --refinements` are a separate
+check.

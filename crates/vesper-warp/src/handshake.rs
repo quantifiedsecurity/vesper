@@ -1,8 +1,7 @@
-//! The QUIC handshake inside [`WarpEndpoint`](crate::endpoint::WarpEndpoint)
-//! (wave-five integration A, issue #135).
+//! The QUIC handshake inside [`WarpEndpoint`](crate::endpoint::WarpEndpoint).
 //!
-//! Lane 12's sans-I/O TLS driver ([`QuicTls`]) runs over lane 13's
-//! per-space CRYPTO buffers ([`crate::stream::CryptoStream`]): received
+//! vesper-warp-tls's sans-I/O TLS driver ([`QuicTls`]) runs over the stream
+//! layer's per-space CRYPTO buffers ([`crate::stream::CryptoStream`]): received
 //! CRYPTO frames are reassembled by the stream layer and handed to TLS in
 //! order; TLS output is queued into the same buffers, so lost handshake
 //! bytes are retransmitted as ranges like stream data. This module holds
@@ -40,8 +39,8 @@ pub trait CidSource {
     fn next_cid(&mut self, out: &mut [u8]);
 }
 
-/// Connection IDs from rustls's CSPRNG (the aws-lc-rs provider lane 12
-/// uses), so they are unpredictable (RFC 9000 §5.1).
+/// Connection IDs from rustls's CSPRNG (the aws-lc-rs provider
+/// vesper-warp-tls uses), so they are unpredictable (RFC 9000 §5.1).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RandomCids;
 
@@ -123,7 +122,7 @@ pub enum ConnectionEvent {
     PeerMigrated(vesper_warp_shard::SlotHandle),
     /// The connection moved to the server's preferred address (RFC 9000
     /// §9.6) after validating it: a client now sends there, a server now
-    /// sends from there (wave seven).
+    /// sends from there.
     MovedToPreferredAddress(vesper_warp_shard::SlotHandle),
     /// The connection is gone and its slot was freed: after the closing or
     /// draining period, on idle timeout, on a stateless reset or a

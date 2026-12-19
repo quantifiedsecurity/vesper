@@ -1,7 +1,7 @@
-//! The divergence check: a Vesper build with one deliberate bug per ported
+//! The divergence check: a Vesper build with one deliberate bug per
 //! module (`DIVERGENT_EDITS` in build.rs, `edits` in BUILD.bazel) must fail
 //! exactly the tests that cover each module. Bazel passes the divergent test
-//! binaries; under Cargo the check is port/test-port.sh. Without the
+//! binaries; under Cargo the check is `aspect crate warp-shard test-port`. Without the
 //! variables these tests have nothing to run and pass.
 use std::process::Command;
 

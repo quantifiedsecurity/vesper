@@ -1,4 +1,5 @@
-//! End-to-end §35.3 path: two Warp endpoints over lane 3's software NIC.
+//! End-to-end §35.3 path: two Warp endpoints over vesper-warp-umem's
+//! software NIC.
 
 mod support;
 
@@ -12,7 +13,7 @@ use vesper_warp_umem::XdpNic;
 fn config() -> EndpointConfig {
     EndpointConfig {
         initial_rtt_ns: 20 * MS,
-        // The wave-four raw path: the Responder sees STREAM frames.
+        // The raw path: the Responder sees STREAM frames.
         stream_mode: StreamMode::Raw,
         ..EndpointConfig::default()
     }

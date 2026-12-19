@@ -1,13 +1,13 @@
-// @vesper/ffi-lowering: the `.vsys` type mapping and call plans of
-// src/ffi_lowering.rs and src/ffi_lowering/types.rs in Vesper (self-hosting
-// SH4 lane 13, #1287). Rust stays the default; nothing here replaces Rust
-// code yet.
+// @vesper/ffi-lowering: the `.vsys` type mapping and call plans in Vesper.
+// It turns each imported library's descriptor into the generated types,
+// operations and ABI signatures that the rewrite and the native lowering
+// read.
 //
 // The input is each imported library's canonical descriptor bytes
 // (`LibraryDescriptor::canonical_bytes`, the bytes its BLAKE3 identity is
 // taken over) with its handler tier, then the probes of one differential
-// case. The word format is documented in tests/self_host_ffi_lowering.rs,
-// which writes the same text from the Rust code.
+// case. The word format is the one `read_library` and the harness entry
+// `ffi_plan_text` read.
 //
 // - `read_library`: a canonical descriptor as tables (enums, functions,
 //   parameters, wire structs with their field offsets, extern types).
@@ -21,7 +21,7 @@
 //   (`FunctionDescriptor::abi`): what the native lowering reads.
 // - `ffi_plan_text`: the harness entry.
 // - cpu.ves: the machine code of `@vesper-std/cpu`'s functions
-//   (src/ffi_lowering/cpu.rs), with its entry `ffi_cpu_code`.
+//   (with its entry `ffi_cpu_code`).
 
 use self::cpu::{ARCH_NONE, cpu_function, cpu_words, has_prefix};
 
@@ -120,7 +120,7 @@ pub const TK_TUPLE: u8 = 1;
 // index of the parameters' passes in `fn_passes`.
 pub const TK_FN: u8 = 2;
 
-// `FfiErrorKind`s this port raises.
+// `FfiErrorKind`s this module raises.
 const K_DUPLICATE: u8 = 0;
 const K_COLLISION: u8 = 1;
 const K_SLICE: u8 = 2;
@@ -1493,7 +1493,7 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
     });
 }
 
-// ----- the type mapping (types.rs) --------------------------------------------
+// ----- the type mapping --------------------------------------------------------
 
 // The wire struct of library `lib` named `name`, or NONE64.
 fn lib_ws(in state: S, lib: u64, name: u32) -> u64 {
@@ -2036,7 +2036,7 @@ pub fn slice_count(in state: S, shape: Sh) -> u64 {
 // ----- names in byte order ----------------------------------------------------
 
 // Sorts `xs` (indices whose names `key` gives) by name: insertion sort,
-// stable, as the BTreeMaps of the Rust side iterate.
+// stable, so the order matches a sorted map's.
 fn sort_by_name(in state: S, inout xs: ChunkSeq[u32]) {
     let n = xs.len();
     for i in 1..n {
@@ -2503,7 +2503,7 @@ fn err_at(kind: u8, msg: u32, has_span: bool, start: u64, end: u64) -> Err {
     Err { kind, msg, has_span, start, end }
 }
 
-// ----- imports whose checks are not ported ------------------------------------
+// ----- imports whose checks are not run ---------------------------------------
 
 // Whether an import has a slice parameter (`Generated::has_slice_parameters`):
 // the slice lengths of its calls come from a checker pass over the first
@@ -2517,7 +2517,7 @@ pub fn has_slice_parameters(in state: S) -> bool {
     false
 }
 
-// The checks the Vesper port of `check_module` does not run yet, by what an
+// The checks this lowering of `check_module` does not run, by what an
 // import needs them for (`unported_check`).
 pub const UNPORTED_NONE: u64 = 0;
 pub const UNPORTED_PINNED: u64 = 1;
@@ -2982,7 +2982,7 @@ pub fn target_support(inout state: S, li: u64, target: u32) -> Err {
     no_err()
 }
 
-// The text Rust's `FfiError` displays (`{kind:?}: {message}`) when library
+// The text an `FfiError` displays (`{kind:?}: {message}`) when library
 // row `li` cannot be called from an object for `target`: empty when it can.
 pub fn target_refusal(inout state: S, li: u64, target: u32) -> ChunkSeq[u8] {
     let e = target_support(inout state, li, target);
@@ -3290,8 +3290,8 @@ fn mentions(in text: Slice[u8], in part: Slice[u8]) -> bool {
 
 // Whether a direct call of C symbol `symbol` is one the body plans make:
 // not a `@vesper-std/cpu` function (`cpu::code_for`), nor one the native
-// runtime shares with foreign imports (src/ffi_lowering/native.rs
-// `runtime_import`), which the walk calls through its shared declaration.
+// runtime shares with foreign imports (`runtime_import`), which the
+// walk calls through its shared declaration.
 fn body_symbol_plain(in symbol: Slice[u8]) -> bool {
     !has_prefix(in symbol)
         && !symbol.eq(in "write".as_bytes())
@@ -3813,7 +3813,7 @@ pub fn body_call(
                 plain = false;
             }
         } else if p.tag == P_POINTER && !p.nullable && !p.elem_is_struct {
-            // A scalar lent through a word of scratch (#2909).
+            // A scalar lent through a word of scratch.
             words.push(BODY_PARAM_SCALAR_POINTER);
             words.push(body_scalar(p.elem_scalar));
         } else if p.tag == P_POINTER && p.nullable && !p.elem_is_struct {
@@ -3925,7 +3925,7 @@ pub fn body_call(
     }
     words.extend(in enums.as_slice());
     // A symbol the runtime also imports is plain when the call's C
-    // signature is the runtime's word signature (#2909): the walk then
+    // signature is the runtime's word signature: the walk then
     // calls the one declaration directly, whichever declares it first.
     if !func.indirect {
         let symbol = state.text[state.start(link).. state.end(link)];
@@ -3948,7 +3948,7 @@ pub fn body_call(
             }
         } else if has_prefix(in symbol) {
             // A CPU function is a direct call of the local leaf, which the
-            // emitter defines for its target (the Rust probe leaves it to the
+            // emitter defines for its target (the probe leaves it to the
             // walk, `plan_cpu` false).
             state.cpu_bytes.clear();
             let want = cpu_function(in symbol, inout state.cpu_bytes);
@@ -3971,8 +3971,8 @@ pub fn body_call(
 }
 
 // The C signature of a direct call's `body_call` words, as the carriers
-// it declares its symbol with (`foreign_import` compares signatures,
-// #2909): each parameter's, then `BODY_SIGNATURE_RESULT` and the
+// it declares its symbol with (`foreign_import` compares signatures):
+// each parameter's, then `BODY_SIGNATURE_RESULT` and the
 // result's. A 64-bit scalar, a handle, a C string and a struct pointer
 // are all one 64-bit word (every native target has 64-bit pointers), a
 // slice is two, and a `bool` is a `u8`; a narrower scalar keeps its
@@ -4547,7 +4547,7 @@ fn run(in bytes: Slice[u8], inout state: S) {
         lens.clear();
         let os_error = body_os_error(in PROBE_TARGET.as_bytes());
         let apple = body_apple(in PROBE_TARGET.as_bytes());
-        // The probe leaves every CPU function to the walk, as the Rust probe does.
+        // The probe leaves every CPU function to the walk.
         let symbol = body_call(inout state, eff_name, op, os_error, apple, false, inout lens);
         state.put(in "body ");
         if symbol == NONE {
@@ -4631,7 +4631,7 @@ fn run(in bytes: Slice[u8], inout state: S) {
     dump_abi(inout state);
 }
 
-// The harness entry: the case `input` (tests/self_host_ffi_lowering.rs) to
+// The harness entry: the case `input` to
 // its text, packed as a byte length and eight bytes per word.
 pub fn ffi_plan_text(in input: Str) -> ChunkSeq[u64] {
     let mut state = s_new();
@@ -4668,7 +4668,7 @@ fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
     r#out
 }
 
-// The harness entry of cpu.ves (tests/self_host_ffi_cpu.rs): the input is
+// The harness entry of cpu.ves: the input is
 // the target's architecture code, the length of its name, the name and the
 // symbol; the result is `code_for`'s architecture, then the code and the
 // error message, each a count and a word per byte.

@@ -5,10 +5,9 @@
 //! OFF/LEN/FIN variants), MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS,
 //! DATA_BLOCKED, STREAM_DATA_BLOCKED, STREAMS_BLOCKED, NEW_CONNECTION_ID,
 //! RETIRE_CONNECTION_ID, PATH_CHALLENGE, PATH_RESPONSE, CONNECTION_CLOSE
-//! (both variants) and HANDSHAKE_DONE (the last six frame types joined in
-//! wave six, issue #247). Data-carrying frames borrow their bytes from the
-//! payload. [`FrameError::Unsupported`] is kept for API stability and no
-//! longer produced; unregistered types are
+//! (both variants) and HANDSHAKE_DONE. Data-carrying frames borrow their
+//! bytes from the payload. [`FrameError::Unsupported`] is kept for API
+//! stability and never produced; unregistered types are
 //! [`FrameError::UnknownType`]; frames not permitted in the packet type
 //! (RFC 9000 §12.4, Table 3) are [`FrameError::NotAllowed`].
 

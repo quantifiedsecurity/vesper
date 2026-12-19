@@ -3,7 +3,7 @@
 `logos42` freshly compiles and externally rechecks the complete eligible import
 closures of `RewriteWitness`, `ArithmeticOracle`, and the ResourceModel42 kernel
 snapshot. The backend is the Lean-theory semantic engine of
-[Logos](https://github.com/Brahmastra-Labs/logicaffeine), pinned to the current
+[Logos](https://github.com/Brahmastra-Labs/logicaffeine), pinned to
 [upstream revision](https://github.com/Brahmastra-Labs/logicaffeine/commit/8ce95bd31f92a75670cc6e003c48a664b795e433)
 `8ce95bd31f92a75670cc6e003c48a664b795e433`.
 
@@ -20,7 +20,7 @@ packages, and the already installed Lean/Lake toolchain. The destination must
 be absent.
 
 ```sh
-cargo build --locked --bin logos42
+cargo +1.100.0 build --locked -p vesper-oracles --bin logos42
 aspect maintenance logos42 setup -- \
   --directory /absolute/path/to/NEW_LOGOS_ROOT \
   --driver "$PWD/target/debug/logos42" \
@@ -28,12 +28,13 @@ aspect maintenance logos42 setup -- \
   --cargo "$(rustup which cargo)" --git "$(command -v git)"
 
 VESPER_LOGOS42_ROOT=/absolute/path/to/NEW_LOGOS_ROOT \
-  cargo test --locked -p vesper-oracles --test logos42_acceptance -- --test-threads=1
+  cargo +1.100.0 test --locked -p vesper-oracles --test logos42_acceptance -- --test-threads=1
 ```
 
-The `lean4lean42` binary and the old setup entry points are compatibility
+The `lean4lean42` binary and the `aspect ci prepare-lean4lean42` task are
 aliases for this backend. They accept only the `vesper.logos42/2` profile.
-Earlier Logos and Lean4Lean receipts are refused and never relabelled.
+Receipts of any other profile, including Lean4Lean receipts, are refused and
+never relabelled.
 
 ## Checking and binding
 
@@ -81,8 +82,9 @@ The full acceptance suite additionally tests omitted coverage, forged control
 results, altered source/build/kernel bytes, legacy profiles, receipt changes,
 artifact substitutions and resource-source associations.
 
-The existing `Lean4LeanLevel42` proof packets remain proofs about their archived
-helper sources. They are not implementation proofs of Logos.
+The `Lean4LeanLevel42` proof packets are proofs about their helper sources
+([`tools/lean4lean42`](../lean4lean42/README.md)). They are not implementation
+proofs of Logos.
 
 Maintainers can refresh the embedded associations from an assembled candidate
 with `aspect maintenance logos42 update-pins -- CANDIDATE` using `b3sum`.

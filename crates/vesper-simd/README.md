@@ -1,4 +1,4 @@
-# Vesper SIMD scanner milestone
+# vesper-simd: SIMD scanner and scalable vectors
 
 This library implements the delimiter-count and XOR example from [manuscript §13](../../docs/manuscript/README.md)
 using real machine code from the Vesper native backend (no Cranelift). Its safe Rust entry accepts `&[u8]` and
@@ -16,19 +16,19 @@ assert_eq!(result.matches, 2);
 # }
 ```
 
-The default Cargo and Bazel builds use the Vesper port for the scanner,
-profile decisions and scalar vector operations. The compiler still links
-the bootstrap seed. Run `aspect ci flip-gate -- vesper-simd` for the port,
-bootstrap, differential and ABBA checks. Use
+The default Cargo and Bazel builds (the `vesper-port` feature) use the
+Vesper package in `vesper/` for the scanner, profile decisions and scalar
+vector operations. Host detection, code loading and the SVE and RVV
+backends are Rust. Run `aspect ci flip-gate -- vesper-simd` for the
+differential and ABBA checks. Use
 `cargo test -p vesper-simd --no-default-features` to test the Rust
-reference separately.
+reference implementation on its own.
 
 The scanner is the Vesper native backend's encoding of one block program
 (`vesper/src/scanner.ves`, `@vesper/simd`). The crate embeds the resulting
-machine code and objects (`src/code/bytes.rs`, because the compiler's own build
-graph links a Rust seed copy that cannot call the port) and loads the host's
+machine code and objects (`src/code/bytes.rs`) and loads the host's
 code with `vesper-native-link`; there is no JIT compiler. The `vesper-port`
-tests check that the embedded bytes equal what the port encodes today:
+tests check that the embedded bytes equal what the Vesper program encodes:
 `VESPER_SIMD_BLESS=1 cargo test -p vesper-simd` rewrites them after a change to
 the program. The same feature runs the scalar arm of every `vvec` operation
 (`vesper/src/vvec.ves`) in Vesper, on lane and mask buffers lent in place; the
@@ -67,7 +67,7 @@ source-language `eff [Isa[P]]` typing or lowering, egglog vectorization, float
 FMA rewrites, wire-layout integration, or Lean SIMD proofs. It makes no
 performance, zero-allocation, or compiler-correctness claim.
 
-Validation commands while isolated from the parent workspace:
+Validation commands:
 
 ```sh
 cargo test --manifest-path crates/vesper-simd/Cargo.toml
@@ -151,5 +151,3 @@ operation and both scanners with the scalar reference at the profile's own
 length; `.github/workflows/scalable-vectors.yml` runs them under QEMU user mode
 at SVE 128/256/384/512/2048 bits and RVV VLEN 128/256/512/1024. The RVV
 matrix covers QEMU 8 and 10. These runs check functional behaviour.
-See the [source kernel report](../../docs/parallel-results/source-vvec-profiles.md)
-for the separate compiler implementation and the QEMU 10 diagnosis.

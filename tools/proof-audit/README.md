@@ -1,7 +1,10 @@
 # Trusted Lean artifact audit helper
 
-`Audit.lean` is the trusted Lean-side implementation for the local `proof-audit`
-driver. It does not compile package source files. The driver elaborates this
+`Audit.lean` is the trusted Lean-side implementation for the local
+`vesper proof-audit` driver ([`@vesper/proof-audit`](../../packages/vesper-proof-audit)).
+`ModelAudit.lean` reuses it in CI to audit fresh model artifacts, including
+the dependencies of every logical declaration, and `GuardReplay.lean` checks
+source agreement for the standalone Boolean certificate guards. It does not compile package source files. The driver elaborates this
 helper with only the pinned toolchain's library on `LEAN_PATH`, then passes one
 JSON request to its `main` function:
 
@@ -34,14 +37,14 @@ results cause the audit to fail. Requested theorems must belong to the artifact.
 One successful line begins with `VESPER_PROOF_AUDIT_V1:` and contains JSON with
 `kernel_replayed`, theorem names/types and actual transitive axiom lists, the
 number of checked constants, and resolved imported module paths. Axiom policy
-and file/toolchain fingerprinting belong to the Rust driver. A successful helper
+and file and toolchain fingerprinting belong to the driver. A successful helper
 result does not mean every axiom is permitted by that policy.
 
-The Rust driver must also reject any Lean `PANIC` output, even if Lean exits
-successfully. During investigation, broad replay of standard-library differences
-produced a panic followed by a successful return; process exit status alone is
-insufficient. The separate trusted base avoids replaying toolchain constants,
-but does not make ignoring future panics safe.
+The driver must also reject any Lean `PANIC` output, even if Lean exits
+successfully: a broad replay of standard-library differences can print a panic
+and still return success, so the process exit status alone is insufficient.
+The separate trusted base avoids replaying toolchain constants, but does not
+make ignoring panics safe.
 
 This is a bounded local artifact check, not an OS sandbox, authenticated package
 certificate, or proof of Vesper compiler preservation. The driver must pin the

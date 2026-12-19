@@ -1,4 +1,4 @@
-//! Wave five lane 13 (issue #133): the RFC 9000 §2-4 stream layer, sans-IO.
+//! The RFC 9000 §2-4 stream layer, sans-IO.
 //! Two `StreamSet`s exchange packets built by `fill`; acknowledgements and
 //! losses are injected directly, as RFC 9002 recovery would report them.
 

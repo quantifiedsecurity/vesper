@@ -1,14 +1,14 @@
 //! RFC 9000 §17 packet headers, parsed in place up to the header-protection
 //! boundary.
 //!
-//! Parsing is two explicit steps, matching the wave-four packet-protection
+//! Parsing is two explicit steps, matching the Warp packet-protection
 //! contract:
 //!
 //! 1. [`HeaderParser::parse`] reads only bytes that header protection leaves
 //!    in the clear and reports a [`ProtectedHeader`]: plain offsets (no
 //!    borrow), including `pn_offset`, the start of the protected
 //!    packet-number field, and the 16-byte sample range RFC 9001 §5.4.2 uses.
-//! 2. Packet protection (lane 5) removes header protection in place; then
+//! 2. Packet protection (vesper-warp-crypto) removes header protection in place; then
 //!    [`ProtectedHeader::packet_number_field`] reads the unprotected first
 //!    byte and truncated packet number from the same buffer. The caller
 //!    reconstructs the full number with

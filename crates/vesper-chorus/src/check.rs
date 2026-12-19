@@ -77,7 +77,7 @@ impl std::error::Error for ExploreError {}
 /// Explore every reachable state of the projected system.
 ///
 /// Projection and the explorer are the Vesper library's
-/// (`vesper/src/explore.ves`, port wave P3b lane 6, #1068).
+/// (`vesper/src/explore.ves`).
 pub fn explore(chor: &Choreography, limits: ExploreLimits) -> Result<ExploreReport, ExploreError> {
     crate::port::explore(chor, None, limits)
 }

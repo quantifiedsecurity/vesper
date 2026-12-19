@@ -180,8 +180,8 @@ impl KvmSlotPlan {
         })
     }
 
-    /// The Rust implementation of [`Self::verify`], kept for the ABBA
-    /// benchmark until the port flips.
+    /// The Rust implementation of [`Self::verify`], for the tests and the
+    /// ABBA benchmark.
     #[doc(hidden)]
     pub fn verify_reference(
         self,
@@ -332,8 +332,8 @@ pub fn verify_cross_vm(plans: &[&VerifiedKvmSlotPlan]) -> Result<(), PlanError> 
     }
 }
 
-/// The Rust implementation of [`verify_cross_vm`], kept for the ABBA
-/// benchmark until the port flips.
+/// The Rust implementation of [`verify_cross_vm`], for the tests and the
+/// ABBA benchmark.
 #[doc(hidden)]
 pub fn verify_cross_vm_reference(plans: &[&VerifiedKvmSlotPlan]) -> Result<(), PlanError> {
     let mut vms: Vec<u64> = plans.iter().map(|p| p.vm_id).collect();

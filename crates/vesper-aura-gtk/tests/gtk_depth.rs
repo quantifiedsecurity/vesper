@@ -1,4 +1,4 @@
-//! Wave-eight acceptance tests for the GTK backend under Xvfb: layouts, CSS,
+//! Acceptance tests for the GTK backend under Xvfb: layouts, CSS,
 //! virtual lists, close wiring, the GLib/Pulse integration, AT-SPI checks and
 //! golden screenshots.
 //!

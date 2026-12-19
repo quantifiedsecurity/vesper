@@ -1,5 +1,5 @@
 //! Differential tests of `@vesper/vault` (`cfg(vesper_port)`) against the
-//! frozen Rust implementation in `crate::reference` on identical seeded inputs
+//! Rust reference implementation in `crate::reference` on identical seeded inputs
 //! and error paths.
 
 use crate::aead::{

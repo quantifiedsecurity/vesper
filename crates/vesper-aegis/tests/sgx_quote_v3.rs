@@ -1,4 +1,4 @@
-//! Wave-eight: Intel SGX DCAP quote v3 (body type 1) on real published
+//! Intel SGX DCAP quote v3 (body type 1) on real published
 //! samples. Provenance of every file is in `tests/data/vendor/README.md`.
 //!
 //! - `sgx-dcap-qvl/sgx_quote` with `sgx_quote_collateral.json`: a real SGX

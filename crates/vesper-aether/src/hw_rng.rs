@@ -1,6 +1,6 @@
 //! Hardware random-number instructions: x86_64 `RDRAND` and AArch64 `RNDR`
 //! (FEAT_RNG), detected and executed in Vesper (`vesper-rng/`, through
-//! `@vesper-std/cpu`; SH6 lane 14, #1409). build.rs builds the package for
+//! `@vesper-std/cpu`). build.rs builds the package for
 //! the target: `x86_64` (CPUID), `aarch64-linux` (AT_HWCAP2) or
 //! `aarch64-macos` (the `hw.optional.arm.FEAT_RNG` sysctl). Each returns
 //! `None` when the instruction is absent or reports failure after retries.

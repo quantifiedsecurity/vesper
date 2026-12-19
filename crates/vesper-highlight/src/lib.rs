@@ -35,9 +35,9 @@ mod port_binding;
 #[cfg(vesper_port)]
 mod port;
 
-/// Which build this is: `"vesper"` for `vesper-highlight` with the
-/// `vesper-port` feature (Tier 0's classes in Vesper), `"rust"` otherwise
-/// (and for the seed copy `vesper-highlight-seed` that the compiler links).
+/// Which build this is: `"vesper"` for `vesper-highlight` with cfg(vesper_port)
+/// (Tier 0's classes in Vesper), `"rust"` otherwise (the wasm32 guest and the
+/// Rust build `vesper-highlight-seed`).
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 /// Live allocations of the port's runtime, for leak tests.

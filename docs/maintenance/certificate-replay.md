@@ -53,4 +53,4 @@ aspect ci verify-native-source
 aspect maintenance certificate-inventory -- --functions
 ```
 
-The replay test exercises the seven original record tags and changes the expected root, premises, theory inputs or record bytes to check rejection. The source test also covers the integer and datatype model tags, checks cold and cached streams, and checks explicit trust admission. The native source gate checks contracts and rejects mutations of production kernel code. The [trusted-code inventory](certificate-kernel-inventory.md) records the boundary and the result of the original under-2,000-line target.
+The replay test exercises record tags 1 to 7 and changes the expected root, premises, theory inputs or record bytes to check rejection. The source test also covers the integer and datatype model tags, checks cold and cached streams, and checks explicit trust admission. The native source gate checks contracts and rejects mutations of production kernel code. The [trusted-code inventory](certificate-kernel-inventory.md) records the trusted boundary and its line budget.

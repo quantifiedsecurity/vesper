@@ -307,7 +307,7 @@ pub fn name(table: &[(u32, &'static str)], code: u32) -> Option<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// SH5 lane 2 (#1325): parameter extension, relocations and their targets.
+// Parameter extension, relocations and their targets.
 
 table!(
     /// The `ext` argument of `vcl_sig_param_ext` and `vcl_sig_return_ext`.

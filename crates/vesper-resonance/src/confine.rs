@@ -152,7 +152,7 @@ pub struct IndirectCall {
     pub site: u32,
 }
 
-/// Call graph (wave-five shared vocabulary). Indirect calls are an explicit
+/// Call graph (shared verifier vocabulary). Indirect calls are an explicit
 /// edge kind the analysis rejects unless the policy lists their targets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallGraph {
@@ -292,8 +292,7 @@ pub mod rules {
 /// Returns one finding per (root, reachable violation). An empty vector means
 /// every root is confined. Malformed graphs are an error, never success.
 ///
-/// The seed runs the Rust verifier (`seed/src/engine/confine.rs`); this
-/// package calls `vesper/src/confine.ves`.
+/// This package calls `vesper/src/confine.ves`.
 pub fn verify_realtime(
     graph: &CallGraph,
     policy: &RealtimePolicy,

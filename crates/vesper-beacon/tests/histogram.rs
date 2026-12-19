@@ -1,6 +1,5 @@
 //! The public-API half of the in-crate histogram unit tests
-//! (src/histogram.rs), so it runs against both builds: the Rust seed and
-//! the Vesper port (port wave P1 lane 4, #901).
+//! (src/histogram.rs), run against the public API of the build under test.
 use core::num::NonZeroU64;
 use vesper_beacon::*;
 

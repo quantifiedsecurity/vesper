@@ -21,7 +21,7 @@
 //!   time-windowed retirement of old receive keys ([`update`]).
 //! * Retry integrity tags (RFC 9001 §5.8, QUIC v1) ([`retry`]).
 //!
-//! # Boundary with the packet core (lane 1)
+//! # Boundary with the packet core
 //!
 //! The contract boundary is byte offsets, not types. On receive the order is:
 //!
@@ -49,10 +49,10 @@
 //! enforced by Rust ownership; it is not an implementation of the Vesper
 //! source typing rules for `linear` values.
 //!
-//! # The Vesper port
+//! # The Vesper package
 //!
 //! Every rule above is Vesper (`vesper/src/lib.ves`, the Loom package
-//! `@vesper/warp-crypto`, Rust-exit SH6 lane 17, #1412): the key schedule,
+//! `@vesper/warp-crypto`): the key schedule,
 //! the nonce, the bounds checks, the header-protection masks, the sealer,
 //! opener and key-update state machines and the Retry tag. The primitives
 //! are calls of the one crypto shim, `vesper-crypto-sys`, through

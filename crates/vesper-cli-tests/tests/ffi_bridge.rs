@@ -1,21 +1,18 @@
-//! Bridge in the compiler (§13, wave-eight lane 20): `.vsys` imports and
-//! `Ffi[Lib]` capabilities with native foreign calls, moved off the Rust
-//! `ffi_lowering` test (#6851, part of #6801).
+//! Bridge in the compiler (§13): `.vsys` imports and `Ffi[Lib]` capabilities
+//! with native foreign calls.
 //!
 //! `tests/ffi/bridge` is the worked example: an executable whose Vesper code
 //! calls the C library `c/bridge.c` for scalars, validated enums and bools,
 //! slices, wire structs and records, options and recursion, and a
-//! `parallel_for` body that calls it. The Rust test linked the object with
-//! a C host; here `main` runs the same eight scenarios and the library prints
-//! each result. The refusals are `check` on copies of the package.
+//! `parallel_for` body that calls it. `main` runs eight scenarios and the
+//! library prints each result. The refusals are `check` on copies of the
+//! package.
 //!
-//! Not moved, because they need Rust APIs or options the CLI does not have:
-//! the per-call-site slice arities and the World's effect operations
-//! (`CheckedForeign::calls`, `world`), the object's manifest, CLIF, link
-//! and isolation symbols, target mismatches on `object(entry, target)`, the
-//! `isolated(mpk)` handler tier (`Handler::IsolatedMpk` is a Rust `Imports`
-//! option, not `.vsys` text) with its protection-key fault test and its
-//! `parallel_for` refusal (`E0823`), and `pkru_revoke_mask`.
+//! Not covered here, because the CLI has no option for them: the per-call-site
+//! slice arities and the World's effect operations, the object's manifest,
+//! CLIF, link and isolation symbols, target mismatches, and the
+//! `isolated(mpk)` handler tier with its protection-key fault test and its
+//! `parallel_for` refusal (`E0823`).
 #[path = "support/ffi.rs"]
 mod ffi;
 mod support;

@@ -62,5 +62,4 @@ This is a host-runtime affine arena and graph-handle foundation. It does not add
 source-language region branding, static cross-arena checks, linear-mode policy,
 RegionRef lowering, garbage collection, permanent raw references, parallel
 mutation, Pin, VirtualArena/mmap provisioning, SIMD, Lean proofs, throughput, or
-RSS guarantees. Native tests, hosted/platform testing, and Miri are distinct
-evidence and should be reported only when executed.
+RSS guarantees.

@@ -1,11 +1,10 @@
-//! The Stage 2 port builder, judged without the Rust compiler (S5 of #6801;
-//! it began as bootstrap switch slice 3, lane E, #2666). Every library a port
-//! crate links (tests/support/ports.rs), and the machine
-//! encoders of packages/vesper-native-backend ([`NATIVE_BACKEND_LIBRARY`]), is built by
+//! The Stage 2 port builder, judged on its own. Every library a port crate
+//! links (tests/support/ports.rs), and the machine encoders of
+//! packages/vesper-native-backend ([`NATIVE_BACKEND_LIBRARY`]), is built by
 //! `vesper-port-builder.wasm` under the pinned wasmtime CLI, as the harness
-//! builds it. The test compiles no Rust and runs no Rust compiler.
+//! builds it. The test compiles no Rust and runs no other compiler.
 //!
-//! What it proves instead of "byte-equal to Rust":
+//! What it proves:
 //!
 //! - **Reproducibility.** Each library is built twice, in different scratch
 //!   directories: by the composed component ([`stage2::BUILDER_ENV`]) and
@@ -22,7 +21,7 @@
 //!   compiler that changes those bytes is a reviewed bless
 //!   (`VESPER_GOLDEN_BLESS=1`), the same as any other golden.
 //!
-//! [`BACKEND_ENV`] (`VESPER_STAGE2_BACKEND=sh7`, the SH7 switch gate, #6826)
+//! [`BACKEND_ENV`] (`VESPER_STAGE2_BACKEND=sh7`, the SH7 switch gate)
 //! says the builder emits machine code with the Vesper backend. Its objects
 //! differ from the Cranelift ones by design, so the recorded digests are not
 //! checked; everything else is, and the per-library outcome (built, or
@@ -33,11 +32,11 @@
 //! committed binding before counting the build.
 //!
 //! [`MIN_EXPORTS`] libraries must write an interface and binding. Both lists
-//! in crates/vesper-port-harness/stage2_objects.bzl determine the required objects, which
-//! tools/bazel/vesper_port.bzl builds with the builder by default (#2834):
-//! every listed library must build, and the test prints the buildable
-//! libraries the list leaves out, to add there. [`ONLY_ENV`]
-//! (`VESPER_PORT_ONLY`, or the older `STAGE2_BUILDER_PORTS`) limits the run to
+//! in crates/vesper-port-harness/stage2_objects.bzl determine the required
+//! objects, which tools/bazel/vesper_port.bzl builds with the builder by
+//! default: every listed library must build, and the test prints the
+//! buildable libraries the list leaves out, to add there. [`ONLY_ENV`]
+//! (`VESPER_PORT_ONLY`, or its alias `STAGE2_BUILDER_PORTS`) limits the run to
 //! a comma-separated list of library names, and [`SKIP_ENV`]
 //! (`VESPER_PORT_SKIP`) leaves some out.
 //!
@@ -72,12 +71,10 @@ use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend, COVERAGE_REPORT
 const MIN_EXPORTS: usize = 40;
 /// Limits the run to a comma-separated list of library names.
 const ONLY_ENV: &str = "VESPER_PORT_ONLY";
-/// The older name of [`ONLY_ENV`].
+/// An alias of [`ONLY_ENV`].
 const ONLY_ENV_LEGACY: &str = "STAGE2_BUILDER_PORTS";
-/// Leaves the libraries of a comma-separated list out of the run. The
-/// hosted "Stage 2 builder differentials" check skips the libraries whose two
-/// builds together outgrow the hour (none are left since `hybrid_driver` went
-/// with the hybrid, #6798).
+/// Leaves the libraries of a comma-separated list out of the run, such as
+/// libraries whose two builds together would outgrow a check's hour.
 const SKIP_ENV: &str = "VESPER_PORT_SKIP";
 /// The `.vsys` target every library is built for (an explicit triple with
 /// no extra CPU features, so objects do not depend on the machine).
@@ -96,8 +93,8 @@ const EXPORT_DECLINES: &[&str] = &[
 ];
 /// The one library that is not a port crate's: the machine encoders
 /// (packages/vesper-native-backend) that crates/vesper-native-encoder-tests
-/// links, with its committed binding. The name keeps the `hybrid_` prefix of
-/// the hybrid modules it was built as (the binding's symbols carry it, #6798).
+/// links, with its committed binding. The binding's symbols carry the
+/// library's `hybrid_` prefix.
 const NATIVE_BACKEND_CRATE: &str = "vesper-native-encoder-tests";
 const NATIVE_BACKEND_LIBRARY: &str = "hybrid_native_backend";
 const NATIVE_BACKEND_PACKAGE: &str = "../../packages/vesper-native-backend";
@@ -130,8 +127,8 @@ const DIGEST_PREFIX: &str = "blake3:";
 const DIGEST_SEPARATOR: char = ':';
 const ROW_SEPARATOR: char = '\t';
 const COMMENT: char = '#';
-/// The coverage report's reference size column, which the Rust compiler's
-/// objects filled before S5 of #6801 (the SH7 gate drops the column).
+/// The coverage report's reference size column, which this test leaves
+/// empty (the SH7 gate drops the column).
 const NO_REFERENCE_BYTES: u64 = 0;
 /// The scratch directories of the two builds of one library.
 const FIRST_BUILD: &str = "first";
@@ -426,8 +423,8 @@ fn stage2_port_builder_is_reproducible() {
     let goldens = read_goldens(&repo);
     let bless = std::env::var(BLESS_ENV).as_deref() == Ok("1");
     let mut blessed: BTreeMap<String, String> = BTreeMap::new();
-    // Each declined object's first error line, so each refusal can go to
-    // the lane that owns it.
+    // Each declined object's first error line, so each refusal is reported
+    // on its own.
     let mut refusals: Vec<(&'static str, String)> = Vec::new();
     // Libraries whose inputs could not be made, whose two builds disagreed
     // about declining, or whose binding or frozen digest does not match what
@@ -679,13 +676,14 @@ fn stage2_port_builder_is_reproducible() {
 
 /// tools/bazel/vesper_port.bzl builds each listed library with the
 /// precompiled builder (`stage2::build_precompiled`), and
-/// `vesper-port-build` answers any failure there with the Rust compiler. So
-/// a precompiled builder that cannot run at all (#6493: a `.cwasm` compiled
-/// with other Wasmtime options than it runs with) leaves every listed port
-/// on Rust while a gate that only runs the raw component stays green. Build
-/// one listed library with each and require the same bytes (#6549). Only the
-/// first shard runs it. SH7 runs the same raw probe and requires that
-/// invoking the precompiled path fail before it can run a component.
+/// `vesper-port-build` answers any failure there with the fallback compiler.
+/// So a precompiled builder that cannot run at all (such as a `.cwasm`
+/// compiled with other Wasmtime options than it runs with) leaves every
+/// listed port to the fallback while a gate that only runs the raw component
+/// stays green. Build one listed library with each and require the same
+/// bytes. Only the first shard runs it. SH7 runs the same raw probe and
+/// requires that invoking the precompiled path fail before it can run a
+/// component.
 #[test]
 fn precompiled_builder_builds_a_listed_port() {
     let builder = env_path(stage2::BUILDER_ENV);

@@ -56,8 +56,7 @@ mod pki;
 pub mod policy;
 // The quote, report and claims parsers, the timestamp parser and the
 // policy check are Vesper (vesper/, the Loom package @vesper/aegis); the
-// Rust items forward to it through src/port.rs (SH6 lane 8, #1403: the
-// Rust implementations were deleted when the port became the only build).
+// Rust items forward to it through src/port.rs.
 mod port;
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -71,8 +70,8 @@ pub mod snp;
 pub mod tdx;
 pub mod time;
 
-/// Which build this is: always `"vesper"`, the Vesper port (the Rust
-/// parsers were deleted; the name stays for callers that report it).
+/// Which build this is: always `"vesper"`, the Vesper port (callers report
+/// it).
 pub const IMPLEMENTATION: &str = "vesper";
 
 /// Live sequence allocations of the Vesper port (for leak tests).

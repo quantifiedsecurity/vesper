@@ -31,7 +31,7 @@ use crate::virtio::{
 };
 use std::collections::VecDeque;
 
-// The Rust walks the port replaced, for the tests (SH6 lane 14, #1409).
+// Rust walks equivalent to the port's, as the tests' reference.
 #[cfg(test)]
 mod reference;
 

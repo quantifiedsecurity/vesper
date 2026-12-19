@@ -1,4 +1,4 @@
-//! Frozen Rust §23.2 branchless 16-byte tag comparison over `SecU64`.
+//! Reference Rust §23.2 branchless 16-byte tag comparison over `SecU64`.
 
 use crate::secret::SecU64;
 

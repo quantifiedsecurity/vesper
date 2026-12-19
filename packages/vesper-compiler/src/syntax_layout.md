@@ -1,9 +1,8 @@
 # Self-hosted syntax buffer, `vesper.syntax.flat/1`
 
-The parser accepts `source_len()` and `source_byte(i)` as before. It lexes
-once, retains every token (including trivia and EOF), and writes a flat CST,
-lexical name tables and diagnostics. No Rust parser participates in producing
-these records.
+The parser reads its input through `source_len()` and `source_byte(i)`. It
+lexes once, retains every token (including trivia and EOF), and writes a flat
+CST, lexical name tables and diagnostics.
 
 `parse_transport() -> i64 eff [SyntaxMemory]` is the embedding entry point.
 `SyntaxMemory` is a linear, synchronous memory interface: the caller must
@@ -16,7 +15,7 @@ allocates a sparse radix-16 directory of region boxes inside a 256 MiB bounded
 region, calls `consume`, then releases the region. `parse_tree_main()` uses it with
 `parse_build`. A checker can instead supply a callback that parses and reads
 the records before returning its own copy result. Region handles cannot escape.
-The package's original five grammar files and every `parse_*.ves` and
+The package's five base grammar files and every `parse_*.ves` and
 `syntax_*.ves` file form one compilation unit; declaration order is immaterial.
 
 ## Byte representation
@@ -50,48 +49,40 @@ Node zero is MODULE (200). The other batch kinds are ITEM (201), EXPR (202),
 PATTERN (203) and TYPE (204). Nodes are stored in preorder. Parent links, byte
 ranges, token order and token ownership reconstruct the complete ordered tree,
 including trivia and empty nodes. EOF is stored in the token buffer but has
-owner zero and is never a CST leaf. The tests compare every record with Rowan,
-without relying on the compatibility digest. Editor-only BLOCK, ERROR_NODE
-and INCOMPLETE wrappers are not part of the seed's batch CST.
+owner zero and is never a CST leaf. Editor-only BLOCK, ERROR_NODE and
+INCOMPLETE wrappers are not part of the batch CST.
 
 ## Diagnostics and outcomes
 
 Diagnostic code cells contain 1 for E0001 and 2 for E0002. Template 1 renders
 `expected {TokenKind}, found {TokenKind}` using its two arguments. The other
-templates are static seed messages. `syntax_message_len` and
-`syntax_message_byte` render the text in Vesper, including the seed token kind
-names. Consumers need no separate message table. Literal errors deliberately
-use the seed's post-consumption spans.
+templates are static messages. `syntax_message_len` and
+`syntax_message_byte` render the text, including the token kind names. Consumers need no separate message table. Literal errors use
+post-consumption spans.
 
-The compatibility return remains a nonnegative CST digest on success, or
+The compatibility return is a nonnegative CST digest on success, or
 `-1 - (code * 2^32 + offset)` on failure: lexical error 1, syntax error 2,
-arithmetic overflow 3, literal error 4, limit 5. `Diag::Unsupported` remains
+arithmetic overflow 3, literal error 4, limit 5. `Diag::Unsupported` is
 reserved. A limit is a typed failure, not a successful partial tree. Buffers
 from a failed or interrupted phase must not be treated as checked syntax;
 ordinary syntax errors retain recovered records and diagnostic text. A dangling
-`copy`, `affine` or `linear` modifier at EOF reports E0002; this deliberately
-rejects an incomplete declaration that the seed's batch progress guard currently
-accepts. Its lossless CST is still retained.
+`copy`, `affine` or `linear` modifier at EOF reports E0002, rejecting an
+incomplete declaration that the base parser's progress guard accepts. Its
+lossless CST is still retained.
 
 The source ceiling is 1 MiB, the raw token ceiling 65,536 excluding EOF, the
-seed descent ceiling 128, and the diagnostic ceiling 128. Node, name, generic
+descent ceiling 128, and the diagnostic ceiling 128. Node, name, generic
 bound and storage ceilings above are additional explicit resource limits.
 No allocation or compiler-correctness theorem is claimed.
 
-## Execution boundary
+## Entry points
 
-The evaluator runs the complete parser, both with the embedding buffer and
-with `syntax_run`'s Vesper region implementation. The seed's Cranelift backend
-cannot currently compile this recursive parser with its storage effects:
-recursive effect specialization exceeds its 64-inline-frame limit. The
-native session backend also explicitly rejects recursive suspending call
-cycles. The corpus therefore checks every parser record on the evaluator and
-runs the lexer on the JIT for every fourth source and every large source.
-This does not establish full-parser JIT or Stage 1 native execution.
-
-The original five files and their `parse_main()`/`lex_main()` entry points
-remain byte-for-byte compatible with the separately locked Stage 1 adapter.
-They retain the earlier parser subset. The full grammar uses `ParseCursor`
-and namespaced `parse_` functions, sharing the existing lexer and pure helpers
-without changing that bootstrap path. Use `parse_tree_main()` or
-`parse_transport()` for the structured parser described here.
+The five base grammar files (`lexer.ves`, `cursor.ves`, `types_items.ves`,
+`expressions.ves` and `driver.ves`) and their `parse_main()` and `lex_main()` entry points are what the
+Stage 1 measurement runs (`packages/vesper-stage1-runner`,
+[`bootstrap/stage1.lock`](../../../bootstrap/stage1.lock)); they implement a
+smaller parser subset and must stay byte-for-byte stable. The full grammar
+uses `ParseCursor` and the namespaced `parse_` functions, sharing the lexer
+and pure helpers without changing that bootstrap path. Use
+`parse_tree_main()` or `parse_transport()` for the structured parser
+described here.

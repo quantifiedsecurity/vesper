@@ -1,25 +1,25 @@
-// @vesper/lint: `vesper_lint` in Vesper (self-hosting SH1 lane 13, #1156).
+// @vesper/lint: the lint analysis, policy parser and fix application.
 //
-// Three entry points, each the Rust function of crates/vesper-lint/src it
-// is named after, decision for decision:
+// Three entry points, each deterministic over its input and bounded by
+// its limits:
 //
-// - `analyze` (`vesper_lint::analyze`): the unused effect capability
+// - `analyze`: the unused effect capability
 //   (L0102) and overbroad inout projection (L0101) rules over the checked
-//   facts of a program. The Rust side passes the facts as a word stream and
-//   a text blob (crates/vesper-lint/src/port.rs `encode`); this side decodes
+//   facts of a program. The caller passes the facts as a word stream and
+//   a text blob (the fact stream below); this side decodes
 //   them into @vesper/ast nodes (`TypeNode`, `EffectNode`, `EffectsNode`,
 //   `GenericNode`, `ListRef`, with the AST's kind numbering), checks every
-//   limit in the Rust order, runs both rules with the same work budget and
+//   limit in a fixed order, runs both rules with the same work budget and
 //   returns the findings, their messages and the skipped functions.
-// - `policy_parse` (`vesper_lint::policy::Policy::parse`): the lexical and
+// - `policy_parse` (`Policy::parse`): the lexical and
 //   structural preflight, a TOML reader that accepts and rejects exactly
 //   what the `toml` crate (0.8, toml_edit 0.22) does for `toml::Value`, the
 //   bounded walk of the decoded tree, and the `[lints]` policy extraction.
-// - `apply_edits` (`vesper_lint::apply_edits`).
+// - `apply_edits`: the edits of a fix, applied to the source.
 //
-// Errors are `LintFail { code }`: the index of the Rust error message in
-// port.rs's tables. tests/differential.rs runs the Rust code and this
-// package on the same inputs and requires equal results.
+// Errors are `LintFail { code }`: the index of the error message in
+// the analysis's error table. Callers map a code back to its message;
+// skipped functions carry a reason code the same way.
 
 use @vesper-std/intern::{Interner, Symbol, interner_new, symbol_from_id};
 use @vesper-std/sort::unstable::sort;
@@ -34,7 +34,7 @@ const U64_MAX: u64 = 18446744073709551615;
 // End of input for `at`.
 const EOF: u64 = 256;
 
-// `analyze`'s limits (crates/vesper-lint/src/lib.rs): the ceilings of
+// `analyze`'s limits: the ceilings of
 // `Limits`, then the per-function and per-type sizes it checks.
 const MAX_FUNCTIONS: u64 = 256;
 const MAX_ACTIONS: u64 = 16384;
@@ -57,7 +57,7 @@ const MAX_EDIT_BYTES: u64 = 262144;
 // Lists of (name, type) pairs: parameters of an arrow, substitutions.
 const PAIR: u64 = 2;
 
-// The type tags of the fact stream (port.rs `encode`).
+// The type tags of the fact stream.
 enum Wire: _ {
     IntLiteral = 0,
     Named = 1,
@@ -109,8 +109,8 @@ pub fn policy_parse(
 
 // ================================================================ analyze
 //
-// crates/vesper-lint/src/lib.rs `analyze`. Error codes are the indices of
-// `LINT_ERRORS` in port.rs; skip reasons below 16 index `SKIP_REASONS`, and
+// `analyze`. Error codes index the analysis's error messages
+// (`LintFail`); skip reasons below 16 index the skip reasons, and
 // `16 + k` is the reason text of action `k` of the program (`Opaque`; the
 // actions of all functions in order, as the callee that has it may be any
 // function the skipped one reaches).
@@ -977,7 +977,7 @@ fn required(
     if w.checked && row.tail == NONE && list_len(in p, row.instances) == 0 {
         return Req { reason: OK, effects: ChunkSeq::new[u32]() };
     }
-    // The legacy port has no checked indirect-call or tail facts. The
+    // The unchecked wire path has no checked indirect-call or tail facts. The
     // typed engine records these at the call, including concrete instances
     // from a row substitution. A symbolic tail itself is never removed.
     if w.residuals.is_empty() {
@@ -1594,7 +1594,7 @@ fn projection_findings(
         }
         let declared = list_len(in p, q.projections);
         // Only the typed engine has the child field table for an already
-        // projected argument. The flat port skips it before charging work.
+        // projected argument. The flat wire path skips it before charging work.
         if !nested_candidates && declared != 0 {
             continue;
         }
@@ -1731,7 +1731,7 @@ fn projection_findings(
     }
 }
 
-// `analyze`. `facts` and `blob` are port.rs's encoding of the program.
+// `analyze`. `facts` and `blob` are the program's fact stream and text blob.
 // The result: the work used, the findings (each its rule (0 L0101,
 // 1 L0102), function index, span, the rule's detail and the message), then
 // the skipped functions (function index, reason).
@@ -1760,7 +1760,7 @@ pub fn analyze(
 }
 
 // The typed lint engine can prove whether a used parent projection still
-// contains an unused child. The port's flat field table cannot prove that.
+// contains an unused child. The flat field table of the wire path cannot prove that.
 // Keep this engine-only entry point outside the free-function export ABI.
 pub copy struct AnalysisLimits {
     pub functions: u64,
@@ -1953,7 +1953,7 @@ fn analyze_impl(
 // ================================================================ modes
 
 // L0103 `overly_restrictive_mode` (manuscript §19.6 `[Lint-Demote-Mode]`,
-// the `inout` half), Vesper only (#1888): an `inout` parameter, whole or
+// the `inout` half): an `inout` parameter, whole or
 // projected, that the body never writes. A write is an assignment through
 // it or an `inout` selector on it (a callee's included, as the facts carry
 // the callee's selectors); a noncopy move or an opaque action in the body

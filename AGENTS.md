@@ -16,6 +16,10 @@ Never start the Platforms workflow by hand, for a pull request or a branch. `Nat
 
 Name every magic value. A number or string whose meaning isn't plain where it's used, such as a size, limit, timeout, record offset, opcode, flag bit or a tag compared as text, gets a named constant, or an enum when it is one of a closed set. Define a value once and reuse it wherever it means the same thing. In Vesper, use `const`; in a package whose language subset has no `const`, such as `packages/vesper-compiler`, use a zero-argument function as that package already does. Leave plain values alone: 0, 1 and -1 as identities or steps, test fixture data, and a value already named by what it initializes, such as a field in a `Default` impl.
 
+# Documentation
+
+Documentation describes the current state only, for human readers. This covers Markdown anywhere in the repository, the manuscript under `docs/manuscript/`, and the website. Write in the present tense about what the code does now. Leave out how it got here: waves, rounds, lanes, ports and migrations, "previously", "no longer" or "now" set against the past, pull request and issue numbers as history, decision dates, run logs and progress reports. Pull request descriptions, commit messages and issues are the record of the work; a link to an open issue that tracks a current gap is fine. When a change makes a document wrong, update the document in the same pull request.
+
 # Workflow and pull requests
 
 Check open pull requests (`gh pr list --state open`) and issues (`gh issue list --state open`) for collisions before starting work, and open or claim a GitHub issue for your slice first. Target `main` directly from a fresh `origin/main` branch; CI refuses pull requests that carry commits from an unmerged pull request or conflict with `main`.

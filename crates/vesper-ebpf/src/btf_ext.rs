@@ -12,9 +12,8 @@
 //! Instruction offsets in the records are in bytes.
 //!
 //! [`parse_ext`], [`local_type`] and [`maps_from_btf`] run in Vesper
-//! (`vesper/src/btf_ext.ves`); their frozen Rust bodies live in the seed
-//! copy (`seed/src/engine/btf_ext.rs`) until Stage 2. The writer
-//! ([`build`]) stays here with the BTF builder.
+//! (`vesper/src/btf_ext.ves`). The writer ([`build`]) is here with the BTF
+//! builder.
 
 use crate::btf::{
     BTF_MAGIC, BTF_VERSION, Btf, BtfBuilder, BtfError, FUNC_EXTERN, FuncInfo, VAR_GLOBAL_ALLOCATED,
@@ -162,7 +161,7 @@ fn subsection(rec_size: u32, sec_name: u32, records: &[[u32; 4]]) -> Vec<u8> {
     out
 }
 
-/// Rust reference `.BTF.ext` binary encoder, kept for differential tests and
+/// Rust reference `.BTF.ext` binary encoder, for differential tests and
 /// `#[cfg(not(vesper_port))]` builds.
 pub fn build_ext_reference(
     sec: u32,

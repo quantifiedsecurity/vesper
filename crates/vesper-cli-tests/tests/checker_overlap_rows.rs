@@ -1,5 +1,5 @@
 //! `f(inout p, in p)` over an aggregate is one E0301 overlap row in the
-//! Rust-free checker, as in the Rust one (#7004).
+//! Rust-free checker, as in the Rust one.
 mod support;
 use serde_json::Value;
 use std::{

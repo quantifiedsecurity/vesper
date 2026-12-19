@@ -1,20 +1,20 @@
 # Vesper
 
 Vesper is a systems programming language with modal ownership, lexical effects,
-and disjoint place projections. This repository contains its Rust compiler,
-runtime libraries, developer tools, and Lean 4 models.
+and disjoint place projections. This repository holds the self-hosted Vesper
+compiler and CLI, the standard library and tools written in Vesper, the Rust
+crates that remain beside them, and the Lean 4 models.
 
 The [specification in `docs/manuscript`](docs/manuscript/README.md) is the sole
 source of truth for the language and platform design. Read the
 [published specification](https://vesper-lang.org/vesper-specification.pdf), or
-edit the native Typst sources there. The PDF is generated from those sources.
-The implementation covers a subset of the specification; command help, source,
-and tests describe the behavior available in this checkout.
+edit the native Typst sources it is generated from. The implementation covers a
+subset of the specification; command help, source, and tests describe the
+behavior available in this checkout.
 
 ## Build and run
 
-CI uses the Rust toolchain pinned in [MODULE.bazel](MODULE.bazel). Install
-[Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, then run:
+Install [Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, then run:
 
 ```sh
 bazel build //:vesper_shipped
@@ -23,26 +23,29 @@ bazel-bin/shipped/vesper check examples/transaction.ves
 bazel-bin/shipped/vesper run examples/fibonacci.ves
 ```
 
-This `vesper` is `@vesper/cli` (packages/vesper-cli), written in Vesper and
-built by Stage 2 with no Rust compiler in the loop (about 48 minutes and
-15 GiB). It includes `vesper doc` for files and packages. See the
-[documentation guide](packages/vesper-doc/README.md) for examples.
+This `vesper` is `@vesper/cli` ([packages/vesper-cli](packages/vesper-cli)),
+written in Vesper and built without a Rust compiler. The build is the
+self-hosted bootstrap:
 
-The Rust compiler (`cargo build --locked -p vesper`) also delegates
-`doc` and `proof-audit --store` to Stage 2. It checks `VESPER_SHIPPED`
-first, then `vesper-stage2` beside the compiler, then the workspace's
-`bazel-bin/shipped/vesper` for a standard Cargo build. Set `VESPER_SHIPPED`
-to the path of a native Stage 2 executable when using a custom build
-directory.
+1. The committed seed, [`bootstrap/stage2-seed/stage2.wasm`](bootstrap/stage2-seed/README.md),
+   is the Stage 2 compiler (`@vesper/stage2`) as a WebAssembly component. It
+   runs under the pinned Wasmtime CLI and builds `//:stage2_compiler` from the
+   current sources.
+2. That compiler builds the executable builder (`//:exe_builder`), which writes
+   the native object for `@vesper/cli`; the host C toolchain links it
+   (`//:vesper_shipped_stage2`).
+3. `//:vesper_shipped` adds the `vesper-<tool>` programs (also written in
+   Vesper, under `packages/vesper-tool-*`) beside the CLI.
+
+The shipped build is large: its object phase needs about 20 GiB of memory,
+and Bazel reserves 24 GiB for it. `vesper doc` documents files and packages; see the
+[documentation guide](packages/vesper-doc/README.md).
 
 See [building with Bazel](docs/bazel.md) for toolchain setup, Windows support,
 and individual test targets. Lean checks use the version in
 [lean-toolchain](lean-toolchain); CI setup is described in
-[platform validation](docs/ci-platforms.md).
-
-The fixed-model external checker is [Logos](tools/logos42/README.md), pinned
-alongside Lean 4.35.0. Its acceptance suite binds fresh model artifacts to the
-checker and its actual rejection controls.
+[platform validation](docs/ci-platforms.md). The fixed-model external checker
+for the Lean models is [Logos](tools/logos42/README.md).
 
 ## Validate changes
 
@@ -50,19 +53,25 @@ checker and its actual rejection controls.
 bazel test //...
 ```
 
-For local Cargo checks:
+The Rust crates under `crates/` form a Cargo workspace, checked with the Rust
+toolchain pinned in [MODULE.bazel](MODULE.bazel):
 
 ```sh
-cargo fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --locked --all-targets -- -D warnings
+rustfmt +1.100.0 --edition 2024 --check <files>
+cargo +1.100.0 clippy --workspace --locked --all-targets -- -D warnings
+cargo +1.100.0 test --workspace --locked
 ```
+
+Format Vesper sources with `vesper fmt` (`vesper fmt --check` to verify) and
+lint them with `vesper lint <file> --json` or `aspect acceptance test-lint`.
+[AGENTS.md](AGENTS.md) lists the full set of checks to run before a push.
 
 See [platform validation](docs/ci-platforms.md) for Lean configuration and
 hardware-dependent checks.
 
 ### Run repository tasks
 
+Repository automation runs as native Aspect tasks under [`.aspect/`](.aspect).
 Install the [Aspect CLI launcher](https://github.com/aspect-build/aspect-cli/releases/tag/v2026.47.12)
 as `aspect` on Linux or macOS. It selects the CLI version in
 [`.aspect/version.axl`](.aspect/version.axl). Use `aspect --help` to list task
@@ -73,15 +82,12 @@ file. Put task arguments after `--`.
 aspect ci tests aspect-unit
 aspect ci platform-tests
 aspect acceptance test-port-harness
-aspect crate warp-tcp test-port
 aspect maintenance bazel sync-build-files -- --check
 aspect bootstrap stage2 -- which
 ```
 
-Repository automation runs in native Aspect tasks. Windows CI uses PowerShell
-for native executable, export ABI, and hybrid CLI checks. The full Aspect test
-suite uses Rust, Git, yq v4, LZ4, and ripgrep with PCRE2. With PowerShell
-available it also exercises the Windows entry points.
+Windows CI uses the PowerShell entry points in
+[`scripts/windows`](scripts/windows) where Aspect cannot run.
 
 ## Vesper unit tests
 
@@ -134,19 +140,19 @@ vesper test packages/vesper-std/core/src/option.ves --filter test_zip_u64::both_
 | --- | --- |
 | [docs/manuscript](docs/manuscript/README.md) | Authoritative specification and publication checks |
 | [docs](docs/README.md) | Build, package, and audit workflows |
-| [src](src) | Compiler, evaluator, native backend, Lean extraction, and CLI |
-| [crates](crates/README.md) | Runtime and tool libraries |
+| [packages](packages) | Compiler, CLI, checkers, backends, standard library, and tools, written in Vesper |
+| [crates](crates/README.md) | Rust crates: boundary glue, OS and hardware bindings, and test harnesses |
+| [bootstrap](bootstrap) | Committed Stage 2 seed, bootstrap corpus, and locks |
 | [lean](lean) | Mechanized models and proofs |
 | [tests](tests) | Integration tests and fixtures |
 | [examples](examples) | Vesper source examples |
-| [bootstrap](bootstrap) | Bootstrap corpus and seed lock |
-| [tools](tools) | Build and proof-audit tooling |
+| [tools](tools) | Bazel rules and proof-audit tooling |
+| [editors](editors) | Editor grammars |
 | [website](website/README.md) | Public site and generated specification PDF |
 
 Update language requirements in the manuscript. Keep other documentation focused
 on using and maintaining the implementation, with links to the specification
-instead of copied requirements. Keep prompts and design notes for open issues
-and unmerged branches; retire completed work context when it is no longer needed.
+instead of copied requirements.
 
 ## License
 

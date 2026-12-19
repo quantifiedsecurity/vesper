@@ -1,4 +1,4 @@
-//! Wave-seven vendor evidence: real Genoa and Turin SEV-SNP version-5
+//! Vendor evidence: real Genoa and Turin SEV-SNP version-5
 //! reports, a real VLEK-signed report, TDX quote v5 (TD 1.0, 1.5 and
 //! 1.5-ex bodies) with Intel collateral, Platform CA (platform-instance)
 //! PCK certificates, and Arm CCA tokens against their published reference

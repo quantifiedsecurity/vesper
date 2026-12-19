@@ -1,5 +1,4 @@
-//! Differential and ABBA flip-gate tests for `@vesper/beacon-arrow::cbor`
-//! (Rust-exit SH6 lane 18, #1413 / #2311).
+//! Differential and ABBA flip-gate tests for `@vesper/beacon-arrow::cbor`.
 use std::hint::black_box;
 use std::time::Instant;
 use vesper_beacon_arrow::otap_cbor_scan;

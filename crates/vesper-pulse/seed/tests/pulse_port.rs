@@ -4,8 +4,8 @@
 //! against `vesper_pulse::frames::FrameStack`.
 //!
 //! Each check is a driver package built as a native executable by the shipped
-//! `vesper` (no Rust compiler is linked) and run as a process; the oracle
-//! values come from this crate, the Rust seed copy.
+//! `vesper` and run as a process; the oracle values come from this crate, the
+//! Rust seed copy.
 
 use std::{
     path::{Path, PathBuf},
@@ -14,15 +14,14 @@ use std::{
 };
 use vesper_pulse::frames::{Address, FrameError, FrameStack};
 
-/// The `vesper` executable the drivers are built with. The shipped compiler,
-/// not the Rust one: this test links no compiler. Left unset it is `vesper` on
-/// `PATH`.
+/// The `vesper` executable the drivers are built with: the shipped compiler
+/// (this test links no compiler). Left unset it is `vesper` on `PATH`.
 const COMPILER_ENV: &str = "VESPER_PORT_COMPILER";
 /// The `@vesper/pulse` manifest (`Loom.toml`); by default the one in
 /// `../vesper` of this crate. Bazel passes the runfiles path.
 const PULSE_MANIFEST_ENV: &str = "VESPER_PULSE_MANIFEST";
-/// The two code generators the drivers run under, as the JIT's optimizer on
-/// and off did: the default build and `--no-opt`.
+/// The two code generators the drivers run under: the default build and
+/// `--no-opt`.
 const BUILD_FLAGS: [&[&str]; 2] = [&[], &["--no-opt"]];
 /// A driver's exit status when its check equals the Rust oracle's value.
 const MATCHED: i32 = 0;
@@ -941,7 +940,7 @@ fn readiness_scenario(src: &str) -> String {
     }
 }
 
-/// The epoll completion driver (#1938): the same scenario through
+/// The epoll completion driver: the same scenario through
 /// `@vesper/pulse`'s `EpollDriver` and `vesper_pulse::epoll::EpollDriver`,
 /// over a pipe and a regular file: a read that waits for data, immediate
 /// zero-length and wrong-direction completions, a stream offset refused

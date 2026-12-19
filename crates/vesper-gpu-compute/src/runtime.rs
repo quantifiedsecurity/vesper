@@ -1,8 +1,8 @@
-//! The Vulkan compute runtime (SH6 lane 15, #1410). Every Vulkan call is made
-//! by the Vesper library in `vesper/` (`vesper/src/lib.ves`), which opens the
-//! loader at run time (`dlopen`) and calls it and libc through `.vsys` with no
-//! Rust in between. The Rust runtime over `ash` it replaced is deleted. This
-//! module keeps the crate's public API and its ownership rules on top of it:
+//! The Vulkan compute runtime. Every Vulkan call is made by the Vesper
+//! library in `vesper/` (`vesper/src/lib.ves`), which opens the loader at run
+//! time (`dlopen`) and calls it and libc through `.vsys` with no Rust in
+//! between. This module keeps the crate's public API and its ownership rules
+//! on top of it:
 //!
 //! * every Vulkan object is owned through an [`Arc`], and each owner holds an
 //!   `Arc` of the device, so the device outlives all its objects;
@@ -910,7 +910,7 @@ impl<'a> Recording<'a> {
     /// and may bind only `kernels` and `buffers`, which the recording then
     /// keeps alive as [`Recording::dispatch`] does. It is called first with
     /// `dry` set, to make every check of its own without recording, so its
-    /// shape errors come before an ownership error as they did in Rust; then
+    /// shape errors come before an ownership error; then
     /// once to record.
     pub(crate) fn record_with(
         &mut self,

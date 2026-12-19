@@ -2,7 +2,7 @@
 //!
 //! Every path available on the host (scalar, SSE2 and AVX on x86_64, NEON on
 //! AArch64) is compared bit for bit against `tick_scalar` and against the
-//! wave-five fused loop `SvfBank::render_reference`, including ramps,
+//! fused scalar loop `SvfBank::render_reference`, including ramps,
 //! sample-accurate events, extreme values and the `ConstDenorm` scope.
 
 use vesper_resonance::denorm::with_const_denorm;
@@ -264,7 +264,7 @@ fn events(rng: &mut Rng, block: usize) -> Vec<RtParamEvent> {
 }
 
 /// Whole-bank rendering with ramps and sample-accurate events: every path
-/// equals the wave-five fused scalar loop bit for bit over 64 blocks.
+/// equals the fused scalar loop bit for bit over 64 blocks.
 #[test]
 fn bank_render_matches_reference_with_events() {
     let mut rng = Rng(0xfeed_0004);

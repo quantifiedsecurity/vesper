@@ -26,8 +26,8 @@
 //! tests pin a golden hash.
 //!
 //! This world is separate from [`crate::World`], which keeps the §36.2
-//! `RigidBodyTile` layout (positions without orientation) and its
-//! wave-five golden hash.
+//! `RigidBodyTile` layout (positions without orientation) and its own
+//! golden hash.
 //!
 //! Beyond contacts the world has XPBD joints ([`RigidJoint`]: ball, hinge
 //! and prismatic, with limits), an implicit gyroscopic term

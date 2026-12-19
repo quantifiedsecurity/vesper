@@ -5,6 +5,8 @@ Ignis runs the Slang compiler as a WASI Preview 1 command inside
 has no dependency on a system Slang installation. Only the build needs
 the SDK.
 
+The default build reads artifacts and verifies reflection in Rust (`src/`). The `vesper-port` feature selects the Vesper reader in `vesper/src/`, and `vesper-wgsl` adds the Vesper [WGSL compiler](vesper/wgsl/README.md).
+
 ## Build the guest on Linux
 
 Use Emscripten **6.0.0** for the upstream Slang archives, and a Binaryen

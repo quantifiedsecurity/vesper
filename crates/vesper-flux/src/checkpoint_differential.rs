@@ -1,5 +1,5 @@
 //! Differential test of the Vesper checkpoint image codec against the Rust
-//! codec it replaced (`checkpoint_reference.rs`). Each case builds a seeded
+//! reference codec (`checkpoint_reference.rs`). Each case builds a seeded
 //! circuit and state, then checkpoints it under seeded limits with both and
 //! compares the images or errors; and restores seeded corruptions of a
 //! valid image (flipped, truncated, extended and re-signed bytes) into two

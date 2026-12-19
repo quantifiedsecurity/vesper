@@ -193,8 +193,7 @@ impl SvfBank {
 
     /// Render frames `[start, end)` of `input` into `left`/`right` with the
     /// selected lane path. (This package runs the Vesper kernel, which is
-    /// bit-identical to every lane path; the seed runs the frozen Rust loop
-    /// in `seed/src/engine/kernels.rs`.)
+    /// bit-identical to every lane path.)
     pub fn render(
         &mut self,
         input: &[f32],
@@ -227,8 +226,8 @@ impl SvfBank {
         }
     }
 
-    /// The original fused scalar loop (wave five), kept as the reference
-    /// every lane path is tested against bit for bit.
+    /// The fused scalar loop: the reference every lane path is tested
+    /// against bit for bit.
     pub fn render_reference(
         &mut self,
         input: &[f32],
@@ -520,8 +519,7 @@ pub enum PidFault {
 
 /// A 1 kHz PID torque controller with clamping and anti-windup.
 ///
-/// The seed runs the Rust engine (`seed/src/engine/kernels.rs`); this package
-/// calls `vesper/src/kernels.ves`.
+/// This package calls `vesper/src/kernels.ves`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PidController {
     pub(crate) gains: PidGains,

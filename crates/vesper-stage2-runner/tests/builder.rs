@@ -1,6 +1,6 @@
 //! A port builder on the native runner. The builder is either the component
 //! `port-builder.wasm` or the threaded core module
-//! (`//:port_builder_threaded`, #6984); both generate code with the SH7
+//! (`//:port_builder_threaded`); both generate code with the native
 //! backend inside the guest. The object must be deterministic, and when the
 //! component is named it must equal the one the component path builds under
 //! the Wasmtime CLI.

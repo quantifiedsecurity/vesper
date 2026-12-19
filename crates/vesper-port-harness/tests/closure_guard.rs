@@ -1,5 +1,5 @@
-//! The seed-copy guard (port wave P1 lane 2, #899; "Crates the compiler
-//! links" in docs/maintenance/porting-a-crate.md). No port-backed package,
+//! The seed-copy guard ("Crates the compiler links" in
+//! docs/maintenance/porting-a-crate.md). No port-backed package,
 //! that is no package whose build script runs this harness, may be in the
 //! normal or build dependency closure of the Rust the shipped compiler links
 //! (`vesper-cranelift-sys`, the Cranelift shim) or of the

@@ -23,9 +23,8 @@
 //!
 //! # Implementation
 //!
-//! The implementation is Vesper (port wave P1 lane 10, #907; flipped to the
-//! default 2026-11-30): every function with logic forwards to the Vesper
-//! source in `vesper/src/bbr.ves`, compiled by `vesper build --lib`, through
+//! The implementation is Vesper: every function with logic forwards to the
+//! Vesper source in `vesper/src/bbr.ves`, compiled by `vesper build --lib`, through
 //! the generated binding `port/binding.rs`. The `vesper-port` feature is a
 //! no-op kept for callers and port checks.
 

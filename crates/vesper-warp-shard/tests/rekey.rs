@@ -1,4 +1,4 @@
-//! `ConnTable::rekey` (wave seven lane 7): a retired local CID stops
+//! `ConnTable::rekey`: a retired local CID stops
 //! routing, the new one routes to the same slot, both lookup paths agree,
 //! and the table is unchanged after every rejected call.
 

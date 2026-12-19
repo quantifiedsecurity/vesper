@@ -7,7 +7,7 @@
 //!   when a result transcript does not cover exactly the compiled programs).
 //! - `check-seed-lock FILE` validates a seed lock.
 //! - `record-stage1 ROOT EVIDENCE_DIR TARGET SEED_BINARY RUNNER_PATH OUT` records the Stage 1
-//!   lock from the Rust-free runner's evidence directory (see `stage1_record`).
+//!   lock from the runner's evidence directory (see `stage1_record`).
 //! - `compare-stage1-outcome REFERENCE FRESH [--results-fixed]` ratchets a fresh lock against the
 //!   accepted one; with the flag a changed program result fails instead of being stale.
 //! - `check-lock FILE` validates a §42.2 `stage3_ddc.lock`.
@@ -175,9 +175,9 @@ fn run(args: &[String]) -> Result<bool, String> {
             let reference = Stage1Lock::parse(&read(Path::new(&args[1]))?).map_err(|e| e.to_string())?;
             let fresh = Stage1Lock::parse(&read(Path::new(&args[2]))?).map_err(|e| e.to_string())?;
             let report = reference.compare_outcome(&fresh).map_err(|e| e.to_string())?;
-            // Without the Rust parser the accepted lock is the only independent oracle for the
-            // corpus results: a frontend that now computes other digests needs a deliberate
-            // re-record, whichever backend agrees with it.
+            // The accepted lock is the only independent oracle for the corpus results: a
+            // frontend that computes other digests needs a deliberate re-record, whichever
+            // backend agrees with it.
             if args.len() == 4
                 && let Some(drift) = report.stale.iter().find(|field| field.ends_with(RESULT_FIELD))
             {

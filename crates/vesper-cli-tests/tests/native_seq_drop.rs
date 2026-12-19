@@ -1,5 +1,5 @@
 //! Native drops of function-local and by-value `ChunkSeq[T]` and `String`
-//! values (§13, Stage 1 perf lane 2, #932).
+//! values (§13).
 //!
 //! Every program runs in the evaluator, the Cranelift JIT (optimizer on and
 //! off) and, where a C compiler links, an executable and a C-ABI library.

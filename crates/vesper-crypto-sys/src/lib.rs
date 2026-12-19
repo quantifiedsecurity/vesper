@@ -1,5 +1,4 @@
-//! The one C-ABI shim over vetted cryptography (Rust-exit wave SH6, lane 17,
-//! #1412).
+//! The one C-ABI shim over vetted cryptography.
 //!
 //! The repository never hand-rolls cryptography. Every primitive Vesper code
 //! needs is one `vcr_*` call here, and each call is a direct call into a

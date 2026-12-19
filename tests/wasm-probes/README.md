@@ -1,9 +1,8 @@
 # Stage 2 wasm probes
 
-Small programs that stage A (today's `@vesper/stage2`, built by the committed seed) builds to
-a wasm component, and that the pinned Wasmtime CLI runs. They replace the Rust tests of
-`crates/vesper-stage2-gate` that embedded Wasmtime (#8345; inventory in
-`docs/maintenance/stage2-gate-conversion.md`).
+Small programs that stage A (the current `@vesper/stage2`, built by the committed seed) builds to
+a wasm component, and that the pinned Wasmtime CLI runs. Each directory groups the probes of one
+area of Stage 2 (`seed-runner`, `package-io`, `compiler-packages`, ...).
 
 Run them with `aspect acceptance test-wasm-probes` (`-- --only TEXT` selects by name,
 `-- --stage2 FILE` reuses a built stage A). The reading and judging of the headers is
@@ -29,5 +28,5 @@ Run them with `aspect acceptance test-wasm-probes` (`-- --only TEXT` selects by 
 - A **directory probe** has a `probe.txt` (the same lines without the slashes) and a workspace
   whose root package is `wrap/`, with its dependencies beside it.
 
-An answer is what a probe printed when it moved here, from a passing Rust test. Change one only
-when the compiler's behaviour changed on purpose.
+An expected answer is the recorded behaviour of the program. Change one only when the compiler's
+behaviour changed on purpose.

@@ -1,4 +1,4 @@
-//! The Vesper port against the Rust code it backs (kept for the seed copy):
+//! The Vesper port against the crate's Rust code for the same modules:
 //! differentials on generated inputs, and ABBA timings that print the flip
 //! gate's `flip-gate pairs` line (crates/vesper-chrono/flip-gate.toml).
 use std::hint::black_box;
@@ -1486,7 +1486,7 @@ fn abba_trace_decoders() {
     );
 }
 
-// ---- x86 decoder (src/x86.rs, vesper/src/x86.ves) against the seed and frozen corpus ----
+// ---- x86 decoder (src/x86.rs, vesper/src/x86.ves) against Rust and the recorded corpus ----
 
 /// Code sizes the decoder is checked in.
 const BITNESSES: [u32; 3] = [16, 32, 64];
@@ -1636,7 +1636,7 @@ fn x86_decoder_matches_seed_on_generated_streams() {
         }
     }
     // Frozen answers from iced-x86 1.21.0 (no options), including invalid
-    // instructions. Keep an independent check even when the seed and the
+    // instructions. Keep an independent check even when the Rust and the
     // Vesper decoder consult the same opcode tables.
     const ICED_1_21_DIGEST: &str =
         "e978092af06c39413e7245e52d14a445b2f2cc5c9495f161a244a8bbe5798026";

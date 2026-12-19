@@ -14,31 +14,32 @@
 //! * [`stream`]: RFC 9000 §2-4 streams: bounded send and receive buffers,
 //!   the §3 state machines, connection and stream flow control, stream
 //!   limits, CRYPTO buffers per packet-number space, and §13.3
-//!   retransmission of lost frames (wave five, issue #133).
+//!   retransmission of lost frames.
 //! * [`lifecycle`]: address-validation and Retry tokens, stateless reset
-//!   tokens, connection-ID tables and path state (wave six, issue #247).
+//!   tokens, connection-ID tables and path state.
 //!
-//! Receive order (wave-four contract): [`header::parse`] reports the
-//! protected packet-number offset; packet protection (lane 5) removes header
-//! protection in place; [`header::ProtectedHeader::packet_number_field`] reads
-//! the now-unprotected length and truncated value and
+//! Receive order (Warp contract): [`header::parse`] reports the protected
+//! packet-number offset; packet protection (vesper-warp-crypto) removes
+//! header protection in place; [`header::ProtectedHeader::packet_number_field`]
+//! reads the now-unprotected length and truncated value and
 //! [`packet_number::decode_quic_packet_number_rfc9000`] reconstructs the full
-//! packet number, which lane 5's AEAD open takes for the RFC 9001 §5.3 nonce.
+//! packet number, which vesper-warp-crypto's AEAD open takes for the
+//! RFC 9001 §5.3 nonce.
 //! Frames are parsed only from the opened payload.
 //!
-//! Integration (wave four, issue #45): [`endpoint`] assembles the
-//! end-to-end §35.3 path across every Warp lane crate, and [`cc`] holds the
-//! congestion-control event adapters (recovery → BBRv3 for QUIC, and the
-//! TCP lane's controller trait → BBRv3).
+//! Integration: [`endpoint`] assembles the end-to-end §35.3 path across
+//! every Warp crate, and [`cc`] holds the congestion-control event adapters
+//! (recovery → BBRv3 for QUIC, and vesper-warp-tcp's controller trait →
+//! BBRv3).
 //!
-//! Port (wave P3b lane 4, #1066): [`varint`], [`packet_number`], [`header`],
+//! Vesper: [`varint`], [`packet_number`], [`header`],
 //! [`frame`], [`ack`], [`recovery`], [`stream`] and the keyed token part of
 //! [`lifecycle`] forward to the Vesper package in `vesper/` through the
 //! committed binding (`port/binding.rs`). The Vesper build is the only
 //! implementation; the `vesper-port` feature is a no-op kept for callers.
 #![deny(unsafe_code)]
 
-/// The Vesper build of the ported modules (`vesper/src/*.ves`).
+/// The wrappers over the Vesper package (`vesper/src/*.ves`).
 mod ported;
 use ported as imp;
 
@@ -114,7 +115,7 @@ pub enum TransportErrorCode {
     StreamStateError,
     FinalSizeError,
     CryptoBufferExceeded,
-    /// 0x09 (wave six): more connection IDs than `active_connection_id_limit`.
+    /// 0x09: more connection IDs than `active_connection_id_limit`.
     ConnectionIdLimitError,
 }
 

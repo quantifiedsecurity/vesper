@@ -40,7 +40,7 @@ fn main() {
     port.build();
 }
 
-/// One deliberate bug per ported module (mirrored in BUILD.bazel). Each
+/// One deliberate bug per module (mirrored in BUILD.bazel). Each
 /// must make its module's tests fail.
 #[cfg(feature = "vesper-port-divergent")]
 const DIVERGENT_EDITS: &[(&str, &str)] = &[

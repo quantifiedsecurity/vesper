@@ -129,8 +129,8 @@ integer!(
     i64 => WORD_BYTES; isize => WORD_BYTES
 );
 
-// `i128` and `u128` (SH4 lane 3, #1277) are two words, low word first, as
-// in Vesper's layout; a sequence element is those 16 bytes. The words are
+// `i128` and `u128` are two words, low word first, as in Vesper's layout;
+// a sequence element is those 16 bytes. The words are
 // eight-byte aligned, so they are copied, never borrowed as a Rust `u128`
 // (16-byte aligned since Rust 1.77).
 macro_rules! wide {
@@ -220,7 +220,7 @@ macro_rules! tuple {
         }
     };
 }
-/// A Vesper array `[T; N]` (#1091) is the homogeneous tuple: `N` values of
+/// A Vesper array `[T; N]` is the homogeneous tuple: `N` values of
 /// `T` in order. Bindings name an array of more than [`MAX_TUPLE`] elements
 /// `[T; N]` and any shorter one as a Rust tuple.
 impl<T: Abi, const N: usize> Abi for [T; N] {

@@ -1,13 +1,13 @@
-//! Finds the compiler under test and the repository it runs in (#2743).
+//! Finds the compiler under test and the repository it runs in.
 //!
 //! The compiler is, in order:
 //! 1. `$VESPER`, a path or a bare name looked up on `PATH`;
 //! 2. under Bazel, `vesper` on `PATH`, which the test launcher points at
-//!    `//:vesper_shipped`, the Stage 2-built Rust-free compiler.
+//!    `//:vesper_shipped`, the Stage 2-built compiler.
 //!
-//! Every command starts in the repository root, where the root package's
-//! CLI tests ran, so relative paths such as `examples/fibonacci.ves` keep
-//! working. A test that needs another directory sets its own.
+//! Every command starts in the repository root, so relative paths such as
+//! `examples/fibonacci.ves` resolve. A test that needs another directory sets
+//! its own.
 #![allow(dead_code)]
 
 use std::{

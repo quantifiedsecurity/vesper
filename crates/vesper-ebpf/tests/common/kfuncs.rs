@@ -1,6 +1,5 @@
-//! Corpus cases for the wave-seven additions: the RCU, irq-flag and
-//! open-coded `bpf_iter_num` kfuncs, and widening of loop states
-//! (`bpf_loop` callbacks and iterators). Appended to
+//! Corpus cases for the RCU, irq-flag and open-coded `bpf_iter_num` kfuncs, and
+//! widening of loop states (`bpf_loop` callbacks and iterators). Appended to
 //! [`super::corpus::corpus`]; every case's kernel verdict is checked by
 //! `tests/kernel_diff.rs` where the host loads programs.
 

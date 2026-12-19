@@ -211,7 +211,7 @@ impl LossRecovery {
         });
     }
 
-    /// The peer's `max_ack_delay` from its transport parameters (wave six).
+    /// The peer's `max_ack_delay` from its transport parameters.
     pub fn set_max_ack_delay_ns(&mut self, max_ack_delay_ns: u64, now_ns: u64) {
         self.state.max_ack_delay_ns = max_ack_delay_ns;
         b::recovery_set_timer(&mut self.state, &self.rtt.0, &self.spaces, now_ns);

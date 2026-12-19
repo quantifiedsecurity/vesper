@@ -112,7 +112,8 @@ pub enum RetireOutcome {
     AwaitingCompletion,
 }
 
-/// The §35.2 `linear effect XdpNic`, minus `park_for_ack_or_pto` (lane 4).
+/// The §35.2 `linear effect XdpNic`, minus `park_for_ack_or_pto`
+/// (vesper-warp-wheel parks leases).
 pub trait XdpNic {
     /// `harvest_rx_single`: the next received frame, `Ok(None)` if the rx ring
     /// is empty, or a typed rejection of a malformed descriptor (whose chunk,

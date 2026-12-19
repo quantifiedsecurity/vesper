@@ -1,7 +1,7 @@
-//! Part 2 differential oracle suite (#1407): pins bit-for-bit behavior of
+//! Part 2 differential oracle suite: pins bit-for-bit behavior of
 //! simnet, session (Monitor, LeakAuditor, RawSession, Session/Endpoint/MemoryNet),
 //! raft wire codecs/checker/QuorumRule/run_cluster, and replog against exact
-//! digests recorded on `cf28be7a` (pure Rust before deleting the Rust logic).
+//! digests recorded from a pure Rust build (commit `cf28be7a`).
 
 #![allow(clippy::type_complexity, clippy::field_reassign_with_default)]
 

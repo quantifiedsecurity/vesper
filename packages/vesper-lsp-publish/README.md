@@ -1,12 +1,11 @@
 # @vesper/lsp-publish
 
 The `textDocument/publishDiagnostics` payload of `vesper lsp` for a failed
-analysis, in Vesper (#1828 part 13b). It ports `diagnostic_payload`, the
-analysis-unavailable warning and the publication filter of
-`src/lsp/session.rs`:
+analysis: the diagnostic payload, the analysis-unavailable warning and the
+publication filter. `@vesper/lsp-session` publishes through it.
 
-- a parse or semantic failure is rendered by the Vesper port of
-  vesper-diagnostics (`prepare_check`, then `lsp`), and its status is
+- a parse or semantic failure is rendered by `@vesper/diagnostics`
+  (`prepare_check`, then `lsp`), and its status is
   `parse_error` or `semantic_error`;
 - a rendering error publishes one analysis-unavailable warning at the
   document origin, with the kind `invalid_compiler_span` for a span error
@@ -17,17 +16,13 @@ analysis-unavailable warning and the publication filter of
   without related-information support, and `data` with help without
   help-data support.
 
-`lsp_diagnostic_payload` reads the words of
-`session::diagnostic_payload_words` and answers the JSON object of
-`session::diagnostic_payload_answer`. The package is separate from
+`lsp_diagnostic_payload` reads the failure as words and answers the JSON
+object; `publish_params` and `checked_params` build the notification params.
+The package is separate from
 `@vesper/lsp-features` because `@vesper/diagnostics` and `@vesper/span`
 both declare the variants of `Resource`, and enum variants share one
 namespace across a program's packages.
 
-`Diagnostics::new`'s checks, which the Rust build runs between `prepare`
-and `to_lsp`, are not repeated: with no fixes, each is implied by a passing
-`prepare_check` (the same span checks, a stronger work bound and twice the
-metadata bound).
-
-Tests: `diagnostic_payload_matches_rust` and the ignored
-`diagnostic_payload_speed` in `tests/self_host_lsp_features.rs`.
+With no fixes, a passing `prepare_check` implies every check that building
+the diagnostics would run (the same span checks, a stronger work bound and
+twice the metadata bound), so they are not repeated.

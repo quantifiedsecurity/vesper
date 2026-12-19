@@ -1,4 +1,4 @@
-//! Wave-seven capability effects (design §23.2, §32.1-§32.2, §36): the
+//! Capability effects (design §23.2, §32.1-§32.2, §36): the
 //! built-in secret operations and their bitwise intrinsics, `ConstDenorm`,
 //! `RtBus`, interprocedural secret-parameter inference, taint through
 //! handler resumes, the policy inputs, and the Lean model of the taint rules.
@@ -137,7 +137,7 @@ fn expected_code(source: &str) -> String {
         .to_string()
 }
 
-/// Converted from the root tests/capability_effects_more.rs.
+/// Each rejected fixture reports its rule at a span inside its own source.
 #[test]
 fn rejected_fixtures_report_their_rule_inside_the_source() {
     let mut seen = std::collections::BTreeSet::new();
@@ -175,7 +175,7 @@ fn rejected_fixtures_report_their_rule_inside_the_source() {
         );
         seen.insert(code);
     }
-    // Every new rule has a negative fixture (E0700/E0701/E0100 for the new
+    // Every rule here has a negative fixture (E0700/E0701/E0100 for the
     // ConstDenorm capability, E0702/E0703 for inference and resumes).
     for code in [
         "E0100", "E0200", "E0700", "E0701", "E0702", "E0703", "E0707", "E0720", "E0724", "E0725",

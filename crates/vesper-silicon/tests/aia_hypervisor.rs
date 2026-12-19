@@ -1,4 +1,4 @@
-//! Wave-nine AIA: guest interrupt files and VS-level claims, `eidelivery`
+//! AIA virtualization: guest interrupt files and VS-level claims, `eidelivery`
 //! 0x40000000 (the APLIC's direct outputs through the IMSIC's position),
 //! and PCI `msi-map`/`msi-parent` routing with `dma-ranges`, on the
 //! hand-written `vesper-aia-hyp` board, the QEMU 8.2.2 `virt` dumps and the

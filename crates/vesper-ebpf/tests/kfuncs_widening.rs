@@ -1,8 +1,8 @@
-//! The wave-seven kfuncs (RCU read-side regions, irq flags, open-coded
-//! `bpf_iter_num` iterators) and loop widening: loops whose state changes
-//! on every iteration converge only with widening, run to the expected
-//! results in the interpreter, and (where the host loads programs) return
-//! the same values under `BPF_PROG_TEST_RUN`.
+//! The kfuncs (RCU read-side regions, irq flags, open-coded `bpf_iter_num`
+//! iterators) and loop widening: loops whose state changes on every iteration
+//! converge only with widening, run to the expected results in the interpreter,
+//! and (where the host loads programs) return the same values under
+//! `BPF_PROG_TEST_RUN`.
 
 mod common;
 

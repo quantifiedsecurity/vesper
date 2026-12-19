@@ -3,15 +3,18 @@
 The Strata host allocators of manuscript chapter 13 include bounded regions with
 checked handles, region collections (`RegionVec`, `RegionString`,
 `RegionFlatTable`, `RegionSlotArena`, `RegionTiled2`), `CacheBTree`, `Tiled`,
-slabs and virtual arenas. `ARENA.md`, `FLAT.md` and `TILED.md` describe the
-collections.
+slabs and virtual arenas. [ARENA.md](ARENA.md), [FLAT.md](FLAT.md) and
+[TILED.md](TILED.md) describe the collections.
 
-The library runs the monomorphic region and vector bookkeeping in
-`vesper/src/lib.ves`. The compiler bootstraps with `vesper-alloc-seed`,
-whose Rust implementation lives in `seed/src/`. The `vesper-port` feature
-remains available for compatibility. Run `aspect ci flip-gate -- vesper-alloc`
-to test both builds, compare their allocation traces and measure ABBA
-timings. Issue #7365 tracks the performance cost.
+The monomorphic region and vector bookkeeping is Vesper, in
+[`vesper/src/`](vesper/src). `build.rs` links it into every build of the crate;
+the `vesper-port` feature is accepted for compatibility and changes nothing.
+The Rust in `src/` provides the public API and typed wrappers, the generic
+`CacheBTree`, destructors, the atomic remote-free queue and the OS memory shims.
+
+`aspect crate alloc check` builds the crate with and without the feature and
+confirms that a deliberately wrong Vesper build (`vesper-port-divergent`) is
+caught by the expected test in each Vesper area.
 
 On Windows, the 2 MiB hint aligns the usable base within a lazily committed
 reservation. `AlignedOnly` makes no claim about the physical page size.

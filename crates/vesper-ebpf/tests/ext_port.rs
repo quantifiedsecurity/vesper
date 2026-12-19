@@ -2,8 +2,7 @@
 //! the Rust ones, result for result: objects this crate writes for every
 //! corpus program (with maps, kfuncs, line info and CO-RE relocations of
 //! every kind added), thousands of mutated copies of their `.BTF.ext` and
-//! `.BTF`, and every type of random and host BTF. Port wave P3a lane 6
-//! (#1041).
+//! `.BTF`, and every type of random and host BTF.
 #![cfg(feature = "vesper-port")]
 
 mod common;

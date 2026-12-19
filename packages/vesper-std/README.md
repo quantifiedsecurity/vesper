@@ -1,10 +1,11 @@
 # @vesper-std
 
-The Vesper standard library, written in Vesper. It is the porting kit's
-library half (port wave P0 lane 8, issue #897; survey in
-`docs/maintenance/vesper-port-survey.md`). Every package declares
-`capability_ceiling = ["Fail", "Alloc"]` and is plain Vesper over the builtin
-`ChunkSeq[T]` and `Slice[T]`.
+The Vesper standard library, written in Vesper. Each directory is its own
+package. The pure packages declare `capability_ceiling = ["Fail", "Alloc"]`
+and are plain Vesper over the builtin `ChunkSeq[T]` and `Slice[T]`; the
+packages that reach the operating system import a `.vsys` library
+(`StdEnv`, `StdFs`, `StdProcess`, `StdCpu`, `StdTerminal`) and add it to their
+ceiling.
 
 | Package | Directory | Contents |
 |---|---|---|
@@ -16,9 +17,23 @@ library half (port wave P0 lane 8, issue #897; survey in
 | `@vesper-std/toml` | `toml/` | `parse` (a `Doc`: the `toml` crate's tree with toml_edit's entry order and spans, or its exact error text) and `dump` (a canonical text form for differential tests) |
 | `@vesper-std/sugar` | `sugar/` | control-flow `sugar` (manuscript §7.5): `guard let PAT = e else { .. };` binds `PAT` for the rest of the block or leaves it; `when let PAT = e { .. }` runs the block only when `e` matches. Import them with `use @vesper-std/sugar::{guard, when};` |
 | `@vesper-std/stream` | `stream/` | `Stream`, `EffStream`, `TryStream`, `IntoStream`, `Sink`, and the linear `Emit` effect. Includes pull sources, lazy adapters, terminal folds, and push handlers. |
+| `@vesper-std/arena` | `arena/` | `Arena[T]`: typed index arenas over one `ChunkSeq[T]` |
+| `@vesper-std/graph` | `graph/` | Compact directed index graphs |
+| `@vesper-std/hash` | `hash/` | Content digests and table hashes |
+| `@vesper-std/intern` | `intern/` | `Interner`: each distinct string as a dense 32-bit `Symbol` |
+| `@vesper-std/sort` | `sort/` | Sorting over lent slices |
+| `@vesper-std/unicode` | `unicode/` | Unicode normalization and case mapping over UTF-8 bytes, from tables generated from the Unicode Character Database |
+| `@vesper-std/verify` | `verify/` | Mathematical integers for verification, and the `ghost_calc` and `while_verified` sugars |
+| `@vesper-std/test` | `test/` | Assertion helpers for Vesper Anvil tests |
+| `@vesper-std/env` | `env/` | Process arguments, environment variables and current directory, over `StdEnv` |
+| `@vesper-std/fs` | `fs/` | Files and directories, over `StdFs` |
+| `@vesper-std/process` | `process/` | Child processes, over `StdProcess` (see [its README](process/README.md)) |
+| `@vesper-std/terminal` | `terminal/` | Terminal access, over `StdTerminal` |
+| `@vesper-std/script` | `script/` | Owned OS strings (uninterpreted bytes on POSIX, WTF-8 on Windows) for scripts |
+| `@vesper-std/cli` | `cli/` | Runtime support for a script's derived command line |
 
 `tests/` is the `@vesper-std/tests` package: unit tests for every public
-function, and Vesper ports of the Strata conformance trace generators.
+function, and the Strata conformance trace generators.
 
 ## Catalog sugar
 
@@ -54,7 +69,7 @@ pub fn main() -> u64 {
 
 Each returning path must initialize every leaf exactly once. The checker
 tracks nested fields, forwarded writes and branch joins within the
-compiler's field schema budget. The parameter remains write-only through
+compiler's field schema budget. The parameter is write-only through
 return. Completion makes a local an ordinary owned value, including its
 linear consumption obligation. A call only initializes its destination
 on the normal return edge. A later abort cannot discard an initialized
@@ -116,12 +131,13 @@ time calculation uses wrapping subtraction across a clock rollover.
 The source verifier checks `ghost calc` in integer proofs and verifies
 word-loop invariants and decreasing measures before masking the checked
 annotations. Masking preserves the byte offsets of executable code.
-Stage 2 checks proofs during package loading. For a Cargo-built
-compiler, place the Vesper verifier `vesper-proof` next to `vesper` or
-on `PATH` before running a package containing proof syntax. Build it
-from `packages/vesper-tool-proof`. The compiler rejects those modules
-if the verifier is unavailable or cannot verify the annotations.
-Stage 2 `vesper emit file.ves --emit lean` includes the checked chains
+Stage 2 checks proofs during package loading, with the Vesper verifier
+`vesper-proof` (`packages/vesper-tool-proof`) next to `vesper` or on `PATH`.
+The compiler rejects those modules if the verifier is unavailable or cannot
+verify the annotations. The shipped build does not include `vesper-proof`:
+`vesper build` declines its dependencies `@vesper/check-data`,
+`@vesper/verify-source` and `@vesper/coma`.
+`vesper emit file.ves --emit lean` includes the checked chains
 as Lean `calc` blocks and the loop obligations as Boolean formulas for
 `bv_decide`. The word verifier requires a decreasing measure. A loop
 can supply a function's only proof obligations.
@@ -153,9 +169,9 @@ Keys need the builtin `Ord` (`CacheBTree`, `OrderedSet`) or `Eq + Hash`
 them; a struct opts in with empty impls such as `impl Ord for Point {}`.
 
 Pull-stream adapters own their sources. Terminal consumers such as `find`,
-`nth`, and `collect_seq` take an `inout` stream, so it remains available after
+`nth`, and `collect_seq` take an `inout` stream, so it is still available after
 the call. Import `Stream` alongside the source to call `.next()` or use
-`for item in inout source` with the Rust front end.
+`for item in inout source`.
 
 ## Design notes
 
@@ -167,31 +183,29 @@ the call. Import `Stream` alongside the source to call `.next()` or use
   indexed by `u64`, so the tree holds no pointers. Removal does not merge
   nodes: leaves may become empty and every read skips them. Rebalancing on
   removal, the SIMD rank search and the `B` parameter of the manuscript are
-  follow-up work.
+  not implemented.
 - **`RadixSeq`.** The 32-way radix sequence of manuscript chapter 13 over
   `ChunkSeq`. `freeze` is O(1) and starts a new epoch; later edits copy only the
   path they touch, so snapshots never change. Nodes are reclaimed only when the
   sequence is dropped.
-- **No ambient allocation effect yet.** `ChunkSeq` allocation is ambient
-  (#886), so the packages' rows show only `Fail` where a function can fail.
 - **Inside `inout` methods** code uses `try_get`/`try_set`, because an
   abortable effect may not cross a live `inout` loan (E0402).
 - **Strings.** `fmt` writes ASCII into `ChunkSeq[u8]`; module `fmt::text`
-  wraps the same formatters and parsers for `String` and `Str` (#896). Float
-  formatting is follow-up work.
-- **Eq, Ord, Hash** are still builtin traits of the compiler.
+  wraps the same formatters and parsers for `String` and `Str`. There is no
+  float formatting.
+- **Eq, Ord, Hash** are builtin traits of the compiler.
 
 ## Tests
 
-`tests/vesper_std.rs` checks each package on its own, runs the unit tests in
-the evaluator and natively, and requires the seven traces in
-`crates/vesper-alloc/tests/fixtures/strata/` to regenerate byte for byte from
-the Vesper `CacheBTree` and `RadixSeq`. Run a single suite by hand with:
+Run the unit tests of one package, or the integration suite and conformance
+traces in `tests/`:
 
 ```sh
-vesper run --include-tests --no-opt --entry run_all packages/vesper-std/tests
-vesper jit --include-tests --no-opt --entry trace_digest packages/vesper-std/tests
+vesper test packages/vesper-std/core
+vesper test packages/vesper-std/tests
 ```
 
-The self-hosted front end cannot parse `use` yet (#880), so these sources are
-skipped by its corpus tests until it can.
+The traces must regenerate byte for byte the seven reference traces in
+[`crates/vesper-alloc/tests/fixtures/strata/`](../../crates/vesper-alloc/tests/fixtures/strata)
+from the Vesper `CacheBTree` and `RadixSeq`; `crates/vesper-cli-tests`
+(`std_models.rs`, `imported_source_tests.rs`) runs them.

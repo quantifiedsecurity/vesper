@@ -1,7 +1,7 @@
 //! Checks that every directory under `packages/` is listed in the gate's
-//! tables, and drives the Rust-free CLI package on small inputs. The compiler
-//! package builds, the lowering smokes and the `.vsys` refusal moved to
-//! `tests/wasm-probes/compiler-packages` (#8345).
+//! tables, and drives the CLI package on small inputs. The compiler package
+//! builds, the lowering smokes and the `.vsys` refusal are in
+//! `tests/wasm-probes/compiler-packages`.
 mod support;
 
 use support::packages::*;
@@ -42,8 +42,8 @@ fn stage2_fixed_point_lists_every_package() {
     );
 }
 
-/// @vesper/cli's replacement for @vesper/driver-engines' engines module
-/// (#2919), which its Stage 2 build reads instead of that module (#2990).
+/// @vesper/cli's replacement for @vesper/driver-engines' engines module,
+/// which its Stage 2 build reads instead of that module.
 const CLI_ENGINES_OVERRIDE: &str =
     "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
 /// The module it replaces.

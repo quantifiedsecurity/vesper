@@ -1,68 +1,35 @@
 # RegionSeq Wasm execution matrix
 
-The expanded matrix passed all 60 component builds, invocations and width
-controls. All 30 pairs matched byte for byte. See the [qualification
-record](region-sequence-qualification.md) for the updated compiler hashes.
-The table and hashes below preserve the initial run for comparison.
+`aspect ci test-region-sequence` builds each region-sequence program below
+with two self-hosted compiler stages and runs it under the standalone Wasm
+backend:
 
-On 2026-12-16 all 52 standalone Wasm component builds and invocations passed.
-For each of 13 inputs and two memory widths, `cmp` found byte-identical output
-from stages A and B. That comparison concerns the emitted test components.
-The two compiler binaries themselves have different hashes.
-
-## Artifact identity
-
-The compiler inputs came from the fixed-point gate's
-`vesper-stage2-gate-2669957-fixed-point-0` directory. They were copied before
-test cleanup. The local evidence directory is `target/region-tmp/wasm-evidence`.
-The table records SHA-256 values. The precompiled files are local trusted
-artifacts for this host. Rebuild them from the corresponding Wasm binaries.
-
-| Artifact | SHA-256 |
-| --- | --- |
-| Stage A, `stage2_a.wasm` | `63927cec29a2848d7479a21bfcc52ddb41f8bc1635f6fd2ad9a89415c5fc8df3` |
-| Stage B, `stage2_b.wasm` | `da22bf4c967bd89ef88d0e92d346065f9732a6fa5937e033a0be212d83cfcfb7` |
-| `stage2_a.cwasm` | `8ab64f586a7a406f0e3a88fda4e65ddb1cef8ec415115c56ed2161894ad78265` |
-| `stage2_b.cwasm` | `92dbf8793f9e5fd1144aaf2d21bac0fd58308de62f52f679da7326e313a3539a` |
-| Wasmtime 51.0.1, Linux x86-64 | `a29b54a6ab83f5d70d85af3f1315135ca573955a63e8b3296cd6ca8b374b6890` |
-
-## Commands
-
-Use the evidence directory as the working directory. Replace `<stage>` with
-`a` or `b`, `<case>` with an input name below, `<repo>` with the absolute
-checkout path and `<width>` with 32 or 64. Wasmtime used default optimization
-settings. The 16 GiB reservation applies to the compiler. Only the second
-build command requests an output with a 64-bit heap.
-
-```text
-wasmtime compile -O memory-reservation=17179869184 stage2_<stage>.wasm -o stage2_<stage>.cwasm
-wasmtime run -O memory-reservation=17179869184 --allow-precompiled --dir .::/out --dir <repo>::/repo stage2_<stage>.cwasm /out/<case> /out/<case>-<stage>-32.wasm
-wasmtime run -O memory-reservation=17179869184 --allow-precompiled --env VESPER_STAGE2_HEAP_PAGES=262144 --dir .::/out --dir <repo>::/repo stage2_<stage>.cwasm /out/<case> /out/<case>-<stage>-64.wasm
-sha256sum <case>-<stage>-<width>.wasm
-cmp <case>-a-<width>.wasm <case>-b-<width>.wasm
+```sh
+aspect ci test-region-sequence -- stage2_a.wasm stage2_b.wasm
 ```
 
-Use the first invocation for ordinary cases. Use the second for **physical**
-on both stages and widths. This injects a 128 MiB linear memory ceiling.
+Put Wasmtime on `PATH` or set `WASMTIME_BIN` to its absolute path. The task
+reads this file: it takes the first `toml` block as the package manifest and,
+for each `###` section below, the first `vesper` block as that program's
+`src/lib.ves`. Every `###` heading must name a program the task expects, so
+add a heading here only together with its expected result in
+`.aspect/region-sequence.axl`.
 
-```text
-wasmtime run --invoke 'main()' <case>-<stage>-<width>.wasm
-wasmtime run -W max-memory-size=134217728 --invoke 'main()' physical-<stage>-<width>.wasm
-```
+For each program, each stage and each memory width (wasm32 and memory64),
+the task builds a component, runs `main()`, and checks the result against the
+table below. It then checks that both stages emitted byte-identical
+components. As a width control it runs each component again with
+`-W memory64=n`: a wasm32 component must return the same value, and a
+memory64 component must fail with
+`memory64 must be enabled for 64-bit memories`. The `physical` program runs
+with a 128 MiB linear memory ceiling.
 
-For the width control, repeat the appropriate invocation with
-`-W memory64=n` after `run`. All 26 narrow components returned their original
-values. All 26 wide components exited 1 with the expected diagnostic
-`memory64 must be enabled for 64-bit memories`. These deliberate validation
-failures are separate from the execution matrix.
+## Expected results
 
-## Expected observations and limitations
+Usage is the logical byte charge reported by `r.used()`. Only the scalar
+result is observed directly.
 
-Usage is the logical byte charge reported by `r.used()`. Intermediate values
-below follow from the operations. Only the scalar result is observed directly
-in each case.
-
-| Case | Charge and result |
+| Program | Charge and result |
 | --- | --- |
 | align | One u8 byte, seven padding bytes and eight u64 bytes give 16. |
 | big | One u8 byte, fifteen padding bytes and sixteen u128 bytes give 32. |
@@ -80,116 +47,22 @@ in each case.
 | unit | Maximum u32 capacity for Unit costs zero payload bytes. The first push yields length 1. |
 | zoverflow | One existing Unit plus u32 maximum exceeds the count bound. The rejected reserve leaves charge zero and length 1. |
 
-The physical case requests 536,870,912 u16 elements in total. Their logical
-1 GiB fits the region exactly. Wasm stores each in an eight-byte cell, so
-the data alone need 4 GiB before headers. A wasm32 heap cannot fit that
-range. The memory64 variant has enough address space but runs with the
-injected ceiling. Neither run tests successful multi-GiB provisioning or
-real system-wide exhaustion. The rollback checks cover the values read and
-subsequent operations in the fixtures. They do not directly inspect hidden
-metadata or prove every allocator failure path. This matrix exercises the
-standalone Wasm backend only.
+## Limitations
 
-## Execution results
+The `physical` program requests 536,870,912 u16 elements in total. Their
+logical 1 GiB fits the region exactly, but Wasm stores each in an eight-byte
+cell, so the data alone need 4 GiB. A wasm32 heap cannot fit that range, and
+the memory64 run has the injected ceiling. Neither run tests successful
+multi-GiB provisioning or real system-wide exhaustion. The rollback checks
+cover the values read and the operations that follow; they do not inspect
+hidden metadata or prove every allocator failure path. The matrix exercises
+the standalone Wasm backend only.
 
-Build and run columns are process exit statuses. A build also had to produce
-a new, hashable component. Each result matched its expected observation.
-No cases were skipped and no fallback was used.
+The native compiler accepts only the region-sequence layouts and control flow
+it can lower. For example, repeated construction needs a local receiver whose
+uses cannot carry the descriptor across a loop edge.
 
-| Case | Compiler | Heap bits | Build | Run | Result |
-| --- | --- | ---: | ---: | ---: | ---: |
-| align | A | 32 | 0 | 0 | 16 |
-| align | A | 64 | 0 | 0 | 16 |
-| align | B | 32 | 0 | 0 | 16 |
-| align | B | 64 | 0 | 0 | 16 |
-| big | A | 32 | 0 | 0 | 32 |
-| big | A | 64 | 0 | 0 | 32 |
-| big | B | 32 | 0 | 0 | 32 |
-| big | B | 64 | 0 | 0 | 32 |
-| helper | A | 32 | 0 | 0 | 32 |
-| helper | A | 64 | 0 | 0 | 32 |
-| helper | B | 32 | 0 | 0 | 32 |
-| helper | B | 64 | 0 | 0 | 32 |
-| interleaved | A | 32 | 0 | 0 | 84 |
-| interleaved | A | 64 | 0 | 0 | 84 |
-| interleaved | B | 32 | 0 | 0 | 84 |
-| interleaved | B | 64 | 0 | 0 | 84 |
-| many | A | 32 | 0 | 0 | 4351 |
-| many | A | 64 | 0 | 0 | 4351 |
-| many | B | 32 | 0 | 0 | 4351 |
-| many | B | 64 | 0 | 0 | 4351 |
-| pair | A | 32 | 0 | 0 | 52 |
-| pair | A | 64 | 0 | 0 | 52 |
-| pair | B | 32 | 0 | 0 | 52 |
-| pair | B | 64 | 0 | 0 | 52 |
-| physical | A | 32 | 0 | 0 | 27 |
-| physical | A | 64 | 0 | 0 | 27 |
-| physical | B | 32 | 0 | 0 | 27 |
-| physical | B | 64 | 0 | 0 | 27 |
-| probe | A | 32 | 0 | 0 | 32 |
-| probe | A | 64 | 0 | 0 | 32 |
-| probe | B | 32 | 0 | 0 | 32 |
-| probe | B | 64 | 0 | 0 | 32 |
-| records | A | 32 | 0 | 0 | 1048576 |
-| records | A | 64 | 0 | 0 | 1048576 |
-| records | B | 32 | 0 | 0 | 1048576 |
-| records | B | 64 | 0 | 0 | 1048576 |
-| rollback | A | 32 | 0 | 0 | 31 |
-| rollback | A | 64 | 0 | 0 | 31 |
-| rollback | B | 32 | 0 | 0 | 31 |
-| rollback | B | 64 | 0 | 0 | 31 |
-| slice | A | 32 | 0 | 0 | 50 |
-| slice | A | 64 | 0 | 0 | 50 |
-| slice | B | 32 | 0 | 0 | 50 |
-| slice | B | 64 | 0 | 0 | 50 |
-| unit | A | 32 | 0 | 0 | 1 |
-| unit | A | 64 | 0 | 0 | 1 |
-| unit | B | 32 | 0 | 0 | 1 |
-| unit | B | 64 | 0 | 0 | 1 |
-| zoverflow | A | 32 | 0 | 0 | 1 |
-| zoverflow | A | 64 | 0 | 0 | 1 |
-| zoverflow | B | 32 | 0 | 0 | 1 |
-| zoverflow | B | 64 | 0 | 0 | 1 |
-
-## Emitted component hashes
-
-Each SHA-256 applies to both stage outputs for that input and width.
-
-| Case | Heap bits | SHA-256 |
-| --- | ---: | --- |
-| align | 32 | `ec2a55c25eb6e273505dc71012b7d4e95f4afc33edc8cb35d3d985b6b39b9e5b` |
-| align | 64 | `6fad7efd22de0292c103e81b1fe8dd9d0c8a2994e1b89aee6289f874d98e09ce` |
-| big | 32 | `3186173266c4987b292d9b4040d38f7488dec47157dc26b4274f227d4e44f524` |
-| big | 64 | `1b55246dc7d2c3600f7419195e8700249b5672c7b4bdb4cd45a96ffa0bebb1fc` |
-| helper | 32 | `cc022fe5488a4fb01fc572bbbdcf6e54a38b9c1536b165b48987aecfe4e5b9d8` |
-| helper | 64 | `0a13b5922f4a6f84d5fbef85d22618123e2e93c6e8839c6d685bd016ffa5fbe3` |
-| interleaved | 32 | `29ecc0c5e5bd713b6d54fe463b4bfdabca3329c6ce267b7985ccd48ee9db896e` |
-| interleaved | 64 | `dcfefaca6cc320767355b29e864cd152c1fa38d25662a1a8e83034ee16287b34` |
-| many | 32 | `1972da6beef52c4f5935f3337b9cbbecfe228113eab72b19169c0bca2a51c7af` |
-| many | 64 | `7416d69ba9a5f7f0c43b745c237d0e4591fff4ee8d5538031bc3ec347f60f818` |
-| pair | 32 | `f8fd701f8e2bd53a58fecd7d2f4b1cb33554b95cb9ec93f6ca0077a121df44b4` |
-| pair | 64 | `28ae59dcb735b44526b15bb7e5102a7f482ad7ccc604975abd9e3eab4e38e4fb` |
-| physical | 32 | `77e563da171b249ae298ba0247f95106379bc34e481994077da57260df6e4b8c` |
-| physical | 64 | `01ae352c5bf51fca314e14f3ff3d7d60f6056e87fcf090e575227b4bdc026d01` |
-| probe | 32 | `4d4466129f2d273106d39ee7795137ac123a56365684a19d6ecd1da272ebd102` |
-| probe | 64 | `14c992243767f1d37a3486696256a687b1dcbcf603ddd606d347bc33149d0148` |
-| records | 32 | `045fb6ac5cc9af3fc648f7fa495d1c4e178c596189000a7e1a8b7f2fca16a4df` |
-| records | 64 | `d125f8b93d387e4a6f9013658e9ce054e9292b914822834d131c195c8d99453a` |
-| rollback | 32 | `113876f066f658cda4b5d1859b88ef520b5412f399d858100d2d1d9a8b64d962` |
-| rollback | 64 | `20bfa4f4193bcc4f65d3a95d989b1b36e0539f8b357320600882e92928b7131a` |
-| slice | 32 | `8baab62968b0e047ae0286f7ce96f85e01458115de4b184c8b3451b8eace631e` |
-| slice | 64 | `391474283516938c0f03714a713e7620d73d4e881923cf62e38a1c7e78cb9119` |
-| unit | 32 | `d59142e2bbd4f20d42f026d2d71484e2759e640dc1f38c070cd90ce63865022c` |
-| unit | 64 | `f9931805f78506624a02491f6f5c713ef1e311607ec04e801c1948543da92de8` |
-| zoverflow | 32 | `ab69ed5a5f9c05f890665e31e547032e95ab5c41762b55c8fa824a57fd10f9cd` |
-| zoverflow | 64 | `ef4a7773816618b39f192fb0dea4e103a5758b98f847cff4bb9b142c961f4e96` |
-
-## Reproduction inputs
-
-Run `aspect ci test-region-sequence -- stage2_a.wasm stage2_b.wasm`
-with Wasmtime on PATH or set WASMTIME_BIN to its absolute path. The task
-also covers mixed indexed storage and direct recursion, added after the
-original 52 executions.
+## Programs
 
 Each fixture is a separate package. Put its source below in
 `<case>/src/lib.ves` and use the following `<case>/Loom.toml`, with

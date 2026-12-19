@@ -1,5 +1,4 @@
-//! The port-backed build of [`Region`] (`cfg(vesper_port)`, port wave P1
-//! lane 6, #903).
+//! The port-backed build of [`Region`] (`cfg(vesper_port)`).
 //!
 //! Every decision is made by the Vesper `Book` in `vesper/src/lib.ves`:
 //! placement, the growth policy, the reservation bound, serials, handle

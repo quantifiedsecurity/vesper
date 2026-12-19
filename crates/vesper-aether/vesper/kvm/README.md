@@ -18,7 +18,7 @@ Its built-in ELF loads at 1 MiB. The guest follows EBX to Xen's
 port 0x10 in order and halts.
 
 Both paths verify the complete memory-slot plan before creating the VM.
-The shared `@vesper/aether-boot` package contains the existing Aether
+The shared `@vesper/aether-boot` package contains the Aether
 slot verifier, PVH ELF parser and their common helpers. Cargo and Bazel
 use the same source for the library and its differential tests.
 The PVH loader writes the GDT, start info, RAM map and command line.
@@ -137,9 +137,8 @@ mapping stays unchanged.
 Whole multiples of 2 MiB try huge pages first, falling back to 4 KiB
 pages if allocation or mapping fails. `--load-huge-pvh` requires a
 multiple of 2 MiB and exits 77 if the huge-page backing is unavailable.
-On this host the huge-page pool was empty. The kernel returned ENOSPC
-during allocation, then the ordinary memfd received all four seals
-and passed the isolation checks.
+With an empty huge-page pool the kernel returns ENOSPC during allocation,
+and the ordinary memfd receives all four seals and the isolation checks.
 
 ## Userfaultfd restore
 
@@ -171,12 +170,9 @@ the whole command. A blocked KVM_RUN may never return to the exit loop.
 `--replay-demand-uffd-pvh` and `--replay-demand-copy-pvh` run the
 built-in PVH, packed console, packed block and network traces with real
 user-mode faults. Each helper requires at least one fault and fewer
-faults than RAM pages. An x86-64 Linux trace showed 23 CONTINUE calls
-for the minor mapping and 5 COPY plus 18 ZEROPAGE calls for the missing
-mapping, including the first prefetched page. Both helpers observed
-POLLHUP and exited successfully. The kernel rejected unrestricted
-userfaultfd with EPERM, so kernel-originated KVM faults remain untested
-on this machine. Set `VESPER_REQUIRE_UFFD=1` to require both live
+faults than RAM pages, and exits successfully on POLLHUP.
+Kernel-originated KVM faults need a kernel that allows unrestricted
+userfaultfd. Set `VESPER_REQUIRE_UFFD=1` to require both live
 user-mode replays and `VESPER_AETHER_REQUIRE_DEMAND=1` to require
 kernel-fault KVM boots in the Rust loader comparison.
 
@@ -194,13 +190,10 @@ an existing page one page at a time.
 The helper skips prefetched pages. A fully prefetched image needs no
 helper.
 
-The native Stage 2 boot test with `VESPER_REQUIRE_UFFD=1` performed 18
-registrations. Each mode handled five image dumps, three additional
-4 MiB images with empty, sparse and full hot sets, and one 2 MiB boot
-attempt. A syscall trace recorded 5,703 continues for 7,424 pages,
-38 copies for 1,759 pages and 5,665 zero-page operations. Each fully
-prefetched 4 MiB mapping used two 512-page operations. Both modes matched the
-Rust loader. The live KVM probe remained unavailable.
+With `VESPER_REQUIRE_UFFD=1` the boot test runs each mode over five
+image dumps, three 4 MiB images with empty, sparse and full hot sets, and
+one 2 MiB boot attempt, and compares the result with the Rust loader. A
+fully prefetched 4 MiB mapping uses two 512-page operations.
 
 ### Record fault order
 
@@ -230,18 +223,15 @@ cargo +1.100.0 test --offline -p vesper-aether --test uffd -- --include-ignored 
 ```
 
 The Vesper differential compares both groups and exact fault order
-with Rust `MinorRegion` and `LazyRegion` using the same PVH image. Each
-runner matched twelve real userfaultfd sessions covering cold, sparse,
-fully prefetched, repeated and no-touch cases. Six malformed requests
-failed. With both COPY and CONTINUE, the second prefetch reported 703
-already-present pages on the sparse image and 1,024 on the full one.
-A syscall trace confirmed EEXIST on both the batch and per-page retries.
-Ten more sessions per runner compared the four-worker versions with
-Rust threads, including a permutation of all 1,024 pages. The test checks
-the exact set of cold pages, prefetch and resolution counts, and the
-accounting of any duplicate faults. A native Stage 2 syscall trace
-confirmed four CLONE_THREAD calls and the eventfd semaphore. The test
-does not require a duplicate fault because scheduling can coalesce them.
+with Rust `MinorRegion` and `LazyRegion` using the same PVH image. It
+runs twelve real userfaultfd sessions per runner, covering cold, sparse,
+fully prefetched, repeated and no-touch cases, and six malformed requests
+that must fail. With both COPY and CONTINUE, a repeated prefetch reports
+the already-present pages. Ten more sessions per runner compare the
+four-worker versions with Rust threads, including a permutation of all
+1,024 pages. The test checks the exact set of cold pages, prefetch and
+resolution counts, and the accounting of any duplicate faults. It does
+not require a duplicate fault because scheduling can coalesce them.
 
 ## VirtIO console transport
 
@@ -480,22 +470,18 @@ request preserves the neighboring bytes in the run mapping.
 ## Test inventory
 
 The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
-suites passed 17 tests with `--features vesper-port,kvm`. The last two
-hardware cases checked unavailability. The additional loader comparison
-passed against both native and standalone Vesper executables.
-The four KVM tests including both command tests passed on all three
-runner builds. The live queries matched Rust's refusal at open.
-The CLI returns a generic failure after guest setup errors. Replay
-checks the host library's typed errors, including the operation and
-errno for failed ioctls. The separate UFFD tests cover concurrent
-workers. Seccomp installation remains outside this coverage. Linux
+suites run with `--features vesper-port,kvm`. Without KVM access the
+hardware cases check the refusal path. The loader comparison runs against
+both native and standalone Vesper executables, and the KVM command tests
+run on every runner build. The CLI returns a generic failure after guest
+setup errors; replay checks the host library's typed errors, including the
+operation and errno for failed ioctls. The separate UFFD tests cover
+concurrent workers. Seccomp installation is outside this coverage. Linux
 x86-64 Rust users can opt into the [native Vesper host](../host/README.md#rust-consumers)
 with the `kvm` and `vesper-port` Cargo features together.
 
-Release ABBA with the native Stage 2 object measured the shared PVH ELF
-parser at 7.779× Rust (95% median interval 7.747–7.898) and the slot-plan
-workload at 10.697× (10.598–10.722) on this shared Linux host. These are CPU workloads.
-There is no guest performance result. Reproduce with
+The ABBA benchmarks for the shared PVH ELF parser and the slot plan are CPU
+workloads; there is no guest performance benchmark.
 
 ```
 cargo +1.100.0 test --release -p vesper-aether --features vesper-port --test abba_pvh --test abba_slot_plan -- --ignored --nocapture
@@ -508,8 +494,3 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 `/dev/kvm` or probing the required features failed. Exit 1 indicates a
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
-
-The original three-build comparison passed its 67 traces on an unprivileged Linux
-x86-64 host and returned 77 on the live probe. The Rust probe reported
-permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The twenty-two pure unit tests passed in the evaluator.

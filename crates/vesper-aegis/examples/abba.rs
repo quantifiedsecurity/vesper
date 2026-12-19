@@ -1,6 +1,6 @@
-//! ABBA benchmark of the Vesper port against the last Rust build (SH6
-//! lane 8, #1403). The Rust parsers and policy check were deleted, so the
-//! Rust arm is this example built at the last commit that had them
+//! ABBA benchmark of the Vesper port against a Rust build. The crate has no
+//! Rust parsers or policy check, so the Rust arm is this example built at
+//! the last commit that had them
 //! (the benchmark task builds it in a temporary worktree) and run as a child
 //! process: `<rust-abba> window rust <workload> N` prints the nanoseconds
 //! its N passes took, timed inside that process.
@@ -17,7 +17,7 @@
 //! - `cca_claims`: `CcaPlatformClaims::from_cbor` and
 //!   `CcaRealmClaims::from_cbor` of the vendor CCA tokens' payloads;
 //! - `cca_token`: `CcaToken::parse` of the vendor CCA tokens (COSE_Sign1
-//!   structure, still Rust, included);
+//!   structure, in Rust, included);
 //! - `corim`: `Corim::parse_unsigned` of the vendor unsigned CoRIMs.
 //!
 //! The first four compare with the build at the last commit with the Rust
@@ -317,7 +317,7 @@ fn epoch(rust_abba: &str, workload: &str, passes: usize, s: &Samples) -> (u64, u
 }
 
 /// Rust reference baseline for the `der_cert` in-process ABBA flip-gate
-/// (matches the pre-flip `RawCert::parse` / `tlv` in `src/chain.rs`).
+/// (a Rust DER walk of the fields `RawCert::parse` in `src/chain.rs` reads).
 const DER_CERT_PASSES: usize = 20_000;
 const DER_BIT_STRING: u8 = 0x03;
 const DER_CONTEXT_0: u8 = 0xa0;

@@ -1,7 +1,6 @@
-//! Opaque Bridge handles for `.vsys` imports (§16.3, port wave P3b lane 3,
-//! #1065), moved off the Rust `ffi_lowering` library (#6849, #6851, part of
-//! #6801): `linear`/`affine extern type` handles that imports create, lend
-//! `in`/`inout` and consume `sink`, and byte slices lent to C in place.
+//! Opaque Bridge handles for `.vsys` imports (§16.3): `linear`/`affine extern
+//! type` handles that imports create, lend `in`/`inout` and consume `sink`, and
+//! byte slices lent to C in place.
 //!
 //! The worked example is a stateful AEAD sealer. `tests/ffi/handles` holds
 //! its Vesper entries (from `tests/fixtures/ffi_handles/aead.ves`) as Vesper
@@ -11,10 +10,9 @@
 //! packet. The misuse fixtures, `.vsys` declaration checks, library builds
 //! and refusals are checked here on copies of the package.
 //!
-//! Not moved: the JIT's refusal of unbound symbols and the object-level
-//! link count (`CompiledObject::link`, `verify_artifact`), which are Rust
-//! APIs, the ABI classification of a handle parameter (`vesper_ffi::sys`
-//! internals), and the timing measurement (`measure_seal_through_handle`).
+//! Not covered here, because the CLI does not expose them: the JIT's refusal
+//! of unbound symbols, the object-level link count, the ABI classification
+//! of a handle parameter, and the timing measurement.
 #[path = "support/ffi.rs"]
 mod ffi;
 mod support;

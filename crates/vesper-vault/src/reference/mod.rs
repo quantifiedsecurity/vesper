@@ -1,9 +1,9 @@
-//! The frozen Rust AEAD, X25519MLKEM768 KEM, and constant-time 16-byte tag
-//! verification that the Vesper port replaced.
+//! The Rust reference AEAD, X25519MLKEM768 KEM, and constant-time 16-byte tag
+//! verification.
 //!
-//! `vesper-vault-seed` runs this engine directly (`cfg(not(vesper_port))`); the
-//! port-backed `vesper-vault` compiles it only under `cfg(test)` as the oracle
-//! for `src/differential.rs`. Bug fixes only.
+//! Without `cfg(vesper_port)` the crate runs this engine directly; the
+//! port-backed build compiles it only under `cfg(test)` as the oracle for
+//! `src/differential.rs`. Bug fixes only.
 
 #![allow(dead_code)]
 

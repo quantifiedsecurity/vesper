@@ -1,41 +1,43 @@
 # @vesper/codegen-export
 
-The export ABI of `vesper build --lib` in Vesper (self-hosting wave SH4,
-lane 12, #1286). It ports `src/native_export.rs` and `src/native_export/**`.
-Rust stays the default build: nothing in the compiler calls this package yet.
+The export ABI of `vesper build --lib`: the interface planner, the interface
+file, the Rust binding generator (ABI v1 to v4), and the `@export` directive
+reader. `@vesper/export-build` and `@vesper/cli` use it. The glue that
+defines the exported wrapper functions is the sub-package
+[`glue/`](glue) (`@vesper/codegen-export-glue`), built on
+`@vesper/cranelift-native`.
 
-## What is ported
+## Pipeline
 
-| Rust | Vesper | Differential |
-|---|---|---|
-| `rust_binding` (binding.rs, binding_v2.rs, binding_v4.rs): ABI v1-v4 | `binding.ves`, `binding_v2.ves`, `binding_v4.ves` | byte-identical text |
-| `Directives::parse` (directives.rs) | `directives.ves` | equal dumps |
-
-| `glue::define` after the runtime prelude (glue.rs) | `glue/` (`@vesper/codegen-export-glue`) | byte-identical objects (crates/vesper-hybrid/tests/codegen_export.rs) |
-
-Not yet: `plan_with` (the interface planner, which reads the checked
-`World`), the wrapper signatures, `Directives::add_packages` and the `.vsys`
-descriptor parse.
+1. `plan.ves` decides which public functions a library exports, the ABI type
+   of every parameter and result, the declarations of the types they reach,
+   and the refusals. The checker's answers about each type (class, mode,
+   layout and declaration) come with the input.
+2. `handoff.ves` turns the plan into the binding generator's input.
+3. `json.ves` writes the interface file (`--interface`), and the binding
+   generators write the Rust binding text (`--rust-binding`).
+4. `native.ves` derives the parts of `@vesper/native-lib`'s request that come
+   from the library interface: the roots of the library task and the wrapper
+   signatures.
 
 ## Entries
 
+- `export_plan(in input: Str)` and `export_plan_bytes`: the planner's answer.
+- `export_files_of_plan` and `render_export_files`: the interface file and
+  binding text of a plan, or `None` when the planner refused.
 - `binding_text(in input: Str) -> ChunkSeq[u64]`: the binding text of one
-  `LibraryInterface` and `BindingOptions`, encoded by
-  `tests/self_host_codegen_export/words.rs` (its doc comment is the word
-  format), returned as `pack_text` words.
-- `directives_dump(in input: Str) -> ChunkSeq[u64]`: `Directives::parse` of
-  a source for one target, as the dump `directives_dump` in
-  `tests/self_host_codegen_export.rs` writes.
+  library interface and its binding options, as `pack_text` words.
+- `interface_text(in input: Str)`: the interface file.
+- `directives_dump(in input: Str) -> ChunkSeq[u64]`: the parsed directives of
+  a source for one target.
 
 ## Layout
 
-- `iface.ves`: the interface tables (`Iface`): names are
-  `@vesper/check-data` symbols, `AbiType`s are hash-consed nodes, so equal
-  types have equal ids. The type predicates `owning`, `words` (`abi_words`),
-  `mirrored`, `lent`, `handle_of` and `array_elem` live here.
-- `text.ves`: byte-sequence helpers and `StrSet`, the sorted string set the
-  generators need for Rust's `BTreeSet<String>`, `BTreeSet<(String, u32)>`
-  and `BTreeMap<String, u32>`.
+- `iface.ves`: the interface tables (`Iface`). Names are `@vesper/check-data`
+  symbols and `AbiType`s are hash-consed nodes, so equal types have equal
+  ids. The type predicates `owning`, `words` (`abi_words`), `mirrored`,
+  `lent`, `handle_of` and `array_elem` live here.
+- `text.ves`: byte-sequence helpers and `StrSet`, a sorted string set.
 - `binding.ves`: `Gen` (interface plus options), the v1 generator and the
   shared pieces (`rust_type`, `ident`, `camel`, `error_variant`, copy types).
 - `binding_v2.ves`: the v2 and v3 generator: handle types, views, wrappers,
@@ -43,11 +45,4 @@ descriptor parse.
 - `binding_v4.ves`: trees, `<Elem>Seq` views and lent extern handles.
 - `directives.ves`: the directive reader and a parser for instance type
   arguments.
-
-## Tests
-
-`tests/self_host_codegen_export.rs` builds every library a port crate links
-(`PORTS`, the `Port::new` calls of `crates/*/build.rs`) with the `vesper`
-executable and compares the bindings, and reads every `@export` source in the
-repository plus a set of edge cases for the directives.
-`CODEGEN_EXPORT_PORTS=aura,warp` limits the corpus.
+- `attributes.ves`: module export attributes and their source ranges.

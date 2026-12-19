@@ -1,7 +1,6 @@
-//! `-> ForeignVal[Option[CStr]]` (SH6 lane 13, #1408, gap G1): a C string
-//! the library returns is copied into a fresh `ChunkSeq[u8]` (`NULL` is
-//! `None`), in the JIT, the evaluator's host and an executable that reads
-//! an environment variable with `getenv`.
+//! `-> ForeignVal[Option[CStr]]`: a C string the library returns is copied into
+//! a fresh `ChunkSeq[u8]` (`NULL` is `None`), in the JIT, the evaluator's host
+//! and an executable that reads an environment variable with `getenv`.
 mod support;
 
 fn host_jit() -> bool {

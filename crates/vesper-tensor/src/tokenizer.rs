@@ -23,9 +23,7 @@
 //! `O(n log n)` lookups instead of `run.c`'s `O(n^2)`; the chosen merge at
 //! every step is the same.
 //!
-//! The package `vesper-tensor` encodes with the Vesper port
-//! (`vesper/src/tokens.ves`); the seed copy the compiler links runs the
-//! frozen Rust encoder in `seed/src/engine/tokenizer.rs`.
+//! The Vesper package encodes (`vesper/src/tokens.ves`).
 #[cfg(vesper_port)]
 use crate::llama::Tokenizer;
 #[cfg(vesper_port)]

@@ -1,8 +1,7 @@
-//! Drop imports of affine `.vsys` handles (§16.3, #1095 part 4), moved off
-//! the Rust `ffi_lowering` library (#6849, #6851, part of #6801):
-//! `affine extern type Probe drop res_release;` releases a `Probe` through
-//! the import wherever source code drops one without consuming it, and code
-//! that may drop one performs `Ffi[Res]`.
+//! Drop imports of affine `.vsys` handles (§16.3): `affine extern type Probe
+//! drop res_release;` releases a `Probe` through the import wherever source
+//! code drops one without consuming it, and code that may drop one performs
+//! `Ffi[Res]`.
 //!
 //! * The runtime cases are Vesper tests in `tests/ffi/affine_drops`: every
 //!   entry runs on the evaluator against the C library in `c/res.c`, built

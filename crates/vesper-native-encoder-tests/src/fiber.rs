@@ -1,4 +1,4 @@
-//! SH7 machine-code prototype for exercising the native park/resume ABI.
+//! Machine-code prototype for exercising the native park/resume ABI.
 //! The executable and its CFI are generated together. A spawned fiber
 //! retains ownership of the linked image until it exits.
 

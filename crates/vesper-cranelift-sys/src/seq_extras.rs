@@ -1,8 +1,8 @@
-//! The shim calls the sequence emission needs (self-hosting SH4 lane 9,
-//! #1283, part 2b): anonymous data (string literals), the `memset` and
-//! `memmove` library calls `FunctionBuilder::call_memset` and
-//! `call_memmove` make, and the ISA facts the byte scans choose by
-//! (`target_lexicon::Architecture` and `has_x86_pshufb_lowering`).
+//! The shim calls the sequence emission needs: anonymous data (string
+//! literals), the `memset` and `memmove` library calls
+//! `FunctionBuilder::call_memset` and `call_memmove` make, and the ISA facts
+//! the byte scans choose by (`target_lexicon::Architecture` and
+//! `has_x86_pshufb_lowering`).
 use crate::{INVALID, Module, data_index, value, with_builder, with_module};
 
 /// [`vcl_isa_triple_arch`]'s answers: another architecture, x86-64,

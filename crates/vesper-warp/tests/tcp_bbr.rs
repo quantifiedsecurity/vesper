@@ -1,4 +1,5 @@
-//! Lane 7's TCP with lane 2's BBRv3 behind the integration adapter.
+//! vesper-warp-tcp's TCP with vesper-warp-bbr's BBRv3 behind the
+//! integration adapter.
 
 use vesper_warp::cc::TcpBbr;
 use vesper_warp_tcp::cc::{

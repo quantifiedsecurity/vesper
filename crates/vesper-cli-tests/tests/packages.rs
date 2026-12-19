@@ -1,5 +1,5 @@
-//! Port wave P0 lane 1 (F0): multi-file packages, path dependencies and
-//! `use` imports. Fixtures live in tests/fixtures/packages/.
+//! Multi-file packages, path dependencies and `use` imports. Fixtures live in
+//! tests/fixtures/packages/.
 mod support;
 use std::process::Command;
 

@@ -13,8 +13,7 @@
 //! fused multiply-add, so results are the same on every IEEE-754 target.
 
 // The port-backed build forwards `separation`, `distance` and `intersects`
-// to the Vesper port (`vesper/src/gjk.ves`); the frozen Rust engine lives in
-// `seed/src/engine/gjk.rs` for the compiler's closure (SH6 lane 9, #1404).
+// to the Vesper port (`vesper/src/gjk.ves`).
 
 /// A convex shape.
 #[derive(Debug, Clone, Copy, PartialEq)]

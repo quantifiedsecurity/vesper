@@ -1,4 +1,4 @@
-//! Raft depth in the SimPulse cluster (wave six lane 17): snapshots with
+//! Raft depth in the SimPulse cluster: snapshots with
 //! InstallSnapshot, and single-server membership change, under the same
 //! chaos (partitions, loss, duplication, skew, crash/restart) and checks.
 

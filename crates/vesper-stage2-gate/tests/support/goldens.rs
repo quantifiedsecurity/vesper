@@ -1,6 +1,6 @@
-//! Checked-in answers ("answers v1"): what a command printed, recorded once
-//! from the Rust compiler and compared with the Stage 2 `vesper` afterwards,
-//! so a gate no longer builds or runs Rust (#6801).
+//! Checked-in answers ("answers v1"): what a command printed, recorded from
+//! the reference compiler and compared with the Stage 2 `vesper`, so a gate
+//! builds and runs no Rust compiler.
 //!
 //! One file per command family, `crates/vesper-stage2-gate/goldens/<suite>/
 //! <family>.answers`, one tab-separated row per case, sorted by case:
@@ -29,7 +29,7 @@
 //!   `VESPER_GOLDEN_PROVENANCE`): the suite's record test runs the reference
 //!   for every case and calls [`Goldens::record`]; the file is written from
 //!   scratch. The reference is the Rust compiler at the tag
-//!   `rust-compiler-final`; the path goes away with it.
+//!   `rust-compiler-final`.
 #![allow(dead_code)]
 
 use crate::support::cli::Answer;
@@ -86,8 +86,8 @@ impl Mode {
 pub enum Compare {
     /// Exit status, stdout and stderr.
     Whole,
-    /// Exit status and stderr only: a case whose stdout the Rust-free
-    /// `vesper` may legitimately spell differently (an equal-cost tie of the
+    /// Exit status and stderr only: a case whose stdout `vesper` may
+    /// legitimately spell differently (an equal-cost tie of the
     /// AST optimizer).
     StatusAndStderr,
 }
@@ -348,7 +348,7 @@ impl Goldens {
         }
     }
 
-    /// The case ran but the Rust-free `vesper` declined it: its row stays.
+    /// The case ran but `vesper` declined it: its row stays.
     pub fn declined(&mut self, case: &str) {
         self.seen.insert(case.to_string());
     }

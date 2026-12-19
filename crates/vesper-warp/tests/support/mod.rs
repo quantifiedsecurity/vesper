@@ -1,4 +1,5 @@
-//! Two Warp endpoints over lane 3's software NIC, joined by a test wire.
+//! Two Warp endpoints over vesper-warp-umem's software NIC, joined by a
+//! test wire.
 #![allow(dead_code)]
 
 use vesper_warp::endpoint::{EndpointConfig, Responder, RxOutcome, TxTap, WarpEndpoint};

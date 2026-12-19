@@ -1,11 +1,8 @@
 //! The system under test as a process: the `vesper` command line.
 //!
-//! The worker used to link the Rust compiler crate and call its parser,
-//! checker, optimizer, evaluator and JIT in process. The oracle now drives
-//! whatever `vesper` binary it is given, so it tests the Vesper compiler the
-//! same way after the Rust one retires (#1397, #1929). Every invocation is a
-//! fresh process with bounded output and a deadline; nothing here computes
-//! an arithmetic answer.
+//! The oracle drives whatever `vesper` binary it is given. Every invocation
+//! is a fresh process with bounded output and a deadline; nothing here
+//! computes an arithmetic answer.
 #![forbid(unsafe_code)]
 
 use super::{FailureKind, HarnessError};
@@ -106,7 +103,7 @@ impl Compiler {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // The hybrid reports statistics on stderr when this is set.
+            // The compiler reports statistics on stderr when this is set.
             .env_remove("VESPER_HYBRID_STATS");
         let mut child = Reaped(child.spawn().map_err(|e| {
             HarnessError::new(

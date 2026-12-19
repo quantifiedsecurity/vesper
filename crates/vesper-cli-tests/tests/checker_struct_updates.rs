@@ -1,5 +1,5 @@
-//! Struct updates (`C { a: 1, ..base }`) in `vesper check` (#7033): the
-//! Rust-free checker types the update as the Rust checker did, then checks
+//! Struct updates (`C { a: 1, ..base }`) in `vesper check`: the
+//! Rust-free checker types the update as the Rust checker does, then checks
 //! the module again with the update as a destructuring `let` and a plain
 //! construction, so valid updates are accepted and the rows below are the
 //! Rust checker's codes.

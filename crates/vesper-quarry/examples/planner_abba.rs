@@ -1,22 +1,21 @@
 //! ABBA benchmark of parse + check + optimize over the planner golden case
-//! set (`tests/fixtures/planner/cases.txt`), comparing the Rust build with
-//! the `vesper-port` build (port wave P1 lane 7, #904).
+//! set (`tests/fixtures/planner/cases.txt`), comparing two builds of the
+//! crate (for example from two commits).
 //!
 //! One binary holds one build, so the arms are two binaries:
 //!
 //! ```sh
 //! cargo build --release -p vesper-quarry --example planner_abba
-//! cp target/release/examples/planner_abba /tmp/rust_arm
-//! cargo build --release -p vesper-quarry --example planner_abba --features vesper-port
-//! cp target/release/examples/planner_abba /tmp/port_arm
-//! /tmp/rust_arm driver /tmp/rust_arm /tmp/port_arm
+//! cp target/release/examples/planner_abba /tmp/a_arm
+//! # Build the other arm the same way in the other checkout, then:
+//! cp <other checkout>/target/release/examples/planner_abba /tmp/b_arm
+//! /tmp/a_arm driver /tmp/a_arm /tmp/b_arm
 //! ```
 //!
 //! `window N` prints the nanoseconds of N passes over the case set after one
 //! warm-up pass. `driver A B` runs epochs of windows in the order A B B A,
 //! pairs each epoch's A and B totals and reports the median regression of
-//! B over A with `vesper_bench::analyze_pairs`, plus the 2x stop rule of the
-//! port plan.
+//! B over A with `vesper_bench::analyze_pairs`, plus a 2x gate.
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Instant;

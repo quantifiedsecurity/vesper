@@ -1,4 +1,4 @@
-//! Runtime differential for the SH7 coverage objects (#6861, #7356).
+//! Runtime differential for the SH7 coverage objects.
 //!
 //! On Linux x86-64, run `aspect bootstrap sh7 -- coverage` from the coverage
 //! builder tree, followed by `cargo test -p vesper-port-harness --test

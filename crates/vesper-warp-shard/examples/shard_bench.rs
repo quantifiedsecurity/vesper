@@ -1,8 +1,6 @@
-//! Timing driver for the flip gate (Rust exit SH6 lane 4, #1399): the same
-//! workloads under the Rust build and the Vesper build (`--features
-//! vesper-port`), one process per build. Build it both ways (two target
-//! directories) and run the two binaries alternately, A B B A, for the
-//! flip gate's ratio interval.
+//! Timing driver for the flip gate: the same workloads under two builds, one
+//! process per build. Build it twice (two target directories) and run the
+//! two binaries alternately, A B B A, for the flip gate's ratio interval.
 //!
 //! ```text
 //! shard_bench <workload> <rounds>

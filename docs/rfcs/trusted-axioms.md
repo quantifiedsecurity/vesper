@@ -1,13 +1,11 @@
 # Trusted axioms in compiled packages
 
-Status: phase 1 implemented. The owner approved the design and the §4.5 text on 2026-12-16.
-
-## Problem
-
-#7612 adds ghost `Set` and `Map` specifications to `@vesper-std/verify`. It
-also states 12 algebraic facts, such as this one:
+A `@trusted` declaration states a fact that the verifier assumes instead of
+proving. Packages use it for algebraic facts that the source verifier cannot
+prove, such as the ghost `Set` and `Map` laws in `@vesper-std/verify`:
 
 ```vesper
+@trusted
 pub fn map_insert_other_get_axiom[K: mod copy + Eq, V: mod copy + Eq](
     ghost in m: Map[K, V],
     k1: K,
@@ -19,143 +17,98 @@ pub fn map_insert_other_get_axiom[K: mod copy + Eq, V: mod copy + Eq](
 {}
 ```
 
-Stage 2 rejects the package with `source verification failed`. The refreshed
-seed parses the ghost syntax. Dropping the 12 `_axiom` functions makes the
-package build. Nothing in #7612 calls them yet.
+Manuscript §4.5 ("Trusted Axioms") is the specification. This note describes
+how the compiler implements it.
 
-Two parts of the verifier reject them:
+## Shape
 
-1. `@vesper/verify-source` must prove every `ensures` in a module that has
-   contract syntax. It has no recogniser for generic or `Map`-typed
-   signatures. An empty body cannot establish the post anyway.
-2. `@vesper/check-diagnostics` reports E1599 for a `where` value predicate on a
-   generic function and for any `ensures` that reaches it.
+A trusted declaration is a function with:
 
-## What already exists
+- the `@trusted` attribute;
+- an empty block;
+- no result type and no effect row;
+- at least one `ensures` clause;
+- optionally a `where` clause, which is its precondition.
 
-`@trusted fn` is implemented but is not in the manuscript. It lives in
-`packages/vesper-verify-source/src/trusted.ves` and `boolean_contract.ves`.
+Generic and ghost parameters are allowed. The declaration is erased like a
+ghost function: it emits no code and nothing calls it at run time.
 
-- The body must be empty, and the precondition must be satisfiable.
-- The verifier assumes the claim instead of proving it.
-- A ghost statement call `lemma(args);` checks the precondition and assumes the
-  claim with the arguments substituted.
-- A declaration is admitted only when the BLAKE3 digest of its exact source is
-  pinned. The digest uses the `vesper-trusted-boolean-lemma-v1` format.
-- `vesper verify --allow-trusted DIGEST` supplies pins.
-- Reports list every admitted or unpinned axiom with its digest and span
-  (`trusted_report.ves`, plus the `trusted_axioms` key in receipts).
+## Pins
 
-There are two gaps:
+A declaration is admitted only when the BLAKE3 digest of its exact source span,
+from `@` to the closing brace, is pinned. Any edit changes the digest, so the
+package stops building until someone reviews the declaration and pins it again.
+Pins come from two places:
 
-- Only the boolean domain is supported, because the signature goes through
-  `parse_contract`.
-- Stage 2 compilation always uses an empty `TrustPolicy`, so a `@trusted`
-  declaration in a built package is always denied.
+- the package manifest:
 
-## Proposal
+  ```toml
+  [verify]
+  trusted = [
+      "c090967834c0be31919f0159c619ace5fb493c72f4326522458bfbe896b4bab7", # map_empty_get_axiom
+  ]
+  ```
 
-Extend `@trusted` instead of adding a new keyword or attribute.
+- `vesper verify --allow-trusted DIGEST`, once per digest. These pins are added
+  to the manifest's pins.
 
-1. **Shape.** A trusted declaration is a function with:
-   - the `@trusted` attribute;
-   - an empty block;
-   - a unit result;
-   - no effect row;
-   - at least one `ensures`;
-   - optionally, a `where` clause, which is the precondition.
+An unpinned declaration is an error that names the digest to add. The compiler
+never adds a pin itself.
 
-   It is erased like a ghost function. It is never callable outside ghost
-   context, it emits no code, and nothing calls it at run time. Generic and
-   ghost parameters are allowed.
+There are two digest formats:
 
-2. **Pins live in the package manifest.** `Loom.toml` gains:
+| Format | Used for |
+| --- | --- |
+| `vesper-trusted-boolean-lemma-v1` | Boolean lemmas, whose signatures go through `parse_contract` (`trusted.ves`) |
+| `vesper-trusted-axiom-v2` | Typed and generic axioms over the source span (`trusted_axiom.ves`) |
 
-   ```toml
-   [verify]
-   trusted = ["<64 hex digits>", ...]
-   ```
+## Verification
 
-   The Stage 2 loader reads that list into the `TrustPolicy` it passes to
-   `check_file`, instead of `trusted::empty()`. `--allow-trusted` keeps
-   working, and its pins are added to the manifest's pins.
+`@vesper/verify-source::trusted_axiom` runs before any other verification. It
+scans the module for the shape above, checks each declaration's pin, and blanks
+out every admitted declaration (newlines kept) so that neither the source
+verifier nor `@vesper/check-diagnostics` sees its `where` and `ensures`
+clauses. An unpinned typed declaration stays in place, where the boolean
+`@trusted` path either admits it under its own pin or rejects it.
 
-   The digest covers the declaration's exact source span, from `@` to the
-   closing brace. Any
-   edit to the declaration therefore changes the digest and the package stops
-   building until someone re-pins it. An unpinned `@trusted` declaration is an
-   error that names the digest to add. The error never adds the pin.
+The Stage 2 loader (`packages/vesper-stage2/src/loader.ves`) reads the
+manifest's `[verify] trusted` list into the trust policy for each package it
+builds.
 
-3. **The pin format gets a new version.** Typed and generic axioms do not have
-   boolean truth tables. Their digest uses a new format string,
-   `vesper-trusted-axiom-v2`, over the source span. The
-   boolean format stays as it is for existing boolean lemmas, which keep their
-   current pins.
+The verifier does not check that a generic axiom's precondition is
+satisfiable. The reviewer who pins the digest is that check, and the audit
+report says so.
 
-4. **Verification.**
-   - `verify-source` gets a recogniser that runs before `parse_contract`. It
-     accepts the shape above, checks the pin, records a `TrustedDeclaration`,
-     and erases the declaration from the text the front end sees. Removing the
-     `where` and `ensures` along with it means `check-diagnostics` never sees
-     them, so no E1599 is raised.
-   - This step does not check that the precondition is satisfiable for generic
-     axioms. The reviewer's pin is the check. The audit report says so.
+## Using an axiom
 
-5. **Using an axiom (phase 2).** A ghost statement `name(args);` checks the
-   `where` predicate with the arguments substituted, then assumes the
-   `ensures`. That needs `ghost_statements.ves` and `source_proof.ves`
-   `call_modelled` to accept generic trusted callees whose terms are
-   uninterpreted measure applications. #7612 has no callers, so phase 1 lands
-   admission and erasure only. Until phase 2, a call to a typed trusted axiom
-   is rejected as unsupported, not silently ignored.
+A ghost statement `name(args);` checks the axiom's `where` predicate with the
+arguments substituted, then assumes its `ensures`. This works only for Boolean
+claims. A call to a typed trusted axiom is rejected as unsupported, not
+ignored.
 
-6. **Audit.**
-   - `vesper verify --json` and the Stage 2 build report include the
-     `trusted_axioms` rows: path, span, digest, and admitted or denied.
-   - A package that pins an axiom adds that axiom's digest to its receipt key,
-     so a cached proof that depended on it is invalidated when the axiom
-     changes.
+## Audit
 
-## Proposed manuscript text
+- `vesper verify --json` and the Stage 2 build report list every admitted or
+  denied axiom with its path, span and digest (the `trusted_axioms` rows,
+  written by `packages/vesper-cli-commands/src/trusted_report.ves`).
+- The trusted axioms are part of a proof receipt's key
+  (`packages/vesper-coma/src/receipt_key.ves`), so a cached proof that
+  depended on an axiom is invalidated when the axiom changes.
 
-The following goes in §4.5, after the paragraph stating "Quantified protocol
-theorems belong in checked Lean proofs." It also adds `@trusted` to the list of
-attributes the grammar section already allows.
-
-> *Trusted axioms.* A declaration marked `@trusted` states a fact the verifier
-> assumes rather than proves. It must have an empty body, a unit result, no
-> effect row, at least one `ensures` clause, and optionally a `where` clause as
-> its precondition. It is erased like a ghost function and may be called only
-> as a ghost statement, where the verifier checks its precondition and assumes
-> its postcondition with the arguments substituted. A trusted declaration is
-> admitted only when the BLAKE3 digest of its exact source is pinned, either in
-> the `[verify] trusted` list of the package manifest or with
-> `vesper verify --allow-trusted`. Editing the declaration changes the digest,
-> and an unpinned declaration is rejected. Verification reports and proof
-> receipts list every admitted and denied axiom with its digest and span. A
-> trusted axiom is part of the package's trusted computing base: a false axiom
-> makes every proof that uses it unsound. Prefer a checked Lean proof wherever
-> one is practical.
+A trusted axiom is part of the package's trusted computing base: a false axiom
+makes every proof that uses it unsound. Prefer a checked Lean proof wherever
+one is practical.
 
 ## Bootstrapping
 
-`@vesper/verify-source` depends on `@vesper-std/verify`, so the seed compiles
-that package every time it builds the compiler. A seed that predates this
-change cannot admit an axiom. The order is therefore:
+`@vesper/verify-source` depends on `@vesper-std/verify`, so the bootstrap seed
+compiles that package every time it builds the compiler. A seed that cannot
+admit an axiom cannot build a `@vesper-std/verify` that contains one. Refresh
+the seed before a change to the admission rules lands in a package the seed
+builds.
 
-1. Land this change.
-2. Refresh the seed in its own PR.
-3. Land #7612 with its pinned axioms.
-
-## Converting #7612
-
-- Add `@trusted` to each of the 12 `_axiom` functions in `set.ves` and
-  `map.ves`.
-- Run `vesper verify` to print the 12 digests, review each statement, and add
-  the digests to `packages/vesper-std/verify/Loom.toml`.
-
-## Out of scope
+## Not covered
 
 - Checking that generic preconditions are satisfiable.
-- Replacing these axioms with Lean proofs. That is the long-term direction
-  §4.5 already states.
+- Calling typed axioms as ghost statements.
+- Replacing these axioms with Lean proofs, which is the direction §4.5 states.

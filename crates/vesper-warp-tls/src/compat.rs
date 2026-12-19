@@ -27,7 +27,7 @@
 //! keys, by sealing a probe packet with rustls and opening it with
 //! `vesper-warp-crypto`.
 //!
-//! * Session resumption and 0-RTT (wave six, issue #247): opt-in with
+//! * Session resumption and 0-RTT: opt-in with
 //!   [`ClientSetup::with_zero_rtt`] and [`ServerSetup::with_zero_rtt`].
 //!   A resuming client exports the 0-RTT secret ([`ZeroRttKeys`]) and the
 //!   remembered server transport parameters; a server exports the secret

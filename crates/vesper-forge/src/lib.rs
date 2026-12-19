@@ -40,7 +40,8 @@ mod port;
 pub mod quote_transport;
 mod registry;
 // The Vesper build runs the delimiter check, the parser and the resolver
-// in its kernels (src/port.rs); the Rust code stays for the seed build.
+// in its kernels (src/port.rs); the Rust code serves the build without
+// `vesper-port`.
 #[cfg_attr(vesper_port, allow(dead_code))]
 mod resolve;
 #[cfg_attr(vesper_port, allow(dead_code))]
@@ -51,7 +52,7 @@ pub mod transport;
 pub mod typed_quote;
 
 /// Which build of the hygiene core this crate is: `"rust"`, or
-/// `"vesper"` for the port-backed build (`vesper-port`, SH1 lane 14, #1157).
+/// `"vesper"` for the port-backed build (`vesper-port`).
 #[cfg(not(vesper_port))]
 pub const IMPLEMENTATION: &str = "rust";
 #[cfg(vesper_port)]

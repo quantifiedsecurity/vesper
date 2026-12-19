@@ -1,5 +1,5 @@
-//! Array conformance cases that moved off the Rust library (tests/arrays.rs,
-//! S6 of #6801) and that `vesper test` (tests/vesper/arrays) cannot carry:
+//! Array conformance cases that `vesper test` (tests/vesper/arrays) cannot
+//! carry:
 //! errors in a signature or in a constant's use, whose function the test
 //! runner cannot check alone; sources that do not parse; a package; the
 //! formatter; and the bounds checks in the CLIF of an index the compiler
@@ -77,8 +77,8 @@ const BOUNDS_TRAP: &str = "trap user2";
 const BOUNDS_COMPARE: &str = "icmp_imm ult";
 
 /// An index whose own instructions bound it (a mask, a constant, a
-/// remainder) gets no bounds check in native code, on reads and writes
-/// (lane 7 of SH6, #1402, gap 1); an index they do not bound keeps it.
+/// remainder) gets no bounds check in native code, on reads and writes; an
+/// index they do not bound keeps it.
 #[test]
 fn masked_and_constant_indices_need_no_native_check() {
     let masked = "fn run(rank: u64, top: u64) -> u64 {

@@ -1,22 +1,22 @@
-//! The shim calls SH4's lanes lacked (self-hosting wave SH5, lane 2, #1325).
+//! Shim calls for FFI glue, hand-placed code and read-back.
 //!
 //! - Parameter and result extension (`vcl_sig_param_ext`,
 //!   `vcl_sig_return_ext`): a `uext`/`sext` attribute on an ABI parameter,
-//!   which the C ABIs need for narrow integers (SH4 lane 13's FFI glue).
+//!   which the C ABIs need for narrow integers.
 //! - Defining a function from finished machine code and relocations
 //!   (`vcl_define_function_bytes`, `Module::define_function_bytes`), so a
-//!   lowering can place hand-assembled helpers (lane 13's `isolated(mpk)`
-//!   gates) or re-place code it compiled with `vcl_compile`.
+//!   lowering can place hand-assembled helpers (the `isolated(mpk)` gates)
+//!   or re-place code it compiled with `vcl_compile`.
 //! - Listing a module's declarations (`vcl_module_function_at`,
-//!   `vcl_module_data_*`, linkage and signature queries: lanes 11 and 13).
+//!   `vcl_module_data_*`, linkage and signature queries).
 //! - Read-back of the last compiled or defined function: its CLIF text
 //!   (with `vcl_module_keep_clif`), relocations, call sites and frame size
-//!   (lanes 14 and 17: the float check, Silicon's stack and interrupt
-//!   analysis, the verifiers). Its code and traps were already readable
-//!   (`vcl_module_last_code`, `vcl_module_last_traps`).
+//!   (for the float check, Silicon's stack and interrupt analysis, and the
+//!   verifiers). Its code and traps are read with `vcl_module_last_code` and
+//!   `vcl_module_last_traps`.
 //!
-//! The vector float conversions `fvpromote_low` and `fvdemote` (lane 11)
-//! are `vcl_unary` opcodes 20 and 21 ([`crate::codes::UNARY`]).
+//! The vector float conversions `fvpromote_low` and `fvdemote` are
+//! `vcl_unary` opcodes 20 and 21 ([`crate::codes::UNARY`]).
 //!
 //! A relocation is five words: the code offset, the kind
 //! ([`crate::codes::RELOC`]), the target kind ([`crate::codes::RELOC_TARGET`]),

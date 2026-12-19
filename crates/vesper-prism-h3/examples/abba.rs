@@ -1,11 +1,11 @@
 //! ABBA benchmark of the last Rust build of vesper-prism-h3 against the
-//! Vesper port (port wave P3b lane 5, #1067; SH6 lane 5, #1400): QPACK decoding of the committed QIFs corpus,
-//! QPACK encoding of its field lists, frame parsing (`frames`),
-//! message validation (`messages`), end-to-end HTTP/3 connections (`connection`),
-//! and WebTransport / HTTP Datagram sessions (`session`).
+//! Vesper port: QPACK decoding of the committed QIFs corpus, QPACK encoding
+//! of its field lists, frame parsing (`frames`), message validation
+//! (`messages`), end-to-end HTTP/3 connections (`connection`), and
+//! WebTransport / HTTP Datagram sessions (`session`).
 //!
 //! The two builds are this crate and its Rust build from an older commit
-//! (`scripts/bench.sh` builds it in a git worktree), so they cannot share a
+//! (built in a git worktree), so they cannot share a
 //! process. Each arm is a worker process (this example
 //! built one way or the other) that runs one batch of the workload per
 //! request on stdin; the driver times each request with `vesper-bench`'s

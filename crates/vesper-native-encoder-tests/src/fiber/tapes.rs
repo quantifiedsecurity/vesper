@@ -1,5 +1,5 @@
-//! Direct SH7 tapes for the native Pulse ABI fixtures. Keep the legacy
-//! prototype independent so it can still serve as a behavioral reference.
+//! Direct machine-code tapes for the native Pulse ABI fixtures. The prototype
+//! stays independent of the compiler so it serves as a behavioral reference.
 
 use vesper_fiber_abi::abi::{OP_READ, OP_YIELD, ResumeKind, exit, offsets};
 

@@ -1,4 +1,4 @@
-//! Wave seven lane 16 (issue #339): the durable Raft log. Real files and
+//! The durable Raft log. Real files and
 //! a killed process, a simulated disk that loses unsynced data and tears
 //! writes, damaged files as typed errors, and Raft clusters whose servers
 //! recover from their disks after crashes, including power failures in

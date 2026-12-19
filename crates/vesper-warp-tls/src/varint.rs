@@ -1,7 +1,7 @@
 //! QUIC variable-length integers (RFC 9000 §16), local to this crate.
 //!
-//! The wave-five contracts let this crate depend only on
-//! `vesper-warp-crypto`, so the packet core's varint codec is not reused.
+//! This crate depends only on `vesper-warp-crypto`, so the packet core's
+//! varint codec is not reused.
 
 /// Bits at the top of a varint's first byte that encode its length
 /// (RFC 9000 §16).

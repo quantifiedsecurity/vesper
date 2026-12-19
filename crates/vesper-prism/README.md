@@ -1,13 +1,12 @@
-# Prism HTTP/1.1 framing milestones
+# vesper-prism
 
-> **Implemented in Vesper (2026-11-21):** the decoder, response encoder,
-> target parser, router and connection state machine are the Loom packages in
-> `vesper/` (port wave P1 lane 14, [#911](https://github.com/robot-head/vesper/issues/911)),
-> and their Rust implementation is deleted (SH6 lane 5,
-> [#1400](https://github.com/robot-head/vesper/issues/1400)). The Rust code left
-> is the public API, thin adapters and the middleware chain (`service.rs`).
-> `bench-abba.sh` compares the port with the last Rust build on a pipelined
-> batch; see [the report](../../docs/parallel-results/rust-exit-prism.md).
+HTTP/1.1 framing, targets and routing for Vesper Prism. The decoder, response
+encoder, target parser, router and connection state machine are the Loom
+packages in `vesper/`. The Rust in `src/` is the public API, the thin adapters
+in `src/forward/` that call the Vesper packages through the bindings in
+`port/`, and the middleware chain (`service.rs`). `aspect crate prism
+bench-abba` compares the Vesper build with a pinned Rust build on a pipelined
+batch.
 
 This is a host library for a bounded part of expanded
 [manuscript §33](../../docs/manuscript/README.md). It is not the Prism server or its source-language APIs.
@@ -130,7 +129,7 @@ count toward wire payload bytes. This is an owned fixed-length encoder with
 bounded allocations, not a streaming or chunked response API.
 
 `header` and `finish` consume the builder, and `into_bytes` consumes the completed
-response. Neither type is Clone. Rust still permits dropping them without
+response. Neither type is Clone. Rust permits dropping them without
 sending, and bytes can be deliberately copied after extraction. These ownership
 choices prevent accidental builder reuse; they do not establish Vesper's linear
 response-exhaustion theorem. ConnectionPolicy is explicit metadata plus a wire
@@ -182,7 +181,7 @@ returns `Backpressure`), and `max_outbound_bytes` of retained encoded output,
 which must admit one maximal response. Out-of-order completions are admitted
 only while a maximal response still fits, so the earliest outstanding response
 can always be submitted after unsent output is written. A generated parse-error response (under
-128 bytes) may exceed it once. Rust `Drop` still permits discarding a
+128 bytes) may exceed it once. Rust `Drop` permits discarding a
 `Connection`, `Response` or `EncodedResponse`; this is not a linear responder.
 
 ## Targets and routing

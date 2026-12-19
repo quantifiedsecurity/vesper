@@ -137,7 +137,7 @@ pub struct DriverQueue {
 }
 
 impl DriverQueue {
-    /// A packed queue (the format of the wave-seven tests).
+    /// A packed queue (the default format of these tests).
     pub fn new(index: u32, desc: u64, size: u16) -> Self {
         Self::with_format(RingFormat::Packed, index, desc, size)
     }

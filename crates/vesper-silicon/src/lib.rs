@@ -52,7 +52,7 @@
 //! exits, counted leaks); they are not an implementation of the Vesper source
 //! typing rules for `linear` values.
 
-// The seed build (the compiler's copy) is safe Rust. The port-backed build
+// The Rust build is safe Rust. The port-backed build
 // links the Vesper port through the generated binding, which calls the C ABI.
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 
@@ -72,18 +72,15 @@ pub mod prologue;
 pub mod stack;
 pub mod svd;
 
-// The Rust build is the default: the seed package (seed/) and every
-// dependent use it. The package `vesper-silicon` is the port-backed build,
-// whose build script links the Vesper port in vesper/ and sets
-// cfg(vesper_port); see "Crates the compiler links" in
-// docs/maintenance/porting-a-crate.md and docs/parallel-results/port-p3-silicon.md.
+// The build script links the Vesper port in vesper/ and sets
+// cfg(vesper_port); without that cfg the Rust build compiles instead.
 #[cfg(vesper_port)]
 #[allow(clippy::all, dead_code, unsafe_code)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod binding;
 
-/// Which build this is: `"vesper"` for the port, `"rust"` for the seed.
+/// Which build this is: `"vesper"` for the port, `"rust"` for the Rust build.
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 /// Sequences the Vesper library holds now (leak tests only).
@@ -103,7 +100,7 @@ pub enum Arch {
     Riscv64,
 }
 
-/// The wave-five verifier finding shape.
+/// The shared verifier finding shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifierFinding {
     pub function: String,

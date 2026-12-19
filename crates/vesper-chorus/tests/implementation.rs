@@ -1,5 +1,5 @@
-//! The ported entry points are the Vesper library (port wave P3b lane 6,
-//! #1068), which frees what it allocates.
+//! The ported entry points are the Vesper library, which frees what it
+//! allocates.
 use vesper_chorus::check::{ExploreLimits, explore};
 use vesper_chorus::durable::PersistentState;
 use vesper_chorus::raft::{Entry, VoteReq};

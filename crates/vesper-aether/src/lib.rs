@@ -5,7 +5,7 @@
 //! plans, [`fork`] models copy-on-write snapshot forks with per-clone nonce
 //! reseeding, and [`host`] executes userfaultfd lazy restore and gated KVM
 //! and Windows WHPX guests where the host supports them.
-//! Wave seven adds zero-copy `UFFDIO_CONTINUE` over a sealed shared memfd and
+//! It also provides zero-copy `UFFDIO_CONTINUE` over a sealed shared memfd and
 //! hot-set prefetch ([`hotset`]), fork clones that remap the snapshot
 //! `MAP_PRIVATE` (`mapped_fork`, Linux) with hardware-plus-OS clone entropy
 //! ([`entropy`]), the VirtIO MMIO block/net/vsock and VMGENID device models

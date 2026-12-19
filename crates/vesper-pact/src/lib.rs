@@ -58,5 +58,5 @@ mod port_binding;
 mod port;
 pub use port::live_allocations;
 
-/// Which build this is: always `"vesper"`; the Rust seed copy is gone.
+/// Which build this is: always `"vesper"`.
 pub const IMPLEMENTATION: &str = "vesper";

@@ -110,7 +110,7 @@ checks its tables against the linked emitters.
 * `Device::decompress_pages` accepts 1–128 raw GDeflate pages with known
   decoded sizes up to 64 KiB each. Pass the payload after parsing the
   container directory. One Vulkan workgroup decodes each page and checks
-  its bounds and status. The current decoder serializes the 32 logical
+  its bounds and status. The decoder serializes the 32 logical
   lanes within each page. Authenticate external files before decoding.
 * `Device::decompress_rgba8` writes whole-pixel pages in order directly
   into an optimal-tiled image. Only the page status words are inspected
@@ -196,8 +196,11 @@ export and, with the Wayland test enabled, GTK import. Set
 driver on a configured Linux host. Capability-dependent tests otherwise
 skip unavailable facilities.
 
-The implementation was exercised on Mesa lavapipe. Hardware execution of
-descriptor heaps, direct DMA-BUF handoff and hugepage registration require
-additional host verification. The compiler tests shader invocation
+The tests run on Mesa lavapipe. Descriptor heaps, direct DMA-BUF handoff
+and hugepage registration are untested on hardware. The compiler tests shader invocation
 reordering on a ray-generation entry. The renderer uses inline ray queries.
 No Windows or Metal runtime is included in this crate.
+
+The renderer is Rust over ash. The Vesper packages under `vesper/` drive
+Vulkan directly and are checked against it; see
+[Vulkan graphics and scene acceptance](vesper/present/README.md).

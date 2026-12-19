@@ -16,7 +16,7 @@
 //! child runs, and `PERF_RECORD_AUX` truncation or `PERF_RECORD_LOST` marks
 //! the capture as lossy.
 //!
-//! This is the only module of the crate with `unsafe` code (the wave-six
+//! This is the only module of the crate with `unsafe` code (the design
 //! contract allows `perf_event_open` capture here). On the development host
 //! there is no `intel_pt`, `cs_etm` or `arm_spe` PMU, so only the unavailable
 //! path has been exercised; the open/mmap/AUX path has not run on hardware.
@@ -337,9 +337,8 @@ pub fn capture_command(
     }
 }
 
-// The Rust capture. It is the seed copy's capture and, in the port-backed
-// package, the differential reference of `linux_vesper` (the compiler links
-// the seed; every other build uses the Vesper edge).
+// The Rust capture: the differential reference of `linux_vesper`, and the
+// capture of a build without the Vesper edge (`vesper_perf` unset).
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 #[cfg_attr(vesper_perf, allow(dead_code))]

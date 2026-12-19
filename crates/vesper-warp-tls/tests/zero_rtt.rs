@@ -1,4 +1,4 @@
-//! Session resumption and 0-RTT (wave six, issue #247): tickets from a
+//! Session resumption and 0-RTT: tickets from a
 //! first connection resume a second one, its 0-RTT secret matches on
 //! both sides, a replayed ClientHello gets no 0-RTT keys (single-use
 //! tickets), and a server that refuses early data is reported to the

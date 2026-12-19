@@ -1,5 +1,5 @@
-// @vesper/ir-inline: the Place IR inliner of `src/ir_inline.rs` and
-// `src/ir_inline/site.rs` (self-hosting SH3 lane 11, #1250).
+// @vesper/ir-inline: the Place IR inliner (call sites, the cost model and
+// the splice).
 //
 // The whole pass runs here: literal constants, the call graph and its
 // cycles (petgraph's Tarjan, node for node), the callee and caller rules,
@@ -7,7 +7,7 @@
 // splicing that later decisions read. What the pass asks of the world (a
 // type's layout, whether it holds a sequence, a `Box` or a function, a
 // function's `fip` flag and the checker's type arguments per call span)
-// belongs to other ports; tests/common/inline_words.rs answers it as fact
+// belongs to other packages; the harness answers it as fact
 // bits per type and per function.
 //
 // The program is decoded into flat pools: instructions, an operand pool, a
@@ -15,10 +15,10 @@
 // pool. A list that grows (a caller's blocks, locals and values) is moved
 // to the end of its pool the first time it grows while something else is
 // there (a `ChunkSeq` of structs that own sequences cannot be indexed in
-// place until element borrows land, SH2 lane 1).
+// place).
 //
 // - `inline_report_words`: the `Report` and every function's size and cost
-//   after inlining (`decode_report` in tests/common/inline_words.rs).
+//   after inlining (`inline_report_words`).
 // - `inline_dump`: the inlined program as the canonical text `dump` writes.
 
 use @vesper/check-data::input::Reader;
@@ -42,7 +42,7 @@ use @vesper/check-data::util::{
 const NONE32: u32 = 4294967295;
 const MAX64: u64 = 18446744073709551615;
 
-// Type facts (tests/common/inline_words.rs `type_facts`).
+// Type facts (`type_facts`).
 const F_SCALAR: u64 = 1;
 const F_AGGREGATE: u64 = 2;
 const F_SEQUENCE: u64 = 4;
@@ -110,7 +110,7 @@ const RANGE_LAST: u64 = 4;
 const L_INT: u64 = 0;
 const L_BOOL: u64 = 1;
 
-// Refusal reasons (`REASONS` in tests/common/inline_words.rs).
+// Refusal reasons (`REASONS`).
 const R_OK: u32 = 4294967295;
 const R_RECURSIVE: u32 = 0;
 const R_CALLER: u32 = 1;
@@ -150,7 +150,7 @@ const R_SITE_REBIND: u32 = 34;
 const R_SITE_COLD: u32 = 35;
 const REASONS: u64 = 36;
 
-// site.rs: smallest cold side worth a call, and what the call adds.
+// Site rules: smallest cold side worth a call, and what the call adds.
 const MIN_COLD: u64 = 16;
 const CALL_COST: u64 = 2;
 // The fold's round bound.
@@ -2031,7 +2031,7 @@ impl Bindings {
 // its row (unlabeled `Fail` only) is in the caller's row and the callee
 // raises only by error type: no loop, no handler and no effect operation
 // (a call of anything that is not a program function), since `Fail::raise`
-// performs the innermost `Fail` in scope (#1502).
+// performs the innermost `Fail` in scope.
 fn row_within(in prog: Prog, fun_index: u32, callee_row: u32, caller_row: u32) -> bool {
     if prog.row_count(callee_row) == 0 || callee_row == caller_row {
         return true;
@@ -2210,7 +2210,7 @@ fn partial_ok(in prog: Prog, target: Tgt, in bindings: Bindings) -> bool {
     true
 }
 
-// ----- site folding (site.rs `fold`) ------------------------------------------------
+// ----- site folding (`fold`) --------------------------------------------------------
 
 // A value the site's arguments determine: 0 unknown, 1 an integer (lo, hi
 // as an i128), 2 a bool (lo), 3 a nullary constructor (lo: its short name).
@@ -2426,7 +2426,7 @@ fn stable_locals(in prog: Prog, func: Fun, inout r#out: ChunkSeq[u32]) {
             }
         }
     }
-    // Rust counts binds per name in a BTreeMap (parameters once each).
+    // Count binds per name, sorted (parameters once each).
     for j in 0..bound.len() {
         let name = u32_at(in bound, j);
         let slot = slot_of.get(w(name));
@@ -2881,7 +2881,7 @@ fn defs_has(in map: MapU, key: u64) -> bool {
     }
 }
 
-// ----- partial inlining (site.rs `split`) ------------------------------------------
+// ----- partial inlining (`split`) --------------------------------------------------
 
 pub struct Split {
     found: bool,
@@ -3828,7 +3828,7 @@ fn find_instance(in prog: Prog, callee: u32, span_start: u64, span_end: u64) -> 
 
 // `owns_sequence`: a local of the target, a by-value parameter included,
 // whose type holds a sequence and is no slice view. Its copy would put the sequence's slot,
-// frame and drop flags on every path of the caller (#1499).
+// frame and drop flags on every path of the caller.
 fn owns_sequence(in prog: Prog, target: Tgt) -> bool {
     let func = prog.fun(target.fun_index);
     for k in 0..w(func.local_count) {
@@ -4285,7 +4285,7 @@ pub fn inline(sink prog0: Prog, base: u64) -> (Prog, Report) {
     (prog, report)
 }
 
-// ----- keeping the program in Stage 2's heap (#2931) -----------------------------------
+// ----- keeping the program in Stage 2's heap -----------------------------------------
 //
 // Stage 2's self-built heap frees nothing that a function with an `inout`
 // parameter allocates, so `inline_into`'s scratch stays until `inline`
@@ -4309,8 +4309,8 @@ const KEEP_SLACK_BYTES: u64 = 134217728;
 const STAGE2_MEMORY_BYTES: u64 = 4294967296;
 
 // The bytes Stage 2's heap may grow to: its memory's maximum, which a 64-bit
-// heap (`VESPER_STAGE2_HEAP_PAGES`, #3008) takes past 4 GiB. Measured against
-// 4 GiB, a top past it wrapped and made every copy look as if it fit.
+// heap (`VESPER_STAGE2_HEAP_PAGES`) takes past 4 GiB. Measured against a
+// fixed 4 GiB, a top past it would wrap and make every copy look as if it fit.
 fn stage2_memory_bytes() -> u64 {
     let limit = stage2_heap_limit();
     if limit == 0 {
@@ -4577,7 +4577,7 @@ fn keep_live(
 
 // ----- output ---------------------------------------------------------------------------
 
-// The report (`decode_report` in tests/common/inline_words.rs). Names are
+// The report (`decode_report`). Names are
 // symbols, which equal input name indexes for every input name (the input
 // names are interned first, in order, after the empty name).
 fn put_report(in prog: Prog, in report: Report, inout r#out: ChunkSeq[u64]) {
@@ -4668,7 +4668,7 @@ fn put_report(in prog: Prog, in report: Report, inout r#out: ChunkSeq[u64]) {
     }
 }
 
-// ----- the canonical text (`dump` in tests/common/inline_words.rs) ----------------------
+// ----- the canonical text (`dump`) --------------------------------------------------------
 
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
     r#out.extend(in text.as_bytes());
@@ -4917,7 +4917,7 @@ fn put_dump(in prog: Prog, inout r#out: ChunkSeq[u8]) {
 // ----- program words ------------------------------------------------------------------
 //
 // The inlined program in the input's own encoding (`read_function`), so
-// tests/common/inline_words.rs reads it back into an `ir::Program`: every
+// a reader can rebuild an `ir::Program` from it: every
 // name is a symbol of the package's name table, which comes first. Per function: name, locals (n, (name, type)*), value types
 // (n, (value, type)*), blocks (n, per block: params, instructions,
 // terminator). Each instruction is dest, type, span, flags, opaque, opcode
@@ -5142,7 +5142,7 @@ fn pack_into(in text: ChunkSeq[u8], inout words: ChunkSeq[u64]) {
     }
 }
 
-// The hybrid's `inline` hook (crates/vesper-hybrid/modules/ir_inline): the
+// The `inline` hook: the
 // inliner over `inline_input`'s bytes, returning what mode 3 returns.
 pub fn inline_program_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     let base = stage2_heap_mark();
@@ -5161,7 +5161,7 @@ pub fn inline_program_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
 // add this many times the program's cost.
 const PROGRAM_GROWTH_FACTOR: u64 = 3;
 
-// `inline_program_words` under `Budget::for_program` (src/native_export.rs
+// `inline_program_words` under `Budget::for_program` (
 // `library_program`): the program growth budget is at least
 // PROGRAM_GROWTH_FACTOR times the summed cost of every function.
 pub fn inline_for_program_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
@@ -5197,7 +5197,7 @@ const MODE_PROGRAM: u64 = 3;
 // - 1: the inlined program as text (`dump`);
 // - 2: the input program as text, not inlined (the decoder's round trip);
 // - 3: the report's length and words, then the inlined program as words
-//   (`put_program_words`), which the hybrid's `inline` hook reads back.
+//   (`put_program_words`), which the `inline` hook reads back.
 pub fn inline_entry(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let mode = bytes.try_read_u64_le(0).unwrap_or(MODE_REPORT);

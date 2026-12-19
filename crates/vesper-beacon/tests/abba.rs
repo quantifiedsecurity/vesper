@@ -1,9 +1,10 @@
 //! ABBA benchmarks of Beacon's Vesper port against its Rust build, with
 //! `vesper-bench`. Both builds are in one process: `vesper_beacon` is the
-//! port (this package under `vesper-port`) and `vesper_beacon_rust` is the
-//! frozen Rust seed package. Each workload is a hot path of the crate:
-//! histogram records, exponential-histogram records, traceparent parse and
-//! format, and the span start/finish/drain cycle. The benchmarks are
+//! port (this package under `vesper-port`) and `vesper_beacon_rust` is a
+//! Rust build of the same crate, which the workspace does not provide. Each
+//! workload is a hot path of the crate: histogram records,
+//! exponential-histogram records, traceparent parse and format, and the span
+//! start/finish/drain cycle. The benchmarks are
 //! ignored by default; run them with
 //!
 //! ```text

@@ -507,10 +507,9 @@ pub fn main() -> u64 {
 /// sources import nothing or WASI calls): (stem, package, path, probe
 /// `src/lib.ves`, the probe's exit code). Both Stage 2 compilers must
 /// build each one to the same bytes, and the probe must run to that code.
-/// @vesper/driver-commands left the gaps when its engine calls moved to
-/// @vesper/driver-engines (#1996):
-/// `vesper lsp` there is refused, prints its refusal to WASI stderr (#2507),
-/// and exits with [`DRIVER_REFUSAL_EXIT`].
+/// @vesper/driver-commands calls its engines through @vesper/driver-engines:
+/// `vesper lsp` there is refused, prints its refusal to WASI stderr, and
+/// exits with [`DRIVER_REFUSAL_EXIT`].
 pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
     (
         "driver-commands",
@@ -533,13 +532,13 @@ pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
 pub const TEMPEST_PROBE_EXIT: u64 = 7;
 
 /// The exit code of @vesper/driver-commands when a command is refused on
-/// wasm32-wasip2 and printed cleanly to stderr (#2507).
+/// wasm32-wasip2 and printed cleanly to stderr.
 pub const DRIVER_REFUSAL_EXIT: u64 = 1;
 
 /// Compiler packages Stage 2 cannot build yet: (stem, package, path, probe
 /// `src/lib.ves`, reason). `stage2_self_compilation_fixed_point` checks that
 /// each one still fails, so a gap that closes moves into [`COMPILER_PACKAGES`]
-/// or [`STAGE2_HOST_PACKAGES`]. None is left since #1996.
+/// or [`STAGE2_HOST_PACKAGES`]. The list is empty.
 pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 
 /// Directories under `packages/` that are in none of [`COMPILER_PACKAGES`],
@@ -1193,7 +1192,7 @@ const PROCESS_PROBE_SOURCE: &str = "use @vesper-std/process::{command, arg, spaw
 /// `IoKind::Unsupported`, what the process probe answers.
 const PROCESS_PROBE_ANSWER: u64 = 11;
 
-/// @vesper-std/hash-sys on WASI (src-wasip2, #2323): delegates Ffi[Blake3]
+/// @vesper-std/hash-sys on WASI (src-wasip2): delegates Ffi[Blake3]
 /// to portable @vesper-std/hash::blake3 with zero Wasm imports.
 const HASH_PROBE_MANIFEST: &str = "[package]\nname = \"@vesper-test/probe-hash-sys-wasi\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@vesper-std/hash-sys\" = { version = \"^0.1\", path = \"/repo/packages/vesper-std/hash/sys\" }\n";
 const HASH_PROBE_SOURCE: &str = "use @vesper-std/hash-sys::{hash, derive_key_hash, hasher_new, hasher_new_keyed, hasher_new_derive_key, update, finalize, finalize_xof, hasher_free};\n\
@@ -1282,8 +1281,7 @@ pub const WASI_PROBES: &[(&str, &str, &str, u64)] = &[
     ),
 ];
 
-/// The Stage 2 fixed point over every compiler package (#1928, part of
-/// #1397).
+/// The Stage 2 fixed point over every compiler package.
 ///
 /// `stage2.wasm == stage3.wasm` shows that `@vesper/stage2` rebuilds itself.
 /// This extends the fixed point to the packages the compiler is made of:
@@ -1428,7 +1426,7 @@ pub fn check_compiler_packages_fixed_point(dir: &Path, chain: &Chain, cli: Optio
 /// `f32` arithmetic, comparisons, `%` and negation, `f32` literals (also on
 /// the left of an operator, and as a bits operand) and literal patterns, `widen_f64`, `nearest_f32`/`nearest_f64` from floats
 /// and integers, `to_bits_*`/`from_bits_*`, and `bit_*` on several kinds
-/// (#2375), folded into one word.
+/// folded into one word.
 pub const STAGE2_FLOAT_SMOKE: &str = "\
 fn mix(acc: u64, x: u64) -> u64 { wrapping_add(wrapping_mul(acc, 1000003), x) }
 fn b32(x: f32) -> u64 { widen_u64(to_bits_f32(x)) }

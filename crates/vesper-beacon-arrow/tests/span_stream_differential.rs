@@ -1,6 +1,5 @@
-//! The Vesper span stream writer against the arrow-rs writer it replaced
-//! (Rust-exit wave SH6, lane 18, #1413). `reference` is the previous
-//! `encode`, kept as the oracle: arrow-rs 56 `StreamWriter` with 64-byte
+//! The Vesper span stream writer against an arrow-rs writer. `reference` is
+//! the oracle: arrow-rs 56 `StreamWriter` with 64-byte
 //! alignment and metadata V5 over the same twelve columns. Every stream must
 //! match it byte for byte. `speed_abba` (ignored; run with `--release
 //! --ignored`) times both.
@@ -85,7 +84,7 @@ fn ring(rng: &mut Rng, rows: usize) -> Box<TelemetryRing<CAP>> {
     ring
 }
 
-/// The arrow-rs encoder the port replaced, over the same rows.
+/// The arrow-rs reference encoder, over the same rows.
 fn reference(records: &[SpanRecord]) -> Vec<u8> {
     let mut wide: [Vec<u64>; 7] = Default::default();
     let mut narrow: [Vec<u8>; 5] = Default::default();
@@ -246,8 +245,8 @@ fn records_of(b: &ColumnBatch<CAP>) -> Vec<SpanRecord> {
         .collect()
 }
 
-/// The old `export_batch`: the plan, then the arrow-rs encoder. The rows are
-/// converted before timing, which leaves out the old per-row copy.
+/// The reference `export_batch`: the plan, then the arrow-rs encoder. The rows
+/// are converted before timing, which leaves out a per-row copy.
 fn reference_arm(
     batches: &[Box<ColumnBatch<CAP>>],
     records: &[Vec<SpanRecord>],

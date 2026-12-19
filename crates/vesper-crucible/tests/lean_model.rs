@@ -22,8 +22,7 @@ const AUDITED_THEOREMS: usize = 8;
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 
 fn lean_dir() -> PathBuf {
-    // The port-backed package is crates/vesper-crucible and the seed copy
-    // crates/vesper-crucible/seed; both read the repository's lean/.
+    // The package reads the repository's lean/, found from its manifest.
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest
         .ancestors()

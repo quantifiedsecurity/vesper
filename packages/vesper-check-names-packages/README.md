@@ -1,33 +1,31 @@
 # @vesper/check-names-packages
 
-The package assembler of `src/packages.rs` in Vesper (self-hosting wave SH2,
-lane 6, #1178): `Loader::assemble`, the `Resolver` and the `Renamer`. Rust
-stays the default; nothing here replaces Rust code yet.
+The package assembler of the compiler. Given a package graph, it parses
+every module with `@vesper/ast`, builds each module's table of names,
+resolves `use` imports and `pub use` re-exports across packages to a fixed
+point, gives the root module's re-exports their root names, renames every
+item and reference to its internal name (`demo__geometry__shapes__area`),
+shifts every span to its file's offset in the virtual concatenation, and
+reports E0111 (unknown import), E0112 (private item) and E0113 (ambiguous
+name).
 
-Given the package graph the Rust loader read from disk, it parses every
-module with `@vesper/ast`, builds each module's table of names, resolves
-`use` imports and `pub use` re-exports across packages to a fixed point,
-gives the root module's re-exports their root names, renames every item and
-reference to its internal name (`demo__geometry__shapes__area`), shifts
-every span to its file's offset in the virtual concatenation, and reports
-E0111 (unknown import), E0112 (private item) and E0113 (ambiguous name)
-exactly as Rust does.
+| File | Contents |
+|---|---|
+| `src/state.ves` | `St`: one interner, flat rows, `FlatTable`s keyed by packed `(u32, u32)` pairs |
+| `src/load.ves` | The input decoder and `collect` (a module's names, `pub` set, imports, enums) |
+| `src/resolve.ves` | `name_of`, `mangle`, `shown`, `root_of`, `use_module`, `lookup`, `reexports`, `overrides`, `qualified` |
+| `src/rename.ves` | In-place renaming of the `@vesper/ast` arenas |
+| `src/constants.ves` | Folding of scalar constant initializers, for patterns and symbolic array types |
+| `src/lib.ves` | `bind`, `assemble_module`, the assembly cursor and the entries |
 
-| File | Rust | Vesper |
-|---|---|---|
-| `src/state.ves` | `Loader`, `Table`, `Resolver`'s maps | `St`: one interner, flat rows, `FlatTable`s keyed by packed `(u32, u32)` pairs |
-| `src/load.ves` | `Resolver::new`, `Kind::of` | the input decoder, `collect` (a module's names, `pub` set, imports, enums) |
-| `src/resolve.ves` | `Resolver` | `name_of`, `mangle`, `shown`, `root_of`, `use_module`, `lookup`, `reexports`, `overrides`, `qualified` |
-| `src/rename.ves` | `Renamer` | in-place renaming of the `@vesper/ast` arenas |
-| `src/lib.ves` | `Loader::assemble`, `generic_scopes`, `global_names` | `bind`, `assemble_module`, the entries |
-
-The loader's I/O and manifest checks (`Loader::package`) stay in Rust: the
-test mirrors them and passes the graph in (`src/load.ves` documents the
-input). The loader supplies the type names declared in its `.vsys`
-libraries, including per-target files, as an optional graph suffix. The
-assembler resolves those names through the owning package's root module
-and preserves their global spellings. Graphs that omit the suffix have
-no foreign type entries.
+The driver (`@vesper/driver-front`, `src/load.ves`) does the I/O and
+manifest checks: it reads every `Loom.toml` of the dependency closure and
+the sources, and encodes the package graph that this package reads
+(`src/load.ves` documents the input). The graph can end with the type names
+declared in the packages' `.vsys` libraries, including per-target files.
+The assembler resolves those names through the owning package's root module
+and keeps their global spellings. Graphs without that suffix have no
+foreign type entries.
 
 ## Assembly API
 
@@ -42,17 +40,19 @@ no foreign type entries.
   display names and offsets, and diagnostics gathered by the cursor. Pull
   every module before taking the metadata for the whole package graph.
 
-## Differential and timing entries
+The `_bytes` variants take a byte slice instead of a `Str`.
+
+## Text and timing entries
 
 - `assemble_text(in Str) -> ChunkSeq[u64]`: the assembled program as one
   text packed by `pack_text` (`@vesper/check-data`): the diagnostics, the
   qualified-name map, the public items, then every module's renamed items,
   trait bounds and model uses in the canonical dump of
   `packages/vesper-ast/src/dump.ves`.
-- `assemble_only(in Str) -> u64`: the same work without the text, for the
-  timings.
+- `assemble_only(in Str) -> u64`: the same work without the text, for
+  timing.
 - `parse_modules(in Str) -> u64`: decode and parse every module once, the
-  parse share of the timings.
+  parse share of the timing.
 
 ## Design notes
 
@@ -60,22 +60,9 @@ no foreign type entries.
   value. Callers can process modules as they arrive or keep individual
   ones for later passes. Each module is parsed twice, once for the resolver
   tables and once to rename it.
-- The lowering shares some nodes where Rust's parser clones them: an array
+- The lowering shares some nodes that a tree would duplicate: an array
   repetition's element (`[x; 2]`), an or-pattern arm's body, and one
   `TraitRef` between the bounds of every method of a generic `impl`. The
   renamer marks the expressions, patterns, parameters and trait references
-  it has renamed; a revisit renames again from the node's file-local span
-  (the same names and diagnostics as Rust's clones), and the span moves
-  once.
-- Constants cannot be imported across modules yet, so codes and kinds are
-  functions (`unknown_import()`, `kind_both()`).
-
-## Tests
-
-`tests/self_host_check_names_packages.rs`: every Loom package of the corpus
-(the loader's accept and reject fixtures included) and mutant graphs that
-fire every assembler diagnostic, compared against `packages::load`. A
-separate consumer keeps two owned ASTs live across calls and checks the
-file and package metadata against the Rust loader. `CHECK_HARNESS_SPEED=1`
-runs the ABBA timing. The ignored `callgrind_one_side` test measures one
-side under callgrind.
+  it has renamed; a revisit renames again from the node's file-local span,
+  and the span moves once.

@@ -1,4 +1,4 @@
-//! Wave-seven lane 14 (§40): FieldTree heatmaps, the static signature-search
+//! Doc pages (§40): FieldTree heatmaps, the static signature-search
 //! index and page, `.olean` certificate links from a Loom store, and doctests
 //! split between one shared JIT module and the reference evaluator.
 #[path = "support/doc.rs"]
@@ -13,11 +13,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-// The page script both pages embed: the signature matcher the Rust `vesper-doc` crate
-// was checked against.
+// The page script both pages embed: the signature matcher.
 const SEARCH_JS: &str = include_str!("../../../packages/vesper-doc/data/search.js");
-// What that crate's matcher answered for every query below, recorded before it was
-// retired (#7780): `[{"query", "hits"}]`, `hits` null for a malformed query.
+// What the Rust `vesper-doc` crate's matcher answered for every query below:
+// `[{"query", "hits"}]`, `hits` null for a malformed query.
 const SEARCH_RECORDED: &str = include_str!("../fixtures/doc/golden/broker-search-results.json");
 const BROKER: &str = include_str!("../fixtures/doc/examples/broker.ves");
 const HEATMAP_GOLDEN: &str = include_str!("../fixtures/doc/golden/broker-heatmaps.json");

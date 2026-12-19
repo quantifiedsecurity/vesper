@@ -1,23 +1,17 @@
 //! `vesper emit --emit object` and `--emit clif` of a package with `.vsys`
-//! imports (#6894, follow-up of #6851 and #6801).
+//! imports.
 //!
-//! The Rust tests of the Bridge lowering (`ffi_lowering`, `ffi_callbacks`,
-//! `ffi_runtime_imports`) read objects for several targets through the Rust
-//! `object(entry, target)` API, because the CLI refused `.vsys` packages:
-//! "not supported for packages with .vsys imports yet". The Stage 2 CLI
-//! builds the object from the package directory, as `build` does before it
-//! links: the C symbols stay undefined and the link plan is not written.
-//!
-//! The tests need that CLI; one run against a compiler that still refuses
-//! says so and returns (the Rust CLI is retired with the flip).
+//! The CLI builds the object from the package directory, as `build` does
+//! before it links: the C symbols stay undefined and the link plan is not
+//! written. A run against a compiler that refuses such packages says so and
+//! returns.
 mod support;
 
 use std::{fs, path::PathBuf};
 
-/// What the Rust CLI says for a `.vsys` package's `emit`.
+/// A compiler's refusal to `emit` a `.vsys` package.
 const REFUSED: &str = "not supported for packages with .vsys imports yet";
-/// What the hybrid driver says for it: it leaves the package to a check it
-/// does not have.
+/// A driver's refusal when it has no check for the package.
 const HYBRID_REFUSED: &str = "driver: no check yet";
 
 /// A scratch directory, removed on drop.
@@ -133,7 +127,7 @@ pub fn main() -> u64 eff [Ffi[LibC]] {
     }
 }
 
-/// Emits `dir` for `target`; `None` when this compiler still refuses.
+/// Emits `dir` for `target`; `None` when this compiler refuses.
 fn emit(dir: &Temp, target: Option<&Target>, kind: &str) -> Option<Vec<u8>> {
     let output = dir.0.join("out.bin");
     let mut command = support::vesper();
@@ -196,8 +190,8 @@ const BRIDGE_MANIFEST: &str = "[package]\nname = \"@t/objects\"\nversion = \"0.1
     capability_ceiling = [\"Ffi[Bridge]\"]\nvsys = [\"sys/bridge.vsys\"]\n";
 
 /// A foreign import is an undefined C symbol of the object, and a Vesper
-/// function of the same name does not take its place (the Rust lowering
-/// refused the program; Stage 2 keeps Vesper's own symbols apart).
+/// function of the same name does not take its place (Vesper's own symbols
+/// stay apart).
 #[test]
 fn an_object_imports_the_c_symbol() {
     for source in [
@@ -238,9 +232,9 @@ fn clif_of_a_vsys_package_calls_the_import() {
     assert!(clif.contains("call fn0"), "{clif}");
 }
 
-/// A library declared for one target is not lowered for another: the Rust
-/// lowering reported `TargetMismatch` for an object of `aarch64` over a
-/// `x86_64` `.vsys`. Stage 2 refuses it with the same text (#6909).
+/// A library declared for one target is not lowered for another: an object
+/// for the second target over a `.vsys` for the first is refused with
+/// `TargetMismatch`.
 #[test]
 fn a_library_for_another_target_is_refused() {
     let t = Temp::new("mismatch");
@@ -266,7 +260,7 @@ fn a_library_for_another_target_is_refused() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "accepted: {err}");
     assert!(!t.0.join("out.o").exists(), "wrote an object");
-    // Rust's `FfiError` text (#6909).
+    // The `TargetMismatch` refusal text.
     let refusal = format!(
         "TargetMismatch: library 'Bridge' targets {} but the object targets {}",
         TARGETS[0].triple, TARGETS[1].triple

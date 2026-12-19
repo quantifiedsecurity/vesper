@@ -1,10 +1,19 @@
 # vesper-crucible
 
-> Frozen for port wave P1 lane 18 ([#915](https://github.com/robot-head/vesper/issues/915)): the Rust code takes bug fixes only. This package is the port-backed build (tape, RNG, draws and the shrinker run in `vesper/`); the compiler and every dependent link the Rust seed copy, `seed/` (`vesper-crucible-seed`). See `docs/parallel-results/port-p1-crucible.md`.
-
-Vesper Crucible ([manuscript §21](../../docs/manuscript/README.md), excluding §21.3 `vesper migrate`): choice-tape
+Vesper Crucible ([manuscript §22](../../docs/manuscript/README.md), excluding §22.3 `vesper migrate`): choice-tape
 property testing, coverage-guided fuzzing with a comparison-operand solver,
 SimPulse schedule exploration, `refute`, and a termination-checked shrinker.
+
+The decisions are Vesper, in the `@vesper/crucible` package in
+[`vesper/src/lib.ves`](vesper/src/lib.ves), which `build.rs` links into every
+build: the choice tape and its text format, the SplitMix64 generator, the
+draw decision of a `Source`, the shrinker, the fuzzer and the exhaustive and
+DPOR schedule search. Property bodies are Rust closures, so control is
+inverted: Vesper proposes the next candidate, the Rust wrapper runs the
+property and reports the outcome back. The Rust in `src/` also keeps the
+`VirtualArena` glue over `vesper-alloc` regions, the SimPulse fiber machine
+over the Rust simulator, and the panic harness, which needs a runtime
+unwind-and-catch primitive that Vesper does not have.
 
 ```rust
 use vesper_crucible::{fuzz, FuzzConfig, PropError, Source};
@@ -66,6 +75,5 @@ about this crate's code, and it does not model persistent sets, preemption
 bounding or caching.
 
 Not here: Cranelift instrumentation of Vesper source, the `vesper fuzz` CLI,
-MPK differential shadowing (lane 11 / integration), and the source-level
-`FuzzSource` effect. Rust ownership in this crate is not an implementation of
+MPK differential shadowing, and the source-level `FuzzSource` effect. Rust ownership in this crate is not an implementation of
 Vesper's source typing rules.

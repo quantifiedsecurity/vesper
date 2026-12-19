@@ -153,7 +153,7 @@ pub fn project(chor: &Choreography, role: &str) -> Result<LocalType, ProjectionE
 /// Project every role, in declaration order.
 ///
 /// Projection and branch merging are the Vesper library's
-/// (`vesper/src/project.ves`, port wave P3b lane 6, #1068).
+/// (`vesper/src/project.ves`).
 pub fn project_all(chor: &Choreography) -> Result<Vec<LocalType>, ProjectionError> {
     crate::port::project(chor, None)
 }

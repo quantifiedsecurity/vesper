@@ -258,7 +258,7 @@ fn render_time_per_card() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
+// Refused until the engine lands (#2831); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn verify_rejects_examples_that_fail_to_check_or_to_run() {
     let dir = temp_dir("verify");

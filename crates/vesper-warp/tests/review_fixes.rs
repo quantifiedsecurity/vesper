@@ -1,4 +1,4 @@
-//! Regressions for the PR #101 review: key updates, launch backpressure,
+//! Regression tests: key updates, launch backpressure,
 //! oversize replies and the RFC 9002 loss timer after an ACK.
 
 mod support;
@@ -9,7 +9,7 @@ use vesper_warp::endpoint::{Discard, Echo, EndpointConfig, Responder, StreamMode
 fn config() -> EndpointConfig {
     EndpointConfig {
         initial_rtt_ns: 20 * MS,
-        // The wave-four raw path: the Responder sees STREAM frames.
+        // The raw path: the Responder sees STREAM frames.
         stream_mode: StreamMode::Raw,
         ..EndpointConfig::default()
     }

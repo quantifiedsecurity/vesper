@@ -1,11 +1,11 @@
-//! The Stage 2 port builder (bootstrap switch slice 3, lane E, #2666).
+//! The Stage 2 port builder.
 //!
 //! `vesper-port-builder.wasm` (`//:vesper-port-builder.wasm`) is
 //! packages/vesper-port-builder built by Stage 2 and composed with the
 //! Cranelift component, so the pinned wasmtime CLI runs it with nothing
 //! else. It writes `vesper build --lib`'s three outputs for a port package,
-//! or declines some of them; a declined port is built by the Rust compiler
-//! instead, so the outputs never mix the two compilers.
+//! or declines some of them; a declined port is built by the fallback
+//! compiler instead, so the outputs never mix the two compilers.
 //!
 //! [`BUILDER_ENV`] turns it on for [`crate::Port::build`];
 //! the `--port-object` mode of packages/vesper-stage2-driver (Vesper, #7783)
@@ -16,7 +16,7 @@ use backend::Backend;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Path of `vesper-port-builder.wasm`: try it before the Rust compiler.
+/// Path of `vesper-port-builder.wasm`: try it before the fallback compiler.
 pub const BUILDER_ENV: &str = "VESPER_PORT_BUILDER";
 /// The wasmtime CLI that runs the builder ([`WASMTIME_FALLBACK_ENV`], then
 /// `wasmtime` on `PATH`, when unset).
@@ -30,8 +30,8 @@ const SERIAL_VERSION: &str = "vesper-stage2-serial 0.1.0";
 pub const VERBOSE_ENV: &str = "VESPER_PORT_BUILDER_VERBOSE";
 
 /// crates/vesper-port-harness/stage2_objects.bzl: the libraries whose Stage 2
-/// object is byte-identical with the Rust compiler's, which
-/// tools/bazel/vesper_port.bzl builds with the builder by default (#2834).
+/// object reproduces, which tools/bazel/vesper_port.bzl builds with the
+/// builder by default.
 const DEFAULT_OBJECTS_FILE: &str = include_str!("../stage2_objects.bzl");
 /// The line that opens the list in [`DEFAULT_OBJECTS_FILE`].
 const DEFAULT_OBJECTS_OPEN: &str = "STAGE2_OBJECTS = [";
@@ -49,8 +49,8 @@ pub fn default_objects() -> Vec<&'static str> {
 }
 
 /// The libraries whose Stage 2 object is identical but is only checked on a
-/// schedule (`STAGE2_SCHEDULED_OBJECTS`): Bazel keeps building them with the
-/// Rust compiler.
+/// schedule (`STAGE2_SCHEDULED_OBJECTS`): Bazel builds them with the shipped
+/// compiler.
 pub fn scheduled_objects() -> Vec<&'static str> {
     objects_listed_under(SCHEDULED_OBJECTS_OPEN)
 }
@@ -107,9 +107,8 @@ const MEMORY_RESERVATION_OPTION: &str = "memory-reservation";
 /// builder and precompiled tools. Reserving it commits no RAM. Under Wasmtime's
 /// smaller default, a 64-bit heap that grows past its reservation moves:
 /// Wasmtime copies the whole accessible heap into a new mapping, so both are
-/// resident for a moment and the copy commits every page. hybrid_driver's
-/// first port-builder process peaked at 13.2 GB that way, for an 8 GiB heap
-/// (#6459).
+/// resident for a moment and the copy commits every page: an 8 GiB heap can
+/// peak at about 13 GB that way.
 pub const MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// The raw, single-threaded executable builder has a private 35-bit heap.
 const EXE_RESERVATION_BYTES: u64 = 1 << 35;
@@ -274,7 +273,7 @@ fn builder_with_reservation(
 
 /// Run the builder on one port. `Ok` holds what it built or declined; an
 /// `Err` is a failure to run it at all (missing CLI, trap, unreadable
-/// status), which callers also answer with the Rust compiler.
+/// status), which callers also answer with the fallback compiler.
 pub fn build(r: &Request<'_>) -> Result<Outcome, String> {
     let backend = Backend::from_environment()?;
     backend.verify_builder(r.builder)?;
@@ -683,7 +682,7 @@ mod tests {
 
 /// Path of `vesper-exe-builder.wasm` (`//:vesper-exe-builder.wasm`):
 /// packages/vesper-exe-builder built by Stage 2 and composed with the
-/// Cranelift component (Stage 2 retirement slice 4e, #2752).
+/// Cranelift component.
 pub const EXE_BUILDER_ENV: &str = "VESPER_EXE_BUILDER";
 
 /// The object reason of a run that trapped in native-lib
@@ -711,7 +710,7 @@ const EXE_FACTS_SUFFIX: &str = ".facts";
 const EXE_INSTANCE_CURSOR_SUFFIX: &str = ".instance-cursor";
 const EXE_INSTANCES_SUFFIX: &str = ".instances";
 
-/// The exe builder's phases after `request`, in order (#2931): each is one
+/// The exe builder's phases after `request`, in order: each is one
 /// run of the builder that reads the files the phases before it parked
 /// beside the object. A package whose whole build outgrows Stage 2's 4 GiB
 /// memory in one run is built this way.
@@ -782,7 +781,7 @@ fn wait_for_profiled_exe(
 }
 
 /// The native Stage 2 runner (crates/vesper-stage2-runner) for an exe
-/// builder built as a threaded core module (#7626). When set, every exe
+/// builder built as a threaded core module. When set, every exe
 /// builder run goes to it instead of the wasmtime CLI: the object phase's
 /// `parallel_for` then runs on worker threads.
 pub const EXE_RUNNER_ENV: &str = "VESPER_STAGE2_RUNNER";
@@ -795,7 +794,7 @@ const RUNNER_MAX_THREADS: &str = "--max-threads";
 const RUNNER_MEMORY_RESERVATION: &str = "--memory-reservation";
 // The builder is our own compiler, so a trap is a bug to fix rather than
 // a guest to contain. Without epoch checks a threaded module runs about a
-// fifth faster (#7168); after a trap the runner still sets the trap flag,
+// fifth faster; after a trap the runner still sets the trap flag,
 // wakes the pool and stops parked workers, and a busy worker ends when its
 // function does.
 const RUNNER_NO_EPOCH_INTERRUPTS: &str = "--no-epoch-interrupts";
@@ -1406,7 +1405,7 @@ pub fn unix_libraries(
 /// package files and their dependencies) into the native executable `exe`: the exe
 /// builder's object (phased, see [`build_executable`]), then
 /// [`link_executable`]. `Err` says why no executable was made, including the
-/// exe builder's decline (#2931 front-end trap, native-lib refusals, #2918).
+/// exe builder's decline (a front-end trap or a native-lib refusal).
 pub fn build_shipped(
     builder: &Path,
     wasmtime: &Path,

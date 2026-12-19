@@ -1,4 +1,4 @@
-//! Wave five lane 13 (issue #133): reliable streams through `WarpEndpoint`
+//! Reliable streams through `WarpEndpoint`
 //! over lossy, reordering in-memory links. Every byte must arrive exactly
 //! once and in order, flow-control limits must hold, and peer violations
 //! must close the connection with the RFC 9000 error code.

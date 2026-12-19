@@ -19,11 +19,9 @@ window calls, or `start_arm` with `arm_before_window` and
 `close`. They do not request group readback. Both paths use the host
 page size and allow up to 1,024 attempts per sample. The Arm probe in
 `arm/` requests long counters and user access. It accepts event indices
-1 through 31 and uses the cycle register for index 32. The evaluator
-compared indices 0 through 34 against the existing page reader.
-Standalone Stage 2 emitted an AArch64 object with PMCCNTR_EL0 and
-PMSELR_EL0/PMXEVCNTR_EL0 accesses and instruction barriers. Live Arm
-counter access still requires a Linux AArch64 host with PMU access.
+1 through 31 and uses the cycle register for index 32, reading through
+PMCCNTR_EL0 and PMSELR_EL0/PMXEVCNTR_EL0 with instruction barriers. Live Arm
+counter access requires a Linux AArch64 host with PMU access.
 
 ## Extended events
 
@@ -39,10 +37,8 @@ fails. Results follow the input order, and a multiplexed window is
 rejected. Consume the linear handle with `close_extended`.
 
 The probes attempt an unpinned extended cycles and instructions group
-before the pinned pair. On this host both compiler builds received
-EACCES on the first open. Injected descriptor numbers exercised the
-cleanup calls after failed member acquisition and ID lookup. These
-checks do not establish successful counter reads.
+before the pinned pair. Injected descriptor numbers exercise the cleanup
+calls after failed member acquisition and ID lookup.
 
 The x86-64 probe opens a perf group through `@vesper/bench-pmu`. It samples
 the mapped seqlock with acquire loads, copies the 56-byte metadata
@@ -54,18 +50,12 @@ bounded by the subsequent group read.
 Run the pure metadata comparison with
 `vesper test crates/vesper-bench-pmu/vesper/rdpmc/counter --link-search /path/to/gcc/lib`.
 Use the directory containing `libatomic.so` reported by
-`cc -print-file-name=libatomic.so`. It compared 201 snapshots with
+`cc -print-file-name=libatomic.so`. It compares 201 snapshots with
 `read_perf_page_once`, including permissions, scheduling, widths from
-0 through 65 and negative sign extension. All matched.
+0 through 65 and negative sign extension.
 
-The reference compiler and standalone Stage 2 emitted Linux executables.
-Both returned 77 on the unprivileged test host, so live counter readings
-remain unverified. No kernel settings were changed. The original Stage 2
-checker skipped the atomic loads in the bench-pmu dependency. With the
-atomic load checks from #7890 and an explicit full slice of the mapped
-page, the rebuilt CLI checked bench-pmu, rdpmc/counter and rdpmc without
-diagnostics. It rejected Release and nonliteral load orders with E0820.
-Exit 1 reports an inconsistent read and 0 requires the live comparison.
+The probe exits 77 when the host does not permit user-space counters,
+1 on an inconsistent read and 0 only after the live comparison succeeds.
 
 Both probes also open an independent paired group using
 `open_x86_group` or `open_arm_group`. The initial disabled read checks the

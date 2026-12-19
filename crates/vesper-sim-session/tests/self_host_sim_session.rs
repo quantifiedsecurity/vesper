@@ -1,5 +1,4 @@
-//! Transcript differential for the Vesper port (self-hosting wave SH5
-//! lane 19, #1342).
+//! Transcript differential for the Vesper port.
 //!
 //! Each case records a fixture and digests everything the run produced
 //! except the execution identity (whose executable digest differs between

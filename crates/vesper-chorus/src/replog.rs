@@ -1,5 +1,5 @@
 //! A Raft-style replicated log whose every RPC is a typed [`Session`] over
-//! Warp QUIC streams on a lossy software link (wave six lane 17).
+//! Warp QUIC streams on a lossy software link.
 //!
 //! Each RequestVote and AppendEntries exchange binds the two projections of
 //! [`VOTE_CHOREOGRAPHY`] or [`APPEND_CHOREOGRAPHY`] as `Session<P>` endpoints

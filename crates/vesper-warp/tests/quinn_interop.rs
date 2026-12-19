@@ -1,4 +1,4 @@
-//! Wave six lane 5 (issue #247): interop with quinn-proto, an independent
+//! Interop with quinn-proto, an independent
 //! QUIC implementation, over an in-memory link. Each direction runs a full
 //! TLS 1.3 handshake, a bidirectional stream echo, and an application
 //! CONNECTION_CLOSE; the Retry tests exercise both sides' Retry integrity
@@ -115,7 +115,7 @@ fn quinn_client_config_from(tls: Arc<rustls::ClientConfig>) -> ClientConfig {
     cfg
 }
 
-/// Every Warp datagram, and its destination in `dest` (wave seven).
+/// Every Warp datagram, and its destination in `dest`.
 #[derive(Default)]
 struct Wire {
     out: Vec<Vec<u8>>,
@@ -300,7 +300,7 @@ struct Link {
     loss_ppm: u64,
     warp_events: Vec<ConnectionEvent>,
     warp_conn: Option<SlotHandle>,
-    /// quinn's preferred address (wave seven); Warp datagrams to it are
+    /// quinn's preferred address; Warp datagrams to it are
     /// handed to quinn as received on that address.
     quinn_preferred: Option<SocketAddr>,
     /// Warp datagrams to the original and the preferred quinn address.
@@ -574,8 +574,8 @@ fn warp_client_to_quinn_server() {
         "{:?}",
         link.warp.stats()
     );
-    // Wave seven: quinn retires Warp's handshake connection ID (sequence
-    // 0); Warp's connection table is rekeyed so that ID no longer routes.
+    // quinn retires Warp's handshake connection ID (sequence 0); Warp's
+    // connection table is rekeyed so that ID stops routing.
     assert!(
         link.warp.stats().table_cids_rekeyed >= 1,
         "{:?}",
@@ -1011,7 +1011,7 @@ fn quinn_client_gets_version_negotiation_from_warp() {
     assert_eq!(link.warp.stats().accepted, 0);
 }
 
-// ----- Wave seven (issue #330): the new lifecycle paths against quinn -----
+// ----- the lifecycle paths against quinn -----
 
 const QUINN_PREFERRED: &str = "203.0.113.9:8443";
 

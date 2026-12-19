@@ -1,7 +1,7 @@
-//! Acceptance (wave seven): preemption bounding, state caching, fibers that
-//! spawn fibers and request cancellation, and I/O completion values chosen
-//! by the explorer. Every reduction is checked differentially against
-//! exhaustive search: same set of distinct outcomes.
+//! Acceptance: preemption bounding, state caching, fibers that spawn fibers and
+//! request cancellation, and I/O completion values chosen by the explorer.
+//! Every reduction is checked differentially against exhaustive search: same
+//! set of distinct outcomes.
 
 mod common;
 

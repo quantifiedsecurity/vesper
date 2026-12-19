@@ -1,8 +1,7 @@
-//! Fixed-seed parity of the two builds (port P1 lane 18, #915): the Vesper
-//! port and the Rust seed copy must produce the same generator outputs, the
-//! same tapes, the same counterexample and the same shrink sequence. The
-//! expected values were recorded from the Rust build; both packages run
-//! this file, so a port that drifts from Rust fails it.
+//! Fixed-seed parity with the Rust build: the Vesper port must produce the
+//! same generator outputs, the same tapes, the same counterexample and the
+//! same shrink sequence. The expected values were recorded from the Rust
+//! build, so a port that drifts from Rust fails it.
 
 mod common;
 

@@ -10,4 +10,4 @@ vesper emit examples/traits/shapes.ves --emit lean
 vesper check examples/traits/overlap_rejected.ves   # E0605 (PACT0102 overlap)
 ```
 
-The compiler implementation is in [`src/pact_frontend.rs`](../../src/pact_frontend.rs); language requirements are in the [manuscript](../../docs/manuscript/README.md).
+Trait resolution is implemented in [`packages/vesper-check-pact`](../../packages/vesper-check-pact/README.md); language requirements are in the [manuscript](../../docs/manuscript/README.md).

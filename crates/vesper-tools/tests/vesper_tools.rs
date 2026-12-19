@@ -1,13 +1,12 @@
-//! The Vesper `vesper-<tool>` executables against what their Rust twins
-//! printed (#6647, #6970).
+//! The Vesper `vesper-<tool>` executables against the answers recorded from
+//! the reference Rust tools.
 //!
 //! Each tool in [`TOOLS`] has a Vesper package under `packages/`. The test
-//! builds it with the shipped compiler into `vesper-<tool>` and runs it on the
+//! builds it with the compiler into `vesper-<tool>` and runs it on the
 //! arguments and standard input of each case. The standard output, standard
 //! error, exit status and written files must equal the checked-in answers of
 //! the Rust tool (`goldens/<tool>.answers`, see [`golden`]). A tool whose
-//! `rust` field is set (`simd`) is compared with that Rust binary of this
-//! crate instead.
+//! `rust` field names a Rust binary is compared with that binary instead.
 //!
 //! The compiler is the one `vesper_tools::compiler::locate` finds
 //! (`VESPER_COMPILER`, else `vesper` on `PATH`). Without one the test says so
@@ -76,8 +75,8 @@ const fn after(
     }
 }
 
-/// A tool with a Vesper package: its name, the Rust binary while it is still
-/// compared with one (else its goldens), the package directory under
+/// A tool with a Vesper package: its name, the Rust binary it is compared
+/// with (else its goldens), the package directory under
 /// `packages/` and the cases.
 struct Tool {
     name: &'static str,
@@ -4817,7 +4816,7 @@ const SHOT_CASES: &[Case] = &[
     ),
 ];
 
-// The cases of `vesper publish` that end before the solution, audit, proof, attestation and CAS gates (#7073); manifests, sources and baseline interfaces (fixtures/publish, written by the shipped compiler) are constants.
+// The cases of `vesper publish` that end before the solution, audit, proof, attestation and CAS gates; manifests, sources and baseline interfaces (fixtures/publish, written by the reference compiler) are constants.
 const M_V101: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
 const M_V110: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.1.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
 const M_V200: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"2.0.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
@@ -4853,7 +4852,7 @@ const B_BAD_SCHEMA: &[u8] =
     b"{\"schema_version\": \"one\", \"semantics_version\": 2, \"exports\": {}}";
 const B_TRAILING: &[u8] = b"{\"schema_version\": 1, \"semantics_version\": 2, \"exports\": {}} x";
 
-// The solution, SBOM and audit gates (#7073).
+// The solution, SBOM and audit gates.
 const L_OK: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]}";
 const L_DEP: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{\"@test/dep\":{\"version\":\"^1.0\"}}}},{\"manifest\":{\"package\":{\"name\":\"@test/dep\",\"version\":\"1.2.0\",\"edition\":\"2026\",\"license\":\"MIT\",\"capability_ceiling\":[]},\"dependencies\":{}}}],\"system_packages\":[]}";
 const L_DEP_NOLICENSE: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{\"@test/dep\":{\"version\":\"^1.0\"}}}},{\"manifest\":{\"package\":{\"name\":\"@test/dep\",\"version\":\"1.2.0\",\"edition\":\"2026\",\"license\":null,\"capability_ceiling\":[]},\"dependencies\":{}}}],\"system_packages\":[]}";
@@ -4882,7 +4881,7 @@ const POL_HIGH: &[u8] = b"{\"schema_version\":1,\"minimum_severity\":\"critical\
 const POL_BAD: &[u8] = b"{";
 const POL_FIELD: &[u8] = b"{\"schema_version\":1,\"minimum_severity\":\"low\"}";
 
-// The proof and attestation gates (#7073).
+// The proof and attestation gates.
 const M_ATT: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.2.3+source\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
 const L_ATT: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.2.3+source\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]}";
 const S_OTHER: &[u8] = b"fn answer() -> i64 { 43 }\n";
@@ -9515,9 +9514,9 @@ impl std::fmt::Debug for Outcome {
     }
 }
 
-/// Checked-in answers ("tool answers v1"): what the Rust tool printed and
-/// wrote for each case, recorded once, so a tool whose Rust twin is deleted is
-/// still compared with it (#6970).
+/// Checked-in answers ("tool answers v1"): what the reference Rust tool
+/// printed and wrote for each case, so each Vesper tool is compared with it
+/// without building any Rust tool.
 ///
 /// One file per tool, `crates/vesper-tools/goldens/<tool>.answers`:
 ///

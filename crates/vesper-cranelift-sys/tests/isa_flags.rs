@@ -1,7 +1,7 @@
-//! ISA-specific flags in `vcl_module_new` (SH4 lane 14, #1288): a flag the
-//! shared settings do not know is set on the ISA builder, so a riscv64
-//! object module can take `has_zca` (the freestanding runtime's ISA). A
-//! name neither knows is still an error.
+//! ISA-specific flags in `vcl_module_new`: a flag the shared settings do not
+//! know is set on the ISA builder, so a riscv64 object module can take
+//! `has_zca` (the freestanding runtime's ISA). A name neither knows is an
+//! error.
 use vesper_cranelift_sys::*;
 
 /// The `e_flags` of the object an empty riscv64 module with `flags` emits,

@@ -151,5 +151,6 @@ successful releases or successful retries. Kernel process observations,
 filesystem locks and acknowledgements from the host runtime are trusted.
 
 The separate `CapabilityBytes.lean` suite uses nested slices that the
-Stage 2 ownership checker currently declines. With a local seed compiler,
-run `aspect ci verify-anvil-capability-bytes -- --compiler target/debug/vesper`.
+Stage 2 ownership checker declines, so the shipped compiler cannot run it.
+Run it with `aspect ci verify-anvil-capability-bytes -- --compiler COMPILER`
+and a compiler that accepts them.

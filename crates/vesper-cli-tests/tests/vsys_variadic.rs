@@ -1,6 +1,6 @@
-//! Variadic C functions through `.vsys` (SH6 lane 13, #1408): the JIT, the
-//! evaluator's host and an executable all call libc's `snprintf` and
-//! `fcntl`, whose variadic arguments Apple arm64 reads from the stack.
+//! Variadic C functions through `.vsys`: the JIT, the evaluator's host and an
+//! executable all call libc's `snprintf` and `fcntl`, whose variadic arguments
+//! Apple arm64 reads from the stack.
 #![cfg(unix)]
 mod support;
 use std::{fs, path::PathBuf, process::Command};

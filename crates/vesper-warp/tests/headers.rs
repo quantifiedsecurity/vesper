@@ -12,7 +12,7 @@ use vesper_warp::packet_number::{PnLen, decode_with_largest};
 
 const DCID: [u8; 8] = [0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7];
 
-/// Stand-in for lane 5: XOR a mask over the first byte's protected bits and
+/// Stand-in for vesper-warp-crypto: XOR a mask over the first byte's protected bits and
 /// the 4-byte packet-number window, as RFC 9001 §5.4.1 does.
 fn toggle_header_protection(packet: &mut [u8], pn_offset: usize, first_mask: u8, mask: [u8; 5]) {
     packet[0] ^= mask[0] & first_mask;
@@ -54,7 +54,7 @@ fn short_header_matches_section_35_2_wire_struct() {
     assert_eq!(h.first_byte_mask(), 0x1f);
     assert_eq!(h.packet_end, 64);
 
-    // Lane 5 removes header protection in place; then the PN field is read
+    // vesper-warp-crypto removes header protection in place; then the PN field is read
     // and the full number reconstructed *before* AEAD open (nonce input).
     toggle_header_protection(&mut packet, h.pn_offset, h.first_byte_mask(), mask);
     let u = h.packet_number_field(&packet).unwrap();

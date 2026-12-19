@@ -56,7 +56,7 @@ pub enum CapsuleError {
 }
 
 // ---------------------------------------------------------------------
-// The Vesper build (port wave P3b lane 5, #1067): vesper/src/capsule.ves.
+// The Vesper build: vesper/src/capsule.ves.
 // ---------------------------------------------------------------------
 
 use crate::qpack::port::binding as port;

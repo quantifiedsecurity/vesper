@@ -13,8 +13,7 @@ pub mod ipt;
 pub mod ipt_flow;
 pub mod lineage;
 // The modules the Vesper port (vesper/, the Loom package @vesper/chrono)
-// backs forward to it through the generated binding (Rust-exit SH6 lane
-// 14 part 7a, #1409); the seed copy builds without cfg(vesper_port).
+// backs forward to it through the generated binding.
 #[cfg(all(test, vesper_perf))]
 mod capture_differential;
 #[cfg(vesper_port)]

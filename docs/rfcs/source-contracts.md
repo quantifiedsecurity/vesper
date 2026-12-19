@@ -1,4 +1,4 @@
-# Source contracts and destination passing (#7359)
+# Source contracts and destination passing
 
 This implementation note describes the subset of manuscript §§4.4–4.5
 that the compiler checks on the unoptimized Place IR. The source parser
@@ -134,26 +134,21 @@ predicate for `n`. A parameter or result of that type works the same way,
 at calls and at returns. Such an option may not be `inout`, `let mut` or a
 struct field, and the payload must be a scalar. Lowering removes the
 annotation once the checker has accepted the module, so `run` and `emit`
-read `Option[u64]`. Niche packing into one word is separate work (#8153).
+read `Option[u64]`. Such an option is not packed into one word.
 
 An owned box carries its payload in the symbolic heap. For example,
 `inout b: Box[u8] ~> { v: Box[u8] | match v { Box(n) => n == 6 } }`
 checks the replacement payload. A match on `b` in that predicate still
 sees the original payload. The ownership checker enforces exclusivity.
 
-For a local Cargo build, install the Bitwuzla CLI on `PATH` to discharge proof obligations. The
-compiler sends bounded QF_UFBV queries over machine-width values. It
-checks definedness for checked arithmetic and models wrapping arithmetic
-modulo the width. Only `unsat` discharges the negated obligation. A missing
-solver, timeout, unknown answer, unsupported predicate or exhausted budget
-produces `E1599`.
-
-The Bazel test `//:test/source_contracts` requires Bitwuzla even on a
-host with no system install. The Linux all-targets CI job runs that test.
-`MODULE.bazel` pins the upstream 0.11.1 archives and checksums for Linux
-x86-64 and arm64, macOS arm64, and Windows x86-64. With Cargo, set
-`VESPER_REQUIRE_BITWUZLA=1` to require the same positive tests. Otherwise
-an absent solver exercises the failure path and skips solver-dependent cases.
+The proof pass (`source_proof.ves` in `@vesper/check-diagnostics`) runs the
+body once on fresh symbolic words and asks the certified solver in
+`@vesper/sundance` to prove each obligation: callee preconditions,
+strong-update postconditions, refined results and refined immutable locals.
+Queries are bounded QF_UFBV over machine-width values. The pass checks
+definedness for checked arithmetic and models wrapping arithmetic modulo the
+width. Only a `VALID` answer discharges an obligation. An unknown answer,
+unsupported predicate or exhausted budget produces `E1599`.
 
 The proof pass supports branches, bounded loops, immutable refined locals, integer
 and product parameters and results, and strong updates to exclusive
@@ -162,7 +157,7 @@ shared heap aliases. Interface and native library exports reject signatures whos
 contracts they cannot preserve. To invoke a function with an input
 contract from a host, use a Vesper entry point that establishes it.
 
-### Solver pipeline (`@vesper/sundance::refine`, #8146)
+### Solver pipeline (`@vesper/sundance::refine`)
 
 The Vesper solver answers refinement queries through one interface. A query
 over bit-vector terms and uninterpreted functions (QF_UFBV) ends in `VALID`,
@@ -194,7 +189,7 @@ the pipeline does not depend on how the body is evaluated.
 The default proof budget is 131,072. The 16,384 of plain `prove` leaves even
 `i < n => i + 1 <= n` over two free `u8` words unknown.
 
-## Surface forms of §4.5 (#8152)
+## Surface forms of §4.5
 
 Three spellings from the manuscript reach the proof pass by rewriting, so the
 solver, the call-site obligations and the erasure that follows all stay the
@@ -215,7 +210,7 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
   proved. Aliases of unrefined types still decline with `type-validity`.
 
 - Predicates may name `usize` and `isize` (modelled at 64 bits, the width of
-  every natively built target today) and module constants with an integer
+  every natively built target) and module constants with an integer
   value (`const MAX_LEN: u64 = 4096;`), including as range bounds
   (`n: usize is 1..=MAX_LEN`).
 - A struct field may carry a predicate (`struct Cell { a: u8 is 1..=9, b: u8 }`
@@ -279,7 +274,7 @@ condition). A mention of the local anywhere the walk does not account for (a
 a bare use, a
 return), a stateful type written anywhere but a
 parameter or a `let` annotation, or an argument that is not a term the walk can
-add, leaves the module undecided and it declines as it did before. Once the
+add, leaves the module undecided and it declines. Once the
 walk accepts, every index argument of those types becomes `@0`, each `~>`
 becomes its pre type and each such call's generic arguments become `@0`
 (written or not), so the ordinary index and mode gates, `run`, `emit` and
@@ -303,7 +298,7 @@ call to a function that has ordinary generics too writes its generics in full
 gives each index binder `@0`. An `impl[T] Tagged[T]` whose generics are all
 ordinary is followed like a plain impl. Index binders on an impl itself are not.
 
-## Sharing boundaries and atomic cells (#8148)
+## Sharing boundaries and atomic cells
 
 `[M-ContendStrip]` (manuscript 4.5) says that at a sharing boundary a
 refinement keeps only the consequences that hold under every allowed
@@ -363,7 +358,7 @@ absent and a field expression's receiver pass is 0 when the source spelled
 none. `Pulse::scope` is matched by name before any function lookup, because
 a package that depends on `@vesper-std/core` carries the declaration too.
 
-### Values behind the boundary (#8148)
+### Values behind the boundary
 
 More values give the boundary something to reach through.
 
@@ -439,16 +434,19 @@ Not covered: pointer fields, linear payloads, a refined `Option` or `Result`
 as the field of an enum variant, a predicate that an enum reaches only through
 its generic argument, a refined sum under `inout`, and `into_inner`.
 
-## Self-hosted diagnostics
+## Enumerating fallback and erasure
 
-The portable `@vesper/check-diagnostics` package has no process capability.
-It verifies a finite fragment by enumerating every possible input to a
-single-byte or Boolean parameter, with work and depth limits. It can
-also check scalar destinations, literal element writes and fixed selectors.
-It passes the erased program to ordinary type and ownership checks only
-after verifying the contracts. It declines unsupported inputs with
-`source-contracts`. The usual `post-checks` response means the core checks
-completed cleanly and subsequent checks still have to run.
+When the symbolic pass cannot model a function, `@vesper/check-diagnostics`
+falls back to enumeration: it runs the body on every possible input to a
+single-byte or Boolean parameter, with work and depth limits. It can also
+check scalar destinations, literal element writes and fixed selectors.
+Unsupported inputs decline with `source-contracts`.
 
-See [the source tests](../../tests/source_contracts.rs) and
-[the integer join regression](integer-fact-join497-integration.md).
+Once every obligation is proved, `erased_contracts` returns the module with
+the contracts erased. Ordinary type and ownership checks run on that module,
+and `run`, `emit`, `test` and package builds lower it. The `post-checks`
+response means the core checks completed cleanly and later checks still have
+to run.
+
+The manuscript's §4.6 program and the constructs it still needs are tracked
+in [the chapter 4 showcase](chapter4-showcase.md).

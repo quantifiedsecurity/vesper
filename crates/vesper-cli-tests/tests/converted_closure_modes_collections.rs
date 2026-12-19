@@ -1,5 +1,4 @@
-//! Closures lent to collections (SH3 lane 3, #1242), converted from
-//! tests/closure_modes_collections.rs: `with_ref`, `with_mut` and `put_with`
+//! Closures lent to collections: `with_ref`, `with_mut` and `put_with`
 //! on `FlatTable`, `CacheBTree` and `IdxMap` give the same answer as the
 //! element views they replace, through a package that depends on the
 //! `@vesper-std/collections` and `@vesper-std/arena` sources. `main` returns

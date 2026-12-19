@@ -1,6 +1,6 @@
 # TUF target verifier
 
-`vesper-loom-tuf` verifies a target from a local repository or a bounded HTTP/1.1 snapshot. Vesper implements the fetch plan, HTTP framing, RFC 3339 parsing, OLPC canonicalization and role verification. The local verifier still uses `tough` 0.24.0 for repository authorization, and the host supplies TCP, the clock and private file storage.
+`vesper-loom-tuf` verifies a target from a local repository or a bounded HTTP/1.1 snapshot. Vesper implements the fetch plan, HTTP framing, RFC 3339 parsing, OLPC canonicalization and role verification. The default local verifier uses `tough` 0.24.0 for repository authorization, and the host supplies TCP, the clock and private file storage.
 
 ## Direct verification in Vesper
 
@@ -24,10 +24,10 @@ hour-only or minute-precision times, optional seconds with up to nine
 fractional digits, and compact or colon-separated offsets. Public offsets
 accept seconds and round their fractional part to the nearest second,
 with ties away from zero and a maximum magnitude of 25:59:59. Signed repository
-checks retain the stricter RFC 3339 grammar. The default reader still uses
+checks retain the stricter RFC 3339 grammar. The default reader uses
 Jiff. Vesper validates optional bracketed time zones and key-value annotations.
 The explicit offset determines the instant. Jiff supplies the public timestamp
-type, fallback parsing and the original error messages.
+type, fallback parsing and the error messages.
 
 When a target path needs authorization, Vesper returns the signed metadata
 checkpoint and path from one verification pass. A rejected path can still
@@ -59,7 +59,7 @@ new verified prefix before the next planned read. If the handle is dropped,
 the worker retains the lock until it finishes. A failed commit prevents
 delivery of the target bytes.
 The worker uses Vesper for checkpoint time parsing and requires no Tokio
-runtime. The default `start_update` still uses Tough.
+runtime. The default `start_update` uses Tough.
 
 Persist the returned checkpoint even when the result is an error. On Unix,
 `updater::update_network_direct` uses a locked store and syncs authenticated
@@ -67,7 +67,7 @@ root, timestamp and snapshot progress before the next request. A storage
 failure stops the update. Authenticated rollbacks identify the timestamp
 or pinned snapshot floor, or name the missing or downgraded role. Invalid
 signatures do not produce rollback diagnostics. Other verification errors
-can be less specific than the default Tough loader. The direct API still
+can be less specific than the default Tough loader. The direct API
 fetches all listed target roles. The offline comparisons check rejection
 reasons and authenticated progress together. For staged transport errors
 they compare the logical filename and verification details independently
@@ -75,7 +75,7 @@ of the temporary directory used by each loader.
 
 ## Network snapshots
 
-The existing client and Jiff time parsing remain the defaults. The opt-in `network::vesper::verify_network_target` starts at the retained root or the bootstrap root. It requests the next numbered root until a 404 or the configured rotation limit, then timestamp, snapshot, target roles and the requested artifact. For consistent snapshots the client stages versioned metadata first. The verifier resolves the target through the signed delegation tree, then Vesper uses the selected SHA-256 to prefix the artifact name. The client accepts HTTP URLs without credentials, query strings or fragments. It does not follow redirects. It bounds header size and line count and decodes Content-Length, chunked and close-delimited bodies incrementally.
+The Rust client and Jiff time parsing are the defaults. The opt-in `network::vesper::verify_network_target` starts at the retained root or the bootstrap root. It requests the next numbered root until a 404 or the configured rotation limit, then timestamp, snapshot, target roles and the requested artifact. For consistent snapshots the client stages versioned metadata first. The verifier resolves the target through the signed delegation tree, then Vesper uses the selected SHA-256 to prefix the artifact name. The client accepts HTTP URLs without credentials, query strings or fragments. It does not follow redirects. It bounds header size and line count and decodes Content-Length, chunked and close-delimited bodies incrementally.
 
 Treat the HTTP connection as public and unauthenticated. Staging filenames come from untrusted metadata. The private staging directory rejects replacement, and only the same final verifier used for offline snapshots can release bytes. Staging failures return the incoming checkpoint. A network request can fail if a snapshot lists unavailable auxiliary roles because the staging plan fetches all listed roles. The Vesper timestamp parser supports four-digit Gregorian years, UTC or minute-resolution offsets, and up to nine fractional digits. It also accepts a space as the date/time separator.
 
@@ -89,7 +89,7 @@ The caller supplies an independently trusted bootstrap root and stable configure
 
 Progress is returned **only at call completion**, not durably at each internal TUF step. Cancellation, process termination, crash, extraction failure, or a caller failing to persist the returned checkpoint can still lose advancement. A full updater must durably retain each authenticated TUF step before continuing; this library does not implement that transaction state machine. Do not describe an atomic final checkpoint file as a complete crash-safe TUF updater.
 
-The compatibility `verify_target` function returns only a successful update and **discards error progress**. Newer authenticated metadata followed by a later failure can then be replayed at older still-valid versions using the previous checkpoint. This is a rollback/freeze security limitation beyond crash durability. The regression `failed_target_leaves_older_checkpoint_usable_despite_newer_authenticated_metadata` deliberately demonstrates this legacy behavior. Stateful callers should use the attempt API instead.
+The compatibility `verify_target` function returns only a successful update and **discards error progress**. Newer authenticated metadata followed by a later failure can then be replayed at older still-valid versions using the previous checkpoint. This is a rollback/freeze security limitation beyond crash durability. The regression `failed_target_leaves_older_checkpoint_usable_despite_newer_authenticated_metadata` demonstrates this behavior. Stateful callers should use the attempt API instead.
 
 Checkpoints are caller-protected trusted state. Their checksum detects accidental corruption; it is not a MAC, signature, provenance certificate, or defense against someone rewriting state and recomputing the checksum. Protect state against deletion, tampering, and rewind; serialize operations and persist returned checkpoints on both success and failure before using any target. The core writes only private temporary snapshots/state. The separate Unix `state::CheckpointStore` holds a cooperating-process lock and atomically persists opaque checkpoints; it does not make internal verifier steps durable. Passing `previous: None` explicitly initializes a fresh verifier with no previous version floors and must not be a recovery fallback for lost state.
 
@@ -164,7 +164,7 @@ let update = handle.wait()?; // Blocks; final checkpoint is already synced befor
 
 This gate covers Tough fetch boundaries and normal finalization, **not every possible process-failure instant after metadata acceptance**. Killing the process, panic, allocation failure, or I/O failure before a checkpoint can be recovered/committed may still lose advancement. A write failure poisons further commits for that operation and returns no bytes; investigate the stored state and persistence failure rather than silently restarting fresh. Invalid input before any trusted checkpoint exists can leave an explicitly created store incomplete; reopening must fail and recovery must be explicit. The worker is protected against handle-drop cancellation, not process termination, and bounded input sizes do not guarantee wall-clock deadlines for a stalled filesystem. Initial snapshot preparation reads bounded local input files independently of metadata before gated Tough fetches begin.
 
-Existing conservative root-recovery/version-floor rules still apply. No full TUF recovery/reset protocol, package/namespace identity, source correspondence, or provenance guarantee is added by the owned updater.
+The conservative root-recovery and version-floor rules above apply. No full TUF recovery/reset protocol, package/namespace identity, source correspondence, or provenance guarantee is added by the owned updater.
 
 ## Verification and bounds
 
@@ -189,7 +189,7 @@ The `files` limit also caps every JSON collection, including signed `targets`, `
 
 ## Filesystem and platform assumptions
 
-Tested on Linux. Unix opens regular input files with `O_NOFOLLOW | O_NONBLOCK`; symlinks, special files, and symlink directory ancestors are rejected. The one exception is an ancestor link that only root could create or replace (the link and its parent directory are root-owned and the parent is not group- or world-writable), such as macOS's `/var -> private/var`; the source directory itself and everything inside it must still be real directories and files. Windows code uses `FILE_FLAG_OPEN_REPARSE_POINT` and rejects reparse attributes, but Windows runtime behavior has not been tested in this milestone. Build dependencies include native AWS-LC C code, even with Tough's HTTP feature disabled. No macOS or Windows runtime verification is claimed.
+Tested on Linux. Unix opens regular input files with `O_NOFOLLOW | O_NONBLOCK`; symlinks, special files, and symlink directory ancestors are rejected. The one exception is an ancestor link that only root could create or replace (the link and its parent directory are root-owned and the parent is not group- or world-writable), such as macOS's `/var -> private/var`; the source directory itself and everything inside it must still be real directories and files. Windows code uses `FILE_FLAG_OPEN_REPARSE_POINT` and rejects reparse attributes, but Windows runtime behavior is untested. Build dependencies include native AWS-LC C code, even with Tough's HTTP feature disabled. No macOS or Windows runtime verification is claimed.
 
 Tough's file transport preserves URL escapes in filesystem paths. Private staging therefore requires an ASCII temporary-directory ancestry without spaces or percent characters. The core checks URL/path round-trip equivalence and rejects an unsupported temporary path with an explicit diagnostic before Tough starts. Configure `TMPDIR` (or the platform temporary directory setting) accordingly. Original source directory paths with spaces/non-ASCII/percent characters are supported through snapshotting; encoded or unusual target/role filenames remain subject to Tough's file-repository conventions.
 
@@ -210,7 +210,7 @@ renames it over the previous checkpoint and syncs the directory. The Unix
 host retains the exclusive lock, checks ownership and permissions, opens
 the private file and removes any staging file left by an error. A failure
 after rename can leave the new checkpoint visible. Reopen the store before
-continuing after any publication failure. Rust remains the default.
+continuing after any publication failure. Without the feature, the Rust store is used.
 
 `state::CheckpointStore` provides explicit `create` and `open`, bounded
 `load_checkpoint`, and `commit_checkpoint`. Keep its exclusive OS-lock guard
@@ -246,4 +246,4 @@ Successful TUF verification authenticates bytes under the configured repository 
 
 The release suite compares signed delegated fixtures over loopback HTTP with their local verification outcomes, including rejection classes and resuming after root rotation. To compare against the separate Tough repository corpus, set `TUF_FIXTURES` to the unpacked `tough-0.24.0/tests/data` directory and run `cargo test --locked --release -p vesper-loom-tuf --test tuf_port signed_repository_corpus -- --ignored --nocapture`. The corpus must exercise accepted and rejected roots and at least one signed role.
 
-Tests generate real Ed25519-signed TUF repositories with fixed public test seeds. They exercise delegated targets, distinct-key root rotation, loading checkpoint root 2 after old root files disappear, successful and failed-attempt version floors across metadata roles, expired metadata, signature and snapshot hash mutations, scope rejection, target corruption/truncation/oversize, exact-length mismatch, state corruption/mismatched identities, resource limits, filesystem links, numeric role graph cycles/depth, temporary/target-path constraints, and the legacy failed-update limitation above. Independent raw-Tough checks demonstrate its upper-bound metadata-length behavior, while the core rejects larger declared lengths with valid signatures/hashes at all three metadata edges in both snapshot modes and preserves failure progress. Unix integrations exercise manual and owned-worker error-progress persistence, replay rejection, and successful final checkpoint equality. Worker tests inspect actual synced checkpoints before backend opens, force commit/harvest failures through Tough's root-error swallowing, corrupt/remove private state after gate commits, reject stale final root/time state, reject final persistence after target verification, detach a blocked worker deterministically, and recover store ownership from admission/spawn rejection.
+Tests generate real Ed25519-signed TUF repositories with fixed public test seeds. They exercise delegated targets, distinct-key root rotation, loading checkpoint root 2 after old root files disappear, successful and failed-attempt version floors across metadata roles, expired metadata, signature and snapshot hash mutations, scope rejection, target corruption/truncation/oversize, exact-length mismatch, state corruption/mismatched identities, resource limits, filesystem links, numeric role graph cycles/depth, temporary/target-path constraints, and the failed-update limitation above. Independent raw-Tough checks demonstrate its upper-bound metadata-length behavior, while the core rejects larger declared lengths with valid signatures/hashes at all three metadata edges in both snapshot modes and preserves failure progress. Unix integrations exercise manual and owned-worker error-progress persistence, replay rejection, and successful final checkpoint equality. Worker tests inspect actual synced checkpoints before backend opens, force commit/harvest failures through Tough's root-error swallowing, corrupt/remove private state after gate commits, reject stale final root/time state, reject final persistence after target verification, detach a blocked worker deterministically, and recover store ownership from admission/spawn rejection.

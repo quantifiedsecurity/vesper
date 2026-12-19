@@ -12,13 +12,12 @@ The probe can affect system-wide accounting. The acceptance task skips
 execution as root and does not request or change privileges.
 
 Run `aspect acceptance test-host-packages --compiler /path/to/vesper`
-on Linux x86-64, or select the independent compiler with
-`--stage2 bazel-bin/vesper-cli.wasm` and Wasmtime on PATH.
-Both Linux builds compiled and linked the callback bindings and
-returned 77 because kperf was unavailable. This checks the missing
-framework path only. Standalone Stage 2 also emitted an arm64 Mach-O
-object for the provider's macOS AArch64 target. A live macOS counter
-window, symbol compatibility and mask restoration remain unverified.
+on Linux x86-64, or select the standalone compiler with
+`--stage2 bazel-bin/vesper-cli.wasm` and Wasmtime on PATH. On Linux the
+probe compiles and links the callback bindings and returns 77 because kperf
+is unavailable, so it checks only the missing-framework path. A live macOS
+counter window, symbol compatibility and mask restoration need a macOS
+AArch64 host.
 
 Exit 0 requires positive event deltas, elapsed time and successful restoration.
 Exit 1 reports a measurement or restoration failure. Missing symbols,

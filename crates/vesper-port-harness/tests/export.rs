@@ -3,11 +3,11 @@
 //! build for every hosted target with their C symbols.
 //!
 //! The library is built by the compiler the ports are built with,
-//! [`vesper_port_harness::COMPILER_ENV`], as a process (#2836): this crate
-//! no longer links the Rust compiler. Bazel passes it. Under Cargo the
-//! test falls back to the workspace's `target/debug/vesper` and otherwise
-//! says so and passes. SH7 qualification requires the CLI produced by the
-//! executable differential and keeps the independent compiler as an oracle.
+//! [`vesper_port_harness::COMPILER_ENV`], as a process. Bazel passes it.
+//! Under Cargo the test falls back to the workspace's `target/debug/vesper`
+//! and otherwise says so and passes. SH7 qualification requires the CLI
+//! produced by the executable differential and keeps the independent
+//! compiler as an oracle.
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -266,9 +266,9 @@ fn unexportable_functions_are_refused_with_the_reason() {
             "effect Tick { fn tick() -> i64; }\npub fn f() -> i64 eff [Tick] { Tick::tick() }",
             "effect Tick is not exportable",
         ),
-        // Export ABI v2 (#898) exports `inout` scalars and handle types, and
-        // by-value sequences and strings (#932); what it still refuses is
-        // listed in tests/native_export_v2.rs.
+        // Export ABI v2 exports `inout` scalars and handle types, and
+        // by-value sequences and strings; the cases below are what it
+        // refuses.
         (
             "struct S { xs: ChunkSeq[u64] }\npub fn f(sink s: S) -> u64 { 0 }",
             "a handle that owns a sequence, taken by value",

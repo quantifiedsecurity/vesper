@@ -1,8 +1,7 @@
-//! Numeric conformance cases that moved off the Rust library
-//! (tests/numeric.rs, integer_totality.rs, floats.rs, integer_widths.rs,
-//! checked_arithmetic.rs, checked_arith_builtins.rs, bit_builtins.rs, bit_builtin_mut.rs and
-//! wide_integers.rs, S6 of #6801) and that `vesper test` (tests/vesper/<same
-//! names>) cannot carry: errors the test runner cannot check on one function,
+//! Numeric conformance cases (numeric, integer totality, floats, integer
+//! widths, checked arithmetic and its builtins, bit builtins and wide
+//! integers) that `vesper test` (the matching directories of tests/vesper/)
+//! cannot carry: errors the test runner cannot check on one function,
 //! diagnostic spans, library builds, executables and the Lean and Wasm
 //! refusals.
 #[path = "support/conformance.rs"]
@@ -187,7 +186,7 @@ fn bit_builtins_on_mutable_locals_build_as_libraries_and_executables() {
     }
 }
 
-/// The two repros from the Kinetic and Prism H3 port reports build as libraries.
+/// Two repros from the Kinetic and Prism H3 ports build as libraries.
 #[test]
 fn the_port_repros_build_as_libraries() {
     assert_library_builds(
@@ -279,7 +278,7 @@ fn lean_extraction_models_the_numeric_kinds() {
 }
 
 /// Lean refuses the float intrinsics it does not model. Bitwise operators
-/// are modelled since #7496 (`tests/fixtures/lean_extract/bitwise.ves`).
+/// are modelled (`tests/fixtures/lean_extract/bitwise.ves`).
 #[test]
 fn lean_extraction_refuses_unmodelled_operators() {
     for (name, source) in [
@@ -312,9 +311,8 @@ fn function_section<'a>(clif: &'a str, name: &str) -> &'a str {
 }
 
 /// The bit builtins lower to one instruction each and call nothing. The
-/// unoptimized variant (`--no-opt` CLIF) stays in the Rust test
-/// `tests/bit_builtins.rs` until the Rust-free vesper emits it (its
-/// `emit_native_checked` refuses `--no-opt` for CLIF).
+/// unoptimized variant (`--no-opt` CLIF) is not checked: the Rust-free
+/// vesper's `emit_native_checked` refuses `--no-opt` for CLIF.
 #[test]
 fn native_code_uses_single_instructions_for_bit_builtins() {
     let source = "fn f(x: u64, y: i32, n: u32) -> u64 {

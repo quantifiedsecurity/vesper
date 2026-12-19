@@ -8,12 +8,10 @@
 //! written order. Results can be written into AoSoA tiles ([`TileSet`])
 //! that are reused across executions.
 //!
-//! The executor runs in Vesper (`vesper/src/vector.ves`, SH6 lane 6,
-//! #1401/#1999): rows are kept as tuples of input row positions, so no
-//! value is copied, predicates run as whole-batch loops producing SQL
-//! three-valued masks, and the selected rows of each batch are counted to
-//! answer `COUNT` aggregates. Rows, order, errors and the `work` counter
-//! equal the Rust executor this replaced.
+//! The executor runs in Vesper (`vesper/src/vector.ves`): rows are kept as
+//! tuples of input row positions, so no value is copied, predicates run as
+//! whole-batch loops producing SQL three-valued masks, and the selected rows
+//! of each batch are counted to answer `COUNT` aggregates.
 //!
 //! Output order equals the row executor's: left-major, matches in right
 //! order, an unmatched left row right after its (absent) matches, unmatched

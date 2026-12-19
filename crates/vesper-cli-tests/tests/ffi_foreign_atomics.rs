@@ -1,5 +1,5 @@
 //! Atomic views of foreign memory and the address of a pinned buffer
-//! (§16.3), moved off the Rust `foreign_memory` test (#6851, part of #6801).
+//! (§16.3).
 //!
 //! `tests/ffi/foreign_atomics` links `c/ring.c`: a C thread publishes a
 //! payload into a mapping with a release store while Vesper spins on the

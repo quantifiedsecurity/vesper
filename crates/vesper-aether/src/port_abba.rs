@@ -1,5 +1,5 @@
-//! Randomized differentials and ABBA timings of the aether ports that are
-//! not yet Vesper-only (SH6 lane 14, #1409): the vsock header codec,
+//! Randomized differentials and ABBA timings of the aether ports whose
+//! default build runs Rust: the vsock header codec,
 //! vmgenid, guest memory and the fork wire. Each workload runs the Vesper
 //! port and the Rust reference on the same inputs.
 //!

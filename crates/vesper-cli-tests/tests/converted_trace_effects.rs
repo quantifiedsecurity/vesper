@@ -1,5 +1,5 @@
-//! Cases converted from tests/trace_effects.rs that the Vesper test suite (tests/vesper) cannot hold.
-//! Programs and expectations are the Rust test's; they run through the `vesper` binary.
+//! Cases that the Vesper test suite (tests/vesper) cannot hold. They run
+//! through the `vesper` binary.
 
 mod support;
 use std::{
@@ -150,7 +150,7 @@ fn context_dropped_3() {
 
 /// From `review_cases_spans_through_places_labels_closures_and_return_patterns`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn assignment_through_span_field() {
     rejects(
@@ -164,7 +164,7 @@ fn assignment_through_span_field() {
 
 /// From `review_cases_spans_through_places_labels_closures_and_return_patterns`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn closure_captures_span() {
     rejects(
@@ -215,7 +215,7 @@ fn generic_impl_overlaps_named_model() {
 
 /// From `the_prelude_is_added_only_for_undeclared_beacon_names`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn own_trace_effect_declared() {
     accepts(
@@ -300,7 +300,7 @@ fn handler_may_destructure_host_span() {
 
 /// From `review_cases_spans_through_places_labels_closures_and_return_patterns`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn labeled_trace_capability() {
     accepts(

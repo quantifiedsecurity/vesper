@@ -1,6 +1,6 @@
 //! The Vesper build of QPACK: [`Encoder`] and [`Decoder`] forward to the
-//! Vesper library `h3` (`vesper/`, port wave P3b lane 5, #1067) through the
-//! generated binding (`port/binding.rs`). Only representation adapters live
+//! Vesper library `h3` (`vesper/`) through the generated binding
+//! (`port/binding.rs`). Only representation adapters live
 //! here: field lists are flattened into one byte buffer and three words per
 //! field on the way in, and decoded sections are read back from the
 //! decoder's output buffers, which also carry the ready-queue events

@@ -8,7 +8,7 @@ interoperability.
 The Aspect task writes the pcap directly.
 It computes the IPv4 header checksums and the TCP checksums over the IPv4/IPv6
 pseudo-headers with its own RFC 1071 one's-complement routine, separate from
-the Rust code under test. Run `aspect crate warp-tcp gen-fixtures` to regenerate it; the
+the code under test. Run `aspect crate warp-tcp gen-fixtures` to regenerate it; the
 output is deterministic.
 
 | # | Family | Segment | What it covers |
@@ -29,4 +29,4 @@ output is deterministic.
 - the fields and options decode as listed above;
 - packets whose options use this crate's own layout (2, 3, 5, 6, 7) reserialize byte for byte.
 
-The RFC 1071 §3 worked example (`00 01 f2 03 f4 f5 f6 f7` sums to `ddf2`) is a unit test in `src/wire.rs`.
+The RFC 1071 §3 worked example (`00 01 f2 03 f4 f5 f6 f7` sums to `ddf2`) is a unit test in `tests/units.rs`.

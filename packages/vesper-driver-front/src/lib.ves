@@ -1,12 +1,12 @@
 use @vesper/ast::hir_json::module_json_words;
-// @vesper/driver-front: the front of the compile commands' pass sequence
-// (#2922, split from @vesper/driver-passes, #2919). It reads the
+// @vesper/driver-front: the front of the compile commands' pass sequence.
+// It reads the
 // arguments, opens the host session, loads the input, parses and checks
 // it, and answers `vesper check` and `vesper emit --emit cst|interface`
-// itself. @vesper/driver-passes runs the backends after it. Each pass not
-// yet run in Vesper is a host function (host.ves): the hybrid's Rust
-// session answers it. @vesper/cli's Stage 2 build replaces that module
-// (`stage2-override`), so the Rust-free vesper links no hybrid symbols.
+// itself. @vesper/driver-passes runs the backends after it. Each pass is
+// a host function (host.ves) over a session kept in Vesper; a pass the
+// host does not run fails with `NOT_YET`. host_io.ves holds the host's
+// I/O, which a Stage 2 build may replace (`stage2-override`).
 use @vesper/verify-source::boolean_contract::{prepare, prepare_compilation_output, Preparation};
 use @vesper-std/env::{arg_bytes, arg_count, os, os_windows};
 use @vesper-std/fmt::{fmt, write_bytes, write_str};
@@ -51,21 +51,21 @@ use self::host::{
     dh_text,
     host_session_new,
 };
-// Rust's I/O error text and path joins (@vesper/cli-commands, #1996).
+// The I/O error text and path joins (@vesper/cli-commands).
 use @vesper/cli-commands::{io_error_text as commands_io_error_text, join, utf8};
 // `fs::read_to_string`'s error for a source that is not UTF-8.
 use self::includes::NOT_UTF8;
-// Package diagnostic JSON (#2458, #1893).
+// Package diagnostic JSON.
 use @vesper/driver::{package_diagnostics_json};
-// `--package` validation for `vesper emit --emit interface` (#2339, #1893).
+// `--package` validation for `vesper emit --emit interface`.
 use @vesper/loom-calculus::{lock_graph_focus_error};
 // A package directory's manifest name for `vesper emit --format interface`.
 use @vesper/loom-calculus::loader::{parse_manifest};
-// The package assembly of the package load (#1986).
+// The package assembly of the package load.
 use self::assemble::{assembled_words, assembled_words_from};
-// The package graph read of the package load (#1986 slice 2).
+// The package graph read of the package load.
 use self::load::{GraphRead, read_graph, read_script_graph};
-// hd_step group 2 (#1893): the front-end passes in Vesper.
+// The front-end passes.
 use self::front::{
     FrontParse,
     cst_text,
@@ -75,14 +75,14 @@ use self::front::{
     source_needs_wasm_package,
 };
 use self::interface::interface_json;
-// `vesper emit --emit ir` in Vesper (#1894).
+// `vesper emit --emit ir`.
 use self::ir::{IrStatus, emit_ir_json};
 use self::check::{CH_LF, check, emit_diagnostics, emit_report, emit_report_colored};
-// The checked world the driver holds (#2024).
+// The checked world the driver holds.
 use self::world::{world_of, interface_stream};
 
-// Keep host-specific authority in the replaceable I/O module. Hybrid
-// callers must not acquire filesystem authority for a driver-host call.
+// Keep host-specific authority in the replaceable I/O module. Callers
+// must not acquire filesystem authority for a driver-host call.
 pub use self::host_io::{
     print,
     error,
@@ -102,20 +102,20 @@ pub const FORMAT_LEAN_REPORT: Str = "lean-report";
 
 pub const VERIFICATION_FAILED: Str = "source verification failed; run vesper verify for the contract diagnostic";
 
-// `main_code`'s result when the Rust CLI should run the command instead.
+// `main_code`'s result for a command handed back to the caller.
 pub fn delegate() -> i64 { -1 }
 
-// The exit code of a pass that panicked (Rust's); the panic message was
+// The exit code of a pass that panicked (101); the panic message was
 // already printed.
 pub fn panicked() -> i64 { 101 }
 
-// The passes (`Step` in crates/vesper-hybrid/src/driver.rs). A pass
+// The passes (`Step`). A pass
 // returns a count or 0, `fail_code()` when its error message is the
-// session's text, or `panic_code()`. 2 (`Load`, which decoded the source the
-// driver had read) is gone: the driver checks the UTF-8 itself and hands the
-// source over with the parse.
-// 3 (`EbpfBuild`) moved to @vesper/driver-passes (#1895). 4 (`Parse`),
-// 5 (`EmitCst`), and 6 (`ReportSyntax`) moved to front.ves (#1893).
+// session's text, or `panic_code()`. The driver checks a source's UTF-8
+// itself and hands the source over with the parse. The eBPF build is
+// @vesper/driver-passes'; the parse, `--emit cst` and the syntax report
+// are front.ves'. The numbers of the passes that are not here are not
+// reused.
 
 // The driver reports every syntax error itself (`parse_front`); a session
 // parse with any left is the driver's bug.
@@ -158,7 +158,7 @@ pub fn lint_verified_source(in bytes: Slice[u8]) -> Option[String] {
 
 pub fn step_verified_input() -> u32 { 62 }
 
-// Group 1's range (70-79, #1896).
+// Group 1's range (70-79).
 pub fn step_load_package() -> u32 { 70 }
 
 pub fn fail_code() -> i64 { -1 }
@@ -166,8 +166,8 @@ pub fn fail_code() -> i64 { -1 }
 pub fn panic_code() -> i64 { -2 }
 
 // Added to the answer of a package load that succeeded (or reported its
-// errors) when the package carries `.vsys` libraries (`PACKAGE_VSYS` of
-// crates/vesper-hybrid/src/driver.rs).
+// errors) when the package carries `.vsys` libraries
+// (`PACKAGE_VSYS`).
 const PACKAGE_VSYS_FLAG: i64 = 1099511627776;
 
 // `load` without the vsys flag, which the session keeps: the load's error
@@ -185,7 +185,7 @@ pub fn stdout_stream() -> u32 { 1 }
 pub fn stderr_stream() -> u32 { 2 }
 
 // The arguments after the program name, or `None` when one is not UTF-8
-// (the Rust CLI's `env::args()` panics on it; the Rust CLI runs instead).
+// (the command is then handed back).
 pub fn read_args() -> Option[Args] eff [Ffi[StdEnv]] {
     let mut a = args_new();
     let n = arg_count();
@@ -223,7 +223,7 @@ pub fn value(in o: Options, k: u64) -> ChunkSeq[u8] {
 }
 
 // A package is assembled by the package loader. For a standalone file, pass
-// the source bytes to the Rust session that still holds the parse and world.
+// the source bytes to the session, which holds the parse and world.
 // `source` receives a standalone file's bytes; `package` is set for a
 // package: a directory holding a `Loom.toml` (`packages::is_package`).
 pub fn load_input(
@@ -320,9 +320,9 @@ fn load_with_proofs(
 }
 
 // `packages::load_for_target`: the driver reads the package graph itself
-// (load.ves, #1986 slice 2), or else the Rust loader reads it and, when it
-// hands the graph over (as the session's text), the driver assembles it
-// (assemble.ves, #1986).
+// (load.ves) and assembles it (assemble.ves); a graph the reader hands
+// back (as the session's text) is assembled from that
+// text.
 pub fn load_package(
     inout s: HostSession,
     in input: Slice[u8],
@@ -415,10 +415,10 @@ pub fn is_package(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 }
 
 // The package an interface without `--package` exports under: the loaded
-// package directory's manifest name (`Step::EmitInterface` of
-// crates/vesper-hybrid/src/driver/front.rs did this over the Rust
-// session's load), validated as `PackageName::parse` validates it; or
-// false and the error.
+// package directory's manifest name, validated as
+// `PackageName::parse` validates it (a scoped name such as
+// `@org/name`, or `std/name`); or false and the
+// error.
 pub fn manifest_package(in input: Slice[u8], package: bool) -> (bool, ChunkSeq[u8])
     eff [Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -451,7 +451,7 @@ pub fn manifest_package(in input: Slice[u8], package: bool) -> (bool, ChunkSeq[u
     (true, name)
 }
 
-// Rust's message for an interface export with no package to name.
+// The message for an interface export with no package to name.
 const NO_INTERFACE_PACKAGE: Str = "interface export requires --package @org/name or std/name";
 
 // A front-end pass the driver ran itself (`front.ves`) left the session's
@@ -514,7 +514,7 @@ pub fn error_word(e: IoError) -> u64 {
     (2 +% (widen_u64(e.kind) | wrapping_shl_u64(widen_u64(e.os), 32)))
 }
 
-// Rust's `Display` of an `io::Error` with this word (@vesper-std/fs).
+// The text of the I/O error with this word (@vesper-std/fs).
 pub fn io_error_text(word: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     commands_io_error_text(word)
 }
@@ -527,7 +527,7 @@ pub fn record_format() -> u64 {
 
 // A compile command's arguments read and its session opened, a command
 // off the compile path (with its arguments) for the caller's command
-// layers, or the command's exit code (`delegate()` for the Rust CLI).
+// layers, or the command's exit code (`delegate()` to hand it back).
 pub enum Opened {
     OpenedCommand(Args),
     OpenedDone(i64),
@@ -546,7 +546,7 @@ pub enum FrontEnd {
     FrontChecked(ChunkSeq[u8], bool),
 }
 
-// `cli()` of src/main.rs from loading the input through the check, pass by
+// The compile command from loading the input through the check, pass by
 // pass, and `vesper check` and `vesper emit --emit cst|interface` whole.
 pub fn drive_front(inout s: HostSession, in o: Options) -> FrontEnd eff [Ffi[StdFs]] {
     drive_front_colored(inout s, in o, Option::None)
@@ -620,8 +620,8 @@ fn drive_front_with_jit(
         return FrontEnd::FrontBpf(source);
     }
     let emit_cst_format = c == cmd_emit() && is(in o, slot_format(), in "cst");
-    // The driver parses a standalone source in every swap set
-    // (`VESPER_HYBRID_SWAPS`); `dh_front_begin` starts its stats clock. A
+    // The driver parses a standalone source itself;
+    // `dh_front_begin` starts its stats clock. A
     // package's load parsed it, and `--emit cst` of a package is refused
     // at the load.
     let front = !package;
@@ -766,14 +766,14 @@ const BUILD_ENTRY: Str = "main";
 // image, eBPF and a component are built whole by their own backends.
 const TARGET_BPF: Str = "bpf";
 
-// The whole-program check the Rust CLI runs before it builds a package
+// The whole-program check that runs before a package's executable is built
 // executable: `Some(exit code)` when the check reported errors (the same
 // diagnostics `vesper check` prints), `None` when the package is clean or
 // is not for this check (a library, another target, a package with `.vsys`
 // imports, a load error or a program Stage 2's checker declines: the build
-// answers those itself). Without it a program that `check` rejects, such as
-// an unhandled `Fail` in `main`, reached the native planner and was refused
-// there (#7112).
+// answers those itself). A program that `check` rejects, such as an
+// unhandled `Fail` in `main`, is reported here rather than refused by the
+// native planner.
 pub fn check_package_build(in args: Args) -> Option[i64] eff [Ffi[StdFs]] {
     let p = parse(in args);
     if p.status != parsed_ok() {
@@ -890,12 +890,12 @@ pub fn emit_hir(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
     }
 }
 
-// `EmitIr`'s flag bits (`EMIT_*` in crates/vesper-hybrid/src/driver/native.rs):
+// `EmitIr`'s flag bits (`EMIT_*`):
 // run the IR optimizer; hand over the lowering input when the session can
 // encode it.
 pub const EMIT_OPTIMIZE: u8 = 1;
 pub const EMIT_VESPER_LOWER: u8 = 2;
-// `EmitIr`'s return codes (`EMIT_IR_*` there) beside the Rust fallback JSON
+// `EmitIr`'s return codes (`EMIT_IR_*`) beside the fallback JSON
 // (0): `text(in s)` holds `ir_words::program_json_input` for
 // `@vesper/place-ir::place_ir_json_bytes`, or the lowering input of
 // `emit_ir_json` (ir.ves).
@@ -907,14 +907,14 @@ pub enum IrEmit {
     // The command is over: the exit code (the JSON written, or an error).
     IrDone(i64),
     // The session answered with the return code, not the lowering input:
-    // its text is the program's (`EMIT_IR_ENCODED` or the Rust fallback).
+    // its text is the program's (`EMIT_IR_ENCODED` or the fallback).
     IrSession(i64),
     // The lowering input was handed over but `emit_ir_json` did not finish
     // the program: the session's own `EmitIr` pass has to.
     IrUnfinished,
 }
 
-// `vesper emit --emit ir` (#1894): the session's lowering input, then the
+// `vesper emit --emit ir`: the session's lowering input, then the
 // lowering, the optimizer and the JSON in Vesper (ir.ves).
 pub fn emit_ir_lowered(inout s: HostSession, in o: Options) -> IrEmit eff [Ffi[StdFs]] {
     let optimize: u8 = if o.optimize { EMIT_OPTIMIZE } else { 0 };

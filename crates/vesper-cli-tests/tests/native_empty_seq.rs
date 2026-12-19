@@ -1,8 +1,8 @@
-//! Empty sequences without a header (port speed lane 1, #1021): `new` and
-//! `with_capacity(0)` share one static header and allocate nothing; the
-//! first growth makes a real header, which generated code writes back to
-//! the sequence's place (a local, a field path, an `inout` parameter of a
-//! function, closure or inlined call, handler state, an export ABI handle).
+//! Empty sequences without a header: `new` and `with_capacity(0)` share one
+//! static header and allocate nothing; the first growth makes a real header,
+//! which generated code writes back to the sequence's place (a local, a field
+//! path, an `inout` parameter of a function, closure or inlined call, handler
+//! state, an export ABI handle).
 //!
 //! Every program runs in the evaluator and the Cranelift JIT (optimizer on
 //! and off): the JIT must free every allocation itself and never free one

@@ -40,9 +40,8 @@
 //! checks, and every unsupported helper or instruction).
 //!
 //! The port build (`cfg(vesper_port)`) runs `verify` in the Vesper port
-//! (`vesper/src/verifier.ves`, port wave P3a lane 6, #1041); the Rust
-//! exploration below is then unused but still compiled, so both builds
-//! type-check the same model.
+//! (`vesper/src/verifier.ves`); the Rust exploration below is then unused
+//! but still compiled, so both builds type-check the same model.
 #![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
 
 use crate::callgraph::{CallGraph, FnId, FnNode, StackError, check_stack};
@@ -229,7 +228,7 @@ impl fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
-/// Contract-shaped finding (wave-five shared vocabulary).
+/// Contract-shaped finding (the shared verifier vocabulary).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifierFinding {
     pub function: String,

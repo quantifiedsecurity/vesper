@@ -11,10 +11,10 @@
 //!   to its own key schedule).
 //!
 //! Under `cfg(vesper_port)`, hybrid encapsulation, decapsulation, validation,
-//! ISA dispatch, and OS CSPRNG run in the compiled Vesper port `@vesper/vault`
+//! ISA dispatch, and OS CSPRNG run in the compiled Vesper package `@vesper/vault`
 //! over `@vesper/crypto` (`vesper-crypto-sys`), while secret seeds and shared
-//! secrets stay in [`SecretSlot`]s. `vesper-vault-seed` (`cfg(not(vesper_port))`)
-//! runs the frozen Rust engine in `src/reference/`.
+//! secrets stay in [`SecretSlot`]s. Without `cfg(vesper_port)` the crate runs
+//! the Rust reference engine in `src/reference/`.
 
 use core::fmt;
 
@@ -601,8 +601,9 @@ fn fill_random(dst: &mut [u8]) -> Result<(), KemError> {
     }
 }
 
-/// Operating-system randomness (`vesper-crypto-sys` `vcr_random` on the port,
-/// `getrandom` on the Rust seed) as a `rand_core` 0.10 fallible cryptographic RNG.
+/// Operating-system randomness (`vesper-crypto-sys` `vcr_random` under
+/// `cfg(vesper_port)`, `getrandom` otherwise) as a `rand_core` 0.10 fallible
+/// cryptographic RNG.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemRng;
 

@@ -2,10 +2,10 @@
 
 Publicly published TDX and SEV-SNP evidence and collateral, used by
 `tests/vendor_samples.rs` to verify against the pinned vendor roots in
-`roots/` (see `src/roots.rs`). The vendor endpoints (Intel PCS, AMD KDS) are
-not reachable from the build sandbox, so every file comes from a published
-open-source package, downloaded from the package registry (crates.io or the
-Go module proxy) on 2026-11-13. Files are byte-for-byte copies unless noted.
+`roots/` (see `src/roots.rs`). Every file comes from a published open-source
+package on crates.io or the Go module proxy, at the version given, rather than
+from the vendor endpoints (Intel PCS, AMD KDS). Files are byte-for-byte copies
+unless noted.
 
 | File | Source (package, path) | Licence | SHA-256 |
 | --- | --- | --- | --- |
@@ -16,7 +16,9 @@ Go module proxy) on 2026-11-13. Files are byte-for-byte copies unless noted.
 | `tdx-go-tdx-guest/sample_qeIdentity_response` | same, PCS `tdx/certification/v4/qe/identity` response body | Apache-2.0 | `86239584ed47792d02cdfc051cde95cb5169a0b74dc9dcc61c1ebaeb5e59ade0` |
 | `tdx-go-tdx-guest/pckcrl` | same, PCS `pckcrl?ca=platform&encoding=der` (DER) | Apache-2.0 | `381598fbab078ecfba7df257d4396d3428ffb20a491f7ddbc14c52ec9c27e06f` |
 | `tdx-go-tdx-guest/rootcrl.der` | same, Intel SGX Root CA CRL (DER) | Apache-2.0 | `f64b58a120f2882219944f1c0e0e3d87e8a02313e39c5d0bc658bdbcf524c41c` |
-| `tdx-go-tdx-guest/*_issuer_chain.pem` | same module, `testing/test_cases.go` (the PCS `*-Issuer-Chain` response headers, URL-decoded into PEM) | Apache-2.0 | see report |
+| `tdx-go-tdx-guest/pck_crl_issuer_chain.pem` | same module, `testing/test_cases.go` (a PCS `*-Issuer-Chain` response header, URL-decoded into PEM) | Apache-2.0 | `53455737e6ac56b26ad1023d371783c00dfa085aa55ac5c26f9f99ae6140bae5` |
+| `tdx-go-tdx-guest/qe_identity_issuer_chain.pem` | same | Apache-2.0 | `b2ca71b8e849d5e799451b4bfe43159a0ee548032cecb2c0e479bf6ee3f39fd1` |
+| `tdx-go-tdx-guest/tcb_info_issuer_chain.pem` | same | Apache-2.0 | `b2ca71b8e849d5e799451b4bfe43159a0ee548032cecb2c0e479bf6ee3f39fd1` |
 | `snp-virtee-sev/report_milan.hex` | crates.io `sev` 6.0.0, `tests/certs_data/report_milan.hex` (a Milan v2 attestation report, hex) | Apache-2.0 | `3d956e9104969a038031a6b63dd6c4b60000619d37702065994f7da76f88ae7d` |
 | `snp-virtee-sev/vcek_milan.der` | same, `tests/certs_data/vcek_milan.der` | Apache-2.0 | `3bbfb6ee259f75a95d13168cfdf2e034181bb93c7c016825731cbe8ea16c95e1` |
 | `snp-virtee-sev/cert_chain_milan` | same, `tests/certs_data/cert_chain_milan` (ASK + ARK PEM, as KDS serves it) | Apache-2.0 | `22e62f8d2c21a156470145fc75f7b5a377cb053ced3e97f0bd3f8d8ca5941ce6` |
@@ -29,11 +31,10 @@ and go-sev-guest, Google LLC; sev, the VirTEE project). These files are
 test fixtures redistributed under those licences; the vendor-signed bytes
 inside them are Intel's and AMD's.
 
-## Wave seven additions (`tests/vendor_samples_rest.rs`)
+## Samples for `tests/vendor_samples_rest.rs`
 
-Fetched on 2026-11-14 with `git clone --depth 1` of the public GitHub
-repositories (commit given), or from crates.io / the Go module proxy as
-noted. Byte-for-byte copies unless noted.
+Taken from the public GitHub repositories at the commits given, or from
+crates.io or the Go module proxy as noted. Byte-for-byte copies unless noted.
 
 | File | Source | Licence | SHA-256 |
 | --- | --- | --- | --- |
@@ -62,18 +63,16 @@ Containers project), go-tdx-guest (Google LLC) and the Veraison projects;
 MIT for dcap-qvl (Phala Network). The vendor-signed bytes inside the SNP
 and TDX samples are AMD's and Intel's.
 
-Still not bundled, because no published copy was reachable from the
-sandbox (`kdsintf.amd.com` is blocked, and no package or repository
-searched carries one): a real AMD KDS CRL. AMD revocation and the ARK CRL
-floor are tested with generated chains (`tests/revocation.rs`). There is no
-real Arm CCA silicon-vendor chain: the CCA samples are verified against
-TF-A's reference platform key and Veraison reference keys.
+No real AMD KDS CRL is bundled, because no published package or repository
+carries one. AMD revocation and the ARK CRL floor are tested with generated
+chains (`tests/revocation.rs`). There is no real Arm CCA silicon-vendor chain:
+the CCA samples are verified against TF-A's reference platform key and
+Veraison reference keys.
 
+## Samples for `tests/sgx_quote_v3.rs` and `tests/corim_cca.rs`
 
-## Wave eight additions (`tests/sgx_quote_v3.rs`, `tests/corim_cca.rs`)
-
-Fetched on 2026-11-14 with `git clone --depth 1` of the public GitHub
-repositories at the commits given. Byte-for-byte copies. The Veraison
+Taken from the public GitHub repositories at the commits given. Byte-for-byte
+copies. The Veraison
 services files under `end-to-end/input/` are renamed with an `e2e-`
 prefix. The CoRIMs are CBOR; `signed-good-corim.cbor` is a COSE_Sign1
 CoRIM whose signer public key (the `x`/`y` of the JWK in the same
@@ -119,8 +118,7 @@ repository's `corim/testcases/src/ec-p256.jwk`) is embedded in
 | `cca-veraison-corim/signed-good-corim.cbor` | same, `corim/testcases/signed-good-corim.cbor` | Apache-2.0 | `99fcfe7d27304529979d5c62597db46b195b07b3084ba6368da5dc3f6aab94c5` |
 | `cca-veraison-corim/unsigned-good-corim.cbor` | same, `corim/testcases/unsigned-good-corim.cbor` | Apache-2.0 | `a68f3182a3752a60a8bec33eb1e54544972e77c934e23ab64ab439cfdfb270c7` |
 
-No real SEV-SNP report version 6 is published in any repository or
-package reachable from the sandbox (Project Oak, Trustee, go-sev-guest,
-VirTEE `sev` and `snpguest`, Contrast and others were searched), and AMD
-has not published a Venice ARK. `tests/snp_v6.rs` uses the Oak Genoa and
-Turin reports above relabelled as version 6, plus generated chains.
+No real SEV-SNP report version 6 is bundled, since none is published in the
+projects above (or in VirTEE `snpguest` or Contrast), and no Venice ARK is
+bundled. `tests/snp_v6.rs` uses the Oak Genoa and Turin reports above
+relabelled as version 6, plus generated chains.

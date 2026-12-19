@@ -1,13 +1,14 @@
-//! ABBA benchmark of the replaced Rust implementation and the Vesper
-//! library of the choreography front end (port wave P3b lane 6, #1068).
+//! ABBA benchmark of a Rust implementation and the Vesper library of the
+//! choreography front end.
 //!
 //! - `project`: parse and project every role of a fixed set of
 //!   choreographies (the textbook examples, the Raft protocols and larger
 //!   generated ones with nested choices, loops and third parties).
 //! - `explore`: the bounded asynchronous exploration of a smaller set.
 //!
-//! The Rust arm is this example built at a commit that still has the Rust
-//! implementation (scripts/bench.sh), so the arms cannot share a process. Each arm is a worker process (this example
+//! The Rust arm is this example built at a baseline commit that has a Rust
+//! implementation (`aspect crate chorus bench`), so the arms cannot share a
+//! process. Each arm is a worker process (this example
 //! built one way or the other) that runs one batch of the workload per
 //! request on stdin; the driver times each request with `vesper-bench`'s
 //! `run_abba`, so both arms carry the same pipe round trip. Every batch

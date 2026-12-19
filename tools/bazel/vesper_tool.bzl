@@ -1,22 +1,21 @@
-"""`vesper_tool`: a `vesper-<tool>` executable written in Vesper (#6647).
+"""`vesper_tool`: a `vesper-<tool>` executable written in Vesper.
 
 Runs the shipped compiler's `vesper build` on the tool's package (an
 executable package under packages/vesper-tool-<name>), which links a native
 executable with the host C compiler driver. It is the build of the `vesper
 build` the tests of crates/vesper-tools/tests/vesper_tools.rs run, as an
-action: the file it writes replaces the Rust `vesper-<tool>` in `_TOOLS`
-(//:BUILD.bazel) where the package is ported.
+action. `_VESPER_TOOLS` (//:BUILD.bazel) lists the tools built this way.
 
-The shipped compiler is `//:vesper_shipped_compiler`, the copy of the hybrid
-or of the Stage 2 `vesper` that `//:vesper_shipped` is, without the tools it
-carries, so a tool never depends on itself.
+The shipped compiler is `//:vesper_shipped_compiler`, the copy of the Stage 2
+`vesper` that `//:vesper_shipped` is, without the tools it carries, so a tool
+never depends on itself.
 """
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
 # The directory every tool's output sits in: beside `//:vesper_shipped`'s
 # compiler (`shipped/vesper`, BUILD.bazel), where `vesper <tool>` looks first
-# (src/tool_commands.rs `locate`, packages/vesper-cli-commands/src/tool.ves),
+# (packages/vesper-cli-commands/src/tool.ves),
 # in the output tree and in runfiles alike. The test launcher also puts it on
 # PATH, as the directory of each path binary.
 VESPER_TOOLS_DIR = "shipped"

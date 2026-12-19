@@ -1,8 +1,8 @@
 //! The Vesper build of the hygiene core: thin adapters from the host's
-//! types to the Vesper library `forge` (`vesper/`, self-hosting wave SH1
-//! lane 14, #1157) through the generated binding (`port/binding.rs`).
+//! types to the Vesper library `forge` (`vesper/`) through the generated
+//! binding (`port/binding.rs`).
 //!
-//! The host stays in Rust. Each adapter flattens what its kernel reads into
+//! The host is Rust. Each adapter flattens what its kernel reads into
 //! word tables, runs the kernel, and replays the identities the kernel
 //! minted (joined path symbols, scopes, binders) on the host in the order
 //! the Rust code mints them, so both builds leave the host in the same

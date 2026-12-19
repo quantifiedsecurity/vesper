@@ -1,5 +1,6 @@
-//! Walk the physical stack of a real suspended fiber through three SH7
-//! frames. The only host import is the runtime's frame-free park entry.
+//! Walk the physical stack of a real suspended fiber through three
+//! machine-code frames. The only host import is the runtime's frame-free park
+//! entry.
 #![cfg(any(
     all(
         target_os = "linux",

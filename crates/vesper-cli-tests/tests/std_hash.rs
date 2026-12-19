@@ -1,6 +1,6 @@
-//! `@vesper-std/hash` and `@vesper-std/hash-sys` (self-hosting SH0 lane 5,
-//! #1127): BLAKE3 in portable Vesper and through the BLAKE3 C library behind
-//! `.vsys`, and the table hashes FNV-1a, XXH64, `mix64` and `hash_pair`.
+//! `@vesper-std/hash` and `@vesper-std/hash-sys`: BLAKE3 in portable Vesper and
+//! through the BLAKE3 C library behind `.vsys`, and the table hashes FNV-1a,
+//! XXH64, `mix64` and `hash_pair`.
 //!
 //! A driver package folds the outputs of the official BLAKE3 test-vector
 //! inputs (bytes `i % 251`, the 22 official lengths, 131 bytes of extended
@@ -375,8 +375,7 @@ fn c_bytes(bytes: &[u8]) -> String {
 /// hash-sys's `[package] objects`: a key that is not 32 bytes or a context
 /// that is not UTF-8 gives NULL (`None`), and the one-shot derivation
 /// returns 0 and leaves its output as it was. Good contexts (multi-byte
-/// UTF-8, U+10FFFF, words of ASCII) match the `blake3` crate. Carried over
-/// from the deleted vesper-blake3-sys crate's tests.
+/// UTF-8, U+10FFFF, words of ASCII) match the `blake3` crate.
 #[test]
 fn sys_c_refuses_bad_keys_and_contexts() {
     if !links_executables() || host_target().is_none() {
@@ -506,7 +505,7 @@ fn vendored_c_is_the_crate_version() {
 
 /// The JIT does not load hash-sys's C objects; it says to build instead.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 // Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
 #[cfg_attr(
     any(

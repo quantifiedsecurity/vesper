@@ -1,65 +1,66 @@
 # @vesper/lsp-session
 
-The Rust-free `vesper lsp` session (#6625), ported from `src/tooling/frontend.rs`
-and `src/lsp/session.rs`.
+The `vesper lsp` session: the diagnostics and request answers for open
+documents, over the Vesper checker. [`@vesper/lsp-server`](../vesper-lsp-server/README.md)
+reaches it through the session seam of `@vesper/driver-engines`
+(`lsp_publish_diagnostics`, `lsp_session_request`), which the CLI's override
+answers. Each answer is a result, an error object, or a decline; a decline
+ends the session.
 
-Slice 2a, the gates over an analysis:
+## Diagnostics
 
-- `lsp_diagnostics_budget`: the count, byte, related-label and span budgets of
-  a diagnostic list, with the reason `AnalysisFailure::Resource` carries. It
-  declines on `E0143`/`E0144`, which need the sugar expansion's origins.
+`publish_diagnostics` (`snapshot.ves`, `publish.ves`) builds the
+`textDocument/publishDiagnostics` params of a document. It answers a document
+that parses cleanly, passes the editor guards (`@vesper/editor-guard`), fits
+the analysis bound and whose diagnostics pass the budgets: `checked` when it
+has none, and otherwise the rendered diagnostics
+([`@vesper/lsp-publish`](../vesper-lsp-publish/README.md)).
+
+- `lsp_diagnostics_budget` (`budget.ves`): the count, byte, related-label and
+  span budgets of a diagnostic list, with the resource reason. It declines on
+  `E0143` and `E0144`, which need the sugar expansion's origins.
 - `lsp_analysis_fits`: whether the metadata and type-node budgets provably
-  hold for a document (up to 4,096 bytes). The session declines a larger
-  document rather than guess.
+  hold for a document. The session declines a larger document rather than
+  guess.
 - `lsp_source_blake3`: the `source_blake3` of the `vesper` metadata object.
 
-Slice 2b, `publish_diagnostics` (publish.ves): the params of the
-`textDocument/publishDiagnostics` notification for a document, over the Vesper
-checker. It answers a document that parses cleanly, passes the editor guards
-(@vesper/editor-guard), fits the bound and whose diagnostics pass the budgets:
-"checked" when it has none, the rendered diagnostics (@vesper/lsp-publish)
-otherwise. A parse failure (the recovery payload, slice 3), a guard trip or a
-budget refusal (the "analysis unavailable" warning and the Lens re-check) is
-declined. @vesper/lsp-server reaches it through `lsp_publish_diagnostics` of
-@vesper/driver-engines, which only @vesper/cli's override answers.
+A document that fails to parse publishes `parse_error` with the syntax
+diagnostics, followed by the semantic diagnostics of every function that
+parsed intact (`scoped.ves`). The `recovery` metadata names
+`analyzed_functions` and the `unavailable` spans (`damaged_function`,
+`invalid_context`, ...). The recovery gate of `@vesper/lsp-features` decides
+whether the damage is isolated; each intact function is then checked against
+the validated context items (types, enums, effects). The recovery parser's
+work allowance is counted exactly (a document that exhausts it gets
+`complete_item_parse_unavailable`), while budgets over serialized values are
+bounded from above by tokens and bytes, so a document that could reach them
+is declined.
 
-The differentials are `tests/self_host_lsp_session.rs` (the params against the
-Rust server's frames) and `tests/self_host_lsp_core.rs` (recorded sessions
-through the loop).
+## Requests
 
-Slices 4 to 8, `session_request` (request.ves): the answer to a request the
-loop passed its gates, through `lsp_session_request` of
-@vesper/driver-engines (the frame body, the open documents, the negotiated
-capability bits; a result, an error object or a decline):
+`session_request` (`request.ves`) answers the requests the loop passed through
+its gates:
 
-- `textDocument/formatting` (formatting.ves) over @vesper/lsp-format.
-- `textDocument/documentSymbol`, `textDocument/definition` and
-  `workspace/symbol` (navigation.ves) for a document the checker rejects: the
-  `ANALYSIS_UNAVAILABLE` error with the diagnostics (unavailable.ves), and the
-  parameter errors Rust answers with. The loop answers these requests for
-  checked documents itself.
-- Everything else is declined, which ends the session with the loop's decline.
+| Request | Module |
+| --- | --- |
+| `textDocument/formatting`, `textDocument/rangeFormatting` | `formatting.ves`, over `@vesper/lsp-format` |
+| `textDocument/documentSymbol`, `textDocument/definition`, `workspace/symbol` | `navigation.ves`; for a rejected document, the `ANALYSIS_UNAVAILABLE` error with the diagnostics (`unavailable.ves`) |
+| `textDocument/hover` | `hover.ves` |
+| `textDocument/completion`, `textDocument/inlayHint` | `lens.ves`, over the Lens request layer of `@vesper/lsp-features` |
+| `textDocument/codeLens` | `lenses.ves` |
+| `textDocument/codeAction` | `actions.ves` |
+| `vesper/macroPreview` | `preview.ves` |
+| `vesper/recoveryStatus` | `recovery_status.ves` |
+| `vesper/signatureSearch` | `search.ves`, `query.ves`, `snapshot.ves` |
+| `workspace/executeCommand` (`vesper.proofAudit`) | `command.ves`, `ledger.ves` |
 
-`lsp_request_run` is the harness entry; `tests/self_host_lsp_session.rs`
-compares it with the Rust server's responses.
+Completion and inlay hints work on a document the checker rejects: the module
+is typed with its diagnostics kept, and the Lens request layer runs over that
+partial world. A document whose typing is skipped, or that leaves a type
+unknown, is declined.
 
-Completion and inlay hints (lens.ves) over a document the checker rejects:
-`editor_lens_partial_of` (@vesper/check-lower-input) types the module with
-its diagnostics kept, the partial world `check::check` leaves, and the Lens
-request layer runs over it as a `semantic_error_partial` view. A document the
-typing skips or leaves a type unknown in (an unknown method, say) is
-declined. Syntax-damaged buffers (parse recovery regions) are still declined.
-
-Independent-function diagnostics (scoped.ves, #7864 slice 3): a document that
-fails to parse publishes `parse_error` with the syntax diagnostics followed by
-the semantic diagnostics of every function that parsed intact, and the
-`recovery` metadata names `analyzed_functions` and the `unavailable` spans
-(`damaged_function`, `invalid_context`, ...), as `src/tooling/recovery.rs` of
-the Rust compiler did. The recovery gate (@vesper/lsp-features) decides whether
-the damage is isolated; each intact function is then checked against the
-validated context items (types, enums, effects). Large documents are answered
-too: the recovery parser's work allowance is counted exactly (a document that
-exhausts it gets Rust's `complete_item_parse_unavailable`), while the budgets
-Rust measures over serialized values are bounded from above by tokens and bytes,
-so a document that could reach them is declined. The poison notices and `lens`
-metadata (slice 4) are not answered yet.
+`vesper.proofAudit` answers every outcome that needs no Lean run (a document
+that is not open or changed since the argument's version, a buffer the checker
+rejects, a semantic model that is not available, a function the extraction
+does not define, a failed extraction) and records it in the proof ledger. A
+command that would start a Lean job is declined.

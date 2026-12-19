@@ -1,4 +1,4 @@
-//! The divergence checks of the Vesper port (port wave P1 lane 14, #911): a
+//! The divergence checks of the Vesper port: a
 //! deliberately wrong build of each Vesper library must make the tests of its
 //! module fail, while an unrelated test still passes. Bazel passes the
 //! divergent test binaries (BUILD.bazel); under Cargo the same check is

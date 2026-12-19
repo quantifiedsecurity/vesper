@@ -1,11 +1,7 @@
 //! A `.vsys` library declared for one target is refused when the object is
-//! built for another (#6909).
-//!
-//! The Rust lowering blocks a library the object's target cannot call
-//! (`ffi_lowering::target_support`) and reports `TargetMismatch` where the
-//! entry calls it. The Rust-free CLI once built the object with the
-//! library's ABI instead, which is wrong code for the other target. The
-//! refusal comes before any link, so no linker or host library is needed.
+//! built for another, where the entry calls it, rather than built with the
+//! library's ABI, which would be wrong code for the other target. The refusal
+//! comes before any link, so no linker or host library is needed.
 mod support;
 
 use std::{fs, path::PathBuf};

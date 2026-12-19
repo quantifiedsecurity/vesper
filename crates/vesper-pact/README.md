@@ -18,7 +18,7 @@ Run `check_coherence` and reject its diagnostics before accepting solver evidenc
 
 ## Builds
 
-`vesper-pact` is the Vesper port in `vesper/` (port wave P3a lane 3, #1038), and it is the package's only build (#1085). Since Rust-exit SH6 lane 12 (#1407), `check_orphan`, `conformance_env` and `validate_query` run in the port too, so the Rust in `src/` is only the shared types, their text, the folds and the wrappers. The frozen Rust engine (`vesper-pact-seed`) is gone. See "Crates the compiler links" in `docs/maintenance/porting-a-crate.md`.
+The solver, coherence checks and derivation checker are the Vesper package in `vesper/`; it is the crate's only build. The Rust in `src/` holds the shared types, their text form, the folds and the wrappers that call the Vesper build. See "Crates the compiler links" in [porting-a-crate.md](../../docs/maintenance/porting-a-crate.md).
 
 ```sh
 cargo fmt -- --check

@@ -1,6 +1,6 @@
-//! Arrays whose length is a constant the module declares (#7002): the Rust-free
-//! `vesper check` declined them on the unexpanded `$array_length` type, though
-//! the package renamer expands them to the tuple of their element. Each source
+//! Arrays whose length is a constant the module declares: `vesper check` must
+//! accept them, since the package renamer expands them to the tuple of their
+//! element, not leave them as the unexpanded `$array_length` type. Each source
 //! is valid and accepted exactly as the Rust checker has it.
 mod support;
 use serde_json::Value;

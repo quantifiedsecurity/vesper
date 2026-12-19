@@ -26,8 +26,7 @@ mod sim_aura;
 mod view;
 
 // The implementation: the Vesper build of the Loom package in vesper/ behind
-// thin wrappers (port wave P1 lane 13, #910). It replaced the Rust
-// implementation in #979.
+// thin wrappers.
 mod ported;
 pub use ported::{
     CloseDecision, PreparedUpdate, RecordingBackend, Session, SimAura, audit_view_tree,

@@ -1,6 +1,5 @@
-//! Programs the Rust-free checker used to reject or time out on, though they
-//! are valid (#7004). Each is accepted exactly as the Rust checker has it;
-//! `vesper check` must agree.
+//! Valid programs that a checker could wrongly reject or time out on. Each is
+//! accepted exactly as the Rust checker has it; `vesper check` must agree.
 //!
 //! * A named pattern's `..` covers every field it does not name.
 //! * An or-pattern arm's body is typed once, so a match nested in each of

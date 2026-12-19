@@ -1,4 +1,4 @@
-//! "0 Alloc" for reliable streams (wave five, issue #133): once a stream is
+//! "0 Alloc" for reliable streams: once a stream is
 //! open and both endpoints are warm, writing, packing, acknowledging,
 //! reading and echoing stream data performs no heap allocation. A counting global allocator measures this test's
 //! thread while two endpoints exchange stream data, echoes and ACKs:

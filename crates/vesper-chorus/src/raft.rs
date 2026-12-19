@@ -19,7 +19,7 @@
 //! never diverge. [`QuorumRule::HalfFloor`] is a deliberately wrong
 //! non-majority quorum the checker must catch.
 //!
-//! Depth (wave six lane 17): with [`RaftConfig::snapshot_threshold`] set,
+//! Depth: with [`RaftConfig::snapshot_threshold`] set,
 //! nodes compact committed prefixes into a snapshot and a leader whose
 //! follower lags behind its snapshot sends it with an InstallSnapshot
 //! exchange ([`SNAPSHOT_CHOREOGRAPHY`]); with

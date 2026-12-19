@@ -1,17 +1,16 @@
 //! Differential test of the codecs: a seeded corpus of names, object ids,
 //! trees and derivation inputs (valid, invalid and mutated encodings) run
 //! through the public API, with every result's `Debug` text folded into
-//! one FNV-1a digest. The Rust build and the Vesper port (package
-//! `vesper-loom-cas-port`) must give the same digest, which is pinned below from
-//! the Rust build. A different digest means the builds disagree on some
-//! input; `CODEC_DIFF_DUMP=<path>` writes the full transcript to compare.
+//! one FNV-1a digest, which must equal the digest pinned below. A different
+//! digest means the codecs changed behaviour on some input;
+//! `CODEC_DIFF_DUMP=<path>` writes the full transcript to compare.
 
 use std::fmt::Write as _;
 use std::str::FromStr;
 
 use vesper_loom_cas::{DerivationInputs, Digest, Domain, ObjectId, Tree, blob_id, validate_name};
 
-/// The digest of the transcript, from the Rust build.
+/// The expected digest of the transcript.
 const EXPECTED: u64 = 4_758_787_979_257_237_746;
 
 struct Rng(u64);

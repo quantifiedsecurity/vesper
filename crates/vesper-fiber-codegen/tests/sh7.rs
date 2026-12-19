@@ -1,5 +1,6 @@
-//! Compare the existing JIT against the independent SH7 fiber prototype.
-//! Both exercise the real park/resume assembly and the runtime unwinder.
+//! Compare the Cranelift JIT prototype against the independent machine-code
+//! fiber prototype. Both exercise the real park/resume assembly and the runtime
+//! unwinder.
 #![cfg(any(
     all(
         target_os = "linux",

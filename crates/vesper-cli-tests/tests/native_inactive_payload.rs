@@ -1,8 +1,8 @@
 //! Inactive payload words of an enum value are unspecified (manuscript
-//! §16.6, port speed lane 4, #1024).
+//! §16.6).
 //!
-//! On the native optimize path a variant no longer zeroes the words past
-//! its own fields. Each program here builds narrow variants into storage
+//! On the native optimize path a variant does not zero the words past its
+//! own fields. Each program here builds narrow variants into storage
 //! that last held a wider one (a reused local, a loop-carried value, a
 //! sequence slot, a value replaced through `inout`), so their inactive
 //! words hold the wider variant's fields. Equality, `match`, drops and the

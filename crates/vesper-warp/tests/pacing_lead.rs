@@ -1,4 +1,4 @@
-//! Seed-246 regression (wave six, issue #247): the adapter's pacing schedule
+//! Regression (seed 246): the adapter's pacing schedule
 //! never leads the clock by more than its configured lead, so a collapsed
 //! BBR pacing rate cannot push every send out of the launch horizon.
 

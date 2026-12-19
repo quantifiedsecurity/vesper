@@ -1,15 +1,14 @@
-//! ABBA comparison of the last Rust build (baseline) and the Vesper port
-//! (candidate). The Rust engine was deleted when the port flipped (#4274), so
-//! the baseline executable is this example built at the last Rust commit
-//! (`main` at `71ce0cb`); `compare` mode runs the
-//! two executables as separate processes in Rust, port, port, Rust order per
-//! epoch, then analyzes the paired totals with vesper-bench.
+//! ABBA comparison of two builds of this example: a baseline executable (the
+//! Rust arm, built from another revision) and the Vesper port (candidate).
+//! `compare` mode runs the two executables as separate processes in
+//! baseline, candidate, candidate, baseline order per epoch, then analyzes
+//! the paired totals with vesper-bench.
 //!
 //! `abba measure <ops>` warms each workload up and prints its total
 //! nanoseconds over `<ops>` operations; `abba profile <workload> <passes>
 //! <ops>` runs one workload alone. `abba digest` prints a hash of each
-//! graph's plan and lowering, which must be equal in the two builds. `abba compare <rust> <port> <epochs>
-//! <ops>` drives the two builds.
+//! graph's plan and lowering, which must be equal in the two builds.
+//! `abba compare <rust> <port> <epochs> <ops>` drives the two builds.
 //!
 //! The graph: 8 textures with 4 mips and one buffer on a direct and a
 //! compute queue. Pass `i` writes (even `i`) or reads (odd `i`) mip

@@ -1,7 +1,7 @@
 //! `vesper jit`, `run` and `test` bind a `.vsys` library that imports the C
 //! library itself (`link = "dynamic", name = "c"`) from the process, the way
-//! the linker binds it in a `vesper build` executable (SH6 lane 13, #1408,
-//! gap G5). A library that cannot be loaded is refused.
+//! the linker binds it in a `vesper build` executable. A library that cannot be
+//! loaded is refused.
 #![cfg(unix)]
 mod support;
 
@@ -58,7 +58,7 @@ fn vesper(command: &str, t: &Temp) -> std::process::Output {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 // Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
 #[cfg_attr(
     any(target_arch = "x86_64", target_arch = "aarch64"),

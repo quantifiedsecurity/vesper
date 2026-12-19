@@ -61,7 +61,7 @@ use cranelift_codegen::ir::{
     AliasRegion, BlockArg, Function, Inst, InstructionData, Opcode, Value, instructions::CallInfo,
 };
 
-/// Contract-wide finding shape shared by the wave-five backend verifiers.
+/// Contract-wide finding shape shared by the backend verifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifierFinding {
     /// Cranelift function name as displayed by `Function::name`.

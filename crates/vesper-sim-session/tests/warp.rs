@@ -404,7 +404,7 @@ fn the_full_run_replays_byte_identically() {
     assert_eq!(&replayed, report);
 }
 
-/// Recordings of the wave-four private frame model (`umem-v1`) are rejected
+/// Recordings of the retired private frame model (`umem-v1`) are rejected
 /// with an explicit version error, not replayed on the software NIC.
 #[test]
 fn recordings_of_the_retired_frame_model_are_rejected() {
@@ -740,7 +740,7 @@ fn the_checker_rejects_unsound_frame_handling() {
     ];
     // The §35.3 signature with `inout conns` and `Fail` may use `?`: an
     // abortable effect crosses a stationary inout and the caller keeps the
-    // last write (#935). This used to be E0402.
+    // last write.
     let inout_conns = "fn inout_conns(inout conns: Conns) -> Result[bool, QuicError] eff [Fail[QuicError]] { let left = pn_space_left(conns)?; Ok(true) }";
     if let Err(e) = CheckedProgram::new(format!("{WARP}\n{inout_conns}")) {
         panic!("rejected: {inout_conns}: {:?}", e.diagnostics);

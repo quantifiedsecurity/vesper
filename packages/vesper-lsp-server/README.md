@@ -1,30 +1,26 @@
 # @vesper/lsp-server
 
-The LSP session loop in Vesper (#1828 part 15a). `serve` reads frames,
-answers refused bodies, the request gate and the notification gate with
-`@vesper/lsp`, and hands everything else to the engine seam
-`lsp_engine_*` of `@vesper/driver-engines` (the `hc_lsp_engine_*`
-functions of its `HybridCommands` import):
+The session loop of `vesper lsp`. It reads frames, answers refused bodies,
+the request gate and the notification gate with
+[`@vesper/lsp`](../vesper-lsp/README.md), and hands everything else to the
+session seam of `@vesper/driver-engines`:
 
-- `lsp_engine_frame(body)` runs one body and reports continue, clean
-  exit, unclean exit or failure.
-- `lsp_engine_take(inout buf, n)` appends the next `n` bytes of answer frames to `buf`.
-- `lsp_engine_exit()` and `lsp_engine_error(buf)` report the outcome.
-- `lsp_engine_deadline()` and `lsp_engine_tick()` run the debounce timers
-  and background proof runs while the loop waits for the client.
+- `lsp_publish_diagnostics` answers the `textDocument/publishDiagnostics`
+  params of an opened or changed document;
+- `lsp_session_request` answers a request over the open documents with a
+  result, an error object or a decline.
 
-`serve_live` (part 15b) reads its `Client` as bytes arrive and writes
-its frames there itself (part 16a) with `read_wait` (`poll` on Unix,
-`PeekNamedPipe` on Windows) and `write_all` of @vesper-std/process. `serve_stdio` serves standard input and output.
+The CLI's override of `@vesper/driver-engines` answers both with
+[`@vesper/lsp-session`](../vesper-lsp-session/README.md). A decline ends the
+session with the refusal text `lsp_declined()`.
 
-`serve_stdio` is `vesper lsp` in the hybrid compiler (part 15c), whose
-host is crates/vesper-hybrid/src/lsp_engine.rs. Today the engine is the
-hidden Rust `vesper::lsp::Engine`. The
-differential `server_loop_matches_rust` in tests/self_host_lsp_core.rs
-binds it from the host and compares whole sessions with Rust `serve`;
-`live_loop_matches_rust` feeds the same sessions to `serve_live` down a
-pipe, read in pieces, and `live_loop_runs_timers` checks a background proof run.
+`serve_live` reads its `Client` as bytes arrive and writes its frames itself,
+with `read_wait` (`poll` on Unix, `PeekNamedPipe` on Windows) and `write_all`
+of `@vesper-std/process`. `serve_stdio_native` serves standard input and
+output, and is `vesper lsp`.
 
-Gaps: `vesper.proofAudit` blocks the loop until its job finishes,
-and work that is already running is not cancelled. See
-docs/parallel-results/self-host-lsp-features.md.
+`src/mirrors.ves` keeps, for each open document, the recovery record the
+session computes, packed with the documents the session reads.
+
+The proof ledger keeps at most 4,096 `vesper.proofAudit` records; a session
+that runs more commands ends with its decline.

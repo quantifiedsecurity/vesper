@@ -1,6 +1,6 @@
-//! Two deferred-initialization struct locals in one function (#8172): the
-//! implicit `let x: T;` initializer was counted as a move of the same name, so
-//! the second local made the Rust-free `check` decline with `ownership-move`.
+//! Two deferred-initialization struct locals in one function: the implicit
+//! `let x: T;` initializer is not a move of the same name, so the second
+//! local checks and runs.
 mod support;
 use std::{
     fs,

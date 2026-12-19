@@ -13,8 +13,8 @@
 //! ascending, exactly the CPU contract.
 //!
 //! The checks, the schedule and the submission are the Vesper library's
-//! (`bp_check`, `bp_run` in `vesper/src/lib.ves`, SH6 lane 15, #1410); this
-//! module owns the buffers and kernels and keeps the crate's API.
+//! (`bp_check`, `bp_run` in `vesper/src/lib.ves`); this module owns the buffers
+//! and kernels and keeps the crate's API.
 use vesper_kinetic::lbvh::{Aabb, LbvhError};
 
 use crate::error::GpuError;

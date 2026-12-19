@@ -35,10 +35,9 @@
 //!
 //! The register file itself (every register's decode, the status state
 //! machine, feature negotiation and the counters) is Vesper
-//! (vesper/mmio/src/lib.ves, SH6 lane 14, #1409); this side keeps the device
-//! model, the live rings and guest memory. The Rust register file it
-//! replaced is kept only as the unit tests' reference
-//! (src/devices/mmio/reference.rs).
+//! (vesper/mmio/src/lib.ves); this side keeps the device model, the live
+//! rings and guest memory. A Rust register file serves only as the unit
+//! tests' reference (src/devices/mmio/reference.rs).
 //!
 //! This is a host model on ordinary bytes ([`GuestMemory`]). There is no
 //! memory ordering with a concurrently running guest, no ioeventfd/irqfd and no

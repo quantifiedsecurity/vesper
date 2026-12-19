@@ -1,4 +1,4 @@
-//! The sample driver of self-hosting SH0 lane 3 (#1125): a Loom package in
+//! The sample driver: a Loom package in
 //! vesper/ over @vesper-std/fs, process and env, compiled by `vesper build
 //! --lib` and linked here under the `vesper-port` feature. It walks a
 //! package's `src/**`, reads every `.ves` file, spawns `cc --version` and

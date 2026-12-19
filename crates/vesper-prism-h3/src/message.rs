@@ -65,8 +65,8 @@ pub struct ResponseHead {
 }
 
 // ---------------------------------------------------------------------
-// The Vesper build (port wave P3b lane 5, #1067): vesper/src/message.ves
-// validates the flattened field list and returns byte ranges.
+// The Vesper build: vesper/src/message.ves validates the flattened field
+// list and returns byte ranges.
 // ---------------------------------------------------------------------
 
 use crate::qpack::port::{abi::Span, binding as port};

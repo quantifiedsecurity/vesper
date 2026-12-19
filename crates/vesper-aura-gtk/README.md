@@ -1,11 +1,27 @@
 # vesper-aura-gtk
 
-A GTK 4 implementation of the `vesper-aura` transactional `Backend` contract
-([manuscript §37](../../docs/manuscript/README.md)). With the `gtk` feature, `GtkBackend` creates, updates, reorders
-and tears down real GTK 4 widgets from Aura reconciliation plans and routes GTK
-signals back to the host by handler key. Without the feature the crate only
-exposes the pure mapping helpers, so workspace builds on hosts without GTK
-(macOS, Windows, hermetic Bazel) are unaffected.
+The GTK 4 backend for the `vesper-aura` transactional `Backend` contract
+([manuscript §40.3](../../docs/manuscript/README.md)). It creates, updates,
+reorders and tears down real GTK 4 widgets from Aura reconciliation plans and
+routes GTK signals back to the host by handler key.
+
+The crate holds two implementations of the same backend:
+
+- `@vesper/aura-gtk` in [`vesper/`](vesper) calls GTK 4, GLib, GObject, GIO
+  and libc directly through `.vsys` bindings, with no Rust or C in between.
+  [`vesper/probe`](vesper/probe) runs its cases against real widgets
+  (reconcile, keyed lists, callbacks, focus, refusals, layouts, CSS, virtual
+  lists, close requests, screenshots, AT-SPI and the cross-thread
+  dispatcher), and compares its screenshots with the goldens in
+  `tests/goldens`. Run it with
+  `dbus-run-session -- xvfb-run -a aspect ci test-gtk-aura`.
+- The Rust `GtkBackend` in `src/`, built on gtk4-rs behind the `gtk` feature,
+  is the reference for those cases. It also provides the Pulse scheduler glue
+  (`mainloop`), which has no Vesper version. Without the feature the crate only
+  exposes the pure mapping helpers, so workspace builds on hosts without GTK
+  (macOS, Windows, hermetic Bazel) are unaffected.
+
+The rest of this README describes the backend's behavior and the Rust API.
 
 ```sh
 sudo apt-get install libgtk-4-dev xvfb dbus-daemon at-spi2-core
@@ -103,7 +119,7 @@ row counts read back from GTK.
 - `mainloop::co_schedule` runs a `vesper_pulse` scheduler on the GTK thread in
   bounded slices, yielding to GLib between slices; with only I/O in flight it
   re-polls the driver on a bounded backoff (Pulse drivers expose no pollable
-  descriptor yet).
+  descriptor).
 - `mainloop::spawn_pulse_worker` runs a scheduler on a worker thread and
   posts each result through a `Dispatcher`; closing the inbox stops it even
   while its I/O is still pending.
@@ -117,4 +133,6 @@ its accessible name. `GtkBackend::screenshot` renders the root through the
 window's GSK renderer to RGBA8; `image::compare` checks it against a golden
 PNG under a stated `Tolerance`.
 
-The SwiftUI backend is the Vesper package [`@vesper/aura-swiftui`](../../packages/vesper-aura-swiftui/README.md); WinUI 3 remains deferred.
+The SwiftUI backend is the Vesper package
+[`@vesper/aura-swiftui`](../../packages/vesper-aura-swiftui/README.md). The
+WinUI 3 projection is part of [`@vesper/aura`](../vesper-aura/README.md).

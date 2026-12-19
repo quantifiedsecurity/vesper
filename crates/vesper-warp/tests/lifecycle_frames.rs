@@ -1,4 +1,4 @@
-//! Wave six (issue #247): NEW_TOKEN, NEW_CONNECTION_ID,
+//! NEW_TOKEN, NEW_CONNECTION_ID,
 //! RETIRE_CONNECTION_ID, PATH_CHALLENGE and PATH_RESPONSE parse, encode,
 //! obey RFC 9000 Table 3 and reject malformed encodings.
 

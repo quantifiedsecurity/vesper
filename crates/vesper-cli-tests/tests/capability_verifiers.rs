@@ -1,4 +1,4 @@
-//! Lane 24 (#266): Stage-5 backend verifiers run from source capability
+//! Stage-5 backend verifiers run from source capability
 //! effects. `eff [ConstTime]`, `eff [Realtime]` and `eff [DetFloat]` imply the
 //! Vault constant-time, Resonance realtime and Kinetic DetFloat verifiers and
 //! their policies, which `vesper build` and `vesper emit --emit object|clif`
@@ -33,7 +33,7 @@ fn fixtures(kind: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Lane 15's accepted capability programs, which must also pass the backend.
+/// The accepted capability-effect programs, which must also pass the backend.
 fn lane15_accepted() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> =
         fs::read_dir(root().join("tests/fixtures/capability_effects/accept"))
@@ -75,8 +75,8 @@ impl Drop for Temp {
     }
 }
 
-/// Capability functions now compile once; their results under the native
-/// backend still match the evaluator.
+/// Capability functions compile once; their results under the native
+/// backend match the evaluator.
 #[test]
 fn native_results_match_the_evaluator() {
     let mut files = fixtures("accept");

@@ -60,8 +60,7 @@ pub mod world;
 // dependent use it. The package `vesper-kinetic` is the port-backed build,
 // whose build script links the Vesper port in vesper/ and sets
 // cfg(vesper_port); the ported modules then forward to it. See "Crates the
-// compiler links" in docs/maintenance/porting-a-crate.md and
-// docs/parallel-results/port-p3b-kinetic.md.
+// compiler links" in docs/maintenance/porting-a-crate.md.
 #[cfg(vesper_port)]
 mod port;
 

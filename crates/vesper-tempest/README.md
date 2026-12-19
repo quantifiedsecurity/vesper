@@ -72,7 +72,7 @@ history, an unexpected process exit or a transport error.
 The workload is bounded and coordinator-driven. It tests real files and
 process restarts with an injected short write. Hardware power loss,
 external Maelstrom transport and autonomous Raft timers are outside this
-experiment. The Lean proofs concern the symmetry, graph and page-cache
+harness. The Lean proofs concern the symmetry, graph and page-cache
 models in Chapter 25. They assume the relevant symmetry and edge-order
 laws and make no claim about the compiled implementations.
 

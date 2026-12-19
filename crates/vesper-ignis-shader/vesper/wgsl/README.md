@@ -25,7 +25,7 @@ It calls `wgsl_positive_viewport`, which negates vertex position Y for the
 positive-height viewport used by the ash host. `wgsl_compile_entry` leaves
 Y unchanged for the standalone renderer’s negative-height viewport. Neither
 entry calls naga.
-The default `compile_wgsl` still uses naga. The feature selects Vesper for
+The default `compile_wgsl` uses naga. The feature selects Vesper for
 all six compute scene kernels and the lavapipe, depth and barrier integration
 tests. Scene pipelines use SPIR-V 1.3 even on devices supporting 1.6. Before
 pipeline creation, the host compares reflection from the emitted module with
@@ -42,12 +42,6 @@ name combinations against naga, four rejected inputs and the live allocation cou
 bazel test //crates/vesper-gpu-compute:wgsl_differential
 bazel test -c opt //crates/vesper-gpu-compute:wgsl_differential --test_arg=--ignored --test_arg=--nocapture --test_output=all
 ```
-
-On a shared Linux x86-64 host pinned to CPU 6, standalone Stage 2 native
-compilation took a median 0.468× the release naga oracle time. Eleven ABBA
-epochs ranged from 0.390× to 0.848×. Each timed leg compiled all 13 entries
-64 times after warmup. Timing includes the in-memory interfaces and excludes
-file I/O, process startup, SPIR-V validation and dispatch.
 
 ## Check a host layout
 
@@ -85,12 +79,12 @@ to check initialization on the device.
 The `vesper-wgsl` Cargo feature on `vesper-gpu-compute` and `vesper-kinetic-gpu`
 selects the six tensor and four broadphase modules in
 `src/shaders/spirv/vesper/` under the compute crate. Both configurations embed
-the modules at build time. The default still selects naga output.
+the modules at build time. The default selects naga output.
 
 `aspect acceptance test-wgsl` compares the ten files byte for byte with
 freshly compiled and validated Vesper output. To regenerate them, set
 `VESPER_WGSL_BLESS=1` when running that task and review the resulting diff.
-`VESPER_SPIRV_BLESS` remains specific to the naga outputs.
+`VESPER_SPIRV_BLESS` regenerates the naga outputs.
 
 ## Test with a software Vulkan device
 
@@ -101,6 +95,6 @@ bazel build //:cli_wasm
 aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
 ```
 
-Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build. Without a driver the task checks 27 modules with spirv-val, compares 14 reflected layouts and rejects 25 malformed or unsupported inputs and seven layout mismatches. The fixtures include standalone vertex and fragment modules, a sparse descriptor set and a three-dimensional workgroup. With a driver it first runs the GPU runtime and SPIR-V tests with naga, including the checked-in byte comparison. The second pass enables `vesper-wgsl` and runs the kernel, broadphase, generation, short-circuit, runtime and interface tests. It retains the naga byte comparison and checks the selected bytes against the Vesper modules. The deliberately unbounded shader and unsupported interface examples still come from naga. The task requires evidence of layer insertion and fails on Vulkan validation errors. The checked-in SPIR-V stays unchanged.
+Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build. Without a driver the task checks 27 modules with spirv-val, compares 14 reflected layouts and rejects 25 malformed or unsupported inputs and seven layout mismatches. The fixtures include standalone vertex and fragment modules, a sparse descriptor set and a three-dimensional workgroup. With a driver it first runs the GPU runtime and SPIR-V tests with naga, including the checked-in byte comparison. The second pass enables `vesper-wgsl` and runs the kernel, broadphase, generation, short-circuit, runtime and interface tests. It retains the naga byte comparison and checks the selected bytes against the Vesper modules. The deliberately unbounded shader and unsupported interface examples come from naga. The task requires evidence of layer insertion and fails on Vulkan validation errors. The checked-in SPIR-V stays unchanged.
 
-The short-circuit fixture counts storage writes from the right operand of `&&` and `||`. It checks skipped calls, a nested expression and the final condition of a loop. The nested-index fixture uses the maximum unsigned index for a workgroup array, a local array and two levels of a storage record, including a compound assignment. The Stage 2 dispatch check passed 12 reference and 28 candidate tests on lavapipe.
+The short-circuit fixture counts storage writes from the right operand of `&&` and `||`. It checks skipped calls, a nested expression and the final condition of a loop. The nested-index fixture uses the maximum unsigned index for a workgroup array, a local array and two levels of a storage record, including a compound assignment.

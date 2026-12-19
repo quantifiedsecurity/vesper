@@ -1,8 +1,8 @@
 # Transport comparison inventory
 
 The installed QUIC endpoint and the opt-in Prism endpoint share Vesper
-wire codecs. The installed endpoint still drives TLS, streams and I/O
-from Rust. The candidate application entry point is
+wire codecs. The installed endpoint drives TLS, streams and I/O
+from Rust. The Vesper application entry point is
 `vesper-prism-h3 --no-default-features --features vesper-endpoint`.
 The comparison build enables both `warp-compat` and `vesper-endpoint`.
 Rustls and Quinn are independent peers in that test build. A passing
@@ -16,44 +16,43 @@ The default feature is `rustls-compat`.
 
 ## Callers and contracts
 
-| Existing caller | Candidate surface | Remaining dependency |
+| Rust caller | Vesper surface | Remaining dependency |
 | --- | --- | --- |
-| `vesper-warp::handshake` and its TLS setup, identity, secrets and packet spaces | `@vesper/warp-tls`, `channel`, `authenticate`, `resumption`, `update` | Warp's Rust endpoint still exposes rustls setup types. Candidate users pass a trust store or pinned identity, parameters and an explicit clock. |
+| `vesper-warp::handshake` and its TLS setup, identity, secrets and packet spaces | `@vesper/warp-tls`, `channel`, `authenticate`, `resumption`, `update` | Warp's Rust endpoint exposes rustls setup types. Users of the Vesper surface pass a trust store or pinned identity, parameters and an explicit clock. |
 | `vesper-warp::endpoint` and `stream::StreamSet` | `channel`, `listener`, `route`, `mux`, `recovery`, `@vesper/prism-h3-warp::streams` | The application endpoint implements reliable stream and datagram delivery. `raw.ves` handles the unreliable Echo and Discard modes with a paced FIFO. The mapped XDP adapter can hold raw frames through ACK or loss. `launch.ves` shares raw launch reservations and listener turns across connections. The Rust endpoint also stages reliable sends and owns NIC submissions. |
-| Prism `Transport`, `ClientConnection`, `ServerConnection`, Prism services and WebTransport | `ScheduledTransport`, `@vesper/prism-h3-warp`, `@vesper/prism-h3-linux` | The standalone feature removes the installed Warp adapter. The default feature still offers that adapter. The public Rust API retains its trait and host adapters. |
-| `vesper-chorus/src/warpnet.rs` | `@vesper/chorus-warp` verifies both peer identities and carries VCS1 on scheduled unidirectional streams. `:warp_differential` checks exact frames, session monitor delivery, credit stalls, loss and STOP_SENDING. | The installed WarpNet still owns host placement, mailboxes, the fault schedule and the software NIC. Its Rust Warp imports remain. |
+| Prism `Transport`, `ClientConnection`, `ServerConnection`, Prism services and WebTransport | `ScheduledTransport`, `@vesper/prism-h3-warp`, `@vesper/prism-h3-linux` | The standalone feature removes the installed Warp adapter. The default feature offers that adapter. The public Rust API retains its trait and host adapters. |
+| `vesper-chorus/src/warpnet.rs` | `@vesper/chorus-warp` verifies both peer identities and carries VCS1 on scheduled unidirectional streams. `:warp_differential` checks exact frames, session monitor delivery, credit stalls, loss and STOP_SENDING. | The installed WarpNet owns host placement, mailboxes, the fault schedule and the software NIC. Its Rust Warp imports remain. |
 | `vesper-sim-session/src/model/umem.rs` | `@vesper/warp-xdp` exercises mapped queues | The simulation uses SoftXsk, conservation accounting and fault injection. Mapped queue replay does not replace that API. |
 
 ## TLS and QUIC
 
-The left column names the original tests under each crate's `tests/`
-unless a different directory is shown. Candidate files ending in
+The left column names the Rust tests under each crate's `tests/`
+unless a different directory is shown. Vesper files ending in
 `.ves` are in the corresponding Loom package. `port/` here means
 `vesper-warp-tls/port/`. H3 comparisons below use
 `vesper-prism-h3/tests/`.
 
-| Rust suite | Candidate and remaining checks |
+| Rust suite | Vesper coverage and remaining checks |
 | --- | --- |
 | Warp TLS `src/varint.rs`, `params.rs` | `params.ves` and `port/params.rs` compare complete lists, unknown fields, encodings, CID limits, truncation and bit mutations. Handshake validation binds CIDs. `port/endpoint.rs` compares six invalid rustls server parameter lists with Rust and authenticates the resulting Handshake close, including its transport code and CRYPTO frame type. |
 | Warp TLS `src/reassembly.rs`, `handshake.rs` | `flights.ves`, `receive.ves`, `space.ves`, `update.ves`, `port/differential.rs`, `port/quinn.rs`, `port/retry.rs` and `port/udp.rs` exercise reordered CRYPTO, key discard, key updates, all three suites, identity, time, ALPN, Retry and independent Finished/key agreement. |
 | Warp TLS `zero_rtt.rs` | `port/resumption.rs`, `port/retry.rs`, H3 `warp_prism.rs::zero_rtt` and `quinn_datagrams.rs` cover fresh and consumed tickets, full fallback, rejection, replay and both early-data directions with the Vesper pair. |
-| Warp `src/packet_number.rs`, `src/varint.rs`, `packet_number.rs`, `headers.rs`, `frames.rs`, `lifecycle_frames.rs`, `lean_model.rs` | The installed build already calls the Vesper packet-number, varint, header and frame kernels. Retain original randomized, malformed, truncation, permission and executable-model tests. `packet.ves`, `space.ves` and `port/quinn.rs` also cover protected packet boundaries. |
+| Warp `src/packet_number.rs`, `src/varint.rs`, `packet_number.rs`, `headers.rs`, `frames.rs`, `lifecycle_frames.rs`, `lean_model.rs` | The installed build calls the Vesper packet-number, varint, header and frame kernels. Keep the Rust randomized, malformed, truncation, permission and executable-model tests. `packet.ves`, `space.ves` and `port/quinn.rs` also cover protected packet boundaries. |
 | Warp `src/cc.rs`, `ack_tracking.rs`, `recovery.rs`, `pacing_lead.rs` | Installed ACK and recovery kernels plus `recovery.ves`, `congestion.ves`, `delivery.ves` and `port/bbr.rs` for RTT, ACK ranges, duplicate packets, timer loss, PTO, ECN, migration and BBR state. The raw tests check pacing and recovery accounting. `launch.ves` and `port/endpoint.rs` test shared capacity, deferred ACK pacing, early send suppression, connection fairness and epoch reuse. Compare live NIC lease scheduling independently. |
 | Warp `src/stream.rs`, `stream_limits.rs`, `streams.rs`, `stream_endpoint.rs` | Vesper stream kernels, `sender.ves`, `receive.ves`, H3 `vesper/warp/src/lib.ves`, `warp_prism.rs` and `port/warp_live.rs` exercise partial I/O, priorities, limits, resets, stop, FIN, event ordering, credit renewal, slot reuse, reordering and retransmission. Protected packet tests check the local and peer close codes and frame types for invalid direction, limits, final size and malformed frames. The stream tests check all three BLOCKED notifications and their limits. The separate `RawPath` API exposes overlapping STREAM ranges without reassembly and suppresses automatic retransmission. |
 | Warp `handshake_endpoint.rs` | H3 `quinn_datagrams.rs`, `tests/support/endpoint.rs`, `port/warp_live.rs` and `vesper/warp/live/src/loss.ves` cover protected flights, short Initials, unequal CID lengths, anti-amplification, negotiation errors, buffered packets and deterministic packet loss. Allocation parity remains open. |
 | Warp `src/lifecycle.rs`, `lifecycle_endpoint.rs`, `lifecycle_rest.rs` | `port/endpoint.rs`, `port/resumption.rs`, `port/udp.rs`, H3 `warp_prism.rs` and `quinn_datagrams.rs` cover Retry, versions, token binding, CID turnover, validated paths, idle timers, draining, preferred addresses, resumed loss, coalesced writes and closes. The rebinding tests cover stale migration packets, unknown server addresses, retained BBR state and address validation followed by a full MTU probe. |
 | Warp `quinn_interop.rs` | `port/udp.rs`, `port/quinn.rs` and H3 `quinn_datagrams.rs` exercise both handshake roles, loss, Retry, resumption with early stream data, close, version negotiation and preferred addresses. The UDP tests restart each peer to check stateless reset, validate a second connection with NEW_TOKEN in each direction, and test Quinn stream replay after Vesper rejects 0-RTT. Quinn accepts the server’s preferred address and additional CIDs while continuing to use the original address. |
 | Warp `src/endpoint.rs`, `endpoint.rs`, `review_fixes.rs` | `port/endpoint.rs` covers CID lookup and stale slots, ACK fallback, PTO and close. H3 and raw tests cover explicit and automatic key updates and receive key retirement. The listener tests compare 257 slots against a stable deadline sort, then release and reuse slots. `raw.ves` with `port/endpoint.rs` exercises protected raw echo, ACK fallback, 300 paced packets, a saturated two-slot queue and lost echo recovery with PING. `warp_prism.rs` checks listener dispatch before and after slot reuse across every CID width against hash, SIMD and scalar lookups. The live harness verifies raw echo, both release orders, a dropped frame and per-packet TX and RX counts in mapped queue replay. Keep live NIC lease and cleanup comparisons open. |
-| Warp `zero_alloc.rs`, `stream_zero_alloc.rs`, `endpoint_zero_alloc.rs` | `warmed_raw_endpoint_allocation_count` measures ordinary raw calls. `cache_differential` measures prepared packet keys against the same one-shot control for all three ciphers on Linux. Retain the separate reliable stream and installed endpoint checks. |
-| Warp `tcp_bbr.rs` | TCP is a different transport. Retain its original integration tests when changing the shared congestion controller. |
+| Warp `zero_alloc.rs`, `stream_zero_alloc.rs`, `endpoint_zero_alloc.rs` | `warmed_raw_endpoint_allocation_count` measures ordinary raw calls. `cache_differential` measures prepared packet keys against the same one-shot control for all three ciphers on Linux. Keep the separate reliable stream and installed endpoint checks. |
+| Warp `tcp_bbr.rs` | TCP is a different transport. Keep its Rust integration tests when changing the shared congestion controller. |
 
 The Linux differential binary wraps malloc, calloc and realloc and arms a
 thread-local counter only for the measured calls. Constructing a raw path
 must allocate. The test excludes the harness, handshake, key changes,
 NIC setup and retransmitting stream adapter. On AES-256, reusing the
-1-RTT scratch space and inspecting each protected header once reduced
-send allocations from three to two and receive allocations from six to
-two. The standalone H3 process separately checks that live Vesper objects
+1-RTT scratch space and inspecting each protected header once keeps send
+and receive to two allocations each. The standalone H3 process separately checks that live Vesper objects
 return to baseline after HTTP requests, migration, resumption and disposal
 for each cipher. This checks for leaks independently of allocation frequency.
 
@@ -90,11 +89,11 @@ boundary between HTTP and the reliable transport.
   keeps the same packet number and the draining peer sends nothing.
   This runs over IPv4 and IPv6 UDP and mapped AF_XDP replay.
 
-| Rust suite | Candidate and remaining checks |
+| Rust suite | Vesper coverage and remaining checks |
 | --- | --- |
 | H3 `src/{error,frame,message,priority,capsule}.rs`, `src/qpack/{huffman,prefix}.rs`, `frame_codec.rs`, `message_rules.rs`, `qpack_{encode_golden,qifs,rfc,tables}.rs`, `robustness.rs` | Run unchanged against the Vesper core in both builds, including malformed and golden inputs. |
 | H3 `h3_mem.rs`, `webtransport_mem.rs`, `priority_bodies.rs`, `wtransport_interop.rs`, `port_differential.rs`, `divergence.rs` | Both builds use the Vesper session and message cores. Keep the negative divergence build distinct from positive tests. |
 | H3 `warp_prism.rs`, `warp_webtransport.rs`, `quinn_datagrams.rs`, `endpoint_standalone.rs` | Compare both transports with `--features vesper-endpoint`. The standalone target separately links without Rust Warp. `port/warp_live.rs` adds UDP and mapped-queue replay. On Linux, `interop/` uses independent Quinn and h3 clients over UDP and compares seven responses from both Warp servers, including headers, routing errors and stream credit renewal. |
 | Warp UMEM `wire.rs`, `rings.rs`, `lean_model.rs` | Run both UMEM feature configurations. The XDP codec tests and `port/xdp.rs` additionally compare Linux descriptor bytes, mapped extents, wraparound and invalid windows. |
-| Warp UMEM `soft_nic.rs`, `zero_alloc.rs`, `abba.rs` | Keep the original scripted and loopback fault traces, owner accounting, allocation checks and timing in the UMEM feature comparison. The standalone XDP queue supplies a distinct mapped-descriptor replay. |
+| Warp UMEM `soft_nic.rs`, `zero_alloc.rs`, `abba.rs` | Keep the Rust scripted and loopback fault traces, owner accounting, allocation checks and timing in the UMEM feature comparison. The standalone XDP queue supplies a distinct mapped-descriptor replay. |
 | Warp UMEM `af_xdp.rs` | Require actual socket open, RX, TX and completion on Linux for a live result. A denied AF_XDP socket or replay never counts as live coverage. |

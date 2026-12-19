@@ -1,49 +1,35 @@
 # @vesper/place-ir-lower
 
-Place IR lowering (`ir::lower_world` and `thread_tokens` of `src/ir.rs`,
-with the loop lowering of `src/loops/ir.rs`) in Vesper: self-hosting wave
-SH3, lane 13 (#1252). It reads a checked world through
-[`@vesper/check-data`](../vesper-check-data/README.md) and writes the
-program as [`@vesper/place-ir`](../vesper-place-ir) tables.
+Place IR lowering: it reads a checked world through
+[`@vesper/check-data`](../vesper-check-data/README.md), lowers every function
+body (including loops), threads the effect tokens, and writes the program as
+[`@vesper/place-ir`](../vesper-place-ir) tables. The driver
+(`@vesper/driver-front`) and the backends' input packages
+(`@vesper/check-lower-input`, `@vesper/run-input`, `@vesper/export-build`,
+`@vesper/lean-extract`, ...) use it.
 
-Rust stays the default lowering, and `src/ir.rs` is never edited (the
-Stage 1 guard). Nothing installs this port yet; the hybrid swap through
-`src/ir_swap.rs`'s `lower` hook is a later part of the lane.
+| File | Contents |
+|---|---|
+| `src/ast.ves` | `Ast`: the function table, effect operation signatures, and every body as post-order rows of expressions and patterns (`read_ast`) |
+| `src/ops.ves` | Pure resolvers for sequence, tiled sequence, vector, string and `Box` payload operations |
+| `src/effect_args.ves` | Type arguments of effect operation calls written without them, taken from the checker's inference |
+| `src/lower.ves` | `L`, the lowering state (working blocks and instructions over one scratch operand pool, the name scopes as an undo trail), `expr`, `flush`, `lower_all` and token threading |
+| `src/recursive_state.ves`, `src/recursive_summary.ves` | Summaries of recursive state updates over bit-level word maps |
+| `src/scalar_abort.ves` | Closed scalar catches expanded to proof CFG edges |
+| `src/lib.ves` | The entries `ir_lower_words`, `ir_lower_native_words` and `ir_lower_read` |
 
-| File | Rust | Vesper |
-|---|---|---|
-| `src/ast.ves` | the `World` function table, effect operation signatures and `Expr` / `Pattern` trees | `Ast`: rows of expressions and patterns in post-order, the function, parameter, generic and effect tables (`read_ast`) |
-| `src/ops.ves` | `seq::resolve`, `seq::ir`, `tiled::resolve_ir_call`, `VectorOp::resolve`, `strings::resolve` | pure resolvers for sequence, tiled sequence and vector payload operations |
-| `src/lower.ves` | `Lower::{expr, emit, place, argument, rename_pattern, prepare_nested, capture_params}`, `check::free_names`, `pattern_params`, `loop_lowering::control`, `thread_tokens`, `state_action` | `L` (the lowering state: working blocks and instructions over one scratch operand pool, the `names` scopes as an undo trail), `expr`, `flush` |
-| `src/lib.ves` | | the entries `ir_lower_words` and `ir_lower_read` |
+## Input
 
-## The input
-
-`tests/common/ir_lower_words.rs` writes check-data's names, types and
-world, then the lowering section (its module comment has the format).
-Expression types, `partial_ops` and `overflow_ops` come from check-data's
-world, as Rust's `World::types` and span sets. Sequence, tiled, vector
-and `Box` operations, as well as closures and handlers, are written in
-full and resolved directly by the port.
-
-One table is still read off Rust and written per call into the input:
-
-- **Intrinsic names.** The wrapping, bitwise, conversion, rotation and
-  float intrinsic tables of `vesper-core::numeric` and
-  `capability_effects` are a class word on each call of a plain name.
+The input is check-data's names, types and world, then the lowering section
+(`src/ast.ves` documents the format). Rows are in post-order, so a row's
+children have smaller ids. Expression types and the partial and overflowing
+operations come from check-data's world. Sequence, tiled, vector and `Box`
+operations, closures and handlers are written in full and resolved by the
+lowering. Each call of a plain name carries an intrinsic class word for the
+wrapping, bitwise, conversion, rotation and float intrinsics.
 
 ## Output
 
-`ir_lower_words` returns `put_program`'s words (names, types, the program
-section) followed by two words: the functions lowered and the functions
-skipped. `decode_program` (tests/common/ir_words.rs) reads them back.
-
-## Tests
-
-`tests/self_host_ir_lower.rs`: every function the port lowers must be
-`Debug`-equal to Rust's `FunctionIr`, and the IR check must report the
-same diagnostics on both. It runs every second corpus world by default; `IR_LOWER_STEP=1` runs
-every world and `IR_LOWER_STEP=n` every n-th.
-The ignored `ir_lower_speed` (with `CHECK_HARNESS_SPEED=1`) times both
-sides ABBA, and `callgrind_one_side` (`IR_LOWER_SIDE=rust|vesper|vesper-read`)
-runs one side for callgrind.
+`ir_lower_words` returns the program as `put_program` words (names, types,
+the program section) followed by two words: the number of functions lowered
+and the number skipped.

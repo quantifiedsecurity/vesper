@@ -1,6 +1,6 @@
-//! Corpus cases for the wave-six additions: tc, tracepoint and kprobe
-//! contexts and helper sets, tail calls, `bpf_loop`, kfuncs and scalar id
-//! linking. Appended to [`super::corpus::corpus`].
+//! Corpus cases for tc, tracepoint and kprobe contexts and helper sets, tail
+//! calls, `bpf_loop`, kfuncs and scalar id linking. Appended to
+//! [`super::corpus::corpus`].
 
 use super::corpus::{Case, Kernel};
 use vesper_ebpf::helpers as h;

@@ -137,8 +137,8 @@ impl GuestMemory {
         })
     }
 
-    /// The Rust implementation of [`GuestMemory::new`], kept for differential
-    /// tests until the port flips.
+    /// The Rust implementation of [`GuestMemory::new`], for the differential
+    /// tests and the ABBA benchmark.
     #[doc(hidden)]
     pub fn new_reference(layout: &[(u64, u64)]) -> Result<Self, MemError> {
         if layout.is_empty() {

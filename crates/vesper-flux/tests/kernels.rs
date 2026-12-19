@@ -1,11 +1,9 @@
-//! A differential check of the Z-set kernels and the frontier (port wave P3b
-//! lane 7, #1069): thousands of seeded consolidations, sums, circuit ticks
-//! and frontier operations under tight limits, including weights at the i64
-//! edges, zero weights, repeated rows and exhausted budgets. Every result or
-//! error is printed with `Debug` and folded into one FNV-1a digest, so the
-//! Rust build and the Vesper build must agree byte for byte on every value
-//! and on which error comes first. The goldens were recorded from the Rust
-//! build.
+//! A differential check of the Z-set kernels and the frontier: thousands of
+//! seeded consolidations, sums, circuit ticks and frontier operations under
+//! tight limits, including weights at the i64 edges, zero weights, repeated
+//! rows and exhausted budgets. Every result or error is printed with `Debug`
+//! and folded into one FNV-1a digest, which must match goldens recorded from
+//! the Rust build byte for byte, down to which error comes first.
 use vesper_flux::{
     CircuitBuilder, Error, Field, Frontier, FrontierTicket, Limits, NodeId, Predicate, TickInput,
     ZSet,

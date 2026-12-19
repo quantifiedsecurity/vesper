@@ -1,6 +1,4 @@
-//! Calling C function pointers through `.vsys` callback types (§16.3, SH4
-//! lane 13, #1287), moved off the Rust `ffi_lowering` library (#6849,
-//! #6851, part of #6801).
+//! Calling C function pointers through `.vsys` callback types (§16.3).
 //!
 //! `tests/ffi/callbacks` runs as an executable linked with the C libraries in
 //! `c/`: a loader declared twice with `#[link_name]` hands out typed
@@ -8,10 +6,9 @@
 //! functions it was lent or keeps, from another thread. The refusals are
 //! checked on copies of the package.
 //!
-//! Not moved: the JIT/evaluator host differences (the evaluator cannot hand C
-//! a pointer back into itself), `isolated(mpk)` refusing callback types
-//! (`Handler::IsolatedMpk` is a Rust `Imports` option, not a `.vsys` text),
-//! and `export_bindings_retain_link_names` (`Directives::parse`, a Rust API).
+//! Not covered here: the JIT/evaluator host differences (the evaluator cannot
+//! hand C a pointer back into itself) and `isolated(mpk)` refusing callback
+//! types, which the CLI has no option for.
 #[path = "support/ffi.rs"]
 mod ffi;
 mod support;

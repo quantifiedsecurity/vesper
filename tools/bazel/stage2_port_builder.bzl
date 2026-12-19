@@ -1,10 +1,10 @@
-"""`stage2_port_builder`: the Stage 2-built port builder (#2666).
+"""`stage2_port_builder`: the Stage 2-built port builder.
 
 Builds the port builder, executable builder or CLI with a shared Stage 2
 compiler. The Vesper provider (@vesper/cranelift-native) is built into each
 component, so no host component is composed in.
 
-1. The committed seed (bootstrap/stage2-seed, #2671) builds today's
+1. The committed seed (bootstrap/stage2-seed) builds today's
    @vesper/stage2 (stage A).
 2. Stage A builds @vesper/stage2 again (stage B). Stage A's own code comes
    from the seed's backend; stage B's comes from today's, which frees the
@@ -19,7 +19,7 @@ sandbox for the WASI preopen. Wasmtime cannot follow Bazel's per-file sandbox
 symlinks out of that preopen. The harness and vesper_port.bzl run the result
 (`--config=stage2-ports`).
 
-With `threads` set the rule builds a threaded core module instead (#6984): Stage 2
+With `threads` set the rule builds a threaded core module instead: Stage 2
 writes the module with a shared memory import and the worker pool
 (`VESPER_STAGE2_THREADS`), and crates/vesper-stage2-runner runs it.
 """
@@ -52,10 +52,10 @@ wasmtime_host_target = rule(
 # Wasmtime refuses to load the precompiled component.
 STAGE2_MEMORY_RESERVATION_BYTES = 16 * 1024 * 1024 * 1024
 
-# Peak resident memory of one Stage 2 wasmtime run, measured 2026-11-30 on
-# main (a 4 CPU, 15 GB cloud container) and rounded up to 512 MiB. Bazel
-# assumes 250 MB per action unless told, so without these the scheduler ran a
-# 9.5 GB port builder step next to other actions and the kernel killed it.
+# Peak resident memory of one Stage 2 wasmtime run, measured on a 4 CPU, 15 GB
+# cloud container and rounded up to 512 MiB. Bazel assumes 250 MB per action
+# unless told, so without these the scheduler would run a 9.5 GB port builder
+# step next to other actions and the kernel would kill it.
 # Stage A (the seed building Stage 2): 3.9 GB.
 STAGE2_STAGE_A_MEMORY_MB = 4608
 
@@ -66,18 +66,18 @@ STAGE2_STAGE_B_MEMORY_MB = 6144
 STAGE2_NARROW_PROGRAM_MEMORY_MB = 6144
 
 # Stage B building a program with a 6 GiB or 64-bit heap (the port builder,
-# 11.8 GB on main at 6ea1d7d, 12.1 GB at its worst; the exe builder, 9.7 GB).
-# The first trait-checking pass keeps all of its per-function scratch, which
-# is where the peak comes from (#4363). This is above `--config=cloud`'s
-# 11264 MiB budget on purpose: Bazel then runs the step alone. At 10240 it ran
-# beside other actions and the Bazel server (1.5 GB), and the kernel killed it.
+# 11.8 to 12.1 GB; the exe builder, 9.7 GB). The first trait-checking pass
+# keeps all of its per-function scratch, which is where the peak comes from.
+# This is above `--config=cloud`'s 11264 MiB budget on purpose: Bazel then
+# runs the step alone. A smaller figure would let it run beside other actions
+# and the Bazel server (1.5 GB), and the kernel would kill it.
 STAGE2_WIDE_PROGRAM_MEMORY_MB = 12288
 
 # The wasmtime run is single-threaded.
 STAGE2_RUN_CPUS = 1
 
 # The driver judges every build as a Vesper-backend (SH7) build: it needs
-# an inspectable builder and has no per-function fallback (#6826).
+# an inspectable builder and has no per-function fallback.
 STAGE2_ENV = {"VESPER_STAGE2_BACKEND": "sh7"}
 
 # A heap above this many pages (4 GiB) is wider than the default.

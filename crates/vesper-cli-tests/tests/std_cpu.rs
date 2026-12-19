@@ -1,6 +1,5 @@
-//! `@vesper-std/cpu` (audit gap G4): CPU instructions Cranelift has no
-//! instruction for, emitted by the native backend as leaf functions of
-//! machine code (moved from the root test std_cpu, #6846).
+//! `@vesper-std/cpu`: CPU instructions Cranelift has no instruction for,
+//! emitted by the native backend as leaf functions of machine code.
 //!
 //! * An executable for the host holds each instruction's code, and runs the
 //!   reads that every common system enables in user space: the time-stamp
@@ -11,10 +10,9 @@
 //! * A function of the other architecture is a compile error.
 //! * The evaluator refuses CPU instructions by name.
 //!
-//! The Rust test also looked for each function's code in objects for the other
-//! architecture and for Windows (`native::object_with_options`); `vesper emit
-//! --emit object` refuses packages with `.vsys` imports, and linking for a
-//! target needs that target's linker, so those object checks are not here.
+//! Objects for the other architecture and for Windows are not checked here:
+//! `vesper emit --emit object` refuses packages with `.vsys` imports, and
+//! linking for a target needs that target's linker.
 mod support;
 
 use std::{
@@ -334,7 +332,7 @@ fn an_executable_runs_the_unprivileged_reads() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Declined until the engine lands (#2922); remove this mark then.
 #[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn the_evaluator_refuses_cpu_instructions() {
     let source = if cfg!(target_arch = "aarch64") {

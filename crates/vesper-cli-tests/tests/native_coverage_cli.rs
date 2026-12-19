@@ -1,5 +1,5 @@
-//! Lane 23 (#265): native edge counters and comparison-operand logging in
-//! the Cranelift backend, feeding `vesper fuzz --native-coverage`.
+//! Native edge counters and comparison-operand logging in the Cranelift
+//! backend, feeding `vesper fuzz --native-coverage`.
 mod support;
 use std::{
     fs,

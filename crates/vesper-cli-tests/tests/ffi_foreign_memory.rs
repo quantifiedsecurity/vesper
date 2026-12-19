@@ -1,8 +1,6 @@
-//! Foreign memory viewed in place (§16.3, Rust-exit gap wave 1 lane 8,
-//! #1505), moved off the Rust `foreign_memory` test (#6851, part of #6801):
-//! `Pinned[T]` buffers whose address C keeps until the program releases
-//! them, and `linear extern mapping` memory that C owns and Vesper reads
-//! and writes in place.
+//! Foreign memory viewed in place (§16.3): `Pinned[T]` buffers whose address C
+//! keeps until the program releases them, and `linear extern mapping` memory
+//! that C owns and Vesper reads and writes in place.
 //!
 //! `tests/ffi/foreign_memory` is the AF_XDP-shaped receive path: its C
 //! library (`c/xsk.c`, a socket and kernel stand-in with a real `mmap`ed

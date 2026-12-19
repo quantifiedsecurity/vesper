@@ -1,5 +1,5 @@
-//! Checked-index writes in `vesper run` (#7410): `xs[? i] = v` bound its element
-//! view to a copy in the Rust-free run input, so the write never reached the
+//! Checked-index writes in `vesper run`: `xs[? i] = v` must bind its element
+//! view to the sequence itself, not a copy, so the write reaches the
 //! sequence. Each program prints what the Rust vesper prints.
 mod support;
 use std::{

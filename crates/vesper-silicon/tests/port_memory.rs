@@ -1,6 +1,5 @@
 //! The port-backed package frees every sequence the Vesper port allocates
 //! (one test in its own binary, so no other test allocates meanwhile).
-//! Port wave P3a lane 7 (#1042).
 
 use vesper_silicon as port;
 

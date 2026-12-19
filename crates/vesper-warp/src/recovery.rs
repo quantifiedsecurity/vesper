@@ -5,9 +5,9 @@
 //! `OnLossDetectionTimeout`, A.10 `DetectAndRemoveLostPackets`, §6.4 space
 //! discard) and §7.6 persistent-congestion detection. It does **not**
 //! contain a congestion controller: acknowledged and lost in-flight packets,
-//! ECN-CE increases and persistent congestion are reported as wave-four
-//! [`CongestionEvent`]s through a caller-supplied sink, so the BBRv3 lane
-//! plugs in at integration. Time is caller-supplied `u64` nanoseconds; no
+//! ECN-CE increases and persistent congestion are reported as shared Warp
+//! [`CongestionEvent`]s through a caller-supplied sink, so BBRv3
+//! (vesper-warp-bbr) plugs in at integration. Time is caller-supplied `u64` nanoseconds; no
 //! clock is read.
 //!
 //! Sent-packet records live in per-space ring buffers preallocated at
@@ -36,7 +36,7 @@ pub const K_PERSISTENT_CONGESTION_THRESHOLD: u64 = 3;
 /// RFC 9000 §18.2 default `max_ack_delay` (25 ms).
 pub const DEFAULT_MAX_ACK_DELAY_NS: u64 = 25_000_000;
 
-/// Wave-four shared vocabulary.
+/// Shared Warp vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SentPacket {
     pub pn: u64,

@@ -32,8 +32,7 @@ path as its first argument. Stage 2 can report compilation errors in an
 
 The interpreter rejects shared memory, thread imports and
 `vesper:cranelift/vcl` imports. It never switches engines. The threaded
-runner and composed Wasmtime components remain available separately while
-those paths are being qualified.
+runner and the composed Wasmtime components are separate hosts.
 
 For SH7 qualification set `VESPER_STAGE2_BACKEND=sh7` and point
 `VESPER_STAGE2_SERIAL` to the absolute path of the interpreter. The port

@@ -1,11 +1,11 @@
 //! Record `bootstrap/stage1.lock` from an evidence directory written by the
-//! Rust-free Stage 1 runner (#6898), so the runner links no compiler.
+//! Stage 1 runner, so the runner links no compiler.
 //!
 //! The runner writes, for every program `NAME` it measured, into the directory:
 //! - `NAME.object`: the object the Stage 2 vesper emitted for the entry point;
 //! - `NAME.result`: the i64 word that program returns when run natively;
 //! - `NAME.evaluated`: the i64 word the evaluator returns for the same text
-//!   (the independent seed result; the Rust parser's CST digest is gone);
+//!   (the independent seed result);
 //! - either `NAME.verified` (the verified Words executable) and
 //!   `NAME.verified.result` (the word it printed), or `NAME.unavailable`
 //!   (the typed refusal text).

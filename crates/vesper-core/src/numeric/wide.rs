@@ -1,5 +1,5 @@
-//! `i128` and `u128` (SH2 lane 2, #1174): the 128-bit half of
-//! `vesper.arith.checked/1`, on two's-complement bit patterns.
+//! `i128` and `u128`: the 128-bit half of `vesper.arith.checked/1`, on
+//! two's-complement bit patterns.
 //!
 //! The exact `i128` domain of [`super::IntegerKind`] holds every value of
 //! every kind but the `u128` values above `i128::MAX`, so the checker's

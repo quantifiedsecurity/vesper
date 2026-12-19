@@ -36,8 +36,7 @@ retains the two errors and the driver releases all mappings and the fd.
 - Call `xdp_send` with the local address, destination and QUIC packet.
   A true result publishes the descriptor. Use `xdp_wake` to notify the
   driver and drain `xdp_complete` to release transmitted frames.
-  `xdp_wake_tx` exposes the detailed result. As in the Rust driver,
-  EAGAIN, EBUSY, ENETDOWN and ENOBUFS return `Wake::Deferred(errno)`
+  `xdp_wake_tx` exposes the detailed result. EAGAIN, EBUSY, ENETDOWN and ENOBUFS return `Wake::Deferred(errno)`
   and count as success for `xdp_wake`. A descriptor is already published
   at this point. Retrying the wakeup does not require queueing it again.
   `Wake::WakeFailed(errno)` reports any other failure.
@@ -105,8 +104,9 @@ The device probe uses loopback queue 0. It registers UMEM, maps the RX,
 TX, fill and completion rings and attempts zero-copy binding with copy
 fallback. It attaches no XDP program and transmits no packets.
 
-In the unprivileged Linux test both compilers printed
-`AF_XDP descriptor replay passed`, then returned 77. The live
-`socket(AF_XDP, ...)` call returned `EPERM` in each run. Exit 0
-requires a successful live bind, and 1 reports a replay or setup error.
+After the replay checks the executable prints
+`AF_XDP descriptor replay passed`. Exit 0 requires a successful live bind.
+Exit 77 means the live AF_XDP socket is unavailable, for example when
+`socket(AF_XDP, ...)` returns `EPERM` without privileges. Exit 1 reports a
+replay or setup error.
 The replay cannot establish live queue behavior or throughput.

@@ -39,7 +39,7 @@
 // dependent use it. The package `vesper-crucible` is the port-backed build,
 // whose build script links the Vesper port in vesper/ and sets
 // cfg(vesper_port); see "Crates the compiler links" in
-// docs/maintenance/porting-a-crate.md and docs/parallel-results/port-p1-crucible.md.
+// docs/maintenance/porting-a-crate.md.
 #[cfg(vesper_port)]
 #[allow(clippy::all, dead_code, unsafe_code)]
 #[rustfmt::skip]
