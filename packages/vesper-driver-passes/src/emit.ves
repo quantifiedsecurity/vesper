@@ -4,10 +4,10 @@
 use @vesper/driver-front::host::{HostSession};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
 use @vesper-std/fs::{IoError, read_path, write_path};
-use @vesper/driver::{Options, cmd_build, has, is, slot_format, slot_output, slot_policy};
+use @vesper/driver::{Options, cmd_build, has, is, slot_format, slot_input, slot_output, slot_policy};
 // Place IR JSON rendering for `vesper emit --format ir`.
 use @vesper/place-ir::{place_ir_json_bytes};
-use @vesper/lean-extract::extract_text_bytes_from_lowering;
+use @vesper/lean-extract::{extract_notations_bytes_with_import, extract_text_bytes_from_lowering};
 
 // The executable's native object in Vesper.
 use self::native::{native_exe_clif, native_exe_object};
@@ -267,6 +267,9 @@ pub fn emit(inout s: HostSession, in o: Options) -> i64 eff [Ffi[CodegenProgress
     if is(in o, slot_format(), in "lean") {
         return emit_lean(inout s, in o);
     }
+    if is(in o, slot_format(), in "lean-notations") {
+        return emit_lean_notations(inout s, in o);
+    }
     if is(in o, slot_format(), in "object") {
         if !has(in o, slot_output()) {
             return error(in "object output requires -o <path>".as_bytes());
@@ -289,6 +292,57 @@ pub fn emit(inout s: HostSession, in o: Options) -> i64 eff [Ffi[CodegenProgress
     m.extend(in format.as_slice());
     m.extend(in "'".as_bytes());
     error(in m.as_slice())
+}
+
+const BYTE_FWD_SLASH: u8 = 47;
+const BYTE_BACK_SLASH: u8 = 92;
+const BYTE_DOT: u8 = 46;
+
+fn derived_funs_import(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    for i in 0..path.len() {
+        let b = path.try_get(i).unwrap_or(0);
+        if b == BYTE_FWD_SLASH || b == BYTE_BACK_SLASH {
+            start = i +% 1;
+        }
+    }
+    let mut end = path.len();
+    for i in start..path.len() {
+        if path.try_get(i).unwrap_or(0) == BYTE_DOT {
+            end = i;
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    if end > start {
+        r#out.extend(in "«".as_bytes());
+        r#out.extend(in path[start..end]);
+        r#out.extend(in "».Funs".as_bytes());
+    }
+    r#out
+}
+
+fn emit_lean_notations(inout s: HostSession, in o: Options) -> i64
+    eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let path = value(in o, slot_input());
+    let mut src_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let failed = handle Fail[IoError] in {
+        src_bytes = read_path(in path.as_slice());
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if failed != 0 {
+        let mut m = path;
+        m.extend(in ": ".as_bytes());
+        let detail = io_error_text(failed -% 2);
+        m.extend(in detail.as_slice());
+        return error(in m.as_slice());
+    }
+    let defs_import = derived_funs_import(in path.as_slice());
+    let notations =
+        extract_notations_bytes_with_import(in src_bytes.as_slice(), in defs_import.as_slice());
+    write_output(inout s, in o, in notations.as_slice())
 }
 
 const EMIT_LEAN_LOWER_INPUT: u8 = 1;

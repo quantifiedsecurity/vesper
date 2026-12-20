@@ -1,0 +1,82 @@
+// Stage 2 breadth probe for @lean_notation tracking in @vesper/sugar and
+// Notations.lean synthesis (`syntax`, `macro_rules`, `@[app_unexpander]`) in
+// @vesper/lean-extract (§7.5).
+// deps: @vesper/sugar
+// deps: @vesper/lean-extract
+// fuel: 18446744073709551615
+// expect: 31
+use @vesper/lean-extract::{extract_notations_lean};
+use @vesper/sugar::driver::{inspect_module_sugars};
+
+fn str_bytes(in s: Str) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.extend(in s.as_bytes());
+    buf
+}
+
+fn contains_str(in hay: Slice[u8], in needle_str: Str) -> bool {
+    let needle = needle_str.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let limit = wrapping_add(wrapping_sub(hay.len(), needle.len()), 1);
+    for start in 0..limit {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if hay.try_get(wrapping_add(start, j)) != needle.try_get(j) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn main() -> u64 {
+    let plain_src = "// @lean_notation in comment\npub sugar keep: call { rule (keep!($x:expr)) => { $x } }\n";
+    let annotated_src = "@lean_notation\npub sugar ct_if: expr emits eff [ConstTime] {\n    rule (ct_if $mask:expr $then_b:block else $else_b:block) => {\n        {\n            let t = $then_b;\n            let f = $else_b;\n            @vesper-vault/secret::ct_select($mask, t, f)\n        }\n    }\n}\n@lean_notation\npub sugar blend: infix(`.+`, additive, left) {\n    rule ($a:expr .+ $b:expr) => {\n        combine($a, $b)\n    }\n}\n@lean_notation\npub sugar pipe_try: infix(`|?>`, pipeline, left) emits eff [Fail] {\n    rule ($lhs:expr |?> $callee:ident($..args:args)) => {\n        {\n            let piped = $lhs?;\n            $callee(piped, $..args)\n        }\n    }\n}\n@lean_notation\npub sugar ensure: stmt emits eff [Fail] {\n    rule (ensure $cond:expr else $err:expr; $..rest:stmts) => {\n        if $cond { $..rest } else { let failure = $err; Fail::raise(failure) }\n    }\n}\n";
+
+    let ok_none = extract_notations_lean(in plain_src).is_none();
+
+    let mut ok_surface = false;
+    let plain_buf = str_bytes(in plain_src);
+    let ann_buf = str_bytes(in annotated_src);
+    if let Option::Some(p_surf) = inspect_module_sugars(in plain_buf, false) {
+        if let Option::Some(a_surf) = inspect_module_sugars(in ann_buf, false) {
+            if let Option::Some(d0) = p_surf.declarations.try_get(0) {
+                if let Option::Some(a0) = a_surf.declarations.try_get(0) {
+                    ok_surface = !d0.lean_notation && a0.lean_notation && a_surf.declarations.len() == 4;
+                }
+            }
+        }
+    }
+
+    let mut ok_unexpand = false;
+    let mut ok_infix = false;
+    let mut ok_pipe_ensure = false;
+    if let Option::Some(lean_bytes) = extract_notations_lean(in annotated_src) {
+        let s = lean_bytes.as_slice();
+        ok_unexpand = contains_str(in s, in "@[app_unexpander «ct_select»]")
+            && contains_str(in s, in "def «unexpand_ct_if» : Lean.PrettyPrinter.Unexpander")
+            && contains_str(in s, in "`(«ct_select» $mask $then_b $else_b)");
+        ok_infix = contains_str(in s, in "syntax:65 term \".+\" term : term")
+            && contains_str(in s, in "@[app_unexpander «combine»]");
+        ok_pipe_ensure = contains_str(in s, in "syntax:55 term \"|?>\" ident \"(\" term,* \")\" : term")
+            && contains_str(in s, in ">>= fun __piped => $callee __piped $args*")
+            && contains_str(in s, in "if $cond then $rest else «Effect_Fail».«raise» $err");
+    }
+
+    let mut mask: u64 = 0;
+    if ok_none { mask = mask | 1; }
+    if ok_surface { mask = mask | 2; }
+    if ok_unexpand { mask = mask | 4; }
+    if ok_infix { mask = mask | 8; }
+    if ok_pipe_ensure { mask = mask | 16; }
+    mask
+}

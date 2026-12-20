@@ -1223,6 +1223,72 @@ pub(crate) fn quote_checked_add(a: usize, b: usize) -> Option<usize> {
     }
 }
 
+#[cfg(feature = "sandbox-transport")]
+fn unpack_quote_answer(raw: u64) -> Option<usize> {
+    if raw == 0 {
+        None
+    } else {
+        usize::try_from(raw - 1).ok()
+    }
+}
+
+#[cfg(feature = "sandbox-transport")]
+pub(crate) fn quote_entry_valid(entry: &str, max_bytes: usize) -> bool {
+    binding::fg_quote_entry_valid(entry.as_bytes(), max_bytes as u64)
+}
+
+#[cfg(feature = "sandbox-transport")]
+pub(crate) fn quote_invocation_work(encoded: usize, scopes: usize) -> Option<usize> {
+    unpack_quote_answer(binding::fg_quote_invocation_work(
+        encoded as u64,
+        scopes as u64,
+        usize::MAX as u64,
+    ))
+}
+
+#[cfg(feature = "sandbox-transport")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quote_invocation_metadata(
+    tokens: usize,
+    token_size: usize,
+    slots: usize,
+    slot_size: usize,
+    args: usize,
+    arg_size: usize,
+    encoded: usize,
+) -> Option<usize> {
+    unpack_quote_answer(binding::fg_quote_invocation_metadata(
+        tokens as u64,
+        token_size as u64,
+        slots as u64,
+        slot_size as u64,
+        args as u64,
+        arg_size as u64,
+        encoded as u64,
+        usize::MAX as u64,
+    ))
+}
+
+#[cfg(feature = "sandbox-transport")]
+pub(crate) fn quote_outcome_work(n: usize, text: usize, scopes: usize) -> Option<usize> {
+    unpack_quote_answer(binding::fg_quote_outcome_work(
+        n as u64,
+        text as u64,
+        scopes as u64,
+        usize::MAX as u64,
+    ))
+}
+
+#[cfg(feature = "sandbox-transport")]
+pub(crate) fn quote_outcome_metadata(items: usize, item_size: usize, text: usize) -> Option<usize> {
+    unpack_quote_answer(binding::fg_quote_outcome_metadata(
+        items as u64,
+        item_size as u64,
+        text as u64,
+        usize::MAX as u64,
+    ))
+}
+
 pub(crate) fn typed_limits_valid(lim: TypedLimits) -> bool {
     binding::fg_typed_limits_valid(
         lim.max_slots as u64,

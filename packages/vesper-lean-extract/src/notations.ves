@@ -1,0 +1,1206 @@
+// Synthesize companion Lean 4 `Notations.lean` modules (`syntax`,
+// `macro_rules`, and `@[app_unexpander]`) from `@lean_notation` `sugar`
+// declarations (manuscript §7.5, §9.2).
+//
+// Extraction stays pure and import-free: comments and string literals are
+// skipped lexically, each `@lean_notation` `sugar` rule lowers its surface
+// skeleton pattern to a Lean `syntax` production and `macro_rules` arm, and
+// rules whose template reduces to a direct helper application emit a matching
+// `@[app_unexpander]` so proof goals in `Specs.lean` fold back to surface
+// Vesper notation while unfolding by `rfl` to `Funs.lean` definitions.
+
+use @vesper/check-data::util::{add, inc, push_decimal, u8_at};
+
+const BYTE_TAB: u8 = 9;
+const BYTE_LF: u8 = 10;
+const BYTE_CR: u8 = 13;
+const BYTE_SPACE: u8 = 32;
+const BYTE_BANG: u8 = 33;
+const BYTE_QUOTE: u8 = 34;
+const BYTE_DOLLAR: u8 = 36;
+const BYTE_LPAREN: u8 = 40;
+const BYTE_RPAREN: u8 = 41;
+const BYTE_STAR: u8 = 42;
+const BYTE_PLUS: u8 = 43;
+const BYTE_COMMA: u8 = 44;
+const BYTE_MINUS: u8 = 45;
+const BYTE_DOT: u8 = 46;
+const BYTE_SLASH: u8 = 47;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_COLON: u8 = 58;
+const BYTE_SEMI: u8 = 59;
+const BYTE_LT: u8 = 60;
+const BYTE_EQ: u8 = 61;
+const BYTE_GT: u8 = 62;
+const BYTE_QUESTION: u8 = 63;
+const BYTE_AT: u8 = 64;
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_Z: u8 = 90;
+const BYTE_LBRACKET: u8 = 91;
+const BYTE_BACKSLASH: u8 = 92;
+const BYTE_RBRACKET: u8 = 93;
+const BYTE_UNDERSCORE: u8 = 95;
+const BYTE_BACKTICK: u8 = 96;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_M: u8 = 109;
+const BYTE_LOWER_Z: u8 = 122;
+const BYTE_LBRACE: u8 = 123;
+const BYTE_PIPE: u8 = 124;
+const BYTE_RBRACE: u8 = 125;
+
+const TK_IDENT: u8 = 1;
+const TK_BACKTICK: u8 = 2;
+const TK_PUNCT: u8 = 3;
+const TK_STR: u8 = 4;
+
+const PREC_LOGICAL_OR: u64 = 30;
+const PREC_LOGICAL_AND: u64 = 35;
+const PREC_COMPARISON: u64 = 50;
+const PREC_PIPELINE: u64 = 55;
+const PREC_DEFAULT: u64 = 60;
+const PREC_ADDITIVE: u64 = 65;
+const PREC_MULTIPLICATIVE: u64 = 70;
+
+const HOLE_EXPR: u8 = 1;
+const HOLE_IDENT: u8 = 2;
+const HOLE_ARGS: u8 = 3;
+const HOLE_STMTS: u8 = 4;
+
+const PAT_ITEM_LIT: u8 = 1;
+const PAT_ITEM_HOLE: u8 = 2;
+
+const BAND_LOGICAL_OR: Str = "logical_or";
+const BAND_LOGICAL_AND: Str = "logical_and";
+const BAND_LOGICAL: Str = "logical";
+const BAND_COMPARE: Str = "compare";
+const BAND_COMPARISON: Str = "comparison";
+const BAND_PIPELINE: Str = "pipeline";
+const BAND_ADDITIVE: Str = "additive";
+const BAND_MULTIPLICATIVE: Str = "multiplicative";
+
+const SORT_ARGS: Str = "args";
+const SORT_IDENT: Str = "ident";
+
+copy struct Tok {
+    kind: u8,
+    start: u64,
+    end: u64,
+}
+
+copy struct PatItem {
+    kind: u8,
+    hole_kind: u8,
+    start: u64,
+    end: u64,
+}
+
+copy struct DirectApp {
+    callee_start: u64,
+    callee_end: u64,
+    arg_first: u64,
+    arg_count: u64,
+}
+
+fn is_space(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_LF || b == BYTE_CR
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z)
+        || (b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z)
+        || b == BYTE_UNDERSCORE
+}
+
+fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || (b >= BYTE_ZERO && b <= BYTE_NINE)
+}
+
+fn is_op_glyph(b: u8) -> bool {
+    b == BYTE_DOT
+        || b == BYTE_PIPE
+        || b == BYTE_QUESTION
+        || b == BYTE_LT
+        || b == BYTE_GT
+        || b == BYTE_EQ
+        || b == BYTE_BANG
+        || b == BYTE_PLUS
+        || b == BYTE_MINUS
+        || b == BYTE_STAR
+        || b == BYTE_SLASH
+}
+
+fn slice_eq(in src: Slice[u8], start: u64, end: u64, in needle: Str) -> bool {
+    let want = needle.as_bytes();
+    if end < start || (end -% start) != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if src.try_get(add(start, i)) != want.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn tok_is(in src: Slice[u8], in toks: ChunkSeq[Tok], idx: u64, in text: Str) -> bool {
+    match toks.try_get(idx) {
+        Option::Some(t) => slice_eq(in src, t.start, t.end, in text),
+        Option::None => false,
+    }
+}
+
+fn put_str(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+fn put_slice(inout r#out: ChunkSeq[u8], in src: Slice[u8], start: u64, end: u64) {
+    if start <= end && end <= src.len() {
+        r#out.extend(in src[start..end]);
+    }
+}
+
+fn put_guillemet(inout r#out: ChunkSeq[u8], in src: Slice[u8], start: u64, end: u64) {
+    put_str(inout r#out, in "«");
+    put_slice(inout r#out, in src, start, end);
+    put_str(inout r#out, in "»");
+}
+
+fn put_quoted_escaped(inout r#out: ChunkSeq[u8], in src: Slice[u8], start: u64, end: u64) {
+    r#out.push(BYTE_QUOTE);
+    for i in start..end {
+        let b = src.try_get(i).unwrap_or(0);
+        if b == BYTE_QUOTE || b == BYTE_BACKSLASH {
+            r#out.push(BYTE_BACKSLASH);
+        }
+        r#out.push(b);
+    }
+    r#out.push(BYTE_QUOTE);
+}
+
+fn lex_notations(in src: Slice[u8]) -> ChunkSeq[Tok] {
+    let mut toks = ChunkSeq::new[Tok]();
+    let n = src.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let b = src.try_get(i).unwrap_or(0);
+        if is_space(b) {
+            i = inc(i);
+            continue;
+        }
+        if b == BYTE_SLASH && add(i, 1) < n {
+            let next = src.try_get(add(i, 1)).unwrap_or(0);
+            if next == BYTE_SLASH {
+                i = add(i, 2);
+                while i < n && src.try_get(i).unwrap_or(0) != BYTE_LF {
+                    i = inc(i);
+                }
+                continue;
+            }
+            if next == BYTE_STAR {
+                i = add(i, 2);
+                let mut depth: u64 = 1;
+                while depth > 0 && add(i, 1) < n {
+                    let c0 = src.try_get(i).unwrap_or(0);
+                    let c1 = src.try_get(add(i, 1)).unwrap_or(0);
+                    if c0 == BYTE_SLASH && c1 == BYTE_STAR {
+                        depth = inc(depth);
+                        i = add(i, 2);
+                    } else if c0 == BYTE_STAR && c1 == BYTE_SLASH {
+                        depth = depth -% 1;
+                        i = add(i, 2);
+                    } else {
+                        i = inc(i);
+                    }
+                }
+                if depth > 0 {
+                    i = n;
+                }
+                continue;
+            }
+        }
+        if b == BYTE_QUOTE {
+            let start = i;
+            i = inc(i);
+            while i < n {
+                let c = src.try_get(i).unwrap_or(0);
+                if c == BYTE_BACKSLASH && add(i, 1) < n {
+                    i = add(i, 2);
+                    continue;
+                }
+                i = inc(i);
+                if c == BYTE_QUOTE {
+                    break;
+                }
+            }
+            toks.push(Tok { kind: TK_STR, start, end: i });
+            continue;
+        }
+        if b == BYTE_BACKTICK {
+            let content_start = inc(i);
+            i = content_start;
+            while i < n && src.try_get(i).unwrap_or(0) != BYTE_BACKTICK {
+                i = inc(i);
+            }
+            let content_end = i;
+            if i < n {
+                i = inc(i);
+            }
+            toks.push(Tok { kind: TK_BACKTICK, start: content_start, end: content_end });
+            continue;
+        }
+        if is_alpha(b) {
+            let start = i;
+            i = inc(i);
+            while i < n && is_alnum(src.try_get(i).unwrap_or(0)) {
+                i = inc(i);
+            }
+            toks.push(Tok { kind: TK_IDENT, start, end: i });
+            continue;
+        }
+        if b == BYTE_DOT && add(i, 1) < n && src.try_get(add(i, 1)).unwrap_or(0) == BYTE_DOT {
+            toks.push(Tok { kind: TK_PUNCT, start: i, end: add(i, 2) });
+            i = add(i, 2);
+            continue;
+        }
+        if b == BYTE_COLON && add(i, 1) < n && src.try_get(add(i, 1)).unwrap_or(0) == BYTE_COLON {
+            toks.push(Tok { kind: TK_PUNCT, start: i, end: add(i, 2) });
+            i = add(i, 2);
+            continue;
+        }
+        if b == BYTE_EQ && add(i, 1) < n && src.try_get(add(i, 1)).unwrap_or(0) == BYTE_GT {
+            toks.push(Tok { kind: TK_PUNCT, start: i, end: add(i, 2) });
+            i = add(i, 2);
+            continue;
+        }
+        if is_op_glyph(b) {
+            let start = i;
+            i = inc(i);
+            while i < n && is_op_glyph(src.try_get(i).unwrap_or(0)) {
+                i = inc(i);
+            }
+            toks.push(Tok { kind: TK_PUNCT, start, end: i });
+            continue;
+        }
+        toks.push(Tok { kind: TK_PUNCT, start: i, end: inc(i) });
+        i = inc(i);
+    }
+    toks
+}
+
+fn find_matching_delim(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    open_idx: u64,
+    in open_str: Str,
+    in close_str: Str,
+) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = open_idx;
+    while i < toks.len() {
+        if tok_is(in src, in toks, i, in open_str) {
+            depth = inc(depth);
+        } else if tok_is(in src, in toks, i, in close_str) {
+            if depth <= 1 {
+                return i;
+            }
+            depth = depth -% 1;
+        }
+        i = inc(i);
+    }
+    toks.len()
+}
+
+fn band_precedence(in src: Slice[u8], start: u64, end: u64) -> u64 {
+    if slice_eq(in src, start, end, in BAND_LOGICAL_OR) {
+        PREC_LOGICAL_OR
+    } else if slice_eq(in src, start, end, in BAND_LOGICAL_AND)
+        || slice_eq(in src, start, end, in BAND_LOGICAL)
+    {
+        PREC_LOGICAL_AND
+    } else if slice_eq(in src, start, end, in BAND_COMPARE)
+        || slice_eq(in src, start, end, in BAND_COMPARISON)
+    {
+        PREC_COMPARISON
+    } else if slice_eq(in src, start, end, in BAND_PIPELINE) {
+        PREC_PIPELINE
+    } else {
+        band_precedence_high(in src, start, end)
+    }
+}
+
+fn band_precedence_high(in src: Slice[u8], start: u64, end: u64) -> u64 {
+    if slice_eq(in src, start, end, in BAND_ADDITIVE) {
+        PREC_ADDITIVE
+    } else if slice_eq(in src, start, end, in BAND_MULTIPLICATIVE) {
+        PREC_MULTIPLICATIVE
+    } else {
+        PREC_DEFAULT
+    }
+}
+
+fn classify_hole_sort(in src: Slice[u8], start: u64, end: u64, variadic: bool) -> u8 {
+    if variadic {
+        if slice_eq(in src, start, end, in SORT_ARGS) {
+            HOLE_ARGS
+        } else {
+            HOLE_STMTS
+        }
+    } else if slice_eq(in src, start, end, in SORT_IDENT) {
+        HOLE_IDENT
+    } else {
+        HOLE_EXPR
+    }
+}
+
+fn is_pass_modifier(in src: Slice[u8], in toks: ChunkSeq[Tok], idx: u64) -> bool {
+    tok_is(in src, in toks, idx, in "in")
+        || tok_is(in src, in toks, idx, in "inout")
+        || tok_is(in src, in toks, idx, in "out")
+        || tok_is(in src, in toks, idx, in "sink")
+}
+
+fn parse_pattern_items(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    pat_start: u64,
+    pat_end: u64,
+) -> ChunkSeq[PatItem] {
+    let mut items = ChunkSeq::new[PatItem]();
+    let mut i = pat_start;
+    while i < pat_end {
+        if is_pass_modifier(in src, in toks, i)
+            && add(i, 1) < pat_end
+            && tok_is(in src, in toks, add(i, 1), in "$")
+        {
+            i = inc(i);
+            continue;
+        }
+        if tok_is(in src, in toks, i, in "$") {
+            let mut cur = inc(i);
+            let mut variadic = false;
+            if cur < pat_end && tok_is(in src, in toks, cur, in "..") {
+                variadic = true;
+                cur = inc(cur);
+            }
+            let name_tok = toks.try_get(cur).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            cur = inc(cur);
+            let mut hole_kind = if variadic { HOLE_STMTS } else { HOLE_EXPR };
+            if add(cur, 1) <= pat_end && tok_is(in src, in toks, cur, in ":") {
+                let sort_tok =
+                    toks.try_get(add(cur, 1)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+                hole_kind = classify_hole_sort(in src, sort_tok.start, sort_tok.end, variadic);
+                cur = add(cur, 2);
+            }
+            items.push(PatItem {
+                kind: PAT_ITEM_HOLE,
+                hole_kind,
+                start: name_tok.start,
+                end: name_tok.end,
+            });
+            i = cur;
+            continue;
+        }
+        let lit = toks.try_get(i).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+        items.push(PatItem {
+            kind: PAT_ITEM_LIT,
+            hole_kind: 0,
+            start: lit.start,
+            end: lit.end,
+        });
+        i = inc(i);
+    }
+    items
+}
+
+fn pattern_has_placeholder(in src: Slice[u8], in items: ChunkSeq[PatItem]) -> bool {
+    for i in 0..items.len() {
+        let it = items.try_get(i).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        if it.kind == PAT_ITEM_LIT && slice_eq(in src, it.start, it.end, in "_") {
+            return true;
+        }
+    }
+    false
+}
+
+fn template_has_try_or_raise(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    t_start: u64,
+    t_end: u64,
+) -> (bool, bool) {
+    let mut has_try = false;
+    let mut has_raise = false;
+    for i in t_start..t_end {
+        if tok_is(in src, in toks, i, in "?") {
+            has_try = true;
+        }
+        if add(i, 2) < t_end
+            && tok_is(in src, in toks, i, in "Fail")
+            && tok_is(in src, in toks, add(i, 1), in "::")
+            && tok_is(in src, in toks, add(i, 2), in "raise")
+        {
+            has_raise = true;
+        }
+    }
+    (has_try, has_raise)
+}
+
+// Detect when a template reduces to a direct helper call `path::callee($a, $b, ...)`
+// (including block wrappers `{ let __t = $a; let __f = $b; path::callee($m, __t, __f) }`).
+fn detect_direct_app(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    t_start: u64,
+    t_end: u64,
+    inout alias_from: ChunkSeq[Tok],
+    inout alias_to: ChunkSeq[Tok],
+    inout app_args: ChunkSeq[Tok],
+) -> Option[DirectApp] {
+    alias_from.clear();
+    alias_to.clear();
+    app_args.clear();
+    let mut lo = t_start;
+    let mut hi = t_end;
+    if lo < hi
+        && tok_is(in src, in toks, lo, in "{")
+        && tok_is(in src, in toks, hi -% 1, in "}")
+    {
+        lo = inc(lo);
+        hi = hi -% 1;
+    }
+    let mut i = lo;
+    while add(i, 5) < hi && tok_is(in src, in toks, i, in "let") {
+        let mut bind_at = inc(i);
+        if tok_is(in src, in toks, bind_at, in "mut")
+            || tok_is(in src, in toks, bind_at, in "ghost")
+        {
+            bind_at = inc(bind_at);
+        }
+        if !tok_is(in src, in toks, add(bind_at, 1), in "=")
+            || !tok_is(in src, in toks, add(bind_at, 2), in "$")
+            || !tok_is(in src, in toks, add(bind_at, 4), in ";")
+        {
+            return Option::None;
+        }
+        let lhs = toks.try_get(bind_at).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+        let rhs = toks.try_get(add(bind_at, 3)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+        alias_from.push(lhs);
+        alias_to.push(rhs);
+        i = add(bind_at, 5);
+    }
+    let mut lparen = hi;
+    for k in i..hi {
+        if tok_is(in src, in toks, k, in "(") {
+            lparen = k;
+            break;
+        }
+    }
+    if lparen >= hi || lparen == i || !tok_is(in src, in toks, hi -% 1, in ")") {
+        return Option::None;
+    }
+    let callee_tok = toks.try_get(lparen -% 1).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+    if callee_tok.kind != TK_IDENT
+        || (lparen >= 2 && tok_is(in src, in toks, lparen -% 2, in "$"))
+    {
+        return Option::None;
+    }
+    let arg_first = app_args.len();
+    let mut p = inc(lparen);
+    let close = hi -% 1;
+    while p < close {
+        if tok_is(in src, in toks, p, in ",") {
+            p = inc(p);
+            continue;
+        }
+        if tok_is(in src, in toks, p, in "$") && add(p, 1) < close {
+            let h = toks.try_get(add(p, 1)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            app_args.push(h);
+            p = add(p, 2);
+            continue;
+        }
+        let cand = toks.try_get(p).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+        let mut mapped = Tok { kind: 0, start: 0, end: 0 };
+        for a in 0..alias_from.len() {
+            let af = alias_from.try_get(a).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            if (af.end -% af.start) == (cand.end -% cand.start)
+                && slice_eq_range(in src, af.start, af.end, cand.start, cand.end)
+            {
+                mapped = alias_to.try_get(a).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            }
+        }
+        if mapped.kind == 0 {
+            return Option::None;
+        }
+        app_args.push(mapped);
+        p = inc(p);
+    }
+    Option::Some(DirectApp {
+        callee_start: callee_tok.start,
+        callee_end: callee_tok.end,
+        arg_first,
+        arg_count: app_args.len() -% arg_first,
+    })
+}
+
+fn slice_eq_range(in src: Slice[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    if (a1 -% a0) != (b1 -% b0) {
+        return false;
+    }
+    for i in 0..(a1 -% a0) {
+        if src.try_get(add(a0, i)) != src.try_get(add(b0, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit_syntax_line(
+    inout r#out: ChunkSeq[u8],
+    in src: Slice[u8],
+    in items: ChunkSeq[PatItem],
+    is_infix: bool,
+    prec: u64,
+) {
+    put_str(inout r#out, in "syntax");
+    if is_infix {
+        r#out.push(BYTE_COLON);
+        push_decimal(inout r#out, prec);
+    }
+    for i in 0..items.len() {
+        let it = items.try_get(i).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        r#out.push(BYTE_SPACE);
+        if it.kind == PAT_ITEM_LIT {
+            put_quoted_escaped(inout r#out, in src, it.start, it.end);
+        } else if it.hole_kind == HOLE_IDENT {
+            put_str(inout r#out, in "ident");
+        } else if it.hole_kind == HOLE_ARGS {
+            put_str(inout r#out, in "term,*");
+        } else {
+            put_str(inout r#out, in "term");
+        }
+    }
+    put_str(inout r#out, in " : term\n");
+}
+
+fn emit_macro_lhs(
+    inout r#out: ChunkSeq[u8],
+    in src: Slice[u8],
+    in items: ChunkSeq[PatItem],
+    typed_holes: bool,
+) {
+    put_str(inout r#out, in "`(");
+    for i in 0..items.len() {
+        if i > 0 {
+            r#out.push(BYTE_SPACE);
+        }
+        let it = items.try_get(i).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        if it.kind == PAT_ITEM_LIT {
+            put_slice(inout r#out, in src, it.start, it.end);
+        } else {
+            r#out.push(BYTE_DOLLAR);
+            put_slice(inout r#out, in src, it.start, it.end);
+            if typed_holes {
+                if it.hole_kind == HOLE_IDENT {
+                    put_str(inout r#out, in ":ident");
+                } else if it.hole_kind == HOLE_ARGS {
+                    put_str(inout r#out, in ":term,*");
+                } else {
+                    put_str(inout r#out, in ":term");
+                }
+            }
+        }
+    }
+    r#out.push(BYTE_RPAREN);
+}
+
+fn emit_generic_template_rhs(
+    inout r#out: ChunkSeq[u8],
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    t_start: u64,
+    t_end: u64,
+) {
+    put_str(inout r#out, in "`(");
+    let mut i = t_start;
+    while i < t_end {
+        if i > t_start {
+            r#out.push(BYTE_SPACE);
+        }
+        if tok_is(in src, in toks, i, in "$") && add(i, 1) < t_end {
+            if tok_is(in src, in toks, add(i, 1), in "..") && add(i, 2) < t_end {
+                let h = toks.try_get(add(i, 2)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+                r#out.push(BYTE_DOLLAR);
+                put_slice(inout r#out, in src, h.start, h.end);
+                i = add(i, 3);
+                continue;
+            }
+            let h = toks.try_get(add(i, 1)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            r#out.push(BYTE_DOLLAR);
+            put_slice(inout r#out, in src, h.start, h.end);
+            i = add(i, 2);
+            continue;
+        }
+        let tk = toks.try_get(i).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+        if slice_eq(in src, tk.start, tk.end, in "ghost") {
+            i = inc(i);
+            continue;
+        }
+        if slice_eq(in src, tk.start, tk.end, in "=") {
+            put_str(inout r#out, in ":=");
+        } else {
+            put_slice(inout r#out, in src, tk.start, tk.end);
+        }
+        i = inc(i);
+    }
+    r#out.push(BYTE_RPAREN);
+}
+
+// Check whether a template matches the canonical pipeline shape:
+// `{ let <piped> = $<lhs>[?]; $<callee>(<piped> [, $..args | $<arg>]*) }`
+// so non-pipeline infix rules (including rules containing `?` or `$rhs:ident`)
+// fall through to `detect_direct_app` or generic lowering.
+fn is_pipeline_template(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    t_start: u64,
+    t_end: u64,
+    in lhs: PatItem,
+    in callee: PatItem,
+    try_mode: bool,
+) -> bool {
+    if lhs.kind != PAT_ITEM_HOLE || callee.kind != PAT_ITEM_HOLE || callee.hole_kind != HOLE_IDENT {
+        return false;
+    }
+    let mut lo = t_start;
+    let mut hi = t_end;
+    if lo < hi
+        && tok_is(in src, in toks, lo, in "{")
+        && tok_is(in src, in toks, hi -% 1, in "}")
+    {
+        lo = inc(lo);
+        hi = hi -% 1;
+    }
+    if add(lo, 6) >= hi
+        || !tok_is(in src, in toks, lo, in "let")
+        || !tok_is(in src, in toks, add(lo, 2), in "=")
+        || !tok_is(in src, in toks, add(lo, 3), in "$")
+    {
+        return false;
+    }
+    let piped_tok = toks.try_get(inc(lo)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+    let lhs_tok = toks.try_get(add(lo, 4)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+    if piped_tok.kind != TK_IDENT
+        || !slice_eq_range(in src, lhs_tok.start, lhs_tok.end, lhs.start, lhs.end)
+    {
+        return false;
+    }
+    let mut at = add(lo, 5);
+    if try_mode {
+        if !tok_is(in src, in toks, at, in "?") {
+            return false;
+        }
+        at = inc(at);
+    }
+    if at >= hi || !tok_is(in src, in toks, at, in ";") {
+        return false;
+    }
+    at = inc(at);
+    if add(at, 4) >= hi
+        || !tok_is(in src, in toks, at, in "$")
+        || !tok_is(in src, in toks, add(at, 2), in "(")
+        || !tok_is(in src, in toks, hi -% 1, in ")")
+    {
+        return false;
+    }
+    let callee_tok = toks.try_get(inc(at)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+    let first_arg = toks.try_get(add(at, 3)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+    slice_eq_range(in src, callee_tok.start, callee_tok.end, callee.start, callee.end)
+        && slice_eq_range(in src, first_arg.start, first_arg.end, piped_tok.start, piped_tok.end)
+}
+
+fn emit_one_rule(
+    inout r#out: ChunkSeq[u8],
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    sugar_name: Tok,
+    rule_index: u64,
+    module_prefix: bool,
+    module_index: u64,
+    is_infix: bool,
+    prec: u64,
+    pat_start: u64,
+    pat_end: u64,
+    tmpl_start: u64,
+    tmpl_end: u64,
+) {
+    let items = parse_pattern_items(in src, in toks, pat_start, pat_end);
+    if items.is_empty() || pattern_has_placeholder(in src, in items) {
+        // Placeholder `_` sibling arms share the primary arm's Lean notation.
+        return;
+    }
+
+    emit_syntax_line(inout r#out, in src, in items, is_infix, prec);
+    put_str(inout r#out, in "macro_rules\n  | ");
+    emit_macro_lhs(inout r#out, in src, in items, true);
+    put_str(inout r#out, in " => ");
+
+    let (has_try, has_raise) = template_has_try_or_raise(in src, in toks, tmpl_start, tmpl_end);
+    let mut alias_from = ChunkSeq::new[Tok]();
+    let mut alias_to = ChunkSeq::new[Tok]();
+    let mut app_args = ChunkSeq::new[Tok]();
+
+    if is_infix && items.len() >= 3 {
+        let lhs = items.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let callee =
+            items.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        if has_try
+            && is_pipeline_template(
+                in src,
+                in toks,
+                tmpl_start,
+                tmpl_end,
+                in lhs,
+                in callee,
+                true,
+            )
+        {
+            put_str(inout r#out, in "`(($");
+            put_slice(inout r#out, in src, lhs.start, lhs.end);
+            put_str(inout r#out, in ") >>= fun __piped => $");
+            put_slice(inout r#out, in src, callee.start, callee.end);
+            put_str(inout r#out, in " __piped");
+            for k in 3..items.len() {
+                let arg_it =
+                    items.try_get(k).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+                if arg_it.kind == PAT_ITEM_HOLE {
+                    put_str(inout r#out, in " $");
+                    put_slice(inout r#out, in src, arg_it.start, arg_it.end);
+                    if arg_it.hole_kind == HOLE_ARGS {
+                        r#out.push(BYTE_STAR);
+                    }
+                }
+            }
+            put_str(inout r#out, in ")\n");
+            return;
+        }
+        if !has_try
+            && is_pipeline_template(
+                in src,
+                in toks,
+                tmpl_start,
+                tmpl_end,
+                in lhs,
+                in callee,
+                false,
+            )
+        {
+            put_str(inout r#out, in "`(let __piped := $");
+            put_slice(inout r#out, in src, lhs.start, lhs.end);
+            put_str(inout r#out, in "; $");
+            put_slice(inout r#out, in src, callee.start, callee.end);
+            put_str(inout r#out, in " __piped");
+            for k in 3..items.len() {
+                let arg_it =
+                    items.try_get(k).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+                if arg_it.kind == PAT_ITEM_HOLE {
+                    put_str(inout r#out, in " $");
+                    put_slice(inout r#out, in src, arg_it.start, arg_it.end);
+                    if arg_it.hole_kind == HOLE_ARGS {
+                        r#out.push(BYTE_STAR);
+                    }
+                }
+            }
+            put_str(inout r#out, in ")\n");
+            return;
+        }
+    }
+
+    let mut holes = ChunkSeq::new[PatItem]();
+    for k in 0..items.len() {
+        let it = items.try_get(k).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        if it.kind == PAT_ITEM_HOLE {
+            holes.push(it);
+        }
+    }
+
+    if has_raise && slice_eq(in src, sugar_name.start, sugar_name.end, in "ensure") && holes.len() == 3 {
+        let cond = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let err = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let rest = holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        put_str(inout r#out, in "`(if $");
+        put_slice(inout r#out, in src, cond.start, cond.end);
+        put_str(inout r#out, in " then $");
+        put_slice(inout r#out, in src, rest.start, rest.end);
+        put_str(inout r#out, in " else «Effect_Fail».«raise» $");
+        put_slice(inout r#out, in src, err.start, err.end);
+        put_str(inout r#out, in ")\n");
+        return;
+    }
+
+    if slice_eq(in src, sugar_name.start, sugar_name.end, in "assert_because") && holes.len() == 3 {
+        let cond = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let lemma = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let rest = holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        put_str(inout r#out, in "`(have _ : $");
+        put_slice(inout r#out, in src, cond.start, cond.end);
+        put_str(inout r#out, in " := by exact $");
+        put_slice(inout r#out, in src, lemma.start, lemma.end);
+        put_str(inout r#out, in "; $");
+        put_slice(inout r#out, in src, rest.start, rest.end);
+        put_str(inout r#out, in ")\n");
+        return;
+    }
+
+    if slice_eq(in src, sugar_name.start, sugar_name.end, in "ghost_calc") && holes.len() == 4 {
+        let lhs = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let mid = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let bound = holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let rest = holes.try_get(3).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        put_str(inout r#out, in "`(let __mid := $");
+        put_slice(inout r#out, in src, mid.start, mid.end);
+        put_str(inout r#out, in "; have _ : $");
+        put_slice(inout r#out, in src, lhs.start, lhs.end);
+        put_str(inout r#out, in " = __mid := by decide; have _ : __mid <= $");
+        put_slice(inout r#out, in src, bound.start, bound.end);
+        put_str(inout r#out, in " := by decide; $");
+        put_slice(inout r#out, in src, rest.start, rest.end);
+        put_str(inout r#out, in ")\n");
+        return;
+    }
+
+    if slice_eq(in src, sugar_name.start, sugar_name.end, in "while_verified") && holes.len() >= 3 {
+        let cond = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let inv = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let body_hole = holes
+            .try_get(holes.len() -% 1)
+            .unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        if holes.len() >= 4 {
+            let variant =
+                holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+            // Preserve condition, invariant, repeated execution, and termination measure.
+            put_str(inout r#out, in "`(let rec __vesper_while : Nat -> Unit := fun __fuel => if $");
+            put_slice(inout r#out, in src, cond.start, cond.end);
+            put_str(inout r#out, in " then have _ : $");
+            put_slice(inout r#out, in src, inv.start, inv.end);
+            put_str(inout r#out, in " := by decide; let _ := $");
+            put_slice(inout r#out, in src, body_hole.start, body_hole.end);
+            put_str(inout r#out, in "; match __fuel with | 0 => () | __next + 1 => have _ : $");
+            put_slice(inout r#out, in src, variant.start, variant.end);
+            put_str(inout r#out, in " < __fuel + 1 := by decide; __vesper_while __next else have _ : $");
+            put_slice(inout r#out, in src, inv.start, inv.end);
+            put_str(inout r#out, in " := by decide; (); __vesper_while $");
+            put_slice(inout r#out, in src, variant.start, variant.end);
+            put_str(inout r#out, in ")\n");
+        } else {
+            put_str(inout r#out, in "`(have _ : $");
+            put_slice(inout r#out, in src, inv.start, inv.end);
+            put_str(inout r#out, in " := by decide; if $");
+            put_slice(inout r#out, in src, cond.start, cond.end);
+            put_str(inout r#out, in " then do let _ := $");
+            put_slice(inout r#out, in src, body_hole.start, body_hole.end);
+            put_str(inout r#out, in "; () else ())\n");
+        }
+        return;
+    }
+
+    if let Option::Some(app) = detect_direct_app(
+        in src,
+        in toks,
+        tmpl_start,
+        tmpl_end,
+        inout alias_from,
+        inout alias_to,
+        inout app_args,
+    ) {
+        put_str(inout r#out, in "`(");
+        put_guillemet(inout r#out, in src, app.callee_start, app.callee_end);
+        for k in 0..app.arg_count {
+            let arg =
+                app_args.try_get(add(app.arg_first, k)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            put_str(inout r#out, in " $");
+            put_slice(inout r#out, in src, arg.start, arg.end);
+        }
+        put_str(inout r#out, in ")\n");
+        put_str(inout r#out, in "@[app_unexpander ");
+        put_guillemet(inout r#out, in src, app.callee_start, app.callee_end);
+        put_str(inout r#out, in "]\ndef «unexpand_");
+        if module_prefix {
+            r#out.push(BYTE_LOWER_M);
+            push_decimal(inout r#out, module_index);
+            r#out.push(BYTE_UNDERSCORE);
+        }
+        put_slice(inout r#out, in src, sugar_name.start, sugar_name.end);
+        if rule_index > 0 {
+            r#out.push(BYTE_UNDERSCORE);
+            push_decimal(inout r#out, rule_index);
+        }
+        put_str(inout r#out, in "» : Lean.PrettyPrinter.Unexpander\n  | `($_");
+        for k in 0..app.arg_count {
+            let arg =
+                app_args.try_get(add(app.arg_first, k)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            put_str(inout r#out, in " $");
+            put_slice(inout r#out, in src, arg.start, arg.end);
+        }
+        put_str(inout r#out, in ") => ");
+        emit_macro_lhs(inout r#out, in src, in items, false);
+        put_str(inout r#out, in "\n  | _ => throw ()\n");
+        return;
+    }
+
+    emit_generic_template_rhs(inout r#out, in src, in toks, tmpl_start, tmpl_end);
+    put_str(inout r#out, in "\n");
+}
+
+fn append_notations_body(
+    inout body: ChunkSeq[u8],
+    in src: Slice[u8],
+    module_prefix: bool,
+    module_index: u64,
+) -> u64 {
+    let toks = lex_notations(in src);
+    let mut emitted_decls: u64 = 0;
+    let mut i: u64 = 0;
+    while add(i, 4) < toks.len() {
+        if !tok_is(in src, in toks, i, in "@")
+            || !tok_is(in src, in toks, add(i, 1), in "lean_notation")
+        {
+            i = inc(i);
+            continue;
+        }
+        let mut cur = add(i, 2);
+        if tok_is(in src, in toks, cur, in "pub") {
+            cur = inc(cur);
+        }
+        if !tok_is(in src, in toks, cur, in "sugar") || add(cur, 2) >= toks.len() {
+            i = cur;
+            continue;
+        }
+        let sugar_name = toks.try_get(add(cur, 1)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+        cur = add(cur, 2);
+        if !tok_is(in src, in toks, cur, in ":") {
+            i = cur;
+            continue;
+        }
+        cur = inc(cur);
+        let mut is_infix = false;
+        let mut prec = PREC_DEFAULT;
+        if tok_is(in src, in toks, cur, in "infix")
+            && add(cur, 1) < toks.len()
+            && tok_is(in src, in toks, add(cur, 1), in "(")
+        {
+            is_infix = true;
+            let close_sort = find_matching_delim(in src, in toks, add(cur, 1), in "(", in ")");
+            if add(cur, 4) < close_sort {
+                let band_tok =
+                    toks.try_get(add(cur, 4)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+                prec = band_precedence(in src, band_tok.start, band_tok.end);
+            }
+            cur = inc(close_sort);
+        } else {
+            cur = inc(cur);
+        }
+        while cur < toks.len() && !tok_is(in src, in toks, cur, in "{") {
+            cur = inc(cur);
+        }
+        if cur >= toks.len() {
+            break;
+        }
+        let close_decl = find_matching_delim(in src, in toks, cur, in "{", in "}");
+        put_str(inout body, in "\n-- @lean_notation sugar ");
+        put_slice(inout body, in src, sugar_name.start, sugar_name.end);
+        put_str(inout body, in "\n");
+
+        let mut r_at = inc(cur);
+        let mut rule_idx: u64 = 0;
+        while r_at < close_decl {
+            if !tok_is(in src, in toks, r_at, in "rule")
+                || add(r_at, 1) >= close_decl
+                || !tok_is(in src, in toks, add(r_at, 1), in "(")
+            {
+                r_at = inc(r_at);
+                continue;
+            }
+            let pat_open = add(r_at, 1);
+            let pat_close = find_matching_delim(in src, in toks, pat_open, in "(", in ")");
+            if add(pat_close, 2) >= close_decl
+                || !tok_is(in src, in toks, add(pat_close, 1), in "=>")
+                || !tok_is(in src, in toks, add(pat_close, 2), in "{")
+            {
+                r_at = inc(pat_close);
+                continue;
+            }
+            let tmpl_open = add(pat_close, 2);
+            let tmpl_close = find_matching_delim(in src, in toks, tmpl_open, in "{", in "}");
+            emit_one_rule(
+                inout body,
+                in src,
+                in toks,
+                sugar_name,
+                rule_idx,
+                module_prefix,
+                module_index,
+                is_infix,
+                prec,
+                inc(pat_open),
+                pat_close,
+                inc(tmpl_open),
+                tmpl_close,
+            );
+            rule_idx = inc(rule_idx);
+            r_at = inc(tmpl_close);
+        }
+        emitted_decls = inc(emitted_decls);
+        i = inc(close_decl);
+    }
+    emitted_decls
+}
+
+fn wrap_notations_module(
+    in body: ChunkSeq[u8],
+    emitted_decls: u64,
+    in defs_import: Slice[u8],
+) -> ChunkSeq[u8] {
+    if emitted_decls == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    put_str(
+        inout r#out,
+        in "-- Notations.lean synthesized from @lean_notation sugar declarations (§7.5)\nimport Lean\n",
+    );
+    if !defs_import.is_empty() {
+        put_str(inout r#out, in "import ");
+        r#out.extend(in defs_import);
+        r#out.push(BYTE_LF);
+    }
+    put_str(inout r#out, in "\nnamespace Vesper\n");
+    r#out.extend(in body.as_slice());
+    put_str(inout r#out, in "\nend Vesper\n");
+    r#out
+}
+
+// Synthesize `Notations.lean` bytes for all `@lean_notation` `sugar`
+// declarations in `src`, importing `defs_import` (when non-empty) before
+// registering `@[app_unexpander]` declarations.
+pub fn extract_notations_bytes_with_import(
+    in src: Slice[u8],
+    in defs_import: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    let count = append_notations_body(inout body, in src, false, 0);
+    wrap_notations_module(in body, count, in defs_import)
+}
+
+// Synthesize `Notations.lean` bytes for all `@lean_notation` `sugar`
+// declarations in `src` (empty when none are declared).
+pub fn extract_notations_bytes(in src: Slice[u8]) -> ChunkSeq[u8] {
+    extract_notations_bytes_with_import(in src, in "".as_bytes())
+}
+
+// Synthesize a unified `Notations.lean` module across all surface `.ves`
+// sources of a package, importing `defs_import` (when non-empty) before
+// registering module-unique `@[app_unexpander]` declarations.
+pub fn extract_package_notations_bytes_with_import(
+    in sources: Slice[ChunkSeq[u8]],
+    in defs_import: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    let mut total: u64 = 0;
+    for i in 0..sources.len() {
+        if let Option::Some(module_src) = sources.try_get(i) {
+            total = add(total, append_notations_body(inout body, in module_src.as_slice(), true, i));
+        }
+    }
+    wrap_notations_module(in body, total, in defs_import)
+}
+
+// Synthesize a unified `Notations.lean` module across all surface `.ves`
+// sources of a package (empty when no module declares `@lean_notation`).
+pub fn extract_package_notations_bytes(in sources: Slice[ChunkSeq[u8]]) -> ChunkSeq[u8] {
+    extract_package_notations_bytes_with_import(in sources, in "".as_bytes())
+}
+
+// Attach `import <notations_module>` immediately after `import Std\n` in an
+// extracted Lean 4 module (`Specs.lean` / `Proofs.lean` / single-file extract)
+// when `notations_module` is non-empty.
+pub fn attach_notations_import(in lean_module: Slice[u8], in notations_module: Str) -> ChunkSeq[u8] {
+    let mod_bytes = notations_module.as_bytes();
+    let mut r#out = ChunkSeq::new[u8]();
+    if mod_bytes.is_empty() {
+        r#out.extend(in lean_module);
+        return r#out;
+    }
+    let anchor = "import Std\n".as_bytes();
+    if lean_module.len() >= anchor.len() && slice_eq(in lean_module, 0, anchor.len(), in "import Std\n") {
+        r#out.extend(in anchor);
+        put_str(inout r#out, in "import ");
+        r#out.extend(in mod_bytes);
+        r#out.push(BYTE_LF);
+        r#out.extend(in lean_module[anchor.len()..lean_module.len()]);
+        return r#out;
+    }
+    put_str(inout r#out, in "import ");
+    r#out.extend(in mod_bytes);
+    r#out.push(BYTE_LF);
+    r#out.extend(in lean_module);
+    r#out
+}
+
+pub fn extract_notations_lean(in source: Str) -> Option[ChunkSeq[u8]] {
+    let bytes = extract_notations_bytes(in source.as_bytes());
+    if bytes.is_empty() {
+        Option::None
+    } else {
+        Option::Some(bytes)
+    }
+}
+
+test {
+    fn contains_str(in hay: Slice[u8], in needle_str: Str) -> bool {
+        let needle = needle_str.as_bytes();
+        if needle.is_empty() {
+            return true;
+        }
+        if hay.len() < needle.len() {
+            return false;
+        }
+        let limit = add(hay.len() -% needle.len(), 1);
+        for start in 0..limit {
+            let mut ok = true;
+            for j in 0..needle.len() {
+                if hay.try_get(add(start, j)) != needle.try_get(j) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_plain_sugar_without_annotation_emits_no_notations() -> bool {
+        let src = "// @lean_notation in a comment does not trigger\n/* outer /* inner */ @lean_notation pub sugar hidden: expr { rule (hidden $x:expr) => { $x } } */\npub sugar keep: call { rule (keep!($x:expr)) => { $x } }\n";
+        extract_notations_lean(in src).is_none()
+    }
+
+    fn test_direct_app_and_pipeline_and_ensure_synthesize_notations_lean() -> bool {
+        let src = "@lean_notation\npub sugar ct_if: expr emits eff [ConstTime] {\n    rule (ct_if $mask:expr $then_b:block else $else_b:block) => {\n        {\n            let t = $then_b;\n            let f = $else_b;\n            @vesper-vault/secret::ct_select($mask, t, f)\n        }\n    }\n}\n@lean_notation\npub sugar pipe_try: infix(`|?>`, pipeline, left) emits eff [Fail] {\n    rule ($lhs:expr |?> $callee:ident($..args:args)) => {\n        {\n            let piped = $lhs?;\n            $callee(piped, $..args)\n        }\n    }\n}\n@lean_notation\npub sugar ensure: stmt emits eff [Fail] {\n    rule (ensure $cond:expr else $err:expr; $..rest:stmts) => {\n        if $cond { $..rest } else { let failure = $err; Fail::raise(failure) }\n    }\n}\n@lean_notation\npub sugar blend_ident: infix(`.+`, additive, left) {\n    rule ($lhs:expr .+ $rhs:ident) => {\n        combine($lhs, $rhs)\n    }\n}\n@lean_notation\npub sugar add_try: infix(`.?`, additive, left) {\n    rule ($a:expr .? $b:expr) => {\n        add($a?, $b)\n    }\n}\n";
+        let bytes = extract_notations_bytes_with_import(in src.as_bytes(), in "«MyPkg».Funs".as_bytes());
+        let s = bytes.as_slice();
+        contains_str(in s, in "import Lean\nimport «MyPkg».Funs\n")
+            && contains_str(in s, in "namespace Vesper")
+            && contains_str(in s, in "@[app_unexpander «ct_select»]")
+            && contains_str(in s, in "def «unexpand_ct_if» : Lean.PrettyPrinter.Unexpander")
+            && contains_str(in s, in "`(«ct_select» $mask $then_b $else_b)")
+            && contains_str(in s, in "syntax:55 term \"|?>\" ident \"(\" term,* \")\" : term")
+            && contains_str(in s, in ">>= fun __piped => $callee __piped $args*")
+            && contains_str(in s, in "if $cond then $rest else «Effect_Fail».«raise» $err")
+            && contains_str(in s, in "@[app_unexpander «combine»]")
+            && !contains_str(in s, in "let __piped := $lhs; $rhs __piped")
+            && !contains_str(in s, in ">>= fun __piped => $b __piped")
+            && contains_str(in s, in "end Vesper")
+    }
+}

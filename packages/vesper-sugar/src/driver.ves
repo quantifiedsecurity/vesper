@@ -712,6 +712,7 @@ pub copy struct SugarDeclarationSpan {
     pub declaration_start: u64,
     pub declaration_end: u64,
     pub public: bool,
+    pub lean_notation: bool,
 }
 
 pub copy struct SugarImportSpan {
@@ -857,6 +858,7 @@ pub fn inspect_module_sugars(
             let end_leaf = widen_u64(decl.hi);
             let mut leaf = next_surface_leaf(in cst, widen_u64(decl.lo), end_leaf);
             let mut public = false;
+            let mut lean_notation = false;
             loop {
                 if leaf >= end_leaf {
                     break;
@@ -870,9 +872,13 @@ pub fn inspect_module_sugars(
                             declaration_start: n_start(in cst, declaration),
                             declaration_end: n_end(in cst, declaration),
                             public,
+                            lean_notation,
                         });
                     }
                     break;
+                }
+                if leaf_is(in cst, in source, leaf, in "lean_notation") {
+                    lean_notation = true;
                 }
                 if leaf_is(in cst, in source, leaf, in "pub") {
                     public = true;
@@ -5503,11 +5509,19 @@ pub fn expand_bootstrap_module(
 // Words an imported template may use outside its holes that never name a
 // module's own item: contextual keywords and the prelude every module sees
 // alike. Any other free name is reported to the caller of `expand_module`.
-const SHARED_FREE_NAMES: Str = "mut loop break continue for while as where test use model Box Option Some None Result Ok Err Never Str ChunkSeq Slice bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 _";
+const SHARED_FREE_NAMES: Str = "mut loop break continue for while as where test use model ghost assert Box Option Some None Result Ok Err Never Str String ChunkSeq Slice Fail Trace TelemetryAttr Telemetrable ActiveSpan SpanContext Pulse widen_u64 widen_u32 bool usize isize u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 _";
 // The prefix of the arithmetic intrinsics every module sees.
 const SHARED_INTRINSIC_PREFIX: Str = "wrapping_";
+// The prefix of scope-exit relay effects synthesized by `scope.ves`.
+const SCOPE_EFFECT_PREFIX: Str = "VesperScope";
 // Words per `ModuleSugarOutput::free` row: import, start, end.
 pub const FREE_NAME_WORDS: u64 = 3;
+
+fn scope_generated_name(in src: ChunkSeq[u8], start: u64, end: u64, in mark: Slice[u8]) -> bool {
+    let pfx = SCOPE_EFFECT_PREFIX.as_bytes();
+    range_starts_with(in src, start, end, in pfx)
+        && range_starts_with(in src, add(start, pfx.len()), end, in mark)
+}
 
 // Whether `src[start..end]` begins with `prefix`.
 fn range_starts_with(in src: ChunkSeq[u8], start: u64, end: u64, in prefix: Slice[u8]) -> bool {
@@ -5678,6 +5692,12 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
                     && operation_selector(in lexed, i))
                 || in_hole(in state, region, token_start, token_stop)
                 || range_starts_with(
+                    in state.src,
+                    token_start,
+                    token_stop,
+                    in state.mark.as_slice(),
+                )
+                || scope_generated_name(
                     in state.src,
                     token_start,
                     token_stop,

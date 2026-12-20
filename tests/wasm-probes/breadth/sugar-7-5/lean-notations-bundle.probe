@@ -1,0 +1,111 @@
+// Stage 2 probe for multi-file `extract_package_notations_bytes_with_import` and
+// `attach_notations_import` (`Notations.lean` bundle wiring, §7.5 / Ch. 9).
+// deps: @vesper/lean-extract
+// fuel: 18446744073709551615
+// expect: 15
+use @vesper/lean-extract::{
+    attach_notations_import,
+    extract_package_notations_bytes,
+    extract_package_notations_bytes_with_import,
+};
+
+fn str_buf(in s: Str) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.extend(in s.as_bytes());
+    buf
+}
+
+fn join_buf(in a: Str, in b: Str, in c: Str) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.extend(in a.as_bytes());
+    buf.extend(in b.as_bytes());
+    buf.extend(in c.as_bytes());
+    buf
+}
+
+fn contains_str(in hay: Slice[u8], in needle_str: Str) -> bool {
+    let needle = needle_str.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let limit = wrapping_add(wrapping_sub(hay.len(), needle.len()), 1);
+    for start in 0..limit {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if hay.try_get(wrapping_add(start, j)) != needle.try_get(j) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn main() -> u64 {
+    let mut mask: u64 = 0;
+
+    let mod_sugar = "@lean_notation\npub sugar pipe: infix(`|>`, pipeline, left) {\n    rule ($lhs:expr |> $callee:ident($..args:args)) => {\n        {\n            let piped = $lhs;\n            $callee(piped, $..args)\n        }\n    }\n}\n@lean_notation\npub sugar vec_add: infix(`.+`, additive, left) {\n    rule ($lhs:expr .+ $rhs:expr) => {\n        vec4_add($lhs, $rhs)\n    }\n}\n";
+    let mod_verify_a = "@lean_notation\npub sugar assert_because: stmt {\n    rule (ass";
+    let mod_verify_b = "ert $cond:expr because $lemma:expr; $..rest:stmts) => {\n        {\n            $..rest\n        }\n    }\n}\n@lean_notation\npub sugar gh";
+    let mod_verify_c = "ost_calc: stmt {\n    rule (gh";
+    let mut mod_verify = join_buf(in mod_verify_a, in mod_verify_b, in mod_verify_c);
+    mod_verify.extend(
+        in "ost calc { $lhs:expr == $middle:expr; <= $bound:expr; } $..rest:stmts) => {\n        {\n            $..rest\n        }\n    }\n}\n@lean_notation\npub sugar while_verified: expr {\n    rule (while $condition:expr_syntax invariant $inv:expr_syntax decreases $variant:expr_syntax $body:block) => {\n        {\n            $body\n        }\n    }\n}\n".as_bytes()
+    );
+
+    let mut pkg_sources = ChunkSeq::new[ChunkSeq[u8]]();
+    pkg_sources.push(sink str_buf(in mod_sugar));
+    pkg_sources.push(sink mod_verify);
+    let notations = extract_package_notations_bytes_with_import(
+        in pkg_sources.as_slice(),
+        in "«MyPkg».Funs".as_bytes(),
+    );
+    let ns = notations.as_slice();
+    if contains_str(in ns, in "import Lean\nimport «MyPkg».Funs\n")
+        && contains_str(in ns, in "`(let __piped := $lhs; $callee __piped $args*)")
+        && contains_str(in ns, in "@[app_unexpander «vec4_add»]")
+        && contains_str(in ns, in "`(have _ : $cond := by exact $lemma; $rest)")
+    {
+        mask = mask | 1;
+    }
+    if contains_str(in ns, in "`(let __mid := $middle; have _ : $lhs = __mid := by decide;")
+        && contains_str(in ns, in "let rec __vesper_while : Nat -> Unit := fun __fuel => if $condition")
+        && contains_str(in ns, in "__vesper_while $variant")
+    {
+        mask = mask | 2;
+    }
+
+    let mut plain_sources = ChunkSeq::new[ChunkSeq[u8]]();
+    plain_sources.push(sink str_buf(in "pub fn id(x: u64) -> u64 { x }\n"));
+    let empty_notations = extract_package_notations_bytes(in plain_sources.as_slice());
+    let attached = attach_notations_import(
+        in "import Std\n\nnamespace Vesper\n".as_bytes(),
+        in "«MyPkg».Notations",
+    );
+    if empty_notations.is_empty()
+        && attached
+            .as_slice()
+            .eq(in "import Std\nimport «MyPkg».Notations\n\nnamespace Vesper\n".as_bytes())
+    {
+        mask = mask | 4;
+    }
+
+    let mut dup_sources = ChunkSeq::new[ChunkSeq[u8]]();
+    dup_sources.push(sink str_buf(in "@lean_notation\npub sugar blend: infix(`.+`, additive, left) {\n    rule ($a:expr .+ $b:expr) => { add_a($a, $b) }\n}\n"));
+    dup_sources.push(sink str_buf(in "@lean_notation\npub sugar blend: infix(`.*`, multiplicative, left) {\n    rule ($a:expr .* $b:expr) => { mul_b($a, $b) }\n}\n"));
+    let dup_notations = extract_package_notations_bytes(in dup_sources.as_slice());
+    let ds = dup_notations.as_slice();
+    if contains_str(in ds, in "def «unexpand_m0_blend»")
+        && contains_str(in ds, in "def «unexpand_m1_blend»")
+    {
+        mask = mask | 8;
+    }
+
+    mask
+}

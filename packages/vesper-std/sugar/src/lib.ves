@@ -3,7 +3,7 @@
 //
 // Import the forms a module uses, as with any other item:
 //
-//     use @vesper-std/sugar::{guard, when, while, trace_span};
+//     use @vesper-std/sugar::{defer, ensure, errdefer, guard, pipe_try, trace_span, when, while};
 //
 // The pattern forms expand to `match` before checking. A template's
 // `$rhs` runs once, and `$body` or `$diverge` only on its own arm, so the
@@ -85,6 +85,184 @@ pub sugar while: expr {
             }
             $body;
         }
+    }
+}
+
+// Run `$cleanup` before leaving the enclosing block on fallthrough, early
+// `return`, loop `break` or `continue`, or an unhandled concrete `Fail`
+// (manuscript §7.5).
+pub sugar defer: stmt {
+    rule (defer $cleanup:block $..rest:scope) => {
+        {
+            let exit = $..rest;
+            $cleanup;
+            exit.resume()
+        }
+    }
+}
+
+// Raise `$error` via `Fail::raise` when `$condition` is false, evaluating
+// `$error` only on the failing branch (manuscript §7.6).
+@lean_notation
+pub sugar ensure: stmt emits eff [Fail] {
+    rule (ensure $condition:expr else $error:expr; $..rest:stmts) => {
+        if $condition {
+            $..rest
+        } else {
+            let failure = $error;
+            Fail::raise(failure)
+        }
+    }
+}
+
+// Run `$cleanup` only when `$..rest` unwinds through `Fail[$err_ty]` and
+// re-raise the error afterwards (manuscript §7.6).
+pub sugar errdefer: stmt emits eff [Fail] {
+    rule (errdefer($err:ident, $err_ty:ty) $cleanup:block $..rest:stmts) => {
+        {
+            let res = handle Fail[$err_ty] in {
+                Result::Ok({
+                    $..rest
+                })
+            } with {
+                return value => value,
+                raise(error, _) => Result::Err(error),
+            };
+            match res {
+                Result::Ok(value) => value,
+                Result::Err($err) => {
+                    $cleanup;
+                    Fail::raise($err)
+                },
+            }
+        }
+    }
+    rule (errdefer($err_ty:ty) $cleanup:block $..rest:stmts) => {
+        {
+            let res = handle Fail[$err_ty] in {
+                Result::Ok({
+                    $..rest
+                })
+            } with {
+                return value => value,
+                raise(error, _) => Result::Err(error),
+            };
+            match res {
+                Result::Ok(value) => value,
+                Result::Err(err) => {
+                    $cleanup;
+                    Fail::raise(err)
+                },
+            }
+        }
+    }
+}
+
+// Pipe `$lhs` into `$callee`, placing `$lhs` at `_` when present or as the
+// first argument otherwise (manuscript §7.8).
+@lean_notation
+pub sugar pipe: infix(`|>`, pipeline, left) {
+    rule ($lhs:expr |> $callee:ident($..before:args, _, $..after:args)) => {
+        {
+            let piped = $lhs;
+            $callee($..before, piped, $..after)
+        }
+    }
+    rule ($lhs:expr |> $callee:ident($..args:args)) => {
+        {
+            let piped = $lhs;
+            $callee(piped, $..args)
+        }
+    }
+}
+
+// Unwrap a fallible pipeline stage with `?` before invoking `$callee`,
+// placing the unwrapped value at `_` when present or as the first argument
+// otherwise (manuscript §7.5).
+@lean_notation
+pub sugar pipe_try: infix(`|?>`, pipeline, left) emits eff [Fail] {
+    rule ($lhs:expr |?> $callee:ident($..before:args, _, $..after:args)) => {
+        {
+            let piped = $lhs?;
+            $callee($..before, piped, $..after)
+        }
+    }
+    rule ($lhs:expr |?> $callee:ident($..args:args)) => {
+        {
+            let piped = $lhs?;
+            $callee(piped, $..args)
+        }
+    }
+}
+
+// Four-lane unsigned word vector and elementwise dotted operators (manuscript §7.6).
+pub copy struct Vec4 {
+    pub x0: u64,
+    pub x1: u64,
+    pub x2: u64,
+    pub x3: u64,
+}
+
+pub fn vec4_new(x0: u64, x1: u64, x2: u64, x3: u64) -> Vec4 {
+    Vec4 { x0, x1, x2, x3 }
+}
+
+pub fn vec4_add(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x0: wrapping_add(a.x0, b.x0),
+        x1: wrapping_add(a.x1, b.x1),
+        x2: wrapping_add(a.x2, b.x2),
+        x3: wrapping_add(a.x3, b.x3),
+    }
+}
+
+pub fn vec4_sub(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x0: wrapping_sub(a.x0, b.x0),
+        x1: wrapping_sub(a.x1, b.x1),
+        x2: wrapping_sub(a.x2, b.x2),
+        x3: wrapping_sub(a.x3, b.x3),
+    }
+}
+
+pub fn vec4_mul(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x0: wrapping_mul(a.x0, b.x0),
+        x1: wrapping_mul(a.x1, b.x1),
+        x2: wrapping_mul(a.x2, b.x2),
+        x3: wrapping_mul(a.x3, b.x3),
+    }
+}
+
+pub fn vec4_eq(a: Vec4, b: Vec4) -> bool {
+    a.x0 == b.x0 && a.x1 == b.x1 && a.x2 == b.x2 && a.x3 == b.x3
+}
+
+@lean_notation
+pub sugar vec_add: infix(`.+`, additive, left) {
+    rule ($lhs:expr .+ $rhs:expr) => {
+        vec4_add($lhs, $rhs)
+    }
+}
+
+@lean_notation
+pub sugar vec_sub: infix(`.-`, additive, left) {
+    rule ($lhs:expr .- $rhs:expr) => {
+        vec4_sub($lhs, $rhs)
+    }
+}
+
+@lean_notation
+pub sugar vec_mul: infix(`.*`, multiplicative, left) {
+    rule ($lhs:expr .* $rhs:expr) => {
+        vec4_mul($lhs, $rhs)
+    }
+}
+
+@lean_notation
+pub sugar vec_eq: infix(`.==`, compare, none) {
+    rule ($lhs:expr .== $rhs:expr) => {
+        vec4_eq($lhs, $rhs)
     }
 }
 
@@ -312,5 +490,62 @@ test {
             Result::Ok(val) => !failed && val == 42 && result.attribute == 1,
             Result::Err(priv) => failed && priv.value == 9 && result.attribute == 2,
         }
+    }
+
+    fn parse_positive(x: u64) -> Result[u64, u64] {
+        if x > 0 {
+            Result::Ok(x)
+        } else {
+            Result::Err(100)
+        }
+    }
+
+    fn scale_add(base: u64, factor: u64, extra: u64) -> u64 {
+        wrapping_add(wrapping_mul(base, factor), extra)
+    }
+
+    fn run_defer_and_errdefer(x: u64, early: bool, inout log: u64) -> u64 eff [Fail[u64]] {
+        defer {
+            log = wrapping_add(wrapping_mul(log, 10), 1);
+        }
+        errdefer(code, u64) {
+            log = wrapping_add(wrapping_mul(log, 10), code);
+        }
+        if early {
+            return 77;
+        }
+        ensure x <= 50 else 4;
+        let computed = parse_positive(x) |?> scale_add(2, 5);
+        parse_positive(computed) |?> scale_add(1, _, 3)
+    }
+
+    // @case ok_flow(10, false, 28, 21)
+    // @case early_return(10, true, 77, 21)
+    // @case ensure_fails(99, false, 904, 241)
+    fn test_defer_errdefer_ensure_and_pipe_try(
+        x: u64,
+        early: bool,
+        expected_val: u64,
+        expected_log: u64,
+    ) -> bool {
+        let mut log: u64 = 2;
+        let got = handle Fail[u64] in {
+            run_defer_and_errdefer(x, early, inout log)
+        } with {
+            return v => v,
+            raise(e, _) => wrapping_add(900, e),
+        };
+        got == expected_val && log == expected_log
+    }
+
+    // @case pipeline_and_lanes(3, true)
+    fn test_pipe_and_elementwise_vector_operators(seed: u64, expected: bool) -> bool {
+        let piped = seed |> scale_add(10, _, 2) |> scale_add(1, 5); // (10*3 + 2)*1 + 5 = 37
+        let a = vec4_new(1, 2, 3, 4);
+        let b = vec4_new(2, 3, 4, 5);
+        let c = vec4_new(10, 10, 10, 10);
+        let combined = c .+ a .* b .- vec4_new(0, 1, 2, 3);
+        let ok = combined .== vec4_new(12, 15, 20, 27);
+        (piped == 37 && ok) == expected
     }
 }

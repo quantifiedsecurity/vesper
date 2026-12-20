@@ -66,7 +66,11 @@ pub fn invocation_for_expr(
 ) -> Result<q::Invocation, Error> {
     limits.validate()?;
     expansion.validate_host(host)?;
-    if entry.is_empty() || entry.len() > 256 || entry.chars().any(char::is_control) {
+    #[cfg(vesper_port)]
+    let entry_ok = crate::port::quote_entry_valid(entry, 256);
+    #[cfg(not(vesper_port))]
+    let entry_ok = !entry.is_empty() && entry.len() <= 256 && !entry.chars().any(char::is_control);
+    if !entry_ok {
         return Err(q::Error::Entry.into());
     }
     bound(args.len(), 64, q::Resource::Arguments)?;
@@ -101,12 +105,22 @@ pub fn invocation_for_expr(
         limits.max_invocation_bytes,
         q::Resource::Invocation,
     )?;
-    budget.charge_work(
-        encoded
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(scopes))
-            .ok_or(q::Error::Budget(q::Resource::Work))?,
-    )?;
+    #[cfg(vesper_port)]
+    let inv_work = crate::port::quote_invocation_work(encoded, scopes);
+    #[cfg(not(vesper_port))]
+    let inv_work = encoded.checked_mul(4).and_then(|n| n.checked_add(scopes));
+    budget.charge_work(inv_work.ok_or(q::Error::Budget(q::Resource::Work))?)?;
+    #[cfg(vesper_port)]
+    let metadata = crate::port::quote_invocation_metadata(
+        tokens,
+        std::mem::size_of::<q::InputToken>(),
+        expansion.inputs().len(),
+        std::mem::size_of::<q::InputSlot>(),
+        args.len(),
+        std::mem::size_of::<String>(),
+        encoded,
+    );
+    #[cfg(not(vesper_port))]
     let metadata = tokens
         .checked_mul(std::mem::size_of::<q::InputToken>())
         .and_then(|n| {
@@ -121,9 +135,8 @@ pub fn invocation_for_expr(
                 .checked_mul(std::mem::size_of::<String>())
                 .and_then(|args| n.checked_add(args))
         })
-        .and_then(|n| n.checked_add(encoded))
-        .ok_or(q::Error::Budget(q::Resource::Work))?;
-    budget.charge_metadata(metadata)?;
+        .and_then(|n| n.checked_add(encoded));
+    budget.charge_metadata(metadata.ok_or(q::Error::Budget(q::Resource::Work))?)?;
     if budget.limits().max_depth > limits.max_depth {
         return Err(q::Error::Budget(q::Resource::Depth).into());
     }
@@ -212,20 +225,27 @@ pub fn finish_expr_outcome(
             return Err(q::Error::Budget(q::Resource::Depth).into());
         }
         let (n, text, scopes) = expanded_stats(host, &expansion, outcome, limits)?;
-        budget.charge_work(
-            n.checked_mul(128)
-                .and_then(|v| text.checked_mul(4).and_then(|t| v.checked_add(t)))
-                .and_then(|v| v.checked_add(scopes))
-                .ok_or(q::Error::Budget(q::Resource::Work))?,
-        )?;
-        budget.charge_metadata(
-            outcome
-                .items
-                .len()
-                .checked_mul(std::mem::size_of::<ExprQuoteItem>())
-                .and_then(|n| n.checked_add(text))
-                .ok_or(q::Error::Budget(q::Resource::Work))?,
-        )?;
+        #[cfg(vesper_port)]
+        let out_work = crate::port::quote_outcome_work(n, text, scopes);
+        #[cfg(not(vesper_port))]
+        let out_work = n
+            .checked_mul(128)
+            .and_then(|v| text.checked_mul(4).and_then(|t| v.checked_add(t)))
+            .and_then(|v| v.checked_add(scopes));
+        budget.charge_work(out_work.ok_or(q::Error::Budget(q::Resource::Work))?)?;
+        #[cfg(vesper_port)]
+        let out_meta = crate::port::quote_outcome_metadata(
+            outcome.items.len(),
+            std::mem::size_of::<ExprQuoteItem>(),
+            text,
+        );
+        #[cfg(not(vesper_port))]
+        let out_meta = outcome
+            .items
+            .len()
+            .checked_mul(std::mem::size_of::<ExprQuoteItem>())
+            .and_then(|n| n.checked_add(text));
+        budget.charge_metadata(out_meta.ok_or(q::Error::Budget(q::Resource::Work))?)?;
         let mut items = Vec::new();
         items
             .try_reserve_exact(outcome.items.len())

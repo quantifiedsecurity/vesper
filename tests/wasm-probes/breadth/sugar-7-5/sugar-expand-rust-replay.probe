@@ -1,0 +1,413 @@
+// Stage 2 replay of all Rust unit tests formerly in
+// `crates/vesper-syntax/tests/sugar_expand.rs` against `@vesper/sugar` (§7.5).
+// deps: @vesper/sugar
+// fuel: 18446744073709551615
+// expect: 32767
+use @vesper/sugar::{sugar_expand_scoped_words, sugar_expand_words};
+
+const B128_PAYLOAD_MASK: u64 = 127;
+const B128_SHIFT_1: u32 = 7;
+const B128_SHIFT_2: u32 = 14;
+const B128_SHIFT_3: u32 = 21;
+
+fn put_b128(inout buf: ChunkSeq[u8], val: u64) {
+    buf.push(wrapping_u8(val & B128_PAYLOAD_MASK));
+    buf.push(wrapping_u8(wrapping_shr_u64(val, B128_SHIFT_1) & B128_PAYLOAD_MASK));
+    buf.push(wrapping_u8(wrapping_shr_u64(val, B128_SHIFT_2) & B128_PAYLOAD_MASK));
+    buf.push(wrapping_u8(wrapping_shr_u64(val, B128_SHIFT_3) & B128_PAYLOAD_MASK));
+}
+
+fn encode_one_import(in source: Str, in alias: Str, in decl: Str) -> String {
+    let s = source.as_bytes();
+    let a = alias.as_bytes();
+    let d = decl.as_bytes();
+    let mut buf = ChunkSeq::new[u8]();
+    put_b128(inout buf, s.len());
+    put_b128(inout buf, 1);
+    put_b128(inout buf, 0);
+    put_b128(inout buf, 0);
+    put_b128(inout buf, 0);
+    put_b128(inout buf, 1);
+    put_b128(inout buf, a.len());
+    put_b128(inout buf, d.len());
+    put_b128(inout buf, 0);
+    buf.extend(in s);
+    buf.extend(in a);
+    buf.extend(in d);
+    match String::from_utf8(in buf.as_slice()) {
+        Option::Some(str_val) => str_val,
+        Option::None => String::new(),
+    }
+}
+
+fn encode_scoped_two_imports(
+    in source: Str,
+    in a0: Str,
+    in d0: Str,
+    in a1: Str,
+    in d1: Str,
+    in scope_binding: Str,
+) -> String {
+    let s = source.as_bytes();
+    let alias0 = a0.as_bytes();
+    let decl0 = d0.as_bytes();
+    let alias1 = a1.as_bytes();
+    let decl1 = d1.as_bytes();
+    let bname = scope_binding.as_bytes();
+    let mut buf = ChunkSeq::new[u8]();
+    put_b128(inout buf, s.len());
+    put_b128(inout buf, 2);
+    put_b128(inout buf, 2);
+    put_b128(inout buf, 1);
+    put_b128(inout buf, 1);
+    put_b128(inout buf, 1);
+    put_b128(inout buf, alias0.len());
+    put_b128(inout buf, decl0.len());
+    put_b128(inout buf, alias1.len());
+    put_b128(inout buf, decl1.len());
+    // Both imports share scope 0; only import 0 (`outer`) is visible to caller.
+    put_b128(inout buf, 0);
+    put_b128(inout buf, 0);
+    put_b128(inout buf, 1);
+    put_b128(inout buf, bname.len());
+    put_b128(inout buf, 1);
+    put_b128(inout buf, 0);
+    buf.extend(in s);
+    buf.extend(in alias0);
+    buf.extend(in decl0);
+    buf.extend(in alias1);
+    buf.extend(in decl1);
+    buf.extend(in bname);
+    match String::from_utf8(in buf.as_slice()) {
+        Option::Some(str_val) => str_val,
+        Option::None => String::new(),
+    }
+}
+
+fn unpack_word_bytes(in words: Slice[u64], at: u64) -> (ChunkSeq[u8], u64) {
+    let len = words.try_get(at).unwrap_or(0);
+    let mut buf = ChunkSeq::new[u8]();
+    for i in 0..len {
+        buf.push(wrapping_u8(words.try_get(wrapping_add(wrapping_add(at, 1), i)).unwrap_or(0)));
+    }
+    (buf, wrapping_add(wrapping_add(at, 1), len))
+}
+
+fn find_bytes(in hay: Slice[u8], in needle: Slice[u8]) -> Option[u64] {
+    if needle.is_empty() {
+        return Option::Some(0);
+    }
+    if hay.len() < needle.len() {
+        return Option::None;
+    }
+    let limit = wrapping_add(wrapping_sub(hay.len(), needle.len()), 1);
+    for start in 0..limit {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if hay.try_get(wrapping_add(start, j)) != needle.try_get(j) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Option::Some(start);
+        }
+    }
+    Option::None
+}
+
+fn has_substr(in hay: Slice[u8], in needle: Str) -> bool {
+    find_bytes(in hay, in needle.as_bytes()).is_some()
+}
+
+fn count_substr(in hay: Slice[u8], in needle_str: Str) -> u64 {
+    let needle = needle_str.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return 0;
+    }
+    let mut count: u64 = 0;
+    let mut pos: u64 = 0;
+    let max_start = wrapping_sub(hay.len(), needle.len());
+    while pos <= max_start {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if hay.try_get(wrapping_add(pos, j)) != needle.try_get(j) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            count = wrapping_add(count, 1);
+            pos = wrapping_add(pos, needle.len());
+        } else {
+            pos = wrapping_add(pos, 1);
+        }
+    }
+    count
+}
+
+fn expanded_info(in words: Slice[u64]) -> (u64, ChunkSeq[u8], ChunkSeq[u8], u64) {
+    let tag = words.try_get(0).unwrap_or(0);
+    if tag != 1 {
+        return (tag, ChunkSeq::new[u8](), ChunkSeq::new[u8](), 0);
+    }
+    let (src_bytes, after_src) = unpack_word_bytes(in words, 1);
+    let (mark_bytes, after_mark) = unpack_word_bytes(in words, after_src);
+    let regions = words.try_get(after_mark).unwrap_or(0);
+    (1, src_bytes, mark_bytes, regions)
+}
+
+fn diag_code_is(in words: Slice[u64], in expected: Str) -> bool {
+    if words.try_get(0).unwrap_or(0) != 2 {
+        return false;
+    }
+    let (code_bytes, _) = unpack_word_bytes(in words, 1);
+    code_bytes.as_slice().eq(in expected.as_bytes())
+}
+
+fn diag_msg_contains(in words: Slice[u64], in expected: Str) -> bool {
+    if words.try_get(0).unwrap_or(0) != 2 {
+        return false;
+    }
+    let (_, after_code) = unpack_word_bytes(in words, 1);
+    let (msg_bytes, _) = unpack_word_bytes(in words, after_code);
+    has_substr(in msg_bytes.as_slice(), in expected)
+}
+
+fn main() -> u64 {
+    let mut mask: u64 = 0;
+
+    // 0: lookup_and_expansion_preserve_caller_locations
+    let w0 = sugar_expand_words(
+        in "sugar echo:expr { rule (echo $x:expr $b:block) => { $x } } fn main()->i64{ echo 41 {} }",
+        0,
+        0,
+    );
+    let (tag0, src0, _, reg0) = expanded_info(in w0.as_slice());
+    if tag0 == 1 && has_substr(in src0.as_slice(), in "41") && reg0 == 1 {
+        mask = mask | 1;
+    }
+
+    // 1: nested_rules_and_aliases_expand_before_core_parsing
+    let req1 = encode_one_import(
+        in "sugar outer:expr {rule (outer $x:expr $b:block) => { renamed $x {} }} fn main()->i64{outer 12 {} }",
+        in "renamed",
+        in "pub sugar inner:expr {rule (inner $x:expr $b:block) => { $x }}",
+    );
+    let w1 = sugar_expand_scoped_words(in req1.as_str(), 0, 0);
+    let (tag1, src1, _, reg1) = expanded_info(in w1.as_slice());
+    if tag1 == 1 && reg1 == 2 && has_substr(in src1.as_slice(), in "12") {
+        mask = mask | 2;
+    }
+
+    // 2: call_sugar_resolves_aliases_and_keeps_syntax_holes_in_the_template_branch
+    let req2 = encode_one_import(
+        in "fn main()->u64 { choose!(false, long_call(),) }",
+        in "choose",
+        in "pub sugar when:call { rule (when!($condition:expr_syntax, $result:expr_syntax,)) => { if $condition { $result } else { 0 } } }",
+    );
+    let w2 = sugar_expand_scoped_words(in req2.as_str(), 0, 0);
+    let (tag2, src2, _, _) = expanded_info(in w2.as_slice());
+    if tag2 == 1 {
+        if let Option::Some(b_pos) = find_bytes(in src2.as_slice(), in "if (false)".as_bytes()) {
+            if let Option::Some(c_pos) = find_bytes(in src2.as_slice(), in "long_call()".as_bytes()) {
+                if b_pos < c_pos {
+                    mask = mask | 4;
+                }
+            }
+        }
+    }
+
+    // 3: imported_sugar_renames_raw_local_bindings_and_preserves_field_spelling
+    let req3 = encode_one_import(
+        in "struct Value { r#out: u64 } fn main()->u64 { gather!(42) }",
+        in "gather",
+        in "pub sugar gather:call { rule (gather!($value:expr)) => {{ let r#out = $value; let item = Value { r#out }; let Value { r#out } = item; r#out }} }",
+    );
+    let w3 = sugar_expand_scoped_words(in req3.as_str(), 0, 0);
+    let (tag3, src3, _, _) = expanded_info(in w3.as_slice());
+    if tag3 == 1
+        && !has_substr(in src3.as_slice(), in "let r#out")
+        && count_substr(in src3.as_slice(), in "r#out:") == 3
+    {
+        mask = mask | 8;
+    }
+
+    // 4: braced_tags_require_the_spacing_declared_by_the_rule
+    let def4 = "pub sugar wrap:tag {rule(wrap { $x:expr })=>{$x}}";
+    let req4a = encode_one_import(in "fn f(){ renamed { 42 } }", in "renamed", in def4);
+    let req4b = encode_one_import(in "fn f(){ let x = renamed {42}; }", in "renamed", in def4);
+    let req4c = encode_one_import(in "fn f(){ let x = renamed{42}; }", in "renamed", in def4);
+    let w4a = sugar_expand_scoped_words(in req4a.as_str(), 0, 0);
+    let w4b = sugar_expand_scoped_words(in req4b.as_str(), 0, 0);
+    let w4c = sugar_expand_scoped_words(in req4c.as_str(), 0, 0);
+    let w4d = sugar_expand_words(in "sugar wrap:tag {rule(wrap{$x:expr})=>{$x}} fn f(){wrap {42}}", 0, 0);
+    let w4e = sugar_expand_words(
+        in "sugar wrap:tag {rule(wrap {})=>{1} rule(wrap{})=>{2}} fn f(){wrap{}}",
+        0,
+        0,
+    );
+    let (tag4e, src4e, _, _) = expanded_info(in w4e.as_slice());
+    if w4a.try_get(0) == Option::Some(1)
+        && w4b.try_get(0) == Option::Some(1)
+        && diag_code_is(in w4c.as_slice(), in "E0141")
+        && diag_code_is(in w4d.as_slice(), in "E0141")
+        && tag4e == 1
+        && has_substr(in src4e.as_slice(), in "2")
+    {
+        mask = mask | 16;
+    }
+
+    // 5: unresolved_wrong_slot_and_recursive_rules_are_diagnostics
+    let w5a = sugar_expand_words(in "fn main(){unknown {}}", 0, 0);
+    let w5b = sugar_expand_words(in "sugar foo:tag {rule(foo $a:expr)=>{$a}} fn main(){foo {}}", 0, 0);
+    let w5c = sugar_expand_words(in "sugar yes:expr {rule(yes $b:block)=>{yes {}}} fn f(){yes {} }", 0, 0);
+    let w5d = sugar_expand_words(in "fn main(){ 1 }", 0, 0);
+    if diag_code_is(in w5a.as_slice(), in "E0142")
+        && diag_code_is(in w5b.as_slice(), in "E0141")
+        && w5c.try_get(0) == Option::Some(2)
+        && w5d.try_get(0) == Option::Some(0)
+    {
+        mask = mask | 32;
+    }
+
+    // 6: tail_capture_stops_at_the_enclosing_block
+    let w6 = sugar_expand_words(
+        in "sugar discard:stmt {rule(discard $b:block $..rest:stmts)=>{{ 7 }}} fn main(){ {discard {} 999}; 42 }",
+        0,
+        0,
+    );
+    let (tag6, src6, _, _) = expanded_info(in w6.as_slice());
+    if tag6 == 1
+        && !has_substr(in src6.as_slice(), in "999")
+        && has_substr(in src6.as_slice(), in "42")
+    {
+        mask = mask | 64;
+    }
+
+    // 7: nested_expansions_only_exempt_copied_caller_operands
+    let w7 = sugar_expand_words(
+        in "sugar inner:expr {rule(inner $x:expr $b:block)=>{privileged($x)}} sugar outer:expr {rule(outer $x:expr $b:block)=>{inner $x {}}} fn run(){outer 71 {} }",
+        0,
+        0,
+    );
+    let (tag7, src7, _, reg7) = expanded_info(in w7.as_slice());
+    if tag7 == 1
+        && reg7 == 2
+        && has_substr(in src7.as_slice(), in "privileged")
+        && has_substr(in src7.as_slice(), in "71")
+    {
+        mask = mask | 128;
+    }
+
+    // 8: template_helper_and_caller_hole_resolve_in_their_own_lexical_scopes
+    let w8 = sugar_expand_words(
+        in "fn helper(x:i64)->i64{x} sugar run:expr {rule(run $x:expr $b:block)=>{helper($x)}} fn main()->i64{let helper=33;run helper {} }",
+        0,
+        0,
+    );
+    let (tag8, src8, mark8, _) = expanded_info(in w8.as_slice());
+    let mut expected_caller = ChunkSeq::new[u8]();
+    expected_caller.extend(in "let ".as_bytes());
+    expected_caller.extend(in mark8.as_slice());
+    expected_caller.extend(in "caller_0=33".as_bytes());
+    if tag8 == 1
+        && find_bytes(in src8.as_slice(), in expected_caller.as_slice()).is_some()
+        && has_substr(in src8.as_slice(), in "helper(")
+    {
+        mask = mask | 256;
+    }
+
+    // 9: imported_templates_resolve_nested_sugar_in_the_defining_module
+    let req9 = encode_scoped_two_imports(
+        in "sugar hidden:expr {rule(hidden $x:expr $b:block)=>{33}} fn main(){outer 2 {} }",
+        in "outer",
+        in "pub sugar outer:expr {rule(outer $x:expr $b:block)=>{hidden $x {}}}",
+        in "hidden",
+        in "sugar hidden:expr {rule(hidden $x:expr $b:block)=>{10 + $x}}",
+        in "hidden",
+    );
+    let w9 = sugar_expand_scoped_words(in req9.as_str(), 0, 0);
+    let (tag9, src9, _, _) = expanded_info(in w9.as_slice());
+    if tag9 == 1
+        && has_substr(in src9.as_slice(), in "10 +")
+        && !has_substr(in src9.as_slice(), in "33}")
+    {
+        mask = mask | 512;
+    }
+
+    // 10: declaration_ceiling_cannot_introduce_an_unbound_row_variable
+    let w10 = sugar_expand_words(
+        in "sugar unused:stmt emits eff [e] {rule(unused {})=>{1}}",
+        0,
+        0,
+    );
+    if diag_msg_contains(in w10.as_slice(), in "closed effect row") {
+        mask = mask | 1024;
+    }
+
+    // 11: a_braced_scope_expands_its_nested_lexical_sugar_before_exit_lowering
+    let w11 = sugar_expand_words(
+        in "sugar holding:expr {rule(holding $body:scope)=>{{let result=$body;result.resume()}}} sugar inc:expr {rule(inc $x:expr {})=>{wrapping_add($x,1)}} fn main()->i64{ holding { inc 41 {} } }",
+        0,
+        0,
+    );
+    let (tag11, src11, _, reg11) = expanded_info(in w11.as_slice());
+    if tag11 == 1 && reg11 == 2 && has_substr(in src11.as_slice(), in "wrapping_add") {
+        mask = mask | 2048;
+    }
+
+    // 12: pattern_sugar_binds_captured_patterns_and_freshens_literal_binders
+    let w12 = sugar_expand_words(
+        in "sugar present:pat {rule(present $p:pat)=>{Option::Some($p)}} sugar ignored:pat {rule(ignored {})=>{shadow}} fn main()->i64 {let shadow=9; match Option::Some(33) { present value => wrapping_add(value,shadow), ignored {} => shadow }}",
+        0,
+        0,
+    );
+    let (tag12, src12, _, _) = expanded_info(in w12.as_slice());
+    if tag12 == 1
+        && has_substr(in src12.as_slice(), in "Option::Some(value)")
+        && has_substr(in src12.as_slice(), in "pattern_0 => shadow")
+    {
+        mask = mask | 4096;
+    }
+
+    // 13: nested_phrase_and_generated_function + test_module_visibility
+    let w13a = sugar_expand_words(
+        in "sugar inner:expr {rule(inner $x:expr $b:block)=>{$x}}\nsugar outer:expr {rule(outer $x:expr $b:block)=>{{let t=$x;inner t {}}}}\nsugar make:item {rule(make $n:ident $b:block)=>{fn $n(t:i64)->i64{let x=outer t {}; x+1}}}\nmake entry {}",
+        0,
+        0,
+    );
+    let (tag13a, src13a, _, reg13a) = expanded_info(in w13a.as_slice());
+    let vis_a = "sugar mainval:expr {rule(mainval {})=>{1}} fn main(){mainval {}} test { fn only(){unknown {}} }";
+    let vis_b = "test { sugar extra:expr {rule(extra {})=>{1}} } fn main(){extra {}}";
+    let w13_v1 = sugar_expand_words(in vis_a, 0, 0);
+    let w13_v2 = sugar_expand_words(in vis_a, 1, 0);
+    let w13_v3 = sugar_expand_words(in vis_b, 0, 0);
+    let w13_v4 = sugar_expand_words(in vis_b, 1, 0);
+    if tag13a == 1
+        && reg13a == 3
+        && has_substr(in src13a.as_slice(), in "fn entry")
+        && w13_v1.try_get(0) == Option::Some(1)
+        && diag_code_is(in w13_v2.as_slice(), in "E0142")
+        && diag_code_is(in w13_v3.as_slice(), in "E0142")
+        && w13_v4.try_get(0) == Option::Some(1)
+    {
+        mask = mask | 8192;
+    }
+
+    // 14: duplicated_nested_blocks_share_the_outer_expression_cache
+    let w14 = sugar_expand_words(
+        in "sugar twice:expr {rule(twice $b:block)=>{{ $b; $b }}}\nsugar outer:expr {rule(outer $x:expr $b:block)=>{{twice { $x }}}}\nfn main()->i64{outer tick() {} }",
+        0,
+        0,
+    );
+    let (tag14, src14, _, _) = expanded_info(in w14.as_slice());
+    if tag14 == 1
+        && count_substr(in src14.as_slice(), in "let mut ") == 1
+        && count_substr(in src14.as_slice(), in "match ") == 2
+    {
+        mask = mask | 16384;
+    }
+
+    mask
+}

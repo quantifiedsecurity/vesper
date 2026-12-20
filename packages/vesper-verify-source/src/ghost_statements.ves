@@ -31,6 +31,7 @@ use self::boolean_contract::{
     unlocated,
 };
 const ASSERT: Str = "assert";
+const BECAUSE: Str = "because";
 const BY: Str = "by";
 const COMPUTE: Str = "compute";
 const GHOST: Str = "ghost";
@@ -101,89 +102,122 @@ pub struct Steps {
 // At function entry all parameter values still denote the pre-state. In
 // a lemma every statement is erased. Calls must name an earlier checked
 // lemma and establish its instantiated precondition at the call site.
+fn read_lemma_invocation(
+    inout p: Parser,
+    in src: Slice[u8],
+    proof: bool,
+    inout assumes: u64,
+) -> Option[u64] {
+    if kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    if lookup_local(in p, symbol) != Option::None {
+        return Option::None;
+    }
+    for name in p.params {
+        if name == symbol {
+            return Option::None;
+        }
+    }
+    let mut target: Option[Logic] = Option::None;
+    let mut claim: Option[u64] = Option::None;
+    for lemma in p.lemmas {
+        if lemma.symbol == symbol {
+            target = Option::Some(lemma);
+            break;
+        }
+    }
+    if proof {
+        for lemma in p.trusted_lemmas {
+            if lemma.precondition.symbol == symbol {
+                target = Option::Some(lemma.precondition);
+                claim = Option::Some(lemma.claim);
+                break;
+            }
+        }
+    }
+    let def = match target {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    advance(inout p);
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    match claim {
+        Option::Some(asserted) => {
+            let args = match read_argument_tables(
+                inout p,
+                in src,
+                false,
+                0,
+                def.arity,
+                Option::None,
+            ) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            assumes = apply_arguments(in p, in args, asserted);
+            Option::Some(apply_arguments(in p, in args, def.table))
+        },
+        Option::None => apply_table(inout p, in src, false, 0, def),
+    }
+}
+
 fn proof_statement(inout p: Parser, in src: Slice[u8], pre: u64, proof: bool) -> Option[GhostGoal] {
     let start = w32(in p.tokens.start, p.pos);
     let mut context = pre;
     let mut assumes = p.domain;
     let table = if take_word(inout p, in src, in ASSERT) {
-        if !take(inout p, k_l_paren()) {
-            return Option::None;
-        }
-        let goal = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        if !take(inout p, k_r_paren()) {
-            return Option::None;
-        }
-        if take_word(inout p, in src, in BY) {
-            if !take(inout p, k_l_paren())
-                || !take_word(inout p, in src, in COMPUTE)
-                || !take(inout p, k_r_paren())
-            {
+        if take(inout p, k_l_paren()) {
+            let goal = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if !take(inout p, k_r_paren()) {
                 return Option::None;
             }
-            context = p.domain;
-        }
-        goal
-    } else {
-        if kind(in p) != k_lower() {
-            return Option::None;
-        }
-        let symbol = token_sym(in p.tokens, p.pos);
-        if lookup_local(in p, symbol) != Option::None {
-            return Option::None;
-        }
-        for name in p.params {
-            if name == symbol {
-                return Option::None;
-            }
-        }
-        let mut target: Option[Logic] = Option::None;
-        let mut claim: Option[u64] = Option::None;
-        for lemma in p.lemmas {
-            if lemma.symbol == symbol {
-                target = Option::Some(lemma);
-                break;
-            }
-        }
-        if proof {
-            for lemma in p.trusted_lemmas {
-                if lemma.precondition.symbol == symbol {
-                    target = Option::Some(lemma.precondition);
-                    claim = Option::Some(lemma.claim);
-                    break;
+            if take_word(inout p, in src, in BY) {
+                if !take(inout p, k_l_paren())
+                    || !take_word(inout p, in src, in COMPUTE)
+                    || !take(inout p, k_r_paren())
+                {
+                    return Option::None;
                 }
-            }
-        }
-        let def = match target {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        advance(inout p);
-        if !take(inout p, k_l_paren()) {
-            return Option::None;
-        }
-        match claim {
-            Option::Some(asserted) => {
-                let args = match read_argument_tables(
-                    inout p,
-                    in src,
-                    false,
-                    0,
-                    def.arity,
-                    Option::None,
-                ) {
+                context = p.domain;
+                goal
+            } else if take_word(inout p, in src, in BECAUSE) {
+                let lemma_pre = match read_lemma_invocation(inout p, in src, proof, inout assumes) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
-                assumes = apply_arguments(in p, in args, asserted);
-                apply_arguments(in p, in args, def.table)
-            },
-            Option::None => match apply_table(inout p, in src, false, 0, def) {
+                let implied_goal = (p.domain ^ (assumes & p.domain)) | goal;
+                assumes = assumes & goal;
+                lemma_pre & implied_goal
+            } else {
+                goal
+            }
+        } else {
+            let goal = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
-            },
+            };
+            if !take_word(inout p, in src, in BECAUSE) {
+                return Option::None;
+            }
+            let lemma_pre = match read_lemma_invocation(inout p, in src, proof, inout assumes) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let implied_goal = (p.domain ^ (assumes & p.domain)) | goal;
+            assumes = assumes & goal;
+            lemma_pre & implied_goal
+        }
+    } else {
+        match read_lemma_invocation(inout p, in src, proof, inout assumes) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
         }
     };
     if !take(inout p, k_semi()) {
