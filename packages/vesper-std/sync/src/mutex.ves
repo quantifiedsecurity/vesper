@@ -1,0 +1,144 @@
+// Typed mutual-exclusion container `Mutex[T]` over `RawMutex`.
+//
+// Second-class borrows (`E1520`) prevent returning a guard holding `&mut T`,
+// so `with_lock` and `try_with_lock` lend `inout T` to a lexical closure and
+// guarantee unlock before exit. For `Condvar::wait` loops, acquire a linear
+// `MutexTicket` directly and access the payload with `with_ticket`.
+//
+// No lock poisoning: Vesper's keep-writes abort discipline prevents torn writes
+// from escaping a failing critical section.
+
+use self::{Park, run_with_sim_park};
+use self::raw_mutex::{MutexTicket, RawMutex, holding_lock};
+
+pub struct Mutex[T: mod affine] {
+    raw: RawMutex,
+    value: T,
+}
+
+impl [T: mod affine] Mutex[T] {
+    pub fn new(sink value: T) -> Mutex[T] eff [Park] {
+        Mutex {
+            raw: RawMutex::new(),
+            value,
+        }
+    }
+
+    pub fn with_key(wait_key: u64, sink value: T) -> Mutex[T] {
+        Mutex {
+            raw: RawMutex::with_key(wait_key),
+            value,
+        }
+    }
+
+    // Consume the mutex and return the protected value with no locking.
+    pub fn into_inner(sink self) -> T {
+        let Mutex { raw: _, value } = self;
+        value
+    }
+
+    // Direct exclusive access when the caller already holds unique `inout self`.
+    pub fn with_mut[R: mod affine, e: eff](
+        inout self,
+        f: fn(inout T) -> R eff [e],
+    ) -> R eff [e] {
+        f(inout self.value)
+    }
+
+    pub fn is_locked(in self) -> bool {
+        self.raw.is_locked()
+    }
+
+    pub fn wait_key(in self) -> u64 {
+        self.raw.wait_key()
+    }
+
+    // Acquire the underlying `RawMutex` and run `f` with `inout T`.
+    pub fn with_lock[R: mod affine](
+        inout self,
+        f: fn(inout T) -> R,
+    ) -> R eff [Park] {
+        let ticket = self.raw.acquire();
+        let result = f(inout self.value);
+        self.raw.unlock(sink ticket);
+        result
+    }
+
+    // Try to acquire without blocking; returns `Option::None` if already locked.
+    pub fn try_with_lock[R: mod affine](
+        inout self,
+        f: fn(inout T) -> R,
+    ) -> Option[R] eff [Park] {
+        match self.raw.try_acquire() {
+            Option::None => Option::None,
+            Option::Some(ticket) => {
+                let result = f(inout self.value);
+                self.raw.unlock(sink ticket);
+                Option::Some(result)
+            },
+        }
+    }
+
+    // Acquire a linear `MutexTicket` directly (for `Condvar::wait` protocols).
+    pub fn acquire(in self) -> MutexTicket eff [Park] {
+        self.raw.acquire()
+    }
+
+    pub fn try_acquire(in self) -> Option[MutexTicket] {
+        self.raw.try_acquire()
+    }
+
+    pub fn unlock(in self, sink ticket: MutexTicket) eff [Park] {
+        self.raw.unlock(sink ticket);
+    }
+
+    // Access the payload while proving ownership of an active `MutexTicket`.
+    pub fn with_ticket[R: mod affine](
+        inout self,
+        in _ticket: MutexTicket,
+        f: fn(inout T) -> R,
+    ) -> R {
+        f(inout self.value)
+    }
+
+    // Borrow the underlying `RawMutex` for `Condvar::wait`.
+    pub fn raw(in self) -> u64 {
+        self.raw.wait_key()
+    }
+}
+
+test {
+    fn test_mutex_with_lock_and_into_inner() -> bool {
+        let (ok, _) = run_with_sim_park(|| {
+            let mut m = Mutex::new(10u64);
+            let doubled = m.with_lock(|inout v| {
+                v = wrapping_add(v, 11);
+                wrapping_add(v, v)
+            });
+            let tried = match m.try_with_lock(|inout v| {
+                v = wrapping_add(v, 1);
+                v
+            }) {
+                Option::Some(v) => v,
+                Option::None => 0u64,
+            };
+            let final_val = m.into_inner();
+            doubled == 42 && tried == 22 && final_val == 22
+        });
+        ok
+    }
+
+    fn test_mutex_ticket_roundtrip() -> bool {
+        let (ok, _) = run_with_sim_park(|| {
+            let mut m = Mutex::new(5u64);
+            let ticket = m.acquire();
+            let v = m.with_ticket(in ticket, |inout x| {
+                x = wrapping_add(x, 7);
+                x
+            });
+            m.unlock(sink ticket);
+            v == 12 && !m.is_locked() && m.into_inner() == 12
+        });
+        ok
+    }
+}

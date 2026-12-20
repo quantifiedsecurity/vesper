@@ -4,7 +4,7 @@ The Vesper standard library, written in Vesper. Each directory is its own
 package. The pure packages declare `capability_ceiling = ["Fail", "Alloc"]`
 and are plain Vesper over the builtin `ChunkSeq[T]` and `Slice[T]`; the
 packages that reach the operating system import a `.vsys` library
-(`StdEnv`, `StdFs`, `StdProcess`, `StdCpu`, `StdTerminal`) and add it to their
+(`StdEnv`, `StdFs`, `StdProcess`, `StdCpu`, `StdSync`, `StdTerminal`) and add it to their
 ceiling.
 
 | Package | Directory | Contents |
@@ -13,7 +13,7 @@ ceiling.
 | `@vesper-std/collections` | `collections/` | module `btree`: `CacheBTree[K, V]` ordered map (`btree_new`, `insert`, `remove`, `get`, `contains_key`, `len`, `is_empty`, `clear`) with `btree_cursor` (`first`, `last`, `nth`, `lower_bound`, `cursor_first`, `entry`, `advance`, `range_into`); module `flat_table`: `FlatTable[K, V]` hash map; module `sets`: `OrderedSet[K]`, `FlatSet[K]`; module `radix_seq`: `RadixSeq[T]` with O(1) `freeze` snapshots |
 | `@vesper-std/fmt` | `fmt/` | `write_u64`, `write_i64`, `write_hex_u64`, `write_u64_radix`, `write_bool`, `write_bytes`, `parse_u64`, `parse_i64`, `parse_u64_radix` (`ParseIntError`), `fnv1a64`; module `text`: `push_u64`, `push_i64`, `push_hex_u64`, `push_u64_radix`, `push_bool` (append to a `String`), `u64_to_string`, `i64_to_string`, `parse_u64_str`, `parse_i64_str`, `parse_u64_radix_str` (from a `Str`) |
 | `@vesper-std/bytes` | `bytes/` | `read_u8`, `read_{u16,u32,u64,i64}_{le,be}` (an `Option`), `push_*` (append to a `ChunkSeq[u8]`), `put_*` (overwrite in a `Slice[u8]`, `false` when out of range); module `ascii`: ASCII byte constants by name (`SPACE`, `DIGIT_ZERO`, `OPEN_BRACE`, ...) |
-| `@vesper-std/cpu` | `cpu/` | CPU instructions under `eff [Ffi[StdCpu]]`, emitted by the native backend: `x86_cpuid`, `x86_has_rdrand`, `x86_rdtsc`, `x86_rdpmc`, `x86_rdrand64`, `aarch64_cntvct`, `aarch64_pmccntr`, `aarch64_pmevcntr`, `aarch64_rndr` |
+| `@vesper-std/cpu` | `cpu/` | CPU instructions under `eff [Ffi[StdCpu]]`, emitted by the native backend: `x86_cpuid`, `x86_has_rdrand`, `x86_rdtsc`, `x86_rdpmc`, `x86_rdrand64`, `x86_pause`, `aarch64_cntvct`, `aarch64_pmccntr`, `aarch64_pmevcntr`, `aarch64_rndr`, `aarch64_yield` |
 | `@vesper-std/toml` | `toml/` | `parse` (a `Doc`: the `toml` crate's tree with toml_edit's entry order and spans, or its exact error text) and `dump` (a canonical text form for differential tests) |
 | `@vesper-std/sugar` | `sugar/` | control-flow `sugar` (manuscript §7.5): `guard let PAT = e else { .. };` binds `PAT` for the rest of the block or leaves it; `when let PAT = e { .. }` runs the block only when `e` matches. Import them with `use @vesper-std/sugar::{guard, when};` |
 | `@vesper-std/stream` | `stream/` | `Stream`, `EffStream`, `TryStream`, `IntoStream`, `Sink`, and the linear `Emit` effect. Includes pull sources, lazy adapters, terminal folds, and push handlers. |
@@ -28,6 +28,7 @@ ceiling.
 | `@vesper-std/env` | `env/` | Process arguments, environment variables and current directory, over `StdEnv` |
 | `@vesper-std/fs` | `fs/` | Files and directories, over `StdFs` |
 | `@vesper-std/process` | `process/` | Child processes, over `StdProcess` (see [its README](process/README.md)) |
+| `@vesper-std/sync` | `sync/` | Concurrency primitives (`Park`, `SpinLock`, `RawMutex`, `Mutex[T]`, `Condvar`, `RawRwLock`, `RwLock[T]`, `Once`, `OnceLock[T]`, `Barrier`, `Semaphore`, `BoundedQueue[T]`), over `StdSync` (see [its README](sync/README.md)) |
 | `@vesper-std/terminal` | `terminal/` | Terminal access, over `StdTerminal` |
 | `@vesper-std/script` | `script/` | Owned OS strings (uninterpreted bytes on POSIX, WTF-8 on Windows) for scripts |
 | `@vesper-std/cli` | `cli/` | Runtime support for a script's derived command line |
@@ -48,6 +49,7 @@ The channel operations rebind the same local after each protocol step.
 | `@vesper-std/core::silicon` | `modify_reg` | `modify_reg inout uart.cr { .txe = 1, .rxe = 1 };` reads once, applies the word's setters in order and writes once. The register must support both operations. |
 | `@vesper-std/core::fip` | `morph` | `morph sink node { Color::Black(n) => Color::Red(n), other => other }` rebuilds a box. Use `@fip` to require reuse. |
 | `@vesper-std/core::pulse` | `par`, `within` | `par { a() } and { b() }` joins both children. `within d { work() } on_timeout { recover() }` requires a recovery arm. |
+| `@vesper-std/sync` | `holding_lock` | `holding_lock ticket = mutex { work() }` acquires a linear `MutexTicket` and unlocks before normal exit, early `return`, or `Fail::raise`. |
 | `@vesper-std/verify` | `ghost_calc`, `while_verified` | `ghost calc { a == b; <= c }` shares the middle term. `while c invariant p decreases d { step(); }` also accepts a loop with no `decreases` clause. |
 
 A local destination needs an explicit type and exclusive storage.

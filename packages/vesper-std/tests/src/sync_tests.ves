@@ -1,0 +1,339 @@
+// Integration tests for `@vesper-std/sync`.
+//
+// `check_sync_sim` exercises every primitive under the pure `run_with_sim_park`
+// handler (0 on pass, else failing check ID).
+// `check_sync_os` exercises the same suite against the host OS futex backend
+// via `run_with_os_park` (`WaitOnAddress` on Windows, `SYS_futex` on Linux,
+// `__ulock_wait2` on macOS).
+// `run_sync_tests` runs both suites and serves as a native `--entry` point for
+// `vesper build` / `vesper run`.
+
+use @vesper-std/sync::{Park, SimParkStats, run_with_os_park, run_with_sim_park};
+use @vesper-std/sync::barrier::Barrier;
+use @vesper-std/sync::condvar::Condvar;
+use @vesper-std/sync::mutex::Mutex;
+use @vesper-std/sync::once::{Once, OnceLock};
+use @vesper-std/sync::queue::{BoundedQueue, QueueError};
+use @vesper-std/sync::raw_mutex::RawMutex;
+use @vesper-std/sync::rwlock::{RawRwLock, RwLock};
+use @vesper-std/sync::semaphore::Semaphore;
+use @vesper-std/sync::spin::SpinLock;
+
+const CHECK_SPINLOCK: u64 = 1;
+const CHECK_RAW_MUTEX: u64 = 2;
+const CHECK_MUTEX: u64 = 3;
+const CHECK_CONDVAR: u64 = 4;
+const CHECK_RAW_RWLOCK: u64 = 5;
+const CHECK_RWLOCK: u64 = 6;
+const CHECK_ONCE: u64 = 7;
+const CHECK_ONCE_LOCK: u64 = 8;
+const CHECK_BARRIER: u64 = 9;
+const CHECK_SEMAPHORE: u64 = 10;
+const CHECK_QUEUE: u64 = 11;
+const CHECK_OS_OFFSET: u64 = 100;
+
+const CV_SHORT_TIMEOUT_NS: u64 = 1000000;
+const SEM_INITIAL_PERMITS: u32 = 3;
+const QUEUE_TEST_CAP: u64 = 4;
+const QUEUE_TEST_ITEMS: u64 = 32;
+
+fn first_err(ok: bool, id: u64, prior: u64) -> u64 {
+    if prior != 0 {
+        prior
+    } else if ok {
+        0
+    } else {
+        id
+    }
+}
+
+fn check_spinlock_suite() -> bool {
+    let lock = SpinLock::new();
+    if lock.is_locked() {
+        return false;
+    }
+    let ticket = lock.acquire();
+    let locked = lock.is_locked();
+    let busy = match lock.try_acquire() {
+        Option::None => true,
+        Option::Some(extra) => {
+            lock.unlock(sink extra);
+            false
+        },
+    };
+    lock.unlock(sink ticket);
+    let val = lock.with_lock(|| 42u64);
+    locked && busy && !lock.is_locked() && val == 42u64
+}
+
+fn check_raw_mutex_suite() -> bool eff [Park] {
+    let m = RawMutex::new();
+    let t = m.acquire();
+    let locked = m.is_locked();
+    let busy = match m.try_acquire() {
+        Option::None => true,
+        Option::Some(extra) => {
+            m.unlock(sink extra);
+            false
+        },
+    };
+    m.unlock(sink t);
+    locked && busy && !m.is_locked()
+}
+
+fn bump_double(inout v: u64) -> u64 {
+    v = wrapping_add(v, 11);
+    wrapping_add(v, v)
+}
+
+fn bump_one(inout v: u64) -> u64 {
+    v = wrapping_add(v, 1);
+    v
+}
+
+fn bump_twenty(inout v: u64) -> u64 {
+    v = wrapping_add(v, 20);
+    v
+}
+
+fn add_thirty_two(inout v: u64) {
+    v = wrapping_add(v, 32);
+}
+
+fn read_u64(in v: u64) -> u64 {
+    v
+}
+
+fn check_mutex_suite() -> bool eff [Park] {
+    let mut m = Mutex::new(10u64);
+    let doubled = m.with_lock(bump_double);
+    let tried = match m.try_with_lock(bump_one) {
+        Option::Some(v) => v,
+        Option::None => 0u64,
+    };
+    let ticket = m.acquire();
+    let bumped = m.with_ticket(in ticket, bump_twenty);
+    m.unlock(sink ticket);
+    let final_val = m.into_inner();
+    doubled == 42 && tried == 22 && bumped == 42 && final_val == 42
+}
+
+fn check_condvar_suite() -> bool eff [Park] {
+    let m = RawMutex::new();
+    let cv = Condvar::new();
+    cv.notify_one();
+    cv.notify_all();
+    let t1 = m.acquire();
+    let (t2, res) = cv.wait_timeout_ns(in m, sink t1, CV_SHORT_TIMEOUT_NS);
+    let t3 = cv.wait_while(in m, sink t2, || false);
+    m.unlock(sink t3);
+    res.timed_out() && !m.is_locked()
+}
+
+fn check_raw_rwlock_suite() -> bool eff [Park] {
+    let rw = RawRwLock::new();
+    let r1 = rw.acquire_read();
+    let r2 = rw.acquire_read();
+    let two_readers = rw.active_readers() == 2 && !rw.is_write_locked();
+    let write_blocked = match rw.try_acquire_write() {
+        Option::None => true,
+        Option::Some(w) => {
+            rw.unlock_write(sink w);
+            false
+        },
+    };
+    rw.unlock_read(sink r1);
+    rw.unlock_read(sink r2);
+
+    let w = rw.acquire_write();
+    let writer_active = rw.is_write_locked() && rw.active_readers() == 0;
+    let read_blocked = match rw.try_acquire_read() {
+        Option::None => true,
+        Option::Some(r) => {
+            rw.unlock_read(sink r);
+            false
+        },
+    };
+
+    let r_down = rw.downgrade(sink w);
+    let downgraded = !rw.is_write_locked() && rw.active_readers() == 1;
+    let peer_ok = match rw.try_acquire_read() {
+        Option::Some(r_peer) => {
+            let two = rw.active_readers() == 2;
+            rw.unlock_read(sink r_peer);
+            two
+        },
+        Option::None => false,
+    };
+    rw.unlock_read(sink r_down);
+    two_readers && write_blocked && writer_active && read_blocked
+        && downgraded && peer_ok && rw.active_readers() == 0
+}
+
+fn check_rwlock_suite() -> bool eff [Park] {
+    let mut lock = RwLock::new(10u64);
+    let before = lock.with_read(read_u64);
+    lock.with_write(add_thirty_two);
+    let after = lock.with_read(read_u64);
+    before == 10 && after == 42 && lock.into_inner() == 42
+}
+
+fn check_once_suite() -> bool eff [Park] {
+    let once = Once::new();
+    let attempts = Atomic::new(0u32);
+    let first_failed = match once.call_once_try(|| {
+        let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+        Result::Err(7u32)
+    }) {
+        Result::Err(code) => code == 7u32,
+        Result::Ok(_) => false,
+    };
+    let still_incomplete = !once.is_completed();
+    let second_ok = match once.call_once_try(|| {
+        let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+        Result::Ok(())
+    }) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    once.call_once(|| {
+        let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+    });
+    first_failed && still_incomplete && second_ok && once.is_completed()
+        && attempts.load(MemoryOrder::Relaxed) == 2u32
+}
+
+fn check_once_lock_suite() -> bool eff [Park] {
+    let mut cell = OnceLock::new[u64]();
+    let initially_none = match cell.get_copy() {
+        Option::None => true,
+        Option::Some(_) => false,
+    };
+    let failed = match cell.with_or_try_init(|| Result::Err(9u32), read_u64) {
+        Result::Err(e) => e == 9u32,
+        Result::Ok(_) => false,
+    };
+    let initialized = match cell.with_or_init(|| 42u64, read_u64) {
+        Option::Some(v) => v == 42u64,
+        Option::None => false,
+    };
+    let read_copy = match cell.get_copy() {
+        Option::Some(v) => v == 42u64,
+        Option::None => false,
+    };
+    let taken = match cell.take() {
+        Option::Some(v) => v == 42u64,
+        Option::None => false,
+    };
+    initially_none && failed && initialized && read_copy && taken && !cell.is_initialized()
+}
+
+fn check_barrier_suite() -> bool eff [Park] {
+    let b = Barrier::new(1);
+    let r1 = b.wait();
+    let r2 = b.wait();
+    b.parties() == 1 && b.generation() == 2 && r1.is_leader() && r2.is_leader()
+}
+
+fn check_semaphore_suite() -> bool eff [Park] {
+    let sem = Semaphore::new(SEM_INITIAL_PERMITS);
+    let p1 = sem.acquire();
+    let p2 = sem.acquire_many(2);
+    let exhausted = match sem.try_acquire() {
+        Option::None => true,
+        Option::Some(extra) => {
+            sem.release(sink extra);
+            false
+        },
+    };
+    let zero_avail = sem.available_permits() == 0;
+    sem.release(sink p1);
+    sem.release(sink p2);
+    exhausted && zero_avail && sem.available_permits() == SEM_INITIAL_PERMITS
+}
+
+fn check_queue_suite() -> bool eff [Park] {
+    let mut q = BoundedQueue::new[u64](QUEUE_TEST_CAP);
+    let mut pushed: u64 = 0;
+    let mut popped: u64 = 0;
+    let mut ok = true;
+    while popped < QUEUE_TEST_ITEMS {
+        while pushed < QUEUE_TEST_ITEMS && q.len() < QUEUE_TEST_CAP {
+            match q.try_push(pushed) {
+                Result::Ok(_) => { pushed = wrapping_add(pushed, 1); },
+                Result::Err(_) => { ok = false; break; },
+            }
+        }
+        if q.len() == QUEUE_TEST_CAP {
+            match q.try_push(pushed) {
+                Result::Err((_, QueueError::Full)) => {},
+                _ => { ok = false; },
+            }
+        }
+        match q.try_pop() {
+            Result::Ok(v) => {
+                if v != popped {
+                    ok = false;
+                }
+                popped = wrapping_add(popped, 1);
+            },
+            Result::Err(_) => { ok = false; break; },
+        }
+    }
+    q.close();
+    let closed_push = match q.push(99u64) {
+        Result::Err(v) => v == 99u64,
+        Result::Ok(_) => false,
+    };
+    let drained = match q.pop() {
+        Option::None => true,
+        Option::Some(_) => false,
+    };
+    ok && closed_push && drained && q.is_closed() && q.is_empty()
+}
+
+fn run_sync_suite() -> u64 eff [Park] {
+    let mut r: u64 = 0;
+    r = first_err(check_spinlock_suite(), CHECK_SPINLOCK, r);
+    r = first_err(check_raw_mutex_suite(), CHECK_RAW_MUTEX, r);
+    r = first_err(check_mutex_suite(), CHECK_MUTEX, r);
+    r = first_err(check_condvar_suite(), CHECK_CONDVAR, r);
+    r = first_err(check_raw_rwlock_suite(), CHECK_RAW_RWLOCK, r);
+    r = first_err(check_rwlock_suite(), CHECK_RWLOCK, r);
+    r = first_err(check_once_suite(), CHECK_ONCE, r);
+    r = first_err(check_once_lock_suite(), CHECK_ONCE_LOCK, r);
+    r = first_err(check_barrier_suite(), CHECK_BARRIER, r);
+    r = first_err(check_semaphore_suite(), CHECK_SEMAPHORE, r);
+    r = first_err(check_queue_suite(), CHECK_QUEUE, r);
+    r
+}
+
+// Pure simulation suite (0 on pass, else failing check ID 1..11).
+pub fn check_sync_sim() -> u64 {
+    let (result, _) = run_with_sim_park(|| run_sync_suite());
+    result
+}
+
+// Host OS futex suite (0 on pass, else failing check ID 1..11).
+pub fn check_sync_os() -> u64 eff [Ffi[StdSync]] {
+    run_with_os_park(|| run_sync_suite())
+}
+
+// Combined entry point for `vesper build` / `vesper run`: returns 0 on pass.
+pub fn run_sync_tests() -> u64 eff [Ffi[StdSync]] {
+    let sim = check_sync_sim();
+    if sim != 0 {
+        return sim;
+    }
+    let os_res = check_sync_os();
+    if os_res != 0 {
+        return wrapping_add(CHECK_OS_OFFSET, os_res);
+    }
+    0
+}
+
+test {
+    pub fn check_sync() -> u64 {
+        check_sync_sim()
+    }
+}

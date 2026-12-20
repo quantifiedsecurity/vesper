@@ -1,0 +1,200 @@
+// Bounded FIFO queue (`BoundedQueue[T]`) built over `RawMutex`, two `Condvar`s
+// (`not_empty` and `not_full`), and a two-stack amortized O(1) buffer.
+
+use self::{Park, run_with_sim_park};
+use self::condvar::Condvar;
+use self::raw_mutex::{MutexTicket, RawMutex};
+
+pub copy enum QueueError {
+    Full,
+    Empty,
+    Closed,
+}
+
+pub struct BoundedQueue[T: mod affine] {
+    cap: u64,
+    closed: bool,
+    inbox: ChunkSeq[T],
+    outbox: ChunkSeq[T],
+    lock: RawMutex,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl [T: mod affine] BoundedQueue[T] {
+    // Create a bounded queue with capacity `capacity` (minimum 1).
+    pub fn new(capacity: u64) -> BoundedQueue[T] eff [Park] {
+        let normalized = if capacity == 0 { 1u64 } else { capacity };
+        BoundedQueue {
+            cap: normalized,
+            closed: false,
+            inbox: ChunkSeq::with_capacity[T](normalized),
+            outbox: ChunkSeq::with_capacity[T](normalized),
+            lock: RawMutex::new(),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    pub fn with_keys(
+        capacity: u64,
+        lock_key: u64,
+        not_empty_key: u64,
+        not_full_key: u64,
+    ) -> BoundedQueue[T] {
+        let normalized = if capacity == 0 { 1u64 } else { capacity };
+        BoundedQueue {
+            cap: normalized,
+            closed: false,
+            inbox: ChunkSeq::with_capacity[T](normalized),
+            outbox: ChunkSeq::with_capacity[T](normalized),
+            lock: RawMutex::with_key(lock_key),
+            not_empty: Condvar::with_key(not_empty_key),
+            not_full: Condvar::with_key(not_full_key),
+        }
+    }
+
+    pub fn capacity(in self) -> u64 {
+        self.cap
+    }
+
+    pub fn len(in self) -> u64 {
+        wrapping_add(self.inbox.len(), self.outbox.len())
+    }
+
+    pub fn is_empty(in self) -> bool {
+        self.inbox.is_empty() && self.outbox.is_empty()
+    }
+
+    pub fn is_closed(in self) -> bool {
+        self.closed
+    }
+
+    fn refill_outbox(inout self) {
+        if self.outbox.is_empty() {
+            while !self.inbox.is_empty() {
+                match self.inbox.pop() {
+                    Option::Some(v) => self.outbox.push(sink v),
+                    Option::None => break,
+                }
+            }
+        }
+    }
+
+    // Try to push without blocking. Returns `Result::Err((value, QueueError::Full))`
+    // or `Result::Err((value, QueueError::Closed))` on failure.
+    pub fn try_push(inout self, sink value: T) -> Result[Unit, (T, QueueError)] eff [Park] {
+        let ticket = self.lock.acquire();
+        if self.closed {
+            self.lock.unlock(sink ticket);
+            return Result::Err((value, QueueError::Closed));
+        }
+        if self.len() >= self.cap {
+            self.lock.unlock(sink ticket);
+            return Result::Err((value, QueueError::Full));
+        }
+        self.inbox.push(sink value);
+        self.not_empty.notify_one();
+        self.lock.unlock(sink ticket);
+        Result::Ok(())
+    }
+
+    // Push `value`, blocking on `not_full` while the queue is full.
+    // Returns `Result::Err(value)` if the queue is closed.
+    pub fn push(inout self, sink value: T) -> Result[Unit, T] eff [Park] {
+        loop {
+            let ticket = self.lock.acquire();
+            if self.closed {
+                self.lock.unlock(sink ticket);
+                return Result::Err(value);
+            }
+            if self.len() < self.cap {
+                self.inbox.push(sink value);
+                self.not_empty.notify_one();
+                self.lock.unlock(sink ticket);
+                return Result::Ok(());
+            }
+            let after = self.not_full.wait(in self.lock, sink ticket);
+            self.lock.unlock(sink after);
+        }
+    }
+
+    // Try to pop the oldest item without blocking.
+    pub fn try_pop(inout self) -> Result[T, QueueError] eff [Park] {
+        let ticket = self.lock.acquire();
+        self.refill_outbox();
+        match self.outbox.pop() {
+            Option::Some(v) => {
+                self.not_full.notify_one();
+                self.lock.unlock(sink ticket);
+                Result::Ok(v)
+            },
+            Option::None => {
+                let err = if self.closed {
+                    QueueError::Closed
+                } else {
+                    QueueError::Empty
+                };
+                self.lock.unlock(sink ticket);
+                Result::Err(err)
+            },
+        }
+    }
+
+    // Pop the oldest item, blocking on `not_empty` until an item arrives or
+    // the queue is closed and drained.
+    pub fn pop(inout self) -> Option[T] eff [Park] {
+        loop {
+            let ticket = self.lock.acquire();
+            if !self.is_empty() || self.closed {
+                self.refill_outbox();
+                match self.outbox.pop() {
+                    Option::Some(v) => {
+                        self.not_full.notify_one();
+                        self.lock.unlock(sink ticket);
+                        return Option::Some(v);
+                    },
+                    Option::None => {
+                        self.lock.unlock(sink ticket);
+                        return Option::None;
+                    },
+                }
+            }
+            let after = self.not_empty.wait(in self.lock, sink ticket);
+            self.lock.unlock(sink after);
+        }
+    }
+
+    // Close the queue and wake all waiting producers and consumers.
+    pub fn close(inout self) eff [Park] {
+        let ticket = self.lock.acquire();
+        self.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+        self.lock.unlock(sink ticket);
+    }
+}
+
+test {
+    fn test_bounded_queue_fifo_capacity_and_close() -> bool {
+        let (ok, _) = run_with_sim_park(|| {
+            let mut q = BoundedQueue::new[u64](2);
+            let p1 = match q.try_push(10u64) { Result::Ok(_) => true, _ => false };
+            let p2 = match q.try_push(20u64) { Result::Ok(_) => true, _ => false };
+            let full = match q.try_push(30u64) {
+                Result::Err((v, QueueError::Full)) => v == 30u64,
+                _ => false,
+            };
+            let first = match q.try_pop() { Result::Ok(v) => v == 10u64, _ => false };
+            let p3 = match q.push(30u64) { Result::Ok(_) => true, _ => false };
+            q.close();
+            let closed_push = match q.push(40u64) { Result::Err(v) => v == 40u64, _ => false };
+            let second = match q.pop() { Option::Some(v) => v == 20u64, _ => false };
+            let third = match q.pop() { Option::Some(v) => v == 30u64, _ => false };
+            let drained = match q.pop() { Option::None => true, _ => false };
+            p1 && p2 && full && first && p3 && closed_push && second && third && drained
+                && q.is_closed() && q.is_empty()
+        });
+        ok
+    }
+}

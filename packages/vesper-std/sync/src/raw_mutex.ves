@@ -1,0 +1,217 @@
+// Three-state futex `RawMutex` (Drepper protocol) with linear `MutexTicket`.
+//
+// State encoding:
+//   0 = UNLOCKED   (no owner, no parked waiters)
+//   1 = LOCKED     (owned, no known parked waiters; unlock skips `Park::wake_one`)
+//   2 = CONTENDED  (owned, one or more waiters may be parked; unlock wakes one)
+
+use self::{NO_TIMEOUT_NS, Park, run_with_sim_park};
+
+const RAW_MUTEX_UNLOCKED: u32 = 0;
+const RAW_MUTEX_LOCKED: u32 = 1;
+const RAW_MUTEX_CONTENDED: u32 = 2;
+const RAW_MUTEX_SPIN_LIMIT: u32 = 40;
+
+// Linear proof of holding a `RawMutex`. Cannot be silently dropped; must be
+// returned to `RawMutex::unlock` or transferred to `Condvar::wait`.
+pub linear struct MutexTicket {
+    key: u64,
+}
+
+impl MutexTicket {
+    pub fn wait_key(in self) -> u64 {
+        self.key
+    }
+}
+
+pub struct RawMutex {
+    state: Atomic[u32],
+    wait_key: u64,
+}
+
+impl RawMutex {
+    // Construct a new unlocked `RawMutex` with a fresh wait key from `Park`.
+    pub fn new() -> RawMutex eff [Park] {
+        let key = Park::alloc_key();
+        RawMutex {
+            state: Atomic::new(RAW_MUTEX_UNLOCKED),
+            wait_key: key,
+        }
+    }
+
+    // Construct a new unlocked `RawMutex` with an explicit wait key (pure, no effects).
+    pub fn with_key(wait_key: u64) -> RawMutex {
+        RawMutex {
+            state: Atomic::new(RAW_MUTEX_UNLOCKED),
+            wait_key,
+        }
+    }
+
+    pub fn wait_key(in self) -> u64 {
+        self.wait_key
+    }
+
+    pub fn is_locked(in self) -> bool {
+        self.state.load(MemoryOrder::Relaxed) != RAW_MUTEX_UNLOCKED
+    }
+
+    // Non-blocking acquisition (pure, no `Park` effect).
+    pub fn try_acquire(in self) -> Option[MutexTicket] {
+        match self.state.compare_exchange(
+            RAW_MUTEX_UNLOCKED,
+            RAW_MUTEX_LOCKED,
+            MemoryOrder::Acquire,
+            MemoryOrder::Relaxed,
+        ) {
+            Result::Ok(_) => Option::Some(MutexTicket { key: self.wait_key }),
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    // Blocking acquisition. Fast path is one uncontended CAS (`0 -> 1`).
+    // Contended path spins briefly with `Park::spin_hint`, marks state
+    // `CONTENDED` (`2`), and parks using the epoch-guarded futex protocol.
+    pub fn acquire(in self) -> MutexTicket eff [Park] {
+        match self.state.compare_exchange(
+            RAW_MUTEX_UNLOCKED,
+            RAW_MUTEX_LOCKED,
+            MemoryOrder::Acquire,
+            MemoryOrder::Relaxed,
+        ) {
+            Result::Ok(_) => return MutexTicket { key: self.wait_key },
+            Result::Err(_) => {},
+        }
+        self.acquire_contended()
+    }
+
+    fn acquire_contended(in self) -> MutexTicket eff [Park] {
+        let mut spins: u32 = 0;
+        loop {
+            let current = self.state.load(MemoryOrder::Relaxed);
+            if current == RAW_MUTEX_UNLOCKED {
+                // Once contended, re-acquire as CONTENDED so other waiters are not stranded.
+                match self.state.compare_exchange(
+                    RAW_MUTEX_UNLOCKED,
+                    RAW_MUTEX_CONTENDED,
+                    MemoryOrder::Acquire,
+                    MemoryOrder::Relaxed,
+                ) {
+                    Result::Ok(_) => return MutexTicket { key: self.wait_key },
+                    Result::Err(_) => continue,
+                }
+            }
+
+            if current == RAW_MUTEX_LOCKED && spins < RAW_MUTEX_SPIN_LIMIT {
+                Park::spin_hint();
+                spins = wrapping_add(spins, 1);
+                continue;
+            }
+
+            // Snapshot bucket epoch before marking CONTENDED and re-checking state (SeqCst).
+            let ep = Park::epoch(self.wait_key);
+            let observed = if current == RAW_MUTEX_CONTENDED {
+                self.state.load(MemoryOrder::SeqCst)
+            } else {
+                match self.state.compare_exchange(
+                    RAW_MUTEX_LOCKED,
+                    RAW_MUTEX_CONTENDED,
+                    MemoryOrder::SeqCst,
+                    MemoryOrder::SeqCst,
+                ) {
+                    Result::Ok(_) => RAW_MUTEX_CONTENDED,
+                    Result::Err(prev) => prev,
+                }
+            };
+
+            if observed == RAW_MUTEX_CONTENDED {
+                let _ = Park::wait(self.wait_key, ep, NO_TIMEOUT_NS);
+                spins = 0;
+            }
+        }
+    }
+
+    // Release the lock, consuming the linear `MutexTicket`.
+    // Fast path: when no waiter is parked (`LOCKED`), skips `Park::wake_one`.
+    pub fn unlock(in self, sink ticket: MutexTicket) eff [Park] {
+        let MutexTicket { key: _ } = ticket;
+        let prev = self.state.swap(RAW_MUTEX_UNLOCKED, MemoryOrder::SeqCst);
+        if prev == RAW_MUTEX_CONTENDED {
+            let _ = Park::wake_one(self.wait_key);
+        }
+    }
+}
+
+// Acquire `$lock` for the duration of `$body`, unlocking on normal completion,
+// early `return`, `break`, or `Fail::raise` before resuming the block exit.
+pub sugar holding_lock: expr emits eff [Park] {
+    rule (holding_lock $ticket:ident = $lock:expr $body:scope) => {
+        {
+            let $ticket = ($lock).acquire();
+            let exit = $body;
+            ($lock).unlock(sink $ticket);
+            exit.resume()
+        }
+    }
+}
+
+test {
+    fn test_raw_mutex_uncontended_skips_wake() -> bool {
+        let (ok, stats) = run_with_sim_park(|| {
+            let m = RawMutex::new();
+            let t = m.acquire();
+            let locked = m.is_locked();
+            let busy = match m.try_acquire() {
+                Option::None => true,
+                Option::Some(extra) => {
+                    m.unlock(sink extra);
+                    false
+                },
+            };
+            m.unlock(sink t);
+            locked && busy && !m.is_locked()
+        });
+        ok && stats.waits == 0 && stats.wake_ones == 0
+    }
+
+    fn early_return_under_lock(in m: RawMutex, early: bool) -> u64 eff [Park] {
+        let v: u64 = holding_lock ticket = m {
+            let _k = ticket.wait_key();
+            if early {
+                return 7;
+            }
+            41
+        };
+        wrapping_add(v, 1)
+    }
+
+    fn test_holding_lock_unlocks_on_normal_and_early_return() -> bool {
+        let (ok, _) = run_with_sim_park(|| {
+            let m = RawMutex::new();
+            let a = early_return_under_lock(in m, false);
+            let b = early_return_under_lock(in m, true);
+            a == 42 && b == 7 && !m.is_locked()
+        });
+        ok
+    }
+
+    fn fail_under_lock(in m: RawMutex) -> u64 eff [Park, Fail[RuntimeError]] {
+        holding_lock ticket = m {
+            let _k = ticket.wait_key();
+            Fail::raise(RuntimeError::DivisionByZero)
+        }
+    }
+
+    fn test_holding_lock_unlocks_on_fail() -> bool {
+        let (ok, _) = run_with_sim_park(|| {
+            let m = RawMutex::new();
+            let caught = handle Fail[RuntimeError] in {
+                fail_under_lock(in m)
+            } with {
+                return _ => false,
+                raise(err, _) => err == RuntimeError::DivisionByZero,
+            };
+            caught && !m.is_locked()
+        });
+        ok
+    }
+}

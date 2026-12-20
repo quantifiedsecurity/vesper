@@ -85,7 +85,7 @@ try {
         }
     }
     if (!$inputs.Count) { throw 'The CLI link plan has no package inputs.' }
-    $arguments = @('/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/DEBUG:NONE', '/OPT:REF,ICF', "/OUT:$outPath", $objectPath) + $inputs + $staticCrt
+    $arguments = @('/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/STACK:67108864', '/DEBUG:NONE', '/OPT:REF,ICF', "/OUT:$outPath", $objectPath) + $inputs + $staticCrt
     Invoke-Tool $link $arguments
 } finally {
     $work.Delete($true)

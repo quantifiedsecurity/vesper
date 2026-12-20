@@ -1,0 +1,151 @@
+// Counting `Semaphore` issuing linear `Permit` resources.
+//
+// `Permit` is `linear`, so acquired permits cannot be leaked by early returns
+// or forgotten code paths; they must be returned via `Semaphore::release`.
+
+use self::{NO_TIMEOUT_NS, Park, run_with_sim_park};
+
+const SEM_SPIN_LIMIT: u32 = 40;
+
+pub linear struct Permit {
+    count: u32,
+}
+
+impl Permit {
+    pub fn count(in self) -> u32 {
+        self.count
+    }
+}
+
+pub struct Semaphore {
+    permits: Atomic[u32],
+    waiters: Atomic[u32],
+    wait_key: u64,
+}
+
+impl Semaphore {
+    pub fn new(initial: u32) -> Semaphore eff [Park] {
+        let key = Park::alloc_key();
+        Semaphore {
+            permits: Atomic::new(initial),
+            waiters: Atomic::new(0u32),
+            wait_key: key,
+        }
+    }
+
+    pub fn with_key(wait_key: u64, initial: u32) -> Semaphore {
+        Semaphore {
+            permits: Atomic::new(initial),
+            waiters: Atomic::new(0u32),
+            wait_key,
+        }
+    }
+
+    pub fn available_permits(in self) -> u32 {
+        self.permits.load(MemoryOrder::Acquire)
+    }
+
+    // Attempt to acquire `count` permits without blocking.
+    pub fn try_acquire_many(in self, count: u32) -> Option[Permit] {
+        if count == 0 {
+            return Option::Some(Permit { count: 0 });
+        }
+        let mut avail = self.permits.load(MemoryOrder::Relaxed);
+        loop {
+            if avail < count {
+                return Option::None;
+            }
+            let next = wrapping_sub(avail, count);
+            match self.permits.compare_exchange(
+                avail,
+                next,
+                MemoryOrder::Acquire,
+                MemoryOrder::Relaxed,
+            ) {
+                Result::Ok(_) => return Option::Some(Permit { count }),
+                Result::Err(prev) => { avail = prev; },
+            }
+        }
+    }
+
+    pub fn try_acquire(in self) -> Option[Permit] {
+        self.try_acquire_many(1u32)
+    }
+
+    // Block until `count` permits are available, then return a linear `Permit`.
+    pub fn acquire_many(in self, count: u32) -> Permit eff [Park] {
+        if count == 0 {
+            return Permit { count: 0 };
+        }
+        let mut spins: u32 = 0;
+        loop {
+            match self.try_acquire_many(count) {
+                Option::Some(permit) => return permit,
+                Option::None => {},
+            }
+
+            if spins < SEM_SPIN_LIMIT {
+                Park::spin_hint();
+                spins = wrapping_add(spins, 1);
+                continue;
+            }
+
+            let ep = Park::epoch(self.wait_key);
+            let _ = self.waiters.fetch_add(1u32, MemoryOrder::SeqCst);
+            let still_short = self.permits.load(MemoryOrder::SeqCst) < count;
+            if still_short {
+                let _ = Park::wait(self.wait_key, ep, NO_TIMEOUT_NS);
+                spins = 0;
+            }
+            let _ = self.waiters.fetch_sub(1u32, MemoryOrder::SeqCst);
+        }
+    }
+
+    pub fn acquire(in self) -> Permit eff [Park] {
+        self.acquire_many(1u32)
+    }
+
+    // Return a linear `Permit` to the semaphore and wake parked waiters.
+    pub fn release(in self, sink permit: Permit) eff [Park] {
+        let Permit { count } = permit;
+        self.add_permits(count);
+    }
+
+    // Add `count` permits and wake waiting threads if any are parked.
+    pub fn add_permits(in self, count: u32) eff [Park] {
+        if count == 0 {
+            return;
+        }
+        let _ = self.permits.fetch_add(count, MemoryOrder::SeqCst);
+        if self.waiters.load(MemoryOrder::SeqCst) > 0 {
+            if count == 1 {
+                let _ = Park::wake_one(self.wait_key);
+            } else {
+                let _ = Park::wake_all(self.wait_key);
+            }
+        }
+    }
+}
+
+test {
+    fn test_semaphore_acquire_exhaustion_and_release() -> bool {
+        let (ok, stats) = run_with_sim_park(|| {
+            let sem = Semaphore::new(3);
+            let p1 = sem.acquire();
+            let p2 = sem.acquire_many(2);
+            let exhausted = match sem.try_acquire() {
+                Option::None => true,
+                Option::Some(extra) => {
+                    sem.release(sink extra);
+                    false
+                },
+            };
+            let zero_avail = sem.available_permits() == 0;
+            let p2_count = p2.count();
+            sem.release(sink p1);
+            sem.release(sink p2);
+            exhausted && zero_avail && p2_count == 2 && sem.available_permits() == 3
+        });
+        ok && stats.waits == 0 && stats.wake_ones == 0 && stats.wake_alls == 0
+    }
+}

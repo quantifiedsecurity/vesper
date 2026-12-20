@@ -62,6 +62,7 @@ use @vesper/codegen-calls::instances::{
     function_value_instance,
     handler_inline_row,
     inline_expanded,
+    inline_function_param,
     instance_key,
     is_object,
     is_root,
@@ -754,11 +755,13 @@ fn inline_call_word(
     if !specialized(inout t, in names, in wd, k, in f) {
         return NO_CALLEE;
     }
+    let handler_inline = handler_inline_row(in t, in names, k, f.row);
+    let fn_inline = inline_function_param(inout t, in names, in wd, in f);
     // A function that returns a closure has its tag for a result (#6716).
     if t.node(f.result).kind != TyKind::Fn
         && !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result)
         && !plain_aggregate(inout ls, inout t, inout names, in wd, f.result)
-        && !(handler_inline_row(in t, in names, k, f.row)
+        && !((handler_inline || fn_inline)
             && !contains_function(inout t, in wd, f.result)
             && aggregate_type(inout ls, inout t, inout names, in wd, f.result))
     {
@@ -773,13 +776,23 @@ fn inline_call_word(
             && (scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
                 || (t.node(param.ty).kind != TyKind::Fn
                     && plain_aggregate(inout ls, inout t, inout names, in wd, param.ty)));
-        // The data a worker loop hands on stays in the caller's storage and
-        // is passed by address (#7144).
-        let worker_data = worker_loop
+        // The data a worker loop or handled effect helper hands on stays in
+        // the caller's storage and is passed by address (#7144).
+        let worker_data = (worker_loop || handler_inline)
             && pass == PASS_IN
             && in_aggregate(inout ls, inout t, inout names, in wd, k, b, param);
+        let handler_sink = handler_inline
+            && pass == PASS_SINK
+            && sink_aggregate(inout ls, inout t, inout names, in wd, k, b, param);
         let root = p.op(add(at, ARG_ROOT));
         let node = t.node(param.ty);
+        let handler_inout = handler_inline
+            && pass == PASS_INOUT
+            && widen_u64(param.pass) == PASS_INOUT
+            && !contains_function(inout t, in wd, param.ty)
+            && aggregate_type(inout ls, inout t, inout names, in wd, param.ty)
+            && root != 0
+            && is_local(in locals, root);
         let lent_scalar = pass == PASS_INOUT
             && widen_u64(param.pass) == PASS_INOUT
             && node.kind == TyKind::Named
@@ -802,6 +815,8 @@ fn inline_call_word(
             && is_bound(bound, j);
         if !scalar_in
             && !worker_data
+            && !handler_sink
+            && !handler_inout
             && !lent_scalar
             && !lent_slice
             && !viewed_slice
@@ -1058,7 +1073,7 @@ fn plain_call(
     let inline_row = inline_expanded(inout t, in names, in wd, k, in f) || worker_loop;
     if capability != 0
         || (!capability_only(in t, in names, k, info.row) && !fails && !inline_row)
-        || (row.tail != 0 && !worker_loop)
+        || (t.row(f.row).tail != 0 && !worker_loop)
         || (callee == b.parallel_for && !worker_loop)
         || intercepted(in names, k, b, callee)
         || d.is_stub(callee)

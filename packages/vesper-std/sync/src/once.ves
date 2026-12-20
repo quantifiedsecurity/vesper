@@ -1,0 +1,308 @@
+// Poison-free one-time initialization (`Once`, `OnceState`, `OnceLock[T]`).
+//
+// If an initializer fails (via `Result::Err` in `call_once_try` /
+// `with_or_try_init`), state resets from `ONCE_RUNNING` back to
+// `ONCE_INCOMPLETE` and wakes waiting threads so another caller may retry.
+
+use self::{NO_TIMEOUT_NS, Park, run_with_sim_park};
+
+const ONCE_INCOMPLETE: u32 = 0;
+const ONCE_RUNNING: u32 = 1;
+const ONCE_COMPLETE: u32 = 2;
+
+pub copy enum OnceState {
+    Incomplete,
+    Running,
+    Complete,
+}
+
+pub struct Once {
+    state: Atomic[u32],
+    wait_key: u64,
+}
+
+impl Once {
+    pub fn new() -> Once eff [Park] {
+        let key = Park::alloc_key();
+        Once {
+            state: Atomic::new(ONCE_INCOMPLETE),
+            wait_key: key,
+        }
+    }
+
+    pub fn with_key(wait_key: u64) -> Once {
+        Once {
+            state: Atomic::new(ONCE_INCOMPLETE),
+            wait_key,
+        }
+    }
+
+    pub fn is_completed(in self) -> bool {
+        self.state.load(MemoryOrder::Acquire) == ONCE_COMPLETE
+    }
+
+    pub fn state(in self) -> OnceState {
+        let s = self.state.load(MemoryOrder::Acquire);
+        if s == ONCE_COMPLETE {
+            OnceState::Complete
+        } else if s == ONCE_RUNNING {
+            OnceState::Running
+        } else {
+            OnceState::Incomplete
+        }
+    }
+
+    // Run `f` at most once across all threads. Concurrent callers park until
+    // the winning initializer finishes.
+    pub fn call_once(
+        in self,
+        in f: fn() -> Unit,
+    ) eff [Park] {
+        if self.state.load(MemoryOrder::Acquire) == ONCE_COMPLETE {
+            return;
+        }
+        loop {
+            let s = self.state.load(MemoryOrder::Acquire);
+            if s == ONCE_COMPLETE {
+                return;
+            }
+            if s == ONCE_INCOMPLETE {
+                match self.state.compare_exchange(
+                    ONCE_INCOMPLETE,
+                    ONCE_RUNNING,
+                    MemoryOrder::Acquire,
+                    MemoryOrder::Relaxed,
+                ) {
+                    Result::Ok(_) => {
+                        f();
+                        self.state.store(ONCE_COMPLETE, MemoryOrder::SeqCst);
+                        let _ = Park::wake_all(self.wait_key);
+                        return;
+                    },
+                    Result::Err(_) => continue,
+                }
+            }
+            let ep = Park::epoch(self.wait_key);
+            if self.state.load(MemoryOrder::SeqCst) == ONCE_RUNNING {
+                let _ = Park::wait(self.wait_key, ep, NO_TIMEOUT_NS);
+            }
+        }
+    }
+
+    // Fallible one-time initialization. On `Result::Err(err)`, transitions
+    // `RUNNING -> INCOMPLETE`, wakes all waiters, and returns `Result::Err(err)`
+    // so a subsequent caller can retry without poisoning.
+    pub fn call_once_try[E: mod affine](
+        in self,
+        in f: fn() -> Result[Unit, E],
+    ) -> Result[Unit, E] eff [Park] {
+        if self.state.load(MemoryOrder::Acquire) == ONCE_COMPLETE {
+            return Result::Ok(());
+        }
+        loop {
+            let s = self.state.load(MemoryOrder::Acquire);
+            if s == ONCE_COMPLETE {
+                return Result::Ok(());
+            }
+            if s == ONCE_INCOMPLETE {
+                match self.state.compare_exchange(
+                    ONCE_INCOMPLETE,
+                    ONCE_RUNNING,
+                    MemoryOrder::Acquire,
+                    MemoryOrder::Relaxed,
+                ) {
+                    Result::Ok(_) => {
+                        match f() {
+                            Result::Ok(_) => {
+                                self.state.store(ONCE_COMPLETE, MemoryOrder::SeqCst);
+                                let _ = Park::wake_all(self.wait_key);
+                                return Result::Ok(());
+                            },
+                            Result::Err(err) => {
+                                self.state.store(ONCE_INCOMPLETE, MemoryOrder::SeqCst);
+                                let _ = Park::wake_all(self.wait_key);
+                                return Result::Err(err);
+                            },
+                        }
+                    },
+                    Result::Err(_) => continue,
+                }
+            }
+            let ep = Park::epoch(self.wait_key);
+            if self.state.load(MemoryOrder::SeqCst) == ONCE_RUNNING {
+                let _ = Park::wait(self.wait_key, ep, NO_TIMEOUT_NS);
+            }
+        }
+    }
+}
+
+// Single-assignment lazy cell backed by `Once` and a 0-or-1-element `ChunkSeq[T]`.
+pub struct OnceLock[T: mod affine] {
+    once: Once,
+    slot: ChunkSeq[T],
+}
+
+impl [T: mod affine] OnceLock[T] {
+    pub fn new() -> OnceLock[T] eff [Park] {
+        OnceLock {
+            once: Once::new(),
+            slot: ChunkSeq::new[T](),
+        }
+    }
+
+    pub fn with_key(wait_key: u64) -> OnceLock[T] {
+        OnceLock {
+            once: Once::with_key(wait_key),
+            slot: ChunkSeq::new[T](),
+        }
+    }
+
+    pub fn is_initialized(in self) -> bool {
+        self.once.is_completed() && !self.slot.is_empty()
+    }
+
+    // Borrow the initialized value, if present.
+    pub fn with[R: mod affine](
+        in self,
+        f: fn(in T) -> R,
+    ) -> Option[R] {
+        if !self.once.is_completed() {
+            return Option::None;
+        }
+        match self.slot.try_get(0) {
+            Option::Some(v) => Option::Some(f(in v)),
+            Option::None => Option::None,
+        }
+    }
+
+    // Store `value` if uninitialized; returns `Result::Err(value)` if already set.
+    pub fn set(inout self, sink value: T) -> Result[Unit, T] eff [Park] {
+        if self.once.is_completed() {
+            return Result::Err(value);
+        }
+        self.slot.push(sink value);
+        self.once.state.store(ONCE_COMPLETE, MemoryOrder::SeqCst);
+        let _ = Park::wake_all(self.once.wait_key);
+        Result::Ok(())
+    }
+
+    // Initialize with `init` if empty, then lend `in T` to `f`.
+    pub fn with_or_init[R: mod affine](
+        inout self,
+        in init: fn() -> T,
+        f: fn(in T) -> R,
+    ) -> Option[R] eff [Park] {
+        if !self.once.is_completed() {
+            let v = init();
+            self.slot.push(sink v);
+            self.once.state.store(ONCE_COMPLETE, MemoryOrder::SeqCst);
+            let _ = Park::wake_all(self.once.wait_key);
+        }
+        self.with(f)
+    }
+
+    // Fallible initialization; on `Result::Err`, leaves the cell uninitialized.
+    pub fn with_or_try_init[R: mod affine, E: mod affine](
+        inout self,
+        in init: fn() -> Result[T, E],
+        f: fn(in T) -> R,
+    ) -> Result[Option[R], E] eff [Park] {
+        if !self.once.is_completed() {
+            match init() {
+                Result::Ok(v) => {
+                    self.slot.push(sink v);
+                    self.once.state.store(ONCE_COMPLETE, MemoryOrder::SeqCst);
+                    let _ = Park::wake_all(self.once.wait_key);
+                },
+                Result::Err(err) => {
+                    self.once.state.store(ONCE_INCOMPLETE, MemoryOrder::SeqCst);
+                    let _ = Park::wake_all(self.once.wait_key);
+                    return Result::Err(err);
+                },
+            }
+        }
+        Result::Ok(self.with(f))
+    }
+
+    // Take the stored value out, resetting the cell to uninitialized.
+    pub fn take(inout self) -> Option[T] {
+        let taken = self.slot.pop();
+        self.once.state.store(ONCE_INCOMPLETE, MemoryOrder::SeqCst);
+        taken
+    }
+
+    // Consume the `OnceLock` and return its stored value, if any.
+    pub fn into_inner(sink self) -> Option[T] {
+        let OnceLock { once: _, slot } = self;
+        let mut values = slot;
+        values.pop()
+    }
+}
+
+impl [T: mod copy] OnceLock[T] {
+    pub fn get_copy(in self) -> Option[T] {
+        if !self.once.is_completed() {
+            return Option::None;
+        }
+        self.slot.try_get(0)
+    }
+}
+
+test {
+    fn test_once_runs_once_and_retries_after_err() -> bool {
+        let (ok, _) = run_with_sim_park(|| {
+            let once = Once::new();
+            let attempts = Atomic::new(0u32);
+            let first_failed = match once.call_once_try(|| {
+                let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+                Result::Err(1u32)
+            }) {
+                Result::Err(code) => code == 1u32,
+                Result::Ok(_) => false,
+            };
+            let still_incomplete = !once.is_completed();
+            let second_ok = match once.call_once_try(|| {
+                let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+                Result::Ok(())
+            }) {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            };
+            once.call_once(|| {
+                let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+            });
+            first_failed && still_incomplete && second_ok && once.is_completed()
+                && attempts.load(MemoryOrder::Relaxed) == 2u32
+        });
+        ok
+    }
+
+    fn test_once_lock_init_read_take_and_retry() -> bool {
+        let (ok, _) = run_with_sim_park(|| {
+            let mut cell = OnceLock::new[u64]();
+            let initially_none = match cell.get_copy() {
+                Option::None => true,
+                Option::Some(_) => false,
+            };
+            let failed = match cell.with_or_try_init(|| Result::Err(9u32), |in v| v) {
+                Result::Err(e) => e == 9u32,
+                Result::Ok(_) => false,
+            };
+            let initialized = match cell.with_or_init(|| 42u64, |in v| v) {
+                Option::Some(v) => v == 42u64,
+                Option::None => false,
+            };
+            let read_copy = match cell.get_copy() {
+                Option::Some(v) => v == 42u64,
+                Option::None => false,
+            };
+            let taken = match cell.take() {
+                Option::Some(v) => v == 42u64,
+                Option::None => false,
+            };
+            let empty_after = !cell.is_initialized();
+            initially_none && failed && initialized && read_copy && taken && empty_after
+        });
+        ok
+    }
+}

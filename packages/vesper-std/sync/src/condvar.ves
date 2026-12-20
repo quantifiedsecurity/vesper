@@ -1,0 +1,147 @@
+// Condition variable backed by a monotonic 32-bit sequence counter and `Park`.
+//
+// Protocol (no lost wakeups):
+//   Waiter (holding `MutexTicket`):
+//     1. Snapshot `seq` and `epoch = Park::epoch(self.wait_key)`.
+//     2. Release `mutex` via `mutex.unlock(sink ticket)`.
+//     3. Re-check `self.seq.load(SeqCst) == seq`; if unchanged, `Park::wait`.
+//     4. Re-acquire `mutex` before returning a fresh `MutexTicket`.
+//   Notifier:
+//     1. Increment `self.seq` (`fetch_add(1, SeqCst)`).
+//     2. Call `Park::wake_one` or `Park::wake_all`.
+
+use self::{NO_TIMEOUT_NS, Park, ParkWaitOutcome, run_with_sim_park};
+use self::raw_mutex::{MutexTicket, RawMutex};
+
+pub copy struct WaitTimeoutResult {
+    timed_out: bool,
+}
+
+impl WaitTimeoutResult {
+    pub fn timed_out(self) -> bool {
+        self.timed_out
+    }
+}
+
+pub struct Condvar {
+    seq: Atomic[u32],
+    wait_key: u64,
+}
+
+impl Condvar {
+    pub fn new() -> Condvar eff [Park] {
+        let key = Park::alloc_key();
+        Condvar {
+            seq: Atomic::new(0u32),
+            wait_key: key,
+        }
+    }
+
+    pub fn with_key(wait_key: u64) -> Condvar {
+        Condvar {
+            seq: Atomic::new(0u32),
+            wait_key,
+        }
+    }
+
+    pub fn wait_key(in self) -> u64 {
+        self.wait_key
+    }
+
+    // Wake one waiting thread, if any.
+    pub fn notify_one(in self) eff [Park] {
+        let _ = self.seq.fetch_add(1u32, MemoryOrder::SeqCst);
+        let _ = Park::wake_one(self.wait_key);
+    }
+
+    // Wake all waiting threads.
+    pub fn notify_all(in self) eff [Park] {
+        let _ = self.seq.fetch_add(1u32, MemoryOrder::SeqCst);
+        let _ = Park::wake_all(self.wait_key);
+    }
+
+    // Atomically release `mutex`, block until notified (or spurious wakeup),
+    // and re-acquire `mutex` before returning a fresh `MutexTicket`.
+    pub fn wait(
+        in self,
+        in mutex: RawMutex,
+        sink ticket: MutexTicket,
+    ) -> MutexTicket eff [Park] {
+        let seen_seq = self.seq.load(MemoryOrder::SeqCst);
+        let ep = Park::epoch(self.wait_key);
+        mutex.unlock(sink ticket);
+        if self.seq.load(MemoryOrder::SeqCst) == seen_seq {
+            let _ = Park::wait(self.wait_key, ep, NO_TIMEOUT_NS);
+        }
+        mutex.acquire()
+    }
+
+    // Release `mutex` and wait up to `timeout_ns` nanoseconds, then re-acquire.
+    pub fn wait_timeout_ns(
+        in self,
+        in mutex: RawMutex,
+        sink ticket: MutexTicket,
+        timeout_ns: u64,
+    ) -> (MutexTicket, WaitTimeoutResult) eff [Park] {
+        let seen_seq = self.seq.load(MemoryOrder::SeqCst);
+        let ep = Park::epoch(self.wait_key);
+        mutex.unlock(sink ticket);
+        let timed_out = if self.seq.load(MemoryOrder::SeqCst) == seen_seq {
+            match Park::wait(self.wait_key, ep, timeout_ns) {
+                ParkWaitOutcome::TimedOut => true,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let fresh = mutex.acquire();
+        (fresh, WaitTimeoutResult { timed_out })
+    }
+
+    // Wait in a loop while `pred()` returns `true`, handling spurious wakeups.
+    pub fn wait_while(
+        in self,
+        in mutex: RawMutex,
+        sink ticket: MutexTicket,
+        in pred: fn() -> bool,
+    ) -> MutexTicket eff [Park] {
+        if !pred() {
+            return ticket;
+        }
+        let seen_seq = self.seq.load(MemoryOrder::SeqCst);
+        let ep = Park::epoch(self.wait_key);
+        mutex.unlock(sink ticket);
+        if self.seq.load(MemoryOrder::SeqCst) == seen_seq {
+            let _ = Park::wait(self.wait_key, ep, NO_TIMEOUT_NS);
+        }
+        loop {
+            let fresh = mutex.acquire();
+            if !pred() {
+                return fresh;
+            }
+            let seq2 = self.seq.load(MemoryOrder::SeqCst);
+            let ep2 = Park::epoch(self.wait_key);
+            mutex.unlock(sink fresh);
+            if self.seq.load(MemoryOrder::SeqCst) == seq2 {
+                let _ = Park::wait(self.wait_key, ep2, NO_TIMEOUT_NS);
+            }
+        }
+    }
+}
+
+test {
+    fn test_condvar_notify_and_timeout() -> bool {
+        let (ok, stats) = run_with_sim_park(|| {
+            let m = RawMutex::new();
+            let cv = Condvar::new();
+            cv.notify_one();
+            cv.notify_all();
+            let ticket = m.acquire();
+            let (ticket2, res) = cv.wait_timeout_ns(in m, sink ticket, 5000);
+            let ticket3 = cv.wait_while(in m, sink ticket2, || false);
+            m.unlock(sink ticket3);
+            res.timed_out() && !m.is_locked()
+        });
+        ok && stats.wake_ones == 1 && stats.wake_alls == 1 && stats.waits == 1
+    }
+}

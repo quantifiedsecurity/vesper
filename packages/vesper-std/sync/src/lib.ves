@@ -1,0 +1,229 @@
+// @vesper-std/sync: concurrency primitives built over Vesper's modal ownership,
+// atomic memory operations, and the lexical `Park` effect.
+//
+// Modules in this package:
+// - `lib`: `Park` linear effect, `ParkWaitOutcome`, OS futex handler (`run_with_os_park`),
+//   and deterministic simulation handler (`run_with_sim_park`).
+// - `spin`: freestanding `SpinLock` and `SpinTicket` with no `Park` or `Alloc` effect.
+// - `raw_mutex`: 3-state futex `RawMutex`, linear `MutexTicket`, and `holding_lock` sugar.
+// - `mutex`: `Mutex[T]` typed lock wrapper over `RawMutex`.
+// - `condvar`: sequence-counter `Condvar` and `WaitTimeoutResult`.
+// - `rwlock`: writer-preferring `RawRwLock`, `ReadTicket`, `WriteTicket`, atomic `downgrade`,
+//   and `RwLock[T]`.
+// - `once`: poison-free `Once`, `OnceState`, and `OnceLock[T]`.
+// - `barrier`: generation-counted `Barrier` and `BarrierWaitResult`.
+// - `semaphore`: counting `Semaphore` and linear `Permit`.
+// - `queue`: bounded MPMC `BoundedQueue[T]` built over `RawMutex` and `Condvar`.
+
+pub copy enum ParkWaitOutcome {
+    Woken,
+    TimedOut,
+    ValueMismatch,
+}
+
+// Sentinel passed to `Park::wait` for an unbounded wait.
+pub const NO_TIMEOUT_NS: u64 = 18446744073709551615;
+
+// Wire outcome codes returned by `StdSync::vesper_sync_park_wait`.
+const WAIT_CODE_WOKEN: u32 = 0;
+const WAIT_CODE_TIMED_OUT: u32 = 1;
+const WAIT_CODE_VALUE_MISMATCH: u32 = 2;
+
+fn decode_wait_outcome(code: u32) -> ParkWaitOutcome {
+    if code == WAIT_CODE_TIMED_OUT {
+        ParkWaitOutcome::TimedOut
+    } else if code == WAIT_CODE_VALUE_MISMATCH {
+        ParkWaitOutcome::ValueMismatch
+    } else {
+        ParkWaitOutcome::Woken
+    }
+}
+
+// Thread-parking effect abstracting OS futexes and deterministic simulators.
+//
+// Wait protocol (no lost wakeups):
+//   Waiter: `let ep = Park::epoch(key);` -> re-check state word (SeqCst) ->
+//           `Park::wait(key, ep, timeout_ns)`.
+//   Waker:  update state word (SeqCst) -> `Park::wake_one(key)` / `wake_all(key)`.
+pub linear effect Park {
+    fn alloc_key() -> u64;
+    fn epoch(key: u64) -> u32;
+    fn wait(key: u64, expected_epoch: u32, timeout_ns: u64) -> ParkWaitOutcome;
+    fn wake_one(key: u64) -> u32;
+    fn wake_all(key: u64) -> u32;
+    fn spin_hint();
+}
+
+// Direct host OS futex backend wrappers (`SYS_futex`, `__ulock_wait2`, or
+// `WaitOnAddress`) for callers writing inline `handle Park` blocks.
+pub fn os_alloc_key() -> u64 eff [Ffi[StdSync]] {
+    StdSync::vesper_sync_alloc_key()
+}
+
+pub fn os_park_epoch(key: u64) -> u32 eff [Ffi[StdSync]] {
+    StdSync::vesper_sync_park_epoch(key)
+}
+
+pub fn os_park_wait(key: u64, expected_epoch: u32, timeout_ns: u64) -> ParkWaitOutcome eff [Ffi[StdSync]] {
+    decode_wait_outcome(StdSync::vesper_sync_park_wait(key, expected_epoch, timeout_ns))
+}
+
+pub fn os_park_wake_one(key: u64) -> u32 eff [Ffi[StdSync]] {
+    StdSync::vesper_sync_park_wake_one(key)
+}
+
+pub fn os_park_wake_all(key: u64) -> u32 eff [Ffi[StdSync]] {
+    StdSync::vesper_sync_park_wake_all(key)
+}
+
+pub fn os_spin_hint() eff [Ffi[StdSync]] {
+    StdSync::vesper_sync_spin_hint();
+}
+
+// Execute `body` using the host OS futex backend (`SYS_futex`, `__ulock_wait2`,
+// or `WaitOnAddress`).
+pub fn run_with_os_park[T: mod affine, e: eff](
+    in body: fn() -> T eff [Park, e],
+) -> T eff [Ffi[StdSync], e] {
+    handle Park in {
+        body()
+    } with {
+        return value => value,
+        alloc_key(resume) => resume(os_alloc_key()),
+        epoch(key, resume) => resume(os_park_epoch(key)),
+        wait(key, expected_epoch, timeout_ns, resume) => {
+            resume(os_park_wait(key, expected_epoch, timeout_ns))
+        },
+        wake_one(key, resume) => resume(os_park_wake_one(key)),
+        wake_all(key, resume) => resume(os_park_wake_all(key)),
+        spin_hint(resume) => {
+            os_spin_hint();
+            resume(())
+        },
+    }
+}
+
+// Counters recorded by the deterministic `run_with_sim_park` handler.
+pub copy struct SimParkStats {
+    pub keys_allocated: u64,
+    pub waits: u64,
+    pub wake_ones: u64,
+    pub wake_alls: u64,
+    pub spin_hints: u64,
+    pub epoch: u32,
+}
+
+impl SimParkStats {
+    pub fn empty() -> SimParkStats {
+        SimParkStats {
+            keys_allocated: 0,
+            waits: 0,
+            wake_ones: 0,
+            wake_alls: 0,
+            spin_hints: 0,
+            epoch: 0,
+        }
+    }
+}
+
+// Execute `body` under a pure, deterministic in-process `Park` handler suitable
+// for unit tests and single-threaded simulation.
+pub fn run_with_sim_park[T: mod affine, e: eff](
+    in body: fn() -> T eff [Park, e],
+) -> (T, SimParkStats) eff [e] {
+    handle Park state stats = SimParkStats::empty() in {
+        body()
+    } with {
+        return (value, final_stats) => (value, final_stats),
+        alloc_key(stats, resume) => {
+            let next_key = wrapping_add(stats.keys_allocated, 1);
+            let updated = SimParkStats {
+                keys_allocated: next_key,
+                waits: stats.waits,
+                wake_ones: stats.wake_ones,
+                wake_alls: stats.wake_alls,
+                spin_hints: stats.spin_hints,
+                epoch: stats.epoch,
+            };
+            resume(next_key, updated)
+        },
+        epoch(_key, stats, resume) => resume(stats.epoch, stats),
+        wait(_key, expected_epoch, timeout_ns, stats, resume) => {
+            let updated = SimParkStats {
+                keys_allocated: stats.keys_allocated,
+                waits: wrapping_add(stats.waits, 1),
+                wake_ones: stats.wake_ones,
+                wake_alls: stats.wake_alls,
+                spin_hints: stats.spin_hints,
+                epoch: stats.epoch,
+            };
+            let outcome = if stats.epoch != expected_epoch {
+                ParkWaitOutcome::ValueMismatch
+            } else if timeout_ns != NO_TIMEOUT_NS {
+                ParkWaitOutcome::TimedOut
+            } else {
+                ParkWaitOutcome::Woken
+            };
+            resume(outcome, updated)
+        },
+        wake_one(_key, stats, resume) => {
+            let updated = SimParkStats {
+                keys_allocated: stats.keys_allocated,
+                waits: stats.waits,
+                wake_ones: wrapping_add(stats.wake_ones, 1),
+                wake_alls: stats.wake_alls,
+                spin_hints: stats.spin_hints,
+                epoch: wrapping_add(stats.epoch, 1),
+            };
+            resume(1u32, updated)
+        },
+        wake_all(_key, stats, resume) => {
+            let updated = SimParkStats {
+                keys_allocated: stats.keys_allocated,
+                waits: stats.waits,
+                wake_ones: stats.wake_ones,
+                wake_alls: wrapping_add(stats.wake_alls, 1),
+                spin_hints: stats.spin_hints,
+                epoch: wrapping_add(stats.epoch, 1),
+            };
+            resume(1u32, updated)
+        },
+        spin_hint(stats, resume) => {
+            let updated = SimParkStats {
+                keys_allocated: stats.keys_allocated,
+                waits: stats.waits,
+                wake_ones: stats.wake_ones,
+                wake_alls: stats.wake_alls,
+                spin_hints: wrapping_add(stats.spin_hints, 1),
+                epoch: stats.epoch,
+            };
+            resume((), updated)
+        },
+    }
+}
+
+test {
+    fn test_sim_park_tracks_keys_epochs_and_wakes() -> bool {
+        let (ok, stats) = run_with_sim_park(|| {
+            let k1 = Park::alloc_key();
+            let k2 = Park::alloc_key();
+            let e0 = Park::epoch(k1);
+            let _ = Park::wake_one(k1);
+            let e1 = Park::epoch(k1);
+            let mismatch = Park::wait(k1, e0, NO_TIMEOUT_NS);
+            let timed_out = Park::wait(k1, e1, 100);
+            Park::spin_hint();
+            let mismatch_ok = match mismatch {
+                ParkWaitOutcome::ValueMismatch => true,
+                _ => false,
+            };
+            let timeout_ok = match timed_out {
+                ParkWaitOutcome::TimedOut => true,
+                _ => false,
+            };
+            k1 == 1 && k2 == 2 && e0 == 0 && e1 == 1 && mismatch_ok && timeout_ok
+        });
+        ok && stats.keys_allocated == 2 && stats.waits == 2 && stats.wake_ones == 1
+            && stats.spin_hints == 1
+    }
+}

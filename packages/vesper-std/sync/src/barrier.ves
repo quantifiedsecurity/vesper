@@ -1,0 +1,108 @@
+// Reusable generation-counted `Barrier` over `RawMutex` and `Condvar`.
+//
+// All methods take `in self`, so a single `Barrier` can be shared across
+// `Pulse::scope` and `parallel_for` workers without `inout` contention.
+
+use self::{Park, run_with_sim_park};
+use self::condvar::Condvar;
+use self::raw_mutex::{MutexTicket, RawMutex};
+
+pub copy struct BarrierWaitResult {
+    leader: bool,
+}
+
+impl BarrierWaitResult {
+    // Returns `true` for the single thread that completed the generation.
+    pub fn is_leader(self) -> bool {
+        self.leader
+    }
+}
+
+pub struct Barrier {
+    parties: u32,
+    arrived: Atomic[u32],
+    generation: Atomic[u32],
+    lock: RawMutex,
+    cv: Condvar,
+}
+
+impl Barrier {
+    // Create a barrier for `parties` threads. A zero party count is clamped to 1.
+    pub fn new(parties: u32) -> Barrier eff [Park] {
+        let normalized = if parties == 0 { 1u32 } else { parties };
+        Barrier {
+            parties: normalized,
+            arrived: Atomic::new(0u32),
+            generation: Atomic::new(0u32),
+            lock: RawMutex::new(),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn with_keys(parties: u32, lock_key: u64, cv_key: u64) -> Barrier {
+        let normalized = if parties == 0 { 1u32 } else { parties };
+        Barrier {
+            parties: normalized,
+            arrived: Atomic::new(0u32),
+            generation: Atomic::new(0u32),
+            lock: RawMutex::with_key(lock_key),
+            cv: Condvar::with_key(cv_key),
+        }
+    }
+
+    pub fn parties(in self) -> u32 {
+        self.parties
+    }
+
+    pub fn generation(in self) -> u32 {
+        self.generation.load(MemoryOrder::Acquire)
+    }
+
+    // Block until `parties` threads have reached this barrier, then release all.
+    // Exactly one thread per generation observes `is_leader() == true`.
+    pub fn wait(in self) -> BarrierWaitResult eff [Park] {
+        let ticket = self.lock.acquire();
+        let local_gen = self.generation.load(MemoryOrder::Relaxed);
+        let arrived = wrapping_add(self.arrived.load(MemoryOrder::Relaxed), 1u32);
+
+        if arrived >= self.parties {
+            self.arrived.store(0u32, MemoryOrder::Relaxed);
+            let _ = self.generation.fetch_add(1u32, MemoryOrder::SeqCst);
+            self.cv.notify_all();
+            self.lock.unlock(sink ticket);
+            return BarrierWaitResult { leader: true };
+        }
+
+        self.arrived.store(arrived, MemoryOrder::Relaxed);
+        let next = self.cv.wait(in self.lock, sink ticket);
+        self.lock.unlock(sink next);
+        loop {
+            if self.generation.load(MemoryOrder::Acquire) != local_gen {
+                return BarrierWaitResult { leader: false };
+            }
+            let t = self.lock.acquire();
+            if self.generation.load(MemoryOrder::Acquire) != local_gen {
+                self.lock.unlock(sink t);
+                return BarrierWaitResult { leader: false };
+            }
+            let after = self.cv.wait(in self.lock, sink t);
+            self.lock.unlock(sink after);
+        }
+    }
+}
+
+test {
+    fn test_single_party_barrier_advances_generations() -> bool {
+        let (ok, stats) = run_with_sim_park(|| {
+            let b = Barrier::new(1);
+            let g0 = b.generation();
+            let r1 = b.wait();
+            let g1 = b.generation();
+            let r2 = b.wait();
+            let g2 = b.generation();
+            b.parties() == 1 && g0 == 0 && g1 == 1 && g2 == 2
+                && r1.is_leader() && r2.is_leader()
+        });
+        ok && stats.wake_alls == 2 && stats.waits == 0
+    }
+}

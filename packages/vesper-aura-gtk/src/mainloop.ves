@@ -17,10 +17,11 @@
 // * `co_worker_run` runs it on a thread of its own and posts every result to
 //   the UI through a `Dispatcher`. The worker has no GTK handle, so the only
 //   way to reach the UI is a message; a message is one word, so a result is
-//   posted as its tag (shifted left by one) and a failure as the length of
-//   its text (shifted left by one, with the low bit set). A worker whose
-//   inbox is gone, or closed while it waits for I/O, stops and reports
-//   `broken`.
+//   posted as the address of a block of C memory that holds its kind, tag
+//   and bytes (a failure holds the text). The UI side takes ownership of the
+//   block with `co_message_take`, or frees one it will not read with
+//   `co_message_discard`. A worker whose inbox is gone, or closed while it
+//   waits for I/O, stops and reports `broken`.
 use self::dispatch::{
     dispatcher_from_word,
     dispatcher_is_open,
@@ -40,14 +41,25 @@ const POLL_FIELD_MASK: u64 = 65535;
 const POLLIN: u64 = 1;
 const POLLERR: u64 = 8;
 const POLLHUP: u64 = 16;
+const POLLNVAL: u64 = 32;
 const FD_MASK: u64 = 4294967295;
 // Non-blocking GLib iterations between two looks at the caller's condition.
 pub const MAX_ITERATIONS_PER_DRAIN: u64 = 64;
 // A worker whose inbox is full retries after this many microseconds.
 const FULL_INBOX_RETRY_US: u64 = 200;
 const BACKOFF_FACTOR: u64 = 2;
-const MESSAGE_FAILED_BIT: u64 = 1;
-const MESSAGE_SHIFT: u32 = 1;
+// A posted result is a block of words: its kind, its tag, its byte count and
+// then the bytes packed eight to a word, first byte lowest.
+const PAYLOAD_KIND_WORD: u64 = 0;
+const PAYLOAD_TAG_WORD: u64 = 1;
+const PAYLOAD_LEN_WORD: u64 = 2;
+const PAYLOAD_HEADER_WORDS: u64 = 3;
+const PAYLOAD_DONE: u64 = 0;
+const PAYLOAD_FAILED: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const WORD_BYTES_SHIFT: u32 = 3;
+const BYTE_BITS: u64 = 8;
+const BYTE_INDEX_MASK: u64 = 7;
 const MICROS_PER_MILLI: u64 = 1000;
 
 // What a task is resumed with.
@@ -186,12 +198,14 @@ fn fd_readable(fd: i32) -> bool eff [Ffi[AuraLibc]] {
         return false;
     }
     let revents = wrapping_shr_u64(fds[0], POLL_REVENTS_SHIFT) & POLL_FIELD_MASK;
-    // A hung-up or failed descriptor is readable: the read reports it.
-    (revents & (POLLIN | POLLERR | POLLHUP)) != 0
+    // A hung-up, failed or closed descriptor is readable: the read reports it.
+    (revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0
 }
 
-// Move the waiting tasks whose descriptor can be read to the ready queue.
-fn wake_waiting[T: CoTask](inout co.{ready, waiting}: Co[T]) eff [Ffi[AuraLibc]] {
+// Move the waiting tasks whose descriptor can be read behind the tasks that
+// are ready, so a descriptor that stays readable cannot keep its task ahead
+// of the others.
+fn wake_waiting[T: CoTask](inout co.{next, waiting}: Co[T]) eff [Ffi[AuraLibc]] {
     let mut still = take_waiting(inout co);
     loop {
         match still.pop() {
@@ -201,7 +215,7 @@ fn wake_waiting[T: CoTask](inout co.{ready, waiting}: Co[T]) eff [Ffi[AuraLibc]]
     }
 }
 
-fn take_waiting[T: CoTask](inout co.{ready, waiting}: Co[T]) -> ChunkSeq[Slot[T]]
+fn take_waiting[T: CoTask](inout co.{next, waiting}: Co[T]) -> ChunkSeq[Slot[T]]
     eff [Ffi[AuraLibc]] {
     let mut still = ChunkSeq::with_capacity[Slot[T]](co.waiting.len());
     loop {
@@ -211,7 +225,7 @@ fn take_waiting[T: CoTask](inout co.{ready, waiting}: Co[T]) -> ChunkSeq[Slot[T]
                 if fd_readable(s.fd) {
                     s.event = CoEvent::Readable;
                     s.fd = NO_FD;
-                    co.ready.push(sink s);
+                    co.next.push(sink s);
                 } else {
                     still.push(sink s);
                 }
@@ -348,13 +362,17 @@ pub fn co_worker_run[T: CoTask](inout co: Co[T], dispatcher: u64) -> WorkerEnd
         loop {
             let message = match co.outputs.pop() {
                 Option::Some(CoOutput::Completed(result)) => {
-                    wrapping_shl_u64(result.tag, MESSAGE_SHIFT)
+                    payload_new(PAYLOAD_DONE, result.tag, in result.bytes.as_slice())
                 },
                 Option::Some(CoOutput::Failed(text)) => {
-                    wrapping_shl_u64(text.len(), MESSAGE_SHIFT) | MESSAGE_FAILED_BIT
+                    payload_new(PAYLOAD_FAILED, 0, in text.as_slice())
                 },
                 Option::None => break,
             };
+            if message == NULL {
+                co_cancel_all(inout co);
+                return WorkerEnd { posted, broken: true };
+            }
             loop {
                 let status = dispatcher_send_word(dispatcher, message);
                 if status == SEND_OK {
@@ -362,6 +380,7 @@ pub fn co_worker_run[T: CoTask](inout co: Co[T], dispatcher: u64) -> WorkerEnd
                     break;
                 }
                 if status != SEND_FULL {
+                    co_message_discard(message);
                     co_cancel_all(inout co);
                     return WorkerEnd { posted, broken: true };
                 }
@@ -370,6 +389,61 @@ pub fn co_worker_run[T: CoTask](inout co: Co[T], dispatcher: u64) -> WorkerEnd
         }
     }
     WorkerEnd { posted, broken: false }
+}
+
+// A message block holding `bytes`; NULL when memory ran out.
+fn payload_new(kind: u64, tag: u64, in bytes: Slice[u8]) -> u64
+    eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let count = bytes.len();
+    let words = PAYLOAD_HEADER_WORDS +% wrapping_shr_u64(count +% BYTE_INDEX_MASK, WORD_BYTES_SHIFT);
+    let block = AuraLibc::calloc(words, WORD_BYTES);
+    if block == NULL {
+        return NULL;
+    }
+    payload_set(block, PAYLOAD_KIND_WORD, kind);
+    payload_set(block, PAYLOAD_TAG_WORD, tag);
+    payload_set(block, PAYLOAD_LEN_WORD, count);
+    for i in 0..count {
+        let index = PAYLOAD_HEADER_WORDS +% wrapping_shr_u64(i, WORD_BYTES_SHIFT);
+        let shift = (i & BYTE_INDEX_MASK) *% BYTE_BITS;
+        let byte = wrapping_u64(bytes.try_get(i).unwrap_or(0));
+        payload_set(block, index, payload_word(block, index) | wrapping_shl_u64(byte, wrapping_u32(shift)));
+    }
+    block
+}
+
+fn payload_word(block: u64, index: u64) -> u64 eff [Ffi[AuraGlib]] {
+    AuraGlib::g_atomic_pointer_get(block +% (index *% WORD_BYTES))
+}
+
+fn payload_set(block: u64, index: u64, value: u64) -> () eff [Ffi[AuraGlib]] {
+    AuraGlib::g_atomic_pointer_set(block +% (index *% WORD_BYTES), value);
+}
+
+// Take the result a worker posted as `message`: its tag and bytes, or the
+// failure text. The block is freed, so a message is taken once.
+pub fn co_message_take(message: u64) -> CoOutput eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let kind = payload_word(message, PAYLOAD_KIND_WORD);
+    let tag = payload_word(message, PAYLOAD_TAG_WORD);
+    let count = payload_word(message, PAYLOAD_LEN_WORD);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..count {
+        let word = payload_word(message, PAYLOAD_HEADER_WORDS +% wrapping_shr_u64(i, WORD_BYTES_SHIFT));
+        let shift = (i & BYTE_INDEX_MASK) *% BYTE_BITS;
+        bytes.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(shift))));
+    }
+    AuraLibc::free(message);
+    if kind == PAYLOAD_FAILED {
+        CoOutput::Failed(bytes)
+    } else {
+        CoOutput::Completed(CoResult { tag, bytes })
+    }
+}
+
+// Free a posted result that will not be read, such as one still queued when
+// its inbox closes.
+pub fn co_message_discard(message: u64) -> () eff [Ffi[AuraLibc]] {
+    AuraLibc::free(message);
 }
 
 // Microseconds on a monotonic clock, for deadlines.

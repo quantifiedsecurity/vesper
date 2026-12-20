@@ -2295,7 +2295,12 @@ impl Gen {
         }
         let bounds = add(at, 2);
         let count = self.program.op(bounds);
-        if count == 0 || !inline_function_param(in self.program, inout self.ctx, f) {
+        let syms = syms_new(inout self.ctx.names);
+        let effects = function_effects(in self.program, in self.ctx, f);
+        let handler_inline = handler_inline_row(in self.ctx.types, in self.ctx.names, syms, effects);
+        if count == 0
+            || (!inline_function_param(in self.program, inout self.ctx, f) && !handler_inline)
+        {
             return self.body_inline_call(
                 in h,
                 i,
@@ -2476,24 +2481,28 @@ impl Gen {
         // (#6716): its graph's function values are tags.
         let result_def = default_type(inout self.ctx.types, ch.result);
         let returns_function = self.ctx.types.node(result_def).kind == TyKind::Fn;
+        let syms = syms_new(inout self.ctx.names);
+        let effects = function_effects(in self.program, in self.ctx, f);
+        let handler_inline = handler_inline_row(in self.ctx.types, in self.ctx.names, syms, effects);
+        let fn_inline = inline_function_param(in self.program, inout self.ctx, f);
         if !returns_function && !self.body_inline_type(ch.result) {
-            // A nested handled graph plans its own drop slots and moves
-            // the result into caller storage. Require a lexical handler
-            // for every ordinary effect before passing an owning product.
-            let syms = syms_new(inout self.ctx.names);
-            let effects = function_effects(in self.program, in self.ctx, f);
-            if !handler_inline_row(in self.ctx.types, in self.ctx.names, syms, effects)
+            // A nested handled or higher-order graph plans its own drop slots
+            // and moves the result into caller storage. Require a lexical
+            // handler for every ordinary effect before passing an owning product.
+            if (!handler_inline && !fn_inline)
                 || self.body_lane(result_def) != LANE_PRODUCT
                 || self.body_is_slice(result_def)
                 || contains_function(inout self.ctx.types, in self.ctx.world, result_def)
             {
                 return false;
             }
-            let row = self.ctx.types.row(effects);
-            for k in 0..widen_u64(row.n) {
-                let effect = self.ctx.types.effect_at(add(widen_u64(row.a), k));
-                if effect.name != syms.fail && !self.effect_in_scope(effect.name) {
-                    return false;
+            if handler_inline {
+                let row = self.ctx.types.row(effects);
+                for k in 0..widen_u64(row.n) {
+                    let effect = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+                    if effect.name != syms.fail && !self.effect_in_scope(effect.name) {
+                        return false;
+                    }
                 }
             }
         }
@@ -2506,19 +2515,24 @@ impl Gen {
             let param_pass = u64_at(in ch.ppass, k);
             let param_ty = n32(u64_at(in ch.pty, k));
             let param_def = default_type(inout self.ctx.types, param_ty);
-            // The data a worker loop hands on stays in the caller's storage
-            // and is passed by address (#7144).
+            // The data a worker loop or handled effect helper hands on stays
+            // in the caller's storage and is passed by address (#7144).
             let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
                 && param_pass == pass
                 && (self.body_inline_type(param_ty)
-                    || (worker && pass == PASS_IN && self.body_lane(param_ty) == LANE_PRODUCT));
+                    || ((worker || handler_inline)
+                        && pass == PASS_IN
+                        && self.body_lane(param_ty) == LANE_PRODUCT)
+                    || (handler_inline
+                        && pass == PASS_SINK
+                        && self.body_lane(param_def) == LANE_PRODUCT));
             let scalar_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.inline_scalar_loan(in h, at, param_def);
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
-            let product_inout = self.session_active
+            let product_inout = (self.session_active || handler_inline)
                 && pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_lane(param_def) == LANE_PRODUCT;
@@ -6440,7 +6454,8 @@ impl Gen {
             }
         } else if i.op == Op::Call && self.effect_depth(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_PERFORM;
-            let (depth, index) = self.effect_site(n32(self.program.op(i.a)));
+            let callee_sym = n32(self.program.op(i.a));
+            let (depth, index) = self.effect_site(callee_sym);
             if !self.body_perform(
                 in h,
                 i,
@@ -6452,6 +6467,9 @@ impl Gen {
                 inout extra,
             ) {
                 return false;
+            }
+            if self.inline_callee(callee_sym) != NONE64 {
+                builtin_calls.push(call | INLINE_CALL_SLOT);
             }
         } else if i.op == Op::Call && self.session_op_index(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_SESSION_PARK;
@@ -6516,7 +6534,7 @@ impl Gen {
             }
             reread_from = 1;
             let callee = self.body_function(n32(self.site_target -% 1));
-            if callee == NONE64 || kept != 0 || self.body_lane(i.ty) == LANE_PRODUCT {
+            if callee == NONE64 || kept != 0 {
                 return false;
             }
             let mut ch_fails = self.take_words();
@@ -6527,23 +6545,31 @@ impl Gen {
             let may_fail = !ch_fails.is_empty();
             self.recycle_words(sink ch_fails);
             let n = self.program.op(inc(i.a));
-            if !ch_plain || may_fail || self.body_never(ch_result) || self.body_has_inout(i, n) {
+            if !ch_plain || may_fail || self.body_never(ch_result) {
                 return false;
             }
+            let product = self.body_lane(i.ty) == LANE_PRODUCT;
             extra.push(call);
-            for k in 0..n {
-                let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
-                if !self.body_operand(in h, inc(at), inout ops) {
+            if self.body_has_inout(i, n) {
+                kind = INST_INOUT_CALL;
+                if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                     return false;
                 }
-                let read = self.body_kind(n32(u64_at(in h.vty, u64_at(in ops, k))));
-                if read == NONE64 {
-                    return false;
+                extra.push(if product { self.body_product_size(i.ty) } else { 0 });
+            } else {
+                for k in 0..n {
+                    let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    if !self.body_operand(in h, inc(at), inout ops) {
+                        return false;
+                    }
+                    let read = self.body_kind(n32(u64_at(in h.vty, u64_at(in ops, k))));
+                    if read == NONE64 {
+                        return false;
+                    }
+                    extra.push(read);
                 }
-                extra.push(read);
+                extra.push(if product { self.body_product_size(i.ty) } else { 0 });
             }
-            // The result's size: a scalar, none stored.
-            extra.push(0);
         } else if i.op == Op::Call {
             if self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
                 // A foreign (`.vsys`) operation (#2751).
@@ -11850,9 +11876,16 @@ fn inline_function_param(
     }
     let effects = n32(program.op(inc(i)));
     let row = ctx.types.row(ctx.types.node(effects).r2);
-    row.n == 0
-        && (row.tail == 0 || worker_loop_name(in ctx.names, f.name))
-        && (returns_function || !contains_function(inout ctx.types, in ctx.world, result))
+    if row.tail != 0 && !worker_loop_name(in ctx.names, f.name) {
+        return false;
+    }
+    for k in 0..widen_u64(row.n) {
+        let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
+        if eff.label != 0 || !ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes()) {
+            return false;
+        }
+    }
+    returns_function || !contains_function(inout ctx.types, in ctx.world, result)
 }
 
 // `Gen::fn_by_name`: each function's index + 1 by its name, 0 when absent.

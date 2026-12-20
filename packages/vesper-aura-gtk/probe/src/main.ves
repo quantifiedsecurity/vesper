@@ -62,7 +62,10 @@ use @vesper/aura-gtk::{
     close_coalesced,
     close_state,
     co_cancel_all,
+    co_dispatch,
     co_is_idle,
+    co_message_discard,
+    co_message_take,
     co_new,
     co_read,
     co_spawn,
@@ -2252,6 +2255,8 @@ const WORKER_SESSION: u64 = 11;
 const EXIT_PULSE: i64 = 10;
 const JOB_READ: u64 = 1;
 const JOB_SPIN: u64 = 2;
+// A reader that takes one byte per resume while its pipe stays readable.
+const JOB_DRAIN: u64 = 3;
 const PULSE_READERS: u64 = 3;
 const PULSE_SPINS: u64 = 4;
 const SPIN_FIRST_TAG: u64 = 10;
@@ -2269,8 +2274,20 @@ const PIPE_FD_BITS: u32 = 32;
 const PIPE_CLOEXEC: i32 = 524288;
 const CLICK_EVERY_US: u64 = 10000;
 const PULSE_TIMEOUT_US: u64 = 20000000;
+const DRAIN_BYTES: u64 = 32;
+const DRAIN_FILL: Str = ".";
+const DRAIN_TAG: u64 = 200;
+const FAIR_DISPATCHES: u64 = 8;
 const MIN_ROUTED_CLICKS: u64 = 5;
+// Word indexes of the writer thread's argument block.
+const WRITER_FD_WORD: u64 = 0;
+const WRITER_TAG_WORD: u64 = 1;
+const WRITER_DELAY_WORD: u64 = 2;
 const WRITER_ARG_WORDS: u64 = 3;
+// Word indexes of the worker thread's argument block.
+const WORKER_DISPATCHER_WORD: u64 = 0;
+const WORKER_MODE_WORD: u64 = 1;
+const WORKER_FD_WORD: u64 = 2;
 const WORKER_ARG_WORDS: u64 = 3;
 const WORKER_SPINS: u64 = 10;
 const WORKER_SPIN_LEFT: u64 = 10;
@@ -2303,6 +2320,10 @@ fn job_read(fd: i32, tag: u64) -> Job {
     Job { kind: JOB_READ, fd, left: 0, tag }
 }
 
+fn job_drain(fd: i32, left: u64, tag: u64) -> Job {
+    Job { kind: JOB_DRAIN, fd, left, tag }
+}
+
 fn job_spin(left: u64, tag: u64) -> Job {
     Job { kind: JOB_SPIN, fd: 0, left, tag }
 }
@@ -2321,6 +2342,14 @@ impl CoTask for Job {
             }
             self.left = self.left -% 1;
             return CoStep::Yield;
+        }
+        if self.kind == JOB_DRAIN {
+            if self.left == 0 {
+                return CoStep::Done(CoResult { tag: self.tag, bytes: tag_bytes(self.tag) });
+            }
+            self.left = self.left -% 1;
+            let _ = co_read(self.fd, 1);
+            return CoStep::WaitReadable(self.fd);
         }
         match event {
             CoEvent::Readable => {
@@ -2365,12 +2394,20 @@ fn pipe_text(tag: u64) -> Str {
     }
 }
 
+fn arg_get(block: u64, index: u64) -> u64 eff [Ffi[AuraGlib]] {
+    AuraGlib::g_atomic_pointer_get(block +% (index *% WORD_BYTES_PROBE))
+}
+
+fn arg_set(block: u64, index: u64, value: u64) -> () eff [Ffi[AuraGlib]] {
+    AuraGlib::g_atomic_pointer_set(block +% (index *% WORD_BYTES_PROBE), value);
+}
+
 // A writer thread: after a delay it writes its text to the pipe and closes it.
 // `data` holds the write end, the text's tag and the delay in microseconds.
 fn pipe_writer(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let fd = wrapping_i32(AuraGlib::g_atomic_pointer_get(data));
-    let tag = AuraGlib::g_atomic_pointer_get(data +% WORD_BYTES_PROBE);
-    let delay = AuraGlib::g_atomic_pointer_get(data +% (2 *% WORD_BYTES_PROBE));
+    let fd = wrapping_i32(arg_get(data, WRITER_FD_WORD));
+    let tag = arg_get(data, WRITER_TAG_WORD);
+    let delay = arg_get(data, WRITER_DELAY_WORD);
     AuraGlib::g_usleep(delay);
     let _ = AuraLibc::write(fd, in pipe_text(tag).as_bytes());
     let _ = AuraLibc::close(fd);
@@ -2381,9 +2418,9 @@ fn pipe_writer(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
 fn start_writer(fd: i32, tag: u64, delay_us: u64) -> Option[Writer]
     eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let arg = AuraLibc::calloc(WRITER_ARG_WORDS, WORD_BYTES_PROBE);
-    AuraGlib::g_atomic_pointer_set(arg, wrapping_u64(fd));
-    AuraGlib::g_atomic_pointer_set(arg +% WORD_BYTES_PROBE, tag);
-    AuraGlib::g_atomic_pointer_set(arg +% (2 *% WORD_BYTES_PROBE), delay_us);
+    arg_set(arg, WRITER_FD_WORD, wrapping_u64(fd));
+    arg_set(arg, WRITER_TAG_WORD, tag);
+    arg_set(arg, WRITER_DELAY_WORD, delay_us);
     let thread = match AuraGlib::g_thread_new(in "aura-writer".as_bytes(), pipe_writer, arg) {
         Result::Ok(h) => h,
         Result::Err(_) => NO_THREAD,
@@ -2538,6 +2575,72 @@ fn pulse_co_checks(inout ui: Gtk) -> bool
     co_is_idle(in co)
 }
 
+// Tasks that wait on a closed descriptor or on a descriptor that stays
+// readable still finish, and do not hold back their siblings.
+fn pulse_co_edges() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
+    let mut closed = match co_new[Job](pulse_schedule()) {
+        Result::Ok(co) => co,
+        Result::Err(_) => return failure(in "the co-schedule was refused"),
+    };
+    let gone = match make_pipe() {
+        Option::Some(p) => p,
+        Option::None => return failure(in "a pipe was not made"),
+    };
+    let _ = AuraLibc::close(gone.read);
+    let _ = AuraLibc::close(gone.write);
+    co_spawn(inout closed, job_read(gone.read, 0));
+    let deadline = monotonic_micros() +% PULSE_TIMEOUT_US;
+    loop {
+        if !co_turn(inout closed) {
+            break;
+        }
+        if monotonic_micros() >= deadline {
+            return failure(in "a task waiting on a closed descriptor never finished");
+        }
+    }
+    match co_take_output(inout closed) {
+        Option::Some(CoOutput::Failed(_)) => {},
+        _ => return failure(in "a closed descriptor did not fail its task"),
+    }
+    let one_at_a_time = CoSchedule { slice: 1, min_wait_us: 1, max_wait_us: 1 };
+    let mut fair = match co_new[Job](one_at_a_time) {
+        Result::Ok(co) => co,
+        Result::Err(_) => return failure(in "the one-task schedule was refused"),
+    };
+    let full = match make_pipe() {
+        Option::Some(p) => p,
+        Option::None => return failure(in "a pipe was not made"),
+    };
+    for _ in 0..DRAIN_BYTES {
+        let _ = AuraLibc::write(full.write, in DRAIN_FILL.as_bytes());
+    }
+    co_spawn(inout fair, job_spin(1, SPIN_FIRST_TAG));
+    co_spawn(inout fair, job_drain(full.read, DRAIN_BYTES, DRAIN_TAG));
+    for _ in 0..FAIR_DISPATCHES {
+        let _ = co_dispatch(inout fair);
+    }
+    let mut spun = false;
+    let mut drained = false;
+    loop {
+        match co_take_output(inout fair) {
+            Option::Some(CoOutput::Completed(result)) => {
+                if result.tag == SPIN_FIRST_TAG {
+                    spun = true;
+                } else {
+                    drained = true;
+                }
+            },
+            _ => break,
+        }
+    }
+    let _ = AuraLibc::close(full.read);
+    let _ = AuraLibc::close(full.write);
+    if !spun || drained {
+        return failure(in "a readable task held back its sibling");
+    }
+    true
+}
+
 fn pulse_co_session() -> bool
     eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
     let l = limits();
@@ -2560,9 +2663,9 @@ fn pulse_co_session() -> bool
 // word, the mode and the read end of the pipe), runs them and returns
 // `posted` shifted left by one with the low bit set when the inbox broke.
 fn pulse_worker(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let dispatcher = AuraGlib::g_atomic_pointer_get(data);
-    let mode = AuraGlib::g_atomic_pointer_get(data +% WORD_BYTES_PROBE);
-    let fd = wrapping_i32(AuraGlib::g_atomic_pointer_get(data +% (2 *% WORD_BYTES_PROBE)));
+    let dispatcher = arg_get(data, WORKER_DISPATCHER_WORD);
+    let mode = arg_get(data, WORKER_MODE_WORD);
+    let fd = wrapping_i32(arg_get(data, WORKER_FD_WORD));
     let config = CoSchedule {
         slice: PULSE_SLICE,
         min_wait_us: WORKER_MIN_WAIT_US,
@@ -2590,9 +2693,9 @@ fn pulse_worker(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
 fn start_worker(dispatcher: u64, mode: u64, fd: i32) -> Option[Writer]
     eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let arg = AuraLibc::calloc(WORKER_ARG_WORDS, WORD_BYTES_PROBE);
-    AuraGlib::g_atomic_pointer_set(arg, dispatcher);
-    AuraGlib::g_atomic_pointer_set(arg +% WORD_BYTES_PROBE, mode);
-    AuraGlib::g_atomic_pointer_set(arg +% (2 *% WORD_BYTES_PROBE), wrapping_u64(fd));
+    arg_set(arg, WORKER_DISPATCHER_WORD, dispatcher);
+    arg_set(arg, WORKER_MODE_WORD, mode);
+    arg_set(arg, WORKER_FD_WORD, wrapping_u64(fd));
     let thread = match AuraGlib::g_thread_new(in "aura-pulse".as_bytes(), pulse_worker, arg) {
         Result::Ok(h) => h,
         Result::Err(_) => NO_THREAD,
@@ -2658,32 +2761,45 @@ fn pulse_worker_checks() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] 
     if worker_broken(result) || worker_posted(result) != WORKER_MESSAGES {
         return failure(in "the worker did not post every result");
     }
-    let mut want = wrapping_shl_u64(WORKER_READ_TAG, MESSAGE_SHIFT_PROBE);
     let mut seen_read = false;
     let mut spins: u64 = 0;
     for i in 0..got.len() {
-        let m = slot(in got.as_slice(), i);
-        if m == want {
-            seen_read = true;
-        } else if m >= wrapping_shl_u64(WORKER_FIRST_SPIN_TAG, MESSAGE_SHIFT_PROBE)
-            && m < wrapping_shl_u64(WORKER_FIRST_SPIN_TAG +% WORKER_SPINS, MESSAGE_SHIFT_PROBE)
-        {
-            spins = spins +% 1;
+        match co_message_take(slot(in got.as_slice(), i)) {
+            CoOutput::Completed(result) => {
+                if result.tag == WORKER_READ_TAG {
+                    let mut want = tag_bytes(WORKER_READ_TAG);
+                    want.extend(in pipe_text(FROM_WORKER_TAG).as_bytes());
+                    if !same_bytes(in result.bytes.as_slice(), in want.as_slice()) {
+                        return failure(in "the worker's read lost its bytes");
+                    }
+                    seen_read = true;
+                } else if result.tag >= WORKER_FIRST_SPIN_TAG
+                    && result.tag < WORKER_FIRST_SPIN_TAG +% WORKER_SPINS
+                    && same_bytes(
+                        in result.bytes.as_slice(),
+                        in tag_bytes(result.tag).as_slice(),
+                    )
+                {
+                    spins = spins +% 1;
+                }
+            },
+            CoOutput::Failed(_) => return failure(in "the worker posted a failure"),
         }
     }
-    want = 0;
-    let _ = want;
     if !seen_read || spins != WORKER_SPINS {
         return failure(in "the worker posted the wrong results");
     }
     let rest = inbox_close(in inbox);
     if !rest.is_empty() {
+        for i in 0..rest.len() {
+            co_message_discard(slot(in rest.as_slice(), i));
+        }
         return failure(in "the worker left a result queued");
     }
     dispatcher_drop(sink tx);
     inbox_drop(sink inbox);
     let _ = AuraLibc::close(p.read);
-    pulse_worker_stops()
+    pulse_worker_stops() && pulse_co_edges()
 }
 
 // A worker whose inbox is gone stops with `broken`: right away when the

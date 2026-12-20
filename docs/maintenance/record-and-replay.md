@@ -270,6 +270,7 @@ no run row). It also links the object of `box_fail_exit` with its allocation cou
 and bare-metal triples, `check --json` on a package with thousands of names, `migrate --usage-modes`,
 single-file builds, and `build --lib` with its interface and binding.
 `tests/cli/stage2-exe-3` replays the native corpus on x86_64 Linux: each source is emitted as an object, linked with `tests/fixtures/stage2_executable/entry.c` (which prints the result words of `main`) and run; a source whose Rust object needs the handler runtime is built with `vesper build` and run instead. The recorded object keeps its ELF header and the names `main` and `fmod`; the other symbol names belong to the backend that emitted them. The sources under `tests/fixtures/regions` and `verified_codegen` that need region operations are not recorded.
+`tests/cli/stage2-exe-4` replays the script launcher (`vesper [--aot|--jit] SCRIPT.ves`, `run`, loom fences, dependency and lock forms), `vesper jit` of source files and `vesper resolve --embed` (each run twice, with the rewritten script recorded). The sandbox tier and the standard-import scripts need a host and an environment that a row cannot hold and are not recorded.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C

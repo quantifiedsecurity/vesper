@@ -1,0 +1,107 @@
+// Freestanding spinlock requiring neither `Park` nor `Alloc`.
+// Intended for tiny critical sections and no-OS environments.
+
+const SPIN_UNLOCKED: u32 = 0;
+const SPIN_LOCKED: u32 = 1;
+const SPIN_BACKOFF_CAP: u32 = 64;
+
+// Linear proof of holding a `SpinLock`. Must be consumed by `SpinLock::unlock`.
+pub linear struct SpinTicket {
+    stamp: u32,
+}
+
+pub struct SpinLock {
+    state: Atomic[u32],
+}
+
+impl SpinLock {
+    pub fn new() -> SpinLock {
+        SpinLock {
+            state: Atomic::new(SPIN_UNLOCKED),
+        }
+    }
+
+    // Attempt to acquire without spinning.
+    pub fn try_acquire(in self) -> Option[SpinTicket] {
+        match self.state.compare_exchange(
+            SPIN_UNLOCKED,
+            SPIN_LOCKED,
+            MemoryOrder::Acquire,
+            MemoryOrder::Relaxed,
+        ) {
+            Result::Ok(_) => Option::Some(SpinTicket { stamp: SPIN_LOCKED }),
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    // Acquire by spinning with exponential backoff (pure, no `Park` effect).
+    pub fn acquire(in self) -> SpinTicket {
+        let mut backoff: u32 = 1;
+        loop {
+            match self.state.compare_exchange(
+                SPIN_UNLOCKED,
+                SPIN_LOCKED,
+                MemoryOrder::Acquire,
+                MemoryOrder::Relaxed,
+            ) {
+                Result::Ok(_) => return SpinTicket { stamp: SPIN_LOCKED },
+                Result::Err(_) => {},
+            }
+            // Spin on relaxed loads to avoid cache-line write invalidation.
+            let mut spins: u32 = 0;
+            while spins < backoff {
+                if self.state.load(MemoryOrder::Relaxed) == SPIN_UNLOCKED {
+                    break;
+                }
+                spins = wrapping_add(spins, 1);
+            }
+            if backoff < SPIN_BACKOFF_CAP {
+                backoff = wrapping_add(backoff, backoff);
+            }
+        }
+    }
+
+    // Release the lock, consuming the linear `SpinTicket`.
+    pub fn unlock(in self, sink ticket: SpinTicket) {
+        let SpinTicket { stamp: _ } = ticket;
+        self.state.store(SPIN_UNLOCKED, MemoryOrder::Release);
+    }
+
+    pub fn is_locked(in self) -> bool {
+        self.state.load(MemoryOrder::Relaxed) != SPIN_UNLOCKED
+    }
+
+    // Run `f` while holding the spinlock, releasing it before returning.
+    // Non-failing closure ensures linear `SpinTicket` is always released.
+    pub fn with_lock[R: mod affine](
+        in self,
+        f: fn() -> R,
+    ) -> R {
+        let ticket = self.acquire();
+        let result = f();
+        self.unlock(sink ticket);
+        result
+    }
+}
+
+test {
+    fn test_spinlock_acquire_contention_and_release() -> bool {
+        let lock = SpinLock::new();
+        if lock.is_locked() {
+            return false;
+        }
+        let ticket = lock.acquire();
+        let locked_now = lock.is_locked();
+        let second_failed = match lock.try_acquire() {
+            Option::None => true,
+            Option::Some(extra) => {
+                lock.unlock(sink extra);
+                false
+            },
+        };
+        lock.unlock(sink ticket);
+        let unlocked_after = !lock.is_locked();
+        let reacquired = lock.with_lock(|| 42u64) == 42u64;
+        locked_now && second_failed && unlocked_after && reacquired && !lock.is_locked()
+    }
+}
