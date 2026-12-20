@@ -67,7 +67,6 @@ use self::quote_view::{
     TEE_TCB_SVN_MINOR,
     TD_TEE_TCB_SVN_LEN,
     TdxQuote,
-    span,
 };
 use self::sgx_policy::sgx_platform_level_matches;
 use self::time::iso8601_utc_to_unix;
@@ -400,18 +399,17 @@ fn is_cont(c: u64) -> bool {
     c >= UTF8_CONT_MIN && c <= UTF8_CONT_MAX
 }
 
-// The UTF-8 text at `json[s..e]`; anything else raises `what`.
-fn text_at(in json: Slice[u8], s: u64, e: u64, what: u64) -> Slice[u8] eff [Fail[AttestError]] {
-    let t = json[s..e];
-    if !utf8_valid(in t) {
+// Raise `what` unless `json[s..e]` is UTF-8 text.
+fn check_text(in json: Slice[u8], s: u64, e: u64, what: u64) -> Unit eff [Fail[AttestError]] {
+    if !utf8_valid(in json[s..e]) {
         coll(what, WT_R_BAD_UTF8);
     }
-    t
 }
 
 // A UTC timestamp at `json[s..e]` in Unix seconds.
 fn date_at(in json: Slice[u8], s: u64, e: u64, what: u64) -> u64 eff [Fail[AttestError]] {
-    let t = text_at(in json, s, e, what);
+    check_text(in json, s, e, what);
+    let t = json[s..e];
     match iso8601_utc_to_unix(in t) {
         Option::Some(v) => v,
         Option::None => coll(what, WT_R_BAD_TIMESTAMP),
@@ -420,7 +418,8 @@ fn date_at(in json: Slice[u8], s: u64, e: u64, what: u64) -> u64 eff [Fail[Attes
 
 // The status of a TCB level at `json[s..e]` as a `TcbStatus` code.
 fn status_at(in json: Slice[u8], s: u64, e: u64, what: u64) -> u64 eff [Fail[AttestError]] {
-    let t = text_at(in json, s, e, what);
+    check_text(in json, s, e, what);
+    let t = json[s..e];
     match tcb_status_parse(in t) {
         Option::Some(st) => tcb_status_code(st),
         Option::None => coll(WT_TCB_STATUS, WT_R_UNKNOWN_STATUS),
@@ -704,8 +703,10 @@ fn read_isv_levels(
         dst.adv_count.push(adv_count);
         for a in 0..adv_count {
             let aoff = (adv_start +% a) *% ADV_SPAN_WORDS;
-            let id = text_at(in json, wget(in advs, aoff), wget(in advs, aoff +% 1), what);
-            der_list_push(inout dst.advisories, in id);
+            let id_start = wget(in advs, aoff);
+            let id_end = wget(in advs, aoff +% 1);
+            check_text(in json, id_start, id_end, what);
+            der_list_push(inout dst.advisories, in json[id_start..id_end]);
         }
         dst.svn.push(wget(in lv, base +% QE_LVL_ISVSVN));
         dst.date.push(date);
@@ -753,7 +754,10 @@ fn qe_identity_parse_at(in json: Slice[u8], in expected_id: Slice[u8], scale: u6
         parse_failure(WT_ENCLAVE_IDENTITY, rc);
     }
     let o = ow.as_slice();
-    let id = text_at(in json, wget(in o, QE_OUT_ID_START), wget(in o, QE_OUT_ID_END), WT_QE_ID);
+    let id_start = wget(in o, QE_OUT_ID_START);
+    let id_end = wget(in o, QE_OUT_ID_END);
+    check_text(in json, id_start, id_end, WT_QE_ID);
+    let id = json[id_start..id_end];
     if !id.eq(in expected_id) {
         coll(WT_QE_ID, WT_R_UNEXPECTED_ID);
     }
@@ -808,7 +812,8 @@ fn check_tcb_info_header(
     tcb_type: u64,
     level_count: u64,
 ) -> Unit eff [Fail[AttestError]] {
-    let id = text_at(in json, id_start, id_end, WT_TCB_INFO_ID);
+    check_text(in json, id_start, id_end, WT_TCB_INFO_ID);
+    let id = json[id_start..id_end];
     if !id.eq(in expected_id.as_bytes()) {
         coll(WT_TCB_INFO_ID, WT_R_UNEXPECTED_ID);
     }
@@ -839,8 +844,7 @@ fn empty_identities() -> ModuleIdentities {
 fn list_has(in l: DerList, in id: Slice[u8]) -> bool {
     let n = der_list_len(in l);
     for i in 0..n {
-        let item = l.blob.as_slice()[der_list_start(in l, i)..der_list_end(in l, i)];
-        if ct_eq(in item, in id) {
+        if ct_eq(in l.blob[der_list_start(in l, i)..der_list_end(in l, i)], in id) {
             return true;
         }
     }
@@ -913,12 +917,10 @@ fn tdx_tcb_info_parse_at(in json: Slice[u8], scale: u64) -> TcbInfo eff [Fail[At
     let mod_count = wget(in o, TDX_OUT_MOD_ID_COUNT);
     for m in 0..mod_count {
         let mbase = m *% TDX_MOD_STRIDE;
-        let mid = text_at(
-            in json,
-            wget(in mws, mbase +% TDX_MOD_ID_START),
-            wget(in mws, mbase +% TDX_MOD_ID_END),
-            WT_TCB_INFO_MODULE_IDENTITIES,
-        );
+        let mid_start = wget(in mws, mbase +% TDX_MOD_ID_START);
+        let mid_end = wget(in mws, mbase +% TDX_MOD_ID_END);
+        check_text(in json, mid_start, mid_end, WT_TCB_INFO_MODULE_IDENTITIES);
+        let mid = json[mid_start..mid_end];
         if list_has(in idents.ids, in mid) {
             coll(WT_TCB_INFO_MODULE_IDENTITIES, WT_R_DUPLICATE_ID);
         }
@@ -978,13 +980,10 @@ fn tdx_tcb_info_parse_at(in json: Slice[u8], scale: u64) -> TcbInfo eff [Fail[At
         plv.adv_count.push(adv_count);
         for a in 0..adv_count {
             let aoff = (adv_start +% a) *% ADV_SPAN_WORDS;
-            let aid = text_at(
-                in json,
-                wget(in advs.as_slice(), aoff),
-                wget(in advs.as_slice(), aoff +% 1),
-                WT_TCB_LEVELS,
-            );
-            der_list_push(inout plv.advisories, in aid);
+            let aid_start = wget(in advs.as_slice(), aoff);
+            let aid_end = wget(in advs.as_slice(), aoff +% 1);
+            check_text(in json, aid_start, aid_end, WT_TCB_LEVELS);
+            der_list_push(inout plv.advisories, in json[aid_start..aid_end]);
         }
         plv.pce_svn.push(wget(in lws, base +% QE_LVL_ISVSVN));
         plv.date.push(date);
@@ -1085,13 +1084,10 @@ fn sgx_tcb_info_parse_at(in json: Slice[u8], scale: u64) -> TcbInfo eff [Fail[At
         plv.adv_count.push(adv_count);
         for a in 0..adv_count {
             let aoff = (adv_start +% a) *% ADV_SPAN_WORDS;
-            let aid = text_at(
-                in json,
-                wget(in advs.as_slice(), aoff),
-                wget(in advs.as_slice(), aoff +% 1),
-                WT_TCB_LEVELS,
-            );
-            der_list_push(inout plv.advisories, in aid);
+            let aid_start = wget(in advs.as_slice(), aoff);
+            let aid_end = wget(in advs.as_slice(), aoff +% 1);
+            check_text(in json, aid_start, aid_end, WT_TCB_LEVELS);
+            der_list_push(inout plv.advisories, in json[aid_start..aid_end]);
         }
         plv.pce_svn.push(wget(in lws, base +% QE_LVL_ISVSVN));
         plv.date.push(date);
@@ -1168,9 +1164,8 @@ pub fn check_collateral_match(in pck: PckExtensions, in info: TcbInfo) -> Unit
 // Add the advisory IDs `src[first .. first + count]` not already in `out`.
 fn push_unique(inout dst: DerList, in src: DerList, first: u64, count: u64) {
     for i in first..(first +% count) {
-        let id = src.blob.as_slice()[der_list_start(in src, i)..der_list_end(in src, i)];
-        if !list_has(in dst, in id) {
-            der_list_push(inout dst, in id);
+        if !list_has(in dst, in src.blob[der_list_start(in src, i)..der_list_end(in src, i)]) {
+            der_list_push(inout dst, in src.blob[der_list_start(in src, i)..der_list_end(in src, i)]);
         }
     }
 }
@@ -1180,14 +1175,14 @@ fn push_unique(inout dst: DerList, in src: DerList, first: u64, count: u64) {
 pub fn evaluate_qe(in b: Slice[u8], qe: QeReport, in identity: QeIdentity) -> u64
     eff [Fail[AttestError]] {
     let res = intel_evaluate_qe(
-        in span(in b, qe.mr_signer, QE_MRSIGNER_LEN),
+        in b[qe.mr_signer..(qe.mr_signer +% QE_MRSIGNER_LEN)],
         in identity.mr_signer.as_slice(),
         qe.isv_prod_id,
         identity.isv_prod_id,
         qe.misc_select,
         identity.misc_select,
         identity.misc_select_mask,
-        in span(in b, qe.attributes, QE_ATTR_LEN),
+        in b[qe.attributes..(qe.attributes +% QE_ATTR_LEN)],
         in identity.attributes.as_slice(),
         in identity.attributes_mask.as_slice(),
         in identity.levels.svn.as_slice(),
@@ -1228,8 +1223,8 @@ pub fn evaluate_tdx_tcb(
     let minor = byte(in b, tee +% TEE_TCB_SVN_MINOR);
     let identity_count = der_list_len(in info.identities.ids);
     let use_identities = intel_tdx_use_identities(major, identity_count);
-    let seam_attributes = span(in b, quote.tee_tcb_svn +% SEAM_ATTRIBUTES_OFFSET, TDX_MOD_ATTR_LEN);
-    let mr_signer_seam = span(in b, quote.mr_signer_seam, TDX_MODULE_MRSIGNER_LEN);
+    let seam_attributes = b[quote.tee_tcb_svn +% SEAM_ATTRIBUTES_OFFSET..(quote.tee_tcb_svn +% SEAM_ATTRIBUTES_OFFSET +% TDX_MOD_ATTR_LEN)];
+    let mr_signer_seam = b[quote.mr_signer_seam..(quote.mr_signer_seam +% TDX_MODULE_MRSIGNER_LEN)];
 
     // The TDX module identity.
     let mut has_module_status = false;
@@ -1239,8 +1234,9 @@ pub fn evaluate_tdx_tcb(
     if use_identities {
         let mut found = identity_count;
         for i in 0..identity_count {
-            let id = info.identities.ids.blob.as_slice()[der_list_start(in info.identities.ids, i)..der_list_end(in info.identities.ids, i)];
-            if found == identity_count && intel_module_id_matches(in id, major) {
+            let id_first = der_list_start(in info.identities.ids, i);
+            let id_last = der_list_end(in info.identities.ids, i);
+            if found == identity_count && intel_module_id_matches(in info.identities.ids.blob[id_first..id_last], major) {
                 found = i;
             }
         }
@@ -1251,12 +1247,12 @@ pub fn evaluate_tdx_tcb(
         let count = wget(in info.identities.lvl_count.as_slice(), found);
         let res = intel_evaluate_tdx_module(
             true,
-            in info.identities.mr_signer.as_slice()[(found *% TDX_MODULE_MRSIGNER_LEN)..((found +% 1) *% TDX_MODULE_MRSIGNER_LEN)],
+            in info.identities.mr_signer[(found *% TDX_MODULE_MRSIGNER_LEN)..((found +% 1) *% TDX_MODULE_MRSIGNER_LEN)],
             in mr_signer_seam,
             in seam_attributes,
-            in info.identities.attributes.as_slice()[(found *% TDX_MOD_ATTR_LEN)..((found +% 1) *% TDX_MOD_ATTR_LEN)],
-            in info.identities.attributes_mask.as_slice()[(found *% TDX_MOD_ATTR_LEN)..((found +% 1) *% TDX_MOD_ATTR_LEN)],
-            in info.identities.levels.svn.as_slice()[first..(first +% count)],
+            in info.identities.attributes[(found *% TDX_MOD_ATTR_LEN)..((found +% 1) *% TDX_MOD_ATTR_LEN)],
+            in info.identities.attributes_mask[(found *% TDX_MOD_ATTR_LEN)..((found +% 1) *% TDX_MOD_ATTR_LEN)],
+            in info.identities.levels.svn[first..(first +% count)],
             minor,
         );
         if res.status == QE_RESULT_OK {
@@ -1302,11 +1298,11 @@ pub fn evaluate_tdx_tcb(
         if level == level_count
             && intel_tdx_platform_level_matches(
                 in pck.sgx_components.as_slice(),
-                in info.levels.sgx_comps.as_slice()[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
+                in info.levels.sgx_comps[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
                 pck.pce_svn,
                 wget(in info.levels.pce_svn.as_slice(), k),
-                in span(in b, tee, TD_TEE_TCB_SVN_LEN),
-                in info.levels.tdx_comps.as_slice()[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
+                in b[tee..(tee +% TD_TEE_TCB_SVN_LEN)],
+                in info.levels.tdx_comps[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
                 start,
             ) {
             level = k;
@@ -1371,7 +1367,7 @@ pub fn evaluate_sgx_tcb(
         if level == level_count
             && sgx_platform_level_matches(
                 in pck.sgx_components.as_slice(),
-                in info.levels.sgx_comps.as_slice()[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
+                in info.levels.sgx_comps[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
                 pck.pce_svn,
                 wget(in info.levels.pce_svn.as_slice(), k),
             ) {

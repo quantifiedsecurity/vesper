@@ -5,10 +5,6 @@ def emptyBase : Base :=
   ⟨fun _ _ _ _ _ => false, fun _ _ _ _ _ => false,
     fun _ _ _ _ => 0, fun _ _ _ _ => 0, fun _ _ _ _ => 0⟩
 
-/-- Both generated modules use the same five Interner fields. -/
-def lookupTable (t : Interner) : Lookup.Vesper.Interner :=
-  ⟨t.text, t.starts, t.hashes, t.slots, t.mask⟩
-
 theorem bytes_match (t q : Array UInt8) (i : Nat) (bound : i + q.size ≤ t.size) :
     t.extract i (i + q.size) = q ↔ MatchFrom t q i 0 := by
   constructor

@@ -1,0 +1,330 @@
+// `run_isolated`: the whole shadow loop in a contained child, with each legacy call running while
+// the domain's regions are write-protected. The parent never calls either side. It reads the
+// child's progress words and, on a divergence, one frame holding both outcomes.
+use self::protocol::{
+    MAX_OUTCOME_BYTES,
+    MAX_PROGRESS_CASES,
+    PROGRESS_DIVERGED,
+    PROGRESS_DONE,
+    PROGRESS_START,
+    ProgressStatus,
+    decode_pair,
+    encode_pair,
+    encode_progress,
+    validate_progress,
+};
+use @vesper/isolation::{
+    CallError,
+    ChildExit,
+    Contained,
+    Domain,
+    DomainError,
+    Mechanism,
+    Reporter,
+    Revoke,
+    UnavailableReason,
+    contain,
+    decode_reply,
+    domain_key_raw,
+    domain_mechanism,
+    restore_rights,
+    revoke_now,
+    send,
+    send_frame,
+};
+use @vesper/shadow::{
+    Divergence,
+    Outcome,
+    PanicKind,
+    ShadowConfig,
+    SplitMix64,
+    rng_new,
+    same_outcome,
+};
+
+// Exit status of a child that could not restrict its rights: the status `contain` reports as a
+// builtin fault.
+const REFUSED_EXIT: i32 = 101;
+
+// Isolation the legacy side actually ran with.
+pub copy enum IsolationUsed {
+    // Hardware isolation could not start; the legacy side never ran.
+    NotAvailable(UnavailableReason),
+    // The child could not be started.
+    NotStarted,
+    // Every legacy call ran with the domain's regions write-protected by this mechanism, inside a
+    // contained child process, in the same address space.
+    Hardware(Mechanism),
+}
+
+// The legacy side broke isolation, or the contained child died.
+pub copy struct IsolationFailure {
+    // The case in progress; `None` if the child died before any case.
+    pub case: Option[u64],
+    pub exit: ChildExit,
+}
+
+pub copy struct IsolatedReport {
+    pub seed: u64,
+    pub cases_run: u64,
+    pub divergence: Option[Divergence[u64]],
+    pub isolation: IsolationUsed,
+    pub failure: Option[IsolationFailure],
+    // Isolation could not start or the child's reply was invalid.
+    pub error: Option[CallError],
+}
+
+// `true` when no divergence and no isolation failure or error occurred.
+pub fn agreed(in r: IsolatedReport) -> bool {
+    let diverged = match r.divergence {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let failed = match r.failure {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let errored = match r.error {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    !diverged && !failed && !errored
+}
+
+// What the child runs. Every field is a copy, because the child receives it by value.
+pub copy struct IsolatedWork {
+    // The protection key of the domain whose regions the legacy side must not write.
+    pub key: i32,
+    pub seed: u64,
+    pub cases: u64,
+    // A word every side receives first: what a C callback would find in its closure.
+    pub ctx: u64,
+    // The number of boundary cases; `boundary(case)` gives the input of each.
+    pub boundary_len: u64,
+    pub boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
+    pub generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
+    pub legacy: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
+    pub replacement: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
+}
+
+pub fn isolated_work(
+    config: ShadowConfig,
+    in domain: Domain,
+    ctx: u64,
+    boundary_len: u64,
+    boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
+    generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
+    legacy: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
+    replacement: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ]
+) -> IsolatedWork {
+    IsolatedWork {
+        key: domain_key_raw(in domain),
+        seed: config.seed,
+        cases: config.cases,
+        ctx,
+        boundary_len,
+        boundary,
+        generate,
+        legacy,
+        replacement,
+    }
+}
+
+fn observe_legacy(in w: IsolatedWork, in input: ChunkSeq[u8]) -> Outcome[u64] eff [Ffi[Isolation]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            Outcome::Returned[u64]((w.legacy)(in w.ctx, in input))
+        } with {
+            return v => v,
+            raise(_, _) => Outcome::Failed[u64](PanicKind::ArithmeticFault),
+        }
+    } with {
+        return v => v,
+        raise(_, _) => Outcome::Failed[u64](PanicKind::RuntimeFault),
+    }
+}
+
+fn observe_replacement(
+    in w: IsolatedWork,
+    in input: ChunkSeq[u8]
+) -> Outcome[u64] eff [Ffi[Isolation]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            Outcome::Returned[u64]((w.replacement)(in w.ctx, in input))
+        } with {
+            return v => v,
+            raise(_, _) => Outcome::Failed[u64](PanicKind::ArithmeticFault),
+        }
+    } with {
+        return v => v,
+        raise(_, _) => Outcome::Failed[u64](PanicKind::RuntimeFault),
+    }
+}
+
+// The input of `case`, drawn the way the child draws it: boundary cases first, then the stream.
+fn input_for(in w: IsolatedWork, inout rng: SplitMix64, case: u64) -> ChunkSeq[u8] {
+    if case < w.boundary_len {
+        return (w.boundary)(in w.ctx, in case);
+    }
+    (w.generate)(in w.ctx, inout rng)
+}
+
+// The input of case `case`, regenerated from the seed.
+pub fn isolated_input(in w: IsolatedWork, case: u64) -> ChunkSeq[u8] {
+    let mut rng = rng_new(w.seed);
+    let mut input = input_for(in w, inout rng, 0);
+    for n in 1..wrapping_add(case, 1) {
+        input = input_for(in w, inout rng, n);
+    }
+    input
+}
+
+fn isolated_body(
+    r: Reporter,
+    in w: IsolatedWork
+) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let total = wrapping_add(w.boundary_len, w.cases);
+    let mut rng = rng_new(w.seed);
+    for n in 0..total {
+        let input = input_for(in w, inout rng, n);
+        send(r, encode_progress(n, PROGRESS_START));
+        match revoke_now(w.key, Revoke::RevokeWrite) {
+            Option::None => {
+                // The hardware did not apply the restriction: do not run the legacy side.
+                Isolation::_exit(REFUSED_EXIT);
+            },
+            Option::Some(saved) => {
+                let l = observe_legacy(in w, in input);
+                restore_rights(saved);
+                let rep = observe_replacement(in w, in input);
+                if !same_outcome(l, rep) {
+                    send(r, encode_progress(n, PROGRESS_DIVERGED));
+                    let frame = encode_pair(l, rep);
+                    send_frame(r, in frame.as_slice(), MAX_OUTCOME_BYTES);
+                    return;
+                }
+            },
+        }
+    }
+    send(r, encode_progress(total, PROGRESS_DONE));
+}
+
+fn rest_after(in child: Contained, skip: u64) -> Contained {
+    let mut rest = ChunkSeq::new[u64]();
+    let n = child.messages.len();
+    for i in skip..n {
+        rest.push(child.messages.try_get(i).unwrap_or(0));
+    }
+    Contained { messages: rest, exit: child.exit }
+}
+
+fn empty_report(seed: u64) -> IsolatedReport {
+    IsolatedReport {
+        seed,
+        cases_run: 0,
+        divergence: Option::None,
+        isolation: IsolationUsed::NotStarted,
+        failure: Option::None,
+        error: Option::None,
+    }
+}
+
+// A report for a host without hardware isolation: nothing ran, and the report says why.
+pub fn run_unavailable(config: ShadowConfig, reason: UnavailableReason) -> IsolatedReport {
+    IsolatedReport {
+        seed: config.seed,
+        cases_run: 0,
+        divergence: Option::None,
+        isolation: IsolationUsed::NotAvailable(reason),
+        failure: Option::None,
+        error: Option::Some(CallError::CallSetup(DomainError::Unavailable(reason))),
+    }
+}
+
+// Run one seeded stream in a contained child with legacy writes revoked. The parent regenerates
+// nothing: it reports the case, and `isolated_input` gives its input. The two differing outcomes
+// must fit in one reply frame. A host without isolation fails closed: no side runs.
+pub fn run_isolated(
+    config: ShadowConfig,
+    in work: IsolatedWork,
+    in domain: Domain,
+    timeout_ms: u64
+) -> IsolatedReport eff [Ffi[Isolation]] {
+    let mut report = empty_report(config.seed);
+    let total = wrapping_add(work.boundary_len, work.cases);
+    if total < work.boundary_len || total > MAX_PROGRESS_CASES {
+        report.error = Option::Some(CallError::InvalidReply);
+        return report;
+    }
+    let mut child = match contain(timeout_ms, in work, isolated_body) {
+        Result::Err(e) => {
+            report.error = Option::Some(CallError::CallSetup(e));
+            return report;
+        },
+        Result::Ok(c) => c,
+    };
+    report.isolation = IsolationUsed::Hardware(domain_mechanism(in domain));
+    let returned = match child.exit {
+        ChildExit::ChildReturned => true,
+        _ => false,
+    };
+    let (status, started) = validate_progress(in child.messages, total, returned);
+    report.cases_run = started;
+    let case = if started == 0 {
+        Option::None
+    } else {
+        Option::Some(wrapping_sub(started, 1))
+    };
+    match status {
+        ProgressStatus::ProgressFailed => {
+            report.failure = Option::Some(IsolationFailure { case, exit: child.exit });
+        },
+        ProgressStatus::ProgressComplete => {},
+        ProgressStatus::ProgressInvalid => {
+            report.error = Option::Some(CallError::InvalidReply);
+        },
+        ProgressStatus::ProgressMismatch => {
+            // The frame follows the `Diverged` word that ends the start words.
+            let frame = rest_after(in child, wrapping_add(started, 1));
+            match decode_reply(in frame, MAX_OUTCOME_BYTES) {
+                Result::Err(e) => {
+                    report.error = Option::Some(e);
+                },
+                Result::Ok(bytes) => match decode_pair(in bytes.as_slice()) {
+                    Option::Some(p) => {
+                        if same_outcome(p.legacy, p.replacement) {
+                            report.error = Option::Some(CallError::InvalidReply);
+                        } else {
+                            report
+                                .divergence = Option::Some(Divergence {
+                                    case: wrapping_sub(started, 1),
+                                    legacy: p.legacy,
+                                    replacement: p.replacement,
+                                });
+                        }
+                    },
+                    Option::None => {
+                        report.error = Option::Some(CallError::InvalidReply);
+                    },
+                },
+            }
+        },
+    }
+    report
+}

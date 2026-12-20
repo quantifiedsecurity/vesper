@@ -1,0 +1,684 @@
+// @vesper/kinetic::articulated: the typed articulation (src/articulation.rs
+// `Articulation`): construction checks, the state, the held torques, drives,
+// the tick over the articulation.ves substeps, forward dynamics, the link
+// poses, the energies and the state hash.
+//
+// The links come in two input slices:
+// - `lu`: LINK_INPUT_WORDS_U per link: parent + 1 (0 for a root), and 1 for a
+//   revolute joint (0: prismatic).
+// - `lf`: LINK_INPUT_LANES per link: joint axis (3), joint offset (3), mass,
+//   centre of mass (3), the rotational inertia by rows (9), q, q̇, damping,
+//   friction and the drive (IN_DRIVE: present, target position, target
+//   velocity, stiffness, damping, max effort).
+
+use self::articulation::{
+    L_AXIS,
+    L_DAMPING,
+    L_DRIVE,
+    L_FRICTION,
+    L_INERTIA,
+    L_OFFSET,
+    L_S,
+    LF,
+    NON_FINITE,
+    SC,
+    aba as kernel_aba,
+    dot6,
+    finite,
+    gd,
+    get3,
+    get6,
+    get9,
+    get36,
+    mm3,
+    motion,
+    mv3,
+    mv6,
+    put3,
+    put9,
+    rotation,
+    sd,
+    skew,
+    step as kernel_step,
+    transpose3,
+};
+use self::hash::HASH_BYTES;
+use self::sha256::sha256_new;
+use self::util::is_zero64;
+use self::ArticulationFailure;
+
+pub const MAX_LINKS: u64 = 4096;
+const MAX_SUBSTEPS: u32 = 64;
+// `unit` refuses vectors no longer than this.
+const MIN_UNIT_LENGTH: f64 = 0.000000000001;
+
+const LINK_INPUT_WORDS_U: u64 = 2;
+const LINK_INPUT_LANES: u64 = 29;
+const IN_AXIS: u64 = 0;
+const IN_OFFSET: u64 = 3;
+const IN_MASS: u64 = 6;
+const IN_COM: u64 = 7;
+const IN_INERTIA: u64 = 10;
+const IN_Q: u64 = 19;
+const IN_QD: u64 = 20;
+const IN_DAMPING: u64 = 21;
+const IN_FRICTION: u64 = 22;
+const IN_DRIVE: u64 = 23;
+const DRIVE_TARGET_POSITION: u64 = 1;
+const DRIVE_TARGET_VELOCITY: u64 = 2;
+const DRIVE_STIFFNESS: u64 = 3;
+const DRIVE_DAMPING: u64 = 4;
+const DRIVE_MAX_EFFORT: u64 = 5;
+// The drive lanes after the presence flag.
+const DRIVE_PARAMS: u64 = 5;
+
+// Lanes of the per-link output of `link_poses`: origin (3), rotation (9).
+pub const POSE_LANES: u64 = 12;
+const POSE_ROTATION: u64 = 3;
+const VECTOR_LANES: u64 = 3;
+const SPATIAL_LANES: u64 = 6;
+const INERTIA_ROWS: u64 = 6;
+// Lanes saved per link before a tick: q and q̇.
+const SAVED_LANES: u64 = 2;
+const HASH_HEADER_BYTES: u64 = 16;
+const HASH_RECORD_BYTES: u64 = 16;
+const HEADER_COUNT_OFFSET: u64 = 8;
+const RECORD_QD_OFFSET: u64 = 8;
+const ENERGY_LANES: u64 = 2;
+const HALF: f64 = 0.5;
+const TICK_MAX: u64 = 0xffffffffffffffff;
+// The failing link sits in the low word of a kernel result.
+const KERNEL_LINK_MASK: u64 = 0xffffffff;
+
+// `InvalidConfig` reason codes.
+pub const ART_CONFIG_DT: u8 = 1;
+pub const ART_CONFIG_SUBSTEPS: u8 = 2;
+pub const ART_CONFIG_GRAVITY: u8 = 3;
+pub const ART_CONFIG_SHAPE: u8 = 4;
+// `InvalidLink` reason codes.
+pub const ART_LINK_PARENT: u8 = 1;
+pub const ART_LINK_AXIS: u8 = 2;
+pub const ART_LINK_MASS: u8 = 3;
+pub const ART_LINK_VECTORS: u8 = 4;
+pub const ART_LINK_INERTIA_FINITE: u8 = 5;
+pub const ART_LINK_INERTIA_SYMMETRIC: u8 = 6;
+pub const ART_LINK_INERTIA_DIAGONAL: u8 = 7;
+pub const ART_LINK_STATE: u8 = 8;
+pub const ART_LINK_DAMPING: u8 = 9;
+pub const ART_LINK_FRICTION: u8 = 10;
+pub const ART_LINK_DRIVE: u8 = 11;
+pub const ART_LINK_SET_STATE: u8 = 12;
+pub const ART_LINK_TORQUE: u8 = 13;
+
+// A reduced-coordinate articulation: a fixed-base tree of one-degree-of-
+// freedom links under the articulated-body algorithm.
+pub struct Articulation {
+    dt: f64,
+    substeps: u32,
+    gravity: ChunkSeq[f64],
+    tick: u64,
+    // The links packed for the kernel (articulation.ves has the layouts).
+    lu: ChunkSeq[u64],
+    lf: ChunkSeq[f64],
+    sc: ChunkSeq[f64],
+    mass: ChunkSeq[f64],
+    com: ChunkSeq[f64],
+    q: ChunkSeq[f64],
+    qd: ChunkSeq[f64],
+    qdd: ChunkSeq[f64],
+    // Held external joint torques.
+    tau: ChunkSeq[f64],
+    friction_tau: ChunkSeq[f64],
+    drive_clamp: ChunkSeq[f64],
+    saved: ChunkSeq[f64],
+}
+
+fn raise_art(e: ArticulationFailure) eff [Fail[ArticulationFailure]] {
+    Fail::raise(e);
+}
+
+fn bad_link(link: u64, reason: u8) eff [Fail[ArticulationFailure]] {
+    Fail::raise(ArticulationFailure::InvalidLink { link: wrapping_usize(link), reason });
+}
+
+fn zeros_f64(n: u64) -> ChunkSeq[f64] {
+    let mut s: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n);
+    s.resize(n, 0.0);
+    s
+}
+
+fn zeros_u8(n: u64) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    s.resize(n, 0);
+    s
+}
+
+fn lane(in s: Slice[f64], i: u64) -> f64 {
+    gd(in s, i)
+}
+
+// A drive is valid when its targets are finite, its gains are >= 0 and its
+// max effort is positive (it may be infinite).
+fn valid_drive(tp: f64, tv: f64, k: f64, c: f64, max: f64) -> bool {
+    finite(tp)
+        && finite(tv)
+        && finite(k)
+        && k >= 0.0
+        && finite(c)
+        && c >= 0.0
+        && max == max
+        && max > 0.0
+}
+
+// `spatial_inertia`: the spatial inertia about the link origin.
+fn spatial_inertia(mass: f64, com: [f64; 3], ic: [[f64; 3]; 3]) -> [[f64; 6]; 6] {
+    let cx = skew(com[0], com[1], com[2]);
+    let cxt = transpose3(cx);
+    let ccx = mm3(cx, cxt);
+    let r0: [f64; 6] = [
+        ic[0][0] + mass * ccx[0][0],
+        ic[0][1] + mass * ccx[0][1],
+        ic[0][2] + mass * ccx[0][2],
+        mass * cx[0][0],
+        mass * cx[0][1],
+        mass * cx[0][2],
+    ];
+    let r1: [f64; 6] = [
+        ic[1][0] + mass * ccx[1][0],
+        ic[1][1] + mass * ccx[1][1],
+        ic[1][2] + mass * ccx[1][2],
+        mass * cx[1][0],
+        mass * cx[1][1],
+        mass * cx[1][2],
+    ];
+    let r2: [f64; 6] = [
+        ic[2][0] + mass * ccx[2][0],
+        ic[2][1] + mass * ccx[2][1],
+        ic[2][2] + mass * ccx[2][2],
+        mass * cx[2][0],
+        mass * cx[2][1],
+        mass * cx[2][2],
+    ];
+    let r3: [f64; 6] = [
+        mass * cxt[0][0],
+        mass * cxt[0][1],
+        mass * cxt[0][2],
+        mass,
+        0.0,
+        0.0,
+    ];
+    let r4: [f64; 6] = [
+        mass * cxt[1][0],
+        mass * cxt[1][1],
+        mass * cxt[1][2],
+        0.0,
+        mass,
+        0.0,
+    ];
+    let r5: [f64; 6] = [
+        mass * cxt[2][0],
+        mass * cxt[2][1],
+        mass * cxt[2][2],
+        0.0,
+        0.0,
+        mass,
+    ];
+    [r0, r1, r2, r3, r4, r5]
+}
+
+fn write_drive(inout lf: Slice[f64], at: u64, present: bool, d: [f64; DRIVE_PARAMS]) {
+    sd(inout lf, at, if present { 1.0 } else { 0.0 });
+    for k in 0..DRIVE_PARAMS {
+        sd(inout lf, at +% (k + 1), if present { d[k] } else { 0.0 });
+    }
+}
+
+// `Articulation::new`: validates the configuration and the links and packs
+// them for the kernel.
+pub fn new(
+    dt: f64,
+    substeps: u32,
+    gx: f64,
+    gy: f64,
+    gz: f64,
+    in lu_in: Slice[u64],
+    in lf_in: Slice[f64]
+) -> Articulation eff [Fail[ArticulationFailure]] {
+    if !(finite(dt) && dt > 0.0) {
+        raise_art(ArticulationFailure::InvalidConfig(ART_CONFIG_DT));
+    }
+    if substeps == 0 || substeps > MAX_SUBSTEPS {
+        raise_art(ArticulationFailure::InvalidConfig(ART_CONFIG_SUBSTEPS));
+    }
+    if !(finite(gx) && finite(gy) && finite(gz)) {
+        raise_art(ArticulationFailure::InvalidConfig(ART_CONFIG_GRAVITY));
+    }
+    let n = lu_in.len() / LINK_INPUT_WORDS_U;
+    if lu_in.len() % LINK_INPUT_WORDS_U != 0 || lf_in.len() != n *% LINK_INPUT_LANES {
+        raise_art(ArticulationFailure::InvalidConfig(ART_CONFIG_SHAPE));
+    }
+    if n > MAX_LINKS {
+        raise_art(ArticulationFailure::TooManyLinks { links: wrapping_usize(n) });
+    }
+    let mut lu: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](lu_in.len());
+    let mut lf = zeros_f64(n *% LF);
+    let mut mass = zeros_f64(n);
+    let mut com = zeros_f64(n *% VECTOR_LANES);
+    let mut q = zeros_f64(n);
+    let mut qd = zeros_f64(n);
+    for i in 0..n {
+        let ib = i *% LINK_INPUT_LANES;
+        let lb = i *% LF;
+        let parent1 = lu_in.try_get(i *% LINK_INPUT_WORDS_U).unwrap_or(0);
+        let revolute = lu_in.try_get((i *% LINK_INPUT_WORDS_U) +% 1).unwrap_or(0);
+        if parent1 > i {
+            bad_link(i, ART_LINK_PARENT);
+        }
+        let a0 = lane(in lf_in, ib +% IN_AXIS);
+        let a1 = lane(in lf_in, ib +% (IN_AXIS + 1));
+        let a2 = lane(in lf_in, ib +% (IN_AXIS + 2));
+        let len = sqrt(a0 * a0 + a1 * a1 + a2 * a2);
+        if !(finite(len) && len > MIN_UNIT_LENGTH) {
+            bad_link(i, ART_LINK_AXIS);
+        }
+        let inv = 1.0 / len;
+        let axis: [f64; 3] = [a0 * inv, a1 * inv, a2 * inv];
+        let m = lane(in lf_in, ib +% IN_MASS);
+        if !(finite(m) && m > 0.0) {
+            bad_link(i, ART_LINK_MASS);
+        }
+        let offset = get3(in lf_in, ib +% IN_OFFSET);
+        let c = get3(in lf_in, ib +% IN_COM);
+        let vectors_ok = finite(offset[0])
+            && finite(offset[1])
+            && finite(offset[2])
+            && finite(c[0])
+            && finite(c[1])
+            && finite(c[2]);
+        if !vectors_ok {
+            bad_link(i, ART_LINK_VECTORS);
+        }
+        let ic = get9(in lf_in, ib +% IN_INERTIA);
+        let mut inertia_ok = true;
+        for r in 0..3 {
+            for k in 0..3 {
+                if !finite(ic[r][k]) {
+                    inertia_ok = false;
+                }
+            }
+        }
+        if !inertia_ok {
+            bad_link(i, ART_LINK_INERTIA_FINITE);
+        }
+        for r in 0..3 {
+            for k in 0..3 {
+                if ic[r][k] != ic[k][r] {
+                    bad_link(i, ART_LINK_INERTIA_SYMMETRIC);
+                }
+            }
+            if ic[r][r] < 0.0 {
+                bad_link(i, ART_LINK_INERTIA_DIAGONAL);
+            }
+        }
+        let q0 = lane(in lf_in, ib +% IN_Q);
+        let qd0 = lane(in lf_in, ib +% IN_QD);
+        if !(finite(q0) && finite(qd0)) {
+            bad_link(i, ART_LINK_STATE);
+        }
+        let damping = lane(in lf_in, ib +% IN_DAMPING);
+        if !(finite(damping) && damping >= 0.0) {
+            bad_link(i, ART_LINK_DAMPING);
+        }
+        let friction = lane(in lf_in, ib +% IN_FRICTION);
+        if !(finite(friction) && friction >= 0.0) {
+            bad_link(i, ART_LINK_FRICTION);
+        }
+        let present = !is_zero64(lane(in lf_in, ib +% IN_DRIVE));
+        let drive: [f64; DRIVE_PARAMS] = [
+            lane(in lf_in, ib +% (IN_DRIVE + DRIVE_TARGET_POSITION)),
+            lane(in lf_in, ib +% (IN_DRIVE + DRIVE_TARGET_VELOCITY)),
+            lane(in lf_in, ib +% (IN_DRIVE + DRIVE_STIFFNESS)),
+            lane(in lf_in, ib +% (IN_DRIVE + DRIVE_DAMPING)),
+            lane(in lf_in, ib +% (IN_DRIVE + DRIVE_MAX_EFFORT)),
+        ];
+        if present && !valid_drive(drive[0], drive[1], drive[2], drive[3], drive[4]) {
+            bad_link(i, ART_LINK_DRIVE);
+        }
+        let zero: f64 = 0.0;
+        let s: [f64; 6] = if revolute != 0 {
+            [axis[0], axis[1], axis[2], zero, zero, zero]
+        } else {
+            [zero, zero, zero, axis[0], axis[1], axis[2]]
+        };
+        let inertia = spatial_inertia(m, c, ic);
+        lu.push(parent1);
+        lu.push(revolute);
+        put3(inout lf.as_slice_mut(), lb +% L_AXIS, axis);
+        put3(inout lf.as_slice_mut(), lb +% L_OFFSET, offset);
+        for r in 0..INERTIA_ROWS {
+            for k in 0..INERTIA_ROWS {
+                sd(
+                    inout lf.as_slice_mut(),
+                    (lb +% L_INERTIA) +% ((r *% INERTIA_ROWS) +% k),
+                    inertia[r][k]
+                );
+            }
+        }
+        sd(inout lf.as_slice_mut(), lb +% L_DAMPING, damping);
+        sd(inout lf.as_slice_mut(), lb +% L_FRICTION, friction);
+        for k in 0..SPATIAL_LANES {
+            sd(inout lf.as_slice_mut(), (lb +% L_S) +% k, s[k]);
+        }
+        write_drive(inout lf.as_slice_mut(), lb +% L_DRIVE, present, drive);
+        sd(inout mass.as_slice_mut(), i, m);
+        put3(inout com.as_slice_mut(), i *% VECTOR_LANES, c);
+        sd(inout q.as_slice_mut(), i, q0);
+        sd(inout qd.as_slice_mut(), i, qd0);
+    }
+    let mut gravity = zeros_f64(VECTOR_LANES);
+    put3(inout gravity.as_slice_mut(), 0, [gx, gy, gz]);
+    Articulation {
+        dt,
+        substeps,
+        gravity,
+        tick: 0,
+        lu,
+        lf,
+        sc: zeros_f64(n *% SC),
+        mass,
+        com,
+        q,
+        qd,
+        qdd: zeros_f64(n),
+        tau: zeros_f64(n),
+        friction_tau: zeros_f64(n),
+        drive_clamp: zeros_f64(n),
+        saved: zeros_f64(SAVED_LANES *% n),
+    }
+}
+
+impl Articulation {
+    pub fn tick(in self) -> u64 {
+        self.tick
+    }
+
+    pub fn len(in self) -> u64 {
+        self.q.len()
+    }
+
+    // Joint coordinate, rate, acceleration and friction torque of `link`
+    // (0.0 past the end).
+    pub fn q_at(in self, link: u64) -> f64 {
+        self.q.try_get(link).unwrap_or(0.0)
+    }
+
+    pub fn qd_at(in self, link: u64) -> f64 {
+        self.qd.try_get(link).unwrap_or(0.0)
+    }
+
+    pub fn qdd_at(in self, link: u64) -> f64 {
+        self.qdd.try_get(link).unwrap_or(0.0)
+    }
+
+    pub fn friction_at(in self, link: u64) -> f64 {
+        self.friction_tau.try_get(link).unwrap_or(0.0)
+    }
+
+    pub fn set_state(inout self, link: u64, q: f64, qd: f64) eff [Fail[ArticulationFailure]] {
+        if link >= self.len() {
+            raise_art(ArticulationFailure::UnknownLink { link: wrapping_usize(link) });
+        }
+        if !(finite(q) && finite(qd)) {
+            bad_link(link, ART_LINK_SET_STATE);
+        }
+        self.q.try_set(link, q);
+        self.qd.try_set(link, qd);
+    }
+
+    pub fn set_joint_torque(inout self, link: u64, tau: f64) eff [Fail[ArticulationFailure]] {
+        if link >= self.len() {
+            raise_art(ArticulationFailure::UnknownLink { link: wrapping_usize(link) });
+        }
+        if !finite(tau) {
+            bad_link(link, ART_LINK_TORQUE);
+        }
+        self.tau.try_set(link, tau);
+    }
+
+    // Replaces (or, `present` false, removes) the drive of `link`.
+    pub fn set_drive(
+        inout self,
+        link: u64,
+        present: bool,
+        tp: f64,
+        tv: f64,
+        k: f64,
+        c: f64,
+        max: f64
+    ) eff [Fail[ArticulationFailure]] {
+        if link >= self.len() {
+            raise_art(ArticulationFailure::UnknownLink { link: wrapping_usize(link) });
+        }
+        if present && !valid_drive(tp, tv, k, c, max) {
+            bad_link(link, ART_LINK_DRIVE);
+        }
+        write_drive(
+            inout self.lf.as_slice_mut(),
+            (link *% LF) +% L_DRIVE,
+            present,
+            [tp, tv, k, c, max],
+        );
+    }
+
+    // Joint accelerations at the current state (no implicit terms: h = 0, no
+    // friction), without integrating; read them with `qdd_at`.
+    pub fn forward_dynamics(inout self) eff [Fail[ArticulationFailure]] {
+        let r = kernel_aba(
+            in self.lu.as_slice(),
+            in self.lf.as_slice(),
+            in self.q.as_slice(),
+            in self.qd.as_slice(),
+            in self.tau.as_slice(),
+            inout self.qdd.as_slice_mut(),
+            in self.friction_tau.as_slice(),
+            in self.drive_clamp.as_slice(),
+            inout self.sc.as_slice_mut(),
+            in self.gravity.as_slice(),
+            0.0,
+            false,
+        );
+        if r != 0 {
+            raise_art(ArticulationFailure::Singular { link: wrapping_usize(r & KERNEL_LINK_MASK) });
+        }
+    }
+
+    // One tick (`substeps` substeps). On a failure q and q̇ are restored.
+    pub fn step(inout self) eff [Fail[ArticulationFailure]] {
+        if self.tick == TICK_MAX {
+            raise_art(ArticulationFailure::TickOverflow);
+        }
+        let n = self.len();
+        for i in 0..n {
+            self.saved.try_set(i *% SAVED_LANES, self.q.try_get(i).unwrap_or(0.0));
+            self.saved.try_set((i *% SAVED_LANES) +% 1, self.qd.try_get(i).unwrap_or(0.0));
+        }
+        let r = kernel_step(
+            self.substeps,
+            self.dt,
+            in self.lu.as_slice(),
+            in self.lf.as_slice(),
+            inout self.q.as_slice_mut(),
+            inout self.qd.as_slice_mut(),
+            in self.tau.as_slice(),
+            inout self.qdd.as_slice_mut(),
+            inout self.friction_tau.as_slice_mut(),
+            inout self.drive_clamp.as_slice_mut(),
+            inout self.sc.as_slice_mut(),
+            in self.gravity.as_slice(),
+        );
+        if r != 0 {
+            for i in 0..n {
+                self.q.try_set(i, self.saved.try_get(i *% SAVED_LANES).unwrap_or(0.0));
+                self.qd.try_set(i, self.saved.try_get((i *% SAVED_LANES) +% 1).unwrap_or(0.0));
+            }
+            let link = wrapping_usize(r & KERNEL_LINK_MASK);
+            if r >= NON_FINITE {
+                raise_art(ArticulationFailure::NonFinite { link });
+            }
+            raise_art(ArticulationFailure::Singular { link });
+        }
+        self.tick = self.tick +% 1;
+    }
+
+    // The rotation `E` of a revolute joint's transform from its parent.
+    fn joint_rotation(in self, i: u64) -> [[f64; 3]; 3] {
+        let lb = i *% LF;
+        let axis = get3(in self.lf.as_slice(), lb +% L_AXIS);
+        transpose3(rotation(axis[0], axis[1], axis[2], self.q_at(i)))
+    }
+
+    fn joint_origin(in self, i: u64, revolute: bool) -> [f64; 3] {
+        let lb = i *% LF;
+        let offset = get3(in self.lf.as_slice(), lb +% L_OFFSET);
+        if revolute {
+            return offset;
+        }
+        let axis = get3(in self.lf.as_slice(), lb +% L_AXIS);
+        let qi = self.q_at(i);
+        [offset[0] + axis[0] * qi, offset[1] + axis[1] * qi, offset[2] + axis[2] * qi]
+    }
+
+    fn is_revolute(in self, i: u64) -> bool {
+        self.lu.try_get((i *% LINK_INPUT_WORDS_U) +% 1).unwrap_or(0) != 0
+    }
+
+    fn parent_plus_one(in self, i: u64) -> u64 {
+        self.lu.try_get(i *% LINK_INPUT_WORDS_U).unwrap_or(0)
+    }
+
+    // The world pose of every link: origin (3) then the rotation by rows
+    // (9), POSE_LANES lanes per link, `world = R link + origin`; false for a
+    // `dst` of another length.
+    pub fn link_poses(in self, inout dst: Slice[f64]) -> bool {
+        let n = self.len();
+        if dst.len() != n *% POSE_LANES {
+            return false;
+        }
+        let identity: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for i in 0..n {
+            let revolute = self.is_revolute(i);
+            let e: [[f64; 3]; 3] = if revolute {
+                self.joint_rotation(i)
+            } else {
+                identity
+            };
+            let r = self.joint_origin(i, revolute);
+            let p1 = self.parent_plus_one(i);
+            let mut pp: [f64; 3] = [0.0, 0.0, 0.0];
+            let mut rp = identity;
+            if p1 != 0 {
+                let pb = (p1 -% 1) *% POSE_LANES;
+                pp = get3(in dst, pb);
+                rp = get9(in dst, pb +% POSE_ROTATION);
+            }
+            let rr = mv3(rp, r[0], r[1], r[2]);
+            let at = i *% POSE_LANES;
+            put3(inout dst, at, [pp[0] + rr[0], pp[1] + rr[1], pp[2] + rr[2]]);
+            put9(inout dst, at +% POSE_ROTATION, mm3(rp, transpose3(e)));
+        }
+        true
+    }
+
+    // The world position of `link`'s centre of mass into `dst` (3 lanes);
+    // false past the last link or for another `dst` length.
+    pub fn com_world(in self, link: u64, inout dst: Slice[f64]) -> bool {
+        let n = self.len();
+        if link >= n || dst.len() != VECTOR_LANES {
+            return false;
+        }
+        let mut poses = zeros_f64(n *% POSE_LANES);
+        let _ = self.link_poses(inout poses.as_slice_mut());
+        let pb = link *% POSE_LANES;
+        let p = get3(in poses.as_slice(), pb);
+        let rot = get9(in poses.as_slice(), pb +% POSE_ROTATION);
+        let c = get3(in self.com.as_slice(), link *% VECTOR_LANES);
+        let rc = mv3(rot, c[0], c[1], c[2]);
+        put3(inout dst, 0, [p[0] + rc[0], p[1] + rc[1], p[2] + rc[2]]);
+        true
+    }
+
+    // Kinetic and potential energy into `dst` (ENERGY_LANES lanes).
+    pub fn energy(in self, inout dst: Slice[f64]) -> bool {
+        let n = self.len();
+        if dst.len() != ENERGY_LANES {
+            return false;
+        }
+        let mut poses = zeros_f64(n *% POSE_LANES);
+        let _ = self.link_poses(inout poses.as_slice_mut());
+        let mut v = zeros_f64(n *% SPATIAL_LANES);
+        let mut ke: f64 = 0.0;
+        let mut pe: f64 = 0.0;
+        let identity: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for i in 0..n {
+            let lb = i *% LF;
+            let revolute = self.is_revolute(i);
+            let e: [[f64; 3]; 3] = if revolute {
+                self.joint_rotation(i)
+            } else {
+                identity
+            };
+            let r = self.joint_origin(i, revolute);
+            let s = get6(in self.lf.as_slice(), lb +% L_S);
+            let qdi = self.qd_at(i);
+            let mut vj: [f64; 6] = [0.0; 6];
+            for k in 0..SPATIAL_LANES {
+                vj[k] = s[k] * qdi;
+            }
+            let p1 = self.parent_plus_one(i);
+            let mut vi = vj;
+            if p1 != 0 {
+                let vp = motion(e, r, get6(in v.as_slice(), (p1 -% 1) *% SPATIAL_LANES));
+                for k in 0..SPATIAL_LANES {
+                    vi[k] = vp[k] + vj[k];
+                }
+            }
+            let inertia = get36(in self.lf.as_slice(), lb +% L_INERTIA);
+            ke = ke + HALF * dot6(vi, mv6(inertia, vi));
+            let pb = i *% POSE_LANES;
+            let p = get3(in poses.as_slice(), pb);
+            let rot = get9(in poses.as_slice(), pb +% POSE_ROTATION);
+            let c = get3(in self.com.as_slice(), i *% VECTOR_LANES);
+            let rc = mv3(rot, c[0], c[1], c[2]);
+            let cw: [f64; 3] = [p[0] + rc[0], p[1] + rc[1], p[2] + rc[2]];
+            let g = get3(in self.gravity.as_slice(), 0);
+            let gc = g[0] * cw[0] + g[1] * cw[1] + g[2] * cw[2];
+            pe = pe - self.mass.try_get(i).unwrap_or(0.0) * gc;
+            for k in 0..SPATIAL_LANES {
+                sd(inout v.as_slice_mut(), (i *% SPATIAL_LANES) +% k, vi[k]);
+            }
+        }
+        dst.try_set(0, ke);
+        dst.try_set(1, pe);
+        true
+    }
+
+    // SHA-256 of the tick, the link count and every q and q̇ bit pattern
+    // (little-endian), in link order; false for a `dst` of another length.
+    pub fn hash_into(in self, inout dst: Slice[u8]) -> bool {
+        if dst.len() != HASH_BYTES {
+            return false;
+        }
+        let mut h = sha256_new();
+        let mut header = zeros_u8(HASH_HEADER_BYTES);
+        let _ = header.try_write_u64_le(0, self.tick);
+        let _ = header.try_write_u64_le(HEADER_COUNT_OFFSET, self.len());
+        h.update(in header.as_slice());
+        let mut record = zeros_u8(HASH_RECORD_BYTES);
+        for i in 0..self.len() {
+            let _ = record.try_write_u64_le(0, to_bits_f64(self.q_at(i)));
+            let _ = record.try_write_u64_le(RECORD_QD_OFFSET, to_bits_f64(self.qd_at(i)));
+            h.update(in record.as_slice());
+        }
+        h.finalize_into(inout dst)
+    }
+}

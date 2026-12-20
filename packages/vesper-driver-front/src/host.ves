@@ -1257,19 +1257,59 @@ fn pact_package_run(in s: HostSession) -> Option[(String, Ast, RunLowering)] {
     }
 }
 
-fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, RunLowering)] {
-    if !typing_declined(in text, in a) || has_generator(in a) {
-        return Option::None;
-    }
-    // The interpreter does not implement dynamic dispatch. A field read
-    // in its place would execute a different program.
+fn has_dyn_type(in a: Ast) -> bool {
     if let Option::Some(symbol) = a.names.lookup(in DYN_TYPE_NAME) {
         for i in 0..a.types.len() {
             let ty = type_at(in a, wrapping_u32(i));
             if ty.kind == TYPE_NAMED && ty.a == symbol.id() {
-                return Option::None;
+                return true;
             }
         }
+    }
+    false
+}
+
+fn pact_single_file_run(in s: HostSession) -> Option[(String, Ast, RunLowering)] {
+    if s.packaged || s.include_tests || !s.expansion.is_empty() {
+        return Option::None;
+    }
+    let text = session_text(in s)?;
+    let parsed = session_ast_mode(in s, in text.as_str(), true)?;
+    if !has_generator(in parsed) {
+        return Option::None;
+    }
+    let lowered = match lower_shells(in text.as_str(), sink parsed) {
+        ShellLowering::Lowered(lowered) => lowered,
+        ShellLowering::Refused(_) => return Option::None,
+    };
+    if !typing_declined_with_lowered_generators(in text.as_str(), in lowered)
+        || has_dyn_type(in lowered)
+    {
+        return Option::None;
+    }
+    let first = pact_lowering_module(in text.as_str(), in lowered)?;
+    let resolved = if s.ast_optimize {
+        let typed = optimizer_types_pact(in first)?;
+        let (optimized, changed) = optimize_checked(
+            sink typed.ast,
+            in typed.codes,
+            in typed.inferred,
+        );
+        if changed {
+            recheck_pact_run(in first, in optimized, text.len())?
+        } else {
+            first
+        }
+    } else {
+        first
+    };
+    let run = run_lowering_pact(in resolved)?;
+    Option::Some((resolved.text, resolved.module, run))
+}
+
+fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, RunLowering)] {
+    if !typing_declined(in text, in a) || has_generator(in a) || has_dyn_type(in a) {
+        return Option::None;
     }
     let first = pact_lowering_module(in text, in a)?;
     let resolved = if optimize {
@@ -1296,7 +1336,10 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
     let elaborated = if pure {
         Option::None
     } else {
-        pact_package_run(in s)
+        match pact_package_run(in s) {
+            Option::Some(run) => Option::Some(run),
+            Option::None => pact_single_file_run(in s),
+        }
     };
     let (text, parsed, run) = match elaborated {
         Option::Some(run) => run,

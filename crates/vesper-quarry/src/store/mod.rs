@@ -38,6 +38,8 @@ mod index;
 mod log;
 mod pages;
 mod shared;
+#[cfg(test)]
+mod store_diff;
 mod txns;
 #[cfg(test)]
 mod txns_diff;

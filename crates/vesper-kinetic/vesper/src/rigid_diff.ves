@@ -4,7 +4,7 @@ use self::util::{dec, inc, u};
 
 // @vesper/kinetic::rigid_diff: contact gradients for rigid boxes, capsules,
 // spheres and convex hulls (`src/rigid_diff.rs`). The model runs on a dual
-// number: a value and 16 tangents, whose value part performs exactly the
+// number: a value and `TANGENTS` tangents, whose value part performs exactly the
 // binary64 operation of a plain run. `gradients` seeds the tangents in
 // chunks; `simulate` (module `rigid_val`) is the same model on the values
 // alone, with the same operations in the same order, so the two take the same
@@ -95,7 +95,7 @@ pub const BODY_QUATERNION: u64 = 2;
 
 // Tangents carried by one forward pass, the largest hull, the most contacts
 // in one tick, the most substeps.
-pub const TANGENTS: u64 = 16;
+pub const TANGENTS: u64 = 8;
 pub const MAX_HULL_VERTICES: u64 = 32;
 pub const MIN_HULL_VERTICES: u64 = 4;
 pub const MAX_CONTACTS: u64 = 4096;
@@ -198,19 +198,23 @@ pub fn fin3(in s: Slice[f64], at: u64) -> bool {
 // nonzero. A constant (`live` false, all tangents zero) skips the tangent
 // loops, so `simulate`, whose seeds are all constants, costs about the plain
 // f64 run.
+//
+// The tangent arrays are written as explicit lists of `TANGENTS` terms: the
+// compiler builds a result from a list in one pass, where a copy followed by a
+// loop writes every term twice. `TANGENTS` is also the length in `[f64; 8]`.
 pub copy struct D {
     pub v: f64,
-    pub d: [f64; 16],
+    pub d: [f64; 8],
     pub live: bool,
 }
 
 pub fn dc(x: f64) -> D {
-    D { v: x, d: [0.0; 16], live: false }
+    D { v: x, d: [0.0; 8], live: false }
 }
 
 pub fn dseed(x: f64, slot: u64) -> D {
-    let mut d: [f64; 16] = [0.0; 16];
-    for t in 0..16 {
+    let mut d: [f64; 8] = [0.0; 8];
+    for t in 0..8 {
         if t == slot {
             d[t] = 1.0;
         }
@@ -219,66 +223,123 @@ pub fn dseed(x: f64, slot: u64) -> D {
 }
 
 pub fn dadd(a: D, b: D) -> D {
-    let mut d: [f64; 16] = a.d;
     if a.live || b.live {
-        for k in 0..16 {
-            d[k] = d[k] + b.d[k];
+        D {
+            v: a.v + b.v,
+            d: [
+                a.d[0] + b.d[0],
+                a.d[1] + b.d[1],
+                a.d[2] + b.d[2],
+                a.d[3] + b.d[3],
+                a.d[4] + b.d[4],
+                a.d[5] + b.d[5],
+                a.d[6] + b.d[6],
+                a.d[7] + b.d[7]
+            ],
+            live: true
         }
+    } else {
+        D { v: a.v + b.v, d: [0.0; 8], live: false }
     }
-    D { v: a.v + b.v, d, live: a.live || b.live }
 }
 
 pub fn dsub(a: D, b: D) -> D {
-    let mut d: [f64; 16] = a.d;
     if a.live || b.live {
-        for k in 0..16 {
-            d[k] = d[k] - b.d[k];
+        D {
+            v: a.v - b.v,
+            d: [
+                a.d[0] - b.d[0],
+                a.d[1] - b.d[1],
+                a.d[2] - b.d[2],
+                a.d[3] - b.d[3],
+                a.d[4] - b.d[4],
+                a.d[5] - b.d[5],
+                a.d[6] - b.d[6],
+                a.d[7] - b.d[7]
+            ],
+            live: true
         }
+    } else {
+        D { v: a.v - b.v, d: [0.0; 8], live: false }
     }
-    D { v: a.v - b.v, d, live: a.live || b.live }
 }
 
 pub fn dmul(a: D, b: D) -> D {
-    let mut d: [f64; 16] = a.d;
     if a.live || b.live {
-        for k in 0..16 {
-            d[k] = a.d[k] * b.v + a.v * b.d[k];
+        D {
+            v: a.v * b.v,
+            d: [
+                a.d[0] * b.v + a.v * b.d[0],
+                a.d[1] * b.v + a.v * b.d[1],
+                a.d[2] * b.v + a.v * b.d[2],
+                a.d[3] * b.v + a.v * b.d[3],
+                a.d[4] * b.v + a.v * b.d[4],
+                a.d[5] * b.v + a.v * b.d[5],
+                a.d[6] * b.v + a.v * b.d[6],
+                a.d[7] * b.v + a.v * b.d[7]
+            ],
+            live: true
         }
+    } else {
+        D { v: a.v * b.v, d: [0.0; 8], live: false }
     }
-    D { v: a.v * b.v, d, live: a.live || b.live }
 }
 
 pub fn ddiv(a: D, b: D) -> D {
     let v = a.v / b.v;
-    let mut d: [f64; 16] = a.d;
     if a.live || b.live {
-        for k in 0..16 {
-            d[k] = (a.d[k] - v * b.d[k]) / b.v;
+        D {
+            v,
+            d: [
+                (a.d[0] - v * b.d[0]) / b.v,
+                (a.d[1] - v * b.d[1]) / b.v,
+                (a.d[2] - v * b.d[2]) / b.v,
+                (a.d[3] - v * b.d[3]) / b.v,
+                (a.d[4] - v * b.d[4]) / b.v,
+                (a.d[5] - v * b.d[5]) / b.v,
+                (a.d[6] - v * b.d[6]) / b.v,
+                (a.d[7] - v * b.d[7]) / b.v
+            ],
+            live: true
         }
+    } else {
+        D { v, d: [0.0; 8], live: false }
     }
-    D { v, d, live: a.live || b.live }
 }
 
 pub fn dneg(a: D) -> D {
-    let mut d: [f64; 16] = a.d;
     if a.live {
-        for k in 0..16 {
-            d[k] = -a.d[k];
+        D {
+            v: -a.v,
+            d: [-a.d[0], -a.d[1], -a.d[2], -a.d[3], -a.d[4], -a.d[5], -a.d[6], -a.d[7]],
+            live: true
         }
+    } else {
+        D { v: -a.v, d: [0.0; 8], live: false }
     }
-    D { v: -a.v, d, live: a.live }
 }
 
 pub fn dsqrt(a: D) -> D {
     let s = sqrt(a.v);
     let k = if s > 0.0 { HALF / s } else { 0.0 };
-    let mut d: [f64; 16] = a.d;
     if a.live {
-        for t in 0..16 {
-            d[t] = a.d[t] * k;
+        D {
+            v: s,
+            d: [
+                a.d[0] * k,
+                a.d[1] * k,
+                a.d[2] * k,
+                a.d[3] * k,
+                a.d[4] * k,
+                a.d[5] * k,
+                a.d[6] * k,
+                a.d[7] * k
+            ],
+            live: true
         }
+    } else {
+        D { v: s, d: [0.0; 8], live: false }
     }
-    D { v: s, d, live: a.live }
 }
 
 pub fn clamp01(x: D) -> D {
@@ -720,7 +781,9 @@ pub fn add_shape(inout g: Geo, in sf: Slice[f64], kind: u64, at: u64, count: u64
     nplane
 }
 
-pub fn inf() -> f64 { from_bits_f64(F64_EXP) }
+pub fn inf() -> f64 {
+    from_bits_f64(F64_EXP)
+}
 
 // ----- the scene ----------------------------------------------------------------------
 
@@ -1992,20 +2055,20 @@ pub fn gradients(
         if code != ST_OK {
             return code;
         }
-        let mut total: [f64; 16] = [0.0; 16];
+        let mut total: [f64; 8] = [0.0; 8];
         let mut value = 0.0;
         for i in 0..n {
             let comps = comps_of(bget(in bodies.as_slice(), i));
             for k in 0..PER_BODY {
                 let s = gf(in seeds, i *% PER_BODY +% k);
                 value = value + comps[k].v * s;
-                for t in 0..16 {
+                for t in 0..8 {
                     total[t] = total[t] + comps[k].d[t] * s;
                 }
             }
         }
         loss = value;
-        for t in 0..16 {
+        for t in 0..8 {
             if start +% t < params {
                 pf(inout r#out, start +% t, total[t]);
             }

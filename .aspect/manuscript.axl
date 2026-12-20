@@ -232,6 +232,8 @@ _TRANSFER_PROOFS = "ArenaTransferProofs"
 _SCALAR_PROOFS = "ArenaScalarProofs"
 _SESSION_PROOFS = "ArenaSessionProofs"
 _BUFFERED_PROOFS = "ArenaBufferedProofs"
+_LOOKUP_MODULE = "LookupExtract"
+_LOOKUP_LEAN = _LOOKUP_MODULE + ".lean"
 _INTERNER_PROOFS = "ArenaInternerProofs"
 _PARSER_PROOFS = "ArenaParserProofs"
 _EVENT_PROOFS = "ArenaEventProofs"
@@ -437,6 +439,8 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaPredMachine.lean",
         "packages/vesper-egraph/proofs/ArenaConstantPool.lean",
         "packages/vesper-egraph/proofs/ArenaMissingValue.lean",
+        "packages/vesper-egraph/proofs/ArenaPredEdges.lean",
+        "packages/vesper-egraph/proofs/ArenaBlockSeal.lean",
         "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
         "packages/vesper-egraph/proofs/ArenaFrameImages.lean",
         "packages/vesper-egraph/proofs/ArenaFrameBase.lean",
@@ -502,6 +506,8 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalDispatch.lean",
         "packages/vesper-check-diagnostics/ModalCrossing.lean",
         "packages/vesper-check-diagnostics/ModalArgument.lean",
+        "packages/vesper-check-diagnostics/ModalAccess.lean",
+        "packages/vesper-check-diagnostics/ModalUsage.lean",
     ],
     _ARENA_MODULE_NAME: [path for paths in _ARENA_PROOFS.values() for path in paths],
 }
@@ -1117,6 +1123,90 @@ _FIELD_TESTS = """test {
     fn test_method_unexpected_marker() -> bool { visit_probe(8, 1, false, false, 12, 8, TyPass::In) }
     fn test_method_ghost_context() -> bool { visit_probe(7, 0, true, false, 1, 8, TyPass::In) }
 
+    fn read_guard(in s: ReadState, id: u64) -> bool { s.stack.len() != 0 && id == 0 }
+    fn read_consume(inout s: ReadState, id: u64, e: ExprNode, pass: u8) {
+        s.loop_floor = s.loop_floor +% 1;
+    }
+    fn read_probe(bits: u64, pass: u8, borrowed: bool, ghost: bool, context: bool, capture: bool, expected: u64, reason: u32) -> bool {
+        let mut state = ReadState {
+            locals: ChunkSeq::new[Local](),
+            stack: ChunkSeq::new[u64](),
+            error: Option::None,
+            loop_floor: 0,
+            usage: ChunkSeq::new[Obligation](),
+            capture_from: if capture { 1 } else { 0 },
+            closed_ghost: false,
+            captures: 0,
+        };
+        let empty = local_read(in read_guard, in read_consume, 99, inout state, 0, cross_read(7), context, pass);
+        if empty.bits != 0 || state.loop_floor != 0 { return false; }
+        local_bind(inout state, 99, 5, plain(99, bits), ghost, borrowed);
+        let stack = !borrowed && (bits & MODE_LIFO_BIT) != 0;
+        let limited = !borrowed && (bits & LIMITED) != 0;
+        if (state.stack.len() != 0) != stack || (state.usage.len() != 0) != limited { return false; }
+        let v = local_read(in read_guard, in read_consume, 99, inout state, 0, cross_read(7), context, pass);
+        let correct = match state.error {
+            None => reason == 0,
+            Some(d) => match d.reason {
+                GateReason::Lifo => reason == 1,
+                GateReason::ModeMismatch => reason == 2,
+                GateReason::GhostLeak => reason == 3,
+                GateReason::GhostEffect => reason == 4,
+                _ => false,
+            },
+        };
+        correct && v.bits == expected && state.loop_floor == 1
+            && (state.stack.len() != 0) == (stack && pass != TyPass::Sink)
+            && state.captures == if capture { bits } else { 0 }
+    }
+    fn test_method_read_usage() -> bool {
+        read_probe(MODE_LINEAR_BIT | MODE_PINNED_BIT, TyPass::In, false, false, false, true, MODE_PINNED_BIT, 0)
+    }
+    fn test_method_read_borrow() -> bool {
+        read_probe(MODE_AFFINE_BIT | MODE_PINNED_BIT, TyPass::In, true, false, false, false, EXTERNAL | MODE_PINNED_BIT, 0)
+    }
+    fn test_method_read_borrowed_lifo() -> bool {
+        read_probe(MODE_LIFO_BIT, TyPass::Sink, true, false, false, false, EXTERNAL | MODE_LIFO_BIT, 1)
+    }
+    fn test_method_read_capture() -> bool { read_probe(MODE_LIFO_BIT, TyPass::In, false, false, false, true, MODE_LIFO_BIT, 1) }
+    fn test_method_read_pop() -> bool { read_probe(MODE_LIFO_BIT, TyPass::Sink, false, false, false, false, MODE_LIFO_BIT, 0) }
+    fn test_method_read_exclusive() -> bool { read_probe(MODE_CONTENDED_BIT, TyPass::Inout, false, false, false, false, MODE_CONTENDED_BIT, 2) }
+    fn test_method_read_ghost() -> bool { read_probe(0, TyPass::In, false, true, false, false, 0, 3) }
+    fn test_method_read_effect() -> bool { read_probe(OWNED, TyPass::Sink, false, false, true, false, OWNED, 4) }
+
+    fn usage_probe(moved: bool, pass: u8, capture: bool, repeated: bool, unknown: bool, expected: bool) -> bool {
+        let mut s = ReadState {
+            locals: ChunkSeq::new[Local](),
+            stack: ChunkSeq::new[u64](),
+            error: Option::None,
+            loop_floor: 0,
+            usage: ChunkSeq::new[Obligation](),
+            capture_from: if capture { 2 } else { 0 },
+            closed_ghost: false,
+            captures: 0,
+        };
+        if active_guard(in s, 1) { return false; }
+        local_bind(inout s, 99, 3, plain(99, MODE_LINEAR_BIT | MODE_LIFO_BIT), false, false);
+        local_bind(inout s, 99, 4, plain(99, MODE_AFFINE_BIT), false, false);
+        if !active_guard(in s, 0) || active_guard(in s, 1) { return false; }
+        let first = local_read(in active_guard, in consume, 99, inout s, 1, cross_read(6), false, pass);
+        if first.bits != 0 { return false; }
+        if repeated { consume(inout s, 1, cross_read(7), TyPass::Sink); }
+        if unknown { consume(inout s, 2, cross_read(8), TyPass::Sink); }
+        let reused = match s.error {
+            None => false,
+            Some(d) => match d.reason { GateReason::Reused => true, _ => return false, },
+        };
+        let prior = match s.usage.try_get(0) { Some(slot) => !slot.moved, None => false, };
+        let hit = match s.usage.try_get(1) { Some(slot) => slot.moved == moved, None => false, };
+        prior && hit && reused == expected
+    }
+    fn test_method_usage_move() -> bool { usage_probe(true, TyPass::Sink, false, false, false, false) }
+    fn test_method_usage_capture() -> bool { usage_probe(false, TyPass::Sink, true, false, false, true) }
+    fn test_method_usage_repeat() -> bool { usage_probe(true, TyPass::Sink, false, true, false, true) }
+    fn test_method_usage_borrow() -> bool { usage_probe(false, TyPass::In, false, false, false, false) }
+    fn test_method_usage_missing() -> bool { usage_probe(false, TyPass::Inout, false, false, true, false) }
+
     fn test_method_field_unknown_expression() -> bool {
         let exprs = ChunkSeq::new[ExprNode]();
         receiver_expr(in exprs, 0).kind == 0
@@ -1172,6 +1262,19 @@ _METHOD_TESTS = [
     "test_method_erased_receiver",
     "test_method_unexpected_marker",
     "test_method_ghost_context",
+    "test_method_read_usage",
+    "test_method_read_borrow",
+    "test_method_read_borrowed_lifo",
+    "test_method_read_capture",
+    "test_method_read_pop",
+    "test_method_read_exclusive",
+    "test_method_read_ghost",
+    "test_method_read_effect",
+    "test_method_usage_move",
+    "test_method_usage_capture",
+    "test_method_usage_repeat",
+    "test_method_usage_borrow",
+    "test_method_usage_missing",
     "test_method_graph_tuple",
     "test_method_graph_alias",
     "test_method_graph_parameter",
@@ -1777,6 +1880,41 @@ def _argument_input(ctx, root, ast):
     ])
     return "\n".join(parts)
 
+def _local_input(ctx, root):
+    state = ctx.std.fs.read_to_string(root + "/" + _MODAL_STATE)
+    usage = ctx.std.fs.read_to_string(root + "/" + _MODAL_USAGE)
+    ghost = ctx.std.fs.read_to_string(root + "/" + _GENERATED["GhostCorrespondence"].source)
+    flow = _checker_piece(state, "pub struct Flow {", "pub fn fail(")
+    fields = ["locals", "stack", "error", "loop_floor", "usage", "capture_from", "closed_ghost", "captures"]
+    parts = [
+        _checker_piece(usage, "pub copy struct Obligation {", "pub fn acquire("),
+        "pub struct ReadState {",
+    ]
+    for name in fields:
+        matches = [line for line in flow.splitlines() if line.startswith("    " + name + ": ")]
+        _require(len(matches) == 1, "Missing local read field " + name)
+        parts.append(matches[0])
+    parts.extend(["}", _checker_piece(ghost, "pub fn runtime_leak(", "pub fn runtime_slot(")])
+    acquire = _checker_piece(usage, "pub fn acquire(", "pub fn consume(")
+    parts.append(_arena_bind(acquire, "s.{usage, locals}: Flow", "s: ReadState"))
+    bind = _checker_piece(state, "pub fn bind(", "pub fn find_local(")
+    bind = _arena_bind(bind, "s.{locals, stack, usage}: Flow,", "s: ReadState, missing: u32,")
+    bind = _arena_bind(bind, "pub fn bind(", "pub fn local_bind(")
+    parts.append(_arena_bind(bind, "none()", "missing"))
+    marker = "pub fn read(inout s: Flow,"
+    _require(state.count(marker) == 1, "Missing local read")
+    args = "pub fn local_read(in active: fn(in ReadState, u64) -> bool, in consume: fn(inout ReadState, u64, ExprNode, u8), missing: u32, inout s: ReadState,"
+    read = args + state.partition(marker)[2]
+    read = _arena_bind(read, "active_guard(in s,", "active(in s,")
+    read = _arena_bind(read, "plain(0)", "plain(missing, 0)")
+    parts.append(read.replace("fail(inout s,", "fail(inout s.error,"))
+    guard = _checker_piece(state, "fn active_guard(", marker)
+    parts.append(_arena_bind(guard, "fn active_guard(in s: Flow,", "pub fn active_guard(in s: ReadState,"))
+    consume = _checker_piece(usage, "pub fn consume(", "pub fn exhaust(")
+    consume = _arena_bind(consume, "s.{error, usage, capture_from, loop_floor}: Flow", "s: ReadState")
+    parts.append(_arena_bind(consume, "fail(inout s,", "fail(inout s.error,"))
+    return "\n".join(parts)
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -1820,6 +1958,7 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_dispatch_input(ctx, root, resolver))
     parts.append(_crossing_input(ctx, root))
     parts.append(_argument_input(ctx, root, ast))
+    parts.append(_local_input(ctx, root))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -3210,6 +3349,122 @@ def _fact_blocks(generated):
     return _open_blocks(generated, _FACT_EDGES, _FACT_SIMPLE, [_FACT_QUERY], _fact_signature,
                         {_FACT_QUERY: (formals, sorted(formals))}, recursive = True)
 
+_LOCAL_STATE = "«ReadState»"
+_LOCAL_OBLIGATION = "«Obligation»"
+_LOCAL_GUARD = "active_guard"
+_LOCAL_CONSUME = "consume"
+_LOCAL_QUERIES = [_LOCAL_GUARD, _LOCAL_CONSUME]
+_LOCAL_GUARD_BLOCK = "$block_" + _LOCAL_GUARD + "_"
+_LOCAL_GUARD_INIT = _LOCAL_GUARD_BLOCK + "0"
+_LOCAL_GUARD_LOOP = _LOCAL_GUARD_BLOCK + "1"
+_LOCAL_GUARD_COMPARE = _LOCAL_GUARD_BLOCK + "2"
+_LOCAL_GUARD_ABSENT = _LOCAL_GUARD_BLOCK + "3"
+_LOCAL_GUARD_PRESENT = _LOCAL_GUARD_BLOCK + "4"
+_LOCAL_GUARD_MISS = _LOCAL_GUARD_BLOCK + "5"
+_LOCAL_GUARD_NEXT = _LOCAL_GUARD_BLOCK + "6"
+_LOCAL_GUARD_ADVANCE = _LOCAL_GUARD_BLOCK + "8"
+_LOCAL_CONSUME_BLOCK = "$block_" + _LOCAL_CONSUME + "_"
+_LOCAL_CONSUME_INIT = _LOCAL_CONSUME_BLOCK + "0"
+_LOCAL_CONSUME_LOOP = _LOCAL_CONSUME_BLOCK + "1"
+_LOCAL_CONSUME_READ = _LOCAL_CONSUME_BLOCK + "2"
+_LOCAL_CONSUME_NONE = _LOCAL_CONSUME_BLOCK + "3"
+_LOCAL_CONSUME_STEP = _LOCAL_CONSUME_BLOCK + "4"
+_LOCAL_CONSUME_COMPARE = _LOCAL_CONSUME_BLOCK + "5"
+_LOCAL_CONSUME_EMPTY = _LOCAL_CONSUME_BLOCK + "6"
+_LOCAL_CONSUME_HIT = _LOCAL_CONSUME_BLOCK + "7"
+_LOCAL_CONSUME_MISS = _LOCAL_CONSUME_BLOCK + "8"
+_LOCAL_CONSUME_NEXT = _LOCAL_CONSUME_BLOCK + "9"
+_LOCAL_CONSUME_MOVED = _LOCAL_CONSUME_BLOCK + "10"
+_LOCAL_CONSUME_SINK = _LOCAL_CONSUME_BLOCK + "11"
+_LOCAL_CONSUME_RESULT = _LOCAL_CONSUME_BLOCK + "12"
+_LOCAL_CONSUME_CAPTURE = _LOCAL_CONSUME_BLOCK + "13"
+_LOCAL_CONSUME_BORROW = _LOCAL_CONSUME_BLOCK + "14"
+_LOCAL_CONSUME_OUTSIDE = _LOCAL_CONSUME_BLOCK + "15"
+_LOCAL_CONSUME_CAPTURED = _LOCAL_CONSUME_BLOCK + "16"
+_LOCAL_CONSUME_FLOOR = _LOCAL_CONSUME_BLOCK + "17"
+_LOCAL_CONSUME_LOOP_BOUND = _LOCAL_CONSUME_BLOCK + "18"
+_LOCAL_CONSUME_FAIL = _LOCAL_CONSUME_BLOCK + "19"
+_LOCAL_CONSUME_MARK = _LOCAL_CONSUME_BLOCK + "20"
+_LOCAL_CONSUME_DONE = _LOCAL_CONSUME_BLOCK + "21"
+_LOCAL_CONSUME_UPDATE = _LOCAL_CONSUME_BLOCK + "22"
+_LOCAL_CONSUME_KEEP = _LOCAL_CONSUME_BLOCK + "23"
+_LOCAL_CONSUME_RETURN = _LOCAL_CONSUME_BLOCK + "24"
+_LOCAL_CONSUME_ADVANCE = _LOCAL_CONSUME_BLOCK + "26"
+_LOCAL_GRAPH = {
+    _LOCAL_GUARD: ([_LOCAL_GUARD_INIT], [_LOCAL_STATE, _TABLE_WORD]),
+    _LOCAL_GUARD_INIT: ([_LOCAL_GUARD_LOOP], [_TABLE_WORD, _LOCAL_STATE]),
+    _LOCAL_GUARD_LOOP: ([_LOCAL_GUARD_COMPARE, _LOCAL_GUARD_ABSENT], [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _LOCAL_STATE]),
+    _LOCAL_GUARD_COMPARE: ([_LOCAL_GUARD_PRESENT, _LOCAL_GUARD_MISS], [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _LOCAL_STATE]),
+    _LOCAL_GUARD_ABSENT: ([], []),
+    _LOCAL_GUARD_PRESENT: ([], []),
+    _LOCAL_GUARD_MISS: ([_LOCAL_GUARD_NEXT], [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _LOCAL_STATE]),
+    _LOCAL_GUARD_NEXT: ([_LOCAL_GUARD_ADVANCE], [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _LOCAL_STATE]),
+    _LOCAL_GUARD_ADVANCE: ([_LOCAL_GUARD_LOOP], [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _LOCAL_STATE]),
+    _LOCAL_CONSUME: ([_LOCAL_CONSUME_INIT], [_LOCAL_STATE, _TABLE_WORD, _SLICE_NODE, _BODY_TAG]),
+    _LOCAL_CONSUME_INIT: ([_LOCAL_CONSUME_LOOP], [_SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_LOOP: ([_LOCAL_CONSUME_READ, _LOCAL_CONSUME_NONE], [_TABLE_WORD, _TABLE_WORD, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_READ: ([_LOCAL_CONSUME_COMPARE, _LOCAL_CONSUME_EMPTY], [_TABLE_WORD, _TABLE_WORD, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_NONE: ([], [_LOCAL_STATE]),
+    _LOCAL_CONSUME_STEP: ([_LOCAL_CONSUME_ADVANCE], [_TABLE_WORD, _TABLE_WORD, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_COMPARE: ([_LOCAL_CONSUME_HIT, _LOCAL_CONSUME_MISS], [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_EMPTY: ([_LOCAL_CONSUME_STEP], [_TABLE_WORD, _TABLE_WORD, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_HIT: ([_LOCAL_CONSUME_MOVED, _LOCAL_CONSUME_SINK], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_MISS: ([_LOCAL_CONSUME_NEXT], [_TABLE_WORD, _TABLE_WORD, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_NEXT: ([_LOCAL_CONSUME_STEP], [_TABLE_WORD, _TABLE_WORD, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_MOVED: ([_LOCAL_CONSUME_RESULT], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_SINK: ([_LOCAL_CONSUME_CAPTURE, _LOCAL_CONSUME_BORROW], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_RESULT: ([_LOCAL_CONSUME_FAIL, _LOCAL_CONSUME_MARK], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _BODY_TAG, _LOCAL_STATE, _TABLE_BOOL]),
+    _LOCAL_CONSUME_CAPTURE: ([_LOCAL_CONSUME_CAPTURED, _LOCAL_CONSUME_FLOOR], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_BORROW: ([_LOCAL_CONSUME_OUTSIDE], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_OUTSIDE: ([_LOCAL_CONSUME_RESULT], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _BODY_TAG, _LOCAL_STATE, _TABLE_BOOL]),
+    _LOCAL_CONSUME_CAPTURED: ([_LOCAL_CONSUME_LOOP_BOUND], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_FLOOR: ([_LOCAL_CONSUME_LOOP_BOUND], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_LOOP_BOUND: ([_LOCAL_CONSUME_OUTSIDE], [_TABLE_WORD, _LOCAL_OBLIGATION, _SLICE_NODE, _BODY_TAG, _LOCAL_STATE, _TABLE_BOOL]),
+    _LOCAL_CONSUME_FAIL: ([_LOCAL_CONSUME_DONE], [_SLICE_NODE, _LOCAL_STATE]),
+    _LOCAL_CONSUME_MARK: ([_LOCAL_CONSUME_UPDATE, _LOCAL_CONSUME_KEEP], [_TABLE_WORD, _LOCAL_OBLIGATION, _BODY_TAG, _LOCAL_STATE]),
+    _LOCAL_CONSUME_DONE: ([], [_LOCAL_STATE]),
+    _LOCAL_CONSUME_UPDATE: ([_LOCAL_CONSUME_RETURN], [_TABLE_WORD, _LOCAL_OBLIGATION, _LOCAL_STATE]),
+    _LOCAL_CONSUME_KEEP: ([_LOCAL_CONSUME_RETURN], [_LOCAL_STATE]),
+    _LOCAL_CONSUME_RETURN: ([_LOCAL_CONSUME_DONE], [_LOCAL_STATE]),
+    _LOCAL_CONSUME_ADVANCE: ([_LOCAL_CONSUME_LOOP], [_TABLE_WORD, _TABLE_WORD, _SLICE_NODE, _TABLE_WORD, _BODY_TAG, _LOCAL_STATE]),
+}
+_LOCAL_EDGES = {name: row[0] for name, row in _LOCAL_GRAPH.items()}
+_LOCAL_SIMPLE = [
+    _LOCAL_GUARD_INIT,
+    _LOCAL_GUARD_ABSENT,
+    _LOCAL_GUARD_PRESENT,
+    _LOCAL_CONSUME_INIT,
+    _LOCAL_CONSUME_NONE,
+    _LOCAL_CONSUME_HIT,
+    _LOCAL_CONSUME_MOVED,
+    _LOCAL_CONSUME_SINK,
+    _LOCAL_CONSUME_RESULT,
+    _LOCAL_CONSUME_CAPTURE,
+    _LOCAL_CONSUME_BORROW,
+    _LOCAL_CONSUME_OUTSIDE,
+    _LOCAL_CONSUME_CAPTURED,
+    _LOCAL_CONSUME_FLOOR,
+    _LOCAL_CONSUME_LOOP_BOUND,
+    _LOCAL_CONSUME_FAIL,
+    _LOCAL_CONSUME_MARK,
+    _LOCAL_CONSUME_DONE,
+    _LOCAL_CONSUME_UPDATE,
+    _LOCAL_CONSUME_KEEP,
+    _LOCAL_CONSUME_RETURN,
+]
+
+def _local_signature(name):
+    if name == _LOCAL_GUARD or name.startswith(_LOCAL_GUARD_BLOCK):
+        return _LOCAL_GRAPH[name][1], _TABLE_BOOL
+    return _LOCAL_GRAPH[name][1], "(" + _LOAN_UNIT + " × " + _LOCAL_STATE + ")"
+
+def _local_blocks(generated):
+    entries = {
+        _LOCAL_GUARD: (["s", "id"], ["id", "s"]),
+        _LOCAL_CONSUME: (["s", "id", "e", "pass"], ["e", "id", "pass", "s"]),
+    }
+    return _open_blocks(generated, _LOCAL_EDGES, _LOCAL_SIMPLE, _LOCAL_QUERIES, _local_signature, entries)
+
 def _slice_module(report, generated):
     names = _FIELD_SCAN_EDGES.keys() + _IMPL_EDGES.keys() + _RECEIVER_EDGES.keys() + _SLICE_EDGES.keys()
     names.extend(_PROJECTION_EDGES.keys())
@@ -3218,11 +3473,13 @@ def _slice_module(report, generated):
     names.extend(_SCOPE_EDGES.keys())
     names.extend(_MENTION_EDGES.keys())
     names.extend(_FACT_EDGES.keys())
+    names.extend(_LOCAL_EDGES.keys())
     names.extend(_STRING_OMITTED)
     for owner, blocks in _SLICE_COMPARISON_BLOCKS.items():
         names.append(owner)
         names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
     entries = _PROJECTION_ENTRIES + _QUERY_ENTRIES + _STRING_LOOPS + _RECEIVER_ENTRIES
+    entries.extend(_LOCAL_QUERIES)
     entries.extend([_FACT_QUERY, _MENTIONS, _SCOPE_QUERY, _IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ])
     fuel = [owner + ": fuel" for owner in sorted(entries + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
     fused = {name: _BASE_QUERY for name in _QUERY_EDGES if name.startswith(_BASE_BLOCK)}
@@ -3236,7 +3493,7 @@ def _slice_module(report, generated):
                              _slice_signature, {_SLICE_SCAN: (entries, initial)})
     queries = _open_blocks(generated, _QUERY_EDGES, [_BASE_PLAIN, _BASE_END, _MARK_END], _QUERY_ENTRIES,
                            _query_signature, _QUERY_PLACEMENT, recursive = True)
-    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), _value_blocks(generated), queries, _scope_blocks(generated), _mention_blocks(generated), _fact_blocks(generated), equations])
+    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), _value_blocks(generated), queries, _scope_blocks(generated), _mention_blocks(generated), _fact_blocks(generated), _local_blocks(generated), equations])
 
 def _arena_signature(name):
     if name == _PLAN_INIT:
@@ -9719,38 +9976,45 @@ fn main() -> u64 {
     if branches.ssa.pred(then_block, 0) != instruction || branches.ssa.pred(else_block, 0) != instruction {
         return 73;
     }
-    // Both incoming blocks define two variables. Only the differing one needs a parameter.
+    // Both incoming blocks define three variables. Two retained parameters force edge-list relocation.
     let join = branches.create_block();
     let uniform = branches.declare_var(TyCode::I64);
     let differing = branches.declare_var(TyCode::I64);
+    let reversed = branches.declare_var(TyCode::I64);
     branches.position = then_block;
     branches.def_var(uniform, low);
     branches.def_var(differing, high);
+    branches.def_var(reversed, low);
     branches.jump(join, in empty_args.as_slice());
     let left_jump = branches.last;
     branches.position = else_block;
     branches.def_var(uniform, low);
     branches.def_var(differing, low);
+    branches.def_var(reversed, high);
     branches.jump(join, in empty_args.as_slice());
     let right_jump = branches.last;
     branches.position = join;
     let merged = branches.use_var(uniform);
     let retained = branches.use_var(differing);
-    if !branches.ok() || branches.f.nparams(join) != 2 || branches.ssa.npreds(join) != 2 {
+    let other = branches.use_var(reversed);
+    if !branches.ok() || branches.f.nparams(join) != 3 || branches.ssa.npreds(join) != 2 {
         return 190;
     }
     branches.seal_block(join);
-    if !branches.ok() || !branches.ssa.is_sealed(join) || branches.f.nparams(join) != 1
+    if !branches.ok() || !branches.ssa.is_sealed(join) || branches.f.nparams(join) != 2
         || branches.f.resolve(merged) != low || branches.f.param(join, 0) != retained
         || branches.f.val(retained).b != 0 || branches.f.resolve(retained) != retained
+        || branches.f.param(join, 1) != other || branches.f.val(other).b != 1
         || branches.ssa.results.len() != 0 || branches.ssa.call_kind.len() != 0
         || branches.ssa.call_a.len() != 0 || branches.ssa.call_b.len() != 0 { return 191; }
     let left_edge = branches.f.dest(branches.f.dest_id(left_jump, 0));
     let right_edge = branches.f.dest(branches.f.dest_id(right_jump, 0));
-    if left_edge.an != 1 || right_edge.an != 1 || u32_at(in branches.f.args, w(left_edge.a0)) != high
-        || u32_at(in branches.f.args, w(right_edge.a0)) != low { return 192; }
+    if left_edge.an != 2 || right_edge.an != 2 || u32_at(in branches.f.args, w(left_edge.a0)) != high
+        || u32_at(in branches.f.args, w(right_edge.a0)) != low
+        || u32_at(in branches.f.args, w(left_edge.a0) +% 1) != low
+        || u32_at(in branches.f.args, w(right_edge.a0) +% 1) != high { return 192; }
     branches.seal_block(join);
-    if branches.f.nparams(join) != 1 || branches.f.dest(branches.f.dest_id(right_jump, 0)).an != 1 {
+    if branches.f.nparams(join) != 2 || branches.f.dest(branches.f.dest_id(right_jump, 0)).an != 2 {
         return 193;
     }
     // With no incoming definitions the resolver emits a typed zero for each pending read.
@@ -9805,6 +10069,19 @@ fn main() -> u64 {
     if !zeros.ok() || zeros.f.nparams(back) != 0 || zeros.f.inst(first_zero).cat != Cat::Iconst
         || zeros.f.inst(first_zero).imm != 0 || zeros.f.inst(first_zero).next != back_jump
         || zeros.f.resolve(circular) != zeros.f.result(first_zero, 0) { return 198; }
+    if zeros.status_of(origin) != PARTIAL || zeros.ssa.added.len() != 0
+        || zeros.ssa.undef.try_get(w(origin)).unwrap_or(no_list()).ln != 0 { return 199; }
+    let before_reseal = zeros.f.insts.len();
+    zeros.seal_block(origin);
+    if !zeros.ok() || zeros.f.insts.len() != before_reseal || zeros.status_of(origin) != PARTIAL {
+        return 200;
+    }
+    let mut bad_seal = new_builder(sig, in abi.as_slice());
+    let unsealed = bad_seal.create_block();
+    bad_seal.seal_block(n32(bad_seal.f.nblocks()));
+    if bad_seal.ok() || bad_seal.ssa.is_sealed(unsealed) { return 201; }
+    bad_seal.seal_block(unsealed);
+    if bad_seal.ok() || bad_seal.ssa.is_sealed(unsealed) { return 202; }
     let mut same_target = new_builder(sig, in abi.as_slice());
     let from_common = same_target.create_block();
     same_target.position = from_common;
@@ -12550,10 +12827,11 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         checker = _checker_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
         lookup = _lookup_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
         resume = _resume_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
-        # Only the continuation proofs import these equations. Include their
-        # source in both bootstrap inventories even when audited separately.
+        # Parser and modal proofs share the lookup definitions. Importing
+        # the optimizer here would also import a second Vesper.VariantNode.
+        ctx.std.fs.write(artifacts + "/" + _LOOKUP_LEAN, "import Std\n" + lookup)
         ctx.std.fs.write(artifacts + "/" + _RESUME_LEAN, "import Std\n" + resume)
-        return "\n".join([generated, dynamic, equations, checker, lookup])
+        return "\n".join([generated, dynamic, equations, checker])
     return generated
 
 def _proof_owners(families, names):
@@ -12575,10 +12853,10 @@ def _proof_owners(families, names):
 
 # Keep proofs that connect to the optimizer downstream of the shared
 # interner and parser facts. Native replay copies every transitive import.
-def _arena_proof_imports(name, extraction, proof_imports):
+def _arena_proof_imports(name, proof_imports):
     return {
         _ARENA_MODULE_NAME: proof_imports + [_INTERNER_PROOFS],
-        _INTERNER_PROOFS: [extraction],
+        _INTERNER_PROOFS: [_LOOKUP_MODULE],
         _PARSER_PROOFS: [_INTERNER_PROOFS],
         _EVENT_PROOFS: [_PARSER_PROOFS],
         _EDITOR_PROOFS: [_EVENT_PROOFS],
@@ -12609,10 +12887,11 @@ def _arena_families(ctx, root):
 
 def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
     families = {}
-    _require(_RESUME_MODULE not in modules, "Duplicate continuation module")
-    modules[_RESUME_MODULE] = struct(tree = artifacts, relative = _RESUME_LEAN, imports = [])
+    for module, source in [(_LOOKUP_MODULE, _LOOKUP_LEAN), (_RESUME_MODULE, _RESUME_LEAN)]:
+        _require(module not in modules, "Duplicate generated module " + module)
+        modules[module] = struct(tree = artifacts, relative = source, imports = [])
     for name, sources in _arena_families(ctx, root).items():
-        imports = _arena_proof_imports(name, spec.module, proof.imports)
+        imports = _arena_proof_imports(name, proof.imports)
         if name == _ARENA_MODULE_NAME:
             parts = ["import " + _INTERNER_PROOFS, ctx.std.fs.read_to_string(root + "/" + spec.proof)]
         else:
@@ -12714,9 +12993,10 @@ def _test_audit_roots(ctx, work):
     # Use the actual family graph. Rejoining optimizer or editor imports
     # under the binary parser would inflate its native replay snapshot.
     extraction = _GENERATED[_ARENA_MODULE_NAME].module
-    families = {name: struct(imports = _arena_proof_imports(name, extraction, [extraction])) for name in _ARENA_PROOFS}
+    families = {name: struct(imports = _arena_proof_imports(name, [extraction])) for name in _ARENA_PROOFS}
     families[extraction] = struct(imports = [])
     families[_RESUME_MODULE] = struct(imports = [])
+    families[_LOOKUP_MODULE] = struct(imports = [])
     families[_GRAMMAR_MODULE] = struct(imports = [])
     for branch in [_SESSION_PROOFS, _SCALAR_PROOFS]:
         _require(sorted(lean_order(families, [branch])) == sorted([_RESUME_MODULE, _TRANSFER_PROOFS, branch]),
@@ -12724,14 +13004,20 @@ def _test_audit_roots(ctx, work):
     _require(sorted(lean_order(families, [_BUFFERED_PROOFS])) == sorted([
         _RESUME_MODULE, _TRANSFER_PROOFS, _SCALAR_PROOFS, _SESSION_PROOFS, _BUFFERED_PROOFS,
     ]), "Unexpected buffered request proof imports")
-    shared = [_INTERNER_PROOFS, _PARSER_PROOFS, extraction]
+    shared = [_INTERNER_PROOFS, _PARSER_PROOFS, _LOOKUP_MODULE]
+    # The modal and arena extractors each define Vesper.VariantNode.
+    modal = "ModalCorrespondence"
+    directory = _GENERATED[modal].proof.rpartition("/")[0]
+    families[modal] = lean_modules(ctx, ctx.std.env.aspect_root_dir() + "/" + directory)[modal]
+    _require(sorted(lean_order(families, [modal])) == sorted(shared + [modal]),
+             "Modal proofs must import the parser without the arena extraction")
     _require(sorted(lean_order(families, [_CAST_PROOFS])) ==
              sorted(shared + [_EVENT_PROOFS, _INFIX_PROOFS, _GRAMMAR_MODULE, _CAST_PROOFS]), "Disconnected grammar audit")
     for branch in [_EDITOR_PROOFS, _INFIX_PROOFS]:
         _require(sorted(lean_order(families, [branch])) == sorted(shared + [_EVENT_PROOFS, branch]),
                  "Unexpected parser audit closure for " + branch)
     _require(sorted(lean_order(families, [_PRESERVATION_PROOFS])) ==
-             sorted(shared + [_ARENA_MODULE_NAME, _PRESERVATION_PROOFS]), "Disconnected optimizer preservation audit")
+             sorted(shared + [extraction, _ARENA_MODULE_NAME, _PRESERVATION_PROOFS]), "Disconnected optimizer preservation audit")
     _require(sorted([n for batch in grouped.values() for n in batch]) == sorted(required),
              "Theorem inventory changed during partitioning")
     modules = {
@@ -13146,7 +13432,7 @@ def _test(ctx):
     error, _ = catch(validate_report, [theorem], mismatched, required)
     _require(error != None and "Expected kernel replay" in str(error), "Accepted a different audit schema")
     original_hashes = {"core": "a", "proof": "b"}
-    for file in [_ARENA_REPORT, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT]:
+    for file in [_ARENA_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT]:
         _require(file in _EXTRACTION_FILES, "Missing bootstrap evidence " + file)
         with_file = original_hashes | {file: "c"}
         for observed in [original_hashes, original_hashes | {file: "d"}]:
@@ -13287,6 +13573,7 @@ _GRAPH_RUN = _MODAL + "GraphRun."
 _MODAL_DISPATCH = _MODAL + "Dispatch."
 _MODAL_CROSSING = _MODAL + "Crossing."
 _MODAL_ARGUMENT = _MODAL + "Argument."
+_MODAL_ACCESS = _MODAL + "Access."
 _CROSSING = [
     _MODAL + "type_paths", _MODAL + "field_inputs", _MODAL + "source_paths",
     _MODAL + "emitted_defaults", "Vesper.crossing_defaults", "Vesper.crossing_conflict",
@@ -14206,6 +14493,75 @@ _RESUME_DEPS = {
     _TEMPORARY + "queue_missing": [
         _TEMPORARY + "queue_result", _TEMPORARY + "collected_value", _TEMPORARY + "collect_trim",
         _TEMPORARY + "lookup_missing", _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "relocate_args": [
+        _TRANSFER + "copyPreds", _TEMPORARY + "installEdge",
+        _RESUME_EMITTED + "$block_Func::append_dest_arg_7" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "append_edge": [
+        _TEMPORARY + "relocate_args", _TEMPORARY + "growEdge", _TRANSFER + "addPred",
+        _RESUME_EMITTED + "Func::append_dest_arg" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "edge_sequence": [
+        _TRANSFER + "pred_add", _TEMPORARY + "growEdge", _RESUME_EMITTED + "Func::dest",
+    ],
+    _TEMPORARY + "send_edges": [
+        _TEMPORARY + "pool_index", _TEMPORARY + "append_edge", _TEMPORARY + "sendEdges",
+        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_30" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "send_preds": [
+        _TEMPORARY + "send_edges", _TEMPORARY + "sendPreds", _TEMPORARY + "sendPred",
+        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_27" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "finish_tally": [
+        _TEMPORARY + "finish_missing", _TEMPORARY + "finish_same", _TEMPORARY + "send_preds",
+        _TEMPORARY + "finishTally", _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_3" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "lookup_result": [
+        _TEMPORARY + "tally_loop", _TEMPORARY + "finish_tally", _TEMPORARY + "lookupResult",
+        _RESUME_EMITTED + "Ssa::finish_predecessors_lookup" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "fits_step": [_TEMPORARY + "FitsTally", _TEMPORARY + "includePred"],
+    _TEMPORARY + "fits_scan": [_TEMPORARY + "fits_step", _TEMPORARY + "pool_index", _TEMPORARY + "tally"],
+    _TEMPORARY + "lookup_conflict": [
+        _TEMPORARY + "fits_scan", _TEMPORARY + "lookup_result", _TEMPORARY + "sendPreds",
+    ],
+    _TEMPORARY + "queue_conflict": [
+        _TEMPORARY + "queue_result", _TEMPORARY + "lookup_conflict", _TEMPORARY + "collected_value",
+        _TEMPORARY + "collect_trim", _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "restored_results": [
+        _TEMPORARY + "runIncoming", _TEMPORARY + "finishTally", _TEMPORARY + "collected_start", _TEMPORARY + "collect_trim",
+    ],
+    _TEMPORARY + "resolve_incoming": [
+        _TEMPORARY + "queue_result", _TEMPORARY + "lookup_result", _TEMPORARY + "restored_results", _TEMPORARY + "Readable",
+    ],
+    _TEMPORARY + "seal_reads": [
+        _TEMPORARY + "resolve_incoming", _TEMPORARY + "pool_index", _TEMPORARY + "sealReads", _TEMPORARY + "DirectReads",
+        _RESUME_EMITTED + "$block_Ssa::seal_one_block_8" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "seal_one": [
+        _TEMPORARY + "seal_reads", _TEMPORARY + "startSeal", _TEMPORARY + "sealedResult",
+        _RESUME_EMITTED + "Ssa::seal_one_block" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "seal_ssa": [_TEMPORARY + "seal_one", _RESUME_EMITTED + "Ssa::seal_block" + _ARENA_FUEL],
+    _TEMPORARY + "added_room": [_TRANSFER + "mark_fields", _TEMPORARY + "markAdded"],
+    _TEMPORARY + "update_added": [
+        _TEMPORARY + "added_room", _TRANSFER + "set_status", _TRANSFER + "mark_frame", _TEMPORARY + "updateAdded",
+        _RESUME_EMITTED + "$block_Builder::handle_side_effects_1" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "after_added": [
+        _TEMPORARY + "update_added", _TEMPORARY + "afterAdded", _RESUME_EMITTED + "Builder::handle_side_effects" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "seal_builder": [
+        _TEMPORARY + "seal_ssa", _TEMPORARY + "after_added", _TEMPORARY + "sealBuilder", _TEMPORARY + "CanSeal",
+        _RESUME_EMITTED + "Builder::seal_block" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "no_incoming": [_TEMPORARY + "runIncoming", _TEMPORARY + "missingValue", _TEMPORARY + "collected"],
+    _TEMPORARY + "source_reads": [_TEMPORARY + "no_incoming", _TEMPORARY + "DirectReads"],
+    _TEMPORARY + "source_ready": [_TEMPORARY + "source_reads", _TEMPORARY + "CanSeal"],
+    _TEMPORARY + "seal_source": [
+        _TEMPORARY + "source_ready", _TEMPORARY + "seal_builder", _RESUME_EMITTED + "Builder::seal_block" + _ARENA_FUEL,
     ],
     _TEMPORARY + "queue_shape": [
         _TEMPORARY + "pendingCalls", _TEMPORARY + "lookupCall", _RESUME_EMITTED + "Ssa::pred",
@@ -22968,6 +23324,45 @@ _DEPENDENCIES = {
         _MODAL_ARGUMENT + "paired_visit": [
             _MODAL_ARGUMENT + "bind_exact", _MODAL_ARGUMENT + "paired_slot", _MODAL_ARGUMENT + "visit_exact",
         ],
+        _MODAL_ACCESS + "read_value": ["Vesper.$block_local_read_63", _MODAL_ACCESS + "limited", _MODAL_ACCESS + "value"],
+        _MODAL_ACCESS + "order_error": [_MODAL_ACCESS + "read_value", _MODAL_CROSSING + "first_error"],
+        _MODAL_ACCESS + "pop_exact": ["Vesper.$block_local_read_48", _MODAL_ACCESS + "order_error", _MODAL_ACCESS + "popState"],
+        _MODAL_ACCESS + "guarded_exact": [_MODAL_ACCESS + "pop_exact", _MODAL_ACCESS + "protect"],
+        _MODAL_ACCESS + "contention_exact": [_MODAL_ACCESS + "guarded_exact", _MODAL_ACCESS + "contention"],
+        _MODAL_ACCESS + "capture_exact": [_MODAL_ACCESS + "contention_exact", _MODAL_ACCESS + "capture"],
+        _MODAL_ACCESS + "effect_exact": [_MODAL_ACCESS + "capture_exact", _MODAL_ACCESS + "ghostEffect"],
+        _MODAL_ACCESS + "access_exact": [_MODAL_ACCESS + "effect_exact", "Vesper.runtime_leak", _MODAL_ACCESS + "access"],
+        _MODAL_ACCESS + "read_exact": ["Vesper.local_read", _MODAL_ACCESS + "access_exact", "Vesper.plain"],
+        _MODAL_ACCESS + "returned_value": [_MODAL_ACCESS + "read_exact", _MODAL_ACCESS + "value"],
+        _MODAL_ACCESS + "bind_exact": [
+            "Vesper.local_bind", "Vesper.acquire", _MODAL + "push_local_exact", _MODAL_ACCESS + "install",
+        ],
+        _MODAL_ACCESS + "bound_read": [
+            _MODAL_ACCESS + "read_exact", _MODAL_ACCESS + "bind_exact", _MODAL + "binding_shadows", _MODAL + "binding_installed",
+        ],
+        _MODAL_ACCESS + "restriction_read": [_MODAL_ACCESS + "returned_value", _MODAL + "has", _MODAL + "restriction"],
+        _MODAL_ACCESS + "guard_loop": [
+            _MODAL_ACCESS + "guardSteps", _MODAL_ACCESS + "containsGuard",
+            "Vesper.$block_active_guard_1$fuel", "Vesper.TableEquations.open_$block_active_guard_2",
+        ],
+        _MODAL_ACCESS + "guard_exact": [
+            _MODAL_ACCESS + "guard_loop", "Vesper.TableEquations.open_active_guard", "Vesper.active_guard$fuel",
+        ],
+        _MODAL_ACCESS + "guard_membership": [_MODAL_ACCESS + "guard_exact", _GRAPH_RUN + "graph_word"],
+        _MODAL_ACCESS + "consume_hit": [
+            _MODAL_ACCESS + "consumeHit", _MODAL_ACCESS + "consumeResult", _MODAL_CROSSING + "first_error",
+            "Vesper.$block_consume_7$fuel", "Vesper.TableEquations.open_$block_consume_22",
+        ],
+        _MODAL_ACCESS + "use_loop": [
+            _MODAL_ACCESS + "consume_hit", _MODAL_ACCESS + "consumeSteps", _MODAL_ACCESS + "firstUse",
+            "Vesper.$block_consume_1$fuel", "Vesper.TableEquations.open_$block_consume_5",
+        ],
+        _MODAL_ACCESS + "consume_exact": [
+            _MODAL_ACCESS + "use_loop", "Vesper.TableEquations.open_consume", "Vesper.consume$fuel",
+        ],
+        _MODAL_ACCESS + "local_access": [
+            _MODAL_ACCESS + "read_exact", _MODAL_ACCESS + "guard_membership", _MODAL_ACCESS + "consume_exact",
+        ],
         _MODAL + "field_value_loop": [
             _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
             "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
@@ -24343,7 +24738,7 @@ _CHAPTER_USAGE = "aspect manuscript chapter-one -- " + " ".join(_CHAPTER_INPUTS)
 
 _EXTRACTION_FILES = [
     _ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT,
-    _LOOKUP_REPORT, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT,
+    _LOOKUP_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT,
 ] + LOOP_REPORTS
 
 def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):

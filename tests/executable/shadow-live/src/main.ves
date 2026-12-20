@@ -1,0 +1,997 @@
+// Replays data/shadow-live.golden against @vesper/shadow-live: every scenario runs and must give
+// the value on its line (see Loom.toml).
+use @vesper/isolation::{
+    RegionId,
+    CallError,
+    ChildExit,
+    DomainError,
+    Domain,
+    Reporter,
+    UnavailableReason,
+    add_region,
+    copy_out,
+    domain_close,
+    domain_new,
+    probe,
+    region_address,
+    region_read,
+    region_write,
+};
+use @vesper/shadow::{Outcome, PanicKind, ShadowConfig, SplitMix64, bytes};
+use @vesper/shadow-live::{
+    Comparison,
+    IsolationUsed,
+    LiveError,
+    LiveReport,
+    OutcomePair,
+    PROGRESS_DIVERGED,
+    PROGRESS_DONE,
+    PROGRESS_START,
+    ProgressStatus,
+    RESULT_BYTES,
+    agreed,
+    compare_buffers,
+    decode_pair,
+    encode_pair,
+    encode_progress,
+    isolated_input,
+    isolated_work,
+    live_agreed,
+    live_reply,
+    reply_result,
+    run_isolated,
+    run_live,
+    run_unavailable,
+    validate_progress,
+};
+
+// The result of a scenario that needs protection keys on a host without them.
+const SKIPPED: u64 = 18446744073709551615;
+// The fewest scenarios the golden must still hold.
+const LEAST_SCENARIOS: u64 = 23;
+// The exit status of a golden that lost scenarios: nonzero within the eight bits a status keeps.
+const EXIT_SHORT: u64 = 255;
+// The most mismatches reported (the exit status keeps eight bits).
+const MOST_REPORTED: u64 = 250;
+
+const ASCII_HASH: u8 = 35;
+const ASCII_NEWLINE: u8 = 10;
+const ASCII_SPACE: u8 = 32;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+
+const TIMEOUT_MS: u64 = 10000;
+const SHORT_TIMEOUT_MS: u64 = 200;
+const SLEEP_FOREVER_MICROS: u32 = 4000000000;
+const SIGABRT: i32 = 6;
+const PAGE: u64 = 4096;
+// The most bytes a generated input has.
+const MAX_INPUT: u64 = 8;
+const GENERATED_CASES: u64 = 4000;
+const SEED: u64 = 7;
+const MAX_CASES: u64 = 18446744073709551615;
+// The boundary inputs: empty, one byte, and three bytes starting 1, 2, 3.
+const BOUNDARY_CASES: u64 = 3;
+const BOUNDARY_THREE: u64 = 2;
+const BOUNDARY_ONE: u64 = 1;
+// The first byte of the three-byte boundary input.
+const FIRST_BYTE: u8 = 1;
+const SECOND_BYTE: u8 = 2;
+const THIRD_BYTE: u8 = 3;
+const THREE_LEN: u64 = 3;
+// The result a legacy side adds to disagree on the three-byte input.
+const SKEW: u64 = 1;
+const SUM_THREE: u64 = 6;
+
+fn golden() -> Str {
+    include_str("data/shadow-live.golden")
+}
+
+fn forever() -> i32 eff [Ffi[Isolation]] {
+    Isolation::usleep(SLEEP_FOREVER_MICROS)
+}
+
+// --- the protocol, which needs no hardware ---
+
+fn words(a: u64, b: u64, c: u64, n: u64) -> ChunkSeq[u64] {
+    let mut w = ChunkSeq::new[u64]();
+    if n > 0 {
+        w.push(a);
+    }
+    if n > 1 {
+        w.push(b);
+    }
+    if n > 2 {
+        w.push(c);
+    }
+    w
+}
+
+fn status_of(w: ChunkSeq[u64], total: u64, returned: bool) -> (u64, u64) {
+    let (status, started) = validate_progress(in w, total, returned);
+    let tag = match status {
+        ProgressStatus::ProgressComplete => 0_u64,
+        ProgressStatus::ProgressMismatch => 1_u64,
+        ProgressStatus::ProgressFailed => 2_u64,
+        ProgressStatus::ProgressInvalid => 3_u64,
+    };
+    (tag, started)
+}
+
+fn check_a_complete_stream_ends_in_done() -> bool {
+    let start = encode_progress(0, PROGRESS_START);
+    let done = encode_progress(1, PROGRESS_DONE);
+    let (tag, started) = status_of(words(start, done, 0, 2), 1, true);
+    tag == 0 && started == 1
+}
+
+fn check_a_divergence_names_the_last_started_case() -> bool {
+    let start = encode_progress(0, PROGRESS_START);
+    let mismatch = encode_progress(0, PROGRESS_DIVERGED);
+    let (tag, started) = status_of(words(start, mismatch, 0, 2), 1, true);
+    tag == 1 && started == 1
+}
+
+fn check_a_child_that_did_not_return_failed_at_its_last_started_case() -> bool {
+    let start = encode_progress(0, PROGRESS_START);
+    let done = encode_progress(1, PROGRESS_DONE);
+    let (tag, started) = status_of(words(start, done, 0, 2), 1, false);
+    tag == 2 && started == 1
+}
+
+fn check_progress_frames_cannot_claim_an_unstarted_or_out_of_range_case() -> bool {
+    let start = encode_progress(0, PROGRESS_START);
+    let done = encode_progress(1, PROGRESS_DONE);
+    let mismatch = encode_progress(0, PROGRESS_DIVERGED);
+    let bad_first = words(0, 0, 0, 0);
+    let (t0, _) = status_of(bad_first, 1, true);
+    let (t1, _) = status_of(words(mismatch, 0, 0, 1), 1, true);
+    let (t2, _) = status_of(words(done, 0, 0, 1), 1, true);
+    let (t3, _) = status_of(words(start, done, done, 3), 1, true);
+    let (t4, _) = status_of(words(start, encode_progress(1, PROGRESS_DIVERGED), 0, 2), 1, true);
+    let (t5, _) = status_of(words(start, encode_progress(2, PROGRESS_DONE), 0, 2), 1, true);
+    t0 == 3 && t1 == 3 && t2 == 3 && t3 == 3 && t4 == 3 && t5 == 3
+}
+
+fn check_the_progress_prefix_stops_at_the_first_word_that_is_not_the_next_start() -> bool {
+    let first = encode_progress(0, PROGRESS_START);
+    let skipped = encode_progress(2, PROGRESS_START);
+    let (_, started) = status_of(words(first, skipped, 0, 2), 5, false);
+    started == 1
+}
+
+fn pair_eq(p: OutcomePair, l: Outcome[u64], r: Outcome[u64]) -> bool {
+    let a = match p.legacy {
+        Outcome::Returned(x) => match l {
+            Outcome::Returned(y) => x == y,
+            Outcome::Failed(_) => false,
+        },
+        Outcome::Failed(x) => match l {
+            Outcome::Failed(y) => x == y,
+            Outcome::Returned(_) => false,
+        },
+    };
+    let b = match p.replacement {
+        Outcome::Returned(x) => match r {
+            Outcome::Returned(y) => x == y,
+            Outcome::Failed(_) => false,
+        },
+        Outcome::Failed(x) => match r {
+            Outcome::Failed(y) => x == y,
+            Outcome::Returned(_) => false,
+        },
+    };
+    a && b
+}
+
+fn check_a_divergence_frame_round_trips_both_outcomes() -> bool {
+    let l = Outcome::Returned[u64](18446744073709551615);
+    let r = Outcome::Failed[u64](PanicKind::ArithmeticFault);
+    let frame = encode_pair(l, r);
+    match decode_pair(in frame.as_slice()) {
+        Option::Some(p) => pair_eq(p, l, r),
+        Option::None => false,
+    }
+}
+
+fn kind_of(i: u64) -> Outcome[u64] {
+    if i == 0 {
+        Outcome::Returned[u64](0)
+    } else if i == 1 {
+        Outcome::Returned[u64](7)
+    } else if i == 2 {
+        Outcome::Failed[u64](PanicKind::RuntimeFault)
+    } else {
+        Outcome::Failed[u64](PanicKind::ArithmeticFault)
+    }
+}
+
+fn check_every_outcome_kind_round_trips() -> bool {
+    let mut ok = true;
+    for a in 0.. 4_u64 {
+        for b in 0.. 4_u64 {
+            let l = kind_of(a);
+            let r = kind_of(b);
+            let frame = encode_pair(l, r);
+            ok = ok && match decode_pair(in frame.as_slice()) {
+                Option::Some(p) => pair_eq(p, l, r),
+                Option::None => false,
+            };
+        }
+    }
+    ok
+}
+
+fn check_trailing_garbage_or_a_short_frame_is_not_a_divergence() -> bool {
+    let l = Outcome::Returned[u64](1);
+    let r = Outcome::Returned[u64](2);
+    let mut frame = encode_pair(l, r);
+    let mut shorter = ChunkSeq::new[u8]();
+    for i in 0..wrapping_sub(frame.len(), 1) {
+        shorter.push(frame.try_get(i).unwrap_or(0));
+    }
+    frame.push(0);
+    let long_rejected = match decode_pair(in frame.as_slice()) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let short_rejected = match decode_pair(in shorter.as_slice()) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    long_rejected && short_rejected
+}
+
+fn check_an_unknown_outcome_kind_or_fault_is_rejected() -> bool {
+    let mut frame = encode_pair(Outcome::Returned[u64](1), Outcome::Returned[u64](2));
+    // The kind word of the replacement outcome starts at byte 16.
+    let mut bad_kind = ChunkSeq::new[u8]();
+    for i in 0..frame.len() {
+        bad_kind.push(
+            if i == 16 {
+                9
+            } else {
+                frame.try_get(i).unwrap_or(0)
+            }
+        );
+    }
+    let mut bad_fault = encode_pair(
+        Outcome::Failed[u64](PanicKind::RuntimeFault),
+        Outcome::Returned[u64](2)
+    );
+    let mut patched = ChunkSeq::new[u8]();
+    for i in 0..bad_fault.len() {
+        patched.push(
+            if i == 8 {
+                5
+            } else {
+                bad_fault.try_get(i).unwrap_or(0)
+            }
+        );
+    }
+    let a = match decode_pair(in bad_kind.as_slice()) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let b = match decode_pair(in patched.as_slice()) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    a && b
+}
+
+fn same(c: Comparison) -> bool {
+    match c {
+        Comparison::Same => true,
+        _ => false,
+    }
+}
+
+fn different(c: Comparison) -> bool {
+    match c {
+        Comparison::Different => true,
+        _ => false,
+    }
+}
+
+fn bad_shape(c: Comparison) -> bool {
+    match c {
+        Comparison::BadShape => true,
+        _ => false,
+    }
+}
+
+fn input_bytes() -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    b.push(1);
+    b.push(2);
+    b
+}
+
+fn check_the_return_word_and_the_mutations_are_independently_observable() -> bool {
+    let input = input_bytes();
+    let expected = live_reply(18446744073709551615, input.as_slice());
+    let mut ok = same(compare_buffers(2, in expected.as_slice(), in expected.as_slice()));
+    ok = ok && reply_result(in expected.as_slice()) == 18446744073709551615;
+    for at in [0_u64, RESULT_BYTES, wrapping_add(RESULT_BYTES, 1)] {
+        let mut changed = ChunkSeq::new[u8]();
+        for i in 0..expected.len() {
+            let b = expected.try_get(i).unwrap_or(0);
+            changed.push(if i == at { b ^ 1 } else { b });
+        }
+        ok = ok && different(compare_buffers(2, in changed.as_slice(), in expected.as_slice()));
+    }
+    ok
+}
+
+fn check_a_reply_of_the_wrong_length_is_a_bad_shape() -> bool {
+    let input = input_bytes();
+    let expected = live_reply(1, input.as_slice());
+    let mut short = ChunkSeq::new[u8]();
+    for i in 0..RESULT_BYTES {
+        short.push(expected.try_get(i).unwrap_or(0));
+    }
+    let none = ChunkSeq::new[u8]();
+    bad_shape(compare_buffers(2, in short.as_slice(), in expected.as_slice()))
+        && bad_shape(compare_buffers(2, in none.as_slice(), in expected.as_slice()))
+        && bad_shape(compare_buffers(2, in expected.as_slice(), in short.as_slice()))
+}
+
+// --- the sides ---
+
+fn boundary_input(in ctx: u64, in case: u64) -> ChunkSeq[u8] {
+    let mut input = ChunkSeq::new[u8]();
+    if case >= BOUNDARY_ONE {
+        input.push(FIRST_BYTE);
+    }
+    if case >= BOUNDARY_THREE {
+        input.push(SECOND_BYTE);
+        input.push(THIRD_BYTE);
+    }
+    input
+}
+
+fn generated_input(in ctx: u64, inout rng: SplitMix64) -> ChunkSeq[u8] {
+    let none = ChunkSeq::new[u8]();
+    bytes(inout rng, MAX_INPUT, in none.as_slice())
+}
+
+fn sum(in input: Slice[u8]) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..input.len() {
+        total = wrapping_add(total, widen_u64(input.try_get(i).unwrap_or(0)));
+    }
+    total
+}
+
+fn is_three(in input: Slice[u8]) -> bool {
+    input.len() == THREE_LEN && input.try_get(0).unwrap_or(0) == FIRST_BYTE
+}
+
+fn sum_side(
+    in ctx: u64,
+    in input: ChunkSeq[u8]
+) -> u64 eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    sum(input.as_slice())
+}
+
+// Disagrees on the three-byte boundary input only.
+fn skewed_side(
+    in ctx: u64,
+    in input: ChunkSeq[u8]
+) -> u64 eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let total = sum(input.as_slice());
+    if is_three(input.as_slice()) {
+        wrapping_add(total, SKEW)
+    } else {
+        total
+    }
+}
+
+// Writes into the region the context addresses on the one-byte boundary input.
+fn stray_side(
+    in ctx: u64,
+    in input: ChunkSeq[u8]
+) -> u64 eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if input.len() == BOUNDARY_ONE {
+        let stray: u64 = 1;
+        let _ = Isolation::poke(ctx, in stray, 1);
+    }
+    sum(input.as_slice())
+}
+
+fn live_sum(
+    in ctx: u64,
+    inout input: ChunkSeq[u8]
+) -> u64 eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    sum(input.as_slice())
+}
+
+fn plain_sum(
+    in ctx: u64,
+    inout input: ChunkSeq[u8]
+) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    sum(input.as_slice())
+}
+
+fn reverse(inout input: ChunkSeq[u8]) {
+    let n = input.len();
+    let mut copy_of = ChunkSeq::new[u8]();
+    for i in 0..n {
+        copy_of.push(input.try_get(wrapping_sub(wrapping_sub(n, 1), i)).unwrap_or(0));
+    }
+    for i in 0..n {
+        let _ = input.try_set(i, copy_of.try_get(i).unwrap_or(0));
+    }
+}
+
+// Reverses its buffer: the result word agrees, the bytes do not.
+fn live_reverse(
+    in ctx: u64,
+    inout input: ChunkSeq[u8]
+) -> u64 eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let total = sum(input.as_slice());
+    reverse(inout input);
+    total
+}
+
+// Answers one more than the replacement does, on every input.
+fn live_skewed(
+    in ctx: u64,
+    inout input: ChunkSeq[u8]
+) -> u64 eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    wrapping_add(sum(input.as_slice()), SKEW)
+}
+
+// Aborts on the one-byte boundary input.
+fn live_abort(
+    in ctx: u64,
+    inout input: ChunkSeq[u8]
+) -> u64 eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if input.len() == BOUNDARY_ONE {
+        let _ = Isolation::kill(Isolation::getpid(), SIGABRT);
+    }
+    sum(input.as_slice())
+}
+
+// Never returns on the one-byte boundary input.
+fn live_hang(
+    in ctx: u64,
+    inout input: ChunkSeq[u8]
+) -> u64 eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if input.len() == BOUNDARY_ONE {
+        let _ = forever();
+    }
+    sum(input.as_slice())
+}
+
+// --- scenarios ---
+
+fn config(cases: u64) -> ShadowConfig {
+    ShadowConfig { seed: SEED, cases }
+}
+
+fn flag(ok: bool) -> u64 {
+    if ok { 1 } else { 0 }
+}
+
+fn unwrap_id(r: Result[RegionId, DomainError]) -> RegionId {
+    match r {
+        Result::Ok(id) => id,
+        Result::Err(_) => RegionId { domain: 0, owner: 0, index: 0 },
+    }
+}
+
+fn address_of(in d: Domain, id: RegionId) -> u64 {
+    match region_address(in d, id) {
+        Result::Ok(a) => a,
+        Result::Err(_) => 0,
+    }
+}
+
+fn returned_is(o: Outcome[u64], expected: u64) -> bool {
+    match o {
+        Outcome::Returned(v) => v == expected,
+        Outcome::Failed(_) => false,
+    }
+}
+
+// A shadow run that agrees runs every case.
+fn scenario_isolated_agrees() -> u64 eff [Ffi[Isolation]] {
+    match domain_new() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(d) => {
+            let cfg = config(GENERATED_CASES);
+            let work = isolated_work(
+                cfg,
+                in d,
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                sum_side,
+                sum_side
+            );
+            let report = run_isolated(cfg, in work, in d, TIMEOUT_MS);
+            let used = match report.isolation {
+                IsolationUsed::Hardware(_) => true,
+                _ => false,
+            };
+            let ok = agreed(in report)
+                && report.cases_run == BOUNDARY_CASES + GENERATED_CASES
+                && used;
+            domain_close(sink d);
+            flag(ok)
+        },
+    }
+}
+
+// The first disagreement is recovered with both outcomes and its input.
+fn scenario_isolated_diverges() -> u64 eff [Ffi[Isolation]] {
+    match domain_new() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(d) => {
+            let cfg = config(GENERATED_CASES);
+            let work = isolated_work(
+                cfg,
+                in d,
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                skewed_side,
+                sum_side
+            );
+            let report = run_isolated(cfg, in work, in d, TIMEOUT_MS);
+            let found = match report.divergence {
+                Option::Some(div) => {
+                    let input = isolated_input(in work, div.case);
+                    div.case == BOUNDARY_THREE
+                        && returned_is(div.legacy, SUM_THREE + SKEW)
+                        && returned_is(div.replacement, SUM_THREE)
+                        && input.len() == THREE_LEN
+                },
+                Option::None => false,
+            };
+            let ok = found && !agreed(in report) && report.cases_run == BOUNDARY_THREE + 1;
+            domain_close(sink d);
+            flag(ok)
+        },
+    }
+}
+
+// A stray write by the legacy side into the domain's region faults the child, and the report
+// names the case.
+fn scenario_isolated_stray_write() -> u64 eff [Ffi[Isolation]] {
+    match domain_new() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(d) => {
+            let mut d = d;
+            let id = unwrap_id(add_region(inout d, PAGE));
+            let base = address_of(in d, id);
+            let cfg = config(GENERATED_CASES);
+            let work = isolated_work(
+                cfg,
+                in d,
+                base,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                stray_side,
+                sum_side
+            );
+            let report = run_isolated(cfg, in work, in d, TIMEOUT_MS);
+            let faulted = match report.failure {
+                Option::Some(f) => match f.exit {
+                    ChildExit::ChildFault(info) =>
+                        info.protection_key && f.case == Option::Some(BOUNDARY_ONE),
+                    _ => false,
+                },
+                Option::None => false,
+            };
+            let ok = faulted && !agreed(in report) && report.cases_run == BOUNDARY_ONE + 1;
+            domain_close(sink d);
+            flag(ok)
+        },
+    }
+}
+
+// A host without isolation fails closed: nothing ran, and the report says why.
+fn scenario_isolated_unavailable() -> u64 eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Ok(_) => SKIPPED,
+        Result::Err(reason) => {
+            let report = run_unavailable(config(GENERATED_CASES), reason);
+            let named = match report.error {
+                Option::Some(CallError::CallSetup(DomainError::Unavailable(_))) => true,
+                _ => false,
+            };
+            let not_used = match report.isolation {
+                IsolationUsed::NotAvailable(_) => true,
+                _ => false,
+            };
+            flag(named && not_used && !agreed(in report) && report.cases_run == 0)
+        },
+    }
+}
+
+fn live_error_is_unavailable(e: LiveError) -> bool {
+    match e {
+        LiveError::LiveCall(CallError::CallSetup(DomainError::Unavailable(_))) => true,
+        _ => false,
+    }
+}
+
+fn scenario_live_agrees() -> u64 eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(_) => {
+            let r = run_live(
+                config(GENERATED_CASES),
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                MAX_INPUT,
+                TIMEOUT_MS,
+                live_sum,
+                plain_sum
+            );
+            match r {
+                Result::Ok(report) => flag(
+                    live_agreed(in report) && report.cases_run == BOUNDARY_CASES + GENERATED_CASES
+                ),
+                Result::Err(_) => 0,
+            }
+        },
+    }
+}
+
+// The legacy side reverses its buffer: the result word agrees, the bytes differ.
+fn scenario_live_bytes_differ() -> u64 eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(_) => {
+            let r = run_live(
+                config(GENERATED_CASES),
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                MAX_INPUT,
+                TIMEOUT_MS,
+                live_reverse,
+                plain_sum
+            );
+            match r {
+                Result::Ok(report) => {
+                    let ok = match report.divergence {
+                        Option::Some(div) => {
+                            // Reversing a palindrome changes nothing: the first case that differs
+                            // is the three-byte boundary input, whose reply ends 3, 2, 1.
+                            div.case == BOUNDARY_THREE
+                                && div.input.len() == THREE_LEN
+                                && div.legacy.len() == RESULT_BYTES + THREE_LEN
+                                && div.legacy.try_get(RESULT_BYTES).unwrap_or(0) == THIRD_BYTE
+                                && div.legacy.try_get(RESULT_BYTES + 2).unwrap_or(0) == FIRST_BYTE
+                                && div.replacement.try_get(RESULT_BYTES).unwrap_or(0) == FIRST_BYTE
+                        },
+                        Option::None => false,
+                    };
+                    flag(ok)
+                },
+                Result::Err(_) => 0,
+            }
+        },
+    }
+}
+
+// Only the result word differs, on the very first case.
+fn scenario_live_result_differs() -> u64 eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(_) => {
+            let r = run_live(
+                config(GENERATED_CASES),
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                MAX_INPUT,
+                TIMEOUT_MS,
+                live_skewed,
+                plain_sum
+            );
+            match r {
+                Result::Ok(report) => {
+                    let ok = match report.divergence {
+                        Option::Some(div) => {
+                            div.case == 0
+                                && reply_result(in div.legacy.as_slice()) == SKEW
+                                && reply_result(in div.replacement.as_slice()) == 0
+                        },
+                        Option::None => false,
+                    };
+                    flag(ok && report.cases_run == 1)
+                },
+                Result::Err(_) => 0,
+            }
+        },
+    }
+}
+
+fn failure_exit_is(r: Result[LiveReport, LiveError], want_signal: bool) -> bool {
+    match r {
+        Result::Ok(report) => match report.failure {
+            Option::Some(f) => {
+                f.case == BOUNDARY_ONE && report.cases_run == BOUNDARY_ONE + 1 && match f.exit {
+                    ChildExit::ChildSignaled(s) => want_signal && s == SIGABRT,
+                    ChildExit::ChildTimedOut => !want_signal,
+                    _ => false,
+                }
+            },
+            Option::None => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// A legacy side that aborts is a failure at its case, not a divergence.
+fn scenario_live_crash() -> u64 eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(_) => {
+            let r = run_live(
+                config(GENERATED_CASES),
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                MAX_INPUT,
+                TIMEOUT_MS,
+                live_abort,
+                plain_sum
+            );
+            flag(failure_exit_is(r, true))
+        },
+    }
+}
+
+// A legacy side that never returns is killed at the timeout.
+fn scenario_live_timeout() -> u64 eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(_) => {
+            let r = run_live(
+                config(GENERATED_CASES),
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                MAX_INPUT,
+                SHORT_TIMEOUT_MS,
+                live_hang,
+                plain_sum
+            );
+            flag(failure_exit_is(r, false))
+        },
+    }
+}
+
+// A host without isolation fails closed before any side runs.
+fn scenario_live_unavailable() -> u64 eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Ok(_) => SKIPPED,
+        Result::Err(_) => {
+            let r = run_live(
+                config(GENERATED_CASES),
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                MAX_INPUT,
+                TIMEOUT_MS,
+                live_sum,
+                plain_sum
+            );
+            match r {
+                Result::Err(e) => flag(live_error_is_unavailable(e)),
+                Result::Ok(_) => 0,
+            }
+        },
+    }
+}
+
+// Appends a byte to its buffer: the replacement may not resize it.
+fn grow(
+    in ctx: u64,
+    inout input: ChunkSeq[u8]
+) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    input.push(0);
+    sum(input.as_slice())
+}
+
+// A replacement that resizes its buffer is refused, not compared on a prefix.
+fn scenario_live_resized_replacement() -> u64 eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Err(_) => SKIPPED,
+        Result::Ok(_) => {
+            let r = run_live(
+                config(GENERATED_CASES),
+                0,
+                BOUNDARY_CASES,
+                boundary_input,
+                generated_input,
+                MAX_INPUT,
+                TIMEOUT_MS,
+                live_sum,
+                grow
+            );
+            match r {
+                Result::Err(LiveError::LiveReplacementResized) => 1,
+                _ => 0,
+            }
+        },
+    }
+}
+
+// A case count that overflows with the boundary cases is refused before anything runs.
+fn scenario_live_overflowing_workload() -> u64 eff [Ffi[Isolation]] {
+    let r = run_live(
+        config(MAX_CASES),
+        0,
+        BOUNDARY_CASES,
+        boundary_input,
+        generated_input,
+        MAX_INPUT,
+        TIMEOUT_MS,
+        live_sum,
+        plain_sum
+    );
+    match r {
+        Result::Err(LiveError::LiveCall(CallError::InvalidReply)) => 1,
+        _ => 0,
+    }
+}
+
+fn scenario(n: u64) -> u64 eff [Ffi[Isolation]] {
+    if n == 1 {
+        return flag(check_a_complete_stream_ends_in_done());
+    }
+    if n == 2 {
+        return flag(check_a_divergence_names_the_last_started_case());
+    }
+    if n == 3 {
+        return flag(check_a_child_that_did_not_return_failed_at_its_last_started_case());
+    }
+    if n == 4 {
+        return flag(check_progress_frames_cannot_claim_an_unstarted_or_out_of_range_case());
+    }
+    if n == 5 {
+        return flag(check_the_progress_prefix_stops_at_the_first_word_that_is_not_the_next_start());
+    }
+    if n == 6 {
+        return flag(check_a_divergence_frame_round_trips_both_outcomes());
+    }
+    if n == 7 {
+        return flag(check_every_outcome_kind_round_trips());
+    }
+    if n == 8 {
+        return flag(check_trailing_garbage_or_a_short_frame_is_not_a_divergence());
+    }
+    if n == 9 {
+        return flag(check_an_unknown_outcome_kind_or_fault_is_rejected());
+    }
+    if n == 10 {
+        return flag(check_the_return_word_and_the_mutations_are_independently_observable());
+    }
+    if n == 11 {
+        return flag(check_a_reply_of_the_wrong_length_is_a_bad_shape());
+    }
+    if n == 20 {
+        return scenario_isolated_agrees();
+    }
+    if n == 21 {
+        return scenario_isolated_diverges();
+    }
+    if n == 22 {
+        return scenario_isolated_stray_write();
+    }
+    if n == 23 {
+        return scenario_isolated_unavailable();
+    }
+    if n == 24 {
+        return scenario_live_agrees();
+    }
+    if n == 25 {
+        return scenario_live_bytes_differ();
+    }
+    if n == 26 {
+        return scenario_live_result_differs();
+    }
+    if n == 27 {
+        return scenario_live_crash();
+    }
+    if n == 28 {
+        return scenario_live_timeout();
+    }
+    if n == 29 {
+        return scenario_live_unavailable();
+    }
+    if n == 30 {
+        return scenario_live_overflowing_workload();
+    }
+    if n == 31 {
+        return scenario_live_resized_replacement();
+    }
+    // A scenario the golden names but this program lacks counts as a mismatch.
+    SKIPPED - 1
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= ASCII_ZERO && b <= ASCII_NINE
+}
+
+// The decimal number starting at `at`: (value, index after it).
+fn number(in text: Slice[u8], at: u64) -> (u64, u64) {
+    let mut value: u64 = 0;
+    let mut i = at;
+    loop {
+        let b = text.try_get(i).unwrap_or(0);
+        if !is_digit(b) {
+            break;
+        }
+        value = wrapping_add(wrapping_mul(value, 10), widen_u64(wrapping_sub(b, ASCII_ZERO)));
+        i = wrapping_add(i, 1);
+    }
+    (value, i)
+}
+
+fn line_end(in text: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    loop {
+        if i >= text.len() || text.try_get(i).unwrap_or(0) == ASCII_NEWLINE {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+// Run every scenario of the golden: how many gave another value than its line says.
+fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[Isolation]] {
+    let mut wrong: u64 = 0;
+    let mut rows: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        let end = line_end(in text, at);
+        let first = text.try_get(at).unwrap_or(ASCII_HASH);
+        if first != ASCII_HASH && is_digit(first) {
+            let (n, after) = number(in text, at);
+            let (expected, _) = number(in text, wrapping_add(after, 1));
+            let got = scenario(n);
+            rows = wrapping_add(rows, 1);
+            if got != SKIPPED && got != expected {
+                wrong = wrapping_add(wrong, 1);
+            }
+        }
+        at = wrapping_add(end, 1);
+    }
+    (wrong, rows)
+}
+
+pub fn main() -> u64 eff [Ffi[Isolation]] {
+    let text = golden().as_bytes();
+    let (wrong, rows) = mismatches(in text);
+    if rows < LEAST_SCENARIOS {
+        return EXIT_SHORT;
+    }
+    if wrong > MOST_REPORTED {
+        MOST_REPORTED
+    } else {
+        wrong
+    }
+}

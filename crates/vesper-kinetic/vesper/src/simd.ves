@@ -1,0 +1,387 @@
+// Module simd of @vesper/kinetic: the 16-lane XPBD constraint batch kernels
+// of src/simd.rs (§36.3 `solve_xpbd_color_batch_simd`) on source vectors
+// (§14). One batch is one AoSoA tile: up to 16 constraints of one colour as
+// columns of 16 words (`f32` bit patterns, as everywhere across the export
+// ABI). Every width evaluates the scalar reference's IEEE-754 operations
+// (`simd_pair_portable`, `simd_ground_portable` in lib.ves) in the same
+// order per lane, with no fused multiply-add and no reassociation, so each
+// returns the scalar reference's bits for every input, NaNs included.
+//
+// A kernel returns the lanes that project as a bit mask, lane 0 lowest.
+// Comparisons are ordered, as the scalar `<=`, `>=`, `>` and `==` are: a NaN
+// operand makes them false. The mask of a branch is built from the
+// comparison masks with plain integer operations.
+
+// Lanes in one batch.
+const LANES: u64 = 16;
+
+// The denominator floor shared with the scalar solver (`EPS` = 1e-9).
+const EPS_BITS: u32 = 814313567;
+
+// The first word of the `y` and `z` columns of a three-column batch.
+const COLUMN_Y: u64 = LANES;
+const COLUMN_Z: u64 = 2 * LANES;
+
+// The lanes of each vector width.
+const WIDTH4: u64 = 4;
+const WIDTH8: u64 = 8;
+const WIDTH16: u64 = 16;
+
+// The lane mask of a vector as wide as each kernel.
+const MASK4: u64 = 0xf;
+const MASK8: u64 = 0xff;
+const MASK16: u64 = 0xffff;
+
+fn ld4(in s: Slice[u32], at: u64) -> Vec[f32, 4] eff [Isa[Baseline128], Fail[RuntimeError]] {
+    Vec::from_bits(Vec::load[u32, 4](in s, at))
+}
+
+fn st4(inout s: Slice[u32], at: u64, v: Vec[f32, 4]) eff [Isa[Baseline128], Fail[RuntimeError]] {
+    Vec::store(inout s, at, Vec::to_bits(v))
+}
+
+// `ground_portable` on 4-lane vectors: the lanes of one batch, 4 at a time.
+pub fn ground4(
+    in py: Slice[u32],
+    in radius: Slice[u32],
+    in wa: Slice[u32],
+    in alpha: Slice[u32],
+    ground: u32,
+    inv_h2: u32,
+    inout out_y: Slice[u32],
+    inout out_corr: Slice[u32],
+) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {
+    let eps = Vec::splat[f32, 4](from_bits_f32(EPS_BITS));
+    let zero = Vec::splat[f32, 4](0.0);
+    let g = Vec::splat[f32, 4](from_bits_f32(ground));
+    let h2 = Vec::splat[f32, 4](from_bits_f32(inv_h2));
+    let mut active: u64 = 0;
+    for q in 0..LANES / WIDTH4 {
+        let at = q *% WIDTH4;
+        let p = ld4(in py, at);
+        let c = Vec::sub(Vec::sub(p, ld4(in radius, at)), g);
+        let w = ld4(in wa, at);
+        let inactive = Mask::bitmask(Vec::ge(c, zero)) | Mask::bitmask(Vec::eq(w, zero));
+        let sum = Vec::add(w, Vec::mul(ld4(in alpha, at), h2));
+        let denom = Vec::select(Vec::gt(sum, eps), sum, eps);
+        let corr = Vec::mul(w, Vec::div(Vec::neg(c), denom));
+        st4(inout out_y, at, Vec::add(p, corr));
+        st4(inout out_corr, at, corr);
+        active = active | wrapping_shl_u64(inactive ^ MASK4, wrapping_u32(at));
+    }
+    active
+}
+
+// `pair_portable` on 4-lane vectors: the lanes of one batch, 4 at a time,
+// in the scalar reference's operation order with no fused multiply-add.
+pub fn pair4(
+    in pa: Slice[u32],
+    in pb: Slice[u32],
+    in wa: Slice[u32],
+    in wb: Slice[u32],
+    in target: Slice[u32],
+    in alpha: Slice[u32],
+    inequality: u16,
+    inv_h2: u32,
+    inout out_na: Slice[u32],
+    inout out_nb: Slice[u32],
+    inout out_normal: Slice[u32],
+    inout out_sa: Slice[u32],
+    inout out_sb: Slice[u32],
+    inout out_w: Slice[u32],
+) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {
+    let eps = Vec::splat[f32, 4](from_bits_f32(EPS_BITS));
+    let zero = Vec::splat[f32, 4](0.0);
+    let one = Vec::splat[f32, 4](1.0);
+    let h2 = Vec::splat[f32, 4](from_bits_f32(inv_h2));
+    let mut active: u64 = 0;
+    for q in 0..LANES / WIDTH4 {
+        let x = q *% WIDTH4;
+        let y = x +% COLUMN_Y;
+        let z = x +% COLUMN_Z;
+        let pa0 = ld4(in pa, x);
+        let pa1 = ld4(in pa, y);
+        let pa2 = ld4(in pa, z);
+        let pb0 = ld4(in pb, x);
+        let pb1 = ld4(in pb, y);
+        let pb2 = ld4(in pb, z);
+        let d0 = Vec::sub(pa0, pb0);
+        let d1 = Vec::sub(pa1, pb1);
+        let d2 = Vec::sub(pa2, pb2);
+        let len = Vec::sqrt(Vec::add(
+            Vec::add(Vec::mul(d0, d0), Vec::mul(d1, d1)),
+            Vec::mul(d2, d2)
+        ));
+        let coincident = Vec::le(len, eps);
+        let len = Vec::select(coincident, zero, len);
+        let e0 = Vec::select(coincident, zero, d0);
+        let e1 = Vec::select(coincident, one, d1);
+        let e2 = Vec::select(coincident, zero, d2);
+        let c = Vec::sub(len, ld4(in target, x));
+        let wa_v = ld4(in wa, x);
+        let wb_v = ld4(in wb, x);
+        let w = Vec::add(wa_v, wb_v);
+        let pushing_out = Mask::bitmask(Vec::ge(c, zero))
+            & wrapping_shr_u64(widen_u64(inequality), wrapping_u32(x));
+        let massless = Mask::bitmask(Vec::eq(w, zero));
+        let sum = Vec::add(w, Vec::mul(ld4(in alpha, x), h2));
+        let denom = Vec::select(Vec::gt(sum, eps), sum, eps);
+        let d_lambda = Vec::div(Vec::neg(c), denom);
+        let inv_len = Vec::select(Vec::eq(len, zero), one, Vec::div(one, len));
+        let sa = Vec::mul(wa_v, d_lambda);
+        let sb = Vec::mul(wb_v, d_lambda);
+        let n0 = Vec::mul(e0, inv_len);
+        let n1 = Vec::mul(e1, inv_len);
+        let n2 = Vec::mul(e2, inv_len);
+        st4(inout out_normal, x, n0);
+        st4(inout out_normal, y, n1);
+        st4(inout out_normal, z, n2);
+        st4(inout out_na, x, Vec::add(pa0, Vec::mul(sa, n0)));
+        st4(inout out_na, y, Vec::add(pa1, Vec::mul(sa, n1)));
+        st4(inout out_na, z, Vec::add(pa2, Vec::mul(sa, n2)));
+        st4(inout out_nb, x, Vec::sub(pb0, Vec::mul(sb, n0)));
+        st4(inout out_nb, y, Vec::sub(pb1, Vec::mul(sb, n1)));
+        st4(inout out_nb, z, Vec::sub(pb2, Vec::mul(sb, n2)));
+        st4(inout out_sa, x, sa);
+        st4(inout out_sb, x, sb);
+        st4(inout out_w, x, w);
+        active = active | wrapping_shl_u64((pushing_out | massless) ^ MASK4, wrapping_u32(x));
+    }
+    active
+}
+
+fn ld8(in s: Slice[u32], at: u64) -> Vec[f32, 8] eff [Isa[Avx2], Fail[RuntimeError]] {
+    Vec::from_bits(Vec::load[u32, 8](in s, at))
+}
+
+fn st8(inout s: Slice[u32], at: u64, v: Vec[f32, 8]) eff [Isa[Avx2], Fail[RuntimeError]] {
+    Vec::store(inout s, at, Vec::to_bits(v))
+}
+
+// `ground_portable` on 8-lane vectors: the lanes of one batch, 8 at a time.
+pub fn ground8(
+    in py: Slice[u32],
+    in radius: Slice[u32],
+    in wa: Slice[u32],
+    in alpha: Slice[u32],
+    ground: u32,
+    inv_h2: u32,
+    inout out_y: Slice[u32],
+    inout out_corr: Slice[u32],
+) -> u64 eff [Isa[Avx2], Fail[RuntimeError]] {
+    let eps = Vec::splat[f32, 8](from_bits_f32(EPS_BITS));
+    let zero = Vec::splat[f32, 8](0.0);
+    let g = Vec::splat[f32, 8](from_bits_f32(ground));
+    let h2 = Vec::splat[f32, 8](from_bits_f32(inv_h2));
+    let mut active: u64 = 0;
+    for q in 0..LANES / WIDTH8 {
+        let at = q *% WIDTH8;
+        let p = ld8(in py, at);
+        let c = Vec::sub(Vec::sub(p, ld8(in radius, at)), g);
+        let w = ld8(in wa, at);
+        let inactive = Mask::bitmask(Vec::ge(c, zero)) | Mask::bitmask(Vec::eq(w, zero));
+        let sum = Vec::add(w, Vec::mul(ld8(in alpha, at), h2));
+        let denom = Vec::select(Vec::gt(sum, eps), sum, eps);
+        let corr = Vec::mul(w, Vec::div(Vec::neg(c), denom));
+        st8(inout out_y, at, Vec::add(p, corr));
+        st8(inout out_corr, at, corr);
+        active = active | wrapping_shl_u64(inactive ^ MASK8, wrapping_u32(at));
+    }
+    active
+}
+
+// `pair_portable` on 8-lane vectors: the lanes of one batch, 8 at a time,
+// in the scalar reference's operation order with no fused multiply-add.
+pub fn pair8(
+    in pa: Slice[u32],
+    in pb: Slice[u32],
+    in wa: Slice[u32],
+    in wb: Slice[u32],
+    in target: Slice[u32],
+    in alpha: Slice[u32],
+    inequality: u16,
+    inv_h2: u32,
+    inout out_na: Slice[u32],
+    inout out_nb: Slice[u32],
+    inout out_normal: Slice[u32],
+    inout out_sa: Slice[u32],
+    inout out_sb: Slice[u32],
+    inout out_w: Slice[u32],
+) -> u64 eff [Isa[Avx2], Fail[RuntimeError]] {
+    let eps = Vec::splat[f32, 8](from_bits_f32(EPS_BITS));
+    let zero = Vec::splat[f32, 8](0.0);
+    let one = Vec::splat[f32, 8](1.0);
+    let h2 = Vec::splat[f32, 8](from_bits_f32(inv_h2));
+    let mut active: u64 = 0;
+    for q in 0..LANES / WIDTH8 {
+        let x = q *% WIDTH8;
+        let y = x +% COLUMN_Y;
+        let z = x +% COLUMN_Z;
+        let pa0 = ld8(in pa, x);
+        let pa1 = ld8(in pa, y);
+        let pa2 = ld8(in pa, z);
+        let pb0 = ld8(in pb, x);
+        let pb1 = ld8(in pb, y);
+        let pb2 = ld8(in pb, z);
+        let d0 = Vec::sub(pa0, pb0);
+        let d1 = Vec::sub(pa1, pb1);
+        let d2 = Vec::sub(pa2, pb2);
+        let len = Vec::sqrt(Vec::add(
+            Vec::add(Vec::mul(d0, d0), Vec::mul(d1, d1)),
+            Vec::mul(d2, d2)
+        ));
+        let coincident = Vec::le(len, eps);
+        let len = Vec::select(coincident, zero, len);
+        let e0 = Vec::select(coincident, zero, d0);
+        let e1 = Vec::select(coincident, one, d1);
+        let e2 = Vec::select(coincident, zero, d2);
+        let c = Vec::sub(len, ld8(in target, x));
+        let wa_v = ld8(in wa, x);
+        let wb_v = ld8(in wb, x);
+        let w = Vec::add(wa_v, wb_v);
+        let pushing_out = Mask::bitmask(Vec::ge(c, zero))
+            & wrapping_shr_u64(widen_u64(inequality), wrapping_u32(x));
+        let massless = Mask::bitmask(Vec::eq(w, zero));
+        let sum = Vec::add(w, Vec::mul(ld8(in alpha, x), h2));
+        let denom = Vec::select(Vec::gt(sum, eps), sum, eps);
+        let d_lambda = Vec::div(Vec::neg(c), denom);
+        let inv_len = Vec::select(Vec::eq(len, zero), one, Vec::div(one, len));
+        let sa = Vec::mul(wa_v, d_lambda);
+        let sb = Vec::mul(wb_v, d_lambda);
+        let n0 = Vec::mul(e0, inv_len);
+        let n1 = Vec::mul(e1, inv_len);
+        let n2 = Vec::mul(e2, inv_len);
+        st8(inout out_normal, x, n0);
+        st8(inout out_normal, y, n1);
+        st8(inout out_normal, z, n2);
+        st8(inout out_na, x, Vec::add(pa0, Vec::mul(sa, n0)));
+        st8(inout out_na, y, Vec::add(pa1, Vec::mul(sa, n1)));
+        st8(inout out_na, z, Vec::add(pa2, Vec::mul(sa, n2)));
+        st8(inout out_nb, x, Vec::sub(pb0, Vec::mul(sb, n0)));
+        st8(inout out_nb, y, Vec::sub(pb1, Vec::mul(sb, n1)));
+        st8(inout out_nb, z, Vec::sub(pb2, Vec::mul(sb, n2)));
+        st8(inout out_sa, x, sa);
+        st8(inout out_sb, x, sb);
+        st8(inout out_w, x, w);
+        active = active | wrapping_shl_u64((pushing_out | massless) ^ MASK8, wrapping_u32(x));
+    }
+    active
+}
+
+fn ld16(in s: Slice[u32], at: u64) -> Vec[f32, 16] eff [Isa[Avx512], Fail[RuntimeError]] {
+    Vec::from_bits(Vec::load[u32, 16](in s, at))
+}
+
+fn st16(inout s: Slice[u32], at: u64, v: Vec[f32, 16]) eff [Isa[Avx512], Fail[RuntimeError]] {
+    Vec::store(inout s, at, Vec::to_bits(v))
+}
+
+// `ground_portable` on 16-lane vectors: the lanes of one batch, 16 at a time.
+pub fn ground16(
+    in py: Slice[u32],
+    in radius: Slice[u32],
+    in wa: Slice[u32],
+    in alpha: Slice[u32],
+    ground: u32,
+    inv_h2: u32,
+    inout out_y: Slice[u32],
+    inout out_corr: Slice[u32],
+) -> u64 eff [Isa[Avx512], Fail[RuntimeError]] {
+    let eps = Vec::splat[f32, 16](from_bits_f32(EPS_BITS));
+    let zero = Vec::splat[f32, 16](0.0);
+    let g = Vec::splat[f32, 16](from_bits_f32(ground));
+    let h2 = Vec::splat[f32, 16](from_bits_f32(inv_h2));
+    let mut active: u64 = 0;
+    for q in 0..LANES / WIDTH16 {
+        let at = q *% WIDTH16;
+        let p = ld16(in py, at);
+        let c = Vec::sub(Vec::sub(p, ld16(in radius, at)), g);
+        let w = ld16(in wa, at);
+        let inactive = Mask::bitmask(Vec::ge(c, zero)) | Mask::bitmask(Vec::eq(w, zero));
+        let sum = Vec::add(w, Vec::mul(ld16(in alpha, at), h2));
+        let denom = Vec::select(Vec::gt(sum, eps), sum, eps);
+        let corr = Vec::mul(w, Vec::div(Vec::neg(c), denom));
+        st16(inout out_y, at, Vec::add(p, corr));
+        st16(inout out_corr, at, corr);
+        active = active | wrapping_shl_u64(inactive ^ MASK16, wrapping_u32(at));
+    }
+    active
+}
+
+// `pair_portable` on 16-lane vectors: the lanes of one batch, 16 at a time,
+// in the scalar reference's operation order with no fused multiply-add.
+pub fn pair16(
+    in pa: Slice[u32],
+    in pb: Slice[u32],
+    in wa: Slice[u32],
+    in wb: Slice[u32],
+    in target: Slice[u32],
+    in alpha: Slice[u32],
+    inequality: u16,
+    inv_h2: u32,
+    inout out_na: Slice[u32],
+    inout out_nb: Slice[u32],
+    inout out_normal: Slice[u32],
+    inout out_sa: Slice[u32],
+    inout out_sb: Slice[u32],
+    inout out_w: Slice[u32],
+) -> u64 eff [Isa[Avx512], Fail[RuntimeError]] {
+    let eps = Vec::splat[f32, 16](from_bits_f32(EPS_BITS));
+    let zero = Vec::splat[f32, 16](0.0);
+    let one = Vec::splat[f32, 16](1.0);
+    let h2 = Vec::splat[f32, 16](from_bits_f32(inv_h2));
+    let mut active: u64 = 0;
+    for q in 0..LANES / WIDTH16 {
+        let x = q *% WIDTH16;
+        let y = x +% COLUMN_Y;
+        let z = x +% COLUMN_Z;
+        let pa0 = ld16(in pa, x);
+        let pa1 = ld16(in pa, y);
+        let pa2 = ld16(in pa, z);
+        let pb0 = ld16(in pb, x);
+        let pb1 = ld16(in pb, y);
+        let pb2 = ld16(in pb, z);
+        let d0 = Vec::sub(pa0, pb0);
+        let d1 = Vec::sub(pa1, pb1);
+        let d2 = Vec::sub(pa2, pb2);
+        let len = Vec::sqrt(Vec::add(
+            Vec::add(Vec::mul(d0, d0), Vec::mul(d1, d1)),
+            Vec::mul(d2, d2)
+        ));
+        let coincident = Vec::le(len, eps);
+        let len = Vec::select(coincident, zero, len);
+        let e0 = Vec::select(coincident, zero, d0);
+        let e1 = Vec::select(coincident, one, d1);
+        let e2 = Vec::select(coincident, zero, d2);
+        let c = Vec::sub(len, ld16(in target, x));
+        let wa_v = ld16(in wa, x);
+        let wb_v = ld16(in wb, x);
+        let w = Vec::add(wa_v, wb_v);
+        let pushing_out = Mask::bitmask(Vec::ge(c, zero))
+            & wrapping_shr_u64(widen_u64(inequality), wrapping_u32(x));
+        let massless = Mask::bitmask(Vec::eq(w, zero));
+        let sum = Vec::add(w, Vec::mul(ld16(in alpha, x), h2));
+        let denom = Vec::select(Vec::gt(sum, eps), sum, eps);
+        let d_lambda = Vec::div(Vec::neg(c), denom);
+        let inv_len = Vec::select(Vec::eq(len, zero), one, Vec::div(one, len));
+        let sa = Vec::mul(wa_v, d_lambda);
+        let sb = Vec::mul(wb_v, d_lambda);
+        let n0 = Vec::mul(e0, inv_len);
+        let n1 = Vec::mul(e1, inv_len);
+        let n2 = Vec::mul(e2, inv_len);
+        st16(inout out_normal, x, n0);
+        st16(inout out_normal, y, n1);
+        st16(inout out_normal, z, n2);
+        st16(inout out_na, x, Vec::add(pa0, Vec::mul(sa, n0)));
+        st16(inout out_na, y, Vec::add(pa1, Vec::mul(sa, n1)));
+        st16(inout out_na, z, Vec::add(pa2, Vec::mul(sa, n2)));
+        st16(inout out_nb, x, Vec::sub(pb0, Vec::mul(sb, n0)));
+        st16(inout out_nb, y, Vec::sub(pb1, Vec::mul(sb, n1)));
+        st16(inout out_nb, z, Vec::sub(pb2, Vec::mul(sb, n2)));
+        st16(inout out_sa, x, sa);
+        st16(inout out_sb, x, sb);
+        st16(inout out_w, x, w);
+        active = active | wrapping_shl_u64((pushing_out | massless) ^ MASK16, wrapping_u32(x));
+    }
+    active
+}

@@ -1089,6 +1089,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-serde",
         "@vesper/serde, the JSON, float, binary, archive, record and stage 1 codecs in Vesper, built under Stage 2 as a dependency of most tool and engine packages; its Rust tests are replayed from tests/goldens/serde and its own stage 1 tests (#7820, #7986, the Rust crate retired)",
     ),
+    (
+        "vesper-migrate",
+        "@vesper/migrate, the C and Rust declaration readers, constant evaluator, lifter and `.vsys` synthesizer kernels of the migrate tool, built under Stage 2 as a dependency of @vesper/tool-migrate (the Rust crate retired)",
+    ),
+    (
+        "vesper-shadow-live",
+        "@vesper/shadow-live, the hardware-isolated halves of the differential shadow harness (`run_isolated` and `run_live` over @vesper/isolation) in Vesper, replayed by the native executable tests/executable/shadow-live (no Stage 2 object: nothing links it yet)",
+    ),
 ];
 
 pub fn compiler_package_probe(

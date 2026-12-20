@@ -42,3 +42,46 @@ pub enum SoftFailure {
     NonFinite { particle: usize },
     TickOverflow,
 }
+
+/// The failures of the Vesper articulation (`ArticulationFailure` in
+/// vesper/src/lib.ves). Reasons are codes where `ArticulationError` has
+/// `&'static str`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ArticulationFailure {
+    InvalidConfig(u8),
+    InvalidLink { link: usize, reason: u8 },
+    TooManyLinks { links: usize },
+    UnknownLink { link: usize },
+    Singular { link: usize },
+    NonFinite { link: usize },
+    TickOverflow,
+}
+
+/// The failures of the Vesper rigid world (`RigidFailure` in vesper/src/lib.ves).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RigidFailure {
+    InvalidConfig(u8),
+    InvalidCollider { collider: usize, reason: u8 },
+    InvalidBody { body: usize, field: u8 },
+    UnknownCollider { body: usize, collider: u32 },
+    ManifoldOverflow { capacity: usize },
+    Narrowphase { a: usize, b: usize, error: u8 },
+    Coloring(ColoringError),
+    Lbvh(LbvhError),
+    SweepAndPrune(SapError),
+    TickOverflow,
+    NonFinite { body: usize },
+    InvalidJoint { joint: usize, reason: u8 },
+    InvalidThreads(usize),
+}
+
+/// The value of a call whose only failure is Vesper's builtin `RuntimeError`
+/// (an index out of range): the callers pass fixed-size batches, so valid
+/// calls never raise it and the port panics if one does.
+#[track_caller]
+pub(crate) fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("the Vesper port of vesper-kinetic failed: {e:?}"),
+    }
+}

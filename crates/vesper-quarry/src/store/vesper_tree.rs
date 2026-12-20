@@ -35,6 +35,23 @@ const FANOUTS: [usize; 6] = [2, 3, 4, 7, 40, 817];
 const LEAF_MAXES: [usize; 7] = [1, 2, 3, 5, 8, 40, 1000];
 const FIRST_IDS: [u64; 3] = [0, 1, 2];
 const TYPE_TAGS: u64 = 6;
+/// The type tags of the probe script language.
+const TAG_U64: u64 = 1;
+const TAG_I64: u64 = 2;
+const TAG_F64: u64 = 3;
+const TAG_BOOL: u64 = 4;
+const TAG_TEXT: u64 = 5;
+const WORD_BITS: u64 = u64::BITS as u64;
+const F64_EXPONENT_SHIFT: u64 = 52;
+const F64_EXPONENT_MASK: u64 = 0x7ff;
+const F64_MAX_FINITE_EXPONENT: u64 = 0x7fe;
+const PRINTABLE_LO: u64 = 32;
+const PRINTABLE_HI: u64 = 126;
+const INDEX_SMALL_VALUE: u64 = 6;
+const INDEX_MAX_SHIFT: u64 = WORD_BITS - 4;
+const INDEX_FLOAT_SIGNS: u64 = 4;
+const INDEX_FLOAT_FRACTION: u64 = 3;
+const INDEX_FLOAT_SIGN_SHIFT: u64 = WORD_BITS - 2;
 const MAX_COLUMNS: u64 = 4;
 const SMALL_BYTES: u64 = 12;
 const LARGE_BYTES: u64 = 1500;
@@ -152,7 +169,7 @@ fn scalar(tag: u64) -> ScalarType {
         ScalarType::Bool,
         ScalarType::Text,
         ScalarType::Bytes,
-    ][(tag - 1) as usize]
+    ][(tag - TAG_U64) as usize]
 }
 
 /// Pages in memory, ids from `first`.
@@ -441,20 +458,21 @@ fn token(rng: &mut Rng, tag: u64, sizes: &[u64]) -> String {
         return "-".to_string();
     }
     match tag {
-        1 | 2 => format!("w{}", rng.next() >> rng.range(0, 63)),
-        3 => {
+        TAG_U64 | TAG_I64 => format!("w{}", rng.next() >> rng.range(0, WORD_BITS - 1)),
+        TAG_F64 => {
             // A finite float: a random exponent below the infinity code.
-            let bits = (rng.next() & !(0x7ffu64 << 52)) | (rng.range(0, 0x7fe) << 52);
+            let bits = (rng.next() & !(F64_EXPONENT_MASK << F64_EXPONENT_SHIFT))
+                | (rng.range(0, F64_MAX_FINITE_EXPONENT) << F64_EXPONENT_SHIFT);
             format!("w{bits}")
         }
-        4 => format!("w{}", rng.range(0, 1)),
+        TAG_BOOL => format!("w{}", rng.range(0, 1)),
         _ => {
             let len = sizes[rng.range(0, sizes.len() as u64 - 1) as usize];
             let len = rng.range(0, len);
             let bytes: Vec<u8> = (0..len)
                 .map(|_| {
-                    if tag == 5 {
-                        rng.range(32, 126) as u8
+                    if tag == TAG_TEXT {
+                        rng.range(PRINTABLE_LO, PRINTABLE_HI) as u8
                     } else {
                         rng.range(0, 255) as u8
                     }
@@ -598,9 +616,16 @@ fn the_vesper_tree_matches_the_rust_tree() {
 /// texts share a prefix.
 fn index_token(rng: &mut Rng, tag: u64) -> String {
     match tag {
-        1 | 2 => format!("w{}", rng.range(0, 6) << rng.range(0, 60)),
-        3 => format!("w{}", (rng.range(0, 4) << 62) | rng.range(0, 3)),
-        4 => format!("w{}", rng.range(0, 1)),
+        TAG_U64 | TAG_I64 => format!(
+            "w{}",
+            rng.range(0, INDEX_SMALL_VALUE) << rng.range(0, INDEX_MAX_SHIFT)
+        ),
+        TAG_F64 => format!(
+            "w{}",
+            (rng.range(0, INDEX_FLOAT_SIGNS) << INDEX_FLOAT_SIGN_SHIFT)
+                | rng.range(0, INDEX_FLOAT_FRACTION)
+        ),
+        TAG_BOOL => format!("w{}", rng.range(0, 1)),
         _ => {
             let len = rng.range(0, INDEX_TEXT_BYTES);
             let bytes: Vec<u8> = (0..len)

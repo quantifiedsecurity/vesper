@@ -229,14 +229,14 @@ fn wide_integer_executable_agrees_with_the_evaluator() {
 const WIDE_DIGEST_STATUS: u64 = 93;
 
 const TRANSCENDENTAL_HASHES: &[(&str, u64)] = &[
-    ("transcendental_cos_f32", 18252182892429962605),
-    ("transcendental_cos_f64", 1415196418848827438),
+    ("transcendental_cos_f32", 15510525337482145348),
+    ("transcendental_cos_f64", 4020873157649726687),
     ("transcendental_exp_f32", 15846579099443231843),
     ("transcendental_exp_f64", 11621868869382690393),
     ("transcendental_ln_f32", 9753573007247749700),
     ("transcendental_ln_f64", 7965117083091256643),
-    ("transcendental_sin_f32", 8681492132212024001),
-    ("transcendental_sin_f64", 8297962352368776107),
+    ("transcendental_sin_f32", 3114478894323223629),
+    ("transcendental_sin_f64", 5062619124367643683),
 ];
 
 /// The transcendental programs (tests/vesper/floats) as executables: the

@@ -31,7 +31,8 @@
 //! host-library discipline, not an implementation of Vesper's source typing
 //! rules.
 
-// `unsafe` is denied everywhere except the `std::arch` kernels in [`simd`].
+// `unsafe` is denied everywhere; only the test-only `std::arch` reference
+// kernels in `k7` allow it.
 #![deny(unsafe_code)]
 
 pub mod articulation;
@@ -59,6 +60,12 @@ mod k2;
 mod k3;
 #[cfg(test)]
 mod k4;
+#[cfg(test)]
+mod k4b;
+#[cfg(test)]
+mod k5;
+#[cfg(test)]
+mod k7;
 
 // The Vesper package in vesper/ holds the kernels; build.rs links it and
 // the modules forward to it through the generated binding (port/binding.rs).

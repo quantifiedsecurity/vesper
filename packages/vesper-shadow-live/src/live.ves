@@ -1,0 +1,355 @@
+// `run_live`: strict hardware shadowing for a stateless legacy shim. Each input is copied for the
+// replacement. Its result and mutated bytes sit in a keyed region while the legacy call runs in a
+// fresh contained child with that region write-protected. A mismatch is read from the child's
+// reply: the parent never repeats a foreign call, and a setup failure never falls back to
+// unprotected code.
+use self::isolated::IsolationFailure;
+use self::protocol::{
+    Comparison,
+    RESULT_BYTES,
+    compare_buffers,
+    live_reply,
+};
+use @vesper/isolation::{
+    CallError,
+    ChildExit,
+    Domain,
+    DomainError,
+    Mechanism,
+    RegionId,
+    Reporter,
+    Revoke,
+    add_region,
+    contain,
+    decode_reply,
+    domain_close,
+    domain_key_raw,
+    domain_mechanism,
+    domain_new,
+    region_read,
+    region_write,
+    restore_rights,
+    revoke_now,
+    send_frame,
+};
+use @vesper/shadow::{Outcome, PanicKind, ShadowConfig, SplitMix64, rng_new};
+
+// Exit status of a child that could not restrict its rights (reported as a builtin fault).
+const REFUSED_EXIT: i32 = 101;
+
+// What a legacy call runs on in the child. Every field is a copy: the child receives it by value
+// and regenerates the input from the stream state before the case.
+pub copy struct LiveWork {
+    pub key: i32,
+    // A word every side receives first: what a C callback would find in its closure.
+    pub ctx: u64,
+    // The largest reply frame the parent accepts.
+    pub capacity: u64,
+    pub case: u64,
+    pub boundary_len: u64,
+    // The generator state before this case's input was drawn.
+    pub rng: SplitMix64,
+    pub boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
+    pub generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
+    // Mutates its argument in place and returns a result word.
+    pub legacy: copy fn(in u64, inout ChunkSeq[u8]) -> u64 eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
+}
+
+// The first input on which the legacy reply and the replacement's bytes differ. Both are a
+// result word (little endian) followed by the buffer after the call.
+pub struct LiveDivergence {
+    pub case: u64,
+    pub input: ChunkSeq[u8],
+    pub legacy: ChunkSeq[u8],
+    pub replacement: ChunkSeq[u8],
+}
+
+// The legacy call broke isolation, or its child died.
+pub struct LiveFailure {
+    pub case: u64,
+    pub input: ChunkSeq[u8],
+    pub exit: ChildExit,
+}
+
+// Why a live run could not finish: isolation failed to start or its reply was invalid, or the
+// replacement itself failed on an input (a harness failure in this mode, not an observation).
+pub copy enum LiveError {
+    LiveCall(CallError),
+    LiveReplacementFailed(PanicKind),
+    // The replacement changed the length of its buffer: the contract is a fixed-length buffer.
+    LiveReplacementResized,
+}
+
+pub struct LiveReport {
+    pub seed: u64,
+    pub cases_run: u64,
+    pub mechanism: Mechanism,
+    pub divergence: Option[LiveDivergence],
+    pub failure: Option[LiveFailure],
+}
+
+// `true` when no divergence and no failure occurred.
+pub fn live_agreed(in r: LiveReport) -> bool {
+    let diverged = match r.divergence {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let failed = match r.failure {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    !diverged && !failed
+}
+
+fn live_body(
+    r: Reporter,
+    in w: LiveWork
+) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut rng = w.rng;
+    let mut arg = if w.case < w.boundary_len {
+        (w.boundary)(in w.ctx, in w.case)
+    } else {
+        (w.generate)(in w.ctx, inout rng)
+    };
+    match revoke_now(w.key, Revoke::RevokeWrite) {
+        Option::None => {
+            // The hardware did not apply the restriction: do not run the legacy call.
+            Isolation::_exit(REFUSED_EXIT);
+        },
+        Option::Some(saved) => {
+            let result = (w.legacy)(in w.ctx, inout arg);
+            restore_rights(saved);
+            let reply = live_reply(result, arg.as_slice());
+            send_frame(r, in reply.as_slice(), w.capacity);
+        },
+    }
+}
+
+fn copy_bytes(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    let n = src.len();
+    for i in 0..n {
+        dst.push(src.try_get(i).unwrap_or(0));
+    }
+    dst
+}
+
+fn result_bytes(result: u64) -> ChunkSeq[u8] {
+    let none = ChunkSeq::new[u8]();
+    live_reply(result, none.as_slice())
+}
+
+fn zeroed(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](len);
+    for _i in 0..len {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn setup(e: DomainError) -> CallError {
+    CallError::CallSetup(e)
+}
+
+fn call(e: CallError) -> LiveError {
+    LiveError::LiveCall(e)
+}
+
+fn observe_replacement(
+    side: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]],
+    in ctx: u64,
+    inout bytes: ChunkSeq[u8]
+) -> Outcome[u64] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            Outcome::Returned[u64](side(in ctx, inout bytes))
+        } with {
+            return v => v,
+            raise(_, _) => Outcome::Failed[u64](PanicKind::ArithmeticFault),
+        }
+    } with {
+        return v => v,
+        raise(_, _) => Outcome::Failed[u64](PanicKind::RuntimeFault),
+    }
+}
+
+fn live_loop(
+    inout d: Domain,
+    region: RegionId,
+    config: ShadowConfig,
+    ctx: u64,
+    boundary_len: u64,
+    boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
+    generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
+    max_bytes: u64,
+    capacity: u64,
+    timeout_ms: u64,
+    legacy: copy fn(in u64, inout ChunkSeq[u8]) -> u64 eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
+    replacement: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]]
+) -> Result[LiveReport, LiveError] eff [Ffi[Isolation]] {
+    let mut rng = rng_new(config.seed);
+    let mut report = LiveReport {
+        seed: config.seed,
+        cases_run: 0,
+        mechanism: domain_mechanism(in d),
+        divergence: Option::None,
+        failure: Option::None,
+    };
+    let total = wrapping_add(boundary_len, config.cases);
+    for case in 0..total {
+        let before = rng;
+        let input = if case < boundary_len {
+            boundary(in ctx, in case)
+        } else {
+            generate(in ctx, inout rng)
+        };
+        if input.len() > max_bytes {
+            return Result::Err[LiveReport, LiveError](call(setup(DomainError::RegionLength(
+                input.len()
+            ))));
+        }
+        report.cases_run = wrapping_add(case, 1);
+        let mut bytes = copy_bytes(input.as_slice());
+        let result = match observe_replacement(replacement, in ctx, inout bytes) {
+            Outcome::Returned(v) => v,
+            Outcome::Failed(kind) => {
+                return Result::Err[LiveReport, LiveError](LiveError::LiveReplacementFailed(kind));
+            },
+        };
+        if bytes.len() != input.len() {
+            return Result::Err[LiveReport, LiveError](LiveError::LiveReplacementResized);
+        }
+        let head = result_bytes(result);
+        match region_write(in d, region, 0, in head.as_slice()) {
+            Result::Err(e) => {
+                return Result::Err[LiveReport, LiveError](call(setup(e)));
+            },
+            Result::Ok(_) => {},
+        }
+        match region_write(in d, region, RESULT_BYTES, in bytes.as_slice()) {
+            Result::Err(e) => {
+                return Result::Err[LiveReport, LiveError](call(setup(e)));
+            },
+            Result::Ok(_) => {},
+        }
+        let work = LiveWork {
+            key: domain_key_raw(in d),
+            ctx,
+            capacity,
+            case,
+            boundary_len,
+            rng: before,
+            boundary,
+            generate,
+            legacy,
+        };
+        let reply = match contain(timeout_ms, in work, live_body) {
+            Result::Err(e) => {
+                return Result::Err[LiveReport, LiveError](call(setup(e)));
+            },
+            Result::Ok(child) => match decode_reply(in child, capacity) {
+                Result::Ok(r) => r,
+                Result::Err(CallError::CallExit(exit)) => {
+                    report.failure = Option::Some(LiveFailure { case, input, exit });
+                    return Result::Ok[LiveReport, LiveError](report);
+                },
+                Result::Err(e) => {
+                    return Result::Err[LiveReport, LiveError](call(e));
+                },
+            },
+        };
+        let mut expected = zeroed(wrapping_add(RESULT_BYTES, input.len()));
+        match region_read(in d, region, 0, inout expected.as_slice_mut()) {
+            Result::Err(e) => {
+                return Result::Err[LiveReport, LiveError](call(setup(e)));
+            },
+            Result::Ok(_) => {},
+        }
+        match compare_buffers(input.len(), in reply.as_slice(), in expected.as_slice()) {
+            Comparison::BadShape => {
+                return Result::Err[LiveReport, LiveError](call(CallError::InvalidReply));
+            },
+            Comparison::Different => {
+                report
+                    .divergence = Option::Some(LiveDivergence {
+                        case,
+                        input,
+                        legacy: reply,
+                        replacement: expected,
+                    });
+                return Result::Ok[LiveReport, LiveError](report);
+            },
+            Comparison::Same => {},
+        }
+    }
+    Result::Ok[LiveReport, LiveError](report)
+}
+
+// Shadow `legacy` against `replacement` on every boundary case and `config.cases` generated
+// inputs, each legacy call in a fresh child with the region holding the replacement's answer
+// write-protected. `max_bytes` bounds an input.
+pub fn run_live(
+    config: ShadowConfig,
+    ctx: u64,
+    boundary_len: u64,
+    boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
+    generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
+    max_bytes: u64,
+    timeout_ms: u64,
+    legacy: copy fn(in u64, inout ChunkSeq[u8]) -> u64 eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
+    replacement: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]]
+) -> Result[LiveReport, LiveError] eff [Ffi[Isolation]] {
+    let capacity = wrapping_add(max_bytes, RESULT_BYTES);
+    if capacity < max_bytes {
+        return Result::Err[LiveReport, LiveError](call(setup(DomainError::RegionLength(
+            max_bytes
+        ))));
+    }
+    // A workload that overflows is refused, not shortened to nothing.
+    if wrapping_add(boundary_len, config.cases) < boundary_len {
+        return Result::Err[LiveReport, LiveError](call(CallError::InvalidReply));
+    }
+    let mut d = match domain_new() {
+        Result::Err(reason) => {
+            return Result::Err[LiveReport, LiveError](call(setup(DomainError::Unavailable(
+                reason
+            ))));
+        },
+        Result::Ok(d) => d,
+    };
+    let region = match add_region(inout d, capacity) {
+        Result::Err(e) => {
+            domain_close(sink d);
+            return Result::Err[LiveReport, LiveError](call(setup(e)));
+        },
+        Result::Ok(r) => r,
+    };
+    let outcome = live_loop(
+        inout d,
+        region,
+        config,
+        ctx,
+        boundary_len,
+        boundary,
+        generate,
+        max_bytes,
+        capacity,
+        timeout_ms,
+        legacy,
+        replacement
+    );
+    domain_close(sink d);
+    outcome
+}

@@ -1,0 +1,824 @@
+// `Store` of crates/vesper-quarry/src/store/mod.rs, the parts that do not
+// need a transaction: limits, open with recovery, the first group, flush,
+// checkpoints, close and stats. The store is single-threaded; the Rust
+// store's reader/writer locks have no counterpart.
+use @vesper/quarry::{
+    page_structure_route, store_limits_validate, store_pages_format, store_pages_lsn
+};
+use @vesper/quarry-catalog::{
+    FIXED_PAGES,
+    FSM_PAGE,
+    KIND_FSM,
+    KIND_META,
+    META_PAGE,
+    Meta,
+    fsm_decode_pages,
+    fsm_encode_pages,
+    meta_decode,
+    meta_encode,
+    meta_new,
+    new_page,
+    page_format,
+};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_len,
+    device_set_len,
+    device_sync,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt, from_device, limit, store_error};
+use @vesper/quarry-store-log::{
+    LOG_HEADER_BYTES,
+    LogScan,
+    LogTail,
+    RecordKind,
+    StoreLog,
+    StoreRecord,
+    commit_record,
+    log_append_group,
+    log_closed,
+    log_drop_prev,
+    log_flush,
+    log_recovering,
+    log_region_used,
+    log_reset,
+    log_scan,
+    log_switch,
+    page_image,
+};
+use @vesper/quarry-txn::{Txns, txns_new};
+use self::core::{
+    Core,
+    PAGE_SIZE,
+    check_structure,
+    core_copy,
+    core_insert_clean,
+    core_install,
+    core_new,
+    core_write_back,
+    dirty_pages,
+    number_error,
+    read_disk,
+    resident,
+    resident_count,
+};
+
+// The free-space map's reach: pages one map page can name.
+pub const FSM_CAPACITY: u64 = 130816;
+// Separator keys an internal node can hold.
+pub const INTERNAL_CAP: u64 = 817;
+// A commit starts a checkpoint once `1 / CHECKPOINT_FILL_DIVISOR` of the
+// current log region is used.
+const CHECKPOINT_FILL_DIVISOR: u64 = 2;
+const NOT_FOUND: u64 = 18446744073709551615;
+
+// Limits may be lowered, never raised above the hard ceilings.
+pub copy struct StoreLimits {
+    pub pool_frames: u64,
+    pub max_pages: u64,
+    pub log_region_bytes: u64,
+    pub max_active_txns: u64,
+    pub max_txn_writes: u64,
+    pub max_group_pages: u64,
+    pub checkpoint_step_pages: u64,
+    pub btree_fanout: u64,
+    pub leaf_max_versions: u64,
+}
+
+pub fn limits_default() -> StoreLimits {
+    StoreLimits {
+        pool_frames: 64,
+        max_pages: 16384,
+        log_region_bytes: 16777216,
+        max_active_txns: 64,
+        max_txn_writes: 10000,
+        max_group_pages: 1024,
+        checkpoint_step_pages: 16,
+        btree_fanout: INTERNAL_CAP,
+        leaf_max_versions: 4096,
+    }
+}
+
+pub fn limits_valid(l: StoreLimits) -> bool {
+    store_limits_validate(
+        l.pool_frames,
+        l.max_pages,
+        l.log_region_bytes,
+        l.max_active_txns,
+        l.max_txn_writes,
+        l.max_group_pages,
+        l.checkpoint_step_pages,
+        l.btree_fanout,
+        l.leaf_max_versions,
+    )
+}
+
+// What `open` did.
+pub copy struct Recovery {
+    pub created: bool,
+    // Valid log records read (both regions).
+    pub records: u64,
+    // Complete commit groups replayed.
+    pub groups: u64,
+    // Records of an incomplete trailing group, ignored.
+    pub incomplete: u64,
+    // The previous log region was still needed (a checkpoint was running).
+    pub previous_region: bool,
+    pub tail: LogTail,
+    // Logged page images installed over missing, torn or older pages.
+    pub images_restored: u64,
+    // Page diffs reapplied.
+    pub redone: u64,
+    // Records already reflected in their page (by page LSN).
+    pub skipped: u64,
+    // Newest commit timestamp after recovery.
+    pub last_ts: u64,
+}
+
+pub fn recovery_empty() -> Recovery {
+    Recovery {
+        created: false,
+        records: 0,
+        groups: 0,
+        incomplete: 0,
+        previous_region: false,
+        tail: LogTail::None,
+        images_restored: 0,
+        redone: 0,
+        skipped: 0,
+        last_ts: 0,
+    }
+}
+
+pub copy struct StoreStats {
+    pub pages: u64,
+    pub free_pages: u64,
+    pub resident: u64,
+    pub dirty: u64,
+    pub pinned: u64,
+    pub leaked_pins: u64,
+    pub log_region_used: u64,
+    pub log_region_bytes: u64,
+    pub log_flushes: u64,
+    pub next_lsn: u64,
+    pub durable_lsn: u64,
+    pub evictions: u64,
+    pub page_writes: u64,
+    pub active_txns: u64,
+    pub locks: u64,
+    pub last_ts: u64,
+    pub visible_ts: u64,
+    pub pending_commits: u64,
+    pub groups: u64,
+    pub checkpoint_running: bool,
+    pub checkpoints_begun: u64,
+    pub checkpoints_done: u64,
+    pub versions_collected: u64,
+    pub ssi_retained: u64,
+}
+
+pub affine struct Store {
+    pub id: u64,
+    pub limits: StoreLimits,
+    pub core: Core,
+    // What readers see: the catalog and the counters of the meta page.
+    pub meta: Meta,
+    pub txns: Txns,
+    // The free-space map (sorted).
+    pub free: ChunkSeq[u64],
+    // Pages with a full image in the current log region (sorted).
+    pub imaged: ChunkSeq[u64],
+    // Pages a running checkpoint still has to write back (sorted).
+    pub has_ckpt: bool,
+    pub ckpt: ChunkSeq[u64],
+    pub groups: u64,
+    pub checkpoints_begun: u64,
+    pub checkpoints_done: u64,
+    pub versions_collected: u64,
+    pub poisoned: bool,
+}
+
+// The result of `store_open`: the store when `ok`, else `error` (the device
+// stays in the store either way).
+pub affine struct Opened {
+    pub store: Store,
+    pub ok: bool,
+    pub error: StoreError,
+    pub report: Recovery,
+}
+
+// ---- sorted sets ----------------------------------------------------------
+
+fn lower_bound(in set: ChunkSeq[u64], value: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = set.len();
+    while low < high {
+        let mid = low +% ((high -% low) / 2);
+        if set.try_get(mid).unwrap_or(0) < value {
+            low = mid +% 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+pub fn set_contains(in set: ChunkSeq[u64], value: u64) -> bool {
+    let at = lower_bound(in set, value);
+    at < set.len() && set.try_get(at).unwrap_or(0) == value
+}
+
+// Adds `value`; true when it was not there.
+pub fn set_insert(inout set: ChunkSeq[u64], value: u64) -> bool {
+    let at = lower_bound(in set, value);
+    if at < set.len() && set.try_get(at).unwrap_or(0) == value {
+        return false;
+    }
+    set.push(value);
+    let mut i = set.len() -% 1;
+    while i > at {
+        let before = set.try_get(i -% 1).unwrap_or(0);
+        let _ = set.try_set(i, before);
+        i = i -% 1;
+    }
+    let _ = set.try_set(at, value);
+    true
+}
+
+// Removes the first `n` values.
+fn set_drop_front(inout set: ChunkSeq[u64], n: u64) {
+    let len = set.len();
+    let mut i: u64 = 0;
+    while i +% n < len {
+        let v = set.try_get(i +% n).unwrap_or(0);
+        let _ = set.try_set(i, v);
+        i = i +% 1;
+    }
+    set.truncate(len -% n);
+}
+
+// ---- construction ---------------------------------------------------------
+
+fn assemble(
+    id: u64,
+    sink dev: Device,
+    sink log: StoreLog,
+    limits: StoreLimits,
+    pages: u64,
+) -> Store {
+    let mut txns = txns_new();
+    txns.next_txn = 1;
+    Store {
+        id,
+        limits,
+        core: core_new(sink dev, sink log, limits.pool_frames, pages),
+        meta: meta_new(),
+        txns,
+        free: ChunkSeq::new[u64](),
+        imaged: ChunkSeq::new[u64](),
+        has_ckpt: false,
+        ckpt: ChunkSeq::new[u64](),
+        groups: 0,
+        checkpoints_begun: 0,
+        checkpoints_done: 0,
+        versions_collected: 0,
+        poisoned: false,
+    }
+}
+
+// A store that is not open: it holds the device until `store_open` takes it.
+pub fn store_blank(sink dev: Device, limits: StoreLimits, id: u64) -> Store {
+    assemble(id, sink dev, sink log_closed(), limits, 0)
+}
+
+fn io_len(in dev: Device, file: FileId) -> Result[u64, StoreError] eff [Ffi[QuarryOs]] {
+    match device_len(in dev, file) {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(e) => Result::Err(from_device(sink e)),
+    }
+}
+
+fn io_sync(inout dev: Device, file: FileId) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    match device_sync(inout dev, file) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(from_device(sink e)),
+    }
+}
+
+// Opens (creating if empty) and recovers a store, then checkpoints.
+//
+// Recovery syncs the log, reads both regions when a checkpoint was running,
+// redoes every complete commit group (installing logged page images over
+// missing, torn or older pages, and applying a diff only to a page at exactly
+// the diff's predecessor LSN), ignores an incomplete trailing group, writes
+// every page back, syncs, and starts a fresh log generation. A crash at any
+// point of recovery recovers the same way.
+pub fn store_open(sink dev: Device, limits: StoreLimits, id: u64) -> Opened eff [Ffi[QuarryOs]] {
+    let mut store = assemble(id, sink dev, sink log_closed(), limits, 0);
+    let mut report = recovery_empty();
+    if !limits_valid(limits) {
+        return Opened {
+            store,
+            ok: false,
+            error: limit(in "store limits out of range"),
+            report,
+        };
+    }
+    match open_inner(inout store, inout report) {
+        Result::Ok(_) =>
+            Opened { store, ok: true, error: store_error(StoreErrorKind::State, in ""), report },
+        Result::Err(error) => Opened { store, ok: false, error, report },
+    }
+}
+
+fn open_inner(
+    inout s: Store,
+    inout report: Recovery
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let region_bytes = s.limits.log_region_bytes;
+    io_sync(inout s.core.dev, FileId::Wal)?;
+    let data_len = io_len(in s.core.dev, FileId::Data)?;
+    let scan = log_scan(in s.core.dev)?;
+    if !scan.found {
+        if data_len != 0 || io_len(in s.core.dev, FileId::Wal)? > LOG_HEADER_BYTES {
+            return Result::Err(corrupt(in "existing store without a valid log header"));
+        }
+        s.core.log = log_reset(inout s.core.dev, region_bytes, 0, 1)?;
+        initialize(inout s)?;
+        report.created = true;
+        return Result::Ok(true);
+    }
+    report.records = scan.records.len();
+    report.tail = scan.tail;
+    report.previous_region = scan.prev_needed;
+    let mut logged: u64 = 0;
+    for i in 0..scan.records.len() {
+        match scan.records.try_get(i) {
+            Option::Some(r) => {
+                match r.kind {
+                    RecordKind::Commit => {},
+                    _ => {
+                        if r.first +% 1 > logged {
+                            logged = r.first +% 1;
+                        }
+                    },
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut page_bound = (data_len +% (PAGE_SIZE -% 1)) / PAGE_SIZE;
+    if logged > page_bound {
+        page_bound = logged;
+    }
+    if page_bound > FSM_CAPACITY {
+        return Result::Err(corrupt(in "store larger than the free-space map"));
+    }
+    s.core.log = log_recovering(in scan, region_bytes);
+    let hseq = scan.hseq;
+    let next_lsn = scan.next_lsn;
+    s.core.page_count = page_bound;
+    redo(inout s, sink scan, inout report)?;
+    // Sharp checkpoint: every page durable, then a fresh log.
+    let dirty = dirty_pages(in s.core);
+    for i in 0..dirty.len() {
+        core_write_back(inout s.core, dirty.try_get(i).unwrap_or(0))?;
+    }
+    io_sync(inout s.core.dev, FileId::Data)?;
+    s.core.log = log_reset(inout s.core.dev, region_bytes, hseq, next_lsn)?;
+    let mut initialized = page_bound > FSM_PAGE;
+    if initialized {
+        initialized = resident(in s.core, META_PAGE);
+        if !initialized {
+            initialized = read_disk(in s.core, META_PAGE)?.is_some();
+        }
+    }
+    if !initialized {
+        // The log never held a complete initialization group.
+        s.core.page_count = 0;
+        initialize(inout s)?;
+        report.created = true;
+        return Result::Ok(true);
+    }
+    s.core.page_count = page_bound;
+    if page_bound < FIXED_PAGES {
+        s.core.page_count = FIXED_PAGES;
+    }
+    let meta_page = core_copy(inout s.core, META_PAGE)?;
+    let meta = meta_decode(in meta_page.as_slice())?;
+    if meta.page_count > s.limits.max_pages {
+        return Result::Err(limit(in "store has more pages than max_pages"));
+    }
+    s.core.page_count = meta.page_count;
+    let fsm_page = core_copy(inout s.core, FSM_PAGE)?;
+    let free = fsm_decode_pages(in fsm_page.as_slice())?;
+    for i in 0..free.len() {
+        if free.try_get(i).unwrap_or(0) >= meta.page_count {
+            return Result::Err(corrupt(in "free-space map names pages beyond the store"));
+        }
+    }
+    s.free = free;
+    s.txns.visible_ts = meta.last_ts;
+    report.last_ts = meta.last_ts;
+    s.meta = meta;
+    Result::Ok(true)
+}
+
+// Writes the meta and free-space-map pages as the first group.
+fn initialize(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let meta = meta_new();
+    let mut m = new_page();
+    page_format(inout m, META_PAGE, KIND_META, 0);
+    meta_encode(in meta, inout m)?;
+    let mut f = new_page();
+    page_format(inout f, FSM_PAGE, KIND_FSM, 0);
+    fsm_encode_pages(inout f, in ChunkSeq::new[u64]());
+    let mut records = ChunkSeq::new[StoreRecord]();
+    records.push(page_image(META_PAGE, in m.as_slice()));
+    records.push(page_image(FSM_PAGE, in f.as_slice()));
+    records.push(commit_record(0, 0));
+    let lsns = log_append_group(inout s.core.log, in records)?;
+    log_flush(inout s.core.log, inout s.core.dev)?;
+    s.core.page_count = FIXED_PAGES;
+    core_install(inout s.core, META_PAGE, in m.as_slice(), lsns.try_get(0).unwrap_or(0))?;
+    core_install(inout s.core, FSM_PAGE, in f.as_slice(), lsns.try_get(1).unwrap_or(0))?;
+    set_insert(inout s.imaged, META_PAGE);
+    set_insert(inout s.imaged, FSM_PAGE);
+    s.meta = meta;
+    Result::Ok(true)
+}
+
+// A page from the data file, or `None` when missing or invalid (torn).
+fn lenient_disk(
+    in core: Core,
+    page: u64
+) -> Result[Option[ChunkSeq[u8]], StoreError] eff [Ffi[QuarryOs]] {
+    match read_disk(in core, page) {
+        Result::Ok(p) => Result::Ok(p),
+        Result::Err(e) => {
+            match e.kind {
+                StoreErrorKind::Corrupt => Result::Ok(Option::None),
+                _ => Result::Err(e),
+            }
+        },
+    }
+}
+
+fn redo(
+    inout s: Store,
+    sink scan: LogScan,
+    inout report: Recovery
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let LogScan {
+        found: _,
+        records,
+        tail: _,
+        prev_needed: _,
+        hseq: _,
+        next_lsn,
+        cur_gen: _
+    } = scan;
+    // Records up to the last commit form complete groups.
+    let mut complete: u64 = 0;
+    for i in 0..records.len() {
+        match records.try_get(i) {
+            Option::Some(r) => {
+                match r.kind {
+                    RecordKind::Commit => complete = i +% 1,
+                    _ => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+    report.incomplete = records.len() -% complete;
+    // The records have consecutive LSNs ending just before `next_lsn`.
+    let first_lsn = next_lsn -% records.len();
+    for i in 0..complete {
+        let lsn = first_lsn +% i;
+        match records.try_get(i) {
+            Option::Some(record) => {
+                match record.kind {
+                    RecordKind::Commit => report.groups = report.groups +% 1,
+                    RecordKind::PageImage => redo_image(inout s, in record, lsn, inout report)?,
+                    RecordKind::PageDiff => redo_diff(inout s, in record, lsn, inout report)?,
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(true)
+}
+
+fn redo_image(
+    inout s: Store,
+    in record: StoreRecord,
+    lsn: u64,
+    inout report: Recovery
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let page = record.first;
+    check_structure(in record.bytes.as_slice(), page)?;
+    if !resident(in s.core, page) {
+        match lenient_disk(in s.core, page)? {
+            Option::Some(disk) => {
+                if store_pages_lsn(in disk.as_slice()) >= lsn {
+                    core_insert_clean(inout s.core, page, sink disk)?;
+                    report.skipped = report.skipped +% 1;
+                    return Result::Ok(true);
+                }
+            },
+            Option::None => {},
+        }
+        core_install(inout s.core, page, in record.bytes.as_slice(), lsn)?;
+        report.images_restored = report.images_restored +% 1;
+        return Result::Ok(true);
+    }
+    let current = core_copy(inout s.core, page)?;
+    if store_pages_lsn(in current.as_slice()) >= lsn {
+        report.skipped = report.skipped +% 1;
+    } else {
+        core_install(inout s.core, page, in record.bytes.as_slice(), lsn)?;
+        report.redone = report.redone +% 1;
+    }
+    Result::Ok(true)
+}
+
+fn redo_diff(
+    inout s: Store,
+    in record: StoreRecord,
+    lsn: u64,
+    inout report: Recovery
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let page = record.first;
+    if !resident(in s.core, page) {
+        match lenient_disk(in s.core, page)? {
+            Option::Some(disk) => {
+                core_insert_clean(inout s.core, page, sink disk)?;
+            },
+            Option::None => {
+                return Result::Err(number_error(
+                    StoreErrorKind::Corrupt,
+                    in "page ",
+                    page,
+                    in " is missing or torn and no logged image covers it",
+                ));
+            },
+        }
+    }
+    let mut current = core_copy(inout s.core, page)?;
+    let at = store_pages_lsn(in current.as_slice());
+    if at >= lsn {
+        report.skipped = report.skipped +% 1;
+        return Result::Ok(true);
+    }
+    if at != record.second {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "page ".as_bytes());
+        push_decimal(inout message, page);
+        message.extend(in " is at LSN ".as_bytes());
+        push_decimal(inout message, at);
+        message.extend(in ", its diff at LSN ".as_bytes());
+        push_decimal(inout message, lsn);
+        message.extend(in " expects ".as_bytes());
+        push_decimal(inout message, record.second);
+        return Result::Err(StoreError { kind: StoreErrorKind::Corrupt, sql: 0, message });
+    }
+    let mut from: u64 = 0;
+    for i in 0..record.offsets.len() {
+        let offset = record.offsets.try_get(i).unwrap_or(0);
+        let length = record.lengths.try_get(i).unwrap_or(0);
+        for k in 0..length {
+            let _ = current.try_set(offset +% k, record.bytes.try_get(from +% k).unwrap_or(0));
+        }
+        from = from +% length;
+    }
+    check_structure(in current.as_slice(), page)?;
+    core_install(inout s.core, page, in current.as_slice(), lsn)?;
+    report.redone = report.redone +% 1;
+    Result::Ok(true)
+}
+
+fn push_decimal(inout buf: ChunkSeq[u8], value: u64) {
+    if value >= 10 {
+        push_decimal(inout buf, value / 10);
+    }
+    buf.push(wrapping_u8(48 +% (value % 10)));
+}
+
+// ---- state ----------------------------------------------------------------
+
+pub fn check_usable(in s: Store) -> Result[bool, StoreError] {
+    if s.poisoned {
+        return Result::Err(store_error(
+            StoreErrorKind::State,
+            in "store is poisoned by an earlier I/O failure; reopen it",
+        ));
+    }
+    Result::Ok(true)
+}
+
+fn poisons(kind: StoreErrorKind) -> bool {
+    match kind {
+        StoreErrorKind::StoreIo | StoreErrorKind::StoreCrashed | StoreErrorKind::Corrupt => true,
+        _ => false,
+    }
+}
+
+// Poisons the store when `r` failed with an error that does.
+pub fn poison_on(inout s: Store, sink r: Result[bool, StoreError]) -> Result[bool, StoreError] {
+    match r {
+        Result::Err(e) => {
+            if poisons(e.kind) {
+                s.poisoned = true;
+            }
+            Result::Err(e)
+        },
+        Result::Ok(v) => Result::Ok(v),
+    }
+}
+
+// Commits durable now: advance the visible snapshot.
+pub fn refresh_visible(inout s: Store) {
+    let durable = s.core.log.durable_lsn;
+    s.txns.refresh_visible(durable);
+}
+
+// ---- flush and checkpoints ------------------------------------------------
+
+// Syncs the log: every deferred commit becomes durable and visible. Returns
+// the newest visible commit timestamp.
+pub fn store_flush(inout s: Store) -> Result[u64, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    let r = log_flush(inout s.core.log, inout s.core.dev);
+    poison_on(inout s, sink r)?;
+    refresh_visible(inout s);
+    Result::Ok(s.txns.visible_ts)
+}
+
+fn checkpoint_begin_inner(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    log_switch(inout s.core.log, inout s.core.dev)?;
+    refresh_visible(inout s);
+    s.imaged = ChunkSeq::new[u64]();
+    s.ckpt = dirty_pages(in s.core);
+    s.has_ckpt = true;
+    s.checkpoints_begun = s.checkpoints_begun +% 1;
+    Result::Ok(true)
+}
+
+fn checkpoint_finish_inner(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    if !s.has_ckpt {
+        return Result::Ok(true);
+    }
+    s.has_ckpt = false;
+    let mut set = ChunkSeq::new[u64]();
+    set.extend(in s.ckpt.as_slice());
+    s.ckpt = ChunkSeq::new[u64]();
+    for i in 0..set.len() {
+        core_write_back(inout s.core, set.try_get(i).unwrap_or(0))?;
+    }
+    io_sync(inout s.core.dev, FileId::Data)?;
+    log_drop_prev(inout s.core.log, inout s.core.dev)?;
+    s.checkpoints_done = s.checkpoints_done +% 1;
+    Result::Ok(true)
+}
+
+// Writes back up to `n` pages; finishes when none are left.
+fn checkpoint_step_inner(inout s: Store, n: u64) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    if !s.has_ckpt {
+        return Result::Ok(true);
+    }
+    let mut take = n;
+    if take > s.ckpt.len() {
+        take = s.ckpt.len();
+    }
+    let mut batch = ChunkSeq::new[u64]();
+    for i in 0..take {
+        batch.push(s.ckpt.try_get(i).unwrap_or(0));
+    }
+    set_drop_front(inout s.ckpt, take);
+    for i in 0..batch.len() {
+        core_write_back(inout s.core, batch.try_get(i).unwrap_or(0))?;
+    }
+    if s.ckpt.len() == 0 {
+        checkpoint_finish_inner(inout s)?;
+        return Result::Ok(true);
+    }
+    Result::Ok(false)
+}
+
+// Starts a fuzzy checkpoint: switches log regions (flushing the log) and
+// records the pages dirty now.
+pub fn store_checkpoint_begin(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    if s.has_ckpt {
+        return Result::Err(store_error(StoreErrorKind::State, in "a checkpoint is running"));
+    }
+    let r = checkpoint_begin_inner(inout s);
+    poison_on(inout s, sink r)
+}
+
+// Writes back up to `pages` pages of the running checkpoint; `true` once it
+// has finished (data file synced, previous log region dropped).
+pub fn store_checkpoint_step(
+    inout s: Store,
+    pages: u64
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    let mut n = pages;
+    if n < 1 {
+        n = 1;
+    }
+    let r = checkpoint_step_inner(inout s, n);
+    poison_on(inout s, sink r)
+}
+
+// A complete fuzzy checkpoint (begin, write back, finish).
+pub fn store_checkpoint(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    let r = checkpoint_whole(inout s);
+    poison_on(inout s, sink r)
+}
+
+fn checkpoint_whole(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    if !s.has_ckpt {
+        checkpoint_begin_inner(inout s)?;
+    }
+    checkpoint_finish_inner(inout s)
+}
+
+// Checkpoints (a clean shutdown); `into_device` then returns the device.
+// Deferred commits first. Finishing a running checkpoint writes back only
+// the pages dirty at its switch, so a second, full checkpoint then writes
+// back what later commits dirtied.
+pub fn store_close(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    store_flush(inout s)?;
+    let running = s.has_ckpt;
+    store_checkpoint(inout s)?;
+    if running {
+        store_checkpoint(inout s)?;
+    }
+    Result::Ok(true)
+}
+
+// The device, without writing anything (a crash, for tests).
+pub fn store_into_device(sink s: Store) -> Device {
+    let Store {
+        id: _,
+        limits: _,
+        core,
+        meta: _,
+        txns: _,
+        free: _,
+        imaged: _,
+        has_ckpt: _,
+        ckpt: _,
+        groups: _,
+        checkpoints_begun: _,
+        checkpoints_done: _,
+        versions_collected: _,
+        poisoned: _,
+    } = s;
+    let Core {
+        dev,
+        log: _,
+        evictions: _,
+        page_writes: _,
+        page_count: _,
+        capacity: _,
+        tick: _,
+        slots: _,
+        frames: _,
+        vacant: _
+    } = core;
+    dev
+}
+
+pub fn store_stats(in s: Store) -> StoreStats {
+    StoreStats {
+        pages: s.meta.page_count,
+        free_pages: s.free.len(),
+        resident: resident_count(in s.core),
+        dirty: dirty_pages(in s.core).len(),
+        pinned: 0,
+        leaked_pins: 0,
+        log_region_used: log_region_used(in s.core.log),
+        log_region_bytes: s.core.log.region_bytes,
+        log_flushes: s.core.log.flushes,
+        next_lsn: s.core.log.next_lsn,
+        durable_lsn: s.core.log.durable_lsn,
+        evictions: s.core.evictions,
+        page_writes: s.core.page_writes,
+        active_txns: s.txns.active_count(),
+        locks: s.txns.locks.len(),
+        last_ts: s.meta.last_ts,
+        visible_ts: s.txns.visible_ts,
+        pending_commits: s.txns.pending.len(),
+        groups: s.groups,
+        checkpoint_running: s.has_ckpt,
+        checkpoints_begun: s.checkpoints_begun,
+        checkpoints_done: s.checkpoints_done,
+        versions_collected: s.versions_collected,
+        ssi_retained: s.txns.done_count(),
+    }
+}

@@ -38,7 +38,7 @@ use @vesper/ast::{
     none as ast_none,
     pat_at,
 };
-use @vesper/ast::generator_types::{generator_copy_capture, generator_owned_capture};
+use @vesper/ast::generator_types::{generator_copy_capture_in, generator_owned_capture_in};
 use @vesper/ast::generators::{
     AFFINE_AST_MODE,
     EX_FOR,
@@ -56,7 +56,15 @@ use @vesper/ast::generators::{
 };
 use @vesper/ast::lower::{lower_source, lower_source_with_limit};
 use @vesper/check-collect::name_text;
-use @vesper/check-core-typing::exprs::{Ck, FROZEN_UNTYPED_CALLEE, check_exprs, ck_new, frozen_fact};
+use @vesper/check-core-typing::exprs::{
+    Ck,
+    FROZEN_UNTYPED_CALLEE,
+    answered_function,
+    boxed_stub,
+    check_exprs,
+    ck_new,
+    frozen_fact,
+};
 use @vesper/check-core-typing::methods::{NO_RECEIVER_PASS, builtin_receiver_pass};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{
@@ -562,6 +570,16 @@ fn builtin_pass_of_callee(in ck: Ck, field: u32, receiver: u32, method: u32) -> 
     NO_RECEIVER_PASS
 }
 
+fn call_answered_fn(in ck: Ck, field: u32) -> u32 {
+    for i in 0..ck.exs.len() {
+        let call = ck.ex(n32(i));
+        if call.kind == E_CALL && call.x == field {
+            return answered_function(in ck, call.start, call.end);
+        }
+    }
+    NONE32
+}
+
 // Whether every receiver written with a pass (`(inout source).next()`,
 // which the typing input reads as `source.next()`) agrees with the pass of
 // the method's receiver. `lower_source`'s generators write them on the frame
@@ -597,7 +615,14 @@ pub fn marked_receivers_supported(in ast: Ast, in ck: Ck) -> bool {
             continue;
         }
         let call = ck.ex(field);
-        let method = method_fn(in ck, ex_type(in ck, call.x), call.y);
+        let recv_ty = ex_type(in ck, call.x);
+        let mut method = method_fn(in ck, recv_ty, call.y);
+        if method == NONE32 && recv_ty != NONE32 {
+            method = boxed_stub(in ck, recv_ty, call.y);
+        }
+        if method == NONE32 {
+            method = call_answered_fn(in ck, field);
+        }
         if method == NONE32 {
             // A sequence, slice or text operation has no function: its
             // receiver pass is the operation's (`SeqOp::receiver_pass`).
@@ -667,9 +692,7 @@ pub fn constructor_refusal(
             if let Option::Some(param) = ast.params
                 .get(idx_from_raw[ParamNode](list_at(in ast, f.params, p)))
             {
-                if generator_copy_capture(in ast, f.generics, param.ty)
-                    || (impl_gs != 0 && generator_copy_capture(in ast, impl_gs, param.ty))
-                {
+                if generator_copy_capture_in(in ast, f.generics, impl_gs, param.ty) {
                     continue;
                 }
                 let mut site = ast_none();
@@ -677,8 +700,7 @@ pub fn constructor_refusal(
                 if param.pass == TyPass::In && captured {
                     // An opaque expression conservatively counts as a read,
                     // but only a resolved name proves an actual move.
-                    let owned = generator_owned_capture(in ast, f.generics, param.ty)
-                        || (impl_gs != 0 && generator_owned_capture(in ast, impl_gs, param.ty));
+                    let owned = generator_owned_capture_in(in ast, f.generics, impl_gs, param.ty);
                     if site == ast_none() || !owned {
                         return ConstructorRefusal::SharedBorrow;
                     }

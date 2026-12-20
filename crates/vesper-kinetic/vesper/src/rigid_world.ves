@@ -1,0 +1,1528 @@
+// @vesper/kinetic::rigid_world: the typed rigid world (src/rigid.rs
+// `RigidWorld`): the state, the construction checks, the canonical hash and
+// the diagnostics, and the tick (broadphase, narrowphase, colouring, solver).
+//
+// A body is held as the solver's packed f32 record (solve.ves `BODY`, 22
+// words), so the substep solver reads it without a copy; its collider and
+// layer mask are separate u32 columns.
+
+use self::hash::{
+    HASHES_BYTES,
+    HEADER_BYTES as HASH_HEADER_BYTES,
+    HEADER_COUNT_OFFSET,
+    HEADER_TICK_OFFSET,
+    Hashers,
+    WORD_BYTES,
+    hashers_new,
+};
+use self::coloring::color_pairs;
+use self::lbvh::{BOX_FLOATS as LBVH_BOX_WORDS, build as lbvh_build_tree, pairs as lbvh_overlaps};
+use self::sap::RADIX_BUCKETS as RADIX;
+use self::manifold::{pair_manifold, reduce_cands};
+use self::solve::{
+    BODY as BODY_WORDS,
+    MAN as MAN_WORDS,
+    POINT as POINT_WORDS,
+    Q4,
+    SCRATCH as SOLVE_SCRATCH_WORDS,
+    V3,
+    conj,
+    no_body,
+    rotate,
+    rotate_inv,
+    solve as run_solve,
+};
+use self::{ColoringError, LbvhError, RigidFailure};
+
+const U64_MAX: u64 = 0xffffffffffffffff;
+// The empty sum of f64 in Rust (`Iterator::sum`) is -0.0.
+const F64_NEG_ZERO: u64 = 0x8000000000000000;
+const F32_EXPONENT_MASK: u32 = 0x7f800000;
+const HALF_U32: u64 = 2147483647;
+
+// Words of a body record in the solver (`BODY` in solve.ves) and the offsets
+// of its fields: position, orientation, velocity, angular velocity, inverse
+// mass, inverse inertia, inertia frame and the frame flag.
+const BODY_X: u64 = 0;
+const BODY_Q: u64 = 3;
+const BODY_V: u64 = 7;
+const BODY_W: u64 = 10;
+const BODY_INV_MASS: u64 = 13;
+const BODY_INV_INERTIA: u64 = 14;
+const BODY_FRAME: u64 = 17;
+const BODY_FRAME_FLAG: u64 = 21;
+
+// Words of a body in `new`: position (3), orientation (4), velocity (3),
+// angular velocity (3), inverse mass, inverse inertia (3), collider, layer
+// mask, inertia frame (4).
+const BODY_INPUT_WORDS: u64 = 23;
+const IN_POS: u64 = 0;
+const IN_Q: u64 = 3;
+const IN_VEL: u64 = 7;
+const IN_ANG: u64 = 10;
+const IN_INV_MASS: u64 = 13;
+const IN_INV_INERTIA: u64 = 14;
+const IN_COLLIDER: u64 = 17;
+const IN_LAYER: u64 = 18;
+const IN_FRAME: u64 = 19;
+
+// Words of a collider in `new`: kind, three shape parameters, then the
+// material (static friction, dynamic friction, restitution, rolling
+// friction).
+const COLLIDER_WORDS: u64 = 8;
+pub const KIND_SPHERE: u32 = 0;
+pub const KIND_BOX: u32 = 1;
+pub const KIND_CAPSULE: u32 = 2;
+const COL_KIND: u64 = 0;
+const COL_P0: u64 = 1;
+const COL_P1: u64 = 2;
+const COL_P2: u64 = 3;
+const COL_MATERIAL: u64 = 4;
+
+// The configuration words of `new`: dt, substeps, gravity (3), ground
+// present (0 or 1), ground height, the ground material (4), contact margin,
+// broadphase (0 lbvh).
+pub const CONFIG_WORDS: u64 = 13;
+const CFG_DT: u64 = 0;
+const CFG_SUBSTEPS: u64 = 1;
+const CFG_GRAVITY: u64 = 2;
+const CFG_HAS_GROUND: u64 = 5;
+const CFG_GROUND_HEIGHT: u64 = 6;
+const CFG_GROUND_MATERIAL: u64 = 7;
+const CFG_MARGIN: u64 = 11;
+const CFG_BROADPHASE: u64 = 12;
+const MAX_SUBSTEPS: u32 = 64;
+
+// `InvalidConfig` reason codes.
+pub const CONFIG_DT: u8 = 1;
+pub const CONFIG_SUBSTEPS: u8 = 2;
+pub const CONFIG_GRAVITY: u8 = 3;
+pub const CONFIG_MARGIN: u8 = 4;
+pub const CONFIG_GROUND: u8 = 5;
+pub const CONFIG_TOO_MANY: u8 = 6;
+pub const CONFIG_SHAPE: u8 = 7;
+pub const CONFIG_BROADPHASE: u8 = 8;
+// `InvalidCollider` reason codes.
+pub const COLLIDER_MATERIAL: u8 = 1;
+pub const COLLIDER_SPHERE: u8 = 2;
+pub const COLLIDER_BOX: u8 = 3;
+pub const COLLIDER_CAPSULE: u8 = 4;
+pub const COLLIDER_KIND: u8 = 5;
+// `InvalidBody` field codes.
+pub const FIELD_POSITION_OR_VELOCITY: u8 = 1;
+pub const FIELD_INV_MASS: u8 = 2;
+pub const FIELD_INV_INERTIA: u8 = 3;
+pub const FIELD_ORIENTATION: u8 = 4;
+pub const FIELD_INERTIA_FRAME: u8 = 5;
+pub const FIELD_FRAME_NOT_UNIT: u8 = 6;
+pub const FIELD_NOT_UNIT: u8 = 7;
+pub const FIELD_VELOCITY_CHANGE: u8 = 8;
+pub const FIELD_VELOCITY_CHANGE_STATIC: u8 = 9;
+
+// The tolerance of the unit-quaternion checks (src/rigid.rs UNIT_QUAT_TOL).
+const UNIT_QUAT_TOL: f64 = 0.0001;
+
+// The bytes "frame" (an extension record of the hash stream) packed
+// little-endian in a u64; the stream uses its first FRAME_TAG_BYTES bytes.
+const FRAME_TAG: u64 = 0x656d617266;
+const FRAME_TAG_BYTES: u64 = 5;
+const TAG_BUFFER_BYTES: u64 = 8;
+// Bytes of a body's hash record: 19 words.
+const RECORD_WORDS: u64 = 19;
+// Leading solver-record words that the hash stream takes (position to
+// inverse inertia), before the collider and the layer mask.
+const HASH_BODY_FIELDS: u64 = 17;
+
+// A deterministic XPBD rigid-body world.
+pub struct RigidWorld {
+    dt: u32,
+    substeps: u32,
+    gravity_x: u32,
+    gravity_y: u32,
+    gravity_z: u32,
+    has_ground: bool,
+    ground_height: u32,
+    ground_material: ChunkSeq[u32],
+    contact_margin: u32,
+    max_manifolds: u64,
+    tick: u64,
+    // BODY_WORDS f32 per body, then the collider and layer columns.
+    bodies: ChunkSeq[f32],
+    collider_of: ChunkSeq[u32],
+    layer_of: ChunkSeq[u32],
+    // COLLIDER_WORDS words per collider.
+    colliders: ChunkSeq[u32],
+    layers: u64,
+    gyroscopic: bool,
+    // The manifolds of the last step in the solver's packed layout
+    // (MAN_WORDS f32 each), their bodies and point counts (three words
+    // each), and the depth of each point when built.
+    mf: ChunkSeq[f32],
+    mu: ChunkSeq[u32],
+    depths: ChunkSeq[f32],
+    // Per-tick scratch, reserved or resized as the tick needs it.
+    scratch: Scratch,
+}
+
+// The buffers a tick fills and reads again.
+pub struct Scratch {
+    next_mf: ChunkSeq[f32],
+    next_mu: ChunkSeq[u32],
+    next_depths: ChunkSeq[f32],
+    sweeps: ChunkSeq[f32],
+    boxes: ChunkSeq[u32],
+    codes: ChunkSeq[u64],
+    prims: ChunkSeq[u32],
+    leaf: ChunkSeq[u32],
+    left: ChunkSeq[u64],
+    right: ChunkSeq[u64],
+    node_box: ChunkSeq[u32],
+    lorder: ChunkSeq[u32],
+    stack: ChunkSeq[u64],
+    tk: ChunkSeq[u64],
+    tv: ChunkSeq[u32],
+    hist: ChunkSeq[u32],
+    pairs: ChunkSeq[u64],
+    novals: ChunkSeq[u32],
+    ca: ChunkSeq[u32],
+    cb: ChunkSeq[u64],
+    masks: ChunkSeq[u64],
+    keys: ChunkSeq[u64],
+    order: ChunkSeq[u32],
+    colors: ChunkSeq[u8],
+    offsets: ChunkSeq[u32],
+    sorted: ChunkSeq[u32],
+    saved: ChunkSeq[f32],
+    asleep: ChunkSeq[u8],
+    empty_f: ChunkSeq[f32],
+    empty_u: ChunkSeq[u32],
+    solve: ChunkSeq[f32],
+    verts_a: ChunkSeq[f64],
+    verts_b: ChunkSeq[f64],
+    shape_a: ChunkSeq[f64],
+    shape_b: ChunkSeq[f64],
+    gjk_out: ChunkSeq[f64],
+    probe: ChunkSeq[f64],
+    cands: ChunkSeq[f64],
+    kept: ChunkSeq[f64],
+    out_cands: ChunkSeq[f64],
+    out_normal: ChunkSeq[f64],
+}
+
+fn raise_rigid(e: RigidFailure) eff [Fail[RigidFailure]] {
+    Fail::raise(e);
+}
+
+fn raise_coloring(e: ColoringError) -> u64 eff [Fail[RigidFailure]] {
+    Fail::raise(RigidFailure::Coloring(e));
+}
+
+fn zeros_u32(n: u64) -> ChunkSeq[u32] {
+    let mut s: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    s.resize(n, 0);
+    s
+}
+
+fn word(in s: Slice[u32], i: u64) -> u32 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn f(bits: u32) -> f32 {
+    from_bits_f32(bits)
+}
+
+fn finite_bits(bits: u32) -> bool {
+    (bits & F32_EXPONENT_MASK) != F32_EXPONENT_MASK
+}
+
+// A finite, non-negative f32 (`v.is_finite() && v >= 0.0`).
+fn finite_nonneg(bits: u32) -> bool {
+    finite_bits(bits) && f(bits) >= 0.0
+}
+
+fn finite_pos(bits: u32) -> bool {
+    finite_bits(bits) && f(bits) > 0.0
+}
+
+fn all_finite(in w: Slice[u32], at: u64, n: u64) -> bool {
+    let mut ok = true;
+    for k in 0..n {
+        if !finite_bits(word(in w, at +% k)) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+// `validate_material` over the four words at `at`.
+fn material_ok(in w: Slice[u32], at: u64) -> bool {
+    finite_nonneg(word(in w, at))
+        && finite_nonneg(word(in w, at +% 1))
+        && finite_nonneg(word(in w, at +% COL_ROLL))
+        && finite_nonneg(word(in w, at +% COL_REST))
+        && f(word(in w, at +% COL_REST)) <= 1.0
+}
+
+// The Rust sum of the four squared f64 components of a quaternion held as
+// f32 bits, starting from the empty sum -0.0.
+fn quat_norm2(in w: Slice[u32], at: u64) -> f64 {
+    let mut sum = from_bits_f64(F64_NEG_ZERO);
+    for k in 0..4 {
+        let x = widen_f64(f(word(in w, at +% k)));
+        sum = sum + (x * x);
+    }
+    sum
+}
+
+fn abs64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn sqrt32(x: f32) -> f32 {
+    nearest_f32(sqrt(widen_f64(x)))
+}
+
+// `normalize_q` of the four f32 bits at `at`, into `dst` at `to`.
+fn normalize_into(in w: Slice[u32], at: u64, inout dst: Slice[f32], to: u64) {
+    let q0 = f(word(in w, at));
+    let q1 = f(word(in w, at +% 1));
+    let q2 = f(word(in w, at +% 2));
+    let q3 = f(word(in w, at +% 3));
+    let n = sqrt32((((q0 * q0) + (q1 * q1)) + (q2 * q2)) + (q3 * q3));
+    if !(n > 0.0) {
+        dst.try_set(to, 0.0);
+        dst.try_set(to +% 1, 0.0);
+        dst.try_set(to +% 2, 0.0);
+        dst.try_set(to +% 3, 1.0);
+        return;
+    }
+    let s = 1.0 / n;
+    dst.try_set(to, q0 * s);
+    dst.try_set(to +% 1, q1 * s);
+    dst.try_set(to +% 2, q2 * s);
+    dst.try_set(to +% 3, q3 * s);
+}
+
+fn raise_body(i: u64, field: u8) eff [Fail[RigidFailure]] {
+    raise_rigid(RigidFailure::InvalidBody { body: wrapping_usize(i), field });
+}
+
+fn raise_collider(c: u64, reason: u8) eff [Fail[RigidFailure]] {
+    raise_rigid(RigidFailure::InvalidCollider { collider: wrapping_usize(c), reason });
+}
+
+// `RigidWorld::new`: validates the configuration (`cfg`), the colliders
+// (`cw`, COLLIDER_WORDS words each) and the bodies (`bw`, BODY_INPUT_WORDS
+// words each), then stores them.
+pub fn new(
+    in cfg: Slice[u32],
+    max_manifolds: u64,
+    in cw: Slice[u32],
+    in bw: Slice[u32]
+) -> RigidWorld eff [Fail[RigidFailure]] {
+    if cfg.len() != CONFIG_WORDS
+        || word(in cfg, CFG_HAS_GROUND) > 1
+        || cw.len() % COLLIDER_WORDS != 0
+        || bw.len() % BODY_INPUT_WORDS != 0
+    {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_SHAPE));
+    }
+    let dt = word(in cfg, CFG_DT);
+    let substeps = word(in cfg, CFG_SUBSTEPS);
+    if !finite_pos(dt) {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_DT));
+    }
+    if substeps == 0 || substeps > MAX_SUBSTEPS {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_SUBSTEPS));
+    }
+    if !all_finite(in cfg, CFG_GRAVITY, 3) {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_GRAVITY));
+    }
+    if !finite_nonneg(word(in cfg, CFG_MARGIN)) {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_MARGIN));
+    }
+    let has_ground = word(in cfg, CFG_HAS_GROUND) != 0;
+    if has_ground
+        && !(finite_bits(word(in cfg, CFG_GROUND_HEIGHT))
+            && material_ok(in cfg, CFG_GROUND_MATERIAL))
+    {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_GROUND));
+    }
+    let n = bw.len() / BODY_INPUT_WORDS;
+    let kinds = cw.len() / COLLIDER_WORDS;
+    if n > HALF_U32 || max_manifolds > HALF_U32 {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_TOO_MANY));
+    }
+    if word(in cfg, CFG_BROADPHASE) != 0 {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_BROADPHASE));
+    }
+    for c in 0..kinds {
+        let base = c *% COLLIDER_WORDS;
+        if !material_ok(in cw, base +% COL_MATERIAL) {
+            raise_collider(c, COLLIDER_MATERIAL);
+        }
+        let kind = word(in cw, base +% COL_KIND);
+        let p0 = word(in cw, base +% COL_P0);
+        let p1 = word(in cw, base +% COL_P1);
+        let p2 = word(in cw, base +% COL_P2);
+        if kind == KIND_SPHERE {
+            if !finite_pos(p0) {
+                raise_collider(c, COLLIDER_SPHERE);
+            }
+        } else if kind == KIND_BOX {
+            if !(finite_pos(p0) && finite_pos(p1) && finite_pos(p2)) {
+                raise_collider(c, COLLIDER_BOX);
+            }
+        } else if kind == KIND_CAPSULE {
+            // p0 is the half height, p1 the radius.
+            if !(finite_pos(p1) && finite_nonneg(p0)) {
+                raise_collider(c, COLLIDER_CAPSULE);
+            }
+        } else {
+            raise_collider(c, COLLIDER_KIND);
+        }
+    }
+    let mut bodies: ChunkSeq[f32] = ChunkSeq::with_capacity[f32](n *% BODY_WORDS);
+    bodies.resize(n *% BODY_WORDS, 0.0);
+    let mut collider_of = zeros_u32(n);
+    let mut layer_of = zeros_u32(n);
+    for i in 0..n {
+        let base = i *% BODY_INPUT_WORDS;
+        let at = i *% BODY_WORDS;
+        if !(all_finite(in bw, base +% IN_POS, 3)
+            && all_finite(in bw, base +% IN_VEL, 3)
+            && all_finite(in bw, base +% IN_ANG, 3))
+        {
+            raise_body(i, FIELD_POSITION_OR_VELOCITY);
+        }
+        let inv_mass = word(in bw, base +% IN_INV_MASS);
+        if !finite_nonneg(inv_mass) {
+            raise_body(i, FIELD_INV_MASS);
+        }
+        if !(finite_nonneg(word(in bw, base +% IN_INV_INERTIA))
+            && finite_nonneg(word(in bw, base +% IN_INV_INERTIA +% 1))
+            && finite_nonneg(word(in bw, base +% IN_INV_INERTIA +% 2)))
+        {
+            raise_body(i, FIELD_INV_INERTIA);
+        }
+        if !all_finite(in bw, base +% IN_Q, 4) {
+            raise_body(i, FIELD_ORIENTATION);
+        }
+        if !all_finite(in bw, base +% IN_FRAME, 4) {
+            raise_body(i, FIELD_INERTIA_FRAME);
+        }
+        if abs64(quat_norm2(in bw, base +% IN_FRAME) - 1.0) > UNIT_QUAT_TOL {
+            raise_body(i, FIELD_FRAME_NOT_UNIT);
+        }
+        if abs64(quat_norm2(in bw, base +% IN_Q) - 1.0) > UNIT_QUAT_TOL {
+            raise_body(i, FIELD_NOT_UNIT);
+        }
+        let collider = word(in bw, base +% IN_COLLIDER);
+        if widen_u64(collider) >= kinds {
+            raise_rigid(RigidFailure::UnknownCollider { body: wrapping_usize(i), collider });
+        }
+        let fixed = f(inv_mass) == 0.0;
+        for k in 0..3 {
+            bodies.try_set(at +% BODY_X +% k, f(word(in bw, base +% IN_POS +% k)));
+            if fixed {
+                bodies.try_set(at +% BODY_V +% k, 0.0);
+                bodies.try_set(at +% BODY_W +% k, 0.0);
+                bodies.try_set(at +% BODY_INV_INERTIA +% k, 0.0);
+            } else {
+                bodies.try_set(at +% BODY_V +% k, f(word(in bw, base +% IN_VEL +% k)));
+                bodies.try_set(at +% BODY_W +% k, f(word(in bw, base +% IN_ANG +% k)));
+                bodies.try_set(
+                    at +% BODY_INV_INERTIA +% k,
+                    f(word(in bw, base +% IN_INV_INERTIA +% k))
+                );
+            }
+        }
+        bodies.try_set(at +% BODY_INV_MASS, f(inv_mass));
+        normalize_into(in bw, base +% IN_Q, inout bodies.as_slice_mut(), at +% BODY_Q);
+        // The frame is kept only when it is not the identity.
+        let identity = f(word(in bw, base +% IN_FRAME)) == 0.0
+            && f(word(in bw, base +% IN_FRAME +% 1)) == 0.0
+            && f(word(in bw, base +% IN_FRAME +% 2)) == 0.0
+            && f(word(in bw, base +% IN_FRAME +% 3)) == 1.0;
+        if identity {
+            bodies.try_set(at +% BODY_FRAME +% 3, 1.0);
+            bodies.try_set(at +% BODY_FRAME_FLAG, 0.0);
+        } else {
+            normalize_into(in bw, base +% IN_FRAME, inout bodies.as_slice_mut(), at +% BODY_FRAME);
+            bodies.try_set(at +% BODY_FRAME_FLAG, 1.0);
+        }
+        collider_of.try_set(i, collider);
+        layer_of.try_set(i, word(in bw, base +% IN_LAYER));
+    }
+    let mut colliders = zeros_u32(cw.len());
+    for k in 0..cw.len() {
+        colliders.try_set(k, word(in cw, k));
+    }
+    let mut ground_material = zeros_u32(4);
+    for k in 0..4 {
+        ground_material.try_set(k, word(in cfg, CFG_GROUND_MATERIAL +% k));
+    }
+    RigidWorld {
+        dt,
+        substeps,
+        gravity_x: word(in cfg, CFG_GRAVITY),
+        gravity_y: word(in cfg, CFG_GRAVITY +% 1),
+        gravity_z: word(in cfg, CFG_GRAVITY +% 2),
+        has_ground,
+        ground_height: word(in cfg, CFG_GROUND_HEIGHT),
+        ground_material,
+        contact_margin: word(in cfg, CFG_MARGIN),
+        max_manifolds,
+        tick: 0,
+        bodies,
+        collider_of,
+        layer_of,
+        colliders,
+        layers: 0,
+        gyroscopic: false,
+        mf: ChunkSeq::with_capacity[f32](0),
+        mu: ChunkSeq::with_capacity[u32](0),
+        depths: ChunkSeq::with_capacity[f32](0),
+        scratch: scratch_new(n),
+    }
+}
+
+fn body_word(in b: ChunkSeq[f32], i: u64, k: u64) -> f32 {
+    b.try_get((i *% BODY_WORDS) +% k).unwrap_or(0.0)
+}
+
+impl RigidWorld {
+    pub fn tick(in self) -> u64 {
+        self.tick
+    }
+
+    pub fn len(in self) -> u64 {
+        self.collider_of.len()
+    }
+
+    // Body `i`'s bits in the input layout (BODY_INPUT_WORDS words) into
+    // `dst`; false when `i` is past the end or `dst` has another length.
+    pub fn read_body(in self, i: u64, inout dst: Slice[u32]) -> bool {
+        if i >= self.len() || dst.len() != BODY_INPUT_WORDS {
+            return false;
+        }
+        for k in 0..3 {
+            dst.try_set(IN_POS +% k, to_bits_f32(body_word(in self.bodies, i, BODY_X +% k)));
+            dst.try_set(IN_VEL +% k, to_bits_f32(body_word(in self.bodies, i, BODY_V +% k)));
+            dst.try_set(IN_ANG +% k, to_bits_f32(body_word(in self.bodies, i, BODY_W +% k)));
+            dst.try_set(
+                IN_INV_INERTIA +% k,
+                to_bits_f32(body_word(in self.bodies, i, BODY_INV_INERTIA +% k))
+            );
+        }
+        for k in 0..4 {
+            dst.try_set(IN_Q +% k, to_bits_f32(body_word(in self.bodies, i, BODY_Q +% k)));
+            dst.try_set(IN_FRAME +% k, to_bits_f32(body_word(in self.bodies, i, BODY_FRAME +% k)));
+        }
+        dst.try_set(IN_INV_MASS, to_bits_f32(body_word(in self.bodies, i, BODY_INV_MASS)));
+        dst.try_set(IN_COLLIDER, self.collider_of.try_get(i).unwrap_or(0));
+        dst.try_set(IN_LAYER, self.layer_of.try_get(i).unwrap_or(0));
+        true
+    }
+
+    // SHA-256 then BLAKE3 of the canonical state (`RigidWorld::hash`)
+    // into `dst` (HASHES_BYTES bytes); false for another length.
+    pub fn hash_into(in self, inout dst: Slice[u8]) -> bool {
+        if dst.len() != HASHES_BYTES {
+            return false;
+        }
+        let mut h = hashers_new();
+        let mut header: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HASH_HEADER_BYTES);
+        header.resize(HASH_HEADER_BYTES, 0);
+        let _ = header.try_write_u64_le(HEADER_TICK_OFFSET, self.tick);
+        let _ = header.try_write_u64_le(HEADER_COUNT_OFFSET, self.len());
+        h.feed(in header.as_slice());
+        let n = self.len();
+        let mut record: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](RECORD_WORDS *% WORD_BYTES);
+        record.resize(RECORD_WORDS *% WORD_BYTES, 0);
+        for i in 0..n {
+            // x, q, v, w, inverse mass, inverse inertia: words 0..17 of the
+            // solver record except the gap before the inertia.
+            let mut at = 0;
+            for k in 0..HASH_BODY_FIELDS {
+                let _ = record.try_write_u32_le(
+                    at *% WORD_BYTES,
+                    to_bits_f32(body_word(in self.bodies, i, k))
+                );
+                at = at +% 1;
+            }
+            let _ = record.try_write_u32_le(
+                HASH_BODY_FIELDS *% WORD_BYTES,
+                self.collider_of.try_get(i).unwrap_or(0)
+            );
+            let _ = record.try_write_u32_le(
+                (HASH_BODY_FIELDS +% 1) *% WORD_BYTES,
+                self.layer_of.try_get(i).unwrap_or(0)
+            );
+            h.feed(in record.as_slice());
+        }
+        // The inertia frames that are not the identity.
+        let mut tag = zeros_u8(TAG_BUFFER_BYTES);
+        let _ = tag.try_write_u64_le(0, FRAME_TAG);
+        let mut index = zeros_u8(INDEX_BYTES);
+        let mut bits = zeros_u8(WORD_BYTES);
+        for i in 0..n {
+            if body_word(in self.bodies, i, BODY_FRAME_FLAG) != 0.0 {
+                h.feed(in tag.as_slice()[0..FRAME_TAG_BYTES]);
+                let _ = index.try_write_u64_le(0, i);
+                h.feed(in index.as_slice());
+                for k in 0..4 {
+                    let _ = bits.try_write_u32_le(
+                        0,
+                        to_bits_f32(body_word(in self.bodies, i, BODY_FRAME +% k))
+                    );
+                    h.feed(in bits.as_slice());
+                }
+            }
+        }
+        h.finish_into(inout dst)
+    }
+}
+
+fn zeros_u8(n: u64) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    s.resize(n, 0);
+    s
+}
+
+// ---------------------------------------------------------------------------
+// The tick: broadphase, narrowphase, colouring and the substep solver.
+
+// Words of a manifold in the solver's packed layout (src/rigid.rs `solve`):
+// a header of the normal, the two radii and the four material coefficients,
+// then MAX_POINTS points of two local anchors, `vn_prev` and `lambda_n`.
+const MAX_POINTS: u64 = 4;
+const MAN_HEADER: u64 = 9;
+const POINT_LOCAL_B: u64 = 3;
+// Words of a manifold's body list: a, b, point count.
+const MU_WORDS: u64 = 3;
+// The solver's "no body" index (a manifold against the ground).
+const NO_BODY: u64 = U64_MAX;
+// Words per body of the solver's scratch.
+const MAX_COLORS: u64 = 64;
+const SORT_KEY_WORDS: u64 = 2;
+// Words of a contact candidate (point on a, point on b, depth) and of the
+// widest candidate buffers (1 + 2 * 64 candidates).
+const CANDIDATE_WORDS: u64 = 7;
+const MAX_CANDIDATES: u64 = 129;
+const SPHERE_WORDS: u64 = 4;
+const SEPARATION_WORDS: u64 = 10;
+// Most core points of a collider (a hull has up to 64).
+const MAX_CORE_POINTS: u64 = 64;
+const POINT_COORDS: u64 = 3;
+const BOX_CORNERS: u64 = 8;
+const CORNER_X_BIT: u64 = 1;
+const CORNER_Y_BIT: u64 = 2;
+const CORNER_Z_BIT: u64 = 4;
+// The narrowphase shape kinds (gjk.rs `PortShapeKind`).
+const SHAPE_SPHERE: u32 = 0;
+const SHAPE_CAPSULE: u32 = 1;
+const SHAPE_POLYTOPE: u32 = 2;
+// `rigid_pair_manifold` results at or below MAX_POINTS are point counts;
+// the others are failures (src/rigid.rs PORT_MANIFOLD_*).
+const MANIFOLD_INVALID_SHAPE: u64 = 7;
+const MANIFOLD_NO_CONVERGENCE: u64 = 8;
+// `Narrowphase` error codes (the `GjkError` variants).
+pub const NARROW_INVALID_SHAPE: u8 = 1;
+pub const NARROW_NO_CONVERGENCE: u8 = 2;
+pub const NARROW_DEGENERATE: u8 = 3;
+// Broadphase and contact tolerances (src/rigid.rs).
+const BOX_ROUND_SLACK: f64 = 0.000001;
+const CONTACT_MERGE_REL: f64 = 0.0001;
+const CONTACT_MERGE_FLOOR: f64 = 0.001;
+const MANIFOLD_MARGIN_FRACTION: f64 = 0.25;
+const MANIFOLD_REL_TOL: f64 = 0.000001;
+const PAIRS_PER_PRIMITIVE: u64 = 4;
+const PAIR_LOW_MASK: u64 = 0xffffffff;
+const PAIR_HIGH_SHIFT: u32 = 32;
+
+copy struct D3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+copy struct Core {
+    n: u64,
+    r: f64,
+}
+
+copy struct Mat {
+    stat: f32,
+    dynamic: f32,
+    rest: f32,
+    roll: f32,
+}
+
+fn zeros_f32(n: u64) -> ChunkSeq[f32] {
+    let mut s: ChunkSeq[f32] = ChunkSeq::with_capacity[f32](n);
+    s.resize(n, 0.0);
+    s
+}
+
+fn zeros_f64(n: u64) -> ChunkSeq[f64] {
+    let mut s: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n);
+    s.resize(n, 0.0);
+    s
+}
+
+fn zeros_u64(n: u64) -> ChunkSeq[u64] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    s.resize(n, 0);
+    s
+}
+
+fn scratch_new(n: u64) -> Scratch {
+    Scratch {
+        next_mf: ChunkSeq::with_capacity[f32](0),
+        next_mu: ChunkSeq::with_capacity[u32](0),
+        next_depths: ChunkSeq::with_capacity[f32](0),
+        sweeps: zeros_f32(n),
+        boxes: ChunkSeq::with_capacity[u32](n *% LBVH_BOX_WORDS),
+        codes: ChunkSeq::with_capacity[u64](n),
+        prims: ChunkSeq::with_capacity[u32](n),
+        leaf: ChunkSeq::with_capacity[u32](n *% LBVH_BOX_WORDS),
+        left: ChunkSeq::with_capacity[u64](n),
+        right: ChunkSeq::with_capacity[u64](n),
+        node_box: ChunkSeq::with_capacity[u32](n *% LBVH_BOX_WORDS),
+        lorder: ChunkSeq::with_capacity[u32](n),
+        stack: ChunkSeq::with_capacity[u64](n +% 1),
+        tk: ChunkSeq::with_capacity[u64](n),
+        tv: ChunkSeq::with_capacity[u32](n),
+        hist: zeros_u32(RADIX),
+        pairs: ChunkSeq::with_capacity[u64](n),
+        novals: ChunkSeq::with_capacity[u32](0),
+        ca: ChunkSeq::with_capacity[u32](0),
+        cb: ChunkSeq::with_capacity[u64](0),
+        masks: zeros_u64(n),
+        keys: ChunkSeq::with_capacity[u64](0),
+        order: ChunkSeq::with_capacity[u32](0),
+        colors: ChunkSeq::with_capacity[u8](0),
+        offsets: ChunkSeq::with_capacity[u32](0),
+        sorted: ChunkSeq::with_capacity[u32](0),
+        saved: ChunkSeq::with_capacity[f32](n *% BODY_WORDS),
+        asleep: zeros_u8(n),
+        empty_f: ChunkSeq::with_capacity[f32](0),
+        empty_u: ChunkSeq::with_capacity[u32](0),
+        solve: ChunkSeq::with_capacity[f32](n *% SOLVE_SCRATCH_WORDS),
+        verts_a: zeros_f64(MAX_CORE_POINTS *% POINT_COORDS),
+        verts_b: zeros_f64(MAX_CORE_POINTS *% POINT_COORDS),
+        shape_a: zeros_f64((MAX_CORE_POINTS *% POINT_COORDS) +% 1),
+        shape_b: zeros_f64((MAX_CORE_POINTS *% POINT_COORDS) +% 1),
+        gjk_out: zeros_f64(SEPARATION_WORDS),
+        probe: zeros_f64(SPHERE_WORDS),
+        cands: zeros_f64(MAX_CANDIDATES *% CANDIDATE_WORDS),
+        kept: zeros_f64(MAX_CANDIDATES *% CANDIDATE_WORDS),
+        out_cands: zeros_f64(MAX_POINTS *% CANDIDATE_WORDS),
+        out_normal: zeros_f64(POINT_COORDS),
+    }
+}
+
+// ----- binary64 vector helpers (src/rigid.rs) -------------------------------
+
+fn d3(x: f64, y: f64, z: f64) -> D3 {
+    D3 { x, y, z }
+}
+
+fn widen3(v: V3) -> D3 {
+    d3(widen_f64(v.x), widen_f64(v.y), widen_f64(v.z))
+}
+
+fn cross64(a: D3, b: D3) -> D3 {
+    d3((a.y * b.z) - (a.z * b.y), (a.z * b.x) - (a.x * b.z), (a.x * b.y) - (a.y * b.x))
+}
+
+fn dot64(a: D3, b: D3) -> f64 {
+    ((a.x * b.x) + (a.y * b.y)) + (a.z * b.z)
+}
+
+fn sub64(a: D3, b: D3) -> D3 {
+    d3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn axpy64(a: D3, s: f64, d: D3) -> D3 {
+    d3(a.x + (s * d.x), a.y + (s * d.y), a.z + (s * d.z))
+}
+
+// `rotate64`: the f32 quaternion widened, then the binary64 rotation.
+fn rotate64(q: Q4, v: D3) -> D3 {
+    let u = d3(widen_f64(q.x), widen_f64(q.y), widen_f64(q.z));
+    let w = widen_f64(q.w);
+    let c1 = cross64(u, v);
+    let t = d3(2.0 * c1.x, 2.0 * c1.y, 2.0 * c1.z);
+    let c2 = cross64(u, t);
+    d3((v.x + (w * t.x)) + c2.x, (v.y + (w * t.y)) + c2.y, (v.z + (w * t.z)) + c2.z)
+}
+
+fn put3(inout s: Slice[f64], at: u64, v: D3) {
+    s.try_set(at, v.x);
+    s.try_set(at +% 1, v.y);
+    s.try_set(at +% 2, v.z);
+}
+
+fn get3(in s: Slice[f64], at: u64) -> D3 {
+    d3(
+        s.try_get(at).unwrap_or(0.0),
+        s.try_get(at +% 1).unwrap_or(0.0),
+        s.try_get(at +% 2).unwrap_or(0.0)
+    )
+}
+
+fn min64(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+fn max64(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
+
+// ----- body state ------------------------------------------------------------
+
+fn get_f(in s: Slice[f32], i: u64) -> f32 {
+    s.try_get(i).unwrap_or(0.0)
+}
+
+fn get_v3(in b: Slice[f32], i: u64, at: u64) -> V3 {
+    let base = (i *% BODY_WORDS) +% at;
+    V3 { x: get_f(in b, base), y: get_f(in b, base +% 1), z: get_f(in b, base +% 2) }
+}
+
+fn get_q(in b: Slice[f32], i: u64, at: u64) -> Q4 {
+    let base = (i *% BODY_WORDS) +% at;
+    Q4 {
+        x: get_f(in b, base),
+        y: get_f(in b, base +% 1),
+        z: get_f(in b, base +% 2),
+        w: get_f(in b, base +% 3),
+    }
+}
+
+fn finite32(x: f32) -> bool {
+    finite_bits(to_bits_f32(x))
+}
+
+fn finite_v3(v: V3) -> bool {
+    finite32(v.x) && finite32(v.y) && finite32(v.z)
+}
+
+fn abs32(x: f32) -> f32 {
+    from_bits_f32(to_bits_f32(x) & F32_ABS_MASK)
+}
+
+fn l1(v: V3) -> f32 {
+    (abs32(v.x) + abs32(v.y)) + abs32(v.z)
+}
+
+// ----- colliders -------------------------------------------------------------
+
+// A collider's bound about its body origin (`bound_radius`).
+fn bound_radius(in colliders: Slice[u32], collider: u64) -> f32 {
+    let base = collider *% COLLIDER_WORDS;
+    let kind = word(in colliders, base +% COL_KIND);
+    let p0 = f(word(in colliders, base +% COL_P0));
+    let p1 = f(word(in colliders, base +% COL_P1));
+    let p2 = f(word(in colliders, base +% COL_P2));
+    if kind == KIND_SPHERE {
+        p0
+    } else if kind == KIND_CAPSULE {
+        p0 + p1
+    } else {
+        sqrt32(((p0 * p0) + (p1 * p1)) + (p2 * p2))
+    }
+}
+
+// `world_core`: the world-space core points of the collider of a body at
+// `x` with orientation `q`, into `dst` (three words each); the core's rounding
+// radius with the point count.
+fn world_core(
+    in colliders: Slice[u32],
+    collider: u64,
+    x: V3,
+    q: Q4,
+    inout dst: Slice[f64]
+) -> Core {
+    let base = collider *% COLLIDER_WORDS;
+    let kind = word(in colliders, base +% COL_KIND);
+    let p0 = widen_f64(f(word(in colliders, base +% COL_P0)));
+    let p1 = widen_f64(f(word(in colliders, base +% COL_P1)));
+    let p2 = widen_f64(f(word(in colliders, base +% COL_P2)));
+    let c = widen3(x);
+    if kind == KIND_SPHERE {
+        put3(inout dst, 0, c);
+        return Core { n: 1, r: p0 };
+    }
+    if kind == KIND_CAPSULE {
+        let lo = rotate64(q, d3(0.0, -p0, 0.0));
+        let hi = rotate64(q, d3(0.0, p0, 0.0));
+        put3(inout dst, 0, d3(c.x + lo.x, c.y + lo.y, c.z + lo.z));
+        put3(inout dst, POINT_COORDS, d3(c.x + hi.x, c.y + hi.y, c.z + hi.z));
+        return Core { n: CAPSULE_POINTS, r: p1 };
+    }
+    for i in 0..BOX_CORNERS {
+        let sx = if (i & CORNER_X_BIT) == 0 { -p0 } else { p0 };
+        let sy = if (i & CORNER_Y_BIT) == 0 { -p1 } else { p1 };
+        let sz = if (i & CORNER_Z_BIT) == 0 { -p2 } else { p2 };
+        let r = rotate64(q, d3(sx, sy, sz));
+        put3(inout dst, i *% POINT_COORDS, d3(c.x + r.x, c.y + r.y, c.z + r.z));
+    }
+    Core { n: BOX_CORNERS, r: 0.0 }
+}
+
+fn combine(a: Mat, b: Mat) -> Mat {
+    Mat {
+        stat: (a.stat + b.stat) * HALF,
+        dynamic: (a.dynamic + b.dynamic) * HALF,
+        rest: if a.rest > b.rest { a.rest } else { b.rest },
+        roll: (a.roll + b.roll) * HALF,
+    }
+}
+
+fn collider_mat(in colliders: Slice[u32], collider: u64) -> Mat {
+    let at = (collider *% COLLIDER_WORDS) +% COL_MATERIAL;
+    Mat {
+        stat: f(word(in colliders, at)),
+        dynamic: f(word(in colliders, at +% 1)),
+        rest: f(word(in colliders, at +% COL_REST)),
+        roll: f(word(in colliders, at +% COL_ROLL)),
+    }
+}
+
+// ----- manifolds -------------------------------------------------------------
+
+// Starts a manifold with the header words; its points are zero until set.
+fn begin_manifold(
+    inout mf: ChunkSeq[f32],
+    inout mu: ChunkSeq[u32],
+    inout depths: ChunkSeq[f32],
+    max_manifolds: u64,
+    a: u32,
+    b: u32,
+    count: u64,
+    normal: V3,
+    radius_a: f32,
+    radius_b: f32,
+    mat: Mat
+) eff [Fail[RigidFailure]] {
+    if mu.len() / MU_WORDS == max_manifolds {
+        raise_rigid(RigidFailure::ManifoldOverflow { capacity: wrapping_usize(max_manifolds) });
+    }
+    mf.push(normal.x);
+    mf.push(normal.y);
+    mf.push(normal.z);
+    mf.push(radius_a);
+    mf.push(radius_b);
+    mf.push(mat.stat);
+    mf.push(mat.dynamic);
+    mf.push(mat.rest);
+    mf.push(mat.roll);
+    for _k in 0..(POINT_WORDS * MAX_POINTS) {
+        mf.push(0.0);
+    }
+    mu.push(a);
+    mu.push(b);
+    mu.push(wrapping_u32(count));
+    for _k in 0..MAX_POINTS {
+        depths.push(0.0);
+    }
+}
+
+// Sets point `k` of the manifold last begun: its anchors in the two body
+// frames and the depth it was built with.
+fn set_point(
+    inout mf: ChunkSeq[f32],
+    inout depths: ChunkSeq[f32],
+    k: u64,
+    local_a: D3,
+    local_b: D3,
+    depth: f64
+) {
+    let m = (mf.len() / MAN_WORDS) -% 1;
+    let at = (m *% MAN_WORDS) +% MAN_HEADER +% (k *% POINT_WORDS);
+    mf.try_set(at, nearest_f32(local_a.x));
+    mf.try_set(at +% 1, nearest_f32(local_a.y));
+    mf.try_set(at +% 2, nearest_f32(local_a.z));
+    mf.try_set(at +% POINT_LOCAL_B, nearest_f32(local_b.x));
+    mf.try_set(at +% POINT_LOCAL_B +% 1, nearest_f32(local_b.y));
+    mf.try_set(at +% POINT_LOCAL_B +% 2, nearest_f32(local_b.z));
+    depths.try_set((m *% MAX_POINTS) +% k, nearest_f32(depth));
+}
+
+const F32_ABS_MASK: u32 = 0x7fffffff;
+const F64_INF_BITS: u64 = 0x7ff0000000000000;
+const F64_NEG_INF_BITS: u64 = 0xfff0000000000000;
+// The ground's normal.
+const GROUND_NORMAL_Y: f32 = 1.0;
+const HALF: f32 = 0.5;
+// Bytes of the little-endian body index of a "frame" hash record.
+const INDEX_BYTES: u64 = 8;
+// Core points of a capsule (its two segment ends).
+const CAPSULE_POINTS: u64 = 2;
+// Offsets within a material (after the static and dynamic friction): the
+// restitution and the rolling friction.
+const COL_REST: u64 = 2;
+const COL_ROLL: u64 = 3;
+// Offset of the depth in a contact candidate (point on a, point on b, depth).
+const CAND_DEPTH: u64 = 6;
+// Fewest bodies that can make a pair, and the growth of the pair buffer.
+const MIN_PAIR_BODIES: u64 = 2;
+const POOL_GROWTH: u64 = 2;
+
+fn sweep_of(
+    in bodies: Slice[f32],
+    in colliders: Slice[u32],
+    collider: u64,
+    i: u64,
+    dt: f32,
+    gravity: V3
+) -> f32 {
+    if get_f(in bodies, (i *% BODY_WORDS) +% BODY_INV_MASS) == 0.0 {
+        return 0.0;
+    }
+    let v = get_v3(in bodies, i, BODY_V);
+    let w = get_v3(in bodies, i, BODY_W);
+    let lin = (l1(v) * dt) + (((l1(gravity) * dt) * dt));
+    let ang = (l1(w) * dt) * bound_radius(in colliders, collider);
+    lin + ang
+}
+
+// The packed narrowphase shape of a collider core: kind, point count and
+// the numbers in `dst` (points then the radius for a sphere or capsule).
+copy struct Shape {
+    kind: u32,
+    n: u64,
+    len: u64,
+}
+
+fn pack_shape(core: Core, in verts: Slice[f64], inout dst: Slice[f64]) -> Shape {
+    for k in 0..(core.n *% POINT_COORDS) {
+        dst.try_set(k, verts.try_get(k).unwrap_or(0.0));
+    }
+    if core.n == 1 && core.r > 0.0 {
+        dst.try_set(POINT_COORDS, core.r);
+        return Shape { kind: SHAPE_SPHERE, n: 1, len: SPHERE_WORDS };
+    }
+    if core.n == CAPSULE_POINTS {
+        dst.try_set(CAPSULE_POINTS *% POINT_COORDS, core.r);
+        return Shape {
+            kind: SHAPE_CAPSULE,
+            n: CAPSULE_POINTS,
+            len: (CAPSULE_POINTS *% POINT_COORDS) +% 1
+        };
+    }
+    Shape { kind: SHAPE_POLYTOPE, n: core.n, len: core.n *% POINT_COORDS }
+}
+
+impl RigidWorld {
+    // The ground manifold of body `i`, whose core points (`core.n`, rounding
+    // radius `core.r`) are in `verts_a`.
+    fn ground_contact(inout self, i: u64, core: Core) eff [Fail[RigidFailure]] {
+        let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
+        let x = get_v3(in self.bodies.as_slice(), i, BODY_X);
+        let q = get_q(in self.bodies.as_slice(), i, BODY_Q);
+        let margin = widen_f64(
+            f(self.contact_margin) + self.scratch.sweeps.try_get(i).unwrap_or(0.0)
+        );
+        let h = widen_f64(f(self.ground_height));
+        let mut nc: u64 = 0;
+        for k in 0..core.n {
+            let v = get3(in self.scratch.verts_a.as_slice(), k *% POINT_COORDS);
+            let pa = d3(v.x, v.y - core.r, v.z);
+            let depth = h - pa.y;
+            if depth > (-margin) {
+                let at = nc *% CANDIDATE_WORDS;
+                put3(inout self.scratch.cands.as_slice_mut(), at, pa);
+                put3(
+                    inout self.scratch.cands.as_slice_mut(),
+                    at +% POINT_COORDS,
+                    d3(pa.x, h, pa.z)
+                );
+                self.scratch.cands.try_set(at +% CAND_DEPTH, depth);
+                nc = nc +% 1;
+            }
+        }
+        if nc == 0 {
+            return;
+        }
+        let merge = CONTACT_MERGE_REL
+            * (widen_f64(bound_radius(in self.colliders.as_slice(), collider))
+                + CONTACT_MERGE_FLOOR);
+        let count = reduce_cands(
+            in self.scratch.cands.as_slice(),
+            nc,
+            0.0,
+            1.0,
+            0.0,
+            merge,
+            inout self.scratch.kept.as_slice_mut(),
+            inout self.scratch.out_cands.as_slice_mut(),
+        );
+        let mat = combine(
+            collider_mat(in self.colliders.as_slice(), collider),
+            Mat {
+                stat: f(word(in self.ground_material.as_slice(), 0)),
+                dynamic: f(word(in self.ground_material.as_slice(), 1)),
+                rest: f(word(in self.ground_material.as_slice(), COL_REST)),
+                roll: f(word(in self.ground_material.as_slice(), COL_ROLL)),
+            },
+        );
+        begin_manifold(
+            inout self.scratch.next_mf,
+            inout self.scratch.next_mu,
+            inout self.scratch.next_depths,
+            self.max_manifolds,
+            wrapping_u32(i),
+            no_body(),
+            count,
+            V3 { x: 0.0, y: GROUND_NORMAL_Y, z: 0.0 },
+            nearest_f32(core.r),
+            0.0,
+            mat,
+        );
+        let qc = conj(q);
+        let xw = widen3(x);
+        for k in 0..count {
+            let at = k *% CANDIDATE_WORDS;
+            let pa = get3(in self.scratch.out_cands.as_slice(), at);
+            let pb = get3(in self.scratch.out_cands.as_slice(), at +% POINT_COORDS);
+            let depth = self.scratch.out_cands.try_get(at +% CAND_DEPTH).unwrap_or(0.0);
+            let local_a = rotate64(qc, sub64(d3(pa.x, pa.y + core.r, pa.z), xw));
+            set_point(
+                inout self.scratch.next_mf,
+                inout self.scratch.next_depths,
+                k,
+                local_a,
+                pb,
+                depth,
+            );
+        }
+    }
+
+    pub fn manifold_count(in self) -> u64 {
+        self.mu.len() / MU_WORDS
+    }
+
+    pub fn layer_count(in self) -> u64 {
+        self.layers
+    }
+
+    pub fn set_gyroscopic(inout self, on: bool) {
+        self.gyroscopic = on;
+    }
+
+    // The narrowphase of the pair `(a, b)` from the start-of-tick state;
+    // appends its manifold, if any.
+    fn collide_pair(inout self, a: u64, b: u64) eff [Fail[RigidFailure]] {
+        let ca = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
+        let cb = widen_u64(self.collider_of.try_get(b).unwrap_or(0));
+        let xa = get_v3(in self.bodies.as_slice(), a, BODY_X);
+        let xb = get_v3(in self.bodies.as_slice(), b, BODY_X);
+        let qa = get_q(in self.bodies.as_slice(), a, BODY_Q);
+        let qb = get_q(in self.bodies.as_slice(), b, BODY_Q);
+        let core_a = world_core(
+            in self.colliders.as_slice(),
+            ca,
+            xa,
+            qa,
+            inout self.scratch.verts_a.as_slice_mut(),
+        );
+        let core_b = world_core(
+            in self.colliders.as_slice(),
+            cb,
+            xb,
+            qb,
+            inout self.scratch.verts_b.as_slice_mut(),
+        );
+        let margin = widen_f64(
+            f(self.contact_margin)
+                + (self.scratch.sweeps.try_get(a).unwrap_or(0.0)
+                    + self.scratch.sweeps.try_get(b).unwrap_or(0.0))
+        );
+        let bound_a = bound_radius(in self.colliders.as_slice(), ca);
+        let bound_b = bound_radius(in self.colliders.as_slice(), cb);
+        let scale = widen_f64(if bound_a > bound_b { bound_a } else { bound_b });
+        let tol = (MANIFOLD_MARGIN_FRACTION * widen_f64(f(self.contact_margin)))
+            + (MANIFOLD_REL_TOL * (scale + 1.0));
+        let merge = CONTACT_MERGE_REL * (scale + CONTACT_MERGE_FLOOR);
+        let sa = pack_shape(
+            core_a,
+            in self.scratch.verts_a.as_slice(),
+            inout self.scratch.shape_a.as_slice_mut(),
+        );
+        let sb = pack_shape(
+            core_b,
+            in self.scratch.verts_b.as_slice(),
+            inout self.scratch.shape_b.as_slice_mut(),
+        );
+        let res = pair_manifold(
+            sa.kind,
+            sa.n,
+            core_a.r,
+            in self.scratch.shape_a.as_slice()[0..sa.len],
+            sb.kind,
+            sb.n,
+            core_b.r,
+            in self.scratch.shape_b.as_slice()[0..sb.len],
+            margin,
+            tol,
+            merge,
+            inout self.scratch.gjk_out.as_slice_mut(),
+            inout self.scratch.probe.as_slice_mut(),
+            inout self.scratch.cands.as_slice_mut(),
+            inout self.scratch.kept.as_slice_mut(),
+            inout self.scratch.out_cands.as_slice_mut(),
+            inout self.scratch.out_normal.as_slice_mut(),
+        );
+        if res == 0 {
+            return;
+        }
+        if res > MAX_POINTS {
+            let error = if res == MANIFOLD_INVALID_SHAPE {
+                NARROW_INVALID_SHAPE
+            } else if res == MANIFOLD_NO_CONVERGENCE {
+                NARROW_NO_CONVERGENCE
+            } else {
+                NARROW_DEGENERATE
+            };
+            raise_rigid(RigidFailure::Narrowphase {
+                a: wrapping_usize(a),
+                b: wrapping_usize(b),
+                error,
+            });
+        }
+        let n = get3(in self.scratch.out_normal.as_slice(), 0);
+        let mat = combine(
+            collider_mat(in self.colliders.as_slice(), ca),
+            collider_mat(in self.colliders.as_slice(), cb),
+        );
+        begin_manifold(
+            inout self.scratch.next_mf,
+            inout self.scratch.next_mu,
+            inout self.scratch.next_depths,
+            self.max_manifolds,
+            wrapping_u32(a),
+            wrapping_u32(b),
+            res,
+            V3 { x: nearest_f32(n.x), y: nearest_f32(n.y), z: nearest_f32(n.z) },
+            nearest_f32(core_a.r),
+            nearest_f32(core_b.r),
+            mat,
+        );
+        let qa_inv = conj(qa);
+        let qb_inv = conj(qb);
+        let xa64 = widen3(xa);
+        let xb64 = widen3(xb);
+        for k in 0..res {
+            let at = k *% CANDIDATE_WORDS;
+            let pa = get3(in self.scratch.out_cands.as_slice(), at);
+            let pb = get3(in self.scratch.out_cands.as_slice(), at +% POINT_COORDS);
+            let depth = self.scratch.out_cands.try_get(at +% CAND_DEPTH).unwrap_or(0.0);
+            let core_pa = axpy64(pa, core_a.r, n);
+            let core_pb = axpy64(pb, -core_b.r, n);
+            set_point(
+                inout self.scratch.next_mf,
+                inout self.scratch.next_depths,
+                k,
+                rotate64(qa_inv, sub64(core_pa, xa64)),
+                rotate64(qb_inv, sub64(core_pb, xb64)),
+                depth,
+            );
+        }
+    }
+}
+
+impl RigidWorld {
+    // The broadphase and narrowphase: fills the next manifolds.
+    fn collide(inout self) eff [Fail[RigidFailure]] {
+        let n = self.len();
+        let margin = f(self.contact_margin);
+        let gravity = V3 {
+            x: f(self.gravity_x),
+            y: f(self.gravity_y),
+            z: f(self.gravity_z),
+        };
+        let dt = f(self.dt);
+        self.scratch.next_mf.clear();
+        self.scratch.next_mu.clear();
+        self.scratch.next_depths.clear();
+        self.scratch.boxes.clear();
+        self.scratch.sweeps.resize(n, 0.0);
+        for i in 0..n {
+            let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
+            let sweep = sweep_of(
+                in self.bodies.as_slice(),
+                in self.colliders.as_slice(),
+                collider,
+                i,
+                dt,
+                gravity,
+            );
+            self.scratch.sweeps.try_set(i, sweep);
+            if !finite32(sweep) {
+                raise_rigid(RigidFailure::NonFinite { body: wrapping_usize(i) });
+            }
+            let x = get_v3(in self.bodies.as_slice(), i, BODY_X);
+            let q = get_q(in self.bodies.as_slice(), i, BODY_Q);
+            let core = world_core(
+                in self.colliders.as_slice(),
+                collider,
+                x,
+                q,
+                inout self.scratch.verts_a.as_slice_mut(),
+            );
+            let grow = widen_f64(sweep + (margin * HALF)) + core.r;
+            let mut lo = d3(
+                from_bits_f64(F64_INF_BITS),
+                from_bits_f64(F64_INF_BITS),
+                from_bits_f64(F64_INF_BITS),
+            );
+            let mut hi = d3(
+                from_bits_f64(F64_NEG_INF_BITS),
+                from_bits_f64(F64_NEG_INF_BITS),
+                from_bits_f64(F64_NEG_INF_BITS),
+            );
+            for k in 0..core.n {
+                let v = get3(in self.scratch.verts_a.as_slice(), k *% POINT_COORDS);
+                lo = d3(min64(lo.x, v.x), min64(lo.y, v.y), min64(lo.z, v.z));
+                hi = d3(max64(hi.x, v.x), max64(hi.y, v.y), max64(hi.z, v.z));
+            }
+            self.scratch.boxes.push(to_bits_f32(round_out(lo.x - grow, false)));
+            self.scratch.boxes.push(to_bits_f32(round_out(lo.y - grow, false)));
+            self.scratch.boxes.push(to_bits_f32(round_out(lo.z - grow, false)));
+            self.scratch.boxes.push(to_bits_f32(round_out(hi.x + grow, true)));
+            self.scratch.boxes.push(to_bits_f32(round_out(hi.y + grow, true)));
+            self.scratch.boxes.push(to_bits_f32(round_out(hi.z + grow, true)));
+            if self.has_ground
+                && get_f(in self.bodies.as_slice(), (i *% BODY_WORDS) +% BODY_INV_MASS) > 0.0
+                && ((lo.y - core.r) - widen_f64(f(self.ground_height))) < widen_f64(margin + sweep)
+            {
+                self.ground_contact(i, core);
+            }
+        }
+        self.broadphase_pairs(n);
+        let pair_count = self.scratch.pairs.len();
+        for k in 0..pair_count {
+            let w = self.scratch.pairs.try_get(k).unwrap_or(0);
+            let a = w >> PAIR_HIGH_SHIFT;
+            let b = w & PAIR_LOW_MASK;
+            let inv_a = get_f(in self.bodies.as_slice(), (a *% BODY_WORDS) +% BODY_INV_MASS);
+            let inv_b = get_f(in self.bodies.as_slice(), (b *% BODY_WORDS) +% BODY_INV_MASS);
+            let layers = self.layer_of.try_get(a).unwrap_or(0)
+                & self.layer_of.try_get(b).unwrap_or(0);
+            if (inv_a == 0.0 && inv_b == 0.0) || layers == 0 {
+                continue;
+            }
+            self.collide_pair(a, b);
+        }
+    }
+
+    // The overlapping pairs of the boxes (`Lbvh::build` and
+    // `overlapping_pairs`) into `scratch.pairs`.
+    fn broadphase_pairs(inout self, n: u64) eff [Fail[RigidFailure]] {
+        let inner = if n > 0 { n -% 1 } else { 0 };
+        self.scratch.codes.resize(n, 0);
+        self.scratch.prims.resize(n, 0);
+        self.scratch.leaf.resize(LBVH_BOX_WORDS *% n, 0);
+        self.scratch.left.resize(inner, 0);
+        self.scratch.right.resize(inner, 0);
+        self.scratch.node_box.resize(LBVH_BOX_WORDS *% inner, 0);
+        self.scratch.lorder.resize(n, 0);
+        self.scratch.stack.resize(n +% 1, 0);
+        self.scratch.tk.resize(n, 0);
+        self.scratch.tv.resize(n, 0);
+        let built: Result[u64, LbvhError] = handle Fail[LbvhError] in {
+            lbvh_build_tree(
+                in self.scratch.boxes.as_slice(),
+                inout self.scratch.codes.as_slice_mut(),
+                inout self.scratch.prims.as_slice_mut(),
+                inout self.scratch.leaf.as_slice_mut(),
+                inout self.scratch.left.as_slice_mut(),
+                inout self.scratch.right.as_slice_mut(),
+                inout self.scratch.node_box.as_slice_mut(),
+                inout self.scratch.lorder.as_slice_mut(),
+                inout self.scratch.stack.as_slice_mut(),
+                inout self.scratch.tk.as_slice_mut(),
+                inout self.scratch.tv.as_slice_mut(),
+                inout self.scratch.hist.as_slice_mut(),
+            );
+            0
+        } with {
+            return v => Result::Ok(v),
+            raise(e, k) => Result::Err(e),
+        };
+        match built {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                raise_rigid(RigidFailure::Lbvh(e));
+            },
+        }
+        self.scratch.pairs.clear();
+        if n < MIN_PAIR_BODIES {
+            return;
+        }
+        // At most four pairs per body and manifold, and the bodies.
+        let max_pairs = (self.max_manifolds *% PAIRS_PER_PRIMITIVE) +% n;
+        let max = if max_pairs < (U64_MAX -% 1) {
+            max_pairs
+        } else {
+            U64_MAX -% 1
+        };
+        let mut room = PAIRS_PER_PRIMITIVE *% n;
+        if room > max_pairs {
+            room = max_pairs;
+        }
+        if room < 1 {
+            room = 1;
+        }
+        self.scratch.pairs.resize(room, 0);
+        if self.scratch.tk.len() < room {
+            self.scratch.tk.resize(room, 0);
+        }
+        let mut growing = true;
+        while growing {
+            let got = lbvh_overlaps(
+                in self.scratch.codes.as_slice(),
+                in self.scratch.prims.as_slice(),
+                in self.scratch.leaf.as_slice(),
+                in self.scratch.left.as_slice(),
+                in self.scratch.right.as_slice(),
+                in self.scratch.node_box.as_slice(),
+                inout self.scratch.stack.as_slice_mut(),
+                inout self.scratch.pairs.as_slice_mut(),
+                inout self.scratch.tk.as_slice_mut(),
+                inout self.scratch.novals.as_slice_mut(),
+                inout self.scratch.empty_u.as_slice_mut(),
+                inout self.scratch.hist.as_slice_mut(),
+                max,
+            );
+            if got == (max +% 1) {
+                raise_rigid(RigidFailure::Lbvh(LbvhError::PairOverflow {
+                    capacity: wrapping_usize(max_pairs),
+                }));
+            }
+            if got > self.scratch.pairs.len() {
+                let mut grow = POOL_GROWTH *% self.scratch.pairs.len();
+                if grow > max_pairs {
+                    grow = max_pairs;
+                }
+                self.scratch.pairs.resize(grow, 0);
+                self.scratch.tk.resize(grow, 0);
+            } else {
+                self.scratch.pairs.truncate(got);
+                growing = false;
+            }
+        }
+    }
+
+    // Advances one fixed tick (`RigidWorld::step`); on error the world is
+    // unchanged.
+    pub fn step(inout self) eff [Fail[RigidFailure]] {
+        if self.tick == U64_MAX {
+            raise_rigid(RigidFailure::TickOverflow);
+        }
+        self.collide();
+        let n = self.len();
+        let count = self.scratch.next_mu.len() / MU_WORDS;
+        // The manifolds as constraints to colour.
+        self.scratch.ca.clear();
+        self.scratch.cb.clear();
+        for m in 0..count {
+            let a = self.scratch.next_mu.try_get(m *% MU_WORDS).unwrap_or(0);
+            let b = self.scratch.next_mu.try_get((m *% MU_WORDS) +% 1).unwrap_or(0);
+            self.scratch.ca.push(a);
+            self.scratch.cb.push(
+                if b == no_body() {
+                    NO_BODY
+                } else {
+                    widen_u64(b)
+                }
+            );
+        }
+        self.scratch.masks.resize(n, 0);
+        self.scratch.keys.resize(SORT_KEY_WORDS *% count, 0);
+        self.scratch.order.clear();
+        self.scratch.order.resize(count, 0);
+        self.scratch.sorted.clear();
+        self.scratch.sorted.resize(count, 0);
+        self.scratch.colors.clear();
+        self.scratch.colors.resize(count, 0);
+        self.scratch.offsets.clear();
+        self.scratch.offsets.resize(MAX_COLORS +% 1, 0);
+        let colored: Result[u64, ColoringError] = handle Fail[ColoringError] in {
+            color_pairs(
+                in self.scratch.ca.as_slice(),
+                in self.scratch.cb.as_slice(),
+                self.max_manifolds,
+                inout self.scratch.masks.as_slice_mut(),
+                inout self.scratch.keys.as_slice_mut(),
+                inout self.scratch.order.as_slice_mut(),
+                inout self.scratch.colors.as_slice_mut(),
+                inout self.scratch.offsets.as_slice_mut(),
+                inout self.scratch.sorted.as_slice_mut(),
+            )
+        } with {
+            return v => Result::Ok(v),
+            raise(e, k) => Result::Err(e),
+        };
+        let used = match colored {
+            Result::Ok(u) => u,
+            Result::Err(e) => {
+                raise_coloring(e)
+            },
+        };
+        self.scratch.offsets.truncate(used +% 1);
+        // The substep solver over the bodies as they are.
+        self.scratch.saved.clear();
+        self.scratch.saved.extend(in self.bodies.as_slice());
+        self.scratch.solve.clear();
+        self.scratch.solve.resize(SOLVE_SCRATCH_WORDS *% n, 0.0);
+        self.scratch.asleep.clear();
+        self.scratch.asleep.resize(n, 0);
+        run_solve(
+            f(self.dt),
+            self.substeps,
+            f(self.gravity_x),
+            f(self.gravity_y),
+            f(self.gravity_z),
+            false,
+            self.gyroscopic,
+            inout self.bodies.as_slice_mut(),
+            in self.scratch.asleep.as_slice(),
+            inout self.scratch.next_mf.as_slice_mut(),
+            in self.scratch.next_mu.as_slice(),
+            inout self.scratch.empty_f.as_slice_mut(),
+            in self.scratch.empty_u.as_slice(),
+            in self.scratch.offsets.as_slice(),
+            in self.scratch.sorted.as_slice(),
+            inout self.scratch.solve.as_slice_mut(),
+        );
+        for i in 0..n {
+            let finite = finite_v3(get_v3(in self.bodies.as_slice(), i, BODY_X))
+                && finite_v3(get_v3(in self.bodies.as_slice(), i, BODY_V))
+                && finite_v3(get_v3(in self.bodies.as_slice(), i, BODY_W));
+            if !finite {
+                self.bodies.clear();
+                self.bodies.extend(in self.scratch.saved.as_slice());
+                raise_rigid(RigidFailure::NonFinite { body: wrapping_usize(i) });
+            }
+        }
+        self.mf.clear();
+        self.mf.extend(in self.scratch.next_mf.as_slice());
+        self.mu.clear();
+        self.mu.extend(in self.scratch.next_mu.as_slice());
+        self.depths.clear();
+        self.depths.extend(in self.scratch.next_depths.as_slice());
+        self.layers = used;
+        self.tick = self.tick +% 1;
+    }
+}
+
+// `x` rounded outward by BOX_ROUND_SLACK of its magnitude, as an f32.
+fn round_out(x: f64, up: bool) -> f32 {
+    let slack = BOX_ROUND_SLACK * (abs64(x) + 1.0);
+    nearest_f32(if up { x + slack } else { x - slack })
+}

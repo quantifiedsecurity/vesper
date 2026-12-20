@@ -285,6 +285,7 @@ use self::{
     LIT_BOOL,
     LIT_BYTE_STRING,
     LIT_INT,
+    LIT_WIDE_INT,
     LIT_UNRESOLVED,
     ListRef,
     Lit,
@@ -930,9 +931,25 @@ fn inline_bool_type(inout l.{ast.names, ast.types}: L) -> u32 {
 }
 
 fn inline_is_unsuffixed_number(in l: L, id: u32) -> bool {
-    let node = ex(in l, id);
-    node.kind == EX_LITERAL && lit_at(in l.ast, node.a).kind != LIT_BOOL
+    let mut cur = id;
+    loop {
+        let node = ex(in l, cur);
+        if node.kind == EX_BLOCK && list_len(in l.ast, node.a) == 0 && node.b != none() {
+            cur = node.b;
+            continue;
+        }
+        if node.kind == EX_UNARY
+            && fold_integer_suffix_kind(in l.ast, cur).is_none()
+            && l.ast.names.symbol_eq(symbol_from_id(node.a), in "-")
+        {
+            cur = node.b;
+            continue;
+        }
+        return node.kind == EX_LITERAL && lit_at(in l.ast, node.a).kind != LIT_BOOL;
+    }
 }
+
+const WRAPPING_INTRINSIC_ARITY: u64 = 2;
 
 fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
     let node = ex(in l, id);
@@ -962,7 +979,33 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
                     actuals.push(ty);
                 }
             }
-            let inferred = generator_inferred_call_result(inout l, node, in actuals);
+            let mut inferred = generator_inferred_call_result(inout l, node, in actuals);
+            if inferred == none() && list_len(in l.ast, node.c) == WRAPPING_INTRINSIC_ARITY {
+                let mut callee_name = String::new();
+                if l.ast.names.resolve_into(symbol_from_id(callee.a), inout callee_name) {
+                    let cname = callee_name.as_str();
+                    if cname == "wrapping_add"
+                        || cname == "wrapping_sub"
+                        || cname == "wrapping_mul"
+                    {
+                        let arg0 = match l.ast.args
+                            .get(idx_from_raw[ArgNode](list_at(in l.ast, node.c, 0)))
+                        {
+                            Option::Some(a) => a.expr,
+                            Option::None => none(),
+                        };
+                        let left = u32_at(in actuals, 0);
+                        let right = u32_at(in actuals, 1);
+                        inferred = if left != none()
+                            && (!inline_is_unsuffixed_number(in l, arg0) || right == none())
+                        {
+                            left
+                        } else {
+                            right
+                        };
+                    }
+                }
+            }
             return_vector[u32](inout l.scratch.ids, sink actuals);
             return inferred;
         }
@@ -1037,6 +1080,9 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
         {
             return inline_bool_type(inout l);
         }
+        if op == "<<" || op == ">>" {
+            return inline_capture_expr_type(inout l, before, node.b);
+        }
         if op == "+"
             || op == "-"
             || op == "*"
@@ -1048,8 +1094,6 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
             || op == "&"
             || op == "|"
             || op == "^"
-            || op == "<<"
-            || op == ">>"
         {
             let left = inline_capture_expr_type(inout l, before, node.b);
             let right = inline_capture_expr_type(inout l, before, node.c);
@@ -1061,43 +1105,47 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
         return none();
     } else if node.kind == EX_IF {
         let yes = inline_capture_expr_type(inout l, before, node.b);
-        if yes != none() {
+        let no = if node.c != none() {
+            inline_capture_expr_type(inout l, before, node.c)
+        } else {
+            none()
+        };
+        if yes != none() && (!inline_is_unsuffixed_number(in l, node.b) || no == none()) {
             return yes;
         }
-        if node.c != none() {
-            return inline_capture_expr_type(inout l, before, node.c);
-        }
-        return none();
+        return no;
     } else if node.kind == EX_BLOCK {
         if node.b == none() {
             return none();
         }
-        let tail = ex(in l, node.b);
-        if tail.kind == EX_NAME {
-            let mut i = list_len(in l.ast, node.a);
-            while i != 0 {
-                i = i -% 1;
-                if let Option::Some(stmt) = l.ast.stmts
-                    .get(idx_from_raw[StmtNode](list_at(in l.ast, node.a, i)))
-                {
-                    if stmt.kind == STMT_LET {
-                        let pat = pat_at(in l.ast, stmt.pat);
-                        if pat.kind == PAT_BIND && pat.a == tail.a {
-                            if stmt.ty != none()
-                                && type_at(in l.ast, stmt.ty).kind != INFERRED_TYPE
-                            {
-                                return stmt.ty;
-                            }
-                            if i == 0 && stmt.value != none() {
-                                return inline_capture_expr_type(inout l, before, stmt.value);
-                            }
-                            return none();
-                        }
+        let mark = vals_mark(in l);
+        let mut cur_before = before;
+        let stmt_count = list_len(in l.ast, node.a);
+        for i in 0..stmt_count {
+            if let Option::Some(stmt) = l.ast.stmts
+                .get(idx_from_raw[StmtNode](list_at(in l.ast, node.a, i)))
+            {
+                if stmt.kind == STMT_LET {
+                    let pat = pat_at(in l.ast, stmt.pat);
+                    if pat.kind == PAT_BIND {
+                        let explicit = stmt.ty != none()
+                            && type_at(in l.ast, stmt.ty).kind != INFERRED_TYPE;
+                        let ty = if explicit {
+                            stmt.ty
+                        } else if stmt.value != none() {
+                            inline_capture_expr_type(inout l, cur_before, stmt.value)
+                        } else {
+                            none()
+                        };
+                        val_declare(inout l, pat.a, ty, stmt.mutable, stmt.value, false);
+                        cur_before = vals_mark(in l);
                     }
                 }
             }
         }
-        return inline_capture_expr_type(inout l, before, node.b);
+        let result = inline_capture_expr_type(inout l, cur_before, node.b);
+        vals_restore(inout l, mark);
+        return result;
     }
     capture_literal_type(inout l, id, node)
 }
@@ -6943,34 +6991,34 @@ fn binary(inout l: L, min: u8) -> u32 {
         let end = l.last;
         if k == k_minus()
             && suffix_operand
-            && vn.kind == 10
+            && vn.kind == EX_UNARY
             && w(vn.start) == tstart(in l, token)
             && w(vn.end) == tend(in l, token)
         {
             let operand = ex(in l, vn.b);
             let operand_lit = lit_at(in l.ast, operand.a);
             // A WideInt past `i128::MIN` is an error; the AST holds 0.
-            let n = if operand_lit.kind == 5 && !negatable(operand_lit) {
-                lit_wide(inout l, 1, false, 0, 0)
+            let n = if operand_lit.kind == LIT_WIDE_INT && !negatable(operand_lit) {
+                lit_wide(inout l, LIT_INT, false, 0, 0)
             } else {
                 negate(inout l, operand.a)
             };
-            let numeric = mk(inout l, 1, w(operand.start), w(operand.end), n, none(), none());
-            mk(inout l, 10, start, end, vn.a, numeric, none())
+            let numeric = mk(inout l, EX_LITERAL, w(operand.start), w(operand.end), n, none(), none());
+            mk(inout l, EX_UNARY, start, end, vn.a, numeric, none())
         } else if k == k_minus()
             && plain_operand
-            && vn.kind == 1
-            && lit_at(in l.ast, vn.a).kind == 5
+            && vn.kind == EX_LITERAL
+            && lit_at(in l.ast, vn.a).kind == LIT_WIDE_INT
             && !negatable(lit_at(in l.ast, vn.a))
         {
             // `-` of a WideInt past `i128::MIN` is an error; the AST holds 0.
-            let zero = lit_wide(inout l, 1, false, 0, 0);
-            mk(inout l, 1, start, end, zero, none(), none())
-        } else if k == k_minus() && vn.kind == 1 && negatable(lit_at(in l.ast, vn.a)) {
+            let zero = lit_wide(inout l, LIT_INT, false, 0, 0);
+            mk(inout l, EX_LITERAL, start, end, zero, none(), none())
+        } else if k == k_minus() && vn.kind == EX_LITERAL && negatable(lit_at(in l.ast, vn.a)) {
             let n = negate(inout l, vn.a);
-            mk(inout l, 1, start, end, n, none(), none())
+            mk(inout l, EX_LITERAL, start, end, n, none(), none())
         } else {
-            mk(inout l, 10, start, end, op, v, none())
+            mk(inout l, EX_UNARY, start, end, op, v, none())
         }
     } else {
         postfix(inout l)

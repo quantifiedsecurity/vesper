@@ -4277,7 +4277,10 @@ fn construct(
             if i >= w(expected_node.n) {
                 break;
             }
-            vars.set(u32_at(in generics, i), item(in ck.ctx.types, add(w(expected_node.a), i)));
+            let expected_arg = item(in ck.ctx.types, add(w(expected_node.a), i));
+            if expected_arg != hole {
+                vars.set(u32_at(in generics, i), expected_arg);
+            }
         }
     }
     // Whether the reference checker's speculative typing of the base fixed the generics (below).
@@ -7799,10 +7802,15 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     } else {
         seq_elem(in ck, b.ty)
     };
-    // A whole sequence place or slice binding lends affine elements.
+    // A whole sequence place or slice binding lends affine elements; so does
+    // an interval view of an immutable sequence binding (`bind_view`).
     let lent_whole_seq = iter.kind == E_NAME
         && ((seq_place && is_seq(in ck, b.ty)) || (!seq_place && is_slice(in ck, b.ty)));
-    let element_ok = if lent_whole_seq {
+    let bound_interval = interval
+        && seq_place
+        && is_seq(in ck, b.ty)
+        && ((b.pat == NONE32 && b.pass == P_IN) || (b.pat != NONE32 && !b.mutable));
+    let element_ok = if lent_whole_seq || bound_interval {
         lendable_element(inout ck, ex, element)
     } else {
         mode(in ck, element) == TyMode::Copy && !unresolved(in ck.ctx.types, element)
@@ -7847,6 +7855,9 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         ck.skip = true;
         ck.lent_loop = false;
         return hole;
+    }
+    if bound_interval && mode(in ck, element) != TyMode::Copy {
+        ck.bound_view_loops.push(ex.start);
     }
     if b.bound_bytes_view {
         // Reading a bounded byte view by index is a shared read of it.
@@ -7982,6 +7993,14 @@ fn stream_item(inout ck: Ck, loop_start: u64, iter: Ex, e: u32) -> u32 {
 fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     let start = ck.ex(ex.x).start;
     let actual = expr(inout ck, ex.x);
+    if known_item == NONE32 && !ck.skip && is_seq(in ck, actual) {
+        let element = seq_elem(in ck, actual);
+        if !unresolved(in ck.ctx.types, element) && mode(in ck, element) == TyMode::Copy {
+            return for_body(inout ck, ex, element);
+        }
+        ck.skip = true;
+        return ck.ctx.types.infer;
+    }
     let mut item = known_item;
     if known_item == NONE32 && !ck.skip {
         item = next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT);
@@ -10167,7 +10186,7 @@ fn boxed_element_place(inout ck: Ck, arg: u32, param: ParamSig) -> bool {
 }
 
 // A boxed trait object's vtable stub. Its trait arguments are bound at the call.
-fn boxed_stub(in ck: Ck, receiver_ty: u32, method: u32) -> u32 {
+pub fn boxed_stub(in ck: Ck, receiver_ty: u32, method: u32) -> u32 {
     let object = boxed_object(in ck, receiver_ty);
     if object == NONE32 {
         return NONE32;
@@ -10198,16 +10217,20 @@ pub fn fn_generics(in ck: Ck, sig: FnSig) -> ChunkSeq[u32] {
 }
 
 fn is_bound_specialized_stub(in names: Names, sym: u32) -> bool {
-    if !names.has_prefix(sym, in BOUND_STUB_PREFIX.as_bytes()) {
+    let prefix_len = if names.has_prefix(sym, in BOUND_STUB_PREFIX.as_bytes()) {
+        BOUND_STUB_PREFIX.len()
+    } else if names.has_prefix(sym, in VTABLE_STUB.as_bytes()) {
+        VTABLE_STUB.len()
+    } else {
         return false;
-    }
+    };
     let mut text = ChunkSeq::new[u8]();
     names.write(sym, inout text);
     let infix = BOUND_STUB_TAG_INFIX.as_bytes();
-    if text.len() < (BOUND_STUB_PREFIX.len() +% infix.len()) {
+    if text.len() < (prefix_len +% infix.len()) {
         return false;
     }
-    for i in BOUND_STUB_PREFIX.len()..(text.len() -% infix.len() +% 1) {
+    for i in prefix_len..(text.len() -% infix.len() +% 1) {
         if u8_at(in text, i) == infix.try_get(0).unwrap_or(0)
             && u8_at(in text, add(i, 1)) == infix.try_get(1).unwrap_or(0)
         {

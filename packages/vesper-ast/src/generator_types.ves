@@ -109,7 +109,16 @@ pub fn generator_affine_parameter(in ast: Ast, generics: u32, id: u32) -> bool {
 }
 
 pub fn generator_copy_capture(in ast: Ast, generics: u32, id: u32) -> bool {
-    copy_capture_type(in ast, generics, id, true)
+    copy_capture_type(in ast, generics, 0, id, true)
+}
+
+pub fn generator_copy_capture_in(
+    in ast: Ast,
+    generics: u32,
+    extra_generics: u32,
+    id: u32,
+) -> bool {
+    copy_capture_type(in ast, generics, extra_generics, id, true)
 }
 
 pub fn generator_linear_item(in ast: Ast, generics: u32, id: u32) -> bool {
@@ -324,18 +333,60 @@ pub fn generator_slot_owner_type(in ast: Ast, id: u32) -> bool {
 }
 
 pub fn generator_owned_capture(in ast: Ast, generics: u32, id: u32) -> bool {
-    if generator_copy_capture(in ast, generics, id) || generator_string_type(in ast, id) {
+    generator_owned_capture_in(in ast, generics, 0, id)
+}
+
+pub fn generator_owned_capture_in(
+    in ast: Ast,
+    generics: u32,
+    extra_generics: u32,
+    id: u32,
+) -> bool {
+    if generator_copy_capture_in(in ast, generics, extra_generics, id)
+        || generator_string_type(in ast, id)
+    {
         return true;
     }
     generator_sequence_type(in ast, id)
-        && copy_capture_type(in ast, generics, list_at(in ast, type_at(in ast, id).b, 0), true)
+        && copy_capture_type(
+            in ast,
+            generics,
+            extra_generics,
+            list_at(in ast, type_at(in ast, id).b, 0),
+            true,
+        )
 }
 
-fn copy_capture_type(in ast: Ast, generics: u32, id: u32, records: bool) -> bool {
+fn has_copy_generic(in ast: Ast, generics: u32, name: u32) -> Option[bool] {
+    for i in 0..list_len(in ast, generics) {
+        if let Option::Some(g) = ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
+        {
+            if name == g.name {
+                return Option::Some(!g.row && g.bound == COPY_AST_MODE);
+            }
+        }
+    }
+    Option::None
+}
+
+fn copy_capture_type(
+    in ast: Ast,
+    generics: u32,
+    extra_generics: u32,
+    id: u32,
+    records: bool,
+) -> bool {
     let t = type_at(in ast, id);
     if t.kind == TYPE_TUPLE {
         for i in 0..list_len(in ast, t.a) {
-            if !copy_capture_type(in ast, generics, list_at(in ast, t.a, i), records) {
+            if !copy_capture_type(
+                in ast,
+                generics,
+                extra_generics,
+                list_at(in ast, t.a, i),
+                records,
+            ) {
                 return false;
             }
         }
@@ -348,18 +399,18 @@ fn copy_capture_type(in ast: Ast, generics: u32, id: u32, records: bool) -> bool
     // `Option`, `Result`, and local generic `copy` ADTs instantiated with copy
     // captures are copy.
     if records && t.kind == TYPE_NAMED && t.b != 0 {
-        return copy_sum_type(in ast, generics, t) || local_generic_copy_adt(in ast, generics, t);
+        return copy_sum_type(in ast, generics, extra_generics, t)
+            || local_generic_copy_adt(in ast, generics, extra_generics, t);
     }
     if t.kind != TYPE_NAMED || t.b != 0 {
         return false;
     }
-    for i in 0..list_len(in ast, generics) {
-        if let Option::Some(g) = ast.generics
-            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
-        {
-            if t.a == g.name {
-                return !g.row && g.bound == COPY_AST_MODE;
-            }
+    if let Option::Some(ok) = has_copy_generic(in ast, generics, t.a) {
+        return ok;
+    }
+    if extra_generics != 0 {
+        if let Option::Some(ok) = has_copy_generic(in ast, extra_generics, t.a) {
+            return ok;
         }
     }
     let mut name = String::new();
@@ -405,10 +456,10 @@ fn local_copy_adt(in ast: Ast, name: u32) -> bool {
     false
 }
 
-fn local_generic_copy_adt(in ast: Ast, generics: u32, t: TypeNode) -> bool {
+fn local_generic_copy_adt(in ast: Ast, generics: u32, extra_generics: u32, t: TypeNode) -> bool {
     let arguments = list_len(in ast, t.b);
     for i in 0..arguments {
-        if !copy_capture_type(in ast, generics, list_at(in ast, t.b, i), true) {
+        if !copy_capture_type(in ast, generics, extra_generics, list_at(in ast, t.b, i), true) {
             return false;
         }
     }
@@ -447,7 +498,7 @@ fn copy_variants(in ast: Ast, variants: u32, generics: u32) -> bool {
                 Option::None => return false,
             };
             if (field.modality != NO_AST_MODE && field.modality != COPY_AST_MODE)
-                || !copy_capture_type(in ast, generics, field.ty, false)
+                || !copy_capture_type(in ast, generics, 0, field.ty, false)
             {
                 return false;
             }
@@ -462,7 +513,7 @@ const RESULT_SUM_TYPE: Str = "Result";
 // An `Option` or `Result` whose arguments are copy captures: the generic copy
 // types a frame holds (both are prelude `copy enum`s when their arguments are
 // copy), as a local or the saved operand of a `?` that follows a suspension.
-fn copy_sum_type(in ast: Ast, generics: u32, t: TypeNode) -> bool {
+fn copy_sum_type(in ast: Ast, generics: u32, extra_generics: u32, t: TypeNode) -> bool {
     let mut name = String::new();
     let ok = ast.names.resolve_into(symbol_from_id(t.a), inout name);
     let text = name.as_str();
@@ -470,7 +521,7 @@ fn copy_sum_type(in ast: Ast, generics: u32, t: TypeNode) -> bool {
         return false;
     }
     for i in 0..list_len(in ast, t.b) {
-        if !copy_capture_type(in ast, generics, list_at(in ast, t.b, i), true) {
+        if !copy_capture_type(in ast, generics, extra_generics, list_at(in ast, t.b, i), true) {
             return false;
         }
     }

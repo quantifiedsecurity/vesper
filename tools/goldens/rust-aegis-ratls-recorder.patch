@@ -1,0 +1,272 @@
+--- a/crates/vesper-aegis/src/policy.rs
++++ b/crates/vesper-aegis/src/policy.rs
+@@ -198,6 +198,80 @@
+     policy: &RelyingPartyPolicy,
+     observed_channel_binding: &[u8; 48],
+ ) -> Result<AttestationClaims, RaTlsError> {
++    let mut rec = crate::chain_rec::begin("verify_ra_tls");
++    let (kind, bytes, chain): (u64, &[u8], &[Vec<u8>]) = match evidence {
++        Evidence::Tdx { quote } => (0, quote, &[]),
++        Evidence::Snp { report, vcek_chain } => (1, report, vcek_chain),
++        Evidence::Cca { token, iak_chain } => (2, token, iak_chain),
++    };
++    rec.abi(&kind);
++    rec.bytes(bytes);
++    let (blob, ends) = crate::chain_rec::der_list(chain);
++    rec.bytes(&blob);
++    rec.slice(&ends);
++    for root in [&roots.tdx, &roots.snp, &roots.cca] {
++        rec.abi(&u64::from(root.is_some()));
++        rec.bytes(root.as_ref().map_or(&[][..], |r| r.der()));
++    }
++    rec.abi(&now_ns);
++    rec.bytes(&runtime.channel_binding);
++    rec.bytes(&runtime.loom_lock_blake3);
++    rec.bytes(&runtime.olean_spec_mif);
++    let (pw, pb) = policy_encoding(policy);
++    rec.slice(&pw);
++    rec.bytes(&pb);
++    rec.bytes(observed_channel_binding);
++    let result = verify_ra_tls_inner(evidence, roots, now_ns, runtime, policy, observed_channel_binding);
++    match &result {
++        Ok(claims) => rec.ok_bytes(&claims.to_wire().encode()),
++        Err(RaTlsError::NoTrustRoot(arch)) => rec.err_fields(vec![
++            vesper_port_abi::record::token_abi(&0u64),
++            vesper_port_abi::record::token_abi(&(*arch as u64)),
++        ]),
++        Err(RaTlsError::Evidence(e)) => {
++            let mut t = vec![vesper_port_abi::record::token_abi(&1u64)];
++            t.extend(crate::chain_rec::error_tokens(e, false));
++            rec.err_fields(t)
++        }
++        Err(RaTlsError::Policy(e)) => rec.err_fields(vec![
++            vesper_port_abi::record::token_abi(&2u64),
++            vesper_port_abi::record::token_words(&crate::port::verify_error_words(e)),
++        ]),
++    }
++    result
++}
++
++fn policy_encoding(policy: &RelyingPartyPolicy) -> (Vec<u64>, Vec<u8>) {
++    let floors = &policy.tcb_floors;
++    let mut pw: Vec<u64> = vec![
++        floors.tdx.into(),
++        floors.snp.into(),
++        floors.cca.into(),
++        u64::from(policy.snp_component_floors.is_some()),
++        policy.snp_component_floors.unwrap_or_default().to_u64(),
++        policy.snp_max_vmpl.into(),
++        u64::from(policy.require_register_replay),
++        policy.allowed_archs.len() as u64,
++    ];
++    pw.extend(policy.allowed_archs.iter().map(|a| *a as u64));
++    pw.extend(policy.allowed_measurements.iter().map(|(a, _)| *a as u64));
++    let mut pb = Vec::new();
++    pb.extend_from_slice(&policy.expected_loom_blake3);
++    pb.extend_from_slice(&policy.expected_olean_mif);
++    for (_, m) in &policy.allowed_measurements {
++        pb.extend_from_slice(m);
++    }
++    (pw, pb)
++}
++
++fn verify_ra_tls_inner(
++    evidence: Evidence<'_>,
++    roots: &TrustRoots,
++    now_ns: u64,
++    runtime: &GuestRuntimeClaims,
++    policy: &RelyingPartyPolicy,
++    observed_channel_binding: &[u8; 48],
++) -> Result<AttestationClaims, RaTlsError> {
+     let need = |root: &Option<TrustRoot>, arch| root.clone().ok_or(RaTlsError::NoTrustRoot(arch));
+     let claims = match evidence {
+         Evidence::Tdx { quote } => {
+--- a/crates/vesper-aegis/src/port.rs
++++ b/crates/vesper-aegis/src/port.rs
+@@ -651,6 +651,32 @@
+     }
+ }
+ 
++/// A policy rejection as the words of the port (recording only).
++pub(crate) fn verify_error_words(e: &AegisVerifyError) -> [u64; 4] {
++    match e {
++        AegisVerifyError::DisallowedTeeArchitecture(a) => [0, *a as u64, 0, 0],
++        AegisVerifyError::EnclaveDebugModeEnabled => [1, 0, 0, 0],
++        AegisVerifyError::StaleTcbSvn { actual, min_required } => {
++            [2, u64::from(*actual), u64::from(*min_required), 0]
++        }
++        AegisVerifyError::StaleSnpTcbComponent { component, actual, min_required } => [
++            3,
++            SNP_COMPONENTS.iter().position(|c| c == component).unwrap() as u64,
++            u64::from(*actual),
++            u64::from(*min_required),
++        ],
++        AegisVerifyError::BootMeasurementMismatch => [4, 0, 0, 0],
++        AegisVerifyError::SupplyChainLoomLockMismatch => [5, 0, 0, 0],
++        AegisVerifyError::FormalOleanProofDigestMismatch => [6, 0, 0, 0],
++        AegisVerifyError::ChannelTranscriptBindingMismatch => [7, 0, 0, 0],
++        AegisVerifyError::SupplyChainNotRegisterMeasured(a) => [8, *a as u64, 0, 0],
++        AegisVerifyError::DisallowedVmpl { actual, max_allowed } => {
++            [9, u64::from(*actual), u64::from(*max_allowed), 0]
++        }
++        other => unreachable!("not produced by the port: {other:?}"),
++    }
++}
++
+ /// Decoded CBOR value produced by `__port_cbor_value`.
+ #[doc(hidden)]
+ #[derive(Clone, Debug, PartialEq)]
+--- a/crates/vesper-aegis/tests/policy_record_ratls.rs
++++ b/crates/vesper-aegis/tests/policy_record_ratls.rs
+@@ -0,0 +1,151 @@
++//! verify_ra_tls over test-generated evidence of every architecture (only used while recording).
++
++mod support;
++
++use support::*;
++use vesper_aegis::claims::RegisterHash;
++use vesper_aegis::policy::{Evidence, TcbFloors, TrustRoots};
++use vesper_aegis::cca::cca_rim_measurement;
++use vesper_aegis::*;
++
++fn policy() -> RelyingPartyPolicy {
++    let rt = runtime();
++    RelyingPartyPolicy {
++        allowed_archs: vec![TeeArch::IntelTdx15, TeeArch::AmdSevSnp, TeeArch::ArmCcaRealm],
++        tcb_floors: TcbFloors { tdx: 0x0103, snp: 20 << 8, cca: 0 },
++        snp_component_floors: None,
++        snp_max_vmpl: 0,
++        allowed_measurements: vec![
++            (TeeArch::IntelTdx15, MRTD),
++            (TeeArch::AmdSevSnp, SNP_MEASUREMENT),
++            (TeeArch::ArmCcaRealm, cca_rim_measurement(RegisterHash::Sha256, &CCA_RIM)),
++        ],
++        expected_loom_blake3: rt.loom_lock_blake3,
++        expected_olean_mif: rt.olean_spec_mif,
++        require_register_replay: false,
++    }
++}
++
++fn go(ev: Evidence<'_>, roots: &TrustRoots, p: &RelyingPartyPolicy, observed: &[u8; 48]) {
++    let rt = runtime();
++    let _ = verify_ra_tls(ev, roots, NOW_NS, &rt, p, observed);
++}
++
++fn variants(ev: Evidence<'_>, roots: &TrustRoots, wrong_arch: TeeArch) {
++    let rt = runtime();
++    let p = policy();
++    go(ev, roots, &p, &rt.channel_binding);
++    // No root configured.
++    go(ev, &TrustRoots::default(), &p, &rt.channel_binding);
++    // Observed binding differs, first and last byte.
++    for at in [0usize, 47] {
++        let mut o = rt.channel_binding;
++        o[at] ^= 1;
++        go(ev, roots, &p, &o);
++    }
++    // Policy rejections.
++    let mut strict = policy();
++    strict.require_register_replay = true;
++    go(ev, roots, &strict, &rt.channel_binding);
++    let mut other = policy();
++    other.allowed_archs.retain(|a| *a != wrong_arch);
++    go(ev, roots, &other, &rt.channel_binding);
++    let mut other = policy();
++    other.allowed_archs.clear();
++    go(ev, roots, &other, &rt.channel_binding);
++    let mut floors = policy();
++    floors.tcb_floors = TcbFloors { tdx: u16::MAX, snp: u16::MAX, cca: u16::MAX };
++    go(ev, roots, &floors, &rt.channel_binding);
++    let mut meas = policy();
++    meas.allowed_measurements.clear();
++    go(ev, roots, &meas, &rt.channel_binding);
++    let mut loom = policy();
++    loom.expected_loom_blake3[0] ^= 1;
++    go(ev, roots, &loom, &rt.channel_binding);
++    let mut olean = policy();
++    olean.expected_olean_mif[31] ^= 1;
++    go(ev, roots, &olean, &rt.channel_binding);
++}
++
++#[test]
++fn tdx_rows() {
++    let pck = chain(Curve::P256, Curve::P256, false);
++    let ak = Signer::generate(Curve::P256);
++    let quote = tdx_quote(&pck, &ak, &TdxParams::default());
++    let roots = TrustRoots { tdx: Some(pck.root.clone()), ..Default::default() };
++    variants(Evidence::Tdx { quote: &quote }, &roots, TeeArch::IntelTdx15);
++    // Another vendor's root, an unrelated chain and a flipped byte.
++    let stranger = chain(Curve::P256, Curve::P256, false);
++    let wrong = TrustRoots { tdx: Some(stranger.root.clone()), ..Default::default() };
++    go(Evidence::Tdx { quote: &quote }, &wrong, &policy(), &runtime().channel_binding);
++    for at in [0usize, 5, 100, 300, 631, 640] {
++        let mut t = quote.clone();
++        t[at] ^= 1;
++        go(Evidence::Tdx { quote: &t }, &roots, &policy(), &runtime().channel_binding);
++    }
++    go(Evidence::Tdx { quote: &quote[..40] }, &roots, &policy(), &runtime().channel_binding);
++}
++
++#[test]
++fn snp_rows() {
++    let ark = chain(Curve::P384, Curve::P384, false);
++    let report = snp_report(&ark.leaf, &SnpParams::default());
++    let chain_der = ark.der_chain();
++    let roots = TrustRoots { snp: Some(ark.root.clone()), ..Default::default() };
++    let ev = Evidence::Snp { report: &report, vcek_chain: &chain_der };
++    variants(ev, &roots, TeeArch::AmdSevSnp);
++    // Component floors, VMPL limit, debug policy.
++    let rt = runtime();
++    let mut comp = policy();
++    comp.snp_component_floors = Some(vesper_aegis::claims::SnpTcbVersion {
++        bootloader: 255,
++        tee: 255,
++        snp: 255,
++        microcode: 255,
++    });
++    go(ev, &roots, &comp, &rt.channel_binding);
++    let vmpl = snp_report(&ark.leaf, &SnpParams { vmpl: 2, ..Default::default() });
++    go(Evidence::Snp { report: &vmpl, vcek_chain: &chain_der }, &roots, &policy(), &rt.channel_binding);
++    let dbg = snp_report(
++        &ark.leaf,
++        &SnpParams { policy: (1 << 17) | vesper_aegis::snp::SNP_POLICY_DEBUG, ..Default::default() },
++    );
++    go(Evidence::Snp { report: &dbg, vcek_chain: &chain_der }, &roots, &policy(), &rt.channel_binding);
++    // Missing ASK, a stranger's root, flipped bytes.
++    let one = vec![ark.leaf_der.clone()];
++    go(Evidence::Snp { report: &report, vcek_chain: &one }, &roots, &policy(), &rt.channel_binding);
++    go(Evidence::Snp { report: &report, vcek_chain: &[] }, &roots, &policy(), &rt.channel_binding);
++    let stranger = chain(Curve::P384, Curve::P384, false);
++    let wrong = TrustRoots { snp: Some(stranger.root.clone()), ..Default::default() };
++    go(ev, &wrong, &policy(), &rt.channel_binding);
++    for at in [0usize, 0x50, 0x2A0, 0x2A1] {
++        let mut t = report.clone();
++        t[at] ^= 1;
++        go(Evidence::Snp { report: &t, vcek_chain: &chain_der }, &roots, &policy(), &rt.channel_binding);
++    }
++}
++
++#[test]
++fn cca_rows() {
++    let iak_chain = chain(Curve::P384, Curve::P256, false);
++    let rak = Signer::generate(Curve::P384);
++    let token = cca_token(&iak_chain.leaf, &rak, &CcaParams::default());
++    let chain_der = iak_chain.der_chain();
++    let roots = TrustRoots { cca: Some(iak_chain.root.clone()), ..Default::default() };
++    let ev = Evidence::Cca { token: &token, iak_chain: &chain_der };
++    variants(ev, &roots, TeeArch::ArmCcaRealm);
++    let rt = runtime();
++    let dbg = cca_token(&iak_chain.leaf, &rak, &CcaParams { lifecycle: 0x5000, ..Default::default() });
++    go(Evidence::Cca { token: &dbg, iak_chain: &chain_der }, &roots, &policy(), &rt.channel_binding);
++    let t512 = cca_token(&iak_chain.leaf, &rak, &CcaParams { realm_hash: RegisterHash::Sha512, ..Default::default() });
++    go(Evidence::Cca { token: &t512, iak_chain: &chain_der }, &roots, &policy(), &rt.channel_binding);
++    go(Evidence::Cca { token: &token, iak_chain: &[] }, &roots, &policy(), &rt.channel_binding);
++    let stranger = chain(Curve::P384, Curve::P256, false);
++    let wrong = TrustRoots { cca: Some(stranger.root.clone()), ..Default::default() };
++    go(ev, &wrong, &policy(), &rt.channel_binding);
++    for at in (0..token.len()).step_by(37) {
++        let mut t = token.clone();
++        t[at] ^= 4;
++        go(Evidence::Cca { token: &t, iak_chain: &chain_der }, &roots, &policy(), &rt.channel_binding);
++    }
++}

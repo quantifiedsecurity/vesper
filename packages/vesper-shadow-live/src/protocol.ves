@@ -1,0 +1,205 @@
+// The wire protocol between a shadow run and its contained child, and the comparison of a live
+// reply with the replacement's bytes. All of it is pure: tests/executable/shadow-live checks it
+// beside the hardware scenarios.
+//
+// The child sends one progress word per case, `(case << PROGRESS_TAG_BITS) | tag`: `Started`
+// before each case, then `Done` after the last, or `Diverged` and one result frame.
+use @vesper/shadow::{Outcome, PanicKind};
+
+pub const PROGRESS_START: u64 = 0;
+pub const PROGRESS_DIVERGED: u64 = 1;
+pub const PROGRESS_DONE: u64 = 2;
+pub const PROGRESS_TAG_BITS: u64 = 2;
+// The most bytes the two differing outcomes may take in one reply frame.
+pub const MAX_OUTCOME_BYTES: u64 = 1048576;
+// The largest case count a progress word can carry.
+pub const MAX_PROGRESS_CASES: u64 = 4611686018427387903;
+// Bytes in the result word that starts a live reply.
+pub const RESULT_BYTES: u64 = 8;
+// Bytes in one little-endian word.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// Words in an encoded outcome: its kind and its payload.
+const OUTCOME_WORDS: u64 = 2;
+const KIND_RETURNED: u64 = 0;
+const KIND_FAILED: u64 = 1;
+const FAULT_RUNTIME: u64 = 0;
+const FAULT_ARITHMETIC: u64 = 1;
+
+pub fn encode_progress(case: u64, tag: u64) -> u64 {
+    bit_shl(case, PROGRESS_TAG_BITS) | tag
+}
+
+// How a child's progress words end.
+pub copy enum ProgressStatus {
+    // Every case started and the child sent `Done`.
+    ProgressComplete,
+    // The child sent `Diverged` for its last started case and a frame follows.
+    ProgressMismatch,
+    // The child did not return: it faulted, was killed or timed out.
+    ProgressFailed,
+    // The words are not a valid progress stream.
+    ProgressInvalid,
+}
+
+fn is_word(in words: ChunkSeq[u64], at: u64, expected: u64) -> bool {
+    match words.try_get(at) {
+        Option::Some(w) => w == expected,
+        Option::None => false,
+    }
+}
+
+// Follow the ordered progress prefix and return how it ends with the number of cases started. A
+// killed child can leave a partial frame, but its last `Started` record still names its input.
+pub fn validate_progress(
+    in words: ChunkSeq[u64],
+    total: u64,
+    returned: bool
+) -> (ProgressStatus, u64) {
+    let len = words.len();
+    let mut n: u64 = 0;
+    loop {
+        if n == total || n >= len {
+            break;
+        }
+        if !is_word(in words, n, encode_progress(n, PROGRESS_START)) {
+            break;
+        }
+        n = wrapping_add(n, 1);
+    }
+    if !returned {
+        return (ProgressStatus::ProgressFailed, n);
+    }
+    if n == total
+        && len == wrapping_add(n, 1)
+        && is_word(in words, n, encode_progress(n, PROGRESS_DONE))
+    {
+        return (ProgressStatus::ProgressComplete, n);
+    }
+    if n != 0
+        && n < len
+        && is_word(in words, n, encode_progress(wrapping_sub(n, 1), PROGRESS_DIVERGED))
+    {
+        return (ProgressStatus::ProgressMismatch, n);
+    }
+    (ProgressStatus::ProgressInvalid, n)
+}
+
+fn put_word(inout dst: ChunkSeq[u8], word: u64) {
+    for k in 0..WORD_BYTES {
+        dst.push(wrapping_u8(bit_shr(word, wrapping_mul(k, BYTE_BITS))));
+    }
+}
+
+fn get_word(in src: Slice[u8], at: u64) -> u64 {
+    let mut word: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let byte = widen_u64(src.try_get(wrapping_add(at, k)).unwrap_or(0));
+        word = word | bit_shl(byte, wrapping_mul(k, BYTE_BITS));
+    }
+    word
+}
+
+fn put_outcome(inout dst: ChunkSeq[u8], o: Outcome[u64]) {
+    match o {
+        Outcome::Returned(v) => {
+            put_word(inout dst, KIND_RETURNED);
+            put_word(inout dst, v);
+        },
+        Outcome::Failed(kind) => {
+            put_word(inout dst, KIND_FAILED);
+            put_word(
+                inout dst,
+                match kind {
+                    PanicKind::RuntimeFault => FAULT_RUNTIME,
+                    PanicKind::ArithmeticFault => FAULT_ARITHMETIC,
+                }
+            );
+        },
+    }
+}
+
+// The reply frame of a divergence: both outcomes, legacy first.
+pub fn encode_pair(legacy: Outcome[u64], replacement: Outcome[u64]) -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    put_outcome(inout frame, legacy);
+    put_outcome(inout frame, replacement);
+    frame
+}
+
+fn outcome_at(in frame: Slice[u8], at: u64) -> Option[Outcome[u64]] {
+    let kind = get_word(in frame, at);
+    let payload = get_word(in frame, wrapping_add(at, WORD_BYTES));
+    if kind == KIND_RETURNED {
+        return Option::Some(Outcome::Returned[u64](payload));
+    }
+    if kind != KIND_FAILED {
+        return Option::None;
+    }
+    if payload == FAULT_RUNTIME {
+        return Option::Some(Outcome::Failed[u64](PanicKind::RuntimeFault));
+    }
+    if payload == FAULT_ARITHMETIC {
+        return Option::Some(Outcome::Failed[u64](PanicKind::ArithmeticFault));
+    }
+    Option::None
+}
+
+// The two outcomes of a divergence frame; `None` for a frame of the wrong size or a word that is
+// not an outcome.
+pub copy struct OutcomePair {
+    pub legacy: Outcome[u64],
+    pub replacement: Outcome[u64],
+}
+
+pub fn decode_pair(in frame: Slice[u8]) -> Option[OutcomePair] {
+    let one = wrapping_mul(OUTCOME_WORDS, WORD_BYTES);
+    if frame.len() != wrapping_mul(2, one) {
+        return Option::None;
+    }
+    match outcome_at(in frame, 0) {
+        Option::Some(l) => match outcome_at(in frame, one) {
+            Option::Some(r) => Option::Some(OutcomePair { legacy: l, replacement: r }),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The live reply: the legacy function's result word, then the whole buffer after the call.
+pub fn live_reply(result: u64, in buffer: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reply = ChunkSeq::new[u8]();
+    put_word(inout reply, result);
+    let n = buffer.len();
+    for i in 0..n {
+        reply.push(buffer.try_get(i).unwrap_or(0));
+    }
+    reply
+}
+
+pub fn reply_result(in reply: Slice[u8]) -> u64 {
+    get_word(in reply, 0)
+}
+
+// How a live reply compares with the replacement's bytes (its result word and buffer).
+pub copy enum Comparison {
+    // The two are byte for byte equal.
+    Same,
+    // They differ.
+    Different,
+    // The reply is not `RESULT_BYTES + input_len` bytes, or the expected bytes are not.
+    BadShape,
+}
+
+pub fn compare_buffers(input_len: u64, in reply: Slice[u8], in expected: Slice[u8]) -> Comparison {
+    let want = wrapping_add(RESULT_BYTES, input_len);
+    if reply.len() != want || expected.len() != want {
+        return Comparison::BadShape;
+    }
+    for i in 0..want {
+        if reply.try_get(i) != expected.try_get(i) {
+            return Comparison::Different;
+        }
+    }
+    Comparison::Same
+}

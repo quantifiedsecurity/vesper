@@ -391,7 +391,9 @@ fn copy_bytes(in bytes: Slice[u8], at: u64, n: u64) -> ChunkSeq[u8] {
 }
 
 // Test helpers: the encodings of `match_rule_words` and `template_render_words`.
+// A length of the encoded input is this many base-128 digits.
 const BASE128: u64 = 128;
+const BASE128_DIGITS: u64 = 4;
 const NO_TAIL: u64 = 0;
 const WORK: u64 = 100000;
 const MAX_TEMPLATE_BYTES: u64 = 4096;
@@ -407,10 +409,37 @@ const ORIGIN_WORDS: u64 = 5;
 const PLACE_WORDS: u64 = 3;
 const HOLE_WORDS: u64 = 2;
 const CAPTURE_HEADER_AT: u64 = 3;
+// The layout of a capture's words (after its name): the sort's length and bytes, the pass, the value count,
+// the values, the extent count and the extents.
+const CAPTURE_COUNT_AT: u64 = 2;
+const PASS_TO_VALUE_COUNT: u64 = 1;
+const PASS_TO_VALUES: u64 = 2;
+const SORT_LEN_WORDS: u64 = 1;
+const NAME_LEN_WORDS: u64 = 1;
+// A value is its start, end, from_tail flag, index count and indices; an extent is its index count, indices and count.
+const VALUE_START_AT: u64 = 0;
+const VALUE_END_AT: u64 = 1;
+const VALUE_TAIL_AT: u64 = 2;
+const VALUE_INDEX_COUNT_AT: u64 = 3;
+const VALUE_INDICES_AT: u64 = 4;
+const VALUE_HEADER_WORDS: u64 = 4;
+const EXTENT_HEADER_WORDS: u64 = 2;
+const EXTENT_INDICES_AT: u64 = 1;
+const TWO_INDICES: u64 = 2;
+// The words of a rendering after the status: the text length, and the output and input ranges of an origin
+// and the range of a place.
+const RENDER_TEXT_LEN_AT: u64 = 1;
+const RANGE_START_AT: u64 = 1;
+const RANGE_END_AT: u64 = 2;
+const ORIGIN_OUTPUT_START_AT: u64 = 0;
+const ORIGIN_OUTPUT_END_AT: u64 = 1;
+const ORIGIN_INPUT_START_AT: u64 = 2;
+const ORIGIN_INPUT_END_AT: u64 = 3;
+const ORIGIN_TAIL_AT: u64 = 4;
 
 fn push_base128(inout bytes: ChunkSeq[u8], n: u64) {
     let mut rest = n;
-    for digit in 0..4 {
+    for digit in 0..BASE128_DIGITS {
         bytes.push(wrapping_u8(rest % BASE128));
         rest = rest / BASE128;
     }
@@ -462,7 +491,7 @@ fn word_bytes(in words: ChunkSeq[u64], from: u64, len: u64) -> ChunkSeq[u8] {
 
 // The text of a successful rendering, or of a refusal's message.
 fn rendered_text(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
-    word_bytes(in words, TEXT_AT, word(in words, 1))
+    word_bytes(in words, TEXT_AT, word(in words, RENDER_TEXT_LEN_AT))
 }
 
 fn renders_to(in pattern: Str, in invocation: Str, in template: Str, in expected: Str) -> bool {
@@ -493,7 +522,7 @@ fn refuses_with(in pattern: Str, in invocation: Str, in template: Str, in fragme
 
 // Where the holes, the origins and the places of a rendering start in its words.
 fn origins_at(in words: ChunkSeq[u64]) -> u64 {
-    let holes_at = TEXT_AT +% word(in words, 1);
+    let holes_at = TEXT_AT +% word(in words, RENDER_TEXT_LEN_AT);
     holes_at +% 1 +% (HOLE_WORDS *% word(in words, holes_at))
 }
 
@@ -535,23 +564,23 @@ copy struct CapView {
 
 // The words of a value: start, end, from_tail, index count, indices.
 fn value_len(in words: ChunkSeq[u64], at: u64) -> u64 {
-    4 +% word(in words, at +% 3)
+    VALUE_HEADER_WORDS +% word(in words, at +% VALUE_INDEX_COUNT_AT)
 }
 
 fn extent_len(in words: ChunkSeq[u64], at: u64) -> u64 {
-    2 +% word(in words, at)
+    EXTENT_HEADER_WORDS +% word(in words, at)
 }
 
 fn capture_named(in words: ChunkSeq[u64], in name: Str) -> CapView {
     let mut at = CAPTURE_HEADER_AT;
-    let count = word(in words, 2);
+    let count = word(in words, CAPTURE_COUNT_AT);
     for i in 0..count {
         let name_len = word(in words, at);
-        let sort_at = at +% 1 +% name_len;
+        let sort_at = at +% NAME_LEN_WORDS +% name_len;
         let sort_len = word(in words, sort_at);
-        let pass_at = sort_at +% 1 +% sort_len;
-        let value_count = word(in words, pass_at +% 1);
-        let mut cursor = pass_at +% 2;
+        let pass_at = sort_at +% SORT_LEN_WORDS +% sort_len;
+        let value_count = word(in words, pass_at +% PASS_TO_VALUE_COUNT);
+        let mut cursor = pass_at +% PASS_TO_VALUES;
         let values_at = cursor;
         for v in 0..value_count {
             cursor = cursor +% value_len(in words, cursor);
@@ -562,7 +591,7 @@ fn capture_named(in words: ChunkSeq[u64], in name: Str) -> CapView {
         for e in 0..extent_count {
             end = end +% extent_len(in words, end);
         }
-        if word_bytes(in words, at +% 1, name_len).as_slice().eq(in name.as_bytes()) {
+        if word_bytes(in words, at +% NAME_LEN_WORDS, name_len).as_slice().eq(in name.as_bytes()) {
             return CapView {
                 found: true,
                 pass: word(in words, pass_at),
@@ -588,18 +617,20 @@ fn nth_value_at(in words: ChunkSeq[u64], cap: CapView, n: u64) -> u64 {
 // Whether value `n` of the capture reads `expected` from the invocation (or the tail), and whether it has indices `want`.
 fn value_text_is(in words: ChunkSeq[u64], cap: CapView, n: u64, in source: Str, in expected: Str) -> bool {
     let at = nth_value_at(in words, cap, n);
-    let start = word(in words, at);
-    let end = word(in words, at +% 1);
+    let start = word(in words, at +% VALUE_START_AT);
+    let end = word(in words, at +% VALUE_END_AT);
     source.as_bytes()[start..end].eq(in expected.as_bytes())
 }
 
 fn value_from_tail(in words: ChunkSeq[u64], cap: CapView, n: u64) -> bool {
-    word(in words, nth_value_at(in words, cap, n) +% 2) != 0
+    word(in words, nth_value_at(in words, cap, n) +% VALUE_TAIL_AT) != 0
 }
 
 fn value_has_indices(in words: ChunkSeq[u64], cap: CapView, n: u64, first: u64, second: u64) -> bool {
     let at = nth_value_at(in words, cap, n);
-    word(in words, at +% 3) == 2 && word(in words, at +% 4) == first && word(in words, at +% 5) == second
+    word(in words, at +% VALUE_INDEX_COUNT_AT) == TWO_INDICES
+        && word(in words, at +% VALUE_INDICES_AT) == first
+        && word(in words, at +% VALUE_INDICES_AT +% 1) == second
 }
 
 // The count of the extent of the repetition path `path` (a path of at most one index, `NO_INDEX` for the root).
@@ -609,9 +640,9 @@ fn extent_count_of(in words: ChunkSeq[u64], cap: CapView, path: u64) -> u64 {
     let mut at = cap.extents_at;
     for e in 0..cap.extent_count {
         let len = word(in words, at);
-        let matches_path = if path == NO_INDEX { len == 0 } else { len == 1 && word(in words, at +% 1) == path };
+        let matches_path = if path == NO_INDEX { len == 0 } else { len == 1 && word(in words, at +% EXTENT_INDICES_AT) == path };
         if matches_path {
-            return word(in words, at +% 1 +% len);
+            return word(in words, at +% EXTENT_INDICES_AT +% len);
         }
         at = at +% extent_len(in words, at);
     }
@@ -744,14 +775,14 @@ test {
             && word(in words, places) == 1
             && text_range_is(
                 in text,
-                word(in words, places +% 1),
-                word(in words, places +% 2),
+                word(in words, places +% RANGE_START_AT),
+                word(in words, places +% RANGE_END_AT),
                 in "obj.field",
             )
             && text_range_is(
                 in text,
-                word(in words, origins +% 1),
-                word(in words, origins +% 2),
+                word(in words, origins +% RANGE_START_AT),
+                word(in words, origins +% RANGE_END_AT),
                 in "((obj.field))",
             )
     }
@@ -765,9 +796,9 @@ test {
         let mut mapped = true;
         for i in 0..count {
             let at = origins +% 1 +% (ORIGIN_WORDS *% i);
-            let output = text.as_slice()[word(in words, at)..word(in words, at +% 1)];
-            let input = invocation.as_bytes()[word(in words, at +% 2)..word(in words, at +% 3)];
-            mapped = mapped && word(in words, at +% 4) == 0 && output.eq(in input);
+            let output = text.as_slice()[word(in words, at +% ORIGIN_OUTPUT_START_AT)..word(in words, at +% ORIGIN_OUTPUT_END_AT)];
+            let input = invocation.as_bytes()[word(in words, at +% ORIGIN_INPUT_START_AT)..word(in words, at +% ORIGIN_INPUT_END_AT)];
+            mapped = mapped && word(in words, at +% ORIGIN_TAIL_AT) == 0 && output.eq(in input);
         }
         word(in words, 0) == STATUS_FOUND
             && text.as_slice().eq(in "make(({ let x: u64 = 3; x }),(j { \"x\": 1 }),(j {[{}]}))".as_bytes())

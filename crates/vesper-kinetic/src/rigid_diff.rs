@@ -55,7 +55,7 @@
 //! finite differences and against recorded answers.
 
 /// Tangents carried by one forward pass.
-pub const TANGENTS: usize = 16;
+pub const TANGENTS: usize = 8;
 
 /// Largest hull accepted.
 pub const MAX_DIFF_HULL_VERTICES: usize = 32;

@@ -138,6 +138,7 @@ use @vesper/check-diagnostics::{
     USE_HELP,
     USE_MESSAGE,
     USE_OUTSIDE_PACKAGE,
+    answer_generator_step_queries,
     checked_fields_deferred,
     checked_fields_of_deferred,
     checked_markers_deferred,
@@ -1506,22 +1507,48 @@ fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) 
         return Option::None;
     }
     let w = checked_collected_of(in a);
-    let answers = ChunkSeq::new[u64]();
+    let mut answers = ChunkSeq::new[u64]();
     let answer_texts = ChunkSeq::new[u8]();
     // The front end found the module clean before a lowering is asked for: the
     // lowered generators' own bodies may still report rows the diagnostics
     // pass drops (a linear frame's continuation), whose types are the lowering's.
-    match typed_from_in(
-        sink w,
-        in typing,
-        false,
-        false,
-        generators,
-        false,
-        in answers,
-        in answer_texts,
-        inout code,
-    ) {
+    let typed = if generators {
+        if !w.c.diags.is_empty() {
+            code = DECLINED_COLLECT;
+            return Option::None;
+        }
+        let verification_regions = false;
+        let mut ck = run_core_typing(
+            in typing,
+            false,
+            verification_regions,
+            in answers,
+            in answer_texts,
+        );
+        if !ck.queries.is_empty() && answer_generator_step_queries(in ck, in a, inout answers) {
+            ck = run_core_typing(
+                in typing,
+                false,
+                verification_regions,
+                in answers,
+                in answer_texts,
+            );
+        }
+        finish_typed_from_ck(sink w, sink ck, true, false, inout code)
+    } else {
+        typed_from_in(
+            sink w,
+            in typing,
+            false,
+            false,
+            false,
+            false,
+            in answers,
+            in answer_texts,
+            inout code,
+        )
+    };
+    match typed {
         Option::Some(t) => return Option::Some(t),
         Option::None => {},
     }
@@ -1620,27 +1647,18 @@ fn checked_rewinds_with_buffers(
 // `typed_from`, optionally for a world whose typing found diagnostics (none
 // skipped, none of unknown type): the world checks `check_core` runs after an
 // error read the types core typing recorded.
-fn typed_from_in(
-    sink w: Collected,
+fn run_core_typing(
     in typing: ChunkSeq[u64],
     verification: bool,
     verification_regions: bool,
-    with_errors: bool,
-    with_skipped: bool,
     in answers: ChunkSeq[u64],
     in answer_texts: ChunkSeq[u8],
-    inout code: u64,
-) -> Option[Typed] {
-    if !w.c.diags.is_empty() {
-        code = DECLINED_COLLECT;
-        return Option::None;
-    }
+) -> Ck {
     let buf = le_bytes(in typing, 1);
     let bytes = buf.as_slice();
     // What `check_exprs_from` still reads after it compacts the heap lies
     // below the mark.
     let mut reader = Reader { pos: 0 };
-    let verification_regions = verification_regions && lexical_regions_only(in w);
     let base = stage2_heap_mark();
     let ctx = read_ctx(inout reader, in bytes);
     let mut ck = ck_new(sink ctx);
@@ -1650,7 +1668,17 @@ fn typed_from_in(
     ck.verification_region_returns = verification_regions;
     ck.check_rewind_moves = true;
     check_exprs_from(inout reader, in bytes, inout ck, base);
-    let mut ck = free_typing_garbage(base, sink ck);
+    free_typing_garbage(base, sink ck)
+}
+
+fn finish_typed_from_ck(
+    sink w: Collected,
+    sink ck: Ck,
+    with_errors: bool,
+    with_skipped: bool,
+    inout code: u64,
+) -> Option[Typed] {
+    let mut ck = ck;
     if !checked_rewinds(inout ck) {
         code = DECLINED_TYPING;
         return Option::None;
@@ -1679,6 +1707,32 @@ fn typed_from_in(
     }
     set_world_rows(inout ck.ctx, in rows);
     Option::Some(Typed { w, ck, checked: rows.checked })
+}
+
+fn typed_from_in(
+    sink w: Collected,
+    in typing: ChunkSeq[u64],
+    verification: bool,
+    verification_regions: bool,
+    with_errors: bool,
+    with_skipped: bool,
+    in answers: ChunkSeq[u64],
+    in answer_texts: ChunkSeq[u8],
+    inout code: u64,
+) -> Option[Typed] {
+    if !w.c.diags.is_empty() {
+        code = DECLINED_COLLECT;
+        return Option::None;
+    }
+    let verification_regions = verification_regions && lexical_regions_only(in w);
+    let ck = run_core_typing(
+        in typing,
+        verification,
+        verification_regions,
+        in answers,
+        in answer_texts,
+    );
+    finish_typed_from_ck(sink w, sink ck, with_errors, with_skipped, inout code)
 }
 
 fn lower_input(in source: Str) -> LowerInput {

@@ -7,4 +7,4 @@ The differential shadow harness of the design (§29.3, `@differential_shadow`): 
 * `shrink_bytes` reduces a diverging byte input greedily: it deletes chunks, then lowers bytes, keeping each candidate on which the predicate still holds.
 * `SplitMix64` produces the same stream as the Rust harness it replaces: `next_u64`, `below_or_eq` and `bytes`, where one draw in four copies a caller-provided prefix.
 
-`run` executes the legacy side in the calling process, so a report says `Isolation::Unavailable`. Finite differential testing is not an equivalence proof, and `limitation` returns that sentence for reports to print.
+`run` executes the legacy side in the calling process, so a report says `Isolation::InProcess`. Finite differential testing is not an equivalence proof, and `limitation` returns that sentence for reports to print.

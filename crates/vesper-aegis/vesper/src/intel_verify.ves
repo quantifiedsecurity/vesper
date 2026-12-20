@@ -39,6 +39,8 @@ use self::chain::{
 };
 use self::claim_types::{
     AttestationClaims,
+    CHANNEL_BINDING_LEN,
+    DIGEST_32_LEN,
     ENCLAVE_FLAG_DEBUG_DISABLED,
     GuestRuntimeClaims,
     REPORT_DATA_LEN,
@@ -91,19 +93,20 @@ use self::quote_view::{
     TdxQuote,
     is_intel_qe_vendor,
     sgx_quote_parse,
-    span,
     tdx_quote_parse,
 };
-use self::sgx_policy::sgx_check_enclave_policy;
+use self::sgx_policy::{
+    SGX_POLICY_DEBUG_DISALLOWED,
+    SGX_POLICY_ISV_PROD_ID_MISMATCH,
+    SGX_POLICY_ISV_SVN_TOO_LOW,
+    SGX_POLICY_MR_ENCLAVE_MISMATCH,
+    SGX_POLICY_MR_SIGNER_MISMATCH,
+    SGX_POLICY_NOT_INITTED,
+    SGX_POLICY_OK,
+    sgx_check_enclave_policy,
+};
 use self::sigs::digest;
 const SGX_MR_LEN: u64 = 32;
-const SGX_POLICY_OK: u64 = 0;
-const SGX_POLICY_NOT_INITTED: u64 = 1;
-const SGX_POLICY_DEBUG_DISALLOWED: u64 = 2;
-const SGX_POLICY_MR_ENCLAVE_MISMATCH: u64 = 3;
-const SGX_POLICY_MR_SIGNER_MISMATCH: u64 = 4;
-const SGX_POLICY_ISV_PROD_ID_MISMATCH: u64 = 5;
-const SGX_POLICY_ISV_SVN_TOO_LOW: u64 = 6;
 
 use self::what_tee::{
     WT_BIND_SGX_DEBUG,
@@ -114,6 +117,7 @@ use self::what_tee::{
     WT_BIND_SGX_NOT_INITTED,
     WT_BIND_SGX_REPORT_DATA,
     WT_BIND_QE_REPORT_DATA,
+    WT_BIND_RUNTIME_LENGTH,
     WT_BIND_TD_REPORT_DATA,
     WT_COLLATERAL_SIGNATURE,
     WT_MISMATCH_QE_VENDOR,
@@ -237,7 +241,7 @@ pub fn signed_from_pcs_response(in response: Slice[u8], field: u64) -> SignedCol
 fn der_tail(in l: DerList, from: u64) -> DerList {
     let mut t = der_list_new();
     for i in from..der_list_len(in l) {
-        der_list_push(inout t, in l.blob.as_slice()[der_list_start(in l, i)..der_list_end(in l, i)]);
+        der_list_push(inout t, in l.blob[der_list_start(in l, i)..der_list_end(in l, i)]);
     }
     t
 }
@@ -253,8 +257,9 @@ fn der_first(in l: DerList) -> ChunkSeq[u8] {
 pub fn check_embedded_root(in certs: DerList, in root: TrustRoot) -> Unit eff [Fail[AttestError]] {
     let n = der_list_len(in certs);
     if n >= MIN_EMBEDDED_ROOT_CHAIN_LEN {
-        let last = certs.blob.as_slice()[der_list_start(in certs, n -% 1)..der_list_end(in certs, n -% 1)];
-        if last.eq(in root.der.as_slice()) {
+        let last_start = der_list_start(in certs, n -% 1);
+        let last_end = der_list_end(in certs, n -% 1);
+        if ct_eq(in certs.blob[last_start..last_end], in root.der.as_slice()) {
             return;
         }
     }
@@ -310,8 +315,8 @@ pub fn verify_signed(
 fn expected_qe_report_data(in b: Slice[u8], ak: u64, auth: u64, auth_len: u64) -> ChunkSeq[u8]
     eff [Ffi[Crypto]] {
     let mut msg = ChunkSeq::new[u8]();
-    msg.extend(in span(in b, ak, ATTESTATION_KEY_LEN));
-    msg.extend(in span(in b, auth, auth_len));
+    msg.extend(in b[ak..(ak +% ATTESTATION_KEY_LEN)]);
+    msg.extend(in b[auth..(auth +% auth_len)]);
     let mut d = ChunkSeq::new[u8]();
     for _ in 0..SHA256_LEN {
         d.push(0);
@@ -343,19 +348,19 @@ fn verify_signatures(
 ) -> Unit eff [Fail[AttestError], Ffi[Crypto]] {
     ec_verify_fixed(
         in pck_key,
-        in span(in b, qe_report_raw, QE_REPORT_LEN),
-        in span(in b, qe_report_signature, QUOTE_SIG_LEN),
+        in b[qe_report_raw..(qe_report_raw +% QE_REPORT_LEN)],
+        in b[qe_report_signature..(qe_report_signature +% QUOTE_SIG_LEN)],
         what_qe,
     );
     let expected = expected_qe_report_data(in b, attestation_key, qe_auth_data, qe_auth_len);
-    if !ct_eq(in span(in b, qe_report_data, REPORT_DATA_LEN), in expected.as_slice()) {
+    if !ct_eq(in b[qe_report_data..(qe_report_data +% REPORT_DATA_LEN)], in expected.as_slice()) {
         Fail::raise(AttestError::AeBindingMismatch(WT_BIND_QE_REPORT_DATA));
     }
-    let ak = ec_from_raw_xy(Curve::CurveP256, in span(in b, attestation_key, ATTESTATION_KEY_LEN));
+    let ak = ec_from_raw_xy(Curve::CurveP256, in b[attestation_key..(attestation_key +% ATTESTATION_KEY_LEN)]);
     ec_verify_fixed(
         in ak,
-        in span(in b, 0, signed_len),
-        in span(in b, quote_signature, QUOTE_SIG_LEN),
+        in b[0..(0 +% signed_len)],
+        in b[quote_signature..(quote_signature +% QUOTE_SIG_LEN)],
         what_quote,
     );
 }
@@ -415,7 +420,7 @@ pub struct VerifiedTdxQuote {
 // The leaf of the PEM chain at `pem` and the certificates below it, which
 // end with the copy of the root.
 fn pck_chain(in b: Slice[u8], pem: u64, pem_len: u64) -> DerList eff [Fail[AttestError]] {
-    pem_certificates(in span(in b, pem, pem_len))
+    pem_certificates(in b[pem..(pem +% pem_len)])
 }
 
 // The quote's PCK chain to `root` with the PCK CRL and the root CA CRL.
@@ -515,7 +520,7 @@ fn copy_evaluation(in e: TcbEvaluation) -> TcbEvaluation {
     for i in 0..der_list_len(in e.advisories) {
         der_list_push(
             inout advisories,
-            in e.advisories.blob.as_slice()[der_list_start(in e.advisories, i)..der_list_end(in e.advisories, i)],
+            in e.advisories.blob[der_list_start(in e.advisories, i)..der_list_end(in e.advisories, i)],
         );
     }
     TcbEvaluation {
@@ -536,16 +541,17 @@ fn copy_evaluation(in e: TcbEvaluation) -> TcbEvaluation {
 // with the claimed Loom.lock and `.olean` digests; the normalized claims.
 pub fn tdx_vesper_claims(in b: Slice[u8], q: TdxQuote, in runtime: GuestRuntimeClaims)
     -> AttestationClaims eff [Fail[AttestError], Ffi[Crypto]] {
+    check_runtime_widths(in runtime);
     let expected = report_data(in runtime);
-    if !ct_eq(in span(in b, q.report_data, TD_REPORT_DATA_LEN), in expected.as_slice()) {
+    if !ct_eq(in b[q.report_data..(q.report_data +% TD_REPORT_DATA_LEN)], in expected.as_slice()) {
         Fail::raise(AttestError::AeBindingMismatch(WT_BIND_TD_REPORT_DATA));
     }
     let lock = single_extend(RegisterHash::RhSha384, RTMR_EXTEND_DATA_LEN, in runtime.loom_lock_blake3.as_slice());
-    if !ct_eq(in span(in b, q.rtmr2, TD_MR_LEN), in lock.as_slice()) {
+    if !ct_eq(in b[q.rtmr2..(q.rtmr2 +% TD_MR_LEN)], in lock.as_slice()) {
         Fail::raise(AttestError::AeRegisterReplayMismatch(WT_REGISTER_RTMR2));
     }
     let olean = single_extend(RegisterHash::RhSha384, RTMR_EXTEND_DATA_LEN, in runtime.olean_spec_mif.as_slice());
-    if !ct_eq(in span(in b, q.rtmr3, TD_MR_LEN), in olean.as_slice()) {
+    if !ct_eq(in b[q.rtmr3..(q.rtmr3 +% TD_MR_LEN)], in olean.as_slice()) {
         Fail::raise(AttestError::AeRegisterReplayMismatch(WT_REGISTER_RTMR3));
     }
     let mut flags: u64 = 0;
@@ -558,10 +564,20 @@ pub fn tdx_vesper_claims(in b: Slice[u8], q: TdxQuote, in runtime: GuestRuntimeC
         TeeArch::ArchTdx,
         minor | (major << 8),
         flags,
-        in span(in b, q.mr_td, TD_MR_LEN),
+        in b[q.mr_td..(q.mr_td +% TD_MR_LEN)],
         in runtime,
         SupplyChainEvidence::ScRegisterReplay,
     )
+}
+
+// The runtime claims have the fixed widths of the wire record: a 48-byte
+// channel binding and two 32-byte digests.
+fn check_runtime_widths(in runtime: GuestRuntimeClaims) -> Unit eff [Fail[AttestError]] {
+    if runtime.channel_binding.len() != CHANNEL_BINDING_LEN
+        || runtime.loom_lock_blake3.len() != DIGEST_32_LEN
+        || runtime.olean_spec_mif.len() != DIGEST_32_LEN {
+        Fail::raise(AttestError::AeBindingMismatch(WT_BIND_RUNTIME_LENGTH));
+    }
 }
 
 // Verify a TDX quote without Intel collateral: the PCK chain to `root` at
@@ -680,10 +696,10 @@ pub fn sgx_enclave_policy_check(in b: Slice[u8], q: SgxQuote, in p: SgxEnclavePo
         p.allow_debug,
         p.has_mr_enclave,
         in p.mr_enclave.as_slice(),
-        in span(in b, q.mr_enclave, SGX_MR_LEN),
+        in b[q.mr_enclave..(q.mr_enclave +% SGX_MR_LEN)],
         p.has_mr_signer,
         in p.mr_signer.as_slice(),
-        in span(in b, q.mr_signer, SGX_MR_LEN),
+        in b[q.mr_signer..(q.mr_signer +% SGX_MR_LEN)],
         p.has_isv_prod_id,
         p.isv_prod_id,
         q.isv_prod_id,
@@ -691,7 +707,7 @@ pub fn sgx_enclave_policy_check(in b: Slice[u8], q: SgxQuote, in p: SgxEnclavePo
         q.isv_svn,
         p.has_report_data,
         in p.report_data.as_slice(),
-        in span(in b, q.report_data, REPORT_DATA_LEN),
+        in b[q.report_data..(q.report_data +% REPORT_DATA_LEN)],
     );
     if code == SGX_POLICY_OK {
         return;

@@ -8,6 +8,7 @@ use self::util::is_zero32;
 // The export ABI has no f32, so an f32 crosses the boundary as its bit
 // pattern (a `u32`), as in @vesper/tensor.
 use self::couple::substep as cp_substep;
+use self::articulated::Articulation;
 use self::articulation::step as a_step;
 use self::ccd::pair_toi as c_pair_toi;
 use self::cells::detect as w_detect_cells;
@@ -53,11 +54,20 @@ use self::sap::{
     sortable as s_sortable,
     write_pairs as s_write_pairs,
 };
+use self::simd::{
+    ground16 as sd_ground16,
+    ground4 as sd_ground4,
+    ground8 as sd_ground8,
+    pair16 as sd_pair16,
+    pair4 as sd_pair4,
+    pair8 as sd_pair8,
+};
 use self::sleep::{update_sleep_pass as s_update_sleep_pass, wake_island_pass as s_wake_island_pass};
 use self::soft::substeps as s_substeps;
 use self::solve::solve as r_solve;
 use self::engine::World;
 use self::soft_world::{SoftMesh, SoftWorld};
+use self::rigid_world::RigidWorld;
 use self::tile::{TiledBodies, from_records as k_tiles_from_records};
 use self::world::substeps as w_substeps;
 
@@ -1434,6 +1444,179 @@ pub fn simd_pair_portable(
     active_mask
 }
 
+// The widest vector `simd_pair_lanes` and `simd_ground_lanes` use for each
+// request (`lanes`: 16 AVX-512, 8 AVX2, 4 NEON and SSE; anything less runs
+// the scalar reference). `Isa::supported` is decided by the target this
+// object is built for, not by the running CPU, so an object built for the
+// x86_64 baseline runs a wider request on 4-lane vectors, and a request the
+// target cannot run falls back to the next narrower path. Every path gives
+// the scalar reference's bits.
+const SIMD_LANES_AVX512: u64 = 16;
+const SIMD_LANES_AVX2: u64 = 8;
+const SIMD_LANES_BASELINE: u64 = 4;
+
+// `simd::solve_pair` (src/simd.rs): one pair batch, `lanes` as above.
+pub fn simd_pair_lanes(
+    lanes: u64,
+    in pa: Slice[u32],
+    in pb: Slice[u32],
+    in wa: Slice[u32],
+    in wb: Slice[u32],
+    in target: Slice[u32],
+    in alpha: Slice[u32],
+    inequality: u16,
+    inv_h2: u32,
+    inout out_na: Slice[u32],
+    inout out_nb: Slice[u32],
+    inout out_normal: Slice[u32],
+    inout out_sa: Slice[u32],
+    inout out_sb: Slice[u32],
+    inout out_w: Slice[u32],
+) -> u16 eff [Fail[RuntimeError]] {
+    if lanes >= SIMD_LANES_AVX512 {
+        if Isa::supported[Avx512]() {
+            return wrapping_u16(sd_pair16(
+                in pa,
+                in pb,
+                in wa,
+                in wb,
+                in target,
+                in alpha,
+                inequality,
+                inv_h2,
+                inout out_na,
+                inout out_nb,
+                inout out_normal,
+                inout out_sa,
+                inout out_sb,
+                inout out_w,
+            ));
+        }
+    }
+    if lanes >= SIMD_LANES_AVX2 {
+        if Isa::supported[Avx2]() {
+            return wrapping_u16(sd_pair8(
+                in pa,
+                in pb,
+                in wa,
+                in wb,
+                in target,
+                in alpha,
+                inequality,
+                inv_h2,
+                inout out_na,
+                inout out_nb,
+                inout out_normal,
+                inout out_sa,
+                inout out_sb,
+                inout out_w,
+            ));
+        }
+    }
+    if lanes >= SIMD_LANES_BASELINE {
+        if Isa::supported[Baseline128]() {
+            return wrapping_u16(sd_pair4(
+                in pa,
+                in pb,
+                in wa,
+                in wb,
+                in target,
+                in alpha,
+                inequality,
+                inv_h2,
+                inout out_na,
+                inout out_nb,
+                inout out_normal,
+                inout out_sa,
+                inout out_sb,
+                inout out_w,
+            ));
+        }
+    }
+    simd_pair_portable(
+        in pa,
+        in pb,
+        in wa,
+        in wb,
+        in target,
+        in alpha,
+        inequality,
+        inv_h2,
+        inout out_na,
+        inout out_nb,
+        inout out_normal,
+        inout out_sa,
+        inout out_sb,
+        inout out_w,
+    )
+}
+
+// `simd::solve_ground` (src/simd.rs): one ground batch, `lanes` as above.
+pub fn simd_ground_lanes(
+    lanes: u64,
+    in py: Slice[u32],
+    in radius: Slice[u32],
+    in wa: Slice[u32],
+    in alpha: Slice[u32],
+    ground: u32,
+    inv_h2: u32,
+    inout out_y: Slice[u32],
+    inout out_corr: Slice[u32],
+) -> u16 eff [Fail[RuntimeError]] {
+    if lanes >= SIMD_LANES_AVX512 {
+        if Isa::supported[Avx512]() {
+            return wrapping_u16(sd_ground16(
+                in py,
+                in radius,
+                in wa,
+                in alpha,
+                ground,
+                inv_h2,
+                inout out_y,
+                inout out_corr
+            ));
+        }
+    }
+    if lanes >= SIMD_LANES_AVX2 {
+        if Isa::supported[Avx2]() {
+            return wrapping_u16(sd_ground8(
+                in py,
+                in radius,
+                in wa,
+                in alpha,
+                ground,
+                inv_h2,
+                inout out_y,
+                inout out_corr
+            ));
+        }
+    }
+    if lanes >= SIMD_LANES_BASELINE {
+        if Isa::supported[Baseline128]() {
+            return wrapping_u16(sd_ground4(
+                in py,
+                in radius,
+                in wa,
+                in alpha,
+                ground,
+                inv_h2,
+                inout out_y,
+                inout out_corr
+            ));
+        }
+    }
+    simd_ground_portable(
+        in py,
+        in radius,
+        in wa,
+        in alpha,
+        ground,
+        inv_h2,
+        inout out_y,
+        inout out_corr
+    )
+}
+
 const WORLD_MAX_BODIES: u64 = 2147483647;
 const WORLD_MAX_SUBSTEPS: u32 = 64;
 
@@ -1933,4 +2116,208 @@ pub fn soft_mesh_particles(in m: SoftMesh) -> ChunkSeq[u32] {
 
 pub fn soft_mesh_constraints(in m: SoftMesh) -> ChunkSeq[u32] {
     m.constraints()
+}
+
+// ---------------------------------------------------------------------------
+// articulation.rs `Articulation`, as a Vesper type (articulated.ves).
+// Reasons are codes.
+
+pub copy enum ArticulationFailure {
+    InvalidConfig(u8),
+    InvalidLink {
+        link: usize,
+        reason: u8,
+    },
+    TooManyLinks {
+        links: usize,
+    },
+    UnknownLink {
+        link: usize,
+    },
+    Singular {
+        link: usize,
+    },
+    NonFinite {
+        link: usize,
+    },
+    TickOverflow,
+}
+
+pub fn articulation_new(
+    dt: f64,
+    substeps: u32,
+    gx: f64,
+    gy: f64,
+    gz: f64,
+    in lu: Slice[u64],
+    in lf: Slice[f64]
+) -> Articulation eff [Fail[ArticulationFailure]] {
+    self::articulated::new(dt, substeps, gx, gy, gz, in lu, in lf)
+}
+
+pub fn articulation_tick(in a: Articulation) -> u64 {
+    a.tick()
+}
+
+pub fn articulation_len(in a: Articulation) -> u64 {
+    a.len()
+}
+
+pub fn articulation_q(in a: Articulation, link: u64) -> f64 {
+    a.q_at(link)
+}
+
+pub fn articulation_qd(in a: Articulation, link: u64) -> f64 {
+    a.qd_at(link)
+}
+
+pub fn articulation_qdd(in a: Articulation, link: u64) -> f64 {
+    a.qdd_at(link)
+}
+
+pub fn articulation_friction(in a: Articulation, link: u64) -> f64 {
+    a.friction_at(link)
+}
+
+pub fn articulation_set_state(
+    inout a: Articulation,
+    link: u64,
+    q: f64,
+    qd: f64
+) eff [Fail[ArticulationFailure]] {
+    a.set_state(link, q, qd)
+}
+
+pub fn articulation_set_joint_torque(
+    inout a: Articulation,
+    link: u64,
+    tau: f64
+) eff [Fail[ArticulationFailure]] {
+    a.set_joint_torque(link, tau)
+}
+
+pub fn articulation_set_drive(
+    inout a: Articulation,
+    link: u64,
+    present: u32,
+    target_position: f64,
+    target_velocity: f64,
+    stiffness: f64,
+    damping: f64,
+    max_effort: f64
+) eff [Fail[ArticulationFailure]] {
+    a.set_drive(
+        link,
+        present != 0,
+        target_position,
+        target_velocity,
+        stiffness,
+        damping,
+        max_effort
+    )
+}
+
+pub fn articulation_forward_dynamics(inout a: Articulation) eff [Fail[ArticulationFailure]] {
+    a.forward_dynamics()
+}
+
+pub fn articulation_step_world(inout a: Articulation) eff [Fail[ArticulationFailure]] {
+    a.step()
+}
+
+pub fn articulation_link_poses(in a: Articulation, inout dst: Slice[f64]) -> bool {
+    a.link_poses(inout dst)
+}
+
+pub fn articulation_com_world(in a: Articulation, link: u64, inout dst: Slice[f64]) -> bool {
+    a.com_world(link, inout dst)
+}
+
+pub fn articulation_energy(in a: Articulation, inout dst: Slice[f64]) -> bool {
+    a.energy(inout dst)
+}
+
+pub fn articulation_hash_into(in a: Articulation, inout dst: Slice[u8]) -> bool {
+    a.hash_into(inout dst)
+}
+
+// ---------------------------------------------------------------------------
+// rigid.rs `RigidWorld` (rigid_world.ves has the packed layouts and the
+// reason codes).
+
+pub copy enum RigidFailure {
+    InvalidConfig(u8),
+    InvalidCollider {
+        collider: usize,
+        reason: u8,
+    },
+    InvalidBody {
+        body: usize,
+        field: u8,
+    },
+    UnknownCollider {
+        body: usize,
+        collider: u32,
+    },
+    ManifoldOverflow {
+        capacity: usize,
+    },
+    Narrowphase {
+        a: usize,
+        b: usize,
+        error: u8,
+    },
+    Coloring(ColoringError),
+    Lbvh(LbvhError),
+    SweepAndPrune(SapError),
+    TickOverflow,
+    NonFinite {
+        body: usize,
+    },
+    InvalidJoint {
+        joint: usize,
+        reason: u8,
+    },
+    InvalidThreads(usize),
+}
+
+pub fn rigid_world_new(
+    in cfg: Slice[u32],
+    max_manifolds: u64,
+    in colliders: Slice[u32],
+    in bodies: Slice[u32],
+) -> RigidWorld eff [Fail[RigidFailure]] {
+    self::rigid_world::new(in cfg, max_manifolds, in colliders, in bodies)
+}
+
+pub fn rigid_world_tick(in w: RigidWorld) -> u64 {
+    w.tick()
+}
+
+pub fn rigid_world_len(in w: RigidWorld) -> u64 {
+    w.len()
+}
+
+pub fn rigid_world_read_body(in w: RigidWorld, i: u64, inout dst: Slice[u32]) -> bool {
+    w.read_body(i, inout dst)
+}
+
+pub fn rigid_world_hash_into(in w: RigidWorld, inout dst: Slice[u8]) -> bool {
+    w.hash_into(inout dst)
+}
+
+pub fn rigid_world_step(inout w: RigidWorld) eff [Fail[RigidFailure]] {
+    w.step()
+}
+
+pub fn rigid_world_manifold_count(in w: RigidWorld) -> u64 {
+    w.manifold_count()
+}
+
+pub fn rigid_world_layer_count(in w: RigidWorld) -> u64 {
+    w.layer_count()
+}
+
+pub fn rigid_world_set_gyroscopic(inout w: RigidWorld, on: bool) {
+    w.set_gyroscopic(on)
 }

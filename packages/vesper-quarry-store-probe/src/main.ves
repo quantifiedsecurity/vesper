@@ -1,0 +1,515 @@
+// `vesper-quarry-store-probe SCRIPT`: runs the operations of SCRIPT, one per
+// line, on the store over a simulated device and prints what each one did,
+// then the state of the store and of the device.
+//
+//   image DATA WAL                load the files DATA and WAL (`-`: empty)
+//                                 as the medium of a fresh device
+//   open POOL PAGES LOG_BYTES     open and recover the store
+//   checkpoint | begin | step N | flush | close
+//   crash_after OPS               the device crashes after OPS more operations
+//
+// Each line prints `N NAME ok ...` or `N NAME err KIND: MESSAGE`, then one
+// state line: the stats, the meta page, the free list and the digests of the
+// two files.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/quarry-catalog::{
+    Meta,
+    meta_column_count,
+    meta_column_name,
+    meta_column_nullable,
+    meta_column_type,
+    meta_index_column,
+    meta_index_count,
+    meta_index_id,
+    meta_index_name,
+    meta_index_order,
+    meta_index_root,
+    meta_index_table,
+    meta_table_count,
+    meta_table_id,
+    meta_table_name,
+    meta_table_next_rowid,
+    meta_table_order,
+    meta_table_root,
+};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_of_sim,
+    device_sync,
+    device_write_at,
+    sim_bytes,
+    sim_crash_after,
+    sim_new,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind};
+use @vesper/quarry-store::{
+    Opened,
+    Recovery,
+    Store,
+    StoreLimits,
+    limits_default,
+    store_blank,
+    store_checkpoint,
+    store_checkpoint_begin,
+    store_checkpoint_step,
+    store_close,
+    store_flush,
+    store_into_device,
+    store_open,
+    store_stats,
+};
+use @vesper/quarry-store-log::LogTail;
+use @vesper/tool-kit::{
+    Arguments, argument, argument_count, arguments, parse_decimal, print, push_decimal
+};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const EQUALS: u8 = 61;
+const COLON: u8 = 58;
+const COMMA: u8 = 44;
+const SEMICOLON: u8 = 59;
+const NO_FILE: Str = "-";
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const STORE_ID: u64 = 1;
+const USAGE: Str = "usage: vesper-quarry-store-probe SCRIPT\n";
+
+const CMD_IMAGE: Str = "image";
+const CMD_OPEN: Str = "open";
+const CMD_CHECKPOINT: Str = "checkpoint";
+const CMD_BEGIN: Str = "begin";
+const CMD_STEP: Str = "step";
+const CMD_FLUSH: Str = "flush";
+const CMD_CLOSE: Str = "close";
+const CMD_CRASH_AFTER: Str = "crash_after";
+// Word positions of the commands, counted from the command word at 0.
+const IMAGE_DATA: u64 = 1;
+const IMAGE_WAL: u64 = 2;
+const OPEN_POOL: u64 = 1;
+const OPEN_PAGES: u64 = 2;
+const OPEN_LOG_BYTES: u64 = 3;
+const ARG_VALUE: u64 = 1;
+
+// The store, open or not (a store that is not open holds the device).
+affine struct World {
+    store: Store,
+    opened: bool,
+}
+
+fn blank_world() -> World {
+    World {
+        store: store_blank(sink device_of_sim(sink sim_new()), limits_default(), STORE_ID),
+        opened: false,
+    }
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE || b == TAB || b == CARRIAGE_RETURN {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(1) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            let _ = parse_decimal(in w.as_slice(), inout value);
+            value
+        },
+        Option::None => 0,
+    }
+}
+
+fn kind_name(kind: StoreErrorKind) -> Str {
+    match kind {
+        StoreErrorKind::StoreIo => "Io",
+        StoreErrorKind::StoreCrashed => "Crashed",
+        StoreErrorKind::Corrupt => "Corrupt",
+        StoreErrorKind::Conflict => "Conflict",
+        StoreErrorKind::Serialization => "Serialization",
+        StoreErrorKind::NotFound => "NotFound",
+        StoreErrorKind::Limit => "Limit",
+        StoreErrorKind::LogFull => "LogFull",
+        StoreErrorKind::State => "State",
+        StoreErrorKind::WrongStore => "WrongStore",
+        StoreErrorKind::Overflow => "Overflow",
+        StoreErrorKind::StoreData => "Data",
+        StoreErrorKind::Sql => "Sql",
+    }
+}
+
+fn tail_name(tail: LogTail) -> Str {
+    match tail {
+        LogTail::None => "none",
+        LogTail::TornHeader => "TornHeader",
+        LogTail::TornPayload => "TornPayload",
+        LogTail::Oversize => "Oversize",
+        LogTail::BadChecksum => "BadChecksum",
+        LogTail::OutOfSequence => "OutOfSequence",
+        LogTail::RegionEnd => "RegionEnd",
+    }
+}
+
+fn push_error(inout text: ChunkSeq[u8], in e: StoreError) {
+    text.extend(in "err ".as_bytes());
+    text.extend(in kind_name(e.kind).as_bytes());
+    text.extend(in ": ".as_bytes());
+    text.extend(in e.message.as_slice());
+    text.push(LINE_FEED);
+}
+
+fn push_field(inout text: ChunkSeq[u8], in name: Str, value: u64) {
+    text.push(SPACE);
+    text.extend(in name.as_bytes());
+    text.push(EQUALS);
+    push_decimal(inout text, value);
+}
+
+fn push_flag(inout text: ChunkSeq[u8], in name: Str, value: bool) {
+    if value {
+        push_field(inout text, in name, 1);
+    } else {
+        push_field(inout text, in name, 0);
+    }
+}
+
+fn fnv(in bytes: ChunkSeq[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for i in 0..bytes.len() {
+        h = (h ^ widen_u64(bytes.try_get(i).unwrap_or(0))) *% FNV_PRIME;
+    }
+    h
+}
+
+fn push_file(inout text: ChunkSeq[u8], in name: Str, in dev: Device, file: FileId) {
+    let bytes = sim_bytes(in dev.sim, file);
+    text.push(SPACE);
+    text.extend(in name.as_bytes());
+    text.push(EQUALS);
+    push_decimal(inout text, bytes.len());
+    text.push(COLON);
+    push_decimal(inout text, fnv(in bytes));
+}
+
+fn push_meta(inout text: ChunkSeq[u8], in meta: Meta) {
+    text.extend(in " m{".as_bytes());
+    push_field(inout text, in "ts", meta.last_ts);
+    push_field(inout text, in "pages", meta.page_count);
+    push_field(inout text, in "rev", meta.catalog_revision);
+    push_field(inout text, in "next", meta.next_table_id);
+    let tables = meta_table_order(in meta);
+    for k in 0..tables.len() {
+        let t = tables.try_get(k).unwrap_or(0);
+        text.extend(in " T:".as_bytes());
+        text.extend(in meta_table_name(in meta, t).as_slice());
+        text.push(COMMA);
+        push_decimal(inout text, meta_table_id(in meta, t));
+        text.push(COMMA);
+        push_decimal(inout text, meta_table_root(in meta, t));
+        text.push(COMMA);
+        push_decimal(inout text, meta_table_next_rowid(in meta, t));
+        for c in 0..meta_column_count(in meta, t) {
+            text.push(SEMICOLON);
+            text.extend(in meta_column_name(in meta, t, c).as_slice());
+            text.push(COLON);
+            push_decimal(inout text, meta_column_type(in meta, t, c));
+            text.push(COLON);
+            push_decimal(inout text, widen_bool(meta_column_nullable(in meta, t, c)));
+        }
+    }
+    let indexes = meta_index_order(in meta);
+    for k in 0..indexes.len() {
+        let i = indexes.try_get(k).unwrap_or(0);
+        text.extend(in " I:".as_bytes());
+        text.extend(in meta_index_name(in meta, i).as_slice());
+        text.push(COMMA);
+        text.extend(in meta_index_table(in meta, i).as_slice());
+        text.push(COMMA);
+        push_decimal(inout text, meta_index_id(in meta, i));
+        text.push(COMMA);
+        push_decimal(inout text, meta_index_column(in meta, i));
+        text.push(COMMA);
+        push_decimal(inout text, meta_index_root(in meta, i));
+    }
+    text.extend(in " }".as_bytes());
+}
+
+fn widen_bool(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn push_state(inout text: ChunkSeq[u8], in w: World) {
+    text.push(SPACE);
+    text.push(SPACE);
+    if w.opened {
+        let s = store_stats(in w.store);
+        push_field(inout text, in "pages", s.pages);
+        push_field(inout text, in "free", s.free_pages);
+        push_field(inout text, in "resident", s.resident);
+        push_field(inout text, in "dirty", s.dirty);
+        push_field(inout text, in "used", s.log_region_used);
+        push_field(inout text, in "region", s.log_region_bytes);
+        push_field(inout text, in "flushes", s.log_flushes);
+        push_field(inout text, in "next_lsn", s.next_lsn);
+        push_field(inout text, in "durable", s.durable_lsn);
+        push_field(inout text, in "evictions", s.evictions);
+        push_field(inout text, in "writes", s.page_writes);
+        push_field(inout text, in "active", s.active_txns);
+        push_field(inout text, in "locks", s.locks);
+        push_field(inout text, in "last_ts", s.last_ts);
+        push_field(inout text, in "visible", s.visible_ts);
+        push_field(inout text, in "pending", s.pending_commits);
+        push_field(inout text, in "groups", s.groups);
+        push_flag(inout text, in "ckpt", s.checkpoint_running);
+        push_field(inout text, in "begun", s.checkpoints_begun);
+        push_field(inout text, in "done", s.checkpoints_done);
+        push_field(inout text, in "retained", s.ssi_retained);
+        push_flag(inout text, in "poisoned", w.store.poisoned);
+        push_meta(inout text, in w.store.meta);
+        text.extend(in " free[".as_bytes());
+        for i in 0..w.store.free.len() {
+            text.push(SPACE);
+            push_decimal(inout text, w.store.free.try_get(i).unwrap_or(0));
+        }
+        text.extend(in " ]".as_bytes());
+    } else {
+        text.extend(in "not open".as_bytes());
+    }
+    push_file(inout text, in "data", in w.store.core.dev, FileId::Data);
+    push_file(inout text, in "wal", in w.store.core.dev, FileId::Wal);
+    text.push(LINE_FEED);
+}
+
+fn push_report(inout text: ChunkSeq[u8], r: Recovery) {
+    push_flag(inout text, in "created", r.created);
+    push_field(inout text, in "records", r.records);
+    push_field(inout text, in "groups", r.groups);
+    push_field(inout text, in "incomplete", r.incomplete);
+    push_flag(inout text, in "previous", r.previous_region);
+    text.extend(in " tail=".as_bytes());
+    text.extend(in tail_name(r.tail).as_bytes());
+    push_field(inout text, in "images", r.images_restored);
+    push_field(inout text, in "redone", r.redone);
+    push_field(inout text, in "skipped", r.skipped);
+    push_field(inout text, in "last_ts", r.last_ts);
+    text.push(LINE_FEED);
+}
+
+fn read_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Writes `file` of the device from the image at `path` (`-`: none).
+fn load(
+    inout w: World,
+    file: FileId,
+    in path: ChunkSeq[u8],
+    inout text: ChunkSeq[u8]
+) eff [Ffi[StdFs], Ffi[QuarryOs]] {
+    if path.len() == 1
+        && path.try_get(0).unwrap_or(0) == NO_FILE.as_bytes().try_get(0).unwrap_or(1)
+    {
+        return;
+    }
+    match read_file(in path.as_slice()) {
+        Option::Some(bytes) => {
+            if bytes.len() > 0 {
+                let _ = device_write_at(inout w.store.core.dev, file, 0, in bytes.as_slice());
+            }
+            let _ = device_sync(inout w.store.core.dev, file);
+        },
+        Option::None => text.extend(in "unreadable ".as_bytes()),
+    }
+}
+
+fn empty_path() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+fn word_or_empty(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut copy = ChunkSeq::new[u8]();
+            copy.extend(in w.as_slice());
+            copy
+        },
+        Option::None => empty_path(),
+    }
+}
+
+fn step(
+    sink w: World,
+    in words: ChunkSeq[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) -> World eff [Ffi[StdFs], Ffi[QuarryOs]] {
+    let mut w = w;
+    if word_is(in words, 0, in CMD_IMAGE) {
+        let data = word_or_empty(in words, IMAGE_DATA);
+        let wal = word_or_empty(in words, IMAGE_WAL);
+        load(inout w, FileId::Data, in data, inout text);
+        load(inout w, FileId::Wal, in wal, inout text);
+        text.extend(in "ok\n".as_bytes());
+        return w;
+    }
+    if word_is(in words, 0, in CMD_CRASH_AFTER) {
+        sim_crash_after(inout w.store.core.dev.sim, word_number(in words, ARG_VALUE));
+        text.extend(in "ok\n".as_bytes());
+        return w;
+    }
+    if word_is(in words, 0, in CMD_OPEN) {
+        let mut limits = limits_default();
+        limits.pool_frames = word_number(in words, OPEN_POOL);
+        limits.max_pages = word_number(in words, OPEN_PAGES);
+        limits.log_region_bytes = word_number(in words, OPEN_LOG_BYTES);
+        let World { store, opened: _ } = w;
+        let opened = store_open(sink store_into_device(sink store), limits, STORE_ID);
+        let Opened { store, ok, error, report } = opened;
+        if ok {
+            text.extend(in "ok".as_bytes());
+            push_report(inout text, report);
+        } else {
+            push_error(inout text, in error);
+        }
+        return World { store, opened: ok };
+    }
+    if !w.opened {
+        text.extend(in "err State: not open\n".as_bytes());
+        return w;
+    }
+    if word_is(in words, 0, in CMD_CHECKPOINT) {
+        match store_checkpoint(inout w.store) {
+            Result::Ok(_) => text.extend(in "ok\n".as_bytes()),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_BEGIN) {
+        match store_checkpoint_begin(inout w.store) {
+            Result::Ok(_) => text.extend(in "ok\n".as_bytes()),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_STEP) {
+        match store_checkpoint_step(inout w.store, word_number(in words, ARG_VALUE)) {
+            Result::Ok(done) => {
+                text.extend(in "ok".as_bytes());
+                push_flag(inout text, in "done", done);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_FLUSH) {
+        match store_flush(inout w.store) {
+            Result::Ok(visible) => {
+                text.extend(in "ok".as_bytes());
+                push_field(inout text, in "visible", visible);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_CLOSE) {
+        match store_close(inout w.store) {
+            Result::Ok(_) => text.extend(in "ok\n".as_bytes()),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else {
+        text.extend(in "?\n".as_bytes());
+    }
+    w
+}
+
+fn run_script(in script: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[QuarryOs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let mut world = blank_world();
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_decimal(inout text, i +% 1);
+                text.push(SPACE);
+                match words.try_get(0) {
+                    Option::Some(w) => text.extend(in w.as_slice()),
+                    Option::None => {},
+                }
+                text.push(SPACE);
+                world = step(sink world, in words, inout text);
+                push_state(inout text, in world);
+            },
+            Option::None => {},
+        }
+    }
+    print(in text.as_slice())
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[QuarryOs]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_file(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

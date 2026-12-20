@@ -326,14 +326,36 @@ fn param_pass(in ck: Ck, f: u32, i: u64) -> u8 {
     ck.param(widen_u64(sig.param_start) +% i).pass
 }
 
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const VTABLE_TAG_SEP_LEN: u64 = 2;
+
 // Whether the symbol `name` is the vtable stub of the trait method `method`
 // (`vtable$Trait$method`): a call on a boxed object resolves to it.
 fn names_vtable_method(in ck: Ck, name: u32, method: u32) -> bool {
-    let size = ck.ctx.names.size(name);
+    let raw_size = ck.ctx.names.size(name);
     let suffix = ck.ctx.names.size(method);
-    if size <= VTABLE_STUB_PREFIX.len() +% suffix +% 1
-        || !ck.ctx.names.has_prefix(name, in VTABLE_STUB_PREFIX.as_bytes())
+    if !ck.ctx.names.has_prefix(name, in VTABLE_STUB_PREFIX.as_bytes()) {
+        return false;
+    }
+    let mut size = raw_size;
+    let mut digits = raw_size;
+    while digits > VTABLE_STUB_PREFIX.len() {
+        let ch = ck.ctx.names.byte(name, digits -% 1);
+        if ch >= DIGIT_ZERO && ch <= DIGIT_NINE {
+            digits = digits -% 1;
+        } else {
+            break;
+        }
+    }
+    if digits < raw_size
+        && digits >= VTABLE_STUB_PREFIX.len() +% VTABLE_TAG_SEP_LEN
+        && ck.ctx.names.byte(name, digits -% 1) == VTABLE_SEPARATOR
+        && ck.ctx.names.byte(name, digits -% VTABLE_TAG_SEP_LEN) == VTABLE_SEPARATOR
     {
+        size = digits -% VTABLE_TAG_SEP_LEN;
+    }
+    if size <= VTABLE_STUB_PREFIX.len() +% suffix +% 1 {
         return false;
     }
     let from = size -% suffix;
@@ -937,6 +959,16 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                     }
                 }
             }
+            if p.kind == E_BINARY && p.y >= B_EQ && p.y <= B_GE && (p.x == at || p.z == at) {
+                let left = ex_type(in ck, p.x);
+                let right = ex_type(in ck, p.z);
+                if left != NONE32
+                    && right != NONE32
+                    && (is_text(in ck, left) || is_text(in ck, right))
+                {
+                    return true;
+                }
+            }
             // A shared view iterated by a `for` (`for m in element.values.as_slice()`)
             // is read in place.
             if p.kind == E_FOR && p.x == at && ck.ex(at).kind == E_CALL {
@@ -1470,7 +1502,9 @@ fn mark_returned_record(in ck: Ck, inout returns: ChunkSeq[u8], e: u32, value: E
 // mentions that binding, regardless of argument order.
 fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
     let value = ck.ex(e);
-    if value.kind == E_NAME {
+    // A returned field place (`return round.output`) leaves the frame as a
+    // whole name does: nothing runs after it that could read the moved field.
+    if value.kind == E_NAME || value.kind == E_FIELD {
         mark(inout returns, e);
         return;
     }
@@ -3768,6 +3802,53 @@ fn function_at(in spans: FunctionSpans, at: u64) -> (u64, u64) {
     (0, NONE64)
 }
 
+// Return the tightest function span enclosing `start..end` (and `site` when present),
+// falling back to `function_at`.
+fn function_at_span(in spans: FunctionSpans, start: u64, end: u64, site: u64) -> (u64, u64) {
+    let mut best_lo: u64 = 0;
+    let mut best_hi = NONE64;
+    let mut link = first_span(in spans.index, start);
+    while link != NONE64 {
+        let k = u64_at(in spans.index.offsets, link) / SPAN_WIDTH;
+        link = u64_at(in spans.index.links, link);
+        let lo = span_start(in spans.rows, k);
+        let hi = span_end(in spans.rows, k);
+        if lo <= start
+            && end <= hi
+            && (site == NONE64 || (lo <= site && site < hi))
+            && (best_hi == NONE64 || (hi -% lo) < (best_hi -% best_lo))
+        {
+            best_lo = lo;
+            best_hi = hi;
+        }
+    }
+    if best_hi != NONE64 {
+        return (best_lo, best_hi);
+    }
+    if site != NONE64 {
+        let mut link = first_span(in spans.index, start);
+        while link != NONE64 {
+            let k = u64_at(in spans.index.offsets, link) / SPAN_WIDTH;
+            link = u64_at(in spans.index.links, link);
+            let lo = span_start(in spans.rows, k);
+            let hi = span_end(in spans.rows, k);
+            if lo <= start
+                && start < hi
+                && lo <= site
+                && site < hi
+                && (best_hi == NONE64 || (hi -% lo) < (best_hi -% best_lo))
+            {
+                best_lo = lo;
+                best_hi = hi;
+            }
+        }
+        if best_hi != NONE64 {
+            return (best_lo, best_hi);
+        }
+    }
+    function_at(in spans, start)
+}
+
 // The end of the checked function around `at`, or of the source.
 fn function_end(in spans: FunctionSpans, at: u64) -> u64 {
     let (_, end) = function_at(in spans, at);
@@ -4127,7 +4208,7 @@ fn move_conflicts(
     if moved.kind == E_NAME && reinitializes_whole_binding(in ck, e, moved, root, site) {
         return false;
     }
-    let end = function_end(in spans, moved.start);
+    let (scope, end) = function_at_span(in spans, moved.start, moved.end, site);
     let terminal = returned && returns_from_function(in ck, moved, end);
     let reach = reach_end(in ck, e, end);
     // A later assignment of exactly the moved place gives it a new value: only
@@ -4150,8 +4231,7 @@ fn move_conflicts(
     {
         return true;
     }
-    let (scope, scope_end) = function_at(in spans, moved.start);
-    move_blocked(in ck, e, root, terminal, scope, scope_end, loops)
+    move_blocked(in ck, e, root, terminal, scope, end, loops)
 }
 
 // Whether `site` is the binder of the element a lent `for` loop binds.
@@ -4493,7 +4573,11 @@ fn move_blocked(
         }
         // A construct starting before or ending past the function is generated
         // code (a generator's lowered frame) whose span reaches into it.
-        if around.start < scope || (moved.end <= scope_end && around.end > scope_end) {
+        if around.start < scope
+            || (around.end > scope_end
+                && (moved.end <= scope_end
+                    || (around.kind == E_LOOP && around.start == moved.start)))
+        {
             continue;
         }
         // An earlier closure argument borrows its whole captured binding.
@@ -5115,7 +5199,7 @@ fn affine_findings(
     if mode_at(in ck, ex_type(in ck, u32_at(in ordered, 0)), ck.ex(e).start) == TyMode::Linear {
         return false;
     }
-    let (scope, scope_end) = function_at(in spans, ck.ex(e).start);
+    let (scope, scope_end) = function_at_span(in spans, ck.ex(e).start, ck.ex(e).end, site);
     // A move out of a borrowed parameter is refused (E0305); Rust still
     // records the place as moved, but without a cause, so a later use is
     // E0303 with no "earlier ownership-taking use" label, and a later move

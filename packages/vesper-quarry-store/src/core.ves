@@ -1,0 +1,516 @@
+// The page cache of the store (`Core` and `FramePool` of
+// crates/vesper-quarry/src/store/frames.rs) with the page checks of
+// pages.rs. Single-threaded: no pins or latches outlive a call, so a page
+// is read by copy.
+//
+// Frames are kept in a table sorted by page (`Slot`), with the page bytes in
+// `frames[slot.slot]`. The victim of an eviction is the least recently used
+// frame; every hit, load and install takes the next tick.
+use @vesper/quarry::{
+    internal_check,
+    page_structure_route,
+    store_pages_check_disk_route,
+    store_pages_lsn,
+    store_pages_seal,
+    store_pages_set_lsn,
+};
+use @vesper/quarry-catalog::{fsm_decode_pages, meta_decode};
+use @vesper/quarry-device::{
+    Device,
+    DeviceError,
+    ErrorKind,
+    FileId,
+    device_read_at,
+    device_write_at,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt, from_device, store_error};
+use @vesper/quarry-store-log::{StoreLog, log_flush_to};
+use @vesper/quarry-tree::pages::leaf_decode;
+
+pub const PAGE_SIZE: u64 = 16384;
+const NOT_FOUND: u64 = 18446744073709551615;
+
+// `store_pages_check_disk_route` and `page_structure_route` results.
+const ROUTE_META: u64 = 0;
+const ROUTE_FSM: u64 = 1;
+const ROUTE_INTERNAL: u64 = 2;
+const ROUTE_LEAF: u64 = 3;
+const ROUTE_UNUSED: u64 = 4;
+const ROUTE_BAD_ID: u64 = 5;
+const ROUTE_BAD_CHECKSUM: u64 = 7;
+// `internal_check` results.
+const INTERNAL_OK: u64 = 0;
+const INTERNAL_BAD_HEADER: u64 = 1;
+const INTERNAL_KEY_ORDER: u64 = 2;
+const INTERNAL_FIXED_CHILD: u64 = 3;
+
+// A resident page: where its bytes are, whether they differ from the data
+// file, and the tick of its last use.
+pub copy struct Slot {
+    pub page: u64,
+    pub frame: u64,
+    pub dirty: bool,
+    pub used: u64,
+}
+
+pub affine struct Core {
+    pub dev: Device,
+    pub log: StoreLog,
+    pub evictions: u64,
+    pub page_writes: u64,
+    // Pages in use (the meta page's count; may exceed the data file length).
+    pub page_count: u64,
+    pub capacity: u64,
+    pub tick: u64,
+    pub slots: ChunkSeq[Slot],
+    pub frames: ChunkSeq[ChunkSeq[u8]],
+    // Frame indexes no slot uses.
+    pub vacant: ChunkSeq[u64],
+}
+
+pub fn core_new(sink dev: Device, sink log: StoreLog, frames: u64, pages: u64) -> Core {
+    Core {
+        dev,
+        log,
+        evictions: 0,
+        page_writes: 0,
+        page_count: pages,
+        capacity: frames,
+        tick: 0,
+        slots: ChunkSeq::new[Slot](),
+        frames: ChunkSeq::new[ChunkSeq[u8]](),
+        vacant: ChunkSeq::new[u64](),
+    }
+}
+
+// ---- messages -------------------------------------------------------------
+
+pub fn push_number(inout buf: ChunkSeq[u8], value: u64) {
+    if value >= 10 {
+        push_number(inout buf, value / 10);
+    }
+    buf.push(wrapping_u8(48 +% (value % 10)));
+}
+
+// `head`, the decimal `n`, then `tail`, as a message of `kind`.
+pub fn number_error(kind: StoreErrorKind, in head: Str, n: u64, in tail: Str) -> StoreError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in head.as_bytes());
+    push_number(inout message, n);
+    message.extend(in tail.as_bytes());
+    StoreError { kind, sql: 0, message }
+}
+
+pub fn pin_error(in message: Str) -> StoreError {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "pin protocol: ".as_bytes());
+    text.extend(in message.as_bytes());
+    StoreError { kind: StoreErrorKind::State, sql: 0, message: text }
+}
+
+// ---- slot table -----------------------------------------------------------
+
+// The position of the first slot at or after `page`.
+fn lower_bound(in slots: ChunkSeq[Slot], page: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = slots.len();
+    while low < high {
+        let mid = low +% ((high -% low) / 2);
+        let s = match slots.try_get(mid) {
+            Option::Some(s) => s,
+            Option::None => return low,
+        };
+        if s.page < page {
+            low = mid +% 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+fn slot_pos(in core: Core, page: u64) -> u64 {
+    let at = lower_bound(in core.slots, page);
+    match core.slots.try_get(at) {
+        Option::Some(s) => {
+            if s.page == page { at } else { NOT_FOUND }
+        },
+        Option::None => NOT_FOUND,
+    }
+}
+
+pub fn resident(in core: Core, page: u64) -> bool {
+    slot_pos(in core, page) != NOT_FOUND
+}
+
+pub fn resident_count(in core: Core) -> u64 {
+    core.slots.len()
+}
+
+pub fn dirty_pages(in core: Core) -> ChunkSeq[u64] {
+    let mut pages = ChunkSeq::new[u64]();
+    for i in 0..core.slots.len() {
+        match core.slots.try_get(i) {
+            Option::Some(s) => {
+                if s.dirty {
+                    pages.push(s.page);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    pages
+}
+
+fn touch(inout core: Core, at: u64) {
+    core.tick = core.tick +% 1;
+    match core.slots.try_get(at) {
+        Option::Some(s) => {
+            let mut t = s;
+            t.used = core.tick;
+            let _ = core.slots.try_set(at, t);
+        },
+        Option::None => {},
+    }
+}
+
+// Adds a frame holding `bytes` for `page` (not resident).
+fn insert_frame(inout core: Core, page: u64, sink bytes: ChunkSeq[u8], dirty: bool) {
+    core.tick = core.tick +% 1;
+    let frame = match core.vacant.pop() {
+        Option::Some(f) => {
+            let _ = core.frames.try_set(f, sink bytes);
+            f
+        },
+        Option::None => {
+            core.frames.push(sink bytes);
+            core.frames.len() -% 1
+        },
+    };
+    let at = lower_bound(in core.slots, page);
+    core.slots.push(Slot { page, frame, dirty, used: core.tick });
+    let mut i = core.slots.len() -% 1;
+    while i > at {
+        let before = match core.slots.try_get(i -% 1) {
+            Option::Some(s) => s,
+            Option::None => break,
+        };
+        let _ = core.slots.try_set(i, before);
+        i = i -% 1;
+    }
+    let _ = core.slots.try_set(at, Slot { page, frame, dirty, used: core.tick });
+}
+
+fn remove_slot(inout core: Core, at: u64) {
+    let gone = match core.slots.try_get(at) {
+        Option::Some(s) => s,
+        Option::None => return,
+    };
+    let mut i = at;
+    while i +% 1 < core.slots.len() {
+        let after = match core.slots.try_get(i +% 1) {
+            Option::Some(s) => s,
+            Option::None => break,
+        };
+        let _ = core.slots.try_set(i, after);
+        i = i +% 1;
+    }
+    let _ = core.slots.pop();
+    let _ = core.frames.try_set(gone.frame, ChunkSeq::new[u8]());
+    core.vacant.push(gone.frame);
+}
+
+fn frame_bytes(in core: Core, at: u64) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    match core.slots.try_get(at) {
+        Option::Some(s) => match core.frames.try_get(s.frame) {
+            Option::Some(f) => copy.extend(in f.as_slice()),
+            Option::None => {},
+        },
+        Option::None => {},
+    }
+    copy
+}
+
+// ---- device ---------------------------------------------------------------
+
+fn is_short_read(in failure: DeviceError) -> bool {
+    match failure.kind {
+        ErrorKind::ShortRead => true,
+        _ => false,
+    }
+}
+
+// Page `id` from the data file. `Ok(None)`: missing (past the end of the
+// file). An invalid page is `Corrupt`.
+pub fn read_disk(
+    in core: Core,
+    id: u64
+) -> Result[Option[ChunkSeq[u8]], StoreError] eff [Ffi[QuarryOs]] {
+    let mut b = ChunkSeq::new[u8]();
+    b.resize(PAGE_SIZE, 0);
+    match device_read_at(in core.dev, FileId::Data, id *% PAGE_SIZE, inout b) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            if is_short_read(in e) {
+                return Result::Ok(Option::None);
+            }
+            return Result::Err(from_device(sink e));
+        },
+    }
+    check_disk(in b.as_slice(), id)?;
+    Result::Ok(Option::Some(b))
+}
+
+// Writes page bytes after flushing the log through their LSN (the WAL rule).
+fn write_page(
+    inout core: Core,
+    page: u64,
+    in bytes: Slice[u8]
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in bytes);
+    log_flush_to(inout core.log, inout core.dev, store_pages_lsn(in copy.as_slice()))?;
+    store_pages_seal(inout copy.as_slice_mut());
+    match device_write_at(inout core.dev, FileId::Data, page *% PAGE_SIZE, in copy.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(e) => return Result::Err(from_device(sink e)),
+    }
+    core.page_writes = core.page_writes +% 1;
+    Result::Ok(true)
+}
+
+// Evicts the least recently used frames (writing dirty ones back) until
+// there is room for one more.
+fn make_room(inout core: Core) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    while core.slots.len() >= core.capacity {
+        let mut victim = NOT_FOUND;
+        let mut oldest: u64 = 0;
+        for i in 0..core.slots.len() {
+            match core.slots.try_get(i) {
+                Option::Some(s) => {
+                    if victim == NOT_FOUND || s.used < oldest {
+                        victim = i;
+                        oldest = s.used;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if victim == NOT_FOUND {
+            return Result::Ok(true);
+        }
+        let s = match core.slots.try_get(victim) {
+            Option::Some(s) => s,
+            Option::None => return Result::Ok(true),
+        };
+        if s.dirty {
+            let bytes = frame_bytes(in core, victim);
+            write_page(inout core, s.page, in bytes.as_slice())?;
+        }
+        remove_slot(inout core, victim);
+        core.evictions = core.evictions +% 1;
+    }
+    Result::Ok(true)
+}
+
+// ---- pages ----------------------------------------------------------------
+
+// A copy of a resident or loadable page.
+pub fn core_copy(
+    inout core: Core,
+    page: u64
+) -> Result[ChunkSeq[u8], StoreError] eff [Ffi[QuarryOs]] {
+    let at = slot_pos(in core, page);
+    if at != NOT_FOUND {
+        touch(inout core, at);
+        return Result::Ok(frame_bytes(in core, at));
+    }
+    if page >= core.page_count {
+        return Result::Err(number_error(
+            StoreErrorKind::Corrupt,
+            in "page ",
+            page,
+            in " is beyond the store"
+        ));
+    }
+    let bytes = match read_disk(in core, page)? {
+        Option::Some(b) => b,
+        Option::None => {
+            return Result::Err(number_error(
+                StoreErrorKind::Corrupt,
+                in "page ",
+                page,
+                in " is missing from the data file",
+            ));
+        },
+    };
+    make_room(inout core)?;
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in bytes.as_slice());
+    insert_frame(inout core, page, sink bytes, false);
+    Result::Ok(copy)
+}
+
+// A clean frame read during recovery.
+pub fn core_insert_clean(
+    inout core: Core,
+    page: u64,
+    sink bytes: ChunkSeq[u8]
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    if resident(in core, page) {
+        return Result::Err(pin_error(in "page already resident"));
+    }
+    make_room(inout core)?;
+    insert_frame(inout core, page, sink bytes, false);
+    Result::Ok(true)
+}
+
+// Publishes one page at `lsn` (recovery, initialization): the frame holds the
+// bytes with that LSN and is dirty.
+pub fn core_install(
+    inout core: Core,
+    page: u64,
+    in bytes: Slice[u8],
+    lsn: u64
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let at = slot_pos(in core, page);
+    let mut fresh = false;
+    if at != NOT_FOUND {
+        touch(inout core, at);
+    } else {
+        make_room(inout core)?;
+        let mut zero = ChunkSeq::new[u8]();
+        zero.resize(PAGE_SIZE, 0);
+        insert_frame(inout core, page, sink zero, false);
+        fresh = true;
+    }
+    let pos = slot_pos(in core, page);
+    let mut s = match core.slots.try_get(pos) {
+        Option::Some(s) => s,
+        Option::None => return Result::Err(pin_error(in "pinned page vanished")),
+    };
+    let old = match core.frames.try_get(s.frame) {
+        Option::Some(f) => store_pages_lsn(in f.as_slice()),
+        Option::None => 0,
+    };
+    if lsn <= old && old != 0 {
+        return Result::Err(pin_error(in "dirty release must advance the page LSN"));
+    }
+    let mut now = ChunkSeq::new[u8]();
+    now.extend(in bytes);
+    store_pages_set_lsn(inout now.as_slice_mut(), lsn);
+    let _ = core.frames.try_set(s.frame, sink now);
+    s.dirty = true;
+    let _ = core.slots.try_set(pos, s);
+    let _ = fresh;
+    Result::Ok(true)
+}
+
+// Writes a resident dirty page (the WAL rule first) and marks it clean.
+pub fn core_write_back(
+    inout core: Core,
+    page: u64
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let at = slot_pos(in core, page);
+    if at == NOT_FOUND {
+        return Result::Ok(true);
+    }
+    let mut s = match core.slots.try_get(at) {
+        Option::Some(s) => s,
+        Option::None => return Result::Ok(true),
+    };
+    if !s.dirty {
+        return Result::Ok(true);
+    }
+    let bytes = frame_bytes(in core, at);
+    write_page(inout core, page, in bytes.as_slice())?;
+    s.dirty = false;
+    let _ = core.slots.try_set(at, s);
+    Result::Ok(true)
+}
+
+// ---- page checks ----------------------------------------------------------
+
+fn internal_failure(code: u64) -> StoreError {
+    if code == INTERNAL_BAD_HEADER {
+        return corrupt(in "internal node header");
+    }
+    if code == INTERNAL_KEY_ORDER {
+        return corrupt(in "internal keys out of order");
+    }
+    if code == INTERNAL_FIXED_CHILD {
+        return corrupt(in "internal child names a fixed page");
+    }
+    corrupt(in "internal node padding")
+}
+
+fn dispatch_route(in b: Slice[u8], id: u64, route: u64, detail: u64) -> Result[bool, StoreError] {
+    if route == ROUTE_META {
+        return match meta_decode(in b) {
+            Result::Ok(_) => Result::Ok(true),
+            Result::Err(e) => Result::Err(e),
+        };
+    }
+    if route == ROUTE_FSM {
+        return match fsm_decode_pages(in b) {
+            Result::Ok(_) => Result::Ok(true),
+            Result::Err(e) => Result::Err(e),
+        };
+    }
+    if route == ROUTE_INTERNAL {
+        let code = internal_check(in b);
+        if code == INTERNAL_OK {
+            return Result::Ok(true);
+        }
+        return Result::Err(internal_failure(code));
+    }
+    if route == ROUTE_LEAF {
+        return match leaf_decode(in b) {
+            Result::Ok(_) => Result::Ok(true),
+            Result::Err(e) => Result::Err(store_error(StoreErrorKind::Corrupt, in e.what)),
+        };
+    }
+    if route == ROUTE_UNUSED {
+        return Result::Ok(true);
+    }
+    if route == ROUTE_BAD_ID {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "page ".as_bytes());
+        push_number(inout message, id);
+        message.extend(in " holds page id ".as_bytes());
+        push_number(inout message, detail);
+        return Result::Err(StoreError { kind: StoreErrorKind::Corrupt, sql: 0, message });
+    }
+    if route == ROUTE_BAD_CHECKSUM {
+        return Result::Err(number_error(
+            StoreErrorKind::Corrupt,
+            in "page ",
+            id,
+            in " failed its checksum"
+        ));
+    }
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in "page ".as_bytes());
+    push_number(inout message, id);
+    message.extend(in " has unexpected kind ".as_bytes());
+    push_number(inout message, detail);
+    Result::Err(StoreError { kind: StoreErrorKind::Corrupt, sql: 0, message })
+}
+
+// Validates a page read from the device: checksum, id and structure.
+pub fn check_disk(in b: Slice[u8], id: u64) -> Result[bool, StoreError] {
+    let mut detail = ChunkSeq::new[u64]();
+    detail.push(0);
+    let route = store_pages_check_disk_route(in b, id, inout detail.as_slice_mut());
+    dispatch_route(in b, id, route, detail.try_get(0).unwrap_or(0))
+}
+
+// Structural validation independent of the checksum (also applied to logged
+// page images and after every redo).
+pub fn check_structure(in b: Slice[u8], id: u64) -> Result[bool, StoreError] {
+    let mut detail = ChunkSeq::new[u64]();
+    detail.push(0);
+    let route = page_structure_route(in b, id, inout detail.as_slice_mut());
+    dispatch_route(in b, id, route, detail.try_get(0).unwrap_or(0))
+}

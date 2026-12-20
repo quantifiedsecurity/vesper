@@ -1,6 +1,10 @@
 namespace Vesper.ArenaCorrespondence
 open _root_.Lookup.Vesper.InternerProof
 
+/-- Both generated modules use the same five Interner fields. -/
+def lookupTable (t : Interner) : Lookup.Vesper.Interner :=
+  ⟨t.text, t.starts, t.hashes, t.slots, t.mask⟩
+
 theorem lookup_named (t : Interner) (fit : Fits (lookupTable t))
     (count : t.hashes.size < 2^64) (offsets : t.starts.size < 2^64)
     (q : Array UInt8) (id : UInt32) :

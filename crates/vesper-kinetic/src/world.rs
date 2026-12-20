@@ -236,8 +236,8 @@ pub const MAX_SEARCH_RADIUS: i32 = 4;
 /// Constraints per batch in [`SolverMode::Batched16`] (one AoSoA tile).
 pub const BATCH_WIDTH: usize = TILE_WIDTH;
 
-/// Default smallest colour that [`World::set_solver_threads`] splits across
-/// threads ([`World::set_parallel_threshold`]); smaller colours are solved on the calling thread (same bits).
+/// Default smallest colour that [`World::set_solver_threads`] solves with the
+/// batched kernels ([`World::set_parallel_threshold`]).
 pub const PARALLEL_MIN_CONSTRAINTS: usize = 256;
 
 /// Most solver threads.
@@ -327,43 +327,6 @@ impl BatchPlan {
             inequality: 0,
         },
     };
-}
-
-/// A reusable barrier that spins briefly before yielding: colour phases
-/// last microseconds, shorter than a futex wake-up.
-struct SpinBarrier {
-    threads: usize,
-    arrived: std::sync::atomic::AtomicUsize,
-    generation: std::sync::atomic::AtomicUsize,
-}
-
-impl SpinBarrier {
-    fn new(threads: usize) -> Self {
-        Self {
-            threads,
-            arrived: std::sync::atomic::AtomicUsize::new(0),
-            generation: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-
-    fn wait(&self) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-        let generation = self.generation.load(Acquire);
-        if self.arrived.fetch_add(1, AcqRel) + 1 == self.threads {
-            self.arrived.store(0, Release);
-            self.generation.fetch_add(1, Release);
-            return;
-        }
-        let mut spins = 0u32;
-        while self.generation.load(Acquire) == generation {
-            if spins < BARRIER_SPINS {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
 }
 
 #[inline]
@@ -484,7 +447,6 @@ pub struct World {
     simd: SimdBackend,
     threads: usize,
     parallel_min: usize,
-    par_out: Vec<Vec<TileUpdate>>,
     plans: Vec<BatchPlan>,
     plan_ranges: Vec<(u32, u32)>,
     timings: StepTimings,
@@ -498,8 +460,8 @@ pub struct World {
     constraint_bodies: Vec<ConstraintBodies>,
     colorer: Colorer,
     lbvh: Option<LbvhScratch>,
-    // A Mutex so that the world stays Sync for the solver threads with a
-    // backend that is only Send; steps reach it through `get_mut`.
+    // A Mutex so that the world stays Sync with a backend that is only
+    // Send; steps reach it through `get_mut`.
     pair_backend: Option<std::sync::Mutex<Box<dyn PairBackend>>>,
     last_layer_count: usize,
     last_manifolds: usize,
@@ -735,7 +697,6 @@ impl World {
             simd: SimdBackend::detect(),
             threads: 1,
             parallel_min: PARALLEL_MIN_CONSTRAINTS,
-            par_out: Vec::new(),
             plans: Vec::new(),
             plan_ranges: Vec::new(),
             timings: StepTimings::default(),
@@ -811,41 +772,39 @@ impl World {
         Ok(())
     }
 
-    /// Solver threads used by [`SolverMode::Batched16`] for colours of at
-    /// least [`PARALLEL_MIN_CONSTRAINTS`] constraints.
+    /// The solver thread count ([`World::set_solver_threads`]).
     pub fn solver_threads(&self) -> usize {
         self.threads
     }
 
-    /// Split large colours across `threads` scoped threads (1 = serial,
-    /// at most [`MAX_SOLVER_THREADS`]). The result is bit-identical for
-    /// every thread count. Reserves each thread's output buffer now; the
-    /// threads themselves are spawned per colour, which allocates, so the
-    /// zero-allocation guarantee of [`World::step_in`] holds for one thread
-    /// only. Only the batched solver is parallel.
+    /// Choose the batched kernels for large colours: with `threads > 1` every
+    /// colour of at least [`PARALLEL_MIN_CONSTRAINTS`] constraints
+    /// ([`World::set_parallel_threshold`]) is solved by the 16-lane batch
+    /// kernels of [`SolverMode::Batched16`] (the Vesper vector kernels
+    /// of [`crate::simd`]). Vesper has no threads, so the plans of a colour
+    /// run in order on the calling thread; they touch disjoint bodies, so the
+    /// result is bit-identical for every thread count and the step stays
+    /// allocation-free. `threads` must be in `1..=`[`MAX_SOLVER_THREADS`].
     pub fn set_solver_threads(&mut self, threads: usize) -> Result<(), StepError> {
         let threads_ok = crate::port::world_solver_threads_ok(threads as u64);
         if !threads_ok {
             return Err(StepError::InvalidConfig("solver threads must be in 1..=64"));
         }
-        let tiles =
-            self.colorer_capacity().div_ceil(BATCH_WIDTH) + 2 * crate::coloring::MAX_COLORS + 2;
-        while self.par_out.len() < threads {
-            self.par_out.push(Vec::with_capacity(tiles));
-        }
         self.threads = threads;
         Ok(())
     }
 
-    /// Smallest colour split across threads (default
+    /// Smallest colour that uses the batched kernels when
+    /// [`World::set_solver_threads`] is above 1 (default
     /// [`PARALLEL_MIN_CONSTRAINTS`]; at least 1). Any value gives the same
-    /// bits; it only trades thread start-up cost against parallel work.
+    /// bits.
     pub fn set_parallel_threshold(&mut self, min_constraints: usize) {
         self.parallel_min = min_constraints.max(1);
     }
 
-    /// Whether some colour of this tick is large enough to split.
-    fn parallel_worthwhile(&self) -> bool {
+    /// Whether some colour of this tick is large enough for the batched
+    /// kernels.
+    fn batched_worthwhile(&self) -> bool {
         self.threads > 1
             && (0..self.colorer.layer_count())
                 .any(|c| self.colorer.layer(c).len() >= self.parallel_min)
@@ -1360,10 +1319,10 @@ impl World {
         let g = self.config.gravity;
         let n = self.bodies.len();
         let restitution = self.material.restitution > 0.0;
-        // The port runs the serial solvers' substeps (Batched16 performs the
+        // The port runs the scalar solver's substeps (Batched16 performs the
         // scalar operation sequence, colour by colour on disjoint bodies);
-        // the multi-threaded Batched16 solver stays here.
-        let substeps = if self.solver == SolverMode::Scalar || !self.parallel_worthwhile() {
+        // the batched kernels for large colours stay here.
+        let substeps = if self.solver == SolverMode::Scalar || !self.batched_worthwhile() {
             let ts = std::time::Instant::now();
             self.substeps_port(contacts);
             solve += ts.elapsed();
@@ -1408,9 +1367,6 @@ impl World {
                             self.project(index, inv_h2, contacts, state);
                         }
                     }
-                }
-                SolverMode::Batched16 if self.parallel_worthwhile() => {
-                    self.project_colors_parallel(inv_h2, state)
                 }
                 SolverMode::Batched16 => {
                     for color in 0..self.plan_ranges.len() {
@@ -1788,7 +1744,7 @@ impl World {
         self.plan_ranges = ranges;
     }
 
-    /// Project one colour plan by plan on this thread.
+    /// Project one colour plan by plan, in order.
     fn project_color_batched(&mut self, color: usize, inv_h2: f32, state: &mut [[f32; 4]]) {
         let (lo, hi) = self.plan_ranges[color];
         let mut u = TileUpdate::EMPTY;
@@ -1796,88 +1752,6 @@ impl World {
             self.solve_plan(&self.bodies, &self.plans[p], inv_h2, &mut u);
             self.apply_update(&u, state);
         }
-    }
-
-    /// Every colour of one substep with the plans of each large colour split
-    /// across `threads` threads. The threads live for the substep; per
-    /// colour they solve their contiguous range of plans against the
-    /// colour's starting state (bodies behind a read lock), and the calling
-    /// thread then applies all updates in plan order under the write lock.
-    /// The plans of a colour touch disjoint bodies, so this is bit-identical
-    /// to the serial solve.
-    fn project_colors_parallel(&mut self, inv_h2: f32, state: &mut [[f32; 4]]) {
-        use std::sync::{Mutex, RwLock};
-        let threads = self.threads;
-        let mut outs = std::mem::take(&mut self.par_out);
-        let bodies = RwLock::new(std::mem::take(&mut self.bodies));
-        {
-            let this = &*self;
-            let colors = this.plan_ranges.len();
-            // The range of plans thread `t` solves in `color`, or nothing if
-            // the colour is small (then the calling thread solves it alone).
-            let range = |color: usize, t: usize| -> (usize, usize) {
-                let (lo, hi) = this.plan_ranges[color];
-                let (lo, hi) = (lo as usize, hi as usize);
-                let constraints: usize = this.plans[lo..hi]
-                    .iter()
-                    .map(|p| usize::from(p.count))
-                    .sum();
-                if constraints < this.parallel_min {
-                    return if t == 0 { (lo, hi) } else { (hi, hi) };
-                }
-                let per = (hi - lo).div_ceil(threads);
-                ((lo + t * per).min(hi), (lo + (t + 1) * per).min(hi))
-            };
-            let slots: Vec<Mutex<&mut Vec<TileUpdate>>> =
-                outs.iter_mut().take(threads).map(Mutex::new).collect();
-            let barrier = SpinBarrier::new(threads);
-            std::thread::scope(|s| {
-                for (t, slot) in slots.iter().enumerate().skip(1) {
-                    let (bodies, barrier) = (&bodies, &barrier);
-                    s.spawn(move || {
-                        let mut u = TileUpdate::EMPTY;
-                        for color in 0..colors {
-                            barrier.wait();
-                            {
-                                let b = bodies.read().expect("solver lock");
-                                let mut out = slot.lock().expect("solver output");
-                                out.clear();
-                                let (lo, hi) = range(color, t);
-                                for p in lo..hi {
-                                    this.solve_plan(&b, &this.plans[p], inv_h2, &mut u);
-                                    out.push(u);
-                                }
-                            }
-                            barrier.wait();
-                        }
-                    });
-                }
-                let mut u = TileUpdate::EMPTY;
-                for color in 0..colors {
-                    barrier.wait();
-                    let (lo, hi) = range(color, 0);
-                    let mut mine = slots[0].lock().expect("solver output");
-                    mine.clear();
-                    {
-                        let b = bodies.read().expect("solver lock");
-                        for p in lo..hi {
-                            this.solve_plan(&b, &this.plans[p], inv_h2, &mut u);
-                            mine.push(u);
-                        }
-                    }
-                    drop(mine);
-                    barrier.wait();
-                    let mut b = bodies.write().expect("solver lock");
-                    for slot in &slots {
-                        for u in slot.lock().expect("solver output").iter() {
-                            apply_update(&mut b, u, state);
-                        }
-                    }
-                }
-            });
-        }
-        self.bodies = bodies.into_inner().expect("solver lock");
-        self.par_out = outs;
     }
 
     /// Write a tile update back to the bodies and the contact state.
@@ -2115,8 +1989,6 @@ impl World {
     }
 }
 
-/// Spins a barrier waiter makes before yielding.
-const BARRIER_SPINS: u32 = 512;
 /// Broadphase half extents are inflated by 2^-7 relative and 2^-20 per unit
 /// of position, so binary32 box rounding never drops a pair.
 const BOX_INFLATE: f32 = 1.0078125;
