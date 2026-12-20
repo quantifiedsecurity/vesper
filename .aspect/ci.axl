@@ -1,67 +1,93 @@
-load("./lib/process.axl", "check", "command", "exit_code")
+load("./lib/process.axl", "command", "cpu_count", "exit_code", "run_pool", "scratch_dir")
+
+_PLATFORM_SUITES = [
+    "aspect-unit",
+    "check-profile",
+    "merge-gate",
+    "hardware-ci",
+    "workflow-tasks",
+    "ci-gate",
+    "platform-completion",
+    "release-validation",
+    "format-proof",
+    "float-json",
+    "ndjson-columns",
+    "doc-navigation",
+    "diagnostics",
+    "rewrite-witness",
+    "doc-links",
+    "source-tooling",
+    "source-macro-fixtures",
+    "stylus-fixtures",
+    "editor-fixtures",
+    "recovery-fixtures",
+    "canonical-protocol-fixtures",
+    "arrow-fixtures",
+    "tensor-interop-fixtures",
+    "tensor-reference-fixtures",
+    "generated-assets",
+    "native-cli",
+    "platform-plan-integration",
+    "cargo-metadata",
+    "bazel-cli",
+    "tls-fixtures",
+    "wasm-fixture-build",
+    "crmath-reference",
+    "rust-test-conversion",
+    "rust-census",
+    "flip-gate",
+    "cranelift-dependencies",
+    "profile-runner",
+    "workflows",
+    "sh7-qualification",
+    "sh7-jit",
+    "automation-policy",
+    "json-test-policy",
+    "logos-sweep",
+    "logos-sweep-summary",
+    "logos-pins",
+    "logos-setup",
+    "lean-toolchains",
+    "lean-workflow",
+    "disk-ci",
+    "runner-ci",
+    "affected-tests",
+    "port-abi-parity",
+    "port-regression",
+    "stage2-wasmtime",
+    "bootstrap-seeds",
+    "simd-fixture",
+    "shipped-compiler",
+    "qualify",
+]
 
 def _platform_tests(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
-    for suite in [
-        "aspect-unit",
-        "check-profile",
-        "merge-gate",
-        "hardware-ci",
-        "workflow-tasks",
-        "ci-gate",
-        "platform-completion",
-        "release-validation",
-        "format-proof",
-        "float-json",
-        "ndjson-columns",
-        "doc-navigation",
-        "diagnostics",
-        "rewrite-witness",
-        "doc-links",
-        "source-tooling",
-        "source-macro-fixtures",
-        "stylus-fixtures",
-        "editor-fixtures",
-        "recovery-fixtures",
-        "canonical-protocol-fixtures",
-        "arrow-fixtures",
-        "tensor-interop-fixtures",
-        "tensor-reference-fixtures",
-        "generated-assets",
-        "native-cli",
-        "platform-plan-integration",
-        "cargo-metadata",
-        "bazel-cli",
-        "tls-fixtures",
-        "wasm-fixture-build",
-        "crmath-reference",
-        "rust-test-conversion",
-        "rust-census",
-        "flip-gate",
-        "cranelift-dependencies",
-        "profile-runner",
-        "workflows",
-        "sh7-qualification",
-        "sh7-jit",
-        "automation-policy",
-        "json-test-policy",
-        "logos-sweep",
-        "logos-sweep-summary",
-        "logos-pins",
-        "logos-setup",
-        "lean-toolchains",
-        "lean-workflow",
-        "disk-ci",
-        "runner-ci",
-        "affected-tests",
-        "port-abi-parity",
-        "port-regression",
-        "stage2-wasmtime",
-        "bootstrap-seeds",
-        "simd-fixture",
-        "shipped-compiler",
-    ]:
-        check(ctx, ctx.std.env.current_exe(), ["ci", "tests", suite], root)
+    exe = ctx.std.env.current_exe()
+    workers = cpu_count(ctx, root)
+    spool = scratch_dir(ctx, "vesper-platform-tests-")
+
+    def spawn_suite(_idx, suite, log):
+        return command(ctx, exe, ["ci", "tests", suite], root).stdout(ctx.std.fs.create(log)).stderr("piped").spawn()
+
+    def report_done(_idx, suite, entry, done, total):
+        status = "PASS" if entry.status.success else "FAIL"
+        ctx.std.io.stdout.write("[%d/%d] %s %s\n" % (done, total, status, suite))
+
+    results = run_pool(ctx, _PLATFORM_SUITES, workers, spawn_suite, spool_dir = spool, on_done = report_done)
+    failures = []
+    for suite, entry in zip(_PLATFORM_SUITES, results):
+        if not entry.status.success:
+            failures.append(suite)
+            ctx.std.io.stderr.write("=== FAIL %s (exit %d) ===\n" % (suite, exit_code(entry.status)))
+            if entry.stdout:
+                ctx.std.io.stderr.write(entry.stdout)
+            if entry.stderr:
+                ctx.std.io.stderr.write(entry.stderr)
+    if failures:
+        ctx.std.io.stderr.write("%d of %d platform test suites failed: %s\n" % (len(failures), len(_PLATFORM_SUITES), ", ".join(failures)))
+        return 1
+    ctx.std.io.stdout.write("Passed all %d platform test suites (%d workers)\n" % (len(_PLATFORM_SUITES), workers))
     return 0
 
 platform_tests = task(

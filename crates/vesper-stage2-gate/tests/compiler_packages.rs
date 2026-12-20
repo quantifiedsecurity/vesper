@@ -4,8 +4,19 @@
 //! `tests/wasm-probes/compiler-packages`.
 mod support;
 
+use std::sync::OnceLock;
 use support::packages::*;
 use support::*;
+
+fn shared_cli() -> &'static Compiler {
+    static CLI: OnceLock<Compiler> = OnceLock::new();
+    CLI.get_or_init(|| {
+        let dir = fresh("compiler-packages-cli");
+        let (cli, _) = build_cli_compiler(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        cli
+    })
+}
 
 #[test]
 fn stage2_fixed_point_lists_every_package() {
@@ -151,12 +162,7 @@ fn cli_engines_override_matches_the_engines_module() {
 fn doc_formats_multi_digit_parser_diagnostic_code() {
     with_large_stack(|| {
         let dir = fresh("doc-parser-code");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let cli = shared_cli();
         let probe = dir.join("bad_yield.ves");
         std::fs::write(&probe, "fn main() -> i64 { yield 1; 0 }\n").unwrap();
         let args = vec![
@@ -180,12 +186,7 @@ fn doc_formats_multi_digit_parser_diagnostic_code() {
 fn doc_admits_empty_and_comment_only_modules() {
     with_large_stack(|| {
         let dir = fresh("doc-admit-empty");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let cli = shared_cli();
         for (file, source) in [
             ("empty.ves", ""),
             ("docs_only.ves", "/// Module documentation.\n"),
@@ -217,12 +218,7 @@ fn doc_admits_empty_and_comment_only_modules() {
 fn cli_script_cli_lowering_matches_rust() {
     with_large_stack(|| {
         let dir = fresh("cli-script-cli");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let cli = shared_cli();
 
         let cases: &[(&str, &str)] = &[
             (
@@ -313,12 +309,7 @@ fn cli_script_cli_lowering_matches_rust() {
 fn cli_build_tee_package_checks_vsys_before_park() {
     with_large_stack(|| {
         let dir = fresh("cli-build-tee-vsys");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let cli = shared_cli();
 
         // 1. Failing package WITHOUT .vsys imports + --tee reports its check error,
         //    not `NOT_YET_TEE_PACKAGE`.
@@ -391,12 +382,7 @@ fn cli_build_tee_package_checks_vsys_before_park() {
 fn cli_migrate_call_modes_package_lookup() {
     with_large_stack(|| {
         let dir = fresh("cli-migrate-call-modes");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let cli = shared_cli();
 
         let pkg_dir = dir.join("pkg");
         std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
@@ -442,12 +428,7 @@ fn cli_migrate_call_modes_package_lookup() {
 fn cli_script_cmd_syntax_error_reports_diagnostics() {
     with_large_stack(|| {
         let dir = fresh("cli-script-cmd-syntax");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let cli = shared_cli();
 
         let path = dir.join("broken_cmd.ves");
         std::fs::write(&path, "fn main() -> i64 { let _ = cmd\"echo hi\"; 1 + }\n").unwrap();

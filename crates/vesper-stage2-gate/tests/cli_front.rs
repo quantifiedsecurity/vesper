@@ -33,14 +33,32 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use support::cli::Answer;
 use support::*;
 
 /// `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
-const STAGE_LOG_SUFFIX: &str = ".stage";
 const FRONT_RESET_SUCCESS: &str = "front_reset=ok";
 const DOC_COMMAND: &str = "doc";
+/// Memory estimates per concurrent worker for `cli_front` tiers (MiB).
+const LIGHT_CASE_MIB: u64 = 512;
+const PACKAGE_CASE_MIB: u64 = 3072;
+const FORGE_CASE_MIB: u64 = 512;
+const TOOL_FACTS_CASE_MIB: u64 = 512;
+const WASM_BUILD_CASE_MIB: u64 = 1024;
+const LEAN_EMIT_CASE_MIB: u64 = 512;
+
+/// Process-wide shared `@vesper/cli` compiler and optional `.stage` sidecar log.
+fn shared_cli() -> &'static (Compiler, Option<String>) {
+    static CLI: OnceLock<(Compiler, Option<String>)> = OnceLock::new();
+    CLI.get_or_init(|| {
+        let dir = fresh("cli-front-cli");
+        let built = build_cli_compiler(&dir, true);
+        let _ = std::fs::remove_dir_all(&dir);
+        built
+    })
+}
 /// The unimplemented pass and backend messages of the CLI front end.
 const PASS_NOT_YET: &str = "not yet in the Rust-free vesper (#2922)";
 const BACKEND_NOT_YET: &str = "this command's backend is not yet in the Rust-free vesper (#2922)";
@@ -1701,8 +1719,23 @@ fn check_forge_inputs(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let work = dir.join("forge-inputs");
     std::fs::create_dir_all(&work).unwrap();
-    for args in forge_input_cases(repo, &work) {
-        judge.run(FAMILY_FORGE_INPUTS, &args, repo, &Settle::default());
+    let all_cases = forge_input_cases(repo, &work);
+    if let Some(cli) = judge.cli {
+        let workers = gate_worker_count(FORGE_CASE_MIB);
+        let answers = run_parallel(&all_cases, workers, |_, args| {
+            let mut argv = vec!["vesper".to_string()];
+            argv.extend(args.iter().cloned());
+            cli.prepared
+                .answer(&argv, repo)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"))
+        });
+        for (args, answer) in all_cases.into_iter().zip(answers) {
+            judge.settle_answer(FAMILY_FORGE_INPUTS, &args, answer, &Settle::default());
+        }
+    } else {
+        for args in all_cases {
+            judge.run(FAMILY_FORGE_INPUTS, &args, repo, &Settle::default());
+        }
     }
     eprintln!(
         "forge inputs: {} answered, {} declined",
@@ -1769,8 +1802,23 @@ fn check_forge_programs(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let work = dir.join("forge-programs");
     std::fs::create_dir_all(&work).unwrap();
-    for args in forge_program_cases(&work) {
-        judge.run(FAMILY_FORGE_PROGRAMS, &args, repo, &Settle::default());
+    let all_cases = forge_program_cases(&work);
+    if let Some(cli) = judge.cli {
+        let workers = gate_worker_count(FORGE_CASE_MIB);
+        let answers = run_parallel(&all_cases, workers, |_, args| {
+            let mut argv = vec!["vesper".to_string()];
+            argv.extend(args.iter().cloned());
+            cli.prepared
+                .answer(&argv, repo)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"))
+        });
+        for (args, answer) in all_cases.into_iter().zip(answers) {
+            judge.settle_answer(FAMILY_FORGE_PROGRAMS, &args, answer, &Settle::default());
+        }
+    } else {
+        for args in all_cases {
+            judge.run(FAMILY_FORGE_PROGRAMS, &args, repo, &Settle::default());
+        }
     }
     eprintln!(
         "forge programs: {} answered, {} declined",
@@ -2484,9 +2532,64 @@ fn check_wasm_programs(judge: &mut Judge) {
     let mut seen = std::collections::BTreeSet::new();
     paths.retain(|path| seen.insert(path.clone()));
     let mut answered = 0;
-    for rel in &paths {
-        if check_target_source(judge, rel, WASM_TARGET) {
-            answered += 1;
+    if let Some(cli) = judge.cli {
+        let dir = judge.dir;
+        let canonical_object = dir.join(format!("{WASM_TARGET}.out"));
+        let canonical_str = canonical_object.to_string_lossy().into_owned();
+        let workers = gate_worker_count(WASM_BUILD_CASE_MIB);
+        let results = run_parallel(&paths, workers, |index, rel| {
+            let object = dir.join(format!("{WASM_TARGET}-{index}.out"));
+            let object_str = object.to_string_lossy().into_owned();
+            let args = vec![
+                String::from("build"),
+                rel.clone(),
+                String::from("--target"),
+                String::from(WASM_TARGET),
+                String::from("-o"),
+                object_str.clone(),
+            ];
+            let _ = std::fs::remove_file(&object);
+            let mut argv = vec!["vesper".to_string()];
+            argv.extend(args.iter().cloned());
+            let answer = cli
+                .prepared
+                .answer(&argv, repo)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            let by_bytes = !WASM_RUN_EQUAL_SOURCES.contains(&rel.as_str());
+            let outputs = if by_bytes {
+                Some(vec![
+                    std::fs::read(&object).unwrap_or_else(|_| OUTPUT_MISSING.to_vec()),
+                ])
+            } else {
+                None
+            };
+            let _ = std::fs::remove_file(&object);
+            (args, object_str, answer, outputs)
+        });
+        let family = format!("{FAMILY_BUILD_PREFIX}{WASM_TARGET}");
+        for (rel, (args, object_str, answer, outputs)) in paths.iter().zip(results) {
+            let key = format!("build {rel} --target {WASM_TARGET} -o {canonical_str}");
+            let waive = |ours: &Answer, row: &goldens::Row| {
+                ours.code == 0 && refused_by_rust_wasm_backend(row)
+            };
+            let settle = Settle {
+                key: Some(key),
+                tokens: vec![(object_str, "$DIR/wasm32-wasip2.out")],
+                waive: Some(&waive),
+                ..Settle::default()
+            };
+            if judge
+                .settle_answer_with_outputs(&family, &args, answer, &settle, outputs)
+                .is_some()
+            {
+                answered += 1;
+            }
+        }
+    } else {
+        for rel in &paths {
+            if check_target_source(judge, rel, WASM_TARGET) {
+                answered += 1;
+            }
         }
     }
     eprintln!("wasm builds answered: {answered} of {}", paths.len());
@@ -3135,22 +3238,79 @@ fn check_tool_facts(judge: &mut Judge) {
         cases.push(chroma("shot", &spans));
     }
     let mut declined_refusals = Vec::new();
-    for template in cases {
-        let _ = std::fs::remove_file(&out);
-        let fill = |a: &String| {
-            a.replace("{out}", &out.to_string_lossy())
-                .replace("{dir}", &fixtures_text)
-        };
-        let args: Vec<String> = template.iter().map(fill).collect();
-        let key = judge.template_key(&template);
-        let settle = Settle {
-            outputs: vec![out.clone()],
-            key: Some(template.join(" ")),
-            tokens: vec![(out.to_string_lossy().into_owned(), "{out}")],
-            ..Settle::default()
-        };
-        if judge.run(FAMILY_TOOL_FACTS, &args, dir, &settle).is_none() && refusals.contains(&key) {
-            declined_refusals.push(key);
+    if let Some(cli) = judge.cli {
+        let workers = gate_worker_count(TOOL_FACTS_CASE_MIB);
+        let prepared_cases: Vec<(Vec<String>, Vec<String>, PathBuf, String)> = cases
+            .into_iter()
+            .enumerate()
+            .map(|(index, template)| {
+                let case_out = dir.join(format!("facts-{index}.json"));
+                let case_out_str = case_out.to_string_lossy().into_owned();
+                let args: Vec<String> = template
+                    .iter()
+                    .map(|a| {
+                        a.replace("{out}", &case_out_str)
+                            .replace("{dir}", &fixtures_text)
+                    })
+                    .collect();
+                (template, args, case_out, case_out_str)
+            })
+            .collect();
+        let results = run_parallel(&prepared_cases, workers, |_, (_, args, case_out, _)| {
+            let _ = std::fs::remove_file(case_out);
+            let mut argv = vec!["vesper".to_string()];
+            argv.extend(args.iter().cloned());
+            let answer = cli
+                .prepared
+                .answer(&argv, dir)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            let bytes = std::fs::read(case_out).unwrap_or_else(|_| OUTPUT_MISSING.to_vec());
+            let _ = std::fs::remove_file(case_out);
+            (answer, bytes)
+        });
+        for ((template, args, _, case_out_str), (answer, bytes)) in
+            prepared_cases.into_iter().zip(results)
+        {
+            let key = judge.template_key(&template);
+            let settle = Settle {
+                key: Some(template.join(" ")),
+                tokens: vec![(case_out_str, "{out}")],
+                ..Settle::default()
+            };
+            if judge
+                .settle_answer_with_outputs(
+                    FAMILY_TOOL_FACTS,
+                    &args,
+                    answer,
+                    &settle,
+                    Some(vec![bytes]),
+                )
+                .is_none()
+                && refusals.contains(&key)
+            {
+                declined_refusals.push(key);
+            }
+        }
+    } else {
+        for template in cases {
+            let _ = std::fs::remove_file(&out);
+            let fill = |a: &String| {
+                a.replace("{out}", &out.to_string_lossy())
+                    .replace("{dir}", &fixtures_text)
+            };
+            let args: Vec<String> = template.iter().map(fill).collect();
+            let key = judge.template_key(&template);
+            let settle = Settle {
+                outputs: vec![out.clone()],
+                key: Some(template.join(" ")),
+                tokens: vec![(out.to_string_lossy().into_owned(), "{out}")],
+                ..Settle::default()
+            };
+            if judge.run(FAMILY_TOOL_FACTS, &args, dir, &settle).is_none()
+                && refusals.contains(&key)
+            {
+                declined_refusals.push(key);
+            }
         }
     }
     assert!(
@@ -3797,9 +3957,7 @@ impl<'a> Judge<'a> {
         cwd: &Path,
         settle: &Settle,
     ) -> Option<Answer> {
-        let key = settle.key.clone().unwrap_or_else(|| args.join(" "));
-        let key = String::from_utf8(self.portable(key.as_bytes(), &settle.tokens)).unwrap();
-        let mut answer = match (self.cli, self.reference) {
+        let answer = match (self.cli, self.reference) {
             (Some(cli), _) => {
                 let mut argv = vec!["vesper".to_string()];
                 argv.extend(args.iter().cloned());
@@ -3810,6 +3968,32 @@ impl<'a> Judge<'a> {
             (None, Some(exe)) => reference(exe, args, cwd),
             (None, None) => unreachable!("a judge needs a side"),
         };
+        self.settle_answer(family, args, answer, settle)
+    }
+
+    /// Settles an already-computed `answer` with the row of `family`.
+    /// `preloaded_outputs` holds bytes already read from temporary output files
+    /// when executed in parallel.
+    fn settle_answer(
+        &mut self,
+        family: &str,
+        args: &[String],
+        answer: Answer,
+        settle: &Settle,
+    ) -> Option<Answer> {
+        self.settle_answer_with_outputs(family, args, answer, settle, None)
+    }
+
+    fn settle_answer_with_outputs(
+        &mut self,
+        family: &str,
+        args: &[String],
+        mut answer: Answer,
+        settle: &Settle,
+        preloaded_outputs: Option<Vec<Vec<u8>>>,
+    ) -> Option<Answer> {
+        let key = settle.key.clone().unwrap_or_else(|| args.join(" "));
+        let key = String::from_utf8(self.portable(key.as_bytes(), &settle.tokens)).unwrap();
         if self.checking()
             && (is_decline(&answer, args) || settle.declined.is_some_and(|f| f(&answer)))
         {
@@ -3822,11 +4006,21 @@ impl<'a> Judge<'a> {
             *self.declined.entry(family.to_string()).or_default() += 1;
             return None;
         }
-        for path in &settle.outputs {
-            answer.stdout.extend_from_slice(OUTPUT_MARK);
-            answer.stdout.extend_from_slice(
-                &std::fs::read(path).unwrap_or_else(|_| OUTPUT_MISSING.to_vec()),
-            );
+        match preloaded_outputs {
+            Some(outputs) => {
+                for bytes in outputs {
+                    answer.stdout.extend_from_slice(OUTPUT_MARK);
+                    answer.stdout.extend_from_slice(&bytes);
+                }
+            }
+            None => {
+                for path in &settle.outputs {
+                    answer.stdout.extend_from_slice(OUTPUT_MARK);
+                    answer.stdout.extend_from_slice(
+                        &std::fs::read(path).unwrap_or_else(|_| OUTPUT_MISSING.to_vec()),
+                    );
+                }
+            }
         }
         answer.stdout = self.portable(&answer.stdout, &settle.tokens);
         answer.stderr = self.portable(&answer.stderr, &settle.tokens);
@@ -5371,26 +5565,22 @@ fn cli_front_answers_as_recorded() {
     with_large_stack(|| {
         let repo = repo();
         let dir = fresh("cli-front");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let (cli, stage_log) = shared_cli();
         // The CLI outgrew the original front-end reservation. Catch a
         // fallback that retains the entire assembly heap even on a host
         // with enough RAM to finish compiling it.
-        let stages = std::fs::read_to_string(sidecar_path(&out, STAGE_LOG_SUFFIX)).unwrap();
-        assert!(stages.contains(FRONT_RESET_SUCCESS), "{stages}");
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
-        check_forge_routes(&cli, &dir);
+        if let Some(stages) = stage_log {
+            assert!(stages.contains(FRONT_RESET_SUCCESS), "{stages}");
+        }
+        check_forge_routes(cli, &dir);
         // Reuse the gate's compiler so the test only builds one CLI at a
         // time within its memory reservation.
         if let Some(runtime) = wasmtime_cli_bin() {
-            check_components(&cli, &fresh("wasm-targets"), &runtime);
+            check_components(cli, &fresh("wasm-targets"), &runtime);
         }
         let mut families = Families(BTreeMap::new());
         let mut forge_answered = {
-            let mut judge = Judge::new(Some(&cli), None, &repo, &dir, &mut families);
+            let mut judge = Judge::new(Some(cli), None, &repo, &dir, &mut families);
             run_helpers(&mut judge);
             judge.answered(FAMILY_FORGE_INPUTS) + judge.answered(FAMILY_FORGE_PROGRAMS)
         };
@@ -5401,13 +5591,43 @@ fn cli_front_answers_as_recorded() {
         let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut vsys_declined = Vec::new();
         let mut valid_declined: Vec<String> = Vec::new();
-        for Case { cwd, args, family } in main_cases(&repo, &dir) {
+        let packages = package_dirs(&repo);
+        let all_cases = main_cases(&repo, &dir);
+        let mut light_indices = Vec::new();
+        let mut package_indices = Vec::new();
+        for (idx, case) in all_cases.iter().enumerate() {
+            let is_package =
+                case.family == VSYS_FAMILY || case.args.iter().any(|a| packages.contains(a));
+            if is_package {
+                package_indices.push(idx);
+            } else {
+                light_indices.push(idx);
+            }
+        }
+        let light_workers = gate_worker_count(LIGHT_CASE_MIB);
+        let package_workers = gate_worker_count(PACKAGE_CASE_MIB);
+        let run_case = |case: &Case| {
             let mut argv = vec!["vesper".to_string()];
-            argv.extend(args.iter().cloned());
-            let ours = cli
-                .prepared
-                .answer(&argv, &cwd)
-                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            argv.extend(case.args.iter().cloned());
+            cli.prepared
+                .answer(&argv, &case.cwd)
+                .unwrap_or_else(|e| panic!("vesper {:?} trapped: {e}", case.args))
+        };
+        let light_answers = run_parallel(&light_indices, light_workers, |_, &idx| {
+            run_case(&all_cases[idx])
+        });
+        let package_answers = run_parallel(&package_indices, package_workers, |_, &idx| {
+            run_case(&all_cases[idx])
+        });
+        let mut answers: Vec<Option<Answer>> = (0..all_cases.len()).map(|_| None).collect();
+        for (idx, ans) in light_indices.into_iter().zip(light_answers) {
+            answers[idx] = Some(ans);
+        }
+        for (idx, ans) in package_indices.into_iter().zip(package_answers) {
+            answers[idx] = Some(ans);
+        }
+        for (Case { cwd, args, family }, ours) in all_cases.into_iter().zip(answers) {
+            let ours = ours.expect("every case completed");
             let row = by_command.entry(family.clone()).or_default();
             let key = args.join(" ");
             let goldens = families.of(&family);
@@ -6155,46 +6375,33 @@ fn cli_emit_lean_answers_generator_fixtures() {
     with_large_stack(|| {
         let repo = repo();
         let dir = fresh("cli-lean-generators");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
-        let emit_path = |path: &str| {
-            let argv: Vec<String> = ["vesper", "emit", path, "--emit", "lean"]
-                .iter()
-                .map(|a| a.to_string())
-                .collect();
-            let answer = cli
-                .prepared
-                .answer(&argv, &repo)
-                .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
-            (argv, answer)
-        };
-        let emit = |name: &str| emit_path(&format!("tests/fixtures/lean_extract/{name}.ves"));
-        let mut wrong = Vec::new();
+        let (cli, _) = shared_cli();
+        enum LeanKind {
+            Scoped,
+            Generator(&'static str),
+            Decline,
+        }
+        let mut jobs: Vec<(String, String, LeanKind)> = Vec::new();
         for name in LEAN_SCOPED_GENERATOR_ANSWERS {
-            let (_, answer) = emit_path(&format!("tests/fixtures/bounded_generics/{name}.ves"));
-            if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
-                wrong.push(format!("{name} should answer:\n{}", show(&answer)));
-            }
+            jobs.push((
+                (*name).to_string(),
+                format!("tests/fixtures/bounded_generics/{name}.ves"),
+                LeanKind::Scoped,
+            ));
         }
         for name in LEAN_GENERATOR_ANSWERS {
-            let (_, answer) = emit(name);
-            if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
-                wrong.push(format!("{name} should answer:\n{}", show(&answer)));
-            }
-            let text = String::from_utf8_lossy(&answer.stdout);
-            if LEAN_CALLBACK_ANSWERS.contains(name) && !text.contains(LEAN_CALLBACK_MODEL) {
-                wrong.push(format!("{name} should model its callback first-order"));
-            }
+            jobs.push((
+                (*name).to_string(),
+                format!("tests/fixtures/lean_extract/{name}.ves"),
+                LeanKind::Generator(name),
+            ));
         }
         for name in LEAN_GENERATOR_DECLINES {
-            let (argv, answer) = emit(name);
-            if !is_decline(&answer, &argv[1..]) {
-                wrong.push(format!("{name} should decline:\n{}", show(&answer)));
-            }
+            jobs.push((
+                (*name).to_string(),
+                format!("tests/fixtures/lean_extract/{name}.ves"),
+                LeanKind::Decline,
+            ));
         }
         // A callback this model does not cover is declined, not modelled wrongly.
         for (label, fixture, from, to) in LEAN_CALLBACK_DECLINED_VARIANTS {
@@ -6205,9 +6412,48 @@ fn cli_emit_lean_answers_generator_fixtures() {
             assert!(original.contains(from), "{fixture} has no `{from}`");
             let path = dir.join(format!("{label}.ves"));
             std::fs::write(&path, original.replace(from, to)).unwrap();
-            let (argv, answer) = emit_path(&path.to_string_lossy());
-            if !is_decline(&answer, &argv[1..]) {
-                wrong.push(format!("{label} should decline:\n{}", show(&answer)));
+            jobs.push((
+                (*label).to_string(),
+                path.to_string_lossy().into_owned(),
+                LeanKind::Decline,
+            ));
+        }
+        let workers = gate_worker_count(LEAN_EMIT_CASE_MIB);
+        let answers = run_parallel(&jobs, workers, |_, (_, path, _)| {
+            let argv: Vec<String> = ["vesper", "emit", path.as_str(), "--emit", "lean"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            let answer = cli
+                .prepared
+                .answer(&argv, &repo)
+                .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
+            (argv, answer)
+        });
+        let mut wrong = Vec::new();
+        for ((name, _, kind), (argv, answer)) in jobs.into_iter().zip(answers) {
+            match kind {
+                LeanKind::Scoped => {
+                    if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
+                        wrong.push(format!("{name} should answer:\n{}", show(&answer)));
+                    }
+                }
+                LeanKind::Generator(gen_name) => {
+                    if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
+                        wrong.push(format!("{name} should answer:\n{}", show(&answer)));
+                    }
+                    let text = String::from_utf8_lossy(&answer.stdout);
+                    if LEAN_CALLBACK_ANSWERS.contains(&gen_name)
+                        && !text.contains(LEAN_CALLBACK_MODEL)
+                    {
+                        wrong.push(format!("{name} should model its callback first-order"));
+                    }
+                }
+                LeanKind::Decline => {
+                    if !is_decline(&answer, &argv[1..]) {
+                        wrong.push(format!("{name} should decline:\n{}", show(&answer)));
+                    }
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

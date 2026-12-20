@@ -3,7 +3,7 @@ load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_source_paths")
 load("./expanded-verifier-coverage.axl", "CHECKER_UNIT")
 load("./lint-contexts.axl", "SIMD_SOURCE", "lint_context_source", "lint_fragment", "needs_lint_contexts", "stage_lint_contexts")
 load("./lib/bazel_exec.axl", "executable", "run_target", "VESPER")
-load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "command", "cpu_count", "exit_code", "memory_capped_workers", "root_path", "run_pool", "scratch_dir", "wasmtime_memory_args")
 load("./logos-sweep.axl", "check_fiber_image")
 
 def _native_cases(ctx: TaskContext, root: str) -> list[str]:
@@ -16,20 +16,31 @@ def _native_cases(ctx: TaskContext, root: str) -> list[str]:
         ctx.std.process.exit(1, "No native example cases")
     return cases
 
-def _expected_exit(ctx: TaskContext, root: str, argv: list[str], name: str, target: str, expected: int):
-    status = command(ctx, argv[0], argv[1:], root).status()
-    actual = exit_code(status)
-    if actual != expected:
-        ctx.std.process.exit(1, "%s: expected %d, got %d" % (name, expected, actual))
-    ctx.std.io.stdout.write("%s: %s exit %d\n" % (name, target, actual))
-
 def _host_examples(ctx: TaskContext, root: str, vesper: str, suffix: str) -> int:
     artifacts = scratch_dir(ctx, "vesper-native-host-")
-    for entry in _native_cases(ctx, root):
-        name, expected = entry.split(":")
-        output = artifacts + "/" + name + suffix
-        check(ctx, vesper, ["build", "examples/" + name + ".ves", "-o", output], root, {"VESPER_BUILD_UI": "simple"})
-        _expected_exit(ctx, root, [output], name, "host", int(expected))
+    workers = cpu_count(ctx, root)
+    cases = [(entry.split(":")[0], int(entry.split(":")[1])) for entry in _native_cases(ctx, root)]
+    built = run_pool(
+        ctx,
+        cases,
+        workers,
+        lambda _idx, item, _log: command(ctx, vesper, ["build", "examples/" + item[0] + ".ves", "-o", artifacts + "/" + item[0] + suffix], root, {"VESPER_BUILD_UI": "simple"}).stdout("piped").stderr("piped").spawn(),
+    )
+    for (name, _), res in zip(cases, built):
+        if not res.status.success:
+            ctx.std.io.stderr.write(res.stderr)
+            ctx.std.process.exit(exit_code(res.status), "%s build failed" % name)
+    ran = run_pool(
+        ctx,
+        cases,
+        workers,
+        lambda _idx, item, _log: command(ctx, artifacts + "/" + item[0] + suffix, [], root).stdout("piped").stderr("piped").spawn(),
+    )
+    for (name, expected), res in zip(cases, ran):
+        actual = exit_code(res.status)
+        if actual != expected:
+            ctx.std.process.exit(1, "%s: expected %d, got %d" % (name, expected, actual))
+        ctx.std.io.stdout.write("%s: host exit %d\n" % (name, actual))
     # crates/vesper-flux/vesper/tests/streaming-ingestion is not built here
     # yet: the Stage 2 body hook has no function values or `Emit` handlers
     # (#5717), and the shipped vesper cannot compile its `ingest_emitted` call.
@@ -55,12 +66,6 @@ _start:
     svc #0
 """
 
-def _aarch64_case(ctx: TaskContext, root: str, artifacts: str, vesper: str, linker: str, emulator: str, source: str, name: str, expected: int):
-    output = artifacts + "/" + name.replace("/", "_")
-    check(ctx, vesper, ["emit", source, "--emit", "object", "--target", "aarch64-unknown-linux-gnu", "-o", output + ".o"], root)
-    check(ctx, linker, [artifacts + "/start.o", output + ".o", "-o", output], root)
-    _expected_exit(ctx, root, [emulator, output], name, "AArch64", expected)
-
 def _aarch64(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     artifacts = scratch_dir(ctx, "vesper-aarch64-")
@@ -70,11 +75,44 @@ def _aarch64(ctx: TaskContext) -> int:
     emulator = ctx.std.env.var("QEMU_AARCH64") or "qemu-aarch64"
     ctx.std.fs.write(artifacts + "/start.s", _AARCH64_START)
     check(ctx, assembler, [artifacts + "/start.s", "-o", artifacts + "/start.o"], root)
+    cases = []
     for entry in _native_cases(ctx, root):
         name, expected = entry.split(":")
-        _aarch64_case(ctx, root, artifacts, vesper, linker, emulator, "examples/" + name + ".ves", name, int(expected))
+        cases.append(("examples/" + name + ".ves", name, int(expected), artifacts + "/" + name.replace("/", "_")))
     for name, expected in [("count", 170), ("control", 75)]:
-        _aarch64_case(ctx, root, artifacts, vesper, linker, emulator, "tests/fixtures/loops/" + name + ".ves", "loops/" + name, expected)
+        cases.append(("tests/fixtures/loops/" + name + ".ves", "loops/" + name, expected, artifacts + "/loops_" + name))
+    workers = cpu_count(ctx, root)
+    emitted = run_pool(
+        ctx,
+        cases,
+        workers,
+        lambda _idx, item, _log: command(ctx, vesper, ["emit", item[0], "--emit", "object", "--target", "aarch64-unknown-linux-gnu", "-o", item[3] + ".o"], root).stdout("piped").stderr("piped").spawn(),
+    )
+    for (_, name, _, _), res in zip(cases, emitted):
+        if not res.status.success:
+            ctx.std.io.stderr.write(res.stderr)
+            ctx.std.process.exit(exit_code(res.status), "%s AArch64 emit failed" % name)
+    linked = run_pool(
+        ctx,
+        cases,
+        workers,
+        lambda _idx, item, _log: command(ctx, linker, [artifacts + "/start.o", item[3] + ".o", "-o", item[3]], root).stdout("piped").stderr("piped").spawn(),
+    )
+    for (_, name, _, _), res in zip(cases, linked):
+        if not res.status.success:
+            ctx.std.io.stderr.write(res.stderr)
+            ctx.std.process.exit(exit_code(res.status), "%s AArch64 link failed" % name)
+    ran = run_pool(
+        ctx,
+        cases,
+        workers,
+        lambda _idx, item, _log: command(ctx, emulator, [item[3]], root).stdout("piped").stderr("piped").spawn(),
+    )
+    for (_, name, expected, _), res in zip(cases, ran):
+        actual = exit_code(res.status)
+        if actual != expected:
+            ctx.std.process.exit(1, "%s: expected %d, got %d" % (name, expected, actual))
+        ctx.std.io.stdout.write("%s: AArch64 exit %d\n" % (name, actual))
     return 0
 
 test_aarch64 = task(
@@ -203,6 +241,21 @@ def _exclusions(ctx: TaskContext, root: str) -> dict:
     lines = ctx.std.fs.read_to_string(root + "/scripts/fmt-exclude.txt").splitlines()
     return {line.strip(): True for line in lines if line.strip() and not line.strip().startswith("#")}
 
+def _chunk_files(files: list[str], chunks: int) -> list[list[str]]:
+    count = chunks if chunks > 0 else 1
+    if count > len(files):
+        count = len(files)
+    base = len(files) // count
+    extra = len(files) % count
+    groups = []
+    start = 0
+    for index in range(count):
+        size = base + (1 if index < extra else 0)
+        if size > 0:
+            groups.append(files[start:start + size])
+            start += size
+    return groups
+
 def _fmt_check(ctx: TaskContext, root: str, binary: str) -> int:
     tracked = sorted([path for path in capture(ctx, "git", ["ls-files", "-z", "--", "*.ves"], root).split("\x00") if path])
     known = {path: True for path in tracked}
@@ -213,30 +266,39 @@ def _fmt_check(ctx: TaskContext, root: str, binary: str) -> int:
     files = [path for path in tracked if path not in skip]
     if not files:
         ctx.std.process.exit(1, "no .ves files to check")
-    scratch = scratch_dir(ctx, "vesper-fmt-")
-    stdout = scratch + "/stdout"
-    stderr = scratch + "/stderr"
-    cmd = command(ctx, binary, ["fmt", "--check", "--json", "--"] + files, root)
-    child = cmd.stdout(ctx.std.fs.create(stdout)).stderr(ctx.std.fs.create(stderr)).spawn()
-    status = child.try_wait(timeout_ms = 600000)
-    if status == None:
-        child.kill()
-        child.wait()
-        ctx.std.process.exit(1, "vesper fmt timed out after 600 seconds")
-    report = json.try_decode(ctx.std.fs.read_to_string(stdout))
-    if report == None:
-        ctx.std.process.exit(1, "vesper fmt did not report JSON (exit %d): %s" % (exit_code(status), ctx.std.fs.read_to_string(stderr)))
-    entries = report["files"] if "files" in report else [dict(report, path = files[0])]
-    bad = [entry for entry in entries if entry["status"] != "unchanged"]
+    workers = cpu_count(ctx, root)
+    groups = _chunk_files(files, workers)
+    spool = scratch_dir(ctx, "vesper-fmt-")
+    timeout = ctx.std.process.which("timeout") if ctx.std.env.os() == "linux" else None
+
+    def spawn_chunk(idx, chunk, log_path):
+        argv = ["fmt", "--check", "--json", "--"] + chunk
+        exe = timeout or binary
+        full_argv = ([_FMT_TIMEOUT, binary] + argv) if timeout else argv
+        return command(ctx, exe, full_argv, root).stdout(ctx.std.fs.create(log_path)).stderr("piped").spawn()
+
+    outputs = run_pool(ctx, groups, len(groups), spawn_chunk, spool_dir = spool)
+    bad = []
+    failed = False
+    for chunk, result in zip(groups, outputs):
+        if not result.status.success:
+            failed = True
+        report = json.try_decode(result.stdout)
+        if report == None:
+            ctx.std.process.exit(1, "vesper fmt did not report JSON (exit %d): %s" % (exit_code(result.status), result.stderr))
+        entries = report["files"] if "files" in report else [dict(report, path = chunk[0])]
+        for entry in entries:
+            if entry["status"] != "unchanged":
+                bad.append(entry)
     for entry in bad:
         ctx.std.io.stdout.write("%s: %s\n" % (entry["path"], entry.get("error", entry["status"])))
-    if bad or not status.success:
+    if bad or failed:
         ctx.std.io.stderr.write(
             "%d of %d .ves files are not canonically formatted. Run `vesper fmt <file>` on them, or add a reviewed entry to scripts/fmt-exclude.txt.\n" %
             (len(bad), len(files)),
         )
         return 1
-    ctx.std.io.stdout.write("vesper fmt --check: %d files canonical, %d excluded\n" % (len(files), len(skip)))
+    ctx.std.io.stdout.write("vesper fmt --check: %d files canonical, %d excluded (%d workers)\n" % (len(files), len(skip), len(groups)))
     return 0
 
 def _check_fmt(ctx: TaskContext) -> int:
@@ -274,9 +336,13 @@ test_fmt = task(
 )
 
 _CLI_WASM = "//:cli_wasm"
-# A compiler graph can occupy most of a CI runner. Larger hosts can opt in
-# to parallel package analysis with VESPER_LINT_JOBS.
+_FMT_TIMEOUT = "600s"
+# A compiler graph can occupy most of a CI runner. Larger hosts scale up
+# automatically via memory_capped_workers, and VESPER_LINT_JOBS overrides it.
 _LINT_PACKAGE_WORKERS = 1
+_LINT_PACKAGE_MIB_PER_WORKER = 14336
+_LINT_MODULE_MIB_PER_WORKER = 768
+_LINT_RESERVE_MIB = 3072
 # Each CLI graph can occupy over 16 GiB. Avoid running them alongside
 # other package checks even when a larger pool has been requested.
 _LINT_SERIAL_PACKAGES = ["packages/vesper-cli", "packages/vesper-cli-engine-commands"]
@@ -376,6 +442,7 @@ def _lint_batch(ctx, root, wasmtime, target, paths, workers, isolated, profile, 
     results = []
     killed = []
     timeout = ctx.std.process.which("timeout") if ctx.std.env.os() == "linux" else None
+    mem_args = wasmtime_memory_args(ctx)
     for i in range(len(paths) + workers):
         if len(active) == workers or (active and i >= len(paths)):
             ready = 0
@@ -408,7 +475,7 @@ def _lint_batch(ctx, root, wasmtime, target, paths, workers, isolated, profile, 
                 ctx.std.io.stderr.write("vesper lint: %d/%d %s processed\n" % (done, len(paths), unit))
         if i < len(paths):
             path = paths[i]
-            argv = ["run", "--allow-precompiled", "--dir", root + "::.", "--argv0", "vesper", target, "lint", path, "--json"]
+            argv = ["run"] + mem_args + ["--allow-precompiled", "--dir", root + "::.", "--argv0", "vesper", target, "lint", path, "--json"]
             if isolated:
                 argv.append("--isolated")
             elif profile:
@@ -609,7 +676,7 @@ def _lint_target(ctx, root, cli_wasm, wasmtime):
     if cli_wasm.endswith(".cwasm"):
         return cli_wasm
     target = scratch_dir(ctx, "vesper-lint-") + "/vesper-cli.cwasm"
-    check(ctx, wasmtime, ["compile", cli_wasm, "-o", target], root)
+    check(ctx, wasmtime, ["compile"] + wasmtime_memory_args(ctx) + [cli_wasm, "-o", target], root)
     return target
 
 def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> int:
@@ -634,7 +701,7 @@ def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> in
     contexts = needs_lint_contexts(files)
     workspace = _host_reports(ctx, root, wasmtime, target, groups, reports, errors, contexts)
     packages = sorted([folder for folder in groups if folder and folder != _STAGE1])
-    workers = int(ctx.std.env.var("VESPER_LINT_JOBS") or str(_LINT_PACKAGE_WORKERS))
+    workers = int(ctx.std.env.var("VESPER_LINT_JOBS") or str(memory_capped_workers(ctx, root, _LINT_PACKAGE_MIB_PER_WORKER, _LINT_RESERVE_MIB)))
     if workers < 1:
         ctx.std.process.exit(2, "VESPER_LINT_JOBS must be positive")
     for folder, batch, error in _lint_reports(ctx, root, wasmtime, target, packages, workers, False):
@@ -682,7 +749,8 @@ def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> in
     # Loose modules and files outside a package's source roots still
     # need a report. Never clear a package failure.
     remaining = [path for path in files if path not in reports]
-    for path, report, error in _lint_reports(ctx, root, wasmtime, target, remaining, _LINT_MODULE_WORKERS, True):
+    module_workers = memory_capped_workers(ctx, root, _LINT_MODULE_MIB_PER_WORKER, _LINT_RESERVE_MIB)
+    for path, report, error in _lint_reports(ctx, root, wasmtime, target, remaining, module_workers, True):
         reports[path] = report
         if error:
             errors[path] = report.get("error") or error

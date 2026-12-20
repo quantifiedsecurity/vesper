@@ -1,0 +1,50 @@
+"""Unit tests for the `aspect ci qualify` argument parsing and budgeting helpers."""
+
+load("./qualify.axl", "format_summary_line", "heavy_lane_concurrency", "parse_qualify_args", "partition_jobs")
+
+def _equal(actual, expected):
+    if actual != expected:
+        fail("Expected %r, got %r" % (expected, actual))
+
+def _test(_ctx: TaskContext) -> int:
+    defaults = parse_qualify_args([])
+    _equal("wasm-probes" in defaults["lanes"], True)
+    _equal("stage2-fixed-point" in defaults["lanes"], True)
+    _equal("gate-cli-front" in defaults["lanes"], True)
+    _equal(defaults["bless"], False)
+    _equal(defaults["base"], "origin/main")
+    _equal(defaults["jobs"], 0)
+
+    custom = parse_qualify_args(["--lanes", "rustfmt,wasm-probes", "--bless", "--crates", "vesper-stage2-gate", "--base=main", "--jobs=8"])
+    _equal(custom["lanes"], ["rustfmt", "wasm-probes"])
+    _equal(custom["bless"], True)
+    _equal(custom["crates"], ["vesper-stage2-gate"])
+    _equal(custom["base"], "main")
+    _equal(custom["jobs"], 8)
+
+    _equal(partition_jobs(8, 2), [4, 4])
+    _equal(partition_jobs(7, 3), [3, 2, 2])
+    _equal(partition_jobs(2, 4), [1, 1, 1, 1])
+    _equal(partition_jobs(4, 1), [4])
+
+    # Small <= 20 GiB hosts run one heavy lane at a time to avoid OOM kills.
+    _equal(heavy_lane_concurrency(4, 15360, 4), 1)
+    _equal(heavy_lane_concurrency(8, 16384, 3), 1)
+    # Large hosts overlap heavy lanes within CPU and memory budgets.
+    _equal(heavy_lane_concurrency(8, 65536, 4), 4)
+    _equal(heavy_lane_concurrency(2, 65536, 4), 2)
+    _equal(heavy_lane_concurrency(16, 24576, 6), 5)
+
+    _equal(format_summary_line("wasm-probes", True, "290.0s"), "  wasm-probes                PASS 290.0s\n")
+    _equal(format_summary_line("gate-compiler-packages", False, "0.3s"), "  gate-compiler-packages     FAIL 0.3s\n")
+
+    ctx_msg = "Passed qualify parsing and budgeting cases\n"
+    _ctx.std.io.stdout.write(ctx_msg)
+    return 0
+
+test_qualify = task(
+    kind = "qualify",
+    group = ["ci", "tests"],
+    summary = "Verify qualify argument parsing, CPU partitioning, and memory concurrency limits",
+    implementation = _test,
+)

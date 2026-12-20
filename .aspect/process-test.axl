@@ -1,6 +1,6 @@
 """Verify native command construction and exit status handling."""
 
-load("./lib/process.axl", "capture", "exit_code", "scratch_dir")
+load("./lib/process.axl", "available_memory_mib", "capture", "command", "cpu_count", "exit_code", "memory_capped_workers", "run_pool", "scratch_dir", "wasmtime_memory_args")
 
 def _equal(actual, expected):
     if actual != expected:
@@ -15,10 +15,53 @@ def _test(ctx):
     _equal(capture(ctx, "printenv", ["VESPER_TEST_MODE"], root, {"VESPER_TEST_MODE": "test value"}), "test value\n")
     for code, signal, expected in [(0, None, 0), (2, None, 2), (255, None, 255), (None, 9, 137), (None, 15, 143), (None, None, 128)]:
         _equal(exit_code(struct(code = code, signal = signal)), expected)
+    _equal(cpu_count(ctx, root) >= 1, True)
+    _equal(available_memory_mib(ctx) >= 0, True)
+    _equal(memory_capped_workers(ctx, root, 1024, 1024) >= 1, True)
+    mem_args = wasmtime_memory_args(ctx)
+    if ctx.std.env.arch() in ["x86_64", "aarch64"]:
+        _equal(len(mem_args), 2)
+        _equal(mem_args[0], "-O")
+    # Verify run_pool returns results in original index order.
+    items = ["first", "second", "third", "fourth"]
+    done_order = []
+
+    def spawn_item(_idx, label, _log):
+        return command(ctx, "printf", ["%s", label], root).stdout("piped").stderr("piped").spawn()
+
+    def record_done(idx, _item, _res, _done, _total):
+        done_order.append(idx)
+
+    results = run_pool(ctx, items, 4, spawn_item, on_done = record_done)
+    _equal([r.stdout for r in results], items)
+    _equal(all([r.status.success for r in results]), True)
+    _equal(len(done_order), 4)
+    # Verify non-blocking reaping: shorter native sleep finishes before longer one.
+    sleep_done = []
+
+    def spawn_sleep(_idx, delay, _log):
+        return command(ctx, "sleep", [delay], root).stdout("piped").stderr("piped").spawn()
+
+    def record_sleep(idx, _item, _res, _done, _total):
+        sleep_done.append(idx)
+
+    sleep_results = run_pool(ctx, ["0.3", "0", "0"], 3, spawn_sleep, on_done = record_sleep)
+    _equal(all([r.status.success for r in sleep_results]), True)
+    _equal(sleep_done[-1], 0)
+    # Verify spool_dir mode returns stdout and cleans up spool files.
+    spool = scratch_dir(ctx, "vesper-process-spool-")
+
+    def spawn_spool(_idx, item, log_path):
+        return command(ctx, "printf", ["%s", item], root).stdout(ctx.std.fs.create(log_path)).stderr("piped").spawn()
+
+    spooled = run_pool(ctx, ["alpha", "beta"], 2, spawn_spool, spool_dir = spool)
+    _equal([r.stdout for r in spooled], ["alpha", "beta"])
+    _equal(ctx.std.fs.exists(spool + "/0.out"), False)
+    _equal(ctx.std.fs.exists(spool + "/1.out"), False)
     return 0
 
 aspect_unit = task(
     kind = "aspect-unit", group = ["ci", "tests"],
-    summary = "Test native process argument forwarding and status decoding",
+    summary = "Test native process argument forwarding, worker pool, and status decoding",
     implementation = _test,
 )

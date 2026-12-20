@@ -52,22 +52,45 @@ fn hosted_sequence_runtime_objects() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Estimated resident memory per concurrent native-object check (MiB).
+const NATIVE_CHECK_MIB: u64 = 1024;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn stage2_native_objects() {
     let _guard = BOOTSTRAP.lock().unwrap_or_else(PoisonError::into_inner);
     with_large_stack(|| {
         let dir = fresh("native-objects");
         // The native compiler package exceeds the normal bootstrap heap.
-        let wide = seed().next(&dir, "stage2_wide.wasm", "wide Stage 2 (built by the seed)");
+        let wide = self_hosted_stage2(&dir);
         let native = native_object::check_stage2_native_object(&wide, &dir);
-        native_corpus::check_native_corpus(&native, &dir);
-        native_hosted_storage::check_hosted_fixtures(&native, &dir);
-        native_box::check_native_boxes(&native, &dir);
-        native_byte_bridge::check_native_byte_bridge(&native, &dir);
-        native_borrowed::check_native_borrowed(&native, &dir);
-        native_string::check_native_strings(&native, &dir);
-        native_utf8_owned::check_native_utf8(&native, &dir);
-        readonly_object::check_readonly_objects(&wide, &dir);
+        let workers = gate_worker_count(NATIVE_CHECK_MIB);
+        let checks: [&str; 8] = [
+            "corpus",
+            "hosted-storage",
+            "box",
+            "byte-bridge",
+            "borrowed",
+            "string",
+            "utf8-owned",
+            "readonly-object",
+        ];
+        run_parallel(&checks, workers, |_, name| {
+            let sub = dir.join(name);
+            std::fs::create_dir_all(&sub).expect("sub dir");
+            match *name {
+                "corpus" => native_corpus::check_native_corpus(&native, &sub),
+                "hosted-storage" => native_hosted_storage::check_hosted_fixtures(&native, &sub),
+                "box" => native_box::check_native_boxes(&native, &sub),
+                "byte-bridge" => native_byte_bridge::check_native_byte_bridge(&native, &sub),
+                "borrowed" => native_borrowed::check_native_borrowed(&native, &sub),
+                "string" => native_string::check_native_strings(&native, &sub),
+                "utf8-owned" => native_utf8_owned::check_native_utf8(&native, &sub),
+                "readonly-object" => readonly_object::check_readonly_objects(&wide, &sub),
+                other => unreachable!("unknown native check: {other}"),
+            }
+            let _ = std::fs::remove_dir_all(&sub);
+        });
         std::fs::remove_dir_all(dir).unwrap();
     });
 }

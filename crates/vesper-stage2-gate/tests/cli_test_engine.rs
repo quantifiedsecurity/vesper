@@ -46,8 +46,6 @@ const ANVIL_PACKAGE_SUMMARY: &str = "tests: 27 passed, 0 failed (0 file error(s)
 const ANVIL_PACKAGE_FUEL: u64 = 400_000_000_000;
 /// Prints the answers of `vesper` without comparing them (development).
 const SHOW_ENV: &str = "VESPER_TEST_ENGINE_SHOW";
-/// `vesper`, relative to the repository.
-const CLI_PACKAGE: &str = "packages/vesper-cli";
 /// The rest of the engine refusal after `vesper test`.
 const TEST_REFUSED: &str = "vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n";
 /// The directory of the Vesper test suite, relative to the repository.
@@ -559,6 +557,9 @@ fn label(args: &[String]) -> String {
     args.join(" ")
 }
 
+/// Estimated resident memory per concurrent `vesper test` worker (MiB).
+const TEST_ENGINE_CASE_MIB: u64 = 1024;
+
 #[test]
 fn cli_test_engine_answers_as_recorded() {
     if std::env::var_os(goldens::RECORD_ENV).is_some() {
@@ -569,12 +570,7 @@ fn cli_test_engine_answers_as_recorded() {
         let show_only = std::env::var_os(SHOW_ENV).is_some();
         let repo = repo();
         let dir = fresh("cli-test-engine");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
-        let out = dir.join("vesper-cli.wasm");
-        let bytes = b
-            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
-            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
-        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let (cli, _) = build_cli_compiler(&dir, false);
 
         let work = dir.join("work");
         let only = std::env::var(ONLY_ENV).ok();
@@ -582,20 +578,29 @@ fn cli_test_engine_answers_as_recorded() {
         let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
         let mut shown = Vec::new();
         let mut by_label: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for (cwd, args) in cases(&repo, &work) {
-            let label = label(&args);
-            if only
-                .as_ref()
-                .is_some_and(|only| !label.contains(only.as_str()))
-            {
-                continue;
-            }
+        let selected: Vec<(PathBuf, Vec<String>, String)> = cases(&repo, &work)
+            .into_iter()
+            .filter_map(|(cwd, args)| {
+                let lbl = label(&args);
+                if only
+                    .as_ref()
+                    .is_some_and(|only| !lbl.contains(only.as_str()))
+                {
+                    None
+                } else {
+                    Some((cwd, args, lbl))
+                }
+            })
+            .collect();
+        let workers = gate_worker_count(TEST_ENGINE_CASE_MIB);
+        let answers = run_parallel(&selected, workers, |_, (cwd, args, _)| {
             let mut argv = vec!["vesper".to_string()];
             argv.extend(args.iter().cloned());
-            let ours = cli
-                .prepared
-                .answer(&argv, &cwd)
-                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            cli.prepared
+                .answer(&argv, cwd)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"))
+        });
+        for ((_, args, label), ours) in selected.into_iter().zip(answers) {
             let row = by_label.entry(label.clone()).or_default();
             if is_decline(&ours) {
                 assert!(
@@ -622,19 +627,24 @@ fn cli_test_engine_answers_as_recorded() {
                 }
             }
         }
-        for (name, source, stdout) in FIXED_SOURCES {
-            if only
-                .as_ref()
-                .is_some_and(|only| !name.contains(only.as_str()))
-            {
-                continue;
-            }
+        let fixed_selected: Vec<(&str, &str, &str)> = FIXED_SOURCES
+            .iter()
+            .copied()
+            .filter(|(name, _, _)| {
+                only.as_ref()
+                    .is_none_or(|only| name.contains(only.as_str()))
+            })
+            .collect();
+        for (name, source, _) in &fixed_selected {
             std::fs::write(work.join(name), source).unwrap();
-            let argv = ["vesper", "test", name].map(String::from).to_vec();
-            let ours = cli
-                .prepared
+        }
+        let fixed_answers = run_parallel(&fixed_selected, workers, |_, (name, _, _)| {
+            let argv = ["vesper", "test", *name].map(String::from).to_vec();
+            cli.prepared
                 .answer(&argv, &work)
-                .unwrap_or_else(|e| panic!("vesper test {name} trapped: {e}"));
+                .unwrap_or_else(|e| panic!("vesper test {name} trapped: {e}"))
+        });
+        for ((name, _, stdout), ours) in fixed_selected.into_iter().zip(fixed_answers) {
             assert!(
                 ours.code == 0 && ours.stdout == stdout.as_bytes() && ours.stderr.is_empty(),
                 "vesper test {name} answered:\n{}\nexpected stdout:\n{stdout}",

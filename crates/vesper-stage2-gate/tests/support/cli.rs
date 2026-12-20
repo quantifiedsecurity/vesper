@@ -73,24 +73,26 @@ impl PreparedComponent {
                 ctx: b.build(),
                 table: Default::default(),
                 limiter: Default::default(),
+                foreign_served: false,
             },
         );
         store.limiter(|h| &mut h.limiter);
         store.set_fuel(fuel).unwrap();
-        // The components `stub_uncomposed_imports` names are not composed
-        // in: their imports trap.
-        let mut linker = wasmtime::component::Linker::<WasiHost>::new(&self.engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| format!("{e:?}"))?;
-        super::stub_uncomposed_imports(&self.engine, &self.component, &mut linker)?;
-        let instance = linker
-            .instantiate(&mut store, &self.component)
+        let instance = self
+            .instance_pre
+            .instantiate(&mut store)
             .map_err(|e| format!("instantiate: {e:?}"))?;
-        let iface = instance
-            .get_export_index(&mut store, None, super::ENTRY_INTERFACE)
-            .ok_or("no entry interface")?;
-        let main = instance
-            .get_export_index(&mut store, Some(&iface), "main")
-            .ok_or("no main export")?;
+        let main = match self.entry_main {
+            Some(main) => main,
+            None => {
+                let iface = instance
+                    .get_export_index(&mut store, None, super::ENTRY_INTERFACE)
+                    .ok_or("no entry interface")?;
+                instance
+                    .get_export_index(&mut store, Some(&iface), "main")
+                    .ok_or("no main export")?
+            }
+        };
         let func = instance
             .get_func(&mut store, main)
             .ok_or("main is no function")?;

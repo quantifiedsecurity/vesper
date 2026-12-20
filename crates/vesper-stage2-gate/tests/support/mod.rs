@@ -40,6 +40,36 @@ const MIB: usize = 1024 * 1024;
 const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
 pub const WIDE_HEAP_PAGES: &str = "262144";
 const WASM_PAGE_BYTES: usize = 65536;
+/// Address space reserved per linear memory on 64-bit hosts, matching
+/// `crates/vesper-port-harness/src/stage2.rs` and `tools/bazel/stage2_port_builder.bzl`.
+/// Reserving virtual space commits no RAM and prevents Wasmtime from moving and
+/// copying a growing 64-bit heap (which peaks at nearly 2x resident memory).
+pub const MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Optional directory for content-addressed Wasmtime compiled-component cache files.
+pub const CACHE_DIR_ENV: &str = "VESPER_STAGE2_CACHE_DIR";
+/// Optional path to a prebuilt self-hosted Stage 2 component (`.wasm`).
+pub const PREBUILT_STAGE2_ENV: &str = "VESPER_STAGE2_PREBUILT_STAGE2";
+/// Optional path to a prebuilt `@vesper/cli` component (`.wasm`).
+pub const PREBUILT_CLI_ENV: &str = "VESPER_STAGE2_PREBUILT_CLI";
+/// Optional positive integer overriding automatic parallel worker count.
+pub const GATE_JOBS_ENV: &str = "VESPER_GATE_JOBS";
+/// Package path and file names for shared CLI/Stage 2 builds.
+const CLI_PACKAGE_PATH: &str = "packages/vesper-cli";
+const STAGE2_A_NAME: &str = "stage2_a.wasm";
+const STAGE2_B_NAME: &str = "stage2_b.wasm";
+const CLI_WASM_NAME: &str = "vesper-cli.wasm";
+const STAGE_SIDECAR_SUFFIX: &str = ".stage";
+const SYMS_SIDECAR_SUFFIX: &str = ".syms";
+/// Version tag mixed into the compiled-component cache key alongside config settings.
+const CACHE_KEY_VERSION: &[u8] = b"vesper-stage2-gate-cwasm-v1";
+const CACHE_FILE_SUFFIX: &str = ".gate.cwasm";
+const CACHE_TMP_SUFFIX: &str = ".tmp";
+/// Memory budgeting constants for automatic worker sizing.
+const RESERVE_MEMORY_MIB: u64 = 3072;
+const DEFAULT_MIB_PER_WORKER: u64 = 512;
+const KIB_PER_MIB: u64 = 1024;
+const MEMINFO_PATH: &str = "/proc/meminfo";
+const MEM_AVAILABLE_PREFIX: &str = "MemAvailable:";
 
 /// The repository root: the nearest ancestor that holds `packages/` and the
 /// seed. Under Bazel `CARGO_MANIFEST_DIR` is `.` (tests start in their
@@ -94,6 +124,8 @@ pub struct WasiHost {
     ctx: wasmtime_wasi::WasiCtx,
     table: wasmtime::component::ResourceTable,
     limiter: MemLimiter,
+    /// Per-Store state for the denied `vesper:run/foreign` handshake stub.
+    foreign_served: bool,
 }
 impl wasmtime_wasi::WasiView for WasiHost {
     fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
@@ -442,13 +474,11 @@ pub fn stub_uncomposed_imports(
             continue;
         }
         let mut scope = linker.instance(name).map_err(|e| format!("{e:?}"))?;
-        let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for (export, export_item) in instance.exports(engine) {
             if name.starts_with(FOREIGN_IMPORT_PREFIX) && export == FOREIGN_EXCHANGE {
-                let served = served.clone();
                 scope
-                    .func_new(export, move |_, _, _, results| {
-                        served.store(false, std::sync::atomic::Ordering::SeqCst);
+                    .func_new(export, move |mut store, _, _, results| {
+                        store.data_mut().foreign_served = false;
                         results[0] = wasmtime::component::Val::U32(DENIED_HELLO_BYTES);
                         Ok(())
                     })
@@ -456,10 +486,9 @@ pub fn stub_uncomposed_imports(
                 continue;
             }
             if name.starts_with(FOREIGN_IMPORT_PREFIX) && export == FOREIGN_NEXT {
-                let served = served.clone();
                 scope
-                    .func_new(export, move |_, _, _, results| {
-                        let again = served.swap(true, std::sync::atomic::Ordering::SeqCst);
+                    .func_new(export, move |mut store, _, _, results| {
+                        let again = std::mem::replace(&mut store.data_mut().foreign_served, true);
                         let word = if again { 0 } else { DENIED_HELLO_FIRST_WORD };
                         results[0] = wasmtime::component::Val::U64(word);
                         Ok(())
@@ -480,28 +509,93 @@ pub fn stub_uncomposed_imports(
     Ok(())
 }
 
-pub struct PreparedComponent {
-    engine: wasmtime::Engine,
-    component: wasmtime::component::Component,
-    linker: wasmtime::component::Linker<WasiHost>,
+fn engine_config() -> wasmtime::Config {
+    let mut c = wasmtime::Config::new();
+    c.wasm_component_model(true);
+    c.consume_fuel(true);
+    c.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
+    #[cfg(target_pointer_width = "64")]
+    c.memory_reservation(MEMORY_RESERVATION_BYTES);
+    c
 }
 
+fn component_cache_path(cache_dir: &Path, component_bytes: &[u8]) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CACHE_KEY_VERSION);
+    hasher.update(PINNED_WASMTIME_VERSION.as_bytes());
+    hasher.update(&MEMORY_RESERVATION_BYTES.to_le_bytes());
+    hasher.update(component_bytes);
+    let hash = hasher.finalize().to_hex();
+    cache_dir.join(format!("{hash}{CACHE_FILE_SUFFIX}"))
+}
+
+fn compile_or_load_cached(
+    engine: &wasmtime::Engine,
+    component_bytes: &[u8],
+) -> Result<wasmtime::component::Component, String> {
+    use wasmtime::component::Component;
+    let cache_path = std::env::var_os(CACHE_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(|dir| component_cache_path(Path::new(&dir), component_bytes));
+    if let Some(ref path) = cache_path
+        && path.is_file()
+    {
+        // SAFETY: cache files are written atomically by this exact binary
+        // version, Wasmtime version, and Engine config (all hashed in the key).
+        if let Ok(loaded) = unsafe { Component::deserialize_file(engine, path) } {
+            return Ok(loaded);
+        }
+    }
+    let compiled = Component::new(engine, component_bytes).map_err(|e| format!("load: {e:?}"))?;
+    if let Some(ref path) = cache_path
+        && let Ok(serialized) = compiled.serialize()
+        && let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let tmp = path.with_file_name(format!(
+            "{}.{}.{}{CACHE_TMP_SUFFIX}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        if std::fs::write(&tmp, serialized).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+    Ok(compiled)
+}
+
+pub struct PreparedComponent {
+    engine: wasmtime::Engine,
+    instance_pre: wasmtime::component::InstancePre<WasiHost>,
+    entry_main: Option<wasmtime::component::ComponentExportIndex>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PreparedComponent>();
+};
+
 impl PreparedComponent {
-    fn new(component: &[u8]) -> Result<Self, String> {
-        use wasmtime::component::{Component, Linker};
-        let mut c = wasmtime::Config::new();
-        c.wasm_component_model(true);
-        c.consume_fuel(true);
-        c.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
-        let engine = wasmtime::Engine::new(&c).expect("engine");
-        let component = Component::new(&engine, component).map_err(|e| format!("load: {e:?}"))?;
+    fn new(component_bytes: &[u8]) -> Result<Self, String> {
+        use wasmtime::component::Linker;
+        let engine = wasmtime::Engine::new(&engine_config()).expect("engine");
+        let component = compile_or_load_cached(&engine, component_bytes)?;
         let mut linker = Linker::<WasiHost>::new(&engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| format!("{e:?}"))?;
         stub_uncomposed_imports(&engine, &component, &mut linker)?;
+        let instance_pre = linker
+            .instantiate_pre(&component)
+            .map_err(|e| format!("instantiate_pre: {e:?}"))?;
+        let entry_main = component
+            .get_export_index(None, ENTRY_INTERFACE)
+            .and_then(|iface| component.get_export_index(Some(&iface), "main"));
         Ok(Self {
             engine,
-            component,
-            linker,
+            instance_pre,
+            entry_main,
         })
     }
 
@@ -522,21 +616,27 @@ impl PreparedComponent {
                 ctx: b.build(),
                 table: Default::default(),
                 limiter: MemLimiter::default(),
+                foreign_served: false,
             },
         );
         store.limiter(|h| &mut h.limiter);
         let fuel_budget = ctx.fuel.unwrap_or(DEFAULT_FUEL);
         store.set_fuel(fuel_budget).unwrap();
         let instance = self
-            .linker
-            .instantiate(&mut store, &self.component)
+            .instance_pre
+            .instantiate(&mut store)
             .map_err(|e| format!("instantiate: {e:?}"))?;
-        let iface = instance
-            .get_export_index(&mut store, None, ENTRY_INTERFACE)
-            .expect("entry interface");
-        let main = instance
-            .get_export_index(&mut store, Some(&iface), "main")
-            .expect("main export");
+        let main = match self.entry_main {
+            Some(main) => main,
+            None => {
+                let iface = instance
+                    .get_export_index(&mut store, None, ENTRY_INTERFACE)
+                    .expect("entry interface");
+                instance
+                    .get_export_index(&mut store, Some(&iface), "main")
+                    .expect("main export")
+            }
+        };
         let func = instance.get_func(&mut store, main).expect("main func");
         let mut results = vec![Val::Bool(false)];
         if let Err(e) = func.call(&mut store, &[], &mut results) {
@@ -862,4 +962,181 @@ pub fn bootstrap(dir: &Path) -> Chain {
         c.bytes.len()
     );
     Chain { a, b: Some(b) }
+}
+
+impl Compiler {
+    /// Release the raw `.wasm` byte buffer once compiled into `prepared`.
+    pub fn drop_raw_bytes(&mut self) {
+        self.bytes.clear();
+        self.bytes.shrink_to_fit();
+    }
+}
+
+fn load_prebuilt_compiler(env_var: &str, label: &str) -> Option<(Compiler, PathBuf)> {
+    let raw = std::env::var_os(env_var).filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(raw);
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{env_var} read {}: {e}", path.display()));
+    assert!(
+        bytes.starts_with(COMPONENT_HEADER),
+        "{env_var} ({}) is not a component",
+        path.display()
+    );
+    let syms_path = sidecar_path(&path, SYMS_SIDECAR_SUFFIX);
+    let syms = syms_path.is_file().then_some(syms_path);
+    Some((Compiler::new(label, bytes, syms), path))
+}
+
+/// Returns the self-hosted Stage 2 compiler: loads `VESPER_STAGE2_PREBUILT_STAGE2`
+/// when set; otherwise builds Stage A from the seed (skipping Stage B when the
+/// seed is already current) and drops intermediate compilers promptly to cut peak RAM.
+pub fn self_hosted_stage2(dir: &Path) -> Compiler {
+    if let Some((compiler, _)) = load_prebuilt_compiler(PREBUILT_STAGE2_ENV, "stage2 (prebuilt)") {
+        return compiler;
+    }
+    let seed_path = repo().join(SEED);
+    let seed_bytes =
+        std::fs::read(&seed_path).unwrap_or_else(|e| panic!("read {}: {e}", seed_path.display()));
+    let seed_compiler = seed();
+    let mut a = seed_compiler.next(dir, STAGE2_A_NAME, "stage A (built by the seed)");
+    drop(seed_compiler);
+    if a.bytes == seed_bytes {
+        a.drop_raw_bytes();
+        return a;
+    }
+    drop(seed_bytes);
+    let mut b = a.next(dir, STAGE2_B_NAME, "stage B (built by A)");
+    drop(a);
+    b.drop_raw_bytes();
+    b
+}
+
+/// Returns the compiled `@vesper/cli` compiler and its optional `.stage` log:
+/// loads `VESPER_STAGE2_PREBUILT_CLI` when set; otherwise builds it with
+/// [`self_hosted_stage2`], drops the Stage 2 compiler before compiling the CLI
+/// component, and frees the raw CLI `.wasm` buffer afterward.
+pub fn build_cli_compiler(dir: &Path, read_stage_log: bool) -> (Compiler, Option<String>) {
+    if let Some((mut cli, path)) = load_prebuilt_compiler(PREBUILT_CLI_ENV, "vesper-cli (prebuilt)")
+    {
+        let stage_log = if read_stage_log {
+            std::fs::read_to_string(sidecar_path(&path, STAGE_SIDECAR_SUFFIX)).ok()
+        } else {
+            None
+        };
+        cli.drop_raw_bytes();
+        return (cli, stage_log);
+    }
+    let stage2 = self_hosted_stage2(dir);
+    let out = dir.join(CLI_WASM_NAME);
+    let bytes = stage2
+        .build_wide(dir, &[CLI_PACKAGE_PATH, "/out/vesper-cli.wasm"], &out)
+        .unwrap_or_else(|e| panic!("building {CLI_PACKAGE_PATH}:\n{e}"));
+    drop(stage2);
+    let stage_log = if read_stage_log {
+        std::fs::read_to_string(sidecar_path(&out, STAGE_SIDECAR_SUFFIX)).ok()
+    } else {
+        None
+    };
+    let syms_path = sidecar_path(&out, SYMS_SIDECAR_SUFFIX);
+    let syms = syms_path.is_file().then_some(syms_path);
+    let mut cli = Compiler::new("vesper-cli", bytes, syms);
+    cli.drop_raw_bytes();
+    (cli, stage_log)
+}
+
+fn available_memory_mib() -> Option<u64> {
+    let text = std::fs::read_to_string(MEMINFO_PATH).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(MEM_AVAILABLE_PREFIX) {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kib / KIB_PER_MIB);
+        }
+    }
+    None
+}
+
+/// Computes a safe parallel worker count honoring `VESPER_GATE_JOBS` when set,
+/// otherwise sizing to available CPUs capped by Linux `MemAvailable` so heavy
+/// concurrent runs do not OOM small runners while saturating large machines.
+pub fn gate_worker_count(mib_per_worker: u64) -> usize {
+    if let Ok(raw) = std::env::var(GATE_JOBS_ENV)
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let per_worker = if mib_per_worker > 0 {
+        mib_per_worker
+    } else {
+        DEFAULT_MIB_PER_WORKER
+    };
+    let Some(avail_mib) = available_memory_mib() else {
+        return cpus;
+    };
+    let by_mem = (avail_mib.saturating_sub(RESERVE_MEMORY_MIB) / per_worker).max(1) as usize;
+    cpus.min(by_mem)
+}
+
+/// Runs `f(index, &items[index])` across up to `workers` scoped threads with
+/// `STAGE2_STACK_BYTES` stacks using lock-free dynamic work stealing, returning
+/// results in the exact original `0..items.len()` order.
+pub fn run_parallel<T, R, F>(items: &[T], workers: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+{
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let threads = workers.max(1).min(total);
+    if threads == 1 {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| f(idx, item))
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut batches: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let next = &next;
+            let f = &f;
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(STAGE2_STACK_BYTES)
+                    .spawn_scoped(s, move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            local.push((idx, f(idx, &items[idx])));
+                        }
+                        local
+                    })
+                    .unwrap(),
+            );
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut slots: Vec<Option<R>> = (0..total).map(|_| None).collect();
+    for batch in batches.drain(..) {
+        for (idx, value) in batch {
+            slots[idx] = Some(value);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every parallel index completed"))
+        .collect()
 }

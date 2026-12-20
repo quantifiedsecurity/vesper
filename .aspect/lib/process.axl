@@ -28,3 +28,142 @@ def scratch_dir(ctx: TaskContext, prefix: str) -> str:
 
 def root_path(root: str, path: str) -> str:
     return path if path.startswith("/") or path[1:2] == ":" else root + "/" + path
+
+_DEFAULT_CPUS = 1
+_JOBS_ENV = "VESPER_JOBS"
+_KIB_PER_MIB = 1024
+_MEMINFO_PATH = "/proc/meminfo"
+_MEM_AVAILABLE_PREFIX = "MemAvailable:"
+_MEMORY_RESERVATION_BYTES = 16 * 1024 * 1024 * 1024
+_MEMORY_RESERVATION_OPTION = "memory-reservation="
+_ARCH_64BIT = ["x86_64", "aarch64"]
+_POOL_POLL_MS = 25
+# Bounds the polling loop without using while (Starlark has no while loops).
+# At 25 ms per idle poll round, 1,000,000 rounds covers ~7 hours of execution.
+_POOL_MAX_POLL_ROUNDS = 1000000
+
+def _parse_positive_int(text: str | None) -> int:
+    if not text:
+        return 0
+    stripped = text.strip()
+    if stripped and all([ch in "0123456789" for ch in stripped.elems()]):
+        value = int(stripped)
+        return value if value > 0 else 0
+    return 0
+
+def cpu_count(ctx: TaskContext, root: str) -> int:
+    """Return usable CPU count, honoring positive VESPER_JOBS override."""
+    override = _parse_positive_int(ctx.std.env.var(_JOBS_ENV))
+    if override:
+        return override
+    os_name = ctx.std.env.os()
+    if os_name == "linux" and ctx.std.process.which("nproc"):
+        res = command(ctx, "nproc", [], root).stdout("piped").stderr("null").spawn().wait_with_output()
+        if res.status.success:
+            count = _parse_positive_int(res.stdout)
+            if count:
+                return count
+    elif os_name == "macos" and ctx.std.process.which("sysctl"):
+        res = command(ctx, "sysctl", ["-n", "hw.ncpu"], root).stdout("piped").stderr("null").spawn().wait_with_output()
+        if res.status.success:
+            count = _parse_positive_int(res.stdout)
+            if count:
+                return count
+    return _DEFAULT_CPUS
+
+def available_memory_mib(ctx: TaskContext) -> int:
+    """Return available Linux memory in MiB from /proc/meminfo, or 0 if unavailable."""
+    text = ctx.std.fs.try_read_to_string(_MEMINFO_PATH)
+    if not text:
+        return 0
+    for line in text.splitlines():
+        if line.startswith(_MEM_AVAILABLE_PREFIX):
+            parts = line.removeprefix(_MEM_AVAILABLE_PREFIX).split()
+            if parts:
+                kib = _parse_positive_int(parts[0])
+                return kib // _KIB_PER_MIB
+    return 0
+
+def memory_capped_workers(ctx: TaskContext, root: str, mib_per_worker: int, reserve_mib: int) -> int:
+    """Return CPU count capped by available memory on Linux (honoring VESPER_JOBS)."""
+    override = _parse_positive_int(ctx.std.env.var(_JOBS_ENV))
+    if override:
+        return override
+    cpus = cpu_count(ctx, root)
+    avail = available_memory_mib(ctx)
+    if avail <= 0 or mib_per_worker <= 0:
+        return cpus
+    usable = avail - reserve_mib
+    by_mem = usable // mib_per_worker if usable > 0 else 1
+    if by_mem < 1:
+        by_mem = 1
+    return cpus if cpus < by_mem else by_mem
+
+def wasmtime_memory_args(ctx: TaskContext) -> list[str]:
+    """Return Wasmtime memory-reservation flags on 64-bit hosts to prevent heap relocation doubling."""
+    if ctx.std.env.arch() in _ARCH_64BIT:
+        return ["-O", _MEMORY_RESERVATION_OPTION + str(_MEMORY_RESERVATION_BYTES)]
+    return []
+
+def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: str = "", on_done = None) -> list:
+    """Run subprocess jobs concurrently with up to `workers` active slots.
+
+    `spawn_fn(index, item, log_path)` must return a spawned child process.
+    When `spool_dir` is non-empty, stdout is expected in `log_path` (for large
+    outputs that could fill the OS pipe buffer); otherwise stdout is read from
+    the child's pipe. Results are returned in the exact original `0..len(items)`
+    order as `struct(status = ..., stdout = ..., stderr = ...)`.
+    """
+    total = len(items)
+    if total == 0:
+        return []
+    limit = workers if workers > 0 else 1
+    if limit > total:
+        limit = total
+    results = [None] * total
+    if limit == 1 and not spool_dir:
+        for idx, item in enumerate(items):
+            child = spawn_fn(idx, item, "")
+            output = child.wait_with_output()
+            entry = struct(status = output.status, stdout = output.stdout, stderr = output.stderr)
+            results[idx] = entry
+            if on_done != None:
+                on_done(idx, item, entry, idx + 1, total)
+        return results
+    active = []
+    next_idx = 0
+    done = 0
+    for _ in range(_POOL_MAX_POLL_ROUNDS):
+        if done >= total:
+            break
+        for _ in range(limit - len(active)):
+            if next_idx >= total:
+                break
+            log_path = (spool_dir + "/" + str(next_idx) + ".out") if spool_dir else ""
+            child = spawn_fn(next_idx, items[next_idx], log_path)
+            active.append((next_idx, child, log_path))
+            next_idx += 1
+        if not active:
+            break
+        finished_pos = -1
+        for pos, (_, proc, _) in enumerate(active):
+            if proc.try_wait(timeout_ms = _POOL_POLL_MS if pos == 0 else 0) != None:
+                finished_pos = pos
+                break
+        if finished_pos < 0:
+            continue
+        idx, proc, log_path = active.pop(finished_pos)
+        output = proc.wait_with_output()
+        stdout = ctx.std.fs.try_read_to_string(log_path) if log_path else output.stdout
+        if stdout == None:
+            stdout = ""
+        if log_path and ctx.std.fs.exists(log_path):
+            ctx.std.fs.remove_file(log_path)
+        entry = struct(status = output.status, stdout = stdout, stderr = output.stderr)
+        results[idx] = entry
+        done += 1
+        if on_done != None:
+            on_done(idx, items[idx], entry, done, total)
+    if done < total:
+        fail("run_pool exceeded poll bound with %d of %d jobs remaining" % (total - done, total))
+    return results

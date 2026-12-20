@@ -9,11 +9,11 @@ their headers are in tests/wasm-probes and .aspect/lib/wasm-probe.axl.
 Stage A is built once and precompiled, so a probe costs milliseconds.
 """
 
-load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "command", "cpu_count", "memory_capped_workers", "root_path", "run_pool", "scratch_dir", "wasmtime_memory_args")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed_if_pointer")
 load("./lib/wasm-probe.axl", "DEPS", "DIR", "DIRECTORY_MARKER", "FUEL", "HEAP", "LEFT", "MISSING", "PACKAGE", "REFUSED", "RUNS", "SAME", "PROBE_ROOT", "STDERR", "STDOUT", "SOURCE_EXTENSION", "TRAP", "answer_line", "judge", "judge_streams", "locate", "manifest", "outcome", "parse_probe", "probe_paths", "split_assignment")
 
-_USAGE = "usage: aspect acceptance test-wasm-probes -- [--stage2 STAGE2_WASM] [--only TEXT]"
+_USAGE = "usage: aspect acceptance test-wasm-probes -- [--stage2 STAGE2_WASM_OR_CWASM] [--only TEXT]"
 _STAGE2_PACKAGE = "packages/vesper-stage2"
 _STAGE_A = "stage2_a"
 _STAGE_B = "stage2_b"
@@ -28,21 +28,28 @@ _ENTRY = "main()"
 _WRAP = "wrap"
 _COMPONENT = "out.wasm"
 _ERROR_SUFFIX = ".err.txt"
+_CWASM_SUFFIX = ".cwasm"
 _GUEST_OUT = "/out"
 _GUEST_REPO = "/repo"
 _PREOPENS = "preopens"
-_FIXED_POINT_USAGE = "usage: aspect acceptance test-stage2-fixed-point -- [--stage2 STAGE2_WASM]"
+_FIXED_POINT_USAGE = "usage: aspect acceptance test-stage2-fixed-point -- [--stage2 STAGE2_WASM] [--stage2-a A_CWASM [--stage2-b B_CWASM]]"
 # The probes of the compiler packages: each builds one package, and each must build the same from every Stage 2.
 _COMPILER_PACKAGE_PROBES = "compiler-packages"
 _ONLY = "--only"
 _STAGE2 = "--stage2"
+_STAGE2_A_OPT = "--stage2-a"
+_STAGE2_B_OPT = "--stage2-b"
+_PROBE_MIB_PER_WORKER = 768
+_FIXED_POINT_MIB_PER_WORKER = 2048
+_RESERVE_MIB = 3072
 
 def _wasmtime(ctx: TaskContext, root: str) -> str:
     return capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
 
 def _build_stage(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler: str, precompiled: bool, name: str) -> str:
     """Today's Stage 2 (`packages/vesper-stage2`) built by `compiler`, a Stage 2 component or a precompiled one; the path of `name`.wasm in `work`."""
-    check(ctx, wasmtime, ["run"] + (["--allow-precompiled"] if precompiled else []) + [
+    mem = wasmtime_memory_args(ctx)
+    check(ctx, wasmtime, ["run"] + mem + (["--allow-precompiled"] if precompiled else []) + [
         "--dir", root + "::.",
         "--dir", root + "::" + _GUEST_REPO,
         "--dir", work + "::" + _GUEST_OUT,
@@ -58,12 +65,14 @@ def _build_stage(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler
 
 def _precompile(ctx: TaskContext, wasmtime: str, root: str, built: str, work: str, name: str) -> str:
     """`built` compiled ahead of time to `name`.cwasm in `work`."""
-    precompiled = work + "/" + name + ".cwasm"
-    check(ctx, wasmtime, ["compile", built, "-o", precompiled], root)
+    precompiled = work + "/" + name + _CWASM_SUFFIX
+    check(ctx, wasmtime, ["compile"] + wasmtime_memory_args(ctx) + [built, "-o", precompiled], root)
     return precompiled
 
 def _stage_a(ctx: TaskContext, wasmtime: str, root: str, work: str, given: str) -> str:
-    """The precompiled stage A: the given one, or today's Stage 2 built by the seed."""
+    """The precompiled stage A: the given `.cwasm`, compiled given `.wasm`, or today's Stage 2 built by the seed."""
+    if given.endswith(_CWASM_SUFFIX):
+        return given
     built = given
     if not built:
         fetch_seed_if_pointer(ctx, root)
@@ -131,12 +140,11 @@ def _left_behind(ctx: TaskContext, wasmtime: str, root: str, fuel: str, probe: d
             failures.append("%s answers %s, not %s" % (path, got, answer))
     return failures
 
-def _build(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: str, heap: str | None, package: str | None) -> str:
-    """Build the probe in `case` with the precompiled Stage 2; the refusal text, or the empty string once `out.wasm` is there."""
-    component = case + "/" + _COMPONENT
+def _spawn_build(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: str, heap: str | None, package: str | None, mem_args: list[str]):
     heap_env = ["--env", _HEAP_PAGES_ENV + "=" + heap] if heap else []
-    built = command(ctx, wasmtime, [
+    return command(ctx, wasmtime, [
         "run",
+    ] + mem_args + [
         "--allow-precompiled",
         "--dir", root + "::.",
         "--dir", root + "::" + _GUEST_REPO,
@@ -148,7 +156,10 @@ def _build(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: s
         package or (_GUEST_OUT + "/" + _WRAP),
         _GUEST_OUT + "/" + _COMPONENT,
         "main",
-    ], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    ], root).stdout("piped").stderr("piped").spawn()
+
+def _build_refusal(ctx: TaskContext, case: str, built) -> str:
+    component = case + "/" + _COMPONENT
     refusal = ctx.std.fs.try_read_to_string(component + _ERROR_SUFFIX) or ""
     if not built.status.success and not refusal.strip():
         refusal = "Stage 2 failed: " + built.stderr.strip()
@@ -156,17 +167,17 @@ def _build(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: s
         refusal = "Stage 2 wrote no component"
     return refusal.strip()
 
-def _run(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: str, fuel: str, heap: str | None, package: str | None, preopens: list[tuple]) -> tuple:
-    """Build and run the probe in `case`: (what it did, what the guest printed, what it wrote to standard error)."""
+def _build(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: str, heap: str | None, package: str | None) -> str:
+    """Build the probe in `case` with the precompiled Stage 2; the refusal text, or the empty string once `out.wasm` is there."""
+    built = _spawn_build(ctx, wasmtime, root, precompiled, case, heap, package, wasmtime_memory_args(ctx)).wait_with_output()
+    return _build_refusal(ctx, case, built)
+
+def _spawn_run(ctx: TaskContext, wasmtime: str, root: str, case: str, fuel: str, preopens: list[tuple]):
     component = case + "/" + _COMPONENT
-    refusal = _build(ctx, wasmtime, root, precompiled, case, heap, package)
-    if refusal:
-        return (outcome(refusal, False, ""), "", "")
     mounts = []
     for host, guest in preopens:
         mounts += ["--dir", host + "::" + guest]
-    ran = command(ctx, wasmtime, ["run", "-W", "fuel=" + fuel] + mounts + ["--invoke", _ENTRY, component], root).stdout("piped").stderr("piped").spawn().wait_with_output()
-    return (outcome("", ran.status.success, ran.stdout), answer_line(ran.stdout)[0], ran.stderr)
+    return command(ctx, wasmtime, ["run", "-W", "fuel=" + fuel] + mounts + ["--invoke", _ENTRY, component], root).stdout("piped").stderr("piped").spawn()
 
 def _same_bytes(ctx: TaskContext, root: str, first: str, second: str) -> bool:
     return command(ctx, "cmp", ["-s", "--", first, second], root).status().success
@@ -182,6 +193,8 @@ def _same_failures(ctx: TaskContext, wasmtime: str, root: str, precompiled: str,
             failures.append("%s is refused: %s" % (other, refusal))
         elif not _same_bytes(ctx, root, case + "/" + _COMPONENT, other_case + "/" + _COMPONENT):
             failures.append("builds to different bytes than %s" % other)
+        if ctx.std.fs.exists(other_case):
+            ctx.std.fs.remove_dir_all(other_case)
     return failures
 
 def _test_wasm_probes(ctx: TaskContext) -> int:
@@ -205,12 +218,48 @@ def _test_wasm_probes(ctx: TaskContext) -> int:
         ctx.std.process.exit(1, "no probes under " + PROBE_ROOT + (" match " + only if only else ""))
     work = scratch_dir(ctx, "vesper-wasm-probes-")
     precompiled = _stage_a(ctx, wasmtime, root, work, given)
-    failures = []
+    mem_args = wasmtime_memory_args(ctx)
+    workers = memory_capped_workers(ctx, root, _PROBE_MIB_PER_WORKER, _RESERVE_MIB)
+
+    prepared = []
     for name, path in probes:
         case = work + "/case-" + name.replace("/", "-")
         probe = _prepare(ctx, root, case, name, path)
         preopens = _preopens(ctx, case, probe[DIR])
-        did, printed, errors = _run(ctx, wasmtime, root, precompiled, case, probe[FUEL] or _FUEL, probe[HEAP], probe[PACKAGE], preopens)
+        prepared.append((name, case, probe, preopens))
+
+    # Build all probes in parallel, then run all non-refused probes in parallel.
+    build_outputs = run_pool(
+        ctx,
+        prepared,
+        workers,
+        lambda _idx, item, _log: _spawn_build(ctx, wasmtime, root, precompiled, item[1], item[2][HEAP], item[2][PACKAGE], mem_args),
+    )
+
+    to_run = []
+    refusals = {}
+    for index, (name, case, probe, preopens) in enumerate(prepared):
+        refusal = _build_refusal(ctx, case, build_outputs[index])
+        if refusal:
+            refusals[index] = refusal
+        else:
+            to_run.append((index, case, probe[FUEL] or _FUEL, preopens))
+
+    run_outputs = run_pool(
+        ctx,
+        to_run,
+        workers,
+        lambda _idx, item, _log: _spawn_run(ctx, wasmtime, root, item[1], item[2], item[3]),
+    )
+    run_by_index = {item[0]: run_outputs[pos] for pos, item in enumerate(to_run)}
+
+    failures = []
+    for index, (name, case, probe, preopens) in enumerate(prepared):
+        if index in refusals:
+            did, printed, errors = (outcome(refusals[index], False, ""), "", "")
+        else:
+            ran = run_by_index[index]
+            did, printed, errors = (outcome("", ran.status.success, ran.stdout), answer_line(ran.stdout)[0], ran.stderr)
         message = judge(probe, did)
         if not message:
             message = judge_streams(probe, printed, errors)
@@ -219,7 +268,9 @@ def _test_wasm_probes(ctx: TaskContext) -> int:
         if message:
             failures.append("%s: %s" % (name, message))
             ctx.std.io.stdout.write("FAIL %s: %s\n" % (name, message))
-    ctx.std.io.stdout.write("%d of %d wasm probes behaved as recorded\n" % (len(probes) - len(failures), len(probes)))
+        if ctx.std.fs.exists(case):
+            ctx.std.fs.remove_dir_all(case)
+    ctx.std.io.stdout.write("%d of %d wasm probes behaved as recorded (%d workers)\n" % (len(probes) - len(failures), len(probes), workers))
     return 1 if failures else 0
 
 test_wasm_probes = task(
@@ -227,7 +278,7 @@ test_wasm_probes = task(
     group = ["acceptance"],
     summary = "Build the Stage 2 wasm probes with stage A and run them under the pinned Wasmtime",
     implementation = _test_wasm_probes,
-    args = {"tool_args": args.trailing_var_args(description = "Optional --stage2 STAGE2_WASM and --only TEXT.")},
+    args = {"tool_args": args.trailing_var_args(description = "Optional --stage2 STAGE2_WASM_OR_CWASM and --only TEXT.")},
 )
 
 def _fixed_point_chain(ctx: TaskContext, wasmtime: str, root: str, work: str, given: str) -> list[tuple]:
@@ -253,44 +304,80 @@ def _fixed_point_chain(ctx: TaskContext, wasmtime: str, root: str, work: str, gi
         ctx.std.process.exit(1, "Stage 2 fixed point mismatch: %s differs from the Stage 2 it built" % last_name)
     return chain
 
-def _clear_component(ctx: TaskContext, case: str):
-    for name in [_COMPONENT, _COMPONENT + _ERROR_SUFFIX]:
-        if ctx.std.fs.exists(case + "/" + name):
-            ctx.std.fs.remove_file(case + "/" + name)
-
 def _test_stage2_fixed_point(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     cwd = ctx.std.env.current_dir()
-    given = ""
+    given, stage_a_cwasm, stage_b_cwasm = "", "", ""
     arguments = ctx.args.tool_args
-    if len(arguments) not in [0, 2] or (arguments and arguments[0] != _STAGE2):
+    if len(arguments) % 2:
         ctx.std.process.exit(2, _FIXED_POINT_USAGE)
-    if arguments:
-        given = root_path(cwd, arguments[1])
+    for index in range(0, len(arguments), 2):
+        flag, value = arguments[index], root_path(cwd, arguments[index + 1])
+        if flag == _STAGE2:
+            given = value
+        elif flag == _STAGE2_A_OPT:
+            stage_a_cwasm = value
+        elif flag == _STAGE2_B_OPT:
+            stage_b_cwasm = value
+        else:
+            ctx.std.process.exit(2, _FIXED_POINT_USAGE)
     wasmtime = _wasmtime(ctx, root)
     tracked = [path for path in capture(ctx, "git", ["ls-files", "-z", "--", PROBE_ROOT + "/" + _COMPILER_PACKAGE_PROBES], root).split("\x00") if path]
     probes = probe_paths(tracked)
     work = scratch_dir(ctx, "vesper-stage2-fixed-point-")
-    chain = _fixed_point_chain(ctx, wasmtime, root, work, given)
-    failures = []
-    for name, path in probes:
+    if stage_a_cwasm:
+        chain = [("stage A", stage_a_cwasm)]
+        if stage_b_cwasm:
+            chain.append(("stage B", stage_b_cwasm))
+    else:
+        chain = _fixed_point_chain(ctx, wasmtime, root, work, given)
+    mem_args = wasmtime_memory_args(ctx)
+    workers = memory_capped_workers(ctx, root, _FIXED_POINT_MIB_PER_WORKER, _RESERVE_MIB)
+
+    prepared = []
+    jobs = []
+    for p_idx, (name, path) in enumerate(probes):
         case = work + "/case-" + name.replace("/", "-")
         probe = _prepare(ctx, root, case, name, path)
-        built = []
-        for label, precompiled in chain:
-            _clear_component(ctx, case)
-            refusal = _build(ctx, wasmtime, root, precompiled, case, probe[HEAP], probe[PACKAGE])
-            kept = case + "/" + label.replace(" ", "-") + ".built"
-            if refusal:
-                ctx.std.fs.write(kept, REFUSED + refusal)
-            else:
-                ctx.std.fs.copy(case + "/" + _COMPONENT, kept)
-            built.append((label, kept))
-        for label, kept in built[1:]:
-            if not _same_bytes(ctx, root, built[0][1], kept):
-                failures.append("%s: %s and %s built different bytes" % (name, built[0][0], label))
-                ctx.std.io.stdout.write("FAIL %s: %s and %s built different bytes\n" % (name, built[0][0], label))
-    ctx.std.io.stdout.write("%d of %d compiler packages came out the same from every Stage 2 of the chain\n" % (len(probes) - len(failures), len(probes)))
+        prepared.append((name, case))
+        for c_idx, (label, precompiled) in enumerate(chain):
+            out_dir = case + "/out-" + str(c_idx)
+            ctx.std.fs.create_dir_all(out_dir)
+            # Symlink or copy wrap/ into out_dir so parallel builds never collide on /out/out.wasm.
+            if ctx.std.fs.exists(case + "/" + _WRAP):
+                check(ctx, "cp", ["-R", case + "/" + _WRAP, out_dir + "/" + _WRAP], root)
+            jobs.append((p_idx, c_idx, label, precompiled, out_dir, probe[HEAP], probe[PACKAGE]))
+
+    outputs = run_pool(
+        ctx,
+        jobs,
+        workers,
+        lambda _idx, job, _log: _spawn_build(ctx, wasmtime, root, job[3], job[4], job[5], job[6], mem_args),
+    )
+
+    built_by_probe = {}
+    for job, out in zip(jobs, outputs):
+        p_idx, c_idx, label, _, out_dir, _, _ = job
+        refusal = _build_refusal(ctx, out_dir, out)
+        kept = out_dir + "/result.built"
+        if refusal:
+            ctx.std.fs.write(kept, REFUSED + refusal)
+        else:
+            ctx.std.fs.copy(out_dir + "/" + _COMPONENT, kept)
+        built_by_probe.setdefault(p_idx, {})[c_idx] = (label, kept)
+
+    failures = []
+    for p_idx, (name, case) in enumerate(prepared):
+        by_stage = built_by_probe[p_idx]
+        first_label, first_path = by_stage[0]
+        for c_idx in range(1, len(chain)):
+            label, kept = by_stage[c_idx]
+            if not _same_bytes(ctx, root, first_path, kept):
+                failures.append("%s: %s and %s built different bytes" % (name, first_label, label))
+                ctx.std.io.stdout.write("FAIL %s: %s and %s built different bytes\n" % (name, first_label, label))
+        if ctx.std.fs.exists(case):
+            ctx.std.fs.remove_dir_all(case)
+    ctx.std.io.stdout.write("%d of %d compiler packages came out the same from every Stage 2 of the chain (%d workers)\n" % (len(probes) - len(failures), len(probes), workers))
     return 1 if failures else 0
 
 test_stage2_fixed_point = task(
@@ -298,5 +385,5 @@ test_stage2_fixed_point = task(
     group = ["acceptance"],
     summary = "Check that the Stage 2 chain rebuilds itself and that every compiler package builds to the same bytes from each stage",
     implementation = _test_stage2_fixed_point,
-    args = {"tool_args": args.trailing_var_args(description = "Optionally --stage2 STAGE2_WASM to reuse a built stage A.")},
+    args = {"tool_args": args.trailing_var_args(description = "Optionally --stage2 STAGE2_WASM or --stage2-a A_CWASM [--stage2-b B_CWASM].")},
 )
