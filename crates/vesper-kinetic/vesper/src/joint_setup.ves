@@ -1,0 +1,275 @@
+// @vesper/kinetic::joint_setup: the construction of a rigid world joint's
+// packed lanes (src/rigid/joints.rs `add_joint`): the validation, the unit
+// axes, the hinge limit references and the prismatic rest orientation.
+
+use self::solve::{
+    BODY,
+    J_ANCHOR_A,
+    J_ANCHOR_B,
+    J_ANG_COMPLIANCE,
+    J_AXIS_A,
+    J_AXIS_B,
+    J_COMPLIANCE,
+    J_HI,
+    J_LO,
+    J_REF_A,
+    J_REF_B,
+    J_REST,
+    JOINT,
+    JU_A,
+    JU_B,
+    JU_DRIVE,
+    JU_KIND,
+    JU_LIMITS,
+    JU_WORDS,
+    Q4,
+    V3,
+    conj,
+    normalize_q,
+    qmul,
+    rotate,
+    vcross,
+    vdot,
+    vlength,
+    vscale,
+    vsub,
+    no_body,
+};
+
+// Words of a joint as `add_joint` takes it: the bodies and the kind, the two
+// anchors, the two compliances and the collide-connected flag, the two hinge
+// or prismatic axes, and the limit flag with its two bounds.
+pub const JOINT_INPUT_WORDS: u64 = 21;
+const IN_A: u64 = 0;
+const IN_B: u64 = 1;
+const IN_KIND: u64 = 2;
+const IN_ANCHOR_A: u64 = 3;
+const IN_ANCHOR_B: u64 = 6;
+const IN_COMPLIANCE: u64 = 9;
+const IN_ANG_COMPLIANCE: u64 = 10;
+pub const IN_COLLIDE_CONNECTED: u64 = 11;
+const IN_AXIS_A: u64 = 12;
+const IN_AXIS_B: u64 = 15;
+const IN_HAS_LIMITS: u64 = 18;
+const IN_LO: u64 = 19;
+const IN_HI: u64 = 20;
+
+// The joint kinds of `ju` (solve.ves).
+pub const KIND_BALL: u32 = 0;
+pub const KIND_HINGE: u32 = 1;
+pub const KIND_PRISMATIC: u32 = 2;
+
+// `InvalidJoint` reason codes; `JOINT_OK` is no failure.
+pub const JOINT_OK: u8 = 0;
+pub const JOINT_UNKNOWN_BODY: u8 = 1;
+pub const JOINT_SELF_LINK: u8 = 2;
+pub const JOINT_BOTH_STATIC: u8 = 3;
+pub const JOINT_ANCHORS: u8 = 4;
+pub const JOINT_COMPLIANCE: u8 = 5;
+pub const JOINT_TOO_MANY: u8 = 6;
+pub const JOINT_HINGE_AXES: u8 = 7;
+pub const JOINT_HINGE_LIMITS: u8 = 8;
+pub const JOINT_PRISMATIC_AXIS: u8 = 9;
+pub const JOINT_PRISMATIC_LIMITS: u8 = 10;
+pub const JOINT_NO_SUCH: u8 = 11;
+pub const JOINT_DRIVE_KIND: u8 = 12;
+pub const JOINT_DRIVE_VALUES: u8 = 13;
+pub const JOINT_FRICTION_KIND: u8 = 14;
+pub const JOINT_FRICTION_VALUE: u8 = 15;
+pub const JOINT_KIND_TAG: u8 = 16;
+
+// Most joints (src/rigid/joints.rs: `u32::MAX / 4`).
+pub const MAX_JOINTS: u64 = 1073741823;
+// `unit` refuses vectors no longer than this (1.0e-6).
+const MIN_UNIT_LENGTH: f32 = 0.000001;
+// The hinge limits are within [-pi, pi] (0x40490fdb); prismatic limits are
+// finite (f32::MAX, 0x7f7fffff).
+const PI_BITS: u32 = 1078530011;
+const F32_MAX_BITS: u32 = 2139095039;
+const F32_EXPONENT_MASK: u32 = 0x7f800000;
+// `perpendicular` picks the first axis whose component is below this.
+const PERPENDICULAR_BOUND: f32 = 0.57;
+
+fn finite_bits(bits: u32) -> bool {
+    (bits & F32_EXPONENT_MASK) != F32_EXPONENT_MASK
+}
+
+fn finite(x: f32) -> bool {
+    finite_bits(to_bits_f32(x))
+}
+
+fn vec_at(in w: Slice[u32], at: u64) -> V3 {
+    V3 {
+        x: from_bits_f32(w.try_get(at).unwrap_or(0)),
+        y: from_bits_f32(w.try_get(at +% 1).unwrap_or(0)),
+        z: from_bits_f32(w.try_get(at +% 2).unwrap_or(0)),
+    }
+}
+
+fn finite_vec(v: V3) -> bool {
+    finite(v.x) && finite(v.y) && finite(v.z)
+}
+
+fn abs_lt(x: f32, bound: f32) -> bool {
+    (if x < 0.0 { 0.0 - x } else { x }) < bound
+}
+
+// A unit vector, or none when the vector is not finite or too short.
+copy struct Unit {
+    ok: bool,
+    v: V3,
+}
+
+fn unit(v: V3) -> Unit {
+    let l = vlength(v);
+    if finite(l) && l > MIN_UNIT_LENGTH {
+        Unit { ok: true, v: vscale(v, 1.0 / l) }
+    } else {
+        Unit { ok: false, v }
+    }
+}
+
+fn perpendicular(v: V3) -> V3 {
+    let other = if abs_lt(v.x, PERPENDICULAR_BOUND) {
+        V3 { x: 1.0, y: 0.0, z: 0.0 }
+    } else if abs_lt(v.y, PERPENDICULAR_BOUND) {
+        V3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else {
+        V3 { x: 0.0, y: 0.0, z: 1.0 }
+    };
+    let p = vcross(v, other);
+    vscale(p, 1.0 / vlength(p))
+}
+
+fn limits_ok(lo: f32, hi: f32, max: f32) -> bool {
+    finite(lo) && finite(hi) && lo <= hi && lo >= (0.0 - max) && hi <= max
+}
+
+fn put_vec(inout dst: Slice[f32], at: u64, v: V3) {
+    dst.try_set(at, v.x);
+    dst.try_set(at +% 1, v.y);
+    dst.try_set(at +% 2, v.z);
+}
+
+fn body_q(in bodies: Slice[f32], i: u64, none: bool) -> Q4 {
+    if none {
+        Q4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    } else {
+        let at = (i *% BODY) +% 3;
+        Q4 {
+            x: bodies.try_get(at).unwrap_or(0.0),
+            y: bodies.try_get(at +% 1).unwrap_or(0.0),
+            z: bodies.try_get(at +% 2).unwrap_or(0.0),
+            w: bodies.try_get(at +% 3).unwrap_or(1.0),
+        }
+    }
+}
+
+fn is_fixed(in bodies: Slice[f32], i: u64, none: bool) -> bool {
+    none || bodies.try_get((i *% BODY) +% 13).unwrap_or(0.0) == 0.0
+}
+
+// Validates joint `input` against `bodies` (the packed solver records) and
+// writes its JOINT lanes into `jf` and its JU_WORDS lanes into `ju`.
+// Returns JOINT_OK or the `InvalidJoint` reason.
+pub fn joint_init(
+    in input: Slice[u32],
+    in bodies: Slice[f32],
+    inout jf: Slice[f32],
+    inout ju: Slice[u32]
+) -> u8 {
+    if input.len() != JOINT_INPUT_WORDS || jf.len() != JOINT || ju.len() != JU_WORDS {
+        return JOINT_UNKNOWN_BODY;
+    }
+    let n = bodies.len() / BODY;
+    let a = widen_u64(input.try_get(IN_A).unwrap_or(0));
+    let raw_b = input.try_get(IN_B).unwrap_or(0);
+    let none = raw_b == no_body();
+    let b = widen_u64(raw_b);
+    if a >= n || (!none && b >= n) {
+        return JOINT_UNKNOWN_BODY;
+    }
+    if !none && b == a {
+        return JOINT_SELF_LINK;
+    }
+    if is_fixed(in bodies, a, false) && is_fixed(in bodies, b, none) {
+        return JOINT_BOTH_STATIC;
+    }
+    let anchor_a = vec_at(in input, IN_ANCHOR_A);
+    let anchor_b = vec_at(in input, IN_ANCHOR_B);
+    if !(finite_vec(anchor_a) && finite_vec(anchor_b)) {
+        return JOINT_ANCHORS;
+    }
+    let compliance = from_bits_f32(input.try_get(IN_COMPLIANCE).unwrap_or(0));
+    let ang_compliance = from_bits_f32(input.try_get(IN_ANG_COMPLIANCE).unwrap_or(0));
+    if !(finite(compliance) && compliance >= 0.0 && finite(ang_compliance) && ang_compliance >= 0.0)
+    {
+        return JOINT_COMPLIANCE;
+    }
+    let kind = input.try_get(IN_KIND).unwrap_or(0);
+    if kind > KIND_PRISMATIC {
+        return JOINT_KIND_TAG;
+    }
+    let has_limits = input.try_get(IN_HAS_LIMITS).unwrap_or(0) != 0;
+    let lo = from_bits_f32(input.try_get(IN_LO).unwrap_or(0));
+    let hi = from_bits_f32(input.try_get(IN_HI).unwrap_or(0));
+    let qa = body_q(in bodies, a, false);
+    let qb = body_q(in bodies, b, none);
+    for k in 0..JOINT {
+        jf.try_set(k, 0.0);
+    }
+    put_vec(inout jf, J_ANCHOR_A, anchor_a);
+    put_vec(inout jf, J_ANCHOR_B, anchor_b);
+    jf.try_set(J_REST +% 3, 1.0);
+    jf.try_set(J_COMPLIANCE, compliance);
+    jf.try_set(J_ANG_COMPLIANCE, ang_compliance);
+    if kind == KIND_HINGE {
+        let ua = unit(vec_at(in input, IN_AXIS_A));
+        let ub = unit(vec_at(in input, IN_AXIS_B));
+        if !(ua.ok && ub.ok) {
+            return JOINT_HINGE_AXES;
+        }
+        if has_limits && !limits_ok(lo, hi, from_bits_f32(PI_BITS)) {
+            return JOINT_HINGE_LIMITS;
+        }
+        put_vec(inout jf, J_AXIS_A, ua.v);
+        put_vec(inout jf, J_AXIS_B, ub.v);
+        let ref_a = perpendicular(ua.v);
+        put_vec(inout jf, J_REF_A, ref_a);
+        let w0 = rotate(conj(qb), rotate(qa, ref_a));
+        let w = vsub(w0, vscale(ub.v, vdot(w0, ub.v)));
+        let ur = unit(w);
+        put_vec(inout jf, J_REF_B, if ur.ok { ur.v } else { perpendicular(ub.v) });
+    } else if kind == KIND_PRISMATIC {
+        let ua = unit(vec_at(in input, IN_AXIS_A));
+        if !ua.ok {
+            return JOINT_PRISMATIC_AXIS;
+        }
+        if has_limits && !limits_ok(lo, hi, from_bits_f32(F32_MAX_BITS)) {
+            return JOINT_PRISMATIC_LIMITS;
+        }
+        put_vec(inout jf, J_AXIS_A, ua.v);
+        let rest = normalize_q(qmul(conj(qb), qa));
+        jf.try_set(J_REST, rest.x);
+        jf.try_set(J_REST +% 1, rest.y);
+        jf.try_set(J_REST +% 2, rest.z);
+        jf.try_set(J_REST +% 3, rest.w);
+    }
+    if has_limits && kind != KIND_BALL {
+        jf.try_set(J_LO, lo);
+        jf.try_set(J_HI, hi);
+    }
+    ju.try_set(JU_A, input.try_get(IN_A).unwrap_or(0));
+    ju.try_set(JU_B, raw_b);
+    ju.try_set(JU_KIND, kind);
+    ju.try_set(
+        JU_LIMITS,
+        if has_limits && kind != KIND_BALL {
+            1
+        } else {
+            0
+        }
+    );
+    ju.try_set(JU_DRIVE, 0);
+    JOINT_OK
+}

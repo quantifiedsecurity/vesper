@@ -12,7 +12,7 @@ declared from the member's `cargo metadata` entry (see cargo_workspace.bzl):
   :<dir>_build_script     build.rs, when present
 
 `<dir>` is the basename of the member's directory, which is the name rules_rs
-uses for first-party dependency edges (`//crates/vesper-core`).
+uses for first-party dependency edges (`//crates/vesper-oracles`).
 
 plus per-package lint tests:
 

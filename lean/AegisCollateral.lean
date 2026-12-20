@@ -1,7 +1,7 @@
 /-!
 # Vesper Aegis: Intel TDX TCB evaluation order and monotonicity
 
-A Lean model of `evaluate_tdx_tcb` in `crates/vesper-aegis/src/intel.rs`
+A Lean model of `evaluate_tdx_tcb` in `packages/vesper-aegis/src/intel_collateral.ves`
 (design §33) and of the collateral anti-rollback floor
 (`TdxCollateralFloor`, `check_snp_crl_floor`).
 

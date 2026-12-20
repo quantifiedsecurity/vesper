@@ -5,9 +5,10 @@ use @vesper/check-data::types::{RESULT_NAME, TyMode};
 use @vesper/check-data::util::{n32, u32_at, u64_at};
 use @vesper/front::parse::{MODE_LIFO_BIT, MODE_PINNED_BIT};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
-use self::modal_rows::nominal_row;
+use self::modal_rows::{function_row, nominal_row};
 use self::modal_transfer::{
     INVALID_FLOOR,
+    ITEM_FUNCTION,
     annotation_facts,
     declaration_seed,
     finish_aggregate,
@@ -31,6 +32,129 @@ use self::modes_4axis::{
 };
 use self::unknown_types::{adt_node, field_node, fn_node, variant_node};
 
+// A name with no row in the tables `index_names` appends to the graph.
+const NO_ROW: u64 = 18446744073709551615;
+
+// The graph holds one word per ADT and then one per alias. `index_names`
+// appends three tables of one word per name symbol (the module's first
+// top-level function of that name, its first nominal row, and the ADT that
+// declares a variant spelled that way), so that a use of a name reads its row
+// instead of scanning every item or declaration.
+// A graph that is still being built has no tables.
+fn graph_rows(in a: Ast) -> u64 {
+    a.adts.len() +% a.type_aliases.len()
+}
+
+pub fn indexed(in a: Ast, in graph: ChunkSeq[u64]) -> bool {
+    graph.len() > graph_rows(in a)
+}
+
+fn table_row(in a: Ast, in graph: ChunkSeq[u64], table: u64, name: u32) -> u64 {
+    let names = (graph.len() -% graph_rows(in a)) / NAME_TABLES;
+    if widen_u64(name) >= names {
+        return NO_ROW;
+    }
+    u64_at(in graph, graph_rows(in a) +% table *% names +% widen_u64(name))
+}
+
+const NAME_TABLES: u64 = 3;
+const FUNCTION_TABLE: u64 = 0;
+const NOMINAL_TABLE: u64 = 1;
+const CONSTRUCTOR_TABLE: u64 = 2;
+
+pub fn index_names(in a: Ast, inout graph: ChunkSeq[u64]) {
+    let names = a.names.len();
+    let first = graph.len();
+    graph.resize(first +% names *% NAME_TABLES, NO_ROW);
+    let functions = first +% FUNCTION_TABLE *% names;
+    let nominals = first +% NOMINAL_TABLE *% names;
+    let constructors = first +% CONSTRUCTOR_TABLE *% names;
+    for i in 0..a.m_items.len() {
+        let index = function_index_at(in a, i);
+        let name = widen_u64(fn_node(in a, index).name);
+        if index != none() && name < names && u64_at(in graph, functions +% name) == NO_ROW {
+            graph.try_set(functions +% name, widen_u64(index));
+        }
+    }
+    for i in 0..a.adts.len() {
+        let name = widen_u64(adt_node(in a, i).name);
+        if name < names && u64_at(in graph, nominals +% name) == NO_ROW {
+            graph.try_set(nominals +% name, i);
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        let name = widen_u64(alias_name_at(in a, i));
+        if name < names && u64_at(in graph, nominals +% name) == NO_ROW {
+            graph.try_set(nominals +% name, a.adts.len() +% i);
+        }
+    }
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        for j in 0..list_len(in a, adt.variants) {
+            let variant = variant_node(in a, list_at(in a, adt.variants, j));
+            note_constructor(inout graph, constructors, names, widen_u64(variant.name), adt.name);
+            let mut full = name_text(in a, adt.name);
+            let short = name_text(in a, variant.name);
+            full.push_str(in CONSTRUCTOR_SEPARATOR);
+            full.push_str(in short.as_str());
+            let spelled = symbol(in a, full.as_str());
+            note_constructor(inout graph, constructors, names, widen_u64(spelled), adt.name);
+        }
+    }
+}
+
+const CONSTRUCTOR_SEPARATOR: Str = "::";
+
+// The first ADT in module order to spell `name` as a variant, bare or behind
+// its path, owns the constructor.
+fn note_constructor(inout graph: ChunkSeq[u64], table: u64, names: u64, name: u64, owner: u32) {
+    if name < names && u64_at(in graph, table +% name) == NO_ROW {
+        graph.try_set(table +% name, widen_u64(owner));
+    }
+}
+
+// The ADT whose variant `name` spells, or `NO_ROW`. Only for an indexed graph.
+pub fn constructor_row(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
+    table_row(in a, in graph, CONSTRUCTOR_TABLE, name)
+}
+
+pub fn no_row() -> u64 { NO_ROW }
+
+// The function the module's item at `at` declares (`none()` for another
+// item), by its row in the function arena.
+fn function_index_at(in a: Ast, at: u64) -> u32 {
+    let id = u32_at(in a.m_items, at);
+    match a.items.items.try_get(widen_u64(id)) {
+        Some(item) => if item.kind == ITEM_FUNCTION {
+            item.node
+        } else {
+            none()
+        },
+        None => none(),
+    }
+}
+
+fn alias_name_at(in a: Ast, i: u64) -> u32 {
+    match a.type_aliases.items.try_get(i) {
+        Some(row) => row.name,
+        None => none(),
+    }
+}
+
+// The top-level function `name` names (`absent` for none): the same row
+// `function_row` finds by scanning the module's items in order.
+pub fn function_of(in a: Ast, in graph: ChunkSeq[u64], name: u32, absent: u32) -> u32 {
+    if !indexed(in a, in graph) {
+        return function_row(in a.m_items, in a.items.items, in a.fns.items, name, absent);
+    }
+    let row = table_row(in a, in graph, FUNCTION_TABLE, name);
+    if row == NO_ROW {
+        absent
+    } else {
+        wrapping_u32(row)
+    }
+}
+
 pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
     if name == none() {
         return EXTERNAL;
@@ -38,7 +162,12 @@ pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
     if name == symbol(in a, CAPSULE) {
         return OWNED;
     }
-    let (index, hit) = nominal_row(in a.adts.items, in a.type_aliases.items, name);
+    let (index, hit) = if indexed(in a, in graph) {
+        let row = table_row(in a, in graph, NOMINAL_TABLE, name);
+        (row, row != NO_ROW)
+    } else {
+        nominal_row(in a.adts.items, in a.type_aliases.items, name)
+    };
     if hit {
         return u64_at(in graph, index);
     }

@@ -161,6 +161,12 @@ const NO_TEST_CACHE_VARIABLE: Str = "VESPER_NO_TEST_CACHE";
 const NO_TEST_CACHE_VALUE: Str = "1";
 const SCRATCH_MARK_TEXT: Str = "$S";
 const REPO_MARK_TEXT: Str = "$R";
+// A recording holds the digest of the executable that wrote it after this key. The digest differs
+// for each build of the program under test, so a row keeps it as `$X`: an input file's `$X` is
+// the digest the directory's earlier recordings hold, and the same digest in an output reads as `$X`.
+const DIGEST_KEY: Str = "\"executable_sha256\": \"";
+const DIGEST_MARK_TEXT: Str = "$X";
+const DIGEST_HEX_LENGTH: u64 = 64;
 
 fn byte(in d: Slice[u8], i: u64) -> u8 {
     d.try_get(i).unwrap_or(0)
@@ -246,8 +252,9 @@ fn starts_with_at(in d: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
     !needle.is_empty() && end <= d.len() && d[at..end].eq(in needle)
 }
 
-// `data` with the directory and the repository written as `$S` and `$R`.
-fn normalise(in data: Slice[u8], in dir: Str, in repo: Str) -> ChunkSeq[u8] {
+// `data` with the directory and the repository written as `$S` and `$R`, and the executable's
+// `digest` (when there is one) as `$X`.
+fn normalise(in data: Slice[u8], in dir: Str, in repo: Str, in digest: Slice[u8]) -> ChunkSeq[u8] {
     let mut buf = ChunkSeq::new[u8]();
     let n = data.len();
     let mut i: u64 = 0;
@@ -255,7 +262,10 @@ fn normalise(in data: Slice[u8], in dir: Str, in repo: Str) -> ChunkSeq[u8] {
         if i >= n {
             break;
         }
-        if starts_with_at(in data, i, in dir.as_bytes()) {
+        if starts_with_at(in data, i, in digest) {
+            buf.extend(in DIGEST_MARK_TEXT.as_bytes());
+            i = i +% digest.len();
+        } else if starts_with_at(in data, i, in dir.as_bytes()) {
             buf.extend(in SCRATCH_MARK_TEXT.as_bytes());
             i = i +% dir.len();
         } else if starts_with_at(in data, i, in repo.as_bytes()) {
@@ -267,6 +277,79 @@ fn normalise(in data: Slice[u8], in dir: Str, in repo: Str) -> ChunkSeq[u8] {
         }
     }
     buf
+}
+
+// `data` with each `$X` written as the executable's `digest`.
+fn expand_digest(in data: Slice[u8], in digest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    let n = data.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        if !digest.is_empty() && starts_with_at(in data, i, in DIGEST_MARK_TEXT.as_bytes()) {
+            buf.extend(in digest);
+            i = i +% DIGEST_MARK_TEXT.len();
+        } else {
+            buf.push(byte(in data, i));
+            i = i +% 1;
+        }
+    }
+    buf
+}
+
+// The executable digest the first recording in `data` holds, or nothing.
+fn digest_in(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let key = DIGEST_KEY.as_bytes();
+    let n = data.len();
+    let mut i: u64 = 0;
+    loop {
+        if i +% key.len() +% DIGEST_HEX_LENGTH > n {
+            break;
+        }
+        if starts_with_at(in data, i, in key) {
+            let from = i +% key.len();
+            let digits = data[from..(from +% DIGEST_HEX_LENGTH)];
+            let mut hex = true;
+            for k in 0..digits.len() {
+                let b = byte(in digits, k);
+                hex = hex && (is_digit(b) || (b >= LOWER_A && b <= LOWER_F));
+            }
+            if hex {
+                let mut found = ChunkSeq::new[u8]();
+                found.extend(in digits);
+                return found;
+            }
+        }
+        i = i +% 1;
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The executable digest the recordings in `dir` hold, or nothing.
+fn learn_digest(in dir: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let mut learned = ChunkSeq::new[u8]();
+        let listing = walk(in dir);
+        for k in 0..entry_count(in listing) {
+            if learned.is_empty() && entry_kind(in listing, k) == kind_file() {
+                if let Option::Some(rel) = entry_path(in listing, k) {
+                    let mut location = String::new();
+                    location.push_str(in dir);
+                    location.push_str(in "/");
+                    location.push_str(in rel.as_str());
+                    if let Option::Some(data) = read_file(in location.as_str()) {
+                        learned = digest_in(in data.as_slice());
+                    }
+                }
+            }
+        }
+        learned
+    } with {
+        return found => found,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
 }
 
 // Writes one file of the scratch directory, with its parent directories.
@@ -344,8 +427,8 @@ fn make_start_dir(in start: Slice[u8], in dir: Str, in repo: Str) -> bool
     }
 }
 
-// Writes the recorded files into `dir`.
-fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+// Writes the recorded files into `dir`, a `$X` in one as the executable's `digest`.
+fn put_files(in dir: Str, in files: Slice[u8], in digest: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let mut at: u64 = 0;
     let n = files.len();
     let mut ok = true;
@@ -371,7 +454,10 @@ fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
             Option::Some(whole) => {
                 ok = ok && put_file(in location.as_str(), in whole.as_slice());
             },
-            Option::None => ok = ok && put_file(in location.as_str(), in files[at..end]),
+            Option::None => {
+                let expanded = expand_digest(in files[at..end], in digest);
+                ok = ok && put_file(in location.as_str(), in expanded.as_slice());
+            },
         }
         at = end;
     }
@@ -583,6 +669,7 @@ fn same_output(
     c: Call,
     in dir: Str,
     in repo: Str,
+    in digest: Slice[u8],
     status_only: bool,
     report: bool,
 ) -> bool eff [Ffi[StdFs]] {
@@ -599,8 +686,8 @@ fn same_output(
     let (g, h) = result_at(in text, in ix, c, RESULT_STDERR);
     let expected_out = decode_bytes(in text[e..f]);
     let expected_err = decode_bytes(in text[g..h]);
-    let mut got_out = normalise(in output.stdout_bytes.as_slice(), in dir, in repo);
-    let mut got_err = normalise(in output.stderr_bytes.as_slice(), in dir, in repo);
+    let mut got_out = normalise(in output.stdout_bytes.as_slice(), in dir, in repo, in digest);
+    let mut got_err = normalise(in output.stderr_bytes.as_slice(), in dir, in repo, in digest);
     let (ma, mb) = marked_result(in text, in ix, c, MASK_MARK);
     if ma < mb {
         let key = decode_bytes(in text[ma..mb]);
@@ -772,16 +859,17 @@ fn output_file_matches(
     in got: Slice[u8],
     in dir: Str,
     in repo: Str,
+    in digest: Slice[u8],
 ) -> bool {
     if kind == KIND_HASH {
         return hash_text(in got).as_slice().eq(in recorded);
     }
     if kind == KIND_TEXT {
-        let seen = normalise(in got, in dir, in repo);
+        let seen = normalise(in got, in dir, in repo, in digest);
         return seen.as_slice().eq(in recorded);
     }
     if kind == KIND_DIGITS {
-        let seen = normalise(in got, in dir, in repo);
+        let seen = normalise(in got, in dir, in repo, in digest);
         let masked = mask_digits(in seen.as_slice(), in EVERY_DIGIT.as_bytes());
         return masked.as_slice().eq(in recorded);
     }
@@ -934,6 +1022,7 @@ fn head_len(in data: Slice[u8]) -> u64 {
 fn outputs_match(
     in dir: Str,
     in repo: Str,
+    in digest: Slice[u8],
     in before: Slice[u8],
     in text: Slice[u8],
     in ix: Index,
@@ -977,6 +1066,7 @@ fn outputs_match(
                         in got.as_slice(),
                         in dir,
                         in repo,
+                        in digest,
                     ),
             Option::None => false,
         };
@@ -1018,7 +1108,8 @@ fn replay_in(
     let directory = path(in scratch);
     let (a, b) = arg(in text, in ix, c, ARG_FILES);
     let files = decode_bytes(in text[a..b]);
-    if !put_files(in directory.as_str(), in files.as_slice()) {
+    let earlier = learn_digest(in directory.as_str());
+    if !put_files(in directory.as_str(), in files.as_slice(), in earlier.as_slice()) {
         return OUTCOME_FAILED;
     }
     let (v, w) = arg(in text, in ix, c, ARG_ARGV);
@@ -1060,6 +1151,7 @@ fn replay_in(
     };
     match execute(sink spec, in stdin.as_slice()) {
         Option::Some(output) => {
+            let digest = learn_digest(in directory.as_str());
             let same = same_output(
                 output,
                 in text,
@@ -1067,6 +1159,7 @@ fn replay_in(
                 c,
                 in directory.as_str(),
                 in repo,
+                in digest.as_slice(),
                 named,
                 report,
             );
@@ -1074,6 +1167,7 @@ fn replay_in(
                 && outputs_match(
                     in directory.as_str(),
                     in repo,
+                    in digest.as_slice(),
                     before.as_slice(),
                     in text,
                     in ix,

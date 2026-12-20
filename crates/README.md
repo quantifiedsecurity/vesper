@@ -21,8 +21,8 @@ checkout and links to the manuscript for language requirements.
 From the repository root:
 
 ```sh
-bazel test //crates/vesper-core/...
-cargo +1.100.0 test --locked -p vesper-core
+bazel test //crates/vesper-oracles/...
+cargo +1.100.0 test --locked -p vesper-oracles
 ```
 
 Use the corresponding package name to check another crate. See

@@ -74,7 +74,18 @@ const NO_VOTE_TEXT: &str = "-";
 const FRAME_VOTE: &str = "V";
 const FRAME_BATCH: &str = "B";
 const FRAME_REPLY: &str = "A";
-const TEXT_OK_WORD: &str = "ok";
+const VERB_CAMPAIGN: &str = "campaign";
+const VERB_VOTE: &str = "vote";
+const VERB_ELECT: &str = "elect";
+const VERB_PROPOSE: &str = "propose";
+const VERB_PREPARE: &str = "prepare";
+const VERB_APPEND: &str = "append";
+const VERB_ACK: &str = "ack";
+const VERB_CUT: &str = "cut";
+const VERB_FLIP: &str = "flip";
+const VERB_RECOVER: &str = "recover";
+const RESULT_OK: &str = "ok";
+const RESULT_ERR: &str = "err";
 /// Results the generated scripts must reach, so that a differential that
 /// only compares refusals cannot pass.
 const REQUIRED_OUTCOMES: [&str; 14] = [
@@ -147,41 +158,41 @@ impl Op {
     /// The line of the probe's script.
     fn line(&self) -> String {
         match self {
-            Op::Campaign { replica, term } => format!("campaign {replica} {term}"),
-            Op::Vote { replica } => format!("vote {replica}"),
+            Op::Campaign { replica, term } => format!("{VERB_CAMPAIGN} {replica} {term}"),
+            Op::Vote { replica } => format!("{VERB_VOTE} {replica}"),
             Op::Elect {
                 replica,
                 votes,
                 now,
-            } => format!("elect {replica} {votes} {now}"),
-            Op::Propose { replica, cmd } => format!("propose {replica} {cmd}"),
-            Op::Prepare { replica, peer } => format!("prepare {replica} {peer}"),
-            Op::Append { replica } => format!("append {replica}"),
-            Op::Ack { replica, peer, now } => format!("ack {replica} {peer} {now}"),
-            Op::Cut { frame, len } => format!("cut {frame} {len}"),
-            Op::Flip { frame, at, xor } => format!("flip {frame} {at} {xor}"),
+            } => format!("{VERB_ELECT} {replica} {votes} {now}"),
+            Op::Propose { replica, cmd } => format!("{VERB_PROPOSE} {replica} {cmd}"),
+            Op::Prepare { replica, peer } => format!("{VERB_PREPARE} {replica} {peer}"),
+            Op::Append { replica } => format!("{VERB_APPEND} {replica}"),
+            Op::Ack { replica, peer, now } => format!("{VERB_ACK} {replica} {peer} {now}"),
+            Op::Cut { frame, len } => format!("{VERB_CUT} {frame} {len}"),
+            Op::Flip { frame, at, xor } => format!("{VERB_FLIP} {frame} {at} {xor}"),
             Op::Recover {
                 replica,
                 applied,
                 nodes,
                 id,
                 snapshot,
-            } => format!("recover {replica} {applied} {nodes} {id} {snapshot}"),
+            } => format!("{VERB_RECOVER} {replica} {applied} {nodes} {id} {snapshot}"),
         }
     }
 
     fn verb(&self) -> &'static str {
         match self {
-            Op::Campaign { .. } => "campaign",
-            Op::Vote { .. } => "vote",
-            Op::Elect { .. } => "elect",
-            Op::Propose { .. } => "propose",
-            Op::Prepare { .. } => "prepare",
-            Op::Append { .. } => "append",
-            Op::Ack { .. } => "ack",
-            Op::Cut { .. } => "cut",
-            Op::Flip { .. } => "flip",
-            Op::Recover { .. } => "recover",
+            Op::Campaign { .. } => VERB_CAMPAIGN,
+            Op::Vote { .. } => VERB_VOTE,
+            Op::Elect { .. } => VERB_ELECT,
+            Op::Propose { .. } => VERB_PROPOSE,
+            Op::Prepare { .. } => VERB_PREPARE,
+            Op::Append { .. } => VERB_APPEND,
+            Op::Ack { .. } => VERB_ACK,
+            Op::Cut { .. } => VERB_CUT,
+            Op::Flip { .. } => VERB_FLIP,
+            Op::Recover { .. } => VERB_RECOVER,
         }
     }
 }
@@ -520,10 +531,8 @@ fn outcome(rest: &str) -> String {
     let verb = words.next().unwrap_or_default();
     let result = words.next().unwrap_or_default();
     let detail = match (verb, result) {
-        ("vote", TEXT_OK_WORD) | ("elect", TEXT_OK_WORD) | ("ack", TEXT_OK_WORD) => {
-            words.next_back().unwrap_or_default()
-        }
-        (_, "err") => words.next().unwrap_or_default(),
+        (VERB_VOTE | VERB_ELECT | VERB_ACK, RESULT_OK) => words.next_back().unwrap_or_default(),
+        (_, RESULT_ERR) => words.next().unwrap_or_default(),
         _ => "",
     };
     format!("{verb} {result} {detail}").trim_end().to_string()

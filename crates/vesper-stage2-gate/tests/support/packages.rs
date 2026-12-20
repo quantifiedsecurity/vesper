@@ -1006,6 +1006,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/verify-inventory, built by //:stage2_compiler and run by `aspect ci inventory-native-contracts` (.aspect/native-verifier-inventory.axl)",
     ),
     (
+        "vesper-aegis",
+        "@vesper/aegis, confidential-computing attestation: SEV-SNP, TDX, SGX and CCA quote parsers, CBOR/COSE and CoRIM appraisal, X.509 path validation, relying-party policy, the Vault gate and the host bounce aperture (manuscript 28.4); built under Stage 2 as a dependency of the TLS, Warp and Beacon packages and checked by the replays in tests/executable/aegis-* (the Rust crate retired)",
+    ),
+    (
         "vesper-aura",
         "@vesper/aura, Aura's keyed view reconciler, patch planner, retained recording backend and simulated focus and WCAG audit (manuscript 40.3), built under Stage 2 as a dependency of the native Aura backends; its Rust tests are replayed from tests/goldens/aura (the Rust crate retired)",
     ),

@@ -7,7 +7,7 @@
 // Every recorded row is within one ulp of its reference for the argument and for its negation.
 // `vesper test tests/replay/core-float` runs it; see docs/maintenance/record-and-replay.md.
 
-use @vesper-std/bytes::views::{ends_with, find};
+use @vesper-std/bytes::views::{ends_with, find, starts_with};
 use @vesper/check-collect::floats::float_source_masks;
 use @vesper-test/golden::{Call, Index, arg, call, call_count, decode_word, index, matches, name, push_word};
 
@@ -35,8 +35,12 @@ const NAN_F32: u32 = 2143289344;
 
 // The transcendental functions the prelude defines here: the bit of each in the masks of
 // `float_source_masks` is the index of its source (cos and sin of f64, then of f32).
+const EXP_F64_BIT: u64 = 1;
+const LN_F64_BIT: u64 = 2;
 const SIN_F64_BIT: u64 = 4;
 const COS_F64_BIT: u64 = 8;
+const EXP_F32_BIT: u64 = 16;
+const LN_F32_BIT: u64 = 32;
 const SIN_F32_BIT: u64 = 64;
 const COS_F32_BIT: u64 = 128;
 
@@ -311,6 +315,47 @@ fn skip_spaces(in text: Slice[u8], inout j: u64) {
     }
 }
 
+// The number of times `needle` occurs in `text`.
+fn occurrences(in text: Slice[u8], in needle: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    let mut from: u64 = 0;
+    if needle.len() == 0 {
+        return 0;
+    }
+    loop {
+        let rest = text[from..text.len()];
+        match find(in rest, in needle) {
+            Option::Some(at) => {
+                count = count +% 1;
+                from = from +% at +% needle.len();
+            },
+            Option::None => break,
+        }
+    }
+    count
+}
+
+// Whether the sources for `root` (its closure, as `float_source_masks` writes it) begin with the
+// function `name` and declare it once.
+fn closure_of(root: u64, in name: Str, helpers: bool, in absent: Str) -> bool {
+    let source = float_source_masks(root, 0);
+    let text = source.as_bytes();
+    let mut header = String::new();
+    header.push_str(in "fn ");
+    header.push_str(in name);
+    header.push_str(in "(");
+    let with_helpers = occurrences(in text, in "fn float_rem_pio2_f64(".as_bytes()) == 1
+        && occurrences(in text, in "fn float_kernel_sin_f64(".as_bytes()) == 1
+        && occurrences(in text, in "fn float_kernel_cos_f64(".as_bytes()) == 1;
+    let without = occurrences(in text, in absent.as_bytes()) == 0;
+    starts_with(in text, in header.as_bytes())
+        && occurrences(in text, in header.as_bytes()) == 1
+        && text.len() >= MIN_SOURCE_LENGTH
+        && (if helpers { with_helpers } else { without })
+}
+
+const MIN_SOURCE_LENGTH: u64 = 20;
+
 fn nan64(arg: u64) -> bool {
     let x = from_bits_f64(arg);
     sin_f64(x) != sin_f64(x) && cos_f64(x) != cos_f64(x)
@@ -408,6 +453,22 @@ test {
         shifts_are_total(in rem)
             && find(in rem, in "<<%".as_bytes()).is_some()
             && find(in rem, in ">>%".as_bytes()).is_some()
+    }
+
+    // The sources of each transcendental begin with the function itself, declare it once, and for
+    // sine and cosine carry the kernels and the reduction (once each); nothing is written for none.
+    @test
+    fn test_transcendental_closures() -> bool {
+        closure_of(SIN_F64_BIT, "sin_f64", true, "")
+            && closure_of(COS_F64_BIT, "cos_f64", true, "")
+            && closure_of(SIN_F32_BIT, "sin_f32", true, "")
+            && closure_of(COS_F32_BIT, "cos_f32", true, "")
+            && closure_of(EXP_F64_BIT, "exp_f64", false, "fn float_rem_pio2_f64(")
+            && closure_of(LN_F64_BIT, "ln_f64", false, "fn float_rem_pio2_f64(")
+            && closure_of(EXP_F32_BIT, "exp_f32", false, "fn float_kernel_sin_f64(")
+            && closure_of(LN_F32_BIT, "ln_f32", false, "fn float_kernel_sin_f64(")
+            && float_source_masks(0, 0).as_bytes().len() == 0
+            && float_source_masks(SIN_F64_BIT, SIN_F64_BIT).as_bytes().len() == 0
     }
 
     // The text below this block is the checker's.

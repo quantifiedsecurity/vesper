@@ -27,14 +27,48 @@ use self::solve::{
     Q4,
     SCRATCH as SOLVE_SCRATCH_WORDS,
     V3,
+    J_DAMPING,
+    J_DRIVE_COMPLIANCE,
+    J_FRICTION,
+    J_LAST_LAMBDA,
+    J_MAX_FORCE,
+    J_TARGET,
+    JOINT as JOINT_WORDS,
+    JU_A,
+    JU_B,
+    JU_DRIVE,
+    JU_KIND,
+    JU_WORDS,
     conj,
+    joint_coordinate_of,
+    joint_rate_of,
     qmul,
     no_body,
+    vdot,
     rotate,
     rotate_inv,
     solve as run_solve,
 };
+use self::joint_setup::{
+    IN_COLLIDE_CONNECTED,
+    JOINT_DRIVE_KIND,
+    JOINT_DRIVE_VALUES,
+    JOINT_FRICTION_KIND,
+    JOINT_FRICTION_VALUE,
+    JOINT_KIND_TAG,
+    JOINT_NO_SUCH,
+    JOINT_OK,
+    JOINT_TOO_MANY,
+    KIND_BALL,
+    MAX_JOINTS,
+    joint_init,
+};
+use self::sleep::{update_sleep_pass, wake_island_pass};
 use self::util::{is_zero32, same_value32};
+use self::{ColoringError, LbvhError, RigidFailure};
+
+// Words of `joint_state_into`: the coordinate and its rate.
+pub const JOINT_STATE_WORDS: u64 = 2;
 
 const U64_MAX: u64 = 0xffffffffffffffff;
 // The empty sum of f64 in Rust (`Iterator::sum`) is -0.0.
@@ -75,6 +109,19 @@ const COLLIDER_WORDS: u64 = 8;
 pub const KIND_SPHERE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
 pub const KIND_CAPSULE: u32 = 2;
+// A hull's p0 is the offset of its vertices in the shape pool (three f32 each)
+// and p1 their count; a segment's p0 is the offset of its two endpoints and p1
+// its radius.
+pub const KIND_HULL: u32 = 3;
+pub const KIND_SEGMENT: u32 = 4;
+// Most hull vertices (src/rigid.rs MAX_HULL_VERTICES) and the least.
+const MAX_HULL_VERTICES: u64 = 64;
+const MIN_HULL_VERTICES: u64 = 4;
+// Words of a segment in the pool: its two endpoints.
+const SEGMENT_POOL_WORDS: u64 = 6;
+// `has_volume`: relative tolerance of the determinant, and the floor of the scale.
+const VOLUME_REL_TOL: f64 = 0.000000001;
+const VOLUME_SCALE_FLOOR: f64 = 0.000000000000000000000000000001;
 const COL_KIND: u64 = 0;
 const COL_P0: u64 = 1;
 const COL_P1: u64 = 2;
@@ -104,12 +151,17 @@ pub const CONFIG_GROUND: u8 = 5;
 pub const CONFIG_TOO_MANY: u8 = 6;
 pub const CONFIG_SHAPE: u8 = 7;
 pub const CONFIG_BROADPHASE: u8 = 8;
+pub const CONFIG_SLEEP: u8 = 9;
 // `InvalidCollider` reason codes.
 pub const COLLIDER_MATERIAL: u8 = 1;
 pub const COLLIDER_SPHERE: u8 = 2;
 pub const COLLIDER_BOX: u8 = 3;
 pub const COLLIDER_CAPSULE: u8 = 4;
 pub const COLLIDER_KIND: u8 = 5;
+pub const COLLIDER_HULL_COUNT: u8 = 6;
+pub const COLLIDER_HULL_VERTICES: u8 = 7;
+pub const COLLIDER_HULL_FLAT: u8 = 8;
+pub const COLLIDER_SEGMENT: u8 = 9;
 // `InvalidBody` field codes.
 pub const FIELD_POSITION_OR_VELOCITY: u8 = 1;
 pub const FIELD_INV_MASS: u8 = 2;
@@ -129,6 +181,13 @@ const UNIT_QUAT_TOL: f64 = 0.0001;
 const FRAME_TAG: u64 = 0x656d617266;
 const FRAME_TAG_BYTES: u64 = 5;
 const TAG_BUFFER_BYTES: u64 = 8;
+// The bytes "sleep" (the last extension record of the hash stream), packed
+// like FRAME_TAG, and the bytes of a body's record in it: the flag and the
+// quiet ticks.
+const SLEEP_TAG: u64 = 0x7065656c73;
+const SLEEP_TAG_BYTES: u64 = 5;
+const SLEEP_RECORD_BYTES: u64 = 5;
+const SLEEP_TICKS_OFFSET: u64 = 1;
 // Bytes of a body's hash record: 19 words.
 const RECORD_WORDS: u64 = 19;
 // Leading solver-record words that the hash stream takes (position to
@@ -162,6 +221,21 @@ pub struct RigidWorld {
     mf: ChunkSeq[f32],
     mu: ChunkSeq[u32],
     depths: ChunkSeq[f32],
+    // The joints in the solver's packed lanes (JOINT f32 and JU_WORDS u32 each)
+    // and the sorted keys (a << 32 | b) of the bodies joined without
+    // collisions.
+    jf: ChunkSeq[f32],
+    ju: ChunkSeq[u32],
+    connected: ChunkSeq[u64],
+    // Sleeping (`set_sleeping`): whether it is on, the speed and spin
+    // thresholds (f32 bits), the quiet ticks an island needs, and each body
+    // asleep flag and quiet-tick count.
+    sleep_on: bool,
+    sleep_linear: u32,
+    sleep_angular: u32,
+    sleep_after: u32,
+    sleeping: ChunkSeq[u8],
+    quiet_ticks: ChunkSeq[u32],
     // Per-tick scratch, reserved or resized as the tick needs it.
     scratch: Scratch,
 }
@@ -195,8 +269,19 @@ pub struct Scratch {
     offsets: ChunkSeq[u32],
     sorted: ChunkSeq[u32],
     saved: ChunkSeq[f32],
+    // The sleep state of the tick in progress: the flags and quiet ticks, the
+    // flags before the sleep pass, the islands and their edges, the quiet
+    // bodies, and the pairs deferred to a waking island.
     asleep: ChunkSeq[u8],
-    empty_f: ChunkSeq[f32],
+    ticks_work: ChunkSeq[u32],
+    woken: ChunkSeq[u8],
+    island: ChunkSeq[u32],
+    island_awake: ChunkSeq[u8],
+    is_dyn: ChunkSeq[u8],
+    quiet: ChunkSeq[u8],
+    edge_a: ChunkSeq[u32],
+    edge_b: ChunkSeq[u32],
+    deferred: ChunkSeq[u64],
     empty_u: ChunkSeq[u32],
     solve: ChunkSeq[f32],
     verts_a: ChunkSeq[f64],
@@ -314,12 +399,14 @@ fn raise_collider(c: u64, reason: u8) eff [Fail[RigidFailure]] {
 }
 
 // `RigidWorld::new`: validates the configuration (`cfg`), the colliders
-// (`cw`, COLLIDER_WORDS words each) and the bodies (`bw`, BODY_INPUT_WORDS
+// (`cw`, COLLIDER_WORDS words each, with the vertices of their hulls and the
+// endpoints of their segments in `pool`) and the bodies (`bw`, BODY_INPUT_WORDS
 // words each), then stores them.
 pub fn new(
     in cfg: Slice[u32],
     max_manifolds: u64,
     in cw: Slice[u32],
+    in pool: Slice[u32],
     in bw: Slice[u32],
 ) -> RigidWorld eff [Fail[RigidFailure]] {
     if cfg.len() != CONFIG_WORDS
@@ -379,6 +466,27 @@ pub fn new(
             // p0 is the half height, p1 the radius.
             if !(finite_pos(p1) && finite_nonneg(p0)) {
                 raise_collider(c, COLLIDER_CAPSULE);
+            }
+        } else if kind == KIND_HULL {
+            let count = widen_u64(p1);
+            if count < MIN_HULL_VERTICES || count > MAX_HULL_VERTICES {
+                raise_collider(c, COLLIDER_HULL_COUNT);
+            }
+            if !pool_fits(in pool, widen_u64(p0), count *% POINT_COORDS) {
+                raise_rigid(RigidFailure::InvalidConfig(CONFIG_SHAPE));
+            }
+            if !all_finite(in pool, widen_u64(p0), count *% POINT_COORDS) {
+                raise_collider(c, COLLIDER_HULL_VERTICES);
+            }
+            if !has_volume(in pool, widen_u64(p0), count) {
+                raise_collider(c, COLLIDER_HULL_FLAT);
+            }
+        } else if kind == KIND_SEGMENT {
+            if !pool_fits(in pool, widen_u64(p0), SEGMENT_POOL_WORDS) {
+                raise_rigid(RigidFailure::InvalidConfig(CONFIG_SHAPE));
+            }
+            if !(finite_pos(p1) && all_finite(in pool, widen_u64(p0), SEGMENT_POOL_WORDS)) {
+                raise_collider(c, COLLIDER_SEGMENT);
             }
         } else {
             raise_collider(c, COLLIDER_KIND);
@@ -456,9 +564,20 @@ pub fn new(
         collider_of.try_set(i, collider);
         layer_of.try_set(i, word(in bw, base +% IN_LAYER));
     }
-    let mut colliders = zeros_u32(cw.len());
+    let mut colliders = zeros_u32(cw.len() +% pool.len());
     for k in 0..cw.len() {
         colliders.try_set(k, word(in cw, k));
+    }
+    // The pool follows the records; a shape's offset is made absolute.
+    for c in 0..kinds {
+        let kind = word(in cw, (c *% COLLIDER_WORDS) +% COL_KIND);
+        if kind == KIND_HULL || kind == KIND_SEGMENT {
+            let at = (c *% COLLIDER_WORDS) +% COL_P0;
+            colliders.try_set(at, wrapping_u32(widen_u64(word(in cw, at)) +% cw.len()));
+        }
+    }
+    for k in 0..pool.len() {
+        colliders.try_set(cw.len() +% k, word(in pool, k));
     }
     let mut ground_material = zeros_u32(4);
     for k in 0..4 {
@@ -485,6 +604,15 @@ pub fn new(
         mf: ChunkSeq::with_capacity[f32](0),
         mu: ChunkSeq::with_capacity[u32](0),
         depths: ChunkSeq::with_capacity[f32](0),
+        jf: ChunkSeq::with_capacity[f32](0),
+        ju: ChunkSeq::with_capacity[u32](0),
+        connected: ChunkSeq::with_capacity[u64](0),
+        sleep_on: false,
+        sleep_linear: 0,
+        sleep_angular: 0,
+        sleep_after: 0,
+        sleeping: zeros_u8(n),
+        quiet_ticks: zeros_u32(n),
         scratch: scratch_new(n),
     }
 }
@@ -600,6 +728,20 @@ impl RigidWorld {
                 }
             }
         }
+        if self.sleep_on {
+            let mut sleep_tag = zeros_u8(TAG_BUFFER_BYTES);
+            let _ = sleep_tag.try_write_u64_le(0, SLEEP_TAG);
+            h.feed(in sleep_tag.as_slice()[0..SLEEP_TAG_BYTES]);
+            let mut state = zeros_u8(SLEEP_RECORD_BYTES);
+            for i in 0..n {
+                state.try_set(0, self.sleeping.try_get(i).unwrap_or(0));
+                let _ = state.try_write_u32_le(
+                    SLEEP_TICKS_OFFSET,
+                    self.quiet_ticks.try_get(i).unwrap_or(0)
+                );
+                h.feed(in state.as_slice());
+            }
+        }
         h.finish_into(inout dst)
     }
 }
@@ -659,6 +801,8 @@ const MANIFOLD_MARGIN_FRACTION: f64 = 0.25;
 const MANIFOLD_REL_TOL: f64 = 0.000001;
 const PAIRS_PER_PRIMITIVE: u64 = 4;
 const PAIR_LOW_MASK: u64 = 0xffffffff;
+// A joined pair is keyed `smaller * PAIR_HIGH_SCALE + larger`.
+const PAIR_HIGH_SCALE: u64 = 4294967296;
 const PAIR_HIGH_SHIFT: u32 = 32;
 
 copy struct D3 {
@@ -727,7 +871,15 @@ fn scratch_new(n: u64) -> Scratch {
         sorted: ChunkSeq::with_capacity[u32](0),
         saved: ChunkSeq::with_capacity[f32](n *% BODY_WORDS),
         asleep: zeros_u8(n),
-        empty_f: ChunkSeq::with_capacity[f32](0),
+        ticks_work: zeros_u32(n),
+        woken: zeros_u8(n),
+        island: zeros_u32(n),
+        island_awake: zeros_u8(n),
+        is_dyn: zeros_u8(n),
+        quiet: zeros_u8(n),
+        edge_a: ChunkSeq::with_capacity[u32](0),
+        edge_b: ChunkSeq::with_capacity[u32](0),
+        deferred: ChunkSeq::with_capacity[u64](0),
         empty_u: ChunkSeq::with_capacity[u32](0),
         solve: ChunkSeq::with_capacity[f32](n *% SOLVE_SCRATCH_WORDS),
         verts_a: zeros_f64(MAX_CORE_POINTS *% POINT_COORDS),
@@ -851,6 +1003,23 @@ fn bound_radius(in colliders: Slice[u32], collider: u64) -> f32 {
         p0
     } else if kind == KIND_CAPSULE {
         p0 + p1
+    } else if kind == KIND_HULL {
+        let mut longest: f32 = 0.0;
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let count = widen_u64(word(in colliders, base +% COL_P1));
+        for i in 0..count {
+            let r = pool_length(in colliders, at, i);
+            if r > longest {
+                longest = r;
+            }
+        }
+        longest
+    } else if kind == KIND_SEGMENT {
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let la = pool_length(in colliders, at, 0);
+        let lb = pool_length(in colliders, at, 1);
+        let far = if la > lb { la } else { lb };
+        far + f(word(in colliders, base +% COL_P1))
     } else {
         sqrt32(((p0 * p0) + (p1 * p1)) + (p2 * p2))
     }
@@ -882,6 +1051,26 @@ fn world_core(
         put3(inout dst, 0, d3(c.x + lo.x, c.y + lo.y, c.z + lo.z));
         put3(inout dst, POINT_COORDS, d3(c.x + hi.x, c.y + hi.y, c.z + hi.z));
         return Core { n: CAPSULE_POINTS, r: p1 };
+    }
+    if kind == KIND_HULL {
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let count = widen_u64(word(in colliders, base +% COL_P1));
+        for i in 0..count {
+            put_placed(inout dst, i, c, q, pool_vertex(in colliders, at, i));
+        }
+        return Core { n: count, r: 0.0 };
+    }
+    if kind == KIND_SEGMENT {
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let a = pool_vertex(in colliders, at, 0);
+        let b = pool_vertex(in colliders, at, 1);
+        put_placed(inout dst, 0, c, q, a);
+        let mut n = 1;
+        if !(a.x == b.x && a.y == b.y && a.z == b.z) {
+            put_placed(inout dst, 1, c, q, b);
+            n = CAPSULE_POINTS;
+        }
+        return Core { n, r: widen_f64(f(word(in colliders, base +% COL_P1))) };
     }
     for i in 0..BOX_CORNERS {
         let sx = if (i & CORNER_X_BIT) == 0 { -p0 } else { p0 };
@@ -1307,6 +1496,17 @@ impl RigidWorld {
         let margin = f(self.contact_margin);
         let gravity = V3 { x: f(self.gravity_x), y: f(self.gravity_y), z: f(self.gravity_z) };
         let dt = f(self.dt);
+        self.scratch.asleep.clear();
+        self.scratch.asleep.resize(n, 0);
+        self.scratch.ticks_work.clear();
+        self.scratch.ticks_work.resize(n, 0);
+        self.scratch.deferred.clear();
+        if self.sleep_on {
+            for i in 0..n {
+                self.scratch.asleep.try_set(i, self.sleeping.try_get(i).unwrap_or(0));
+                self.scratch.ticks_work.try_set(i, self.quiet_ticks.try_get(i).unwrap_or(0));
+            }
+        }
         self.scratch.next_mf.clear();
         self.scratch.next_mu.clear();
         self.scratch.next_depths.clear();
@@ -1377,7 +1577,17 @@ impl RigidWorld {
             if (is_zero32(inv_a) && is_zero32(inv_b)) || layers == 0 {
                 continue;
             }
+            if self.is_connected(w) {
+                continue;
+            }
+            if self.sleep_on && !self.active(a) && !self.active(b) {
+                self.scratch.deferred.push(k);
+                continue;
+            }
             self.collide_pair(a, b);
+        }
+        if self.sleep_on {
+            self.wake_islands();
         }
     }
 
@@ -1503,21 +1713,35 @@ impl RigidWorld {
                 }
             );
         }
+        let joints = self.joint_count();
+        for j in 0..joints {
+            let a = self.ju.try_get((j *% JU_WORDS) +% JU_A).unwrap_or(0);
+            let b = self.ju.try_get((j *% JU_WORDS) +% JU_B).unwrap_or(0);
+            self.scratch.ca.push(a);
+            self.scratch.cb.push(
+                if b == no_body() {
+                    NO_BODY
+                } else {
+                    widen_u64(b)
+                }
+            );
+        }
+        let total = count +% joints;
         self.scratch.masks.resize(n, 0);
-        self.scratch.keys.resize(SORT_KEY_WORDS *% count, 0);
+        self.scratch.keys.resize(SORT_KEY_WORDS *% total, 0);
         self.scratch.order.clear();
-        self.scratch.order.resize(count, 0);
+        self.scratch.order.resize(total, 0);
         self.scratch.sorted.clear();
-        self.scratch.sorted.resize(count, 0);
+        self.scratch.sorted.resize(total, 0);
         self.scratch.colors.clear();
-        self.scratch.colors.resize(count, 0);
+        self.scratch.colors.resize(total, 0);
         self.scratch.offsets.clear();
         self.scratch.offsets.resize(MAX_COLORS +% 1, 0);
         let colored: Result[u64, ColoringError] = handle Fail[ColoringError] in {
             color_pairs(
                 in self.scratch.ca.as_slice(),
                 in self.scratch.cb.as_slice(),
-                self.max_manifolds,
+                self.max_manifolds +% joints,
                 inout self.scratch.masks.as_slice_mut(),
                 inout self.scratch.keys.as_slice_mut(),
                 inout self.scratch.order.as_slice_mut(),
@@ -1541,22 +1765,20 @@ impl RigidWorld {
         self.scratch.saved.extend(in self.bodies.as_slice());
         self.scratch.solve.clear();
         self.scratch.solve.resize(SOLVE_SCRATCH_WORDS *% n, 0.0);
-        self.scratch.asleep.clear();
-        self.scratch.asleep.resize(n, 0);
         run_solve(
             f(self.dt),
             self.substeps,
             f(self.gravity_x),
             f(self.gravity_y),
             f(self.gravity_z),
-            false,
+            self.sleep_on,
             self.gyroscopic,
             inout self.bodies.as_slice_mut(),
             in self.scratch.asleep.as_slice(),
             inout self.scratch.next_mf.as_slice_mut(),
             in self.scratch.next_mu.as_slice(),
-            inout self.scratch.empty_f.as_slice_mut(),
-            in self.scratch.empty_u.as_slice(),
+            inout self.jf.as_slice_mut(),
+            in self.ju.as_slice(),
             in self.scratch.offsets.as_slice(),
             in self.scratch.sorted.as_slice(),
             inout self.scratch.solve.as_slice_mut(),
@@ -1577,6 +1799,13 @@ impl RigidWorld {
         self.mu.extend(in self.scratch.next_mu.as_slice());
         self.depths.clear();
         self.depths.extend(in self.scratch.next_depths.as_slice());
+        if self.sleep_on {
+            self.update_sleep();
+            for i in 0..n {
+                self.sleeping.try_set(i, self.scratch.asleep.try_get(i).unwrap_or(0));
+                self.quiet_ticks.try_set(i, self.scratch.ticks_work.try_get(i).unwrap_or(0));
+            }
+        }
         self.layers = used;
         self.tick = self.tick +% 1;
     }
@@ -1647,6 +1876,7 @@ impl RigidWorld {
         self.bodies.try_set(at +% BODY_W, nw.x);
         self.bodies.try_set((at +% BODY_W) +% 1, nw.y);
         self.bodies.try_set((at +% BODY_W) +% 2, nw.z);
+        self.wake(body);
     }
 
     // The kinetic energy of the dynamic bodies (binary64).
@@ -1761,4 +1991,469 @@ fn dv_vector(in dv: Slice[u32], at: u64) -> V3 {
         y: f(word(in dv, at +% 1)),
         z: f(word(in dv, at +% 2)),
     }
+}
+
+fn raise_joint(joint: u64, reason: u8) eff [Fail[RigidFailure]] {
+    raise_rigid(RigidFailure::InvalidJoint { joint: wrapping_usize(joint), reason });
+}
+
+// The key of a joined pair, the smaller body first.
+fn pair_key(a: u64, b: u64) -> u64 {
+    if a < b {
+        (a *% PAIR_HIGH_SCALE) +% b
+    } else {
+        (b *% PAIR_HIGH_SCALE) +% a
+    }
+}
+
+// Drive tags of `ju` (solve.ves).
+const DRIVE_NONE: u32 = 0;
+const DRIVE_VELOCITY: u32 = 1;
+const DRIVE_POSITION: u32 = 2;
+// Words of a drive as `set_joint_drive` takes it: the kind tag, the target,
+// the compliance, the damping and the force limit.
+pub const DRIVE_INPUT_WORDS: u64 = 5;
+const DRIVE_IN_KIND: u64 = 0;
+const DRIVE_IN_TARGET: u64 = 1;
+const DRIVE_IN_COMPLIANCE: u64 = 2;
+const DRIVE_IN_DAMPING: u64 = 3;
+const DRIVE_IN_MAX_FORCE: u64 = 4;
+
+fn finite_f32(x: f32) -> bool {
+    finite_bits(to_bits_f32(x))
+}
+
+impl RigidWorld {
+    // Number of joints.
+    pub fn joint_count(in self) -> u64 {
+        self.ju.len() / JU_WORDS
+    }
+
+    // Whether the bodies of pair `key` were joined without collisions.
+    fn is_connected(in self, key: u64) -> bool {
+        let mut lo = 0;
+        let mut hi = self.connected.len();
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) / 2);
+            let at = self.connected.try_get(mid).unwrap_or(0);
+            if at == key {
+                return true;
+            }
+            if at < key {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
+        }
+        false
+    }
+
+    // Keeps `connected` sorted: appends `key` and moves it into place.
+    fn connect(inout self, key: u64) {
+        if self.is_connected(key) {
+            return;
+        }
+        self.connected.push(key);
+        let mut at = self.connected.len() -% 1;
+        while at > 0 {
+            let before = self.connected.try_get(at -% 1).unwrap_or(0);
+            if before <= key {
+                break;
+            }
+            self.connected.try_set(at, before);
+            self.connected.try_set(at -% 1, key);
+            at = at -% 1;
+        }
+    }
+
+    // Adds a joint (`add_joint`; `input` is JOINT_INPUT_WORDS words), which
+    // takes the next index.
+    pub fn add_joint(inout self, in input: Slice[u32]) eff [Fail[RigidFailure]] {
+        let index = self.joint_count();
+        if index >= MAX_JOINTS {
+            raise_joint(index, JOINT_TOO_MANY);
+        }
+        let mut jf: ChunkSeq[f32] = ChunkSeq::with_capacity[f32](JOINT_WORDS);
+        jf.resize(JOINT_WORDS, 0.0);
+        let mut ju = zeros_u32(JU_WORDS);
+        let reason = joint_init(
+            in input,
+            in self.bodies.as_slice(),
+            inout jf.as_slice_mut(),
+            inout ju.as_slice_mut()
+        );
+        if reason != JOINT_OK {
+            raise_joint(index, reason);
+        }
+        self.jf.extend(in jf.as_slice());
+        self.ju.extend(in ju.as_slice());
+        self.wake(widen_u64(word(in input, 0)));
+        if word(in input, 1) != no_body() {
+            self.wake(widen_u64(word(in input, 1)));
+        }
+        let a = widen_u64(word(in input, 0));
+        let b = word(in input, 1);
+        if word(in input, IN_COLLIDE_CONNECTED) == 0 && b != no_body() {
+            self.connect(pair_key(a, widen_u64(b)));
+        }
+    }
+
+    // Sets or clears the drive of joint `i` (`set_joint_drive`); `drive` is
+    // DRIVE_INPUT_WORDS words.
+    pub fn set_joint_drive(inout self, i: u64, in drive: Slice[u32]) eff [Fail[RigidFailure]] {
+        if i >= self.joint_count() {
+            raise_joint(i, JOINT_NO_SUCH);
+        }
+        let kind = word(in drive, DRIVE_IN_KIND);
+        if drive.len() != DRIVE_INPUT_WORDS || kind > DRIVE_POSITION {
+            raise_joint(i, JOINT_KIND_TAG);
+        }
+        let joint_kind = self.ju.try_get((i *% JU_WORDS) +% JU_KIND).unwrap_or(0);
+        if kind != DRIVE_NONE && joint_kind == KIND_BALL {
+            raise_joint(i, JOINT_DRIVE_KIND);
+        }
+        let target = f(word(in drive, DRIVE_IN_TARGET));
+        let compliance = f(word(in drive, DRIVE_IN_COMPLIANCE));
+        let damping = f(word(in drive, DRIVE_IN_DAMPING));
+        let max_force = f(word(in drive, DRIVE_IN_MAX_FORCE));
+        let force_ok = !(max_force != max_force) && max_force > 0.0;
+        let ok = if kind == DRIVE_NONE {
+            true
+        } else if kind == DRIVE_VELOCITY {
+            finite_f32(target) && force_ok
+        } else {
+            finite_f32(target)
+                && finite_f32(compliance)
+                && compliance >= 0.0
+                && finite_f32(damping)
+                && damping >= 0.0
+                && force_ok
+        };
+        if !ok {
+            raise_joint(i, JOINT_DRIVE_VALUES);
+        }
+        let at = i *% JOINT_WORDS;
+        let velocity = kind == DRIVE_VELOCITY;
+        let live = kind != DRIVE_NONE;
+        self.jf.try_set(at +% J_TARGET, if live { target } else { 0.0 });
+        self.jf.try_set(at +% J_DRIVE_COMPLIANCE, if live && !velocity { compliance } else { 0.0 });
+        self.jf.try_set(at +% J_DAMPING, if live && !velocity { damping } else { 0.0 });
+        self.jf.try_set(at +% J_MAX_FORCE, if live { max_force } else { 0.0 });
+        self.ju.try_set((i *% JU_WORDS) +% JU_DRIVE, kind);
+        self.wake_joint(i);
+    }
+
+    // Sets joint `i`'s Coulomb friction (`set_joint_friction`), by its bits.
+    pub fn set_joint_friction(inout self, i: u64, bits: u32) eff [Fail[RigidFailure]] {
+        if i >= self.joint_count() {
+            raise_joint(i, JOINT_NO_SUCH);
+        }
+        let friction = f(bits);
+        let joint_kind = self.ju.try_get((i *% JU_WORDS) +% JU_KIND).unwrap_or(0);
+        if friction != 0.0 && joint_kind == KIND_BALL {
+            raise_joint(i, JOINT_FRICTION_KIND);
+        }
+        if !(finite_f32(friction) && friction >= 0.0) {
+            raise_joint(i, JOINT_FRICTION_VALUE);
+        }
+        self.jf.try_set((i *% JOINT_WORDS) +% J_FRICTION, friction);
+        self.wake_joint(i);
+    }
+
+    // Joint `i`'s positional constraint force over the last substep
+    // (`λ / h²`); none past the end.
+    pub fn joint_force(in self, i: u64) -> Option[u32] {
+        if i >= self.joint_count() {
+            return Option::None;
+        }
+        let h = f(self.dt) / nearest_f32(widen_f64(widen_u64(self.substeps)));
+        let lambda = self.jf.try_get((i *% JOINT_WORDS) +% J_LAST_LAMBDA).unwrap_or(0.0);
+        Option::Some(to_bits_f32(lambda / (h * h)))
+    }
+
+    // The free coordinate and its rate of joint `i` into `dst[0..2]`; false
+    // for a ball joint, past the last joint or for another length.
+    pub fn joint_state_into(in self, i: u64, inout dst: Slice[u32]) -> bool {
+        if i >= self.joint_count() || dst.len() != JOINT_STATE_WORDS {
+            return false;
+        }
+        if self.ju.try_get((i *% JU_WORDS) +% JU_KIND).unwrap_or(0) == KIND_BALL {
+            return false;
+        }
+        dst.try_set(
+            0,
+            to_bits_f32(joint_coordinate_of(
+                in self.bodies.as_slice(),
+                in self.jf.as_slice(),
+                in self.ju.as_slice(),
+                i
+            ))
+        );
+        dst.try_set(
+            1,
+            to_bits_f32(joint_rate_of(
+                in self.bodies.as_slice(),
+                in self.jf.as_slice(),
+                in self.ju.as_slice(),
+                i
+            ))
+        );
+        true
+    }
+}
+
+// `set_sleeping`'s thresholds are finite and at least 0, its ticks at least 1.
+fn sleep_config_ok(linear: f32, angular: f32, ticks: u32) -> bool {
+    finite_f32(linear) && linear >= 0.0 && finite_f32(angular) && angular >= 0.0 && ticks != 0
+}
+
+impl RigidWorld {
+    // Enables sleeping with the speed and spin thresholds and the quiet
+    // ticks (`set_sleeping(Some(..))`), or disables it; every body starts
+    // awake with no quiet ticks.
+    pub fn set_sleeping(
+        inout self,
+        on: bool,
+        linear: u32,
+        angular: u32,
+        ticks: u32
+    ) eff [Fail[RigidFailure]] {
+        if on && !sleep_config_ok(f(linear), f(angular), ticks) {
+            raise_rigid(RigidFailure::InvalidConfig(CONFIG_SLEEP));
+        }
+        self.sleep_on = on;
+        self.sleep_linear = linear;
+        self.sleep_angular = angular;
+        self.sleep_after = ticks;
+        for i in 0..self.len() {
+            self.sleeping.try_set(i, 0);
+            self.quiet_ticks.try_set(i, 0);
+        }
+    }
+
+    // Whether body `i` is asleep (false when sleeping is off).
+    pub fn is_asleep(in self, i: u64) -> bool {
+        self.sleep_on && self.sleeping.try_get(i).unwrap_or(0) != 0
+    }
+
+    // Number of bodies asleep.
+    pub fn sleeping_count(in self) -> u64 {
+        let mut count = 0;
+        if self.sleep_on {
+            for i in 0..self.len() {
+                if self.sleeping.try_get(i).unwrap_or(0) != 0 {
+                    count = count +% 1;
+                }
+            }
+        }
+        count
+    }
+
+    // Wakes body `i` (no effect past the last body).
+    pub fn wake(inout self, i: u64) {
+        if i < self.len() {
+            self.sleeping.try_set(i, 0);
+            self.quiet_ticks.try_set(i, 0);
+        }
+    }
+
+    // Wakes the bodies of joint `i`.
+    fn wake_joint(inout self, i: u64) {
+        let a = self.ju.try_get((i *% JU_WORDS) +% JU_A).unwrap_or(0);
+        let b = self.ju.try_get((i *% JU_WORDS) +% JU_B).unwrap_or(0);
+        self.wake(widen_u64(a));
+        if b != no_body() {
+            self.wake(widen_u64(b));
+        }
+    }
+
+    // Whether body `i` is dynamic and awake in the tick in progress.
+    fn active(in self, i: u64) -> bool {
+        get_f(in self.bodies.as_slice(), (i *% BODY_WORDS) +% BODY_INV_MASS) > 0.0
+            && !(self.sleep_on && self.scratch.asleep.try_get(i).unwrap_or(0) != 0)
+    }
+
+    // The islands' inputs: which bodies are dynamic, which are quiet (with
+    // `quiet`) and the dynamic-dynamic manifolds and joints as edges.
+    fn fill_sleep_inputs(inout self, quiet: bool) {
+        let n = self.len();
+        let lin = f(self.sleep_linear);
+        let ang = f(self.sleep_angular);
+        let lin2 = lin * lin;
+        let ang2 = ang * ang;
+        self.scratch.is_dyn.clear();
+        self.scratch.is_dyn.resize(n, 0);
+        self.scratch.quiet.clear();
+        self.scratch.quiet.resize(n, 0);
+        self.scratch.island.clear();
+        self.scratch.island.resize(n, 0);
+        self.scratch.island_awake.clear();
+        self.scratch.island_awake.resize(n, 0);
+        for i in 0..n {
+            let dynamic = get_f(in self.bodies.as_slice(), (i *% BODY_WORDS) +% BODY_INV_MASS)
+                > 0.0;
+            self.scratch.is_dyn.try_set(i, if dynamic { 1 } else { 0 });
+            if quiet {
+                let v = get_v3(in self.bodies.as_slice(), i, BODY_V);
+                let w = get_v3(in self.bodies.as_slice(), i, BODY_W);
+                let still = dynamic
+                    && self.scratch.asleep.try_get(i).unwrap_or(0) == 0
+                    && vdot(v, v) < lin2
+                    && vdot(w, w) < ang2;
+                self.scratch.quiet.try_set(i, if still { 1 } else { 0 });
+            }
+        }
+        self.scratch.edge_a.clear();
+        self.scratch.edge_b.clear();
+        let manifolds = self.scratch.next_mu.len() / MU_WORDS;
+        for m in 0..manifolds {
+            let a = self.scratch.next_mu.try_get(m *% MU_WORDS).unwrap_or(0);
+            let b = self.scratch.next_mu.try_get((m *% MU_WORDS) +% 1).unwrap_or(0);
+            self.sleep_edge(a, b);
+        }
+        for j in 0..self.joint_count() {
+            let a = self.ju.try_get((j *% JU_WORDS) +% JU_A).unwrap_or(0);
+            let b = self.ju.try_get((j *% JU_WORDS) +% JU_B).unwrap_or(0);
+            self.sleep_edge(a, b);
+        }
+    }
+
+    // An edge between two dynamic bodies.
+    fn sleep_edge(inout self, a: u32, b: u32) {
+        if b == no_body() {
+            return;
+        }
+        let inv_a = get_f(in self.bodies.as_slice(), (widen_u64(a) *% BODY_WORDS) +% BODY_INV_MASS);
+        let inv_b = get_f(in self.bodies.as_slice(), (widen_u64(b) *% BODY_WORDS) +% BODY_INV_MASS);
+        if inv_a > 0.0 && inv_b > 0.0 {
+            self.scratch.edge_a.push(a);
+            self.scratch.edge_b.push(b);
+        }
+    }
+
+    // Wakes every island that holds an awake body, colliding the deferred
+    // pairs that woken bodies reach, until nothing more wakes.
+    fn wake_islands(inout self) eff [Fail[RigidFailure]] {
+        let mut again = true;
+        while again {
+            self.fill_sleep_inputs(false);
+            let woke = wake_island_pass(
+                in self.scratch.is_dyn.as_slice(),
+                in self.scratch.edge_a.as_slice(),
+                in self.scratch.edge_b.as_slice(),
+                inout self.scratch.island.as_slice_mut(),
+                inout self.scratch.island_awake.as_slice_mut(),
+                inout self.scratch.asleep.as_slice_mut(),
+                inout self.scratch.ticks_work.as_slice_mut(),
+            );
+            if woke {
+                let mut kept = 0;
+                let count = self.scratch.deferred.len();
+                for d in 0..count {
+                    let k = self.scratch.deferred.try_get(d).unwrap_or(0);
+                    let w = self.scratch.pairs.try_get(k).unwrap_or(0);
+                    let a = w >> PAIR_HIGH_SHIFT;
+                    let b = w & PAIR_LOW_MASK;
+                    if self.active(a) || self.active(b) {
+                        self.collide_pair(a, b);
+                    } else {
+                        self.scratch.deferred.try_set(kept, k);
+                        kept = kept +% 1;
+                    }
+                }
+                self.scratch.deferred.truncate(kept);
+            } else {
+                again = false;
+            }
+        }
+    }
+
+    // After a successful solve: counts quiet ticks and puts quiet islands to
+    // sleep, zeroing their velocities.
+    fn update_sleep(inout self) {
+        let n = self.len();
+        self.fill_sleep_inputs(true);
+        self.scratch.woken.clear();
+        self.scratch.woken.extend(in self.scratch.asleep.as_slice());
+        update_sleep_pass(
+            in self.scratch.is_dyn.as_slice(),
+            in self.scratch.quiet.as_slice(),
+            in self.scratch.edge_a.as_slice(),
+            in self.scratch.edge_b.as_slice(),
+            self.sleep_after,
+            inout self.scratch.island.as_slice_mut(),
+            inout self.scratch.island_awake.as_slice_mut(),
+            inout self.scratch.asleep.as_slice_mut(),
+            inout self.scratch.ticks_work.as_slice_mut(),
+        );
+        for i in 0..n {
+            if self.scratch.asleep.try_get(i).unwrap_or(0) != 0
+                && self.scratch.woken.try_get(i).unwrap_or(0) == 0
+            {
+                for k in 0..POINT_COORDS {
+                    self.bodies.try_set((i *% BODY_WORDS) +% BODY_V +% k, 0.0);
+                    self.bodies.try_set((i *% BODY_WORDS) +% BODY_W +% k, 0.0);
+                }
+            }
+        }
+    }
+}
+
+// Whether `n` words of the pool start at `at`.
+fn pool_fits(in pool: Slice[u32], at: u64, n: u64) -> bool {
+    at <= pool.len() && n <= (pool.len() -% at)
+}
+
+// A pool vertex as binary64.
+fn pool_vertex(in w: Slice[u32], at: u64, i: u64) -> D3 {
+    let k = at +% (i *% POINT_COORDS);
+    d3(
+        widen_f64(f(word(in w, k))),
+        widen_f64(f(word(in w, k +% 1))),
+        widen_f64(f(word(in w, k +% 2)))
+    )
+}
+
+// `has_volume`: whether the `count` vertices at `at` span three dimensions.
+fn has_volume(in w: Slice[u32], at: u64, count: u64) -> bool {
+    let p0 = pool_vertex(in w, at, 0);
+    let mut scale = VOLUME_SCALE_FLOOR;
+    for k in 0..(count *% POINT_COORDS) {
+        scale = max64(scale, abs64(widen_f64(f(word(in w, at +% k)))));
+    }
+    for i in 1..count {
+        let a = pool_vertex(in w, at, i);
+        let da = d3(a.x - p0.x, a.y - p0.y, a.z - p0.z);
+        for j in (i +% 1)..count {
+            let b = pool_vertex(in w, at, j);
+            let db = d3(b.x - p0.x, b.y - p0.y, b.z - p0.z);
+            for k in (j +% 1)..count {
+                let c = pool_vertex(in w, at, k);
+                let dc = d3(c.x - p0.x, c.y - p0.y, c.z - p0.z);
+                let det3 = (da.x * ((db.y * dc.z) - (db.z * dc.y))
+                    - da.y * ((db.x * dc.z) - (db.z * dc.x)))
+                    + da.z * ((db.x * dc.y) - (db.y * dc.x));
+                if abs64(det3) > ((VOLUME_REL_TOL * scale) * scale) * scale {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The length of pool vertex `i` at `at` as binary32 (`length`).
+fn pool_length(in w: Slice[u32], at: u64, i: u64) -> f32 {
+    let k = at +% (i *% POINT_COORDS);
+    let x = f(word(in w, k));
+    let y = f(word(in w, k +% 1));
+    let z = f(word(in w, k +% 2));
+    sqrt32(((x * x) + (y * y)) + (z * z))
+}
+
+// Point `i` of `dst` as the body-frame point `local` placed at `c` with
+// orientation `q`.
+fn put_placed(inout dst: Slice[f64], i: u64, c: D3, q: Q4, local: D3) {
+    let r = rotate64(q, local);
+    put3(inout dst, i *% POINT_COORDS, d3(c.x + r.x, c.y + r.y, c.z + r.z));
 }

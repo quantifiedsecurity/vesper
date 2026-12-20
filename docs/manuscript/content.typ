@@ -7017,7 +7017,7 @@ fn main() -> u64 {
     [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`crates/vesper-ebpf/vesper` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
     [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether` (`crates/vesper-aether/vesper` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
     [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`crates/vesper-vault/vesper` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
-    [#link(<ch-28>)[Chapter 31]], [Vesper Aegis (Confidential Computing)], [`@vesper/aegis` (`crates/vesper-aegis/vesper`, self-hosted Vesper): TDX / SEV-SNP / CCA quotes, `HostBounceGrant` single-fetch DMA],
+    [#link(<ch-28>)[Chapter 31]], [Vesper Aegis (Confidential Computing)], [`@vesper/aegis` (`packages/vesper-aegis`, self-hosted Vesper): TDX / SEV-SNP / CCA quotes, `HostBounceGrant` single-fetch DMA],
   ),
   kind: table,
 )
@@ -7624,7 +7624,7 @@ theorem tagKernel_ct (fuel : Nat) (s₁ s₂ : State) (h : LowEq tagΓ s₁ s₂
 <ch-28>
 #chapter-deck[Confidential Memory, Host-Input Validation, and Attestation Bindings]
 
-*Vesper Aegis* (`@vesper/aegis`, self-hosted in `crates/vesper-aegis/vesper`) covers confidential virtual machines and remote attestation across Intel TDX 1.5+, AMD SEV-SNP, and Arm CCA Realms. The trusted execution environment (TEE) contracts separate encrypted and shared memory, validate untrusted host values, and bind RA-TLS quotes to supply-chain and proof metadata. `HostBounceGrant` and `UntrustedHostVal[T]` express intended defenses against repeated host reads and hostile hypercall returns. Security still depends on the implementation and platform assumptions.
+*Vesper Aegis* (`@vesper/aegis`, self-hosted in `packages/vesper-aegis`) covers confidential virtual machines and remote attestation across Intel TDX 1.5+, AMD SEV-SNP, and Arm CCA Realms. The trusted execution environment (TEE) contracts separate encrypted and shared memory, validate untrusted host values, and bind RA-TLS quotes to supply-chain and proof metadata. `HostBounceGrant` and `UntrustedHostVal[T]` express intended defenses against repeated host reads and hostile hypercall returns. Security still depends on the implementation and platform assumptions.
 
 === 31.1 Confidential VM Memory Partitioning, Single-Fetch, and Attestation Guarantees
 <ch-28-1>
@@ -7811,7 +7811,7 @@ theorem verify_quote_enforces_supply_chain_and_tcb (c : Claims) (p : Policy) (e 
 
 === 31.5 Remote-Attestation Policy Verifier and GPA Page-Acceptance Tracker (`@vesper/aegis`)
 <ch-28-5>
-`@vesper/aegis` (`crates/vesper-aegis/vesper`) implements Intel TDX 1.5, AMD SEV-SNP, Intel SGX DCAP, and Arm CCA Realm quote parsing, CBOR/COSE and CoRIM appraisal, relying-party policy enforcement (`verify_quote_enforces_supply_chain_and_tcb`), and guest 4 KiB GPA page-acceptance tracking in Vesper, invoking `vesper-crypto-sys` only for ECDSA/EdDSA signature primitives. The policy verifier checks per-architecture TCB component floors, `DebugDisabled`/`SmtMitigated`/`SEPT_VE_DISABLE`/`VMPL == 0` invariants, `Loom.lock` and `.olean` digests, and constant-time equality over all 48 authenticated `REPORTDATA` channel-binding bytes; inside the guest, `GpaAcceptanceTracker` records accepted 4 KiB page-frame bitmaps across `TDG.MEM.PAGE.ACCEPT` and `PVALIDATE` to reject unaligned ranges and hypervisor GPA double-accept replay attacks.
+`@vesper/aegis` (`packages/vesper-aegis`) implements Intel TDX 1.5, AMD SEV-SNP, Intel SGX DCAP, and Arm CCA Realm quote parsing, CBOR/COSE and CoRIM appraisal, relying-party policy enforcement (`verify_quote_enforces_supply_chain_and_tcb`), and guest 4 KiB GPA page-acceptance tracking in Vesper, invoking `vesper-crypto-sys` only for ECDSA/EdDSA signature primitives. The policy verifier checks per-architecture TCB component floors, `DebugDisabled`/`SmtMitigated`/`SEPT_VE_DISABLE`/`VMPL == 0` invariants, `Loom.lock` and `.olean` digests, and constant-time equality over all 48 authenticated `REPORTDATA` channel-binding bytes; inside the guest, `GpaAcceptanceTracker` records accepted 4 KiB page-frame bitmaps across `TDG.MEM.PAGE.ACCEPT` and `PVALIDATE` to reject unaligned ranges and hypervisor GPA double-accept replay attacks.
 
 = Part VI. Serialization, Parsing, Telemetry, Networking, Storage, and Streaming
 <part-6>

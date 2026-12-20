@@ -6,7 +6,7 @@ targets (lib, bins, tests, examples, build script) with their entrypoints,
 and per-member dependency data, all from `cargo metadata --no-deps`.
 
 The generated `@vesper_cargo//:packages.bzl` maps a Bazel package path
-(`crates/vesper-core`, or `""` for the root crate) to that data, so a member's
+(`crates/vesper-oracles`, or `""` for the root crate) to that data, so a member's
 BUILD.bazel needs only `vesper_crate()` and stays in step with Cargo when
 lanes add targets or dependencies.
 """

@@ -23,7 +23,7 @@ const COMPOSED_ENV: &str = "VESPER_PORT_BUILDER_COMPOSED";
 const WASMTIME_ENV: &str = "VESPER_WASMTIME";
 const WASMTIME_DEFAULT: &str = "wasmtime";
 /// The port the test builds (about 20 s on the component path).
-const PORT_CRATE: &str = "crates/vesper-aegis/vesper";
+const PORT_CRATE: &str = "packages/vesper-aegis";
 const PORT_LIBRARY: &str = "aegis";
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const GUEST_WORK: &str = "/w";

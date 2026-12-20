@@ -283,7 +283,7 @@ use self::generators::{
 use self::ghost::project;
 use self::index_check::check_ghost;
 use self::index_typestate::{Typestate, surface_and_typestate, typestate};
-use self::modal_check::check_modal;
+use self::modal_check::{check_modal, rebuilt_ops};
 use self::modes_4axis::{has_ghost, has_modal, needs_capsule};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refine_surface::refine_surface;
@@ -4862,6 +4862,20 @@ fn checked_indexed(
     }
 }
 
+// Rewinds the heap to `from`, keeping the modal check's proof operations.
+fn free_gate_garbage(from: u64, inout proof_ops: ChunkSeq[ExprNode]) {
+    if from == NO_HEAP_MARK {
+        return;
+    }
+    let top = stage2_heap_mark();
+    let high = rebuilt_ops(in proof_ops.as_slice());
+    if top < from || (stage2_heap_mark() -% top) > (top -% from) {
+        return;
+    }
+    stage2_heap_reset(from);
+    proof_ops = rebuilt_ops(in high.as_slice());
+}
+
 fn checked_gated(
     in source: Str,
     in a: Ast,
@@ -4975,6 +4989,7 @@ fn checked_gated(
         },
         _ => {},
     }
+    let gates_from = stage2_heap_mark();
     if check_out_dest(in a, inout gate)
         || check_ghost(in a, inout gate)
         || (has_modal(in a) && check_modal(in a, inout gate, inout d.proof_ops))
@@ -5066,6 +5081,9 @@ fn checked_gated(
         }
         return ChunkSeq::new[u8]();
     }
+    // The gates only read the module: what they allocated, but the proof
+    // operations the modal check kept, is garbage.
+    free_gate_garbage(gates_from, inout d.proof_ops);
     checked_modal(in source, in a, standalone, builtin_from, scan_len, inout d)
 }
 
@@ -7799,7 +7817,7 @@ pub fn bridge_conformance_probe(in source: Str, in a: Ast) -> Option[(Ast, Strin
 // that garbage, the heap is reset, and it is copied back, as
 // `free_superseded_run` does for typing answers. A heap that does not move
 // (`NO_HEAP_MARK`), or one the copy would overlap, keeps the garbage.
-fn module_above_garbage(base: u64, sink module: Ast) -> Ast {
+pub fn module_above_garbage(base: u64, sink module: Ast) -> Ast {
     if base == NO_HEAP_MARK {
         return module;
     }
@@ -7822,9 +7840,13 @@ fn checked_package_injected(
     inout d: Diags,
 ) -> ChunkSeq[u8] {
     let text = injection.text.as_str();
+    let base = stage2_heap_mark();
     match lowered_standalone_with_limit(in injection.padded.as_str(), injection.padded.len()) {
         ShellLowering::Lowered(lowered) => {
-            let (merged, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
+            let (built, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
+            // The prelude's lowering and the copy of the module the merge
+            // consumed are garbage for the rest of the check.
+            let merged = module_above_garbage(base, sink built);
             let reason = checked_core_tensors(
                 in text,
                 in merged,

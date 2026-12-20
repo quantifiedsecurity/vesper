@@ -331,8 +331,8 @@ fn path_b_reference_follows_the_signed_corner_contract() {
         eprintln!("VESPER_LEAN unset; Path B corner cases skipped");
         return;
     };
-    // crates/vesper-core numeric contract: `i64::MIN % -1` is 0; `i64::MIN / -1`
-    // overflows (here the handler's 9).
+    // The numeric contract: `i64::MIN % -1` is 0; `i64::MIN / -1` overflows (here the
+    // handler's 9).
     let dir = temp_dir("corner");
     let _cleanup = Cleanup(dir.clone());
     let program = |body: &str| {

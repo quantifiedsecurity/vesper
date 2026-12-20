@@ -57,6 +57,7 @@ use @vesper/ast::{
     EffectDeclNode,
     EffectNode,
     EffectsNode,
+    ExprNode,
     FUNCTION_PARAM_TYPE,
     FUNCTION_PARAM_WORDS,
     FnNode,
@@ -4292,6 +4293,87 @@ pub fn bridge_retryable_typing_detail(detail: u64) -> bool {
     }
     let code = detail -% TYPING_DETAIL_BASE;
     code == DECLINED_VIEW_ARGS || code == DECLINED_EARLY_TRY || code == DECLINED_OPTION_TRY
+}
+
+// `expression_type_rows_why` for a module `a` that only the functions holding
+// the `spans` matter for: the body of every other function is replaced by an
+// empty `loop` first (`stub_unqueried_bodies`), so the checker neither reads
+// nor types it. A Bridge probe types a package graph this way for the few
+// functions that call a slice import.
+pub fn expression_type_rows_sites(
+    in source: Str,
+    inout a: Ast,
+    in spans: ChunkSeq[u64],
+    inout why: u64,
+) -> Option[TypeRows] {
+    stub_unqueried_bodies(inout a, in spans);
+    expression_type_rows_why(in source, in a, in spans, inout why)
+}
+
+// The kind of an expression that is a `loop` (`Expr::Loop`), whose field `a` is
+// its body block.
+const EX_LOOP: u8 = 17;
+// The kind of a block (`Expr::Block`): `a` lists its statements, `b` is its tail.
+const EX_BLOCK_KIND: u8 = 5;
+// The list of an `Ast` that holds nothing (`ListRef` 0).
+const EMPTY_LIST: u32 = 0;
+
+// Whether some query span (a start and an end word each) starts in [`start`, `end`).
+fn span_queried(in spans: Slice[u64], start: u64, end: u64) -> bool {
+    let queries = spans.len() / 2;
+    for q in 0..queries {
+        let at = spans.try_get(q *% 2).unwrap_or(0);
+        if at >= start && at < end {
+            return true;
+        }
+    }
+    false
+}
+
+// Replaces the body of each function of `a` that holds none of `spans` by
+// `loop {}`, which has the type never and so checks against any result. The
+// signatures stay, which is all a caller's types need. A function with no span
+// of its own (generated glue) keeps its body.
+fn stub_unqueried_bodies(inout a: Ast, in spans: ChunkSeq[u64]) {
+    let count = a.fns.len();
+    let queries = spans.as_slice();
+    let mut block = ExprNode {
+        kind: EX_BLOCK_KIND,
+        start: 0,
+        end: 0,
+        a: EMPTY_LIST,
+        b: none(),
+        c: none(),
+        d: none(),
+        e: none(),
+    };
+    for i in 0..count {
+        let f = fn_node_at(in a, wrapping_u32(i));
+        if f.body == none() || f.start >= f.end {
+            continue;
+        }
+        if span_queried(in queries, widen_u64(f.start), widen_u64(f.end)) {
+            continue;
+        }
+        let body = expr_at(in a, f.body);
+        block.start = body.start;
+        block.end = body.end;
+        let inner = a.exprs.alloc(block).raw();
+        let stub = ExprNode {
+            kind: EX_LOOP,
+            start: body.start,
+            end: body.end,
+            a: inner,
+            b: none(),
+            c: none(),
+            d: none(),
+            e: none(),
+        };
+        let at = a.exprs.alloc(stub).raw();
+        let mut g = f;
+        g.body = at;
+        let set = a.fns.set(idx_from_raw[FnNode](wrapping_u32(i)), g);
+    }
 }
 
 pub fn expression_type_rows_why(

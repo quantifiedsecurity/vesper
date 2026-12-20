@@ -1,7 +1,7 @@
 /-!
 # Vesper Aegis: post-snapshot TOCTOU non-interference and policy soundness
 
-A Lean model of two pieces of `crates/vesper-aegis` (design §33.4):
+A Lean model of two pieces of `packages/vesper-aegis` (design §33.4):
 
 1. The single-fetch ingress (`BounceAperture::snapshot_from_host_bounce`
    followed by the gate's authenticate/evaluate steps). Host shared memory

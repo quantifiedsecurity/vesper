@@ -28,6 +28,7 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use self::codes::{
     COLON,
     I_ADT,
@@ -207,6 +208,9 @@ pub struct Uses {
     workers_call: bool,
 }
 
+// `stage2_heap_mark` where Stage 2's heap is not in use.
+const NO_HEAP_MARK: u64 = 0;
+
 fn use_name(inout u.{names}: Uses, in a: Ast, sym: u32) {
     if sym == none() {
         return;
@@ -373,6 +377,33 @@ fn use_functions(in a: Ast, list: u32, inout u: Uses) {
 // The uses of every function, `impl` method, trait method and
 // conformance method of `a`'s module.
 pub fn uses_of(in a: Ast) -> Uses {
+    // The walk reads one record per expression and spells every name: all
+    // garbage once the names are interned, so only the interner is kept.
+    let base = stage2_heap_mark();
+    let walked = walk_uses(in a);
+    if base == NO_HEAP_MARK {
+        return walked;
+    }
+    let top = stage2_heap_mark();
+    let high = copied_uses(in walked);
+    if top < base || (stage2_heap_mark() -% top) > (top -% base) {
+        return high;
+    }
+    stage2_heap_reset(base);
+    copied_uses(in high)
+}
+
+// `u` with its interner copied at the top of the heap.
+fn copied_uses(in u: Uses) -> Uses {
+    Uses {
+        names: u.names.deep_clone_in_heap(),
+        string_path: u.string_path,
+        str_param: u.str_param,
+        workers_call: u.workers_call,
+    }
+}
+
+fn walk_uses(in a: Ast) -> Uses {
     let mut u = Uses {
         names: interner_new(),
         string_path: false,

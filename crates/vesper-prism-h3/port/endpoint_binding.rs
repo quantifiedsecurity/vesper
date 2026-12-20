@@ -10504,6 +10504,8 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_trust_store_anchor(store: *mut u64, der: *mut u64) -> i64;
     fn vesper_h3_endpoint_trust_store_crl(store: *mut u64, der: *mut u64) -> i64;
     fn vesper_h3_endpoint_trust_store_new(result: *mut u64, require_crls: i64) -> i64;
+    fn vesper_h3_endpoint_NS_PER_MS() -> i64;
+    fn vesper_h3_endpoint_ORIGINAL_PATH() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `h3_endpoint`.
@@ -11241,7 +11243,6 @@ pub fn early_open(early: &mut EarlyTransport, uni: bool) -> Result<u64, vesper__
 pub enum EarlyReceiveError {
     vesper__crypto__CryptoError(vesper__crypto__CryptoError),
     vesper__warp_2crypto__WcErr(vesper__warp_2crypto__WcErr),
-    vesper__warp__FrameErr(vesper__warp__FrameErr),
     vesper__warp__HdrErr(vesper__warp__HdrErr),
     vesper__warp_2tls__HandshakeError(vesper__warp_2tls__HandshakeError),
     vesper__warp_2tls__space__SpaceError(vesper__warp_2tls__space__SpaceError),
@@ -11259,11 +11260,10 @@ pub fn early_receive(early: &mut EarlyTransport, c: &Channel, tls: &mut QuicTls,
         0 => Ok(raw as u64),
         1 => Err(EarlyReceiveError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
         2 => Err(EarlyReceiveError::vesper__warp_2crypto__WcErr(<vesper__warp_2crypto__WcErr as Abi>::get(&fail[1..]))),
-        3 => Err(EarlyReceiveError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
-        4 => Err(EarlyReceiveError::vesper__warp__HdrErr(<vesper__warp__HdrErr as Abi>::get(&fail[1..]))),
-        5 => Err(EarlyReceiveError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
-        6 => Err(EarlyReceiveError::vesper__warp_2tls__space__SpaceError(<vesper__warp_2tls__space__SpaceError as Abi>::get(&fail[1..]))),
-        7 => Err(EarlyReceiveError::vesper__prism_2h3_2warp__streams__WarpError(<vesper__prism_2h3_2warp__streams__WarpError as Abi>::get(&fail[1..]))),
+        3 => Err(EarlyReceiveError::vesper__warp__HdrErr(<vesper__warp__HdrErr as Abi>::get(&fail[1..]))),
+        4 => Err(EarlyReceiveError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
+        5 => Err(EarlyReceiveError::vesper__warp_2tls__space__SpaceError(<vesper__warp_2tls__space__SpaceError as Abi>::get(&fail[1..]))),
+        6 => Err(EarlyReceiveError::vesper__prism_2h3_2warp__streams__WarpError(<vesper__prism_2h3_2warp__streams__WarpError as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_h3_endpoint_early_receive"),
     }
 }
@@ -12875,6 +12875,24 @@ pub fn trust_store_new(require_crls: bool) -> TrustStore {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_h3_endpoint_trust_store_new(result.as_mut_ptr(), require_crls as i64) };
     unsafe { TrustStore::from_words(&result[0..]) }
+}
+
+/// Calls `NS_PER_MS` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_NS_PER_MS`).
+pub fn NS_PER_MS() -> u64 {
+    // SAFETY: `vesper_h3_endpoint_NS_PER_MS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_NS_PER_MS() };
+    raw as u64
+}
+
+/// Calls `ORIGINAL_PATH` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_ORIGINAL_PATH`).
+pub fn ORIGINAL_PATH() -> u64 {
+    // SAFETY: `vesper_h3_endpoint_ORIGINAL_PATH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_ORIGINAL_PATH() };
+    raw as u64
 }
 
 impl Channel {

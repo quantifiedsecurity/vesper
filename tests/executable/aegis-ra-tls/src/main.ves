@@ -1,0 +1,470 @@
+// Replays data/aegis-ra-tls.calls: the calls the Rust tests of vesper-aegis made into `verify_ra_tls`, with
+// the result they got. A call is the kind of evidence (0 TDX, 1 SNP, 2 CCA), its bytes and chain, the three
+// configured roots (each a flag and its DER), the time, the runtime claims, the policy as the words and bytes
+// of module claims and the observed channel binding. A success is the 128-byte claims wire; a failure is its
+// variant's number (0 no root, 1 evidence, 2 policy) and payload.
+use @vesper/aegis::chain::{DerList, TrustRoot, der_list_new, der_list_push};
+use @vesper/aegis::claim_types::{
+    AttestationClaims,
+    GuestRuntimeClaims,
+    SnpTcbVersion,
+    TeeArch,
+    arch_from_tag,
+    arch_tag,
+    claims_to_wire,
+    snp_tcb_from_u64,
+};
+use @vesper/aegis::error::{AttestError, ParseError, what_text};
+use @vesper/aegis::policy::{
+    AegisVerifyError,
+    RelyingPartyPolicy,
+    TcbFloors,
+    policy_allow_arch,
+    policy_allow_measurement,
+    policy_new,
+};
+use @vesper/aegis::ra_tls::{
+    RaTlsError,
+    TrustRoots,
+    evidence_cca,
+    evidence_snp,
+    evidence_tdx,
+    verify_ra_tls,
+};
+use @vesper-test/golden::{
+    Call, Index, arg, call, call_count, decode_bytes, decode_word, decode_words, index, matches,
+    name, push_bytes, push_word, push_words
+};
+
+const FN_VERIFY_RA_TLS: Str = "verify_ra_tls";
+const FUNCTIONS: u64 = 1;
+// Recorded: 78 calls (25 of TDX, 20 of SNP, 33 of CCA evidence).
+const LEAST_VERIFY_RA_TLS: u64 = 39;
+
+// The arguments of a call, in order.
+const ARG_KIND: u64 = 0;
+const ARG_EVIDENCE: u64 = 1;
+const ARG_CHAIN_BLOB: u64 = 2;
+const ARG_CHAIN_ENDS: u64 = 3;
+const ARG_ROOTS: u64 = 4;
+const ARG_NOW: u64 = 10;
+const ARG_CHANNEL: u64 = 11;
+const ARG_LOOM: u64 = 12;
+const ARG_OLEAN: u64 = 13;
+const ARG_POLICY_WORDS: u64 = 14;
+const ARG_POLICY_BYTES: u64 = 15;
+const ARG_OBSERVED: u64 = 16;
+// Each root is a presence flag then its DER.
+const ROOT_ARGS: u64 = 2;
+const ROOT_TDX: u64 = 0;
+const ROOT_SNP: u64 = 1;
+const ROOT_CCA: u64 = 2;
+
+// The kinds of evidence.
+const KIND_TDX: u64 = 0;
+const KIND_SNP: u64 = 1;
+const KIND_CCA: u64 = 2;
+
+// The failures of `verify_ra_tls` in the recording.
+const FAIL_NO_ROOT: u64 = 0;
+const FAIL_EVIDENCE: u64 = 1;
+const FAIL_POLICY: u64 = 2;
+const TOKEN_SEPARATOR: u8 = 32;
+
+// The layouts of the words and bytes (module claims: `CW_*`, `CB_*`, `PW_*`, `PB_*`).
+const CW_ARCH: u64 = 0;
+const CW_TCB_SVN: u64 = 1;
+const CW_FLAGS: u64 = 2;
+const CW_REPLAYED: u64 = 3;
+const CW_HAS_VMPL: u64 = 4;
+const CW_VMPL: u64 = 5;
+const CW_HAS_REPORTED_TCB: u64 = 6;
+const CW_REPORTED_TCB: u64 = 7;
+const CB_MEASUREMENT: u64 = 0;
+const CB_LOOM_LOCK: u64 = 48;
+const CB_OLEAN_MIF: u64 = 80;
+const CB_PREFIX: u64 = 112;
+const CB_CHANNEL_BINDING: u64 = 120;
+const CB_LEN: u64 = 168;
+const PW_TDX_FLOOR: u64 = 0;
+const PW_SNP_FLOOR: u64 = 1;
+const PW_CCA_FLOOR: u64 = 2;
+const PW_HAS_COMPONENT_FLOORS: u64 = 3;
+const PW_COMPONENT_FLOORS: u64 = 4;
+const PW_MAX_VMPL: u64 = 5;
+const PW_REQUIRE_REPLAY: u64 = 6;
+const PW_NARCHS: u64 = 7;
+const PW_ARCHS: u64 = 8;
+const PB_LOOM_LOCK: u64 = 0;
+const PB_OLEAN_MIF: u64 = 32;
+const PB_MEASUREMENTS: u64 = 64;
+const MEASUREMENT_LEN: u64 = 48;
+const DIGEST_LEN: u64 = 32;
+const PREFIX_LEN: u64 = 8;
+
+// The numbers of the errors in the recording (the order of the checks).
+const KIND_ARCH: u64 = 0;
+const KIND_DEBUG: u64 = 1;
+const KIND_TCB_SVN: u64 = 2;
+const KIND_SNP_COMPONENT: u64 = 3;
+const KIND_MEASUREMENT: u64 = 4;
+const KIND_LOOM_LOCK: u64 = 5;
+const KIND_OLEAN: u64 = 6;
+const KIND_CHANNEL: u64 = 7;
+const KIND_REGISTER_REPLAY: u64 = 8;
+const KIND_VMPL: u64 = 9;
+// A kind the policy never fails with.
+const KIND_OTHER: u64 = 99;
+
+const EXIT_MISMATCH: u64 = 1;
+
+fn golden() -> Str {
+    include_str("data/aegis-ra-tls.calls")
+}
+
+fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_words(in text[a..b])
+}
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(0)
+}
+
+fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    b.try_get(i).unwrap_or(0)
+}
+
+fn bytes_of(in b: Slice[u8], start: u64, len: u64) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    for i in 0..len {
+        o.push(byte_at(in b, start +% i));
+    }
+    o
+}
+
+fn arch_at(word: u64) -> TeeArch {
+    arch_from_tag(word).unwrap_or(TeeArch::ArchTdx)
+}
+
+fn tcb_option(has: u64, word: u64) -> Option[SnpTcbVersion] {
+    if has == 1 {
+        Option::Some(snp_tcb_from_u64(word))
+    } else {
+        Option::None
+    }
+}
+
+fn policy_of(in pw: Slice[u64], in pb: Slice[u8]) -> Option[RelyingPartyPolicy] {
+    let floors = TcbFloors {
+        tdx: word_at(in pw, PW_TDX_FLOOR),
+        snp: word_at(in pw, PW_SNP_FLOOR),
+        cca: word_at(in pw, PW_CCA_FLOOR),
+    };
+    let loom = bytes_of(in pb, PB_LOOM_LOCK, DIGEST_LEN);
+    let olean = bytes_of(in pb, PB_OLEAN_MIF, DIGEST_LEN);
+    let mut p = match policy_new(
+        floors,
+        tcb_option(word_at(in pw, PW_HAS_COMPONENT_FLOORS), word_at(in pw, PW_COMPONENT_FLOORS)),
+        word_at(in pw, PW_MAX_VMPL),
+        in loom.as_slice(),
+        in olean.as_slice(),
+        word_at(in pw, PW_REQUIRE_REPLAY) == 1,
+    ) {
+        Option::Some(p) => p,
+        Option::None => return Option::None,
+    };
+    let narchs = word_at(in pw, PW_NARCHS);
+    for i in 0..narchs {
+        policy_allow_arch(inout p, arch_at(word_at(in pw, PW_ARCHS +% i)));
+    }
+    let meas_words = PW_ARCHS +% narchs;
+    let nmeas = pw.len() -% meas_words;
+    for i in 0..nmeas {
+        let m = bytes_of(in pb, PB_MEASUREMENTS +% (i *% MEASUREMENT_LEN), MEASUREMENT_LEN);
+        if !policy_allow_measurement(
+            inout p,
+            arch_at(word_at(in pw, meas_words +% i)),
+            in m.as_slice()
+        ) {
+            return Option::None;
+        }
+    }
+    Option::Some(p)
+}
+
+fn push_error(inout w: ChunkSeq[u64], e: AegisVerifyError) {
+    match e {
+        AegisVerifyError::VeDisallowedTeeArchitecture(a) => {
+            push_kind(inout w, KIND_ARCH, arch_tag(a), 0, 0);
+        },
+        AegisVerifyError::VeEnclaveDebugModeEnabled => push_kind(inout w, KIND_DEBUG, 0, 0, 0),
+        AegisVerifyError::VeStaleTcbSvn { actual, min_required } => {
+            push_kind(inout w, KIND_TCB_SVN, actual, min_required, 0);
+        },
+        AegisVerifyError::VeStaleSnpTcbComponent { component, actual, min_required } => {
+            push_kind(inout w, KIND_SNP_COMPONENT, component, actual, min_required);
+        },
+        AegisVerifyError::VeBootMeasurementMismatch =>
+            push_kind(inout w, KIND_MEASUREMENT, 0, 0, 0),
+        AegisVerifyError::VeSupplyChainLoomLockMismatch =>
+            push_kind(inout w, KIND_LOOM_LOCK, 0, 0, 0),
+        AegisVerifyError::VeFormalOleanProofDigestMismatch =>
+            push_kind(inout w, KIND_OLEAN, 0, 0, 0),
+        AegisVerifyError::VeChannelTranscriptBindingMismatch =>
+            push_kind(inout w, KIND_CHANNEL, 0, 0, 0),
+        AegisVerifyError::VeSupplyChainNotRegisterMeasured(a) => {
+            push_kind(inout w, KIND_REGISTER_REPLAY, arch_tag(a), 0, 0);
+        },
+        AegisVerifyError::VeDisallowedVmpl { actual, max_allowed } => {
+            push_kind(inout w, KIND_VMPL, actual, max_allowed, 0);
+        },
+        _ => push_kind(inout w, KIND_OTHER, 0, 0, 0),
+    }
+}
+
+fn push_kind(inout w: ChunkSeq[u64], kind: u64, a: u64, b: u64, c: u64) {
+    w.push(kind);
+    w.push(a);
+    w.push(b);
+    w.push(c);
+}
+
+fn push_separator(inout got: ChunkSeq[u8]) {
+    if got.len() != 0 {
+        got.push(TOKEN_SEPARATOR);
+    }
+}
+
+fn put_text(inout got: ChunkSeq[u8], t: Str) {
+    push_separator(inout got);
+    push_bytes(inout got, in t.as_bytes());
+}
+
+// An error as its variant's name and its text (the Rust payload).
+fn put_error(inout got: ChunkSeq[u8], e: AttestError, plain_signature: bool) {
+    match e {
+        AttestError::AeParse(p) => {
+            push_bytes(inout got, in "Parse".as_bytes());
+            match p {
+                ParseError::PePem(code) => put_text(inout got, what_text(code)),
+                _ => put_text(inout got, ""),
+            }
+        },
+        AttestError::AeCertificateChain(code) => {
+            push_bytes(inout got, in "CertificateChain".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeUnexpectedKeyType(code) => {
+            push_bytes(inout got, in "UnexpectedKeyType".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeBadSignature(code) => {
+            push_bytes(inout got, in "BadSignature".as_bytes());
+            if plain_signature {
+                put_text(inout got, "");
+            } else {
+                put_text(inout got, what_text(code));
+            }
+        },
+        AttestError::AeUnsupportedAlgorithm(code, value) => {
+            push_bytes(inout got, in "UnsupportedAlgorithm".as_bytes());
+            put_text(inout got, what_text(code));
+            push_separator(inout got);
+            push_word(inout got, wrapping_u64(value));
+        },
+        AttestError::AeRevoked(code) => {
+            push_bytes(inout got, in "Revoked".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeMissingCollateral(code) => {
+            push_bytes(inout got, in "MissingCollateral".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeCollateralExpired(code) => {
+            push_bytes(inout got, in "CollateralExpired".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeCertificateExpired => {
+            push_bytes(inout got, in "CertificateExpired".as_bytes());
+            put_text(inout got, "");
+        },
+        AttestError::AeCertificateNotYetValid => {
+            push_bytes(inout got, in "CertificateNotYetValid".as_bytes());
+            put_text(inout got, "");
+        },
+        AttestError::AeCrl(code) => {
+            push_bytes(inout got, in "Crl".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AePinnedRootDigestMismatch(code) => {
+            push_bytes(inout got, in "PinnedRootDigestMismatch".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        _ => {
+            push_bytes(inout got, in "Other".as_bytes());
+            put_text(inout got, "");
+        },
+    }
+}
+
+fn der_list_of(in blob: Slice[u8], in ends: Slice[u64]) -> DerList {
+    let mut list = der_list_new();
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        der_list_push(inout list, in blob[start..end]);
+        start = end;
+    }
+    list
+}
+
+fn root_at(in text: Slice[u8], in ix: Index, c: Call, which: u64) -> Option[TrustRoot] {
+    let first = ARG_ROOTS +% which *% ROOT_ARGS;
+    let (a, b) = arg(in text, in ix, c, first);
+    if decode_word(in text[a..b]) == 0 {
+        return Option::None;
+    }
+    Option::Some(TrustRoot { der: arg_bytes(in text, in ix, c, first +% 1) })
+}
+
+fn runtime_of(in text: Slice[u8], in ix: Index, c: Call) -> GuestRuntimeClaims {
+    GuestRuntimeClaims {
+        channel_binding: arg_bytes(in text, in ix, c, ARG_CHANNEL),
+        loom_lock_blake3: arg_bytes(in text, in ix, c, ARG_LOOM),
+        olean_spec_mif: arg_bytes(in text, in ix, c, ARG_OLEAN),
+    }
+}
+
+// What a verification gave: the claims or the failure.
+struct Outcome {
+    ok: bool,
+    claims: Option[AttestationClaims],
+    failure: RaTlsError,
+}
+
+fn run(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in roots: TrustRoots,
+    in runtime: GuestRuntimeClaims,
+    in policy: RelyingPartyPolicy,
+    in observed: Slice[u8],
+) -> Outcome eff [Ffi[Crypto]] {
+    let kind = decode_word_at(in text, in ix, c, ARG_KIND);
+    let bytes = arg_bytes(in text, in ix, c, ARG_EVIDENCE);
+    let blob = arg_bytes(in text, in ix, c, ARG_CHAIN_BLOB);
+    let ends = arg_words(in text, in ix, c, ARG_CHAIN_ENDS);
+    let chain = der_list_of(in blob.as_slice(), in ends.as_slice());
+    let evidence = if kind == KIND_TDX {
+        evidence_tdx(in bytes.as_slice())
+    } else if kind == KIND_SNP {
+        evidence_snp(in bytes.as_slice(), sink chain)
+    } else {
+        evidence_cca(in bytes.as_slice(), sink chain)
+    };
+    let now = decode_word_at(in text, in ix, c, ARG_NOW);
+    handle Fail[RaTlsError] in {
+        Outcome {
+            ok: true,
+            claims: Option::Some(verify_ra_tls(
+                in evidence,
+                in roots,
+                now,
+                in runtime,
+                in policy,
+                in observed
+            )),
+            failure: RaTlsError::RtNoTrustRoot(TeeArch::ArchTdx),
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Outcome { ok: false, claims: Option::None, failure: e },
+    }
+}
+
+fn decode_word_at(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn push_failure(inout got: ChunkSeq[u8], e: RaTlsError) {
+    match e {
+        RaTlsError::RtNoTrustRoot(a) => {
+            push_word(inout got, FAIL_NO_ROOT);
+            push_separator(inout got);
+            push_word(inout got, arch_tag(a));
+        },
+        RaTlsError::RtEvidence(ae) => {
+            push_word(inout got, FAIL_EVIDENCE);
+            push_separator(inout got);
+            put_error(inout got, ae, false);
+        },
+        RaTlsError::RtPolicy(pe) => {
+            push_word(inout got, FAIL_POLICY);
+            push_separator(inout got);
+            let mut w = ChunkSeq::new[u64]();
+            push_error(inout w, pe);
+            push_words(inout got, in w.as_slice());
+        },
+    }
+}
+
+fn check_verify_ra_tls(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Ffi[Crypto]] {
+    let roots = TrustRoots {
+        tdx: root_at(in text, in ix, c, ROOT_TDX),
+        snp: root_at(in text, in ix, c, ROOT_SNP),
+        cca: root_at(in text, in ix, c, ROOT_CCA),
+    };
+    let runtime = runtime_of(in text, in ix, c);
+    let pw = arg_words(in text, in ix, c, ARG_POLICY_WORDS);
+    let pb = arg_bytes(in text, in ix, c, ARG_POLICY_BYTES);
+    let policy = match policy_of(in pw.as_slice(), in pb.as_slice()) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let observed = arg_bytes(in text, in ix, c, ARG_OBSERVED);
+    let outcome = run(in text, in ix, c, in roots, in runtime, in policy, in observed.as_slice());
+    let mut got = ChunkSeq::new[u8]();
+    match outcome.claims {
+        Option::Some(claims) => {
+            let wire = claims_to_wire(in claims);
+            push_bytes(inout got, in wire.as_slice());
+        },
+        Option::None => push_failure(inout got, outcome.failure),
+    }
+    matches(in text, in ix, c, outcome.ok, in got.as_slice())
+}
+
+fn slot_of(in function: Slice[u8]) -> u64 {
+    if function.eq(in FN_VERIFY_RA_TLS.as_bytes()) {
+        return 0;
+    }
+    FUNCTIONS
+}
+
+fn replay_all() -> bool eff [Ffi[Crypto]] {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut seen: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let (fa, fb) = name(in text, c);
+        if slot_of(in text[fa..fb]) < FUNCTIONS {
+            seen = seen +% 1;
+            all_match = check_verify_ra_tls(in text, in ix, c) && all_match;
+        }
+    }
+    all_match && seen >= LEAST_VERIFY_RA_TLS
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    if replay_all() { 0 } else { EXIT_MISMATCH }
+}

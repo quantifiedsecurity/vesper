@@ -16,7 +16,6 @@ Keep one quoted name per line: the differential reads this file.
 """
 
 STAGE2_OBJECTS = [
-    "aegis",
     "alloc",
     "arrays",
     "atoms",

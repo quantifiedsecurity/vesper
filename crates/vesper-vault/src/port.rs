@@ -29,8 +29,8 @@ pub(crate) fn lend_aead(a: &sys::Aead) -> b::Aead<'_> {
 
 pub(crate) fn aead_kind(alg_code: u32) -> b::AeadKind {
     match alg_code {
-        2 => b::AeadKind::Aes256Gcm,
-        3 => b::AeadKind::ChaCha20Poly1305,
+        2 => b::AeadKind::VaultAes256Gcm,
+        3 => b::AeadKind::VaultChaCha20Poly1305,
         _ => unreachable!("invalid AEAD algorithm code {alg_code}"),
     }
 }
@@ -72,7 +72,7 @@ pub(crate) fn crypto_err(e: b::VaultErr) -> CryptoError {
     match e {
         b::VaultErr::EpochExhaustedRekeyRequired => CryptoError::EpochExhaustedRekeyRequired,
         b::VaultErr::EpochSpaceExhausted => CryptoError::EpochSpaceExhausted,
-        b::VaultErr::BufferTooSmall => CryptoError::BufferTooSmall,
+        b::VaultErr::VaultBufferTooSmall => CryptoError::BufferTooSmall,
         b::VaultErr::ForeignTicket => CryptoError::ForeignTicket,
         b::VaultErr::CipherRejected => CryptoError::CipherRejected,
         other => unreachable!("unexpected VaultErr in AEAD seal/control path: {other:?}"),

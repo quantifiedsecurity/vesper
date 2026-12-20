@@ -36,10 +36,10 @@ software NIC peer.
 
 ```sh
 cd tools/warp-oracles
-cargo +1.100.0 run -p oracle-warp-streams -- ../../tests/goldens/warp-streams/data/warp-streams.calls 30 300
+cargo +1.100.0 run -p oracle-warp-streams -- ../../tests/goldens/warp-streams/data/warp-streams.calls
 ```
 
-The arguments after the output path are the number of connections and the operations per connection.
+Optional arguments after the output path set the number of connections and the operations per connection (30 and 300 by default, which meet the replay's coverage floors).
 `aspect acceptance test-goldens` replays the file against `@vesper/warp-streams` and requires every
 recorded answer to match.
 

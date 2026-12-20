@@ -1,13 +1,14 @@
 use @vesper/ast::{Ast, EX_BLOCK, ExprNode, expr_at, list_at, list_len, none};
 use @vesper/check-data::types::TyPass;
-use @vesper/check-data::util::n32;
+use @vesper/check-data::util::{copy_seq, n32, stage2_heap_mark, stage2_heap_reset};
 use @vesper/front::parse::{MODE_CONTENDED_BIT, MODE_LIFO_BIT};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 use self::ghost::erased;
 use self::ghost_purity::{check_proof_calls, ghost_result_of_runtime, pure_signature};
+use self::ghost_transfer::ProofTarget;
 use self::index_binders::{generic_name, index_type};
 use self::modal_flow::visit;
-use self::modal_graph::graph_of;
+use self::modal_graph::{graph_of, index_names};
 use self::modal_signatures::typed_contract;
 use self::modal_state::{Flow, Local, ProofCall, bind, fail, scoped_facts, scoped_type, typed};
 use self::modal_storage::check_storage;
@@ -26,20 +27,90 @@ fn ghost_tail_of(in a: Ast, body: u32, ghost_result: bool) -> u32 {
     if b.kind == EX_BLOCK { b.b } else { none() }
 }
 
+// The heap mark of a heap that does not move: nothing is freed there.
+const NO_HEAP_MARK: u64 = 0;
+
+// Each function's visit leaves its temporaries in the heap (`visit` returns a
+// record, which frees none of them). Between functions, once the heap has
+// grown by this many bytes, the state that outlives them is copied above the
+// garbage, the heap is reset to the mark taken on entry, and the copies are
+// copied back down, as `check_exprs_from` does for the typing of a module.
+const MODAL_COMPACT_BYTES: u64 = 268435456;
+
+// A sequence of records holds each record by address (and a record's enum
+// field is an address too), so a copy that must outlive a reset of the heap
+// builds every record and enum value afresh.
+fn rebuilt_calls(in rows: Slice[ProofCall]) -> ChunkSeq[ProofCall] {
+    let mut r#out = ChunkSeq::with_capacity[ProofCall](rows.len());
+    for i in 0..rows.len() {
+        if let Option::Some(c) = rows.try_get(i) {
+            let kind = match c.kind {
+                ProofTarget::CheckedIntrinsic => ProofTarget::CheckedIntrinsic,
+                ProofTarget::CheckedCallee => ProofTarget::CheckedCallee,
+                ProofTarget::UnprovedCall => ProofTarget::UnprovedCall,
+            };
+            r#out.push(ProofCall {
+                owner: c.owner,
+                site: c.site,
+                target: c.target,
+                kind: kind,
+                erased: c.erased,
+            });
+        }
+    }
+    r#out
+}
+
+pub fn rebuilt_ops(in rows: Slice[ExprNode]) -> ChunkSeq[ExprNode] {
+    let mut r#out = ChunkSeq::with_capacity[ExprNode](rows.len());
+    for i in 0..rows.len() {
+        if let Option::Some(e) = rows.try_get(i) {
+            r#out.push(ExprNode {
+                kind: e.kind,
+                start: e.start,
+                end: e.end,
+                a: e.a,
+                b: e.b,
+                c: e.c,
+                d: e.d,
+                e: e.e,
+            });
+        }
+    }
+    r#out
+}
+
 pub fn check_modal(
     in a: Ast,
     inout error: Option[GateDiagnostic],
     inout proof_ops: ChunkSeq[ExprNode],
 ) -> bool {
-    let g = graph_of(in a, inout error);
+    let base = stage2_heap_mark();
+    let mut g = graph_of(in a, inout error);
     if let Option::Some(_) = error {
         return true;
     }
+    index_names(in a, inout g);
     if check_storage(in a, in g, inout error) {
         return true;
     }
     let mut calls = ChunkSeq::new[ProofCall]();
+    let mut compacted_at = stage2_heap_mark();
     for i in 0..a.fns.len() {
+        if base != NO_HEAP_MARK && (stage2_heap_mark() -% compacted_at) > MODAL_COMPACT_BYTES {
+            let top = stage2_heap_mark();
+            let high_graph = copy_seq(in g);
+            let high_calls = rebuilt_calls(in calls.as_slice());
+            let high_ops = rebuilt_ops(in proof_ops.as_slice());
+            let need = stage2_heap_mark() -% top;
+            if top >= base && need <= (top -% base) {
+                stage2_heap_reset(base);
+                g = copy_seq(in high_graph);
+                calls = rebuilt_calls(in high_calls.as_slice());
+                proof_ops = rebuilt_ops(in high_ops.as_slice());
+            }
+            compacted_at = stage2_heap_mark();
+        }
         let f = fn_node(in a, n32(i));
         if conflict(scoped_facts(in a, in g, f.result, f.generics), annotation(in a, f.result)) {
             reject_gate(

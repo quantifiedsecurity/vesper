@@ -76,7 +76,7 @@ vesper-stage2-runner --report --memory-reservation 17179869184 \
   /w/aegis.o /w/aegis.iface /w/aegis.binding /w/vesper_aegis.status
 ```
 
-`tests/builder.rs` does this for `vesper-aegis` and compares with the
+`tests/builder.rs` does this for `packages/vesper-aegis` and compares with the
 component path (needs `VESPER_PORT_BUILDER`, `VESPER_PORT_BUILDER_COMPOSED`
 and a `wasmtime` on the PATH or `VESPER_WASMTIME`; skipped otherwise). Under
 Bazel its `test/builder` target (tag `stage2_builder`) runs the threaded

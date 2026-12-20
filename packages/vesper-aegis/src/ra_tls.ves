@@ -1,0 +1,201 @@
+// Module ra_tls of @vesper/aegis: src/policy.rs `verify_ra_tls`, the
+// end-to-end verifier of RA-TLS evidence (design §33.5): verify the hardware
+// evidence for its architecture against the configured vendor root,
+// normalize it to claims, and apply the relying-party policy with the channel
+// binding observed on the TLS connection.
+use self::cca_verify::verify_cca_token;
+use self::chain::{
+    DerList,
+    TrustRoot,
+    der_list_end,
+    der_list_len,
+    der_list_new,
+    der_list_push,
+    der_list_start,
+};
+use self::claim_types::{AttestationClaims, GuestRuntimeClaims, TeeArch};
+use self::error::AttestError;
+use self::intel_verify::verify_tdx_quote;
+use self::policy::{AegisVerifyError, RelyingPartyPolicy, verify_attestation_claims};
+use self::snp_verify::verify_snp_report;
+use self::what_cca::WC_EMPTY_IAK_CHAIN;
+
+// Which hardware produced the evidence.
+pub copy enum EvidenceKind {
+    EvTdx,
+    EvSnp,
+    EvCca,
+}
+
+// Hardware evidence as received from the attester: a TDX quote, an SEV-SNP
+// report with its `[VCEK, ASK]` chain, or a CCA token with its IAK chain
+// (leaf first). The chain of a TDX quote travels inside the quote.
+pub struct Evidence {
+    pub kind: EvidenceKind,
+    pub bytes: ChunkSeq[u8],
+    pub chain: DerList,
+}
+
+pub fn evidence_tdx(in quote: Slice[u8]) -> Evidence {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in quote);
+    Evidence { kind: EvidenceKind::EvTdx, bytes, chain: der_list_new() }
+}
+
+pub fn evidence_snp(in report: Slice[u8], sink chain: DerList) -> Evidence {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in report);
+    Evidence { kind: EvidenceKind::EvSnp, bytes, chain }
+}
+
+pub fn evidence_cca(in token: Slice[u8], sink chain: DerList) -> Evidence {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in token);
+    Evidence { kind: EvidenceKind::EvCca, bytes, chain }
+}
+
+// Configured roots, one per vendor.
+pub struct TrustRoots {
+    pub tdx: Option[TrustRoot],
+    pub snp: Option[TrustRoot],
+    pub cca: Option[TrustRoot],
+}
+
+pub fn trust_roots_none() -> TrustRoots {
+    TrustRoots { tdx: Option::None, snp: Option::None, cca: Option::None }
+}
+
+pub copy enum RaTlsError {
+    // No root is configured for this evidence's architecture.
+    RtNoTrustRoot(TeeArch),
+    RtEvidence(AttestError),
+    RtPolicy(AegisVerifyError),
+}
+
+// A copy of the root configured for `arch`.
+fn root_for(in roots: TrustRoots, arch: TeeArch) -> Option[TrustRoot] {
+    match arch {
+        TeeArch::ArchTdx => copy_root(in roots.tdx),
+        TeeArch::ArchSnp => copy_root(in roots.snp),
+        TeeArch::ArchCca => copy_root(in roots.cca),
+    }
+}
+
+fn copy_root(in configured: Option[TrustRoot]) -> Option[TrustRoot] {
+    match configured {
+        Option::Some(r) => {
+            let mut der = ChunkSeq::new[u8]();
+            der.extend(in r.der.as_slice());
+            Option::Some(TrustRoot { der })
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The chain after its first certificate.
+fn chain_tail(in chain: DerList) -> DerList {
+    let mut rest = der_list_new();
+    for i in 1..der_list_len(in chain) {
+        let start = der_list_start(in chain, i);
+        let end = der_list_end(in chain, i);
+        der_list_push(inout rest, in chain.blob[start..end]);
+    }
+    rest
+}
+
+// What a verifier gave: the claims, or the error that stopped it.
+struct Verified {
+    ok: bool,
+    err: AttestError,
+    claims: AttestationClaims,
+}
+
+fn verify_evidence(
+    in evidence: Evidence,
+    in root: TrustRoot,
+    now_ns: u64,
+    in runtime: GuestRuntimeClaims,
+) -> AttestationClaims eff [Fail[AttestError], Ffi[Crypto]] {
+    match evidence.kind {
+        EvidenceKind::EvTdx =>
+            verify_tdx_quote(in evidence.bytes.as_slice(), in root, now_ns, in runtime),
+        EvidenceKind::EvSnp => {
+            verify_snp_report(
+                in evidence.bytes.as_slice(),
+                in evidence.chain,
+                in root,
+                now_ns,
+                in runtime
+            )
+        },
+        EvidenceKind::EvCca => {
+            if der_list_len(in evidence.chain) == 0 {
+                Fail::raise(AttestError::AeCertificateChain(WC_EMPTY_IAK_CHAIN));
+            }
+            let rest = chain_tail(in evidence.chain);
+            let leaf_start = der_list_start(in evidence.chain, 0);
+            let leaf_end = der_list_end(in evidence.chain, 0);
+            verify_cca_token(
+                in evidence.bytes.as_slice(),
+                in evidence.chain.blob[leaf_start..leaf_end],
+                in rest,
+                in root,
+                now_ns,
+                in runtime,
+            )
+        },
+    }
+}
+
+fn evidence_arch(kind: EvidenceKind) -> TeeArch {
+    match kind {
+        EvidenceKind::EvTdx => TeeArch::ArchTdx,
+        EvidenceKind::EvSnp => TeeArch::ArchSnp,
+        EvidenceKind::EvCca => TeeArch::ArchCca,
+    }
+}
+
+// Verifies evidence, normalizes it, and applies `policy` with the channel
+// binding observed on the TLS connection.
+pub fn verify_ra_tls(
+    in evidence: Evidence,
+    in roots: TrustRoots,
+    now_ns: u64,
+    in runtime: GuestRuntimeClaims,
+    in policy: RelyingPartyPolicy,
+    in observed_channel_binding: Slice[u8],
+) -> AttestationClaims eff [Fail[RaTlsError], Ffi[Crypto]] {
+    let arch = evidence_arch(evidence.kind);
+    let root = match root_for(in roots, arch) {
+        Option::Some(r) => r,
+        Option::None => {
+            Fail::raise(RaTlsError::RtNoTrustRoot(arch));
+        },
+    };
+    let verified = handle Fail[AttestError] in {
+        Result::Ok[AttestationClaims, AttestError](verify_evidence(
+            in evidence,
+            in root,
+            now_ns,
+            in runtime
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[AttestationClaims, AttestError](e),
+    };
+    let claims = match verified {
+        Result::Ok(c) => c,
+        Result::Err(e) => {
+            Fail::raise(RaTlsError::RtEvidence(e));
+        },
+    };
+    handle Fail[AegisVerifyError] in {
+        verify_attestation_claims(in claims, in policy, in observed_channel_binding)
+    } with {
+        return v => v,
+        raise(e, _) => {
+            Fail::raise(RaTlsError::RtPolicy(e));
+        },
+    };
+    claims
+}

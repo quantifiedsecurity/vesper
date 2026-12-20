@@ -1901,10 +1901,47 @@ fn flag_at(in flags: Slice[u8], idx: u32) -> u8 {
     flags.try_get(widen_u64(idx)).unwrap_or(0)
 }
 
+// `find_local_adt_node` through `adts`, the node of each name's first local
+// ADT + 1 (0 for none), indexed by symbol; a symbol made after the table was
+// built is looked up by scanning.
+fn adt_with_name(in a: Ast, in adts: Slice[u32], name: u32) -> u32 {
+    let at = widen_u64(name);
+    if at >= adts.len() {
+        return find_local_adt_node(in a, name);
+    }
+    let slot = adts.try_get(at).unwrap_or(0);
+    if slot == 0 { none() } else { slot -% 1 }
+}
+
+// The node of each name's first local ADT + 1, by symbol (`adt_with_name`).
+fn local_adts_by_name(in a: Ast) -> ChunkSeq[u32] {
+    let count = a.names.len();
+    let mut adts = ChunkSeq::with_capacity[u32](count);
+    adts.resize(count, 0);
+    for i in 0..a.m_items.len() {
+        let item_id = a.m_items.try_get(i).unwrap_or(none());
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](item_id),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind != ITEM_KIND_ADT {
+            continue;
+        }
+        if let Option::Some(adt) = a.adts.get(idx_from_raw[AdtNode](item.node)) {
+            let at = widen_u64(adt.name);
+            if at < count && adts.try_get(at).unwrap_or(1) == 0 {
+                let _ = adts.try_set(at, item.node +% 1);
+            }
+        }
+    }
+    adts
+}
+
 fn visit_brand_type(
     inout a: Ast,
     ty_id: u32,
     in skip_head: ChunkSeq[u8],
+    in adts: Slice[u32],
     inout visited: ChunkSeq[u8],
     depth: u64,
 ) {
@@ -1924,29 +1961,29 @@ fn visit_brand_type(
             let tr_ac = list_len(in a, tr_node.b);
             for j in 0..tr_ac {
                 let child = list_at(in a, tr_node.b, j);
-                visit_brand_type(inout a, child, in skip_head, inout visited, depth +% 1);
+                visit_brand_type(inout a, child, in skip_head, in adts, inout visited, depth +% 1);
             }
             let self_child = list_at(in a, n0.b, SECOND_TYPE_ARG);
-            visit_brand_type(inout a, self_child, in skip_head, inout visited, depth +% 1);
+            visit_brand_type(inout a, self_child, in skip_head, in adts, inout visited, depth +% 1);
         } else {
             for i in 0..count0 {
                 let child = list_at(in a, n0.b, i);
-                visit_brand_type(inout a, child, in skip_head, inout visited, depth +% 1);
+                visit_brand_type(inout a, child, in skip_head, in adts, inout visited, depth +% 1);
             }
         }
     } else if n0.kind == TYPE_TUPLE {
         let elem_count = list_len(in a, n0.a);
         for i in 0..elem_count {
             let child = list_at(in a, n0.a, i);
-            visit_brand_type(inout a, child, in skip_head, inout visited, depth +% 1);
+            visit_brand_type(inout a, child, in skip_head, in adts, inout visited, depth +% 1);
         }
     } else if n0.kind == TYPE_FUNCTION {
         let pairs = list_len(in a, n0.a) / FUNCTION_PARAM_WORDS;
         for i in 0..pairs {
             let child = list_at(in a, n0.a, (i *% FUNCTION_PARAM_WORDS) +% FUNCTION_PARAM_TYPE);
-            visit_brand_type(inout a, child, in skip_head, inout visited, depth +% 1);
+            visit_brand_type(inout a, child, in skip_head, in adts, inout visited, depth +% 1);
         }
-        visit_brand_type(inout a, n0.b, in skip_head, inout visited, depth +% 1);
+        visit_brand_type(inout a, n0.b, in skip_head, in adts, inout visited, depth +% 1);
     }
     if flag_at(in skip_head.as_slice(), ty_id) != 0 {
         return;
@@ -2018,7 +2055,7 @@ fn visit_brand_type(
         }
         return;
     }
-    let adt_id = find_local_adt_node(in a, n.a);
+    let adt_id = adt_with_name(in a, in adts, n.a);
     if adt_id == none() {
         return;
     }
@@ -2058,7 +2095,7 @@ fn visit_brand_type(
         let def_ty = generic_default_type(in a, gid);
         let inst_ty = if def_ty != none() {
             let cloned = clone_type_with_subst(inout a, def_ty, in param_syms, in arg_tys, 0);
-            visit_brand_type(inout a, cloned, in skip_head, inout visited, depth +% 1);
+            visit_brand_type(inout a, cloned, in skip_head, in adts, inout visited, depth +% 1);
             cloned
         } else {
             let def_eff = generic_default_effects(in a, gid);
@@ -2134,8 +2171,16 @@ pub fn elaborate_model_brands(inout a: Ast) {
         }
     }
     let mut visited = take_vector[u8](inout a.brand_work.bytes);
+    let adts = local_adts_by_name(in a);
     for i in 0..orig_types_len {
-        visit_brand_type(inout a, wrapping_u32(i), in skip_head, inout visited, 0);
+        visit_brand_type(
+            inout a,
+            wrapping_u32(i),
+            in skip_head,
+            in adts.as_slice(),
+            inout visited,
+            0,
+        );
     }
     return_vector[u8](inout a.brand_work.bytes, sink visited);
     return_vector[u8](inout a.brand_work.bytes, sink skip_head);

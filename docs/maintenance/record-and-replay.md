@@ -96,7 +96,8 @@ library, as `tests/executable/fmt-glue` does for `fmt` and `fmt-large-1` to
 
 A golden larger than that stays one package when its `main` reads it from `$VESPER_REPO` at run
 time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper sim` rows of the
-scenario decode, validation and fiber suites that way.
+scenario decode, validation and fiber suites that way, and the `sim-record*` and `sim-replay*` packages
+its 706 record and replay session rows.
 
 ## Mutants
 
@@ -133,9 +134,21 @@ pi/2. The package defines that text itself, as the last bytes of
   fail with an arithmetic overflow.
 - `test_special_values` covers the signed zeros, NaN and the infinities.
 
+- `test_transcendental_closures` holds the sources the checker writes for each
+  transcendental (`float_source_masks`) to begin with the function itself,
+  declare it once, and for sine and cosine carry the two kernels and the
+  reduction once each.
+
 The rows are the answers of the Rust standard library's `sin` and `cos`,
-recorded once from the Rust crate. A built-in call of the same functions is
-not replayed here (issue 8793).
+recorded once from the Rust crate.
+
+The reference semantics of the other float intrinsics are Vesper programs, run
+by `vesper test --engines all`: `tests/vesper/float_reference` holds the nine
+math operations on signed zeros, NaN payloads, infinities and subnormals, the
+single rounding of `fma`, narrowing and widening, the checked and saturating
+float to integer conversions at their bounds, and integers converted with ties
+to even; `tests/vesper/integer_reference` holds checked narrowing, wrapping
+and widening conversions and the byte order functions.
 
 ## Diagnostic replays
 
@@ -256,6 +269,7 @@ no run row). It also links the object of `box_fail_exit` with its allocation cou
 `run` options and refusals, `emit` of objects for several `main` shapes, split optimizer flags
 and bare-metal triples, `check --json` on a package with thousands of names, `migrate --usage-modes`,
 single-file builds, and `build --lib` with its interface and binding.
+`tests/cli/stage2-exe-3` replays the native corpus on x86_64 Linux: each source is emitted as an object, linked with `tests/fixtures/stage2_executable/entry.c` (which prints the result words of `main`) and run; a source whose Rust object needs the handler runtime is built with `vesper build` and run instead. The recorded object keeps its ELF header and the names `main` and `fmod`; the other symbol names belong to the backend that emitted them. The sources under `tests/fixtures/regions` and `verified_codegen` that need region operations are not recorded.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C
@@ -322,6 +336,16 @@ A result token `m<key>` marks a row whose output holds a measurement or a name
 that differs every run (a time, a process id). After each occurrence of the key
 the run of lowercase hexadecimal digits and hyphens is compared as one `#`; the
 recorded output already holds the `#`. An empty key masks every run of digits.
+
+A recording that `vesper sim record` writes holds the SHA-256 digest of the
+executable that wrote it (`"executable_sha256": "<64 hex digits>"`), which is
+different for every build. A row keeps it as `$X`. Before a row runs, each `$X`
+in a file it writes becomes the digest the recordings already in the directory
+hold (the first row of a session records one); after it runs, that digest in the
+output, in a written file or in a recorded file reads as `$X` again.
+The packages `tests/cli/sim-record*` and `tests/cli/sim-replay*` replay the record and
+replay suites of `vesper sim` this way, one package for each scenario family so that they run
+in parallel.
 
 A file whose recorded content is `NUL pad NUL head NUL fill NUL count NUL tail`
 is written as the head, the fill byte `count` times and the tail: the input of

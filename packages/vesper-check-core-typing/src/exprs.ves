@@ -369,19 +369,22 @@ pub const REAP_PROJECTION: Str = "reap";
 
 // The projection syntax opts an otherwise affine continuation into
 // linear exhaustion. Keep bare k(value) handlers source-compatible.
-pub fn projects_continuation(in ck: Ck, name: u32, body: Ex) -> bool {
+pub fn projects_continuation(in ck: Ck, at: u32, name: u32, body: Ex) -> bool {
     let resume = ck.ctx.names.lookup(in RESUME_PROJECTION.as_bytes());
     let reap = ck.ctx.names.lookup(in REAP_PROJECTION.as_bytes());
     if resume == NONE32 && reap == NONE32 {
         return false;
     }
-    for i in 0..ck.exs.len() {
+    // `read_expr` appends each node after its children: the expressions of
+    // the clause body `at` are the run that ends with it.
+    let mut i = inc(w(at));
+    while i > 0 {
+        i = i -% 1;
+        if !within_span(in ck, n32(i), body.start, body.end) {
+            break;
+        }
         let field = ck.ex(n32(i));
-        if field.kind == E_FIELD
-            && field.start >= body.start
-            && field.end <= body.end
-            && (field.y == resume || field.y == reap)
-        {
+        if field.kind == E_FIELD && (field.y == resume || field.y == reap) {
             let base = ck.ex(field.x);
             if base.kind == E_NAME && base.x == name {
                 return true;
@@ -3156,7 +3159,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
         let ty = loop_body(inout ck, ex.x, expected, LoopForm::ValueLoop, NONE32, hole, NONE64);
         ty
     } else if ex.kind == E_HANDLE {
-        handle_expr(inout ck, ex, expected)
+        handle_expr(inout ck, e, ex, expected)
     } else if ex.kind == E_FOR {
         for_expr(inout ck, ex)
     } else if ex.kind == E_BREAK {
@@ -7122,14 +7125,20 @@ pub fn effect_decl(in ck: Ck, name: u32) -> EffDecl {
 
 // The binder sites recorded during clause typing distinguish captures from
 // clause patterns, local shadows and same-named bindings in other clauses.
-fn captures_outer(in ck: Ck, handler: Ex, bound: Bind) -> bool {
-    for i in 0..ck.exs.len() {
+// `read_expr` appends each node after its children, so the expressions of the
+// handler `at` are the run just before it; the scan walks back over that run
+// instead of the whole table.
+fn captures_outer(in ck: Ck, at: u32, handler: Ex, bound: Bind) -> bool {
+    let mut i = w(at);
+    while i > 0 {
+        i = i -% 1;
+        if !within_span(in ck, n32(i), handler.start, handler.end) {
+            break;
+        }
         let use_site = ck.ex(n32(i));
         if use_site.kind != E_NAME
             || use_site.x != bound.name
             || use_site.y != 0
-            || use_site.start < handler.start
-            || use_site.end > handler.end
             || ex_site(in ck, n32(i)) != bound.site
         {
             continue;
@@ -7143,6 +7152,12 @@ fn captures_outer(in ck: Ck, handler: Ex, bound: Bind) -> bool {
         }
     }
     false
+}
+
+// Whether the expression `id` lies inside the span `start`..`end`.
+fn within_span(in ck: Ck, id: u32, start: u64, end: u64) -> bool {
+    let ex = ck.ex(id);
+    ex.start >= start && ex.end <= end
 }
 
 fn capture_before(in ck: Ck, a: u32, b: u32) -> bool {
@@ -7163,7 +7178,7 @@ fn capture_before(in ck: Ck, a: u32, b: u32) -> bool {
 
 // A mutable borrow cannot become a snapshot, even for a copy type.
 // Check the union of free names once, in the reference checker's name order.
-pub fn check_clause_borrows(inout ck: Ck, handler: Ex) {
+pub fn check_clause_borrows(inout ck: Ck, at: u32, handler: Ex) {
     let mut captured = take_vector[u32](inout ck.work.ids);
     for i in 0..ck.env.len() {
         let b = binding(in ck, n32(i));
@@ -7171,7 +7186,7 @@ pub fn check_clause_borrows(inout ck: Ck, handler: Ex) {
             || b.pass == P_IN
             || b.site == NONE64
             || lookup(in ck, b.name) != n32(i)
-            || !captures_outer(in ck, handler, b)
+            || !captures_outer(in ck, at, handler, b)
         {
             continue;
         }
