@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn vesper_highlight_live_allocations() -> i64;
     fn vesper_highlight_ansi_render(src: *mut u64, starts: *mut u64, ends: *mut u64, classes: *mut u64, live_linear: *mut u64, rgb_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_ansi_strip(src: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_highlight_brand_verify_prism_geometry(channel_gap_px: i64, center_width_px: i64, root_weight_px: i64, split_gap_px: i64) -> i64;
     fn vesper_highlight_color_channels_hex(r: i64, g: i64, b: i64) -> i64;
     fn vesper_highlight_color_contrast_ratio_from_lums(la_bits: i64, lb_bits: i64) -> i64;
     fn vesper_highlight_color_hex_channels(hex: i64) -> i64;
@@ -104,6 +105,15 @@ pub fn ansi_strip(src: &[u8], dst: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_ansi_strip(view_src, view_dst) }));
     raw as u64
+}
+
+/// Calls `brand_verify_prism_geometry` of the Vesper library `highlight` (`vesper_highlight_brand_verify_prism_geometry`).
+pub fn brand_verify_prism_geometry(channel_gap_px: u16, center_width_px: u16, root_weight_px: u16, split_gap_px: u16) -> u8 {
+    // SAFETY: `vesper_highlight_brand_verify_prism_geometry` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_brand_verify_prism_geometry(channel_gap_px as i64, center_width_px as i64, root_weight_px as i64, split_gap_px as i64) };
+    raw as u8
 }
 
 /// Calls `color_channels_hex` of the Vesper library `highlight` (`vesper_highlight_color_channels_hex`).

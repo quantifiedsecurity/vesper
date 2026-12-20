@@ -62,6 +62,29 @@ pub enum BrandGeometryError {
 /// Audits that parametric proportions preserve positive disjoint channels,
 /// avoid chevron overlap, and stay strictly inside the `2:1` V-cone envelope.
 pub fn verify_prism_geometry(p: PrismProportions) -> Result<(), BrandGeometryError> {
+    #[cfg(vesper_port)]
+    {
+        const GEOM_OK: u8 = 0;
+        const GEOM_ZERO_CHANNEL_GAP: u8 = 1;
+        match crate::port::brand_verify_prism_geometry(
+            p.channel_gap_px,
+            p.center_width_px,
+            p.root_weight_px,
+            p.split_gap_px,
+        ) {
+            GEOM_OK => Ok(()),
+            GEOM_ZERO_CHANNEL_GAP => Err(BrandGeometryError::ZeroChannelGapBreaksDisjointness),
+            _ => Err(BrandGeometryError::CenterBladeExceedsVConeEnvelope),
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        verify_prism_geometry_reference(p)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn verify_prism_geometry_reference(p: PrismProportions) -> Result<(), BrandGeometryError> {
     if p.channel_gap_px == 0 {
         return Err(BrandGeometryError::ZeroChannelGapBreaksDisjointness);
     }
@@ -390,5 +413,77 @@ mod tests {
         assert!(wordmark.contains("viewBox=\"0 0 520 140\""));
         assert!(wordmark.contains("transform=\"translate(12, 12) scale(0.453125)\""));
         assert!(wordmark.contains(">vesper</text>"));
+    }
+
+    #[test]
+    fn verify_prism_geometry_matches_reference() {
+        let cases = [
+            PrismProportions::CANONICAL_MASTER,
+            PrismProportions::BOLD_APP_TILE,
+            PrismProportions::RELEASE_STAR_SEAL,
+            PrismProportions {
+                channel_gap_px: 0,
+                center_width_px: 30,
+                root_weight_px: 38,
+                split_gap_px: 14,
+                evening_star_glint: false,
+            },
+            PrismProportions {
+                channel_gap_px: 12,
+                center_width_px: 0,
+                root_weight_px: 38,
+                split_gap_px: 14,
+                evening_star_glint: false,
+            },
+            PrismProportions {
+                channel_gap_px: 12,
+                center_width_px: 30,
+                root_weight_px: 8,
+                split_gap_px: 14,
+                evening_star_glint: false,
+            },
+            PrismProportions {
+                channel_gap_px: 12,
+                center_width_px: 30,
+                root_weight_px: 9,
+                split_gap_px: 14,
+                evening_star_glint: false,
+            },
+            PrismProportions {
+                channel_gap_px: 12,
+                center_width_px: 32,
+                root_weight_px: 38,
+                split_gap_px: 8,
+                evening_star_glint: false,
+            },
+            PrismProportions {
+                channel_gap_px: 83,
+                center_width_px: 30,
+                root_weight_px: 38,
+                split_gap_px: 14,
+                evening_star_glint: false,
+            },
+            PrismProportions {
+                channel_gap_px: 12,
+                center_width_px: 30,
+                root_weight_px: 141,
+                split_gap_px: 14,
+                evening_star_glint: false,
+            },
+            PrismProportions {
+                channel_gap_px: 70,
+                center_width_px: 40,
+                root_weight_px: 60,
+                split_gap_px: 20,
+                evening_star_glint: false,
+            },
+        ];
+        for p in cases {
+            assert_eq!(
+                verify_prism_geometry(p),
+                verify_prism_geometry_reference(p),
+                "mismatch for {p:?}"
+            );
+        }
     }
 }
