@@ -1,0 +1,118 @@
+// Module cbor_call of @vesper/aegis: the buffers of a CBOR port call and a
+// cursor over the words it writes (src/port.rs `cbor_call`,
+// `cbor_call_scratch` and `CborFields`). A call decodes its input into the
+// node buffer `n` and writes its result to `w` after the count in `w[0]`;
+// strings come as chunks (offset, length) into the input or, with the high
+// bit of the offset set, into the scratch `s`.
+use self::AErr;
+use self::cbor::{K_CBOR_ERROR, SCRATCH_BIT, WHAT};
+
+// Buffer sizes of a CBOR port call: every node takes at least one input
+// byte and at most four words, the output words stay within twice the node
+// words, and each buffer keeps some slack for count and presence words.
+const NODE_WORDS_PER_BYTE: u64 = 4;
+const NODE_SLACK: u64 = 8;
+const OUTPUT_WORDS_PER_NODE_WORD: u64 = 2;
+const OUTPUT_SLACK: u64 = 512;
+// The decoder's stack: four words for each of 256 open containers.
+const CBOR_STACK_WORDS: u64 = 1024;
+
+// The first output word of a call is the count, and the results follow.
+pub const FIRST_RESULT_WORD: u64 = 1;
+
+// A zero-filled word buffer.
+pub fn zeros_u64(n: u64) -> ChunkSeq[u64] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    s.resize(n, 0);
+    s
+}
+
+// A zero-filled byte buffer.
+pub fn zeros_u8(n: u64) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    s.resize(n, 0);
+    s
+}
+
+// The node buffer of a call on `len` input bytes.
+pub fn node_buffer(len: u64, slack: u64) -> ChunkSeq[u64] {
+    zeros_u64(NODE_WORDS_PER_BYTE *% len +% slack)
+}
+
+pub fn node_slack() -> u64 {
+    NODE_SLACK
+}
+
+pub fn stack_buffer() -> ChunkSeq[u64] {
+    zeros_u64(CBOR_STACK_WORDS)
+}
+
+// The output buffer for a node buffer of `n_len` words.
+pub fn output_buffer(n_len: u64) -> ChunkSeq[u64] {
+    zeros_u64(OUTPUT_WORDS_PER_NODE_WORD *% n_len +% OUTPUT_SLACK)
+}
+
+// A failure of a port call that decodes the CBOR item `what`: a generic
+// CBOR error names that item (port.rs `cbor_parse_error`).
+pub fn map_what(e: AErr, what: u64) -> AErr {
+    if e.kind == K_CBOR_ERROR && e.field == WHAT {
+        AErr { kind: e.kind, format: e.format, field: what, a: e.a, b: e.b }
+    } else {
+        e
+    }
+}
+
+// The word at `pos`, which moves on.
+pub fn rw(in w: Slice[u64], inout pos: u64) -> u64 {
+    let v = w.try_get(pos).unwrap_or(0);
+    pos = pos +% 1;
+    v
+}
+
+// A string: its chunk count, then each chunk's offset and length, into
+// `b` or (high bit set) into the scratch `s`.
+pub fn rbytes(in w: Slice[u64], inout pos: u64, in b: Slice[u8], in s: Slice[u8]) -> ChunkSeq[u8] {
+    let k = rw(in w, inout pos);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i = 0;
+    loop {
+        if i == k {
+            break;
+        }
+        let at = rw(in w, inout pos);
+        let len = rw(in w, inout pos);
+        if at >= SCRATCH_BIT {
+            let off = at -% SCRATCH_BIT;
+            let end = off +% len;
+            r#out.extend(s[off..end]);
+        } else {
+            let end = at +% len;
+            r#out.extend(b[at..end]);
+        }
+        i = i +% 1;
+    }
+    r#out
+}
+
+// A string behind a presence word.
+pub fn ropt_bytes(
+    in w: Slice[u64],
+    inout pos: u64,
+    in b: Slice[u8],
+    in s: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    if rw(in w, inout pos) != 0 {
+        Option::Some(rbytes(in w, inout pos, in b, in s))
+    } else {
+        Option::None
+    }
+}
+
+// A word behind a presence word.
+pub fn ropt_word(in w: Slice[u64], inout pos: u64) -> Option[u64] {
+    if rw(in w, inout pos) != 0 {
+        Option::Some(rw(in w, inout pos))
+    } else {
+        Option::None
+    }
+}

@@ -13,7 +13,10 @@ use pulse::SocketError;
 use rcgen::PKCS_ECDSA_P256_SHA256;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::time::Duration;
 
 const TRACE: &[u8] = include_bytes!("kafka-4.3.2.wire");
@@ -30,6 +33,19 @@ fn frame<'a>(trace: &mut &'a [u8]) -> &'a [u8] {
     let (body, rest) = trace.split_at(PREFIX + usize::try_from(size).unwrap());
     *trace = rest;
     body
+}
+
+/// The descriptor a Vesper stream wraps: a file descriptor, or a SOCKET's value
+/// (a kernel handle that fits 32 bits).
+fn raw(stream: &TcpStream) -> i32 {
+    #[cfg(unix)]
+    {
+        stream.as_raw_fd()
+    }
+    #[cfg(windows)]
+    {
+        i32::try_from(stream.as_raw_socket()).unwrap()
+    }
 }
 
 fn loopback() -> (TcpStream, TcpStream) {
@@ -62,7 +78,7 @@ fn broker(mut io: impl Read + Write) {
 fn pulse_kafka_replay() {
     let (stream, server) = loopback();
     let worker = std::thread::spawn(|| broker(server));
-    let mut socket = pulse::socket_attach(stream.as_raw_fd(), TIMEOUT_MS).unwrap();
+    let mut socket = pulse::socket_attach(raw(&stream), TIMEOUT_MS).unwrap();
     let mut trace = TRACE;
     for _ in 0..PAIRS {
         let request = frame(&mut trace);
@@ -79,7 +95,7 @@ fn pulse_kafka_tls_replay() {
     let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
     let worker = std::thread::spawn(move || broker(rustls::StreamOwned::new(peer.server, server)));
     let mut channel = channel::channel_open(
-        stream.as_raw_fd(),
+        raw(&stream),
         TIMEOUT_MS,
         HOST.as_bytes(),
         &peer.der,
@@ -115,7 +131,7 @@ fn stream_preserves_server_first_data_and_closes_after_peer_shutdown() {
         assert_eq!(io.read(&mut end).unwrap(), 0);
     });
     let mut transport = channel::stream_attach(
-        stream.as_raw_fd(),
+        raw(&stream),
         TIMEOUT_MS,
         HOST.as_bytes(),
         H2,
@@ -170,7 +186,10 @@ fn dial_replays_both_address_families_and_releases_its_socket() {
             &peer.public,
         )
         .unwrap();
+        // Linux shows which socket a descriptor names, so closing is visible.
+        #[cfg(target_os = "linux")]
         let path = format!("/proc/self/fd/{}", channel.as_ref().owned_fd());
+        #[cfg(target_os = "linux")]
         let socket = std::fs::read_link(&path).unwrap();
         let mut trace = TRACE;
         for _ in 0..PAIRS {
@@ -179,6 +198,7 @@ fn dial_replays_both_address_families_and_releases_its_socket() {
             assert_eq!(response, &frame(&mut trace)[PREFIX..]);
         }
         channel::channel_close(&mut channel);
+        #[cfg(target_os = "linux")]
         assert_ne!(std::fs::read_link(&path).ok(), Some(socket));
         channel::channel_close(&mut channel);
         worker.join().unwrap();
@@ -572,7 +592,7 @@ fn channel_rejects_bad_responses_and_stops_reusing_the_connection() {
             io.flush().unwrap();
         });
         let mut channel = channel::channel_open(
-            stream.as_raw_fd(),
+            raw(&stream),
             TIMEOUT_MS,
             HOST.as_bytes(),
             &peer.der,
@@ -599,13 +619,7 @@ fn channel_handshake_propagates_timeout_and_pin_mismatch() {
     let (stream, _idle_server) = loopback();
     let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
     assert!(matches!(
-        channel::channel_open(
-            stream.as_raw_fd(),
-            0,
-            HOST.as_bytes(),
-            &peer.der,
-            &peer.public
-        ),
+        channel::channel_open(raw(&stream), 0, HOST.as_bytes(), &peer.der, &peer.public),
         Err(ChannelError::ChannelTransport {
             error: ChannelSocketError::SocketTimeout
         })
@@ -618,7 +632,7 @@ fn channel_handshake_propagates_timeout_and_pin_mismatch() {
     });
     assert!(matches!(
         channel::channel_open(
-            stream.as_raw_fd(),
+            raw(&stream),
             TIMEOUT_MS,
             HOST.as_bytes(),
             b"wrong",
@@ -635,13 +649,13 @@ fn channel_handshake_propagates_timeout_and_pin_mismatch() {
 #[test]
 fn pulse_timeout_eof_and_invalid_frames() {
     let (stream, server) = loopback();
-    let mut socket = pulse::socket_attach(stream.as_raw_fd(), 0).unwrap();
+    let mut socket = pulse::socket_attach(raw(&stream), 0).unwrap();
     assert_eq!(
         pulse::socket_read(&mut socket, FRAGMENT),
         Err(SocketError::SocketTimeout)
     );
     drop(server);
-    let mut socket = pulse::socket_attach(stream.as_raw_fd(), TIMEOUT_MS).unwrap();
+    let mut socket = pulse::socket_attach(raw(&stream), TIMEOUT_MS).unwrap();
     assert_eq!(
         pulse::socket_read(&mut socket, FRAGMENT),
         Err(SocketError::SocketEof)
@@ -654,7 +668,7 @@ fn pulse_timeout_eof_and_invalid_frames() {
         (&[0, 0, 0, 4, 0, 0, 0, 100], SocketError::BadResponse),
     ] {
         let (stream, mut server) = loopback();
-        let mut socket = pulse::socket_attach(stream.as_raw_fd(), TIMEOUT_MS).unwrap();
+        let mut socket = pulse::socket_attach(raw(&stream), TIMEOUT_MS).unwrap();
         server.write_all(response).unwrap();
         let mut trace = TRACE;
         assert_eq!(

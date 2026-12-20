@@ -1,0 +1,370 @@
+// @export abi 4
+// macOS Kafka stream I/O over a caller-owned, connected TCP descriptor, and
+// dialing a broker. `poll` waits and `recv` and `send` transfer.
+
+pub copy enum SocketError {
+    SocketIo {
+        errno: u32,
+    },
+    SocketEof,
+    BadResponse,
+    OversizedResponse,
+    SocketTimeout,
+    UnexpectedCompletion,
+}
+
+const TRANSFER_LIMIT: u64 = 65536;
+pub const LENGTH_SIZE: u64 = 4;
+const CORRELATION_SIZE: u64 = 4;
+const REQUEST_CORRELATION_AT: u64 = 8;
+const MAX_LENGTH: u64 = 2147483647;
+const MILLIS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+
+const READABLE: u16 = 1;
+const WRITABLE: u16 = 4;
+const INTERRUPTED: u32 = 4;
+const WOULD_BLOCK: u32 = 35;
+const EINPROGRESS: u32 = 36;
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 30;
+// `sin_len` in the low byte and `sin_family` above it, for each address.
+const HEAD_IN: u16 = 528;
+const HEAD_IN6: u16 = 7708;
+const SOCK_STREAM: i32 = 1;
+const SOCKADDR_IN: u32 = 16;
+const SOCKADDR_IN6: u32 = 28;
+const SOL_SOCKET: i32 = 65535;
+const SO_ERROR: i32 = 4103;
+const SO_NOSIGPIPE: i32 = 4130;
+const SOCKET_OPTION_BYTES: u32 = 4;
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: i32 = 1;
+const ENABLED: i32 = 1;
+const F_SETFD: i32 = 2;
+const F_SETFL: i32 = 4;
+const FD_CLOEXEC: i64 = 1;
+const O_NONBLOCK: i64 = 4;
+const CLOCK_MONOTONIC: i32 = 6;
+
+pub struct Socket {
+    fd: i32,
+    timeout_ms: i32,
+    closed: bool,
+}
+
+// The descriptor stays the caller's: closing the handle only stops using it.
+pub fn socket_attach(fd: i32, timeout_ms: i32) -> Socket eff [Fail[SocketError]] {
+    if fd < 0 || timeout_ms < 0 {
+        Fail::raise(SocketError::BadResponse);
+    }
+    Socket { fd, timeout_ms, closed: false }
+}
+
+pub fn socket_close(inout socket.{closed}: Socket) {
+    socket.closed = true;
+}
+
+// Wait until the descriptor is ready for `events`, one timeout per wait.
+fn wait_ready(fd: i32, events: u16, timeout_ms: i32) eff [Ffi[FluxTcp], Fail[SocketError]] {
+    loop {
+        let mut item = TcpWait { fd, events, returned: 0 };
+        let (ready, errno) = FluxTcp::poll(inout item, 1, timeout_ms);
+        if ready > 0 {
+            return;
+        }
+        if ready == 0 {
+            Fail::raise(SocketError::SocketTimeout);
+        }
+        if errno != INTERRUPTED {
+            Fail::raise(SocketError::SocketIo { errno });
+        }
+    }
+}
+
+fn read_once(fd: i32, timeout_ms: i32, size: u64) -> ChunkSeq[u8]
+    eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.resize(size, 0);
+    loop {
+        wait_ready(fd, READABLE, timeout_ms);
+        let (count, errno) = FluxTcp::recv(
+            fd,
+            inout buffer[0..size],
+            FluxTcp::MSG_DONTWAIT_NOSIGNAL,
+        );
+        if count > 0 {
+            buffer.truncate(wrapping_u64(count));
+            return buffer;
+        }
+        if count == 0 {
+            Fail::raise(SocketError::SocketEof);
+        }
+        if errno != WOULD_BLOCK && errno != INTERRUPTED {
+            Fail::raise(SocketError::SocketIo { errno });
+        }
+    }
+}
+
+fn write_all(fd: i32, timeout_ms: i32, in data: Slice[u8]) eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let mut at: u64 = 0;
+    while at < data.len() {
+        let end = if data.len() -% at > TRANSFER_LIMIT {
+            at +% TRANSFER_LIMIT
+        } else {
+            data.len()
+        };
+        wait_ready(fd, WRITABLE, timeout_ms);
+        let (count, errno) = FluxTcp::send(fd, in data[at..end], FluxTcp::MSG_DONTWAIT_NOSIGNAL);
+        if count > 0 {
+            at = at +% wrapping_u64(count);
+        } else if count == 0 {
+            Fail::raise(SocketError::SocketEof);
+        } else if errno != WOULD_BLOCK && errno != INTERRUPTED {
+            Fail::raise(SocketError::SocketIo { errno });
+        }
+    }
+}
+
+// A failed transfer retires the handle: the stream is out of step.
+pub fn socket_write(inout socket: Socket, in data: Slice[u8])
+    eff [Ffi[FluxTcp], Fail[SocketError]] {
+    if socket.closed {
+        Fail::raise(SocketError::SocketEof);
+    }
+    let result: Result[(), SocketError] = handle Fail[SocketError] in {
+        write_all(socket.fd, socket.timeout_ms, in data)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => (),
+        Result::Err(error) => {
+            socket_close(inout socket);
+            Fail::raise(error)
+        },
+    }
+}
+
+pub fn socket_read(inout socket: Socket, max: u64) -> ChunkSeq[u8]
+    eff [Ffi[FluxTcp], Fail[SocketError]] {
+    if socket.closed {
+        Fail::raise(SocketError::SocketEof);
+    }
+    let size = if max > TRANSFER_LIMIT {
+        TRANSFER_LIMIT
+    } else {
+        max
+    };
+    if size == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let result: Result[ChunkSeq[u8], SocketError] = handle Fail[SocketError] in {
+        read_once(socket.fd, socket.timeout_ms, size)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(data) => data,
+        Result::Err(error) => {
+            socket_close(inout socket);
+            Fail::raise(error)
+        },
+    }
+}
+
+fn exact(inout socket: Socket, n: u64) -> ChunkSeq[u8] eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    while dst.len() < n {
+        let bytes = socket_read(inout socket, n -% dst.len());
+        dst.extend(in bytes.as_slice());
+    }
+    dst
+}
+
+// Both plain TCP and TLS serialize a single outstanding request. A
+// request carries API key and version before its correlation id.
+pub fn kafka_request_id(in request: Slice[u8]) -> u32 eff [Fail[SocketError]] {
+    let n = widen_u64(request.try_read_u32_be(0).unwrap_or(0));
+    if request.len() != LENGTH_SIZE +% n
+        || n > MAX_LENGTH
+        || request.len() < REQUEST_CORRELATION_AT +% CORRELATION_SIZE
+    {
+        Fail::raise(SocketError::BadResponse);
+    }
+    request.try_read_u32_be(REQUEST_CORRELATION_AT).unwrap_or(0)
+}
+
+pub fn kafka_response_size(in prefix: Slice[u8], max_response: u64) -> u64 eff [Fail[SocketError]] {
+    let size = widen_u64(prefix.try_read_u32_be(0).unwrap_or(0));
+    if size < CORRELATION_SIZE || size > MAX_LENGTH || size > max_response {
+        Fail::raise(SocketError::OversizedResponse);
+    }
+    size
+}
+
+// A serialized request/response pair. The caller's protocol decoder owns
+// the response header and any flexible tagged fields.
+pub fn kafka_exchange(
+    inout socket: Socket,
+    in request: Slice[u8],
+    max_response: u64,
+) -> ChunkSeq[u8] eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let correlation = kafka_request_id(in request);
+    socket_write(inout socket, in request);
+    let prefix = exact(inout socket, LENGTH_SIZE);
+    let checked_size: Result[u64, SocketError] = handle Fail[SocketError] in {
+        kafka_response_size(in prefix.as_slice(), max_response)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let size = match checked_size {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            socket_close(inout socket);
+            Fail::raise(error)
+        },
+    };
+    let response = exact(inout socket, size);
+    if response.as_slice().try_read_u32_be(0) != Option::Some(correlation) {
+        socket_close(inout socket);
+        Fail::raise(SocketError::BadResponse);
+    }
+    response
+}
+
+// Dialing a broker. The descriptor is nonblocking, close-on-exec and
+// TCP_NODELAY, and a write to a closed peer returns an error instead of
+// raising SIGPIPE. The caller owns it and closes it with `tcp_close`.
+
+// A writable socket can indicate a failed connection. Read SO_ERROR before
+// sending the TLS ClientHello. Report interrupted waits to the retry policy.
+fn connect_to(fd: i32, in addr: TcpAddress, size: u32, timeout_ms: i32)
+    eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let (rc, code) = FluxTcp::connect(fd, in addr, size);
+    if rc == 0 {
+        return;
+    }
+    if code != EINPROGRESS {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    wait_ready(fd, WRITABLE, timeout_ms);
+    let mut pending: i32 = 0;
+    let mut len = SOCKET_OPTION_BYTES;
+    let (result, option_error) = FluxTcp::getsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_ERROR,
+        inout pending,
+        inout len,
+    );
+    if result < 0 {
+        Fail::raise(SocketError::SocketIo { errno: option_error });
+    }
+    if pending != 0 {
+        Fail::raise(SocketError::SocketIo { errno: wrapping_u32(pending) });
+    }
+}
+
+fn prepare(fd: i32) eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let (rc, code) = FluxTcp::fcntl(fd, F_SETFL, O_NONBLOCK);
+    if rc < 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    let (rc, code) = FluxTcp::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if rc < 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    let enabled = ENABLED;
+    let (rc, code) = FluxTcp::setsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_NOSIGPIPE,
+        in enabled,
+        SOCKET_OPTION_BYTES,
+    );
+    if rc != 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    let (rc, code) = FluxTcp::setsockopt(
+        fd,
+        IPPROTO_TCP,
+        TCP_NODELAY,
+        in enabled,
+        SOCKET_OPTION_BYTES,
+    );
+    if rc != 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+}
+
+// Connect to one resolved address within `timeout_ms`. Words are the address
+// octets in network order, four for IPv6 and the first alone for IPv4.
+pub fn tcp_open(
+    ipv6: bool,
+    port: u16,
+    scope_id: u32,
+    first: u32,
+    second: u32,
+    third: u32,
+    fourth: u32,
+    timeout_ms: i32,
+) -> i32 eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let word = FluxTcp::htonl(first);
+    let addr = TcpAddress {
+        head: if ipv6 { HEAD_IN6 } else { HEAD_IN },
+        port: FluxTcp::htons(port),
+        ipv4_or_flow: if ipv6 { 0 } else { word },
+        first: if ipv6 { word } else { 0 },
+        second: FluxTcp::htonl(second),
+        third: FluxTcp::htonl(third),
+        fourth: FluxTcp::htonl(fourth),
+        scope_id,
+    };
+    let (fd, code) = FluxTcp::socket(if ipv6 { AF_INET6 } else { AF_INET }, SOCK_STREAM, 0);
+    if fd < 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    handle Fail[SocketError] in {
+        prepare(fd);
+        connect_to(fd, in addr, if ipv6 { SOCKADDR_IN6 } else { SOCKADDR_IN }, timeout_ms);
+    } with {
+        return value => value,
+        raise(error, _) => {
+            let _ = FluxTcp::close(fd);
+            Fail::raise(error)
+        },
+    };
+    fd
+}
+
+pub fn tcp_close(fd: i32) eff [Ffi[FluxTcp]] {
+    let _ = FluxTcp::close(fd);
+}
+
+// Milliseconds on a monotonic clock.
+pub fn tcp_now_ms() -> u64 eff [Ffi[FluxClock], Fail[SocketError]] {
+    let mut ts = ClockTime { sec: 0, nsec: 0 };
+    let (rc, code) = FluxClock::clock_gettime(CLOCK_MONOTONIC, inout ts);
+    if rc != 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+}
+
+// Sleep on the monotonic clock. A signal ends the sleep early with an error
+// the retry policy sees instead of spinning.
+pub fn tcp_sleep_ms(millis: u64) eff [Ffi[FluxClock], Fail[SocketError]] {
+    let request = ClockTime {
+        sec: millis / MILLIS_PER_SECOND,
+        nsec: millis % MILLIS_PER_SECOND *% NANOS_PER_MILLI,
+    };
+    let mut rest = ClockTime { sec: 0, nsec: 0 };
+    let (rc, code) = FluxClock::nanosleep(in request, inout rest);
+    if rc != 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+}

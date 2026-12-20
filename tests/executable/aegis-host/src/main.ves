@@ -1,0 +1,692 @@
+// Runs the scenarios of tests/host.rs of vesper-aegis against @vesper/aegis::host_shell. Each scenario gives 1
+// when every check holds; data/host.golden lists the value each must give.
+use @vesper/aegis::host_shell::{
+    BounceAperture,
+    GrantFailure,
+    HostBounceGrant,
+    HostMappingTable,
+    HostMmapReply,
+    PrivateSlice,
+    abandon_grant,
+    abort_and_scrub_bounce,
+    accept_mmap,
+    aperture_grant,
+    aperture_new,
+    attest_channel_binding,
+    ciphertext_from_vault_sealed,
+    clock_accept,
+    clock_new,
+    flush_ciphertext_and_release,
+    host_mmap_val,
+    host_read,
+    host_val,
+    host_write,
+    is_granted,
+    leaked_grants,
+    mapping_table_new,
+    private_bytes,
+    private_set,
+    region_alloc_slice,
+    region_new,
+    region_reset,
+    region_used,
+    snapshot_from_host_bounce,
+    unmap,
+    validate_by,
+    validate_byte_count,
+    validate_len,
+};
+use @vesper/aegis::tee_error::TeeError;
+use @vesper/aegis::what_policy::WP_ATTEST_UNAVAILABLE;
+
+const SCENARIOS: u64 = 11;
+const EXIT_MISMATCH: u64 = 1;
+const PAGE: u64 = 4096;
+
+fn golden() -> Str {
+    include_str("data/host.golden")
+}
+
+fn u64_is(sink r: Result[u64, TeeError], want: u64) -> bool {
+    match r {
+        Result::Ok(v) => v == want,
+        Result::Err(_) => false,
+    }
+}
+
+fn u64_error_is(sink r: Result[u64, TeeError], want: TeeError) -> bool {
+    match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    }
+}
+
+fn unit_ok(sink r: Result[Unit, TeeError]) -> bool {
+    match r {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn unit_error_is(sink r: Result[Unit, TeeError], want: TeeError) -> bool {
+    match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    }
+}
+
+fn mmap_is(sink r: Result[HostMmapReply, TeeError], addr: u64, len: u64) -> bool {
+    match r {
+        Result::Ok(m) => m.addr == addr && m.len == len,
+        Result::Err(_) => false,
+    }
+}
+
+fn mmap_error_is(sink r: Result[HostMmapReply, TeeError], want: TeeError) -> bool {
+    match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    }
+}
+
+fn is_even(v: u64) -> bool {
+    (v & 1) == 0
+}
+
+fn scenario_1() -> bool {
+    let mut ok = u64_is(validate_len(host_val(64), 64), 64);
+    ok = u64_error_is(
+        validate_len(host_val(65), 64),
+        TeeError::TeHostLengthOutOfRange { reported: 65, cap: 64 }
+    )
+        && ok;
+    ok = u64_error_is(
+        validate_len(host_val(4294967295), 4096),
+        TeeError::TeHostLengthOutOfRange { reported: 4294967295, cap: 4096 },
+    )
+        && ok;
+    ok = u64_is(validate_byte_count(host_val(10), 10), 10) && ok;
+    ok = u64_error_is(
+        validate_byte_count(host_val(11), 10),
+        TeeError::TeHostByteCountExceedsRequest { reported: 11, requested: 10 },
+    )
+        && ok;
+    let odd = match validate_by(host_val(7), is_even) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let even = match validate_by(host_val(8), is_even) {
+        Option::Some(v) => v == 8,
+        Option::None => false,
+    };
+    ok && odd && even
+}
+
+fn scenario_2() -> bool {
+    let mut c = clock_new(1000);
+    let mut ok = u64_is(clock_accept(inout c, host_val(5000)), 5000);
+    ok = u64_is(clock_accept(inout c, host_val(5000)), 5000) && ok;
+    ok = u64_error_is(
+        clock_accept(inout c, host_val(4999)),
+        TeeError::TeHostTimeNonMonotonic { previous: 5000, reported: 4999 },
+    )
+        && ok;
+    ok = u64_error_is(
+        clock_accept(inout c, host_val(6001)),
+        TeeError::TeHostTimeJump { previous: 5000, reported: 6001, max_step: 1000 },
+    )
+        && ok;
+    ok = u64_is(clock_accept(inout c, host_val(6000)), 6000) && ok;
+    ok
+}
+
+const WINDOW_START: u64 = 268435456;
+const WINDOW_END: u64 = 536870912;
+
+fn scenario_3() -> bool {
+    let mut t = mapping_table_new(WINDOW_START, WINDOW_END);
+    let mut ok = true;
+    ok = mmap_is(
+        accept_mmap(inout t, host_mmap_val(WINDOW_START, 0x4000), 0x4000),
+        WINDOW_START,
+        0x4000
+    )
+        && ok;
+    ok = mmap_error_is(
+        accept_mmap(inout t, host_mmap_val(WINDOW_START +% 0x3000, 0x2000), 0x2000),
+        TeeError::TeHostMmapOverlap { addr: WINDOW_START +% 0x3000, len: 0x2000 },
+    )
+        && ok;
+    // Unaligned, empty, not what was requested, below the window, past its end, overflowing.
+    ok = invalid_mmap(inout t, WINDOW_START +% 0x8001, 0x1000, 0x1000) && ok;
+    ok = invalid_mmap(inout t, WINDOW_START +% 0x8000, 0, 0) && ok;
+    ok = invalid_mmap(inout t, WINDOW_START +% 0x8000, 0x2000, 0x1000) && ok;
+    ok = invalid_mmap(inout t, WINDOW_START -% 0x1000, 0x2000, 0x2000) && ok;
+    ok = invalid_mmap(inout t, WINDOW_END -% 0x1000, 0x2000, 0x2000) && ok;
+    ok = invalid_mmap(inout t, 18446744073709547520, 0x2000, 0x2000) && ok;
+    ok = unit_ok(unmap(inout t, HostMmapReply { addr: WINDOW_START, len: 0x4000 })) && ok;
+    ok = mmap_is(
+        accept_mmap(inout t, host_mmap_val(WINDOW_START +% 0x3000, 0x2000), 0x2000),
+        WINDOW_START +% 0x3000,
+        0x2000,
+    )
+        && ok;
+    ok
+}
+
+fn invalid_mmap(inout t: HostMappingTable, addr: u64, len: u64, requested: u64) -> bool {
+    mmap_error_is(
+        accept_mmap(inout t, host_mmap_val(addr, len), requested),
+        TeeError::TeHostMmapInvalid { addr, len },
+    )
+}
+
+// Every original page of a table is still tracked: mapping one again is an overlap.
+fn tracks(inout t: HostMappingTable, base: u64, pages: u64) -> bool {
+    let mut ok = true;
+    for page in 0..pages {
+        let addr = base +% (PAGE *% page);
+        ok = mmap_error_is(
+            accept_mmap(inout t, host_mmap_val(addr, PAGE), PAGE),
+            TeeError::TeHostMmapOverlap { addr, len: PAGE },
+        )
+            && ok;
+    }
+    ok
+}
+
+fn bad_unmap(addr: u64, len: u64, untracked: bool) -> bool {
+    let base = WINDOW_START;
+    let mut table = mapping_table_new(base, base +% (PAGE *% 16));
+    let mut ok = mmap_is(
+        accept_mmap(inout table, host_mmap_val(base, PAGE *% 4), PAGE *% 4),
+        base,
+        PAGE *% 4
+    );
+    let expected = if untracked {
+        TeeError::TeHostMmapUntracked { addr, len }
+    } else {
+        TeeError::TeHostMmapInvalid { addr, len }
+    };
+    ok = unit_error_is(unmap(inout table, HostMmapReply { addr, len }), expected) && ok;
+    tracks(inout table, base, 4) && ok
+}
+
+fn scenario_4() -> bool {
+    let b = WINDOW_START;
+    bad_unmap(b, 0, false)
+        && bad_unmap(b +% 1, PAGE, false)
+        && bad_unmap(b, PAGE -% 1, false)
+        && bad_unmap(18446744073709547520, PAGE *% 2, false)
+        && bad_unmap(b -% PAGE, PAGE *% 2, false)
+        && bad_unmap(b +% (PAGE *% 15), PAGE *% 2, false)
+        && bad_unmap(b +% (PAGE *% 3), PAGE *% 2, true)
+        && bad_unmap(b +% (PAGE *% 8), PAGE, true)
+}
+
+fn scenario_5() -> bool {
+    let base: u64 = 536870912;
+    let mut table = mapping_table_new(base, base +% (PAGE *% 8));
+    let whole = HostMmapReply { addr: base, len: PAGE *% 4 };
+    let middle = HostMmapReply { addr: base +% PAGE, len: PAGE *% 2 };
+    let mut ok = mmap_is(
+        accept_mmap(inout table, host_mmap_val(whole.addr, whole.len), whole.len),
+        whole.addr,
+        whole.len
+    );
+    ok = unit_ok(unmap(inout table, middle)) && ok;
+    ok = unit_error_is(
+        unmap(inout table, middle),
+        TeeError::TeHostMmapUntracked { addr: middle.addr, len: middle.len },
+    )
+        && ok;
+    ok = unit_error_is(
+        unmap(inout table, whole),
+        TeeError::TeHostMmapUntracked { addr: whole.addr, len: whole.len },
+    )
+        && ok;
+    ok = mmap_error_is(
+        accept_mmap(inout table, host_mmap_val(base, PAGE), PAGE),
+        TeeError::TeHostMmapOverlap { addr: base, len: PAGE },
+    )
+        && ok;
+    ok = mmap_error_is(
+        accept_mmap(inout table, host_mmap_val(base +% (PAGE *% 3), PAGE), PAGE),
+        TeeError::TeHostMmapOverlap { addr: base +% (PAGE *% 3), len: PAGE },
+    )
+        && ok;
+    // Only the removed middle range may be accepted again.
+    ok = mmap_is(
+        accept_mmap(inout table, host_mmap_val(middle.addr, middle.len), middle.len),
+        middle.addr,
+        middle.len
+    )
+        && ok;
+    ok = mmap_error_is(
+        accept_mmap(inout table, host_mmap_val(whole.addr, whole.len), whole.len),
+        TeeError::TeHostMmapOverlap { addr: whole.addr, len: whole.len },
+    )
+        && ok;
+    ok
+}
+
+fn scenario_6() -> bool {
+    let base: u64 = 805306368;
+    let mut table = mapping_table_new(base, base +% (PAGE *% 8));
+    let mut ok = mmap_is(
+        accept_mmap(inout table, host_mmap_val(base, PAGE *% 2), PAGE *% 2),
+        base,
+        PAGE *% 2
+    );
+    ok = mmap_is(
+        accept_mmap(inout table, host_mmap_val(base +% (PAGE *% 2), PAGE *% 2), PAGE *% 2),
+        base +% (PAGE *% 2),
+        PAGE *% 2,
+    )
+        && ok;
+    let middle = HostMmapReply { addr: base +% PAGE, len: PAGE *% 2 };
+    ok = unit_ok(unmap(inout table, middle)) && ok;
+    ok = mmap_error_is(
+        accept_mmap(inout table, host_mmap_val(base, PAGE), PAGE),
+        TeeError::TeHostMmapOverlap { addr: base, len: PAGE },
+    )
+        && ok;
+    ok = mmap_error_is(
+        accept_mmap(inout table, host_mmap_val(base +% (PAGE *% 3), PAGE), PAGE),
+        TeeError::TeHostMmapOverlap { addr: base +% (PAGE *% 3), len: PAGE },
+    )
+        && ok;
+    ok = mmap_is(
+        accept_mmap(inout table, host_mmap_val(middle.addr, middle.len), middle.len),
+        middle.addr,
+        middle.len
+    )
+        && ok;
+    ok
+}
+
+// An owner of a grant for a scenario whose own grant failed (it has failed already).
+fn spare_grant(inout a: BounceAperture, inout ok: bool) -> HostBounceGrant {
+    ok = false;
+    let mut slot: u64 = 0;
+    loop {
+        match aperture_grant(inout a, slot) {
+            Result::Ok(g) => return g,
+            Result::Err(_) => {},
+        }
+        slot = slot +% 1;
+    }
+}
+
+fn must_grant(inout a: BounceAperture, slot: u64, inout ok: bool) -> HostBounceGrant {
+    match aperture_grant(inout a, slot) {
+        Result::Ok(g) => g,
+        Result::Err(_) => spare_grant(inout a, inout ok),
+    }
+}
+
+fn grant_error_is(inout a: BounceAperture, slot: u64, want: TeeError) -> bool {
+    match aperture_grant(inout a, slot) {
+        Result::Ok(g) => {
+            abandon_grant(inout a, sink g);
+            false
+        },
+        Result::Err(e) => e == want,
+    }
+}
+
+// A scrub that must succeed.
+fn scrub_ok(inout a: BounceAperture, sink g: HostBounceGrant) -> bool {
+    match abort_and_scrub_bounce(inout a, sink g) {
+        Option::None => true,
+        Option::Some(back) => {
+            abandon_grant(inout a, sink back);
+            false
+        },
+    }
+}
+
+fn scenario_7() -> bool {
+    let mut ap = aperture_new(1, 2, 64);
+    let mut ok = true;
+    let g = must_grant(inout ap, 0, inout ok);
+    ok = grant_error_is(inout ap, 0, TeeError::TeBadBounceSlot { slot_idx: 0 }) && ok;
+    ok = grant_error_is(inout ap, 9, TeeError::TeBadBounceSlot { slot_idx: 9 }) && ok;
+    ok = is_granted(in ap, 0) && ok;
+    ok = scrub_ok(inout ap, sink g) && ok;
+    ok = !is_granted(in ap, 0) && ok;
+    let dropped = must_grant(inout ap, 1, inout ok);
+    abandon_grant(inout ap, sink dropped);
+    ok = leaked_grants(in ap) == 1 && ok;
+    // A grant of another aperture is refused, not honoured.
+    let mut other = aperture_new(2, 1, 64);
+    let foreign = must_grant(inout other, 0, inout ok);
+    let mut region = region_new(64);
+    ok = slice_error_is(
+        snapshot_from_host_bounce(in ap, in foreign, host_val(4), inout region),
+        TeeError::TeForeignGrant
+    )
+        && ok;
+    ok = scrub_ok(inout other, sink foreign) && ok;
+    // The host cannot write past the end of its slot into the next one.
+    host_write(in ap, 0, 62, in "abcd".as_bytes());
+    let tail = host_read(in ap, 0, 62, 2);
+    let next = host_read(in ap, 1, 0, 2);
+    ok = same(in tail.as_slice(), in "ab".as_bytes()) && all_zero(in next.as_slice()) && ok;
+    // Another aperture's grant is given back by a scrub and by a flush, and its own aperture takes it.
+    let foreign_scrub = must_grant(inout other, 0, inout ok);
+    let back = match abort_and_scrub_bounce(inout ap, sink foreign_scrub) {
+        Option::Some(g) => scrub_ok(inout other, sink g),
+        Option::None => false,
+    };
+    ok = back && ok;
+    let foreign_flush = must_grant(inout other, 0, inout ok);
+    let header = bytes_of(HEADER_LEN, 1);
+    let sealed = ciphertext_from_vault_sealed(in header.as_slice(), in "x".as_bytes());
+    let refused = match sealed {
+        Option::Some(c) => match flush_ciphertext_and_release(inout ap, sink foreign_flush, in c) {
+            Option::None => false,
+            Option::Some(f) => {
+                let GrantFailure { grant, error } = f;
+                let good = error == TeeError::TeForeignGrant;
+                ok = scrub_ok(inout other, sink grant) && ok;
+                good
+            },
+        },
+        Option::None => {
+            abandon_grant(inout other, sink foreign_flush);
+            false
+        },
+    };
+    ok = refused && ok;
+    ok && leaked_grants(in other) == 0
+}
+
+fn slice_error_is(sink r: Result[PrivateSlice, TeeError], want: TeeError) -> bool {
+    match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    }
+}
+
+fn scenario_8() -> bool {
+    let mut ap = aperture_new(1, 1, 32);
+    let mut ok = true;
+    host_write(in ap, 0, 0, in "hello, enclave".as_bytes());
+    let g = must_grant(inout ap, 0, inout ok);
+    let mut region = region_new(16);
+    let m11 = match snapshot_from_host_bounce(in ap, in g, host_val(5), inout region) {
+        Result::Ok(s) => {
+            let copied = private_bytes(in region, s);
+            same(in copied.as_slice(), in "hello".as_bytes())
+        },
+        Result::Err(_) => false,
+    };
+    ok = m11 && ok;
+    // A host length beyond the slot.
+    let mut big = region_new(64);
+    ok = slice_error_is(
+        snapshot_from_host_bounce(in ap, in g, host_val(33), inout big),
+        TeeError::TeHostLengthOutOfRange { reported: 33, cap: 32 },
+    )
+        && ok;
+    // A private region that is too small.
+    let mut tiny = region_new(4);
+    ok = slice_error_is(
+        snapshot_from_host_bounce(in ap, in g, host_val(5), inout tiny),
+        TeeError::TePrivateRegionExhausted { need: 5, free: 4 },
+    )
+        && ok;
+    ok = scrub_ok(inout ap, sink g) && ok;
+    let scrubbed = host_read(in ap, 0, 0, 32);
+    ok = all_zero(in scrubbed.as_slice()) && ok;
+    ok
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_zero(in a: Slice[u8]) -> bool {
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(1) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn slice_len_is(sink r: Result[PrivateSlice, TeeError], want: u64) -> bool {
+    match r {
+        Result::Ok(s) => s.len == want,
+        Result::Err(_) => false,
+    }
+}
+
+fn scenario_9() -> bool {
+    let mut region = region_new(8);
+    let mut ok = slice_len_is(region_alloc_slice(inout region, 8), 8);
+    ok = region_used(in region) == 8 && ok;
+    ok = slice_error_is(
+        region_alloc_slice(inout region, 1),
+        TeeError::TePrivateRegionExhausted { need: 1, free: 0 }
+    )
+        && ok;
+    region_reset(inout region);
+    ok = region_used(in region) == 0 && ok;
+    // A reset zeroizes what was used.
+    let dirty = match region_alloc_slice(inout region, 3) {
+        Result::Ok(sl) => {
+            private_set(inout region, sl, 1, 9);
+            sl
+        },
+        Result::Err(_) => PrivateSlice { start: 0, len: 0 },
+    };
+    let written = private_bytes(in region, dirty);
+    ok = written.try_get(1).unwrap_or(0) == 9 && ok;
+    region_reset(inout region);
+    let clean = match region_alloc_slice(inout region, 3) {
+        Result::Ok(sl) => sl,
+        Result::Err(_) => PrivateSlice { start: 0, len: 0 },
+    };
+    let zeros = private_bytes(in region, clean);
+    ok = zeros.len() == 3 && all_zero(in zeros.as_slice()) && ok;
+    region_reset(inout region);
+    // A write one past a slice's end never lands in the next slice.
+    let first = match region_alloc_slice(inout region, 2) {
+        Result::Ok(sl) => sl,
+        Result::Err(_) => PrivateSlice { start: 0, len: 0 },
+    };
+    let second = match region_alloc_slice(inout region, 2) {
+        Result::Ok(sl) => sl,
+        Result::Err(_) => PrivateSlice { start: 0, len: 0 },
+    };
+    private_set(inout region, first, 2, 7);
+    let next = private_bytes(in region, second);
+    ok = all_zero(in next.as_slice()) && ok;
+    region_reset(inout region);
+    ok = slice_len_is(region_alloc_slice(inout region, 0), 0) && ok;
+    ok = slice_len_is(region_alloc_slice(inout region, 5), 5) && ok;
+    ok = slice_len_is(region_alloc_slice(inout region, 3), 3) && ok;
+    ok = slice_error_is(
+        region_alloc_slice(inout region, 18446744073709551615),
+        TeeError::TePrivateRegionExhausted { need: 18446744073709551615, free: 0 },
+    )
+        && ok;
+    ok
+}
+
+const HEADER_LEN: u64 = 28;
+const SLOT_CAP: u64 = 64;
+
+fn bytes_of(len: u64, first: u8) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    for i in 0..len {
+        o.push(first +% wrapping_u8(i));
+    }
+    o
+}
+
+fn scenario_10() -> bool {
+    let mut ap = aperture_new(1, 1, SLOT_CAP);
+    let mut ok = true;
+    let stale = bytes_of(SLOT_CAP, 200);
+    host_write(in ap, 0, 0, in stale.as_slice());
+    let g = must_grant(inout ap, 0, inout ok);
+    let header = bytes_of(HEADER_LEN, 1);
+    let body = bytes_of(10, 100);
+    let sealed = ciphertext_from_vault_sealed(in header.as_slice(), in body.as_slice());
+    let m12 = match sealed {
+        Option::Some(c) => match flush_ciphertext_and_release(inout ap, sink g, in c) {
+            Option::None => true,
+            Option::Some(f) => {
+                let GrantFailure { grant, error } = f;
+                abandon_grant(inout ap, sink grant);
+                false
+            },
+        },
+        Option::None => {
+            abandon_grant(inout ap, sink g);
+            false
+        },
+    };
+    ok = m12 && ok;
+    ok = !is_granted(in ap, 0) && ok;
+    // Header then ciphertext, then zeros to the end of the slot.
+    let seen = host_read(in ap, 0, 0, SLOT_CAP);
+    let mut want = ChunkSeq::new[u8]();
+    want.extend(in header.as_slice());
+    want.extend(in body.as_slice());
+    for _ in (HEADER_LEN +% 10)..SLOT_CAP {
+        want.push(0);
+    }
+    ok = same(in seen.as_slice(), in want.as_slice()) && ok;
+    // A frame larger than the slot comes back with its grant.
+    let g = must_grant(inout ap, 0, inout ok);
+    let long = bytes_of(SLOT_CAP, 7);
+    let too_big = ciphertext_from_vault_sealed(in header.as_slice(), in long.as_slice());
+    let m13 = match too_big {
+        Option::Some(c) => match flush_ciphertext_and_release(inout ap, sink g, in c) {
+            Option::None => false,
+            Option::Some(f) => {
+                let GrantFailure { grant, error } = f;
+                let good = error
+                    == TeeError::TeCiphertextTooLarge {
+                        len: HEADER_LEN +% SLOT_CAP,
+                        cap: SLOT_CAP
+                    };
+                ok = scrub_ok(inout ap, sink grant) && ok;
+                good
+            },
+        },
+        Option::None => {
+            abandon_grant(inout ap, sink g);
+            false
+        },
+    };
+    ok = m13 && ok;
+    // A header of another size is not a sealed frame.
+    let short_header = bytes_of(HEADER_LEN -% 1, 0);
+    let m14 = match ciphertext_from_vault_sealed(in short_header.as_slice(), in body.as_slice()) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    ok = m14 && ok;
+    ok
+}
+
+fn scenario_11() -> bool {
+    let mut region = region_new(16);
+    let before = region_used(in region);
+    let transcript = bytes_of(48, 0);
+    let unavailable = match attest_channel_binding(inout region, in transcript.as_slice()) {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e {
+            TeeError::TeHardwareUnavailable { what } => what == WP_ATTEST_UNAVAILABLE,
+            _ => false,
+        },
+    };
+    let contents = private_bytes(in region, PrivateSlice { start: 0, len: 16 });
+    unavailable && region_used(in region) == before && all_zero(in contents.as_slice())
+}
+
+fn scenario(n: u64) -> u64 {
+    let passed = if n == 1 {
+        scenario_1()
+    } else if n == 2 {
+        scenario_2()
+    } else if n == 3 {
+        scenario_3()
+    } else if n == 4 {
+        scenario_4()
+    } else if n == 5 {
+        scenario_5()
+    } else if n == 6 {
+        scenario_6()
+    } else if n == 7 {
+        scenario_7()
+    } else if n == 8 {
+        scenario_8()
+    } else if n == 9 {
+        scenario_9()
+    } else if n == 10 {
+        scenario_10()
+    } else {
+        scenario_11()
+    };
+    if passed { 1 } else { 0 }
+}
+
+const NEWLINE: u8 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const SPACE: u8 = 32;
+const NO_SCENARIO: u64 = 99;
+
+// The value the golden lists for scenario `n`, or 99 when it lists none. A line is the scenario's number, a
+// space and the value.
+fn wanted(n: u64) -> u64 {
+    let text = golden().as_bytes();
+    let mut found: u64 = NO_SCENARIO;
+    let mut line_start: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(NEWLINE) == NEWLINE {
+            let first = text.try_get(line_start).unwrap_or(NEWLINE);
+            if first >= DIGIT_0 && first <= DIGIT_9 {
+                let mut num: u64 = 0;
+                let mut at = line_start;
+                loop {
+                    let c = text.try_get(at).unwrap_or(SPACE);
+                    if c < DIGIT_0 || c > DIGIT_9 {
+                        break;
+                    }
+                    num = num *% 10 +% wrapping_u64(c -% DIGIT_0);
+                    at = at +% 1;
+                }
+                let value = text.try_get(i -% 1).unwrap_or(NEWLINE);
+                if num == n {
+                    found = wrapping_u64(value -% DIGIT_0);
+                }
+            }
+            line_start = i +% 1;
+        }
+    }
+    found
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    for n in 1..(SCENARIOS +% 1) {
+        if scenario(n) != wanted(n) {
+            return EXIT_MISMATCH;
+        }
+    }
+    0
+}

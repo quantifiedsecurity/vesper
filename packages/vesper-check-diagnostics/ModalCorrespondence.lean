@@ -1,4 +1,5 @@
 import ModalExtracted
+import ArenaParserProofs
 import ScopedMemory
 
 -- The generated verification module supplies total definitions and
@@ -770,12 +771,14 @@ def Input.read (g : Table n) : Input n → UInt64
   | .literal bits => bits
   | .ref i => g i
 
+def regionHandles := ["RegionBox", "RegionRef", "RegionSlice", "RegionSeq", "SlotArena", "NodeId", "Watermark"]
+
+def scalarTypes := ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
+  "i128", "u128", "f32", "f64", "bool", "Unit", "Never"]
+
 def builtin (name : String) : UInt64 :=
-  if ["RegionBox", "RegionRef", "RegionSlice", "SlotArena", "NodeId", "Watermark"].contains name then
-    layout.external ||| layout.pinned
-  else if ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
-      "i128", "u128", "f32", "f64", "bool", "Unit", "Never", "Option", "Result"].contains name then
-    0
+  if regionHandles.contains name then layout.external ||| layout.pinned
+  else if (scalarTypes ++ ["Option", "Result"]).contains name then 0
   else if ["String", "ChunkSeq", "Box"].contains name then layout.owned
   else layout.external
 

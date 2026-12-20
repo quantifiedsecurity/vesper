@@ -14,6 +14,8 @@ const BODY_WORDS: usize = 10;
 /// Bytes of the snapshot header.
 const HEADER_BYTES: usize = 48;
 const SEEDS: u64 = 8;
+// Word of the packed configuration that says whether a ground plane exists.
+const GROUND_FLAG_WORD: usize = 5;
 
 fn record(b: &Body) -> [u32; BODY_WORDS] {
     [
@@ -432,6 +434,24 @@ fn construction_failures_agree() {
         damage(&mut broken[0]);
         assert!(assert_same_construction(base_config(), &bodies, &colliders(), &broken).is_none());
     }
+    // Packed inputs with a partial record are malformed, not shortened.
+    let records: Vec<u32> = bodies.iter().flat_map(record).collect();
+    let radii: Vec<u32> = colliders().iter().map(|c| c.radius.to_bits()).collect();
+    let joint_words: Vec<u32> = joints
+        .iter()
+        .flat_map(|j| [j.a, j.b, j.rest_length.to_bits(), j.compliance.to_bits()])
+        .collect();
+    let words = config_words(&base_config());
+    let max = base_config().max_contacts as u64;
+    assert!(port::world_new(&words, max, 1, &records, &radii, &joint_words).is_ok());
+    let partial_joint = &joint_words[..joint_words.len() - 1];
+    assert!(port::world_new(&words, max, 1, &records, &radii, partial_joint).is_err());
+    let partial_body = &records[..records.len() - 1];
+    assert!(port::world_new(&words, max, 1, partial_body, &radii, &joint_words).is_err());
+    // The ground flag is 0 or 1.
+    let mut bad_flag = words;
+    bad_flag[GROUND_FLAG_WORD] = 2;
+    assert!(port::world_new(&bad_flag, max, 1, &records, &radii, &joint_words).is_err());
 }
 
 #[test]

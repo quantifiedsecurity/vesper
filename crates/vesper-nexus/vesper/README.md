@@ -182,21 +182,21 @@ The native reader applies these limits independently.
 | Input or operation | Limit |
 | --- | ---: |
 | Source including identifiers | 1 MiB |
-| Tokens | 131,072 |
-| Packages | 4,096 |
-| Scopes and file-level aliases combined | 4,096 |
-| Package or scope dependency path | 256 |
-| Source members | 4,096 |
-| Distinct stored declarations after expansion | 4,096 |
-| Members per expanded world | 4,096 |
+| Tokens including copies for renamed types | 1,048,576 |
 | Member references across all expanded scopes | 1,048,576 |
-| Parsed or generated type depth | 100 |
-| Alias or export dependency traversal depth | 64 |
-| Generated output per language | 8 MiB |
+| Parsed type depth per declaration | 100 |
+| Generated type traversal frames | Number of tokens |
+| Traversal steps per expanded type | 8,388,608 |
 
-It reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. The public Rust generator uses the full WIT grammar and accepts some inputs beyond these native limits.
+Each source token consumes at least one byte. Tables for packages, scopes, aliases and declarations grow as the reader consumes tokens. Each declaration stored during world expansion contributes at least one member reference. Unselected worlds containing the same single unmodified include share a range of references when no types are hidden by feature gates. The selected world retains its own range for binding names.
 
-An empty selector passed to `wit_bindings` or `wit_diagnostic` requests the package's only world. Use `wit_bindings_for` and `wit_diagnostic_for` for an explicit selector. These entry points reject an empty selector after validating the source package.
+Guest and host text grow in managed byte sequences as declarations are emitted. The generator checks combined fragment lengths against the native ABI slice size before appending. Both complete texts must fit in memory. The type traversal budget bounds repeated expansion of shared aliases independently of the size of the generated file. An ambiguous world diagnostic lists every qualified world name in source order.
+
+Resource validation follows the entire alias chain. Binding generation follows the public generator's 64-link resource alias limit, counting both `use` and `type` aliases. A longer chain can produce an additional resource handle and destructor for an intermediate alias. [The resource alias issue](https://github.com/robot-head/vesper/issues/8774) tracks this behavior.
+
+The reader reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. The public Rust generator uses the full WIT grammar and accepts some inputs beyond these native limits.
+
+The 1 MiB limit applies to the source package. The world selector is parsed separately. An empty selector passed to `wit_bindings` or `wit_diagnostic` requests the package's only world. Use `wit_bindings_for` and `wit_diagnostic_for` for an explicit selector. These entry points reject an empty selector after validating the source package.
 
 Use `wit_diagnostic` to inspect why a WIT declaration failed. Its owned result has a numeric `status` and six UTF-8 fields. A successful check has status zero. An unsupported declaration reports its `item` and `construct`, such as a resource method and its use of a list. A generated name collision reports the shared `name` and both source labels in `first` and `second`. The `message` field gives the parser or world selection detail, or the complete message for an unsupported construct or name collision. The tests compare each message byte for byte against the public generator on the two parser UI corpora and all Wasmtime and component fixtures. Unused fields and unavailable details are empty. The check analyzes the Vesper declaration plan. Use `wit_bindings` to check the output limits for both generated texts.
 
@@ -204,7 +204,9 @@ Use `wit_missing_export` to compare a selected WIT world with component text or 
 
 The lookup resolves local instances built from exports and one level of nested components. It accepts up to 32 functions, instances, nested definitions and exports per component and 32 entries per instance. Re-exporting an imported instance with no local definition, an unsupported namespace or a malformed export returns `WIT_COMPONENT`. An invalid WIT declaration or world selector retains its WIT error.
 
-`tests/wit_gen.rs` compares both outputs to the Rust generator and six checked-in golden files. It exercises the generated host code with Wasmtime, compares acceptance and successful outputs for 600 deterministic mutations and 289 pairs of package and stability versions, and covers shared record chains, selected worlds, nested signatures, keywords and typed rejections. Run the ignored `abba_wit_bindings` test to time both targets over the plugin, KV and handles fixtures. The native test measures both the separate entry points and a single combined call.
+`tests/wit_gen.rs` checks the public API and native output against the independent Rust generator and six checked-in golden files. It exercises the generated host code with Wasmtime, compares acceptance and successful outputs for 600 deterministic mutations and 289 pairs of package and stability versions, and covers shared record chains, selected worlds, nested signatures, keywords and typed rejections.
+
+Run `aspect ci flip-gate -- nexus-wit` with `VESPER_PORT_COMPILER` set to the absolute path of the standalone Stage 2 compiler and the four corpus paths below. The release gate runs the WIT integration suite, checks 1,227 selections from 866 standalone files and records 30 ABBA pairs for each of the separate entry points together and the combined call. Each sample generates both outputs for the plugin, KV and handles fixtures. A missing corpus or unexpected fixture count fails the comparison.
 
 To run the upstream WIT comparison, set `VESPER_WIT_UI` to the absolute `tests/ui` directory from the pinned `wit-parser` 0.261.0 source. Run `cargo +1.100.0 test -p vesper-nexus --test wit_gen -- upstream_wit_single_sources --ignored` with the Vesper build of the crate. This test reads 222 standalone WIT files directly in that directory and its `parse-fail` subdirectory. It runs the default selector and every resolved root world. The 266 comparisons cover 44 generated pairs of binding texts, 163 parse errors, 38 selection errors and 21 unsupported inputs. All 21 compare the exact item and construct with Rust. Separate fixtures compare both declaration labels in name collisions, including the implicit method receiver. The test excludes multi-file package directories.
 

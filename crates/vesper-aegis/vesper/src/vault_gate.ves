@@ -1,0 +1,413 @@
+// Module vault_gate of @vesper/aegis: src/gate.rs `VaultEnclaveGate`, the
+// §33.3 confidential inference gate with its keys in Vault secret slots:
+// snapshot a host frame once into private memory, admit it (length, replay
+// window), authenticate and decrypt it there, evaluate, seal the reply
+// under a fresh nonce, and let only ciphertext cross back. Every control
+// path discharges the bounce grant (flush or scrub).
+//
+// The gate is linear like its Vault parts: `gate_retire` is its one exit
+// and shreds both keys.
+use @vesper/crypto::{Aead, aead_free, aead_new, wipe};
+use @vesper/vault::{
+    AeadKind,
+    FrameHdr,
+    SealerSt,
+    VaultErr,
+    alg_code,
+    frame_header_parse,
+    opener_open_frame,
+    sealer_mint_nonce,
+    sealer_new,
+    sealer_remaining,
+    sealer_seal_frame,
+};
+use self::gate::{GATE_ADMIT, GATE_REPLAYED, admit};
+use self::host_shell::{
+    BounceAperture,
+    FRAME_HEADER_LEN,
+    GrantFailure,
+    HostBounceGrant,
+    PrivateRegion,
+    PrivateSlice,
+    UntrustedHostVal,
+    abandon_grant,
+    abort_and_scrub_bounce,
+    ciphertext_from_vault_sealed,
+    flush_ciphertext_and_release,
+    region_reset,
+    snapshot_from_host_bounce,
+};
+use self::secret_slot::{
+    LockPolicy,
+    SecretSlot,
+    ShredReceipt,
+    slot_from_bytes,
+    slot_read,
+    slot_shred,
+};
+use self::tee_error::TeeError;
+
+// Plaintext bytes of a gate reply.
+pub const REPLY_LEN: u64 = 64;
+// Bytes of a sealed reply frame.
+pub const VAULT_REPLY_FRAME_LEN: u64 = FRAME_HEADER_LEN +% REPLY_LEN;
+// Bytes of an AEAD key, and of an AEAD nonce.
+pub const KEY_LEN: u64 = 32;
+const NONCE_LEN: u64 = 12;
+// Bytes of an AEAD tag.
+const TAG_LEN: u64 = 16;
+
+// Errors from the gate.
+pub copy enum VaultGateError {
+    // The host-reported length or slot was invalid (Iago attempt).
+    VgHostIagoAttempt(TeeError),
+    // Snapshot shorter than the Vault frame header.
+    VgFrameTooShort {
+        len: u64
+    },
+    // Vault refused the frame (tag mismatch or wrong key epoch); the private
+    // copy was zeroized before this error.
+    VgUnauthenticatedPayload(VaultErr),
+    // The frame's `(epoch, seq)` is not above the last accepted one.
+    VgReplayedNonce {
+        epoch: u32,
+        seq: u64,
+        last: u64
+    },
+    // The transmit sealer hit its record limit; rotate its key.
+    VgRekeyRequired,
+    // Sealing failed.
+    VgSealFailed(VaultErr),
+    VgHostEgress(TeeError),
+}
+
+// Result of one gate run.
+pub struct GateReply {
+    pub plaintext_len: u64,
+    // The reply plaintext (only its ciphertext reached the host).
+    pub reply: ChunkSeq[u8],
+}
+
+// Both keys, shredded.
+pub copy struct GateReceipts {
+    pub rx: ShredReceipt,
+    pub tx: ShredReceipt,
+}
+
+pub linear struct VaultGate {
+    rx_key: SecretSlot,
+    tx_key: SecretSlot,
+    rx_aead: Aead,
+    tx_aead: Aead,
+    rx_epoch: u32,
+    tx: SealerSt,
+    aad: ChunkSeq[u8],
+    work: ChunkSeq[u8],
+    nonce: ChunkSeq[u8],
+    has_last: bool,
+    last_rx: u64,
+}
+
+// Expands the AEAD key schedule from the slot (the key bytes pass through a
+// buffer that is wiped before it is dropped).
+fn expand_aead(in key: SecretSlot, alg: AeadKind) -> Option[Aead] eff [Ffi[Crypto]] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(KEY_LEN, 0);
+    if !slot_read(in key, inout buf.as_slice_mut()) {
+        return Option::None;
+    }
+    let aead = aead_new(alg_code(alg), in buf.as_slice());
+    wipe(inout buf.as_slice_mut());
+    aead
+}
+
+// A gate: requests are opened with `rx_key` at `rx_epoch`, replies sealed
+// with `tx_key` at `tx_epoch` up to `tx_limit` records, both with `aad` (the
+// 48-byte channel transcript hash) as associated data. `None` when a key
+// schedule cannot be expanded (both keys are shredded).
+pub fn gate_new(
+    sink rx_key: SecretSlot,
+    sink tx_key: SecretSlot,
+    alg: AeadKind,
+    rx_epoch: u32,
+    tx_epoch: u32,
+    tx_limit: u64,
+    in aad: Slice[u8],
+) -> Option[VaultGate] eff [Ffi[Crypto]] {
+    let rx_aead = match expand_aead(in rx_key, alg) {
+        Option::Some(a) => a,
+        Option::None => {
+            let _r1 = slot_shred(sink rx_key);
+            let _r2 = slot_shred(sink tx_key);
+            return Option::None;
+        },
+    };
+    let tx_aead = match expand_aead(in tx_key, alg) {
+        Option::Some(a) => a,
+        Option::None => {
+            aead_free(sink rx_aead);
+            let _r1 = slot_shred(sink rx_key);
+            let _r2 = slot_shred(sink tx_key);
+            return Option::None;
+        },
+    };
+    let mut own_aad = ChunkSeq::new[u8]();
+    own_aad.extend(in aad);
+    Option::Some(VaultGate {
+        rx_key,
+        tx_key,
+        rx_aead,
+        tx_aead,
+        rx_epoch,
+        tx: sealer_new(0, alg, tx_epoch, 0, tx_limit),
+        aad: own_aad,
+        work: ChunkSeq::new[u8](),
+        nonce: ChunkSeq::new[u8](),
+        has_last: false,
+        last_rx: 0,
+    })
+}
+
+// The transmit sealer's next sequence number and remaining records.
+pub fn gate_next_seq(in g: VaultGate) -> u64 {
+    g.tx.next_seq
+}
+
+pub fn gate_remaining(in g: VaultGate) -> u64 {
+    sealer_remaining(in g.tx)
+}
+
+// Shreds both keys.
+pub fn gate_retire(sink g: VaultGate) -> GateReceipts eff [Ffi[Crypto]] {
+    let VaultGate {
+        rx_key,
+        tx_key,
+        rx_aead,
+        tx_aead,
+        rx_epoch,
+        tx,
+        aad,
+        work,
+        nonce,
+        has_last,
+        last_rx,
+    } = g;
+    aead_free(sink rx_aead);
+    aead_free(sink tx_aead);
+    let rx = slot_shred(sink rx_key);
+    let tx_receipt = slot_shred(sink tx_key);
+    GateReceipts { rx, tx: tx_receipt }
+}
+
+// Scrubs the grant on an error path; a grant of another aperture is counted
+// as abandoned.
+fn discharge(inout a: BounceAperture, sink bounce: HostBounceGrant) {
+    match abort_and_scrub_bounce(inout a, sink bounce) {
+        Option::Some(foreign) => abandon_grant(inout a, sink foreign),
+        Option::None => (),
+    }
+}
+
+// What opening a frame gave: the verdict, with the error when it failed.
+copy struct OpenOutcome {
+    ok: bool,
+    err: VaultErr,
+}
+
+// Authenticates and decrypts `frame` in place (the frame is wiped on failure).
+fn open_frame(inout g: VaultGate, inout frame: Slice[u8]) -> OpenOutcome eff [Ffi[Crypto]] {
+    let need = g.aad.len() +% frame.len() +% TAG_LEN;
+    g.work.resize(need, 0);
+    g.nonce.resize(NONCE_LEN, 0);
+    let outcome = handle Fail[VaultErr] in {
+        opener_open_frame(
+            g.rx_epoch,
+            in g.rx_aead,
+            in g.aad.as_slice(),
+            inout frame,
+            inout g.nonce.as_slice_mut(),
+            inout g.work.as_slice_mut(),
+        );
+        OpenOutcome { ok: true, err: VaultErr::Rng }
+    } with {
+        return v => v,
+        raise(e, _) => OpenOutcome { ok: false, err: e },
+    };
+    wipe(inout g.work.as_slice_mut());
+    outcome
+}
+
+// What sealing a reply gave: the verdict, with the error when it failed.
+copy struct SealOutcome {
+    ok: bool,
+    rekey: bool,
+    err: VaultErr,
+}
+
+// Mints a nonce and seals `frame` (header space then plaintext) in place.
+fn seal_reply(inout g: VaultGate, inout frame: Slice[u8]) -> SealOutcome eff [Ffi[Crypto]] {
+    let seq = handle Fail[VaultErr] in {
+        Option::Some(sealer_mint_nonce(inout g.tx.{limit, next_seq}))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    let seq = match seq {
+        Option::Some(s) => s,
+        Option::None => return SealOutcome { ok: false, rekey: true, err: VaultErr::Rng },
+    };
+    let need = g.aad.len() +% frame.len() +% TAG_LEN;
+    g.work.resize(need, 0);
+    g.nonce.resize(NONCE_LEN, 0);
+    let outcome = handle Fail[VaultErr] in {
+        sealer_seal_frame(
+            in g.tx,
+            g.tx.id,
+            g.tx.epoch,
+            seq,
+            in g.tx_aead,
+            in g.aad.as_slice(),
+            inout frame,
+            inout g.nonce.as_slice_mut(),
+            inout g.work.as_slice_mut(),
+        );
+        SealOutcome { ok: true, rekey: false, err: VaultErr::Rng }
+    } with {
+        return v => v,
+        raise(e, _) => SealOutcome { ok: false, rekey: false, err: e },
+    };
+    wipe(inout g.work.as_slice_mut());
+    outcome
+}
+
+// A frame's epoch and sequence number, read from its unauthenticated header
+// (a frame too short to hold one reads as 0 and is refused by length).
+copy struct FrameIds {
+    parsed: bool,
+    epoch: u32,
+    seq: u64,
+}
+
+fn frame_ids(in scratch: PrivateRegion, snap: PrivateSlice) -> FrameIds {
+    let end = snap.start +% snap.len;
+    match frame_header_parse(in scratch.bytes[snap.start..end]) {
+        Option::Some(h) => FrameIds { parsed: true, epoch: h.key_epoch, seq: h.nonce_seq },
+        Option::None => FrameIds { parsed: false, epoch: 0, seq: 0 },
+    }
+}
+
+// Zeroizes the snapshot in private memory.
+fn scrub_snapshot(inout scratch: PrivateRegion, snap: PrivateSlice) eff [Ffi[Crypto]] {
+    let end = snap.start +% snap.len;
+    wipe(inout scratch.bytes[snap.start..end]);
+}
+
+fn run(
+    inout g: VaultGate,
+    inout a: BounceAperture,
+    inout scratch: PrivateRegion,
+    sink bounce: HostBounceGrant,
+    host_reported_len: UntrustedHostVal,
+    evaluate: copy fn(in PrivateRegion, PrivateSlice, inout ChunkSeq[u8]),
+) -> Result[GateReply, VaultGateError] eff [Ffi[Crypto]] {
+    // 1. Single fetch into private memory.
+    let snap = match snapshot_from_host_bounce(in a, in bounce, host_reported_len, inout scratch) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            discharge(inout a, sink bounce);
+            return Result::Err[GateReply, VaultGateError](VaultGateError::VgHostIagoAttempt(e));
+        },
+    };
+    let len = snap.len;
+    let end = snap.start +% len;
+    let ids = frame_ids(in scratch, snap);
+    // 2. Admission (length, then replay) is decided by module gate, then the
+    //    frame is authenticated and decrypted inside private memory.
+    let has_last: u64 = if g.has_last { 1 } else { 0 };
+    let verdict = admit(len, has_last, g.last_rx, ids.seq);
+    if verdict == GATE_REPLAYED {
+        scrub_snapshot(inout scratch, snap);
+        discharge(inout a, sink bounce);
+        return Result::Err[GateReply, VaultGateError](VaultGateError::VgReplayedNonce {
+            epoch: ids.epoch,
+            seq: ids.seq,
+            last: g.last_rx,
+        });
+    }
+    if verdict != GATE_ADMIT || !ids.parsed {
+        scrub_snapshot(inout scratch, snap);
+        discharge(inout a, sink bounce);
+        return Result::Err[GateReply, VaultGateError](VaultGateError::VgFrameTooShort { len });
+    }
+    let opened = open_frame(inout g, inout scratch.bytes[snap.start..end]);
+    if !opened.ok {
+        discharge(inout a, sink bounce);
+        return Result::Err[GateReply, VaultGateError](VaultGateError::VgUnauthenticatedPayload(
+            opened.err
+        ));
+    }
+    // Only an authenticated sequence number advances the window.
+    g.has_last = true;
+    g.last_rx = ids.seq;
+    // 3. Evaluate and seal the reply under a fresh nonce.
+    let mut reply = ChunkSeq::new[u8]();
+    reply.resize(REPLY_LEN, 0);
+    let plain_start = snap.start +% FRAME_HEADER_LEN;
+    let plaintext_len = len -% FRAME_HEADER_LEN;
+    let plain = PrivateSlice { start: plain_start, len: plaintext_len };
+    evaluate(in scratch, plain, inout reply);
+    scrub_snapshot(inout scratch, snap);
+    let mut wire = ChunkSeq::new[u8]();
+    wire.resize(VAULT_REPLY_FRAME_LEN, 0);
+    let _copied = wire.try_copy_from(FRAME_HEADER_LEN, in reply.as_slice());
+    let sealed = seal_reply(inout g, inout wire.as_slice_mut());
+    if !sealed.ok {
+        wipe(inout wire.as_slice_mut());
+        wipe(inout reply.as_slice_mut());
+        discharge(inout a, sink bounce);
+        if sealed.rekey {
+            return Result::Err[GateReply, VaultGateError](VaultGateError::VgRekeyRequired);
+        }
+        return Result::Err[GateReply, VaultGateError](VaultGateError::VgSealFailed(sealed.err));
+    }
+    // 4. Only ciphertext crosses back.
+    let head_len = FRAME_HEADER_LEN;
+    let wire_len = VAULT_REPLY_FRAME_LEN;
+    let made = ciphertext_from_vault_sealed(
+        in wire[0..head_len],
+        in wire[head_len..wire_len],
+    );
+    let ciphertext = match made {
+        Option::Some(c) => c,
+        Option::None => {
+            discharge(inout a, sink bounce);
+            return Result::Err[GateReply, VaultGateError](VaultGateError::VgSealFailed(
+                VaultErr::BufferTooSmall
+            ));
+        },
+    };
+    match flush_ciphertext_and_release(inout a, sink bounce, in ciphertext) {
+        Option::Some(failure) => {
+            let GrantFailure { grant, error } = failure;
+            discharge(inout a, sink grant);
+            Result::Err[GateReply, VaultGateError](VaultGateError::VgHostEgress(error))
+        },
+        Option::None => Result::Ok[GateReply, VaultGateError](GateReply { plaintext_len, reply }),
+    }
+}
+
+// Processes one request (design §33.3). `evaluate` reads the authenticated
+// plaintext and fills the reply buffer.
+pub fn gate_process(
+    inout g: VaultGate,
+    inout a: BounceAperture,
+    inout scratch: PrivateRegion,
+    sink bounce: HostBounceGrant,
+    host_reported_len: UntrustedHostVal,
+    evaluate: copy fn(in PrivateRegion, PrivateSlice, inout ChunkSeq[u8]),
+) -> Result[GateReply, VaultGateError] eff [Ffi[Crypto]] {
+    region_reset(inout scratch);
+    let result = run(inout g, inout a, inout scratch, sink bounce, host_reported_len, evaluate);
+    region_reset(inout scratch);
+    result
+}

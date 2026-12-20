@@ -1,0 +1,630 @@
+// Runs the scenarios of tests/vault_gate.rs of vesper-aegis against @vesper/aegis::vault_gate. Each scenario
+// gives 1 when every check holds; data/vault-gate.golden lists the value each must give.
+use @vesper/aegis::host_shell::{
+    BounceAperture,
+    PrivateRegion,
+    PrivateSlice,
+    UntrustedHostVal,
+    aperture_grant,
+    aperture_new,
+    host_read,
+    host_val,
+    host_write,
+    is_granted,
+    region_new,
+    region_used,
+};
+use @vesper/aegis::secret_slot::{
+    LockPolicy,
+    SecretSlot,
+    SlotError,
+    slot_from_bytes,
+    slot_len,
+    slot_new,
+    slot_protection,
+    slot_read,
+    slot_shred,
+    slot_write,
+};
+use @vesper/aegis::tee_error::TeeError;
+use @vesper/aegis::vault_gate::{
+    GateReply,
+    REPLY_LEN,
+    VAULT_REPLY_FRAME_LEN,
+    VaultGate,
+    VaultGateError,
+    gate_new,
+    gate_next_seq,
+    gate_process,
+    gate_remaining,
+    gate_retire,
+};
+use @vesper/crypto::{Aead, aead_free, aead_new};
+use @vesper/vault::{
+    AeadKind,
+    SealerSt,
+    VaultErr,
+    alg_code,
+    frame_header_parse,
+    opener_open_frame,
+    sealer_mint_nonce,
+    sealer_new,
+    sealer_seal_frame,
+};
+
+const SCENARIOS: u64 = 9;
+const EXIT_MISMATCH: u64 = 1;
+const FRAME_HEADER: u64 = 28;
+const KEY_BYTES: u64 = 32;
+const SLOT: u64 = 512;
+const SCRATCH: u64 = 4096;
+const BIG_LIMIT: u64 = 1048576;
+const AAD_LEN: u64 = 48;
+const AAD_BYTE: u8 = 51;
+const TAG: u64 = 16;
+const NONCE: u64 = 12;
+const TENANT_TX_KEY: u8 = 17;
+const TENANT_RX_KEY: u8 = 34;
+
+fn golden() -> Str {
+    include_str("data/vault-gate.golden")
+}
+
+// The enclave's score: the plaintext length and byte sum, little endian.
+fn score(in r: PrivateRegion, p: PrivateSlice, inout reply: ChunkSeq[u8]) {
+    let mut sum: u64 = 0;
+    for i in 0..p.len {
+        sum = sum +% wrapping_u64(r.bytes.try_get(p.start +% i).unwrap_or(0));
+    }
+    for i in 0..8_u64 {
+        let shift = wrapping_u32(i *% 8);
+        reply.try_set(i, wrapping_u8(wrapping_shr_u64(p.len, shift)));
+        reply.try_set(8 +% i, wrapping_u8(wrapping_shr_u64(sum, shift)));
+    }
+}
+
+fn keyed_slot(byte: u8) -> Option[SecretSlot] eff [Ffi[Crypto]] {
+    let mut key = ChunkSeq::new[u8]();
+    key.resize(KEY_BYTES, byte);
+    match slot_from_bytes(inout key.as_slice_mut(), LockPolicy::BestEffort) {
+        Result::Ok(s) => Option::Some(s),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn tenant_aead(alg: AeadKind, byte: u8) -> Option[Aead] eff [Ffi[Crypto]] {
+    let mut key = ChunkSeq::new[u8]();
+    key.resize(KEY_BYTES, byte);
+    aead_new(alg_code(alg), in key.as_slice())
+}
+
+fn aad() -> ChunkSeq[u8] {
+    let mut a = ChunkSeq::new[u8]();
+    a.resize(AAD_LEN, AAD_BYTE);
+    a
+}
+
+// Tenant and enclave halves of one channel.
+linear struct Rig {
+    tenant_tx: Aead,
+    tenant_rx: Aead,
+    tx_state: SealerSt,
+    gate: VaultGate,
+    ap: BounceAperture,
+}
+
+fn rig_new(alg: AeadKind, limit: u64, slot_cap: u64) -> Option[Rig] eff [Ffi[Crypto]] {
+    let tx_a = match tenant_aead(alg, TENANT_TX_KEY) {
+        Option::Some(a) => a,
+        Option::None => return Option::None,
+    };
+    let rx_a = match tenant_aead(alg, TENANT_RX_KEY) {
+        Option::Some(a) => a,
+        Option::None => {
+            aead_free(sink tx_a);
+            return Option::None;
+        },
+    };
+    let rx_key = match keyed_slot(TENANT_TX_KEY) {
+        Option::Some(s) => s,
+        Option::None => {
+            aead_free(sink tx_a);
+            aead_free(sink rx_a);
+            return Option::None;
+        },
+    };
+    let tx_key = match keyed_slot(TENANT_RX_KEY) {
+        Option::Some(s) => s,
+        Option::None => {
+            aead_free(sink tx_a);
+            aead_free(sink rx_a);
+            let _r = gate_retire_slot(sink rx_key);
+            return Option::None;
+        },
+    };
+    let a = aad();
+    match gate_new(sink rx_key, sink tx_key, alg, 0, 0, limit, in a.as_slice()) {
+        Option::Some(gate) => Option::Some(Rig {
+            tenant_tx: tx_a,
+            tenant_rx: rx_a,
+            tx_state: sealer_new(0, alg, 0, 0, BIG_LIMIT),
+            gate,
+            ap: aperture_new(1, 1, slot_cap),
+        }),
+        Option::None => {
+            aead_free(sink tx_a);
+            aead_free(sink rx_a);
+            Option::None
+        },
+    }
+}
+
+fn gate_retire_slot(sink s: SecretSlot) -> bool eff [Ffi[Crypto]] {
+    @vesper/aegis::secret_slot::slot_shred(sink s).verified_zero
+}
+
+// Retires every key; true when every shred read back zero.
+fn rig_retire(sink r: Rig) -> bool eff [Ffi[Crypto]] {
+    let Rig { tenant_tx, tenant_rx, tx_state, gate, ap } = r;
+    aead_free(sink tenant_tx);
+    aead_free(sink tenant_rx);
+    let receipts = gate_retire(sink gate);
+    receipts.rx.verified_zero && receipts.tx.verified_zero
+}
+
+// A request frame carrying `payload`, sealed by the tenant.
+fn request(inout r: Rig, in payload: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut frame = ChunkSeq::new[u8]();
+    frame.resize(FRAME_HEADER +% payload.len(), 0);
+    let _c = frame.try_copy_from(FRAME_HEADER, in payload);
+    let a = aad();
+    let mut nonce = ChunkSeq::new[u8]();
+    nonce.resize(NONCE, 0);
+    let mut work = ChunkSeq::new[u8]();
+    work.resize(AAD_LEN +% payload.len() +% TAG, 0);
+    let seq = handle Fail[VaultErr] in {
+        sealer_mint_nonce(inout r.tx_state.{limit, next_seq})
+    } with {
+        return v => v,
+        raise(_e, _) => 0,
+    };
+    handle Fail[VaultErr] in {
+        sealer_seal_frame(
+            in r.tx_state,
+            r.tx_state.id,
+            r.tx_state.epoch,
+            seq,
+            in r.tenant_tx,
+            in a.as_slice(),
+            inout frame.as_slice_mut(),
+            inout nonce.as_slice_mut(),
+            inout work.as_slice_mut(),
+        );
+        ()
+    } with {
+        return v => v,
+        raise(_e, _) => (),
+    };
+    frame
+}
+
+fn request_of(inout r: Rig, len: u64, byte: u8) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let payload = filled(len, byte);
+    request(inout r, in payload.as_slice())
+}
+
+fn filled(len: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    b.resize(len, byte);
+    b
+}
+
+// Opens a reply frame as the tenant; true on success (the plaintext replaces the payload).
+fn tenant_open(in r: Rig, inout frame: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+    let a = aad();
+    let mut nonce = ChunkSeq::new[u8]();
+    nonce.resize(NONCE, 0);
+    let mut work = ChunkSeq::new[u8]();
+    work.resize(AAD_LEN +% frame.len() +% TAG, 0);
+    handle Fail[VaultErr] in {
+        opener_open_frame(
+            0,
+            in r.tenant_rx,
+            in a.as_slice(),
+            inout frame.as_slice_mut(),
+            inout nonce.as_slice_mut(),
+            inout work.as_slice_mut(),
+        );
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+fn all_zero_from(in b: ChunkSeq[u8], from: u64) -> bool {
+    let mut ok = true;
+    for i in from..b.len() {
+        if b.try_get(i).unwrap_or(1) != 0 {
+            ok = false;
+        }
+    }
+    ok
+}
+
+// One request through the gate: the host writes `frame` into slot 0 and reports `reported` bytes.
+fn exchange(
+    inout r: Rig,
+    in frame: Slice[u8],
+    reported: u64,
+) -> Result[GateReply, VaultGateError] eff [Ffi[Crypto]] {
+    host_write(in r.ap, 0, 0, in frame);
+    let mut scratch = region_new(SCRATCH);
+    match aperture_grant(inout r.ap, 0) {
+        Result::Ok(grant) => gate_process(
+            inout r.gate,
+            inout r.ap,
+            inout scratch,
+            sink grant,
+            host_val(reported),
+            score,
+        ),
+        Result::Err(e) =>
+            Result::Err[GateReply, VaultGateError](VaultGateError::VgHostIagoAttempt(e)),
+    }
+}
+
+fn is_ok_with_len(sink res: Result[GateReply, VaultGateError], len: u64) -> bool {
+    match res {
+        Result::Ok(rep) => rep.plaintext_len == len,
+        Result::Err(_) => false,
+    }
+}
+
+fn is_error(sink res: Result[GateReply, VaultGateError], want: VaultGateError) -> bool {
+    match res {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    }
+}
+
+fn is_unauthenticated(sink res: Result[GateReply, VaultGateError]) -> bool {
+    match res {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e {
+            VaultGateError::VgUnauthenticatedPayload(_) => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_wrong_epoch(sink res: Result[GateReply, VaultGateError]) -> bool {
+    match res {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e {
+            VaultGateError::VgUnauthenticatedPayload(VaultErr::WrongEpoch {
+                expected: _,
+                found: _
+            }) => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_iago(sink res: Result[GateReply, VaultGateError]) -> bool {
+    match res {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e {
+            VaultGateError::VgHostIagoAttempt(_) => true,
+            _ => false,
+        },
+    }
+}
+
+// The slot after an exchange: nothing granted, and its first `n` bytes.
+fn shared(in r: Rig, n: u64) -> ChunkSeq[u8] {
+    host_read(in r.ap, 0, 0, n)
+}
+
+fn round_trip(alg: AeadKind) -> bool eff [Ffi[Crypto]] {
+    let mut rig = match rig_new(alg, BIG_LIMIT, SLOT) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let mut ok = true;
+    let mut last_seq: u64 = 0;
+    for i in 0..8_u64 {
+        let frame = request_of(inout rig, 40, wrapping_u8(i));
+        let res = exchange(inout rig, in frame.as_slice(), frame.len());
+        let reply_bytes = match res {
+            Result::Ok(rep) => {
+                ok = rep.plaintext_len == 40 && ok;
+                rep.reply
+            },
+            Result::Err(_) => {
+                ok = false;
+                filled(REPLY_LEN, 0)
+            },
+        };
+        ok = !is_granted(in rig.ap, 0) && ok;
+        let wire = shared(in rig, SLOT);
+        let head = FRAME_HEADER;
+        let seq = match frame_header_parse(in wire[0..head]) {
+            Option::Some(h) => h.nonce_seq,
+            Option::None => {
+                ok = false;
+                0
+            },
+        };
+        ok = (i == 0 || seq > last_seq) && ok;
+        last_seq = seq;
+        // Only ciphertext reached the host: the length word is not in the clear.
+        ok = wire.try_get(FRAME_HEADER) != Option::Some(40) && ok;
+        ok = all_zero_from(in wire, VAULT_REPLY_FRAME_LEN) && ok;
+        let mut reply_frame = host_read(in rig.ap, 0, 0, VAULT_REPLY_FRAME_LEN);
+        let opened = tenant_open(in rig, inout reply_frame);
+        ok = opened && ok;
+        // The score covers the plaintext only: its length, then its byte sum (40 bytes of `i`).
+        ok = reply_bytes.try_get(0) == Option::Some(40) && ok;
+        ok = reply_bytes.try_get(8) == Option::Some(wrapping_u8(i *% 40)) && ok;
+        for j in 0..REPLY_LEN {
+            ok = reply_frame.try_get(FRAME_HEADER +% j) == reply_bytes.try_get(j) && ok;
+        }
+    }
+    ok = gate_next_seq(in rig.gate) == 8 && ok;
+    rig_retire(sink rig) && ok
+}
+
+fn scenario_1() -> bool eff [Ffi[Crypto]] {
+    round_trip(AeadKind::ChaCha20Poly1305)
+}
+
+fn scenario_2() -> bool eff [Ffi[Crypto]] {
+    round_trip(AeadKind::Aes256Gcm)
+}
+
+fn scenario_3() -> bool eff [Ffi[Crypto]] {
+    let mut rig = match rig_new(AeadKind::ChaCha20Poly1305, BIG_LIMIT, SLOT) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let first = request_of(inout rig, 5, 1);
+    let second = request_of(inout rig, 6, 2);
+    let third = request_of(inout rig, 5, 3);
+    let mut ok = is_ok_with_len(exchange(inout rig, in second.as_slice(), second.len()), 6);
+    // Replay of the same frame, and an older frame delivered late.
+    ok = is_error(
+        exchange(inout rig, in second.as_slice(), second.len()),
+        VaultGateError::VgReplayedNonce { epoch: 0, seq: 1, last: 1 },
+    )
+        && ok;
+    ok = all_zero_from(in shared(in rig, SLOT), 0) && ok;
+    ok = is_error(
+        exchange(inout rig, in first.as_slice(), first.len()),
+        VaultGateError::VgReplayedNonce { epoch: 0, seq: 0, last: 1 },
+    )
+        && ok;
+    ok = all_zero_from(in shared(in rig, SLOT), 0) && ok;
+    ok = is_ok_with_len(exchange(inout rig, in third.as_slice(), third.len()), 5) && ok;
+    ok = !is_granted(in rig.ap, 0) && ok;
+    rig_retire(sink rig) && ok
+}
+
+fn scenario_4() -> bool eff [Ffi[Crypto]] {
+    let mut rig = match rig_new(AeadKind::ChaCha20Poly1305, BIG_LIMIT, SLOT) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let good = request_of(inout rig, 7, 9);
+    // A forged frame claiming a far-future sequence fails authentication and must not lock
+    // out the real next frame.
+    let mut forged = ChunkSeq::new[u8]();
+    forged.extend(in good.as_slice());
+    for i in 4..12_u64 {
+        forged.try_set(i, 255);
+    }
+    let mut ok = is_unauthenticated(exchange(inout rig, in forged.as_slice(), forged.len()));
+    ok = all_zero_from(in shared(in rig, SLOT), 0) && ok;
+    // Tampered ciphertext; wrong epoch; too short.
+    let mut bad = ChunkSeq::new[u8]();
+    bad.extend(in good.as_slice());
+    bad.try_set(FRAME_HEADER, bad.try_get(FRAME_HEADER).unwrap_or(0) ^ 1);
+    ok = is_unauthenticated(exchange(inout rig, in bad.as_slice(), bad.len())) && ok;
+    let mut epoch = ChunkSeq::new[u8]();
+    epoch.extend(in good.as_slice());
+    epoch.try_set(3, 1);
+    ok = is_wrong_epoch(exchange(inout rig, in epoch.as_slice(), epoch.len())) && ok;
+    ok = is_error(
+        exchange(inout rig, in good[0..10], 10),
+        VaultGateError::VgFrameTooShort { len: 10 },
+    )
+        && ok;
+    ok = is_ok_with_len(exchange(inout rig, in good.as_slice(), good.len()), 7) && ok;
+    rig_retire(sink rig) && ok
+}
+
+fn scenario_5() -> bool eff [Ffi[Crypto]] {
+    let mut rig = match rig_new(AeadKind::ChaCha20Poly1305, BIG_LIMIT, SLOT) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let good = request_of(inout rig, 7, 5);
+    // One byte under the header is refused by length; a bare header is long enough to be
+    // handed to Vault, which refuses it on its tag.
+    let head = FRAME_HEADER;
+    let under = FRAME_HEADER -% 1;
+    let mut ok = is_error(
+        exchange(inout rig, in good[0..under], under),
+        VaultGateError::VgFrameTooShort { len: under },
+    );
+    ok = is_unauthenticated(exchange(inout rig, in good[0..head], head)) && ok;
+    ok = is_ok_with_len(exchange(inout rig, in good.as_slice(), good.len()), 7) && ok;
+    rig_retire(sink rig) && ok
+}
+
+fn scenario_6() -> bool eff [Ffi[Crypto]] {
+    let mut rig = match rig_new(AeadKind::ChaCha20Poly1305, 2, SLOT) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let mut ok = true;
+    for _ in 0..2_u64 {
+        let f = request_of(inout rig, 1, 120);
+        ok = is_ok_with_len(exchange(inout rig, in f.as_slice(), f.len()), 1) && ok;
+    }
+    let f = request_of(inout rig, 1, 120);
+    ok = is_error(exchange(inout rig, in f.as_slice(), f.len()), VaultGateError::VgRekeyRequired)
+        && ok;
+    ok = all_zero_from(in shared(in rig, SLOT), 0) && ok;
+    ok = gate_remaining(in rig.gate) == 0 && ok;
+    ok = !is_granted(in rig.ap, 0) && ok;
+    rig_retire(sink rig) && ok
+}
+
+fn scenario_7() -> bool eff [Ffi[Crypto]] {
+    let mut rig = match rig_new(AeadKind::ChaCha20Poly1305, BIG_LIMIT, SLOT) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let f = request_of(inout rig, 7, 4);
+    let mut ok = is_iago(exchange(inout rig, in f.as_slice(), SLOT +% 1));
+    ok = !is_granted(in rig.ap, 0) && ok;
+    ok = is_ok_with_len(exchange(inout rig, in f.as_slice(), f.len()), 7) && ok;
+    rig_retire(sink rig) && ok
+}
+
+fn scenario_8() -> bool eff [Ffi[Crypto]] {
+    // A slot of exactly the sealed reply's size takes it.
+    let mut rig = match rig_new(AeadKind::Aes256Gcm, BIG_LIMIT, VAULT_REPLY_FRAME_LEN) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let f = request_of(inout rig, 4, 7);
+    let mut ok = is_ok_with_len(exchange(inout rig, in f.as_slice(), f.len()), 4);
+    ok = !all_zero_from(in shared(in rig, VAULT_REPLY_FRAME_LEN), 0) && ok;
+    ok = rig_retire(sink rig) && ok;
+    // One byte less does not, and the grant is still discharged.
+    let mut small = match rig_new(AeadKind::Aes256Gcm, BIG_LIMIT, VAULT_REPLY_FRAME_LEN -% 1) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let g = request_of(inout small, 4, 7);
+    ok = is_error(
+        exchange(inout small, in g.as_slice(), g.len()),
+        VaultGateError::VgHostEgress(TeeError::TeCiphertextTooLarge {
+            len: VAULT_REPLY_FRAME_LEN,
+            cap: VAULT_REPLY_FRAME_LEN -% 1,
+        }),
+    )
+        && ok;
+    ok = !is_granted(in small.ap, 0) && ok;
+    rig_retire(sink small) && ok
+}
+
+fn zero_size_refused() -> bool eff [Ffi[Crypto]] {
+    match slot_new(0, LockPolicy::BestEffort) {
+        Result::Ok(s) => {
+            let _r = slot_shred(sink s);
+            false
+        },
+        Result::Err(e) => e == SlotError::SlotZeroSize,
+    }
+}
+
+fn scenario_9() -> bool eff [Ffi[Crypto]] {
+    let mut key = filled(KEY_BYTES, 90);
+    let mut slot = match slot_from_bytes(inout key.as_slice_mut(), LockPolicy::BestEffort) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    // The source is zeroized once the secret sits in the slot.
+    let mut ok = all_zero_from(in key, 0);
+    ok = slot_len(in slot) == KEY_BYTES && ok;
+    let mut back = ChunkSeq::new[u8]();
+    back.resize(KEY_BYTES, 0);
+    ok = slot_read(in slot, inout back.as_slice_mut()) && ok;
+    ok = back.try_get(0) == Option::Some(90) && back.try_get(31) == Option::Some(90) && ok;
+    // A read or write longer than the slot is refused.
+    let mut long = filled(KEY_BYTES +% 1, 0);
+    ok = !slot_read(in slot, inout long.as_slice_mut()) && ok;
+    ok = !slot_write(inout slot, in long.as_slice()) && ok;
+    let shorter = filled(4, 7);
+    ok = slot_write(inout slot, in shorter.as_slice()) && ok;
+    ok = slot_read(in slot, inout back.as_slice_mut()) && ok;
+    ok = back.try_get(3) == Option::Some(7) && back.try_get(4) == Option::Some(90) && ok;
+    let prot = slot_protection(in slot);
+    ok = prot.page_aligned && prot.mapped_bytes >= KEY_BYTES && ok;
+    // Shredding zero-fills the whole mapping and reads it back.
+    let receipt = slot_shred(sink slot);
+    ok = receipt.verified_zero && receipt.wiped_bytes >= KEY_BYTES && ok;
+    zero_size_refused() && ok
+}
+
+fn scenario(n: u64) -> u64 eff [Ffi[Crypto]] {
+    let passed = if n == 1 {
+        scenario_1()
+    } else if n == 2 {
+        scenario_2()
+    } else if n == 3 {
+        scenario_3()
+    } else if n == 4 {
+        scenario_4()
+    } else if n == 5 {
+        scenario_5()
+    } else if n == 6 {
+        scenario_6()
+    } else if n == 7 {
+        scenario_7()
+    } else if n == 8 {
+        scenario_8()
+    } else {
+        scenario_9()
+    };
+    if passed { 1 } else { 0 }
+}
+
+const NEWLINE: u8 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const SPACE: u8 = 32;
+const NO_SCENARIO: u64 = 99;
+
+// The value the golden lists for scenario `n`, or 99 when it lists none. A line is the scenario's number, a
+// space and the value.
+fn wanted(n: u64) -> u64 {
+    let text = golden().as_bytes();
+    let mut found: u64 = NO_SCENARIO;
+    let mut line_start: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(NEWLINE) == NEWLINE {
+            let first = text.try_get(line_start).unwrap_or(NEWLINE);
+            if first >= DIGIT_0 && first <= DIGIT_9 {
+                let mut num: u64 = 0;
+                let mut at = line_start;
+                loop {
+                    let c = text.try_get(at).unwrap_or(SPACE);
+                    if c < DIGIT_0 || c > DIGIT_9 {
+                        break;
+                    }
+                    num = num *% 10 +% wrapping_u64(c -% DIGIT_0);
+                    at = at +% 1;
+                }
+                let value = text.try_get(i -% 1).unwrap_or(NEWLINE);
+                if num == n {
+                    found = wrapping_u64(value -% DIGIT_0);
+                }
+            }
+            line_start = i +% 1;
+        }
+    }
+    found
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    for n in 1..(SCENARIOS +% 1) {
+        if scenario(n) != wanted(n) {
+            return EXIT_MISMATCH;
+        }
+    }
+    0
+}

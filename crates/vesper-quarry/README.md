@@ -524,7 +524,9 @@ pages, on the same `Device` crash model as `durable::Db`, with its own WAL.
   remove, split, merge, rebalance, visit, structure check) also exist as the
   Vesper package `@vesper/quarry-tree` over a `Pager` trait; the
   `store::vesper_tree` test replays generated scripts on both trees and
-  compares every result and every page.
+  compares every result and every page. Secondary-index maintenance (the
+  distinct value prefixes of a row and the index update from one set to the
+  next) is in the same package and is checked the same way.
 * **MVCC.** `begin` takes a snapshot at the newest durable commit. Writes are
   buffered per transaction (deferred update, no steal) under no-wait
   record-level locks on `(table, rowid)`; a lock held by another transaction,

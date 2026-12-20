@@ -1,0 +1,282 @@
+// Module policy of @vesper/aegis: src/policy.rs. The relying-party policy,
+// the policy check over normalized claims (the decision is `check_policy` in
+// module claims) and the channel binding of an RA-TLS server key.
+use self::claim_types::{
+    AttestationClaims,
+    SHA384_LEN,
+    SnpTcbVersion,
+    SupplyChainEvidence,
+    TcbStatus,
+    TeeArch,
+    arch_from_tag,
+    arch_tag,
+    snp_tcb_to_u64,
+};
+use self::PErr;
+use self::claims::check_policy;
+use self::sigs::digest;
+
+// The kinds `check_policy` fails with, in the order of the checks.
+const KIND_ARCH: u64 = 0;
+const KIND_DEBUG: u64 = 1;
+const KIND_TCB_SVN: u64 = 2;
+const KIND_SNP_COMPONENT: u64 = 3;
+const KIND_MEASUREMENT: u64 = 4;
+const KIND_LOOM_LOCK: u64 = 5;
+const KIND_OLEAN: u64 = 6;
+const KIND_CHANNEL: u64 = 7;
+const KIND_REGISTER_REPLAY: u64 = 8;
+const KIND_VMPL: u64 = 9;
+
+// The hash code of SHA-384 in module sigs.
+const HASH_SHA384: u32 = 2;
+
+// The domain separator of `tls_key_channel_binding`.
+const RA_TLS_KEY_DOMAIN: Str = "vesper-aegis/ra-tls-key/v1";
+
+// The names of the four SNP TCB components, in the order `check_policy`
+// numbers them: bootloader, tee, snp, microcode.
+const COMPONENT_BOOTLOADER: u64 = 0;
+const COMPONENT_TEE: u64 = 1;
+const COMPONENT_SNP: u64 = 2;
+const COMPONENT_MICROCODE: u64 = 3;
+
+pub fn snp_component_name(component: u64) -> Str {
+    match component {
+        COMPONENT_BOOTLOADER => "bootloader",
+        COMPONENT_TEE => "tee",
+        COMPONENT_SNP => "snp",
+        COMPONENT_MICROCODE => "microcode",
+        _ => "unknown",
+    }
+}
+
+// Relying-party attestation policy rejections.
+pub copy enum AegisVerifyError {
+    VeDisallowedTeeArchitecture(TeeArch),
+    VeEnclaveDebugModeEnabled,
+    VeStaleTcbSvn {
+        actual: u64,
+        min_required: u64
+    },
+    // A per-component SEV-SNP TCB floor was not met; `component` is an
+    // index for `snp_component_name`.
+    VeStaleSnpTcbComponent {
+        component: u64,
+        actual: u64,
+        min_required: u64
+    },
+    VeBootMeasurementMismatch,
+    VeSupplyChainLoomLockMismatch,
+    VeFormalOleanProofDigestMismatch,
+    VeChannelTranscriptBindingMismatch,
+    VeSupplyChainNotRegisterMeasured(TeeArch),
+    VeDisallowedVmpl {
+        actual: u64,
+        max_allowed: u64
+    },
+    VeHypervisorGpaDoubleAccept {
+        gpa_page_4k: u64
+    },
+    VeUnalignedOrZeroGpaRange,
+    VeTcbStatusNotAccepted(TcbStatus),
+}
+
+// Minimum normalized TCB SVN per architecture.
+pub copy struct TcbFloors {
+    pub tdx: u64,
+    pub snp: u64,
+    pub cca: u64,
+}
+
+pub fn floor_for_arch(f: TcbFloors, arch: TeeArch) -> u64 {
+    match arch {
+        TeeArch::ArchTdx => f.tdx,
+        TeeArch::ArchSnp => f.snp,
+        TeeArch::ArchCca => f.cca,
+    }
+}
+
+// What the relying party accepts. `allowed_measurement_archs[i]` is the
+// architecture of the measurement at `allowed_measurements[48 * i..]`.
+pub struct RelyingPartyPolicy {
+    pub allowed_archs: ChunkSeq[TeeArch],
+    pub tcb_floors: TcbFloors,
+    // Per-component floors on the raw SEV-SNP reported TCB.
+    pub snp_component_floors: Option[SnpTcbVersion],
+    // The highest SEV-SNP VMPL accepted (0: the most privileged only).
+    pub snp_max_vmpl: u64,
+    pub allowed_measurement_archs: ChunkSeq[TeeArch],
+    pub allowed_measurements: ChunkSeq[u8],
+    pub expected_loom_blake3: ChunkSeq[u8],
+    pub expected_olean_mif: ChunkSeq[u8],
+    // Reject evidence whose supply-chain digests are not hardware register
+    // measured.
+    pub require_register_replay: bool,
+}
+
+pub fn policy_new(
+    tcb_floors: TcbFloors,
+    snp_component_floors: Option[SnpTcbVersion],
+    snp_max_vmpl: u64,
+    in expected_loom_blake3: Slice[u8],
+    in expected_olean_mif: Slice[u8],
+    require_register_replay: bool,
+) -> RelyingPartyPolicy {
+    let mut loom = ChunkSeq::new[u8]();
+    loom.extend(in expected_loom_blake3);
+    let mut olean = ChunkSeq::new[u8]();
+    olean.extend(in expected_olean_mif);
+    RelyingPartyPolicy {
+        allowed_archs: ChunkSeq::new[TeeArch](),
+        tcb_floors,
+        snp_component_floors,
+        snp_max_vmpl,
+        allowed_measurement_archs: ChunkSeq::new[TeeArch](),
+        allowed_measurements: ChunkSeq::new[u8](),
+        expected_loom_blake3: loom,
+        expected_olean_mif: olean,
+        require_register_replay,
+    }
+}
+
+pub fn policy_allow_arch(inout p: RelyingPartyPolicy, arch: TeeArch) {
+    p.allowed_archs.push(arch);
+}
+
+// Allows the normalized boot measurement `m` (48 bytes) for `arch`.
+pub fn policy_allow_measurement(inout p: RelyingPartyPolicy, arch: TeeArch, in m: Slice[u8]) {
+    p.allowed_measurement_archs.push(arch);
+    p.allowed_measurements.extend(in m);
+}
+
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn option_tcb_word(o: Option[SnpTcbVersion]) -> u64 {
+    match o {
+        Option::Some(v) => snp_tcb_to_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn arch_of(word: u64) -> TeeArch {
+    // check_policy only names an architecture it was given.
+    arch_from_tag(word).unwrap_or(TeeArch::ArchTdx)
+}
+
+// The error of one `check_policy` failure.
+fn verify_error(kind: u64, a: u64, b: u64, c: u64) -> AegisVerifyError {
+    match kind {
+        KIND_ARCH => AegisVerifyError::VeDisallowedTeeArchitecture(arch_of(a)),
+        KIND_DEBUG => AegisVerifyError::VeEnclaveDebugModeEnabled,
+        KIND_TCB_SVN => AegisVerifyError::VeStaleTcbSvn { actual: a, min_required: b },
+        KIND_SNP_COMPONENT => AegisVerifyError::VeStaleSnpTcbComponent {
+            component: a,
+            actual: b,
+            min_required: c,
+        },
+        KIND_MEASUREMENT => AegisVerifyError::VeBootMeasurementMismatch,
+        KIND_LOOM_LOCK => AegisVerifyError::VeSupplyChainLoomLockMismatch,
+        KIND_OLEAN => AegisVerifyError::VeFormalOleanProofDigestMismatch,
+        KIND_CHANNEL => AegisVerifyError::VeChannelTranscriptBindingMismatch,
+        KIND_REGISTER_REPLAY => AegisVerifyError::VeSupplyChainNotRegisterMeasured(arch_of(a)),
+        _ => AegisVerifyError::VeDisallowedVmpl { actual: a, max_allowed: b },
+    }
+}
+
+// Whether `check_policy` failed, and with what.
+copy struct Verdict {
+    failed: bool,
+    error: PErr,
+}
+
+fn check_result(
+    in cw: Slice[u64],
+    in cb: Slice[u8],
+    in pw: Slice[u64],
+    in pb: Slice[u8],
+    in expected: Slice[u8],
+) -> Verdict {
+    handle Fail[PErr] in {
+        check_policy(in cw, in cb, in pw, in pb, in expected);
+        Verdict { failed: false, error: PErr { kind: 0, a: 0, b: 0, c: 0 } }
+    } with {
+        return v => v,
+        raise(e, _) => Verdict { failed: true, error: e },
+    }
+}
+
+// Checks normalized claims against `policy`. `expected` is the SHA-384
+// binding of the TLS key or transcript the relying party observed; it is
+// compared in full and in constant time. The checks run in the order of the
+// design: architecture, debug, TCB floor, boot measurement, Loom.lock,
+// `.olean`, channel binding; then the SNP-only checks and the register
+// replay requirement.
+pub fn verify_attestation_claims(
+    in claims: AttestationClaims,
+    in policy: RelyingPartyPolicy,
+    in expected: Slice[u8],
+) -> Unit eff [Fail[AegisVerifyError]] {
+    let mut cw = ChunkSeq::new[u64]();
+    cw.push(arch_tag(claims.arch));
+    cw.push(claims.tcb_svn);
+    cw.push(claims.enclave_flags);
+    cw.push(flag(claims.supply_chain_evidence == SupplyChainEvidence::ScRegisterReplay));
+    cw.push(flag(claims.snp_vmpl.is_some()));
+    cw.push(claims.snp_vmpl.unwrap_or(0));
+    cw.push(flag(claims.snp_reported_tcb.is_some()));
+    cw.push(option_tcb_word(claims.snp_reported_tcb));
+    let mut cb = ChunkSeq::new[u8]();
+    cb.extend(in claims.mr_enclave_sha384.as_slice());
+    cb.extend(in claims.loom_lock_blake3.as_slice());
+    cb.extend(in claims.olean_spec_mif.as_slice());
+    cb.extend(in claims.chan_binding_prefix.as_slice());
+    cb.extend(in claims.channel_binding.as_slice());
+    let floors = policy.tcb_floors;
+    let mut pw = ChunkSeq::new[u64]();
+    pw.push(floors.tdx);
+    pw.push(floors.snp);
+    pw.push(floors.cca);
+    pw.push(flag(policy.snp_component_floors.is_some()));
+    pw.push(option_tcb_word(policy.snp_component_floors));
+    pw.push(policy.snp_max_vmpl);
+    pw.push(flag(policy.require_register_replay));
+    pw.push(policy.allowed_archs.len());
+    for i in 0..policy.allowed_archs.len() {
+        pw.push(arch_tag(policy.allowed_archs.try_get(i).unwrap_or(TeeArch::ArchTdx)));
+    }
+    for i in 0..policy.allowed_measurement_archs.len() {
+        pw.push(arch_tag(policy.allowed_measurement_archs.try_get(i).unwrap_or(TeeArch::ArchTdx)));
+    }
+    let mut pb = ChunkSeq::new[u8]();
+    pb.extend(in policy.expected_loom_blake3.as_slice());
+    pb.extend(in policy.expected_olean_mif.as_slice());
+    pb.extend(in policy.allowed_measurements.as_slice());
+    let v = check_result(
+        in cw.as_slice(),
+        in cb.as_slice(),
+        in pw.as_slice(),
+        in pb.as_slice(),
+        in expected
+    );
+    if v.failed {
+        Fail::raise(verify_error(v.error.kind, v.error.a, v.error.b, v.error.c));
+    }
+}
+
+// The channel binding of an RA-TLS server key:
+// `SHA-384("vesper-aegis/ra-tls-key/v1\0" || SubjectPublicKeyInfo DER)`.
+pub fn tls_key_channel_binding(in spki_der: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut msg = ChunkSeq::new[u8]();
+    msg.extend(in RA_TLS_KEY_DOMAIN.as_bytes());
+    msg.push(0);
+    msg.extend(in spki_der);
+    let mut bound = ChunkSeq::new[u8]();
+    for _ in 0..SHA384_LEN {
+        bound.push(0);
+    }
+    digest(HASH_SHA384, in msg.as_slice(), inout bound.as_slice_mut());
+    bound
+}

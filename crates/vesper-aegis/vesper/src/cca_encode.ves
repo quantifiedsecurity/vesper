@@ -1,0 +1,447 @@
+// Module cca_encode of @vesper/aegis: the byte encoders of src/cca.rs
+// (`to_cbor`, `encode_collection`, `encode_realm_cose_key`, `build_sign1`)
+// and the two digests it derives (`cca_rim_measurement`, `rak_hash`), over
+// the model of module cca_types. Simulators and tests produce tokens with
+// these; verification never calls them.
+use self::sigs::digest;
+use self::cca_types::{CcaPlatformClaims, CcaRealmClaims, CcaSwComponent, CcaTbbRotpk};
+use self::cbor_call::zeros_u8;
+use self::claim_types::{RegisterHash, SHA384_LEN, register_hash_code, register_hash_len};
+
+// CBOR (RFC 8949) major types, and the argument sizes of the initial byte.
+const MAJOR_UINT: u64 = 0;
+const MAJOR_NINT: u64 = 1;
+const MAJOR_BYTES: u64 = 2;
+const MAJOR_TEXT: u64 = 3;
+const MAJOR_ARRAY: u64 = 4;
+const MAJOR_MAP: u64 = 5;
+const MAJOR_TAG: u64 = 6;
+// The major type sits in the top three bits of the initial byte.
+const MAJOR_SHIFT: u64 = 5;
+// The largest argument carried in the initial byte itself.
+const MAX_INLINE_ARG: u64 = 23;
+// Additional information for an argument in the next 1, 2, 4 or 8 bytes.
+const ARG_1_BYTE: u64 = 24;
+const ARG_2_BYTES: u64 = 25;
+const ARG_4_BYTES: u64 = 26;
+const ARG_8_BYTES: u64 = 27;
+const U8_MAX: u64 = 255;
+const U16_MAX: u64 = 65535;
+const U32_MAX: u64 = 4294967295;
+const BYTE_MASK: u64 = 255;
+const SHIFT_BYTE_1: u64 = 8;
+const SHIFT_BYTE_2: u64 = 16;
+const SHIFT_BYTE_3: u64 = 24;
+const SHIFT_BYTE_4: u64 = 32;
+const SHIFT_BYTE_5: u64 = 40;
+const SHIFT_BYTE_6: u64 = 48;
+const SHIFT_BYTE_7: u64 = 56;
+
+// Claim keys (cca.rs `keys`).
+const KEY_CHALLENGE: u64 = 10;
+const KEY_PROFILE: u64 = 265;
+const KEY_REALM_PERSONALIZATION: u64 = 44235;
+const KEY_REALM_HASH_ALGO: u64 = 44236;
+const KEY_REALM_PUBLIC_KEY: u64 = 44237;
+const KEY_REALM_INITIAL_MEASUREMENT: u64 = 44238;
+const KEY_REALM_EXTENSIBLE_MEASUREMENTS: u64 = 44239;
+const KEY_REALM_PUBLIC_KEY_HASH_ALGO: u64 = 44240;
+const KEY_PLATFORM_INSTANCE_ID: u64 = 256;
+const KEY_PLATFORM_LIFECYCLE: u64 = 2395;
+const KEY_PLATFORM_IMPLEMENTATION_ID: u64 = 2396;
+const KEY_PLATFORM_HASH_ALGO: u64 = 2402;
+const KEY_PLATFORM_SW_COMPONENTS: u64 = 2399;
+const KEY_PLATFORM_CONFIG: u64 = 2401;
+const KEY_PLATFORM_MANUFACTURING_CONFIG: u64 = 2403;
+const KEY_PLATFORM_TBB_ROTPK: u64 = 2405;
+const KEY_ROTPK_NAME: u64 = 1;
+const KEY_ROTPK_INDEX: u64 = 2;
+const KEY_ROTPK_HASH: u64 = 3;
+const KEY_SW_MEASUREMENT_TYPE: u64 = 1;
+const KEY_SW_MEASUREMENT_VALUE: u64 = 2;
+const KEY_SW_VERSION: u64 = 4;
+const KEY_SW_SIGNER_ID: u64 = 5;
+const KEY_SW_MEASUREMENT_DESCRIPTION: u64 = 6;
+
+// The collection tag 399 and the platform and realm token keys.
+const CCA_COLLECTION_TAG: u64 = 399;
+const CCA_PLATFORM_TOKEN_KEY: u64 = 44234;
+const CCA_REALM_TOKEN_KEY: u64 = 44241;
+const COSE_SIGN1_TAG: u64 = 18;
+
+// Map entries of an encoded TBB RoTPK (name, index, hash), the entries a
+// software component always has (measurement value, signer ID), a realm
+// token (all eight claims), the claims a platform token always has
+// (profile, challenge, implementation ID, instance ID, lifecycle, hash
+// algorithm) and a token collection (platform and realm token).
+const ROTPK_ENTRIES: u64 = 3;
+const SW_COMPONENT_REQUIRED_ENTRIES: u64 = 2;
+const REALM_CLAIMS_ENTRIES: u64 = 8;
+const PLATFORM_REQUIRED_ENTRIES: u64 = 6;
+const COLLECTION_ENTRIES: u64 = 2;
+
+// Initial capacities of the encoders: a claims map, an EC2 COSE_Key, and
+// the head bytes around a collection's or a COSE_Sign1's byte strings.
+const CLAIMS_CAPACITY: u64 = 512;
+const COSE_KEY_CAPACITY: u64 = 112;
+const COLLECTION_HEAD_SLACK: u64 = 32;
+const SIGN1_HEAD_SLACK: u64 = 24;
+
+// Profiles the encoders write.
+const REALM_PROFILE_2023: Str = "tag:arm.com,2023:realm#1.0.0";
+const PLATFORM_PROFILE_2023: Str = "tag:arm.com,2023:cca_platform#1.0.0";
+
+// COSE (RFC 9053) values of an EC2 COSE_Key: the labels kty (1), crv (-1),
+// x (-2), y (-3) as CBOR negative arguments (-1 - n), kty EC2 (2) and curve
+// P-384 (2); the entries of a COSE_Key (kty, crv, x, y) and the items of a
+// COSE_Sign1 (protected, unprotected, payload, signature).
+const COSE_KEY_KTY: u64 = 1;
+const COSE_KTY_EC2: u64 = 2;
+const COSE_KEY_CRV_ARG: u64 = 0;
+const COSE_CRV_P384: u64 = 2;
+const COSE_KEY_X_ARG: u64 = 1;
+const COSE_KEY_Y_ARG: u64 = 2;
+const EC2_KEY_ENTRIES: u64 = 4;
+const SIGN1_ITEMS: u64 = 4;
+// Protected headers {1: -7} (ES256) and {1: -35} (ES384): a one-entry map
+// {alg: -7} and {alg: -35}, the negative arguments being -1 - n.
+const PROTECTED_MAP_1: u64 = 1;
+const COSE_HEADER_ALG: u64 = 1;
+const ALG_ES256_ARG: u64 = 6;
+const ALG_ES384_ARG: u64 = 34;
+
+// An uncompressed P-384 SEC1 point: 0x04 || X || Y, 48 bytes each.
+const SEC1_UNCOMPRESSED: u8 = 4;
+const SEC1_PREFIX_LEN: u64 = 1;
+const P384_COORD_LEN: u64 = 48;
+const P384_SEC1_LEN: u64 = 97;
+
+// The crypto shim's SHA-384 code (packages/vesper-crypto `HashAlg`).
+const HASH_SHA384: u32 = 2;
+
+// Domain separator of cca_rim_measurement, and the byte that ends the
+// algorithm name.
+const CCA_RIM_DOMAIN: Str = "vesper-aegis/cca-rim/v1\0";
+const RIM_ALGO_TERMINATOR: u8 = 0;
+
+// The algorithm name of a register hash (cca.rs `algo_name`).
+pub fn cca_algo_name(h: RegisterHash) -> Str {
+    match h {
+        RegisterHash::RhSha256 => "sha-256",
+        RegisterHash::RhSha384 => "sha-384",
+        RegisterHash::RhSha512 => "sha-512",
+    }
+}
+
+// The head of a CBOR item: the major type and its shortest argument.
+fn cbor_head(inout r#out: ChunkSeq[u8], major: u64, n: u64) {
+    let base = major << MAJOR_SHIFT;
+    if n <= MAX_INLINE_ARG {
+        r#out.push(wrapping_u8(base | n));
+    } else if n <= U8_MAX {
+        r#out.push(wrapping_u8(base | ARG_1_BYTE));
+        r#out.push(wrapping_u8(n));
+    } else if n <= U16_MAX {
+        r#out.push(wrapping_u8(base | ARG_2_BYTES));
+        push_be(inout r#out, n, 2);
+    } else if n <= U32_MAX {
+        r#out.push(wrapping_u8(base | ARG_4_BYTES));
+        push_be(inout r#out, n, 4);
+    } else {
+        r#out.push(wrapping_u8(base | ARG_8_BYTES));
+        push_be(inout r#out, n, 8);
+    }
+}
+
+// The low `width` bytes of `n`, most significant first.
+fn push_be(inout r#out: ChunkSeq[u8], n: u64, width: u64) {
+    if width > 4 {
+        r#out.push(wrapping_u8((n >> SHIFT_BYTE_7) & BYTE_MASK));
+        r#out.push(wrapping_u8((n >> SHIFT_BYTE_6) & BYTE_MASK));
+        r#out.push(wrapping_u8((n >> SHIFT_BYTE_5) & BYTE_MASK));
+        r#out.push(wrapping_u8((n >> SHIFT_BYTE_4) & BYTE_MASK));
+    }
+    if width > 2 {
+        r#out.push(wrapping_u8((n >> SHIFT_BYTE_3) & BYTE_MASK));
+        r#out.push(wrapping_u8((n >> SHIFT_BYTE_2) & BYTE_MASK));
+    }
+    r#out.push(wrapping_u8((n >> SHIFT_BYTE_1) & BYTE_MASK));
+    r#out.push(wrapping_u8(n & BYTE_MASK));
+}
+
+fn cbor_uint(inout r#out: ChunkSeq[u8], n: u64) {
+    cbor_head(inout r#out, MAJOR_UINT, n);
+}
+
+// The negative integer -1 - arg.
+fn cbor_nint(inout r#out: ChunkSeq[u8], arg: u64) {
+    cbor_head(inout r#out, MAJOR_NINT, arg);
+}
+
+fn cbor_bytes(inout r#out: ChunkSeq[u8], in b: Slice[u8]) {
+    cbor_head(inout r#out, MAJOR_BYTES, b.len());
+    r#out.extend(b);
+}
+
+fn cbor_text(inout r#out: ChunkSeq[u8], in b: Slice[u8]) {
+    cbor_head(inout r#out, MAJOR_TEXT, b.len());
+    r#out.extend(b);
+}
+
+fn cbor_str(inout r#out: ChunkSeq[u8], t: Str) {
+    cbor_text(inout r#out, t.as_bytes());
+}
+
+fn opt_len(in o: Option[ChunkSeq[u8]]) -> u64 {
+    match o {
+        Option::Some(_) => 1,
+        Option::None => 0,
+    }
+}
+
+fn encode_rotpk(in r: CcaTbbRotpk, inout r#out: ChunkSeq[u8]) {
+    cbor_head(inout r#out, MAJOR_MAP, ROTPK_ENTRIES);
+    cbor_uint(inout r#out, KEY_ROTPK_NAME);
+    cbor_text(inout r#out, r.name.as_slice());
+    cbor_uint(inout r#out, KEY_ROTPK_INDEX);
+    cbor_uint(inout r#out, r.index);
+    cbor_uint(inout r#out, KEY_ROTPK_HASH);
+    cbor_bytes(inout r#out, r.hash.as_slice());
+}
+
+fn encode_opt_text(inout r#out: ChunkSeq[u8], key: u64, in o: Option[ChunkSeq[u8]]) {
+    match o {
+        Option::Some(t) => {
+            cbor_uint(inout r#out, key);
+            cbor_text(inout r#out, t.as_slice());
+        }
+        Option::None => {}
+    }
+}
+
+fn encode_sw_component(in c: CcaSwComponent, inout r#out: ChunkSeq[u8]) {
+    let n = opt_len(in c.measurement_type)
+        +% SW_COMPONENT_REQUIRED_ENTRIES
+        +% opt_len(in c.version)
+        +% opt_len(in c.measurement_description);
+    cbor_head(inout r#out, MAJOR_MAP, n);
+    encode_opt_text(inout r#out, KEY_SW_MEASUREMENT_TYPE, in c.measurement_type);
+    cbor_uint(inout r#out, KEY_SW_MEASUREMENT_VALUE);
+    cbor_bytes(inout r#out, c.measurement_value.as_slice());
+    encode_opt_text(inout r#out, KEY_SW_VERSION, in c.version);
+    cbor_uint(inout r#out, KEY_SW_SIGNER_ID);
+    cbor_bytes(inout r#out, c.signer_id.as_slice());
+    encode_opt_text(inout r#out, KEY_SW_MEASUREMENT_DESCRIPTION, in c.measurement_description);
+}
+
+// CcaRealmClaims::to_cbor.
+pub fn realm_claims_to_cbor(in c: CcaRealmClaims) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](CLAIMS_CAPACITY);
+    cbor_head(inout r#out, MAJOR_MAP, REALM_CLAIMS_ENTRIES);
+    cbor_uint(inout r#out, KEY_PROFILE);
+    cbor_str(inout r#out, REALM_PROFILE_2023);
+    cbor_uint(inout r#out, KEY_CHALLENGE);
+    cbor_bytes(inout r#out, c.challenge.as_slice());
+    cbor_uint(inout r#out, KEY_REALM_PERSONALIZATION);
+    cbor_bytes(inout r#out, c.personalization.as_slice());
+    cbor_uint(inout r#out, KEY_REALM_HASH_ALGO);
+    cbor_str(inout r#out, cca_algo_name(c.hash_algo));
+    cbor_uint(inout r#out, KEY_REALM_PUBLIC_KEY);
+    cbor_bytes(inout r#out, c.public_key.as_slice());
+    cbor_uint(inout r#out, KEY_REALM_PUBLIC_KEY_HASH_ALGO);
+    cbor_str(inout r#out, cca_algo_name(c.public_key_hash_algo));
+    cbor_uint(inout r#out, KEY_REALM_INITIAL_MEASUREMENT);
+    cbor_bytes(inout r#out, c.initial_measurement.as_slice());
+    cbor_uint(inout r#out, KEY_REALM_EXTENSIBLE_MEASUREMENTS);
+    cbor_head(inout r#out, MAJOR_ARRAY, c.extensible_measurements.len());
+    let mut i = 0;
+    loop {
+        if i == c.extensible_measurements.len() {
+            break;
+        }
+        match c.extensible_measurements.try_get(i) {
+            Option::Some(rem) => cbor_bytes(inout r#out, rem.as_slice()),
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    r#out
+}
+
+fn nonempty(n: u64) -> u64 {
+    if n == 0 { 0 } else { 1 }
+}
+
+// CcaPlatformClaims::to_cbor.
+pub fn platform_claims_to_cbor(in c: CcaPlatformClaims) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](CLAIMS_CAPACITY);
+    let n = PLATFORM_REQUIRED_ENTRIES
+        +% nonempty(c.sw_components.len())
+        +% opt_len(in c.config)
+        +% opt_len(in c.manufacturing_config)
+        +% nonempty(c.tbb_rotpks.len());
+    cbor_head(inout r#out, MAJOR_MAP, n);
+    cbor_uint(inout r#out, KEY_PROFILE);
+    cbor_str(inout r#out, PLATFORM_PROFILE_2023);
+    cbor_uint(inout r#out, KEY_CHALLENGE);
+    cbor_bytes(inout r#out, c.challenge.as_slice());
+    cbor_uint(inout r#out, KEY_PLATFORM_IMPLEMENTATION_ID);
+    cbor_bytes(inout r#out, c.implementation_id.as_slice());
+    cbor_uint(inout r#out, KEY_PLATFORM_INSTANCE_ID);
+    cbor_bytes(inout r#out, c.instance_id.as_slice());
+    cbor_uint(inout r#out, KEY_PLATFORM_LIFECYCLE);
+    cbor_uint(inout r#out, c.lifecycle);
+    cbor_uint(inout r#out, KEY_PLATFORM_HASH_ALGO);
+    cbor_str(inout r#out, cca_algo_name(c.hash_algo));
+    if c.sw_components.len() != 0 {
+        cbor_uint(inout r#out, KEY_PLATFORM_SW_COMPONENTS);
+        cbor_head(inout r#out, MAJOR_ARRAY, c.sw_components.len());
+        let mut i = 0;
+        loop {
+            if i == c.sw_components.len() {
+                break;
+            }
+            match c.sw_components.try_get(i) {
+                Option::Some(sw) => encode_sw_component(in sw, inout r#out),
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+    }
+    match c.config {
+        Option::Some(b) => {
+            cbor_uint(inout r#out, KEY_PLATFORM_CONFIG);
+            cbor_bytes(inout r#out, b.as_slice());
+        }
+        Option::None => {}
+    }
+    match c.manufacturing_config {
+        Option::Some(b) => {
+            cbor_uint(inout r#out, KEY_PLATFORM_MANUFACTURING_CONFIG);
+            cbor_bytes(inout r#out, b.as_slice());
+        }
+        Option::None => {}
+    }
+    if c.tbb_rotpks.len() != 0 {
+        cbor_uint(inout r#out, KEY_PLATFORM_TBB_ROTPK);
+        cbor_head(inout r#out, MAJOR_ARRAY, c.tbb_rotpks.len());
+        let mut i = 0;
+        loop {
+            if i == c.tbb_rotpks.len() {
+                break;
+            }
+            match c.tbb_rotpks.try_get(i) {
+                Option::Some(r) => encode_rotpk(in r, inout r#out),
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+    }
+    r#out
+}
+
+// encode_collection: a CCA token collection from two tagged COSE_Sign1
+// encodings.
+pub fn encode_collection(in platform_sign1: Slice[u8], in realm_sign1: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
+        platform_sign1.len() +% realm_sign1.len() +% COLLECTION_HEAD_SLACK,
+    );
+    cbor_head(inout r#out, MAJOR_TAG, CCA_COLLECTION_TAG);
+    cbor_head(inout r#out, MAJOR_MAP, COLLECTION_ENTRIES);
+    cbor_uint(inout r#out, CCA_PLATFORM_TOKEN_KEY);
+    cbor_bytes(inout r#out, platform_sign1);
+    cbor_uint(inout r#out, CCA_REALM_TOKEN_KEY);
+    cbor_bytes(inout r#out, realm_sign1);
+    r#out
+}
+
+// encode_realm_cose_key: an uncompressed P-384 SEC1 point as a COSE_Key.
+// `None` when `sec1` is not 97 bytes starting 0x04.
+pub fn encode_realm_cose_key(in sec1: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if sec1.len() != P384_SEC1_LEN {
+        return Option::None;
+    }
+    if sec1.try_get(0).unwrap_or(0) != SEC1_UNCOMPRESSED {
+        return Option::None;
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](COSE_KEY_CAPACITY);
+    cbor_head(inout r#out, MAJOR_MAP, EC2_KEY_ENTRIES);
+    cbor_uint(inout r#out, COSE_KEY_KTY);
+    cbor_uint(inout r#out, COSE_KTY_EC2);
+    cbor_nint(inout r#out, COSE_KEY_CRV_ARG);
+    cbor_uint(inout r#out, COSE_CRV_P384);
+    cbor_nint(inout r#out, COSE_KEY_X_ARG);
+    let x_at = SEC1_PREFIX_LEN;
+    let y_at = SEC1_PREFIX_LEN +% P384_COORD_LEN;
+    let end = P384_SEC1_LEN;
+    cbor_bytes(inout r#out, sec1[x_at..y_at]);
+    cbor_nint(inout r#out, COSE_KEY_Y_ARG);
+    cbor_bytes(inout r#out, sec1[y_at..end]);
+    Option::Some(r#out)
+}
+
+// The protected header build_sign1 writes for an ECDSA curve.
+fn protected_header(p384: bool) -> ChunkSeq[u8] {
+    let mut h: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](SIGN1_HEAD_SLACK);
+    cbor_head(inout h, MAJOR_MAP, PROTECTED_MAP_1);
+    cbor_uint(inout h, COSE_HEADER_ALG);
+    cbor_nint(inout h, if p384 { ALG_ES384_ARG } else { ALG_ES256_ARG });
+    h
+}
+
+// The RFC 8152 Sig_structure a token builder signs for `payload`: the
+// first half of cca.rs `build_sign1`, which passed it to a closure. The
+// signature (`r || s`, fixed width) goes to `sign1_finish`.
+pub fn sign1_tbs(p384: bool, in payload: Slice[u8]) -> ChunkSeq[u8] {
+    let prot = protected_header(p384);
+    let mut tbs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    sig_structure_into(inout tbs, prot.as_slice(), payload);
+    tbs
+}
+
+// The second half of build_sign1: the tagged COSE_Sign1 with an ES256 or
+// ES384 protected header, `payload` and the signature `sig`.
+pub fn sign1_finish(p384: bool, in payload: Slice[u8], in sig: Slice[u8]) -> ChunkSeq[u8] {
+    let prot = protected_header(p384);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
+        prot.len() +% payload.len() +% sig.len() +% SIGN1_HEAD_SLACK,
+    );
+    cbor_head(inout r#out, MAJOR_TAG, COSE_SIGN1_TAG);
+    cbor_head(inout r#out, MAJOR_ARRAY, SIGN1_ITEMS);
+    cbor_bytes(inout r#out, prot.as_slice());
+    cbor_head(inout r#out, MAJOR_MAP, 0);
+    cbor_bytes(inout r#out, payload);
+    cbor_bytes(inout r#out, sig);
+    r#out
+}
+
+// RFC 8152 section 4.4 Sig_structure with an empty external AAD:
+// ["Signature1", protected, h'', payload].
+fn sig_structure_into(inout r#out: ChunkSeq[u8], in prot: Slice[u8], in payload: Slice[u8]) {
+    cbor_head(inout r#out, MAJOR_ARRAY, 4);
+    cbor_str(inout r#out, "Signature1");
+    cbor_bytes(inout r#out, prot);
+    cbor_bytes(inout r#out, "".as_bytes());
+    cbor_bytes(inout r#out, payload);
+}
+
+// cca_rim_measurement: the normalized 48-byte measurement for a CCA RIM,
+// SHA-384("vesper-aegis/cca-rim/v1\0" || algo || 0 || rim).
+pub fn cca_rim_measurement(h: RegisterHash, in rim: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    data.extend(CCA_RIM_DOMAIN.as_bytes());
+    data.extend(cca_algo_name(h).as_bytes());
+    data.push(RIM_ALGO_TERMINATOR);
+    data.extend(rim);
+    let mut r#out = zeros_u8(SHA384_LEN);
+    digest(HASH_SHA384, in data.as_slice(), inout r#out.as_slice_mut());
+    r#out
+}
+
+// rak_hash: the hash of the realm public key, which the platform
+// challenge must equal.
+pub fn rak_hash(h: RegisterHash, in rak: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut r#out = zeros_u8(register_hash_len(h));
+    digest(register_hash_code(h), in rak, inout r#out.as_slice_mut());
+    r#out
+}

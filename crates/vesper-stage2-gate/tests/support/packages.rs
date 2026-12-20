@@ -1070,6 +1070,22 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/semver, interface comparison, projection subsets and the release-version policy in Vesper, built under Stage 2 as a dependency of @vesper/semver-core, @vesper/tool-semver, @vesper/tool-publish and @vesper/doc-engine; its Rust tests are replayed from tests/goldens/semver (#7820, the Rust crate retired)",
     ),
     (
+        "vesper-shadow",
+        "@vesper/shadow, the SplitMix64 generator, the shadow run, case inputs and the byte shrinker of differential shadowing in Vesper, run by its own `vesper test` unit tests (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-isolation",
+        "@vesper/isolation, hardware memory-protection domains (protection keys on x86-64 and AArch64), regions with revocable rights, and fork-based fault containment in Vesper, replayed by the native executable tests/executable/isolation (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-resonance",
+        "@vesper/resonance, the SVF kernel, PID controller, delay-compensated graph runner and schedule compiler, confinement verifier, parameter events, SIMD tile kernels, lease frames and delay slabs of Vesper Resonance in Vesper, a dependency of @vesper/backend-checks, @vesper/fusion-api and @vesper/resonance-rt; its Rust tests are replayed from tests/goldens/resonance and its realtime verifier check is `aspect acceptance test-resonance-realtime` (the Rust crate retired)",
+    ),
+    (
+        "vesper-resonance-rt",
+        "@vesper/resonance-rt, the retirement ring and mailbox, the output port with its linear buffer leases, and the ConstDenorm scope of Resonance in Vesper, run by its own `vesper test` unit tests",
+    ),
+    (
         "vesper-serde",
         "@vesper/serde, the JSON, float, binary, archive, record and stage 1 codecs in Vesper, built under Stage 2 as a dependency of most tool and engine packages; its Rust tests are replayed from tests/goldens/serde and its own stage 1 tests (#7820, #7986, the Rust crate retired)",
     ),

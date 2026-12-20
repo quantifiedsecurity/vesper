@@ -1,0 +1,193 @@
+// Module corim_verify of @vesper/aegis: the signed CoRIM and the CCA token
+// verification against a CoRIM store (src/corim.rs `Corim::verify_signed`,
+// `verify_cca_with_corim`, `verify_cca_with_corim_options`).
+use self::AErr;
+use self::cca_read::cose_sign1_from_bytes;
+use self::cca_types::{CoseMeta, CoseSign1, VerifiedCcaToken};
+use self::cca_verify::{verify_cca_endorsed, verify_sign1};
+use self::chain::EcPublicKey;
+use self::corim_appraise::appraise_cca_with_options;
+use self::corim_store::{copy_bytes, copy_opt_bytes};
+use self::corim_read::{corim_from_bytes, corim_meta_from_bytes};
+use self::corim_types::{
+    CcaAppraisal, CcaAppraisalOptions, CcaCorimStore, Corim, CorimSigner, CorimValidity
+};
+use self::error::{AttestError, Format, ParseError, attest_parse};
+use self::what_cca::{WC_SIGNED_CORIM, WC_SIGNED_CORIM_VALIDITY};
+
+// The largest CoRIM taken (corim.rs MAX_CORIM_LEN) and the CBOR field and
+// reason indices of names.ves its refusals report.
+const MAX_CORIM_LEN: u64 = 262144;
+const CBOR_FIELD_CORIM: u64 = 130;
+const CBOR_FIELD_SIGNED_CORIM: u64 = 84;
+const CBOR_FIELD_CORIM_META: u64 = 79;
+const CBOR_REASON_EXPECTED_BYTES: u64 = 8;
+const CBOR_REASON_DETACHED_PAYLOAD: u64 = 26;
+const CBOR_REASON_MALFORMED_SIGNED_COSE: u64 = 31;
+const CBOR_REASON_CONTENT_TYPE: u64 = 58;
+const CBOR_REASON_MISSING_META: u64 = 59;
+const NANOS_PER_SECOND: u64 = 1000000000;
+const CORIM_CONTENT_TYPE: Str = "application/rim+cbor";
+
+fn parse_failure(field: u64, reason: u64) -> AttestError {
+    AttestError::AeParse(ParseError::PeCbor(field, reason))
+}
+
+// CorimValidity::check: `now_ns` must lie in [not_before, not_after).
+fn validity_holds(v: CorimValidity, now_ns: u64) -> bool {
+    let now = now_ns / NANOS_PER_SECOND;
+    let early = match v.not_before {
+        Option::Some(nb) => now < nb,
+        Option::None => false,
+    };
+    !early && now < v.not_after
+}
+
+fn check_len(in bytes: Slice[u8]) eff [Fail[AttestError]] {
+    if bytes.len() > MAX_CORIM_LEN {
+        Fail::raise(AttestError::AeParse(ParseError::PeOverBudget(
+            Format::FmtCorim,
+            CBOR_FIELD_CORIM,
+            MAX_CORIM_LEN,
+            bytes.len(),
+        )));
+    }
+}
+
+fn parsed_sign1(in bytes: Slice[u8]) -> CoseSign1 eff [Fail[AttestError]] {
+    handle Fail[AErr] in {
+        cose_sign1_from_bytes(in bytes, CBOR_FIELD_SIGNED_CORIM, CBOR_REASON_MALFORMED_SIGNED_COSE)
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(attest_parse(e))
+    }
+}
+
+fn parsed_meta(in bytes: Slice[u8]) -> CorimSigner eff [Fail[AttestError]] {
+    handle Fail[AErr] in {
+        corim_meta_from_bytes(in bytes)
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(attest_parse(e))
+    }
+}
+
+fn parsed_corim(in bytes: Slice[u8]) -> Corim eff [Fail[AttestError]] {
+    handle Fail[AErr] in {
+        corim_from_bytes(in bytes)
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(attest_parse(e))
+    }
+}
+
+fn content_type_ok(in sign1: CoseSign1) -> bool {
+    match sign1.content_type {
+        Option::Some(t) => t.as_slice().eq(in CORIM_CONTENT_TYPE.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Whether the protected header carries corim-meta at all.
+fn meta_present(in sign1: CoseSign1) -> bool {
+    match sign1.corim_meta {
+        CoseMeta::CmAbsent => false,
+        _ => true,
+    }
+}
+
+// The corim-meta bytes, when it is a byte string.
+fn meta_bytes(in sign1: CoseSign1) -> Option[ChunkSeq[u8]] {
+    match sign1.corim_meta {
+        CoseMeta::CmBytes(m) => Option::Some(copy_bytes(in m.as_slice())),
+        _ => Option::None,
+    }
+}
+
+fn has_bytes(in o: Option[ChunkSeq[u8]]) -> bool {
+    match o {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn bytes_or_empty(in o: Option[ChunkSeq[u8]]) -> ChunkSeq[u8] {
+    match o {
+        Option::Some(b) => copy_bytes(in b.as_slice()),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn sign1_payload(in sign1: CoseSign1) -> Option[ChunkSeq[u8]] {
+    copy_opt_bytes(in sign1.payload)
+}
+
+// Parse an unsigned CoRIM (tag 501).
+pub fn corim_parse_unsigned(in bytes: Slice[u8]) -> Corim eff [Fail[AttestError]] {
+    parsed_corim(in bytes)
+}
+
+// Verify a signed CoRIM (COSE_Sign1, tag 18) with `key` and parse its
+// payload: the protected header must name ES256/ES384 matching the key's
+// curve, content type `application/rim+cbor` and carry `corim-meta`, whose
+// signature validity (if any) must hold at `now_ns`; the payload must be an
+// attached tag-501 CoRIM.
+pub fn corim_verify_signed(
+    in bytes: Slice[u8],
+    in key: EcPublicKey,
+    now_ns: u64
+) -> Corim eff [Fail[AttestError], Ffi[Crypto]] {
+    check_len(in bytes);
+    let sign1 = parsed_sign1(in bytes);
+    if !content_type_ok(in sign1) {
+        Fail::raise(parse_failure(CBOR_FIELD_SIGNED_CORIM, CBOR_REASON_CONTENT_TYPE));
+    }
+    let meta = meta_bytes(in sign1);
+    if !meta_present(in sign1) {
+        Fail::raise(parse_failure(CBOR_FIELD_SIGNED_CORIM, CBOR_REASON_MISSING_META));
+    }
+    verify_sign1(in sign1, in key, WC_SIGNED_CORIM);
+    if !has_bytes(in meta) {
+        Fail::raise(parse_failure(CBOR_FIELD_CORIM_META, CBOR_REASON_EXPECTED_BYTES));
+    }
+    let meta_value = bytes_or_empty(in meta);
+    let signer = parsed_meta(in meta_value.as_slice());
+    match signer.signature_validity {
+        Option::Some(v) => if !validity_holds(v, now_ns) {
+            Fail::raise(AttestError::AeCollateralExpired(WC_SIGNED_CORIM_VALIDITY));
+        },
+        Option::None => {}
+    }
+    let payload = sign1_payload(in sign1);
+    if !has_bytes(in payload) {
+        Fail::raise(parse_failure(CBOR_FIELD_SIGNED_CORIM, CBOR_REASON_DETACHED_PAYLOAD));
+    }
+    let payload_value = bytes_or_empty(in payload);
+    let mut corim = parsed_corim(in payload_value.as_slice());
+    corim.signer = Option::Some(signer);
+    corim
+}
+
+// Verify a CCA token with the platform keys endorsed by the store's
+// attestation-key triples (verify_cca_endorsed), then appraise it against
+// the store's reference values.
+pub fn verify_cca_with_corim_options(
+    in bytes: Slice[u8],
+    in store: CcaCorimStore,
+    opts: CcaAppraisalOptions,
+) -> (VerifiedCcaToken, CcaAppraisal) eff [Fail[AttestError], Ffi[Crypto]] {
+    let verified = verify_cca_endorsed(in bytes, in store.endorsements);
+    let appraisal = appraise_cca_with_options(in verified, in store, opts);
+    (verified, appraisal)
+}
+
+pub fn verify_cca_with_corim(
+    in bytes: Slice[u8],
+    in store: CcaCorimStore
+) -> (VerifiedCcaToken, CcaAppraisal) eff [Fail[AttestError], Ffi[Crypto]] {
+    verify_cca_with_corim_options(
+        in bytes,
+        in store,
+        CcaAppraisalOptions { compare_signer_id: true }
+    )
+}

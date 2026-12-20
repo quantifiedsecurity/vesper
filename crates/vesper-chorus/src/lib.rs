@@ -14,7 +14,6 @@ pub mod rdma;
 pub mod replog;
 pub mod session;
 pub mod simnet;
-pub mod warpnet;
 
 pub use chor::{Choreography, GBranch, GlobalChor, RoleId, WellFormedError};
 pub use parse::{ParseError, ParseErrorKind, parse_choreography};

@@ -209,7 +209,6 @@ impl GuestMemory {
 
     /// Return the whole device range or an empty slice for an unmapped range.
     /// Callers must validate its size before writing any bytes.
-    #[cfg(feature = "vesper-port")]
     pub(crate) fn device_range_mut(&mut self, gpa: u64, len: usize) -> &mut [u8] {
         match self.locate(gpa, len as u64) {
             Ok(at) => &mut self.bytes[at..at + len],

@@ -1,0 +1,810 @@
+// Runs the scenarios of tests/gpa_props.rs of vesper-aegis against @vesper/aegis::gpa_tracker. Each scenario
+// gives 1 when every check holds; data/gpa.golden lists the value each must give.
+use @vesper/aegis::gpa_tracker::{
+    GpaTracker,
+    PrivatePageSlab,
+    SimulatedGuestMemory,
+    MAX_PFN,
+    PAGE_4K,
+    RangeFailure,
+    RangePair,
+    RangePairFailure,
+    SIM_PAGE_ALREADY_ACCEPTED,
+    UnacceptedGpaRange,
+    abandon,
+    accept,
+    accept_gpa_range,
+    accepted_intervals,
+    accepted_pages,
+    announce,
+    failure_error,
+    failure_range,
+    guest_read,
+    host_write,
+    is_accepted,
+    is_pending,
+    leaked_ranges,
+    memory_accept_4k,
+    memory_fail_at,
+    memory_new,
+    range_base,
+    range_merge,
+    range_pages,
+    range_split,
+    relinquish,
+    slab_merge,
+    tracker_check_access,
+    tracker_new,
+};
+use @vesper/aegis::policy::AegisVerifyError;
+use @vesper/aegis::tee_error::TeeError;
+
+const P: u64 = PAGE_4K;
+const BASE: u64 = 65536;
+// The top of the 64-bit address space the first scenario overflows.
+const TOP_PAGE_BASE: u64 = 18446744073709547520;
+const HOST_BYTE: u8 = 171;
+const OTHER_HOST_BYTE: u8 = 205;
+const BACKEND_CODE: u64 = 119;
+const SCENARIOS: u64 = 7;
+const EXIT_MISMATCH: u64 = 1;
+
+fn golden() -> Str {
+    include_str("data/gpa.golden")
+}
+
+fn unit_ok(sink r: Result[Unit, TeeError]) -> bool {
+    match r {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn unit_error_is(sink r: Result[Unit, TeeError], want: TeeError) -> bool {
+    match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    }
+}
+
+fn u8_is(sink r: Result[u8, TeeError], want: u8) -> bool {
+    match r {
+        Result::Ok(v) => v == want,
+        Result::Err(_) => false,
+    }
+}
+
+fn u8_error_is(sink r: Result[u8, TeeError], want: TeeError) -> bool {
+    match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    }
+}
+
+fn option_is(sink o: Option[u64], want: u64) -> bool {
+    match o {
+        Option::Some(v) => v == want,
+        Option::None => false,
+    }
+}
+
+fn verify_ok(sink r: Result[Unit, AegisVerifyError]) -> bool {
+    match r {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn verify_error_is(sink r: Result[Unit, AegisVerifyError], want: AegisVerifyError) -> bool {
+    match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    }
+}
+
+// Any owner, for a scenario whose own announcement failed (it has failed already).
+fn spare(inout t: GpaTracker) -> UnacceptedGpaRange {
+    let mut k: u64 = 1;
+    loop {
+        match announce(inout t, (MAX_PFN -% k) *% P, 1) {
+            Result::Ok(r) => return r,
+            Result::Err(_) => {},
+        }
+        k = k +% 1;
+    }
+}
+
+fn must_announce(inout t: GpaTracker, base: u64, n: u64, inout ok: bool) -> UnacceptedGpaRange {
+    match announce(inout t, base, n) {
+        Result::Ok(r) => r,
+        Result::Err(_) => {
+            ok = false;
+            spare(inout t)
+        },
+    }
+}
+
+// The error of an announcement that must fail; a success is given up.
+fn announce_error_is(inout t: GpaTracker, base: u64, n: u64, want: TeeError) -> bool {
+    match announce(inout t, base, n) {
+        Result::Ok(r) => {
+            abandon(inout t, sink r);
+            false
+        },
+        Result::Err(e) => e == want,
+    }
+}
+
+fn relinquish_ok(inout t: GpaTracker, sink r: UnacceptedGpaRange) -> bool {
+    match relinquish(inout t, sink r) {
+        Option::None => true,
+        Option::Some(f) => {
+            abandon(inout t, failure_range(sink f));
+            false
+        },
+    }
+}
+
+fn split_or_spare(
+    inout t: GpaTracker,
+    sink r: UnacceptedGpaRange,
+    at: u64,
+    inout ok: bool
+) -> RangePair {
+    match range_split(sink r, at) {
+        Result::Ok(p) => p,
+        Result::Err(f) => {
+            ok = false;
+            RangePair { head: failure_range(sink f), tail: spare(inout t) }
+        },
+    }
+}
+
+fn accept_slab(
+    inout t: GpaTracker,
+    sink r: UnacceptedGpaRange,
+    inout mem: SimulatedGuestMemory
+) -> Option[PrivatePageSlab] {
+    match accept(inout t, sink r, inout mem) {
+        Result::Ok(s) => Option::Some(s),
+        Result::Err(f) => {
+            abandon(inout t, failure_range(sink f));
+            Option::None
+        },
+    }
+}
+
+fn slabs_merge_to(
+    a: Option[PrivatePageSlab],
+    b: Option[PrivatePageSlab],
+    base: u64,
+    pages: u64
+) -> bool {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => match slab_merge(x, y) {
+                Result::Ok(s) => s.gpa_base == base && s.page_count_4k == pages,
+                Result::Err(_) => false,
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn scenario_1() -> bool {
+    let mut t = tracker_new(1);
+    announce_error_is(
+        inout t,
+        BASE +% 1,
+        1,
+        TeeError::TeUnalignedOrZeroGpaRange { gpa_base: BASE +% 1, page_count_4k: 1 }
+    )
+        && announce_error_is(
+            inout t,
+            BASE,
+            0,
+            TeeError::TeUnalignedOrZeroGpaRange { gpa_base: BASE, page_count_4k: 0 }
+        )
+        && announce_error_is(
+            inout t,
+            TOP_PAGE_BASE,
+            2,
+            TeeError::TeUnalignedOrZeroGpaRange { gpa_base: TOP_PAGE_BASE, page_count_4k: 2 },
+        )
+}
+
+fn scenario_2() -> bool {
+    let mut t = tracker_new(1);
+    let mut mem = memory_new();
+    let mut ok = true;
+    ok = unit_ok(host_write(inout mem, BASE, HOST_BYTE)) && ok;
+    let r = must_announce(inout t, BASE, 8, inout ok);
+    // A read before the acceptance, and an announcement over pending pages.
+    ok = u8_error_is(
+        guest_read(in mem, in t, BASE),
+        TeeError::TeUnacceptedPageAccess { gpa_page_4k: BASE },
+    )
+        && ok;
+    ok = announce_error_is(
+        inout t,
+        BASE +% (7 * P),
+        4,
+        TeeError::TeOverlappingGpaRange { gpa_page_4k: BASE +% (7 * P) },
+    )
+        && ok;
+    // A split at a bad point returns the owner.
+    let r = match range_split(sink r, 8) {
+        Result::Ok(p) => {
+            ok = false;
+            let RangePair { head, tail } = p;
+            abandon(inout t, sink tail);
+            head
+        },
+        Result::Err(f) => {
+            ok = failure_error(in f) == TeeError::TeBadSplit { at: 8, page_count_4k: 8 } && ok;
+            failure_range(sink f)
+        },
+    };
+    let RangePair { head: a, tail: b } = split_or_spare(inout t, sink r, 3, inout ok);
+    ok = range_base(in a) == BASE && range_pages(in a) == 3 && ok;
+    ok = range_base(in b) == BASE +% (3 * P) && range_pages(in b) == 5 && ok;
+    let r = match range_merge(sink b, sink a) {
+        Result::Ok(m) => m,
+        Result::Err(f) => {
+            ok = false;
+            let RangePairFailure { first, second, error } = f;
+            abandon(inout t, sink second);
+            first
+        },
+    };
+    ok = range_base(in r) == BASE && range_pages(in r) == 8 && ok;
+    let RangePair { head: a, tail: b } = split_or_spare(inout t, sink r, 4, inout ok);
+    let slab_b = accept_slab(inout t, sink b, inout mem);
+    let slab_a = accept_slab(inout t, sink a, inout mem);
+    // Adjacent accepts merge into one interval, and so do the slabs.
+    ok = accepted_intervals(in t) == 1 && ok;
+    ok = slabs_merge_to(slab_a, slab_b, BASE, 8) && ok;
+    // The accepted pages are zeroed and readable; the host cannot write them.
+    ok = u8_is(guest_read(in mem, in t, BASE), 0) && ok;
+    ok = unit_error_is(
+        host_write(inout mem, BASE, OTHER_HOST_BYTE),
+        TeeError::TeHostWriteToPrivatePage { gpa_page_4k: BASE },
+    )
+        && ok;
+    ok = u8_is(guest_read(in mem, in t, BASE), 0) && ok;
+    ok = unit_ok(tracker_check_access(in t, BASE, 8 * P)) && ok;
+    ok = unit_error_is(
+        tracker_check_access(in t, BASE, (8 * P) +% 1),
+        TeeError::TeUnacceptedPageAccess { gpa_page_4k: BASE +% (8 * P) },
+    )
+        && ok;
+    // The host announces accepted memory again, or part of it.
+    ok = announce_error_is(
+        inout t,
+        BASE +% P,
+        2,
+        TeeError::TeHypervisorGpaDoubleAccept { gpa_page_4k: BASE +% P },
+    )
+        && ok;
+    ok = announce_error_is(
+        inout t,
+        BASE +% (7 * P),
+        2,
+        TeeError::TeOverlappingGpaRange { gpa_page_4k: BASE +% (7 * P) },
+    )
+        && ok;
+    // The simulated hardware also refuses a second accept.
+    ok = option_is(memory_accept_4k(inout mem, BASE), SIM_PAGE_ALREADY_ACCEPTED) && ok;
+    // Ranges that are not adjacent come back from a merge.
+    let x = must_announce(inout t, 1048576, 1, inout ok);
+    let y = must_announce(inout t, 2097152, 1, inout ok);
+    match range_merge(sink x, sink y) {
+        Result::Ok(m) => {
+            ok = false;
+            abandon(inout t, sink m);
+        },
+        Result::Err(f) => {
+            let RangePairFailure { first, second, error } = f;
+            ok = error == TeeError::TeNotAdjacent && ok;
+            ok = relinquish_ok(inout t, sink first) && ok;
+            ok = relinquish_ok(inout t, sink second) && ok;
+        },
+    }
+    ok && leaked_ranges(in t) == 0
+}
+
+fn scenario_3() -> bool {
+    let mut t1 = tracker_new(1);
+    let mut t2 = tracker_new(2);
+    let mut mem = memory_new();
+    let mut ok = true;
+    let r = must_announce(inout t1, 0, 4, inout ok);
+    let r = match accept(inout t2, sink r, inout mem) {
+        Result::Ok(_) => {
+            ok = false;
+            spare(inout t1)
+        },
+        Result::Err(f) => {
+            ok = failure_error(in f) == TeeError::TeForeignOwner && ok;
+            failure_range(sink f)
+        },
+    };
+    // The backend fails at page 2: pages 0 and 1 stay accepted and the rest comes back.
+    memory_fail_at(inout mem, 2 * P, BACKEND_CODE);
+    let rest = match accept(inout t1, sink r, inout mem) {
+        Result::Ok(_) => {
+            ok = false;
+            spare(inout t1)
+        },
+        Result::Err(f) => {
+            ok = failure_error(in f)
+                == TeeError::TeAcceptBackend { gpa_page_4k: 2 * P, code: BACKEND_CODE }
+                && ok;
+            failure_range(sink f)
+        },
+    };
+    ok = range_base(in rest) == 2 * P && range_pages(in rest) == 2 && ok;
+    ok = is_accepted(in t1, 0) && is_accepted(in t1, P) && !is_accepted(in t1, 2 * P) && ok;
+    ok = is_pending(in t1, 2 * P) && ok;
+    let finished = match accept(inout t1, sink rest, inout mem) {
+        Result::Ok(_) => true,
+        Result::Err(f) => {
+            abandon(inout t1, failure_range(sink f));
+            false
+        },
+    };
+    ok = ok && finished && accepted_pages(in t1) == 4;
+    // Pages before the failure stay pending as they were when the first page fails; the whole range returns.
+    ok = !is_pending(in t1, 0) && ok;
+    let whole = must_announce(inout t1, 16 *% P, 4, inout ok);
+    memory_fail_at(inout mem, 16 *% P, BACKEND_CODE);
+    let back = match accept(inout t1, sink whole, inout mem) {
+        Result::Ok(_) => {
+            ok = false;
+            spare(inout t1)
+        },
+        Result::Err(f) => {
+            ok = failure_error(in f)
+                == TeeError::TeAcceptBackend { gpa_page_4k: 16 *% P, code: BACKEND_CODE }
+                && ok;
+            failure_range(sink f)
+        },
+    };
+    ok = range_base(in back) == 16 *% P
+        && range_pages(in back) == 4
+        && is_pending(in t1, 16 *% P)
+        && ok;
+    ok = relinquish_ok(inout t1, sink back) && ok;
+    ok = !is_pending(in t1, 16 *% P) && ok;
+    // A tracker does not relinquish the owner of another one.
+    let foreign = must_announce(inout t1, 48 *% P, 1, inout ok);
+    let foreign = match relinquish(inout t2, sink foreign) {
+        Option::None => {
+            ok = false;
+            spare(inout t1)
+        },
+        Option::Some(f) => {
+            ok = failure_error(in f) == TeeError::TeForeignOwner && ok;
+            failure_range(sink f)
+        },
+    };
+    ok = relinquish_ok(inout t1, sink foreign) && ok;
+    // Owners and slabs of different trackers do not merge.
+    let x = must_announce(inout t1, 32 *% P, 1, inout ok);
+    let y = must_announce(inout t2, 33 *% P, 1, inout ok);
+    match range_merge(sink x, sink y) {
+        Result::Ok(m) => {
+            ok = false;
+            abandon(inout t1, sink m);
+        },
+        Result::Err(f) => {
+            let RangePairFailure { first, second, error } = f;
+            ok = error == TeeError::TeForeignOwner && ok;
+            ok = relinquish_ok(inout t1, sink first) && ok;
+            ok = relinquish_ok(inout t2, sink second) && ok;
+        },
+    }
+    let own = must_announce(inout t2, 40 *% P, 1, inout ok);
+    let own_slab = accept_slab(inout t2, sink own, inout mem);
+    let mut t3 = tracker_new(3);
+    let other = must_announce(inout t3, 41 *% P, 1, inout ok);
+    let other_slab = accept_slab(inout t3, sink other, inout mem);
+    ok = slabs_error_is(own_slab, other_slab, TeeError::TeForeignOwner) && ok;
+    ok
+}
+
+fn slabs_error_is(a: Option[PrivatePageSlab], b: Option[PrivatePageSlab], want: TeeError) -> bool {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => match slab_merge(x, y) {
+                Result::Ok(_) => false,
+                Result::Err(e) => e == want,
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn scenario_4() -> bool {
+    let mut t = tracker_new(1);
+    let mut ok = true;
+    let lost = must_announce(inout t, 0, 1, inout ok);
+    abandon(inout t, sink lost);
+    let r = must_announce(inout t, P, 2, inout ok);
+    let RangePair { head, tail } = split_or_spare(inout t, sink r, 1, inout ok);
+    abandon(inout t, sink head);
+    ok = relinquish_ok(inout t, sink tail) && ok;
+    ok && leaked_ranges(in t) == 2
+}
+
+fn scenario_5() -> bool {
+    let mut t = tracker_new(1);
+    let first = verify_ok(accept_gpa_range(inout t, 8192, 2));
+    let double = verify_error_is(
+        accept_gpa_range(inout t, 12288, 1),
+        AegisVerifyError::VeHypervisorGpaDoubleAccept { gpa_page_4k: 12288 },
+    );
+    let unaligned = verify_error_is(
+        accept_gpa_range(inout t, 8193, 1),
+        AegisVerifyError::VeUnalignedOrZeroGpaRange,
+    );
+    let empty = verify_error_is(
+        accept_gpa_range(inout t, 8192, 0),
+        AegisVerifyError::VeUnalignedOrZeroGpaRange,
+    );
+    // A pending range is not accepted twice either: the raw API names its first page.
+    let mut ok = first && double && unaligned && empty;
+    let pending = must_announce(inout t, 20 *% P, 4, inout ok);
+    ok = verify_error_is(
+        accept_gpa_range(inout t, 22 *% P, 4),
+        AegisVerifyError::VeHypervisorGpaDoubleAccept { gpa_page_4k: 22 *% P },
+    )
+        && ok;
+    ok = relinquish_ok(inout t, sink pending) && ok;
+    ok
+}
+
+// The first overlap is the lower of the accepted and the pending one.
+fn scenario_7() -> bool {
+    let mut t = tracker_new(1);
+    let mut mem = memory_new();
+    let mut ok = true;
+    let a = must_announce(inout t, 10 *% P, 3, inout ok);
+    let slab = accept_slab(inout t, sink a, inout mem);
+    ok = slab_pages_are(slab, 3) && ok;
+    let p = must_announce(inout t, 14 *% P, 3, inout ok);
+    ok = announce_error_is(
+        inout t,
+        11 *% P,
+        5,
+        TeeError::TeOverlappingGpaRange { gpa_page_4k: 11 *% P },
+    )
+        && ok;
+    ok = announce_error_is(
+        inout t,
+        13 *% P,
+        2,
+        TeeError::TeOverlappingGpaRange { gpa_page_4k: 14 *% P },
+    )
+        && ok;
+    ok = relinquish_ok(inout t, sink p) && ok;
+    ok
+}
+
+fn slab_pages_are(s: Option[PrivatePageSlab], pages: u64) -> bool {
+    match s {
+        Option::Some(x) => x.page_count_4k == pages,
+        Option::None => false,
+    }
+}
+
+// The reference bitmap: 0 free, 1 pending, 2 accepted.
+const PAGE_FREE: u8 = 0;
+const PAGE_PENDING: u8 = 1;
+const PAGE_ACCEPTED: u8 = 2;
+const MODEL_PAGES: u64 = 64;
+const SEEDS: u64 = 60;
+const STEPS: u64 = 80;
+const OPERATIONS: u64 = 5;
+// The operations of a step: announce, accept the held range, split it, relinquish it, check an access.
+const OP_ANNOUNCE: u64 = 0;
+const OP_ACCEPT: u64 = 1;
+const OP_SPLIT: u64 = 2;
+const OP_ACCESS: u64 = 4;
+const MAX_ANNOUNCE_PAGES: u64 = 8;
+const SPLITMIX_GAMMA: u64 = 11400714819323198485;
+const SPLITMIX_MIX_1: u64 = 13787848793156543929;
+const SPLITMIX_MIX_2: u64 = 10723151780598845931;
+const SPLITMIX_SHIFT_1: u32 = 30;
+const SPLITMIX_SHIFT_2: u32 = 27;
+const SPLITMIX_SHIFT_3: u32 = 31;
+const HALF_BITS: u32 = 32;
+
+// SplitMix64, as tests/support does.
+fn splitmix(inout state: u64) -> u64 {
+    state = state +% SPLITMIX_GAMMA;
+    let mut z = state;
+    z = (z ^ wrapping_shr_u64(z, SPLITMIX_SHIFT_1)) *% SPLITMIX_MIX_1;
+    z = (z ^ wrapping_shr_u64(z, SPLITMIX_SHIFT_2)) *% SPLITMIX_MIX_2;
+    z ^ wrapping_shr_u64(z, SPLITMIX_SHIFT_3)
+}
+
+// A number below `n` (at most 2^32), from the high half of a draw.
+fn below(inout state: u64, n: u64) -> u64 {
+    wrapping_shr_u64(wrapping_shr_u64(splitmix(inout state), HALF_BITS) *% n, HALF_BITS)
+}
+
+fn model_at(in model: ChunkSeq[u8], page: u64) -> u8 {
+    model.try_get(page).unwrap_or(PAGE_FREE)
+}
+
+fn model_fill(inout model: ChunkSeq[u8], s: u64, e: u64, value: u8) {
+    for p in s..e {
+        match model.try_get_mut(p) {
+            Option::Some(x) => {
+                x = value;
+            },
+            Option::None => (),
+        }
+    }
+}
+
+// The first page of `[s, e)` that is not free, as page + 1 (0 when none).
+fn first_busy(in model: ChunkSeq[u8], s: u64, e: u64) -> u64 {
+    for p in s..e {
+        if model_at(in model, p) != PAGE_FREE {
+            return p +% 1;
+        }
+    }
+    0
+}
+
+fn all_accepted(in model: ChunkSeq[u8], s: u64, e: u64) -> bool {
+    for p in s..e {
+        if model_at(in model, p) != PAGE_ACCEPTED {
+            return false;
+        }
+    }
+    true
+}
+
+// The pages of the tracker against the model.
+fn model_agrees(in t: GpaTracker, in model: ChunkSeq[u8]) -> bool {
+    for p in 0..MODEL_PAGES {
+        let want = model_at(in model, p);
+        if is_accepted(in t, p * P) != (want == PAGE_ACCEPTED) {
+            return false;
+        }
+        if is_pending(in t, p * P) != (want == PAGE_PENDING) {
+            return false;
+        }
+    }
+    true
+}
+
+// A step's verdict and the owner it holds afterwards.
+linear struct Step {
+    ok: bool,
+    held: Option[UnacceptedGpaRange],
+}
+
+// An announcement of a random range, against the model; a second owner is given back at once.
+fn step_announce(
+    inout t: GpaTracker,
+    inout model: ChunkSeq[u8],
+    inout rng: u64,
+    sink held: Option[UnacceptedGpaRange],
+) -> Step {
+    let s = below(inout rng, MODEL_PAGES -% MAX_ANNOUNCE_PAGES);
+    let n = 1 +% below(inout rng, MAX_ANNOUNCE_PAGES);
+    let e = s +% n;
+    let busy = first_busy(in model, s, e);
+    let accepted = all_accepted(in model, s, e);
+    match announce(inout t, s *% P, n) {
+        Result::Ok(r) => match held {
+            Option::None => {
+                model_fill(inout model, s, e, PAGE_PENDING);
+                Step { ok: busy == 0, held: Option::Some(r) }
+            },
+            Option::Some(h) => {
+                let ok = relinquish_ok(inout t, sink r);
+                Step { ok: busy == 0 && ok, held: Option::Some(h) }
+            },
+        },
+        Result::Err(err) => {
+            let ok = match err {
+                TeeError::TeHypervisorGpaDoubleAccept { gpa_page_4k } =>
+                    accepted && gpa_page_4k == s *% P,
+                TeeError::TeOverlappingGpaRange { gpa_page_4k } => {
+                    busy != 0 && (gpa_page_4k / P) +% 1 == busy && !accepted
+                },
+                _ => false,
+            };
+            Step { ok, held }
+        },
+    }
+}
+
+// An access check of a random range, against the model.
+fn step_access(inout t: GpaTracker, in model: ChunkSeq[u8], inout rng: u64) -> bool {
+    let g = below(inout rng, MODEL_PAGES) *% P +% below(inout rng, P);
+    let len = 1 +% below(inout rng, 3 *% P);
+    let last = (g +% len -% 1) / P;
+    let mut expect: u64 = 0;
+    for p in (g / P)..(last +% 1) {
+        if expect == 0 && model_at(in model, p) != PAGE_ACCEPTED {
+            expect = p +% 1;
+        }
+    }
+    match tracker_check_access(in t, g, len) {
+        Result::Ok(_) => expect == 0,
+        Result::Err(err) => match err {
+            TeeError::TeUnacceptedPageAccess { gpa_page_4k } => (gpa_page_4k / P) +% 1 == expect,
+            _ => false,
+        },
+    }
+}
+
+// Accepts, splits or relinquishes the held owner.
+fn step_held(
+    inout t: GpaTracker,
+    inout mem: SimulatedGuestMemory,
+    inout model: ChunkSeq[u8],
+    inout rng: u64,
+    op: u64,
+    sink r: UnacceptedGpaRange,
+) -> Step {
+    let s = range_base(in r) / P;
+    let n = range_pages(in r);
+    if op == OP_ACCEPT {
+        model_fill(inout model, s, s +% n, PAGE_ACCEPTED);
+        return match accept(inout t, sink r, inout mem) {
+            Result::Ok(_) => Step { ok: true, held: Option::None },
+            Result::Err(f) => {
+                abandon(inout t, failure_range(sink f));
+                Step { ok: false, held: Option::None }
+            },
+        };
+    }
+    if op == OP_SPLIT {
+        let at = below(inout rng, n +% 1);
+        return match range_split(sink r, at) {
+            Result::Ok(p) => {
+                let RangePair { head, tail } = p;
+                let head_start = range_base(in head) / P;
+                model_fill(inout model, head_start, head_start +% range_pages(in head), PAGE_FREE);
+                let ok = relinquish_ok(inout t, sink head);
+                Step { ok, held: Option::Some(tail) }
+            },
+            Result::Err(f) => Step { ok: true, held: Option::Some(failure_range(sink f)) },
+        };
+    }
+    model_fill(inout model, s, s +% n, PAGE_FREE);
+    let ok = relinquish_ok(inout t, sink r);
+    Step { ok, held: Option::None }
+}
+
+fn step(
+    inout t: GpaTracker,
+    inout mem: SimulatedGuestMemory,
+    inout model: ChunkSeq[u8],
+    inout rng: u64,
+    sink held: Option[UnacceptedGpaRange],
+) -> Step {
+    let op = below(inout rng, OPERATIONS);
+    if op == OP_ANNOUNCE {
+        return step_announce(inout t, inout model, inout rng, sink held);
+    }
+    if op == OP_ACCESS {
+        let ok = step_access(inout t, in model, inout rng);
+        return Step { ok, held };
+    }
+    match held {
+        Option::None => Step { ok: true, held: Option::None },
+        Option::Some(r) => step_held(inout t, inout mem, inout model, inout rng, op, sink r),
+    }
+}
+
+// `left` more steps, every one checked against the model; the held owner is relinquished at the end.
+fn walk(
+    inout t: GpaTracker,
+    inout mem: SimulatedGuestMemory,
+    inout model: ChunkSeq[u8],
+    inout rng: u64,
+    left: u64,
+    sink held: Option[UnacceptedGpaRange],
+) -> bool {
+    if left == 0 {
+        return match held {
+            Option::Some(r) => relinquish_ok(inout t, sink r),
+            Option::None => true,
+        };
+    }
+    let Step { ok, held: next } = step(inout t, inout mem, inout model, inout rng, sink held);
+    let agrees = model_agrees(in t, in model);
+    let rest = walk(inout t, inout mem, inout model, inout rng, left -% 1, sink next);
+    ok && agrees && rest
+}
+
+fn scenario_6_seed(seed: u64) -> bool {
+    let mut rng = seed;
+    let mut t = tracker_new(1);
+    let mut mem = memory_new();
+    let mut model = ChunkSeq::new[u8]();
+    for _ in 0..MODEL_PAGES {
+        model.push(PAGE_FREE);
+    }
+    let held: Option[UnacceptedGpaRange] = Option::None;
+    let ok = walk(inout t, inout mem, inout model, inout rng, STEPS, sink held);
+    ok && leaked_ranges(in t) == 0
+}
+
+fn scenario_6() -> bool {
+    let mut ok = true;
+    for seed in 0..SEEDS {
+        ok = scenario_6_seed(seed) && ok;
+    }
+    ok
+}
+
+fn scenario(n: u64) -> u64 {
+    let passed = if n == 1 {
+        scenario_1()
+    } else if n == 2 {
+        scenario_2()
+    } else if n == 3 {
+        scenario_3()
+    } else if n == 4 {
+        scenario_4()
+    } else if n == 5 {
+        scenario_5()
+    } else if n == 6 {
+        scenario_6()
+    } else {
+        scenario_7()
+    };
+    if passed { 1 } else { 0 }
+}
+
+// The value the golden lists for scenario `n`, or 99 when it lists none.
+fn wanted(n: u64) -> u64 {
+    let text = golden().as_bytes();
+    let mut line_start: u64 = 0;
+    let mut i: u64 = 0;
+    let mut found: u64 = NO_SCENARIO;
+    loop {
+        if i > text.len() {
+            break;
+        }
+        let ch = text.try_get(i).unwrap_or(NEWLINE);
+        if ch == NEWLINE {
+            let first = text.try_get(line_start).unwrap_or(NEWLINE);
+            if first >= DIGIT_0 && first <= DIGIT_9 {
+                let num = wrapping_u64(first -% DIGIT_0);
+                let value = text.try_get(i -% 1).unwrap_or(NEWLINE);
+                if num == n {
+                    found = wrapping_u64(value -% DIGIT_0);
+                }
+            }
+            line_start = i +% 1;
+        }
+        i = i +% 1;
+    }
+    found
+}
+
+const NEWLINE: u8 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const NO_SCENARIO: u64 = 99;
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    for n in 1..(SCENARIOS +% 1) {
+        if scenario(n) != wanted(n) {
+            return EXIT_MISMATCH;
+        }
+    }
+    0
+}

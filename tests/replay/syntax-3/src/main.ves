@@ -1,0 +1,194 @@
+// Replays data/syntax-3.calls: the update of an open document to a new text (the kind of the
+// update, or why the mirror cannot tell), the opening of a document, and the expansion of a
+// sugar module. Each result is folded to a digest that must be the one recorded from the Rust
+// code (`SyntaxDocument::open` and `update`, `sugar_expand::rust_expand_sugar`).
+use @vesper/lsp-session::recovery_mirror;
+use @vesper/sugar::sugar_expand_scoped_words;
+use @vesper-test/golden::{Call, Index, call, call_count, index, matches, push_word};
+use @vesper-test/syntax-glue::{arg_text, arg_word, digest, is_call_of};
+
+const FN_INCREMENTAL_UPDATE: Str = "incremental_update";
+const FN_INCREMENTAL_OPEN: Str = "incremental_open";
+const FN_SUGAR_EXPAND: Str = "sugar_expand";
+
+// The argument places of a call.
+const ARG_FIRST: u64 = 0;
+const ARG_SECOND: u64 = 1;
+
+// Recorded: 41 updates, 16 openings and 29 expansions.
+const LEAST_INCREMENTAL_UPDATE: u64 = 40;
+const LEAST_INCREMENTAL_OPEN: u64 = 15;
+const LEAST_SUGAR_EXPAND: u64 = 28;
+
+fn golden() -> Str {
+    include_str("data/syntax-3.calls")
+}
+
+fn widened(in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    for i in 0..bytes.len() {
+        words.push(widen_u64(bytes.try_get(i).unwrap_or(0)));
+    }
+    words
+}
+
+fn matches_digest(in text: Slice[u8], in ix: Index, c: Call, in words: Slice[u64]) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    push_word(inout got, digest(in words));
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+// The bytes the mirror writes for a document updated from `old` to `new` (opened when `ready`
+// is false), or none when it cannot tell.
+fn mirror(ready: bool, in old: Slice[u8], in new: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut next = ChunkSeq::new[u8]();
+    if recovery_mirror(ready, in old, in new, inout next) {
+        Option::Some(next)
+    } else {
+        Option::None
+    }
+}
+
+fn check_update(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let old = arg_text(in text, in ix, c, ARG_FIRST);
+    let new = arg_text(in text, in ix, c, ARG_SECOND);
+    match mirror(true, in old.as_bytes(), in new.as_bytes()) {
+        Option::Some(next) =>
+            matches_digest(in text, in ix, c, in widened(in next.as_slice()).as_slice()),
+        Option::None => false,
+    }
+}
+
+fn check_open(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_text(in text, in ix, c, ARG_FIRST);
+    match mirror(false, in "".as_bytes(), in source.as_bytes()) {
+        Option::Some(next) =>
+            matches_digest(in text, in ix, c, in widened(in next.as_slice()).as_slice()),
+        Option::None => false,
+    }
+}
+
+// The words of an expansion as the digest takes them: the words of `expand_words` without the
+// text of each region's effect row, which the Rust code keeps only as parsed effects, and with a
+// place's pass 1, 2 or 3 (in, inout, out) or else 0 (sink).
+// The first word of the words of an expansion, and the sizes of their parts: a span, the end of
+// a region (its call, its rule and its import) and a mapping.
+const EXPANSION: u64 = 1;
+const DIAGNOSTIC: u64 = 2;
+const SPAN_WORDS: u64 = 2;
+const REGION_END_WORDS: u64 = 5;
+const MAPPING_WORDS: u64 = 5;
+const PASS_FIRST: u64 = 1;
+const PASS_LAST: u64 = 3;
+
+fn copy_words(in w: Slice[u64], inout at: u64, inout dest: ChunkSeq[u64], n: u64) {
+    for _ in 0..n {
+        dest.push(w.try_get(at).unwrap_or(0));
+        at = at +% 1;
+    }
+}
+
+fn copy_text(in w: Slice[u64], inout at: u64, inout dest: ChunkSeq[u64]) {
+    let n = w.try_get(at).unwrap_or(0);
+    copy_words(in w, inout at, inout dest, n +% 1);
+}
+
+fn copy_count(in w: Slice[u64], inout at: u64, inout dest: ChunkSeq[u64]) -> u64 {
+    let n = w.try_get(at).unwrap_or(0);
+    copy_words(in w, inout at, inout dest, 1);
+    n
+}
+
+fn canonical(in w: Slice[u64]) -> ChunkSeq[u64] {
+    let mut dest = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    let tag = w.try_get(0).unwrap_or(0);
+    copy_words(in w, inout at, inout dest, 1);
+    if tag == DIAGNOSTIC {
+        copy_text(in w, inout at, inout dest);
+        copy_text(in w, inout at, inout dest);
+        copy_words(in w, inout at, inout dest, SPAN_WORDS);
+        let labels = copy_count(in w, inout at, inout dest);
+        for _ in 0..labels {
+            copy_words(in w, inout at, inout dest, SPAN_WORDS);
+            copy_text(in w, inout at, inout dest);
+        }
+    } else if tag == EXPANSION {
+        copy_text(in w, inout at, inout dest);
+        copy_text(in w, inout at, inout dest);
+        let regions = copy_count(in w, inout at, inout dest);
+        for _ in 0..regions {
+            copy_words(in w, inout at, inout dest, SPAN_WORDS);
+            let holes = copy_count(in w, inout at, inout dest);
+            copy_words(in w, inout at, inout dest, holes *% SPAN_WORDS);
+            let places = copy_count(in w, inout at, inout dest);
+            for _ in 0..places {
+                copy_words(in w, inout at, inout dest, SPAN_WORDS);
+                let pass = w.try_get(at).unwrap_or(0);
+                dest.push(
+                    if pass >= PASS_FIRST && pass <= PASS_LAST {
+                        pass
+                    } else {
+                        0
+                    }
+                );
+                at = at +% 1;
+            }
+            let row = w.try_get(at).unwrap_or(0);
+            at = (at +% 1) +% row;
+            copy_words(in w, inout at, inout dest, REGION_END_WORDS);
+        }
+        let maps = copy_count(in w, inout at, inout dest);
+        copy_words(in w, inout at, inout dest, maps *% MAPPING_WORDS);
+    }
+    dest
+}
+
+fn check_sugar(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let input = arg_text(in text, in ix, c, ARG_FIRST);
+    let include_tests = arg_word(in text, in ix, c, ARG_SECOND);
+    let words = sugar_expand_scoped_words(in input.as_str(), include_tests, 0);
+    matches_digest(in text, in ix, c, in canonical(in words.as_slice()).as_slice())
+}
+
+// What a call of a function checks.
+const CHECK_UPDATE: u64 = 0;
+const CHECK_OPEN: u64 = 1;
+const CHECK_EXPAND: u64 = 2;
+
+// Replaying a function: every recorded call of it, and at least `least` of them.
+fn replay_calls(in function: Str, kind: u64, least: u64) -> bool {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut seen: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if is_call_of(in text, c, in function) {
+            seen = seen +% 1;
+            let ok = if kind == CHECK_UPDATE {
+                check_update(in text, in ix, c)
+            } else if kind == CHECK_OPEN {
+                check_open(in text, in ix, c)
+            } else {
+                check_sugar(in text, in ix, c)
+            };
+            all_match = all_match && ok;
+        }
+    }
+    all_match && seen >= least
+}
+
+test {
+    fn test_incremental_update() -> bool {
+        replay_calls(in FN_INCREMENTAL_UPDATE, CHECK_UPDATE, LEAST_INCREMENTAL_UPDATE)
+    }
+
+    fn test_incremental_open() -> bool {
+        replay_calls(in FN_INCREMENTAL_OPEN, CHECK_OPEN, LEAST_INCREMENTAL_OPEN)
+    }
+
+    fn test_sugar_expand() -> bool {
+        replay_calls(in FN_SUGAR_EXPAND, CHECK_EXPAND, LEAST_SUGAR_EXPAND)
+    }
+}

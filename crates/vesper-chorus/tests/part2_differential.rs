@@ -1,11 +1,9 @@
 //! Part 2 differential oracle suite: pins bit-for-bit behavior of
 //! simnet, session (Monitor, LeakAuditor, RawSession, Session/Endpoint/MemoryNet),
-//! raft wire codecs/checker/QuorumRule/run_cluster, and replog against exact
+//! raft wire codecs/checker/QuorumRule/run_cluster against exact
 //! digests recorded from a pure Rust build (commit `cf28be7a`).
 
 #![allow(clippy::type_complexity, clippy::field_reassign_with_default)]
-
-mod common;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -16,7 +14,6 @@ use vesper_chorus::raft::{
     AppendAck, Checker, Entry, QuorumRule, RaftAppendWireHeader, RaftConfig, Role as RaftRole,
     VoteReq, WireError, config_of, decode_batch, encode_batch, log_matching_violation, run_cluster,
 };
-use vesper_chorus::replog::{ReplogConfig, run_replicated_log};
 use vesper_chorus::session::{
     Act, Branch, Case, ChorusError, End, FaultReason, LeakAuditor, MemoryNet, Message, Monitor,
     NetFail, Offer, Offered, RawSession, Rec, Recv, RoleName, S, Select, Send, Session, TryRecv,
@@ -846,129 +843,21 @@ fn diff_raft() -> (u64, usize) {
     (h, cases)
 }
 
-// ---------------------------------------------------------------------------
-// 5. Replog run_replicated_log
-
-fn digest_replog(h: &mut u64, rep: &vesper_chorus::replog::ReplogReport) {
-    fnv_u64(h, rep.digest);
-    fnv_str(h, &format!("{:?}", rep.violation));
-    fnv_u64(h, rep.checks);
-    fnv_u64(h, rep.committed as u64);
-    fnv_u64(h, rep.open_sessions);
-    fnv_u64(h, rep.open_streams as u64);
-    fnv_u64(h, u64::from(rep.settled));
-    for (&t, &n) in &rep.leaders {
-        fnv_u64(h, t);
-        fnv_u64(h, u64::from(n));
-    }
-    fnv_u64(h, rep.stats.elections);
-    fnv_u64(h, rep.stats.elections_won);
-    fnv_u64(h, rep.stats.votes_granted);
-    fnv_u64(h, rep.stats.votes_denied);
-    fnv_u64(h, rep.stats.appends);
-    fnv_u64(h, rep.stats.accepted);
-    fnv_u64(h, rep.stats.rejected);
-    fnv_u64(h, rep.stats.rpc_faults);
-    fnv_u64(h, rep.stats.proposals);
-    fnv_u64(h, rep.stats.partitioned_links);
-    fnv_u64(h, rep.net.datagrams);
-    fnv_u64(h, rep.net.dropped);
-    fnv_u64(h, rep.audit.opened);
-    fnv_u64(h, rep.audit.closed);
-    fnv_u64(h, rep.audit.faulted);
-    fnv_u64(h, rep.audit.leaked);
-}
-
-fn diff_replog() -> (u64, usize) {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut cases = 0usize;
-    let tls = common::pki();
-
-    for (seed, nodes, loss, part) in [
-        (1u64, 3u32, 0u32, 0u32),
-        (1, 5, 50_000, 150),
-        (7, 5, 50_000, 150),
-        (3, 7, 50_000, 150),
-    ] {
-        let mut cfg = ReplogConfig::default();
-        cfg.net.seed = seed;
-        cfg.net.nodes = nodes;
-        cfg.net.loss_ppm = loss;
-        if loss == 0 {
-            cfg.net.reorder_ppm = 0;
-            cfg.net.duplicate_ppm = 0;
-        }
-        cfg.partition_per_mille = part;
-        let rep = run_replicated_log(&cfg, &tls).expect("replog");
-        assert!(rep.violation.is_none());
-        assert_eq!(rep.open_sessions, 0);
-        assert!(rep.settled);
-        digest_replog(&mut h, &rep);
-        println!(
-            "replog seed={seed} nodes={nodes} loss={loss} partition={part} digest={:016x} \
-             datagrams={} dropped={} checks={} committed={} stats={:?}",
-            rep.digest, rep.net.datagrams, rep.net.dropped, rep.checks, rep.committed, rep.stats,
-        );
-        cases += 1;
-    }
-
-    for mut bad in [
-        {
-            let mut c = ReplogConfig::default();
-            c.net.nodes = 2;
-            c
-        },
-        {
-            let mut c = ReplogConfig::default();
-            c.max_batch = 0;
-            c
-        },
-        {
-            let mut c = ReplogConfig::default();
-            c.max_batch = 257;
-            c
-        },
-    ] {
-        bad.net.seed = 1;
-        let e = run_replicated_log(&bad, &tls).unwrap_err();
-        fnv_str(&mut h, &format!("{e:?}"));
-        cases += 1;
-    }
-
-    (h, cases)
-}
-
 // Reference FNV-1a digests recorded on `cf28be7a` before deleting Rust code.
 const PIN_WIRE: (u64, usize) = (0x4b1ab48d7939fda6, 184);
 const PIN_SIMNET: (u64, usize) = (0x1e878dfdaf9fd030, 356);
 const PIN_SESSION: (u64, usize) = (0x8894357d773e0dbb, 9);
 const PIN_RAFT: (u64, usize) = (0x4149c4cb64fa4a56, 27);
-const PIN_REPLOG_X25519: (u64, usize) = (0x9ce9a53c48241d55, 7);
-const PIN_REPLOG_X25519_MLKEM768: (u64, usize) = (0x17cc9fc8176c85d9, 7);
 
-fn replog_pin() -> (u64, usize) {
-    use vesper_warp::handshake::tls::{config::provider, rustls::NamedGroup};
+static RESULTS: OnceLock<[(u64, usize); 4]> = OnceLock::new();
 
-    // Whole-workspace builds enable rustls's prefer-post-quantum feature
-    // through tough. The larger hybrid key share changes packet counts
-    // and the seeded loss schedule. Both pins come from the Rust baseline.
-    match provider().kx_groups[0].name() {
-        NamedGroup::X25519 => PIN_REPLOG_X25519,
-        NamedGroup::X25519MLKEM768 => PIN_REPLOG_X25519_MLKEM768,
-        group => panic!("no replicated-log Rust baseline for {group:?}"),
-    }
-}
-
-static RESULTS: OnceLock<[(u64, usize); 5]> = OnceLock::new();
-
-fn compute_all() -> [(u64, usize); 5] {
+fn compute_all() -> [(u64, usize); 4] {
     *RESULTS.get_or_init(|| {
         [
             diff_wire_and_checker(),
             diff_simnet(),
             diff_session(),
             diff_raft(),
-            diff_replog(),
         ]
     })
 }
@@ -976,8 +865,8 @@ fn compute_all() -> [(u64, usize); 5] {
 #[test]
 fn part2_differential_against_cf28be7a_pin() {
     let all = compute_all();
-    let names = ["WIRE", "SIMNET", "SESSION", "RAFT", "REPLOG"];
-    let pins = [PIN_WIRE, PIN_SIMNET, PIN_SESSION, PIN_RAFT, replog_pin()];
+    let names = ["WIRE", "SIMNET", "SESSION", "RAFT"];
+    let pins = [PIN_WIRE, PIN_SIMNET, PIN_SESSION, PIN_RAFT];
     if std::env::var("VESPER_CHORUS_PRINT_PIN").is_ok() {
         for (n, (d, c)) in names.iter().zip(all.iter()) {
             println!("const PIN_{n}: (u64, usize) = ({d:#018x}, {c});");

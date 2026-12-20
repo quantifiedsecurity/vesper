@@ -531,6 +531,10 @@ fn inert(in flow: Fx, in ast: Ast, expr: u32) -> bool {
 // ---------------------------------------------------------------- environment
 
 // Environment rows: old name (symbol), purpose, number.
+// The AST kind of a constructor pattern, and the words of one environment entry (symbol, purpose, number).
+const PATTERN_CONSTRUCTOR: u8 = 5;
+const ENV_ENTRY_WORDS: u64 = 3;
+
 fn env_push(inout env: ChunkSeq[u64], sym: u32, purpose: u64, number: u64) {
     env.push(widen_u64(sym));
     env.push(purpose);
@@ -538,11 +542,11 @@ fn env_push(inout env: ChunkSeq[u64], sym: u32, purpose: u64, number: u64) {
 }
 
 fn env_len(in env: Slice[u64]) -> u64 {
-    env.len() / 3
+    env.len() / ENV_ENTRY_WORDS
 }
 
 fn env_truncate(inout env: ChunkSeq[u64], n: u64) {
-    env.truncate(n *% 3);
+    env.truncate(n *% ENV_ENTRY_WORDS);
 }
 
 // The newest entry of `sym`, or NONE.
@@ -578,6 +582,9 @@ fn shorthand(in flow: Fx, in skeleton: Sk, in ast: Ast, sym: u32, start: u64, en
     }
 }
 
+// The constructor name of an or-pattern.
+const OR_PATTERN: Str = "$or_pattern";
+
 // `self.pattern_using(p, env, shorthand, alternatives)`.
 fn pattern_using(
     inout flow: Fx,
@@ -591,6 +598,33 @@ fn pattern_using(
     let pat_node = pat_at(in ast, pat);
     let start = widen_u64(pat_node.start);
     let end = widen_u64(pat_node.end);
+    if pat_node.kind == PATTERN_CONSTRUCTOR && name_is(in ast, pat_node.a, in OR_PATTERN.as_bytes()) {
+        // The alternatives of an or-pattern bind the names of the first one to the same fresh names.
+        let count = list_len(in ast, pat_node.b) >> 1;
+        if count == 0 {
+            return;
+        }
+        let first = env_len(in env.as_slice());
+        pattern_using(inout flow, in skeleton, in ast, list_at(in ast, pat_node.b, 1), inout env, false, in alts);
+        let after = env_len(in env.as_slice());
+        let mut bindings = ChunkSeq::new[u64]();
+        for i in (first *% ENV_ENTRY_WORDS)..(after *% ENV_ENTRY_WORDS) {
+            bindings.push(w64(in env, i));
+        }
+        for i in 1..count {
+            pattern_using(
+                inout flow,
+                in skeleton,
+                in ast,
+                list_at(in ast, pat_node.b, inc(i << 1)),
+                inout env,
+                false,
+                in bindings,
+            );
+            env_truncate(inout env, after);
+        }
+        return;
+    }
     if pat_node.kind == 2 {
         if starts_with_mark(in flow, in ast, pat_node.a)
             || !slice_is(in flow, in skeleton, start, end, in ast, pat_node.a)

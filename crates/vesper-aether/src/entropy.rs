@@ -53,10 +53,7 @@ impl Drop for CloneEntropy {
     }
 }
 
-#[cfg(any(
-    test,
-    not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
-))]
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
 mod reference {
     use super::*;
     const CONTEXT: &str = "vesper.aether.clone-entropy/1";
@@ -128,10 +125,10 @@ impl CloneEntropy {
     /// both sources are unavailable.
     pub fn gather() -> Result<Self, EntropyError> {
         let mut bytes = [0; CLONE_ENTROPY_BYTES];
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let (have_hw, os) =
             crate::entropy_binding::gather_entropy(&mut bytes).ok_or(EntropyError::NoSource)?;
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let (have_hw, os) = reference::gather(&mut bytes)?;
         Ok(Self {
             bytes,
@@ -161,12 +158,7 @@ impl CloneEntropy {
     }
 }
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    target_arch = "x86_64",
-    feature = "vesper-port"
-))]
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests {
     use super::reference::{SOURCE_BYTES, derive};
     use super::*;
@@ -183,10 +175,12 @@ mod tests {
 
     #[test]
     fn source_order_and_presence_match_blake3_reference() {
+        let mut cases = 0;
         for seed in u8::MIN..=u8::MAX {
             let (hw, os) = sources(seed);
             for have_hw in [false, true] {
                 for have_os in [false, true] {
+                    cases += 1;
                     let mut out = [0xa5; CLONE_ENTROPY_BYTES];
                     let mixed = mix_entropy(
                         if have_hw { &hw } else { &[] },
@@ -206,6 +200,8 @@ mod tests {
                 }
             }
         }
+        assert_eq!(cases, 1_024);
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
     #[test]
@@ -241,6 +237,7 @@ mod tests {
 
     #[test]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    #[cfg(feature = "vesper-port")]
     fn abba_entropy_mix() {
         use std::hint::black_box;
 

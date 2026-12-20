@@ -1,0 +1,295 @@
+// Module corim_appraise of @vesper/aegis: CCA appraisal of a verified token
+// against the reference values of a CoRIM store (src/corim.rs
+// `appraise_cca_with_options`). The token and the store are packed into the
+// words and bytes that module corim_cca reads (src/port.rs
+// `cca_appraise_with_options`); the appraisal comes back as typed fields.
+use self::AtErr;
+use self::cbor_call::zeros_u64;
+use self::cca_error::cca_attest_error;
+use self::cca_types::VerifiedCcaToken;
+use self::corim_cca::cca_appraise;
+use self::corim_store::copy_bytes;
+use self::corim_types::{CcaAppraisal, CcaAppraisalOptions, CcaCorimStore, RawValue};
+use self::error::AttestError;
+
+// Initial capacity of the words and bytes handed to the appraisal.
+const APPRAISE_WORDS_CAPACITY: u64 = 256;
+const APPRAISE_BYTES_CAPACITY: u64 = 2048;
+
+// Layout of the appraisal's output words (corim_cca.ves).
+const APPRAISAL_OUT_LEN: u64 = 16;
+const APPRAISAL_COUNT: u64 = 0;
+const APPRAISAL_PLATFORM_REFERENCE: u64 = 1;
+const APPRAISAL_SW_COMPONENTS: u64 = 2;
+const APPRAISAL_CONFIG: u64 = 3;
+const APPRAISAL_MANUFACTURING_CONFIG: u64 = 4;
+const APPRAISAL_ROTPKS: u64 = 5;
+const APPRAISAL_REALM_REFERENCE: u64 = 6;
+const APPRAISAL_REMS_CONSTRAINED: u64 = 7;
+const CCA_REMS: u64 = 4;
+const APPRAISAL_PERSONALIZATION: u64 = 11;
+// The number of output words an appraisal fills.
+const APPRAISAL_WORDS: u64 = 11;
+
+fn b2w(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+fn push_bytes(inout b: ChunkSeq[u8], in s: Slice[u8]) -> (u64, u64) {
+    let off = b.len();
+    b.extend(in s);
+    (off, s.len())
+}
+
+// An optional byte string: presence, offset and length.
+fn push_opt(inout w: ChunkSeq[u64], inout b: ChunkSeq[u8], in s: Option[ChunkSeq[u8]]) {
+    match s {
+        Option::Some(bytes) => {
+            let (off, len) = push_bytes(inout b, in bytes.as_slice());
+            w.push(1);
+            w.push(off);
+            w.push(len);
+        }
+        Option::None => {
+            w.push(0);
+            w.push(0);
+            w.push(0);
+        }
+    }
+}
+
+fn push_chunk(inout w: ChunkSeq[u64], inout b: ChunkSeq[u8], in s: ChunkSeq[u8]) {
+    let (off, len) = push_bytes(inout b, in s.as_slice());
+    w.push(off);
+    w.push(len);
+}
+
+fn push_raw_opt(inout w: ChunkSeq[u64], inout b: ChunkSeq[u8], in r: Option[RawValue]) {
+    match r {
+        Option::Some(v) =>
+            push_opt(inout w, inout b, in Option::Some(copy_bytes(in v.value.as_slice()))),
+        Option::None => push_opt(inout w, inout b, in Option::None),
+    }
+}
+
+fn appraise_words(
+    in w: ChunkSeq[u64],
+    in b: ChunkSeq[u8]
+) -> ChunkSeq[u64] eff [Fail[AttestError]] {
+    let mut w_out: ChunkSeq[u64] = zeros_u64(APPRAISAL_OUT_LEN);
+    handle Fail[AtErr] in {
+        cca_appraise(in w.as_slice(), in b.as_slice(), inout w_out.as_slice_mut());
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(cca_attest_error(e))
+    }
+    w_out
+}
+
+fn out_word(in w_out: ChunkSeq[u64], at: u64) -> u64 {
+    w_out.try_get(at).unwrap_or(0)
+}
+
+// Appraise a verified CCA token against the store's reference values:
+// exactly one platform reference and one realm reference must match.
+pub fn appraise_cca_with_options(
+    in verified: VerifiedCcaToken,
+    in store: CcaCorimStore,
+    opts: CcaAppraisalOptions,
+) -> CcaAppraisal eff [Fail[AttestError]] {
+    let mut w: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](APPRAISE_WORDS_CAPACITY);
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](APPRAISE_BYTES_CAPACITY);
+    w.push(b2w(opts.compare_signer_id));
+    push_chunk(inout w, inout b, in verified.token.platform_claims.implementation_id);
+
+    w.push(verified.token.platform_claims.sw_components.len());
+    let mut i = 0;
+    loop {
+        if i == verified.token.platform_claims.sw_components.len() {
+            break;
+        }
+        match verified.token.platform_claims.sw_components.try_get(i) {
+            Option::Some(sw) => {
+                push_chunk(inout w, inout b, in sw.measurement_value);
+                push_chunk(inout w, inout b, in sw.signer_id);
+                push_opt(inout w, inout b, in sw.measurement_type);
+                push_opt(inout w, inout b, in sw.version);
+                push_opt(inout w, inout b, in sw.measurement_description);
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    push_opt(inout w, inout b, in verified.token.platform_claims.config);
+    push_opt(inout w, inout b, in verified.token.platform_claims.manufacturing_config);
+    w.push(verified.token.platform_claims.tbb_rotpks.len());
+    let mut r = 0;
+    loop {
+        if r == verified.token.platform_claims.tbb_rotpks.len() {
+            break;
+        }
+        match verified.token.platform_claims.tbb_rotpks.try_get(r) {
+            Option::Some(k) => {
+                push_chunk(inout w, inout b, in k.name);
+                w.push(k.index);
+                push_chunk(inout w, inout b, in k.hash);
+            }
+            Option::None => {}
+        }
+        r = r +% 1;
+    }
+
+    push_chunk(inout w, inout b, in verified.token.realm_claims.initial_measurement);
+    let mut m = 0;
+    loop {
+        if m == verified.token.realm_claims.extensible_measurements.len() {
+            break;
+        }
+        match verified.token.realm_claims.extensible_measurements.try_get(m) {
+            Option::Some(rem) => push_chunk(inout w, inout b, in rem),
+            Option::None => {}
+        }
+        m = m +% 1;
+    }
+    push_chunk(inout w, inout b, in verified.token.realm_claims.personalization);
+
+    w.push(store.platform.len());
+    let mut p = 0;
+    loop {
+        if p == store.platform.len() {
+            break;
+        }
+        match store.platform.try_get(p) {
+            Option::Some(pr) => {
+                let body_slot = w.len();
+                w.push(0);
+                let body_start = w.len();
+                push_chunk(inout w, inout b, in pr.implementation_id);
+                w.push(pr.sw_components.len());
+                let mut s = 0;
+                loop {
+                    if s == pr.sw_components.len() {
+                        break;
+                    }
+                    match pr.sw_components.try_get(s) {
+                        Option::Some(sw) => {
+                            push_opt(inout w, inout b, in sw.name);
+                            push_opt(inout w, inout b, in sw.version);
+                            push_chunk(inout w, inout b, in sw.signer_id);
+                            w.push(sw.digests.len());
+                            let mut d = 0;
+                            loop {
+                                if d == sw.digests.len() {
+                                    break;
+                                }
+                                match sw.digests.try_get(d) {
+                                    Option::Some(dg) => {
+                                        w.push(wrapping_u64(dg.alg));
+                                        push_chunk(inout w, inout b, in dg.value);
+                                    }
+                                    Option::None => {}
+                                }
+                                d = d +% 1;
+                            }
+                        }
+                        Option::None => {}
+                    }
+                    s = s +% 1;
+                }
+                push_raw_opt(inout w, inout b, in pr.config);
+                push_raw_opt(inout w, inout b, in pr.manufacturing_config);
+                w.push(pr.rotpks.len());
+                let mut k = 0;
+                loop {
+                    if k == pr.rotpks.len() {
+                        break;
+                    }
+                    match pr.rotpks.try_get(k) {
+                        Option::Some(rk) => {
+                            push_chunk(inout w, inout b, in rk.name);
+                            w.push(rk.index);
+                            w.push(rk.hashes.len());
+                            let mut h = 0;
+                            loop {
+                                if h == rk.hashes.len() {
+                                    break;
+                                }
+                                match rk.hashes.try_get(h) {
+                                    Option::Some(hash) => push_chunk(inout w, inout b, in hash),
+                                    Option::None => {}
+                                }
+                                h = h +% 1;
+                            }
+                        }
+                        Option::None => {}
+                    }
+                    k = k +% 1;
+                }
+                let body_len = w.len() -% body_start;
+                w.try_set(body_slot, body_len);
+            }
+            Option::None => {}
+        }
+        p = p +% 1;
+    }
+
+    w.push(store.realm.len());
+    let mut q = 0;
+    loop {
+        if q == store.realm.len() {
+            break;
+        }
+        match store.realm.try_get(q) {
+            Option::Some(rr) => {
+                push_chunk(inout w, inout b, in rr.rim);
+                let mut e = 0;
+                loop {
+                    if e == rr.rems.len() {
+                        break;
+                    }
+                    match rr.rems.try_get(e) {
+                        Option::Some(rem) => push_opt(inout w, inout b, in rem),
+                        Option::None => {}
+                    }
+                    e = e +% 1;
+                }
+                push_opt(inout w, inout b, in rr.personalization);
+            }
+            Option::None => {}
+        }
+        q = q +% 1;
+    }
+
+    let w_out = appraise_words(in w, in b);
+    let mut rems: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](CCA_REMS);
+    let mut n = 0;
+    loop {
+        if n == CCA_REMS {
+            break;
+        }
+        rems.push(out_word(in w_out, APPRAISAL_REMS_CONSTRAINED +% n) != 0);
+        n = n +% 1;
+    }
+    CcaAppraisal {
+        platform_reference: out_word(in w_out, APPRAISAL_PLATFORM_REFERENCE),
+        sw_components_matched: out_word(in w_out, APPRAISAL_SW_COMPONENTS),
+        config_matched: out_word(in w_out, APPRAISAL_CONFIG) != 0,
+        manufacturing_config_matched: out_word(in w_out, APPRAISAL_MANUFACTURING_CONFIG) != 0,
+        rotpks_matched: out_word(in w_out, APPRAISAL_ROTPKS),
+        realm_reference: out_word(in w_out, APPRAISAL_REALM_REFERENCE),
+        rems_constrained: rems,
+        personalization_matched: out_word(in w_out, APPRAISAL_PERSONALIZATION) != 0,
+    }
+}
+
+// The strict reading of the CCA endorsement profile.
+pub fn appraise_cca(
+    in verified: VerifiedCcaToken,
+    in store: CcaCorimStore
+) -> CcaAppraisal eff [Fail[AttestError]] {
+    appraise_cca_with_options(
+        in verified,
+        in store,
+        CcaAppraisalOptions { compare_signer_id: true }
+    )
+}

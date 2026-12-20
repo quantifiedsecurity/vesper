@@ -1,0 +1,61 @@
+"""Run the realtime verifier over the audio path of @vesper/resonance.
+
+The verifier is the Vesper compiler's native check (`emit --verify-realtime`). `rt_audio` must
+pass on x86-64 and AArch64: it allocates nothing and reaches no unbounded loop or unknown callee.
+`compile_schedule` allocates, so the control policy must reject it. Together they show that the
+verifier still tells a realtime-safe path from one that is not. The compiler is
+`VESPER_PORT_COMPILER`, or the shipped compiler Bazel builds.
+"""
+
+load("./lib/process.axl", "command", "scratch_dir")
+load("./port-abi.axl", "port_compiler")
+
+_PACKAGE = "packages/vesper-resonance"
+_POLICY_DIR = "/realtime/"
+_AUDIO_ENTRY = "rt_audio"
+_AUDIO_POLICY = "realtime-policy.json"
+_CONTROL_ENTRY = "compile_schedule"
+_CONTROL_POLICY = "realtime-control.json"
+_AUDIO_TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+_FINDINGS_SUFFIX = "native verifier finding(s)"
+_UNBOUNDED_LOOP = "error[realtime/rt-unbounded-loop]"
+_UNKNOWN_CALLEE = "error[realtime/rt-unknown-callee]"
+
+def _output(ctx: TaskContext, root: str, compiler: str, entry: str, policy: str, artifact: str, target: str = ""):
+    argv = ["emit", _PACKAGE, "--emit", "object", "-o", artifact, "--entry", entry]
+    if target:
+        argv.extend(["--target", target])
+    argv.extend(["--verify-realtime", "--verify-policy", _PACKAGE + _POLICY_DIR + policy])
+    return command(ctx, compiler, argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
+
+def _test_resonance_realtime(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    compiler = port_compiler(ctx, root)
+    artifact = scratch_dir(ctx, "vesper-realtime-") + "/audio.o"
+    for target in _AUDIO_TARGETS:
+        result = _output(ctx, root, compiler, _AUDIO_ENTRY, _AUDIO_POLICY, artifact, target)
+        log = result.stdout + "\n" + result.stderr
+        lines = log.splitlines()
+        finding = any([line.endswith(_FINDINGS_SUFFIX) for line in lines])
+        unexpected = any([
+            line.startswith("error:") or ("error[" in line and _UNBOUNDED_LOOP not in line)
+            for line in lines
+        ])
+        if (not result.status.success and not finding) or unexpected or "panicked" in log or "was not emitted" in log:
+            ctx.std.io.stderr.write(log)
+            ctx.std.process.exit(1, "The realtime verifier rejected the audio path of @vesper/resonance on " + target)
+
+    result = _output(ctx, root, compiler, _CONTROL_ENTRY, _CONTROL_POLICY, artifact)
+    log = result.stdout + "\n" + result.stderr
+    if _UNKNOWN_CALLEE not in log:
+        ctx.std.io.stderr.write(log)
+        ctx.std.process.exit(1, "The realtime verifier's positive control was not rejected")
+    ctx.std.io.stdout.write("Realtime verifier accepted both audio targets and rejected the allocation control\n")
+    return 0
+
+test_resonance_realtime = task(
+    kind = "test-resonance-realtime",
+    group = ["acceptance"],
+    summary = "Run the realtime verifier over the audio path and the allocation control of @vesper/resonance",
+    implementation = _test_resonance_realtime,
+)

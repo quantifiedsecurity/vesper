@@ -14,7 +14,7 @@ use vesper_beacon_arrow::otap::{
     LogsEncoder, MetricsEncoder, NumberPoint, NumberValue, OtapSpan, Severity, SpanEvent, SpanLink,
     TraceEncoder,
 };
-use vesper_beacon_arrow::otap::{IdEncoding, schema};
+use vesper_beacon_arrow::otap::{IdEncoding, Resource, ResourceGroup, Scope, schema};
 
 const SCHEMA: u64 = 1;
 const DICTIONARY: u64 = 2;
@@ -895,6 +895,7 @@ fn independent_columns_emit_dictionary_deltas_and_roll_over_together() {
         ..EncoderConfig::default()
     });
     let mut writer = Writer::new(Kind::LogAttrs as u64, false, false, CAP as u64);
+    let mut row_writer = Writer::new(Kind::LogAttrs as u64, false, false, CAP as u64);
     for (generation, route) in [(0, "/a"), (0, "/a"), (0, "/b"), (1, "/c"), (1, "/b")] {
         let batch = encoder.encode_logs(&[logs(route), logs(route)]).unwrap();
         let payload = batch
@@ -931,6 +932,27 @@ fn independent_columns_emit_dictionary_deltas_and_roll_over_together() {
         assert!(writer.batch(2, &lengths, &cells));
         assert_eq!(writer.as_ref().generation(), generation);
         assert_same(&payload.record, writer.as_ref().wire().as_slice());
+        let row = [
+            2,
+            KEY.len() as i64,
+            1,
+            route.len() as i64,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+        ];
+        let mut raw = Vec::new();
+        for id in [0u16, 1] {
+            raw.extend_from_slice(&id.to_le_bytes());
+            raw.extend_from_slice(KEY);
+            raw.push(schema::value_type::STR);
+            raw.extend_from_slice(route.as_bytes());
+        }
+        assert!(row_writer.rows(2, &row.repeat(2), &raw));
+        assert_eq!(row_writer.as_ref().generation(), generation);
+        assert_same(&payload.record, row_writer.as_ref().wire().as_slice());
     }
 }
 
@@ -1091,8 +1113,81 @@ fn check_child_ids(batch: &BatchArrowRecords, kind: Kind, config: EncoderConfig,
     }
 }
 
+// Read absolute values from the plain Rust stream. The adapter changes only
+// the traversal order. The expected stream is a separate Rust encoding.
+fn absolute_rows(record: &[u8]) -> (usize, Vec<i64>, Vec<u8>) {
+    let mut reader = beacon_ipc::Reader::new();
+    let mut lengths = Vec::new();
+    let mut bytes = Vec::new();
+    assert!(reader.payload(
+        record,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        &mut lengths,
+        &mut bytes
+    ));
+    let rows = reader.as_ref().stream().rows() as usize;
+    let mut cursor = 0;
+    let cells = lengths
+        .iter()
+        .map(|&len| {
+            let start = cursor;
+            cursor += len.max(0) as usize;
+            &bytes[start..cursor]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cursor, bytes.len());
+    let mut sizes = Vec::new();
+    let mut raw = Vec::new();
+    for row in 0..rows {
+        for index in (row..lengths.len()).step_by(rows) {
+            sizes.push(lengths[index]);
+            raw.extend_from_slice(cells[index]);
+        }
+    }
+    (rows, sizes, raw)
+}
+
+fn compare_rows(
+    plain: &BatchArrowRecords,
+    expected: &BatchArrowRecords,
+    config: EncoderConfig,
+) -> usize {
+    assert_eq!(plain.arrow_payloads.len(), expected.arrow_payloads.len());
+    for (source, target) in plain.arrow_payloads.iter().zip(&expected.arrow_payloads) {
+        assert_eq!(source.r#type, target.r#type);
+        let (rows, sizes, raw) = absolute_rows(&source.record);
+        let compressed = config.ipc_compression == IpcCompression::Zstd;
+        let mut writer = Writer::new(
+            target.r#type as u64,
+            config.id_encoding == IdEncoding::Plain,
+            compressed,
+            config.max_dictionary_entries as u64,
+        );
+        assert!(
+            writer.rows(rows as u64, &sizes, &raw),
+            "payload {}",
+            target.r#type
+        );
+        let output = writer.as_ref().wire();
+        if !compressed {
+            assert_same(&target.record, output.as_slice());
+        }
+        let decode = |data: &[u8]| {
+            let stream = [data, EOS].concat();
+            StreamReader::try_new(stream.as_slice(), None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(decode(&target.record), decode(output.as_slice()));
+    }
+    expected.arrow_payloads.len()
+}
+
 #[test]
-fn event_link_and_exemplar_runs_match_rust_arrow_batches() {
+fn planned_rows_match_rust_arrow_batches() {
     let pool = SpanPool::<2>::new(17, NonZeroU64::MIN, 1).unwrap();
     let mut ring = TelemetryRing::<2>::default();
     pool.start_span(None, SpanSchema::Request, 1_000, 10)
@@ -1107,8 +1202,12 @@ fn event_link_and_exemplar_runs_match_rust_arrow_batches() {
         (4, "λ", 8),
         (5, "λ", 8),
     ] {
-        spans[row].events.push(SpanEvent::new(name, 1_001));
-        spans[row].links.push(SpanLink::new(trace, row as u64));
+        let mut event = SpanEvent::new(name, 1_001);
+        event.attributes.insert("attempt", 3i64).unwrap();
+        spans[row].events.push(event);
+        let mut link = SpanLink::new(trace, row as u64);
+        link.attributes.insert("peer", "λ").unwrap();
+        spans[row].links.push(link);
     }
     let histogram = vesper_beacon::FastLogHistogram::default();
     let exponential = vesper_beacon::ExponentialHistogram::default();
@@ -1125,15 +1224,48 @@ fn event_link_and_exemplar_runs_match_rust_arrow_batches() {
         NumberValue::Double(f64::INFINITY),
     ] {
         let mut point = NumberPoint::gauge("work", "", 20, NumberValue::Int(5));
-        point.exemplars.push(Exemplar::new(19, value));
+        let mut exemplar = Exemplar::new(19, value);
+        exemplar
+            .filtered_attributes
+            .insert("region", "west")
+            .unwrap();
+        point.attributes.insert("name", "work").unwrap();
+        point.exemplars.push(exemplar.clone());
         points.push(point.into());
         let mut hist = HistogramPoint::new("latency", "ns", 10, 20, &histogram);
-        hist.exemplars.push(Exemplar::new(19, value));
+        hist.attributes.insert("name", "latency").unwrap();
+        hist.exemplars.push(exemplar.clone());
         points.push(hist.into());
         let mut exp = ExpHistogramPoint::from_histogram("duration", "ns", 10, 20, &exponential);
-        exp.exemplars.push(Exemplar::new(19, value));
+        exp.attributes.insert("name", "duration").unwrap();
+        exp.exemplars.push(exemplar);
         points.push(exp.into());
     }
+    let groups = ["a", "b", "c"].map(|name| {
+        let mut resource = Resource::default();
+        resource.attributes.insert("host", name).unwrap();
+        let mut scope = Scope::default();
+        scope.attributes.insert("service", "search").unwrap();
+        ResourceGroup::single(
+            resource,
+            scope,
+            vec![logs("λ"), LogRecord::default(), logs("λ")],
+        )
+    });
+    let plain = EncoderConfig {
+        id_encoding: IdEncoding::Plain,
+        ..EncoderConfig::default()
+    };
+    let trace_rows = TraceEncoder::new(plain).encode_spans(&spans).unwrap();
+    let metric_rows = MetricsEncoder::new(plain).encode_points(&points).unwrap();
+    let log_rows = LogsEncoder::new(plain).encode(&groups).unwrap();
+    const PAYLOAD_KINDS: usize = 23;
+    let kinds = [&trace_rows, &metric_rows, &log_rows]
+        .into_iter()
+        .flat_map(|batch| batch.arrow_payloads.iter().map(|payload| payload.r#type))
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(kinds.len(), PAYLOAD_KINDS);
+    let mut cases = 0;
     for id_encoding in [IdEncoding::Plain, IdEncoding::Transport] {
         for ipc_compression in [IpcCompression::None, IpcCompression::Zstd] {
             let config = EncoderConfig {
@@ -1142,10 +1274,17 @@ fn event_link_and_exemplar_runs_match_rust_arrow_batches() {
                 ..EncoderConfig::default()
             };
             let traces = TraceEncoder::new(config).encode_spans(&spans).unwrap();
+            cases += compare_rows(&trace_rows, &traces, config);
+            cases += compare_rows(
+                &log_rows,
+                &LogsEncoder::new(config).encode(&groups).unwrap(),
+                config,
+            );
             for kind in [Kind::SpanEvents, Kind::SpanLinks] {
                 check_child_ids(&traces, kind, config, &[1, 1, 3, 4, 5]);
             }
             let metrics = MetricsEncoder::new(config).encode_points(&points).unwrap();
+            cases += compare_rows(&metric_rows, &metrics, config);
             for kind in [
                 Kind::NumberDpExemplars,
                 Kind::HistogramDpExemplars,
@@ -1155,6 +1294,98 @@ fn event_link_and_exemplar_runs_match_rust_arrow_batches() {
             }
         }
     }
+    println!("\nflip-gate differential differences=0 cases={cases}");
+}
+
+#[test]
+fn planned_rows_reject_partial_cells_and_backwards_ids() {
+    let sizes = [2, 1, 1, 1, -1, -1, -1, -1, -1];
+    let mut bytes = [7, 0, b'k', schema::value_type::STR, b'v'];
+    let writer = || Writer::new(Kind::LogAttrs as u64, false, false, 8);
+    let mut stream = writer();
+    assert!(stream.rows(1, &sizes, &bytes));
+    assert!(stream.rows(1, &sizes, &bytes));
+    for end in 0..bytes.len() {
+        assert!(!writer().rows(1, &sizes, &bytes[..end]));
+    }
+    assert!(!writer().rows(1, &sizes[..sizes.len() - 1], &bytes));
+    assert!(!writer().rows(0, &sizes, &bytes));
+    let mut both = bytes.to_vec();
+    bytes[0] -= 1;
+    both.extend_from_slice(&bytes);
+    assert!(!stream.rows(2, &sizes.repeat(2), &both));
+    assert!(stream.as_ref().failed());
+    assert!(stream.as_ref().row_indices().as_slice().is_empty());
+    assert!(stream.as_ref().wire().as_slice().is_empty());
+    assert!(!stream.rows(1, &sizes, &bytes));
+    assert!(Writer::new(Kind::LogAttrs as u64, true, false, 8).rows(2, &sizes.repeat(2), &both));
+}
+
+#[test]
+#[ignore = "optimized ABBA timing of an uncompressed logs payload"]
+fn abba_planned_logs() {
+    use std::{hint::black_box, time::Instant};
+    const ROWS: usize = 256;
+    const WARMUP: usize = 3;
+    const PAIRS: usize = 30;
+    const WINDOW: usize = 32;
+    let logs: Vec<_> = (0..ROWS)
+        .map(|i| {
+            let mut log = LogRecord {
+                time_unix_ns: Some(i as u64),
+                severity: Severity::INFO,
+                event_name: Some("request"),
+                ..LogRecord::default()
+            };
+            log.set_body(BODY);
+            log
+        })
+        .collect();
+    let config = EncoderConfig::default();
+    let plain = EncoderConfig {
+        id_encoding: IdEncoding::Plain,
+        ..config
+    };
+    let input = LogsEncoder::new(plain).encode_logs(&logs).unwrap();
+    assert_eq!(input.arrow_payloads.len(), 1);
+    let (rows, sizes, raw) = absolute_rows(&input.arrow_payloads[0].record);
+    assert_eq!(rows, ROWS);
+    let rust = || {
+        LogsEncoder::new(config)
+            .encode_logs(black_box(&logs))
+            .unwrap()
+    };
+    let vesper = || {
+        let mut writer = Writer::new(
+            Kind::Logs as u64,
+            false,
+            false,
+            config.max_dictionary_entries as u64,
+        );
+        assert!(writer.rows(rows as u64, black_box(&sizes), black_box(&raw)));
+        writer
+    };
+    assert_same(
+        &rust().arrow_payloads[0].record,
+        vesper().as_ref().wire().as_slice(),
+    );
+    fn measure<T>(f: &impl Fn() -> T, count: usize) -> u128 {
+        let start = Instant::now();
+        for _ in 0..count {
+            black_box(f());
+        }
+        start.elapsed().as_nanos()
+    }
+    measure(&rust, WARMUP);
+    measure(&vesper, WARMUP);
+    let mut pairs = Vec::with_capacity(PAIRS);
+    for _ in 0..PAIRS {
+        let first = measure(&rust, WINDOW);
+        let middle = measure(&vesper, WINDOW) + measure(&vesper, WINDOW);
+        let last = measure(&rust, WINDOW);
+        pairs.push(format!("{}:{middle}", first + last));
+    }
+    println!("\nflip-gate pairs planned_logs {}", pairs.join(" "));
 }
 
 #[test]

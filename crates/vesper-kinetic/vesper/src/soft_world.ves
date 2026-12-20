@@ -63,10 +63,20 @@ pub const SOFT_CONSTRAINT_LENGTH: u8 = 2;
 pub const SOFT_CONSTRAINT_TET: u8 = 3;
 pub const SOFT_CONSTRAINT_VOLUME: u8 = 4;
 pub const SOFT_CONSTRAINT_COMPLIANCE: u8 = 5;
+pub const SOFT_CONSTRAINT_KIND: u8 = 6;
 
 // The configuration words `new` takes: dt, substeps, gravity (3), ground
 // present (0 or 1), ground y, ground friction.
 const SOFT_CONFIG_WORDS: u64 = 8;
+// Word offsets inside the configuration slice.
+const SOFT_CFG_DT: u64 = 0;
+const SOFT_CFG_SUBSTEPS: u64 = 1;
+const SOFT_CFG_GRAVITY: u64 = 2;
+const SOFT_CFG_HAS_GROUND: u64 = 5;
+const SOFT_CFG_GROUND_Y: u64 = 6;
+const SOFT_CFG_GROUND_FRICTION: u64 = 7;
+const F32_ABS_MASK: u32 = 0x7fffffff;
+const U64_MAX: u64 = 0xffffffffffffffff;
 
 // A deterministic XPBD soft-body world.
 pub struct SoftWorld {
@@ -150,7 +160,7 @@ fn sqrt32(x: f32) -> f32 {
 }
 
 fn abs32(x: f32) -> f32 {
-    from_bits_f32(to_bits_f32(x) & 0x7fffffff)
+    from_bits_f32(to_bits_f32(x) & F32_ABS_MASK)
 }
 
 // `SoftWorld::new`: validates the configuration, the particles (`pw`,
@@ -162,25 +172,26 @@ pub fn new(
     in cw: Slice[u32]
 ) -> SoftWorld eff [Fail[SoftFailure]] {
     if cfg.len() != SOFT_CONFIG_WORDS
+        || word(in cfg, SOFT_CFG_HAS_GROUND) > 1
         || pw.len() % SOFT_PARTICLE_WORDS != 0
         || cw.len() % SOFT_CONSTRAINT_WORDS != 0
     {
         raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_SHAPE));
     }
-    let dt = word(in cfg, 0);
-    let substeps = word(in cfg, 1);
+    let dt = word(in cfg, SOFT_CFG_DT);
+    let substeps = word(in cfg, SOFT_CFG_SUBSTEPS);
     if !(finite_bits(dt) && f(dt) > 0.0) {
         raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_DT));
     }
     if substeps == 0 || substeps > SOFT_MAX_SUBSTEPS {
         raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_SUBSTEPS));
     }
-    let has_ground = word(in cfg, 5) != 0;
-    let ground_y = word(in cfg, 6);
-    let ground_friction = word(in cfg, 7);
-    if !(finite_bits(word(in cfg, 2))
-        && finite_bits(word(in cfg, 3))
-        && finite_bits(word(in cfg, 4)))
+    let has_ground = word(in cfg, SOFT_CFG_HAS_GROUND) != 0;
+    let ground_y = word(in cfg, SOFT_CFG_GROUND_Y);
+    let ground_friction = word(in cfg, SOFT_CFG_GROUND_FRICTION);
+    if !(finite_bits(word(in cfg, SOFT_CFG_GRAVITY))
+        && finite_bits(word(in cfg, SOFT_CFG_GRAVITY +% 1))
+        && finite_bits(word(in cfg, SOFT_CFG_GRAVITY +% 2)))
         || (has_ground && !finite_bits(ground_y))
         || !(finite_bits(ground_friction) && f(ground_friction) >= 0.0)
     {
@@ -223,6 +234,12 @@ pub fn new(
         let t3 = word(in cw, base +% 4);
         let value = word(in cw, base +% 5);
         let compliance = word(in cw, base +% 6);
+        if kind != KIND_DISTANCE && kind != KIND_VOLUME {
+            raise_soft(SoftFailure::InvalidConstraint {
+                constraint: wrapping_usize(c),
+                reason: SOFT_CONSTRAINT_KIND,
+            });
+        }
         if kind == KIND_DISTANCE {
             if widen_u64(t0) >= n || widen_u64(t1) >= n || t0 == t1 {
                 raise_soft(SoftFailure::InvalidConstraint {
@@ -318,9 +335,9 @@ pub fn new(
     SoftWorld {
         dt,
         substeps,
-        gravity_x: word(in cfg, 2),
-        gravity_y: word(in cfg, 3),
-        gravity_z: word(in cfg, 4),
+        gravity_x: word(in cfg, SOFT_CFG_GRAVITY),
+        gravity_y: word(in cfg, SOFT_CFG_GRAVITY +% 1),
+        gravity_z: word(in cfg, SOFT_CFG_GRAVITY +% 2),
         has_ground,
         ground_y,
         ground_friction,
@@ -370,7 +387,7 @@ impl SoftWorld {
     // written back only when every lane is finite, so a failed step leaves
     // the world unchanged.
     pub fn step(inout self) eff [Fail[SoftFailure]] {
-        if self.tick == 0xffffffffffffffff {
+        if self.tick == U64_MAX {
             raise_soft(SoftFailure::TickOverflow);
         }
         let n = self.len();
@@ -646,7 +663,7 @@ pub fn tetrahedral_box(
     let mut constraints: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](
         (edges.len() +% tet_count) *% SOFT_CONSTRAINT_WORDS,
     );
-    let mut last: u64 = 0xffffffffffffffff;
+    let mut last: u64 = U64_MAX;
     for e in 0..edges.len() {
         let key = edges.try_get(e).unwrap_or(0);
         if key == last {

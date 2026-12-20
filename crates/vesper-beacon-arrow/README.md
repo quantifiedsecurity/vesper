@@ -153,9 +153,21 @@ directly through their generated native bindings.
   null. Provide little-endian numbers, raw ID bytes and concatenated list
   items. The writer generates validity bitmaps, offsets and dictionary
   indices. A generation change requires a new schema ID for that payload.
+  `writer_rows` accepts those scalar and list cells in row order with
+  absolute IDs. It derives the column count from the stream schema, skips
+  struct parents and keeps list elements together. It applies nullable
+  deltas to primary, resource and scope IDs, row deltas to point parents
+  and typed quasi-deltas to attribute, event, link and exemplar parents.
+  Plain IDs pass through unchanged. An invalid row shape or a decreasing
+  ID within a delta run fails the writer and clears its wire output.
   `:ipc_differential` compares all 23 emitted schemas under both ID policies
   with Arrow Rust, tests dictionary deltas and rollover, compares uncompressed
   payload bytes and independently decodes compressed logs, metrics and traces.
+  `aspect ci flip-gate -- beacon-arrow-planning` checks all 23 payloads
+  with both ID policies and both compression modes. Its ABBA measurement
+  covers a fresh 256-row uncompressed log stream from typed Rust records
+  or Vesper scalar rows. Input construction and network transport are
+  outside the timed windows.
 * `vesper/otlp` reads and writes OTLP export requests and partial-success
   responses. Start a message at node zero with `otlp_new` and add typed
   fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field

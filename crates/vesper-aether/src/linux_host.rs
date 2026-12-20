@@ -5,11 +5,11 @@
 //! `-sys` crate runs bindgen against kernel headers at build time, which the
 //! hermetic Bazel build cannot do. The numbers use the generic `_IOC` encoding
 //! shared by x86_64 and AArch64; this module is built only there. KVM goes
-//! through `kvm-ioctls` by default, or the Vesper host ABI with `vesper-port`.
+//! through the Vesper host ABI on Linux x86-64. Tests retain kvm-ioctls as an oracle.
 //! Every unsafe block states its invariant.
 #![allow(unsafe_code)]
 
-#[cfg(all(any(feature = "uffd", feature = "kvm"), feature = "vesper-port", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "uffd", feature = "kvm"), target_arch = "x86_64"))]
 #[rustfmt::skip]
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/kvm_binding.rs"]
@@ -17,15 +17,11 @@ mod host_binding;
 
 // The Vesper host object uses libatomic for byte loads and stores on
 // mappings concurrently accessed by the fault server and touchers.
-#[cfg(all(
-    any(feature = "uffd", feature = "kvm"),
-    feature = "vesper-port",
-    target_arch = "x86_64"
-))]
+#[cfg(all(any(feature = "uffd", feature = "kvm"), target_arch = "x86_64"))]
 #[link(name = "atomic")]
 unsafe extern "C" {}
 
-#[cfg(all(feature = "uffd", feature = "vesper-port", target_arch = "x86_64"))]
+#[cfg(all(feature = "uffd", target_arch = "x86_64"))]
 #[path = "port/uffd.rs"]
 mod uffd_port;
 
@@ -33,7 +29,7 @@ mod uffd_port;
 pub use uffd::*;
 #[cfg(feature = "uffd")]
 mod uffd {
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     use crate::host::Unavailable;
     use crate::host::{UffdError, UffdRoute, UffdStats};
     use crate::hotset::{HotSet, PREFETCH_BATCH_PAGES};
@@ -41,16 +37,16 @@ mod uffd {
     use crate::{Error, PAGE_BYTES};
     use std::marker::PhantomData;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     use std::os::unix::fs::FileExt;
     use std::sync::Arc;
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     use std::sync::atomic::AtomicU8;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     const UFFD_FEATURE_MINOR_SHMEM: u64 = 1 << 10;
     /// One 2 MiB huge page.
     pub const HUGE_PAGE_BYTES: usize = 2 << 20;
@@ -58,11 +54,11 @@ mod uffd {
     pub const PAGES_PER_HUGE_PAGE: usize = HUGE_PAGE_BYTES / PAGE_BYTES;
     /// `/proc/self/pagemap`: one LE u64 per virtual page, the frame number in
     /// bits 0..55 and "present" in bit 63.
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     const PAGEMAP_ENTRY_BYTES: u64 = size_of::<u64>() as u64;
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     const PAGEMAP_PFN_MASK: u64 = (1 << 55) - 1;
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     const PAGEMAP_PRESENT_BIT: u32 = 63;
     /// Every seal a shared snapshot memfd carries.
     pub const SNAPSHOT_SEALS: u32 =
@@ -83,18 +79,18 @@ mod uffd {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     use super::uffd_port::{read_fault, wait_faults};
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     use rust_uffd::{continue_range, copy_range, register_range, unregister_range, wake_range};
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     use super::uffd_port::{
         continue_range, copy_range, register_range, unregister_range, wake_range, zero_page,
     };
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     pub use super::uffd_port::{free_huge_pages, probe_userfaultfd};
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     fn open_ready(features: u64) -> Result<(OwnedFd, UffdRoute), UffdError> {
         let (fd, route) = super::uffd_port::open_ready(features)?;
         let file = adopt(libc::c_long::from(fd)).map_err(|errno| UffdError::Os {
@@ -104,11 +100,11 @@ mod uffd {
         Ok((file, route))
     }
 
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     use rust_uffd::open_ready;
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     pub use rust_uffd::{free_huge_pages, probe_userfaultfd};
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     mod rust_uffd {
         use super::{
             AsRawFd, OwnedFd, PAGE_BYTES, RawFd, SNAPSHOT_SEALS, UFFD_FEATURE_MINOR_HUGETLBFS,
@@ -580,7 +576,7 @@ mod uffd {
         }
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn live_uffd_probes_and_descriptors_match() {
         assert_eq!(probe_userfaultfd(), rust_uffd::probe_userfaultfd());
@@ -598,7 +594,7 @@ mod uffd {
         }
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn uffd_range_errors_match_on_closed_descriptor() {
         let bytes = [0u8; PAGE_BYTES];
@@ -630,7 +626,7 @@ mod uffd {
         );
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn uffd_events_and_stop_notifications_match() {
         use std::os::unix::net::UnixDatagram;
@@ -671,11 +667,11 @@ mod uffd {
         check(&msg, false);
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     use super::uffd_port::Mapping;
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     use super::uffd_port::mmap;
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     #[derive(Clone, Copy)]
     enum Mapping {
         LazyAnonymous,
@@ -683,10 +679,10 @@ mod uffd {
         PrivateCopy,
         LazyCopy,
     }
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     use rust_mmap as mmap;
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     fn rust_mmap(len: usize, kind: Mapping, fd: RawFd) -> Result<usize, UffdError> {
         let flags = match kind {
             Mapping::LazyAnonymous => libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
@@ -715,7 +711,7 @@ mod uffd {
         Ok(base as usize)
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn guest_mapping_refusals_match() {
         for kind in [
@@ -734,7 +730,7 @@ mod uffd {
         );
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn minor_registration_failure_leaves_backing_open() {
         // First distinguish an absent MINOR feature from an mmap error.
@@ -764,13 +760,13 @@ mod uffd {
         assert_eq!(byte, [0]);
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     use super::uffd_port::frame_of;
 
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     use rust_frame_of as frame_of;
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn pagemap_visibility_matches_kernel() {
         let pages = [0xa5u8; PAGE_BYTES * 2];
@@ -783,7 +779,7 @@ mod uffd {
     /// Physical frame number behind a virtual address, from
     /// `/proc/self/pagemap`. `None` if the page is not present or the kernel
     /// hides frame numbers (it does without `CAP_SYS_ADMIN`).
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     fn rust_frame_of(address: usize) -> Option<u64> {
         let f = std::fs::File::open("/proc/self/pagemap").ok()?;
         let mut e = [0u8; PAGEMAP_ENTRY_BYTES as usize];
@@ -795,7 +791,7 @@ mod uffd {
     }
 
     /// The backing storage remains borrowed until the resolver returns.
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     #[derive(Clone, Copy)]
     pub(super) enum FaultPage<'a> {
         Zero,
@@ -803,19 +799,19 @@ mod uffd {
         Continue(u64),
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     use super::uffd_port::cancel_faults;
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     use super::uffd_port::resolve_page;
 
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     fn cancel_faults(fd: RawFd, base: u64, len: u64) {
         let _ = unregister_range(fd, base, len);
         // The kernel does not wake MINOR waiters on unregister.
         let _ = wake_range(fd, base, len);
     }
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     fn rust_resolve_page(
         fd: RawFd,
         dst: u64,
@@ -851,7 +847,7 @@ mod uffd {
         }
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn demand_fault_resolution_errors_match() {
         let bytes = [0u8; PAGE_BYTES];
@@ -872,7 +868,7 @@ mod uffd {
         }
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn demand_fault_race_wakes_without_overwriting() {
         let first = match LazyRegion::new(1) {
@@ -918,7 +914,7 @@ mod uffd {
 
     // Registration, cancellation and full byte verification are outside
     // the timed window. No vCPU or fault-serving thread is involved.
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
     fn abba_uffd_resolution() {
@@ -996,7 +992,7 @@ mod uffd {
         );
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     fn measure_uffd<A: vesper_bench::BenchCase<Error = UffdError>>(
         workload: &str,
         mut baseline: A,
@@ -1032,7 +1028,7 @@ mod uffd {
     }
 
     /// How one fault is resolved.
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     trait Resolve: Sync {
         fn resolve(
             &self,
@@ -1044,9 +1040,9 @@ mod uffd {
     }
 
     /// MISSING faults: fill from a page source with UFFDIO_COPY/ZEROPAGE.
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     struct CopyFrom<'s, S>(&'s S);
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     impl<S: PageSource + Sync> Resolve for CopyFrom<'_, S> {
         fn resolve(
             &self,
@@ -1066,11 +1062,11 @@ mod uffd {
 
     /// MINOR faults on a shared memfd: map the page-cache page in place, one
     /// granule (4 KiB, or 2 MiB on a huge-page memfd) at a time.
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     struct ContinueShared {
         granule: u64,
     }
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     impl Resolve for ContinueShared {
         fn resolve(
             &self,
@@ -1083,9 +1079,9 @@ mod uffd {
         }
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     use super::uffd_port::notify_stop;
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     fn new_stop() -> Result<OwnedFd, UffdError> {
         let fd = super::uffd_port::new_stop()?;
         adopt(libc::c_long::from(fd)).map_err(|errno| UffdError::Os {
@@ -1094,7 +1090,7 @@ mod uffd {
         })
     }
 
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     fn new_stop() -> Result<OwnedFd, UffdError> {
         // SAFETY: eventfd(2) returns a new descriptor or -1.
         adopt(libc::c_long::from(unsafe {
@@ -1106,7 +1102,7 @@ mod uffd {
         })
     }
 
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     fn notify_stop(fd: RawFd) -> bool {
         const EVENTFD_WORD_BYTES: usize = size_of::<u64>();
         let one: u64 = 1;
@@ -1136,10 +1132,10 @@ mod uffd {
         assert!(!notify_stop(-1));
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     use super::uffd_port::fault_target;
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     fn rust_fault_target(
         base: usize,
         len: usize,
@@ -1160,35 +1156,36 @@ mod uffd {
         Ok((index, dst as u64))
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn fault_bounds_and_exhausted_budgets_match_for_both_granules() {
         let base = HUGE_PAGE_BYTES;
         let len = 2 * HUGE_PAGE_BYTES;
+        let mut cases = 0;
         for granule in [PAGE_BYTES, HUGE_PAGE_BYTES] {
-            for offset in [
-                base - 1,
-                base,
-                base + PAGE_BYTES,
-                base + len - 1,
-                base + len,
-            ] {
+            let boundaries = (base..base + len)
+                .step_by(PAGE_BYTES)
+                .flat_map(|page| [page, page + PAGE_BYTES - 1]);
+            for offset in boundaries.chain([base - 1, base + len, usize::MAX]) {
                 for (served, budget) in [(0, 0), (0, 1), (1, 1), (1, 2)] {
                     assert_eq!(
                         fault_target(base, len, granule, offset as u64, served, budget),
                         rust_fault_target(base, len, granule, offset as u64, served, budget),
                     );
+                    cases += 1;
                 }
             }
         }
+        assert_eq!(cases, 16_408);
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     use super::uffd_port::prefetch_range;
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     use rust_prefetch_range as prefetch_range;
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     fn rust_prefetch_range(
         fd: RawFd,
         start: u64,
@@ -1220,7 +1217,7 @@ mod uffd {
         Ok((mapped, raced))
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn prefetch_range_invalid_descriptor_matches() {
         let page = [0u8; PAGE_BYTES];
@@ -1254,7 +1251,7 @@ mod uffd {
                 return Err(UffdError::InvalidRegion);
             }
             let len = pages * PAGE_BYTES;
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             let (fd, route, base, granule, minor) = {
                 let (region, route) = super::uffd_port::register_memory(len, kind, map_fd)?;
                 let fd = adopt(libc::c_long::from(region.fd)).map_err(|errno| UffdError::Os {
@@ -1269,7 +1266,7 @@ mod uffd {
                     region.minor,
                 )
             };
-            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             let (fd, route, base, granule, minor) = {
                 let (features, granule) = match kind {
                     Mapping::LazyAnonymous => (0, PAGE_BYTES),
@@ -1293,7 +1290,7 @@ mod uffd {
                 unregistered: AtomicBool::new(false),
                 serving: AtomicBool::new(false),
             };
-            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             {
                 let result = register_range(region.fd.as_raw_fd(), base as u64, len as u64, minor);
                 let ready = result.map_err(|errno| UffdError::Os {
@@ -1327,7 +1324,7 @@ mod uffd {
 
         /// Runs a fault-serving thread while `touch` runs on the calling
         /// thread. Returns `touch`'s result, the counts and the fault order.
-        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+        #[cfg(not(target_arch = "x86_64"))]
         fn serve<Z, R, F>(
             &self,
             resolver: &Z,
@@ -1422,7 +1419,7 @@ mod uffd {
             }
         }
 
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         fn fault_session(&self, stop: RawFd, budget: u64) -> super::uffd_port::FaultSession {
             super::uffd_port::FaultSession {
                 fd: self.fd.as_raw_fd(),
@@ -1435,7 +1432,7 @@ mod uffd {
             }
         }
 
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         fn serve<S, R, F>(
             &self,
             server: S,
@@ -1452,7 +1449,7 @@ mod uffd {
             })
         }
 
-        #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+        #[cfg(any(test, not(target_arch = "x86_64")))]
         fn rust_server_loop<Z: Resolve>(
             &self,
             resolver: &Z,
@@ -1475,7 +1472,7 @@ mod uffd {
             }
         }
 
-        #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+        #[cfg(any(test, not(target_arch = "x86_64")))]
         fn drain<Z: Resolve>(
             &self,
             resolver: &Z,
@@ -1507,9 +1504,9 @@ mod uffd {
         fn drop(&mut self) {
             // The mapping belongs to this region and no Toucher outlives
             // it. The OwnedFd closes after the mapping is released.
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             let _ = super::host_binding::host_unmap_guest(self.base as u64, self.len as u64);
-            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             // SAFETY: this is exactly the mapping created in `new`.
             unsafe {
                 libc::munmap(self.base as *mut libc::c_void, self.len);
@@ -1517,14 +1514,14 @@ mod uffd {
         }
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
     fn abba_missing_sessions() {
         measure_missing(false);
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
     fn abba_resident_sessions() {
@@ -1533,7 +1530,7 @@ mod uffd {
 
     // Include startup, source table creation, fault resolution and join.
     // Mapping and verification are outside the measured section.
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     fn measure_missing(resident: bool) {
         use crate::page_source::PageFill;
         use vesper_bench::{BenchCase, Invocation};
@@ -1634,7 +1631,7 @@ mod uffd {
         );
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
     fn abba_minor_sessions() {
@@ -1762,7 +1759,7 @@ mod uffd {
         assert_eq!(backing.seals().unwrap() & SNAPSHOT_SEALS, SNAPSHOT_SEALS);
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     mod resident_bench {
         use super::*;
         use crate::page_source::PageFill;
@@ -1933,7 +1930,7 @@ mod uffd {
         reg: Registered,
     }
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     fn rust_prepare_copy<S: PageSource>(
         base: u64,
         source: &S,
@@ -2055,7 +2052,7 @@ mod uffd {
             if source.page_count() != self.reg.pages {
                 return Err(UffdError::InvalidRegion);
             }
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             if let Some(pages) = source.resident_pages() {
                 if pages.len() != self.reg.pages {
                     return Err(UffdError::InvalidRegion);
@@ -2069,9 +2066,9 @@ mod uffd {
                     )
                 });
             }
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             let server = |session| super::uffd_port::serve_missing(session, source);
-            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             let server = &CopyFrom(source);
             self.reg.serve(server, fault_budget, touch)
         }
@@ -2091,7 +2088,7 @@ mod uffd {
                 return Err(UffdError::InvalidRegion);
             }
             let fd = self.reg.fd.as_raw_fd();
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             if let Some(pages) = source.resident_pages() {
                 if pages.len() != self.reg.pages {
                     return Err(UffdError::InvalidRegion);
@@ -2110,7 +2107,7 @@ mod uffd {
                 .map_err(|_| UffdError::InvalidRegion)?;
             let mut batch = vec![0u8; PREFETCH_BATCH_PAGES * PAGE_BYTES];
             for run in runs {
-                #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+                #[cfg(target_arch = "x86_64")]
                 let (address, len) = super::uffd_port::prepare_copy(
                     self.reg.base as u64,
                     self.reg.len as u64,
@@ -2118,7 +2115,7 @@ mod uffd {
                     run,
                     &mut batch,
                 )?;
-                #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+                #[cfg(not(target_arch = "x86_64"))]
                 let (address, len) =
                     rust_prepare_copy(self.reg.base as u64, source, run, &mut batch)?;
                 let (mapped, raced) =
@@ -2141,16 +2138,16 @@ mod uffd {
         }
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     use super::uffd_port::{
         seal_snapshot, snapshot_read_page, snapshot_seals, snapshot_write_page,
     };
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     fn allocate_snapshot(len: u64, huge: bool) -> Result<std::fs::File, UffdError> {
         snapshot_file(super::uffd_port::allocate_snapshot(len, huge)?)
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     fn snapshot_file(fd: RawFd) -> Result<std::fs::File, UffdError> {
         adopt(libc::c_long::from(fd))
             .map(std::fs::File::from)
@@ -2159,12 +2156,12 @@ mod uffd {
                 errno,
             })
     }
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     use rust_uffd::{
         allocate_snapshot, seal_snapshot, snapshot_read_page, snapshot_seals, snapshot_write_page,
     };
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn snapshot_creation_seals_and_rejections_match() {
         let len = PAGE_BYTES as u64;
@@ -2185,7 +2182,7 @@ mod uffd {
         assert_eq!(snapshot_seals(-1), rust_uffd::snapshot_seals(-1));
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn snapshot_page_offsets_eof_and_sealed_writes_match() {
         let len = 2 * PAGE_BYTES as u64;
@@ -2215,18 +2212,18 @@ mod uffd {
         );
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     use super::uffd_port::SharedWriter;
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     use RustWriter as SharedWriter;
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     struct RustWriter {
         base: usize,
         len: usize,
     }
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     impl RustWriter {
         fn new(file: &std::fs::File, len: usize) -> Result<Self, UffdError> {
             let base = rust_mmap(len, Mapping::SharedWriter, file.as_raw_fd())?;
@@ -2250,7 +2247,7 @@ mod uffd {
         }
     }
 
-    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     impl Drop for RustWriter {
         fn drop(&mut self) {
             // SAFETY: unmaps exactly the mapping made in new.
@@ -2258,7 +2255,7 @@ mod uffd {
         }
     }
 
-    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn mapped_snapshot_respects_page_bounds_and_releases_before_sealing() {
         // Use ordinary shmem here so even hosts with an empty huge-page
@@ -2363,7 +2360,7 @@ mod uffd {
             pages: usize,
             mut fill: impl FnMut(usize, &mut [u8; PAGE_BYTES]) -> Result<bool, Error>,
         ) -> Result<Self, UffdError> {
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 let len = pages
                     .checked_mul(PAGE_BYTES)
@@ -2371,7 +2368,7 @@ mod uffd {
                 let (fd, huge) = super::uffd_port::allocate_preferred(len as u64)?;
                 Self::populate(pages, huge, snapshot_file(fd)?, &mut fill)
             }
-            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             {
                 if pages.is_multiple_of(PAGES_PER_HUGE_PAGE) {
                     match Self::build_with(pages, true, &mut fill) {
@@ -2434,7 +2431,7 @@ mod uffd {
             self.huge
         }
 
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         pub(crate) fn from_resident(
             view: &[Option<&[u8; PAGE_BYTES]>],
             prefer_huge: bool,
@@ -2453,7 +2450,7 @@ mod uffd {
             if pages == 0 || pages > MAX_LAZY_PAGES {
                 return Err(UffdError::InvalidRegion);
             }
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             if let Some(view) = source.resident_pages() {
                 if view.len() != pages {
                     return Err(UffdError::InvalidRegion);
@@ -2490,11 +2487,11 @@ mod uffd {
         /// Attempts a write to the sealed file; returns the errno it gets
         /// (`EPERM` while sealed). For tests of the seal.
         pub fn try_write(&self) -> Option<i32> {
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 super::uffd_port::snapshot_try_write(self.file.as_raw_fd())
             }
-            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             {
                 self.file
                     .write_at(&[1], 0)
@@ -2565,7 +2562,7 @@ mod uffd {
         where
             F: FnOnce(&Toucher<'_>) -> R,
         {
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 self.reg.exclusive(|stop| {
                     super::uffd_port::run_reader(
@@ -2576,7 +2573,7 @@ mod uffd {
                     )
                 })
             }
-            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             {
                 let server = &ContinueShared {
                     granule: self.reg.granule as u64,
@@ -2592,7 +2589,7 @@ mod uffd {
             if hot.page_count() != self.reg.pages || self.reg.unregistered.load(Ordering::SeqCst) {
                 return Err(UffdError::InvalidRegion);
             }
-            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 super::uffd_port::prefetch_minor(
                     self.reg.fd.as_raw_fd(),
@@ -2602,13 +2599,13 @@ mod uffd {
                     hot,
                 )
             }
-            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             {
                 self.rust_prefetch(hot)
             }
         }
 
-        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+        #[cfg(not(target_arch = "x86_64"))]
         fn rust_prefetch(&self, hot: &HotSet) -> Result<UffdStats, UffdError> {
             let fd = self.reg.fd.as_raw_fd();
             let per = self.reg.granule / PAGE_BYTES;
@@ -2672,7 +2669,7 @@ mod uffd {
             self.len == 0
         }
 
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         fn region(&self) -> super::host_binding::TouchRegion {
             // The mapping remains live for 'a. Pass only its address to
             // Vesper, since the server may populate it during any touch.
@@ -2682,22 +2679,22 @@ mod uffd {
             }
         }
         /// First touch of a missing page blocks until the server fills it.
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         pub fn read_u8(&self, offset: usize) -> Option<u8> {
             let mut byte = [0];
             super::host_binding::host_touch_read(self.region(), offset as u64, &mut byte)
                 .then_some(byte[0])
         }
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         pub fn write_u8(&self, offset: usize, value: u8) -> bool {
             self.write_bytes(offset, &[value])
         }
         /// An out-of-range write returns false and leaves the mapping unchanged.
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         pub fn write_bytes(&self, offset: usize, bytes: &[u8]) -> bool {
             super::host_binding::host_touch_write(self.region(), offset as u64, bytes)
         }
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         pub fn read_page(&self, index: usize) -> Option<Box<[u8; PAGE_BYTES]>> {
             let mut page = Box::new([0; PAGE_BYTES]);
             super::host_binding::host_touch_page(self.region(), index as u64, &mut page[..])
@@ -2786,7 +2783,7 @@ mod uffd {
         );
     }
 
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     impl Toucher<'_> {
         fn byte(&self, offset: usize) -> Option<&AtomicU8> {
             if offset >= self.len {
@@ -2941,19 +2938,13 @@ const GUEST_VM_ID: u64 = 1;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 const PVH_VM_ID: u64 = 2;
 
-#[cfg(all(feature = "kvm", feature = "vesper-port", target_arch = "x86_64"))]
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 #[path = "port/kvm.rs"]
 mod kvm_port;
-#[cfg(all(feature = "kvm", feature = "vesper-port", target_arch = "x86_64"))]
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 pub use kvm_port::*;
 
-#[cfg(all(feature = "kvm", not(feature = "vesper-port"), target_arch = "x86_64"))]
-pub use kvm::*;
-#[cfg(all(
-    feature = "kvm",
-    any(test, not(feature = "vesper-port")),
-    target_arch = "x86_64"
-))]
+#[cfg(all(test, feature = "kvm", target_arch = "x86_64"))]
 mod kvm {
     use super::{GUEST_PORT, GUEST_VM_ID, PVH_VM_ID};
     use crate::host::{GuestRun, KvmError, PvhGuestRun, Unavailable};

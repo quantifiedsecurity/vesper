@@ -3,10 +3,11 @@
 use self::binary::{Cursor, MAX_BINARY, named};
 use self::module::same;
 use self::wit_check::{
-    Edge, dependency_cycle, signature_body, type_body, validate as validate_package
+    Edge, dependency_order, signature_body, type_body, validate as validate_package
 };
 use self::wit_messages::{
-    NAME, reject, selector_error, selector_prefix, syntax_error, write_number, write_scalar
+    NAME, reject, selector_error, selector_prefix, syntax_error, version_error, write_number,
+    write_scalar
 };
 use self::wit_types::{raw, text};
 
@@ -15,8 +16,9 @@ pub const PARSE: u64 = 2;
 pub const WORLD: u64 = 3;
 pub const UNSUPPORTED: u64 = 4;
 pub const COLLISION: u64 = 5;
-pub const MAX_ITEMS: u64 = 4096;
-const MAX_TOKENS: u64 = 131072;
+// Each source token consumes at least one byte. Only rewriting a
+// renamed type can add tokens without consuming more source.
+const MAX_EXPANDED_TOKENS: u64 = MAX_BINARY;
 const MAX_EXPANDED_REFS: u64 = 1048576;
 pub const IDENT: u8 = 1;
 pub const NUMBER: u8 = 2;
@@ -78,7 +80,22 @@ pub const ASYNC: u8 = 5;
 pub const INLINE_EXPORT: u8 = 6;
 const GET_WORD: Str = "get";
 const SET_WORD: Str = "set";
-pub const MAX_OUTPUT: u64 = 8388608;
+
+// Managed byte sequences are borrowed as Rust slices or copied into
+// Vec<u8>. The native export ABI uses a signed 64-bit allocation size.
+const MAX_NATIVE_BYTES: u64 = 0x7fffffffffffffff;
+
+pub fn check_output(written: u64, pending: u64) eff [Fail[u64]] {
+    if written > MAX_NATIVE_BYTES || pending > MAX_NATIVE_BYTES -% written {
+        Fail::raise(TOO_LARGE);
+    }
+}
+
+pub fn append_output(inout dst: ChunkSeq[u8], in part: Slice[u8]) eff [Fail[u64]] {
+    check_output(dst.len(), part.len());
+    dst.extend(in part);
+}
+
 pub const NONE: u64 = 0xffffffffffffffff;
 
 pub copy struct Token {
@@ -284,7 +301,7 @@ fn input_start(
     selector: bool,
     inout message: ChunkSeq[u8]
 ) -> u64 eff [Fail[u64]] {
-    if b.len() > MAX_BINARY {
+    if !selector && b.len() > MAX_BINARY {
         return Fail::raise(TOO_LARGE);
     }
     let source = match String::from_utf8(in b) {
@@ -713,9 +730,6 @@ fn lex(
             check(first != END && first != IDENT && first != NUMBER && first != KEYWORD);
             pos = pos +% 1;
         }
-        if tokens.len() >= MAX_TOKENS {
-            return Fail::raise(TOO_LARGE);
-        }
         tokens.push(Token { kind, text: Cursor { pos: start, end: pos }, docs });
     }
     tokens
@@ -900,9 +914,6 @@ fn package_id(
             }
         }
     }
-    if doc.packages.len() >= MAX_ITEMS {
-        return Fail::raise(TOO_LARGE);
-    }
     let id = doc.packages.len();
     doc.packages.push(v);
     id
@@ -1022,15 +1033,8 @@ fn missing_scope(
     Fail::raise(PARSE);
 }
 
-fn add(inout doc.{items}: Document, member: Member) eff [Fail[u64]] {
-    append_member(inout doc.items, member);
-}
-
-fn append_member(inout items: ChunkSeq[Member], member: Member) eff [Fail[u64]] {
-    if items.len() >= MAX_ITEMS {
-        Fail::raise(TOO_LARGE);
-    }
-    items.push(member);
+fn add(inout doc.{items}: Document, member: Member) {
+    doc.items.push(member);
 }
 
 fn operation_name(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
@@ -1321,7 +1325,7 @@ fn finish_world(inout doc: Document, start: u64) eff [Fail[u64]] {
     }
 }
 
-// Each world owns an ordered range of references. An include shares the
+// A world references declarations in order. An include shares the
 // declaration unless it changes the name, resource prefix or signature.
 struct Expansion {
     ranges: ChunkSeq[Cursor],
@@ -1395,7 +1399,7 @@ fn rename_body(in b: Slice[u8], inout doc: Document, m: Member, in rules: Slice[
             let name = rename(in b, in rules, t.text, true);
             if name.pos != t.text.pos {
                 if start == doc.tokens.len() {
-                    if start +% (m.body.end -% m.body.pos) > MAX_TOKENS {
+                    if start +% (m.body.end -% m.body.pos) > MAX_EXPANDED_TOKENS {
                         return Fail::raise(TOO_LARGE);
                     }
                     for i in m.body.pos..index {
@@ -1442,9 +1446,6 @@ fn merge_world(
         }
         expect(in doc, inout c, KEYWORD);
         let replacement = ident(in doc, inout c);
-        if rules.len() >= MAX_ITEMS {
-            return Fail::raise(TOO_LARGE);
-        }
         let mut found = false;
         for i in range.pos..range.end {
             let m = included(in expansion, i);
@@ -1496,9 +1497,8 @@ fn merge_world(
             }
         }
         if !duplicate {
-            if expansion.refs.len() -% start >= MAX_ITEMS
-                || expansion.refs.len() >= MAX_EXPANDED_REFS
-            {
+            // Every stored declaration has at least one reference.
+            if expansion.refs.len() >= MAX_EXPANDED_REFS {
                 return Fail::raise(TOO_LARGE);
             }
             let mut index = member_ref(in expansion, i).index;
@@ -1507,7 +1507,7 @@ fn merge_world(
                 || m.body.pos != original.body.pos
             {
                 index = expansion.items.len();
-                append_member(inout expansion.items, m);
+                expansion.items.push(m);
             }
             expansion.refs.push(MemberRef { index, owner: directive.owner });
         }
@@ -1521,21 +1521,7 @@ fn expand_scope(
     id: u64,
     inout message: ChunkSeq[u8],
 ) eff [Fail[u64]] {
-    let state = expansion.ranges.try_get(id).unwrap_or(empty());
-    if state.pos != NONE {
-        return;
-    }
-    // NONE..NONE is unseen. NONE..0 is already on the current path.
-    check(state.end == NONE);
-    expansion.ranges.try_set(id, Cursor { pos: NONE, end: 0 });
     let members = scope(in doc, id).members;
-    for i in members.pos..members.end {
-        let m = item(in doc, i);
-        if m.kind == INCLUDE {
-            let target = m.target;
-            expand_scope(in b, inout doc, inout expansion, target, inout message);
-        }
-    }
     let start = expansion.refs.len();
     for i in members.pos..members.end {
         let m = item(in doc, i);
@@ -1544,7 +1530,7 @@ fn expand_scope(
                 return Fail::raise(TOO_LARGE);
             }
             let index = expansion.items.len();
-            append_member(inout expansion.items, m);
+            expansion.items.push(m);
             expansion.refs.push(MemberRef { index, owner: id });
         }
     }
@@ -1560,6 +1546,7 @@ fn expand_scope(
 fn expand_worlds(
     in b: Slice[u8],
     inout doc: Document,
+    in order: Slice[u64],
     inout message: ChunkSeq[u8]
 ) eff [Fail[u64]] {
     let mut expansion = Expansion {
@@ -1570,7 +1557,25 @@ fn expand_worlds(
     for i in 0..doc.scopes.len() {
         expansion.ranges.push(Cursor { pos: NONE, end: NONE });
     }
-    for i in 0..doc.scopes.len() {
+    // Repeated plain includes have identical inherited members. The
+    // selected world keeps its own owner for generated paths. Hidden
+    // types require per-owner validation even in unselected worlds.
+    let mut copies = ChunkSeq::with_capacity[u64](doc.scopes.len());
+    copies.resize(doc.scopes.len(), NONE);
+    for i in order {
+        let members = scope(in doc, i).members;
+        if i != doc.selected && doc.hidden_types.is_empty() && members.end == members.pos +% 1 {
+            let m = item(in doc, members.pos);
+            if m.kind == INCLUDE && m.body.pos == m.body.end {
+                let prior = copies.try_get(m.target).unwrap_or(NONE);
+                if prior != NONE {
+                    let range = expansion.ranges.try_get(prior).unwrap_or(empty());
+                    expansion.ranges.try_set(i, range);
+                    continue;
+                }
+                copies.try_set(m.target, i);
+            }
+        }
         expand_scope(in b, inout doc, inout expansion, i, inout message);
     }
     for i in 0..doc.scopes.len() {
@@ -1724,6 +1729,8 @@ fn released(in b: Slice[u8], since: Version, current: Version) -> bool {
     !before(in b, current.build, since.build)
 }
 
+const CONFLICTING_STABILITY: Str = "cannot specify both @since and @unstable";
+
 // The host generator uses the resolver's default empty feature set.
 // Parse gated declarations normally but omit them from the selected API.
 fn attributes(
@@ -1738,10 +1745,18 @@ fn attributes(
     let mut external_ids: u64 = 0;
     while eat(in doc, inout c, AT) {
         let name = ident(in doc, inout c);
+        let external = named(in b, name, in "external-id");
+        let unstable = named(in b, name, in "unstable");
+        let since = named(in b, name, in "since");
+        if !external && !unstable && !since && !named(in b, name, in "deprecated") {
+            text(inout message, in "unknown attribute `");
+            raw(in b, name, inout message);
+            reject(inout message, in "`");
+        }
         if !eat(in doc, inout c, LPAREN) {
             syntax_error(in b, in doc, c, in "'('", inout message);
         }
-        if named(in b, name, in "external-id") {
+        if external {
             if !eat(in doc, inout c, QUOTE) {
                 syntax_error(in b, in doc, c, in "a string literal", inout message);
             }
@@ -1754,9 +1769,19 @@ fn attributes(
         }
         let key = ident(in doc, inout c);
         expect(in doc, inout c, EQUAL);
-        if named(in b, name, in "unstable") {
-            check(!gated && !stable && named(in b, key, in "feature"));
+        if unstable {
+            if !named(in b, key, in "feature") {
+                text(inout message, in "expected `feature`, found `");
+                raw(in b, key, inout message);
+                reject(inout message, in "`");
+            }
             let _ = ident(in doc, inout c);
+            if gated {
+                reject(inout message, in "cannot specify @unstable twice");
+            }
+            if stable {
+                reject(inout message, in CONFLICTING_STABILITY);
+            }
             gated = true;
         } else {
             if !named(in b, key, in "version") {
@@ -1764,12 +1789,38 @@ fn attributes(
                 raw(in b, key, inout message);
                 reject(inout message, in "`");
             }
-            let start = token(in doc, c).text.pos;
-            let v = version(in b, in doc, inout c);
-            if named(in b, name, in "since") {
+            let before = c;
+            let parsed = handle Fail[u64] in {
+                version(in b, in doc, inout c)
+            } with {
+                return value => Option::Some(value),
+                raise(_, _) => Option::None,
+            };
+            let v = match parsed {
+                Option::Some(value) => value,
+                Option::None => {
+                    version_error(in b, in doc, before, inout message);
+                    Fail::raise(PARSE)
+                },
+            };
+            if since {
+                if stable {
+                    reject(inout message, in "cannot specify @since twice");
+                }
+                if gated {
+                    reject(inout message, in CONFLICTING_STABILITY);
+                }
                 let pkg = package_name(in doc, doc.current);
-                check(!stable && !gated && pkg.version.end > 0);
+                if pkg.version.end == 0 {
+                    text(inout message, in "package [");
+                    write_name(in b, pkg, empty(), inout message);
+                    reject(
+                        inout message,
+                        in "] contains a feature gate with a version specifier, so it must have a version"
+                    );
+                }
                 if !released(in b, v, pkg.release) {
+                    let start = token(in doc, before).text.pos;
                     text(inout message, in "feature gate cannot reference unreleased version ");
                     message.extend(in b[start..v.build.end]);
                     text(inout message, in " of package [");
@@ -1780,13 +1831,17 @@ fn attributes(
                 }
                 stable = true;
             } else {
-                check(!deprecated && named(in b, name, in "deprecated"));
+                if deprecated {
+                    reject(inout message, in "cannot specify @deprecated twice");
+                }
                 deprecated = true;
             }
         }
         expect(in doc, inout c, RPAREN);
     }
-    check(!deprecated || stable || gated);
+    if deprecated && !stable && !gated {
+        reject(inout message, in "cannot specify both @deprecated without @since or @unstable");
+    }
     // wit-parser 0.261 ignores this metadata on containers and includes.
     // On declarations that carry it the ID must be unique.
     if external_ids > 1 {
@@ -1858,6 +1913,7 @@ fn resolve_uses(
 ) eff [Fail[u64]] {
     let mut edges = ChunkSeq::new[Edge]();
     let mut dependencies = ChunkSeq::new[Edge]();
+    let mut includes = false;
     let mut foreign: Option[MissingScope] = Option::None;
     for a in aliases {
         for i in 0..doc.scopes.len() {
@@ -1934,6 +1990,7 @@ fn resolve_uses(
         } else {
             m.name = s.name;
             if m.kind == INCLUDE {
+                includes = true;
                 dependencies.push(Edge { source: m.owner, target: m.target });
             }
         }
@@ -1945,17 +2002,22 @@ fn resolve_uses(
     for i in 0..doc.packages.len() {
         check(package_name(in doc, i).declared);
     }
-    let package_cycle = dependency_cycle(doc.packages.len(), in edges.as_slice());
-    if package_cycle != NONE {
+    if let Result::Err(package_cycle) = dependency_order(doc.packages.len(), in edges.as_slice()) {
         text(inout message, in "package `");
         write_name(in b, package_name(in doc, package_cycle), empty(), inout message);
         reject(inout message, in "` creates a dependency cycle");
     }
-    let scope_cycle = dependency_cycle(doc.scopes.len(), in dependencies.as_slice());
-    if scope_cycle != NONE {
-        text(inout message, in "interface or world `");
-        raw(in b, scope(in doc, scope_cycle).name, inout message);
-        reject(inout message, in "` depends on itself");
+    match dependency_order(doc.scopes.len(), in dependencies.as_slice()) {
+        Result::Err(scope_cycle) => {
+            text(inout message, in "interface or world `");
+            raw(in b, scope(in doc, scope_cycle).name, inout message);
+            reject(inout message, in "` depends on itself");
+        },
+        Result::Ok(order) => {
+            if includes {
+                expand_worlds(in b, inout doc, in order.as_slice(), inout message);
+            }
+        },
     }
 }
 
@@ -2047,17 +2109,20 @@ fn world_error(
         message.extend(in "`".as_bytes());
     } else if multiple {
         message.extend(in "There are multiple worlds in `".as_bytes());
+        let start = message.len();
         write_name(in b, p, empty(), inout message);
+        let package_bytes = message.len() -% start;
         message.extend(in "`; one must be explicitly chosen:".as_bytes());
+        let indent = "\n  ";
+        // Each row repeats the package and inserts '/' plus the world
+        // name before any version. Each span is bounded by the source.
+        let fixed = indent.as_bytes().len() +% package_bytes +% 1;
         for i in 0..doc.scopes.len() {
             let s = scope(in doc, i);
             if s.world && s.package == pkg {
-                message.extend(in "\n  ".as_bytes());
+                check_output(message.len(), fixed +% (s.name.end -% s.name.pos));
+                message.extend(in indent.as_bytes());
                 write_name(in b, p, s.name, inout message);
-                if message.len() > MAX_OUTPUT {
-                    message.clear();
-                    return;
-                }
             }
         }
     } else {
@@ -2178,9 +2243,6 @@ pub fn parse_request(
             doc.current = ROOT_PACKAGE;
             continue;
         }
-        if doc.scopes.len() +% aliases.len() >= MAX_ITEMS {
-            return Fail::raise(TOO_LARGE);
-        }
         let key = token(in doc, c);
         let enabled = attributes(in b, in doc, inout c, inout message);
         let tag = keyword(in doc, inout c);
@@ -2261,7 +2323,7 @@ pub fn parse_request(
                         {
                             reject(inout message, in EXCLUDED_TYPE);
                         }
-                        if enabled && doc.hidden_types.len() < MAX_ITEMS {
+                        if enabled {
                             doc.hidden_types.push(HiddenType { owner: m.owner, name: m.name });
                         }
                     }
@@ -2270,9 +2332,7 @@ pub fn parse_request(
             }
         }
         if !enabled {
-            if gated.len() < MAX_ITEMS {
-                gated.push(Path { package: doc.current, name });
-            }
+            gated.push(Path { package: doc.current, name });
             for i in pos..doc.items.len() {
                 let kind = item(in doc, i).kind;
                 if kind <= VARIANT || kind == ALIAS {
@@ -2300,13 +2360,6 @@ pub fn parse_request(
     if !has_header {
         missing_header(inout message);
     }
-    resolve_uses(in b, inout doc, in aliases.as_slice(), in gated.as_slice(), inout message);
-    for i in 0..doc.items.len() {
-        if item(in doc, i).kind == INCLUDE {
-            expand_worlds(in b, inout doc, inout message);
-            break;
-        }
-    }
     // A bad selector is a world error only if the source package is valid.
     let mut selection = ChunkSeq::new[u8]();
     doc.selected = handle Fail[u64] in {
@@ -2315,6 +2368,7 @@ pub fn parse_request(
         return id => id,
         raise(_, _) => NONE,
     };
+    resolve_uses(in b, inout doc, in aliases.as_slice(), in gated.as_slice(), inout message);
     validate_package(in b, in doc, inout message);
     if doc.selected == NONE {
         swap(inout message, inout selection);

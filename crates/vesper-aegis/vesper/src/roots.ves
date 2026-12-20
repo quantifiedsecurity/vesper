@@ -1,0 +1,259 @@
+// @vesper/aegis::roots: the pinned public vendor roots and intermediates
+// (`src/roots.rs`). Each certificate is compiled in as PEM text from
+// `roots/`, decoded on use, and its SHA-256 over the DER encoding is checked
+// against the pinned digest before the bytes are handed out, so a corrupted
+// build input is a typed error, never a silently different root.
+//
+// Provenance: the vendor endpoints (`certificates.trustedservices.intel.com`,
+// `kdsintf.amd.com`) are not reachable from the build sandbox, so every
+// certificate was taken from two independent published copies whose bytes
+// are identical: the Intel root from `dcap-qvl` 0.3.4
+// (`src/TrustedRootCA.der`) and `go-tdx-guest` v0.3.1
+// (`verify/trusted_root.pem`); the AMD ARK/ASK from `sev` 6.0.0
+// (`src/certs/snp/builtin/*/{ark,ask}.pem`) and `go-sev-guest` v0.15.0
+// (`verify/trust/ask_ark_*.pem`); the ASVKs from `go-sev-guest` v0.15.0
+// (`verify/trust/ask_ark_*_vlek.pem`, Milan also
+// `verify/testdata/milanvlek.testcer`). Arm CCA has no single public
+// platform root (each silicon vendor runs its own endorsement service), so
+// none is pinned.
+use @vesper/crypto::{HashAlg, zeros};
+use self::chain::{TrustRoot, trust_root_from_der};
+use self::error::AttestError;
+use self::pem::decode_pem_certificates;
+use self::pki_der::{byte_at, wget};
+use self::sigs::digest;
+use self::what_policy::{WP_PINNED, what_policy};
+
+// AMD EPYC product lines with SEV-SNP.
+pub copy enum AmdProduct {
+    ProductMilan,
+    ProductGenoa,
+    ProductTurin,
+}
+
+// Which AMD signing hierarchy: VCEK (per chip, via the ASK) or VLEK (per
+// cloud provider, via the ASVK).
+pub copy enum AmdSigningKey {
+    KeyVcek,
+    KeyVlek,
+}
+
+// One pinned certificate.
+pub copy enum Pinned {
+    PinIntelSgxRoot,
+    PinMilanArk,
+    PinMilanAsk,
+    PinMilanAsvk,
+    PinGenoaArk,
+    PinGenoaAsk,
+    PinGenoaAsvk,
+    PinTurinArk,
+    PinTurinAsk,
+    PinTurinAsvk,
+}
+
+// How many certificates are pinned.
+pub const PINNED_COUNT: u64 = 10;
+
+const SHA256_LEN: u64 = 32;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const NIBBLE_BITS: u64 = 4;
+const HEX_LETTER_BASE: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+const ASCII_LOWER_A: u64 = 97;
+const PEM_STATUS_MASK: u64 = 7;
+const PEM_STATUS_SHIFT: u64 = 3;
+const PEM_STATUS_OK: u64 = 0;
+const PEM_SPAN_STRIDE: u64 = 2;
+// The DER of a pinned certificate is under 2 KiB; one certificate, one span.
+const PEM_DER_CAPACITY: u64 = 4096;
+const ONE_CERTIFICATE: u64 = 1;
+
+// The KDS product name.
+pub fn amd_product_name(p: AmdProduct) -> Str {
+    match p {
+        AmdProduct::ProductMilan => "Milan",
+        AmdProduct::ProductGenoa => "Genoa",
+        AmdProduct::ProductTurin => "Turin",
+    }
+}
+
+// The Intel SGX Root CA (also the root of the TDX PCK, TCB-signing and
+// QE-identity chains).
+pub fn intel_sgx_root_ca() -> Pinned {
+    Pinned::PinIntelSgxRoot
+}
+
+// The AMD Root Key for `p`.
+pub fn amd_ark(p: AmdProduct) -> Pinned {
+    match p {
+        AmdProduct::ProductMilan => Pinned::PinMilanArk,
+        AmdProduct::ProductGenoa => Pinned::PinGenoaArk,
+        AmdProduct::ProductTurin => Pinned::PinTurinArk,
+    }
+}
+
+// The intermediate that signs `key` certificates for `p`: the ASK for
+// VCEKs, the ASVK for VLEKs.
+pub fn amd_intermediate(p: AmdProduct, key: AmdSigningKey) -> Pinned {
+    match key {
+        AmdSigningKey::KeyVcek => match p {
+            AmdProduct::ProductMilan => Pinned::PinMilanAsk,
+            AmdProduct::ProductGenoa => Pinned::PinGenoaAsk,
+            AmdProduct::ProductTurin => Pinned::PinTurinAsk,
+        },
+        AmdSigningKey::KeyVlek => match p {
+            AmdProduct::ProductMilan => Pinned::PinMilanAsvk,
+            AmdProduct::ProductGenoa => Pinned::PinGenoaAsvk,
+            AmdProduct::ProductTurin => Pinned::PinTurinAsvk,
+        },
+    }
+}
+
+// Every pinned certificate, in the order of `all_pinned` of roots.rs: the
+// Intel root, then per product the ARK, the ASK and the ASVK.
+pub fn pinned_at(i: u64) -> Option[Pinned] {
+    match i {
+        0 => Option::Some(Pinned::PinIntelSgxRoot),
+        1 => Option::Some(Pinned::PinMilanArk),
+        2 => Option::Some(Pinned::PinMilanAsk),
+        3 => Option::Some(Pinned::PinMilanAsvk),
+        4 => Option::Some(Pinned::PinGenoaArk),
+        5 => Option::Some(Pinned::PinGenoaAsk),
+        6 => Option::Some(Pinned::PinGenoaAsvk),
+        7 => Option::Some(Pinned::PinTurinArk),
+        8 => Option::Some(Pinned::PinTurinAsk),
+        9 => Option::Some(Pinned::PinTurinAsvk),
+        _ => Option::None,
+    }
+}
+
+// The name of the certificate.
+pub fn pinned_name(p: Pinned) -> Str {
+    what_policy(pinned_code(p))
+}
+
+// The canonical vendor URL of the certificate.
+pub fn pinned_source_url(p: Pinned) -> Str {
+    match p {
+        Pinned::PinIntelSgxRoot =>
+            "https://certificates.trustedservices.intel.com/Intel_SGX_Provisioning_Certification_RootCA.cer",
+        Pinned::PinMilanArk => "https://kdsintf.amd.com/vcek/v1/Milan/cert_chain",
+        Pinned::PinMilanAsk => "https://kdsintf.amd.com/vcek/v1/Milan/cert_chain",
+        Pinned::PinMilanAsvk => "https://kdsintf.amd.com/vlek/v1/Milan/cert_chain",
+        Pinned::PinGenoaArk => "https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain",
+        Pinned::PinGenoaAsk => "https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain",
+        Pinned::PinGenoaAsvk => "https://kdsintf.amd.com/vlek/v1/Genoa/cert_chain",
+        Pinned::PinTurinArk => "https://kdsintf.amd.com/vcek/v1/Turin/cert_chain",
+        Pinned::PinTurinAsk => "https://kdsintf.amd.com/vcek/v1/Turin/cert_chain",
+        Pinned::PinTurinAsvk => "https://kdsintf.amd.com/vlek/v1/Turin/cert_chain",
+    }
+}
+
+// The SHA-256 of the DER encoding, as 64 lower-case hex digits.
+pub fn pinned_sha256_hex(p: Pinned) -> Str {
+    match p {
+        Pinned::PinIntelSgxRoot =>
+            "44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3",
+        Pinned::PinMilanArk => "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd",
+        Pinned::PinMilanAsk => "67d303bd3905fd38db8b20e0793699870e7fa612eaad5dec358293fd8c0bac1b",
+        Pinned::PinMilanAsvk => "c5e081f59b7efab1fe2f8b505e159704e72f29cab7ef7cf628a05a42439082f5",
+        Pinned::PinGenoaArk => "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",
+        Pinned::PinGenoaAsk => "5464738c1546aed5f2cecf1dc98c5c960a92e8913238a61711bc90ec6e828521",
+        Pinned::PinGenoaAsvk => "197e610743a917d6b9bb982a5a9226ccc0a15b611be0619e626aca9151457372",
+        Pinned::PinTurinArk => "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a",
+        Pinned::PinTurinAsk => "5b77ef5fe7a7a004fd9032668fba9d0fda22f88c4442069a479636a6ae3b3185",
+        Pinned::PinTurinAsvk => "104e10a8bd060a3c20a434261a57d0588fd65a88915b4f65b08bdecaf8df1a3c",
+    }
+}
+
+// The certificate as PEM text.
+pub fn pinned_pem(p: Pinned) -> Str {
+    match p {
+        Pinned::PinIntelSgxRoot => include_str("roots/intel_sgx_root_ca.pem"),
+        Pinned::PinMilanArk => include_str("roots/milan_ark.pem"),
+        Pinned::PinMilanAsk => include_str("roots/milan_ask.pem"),
+        Pinned::PinMilanAsvk => include_str("roots/milan_asvk.pem"),
+        Pinned::PinGenoaArk => include_str("roots/genoa_ark.pem"),
+        Pinned::PinGenoaAsk => include_str("roots/genoa_ask.pem"),
+        Pinned::PinGenoaAsvk => include_str("roots/genoa_asvk.pem"),
+        Pinned::PinTurinArk => include_str("roots/turin_ark.pem"),
+        Pinned::PinTurinAsk => include_str("roots/turin_ask.pem"),
+        Pinned::PinTurinAsvk => include_str("roots/turin_asvk.pem"),
+    }
+}
+
+fn hex_value(v: u64) -> u64 {
+    if v >= ASCII_LOWER_A {
+        (v -% ASCII_LOWER_A) +% HEX_LETTER_BASE
+    } else {
+        v -% ASCII_ZERO
+    }
+}
+
+// True when `got` (32 digest bytes) is the digest written in `hex`.
+fn digest_matches(in got: Slice[u8], in hex: Slice[u8]) -> bool {
+    if got.len() != SHA256_LEN || hex.len() != (HEX_DIGITS_PER_BYTE *% SHA256_LEN) {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= SHA256_LEN {
+            break;
+        }
+        let at = i *% HEX_DIGITS_PER_BYTE;
+        let hi = hex_value(byte_at(in hex, at));
+        let lo = hex_value(byte_at(in hex, at +% 1));
+        if ((hi << NIBBLE_BITS) | lo) != byte_at(in got, i) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+// The DER bytes of `p`, after checking that they still hash to the pinned
+// digest (`PinnedCert::der`).
+pub fn pinned_der(p: Pinned) -> ChunkSeq[u8] eff [Fail[AttestError], Ffi[Crypto]] {
+    let mut der = zeros(PEM_DER_CAPACITY);
+    let mut spans: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](PEM_SPAN_STRIDE);
+    spans.resize(PEM_SPAN_STRIDE, 0);
+    let res = decode_pem_certificates(
+        in pinned_pem(p).as_bytes(),
+        inout der.as_slice_mut(),
+        inout spans.as_slice_mut()
+    );
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if (res & PEM_STATUS_MASK) == PEM_STATUS_OK && (res >> PEM_STATUS_SHIFT) == ONE_CERTIFICATE {
+        let der_all = der.as_slice();
+        bytes.extend(in der_all[wget(in spans.as_slice(), 0)..wget(in spans.as_slice(), 1)]);
+    }
+    let mut got = zeros(SHA256_LEN);
+    let ok = digest(HashAlg::Sha256, in bytes.as_slice(), inout got.as_slice_mut());
+    if ok != 1 || !digest_matches(in got.as_slice(), in pinned_sha256_hex(p).as_bytes()) {
+        Fail::raise(AttestError::AePinnedRootDigestMismatch(pinned_code(p)));
+    }
+    bytes
+}
+
+// The text code of a pinned certificate's name in `what_policy`.
+pub fn pinned_code(p: Pinned) -> u64 {
+    WP_PINNED +% match p {
+        Pinned::PinIntelSgxRoot => 0,
+        Pinned::PinMilanArk => 1,
+        Pinned::PinMilanAsk => 2,
+        Pinned::PinMilanAsvk => 3,
+        Pinned::PinGenoaArk => 4,
+        Pinned::PinGenoaAsk => 5,
+        Pinned::PinGenoaAsvk => 6,
+        Pinned::PinTurinArk => 7,
+        Pinned::PinTurinAsk => 8,
+        Pinned::PinTurinAsvk => 9,
+    }
+}
+
+// The certificate as a trust anchor (`PinnedCert::trust_root`).
+pub fn pinned_trust_root(p: Pinned) -> TrustRoot eff [Fail[AttestError], Ffi[Crypto]] {
+    let der = pinned_der(p);
+    trust_root_from_der(in der.as_slice())
+}

@@ -1,0 +1,1096 @@
+// Tests of the Vesper-native SEV-SNP API (modules snp_report, amd_collateral
+// and snp_verify) over the real vendor samples of data/snp: the reports and
+// VCEK/VLEK certificates published by Project Oak, Trustee, go-sev-guest
+// and VirTEE `sev` (see tests/data/vendor/README.md for their sources).
+test {
+    use self::amd_collateral::{
+        AmdCertExtensions,
+        AmdTcb,
+        SnpCollateral,
+        SnpTcbBaseline,
+        amd_tcb_decode,
+        amd_tcb_encode,
+        check_snp_crl_floor,
+        hw_id_len,
+        parse_amd_cert_extensions,
+    };
+    use self::chain::{TrustRoot, der_list_new, der_list_push};
+    use self::claim_types::{GuestRuntimeClaims, TcbStatus, TeeArch, report_data};
+    use self::error::{AttestError, ParseError};
+    use self::roots::{
+        AmdProduct, AmdSigningKey, amd_ark, amd_intermediate, pinned_der, pinned_trust_root
+    };
+    use self::snp_report::{
+        SnpEtcb,
+        SnpEtcbSlot,
+        SnpReport,
+        byte_at,
+        etcb_at_least,
+        etcb_to_bytes,
+        parse_snp_etcb,
+        parse_snp_report,
+        snp_encode,
+        snp_is_venice,
+        snp_product_code,
+        snp_signing_key,
+    };
+    use self::snp_verify::{
+        VerifiedSnpReport,
+        snp_collateral_from_kds_chain,
+        snp_vesper_claims,
+        verify_snp_collateral,
+        verify_snp_report,
+        verify_snp_report_with_collateral,
+    };
+
+    const NS: u64 = 1_000_000_000;
+    const OAK_NOW: u64 = 1_767_225_600 * NS;
+    const VLEK_NOW: u64 = 1_748_736_000 * NS;
+    const SNP_NOW: u64 = 1_750_377_600 * NS;
+    const LATE_NOW: u64 = 1_900_000_000 * NS;
+    const TEE_SVN_20: u64 = 20;
+    const REPORTED_TCB_TEE_20: u64 = 5120;
+    const REPORT_LEN: u64 = 1184;
+    const VERSION_AT: u64 = 0;
+    const MEASUREMENT_AT: u64 = 144;
+    const REPORTED_TCB_AT: u64 = 384;
+    const CPUID_FAMILY_AT: u64 = 392;
+    const PRODUCT_MILAN: u64 = 1;
+    const PRODUCT_GENOA: u64 = 2;
+    const PRODUCT_TURIN: u64 = 3;
+
+    const REFUSED_NOT: u64 = 0;
+    const REFUSED_SIGNATURE: u64 = 1;
+    const REFUSED_MISMATCH: u64 = 2;
+    const REFUSED_EXPIRED: u64 = 3;
+
+    fn hex_nibble(c: u8) -> u8 eff [Ffi[Crypto]] {
+        if c >= 97 { c -% 87 } else { c -% 48 }
+    }
+
+    fn decode_hex(in text: Str) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        let b = text.as_bytes();
+        let mut o = ChunkSeq::new[u8]();
+        let n = b.len() / 2;
+        for i in 0..n {
+            let hi = hex_nibble(b.try_get(2 *% i).unwrap_or(0));
+            let lo = hex_nibble(b.try_get((2 *% i) +% 1).unwrap_or(0));
+            o.push((hi *% 16) +% lo);
+        }
+        o
+    }
+
+    fn oak_report(product: u64) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        if product == PRODUCT_GENOA {
+            return decode_hex(include_str("data/snp/oak_genoa_report.hex"));
+        }
+        if product == PRODUCT_TURIN {
+            return decode_hex(include_str("data/snp/oak_turin_report.hex"));
+        }
+        decode_hex(include_str("data/snp/oak_milan_report.hex"))
+    }
+
+    fn oak_vcek(product: u64) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        if product == PRODUCT_GENOA {
+            return decode_hex(include_str("data/snp/oak_genoa_vcek.hex"));
+        }
+        if product == PRODUCT_TURIN {
+            return decode_hex(include_str("data/snp/oak_turin_vcek.hex"));
+        }
+        decode_hex(include_str("data/snp/oak_milan_vcek.hex"))
+    }
+
+    fn virtee_report() -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        decode_hex(include_str("data/snp/virtee_milan_report.hex"))
+    }
+
+    fn virtee_vcek() -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        decode_hex(include_str("data/snp/virtee_milan_vcek.hex"))
+    }
+
+    fn gosev_report() -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        decode_hex(include_str("data/snp/gosev_report.hex"))
+    }
+
+    fn gosev_vcek() -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        decode_hex(include_str("data/snp/gosev_vcek.hex"))
+    }
+
+    fn vlek_report() -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        decode_hex(include_str("data/snp/trustee_vlek_report.hex"))
+    }
+
+    // `b` with the byte at `at` replaced.
+    fn set_byte(in b: ChunkSeq[u8], at: u64, v: u8) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        let mut o = ChunkSeq::new[u8]();
+        for i in 0..b.as_slice().len() {
+            o.push(
+                if i == at {
+                    v
+                } else {
+                    b.as_slice().try_get(i).unwrap_or(0)
+                }
+            );
+        }
+        o
+    }
+
+    // `b` with the 32-bit little-endian word at `at` replaced.
+    fn set_u32(in b: ChunkSeq[u8], at: u64, v: u32) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        let mut o = ChunkSeq::new[u8]();
+        for i in 0..b.as_slice().len() {
+            let k = i -% at;
+            let byte = if i >= at && k < 4 {
+                wrapping_u8(wrapping_shr_u64(widen_u64(v), wrapping_u32(k *% 8)))
+            } else {
+                b.as_slice().try_get(i).unwrap_or(0)
+            };
+            o.push(byte);
+        }
+        o
+    }
+
+    fn filled(n: u64, v: u8) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        let mut o = ChunkSeq::new[u8]();
+        for _ in 0..n {
+            o.push(v);
+        }
+        o
+    }
+
+    fn runtime() -> GuestRuntimeClaims eff [Ffi[Crypto]] {
+        GuestRuntimeClaims {
+            channel_binding: filled(48, 196),
+            loom_lock_blake3: filled(32, 16),
+            olean_spec_mif: filled(32, 14),
+        }
+    }
+
+    fn report_of(in bytes: Slice[u8]) -> Option[SnpReport] eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            Option::Some(parse_snp_report(in bytes))
+        } with {
+            return v => v,
+            raise(e, _) => Option::None,
+        }
+    }
+
+    fn parse_error_of(in bytes: ChunkSeq[u8]) -> Option[AttestError] eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            let r = parse_snp_report(in bytes.as_slice());
+            Option::None
+        } with {
+            return v => v,
+            raise(e, _) => Option::Some(e),
+        }
+    }
+
+    // The first `n` bytes of `b`.
+    fn prefix(in b: ChunkSeq[u8], n: u64) -> ChunkSeq[u8] {
+        let mut o = ChunkSeq::new[u8]();
+        for i in 0..n {
+            o.push(b.as_slice().try_get(i).unwrap_or(0));
+        }
+        o
+    }
+
+    fn encodes_to(in r: SnpReport, in bytes: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+        let enc = snp_encode(in r);
+        enc.as_slice().eq(in bytes.as_slice())
+    }
+
+    // Whether the report parses and re-encodes to its own bytes.
+    fn round_trips(in bytes: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+        match report_of(in bytes.as_slice()) {
+            Option::Some(r) => {
+                let enc = snp_encode(in r);
+                enc.as_slice().eq(in bytes.as_slice())
+            },
+            Option::None => false,
+        }
+    }
+
+    fn version_of(in bytes: ChunkSeq[u8]) -> u64 eff [Ffi[Crypto]] {
+        match report_of(in bytes.as_slice()) {
+            Option::Some(r) => widen_u64(r.version),
+            Option::None => 0,
+        }
+    }
+
+    fn product_of(in bytes: ChunkSeq[u8]) -> u64 eff [Ffi[Crypto]] {
+        match report_of(in bytes.as_slice()) {
+            Option::Some(r) => snp_product_code(in r),
+            Option::None => 99,
+        }
+    }
+
+    fn is_reserved_error(in bytes: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+        match parse_error_of(in bytes) {
+            Option::Some(AttestError::AeParse(ParseError::PeNonZeroReserved(_, _))) => true,
+            _ => false,
+        }
+    }
+
+    fn is_unsupported_error(in bytes: ChunkSeq[u8], value: u64) -> bool eff [Ffi[Crypto]] {
+        match parse_error_of(in bytes) {
+            Option::Some(AttestError::AeParse(ParseError::PeUnsupportedValue(_, _, v))) =>
+                v == value,
+            _ => false,
+        }
+    }
+
+    fn test_every_real_report_round_trips() -> bool eff [Ffi[Crypto]] {
+        round_trips(in oak_report(PRODUCT_MILAN))
+            && round_trips(in oak_report(PRODUCT_GENOA))
+            && round_trips(in oak_report(PRODUCT_TURIN))
+            && round_trips(in virtee_report())
+            && round_trips(in gosev_report())
+            && round_trips(in vlek_report())
+    }
+
+    fn test_oak_reports_name_their_products() -> bool eff [Ffi[Crypto]] {
+        let genoa = oak_report(PRODUCT_GENOA);
+        let turin = oak_report(PRODUCT_TURIN);
+        let milan = oak_report(PRODUCT_MILAN);
+        let genoa_ok = match report_of(in genoa.as_slice()) {
+            Option::Some(r) =>
+                r.version == 5
+                    && snp_product_code(in r) == PRODUCT_GENOA
+                    && r.launch_mit_vector == 1
+                    && r.current_mit_vector == 1,
+            Option::None => false,
+        };
+        let turin_ok = version_of(in turin) == 5 && product_of(in turin) == PRODUCT_TURIN;
+        let milan_ok = match report_of(in milan.as_slice()) {
+            Option::Some(r) =>
+                r.version == 3 && snp_product_code(in r) == PRODUCT_MILAN && !snp_is_venice(in r),
+            Option::None => false,
+        };
+        genoa_ok && turin_ok && milan_ok
+    }
+
+    fn test_versions_and_reserved_fields() -> bool eff [Ffi[Crypto]] {
+        let genoa = oak_report(PRODUCT_GENOA);
+        let milan = oak_report(PRODUCT_MILAN);
+        // Versions 0, 1 and above 6 are unsupported.
+        let unsupported = is_unsupported_error(in set_u32(in genoa, VERSION_AT, 0), 0)
+            && is_unsupported_error(in set_u32(in genoa, VERSION_AT, 1), 1)
+            && is_unsupported_error(in set_u32(in genoa, VERSION_AT, 7), 7)
+            && is_unsupported_error(
+                in set_u32(in genoa, VERSION_AT, 4294967295),
+                4294967295,
+            );
+        // A v5 report relabelled v3: the mitigation vectors become reserved.
+        let relabelled = is_reserved_error(in set_u32(in genoa, VERSION_AT, 3));
+        // Version 4 has the version-3 layout.
+        let v4 = version_of(in set_u32(in milan, VERSION_AT, 4)) == 4;
+        // Non-zero bytes after the mitigation vectors.
+        let after_vectors = is_reserved_error(in set_byte(in genoa, 520, 1));
+        // An unknown processor in a v3+ report parses with no product.
+        let unknown = product_of(in set_byte(in genoa, CPUID_FAMILY_AT, 23)) == 0;
+        // A truncated report is refused.
+        let short = prefix(in genoa, REPORT_LEN - 1);
+        let truncated = parse_error_of(in short).is_some();
+        unsupported && relabelled && v4 && after_vectors && unknown && truncated
+    }
+
+    fn v6_relabel_is_sound(product: u64) -> bool eff [Ffi[Crypto]] {
+        let report = oak_report(product);
+        let v6 = set_u32(in report, VERSION_AT, 6);
+        let parsed = match report_of(in v6.as_slice()) {
+            Option::Some(r) => {
+                let no_etcb = match r.current_etcb {
+                    SnpEtcbSlot::NoEtcb => true,
+                    SnpEtcbSlot::HasEtcb(_) => false,
+                };
+                r.version == 6 && !snp_is_venice(in r) && no_etcb && encodes_to(in r, in v6)
+            },
+            Option::None => false,
+        };
+        // A non-Venice v6 report with non-zero ETCB bytes is malformed.
+        let etcb_bytes = is_reserved_error(in set_byte(in v6, 544, 1))
+            && is_reserved_error(in set_byte(in v6, 576, 1))
+            && is_reserved_error(in set_byte(in v6, 608, 1))
+            && is_reserved_error(in set_byte(in v6, 639, 1));
+        // The 24 bytes before and the 32 after the ETCBs are reserved too.
+        let around = parse_error_of(in set_byte(in v6, 520, 1)).is_some()
+            && parse_error_of(in set_byte(in v6, 543, 1)).is_some()
+            && parse_error_of(in set_byte(in v6, 640, 1)).is_some()
+            && parse_error_of(in set_byte(in v6, 671, 1)).is_some();
+        parsed && etcb_bytes && around
+    }
+
+    fn test_real_v5_relabelled_v6_parses_with_no_etcbs() -> bool eff [Ffi[Crypto]] {
+        v6_relabel_is_sound(PRODUCT_GENOA) && v6_relabel_is_sound(PRODUCT_TURIN)
+    }
+
+    fn zero_etcb() -> SnpEtcb eff [Ffi[Crypto]] {
+        SnpEtcb {
+            ip_key_manager: 0,
+            mp1: 0,
+            art_fmc: 0,
+            art_rt: 0,
+            had_driver: 0,
+            boot_driver: 0,
+            pre_esid: 0,
+            tmpm: 0,
+            microcode: 0,
+            soc_driver: 0,
+            asp_os_driver: 0,
+            fhp_driver: 0,
+            dpe_driver: 0,
+            arg: 0,
+        }
+    }
+
+    fn etcb_of(in b: ChunkSeq[u8]) -> SnpEtcb eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            parse_snp_etcb(in b.as_slice())
+        } with {
+            return v => v,
+            raise(e, _) => zero_etcb(),
+        }
+    }
+
+    fn etcb_pattern(base: u8) -> SnpEtcb eff [Ffi[Crypto]] {
+        let mut b = ChunkSeq::new[u8]();
+        for i in 0.. 32_u64 {
+            b.push(if i < 14 { base +% wrapping_u8(i) } else { 0 });
+        }
+        etcb_of(in b)
+    }
+
+    fn etcb_refused(in b: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            let e = parse_snp_etcb(in b.as_slice());
+            false
+        } with {
+            return v => v,
+            raise(e, _) => true,
+        }
+    }
+
+    fn test_etcb_bytes_round_trip_and_compare_component_wise() -> bool eff [Ffi[Crypto]] {
+        let low = etcb_pattern(5);
+        let high = etcb_pattern(10);
+        let low_bytes = etcb_to_bytes(in low);
+        let shape = low_bytes.len() == 32
+            && byte_at(in low_bytes, 13) == 18
+            && byte_at(in low_bytes, 14) == 0;
+        let order = etcb_at_least(in high, in low)
+            && !etcb_at_least(in low, in high)
+            && etcb_at_least(in low, in low);
+        // One component above, the rest equal: `low` is no longer at least it.
+        let mixed = etcb_of(in set_byte(in low_bytes, 0, 99));
+        let incomparable = !etcb_at_least(in low, in mixed) && etcb_at_least(in mixed, in low);
+        // Reserved ETCB bytes must be zero.
+        let dirty = etcb_refused(in set_byte(in low_bytes, 14, 1));
+        let clean = !etcb_refused(in low_bytes);
+        shape && order && incomparable && dirty && clean
+    }
+
+    fn tcb_of(product: AmdProduct, raw: u64) -> Option[AmdTcb] eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            Option::Some(amd_tcb_decode(product, raw))
+        } with {
+            return v => v,
+            raise(e, _) => Option::None,
+        }
+    }
+
+    fn test_amd_tcb_codec_by_product() -> bool eff [Ffi[Crypto]] {
+        let raw: u64 = 0x5400_0000_0000_0A00;
+        let milan_ok = tcb_of(AmdProduct::ProductMilan, raw).is_some();
+        let genoa_ok = tcb_of(AmdProduct::ProductGenoa, raw).is_some();
+        // Reserved bytes (bytes 2..6 on Milan and Genoa) must be zero.
+        let reserved = tcb_of(AmdProduct::ProductMilan, 0x0000_0001_0000_0000).is_none();
+        let lengths = hw_id_len(AmdProduct::ProductTurin) == 8
+            && hw_id_len(AmdProduct::ProductMilan) == 64
+            && hw_id_len(AmdProduct::ProductGenoa) == 64;
+        // Turin's byte 0 is the FMC; Milan and Genoa have none.
+        let turin_raw: u64 = 0x5400_0000_0102_0300;
+        let turin = match tcb_of(AmdProduct::ProductTurin, turin_raw) {
+            Option::Some(x) =>
+                x.fmc.is_some() && amd_tcb_encode(in x, AmdProduct::ProductTurin) == turin_raw,
+            Option::None => false,
+        };
+        // Turin's reserved bytes are 4..7.
+        let turin_reserved = tcb_of(AmdProduct::ProductTurin, 0x0000_0001_0000_0000).is_none();
+        milan_ok && genoa_ok && reserved && lengths && turin && turin_reserved
+    }
+
+    // 0 for a pass, 1 for MissingCollateral, 2 for a downgrade, 3 for any other error.
+    fn crl_floor(have: Option[u64], floor: Option[u64]) -> u64 eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            check_snp_crl_floor(have, floor);
+            0
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                AttestError::AeMissingCollateral(_) => 1,
+                AttestError::AeCollateralDowngrade(_, _, _) => 2,
+                _ => 3,
+            },
+        }
+    }
+
+    fn test_crl_floor_rejects_a_downgrade_and_a_missing_crl() -> bool eff [Ffi[Crypto]] {
+        crl_floor(Option::None, Option::None) == 0
+            && crl_floor(Option::Some(5), Option::None) == 0
+            && crl_floor(Option::Some(5), Option::Some(5)) == 0
+            && crl_floor(Option::Some(6), Option::Some(5)) == 0
+            && crl_floor(Option::Some(4), Option::Some(5)) == 2
+            && crl_floor(Option::None, Option::Some(1)) == 1
+    }
+
+    // ------------------------------------------------------ verification --
+
+    fn root_of(product: AmdProduct) -> TrustRoot eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            pinned_trust_root(amd_ark(product))
+        } with {
+            return v => v,
+            raise(e, _) => TrustRoot { der: ChunkSeq::new[u8]() },
+        }
+    }
+
+    fn collateral(
+        product: AmdProduct,
+        key: AmdSigningKey,
+        in leaf: Slice[u8]
+    ) -> SnpCollateral eff [Ffi[Crypto]] {
+        let mut der = ChunkSeq::new[u8]();
+        der.extend(in leaf);
+        SnpCollateral {
+            product,
+            signing_key: key,
+            leaf_der: der,
+            intermediate_der: Option::None,
+            crl_der: Option::None,
+        }
+    }
+
+    fn vcek_collateral(product: AmdProduct, in leaf: Slice[u8]) -> SnpCollateral eff [Ffi[Crypto]] {
+        collateral(product, AmdSigningKey::KeyVcek, in leaf)
+    }
+
+    // The verified report, or the error that refused it.
+    fn verify(
+        in report: Slice[u8],
+        sink c: SnpCollateral,
+        in root: TrustRoot,
+        now: u64,
+        baseline: Option[SnpTcbBaseline],
+    ) -> Result[VerifiedSnpReport, AttestError] eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            Result::Ok(verify_snp_collateral(in report, sink c, in root, now, baseline))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err(e),
+        }
+    }
+
+    fn verified(
+        in report: Slice[u8],
+        sink c: SnpCollateral,
+        in root: TrustRoot,
+        now: u64
+    ) -> Option[VerifiedSnpReport] eff [Ffi[Crypto]] {
+        match verify(in report, sink c, in root, now, Option::None) {
+            Result::Ok(v) => Option::Some(v),
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    fn refused_with(
+        in report: Slice[u8],
+        sink c: SnpCollateral,
+        in root: TrustRoot,
+        now: u64
+    ) -> u64 eff [Ffi[Crypto]] {
+        match verify(in report, sink c, in root, now, Option::None) {
+            Result::Ok(_) => REFUSED_NOT,
+            Result::Err(e) => match e {
+                AttestError::AeBadSignature(_) => REFUSED_SIGNATURE,
+                AttestError::AeCollateralMismatch(_) => REFUSED_MISMATCH,
+                AttestError::AeCertificateExpired => REFUSED_EXPIRED,
+                _ => 99,
+            },
+        }
+    }
+
+    fn tcb_is(
+        in t: AmdTcb,
+        fmc: Option[u8],
+        bl: u8,
+        tee: u8,
+        snp: u8,
+        ucode: u8
+    ) -> bool eff [Ffi[Crypto]] {
+        let same_fmc = match (t.fmc, fmc) {
+            (Option::Some(a), Option::Some(b)) => a == b,
+            (Option::None, Option::None) => true,
+            _ => false,
+        };
+        same_fmc && t.bootloader == bl && t.tee == tee && t.snp == snp && t.microcode == ucode
+    }
+
+    // The status a baseline gives a verified report, as a code: 1 up to date, 2 out of date.
+    fn status_code(
+        in report: Slice[u8],
+        sink c: SnpCollateral,
+        in root: TrustRoot,
+        now: u64,
+        b: SnpTcbBaseline
+    ) -> u64 eff [Ffi[Crypto]] {
+        match verify(in report, sink c, in root, now, Option::Some(b)) {
+            Result::Ok(x) => match x.status {
+                Option::Some(TcbStatus::TcbUpToDate) => 1,
+                Option::Some(TcbStatus::TcbOutOfDate) => 2,
+                _ => 0,
+            },
+            Result::Err(_) => 0,
+        }
+    }
+
+    // The real Milan reports (VirTEE and go-sev-guest) verify to the pinned
+    // ARK; the certificate binds to the report; baselines map to statuses.
+    fn milan_sample_verifies(
+        in report: ChunkSeq[u8],
+        in leaf: ChunkSeq[u8]
+    ) -> bool eff [Ffi[Crypto]] {
+        let root = root_of(AmdProduct::ProductMilan);
+        let found = verified(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in leaf.as_slice()),
+            in root,
+            SNP_NOW
+        );
+        match found {
+            Option::None => false,
+            Option::Some(v) => {
+                let key_ok = match v.signing_key {
+                    AmdSigningKey::KeyVcek => true,
+                    AmdSigningKey::KeyVlek => false,
+                };
+                let tcb_ok = amd_tcb_encode(in v.certificate.tcb, AmdProduct::ProductMilan)
+                    == amd_tcb_encode(in v.reported_tcb, AmdProduct::ProductMilan);
+                let hw_ok = match v.certificate.hw_id {
+                    Option::Some(h) => h.as_slice().eq(in v.report.chip_id.as_slice()),
+                    Option::None => false,
+                };
+                // TCB status against a relying-party baseline.
+                let at = SnpTcbBaseline { latest: v.reported_tcb };
+                let newer = SnpTcbBaseline {
+                    latest: AmdTcb {
+                        fmc: v.reported_tcb.fmc,
+                        bootloader: v.reported_tcb.bootloader,
+                        tee: v.reported_tcb.tee,
+                        snp: v.reported_tcb.snp +% 1,
+                        microcode: v.reported_tcb.microcode,
+                    },
+                };
+                let up_to_date = status_code(
+                    in report,
+                    vcek_collateral(AmdProduct::ProductMilan, in leaf),
+                    in root,
+                    SNP_NOW,
+                    at
+                )
+                    == 1;
+                let out_of_date = status_code(
+                    in report,
+                    vcek_collateral(AmdProduct::ProductMilan, in leaf),
+                    in root,
+                    SNP_NOW,
+                    newer
+                )
+                    == 2;
+                key_ok && tcb_ok && hw_ok && !v.revocation_checked && up_to_date && out_of_date
+            },
+        }
+    }
+
+    fn test_real_snp_reports_verify_to_the_milan_ark() -> bool eff [Ffi[Crypto]] {
+        milan_sample_verifies(in virtee_report(), in virtee_vcek())
+            && milan_sample_verifies(in gosev_report(), in gosev_vcek())
+    }
+
+    fn test_real_genoa_v5_report_verifies_to_the_pinned_genoa_ark() -> bool eff [Ffi[Crypto]] {
+        let report = oak_report(PRODUCT_GENOA);
+        let vcek = oak_vcek(PRODUCT_GENOA);
+        let root = root_of(AmdProduct::ProductGenoa);
+        let found = verified(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductGenoa, in vcek.as_slice()),
+            in root,
+            OAK_NOW
+        );
+        let ext_ok = match found {
+            Option::Some(v) =>
+                v.certificate.product_name.as_bytes().eq(in "Genoa".as_bytes())
+                    && tcb_is(in v.reported_tcb, Option::None, 10, 0, 25, 84)
+                    && !v.revocation_checked,
+            Option::None => false,
+        };
+        // The same evidence named as Milan collateral: the report's CPUID
+        // says Genoa, so it is rejected before any certificate is looked at.
+        let milan = root_of(AmdProduct::ProductMilan);
+        let as_milan = refused_with(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in vcek.as_slice()),
+            in milan,
+            OAK_NOW
+        )
+            == REFUSED_MISMATCH;
+        // Against the Turin ARK (with the Genoa ASK named) the path fails.
+        let turin = root_of(AmdProduct::ProductTurin);
+        let wrong_root = refused_with(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductGenoa, in vcek.as_slice()),
+            in turin,
+            OAK_NOW
+        )
+            != REFUSED_NOT;
+        ext_ok && as_milan && wrong_root
+    }
+
+    fn test_real_turin_v5_report_verifies_with_fmc_and_eight_byte_hw_id()
+        -> bool eff [Ffi[Crypto]] {
+        let report = oak_report(PRODUCT_TURIN);
+        let vcek = oak_vcek(PRODUCT_TURIN);
+        let root = root_of(AmdProduct::ProductTurin);
+        let found = verified(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductTurin, in vcek.as_slice()),
+            in root,
+            OAK_NOW
+        );
+        match found {
+            Option::None => false,
+            Option::Some(v) => {
+                let hw_ok = match v.certificate.hw_id {
+                    Option::Some(h) => {
+                        let chip = v.report.chip_id.as_slice();
+                        let mut rest_zero = true;
+                        for i in 8..chip.len() {
+                            if chip.try_get(i).unwrap_or(1) != 0 {
+                                rest_zero = false;
+                            }
+                        }
+                        h.len() == 8 && h.as_slice().eq(in chip[0..8]) && rest_zero
+                    },
+                    Option::None => false,
+                };
+                v.certificate.product_name.as_bytes().eq(in "Turin".as_bytes())
+                    && tcb_is(in v.reported_tcb, Option::Some(0), 1, 0, 2, 71)
+                    && hw_ok
+            },
+        }
+    }
+
+    fn test_real_milan_v3_report_from_oak_verifies() -> bool eff [Ffi[Crypto]] {
+        let report = oak_report(PRODUCT_MILAN);
+        let vcek = oak_vcek(PRODUCT_MILAN);
+        let root = root_of(AmdProduct::ProductMilan);
+        match verified(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in vcek.as_slice()),
+            in root,
+            OAK_NOW
+        ) {
+            Option::Some(v) => v.certificate.product_name.as_bytes().eq(in "Milan-B0".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn pinned_ask() -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            pinned_der(amd_intermediate(AmdProduct::ProductMilan, AmdSigningKey::KeyVcek))
+        } with {
+            return v => v,
+            raise(e, _) => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn test_real_vlek_report_verifies_through_the_pinned_milan_asvk() -> bool eff [Ffi[Crypto]] {
+        let report = vlek_report();
+        let vlek = decode_hex(include_str("data/snp/trustee_vlek.hex"));
+        let root = root_of(AmdProduct::ProductMilan);
+        let signing = match report_of(in report.as_slice()) {
+            Option::Some(r) => snp_signing_key(in r) == 1,
+            Option::None => false,
+        };
+        let found = verified(
+            in report.as_slice(),
+            collateral(AmdProduct::ProductMilan, AmdSigningKey::KeyVlek, in vlek.as_slice()),
+            in root,
+            VLEK_NOW,
+        );
+        let ext_ok = match found {
+            Option::None => false,
+            Option::Some(v) => {
+                let csp = match v.certificate.csp_id {
+                    Option::Some(s) =>
+                        s.as_bytes().eq(in "CN=cc-us-east-2.amazonaws.com".as_bytes()),
+                    Option::None => false,
+                };
+                let vlek_key = match v.signing_key {
+                    AmdSigningKey::KeyVlek => true,
+                    AmdSigningKey::KeyVcek => false,
+                };
+                let no_hw = match v.certificate.hw_id {
+                    Option::Some(_) => false,
+                    Option::None => true,
+                };
+                csp && no_hw && vlek_key && tcb_is(in v.reported_tcb, Option::None, 4, 0, 24, 217)
+            },
+        };
+        // Named as VCEK collateral: the report's SIGNING_KEY says VLEK.
+        let as_vcek = refused_with(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in vlek.as_slice()),
+            in root,
+            VLEK_NOW
+        )
+            == REFUSED_MISMATCH;
+        // After the VLEK expired (2025-12-10).
+        let expired = refused_with(
+            in report.as_slice(),
+            collateral(AmdProduct::ProductMilan, AmdSigningKey::KeyVlek, in vlek.as_slice()),
+            in root,
+            OAK_NOW,
+        )
+            == REFUSED_EXPIRED;
+        // Through the VCEK intermediate (ASK) instead of the ASVK.
+        let mut via_ask = collateral(
+            AmdProduct::ProductMilan,
+            AmdSigningKey::KeyVlek,
+            in vlek.as_slice()
+        );
+        via_ask.intermediate_der = Option::Some(pinned_ask());
+        let wrong_intermediate = refused_with(in report.as_slice(), sink via_ask, in root, VLEK_NOW)
+            != REFUSED_NOT;
+        signing && ext_ok && as_vcek && expired && wrong_intermediate
+    }
+
+    fn test_tampered_real_snp_inputs_are_rejected() -> bool eff [Ffi[Crypto]] {
+        let report = virtee_report();
+        let leaf = virtee_vcek();
+        let other_report = gosev_report();
+        let other_leaf = gosev_vcek();
+        let ark = root_of(AmdProduct::ProductMilan);
+        // Flipped measurement bit.
+        let flipped = set_byte(
+            in report,
+            MEASUREMENT_AT,
+            wrapping_u8(byte_at(in report, MEASUREMENT_AT)) ^ 1
+        );
+        let measurement = refused_with(
+            in flipped.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in leaf.as_slice()),
+            in ark,
+            SNP_NOW
+        )
+            == REFUSED_SIGNATURE;
+        // Another chip's VCEK: hwID or TCB binding fails before the signature.
+        let other_chip = refused_with(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in other_leaf.as_slice()),
+            in ark,
+            SNP_NOW
+        )
+            == REFUSED_MISMATCH;
+        // Reported TCB rewritten (a downgrade claim) no longer matches the VCEK.
+        let downgraded = set_byte(
+            in report,
+            REPORTED_TCB_AT,
+            wrapping_u8(byte_at(in report, REPORTED_TCB_AT) -% 1)
+        );
+        let tcb = refused_with(
+            in downgraded.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in leaf.as_slice()),
+            in ark,
+            SNP_NOW
+        )
+            == REFUSED_MISMATCH;
+        // Wrong product's ARK and ASK.
+        let genoa = root_of(AmdProduct::ProductGenoa);
+        let wrong_ark = refused_with(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in leaf.as_slice()),
+            in genoa,
+            SNP_NOW
+        )
+            != REFUSED_NOT;
+        let wrong_product = refused_with(
+            in report.as_slice(),
+            vcek_collateral(AmdProduct::ProductGenoa, in leaf.as_slice()),
+            in genoa,
+            SNP_NOW
+        )
+            != REFUSED_NOT;
+        // VLEK collateral for a VCEK-signed report.
+        let as_vlek = refused_with(
+            in report.as_slice(),
+            collateral(AmdProduct::ProductMilan, AmdSigningKey::KeyVlek, in leaf.as_slice()),
+            in ark,
+            SNP_NOW,
+        )
+            == REFUSED_MISMATCH;
+        // VCEK expired (go-sev-guest's VCEK ends 2029-09-24).
+        let late = refused_with(
+            in other_report.as_slice(),
+            vcek_collateral(AmdProduct::ProductMilan, in other_leaf.as_slice()),
+            in ark,
+            LATE_NOW
+        )
+            == REFUSED_EXPIRED;
+        measurement && other_chip && tcb && wrong_ark && wrong_product && as_vlek && late
+    }
+
+    fn is_binding_mismatch(in e: AttestError) -> bool eff [Ffi[Crypto]] {
+        match e {
+            AttestError::AeBindingMismatch(_) => true,
+            _ => false,
+        }
+    }
+
+    fn test_snp_report_with_collateral_checks_the_vesper_report_data() -> bool eff [Ffi[Crypto]] {
+        let report = virtee_report();
+        let leaf = virtee_vcek();
+        let root = root_of(AmdProduct::ProductMilan);
+        let rt = runtime();
+        // Not a Vesper report: the collateral verifies, the report data does not.
+        handle Fail[AttestError] in {
+            let r = verify_snp_report_with_collateral(
+                in report.as_slice(),
+                vcek_collateral(AmdProduct::ProductMilan, in leaf.as_slice()),
+                in root,
+                SNP_NOW,
+                Option::None,
+                in rt,
+            );
+            false
+        } with {
+            return v => v,
+            raise(e, _) => is_binding_mismatch(in e),
+        }
+    }
+
+    fn test_vcek_chain_verification_reaches_the_report_data_check() -> bool eff [Ffi[Crypto]] {
+        let report = virtee_report();
+        let leaf = virtee_vcek();
+        let root = root_of(AmdProduct::ProductMilan);
+        let ask = pinned_ask();
+        let mut chain = der_list_new();
+        der_list_push(inout chain, in leaf.as_slice());
+        der_list_push(inout chain, in ask.as_slice());
+        let rt = runtime();
+        // The chain and the signature verify; the report data is not Vesper's.
+        let binding = handle Fail[AttestError] in {
+            let c = verify_snp_report(in report.as_slice(), in chain, in root, SNP_NOW, in rt);
+            false
+        } with {
+            return v => v,
+            raise(e, _) => is_binding_mismatch(in e),
+        };
+        // Without the ASK the path does not reach the ARK.
+        let mut short = der_list_new();
+        der_list_push(inout short, in leaf.as_slice());
+        let chain_error = handle Fail[AttestError] in {
+            let c = verify_snp_report(in report.as_slice(), in short, in root, SNP_NOW, in rt);
+            false
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                AttestError::AeCertificateChain(_) => true,
+                _ => false,
+            },
+        };
+        // A VLEK-signed report is not verified by this entry point.
+        let vlek = vlek_report();
+        let vlek_refused = handle Fail[AttestError] in {
+            let c = verify_snp_report(in vlek.as_slice(), in chain, in root, SNP_NOW, in rt);
+            false
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                AttestError::AeUnsupportedAlgorithm(_, _) => true,
+                _ => false,
+            },
+        };
+        binding && chain_error && vlek_refused
+    }
+
+    fn extensions_of(
+        in der: Slice[u8],
+        product: AmdProduct
+    ) -> Option[AmdCertExtensions] eff [Ffi[Crypto]] {
+        handle Fail[AttestError] in {
+            Option::Some(parse_amd_cert_extensions(in der, product))
+        } with {
+            return v => v,
+            raise(e, _) => Option::None,
+        }
+    }
+
+    fn test_hw_id_extension_accepts_the_octet_string_encoding() -> bool eff [Ffi[Crypto]] {
+        // Trustee's "new format" VCEK test certificate wraps hwID in a DER
+        // OCTET STRING (its chip ID is the counting pattern 00..3f).
+        let der = decode_hex(include_str("data/snp/trustee_vcek_invalid_new.hex"));
+        let counting = match extensions_of(in der.as_slice(), AmdProduct::ProductMilan) {
+            Option::Some(x) => match x.hw_id {
+                Option::Some(h) => {
+                    let mut ok = h.len() == 64;
+                    for i in 0.. 64_u64 {
+                        if widen_u64(h.as_slice().try_get(i).unwrap_or(255)) != i {
+                            ok = false;
+                        }
+                    }
+                    ok
+                },
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        // The real Genoa VCEK uses the raw form.
+        let genoa = oak_vcek(PRODUCT_GENOA);
+        let raw_form = match extensions_of(in genoa.as_slice(), AmdProduct::ProductGenoa) {
+            Option::Some(x) => match x.hw_id {
+                Option::Some(h) => h.len() == 64,
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        // A Genoa VCEK read as Turin: wrong product name.
+        let wrong_product = handle Fail[AttestError] in {
+            let x = parse_amd_cert_extensions(in genoa.as_slice(), AmdProduct::ProductTurin);
+            false
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                AttestError::AeCollateralMismatch(_) => true,
+                _ => false,
+            },
+        };
+        counting && raw_form && wrong_product
+    }
+
+    fn test_kds_cert_chain_collateral_checks_the_served_ark() -> bool eff [Ffi[Crypto]] {
+        let report = virtee_report();
+        let vcek = virtee_vcek();
+        let pem = include_str("data/snp/virtee_milan_cert_chain.pem");
+        let root = root_of(AmdProduct::ProductMilan);
+        let built = handle Fail[AttestError] in {
+            Option::Some(snp_collateral_from_kds_chain(
+                AmdProduct::ProductMilan,
+                AmdSigningKey::KeyVcek,
+                in vcek.as_slice(),
+                in pem.as_bytes(),
+                Option::None,
+            ))
+        } with {
+            return v => v,
+            raise(e, _) => Option::None,
+        };
+        let verified_ok = match built {
+            Option::Some(c) => match verified(in report.as_slice(), sink c, in root, OAK_NOW) {
+                Option::Some(v) => {
+                    let milan = match v.product {
+                        AmdProduct::ProductMilan => true,
+                        _ => false,
+                    };
+                    // No CRL checked, so a CRL floor cannot be met.
+                    milan
+                        && !v.revocation_checked
+                        && crl_floor(v.crl_this_update, Option::None) == 0
+                        && crl_floor(v.crl_this_update, Option::Some(1)) == 1
+                },
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        // The Milan chain is not Genoa's.
+        let genoa = handle Fail[AttestError] in {
+            let c = snp_collateral_from_kds_chain(
+                AmdProduct::ProductGenoa,
+                AmdSigningKey::KeyVcek,
+                in vcek.as_slice(),
+                in pem.as_bytes(),
+                Option::None,
+            );
+            false
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                AttestError::AeCertificateChain(_) => true,
+                _ => false,
+            },
+        };
+        verified_ok && genoa
+    }
+
+    fn test_snp_report_binds_policy_flags_and_tcb_into_claims() -> bool eff [Ffi[Crypto]] {
+        // A report carrying the Vesper report data of a runtime: its policy
+        // bits become enclave flags and its reported TCB the tcb_svn.
+        let rt = runtime();
+        let data = handle Fail[AttestError] in {
+            report_data(in rt)
+        } with {
+            return v => v,
+            raise(e, _) => ChunkSeq::new[u8](),
+        };
+        let genoa = oak_report(PRODUCT_GENOA);
+        let base = match report_of(in genoa.as_slice()) {
+            Option::Some(r) => r,
+            Option::None => {
+                return false
+            },
+        };
+        let report = SnpReport {
+            version: base.version,
+            guest_svn: base.guest_svn,
+            policy: 0,
+            family_id: base.family_id,
+            image_id: base.image_id,
+            vmpl: 0,
+            signature_algo: base.signature_algo,
+            current_tcb: base.current_tcb,
+            platform_info: base.platform_info,
+            flags: base.flags,
+            report_data: data,
+            measurement: base.measurement,
+            host_data: base.host_data,
+            id_key_digest: base.id_key_digest,
+            author_key_digest: base.author_key_digest,
+            report_id: base.report_id,
+            report_id_ma: base.report_id_ma,
+            reported_tcb: REPORTED_TCB_TEE_20,
+            cpuid: base.cpuid,
+            chip_id: base.chip_id,
+            committed_tcb: base.committed_tcb,
+            current_version: base.current_version,
+            committed_version: base.committed_version,
+            launch_tcb: base.launch_tcb,
+            launch_mit_vector: base.launch_mit_vector,
+            current_mit_vector: base.current_mit_vector,
+            current_etcb: base.current_etcb,
+            launch_etcb: base.launch_etcb,
+            committed_etcb: base.committed_etcb,
+            signature_r_s: base.signature_r_s,
+        };
+        handle Fail[AttestError] in {
+            let claims = snp_vesper_claims(in report, in rt);
+            let arch_ok = match claims.arch {
+                TeeArch::ArchSnp => true,
+                _ => false,
+            };
+            // Debug off and SMT off: both flags set; tcb_svn is snp << 8 | tee.
+            arch_ok && (claims.enclave_flags & 3) == 3 && claims.tcb_svn == TEE_SVN_20
+        } with {
+            return v => v,
+            raise(e, _) => false,
+        }
+    }
+}

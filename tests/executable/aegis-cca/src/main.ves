@@ -1,0 +1,787 @@
+// Appraises Arm CCA tokens against CoRIMs on Veraison's and TF-RMM's published corpora, with the verdicts
+// Veraison's own tests assert (tests/corim_cca.rs of the Rust crate this replaces). The exit status is the
+// verdict; $VESPER_REPO names the repository the data directory is found in.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read_path, write_stderr};
+use @vesper/aegis::cca_types::VerifiedCcaToken;
+use @vesper/aegis::cca_verify::{parse_token, verify_cca_endorsed};
+use @vesper/aegis::chain::{Curve, EcPublicKey, ec_from_sec1};
+use @vesper/aegis::corim_appraise::{appraise_cca, appraise_cca_with_options};
+use @vesper/aegis::corim_store::{cca_corim_store_add, cca_corim_store_new};
+use @vesper/aegis::corim_types::{
+    CcaAppraisal, CcaAppraisalOptions, CcaCorimStore, Corim, CorimProfile, RawValue
+};
+use @vesper/aegis::corim_verify::{
+    corim_parse_unsigned,
+    corim_verify_signed,
+    verify_cca_with_corim,
+    verify_cca_with_corim_options,
+};
+use @vesper/aegis::error::AttestError;
+use @vesper/aegis::cca_verify::realm_public_key;
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const DATA_DIRECTORY: Str = "/tests/executable/aegis-cca/data/";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+const NANOS_PER_SECOND: u64 = 1000000000;
+// 2025-06-01T00:00:00Z: inside every CoRIM validity used here (e2e: 2021-12-31..2099-12-31;
+// signed-good-corim signature validity 2021-12-31..2025-12-31).
+const NOW: u64 = 1748736000 * NANOS_PER_SECOND;
+// 2026-01-01T00:00:00Z: after the signature validity of signed-good-corim.
+const LATE: u64 = 1767225600 * NANOS_PER_SECOND;
+
+// Veraison's JWK ec-p256 (corim/testcases/src/ec-p256.jwk), uncompressed SEC1.
+// The P-256 base point: a valid key that signed nothing here.
+const OTHER_KEY_HEX: Str = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+const SIGNER_KEY_HEX: Str = "0430a0424cd21c2944838a2d75c92b37e76ea20d9f00893a3b4eee8a3c0aafec3ee04b65e92456d9888b52b379bdfbd51ee869ef1f0fc65b6659695b6cce081723";
+const HEX_RADIX: u8 = 16;
+const HEX_LETTER_BASE: u8 = 87;
+const HEX_DIGIT_BASE: u8 = 48;
+const HEX_DIGIT_LAST: u8 = 57;
+const HEX_PAIR: u64 = 2;
+const SIGNED_TAMPER_STEP: u64 = 11;
+const TAMPER_MASK: u8 = 32;
+const FLIP_BIT: u8 = 1;
+const TOKEN_TAMPER_DIVISOR: u64 = 3;
+const WRONG_ALG_NAMED_INFO: i64 = 7;
+const REPEAT_REMS: u64 = 4;
+const TFRMM_SW_COMPONENTS: u64 = 4;
+const E2E_SW_COMPONENTS: u64 = 13;
+const GOOD_SW_COMPONENTS: u64 = 4;
+const LARGE_CORIM: u64 = 307200;
+
+const PLATFORM_VALID: Str = "corim-cca-platform-valid.cbor";
+const REALM_VALID: Str = "corim-cca-realm-valid.cbor";
+const TOKEN_GOOD: Str = "cca-good.cbor";
+
+// Kinds of AttestError the verdicts distinguish.
+const KIND_OK: u64 = 0;
+const KIND_OTHER: u64 = 1;
+const KIND_MISMATCH: u64 = 2;
+const KIND_MISSING_REFERENCE: u64 = 3;
+const KIND_MISSING_COLLATERAL: u64 = 4;
+const KIND_COLLATERAL_MISMATCH: u64 = 5;
+const KIND_BAD_SIGNATURE: u64 = 6;
+const KIND_EXPIRED: u64 = 7;
+const KIND_BINDING: u64 = 8;
+const KIND_PARSE: u64 = 9;
+
+fn kind_of(in e: AttestError) -> u64 {
+    match e {
+        AttestError::AeReferenceValueMismatch(_) => KIND_MISMATCH,
+        AttestError::AeReferenceValueMissing(_) => KIND_MISSING_REFERENCE,
+        AttestError::AeMissingCollateral(_) => KIND_MISSING_COLLATERAL,
+        AttestError::AeCollateralMismatch(_) => KIND_COLLATERAL_MISMATCH,
+        AttestError::AeBadSignature(_) => KIND_BAD_SIGNATURE,
+        AttestError::AeCollateralExpired(_) => KIND_EXPIRED,
+        AttestError::AeBindingMismatch(_) => KIND_BINDING,
+        AttestError::AeParse(_) => KIND_PARSE,
+        _ => KIND_OTHER,
+    }
+}
+
+fn digit(c: u8) -> u8 {
+    if c <= HEX_DIGIT_LAST {
+        c -% HEX_DIGIT_BASE
+    } else {
+        c -% HEX_LETTER_BASE
+    }
+}
+
+fn from_hex(text: Str) -> ChunkSeq[u8] {
+    let bytes = text.as_bytes();
+    let mut out_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    loop {
+        if i >= bytes.len() {
+            break;
+        }
+        let hi = digit(bytes.try_get(i).unwrap_or(0));
+        let lo = digit(bytes.try_get(i +% 1).unwrap_or(0));
+        out_bytes.push(hi *% HEX_RADIX +% lo);
+        i = i +% HEX_PAIR;
+    }
+    out_bytes
+}
+
+// The bytes of a file of the data directory; empty (and noted) when it cannot be read.
+fn data(in repo: String, name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in repo.as_bytes());
+    path.extend(in DATA_DIRECTORY.as_bytes());
+    path.extend(in name.as_bytes());
+    handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return found => found,
+        raise(e, k) => ChunkSeq::new[u8]()
+    }
+}
+
+fn note(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return v => v,
+        raise(e, k) => ()
+    }
+}
+
+fn flipped(in bytes: ChunkSeq[u8], at: u64, mask: u8) -> ChunkSeq[u8] {
+    let mut c: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](bytes.len());
+    c.extend(in bytes.as_slice());
+    let old = c.try_get(at).unwrap_or(0);
+    c.try_set(at, old ^ mask);
+    c
+}
+
+// A CoRIM of the data directory parsed; Fail is the verdict kind.
+fn parse(in bytes: ChunkSeq[u8]) -> Option[Corim] {
+    handle Fail[AttestError] in {
+        Option::Some(corim_parse_unsigned(in bytes.as_slice()))
+    } with {
+        return v => v,
+        raise(e, k) => Option::None
+    }
+}
+
+fn parses(in bytes: ChunkSeq[u8]) -> bool {
+    match parse(in bytes) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// Adds a parsed CoRIM to the store, and the kind of the failure when it adds nothing.
+fn add(inout store: CcaCorimStore, in bytes: ChunkSeq[u8]) -> u64 {
+    match parse(in bytes) {
+        Option::Some(c) => {
+            let kind: u64 = handle Fail[AttestError] in {
+                cca_corim_store_add(inout store, in c, NOW);
+                KIND_OK
+            } with {
+                return v => v,
+                raise(e, k) => kind_of(e)
+            };
+            kind
+        }
+        Option::None => KIND_PARSE,
+    }
+}
+
+fn store_of(in repo: String, first: Str, second: Str) -> CcaCorimStore eff [Ffi[StdFs]] {
+    let mut s = cca_corim_store_new();
+    let a = data(in repo, first);
+    add(inout s, in a);
+    if second.as_bytes().len() != 0 {
+        let b = data(in repo, second);
+        add(inout s, in b);
+    }
+    s
+}
+
+fn good_store(in repo: String) -> CcaCorimStore eff [Ffi[StdFs]] {
+    store_of(in repo, PLATFORM_VALID, REALM_VALID)
+}
+
+// The kind of failure of verify_cca_with_corim_options (KIND_OK when it appraises).
+fn verify_kind(
+    in token: ChunkSeq[u8],
+    in store: CcaCorimStore,
+    strict: bool
+) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        if strict {
+            verify_cca_with_corim(in token.as_slice(), in store);
+        } else {
+            verify_cca_with_corim_options(
+                in token.as_slice(),
+                in store,
+                CcaAppraisalOptions { compare_signer_id: false }
+            );
+        }
+        KIND_OK
+    } with {
+        return v => v,
+        raise(e, k) => kind_of(e)
+    }
+}
+
+fn appraisal_of(
+    in token: ChunkSeq[u8],
+    in store: CcaCorimStore
+) -> Option[CcaAppraisal] eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        let (verified, appraisal) = verify_cca_with_corim_options(
+            in token.as_slice(),
+            in store,
+            CcaAppraisalOptions { compare_signer_id: false }
+        );
+        Option::Some(appraisal)
+    } with {
+        return v => v,
+        raise(e, k) => Option::None
+    }
+}
+
+fn endorsed(
+    in token: ChunkSeq[u8],
+    in store: CcaCorimStore
+) -> Option[VerifiedCcaToken] eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        Option::Some(verify_cca_endorsed(in token.as_slice(), in store.endorsements))
+    } with {
+        return v => v,
+        raise(e, k) => Option::None
+    }
+}
+
+fn appraise_kind(in verified: VerifiedCcaToken, in store: CcaCorimStore, strict: bool) -> u64 {
+    handle Fail[AttestError] in {
+        if strict {
+            appraise_cca(in verified, in store);
+        } else {
+            appraise_cca_with_options(
+                in verified,
+                in store,
+                CcaAppraisalOptions { compare_signer_id: false }
+            );
+        }
+        KIND_OK
+    } with {
+        return v => v,
+        raise(e, k) => kind_of(e)
+    }
+}
+
+fn all_true(in v: ChunkSeq[bool]) -> bool {
+    let mut i: u64 = 0;
+    loop {
+        if i == v.len() {
+            break;
+        }
+        if !v.try_get(i).unwrap_or(false) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    v.len() == REPEAT_REMS
+}
+
+fn profile_is(in c: Corim, lit: Str) -> bool {
+    match c.profile {
+        Option::Some(p) => match p {
+            CorimProfile::CpUri(u) => u.as_slice().eq(in lit.as_bytes()),
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn check(inout failures: u64, ok: bool, name: Str) eff [Ffi[StdFs]] {
+    if !ok {
+        failures = failures +% 1;
+        note(in name);
+    }
+}
+
+// The valid platform and realm CoRIMs parse, add and appraise Veraison's cca-good token.
+fn good_appraises(inout failures: u64, in repo: String) eff [Ffi[StdFs], Ffi[Crypto]] {
+    let platform = data(in repo, PLATFORM_VALID);
+    let c = parse(in platform);
+    check(
+        inout failures,
+        match c {
+            Option::Some(corim) =>
+                corim.comids.len() == 2
+                    && profile_is(in corim, "tag:arm.com,2025:cca_platform#1.0.0"),
+            Option::None => false,
+        },
+        "platform CoRIM parses"
+    );
+    let realm = data(in repo, REALM_VALID);
+    let r = parse(in realm);
+    check(
+        inout failures,
+        match r {
+            Option::Some(corim) => profile_is(in corim, "tag:arm.com,2025:cca_realm#1.0.0"),
+            Option::None => false,
+        },
+        "realm CoRIM parses"
+    );
+
+    let s = good_store(in repo);
+    check(
+        inout failures,
+        s.platform.len() == 1 && s.realm.len() == 1 && s.endorsements.len() == 1,
+        "store counts"
+    );
+    let token = data(in repo, TOKEN_GOOD);
+    // Strictly, the signer IDs differ.
+    check(
+        inout failures,
+        verify_kind(in token, in s, true) == KIND_MISMATCH,
+        "strict signer IDs mismatch"
+    );
+    match appraisal_of(in token, in s) {
+        Option::Some(a) => {
+            check(inout failures, a.sw_components_matched == GOOD_SW_COMPONENTS, "sw components");
+            check(inout failures, a.config_matched, "config");
+            check(inout failures, a.manufacturing_config_matched, "manufacturing config");
+            check(inout failures, a.rotpks_matched == 1, "rotpks");
+            check(inout failures, all_true(in a.rems_constrained), "rems");
+            check(inout failures, a.personalization_matched, "personalization");
+        }
+        Option::None => check(inout failures, false, "cca-good appraises"),
+    }
+}
+
+fn good_mismatches(inout failures: u64, in repo: String) eff [Ffi[StdFs], Ffi[Crypto]] {
+    let token = data(in repo, TOKEN_GOOD);
+    let platform_only = store_of(in repo, PLATFORM_VALID, "");
+    check(
+        inout failures,
+        verify_kind(in token, in platform_only, false) == KIND_MISSING_REFERENCE,
+        "no realm CoRIM"
+    );
+    let realm_only = store_of(in repo, REALM_VALID, "");
+    check(
+        inout failures,
+        verify_kind(in token, in realm_only, false) == KIND_MISSING_COLLATERAL,
+        "no platform CoRIM"
+    );
+
+    let good = good_store(in repo);
+    match endorsed(in token, in good) {
+        Option::Some(verified) => {
+            // Each tweak breaks one reference value.
+            let mut t1 = good_store(in repo);
+            match t1.platform.try_get_mut(0) {
+                Option::Some(p) => match p.sw_components.try_get_mut(1) {
+                    Option::Some(sw) => match sw.digests.try_get_mut(0) {
+                        Option::Some(d) => {
+                            let old = d.value.try_get(0).unwrap_or(0);
+                            d.value.try_set(0, old ^ FLIP_BIT);
+                        }
+                        Option::None => {}
+                    },
+                    Option::None => {}
+                },
+                Option::None => {}
+            }
+            check(
+                inout failures,
+                appraise_kind(in verified, in t1, false) == KIND_MISMATCH,
+                "digest value"
+            );
+
+            let mut t2 = good_store(in repo);
+            match t2.platform.try_get_mut(0) {
+                Option::Some(p) => match p.sw_components.try_get_mut(1) {
+                    Option::Some(sw) => match sw.digests.try_get_mut(0) {
+                        Option::Some(d) => d.alg = WRONG_ALG_NAMED_INFO,
+                        Option::None => {}
+                    },
+                    Option::None => {}
+                },
+                Option::None => {}
+            }
+            check(
+                inout failures,
+                appraise_kind(in verified, in t2, false) == KIND_MISMATCH,
+                "digest algorithm"
+            );
+
+            let mut t3 = good_store(in repo);
+            match t3.platform.try_get_mut(0) {
+                Option::Some(p) => {
+                    let flipped_config = match p.config {
+                        Option::Some(raw) => Option::Some(RawValue {
+                            value: flipped(in raw.value, 0, FLIP_BIT),
+                            mask: Option::None
+                        }),
+                        Option::None => Option::None,
+                    };
+                    p.config = flipped_config;
+                }
+                Option::None => {}
+            }
+            check(
+                inout failures,
+                appraise_kind(in verified, in t3, false) == KIND_MISMATCH,
+                "config value"
+            );
+
+            let mut t4 = good_store(in repo);
+            match t4.platform.try_get_mut(0) {
+                Option::Some(p) => match p.rotpks.try_get_mut(0) {
+                    Option::Some(k) => k.index = 2,
+                    Option::None => {}
+                },
+                Option::None => {}
+            }
+            check(
+                inout failures,
+                appraise_kind(in verified, in t4, false) == KIND_MISMATCH,
+                "rotpk index"
+            );
+
+            let mut t5 = good_store(in repo);
+            match t5.realm.try_get_mut(0) {
+                Option::Some(r) => {
+                    let p = match r.personalization {
+                        Option::Some(v) => Option::Some(flipped(in v, 0, FLIP_BIT)),
+                        Option::None => Option::None,
+                    };
+                    r.personalization = p;
+                }
+                Option::None => {}
+            }
+            check(
+                inout failures,
+                appraise_kind(in verified, in t5, false) == KIND_MISMATCH,
+                "personalization"
+            );
+
+            let mut t6 = good_store(in repo);
+            match t6.platform.try_get_mut(0) {
+                Option::Some(p) => {
+                    let id = flipped(in p.implementation_id, 0, FLIP_BIT);
+                    p.implementation_id = id;
+                }
+                Option::None => {}
+            }
+            check(
+                inout failures,
+                appraise_kind(in verified, in t6, false) == KIND_MISSING_REFERENCE,
+                "implementation id"
+            );
+
+            let mut t7 = good_store(in repo);
+            match t7.realm.try_get_mut(0) {
+                Option::Some(r) => {
+                    let rim = flipped(in r.rim, 0, FLIP_BIT);
+                    r.rim = rim;
+                }
+                Option::None => {}
+            }
+            check(
+                inout failures,
+                appraise_kind(in verified, in t7, false) == KIND_MISSING_REFERENCE,
+                "realm rim"
+            );
+        }
+        Option::None => check(inout failures, false, "cca-good endorsed"),
+    }
+
+    // A flipped byte in the token, and an endorsed key of another instance.
+    let tampered = flipped(in token, token.len() / TOKEN_TAMPER_DIVISOR, FLIP_BIT);
+    check(inout failures, verify_kind(in tampered, in good, false) != KIND_OK, "tampered token");
+    let mut other_instance = good_store(in repo);
+    match other_instance.endorsements.try_get_mut(0) {
+        Option::Some(e) => {
+            let id = flipped(in e.instance_id, 5, FLIP_BIT);
+            e.instance_id = id;
+        }
+        Option::None => {}
+    }
+    check(
+        inout failures,
+        verify_kind(in token, in other_instance, false) == KIND_MISSING_COLLATERAL,
+        "other instance"
+    );
+    let mut other_impl = good_store(in repo);
+    match other_impl.endorsements.try_get_mut(0) {
+        Option::Some(e) => {
+            let id = match e.implementation_id {
+                Option::Some(v) => Option::Some(flipped(in v, 0, FLIP_BIT)),
+                Option::None => Option::None,
+            };
+            e.implementation_id = id;
+        }
+        Option::None => {}
+    }
+    check(
+        inout failures,
+        verify_kind(in token, in other_impl, false) == KIND_COLLATERAL_MISMATCH,
+        "other implementation"
+    );
+}
+
+// A CoRIM the CCA profile refuses.
+fn refused(inout failures: u64, in repo: String, name: Str) eff [Ffi[StdFs]] {
+    let bytes = data(in repo, name);
+    let mut s = cca_corim_store_new();
+    check(inout failures, add(inout s, in bytes) != KIND_OK, name);
+}
+
+// A CoRIM the CCA profile accepts.
+fn accepted(inout failures: u64, in repo: String, name: Str) eff [Ffi[StdFs]] {
+    let bytes = data(in repo, name);
+    let mut s = cca_corim_store_new();
+    check(inout failures, add(inout s, in bytes) == KIND_OK, name);
+}
+
+fn malformed_refused(inout failures: u64, in repo: String) eff [Ffi[StdFs], Ffi[Crypto]] {
+    refused(inout failures, in repo, "corim-cca-platform-bad-no-class.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-ta-no-instance.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-ta-instance.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-ta-cert.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-refval-no-mkey.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-refval-mkey.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-refval-mkey-string.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-refval-cryptokeys.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-refval-no-digests.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-refval-no-raw-value.cbor");
+    refused(inout failures, in repo, "corim-cca-platform-bad-refval-instance.cbor");
+    refused(inout failures, in repo, "corim-cca-realm-bad-instance.cbor");
+    refused(inout failures, in repo, "corim-cca-realm-bad-no-instance.cbor");
+    refused(inout failures, in repo, "corim-cca-realm-bad-no-rim.cbor");
+    refused(inout failures, in repo, "corim-cca-realm-bad-no-raw-value.cbor");
+    refused(inout failures, in repo, "corim-cca-realm-bad-no-integ-regs.cbor");
+    // Well-formed, yet the appraisal refuses them.
+    let token = data(in repo, TOKEN_GOOD);
+    let platform_only = store_of(in repo, PLATFORM_VALID, "");
+    match endorsed(in token, in platform_only) {
+        Option::Some(verified) => {
+            let a = store_of(in repo, "corim-cca-platform-bad-refval-mfg-cfg.cbor", REALM_VALID);
+            check(
+                inout failures,
+                appraise_kind(in verified, in a, false) == KIND_MISMATCH,
+                "bad manufacturing config"
+            );
+            let b = store_of(in repo, "corim-cca-platform-bad-refval-tbb-rotpk.cbor", REALM_VALID);
+            check(
+                inout failures,
+                appraise_kind(in verified, in b, false) == KIND_MISMATCH,
+                "bad tbb rotpk"
+            );
+        }
+        Option::None => check(inout failures, false, "endorsed by platform CoRIM"),
+    }
+}
+
+fn profile_cases(inout failures: u64, in repo: String) eff [Ffi[StdFs]] {
+    accepted(inout failures, in repo, "profile-cca-platform-valid.cbor");
+    accepted(inout failures, in repo, "profile-cca-realm-valid.cbor");
+    refused(inout failures, in repo, "profile-cca-platform-invalid-impl-id.cbor");
+    refused(inout failures, in repo, "profile-cca-platform-invalid-digests.cbor");
+    refused(inout failures, in repo, "profile-cca-realm-invalid-rim-size.cbor");
+    refused(inout failures, in repo, "profile-cca-realm-invalid-missing-rim.cbor");
+    // The profile-less CoRIM parses but is not a CCA CoRIM.
+    let none = data(in repo, "profile-no-profile.cbor");
+    let mut s = cca_corim_store_new();
+    check(inout failures, add(inout s, in none) != KIND_OK, "no profile");
+    let mut v = cca_corim_store_new();
+    let platform = data(in repo, "profile-cca-platform-valid.cbor");
+    add(inout v, in platform);
+    check(inout failures, v.platform.len() == 1, "valid platform adds");
+    match v.platform.try_get(0) {
+        Option::Some(p) => {
+            check(
+                inout failures,
+                p.implementation_id.as_slice().eq(in "acme-implementation-id-000000001".as_bytes()),
+                "implementation id"
+            );
+            check(inout failures, p.sw_components.len() == 2, "two components");
+        }
+        Option::None => check(inout failures, false, "platform reference"),
+    }
+    let mut r = cca_corim_store_new();
+    let realm = data(in repo, "profile-cca-realm-valid.cbor");
+    add(inout r, in realm);
+    match r.realm.try_get(0) {
+        Option::Some(rr) => match rr.personalization {
+            Option::Some(p) => check(
+                inout failures,
+                p.as_slice().eq(in "The quick brown fox jumps over 13 lazy dogs.".as_bytes()),
+                "personalization text"
+            ),
+            Option::None => check(inout failures, false, "personalization present"),
+        },
+        Option::None => check(inout failures, false, "realm reference"),
+    }
+}
+
+fn end_to_end(inout failures: u64, in repo: String) eff [Ffi[StdFs], Ffi[Crypto]] {
+    let s = store_of(in repo, "e2e-cca-endorsements.cbor", "e2e-cca-realm-endorsements.cbor");
+    check(inout failures, s.platform.len() == 1 && s.realm.len() == 1, "e2e store");
+    match s.platform.try_get(0) {
+        Option::Some(p) =>
+            check(inout failures, p.sw_components.len() == E2E_SW_COMPONENTS, "e2e components"),
+        Option::None => check(inout failures, false, "e2e platform"),
+    }
+    let token = data(in repo, "e2e-cca-evidence.cbor");
+    check(
+        inout failures,
+        verify_kind(in token, in s, true) == KIND_MISSING_REFERENCE,
+        "e2e realm for another RIM"
+    );
+    // The TF-RMM token is signed by the same key; its components are not the ones endorsed.
+    let tfrmm = data(in repo, "tfrmm-cca-token-01.cbor");
+    check(
+        inout failures,
+        verify_kind(in tfrmm, in s, true) == KIND_MISMATCH,
+        "tf-rmm components not endorsed"
+    );
+    let parsed = handle Fail[AttestError] in {
+        Option::Some(parse_token(in tfrmm.as_slice()))
+    } with {
+        return v => v,
+        raise(e, k) => Option::None
+    };
+    match parsed {
+        Option::Some(t) => check(
+            inout failures,
+            t.platform_claims.sw_components.len() == TFRMM_SW_COMPONENTS,
+            "tf-rmm components"
+        ),
+        Option::None => check(inout failures, false, "tf-rmm token parses"),
+    }
+}
+
+fn signer_key() -> Option[EcPublicKey] {
+    let sec1 = from_hex(SIGNER_KEY_HEX);
+    handle Fail[AttestError] in {
+        Option::Some(ec_from_sec1(Curve::CurveP256, in sec1.as_slice()))
+    } with {
+        return v => v,
+        raise(e, k) => Option::None
+    }
+}
+
+fn other_key() -> Option[EcPublicKey] {
+    let sec1 = from_hex(OTHER_KEY_HEX);
+    handle Fail[AttestError] in {
+        Option::Some(ec_from_sec1(Curve::CurveP256, in sec1.as_slice()))
+    } with {
+        return v => v,
+        raise(e, k) => Option::None
+    }
+}
+
+fn signed_kind(in bytes: ChunkSeq[u8], in key: EcPublicKey, now: u64) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        corim_verify_signed(in bytes.as_slice(), in key, now);
+        KIND_OK
+    } with {
+        return v => v,
+        raise(e, k) => kind_of(e)
+    }
+}
+
+fn signed_corim(inout failures: u64, in repo: String) eff [Ffi[StdFs], Ffi[Crypto]] {
+    let signed = data(in repo, "profile-signed-good-corim.cbor");
+    match signer_key() {
+        Option::Some(key) => {
+            check(
+                inout failures,
+                signed_kind(in signed, in key, NOW) == KIND_OK,
+                "signed CoRIM verifies"
+            );
+            check(
+                inout failures,
+                signed_kind(in signed, in key, LATE) == KIND_EXPIRED,
+                "signature validity ends"
+            );
+            match other_key() {
+                Option::Some(other) => check(
+                    inout failures,
+                    signed_kind(in signed, in other, NOW) == KIND_BAD_SIGNATURE,
+                    "wrong key"
+                ),
+                Option::None => check(inout failures, false, "other key"),
+            }
+            // The RAK of the token is P-384.
+            let token = data(in repo, TOKEN_GOOD);
+            let parsed = handle Fail[AttestError] in {
+                Option::Some(parse_token(in token.as_slice()))
+            } with {
+                return v => v,
+                raise(e, k) => Option::None
+            };
+            match parsed {
+                Option::Some(t) => {
+                    let rak = handle Fail[AttestError] in {
+                        Option::Some(realm_public_key(in t.realm_claims.public_key.as_slice()))
+                    } with {
+                        return v => v,
+                        raise(e, k) => Option::None
+                    };
+                    match rak {
+                        Option::Some(k) => check(
+                            inout failures,
+                            signed_kind(in signed, in k, NOW) != KIND_OK,
+                            "wrong curve"
+                        ),
+                        Option::None => check(inout failures, false, "realm key"),
+                    }
+                }
+                Option::None => check(inout failures, false, "token parses"),
+            }
+            let mut i: u64 = 0;
+            let mut caught = true;
+            loop {
+                if i >= signed.len() {
+                    break;
+                }
+                let t = flipped(in signed, i, TAMPER_MASK);
+                if signed_kind(in t, in key, NOW) == KIND_OK {
+                    caught = false;
+                }
+                i = i +% SIGNED_TAMPER_STEP;
+            }
+            check(inout failures, caught, "tampered signed CoRIM");
+            let unsigned = data(in repo, "profile-unsigned-good-corim.cbor");
+            check(
+                inout failures,
+                signed_kind(in unsigned, in key, NOW) != KIND_OK,
+                "unsigned is not signed"
+            );
+            check(inout failures, !parses(in signed), "signed is not unsigned");
+            // A signed CoRIM is not a CCA CoRIM.
+            let mut s = cca_corim_store_new();
+            check(inout failures, add(inout s, in unsigned) != KIND_OK, "good CoRIM is not CCA");
+        }
+        Option::None => check(inout failures, false, "signer key"),
+    }
+}
+
+fn parser_limits(inout failures: u64, in repo: String) eff [Ffi[StdFs]] {
+    let mut tagged: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    tagged.push(217);
+    tagged.push(1);
+    tagged.push(245);
+    tagged.push(160);
+    check(inout failures, !parses(in tagged), "wrong tag");
+    check(inout failures, !parses(in ChunkSeq::new[u8]()), "empty");
+    let mut big: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](LARGE_CORIM);
+    big.resize(LARGE_CORIM, 0);
+    check(inout failures, !parses(in big), "over the limit");
+    let mut trailing = data(in repo, PLATFORM_VALID);
+    trailing.push(0);
+    check(inout failures, !parses(in trailing), "trailing bytes");
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Crypto]] {
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(r) => r,
+        Option::None => String::new(),
+    };
+    let mut failures: u64 = 0;
+    good_appraises(inout failures, in repo);
+    good_mismatches(inout failures, in repo);
+    malformed_refused(inout failures, in repo);
+    profile_cases(inout failures, in repo);
+    end_to_end(inout failures, in repo);
+    signed_corim(inout failures, in repo);
+    parser_limits(inout failures, in repo);
+    if failures == 0 {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
+}

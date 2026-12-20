@@ -11,9 +11,8 @@ merging, binary duality and the bounded asynchronous explorer), the SimNet
 core, the session monitor and auditor, the Raft wire codecs, checker and
 cluster, and the replicated-log core. The Rust in `src/` provides the public
 API and typestate `Session` types, the `DurableLog` and `Disk` file glue, the
-transports' trait glue, and the Warp QUIC and TLS links of `warpnet`, which
-use the Warp crates. [`vesper/warp`](vesper/warp/README.md) holds the Vesper
-Warp transport test packages.
+transports' trait glue. [`vesper/warp`](vesper/warp/README.md) holds
+`@vesper/chorus-warp`, the Warp QUIC transport for Chorus sessions.
 
 - `parse_choreography` reads the textual global protocol (roles, messages
   `A -> B: Label(T);`, choices `A -> B { L(T) { .. } .. }`, local actions
@@ -35,21 +34,21 @@ Warp transport test packages.
   list). `Session::bind` checks that the Rust protocol type equals the
   projection; every frame is checked again by a dynamic monitor on the
   receiving side. Transports: `MemoryNet` (threads), `simnet::SimNet`
-  (SimPulse-scheduled delivery with reordering and duplication) and
-  `warpnet::WarpNet`.
-- `warpnet::WarpNet` joins simulated hosts pairwise with Vesper Warp QUIC
+  (SimPulse-scheduled delivery with reordering and duplication). The Warp
+  QUIC transport is the Vesper package `@vesper/chorus-warp`.
+- `@vesper/chorus-warp` joins simulated hosts pairwise with Vesper Warp QUIC
   connections on the software NIC over a seeded lossy link (loss,
   reordering, duplication, partitions). Each direction of a session is one
   unidirectional QUIC stream; closing sends FIN, dropping or faulting sends
   an abandon marker the peer sees as `PeerGone`, and malformed peer bytes
   are `NetFail::Malformed`. Every link is opened by Warp's TLS 1.3
-  handshake with mutual authentication against a `WarpTls` PKI (one
-  certificate per host); `key_update` and `close_link` exercise the
-  connection lifecycle under session traffic.
-- `replog::run_replicated_log` runs Raft elections and log replication with
-  every RequestVote and AppendEntries exchange a typed `Session` over
-  `WarpNet`, under loss and per-term partitions, then checks that every log
-  converges to the leader's.
+  handshake with mutual authentication against a PKI with one certificate
+  per host; key updates and connection close run under session traffic.
+- `replog::Replica` is one replicated-log endpoint over the Vesper
+  consensus kernel (Raft elections and the AppendEntries consistency
+  rule). The host supplies the transport; `@vesper/chorus-warp`'s
+  `replica::replicate` runs a cluster over Warp streams under loss and
+  per-term partitions and checks that every log converges to the leader's.
 - `raft::run_cluster` runs leader election and log replication on 5 or 7
   simulated nodes under SimPulse with seeded asymmetric partitions, loss,
   reordering, duplication, clock skew and crash/restart, checking election

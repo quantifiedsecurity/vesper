@@ -3,8 +3,7 @@
 `@vesper/chorus-warp` carries VCS1 on reliable unidirectional QUIC streams.
 The application owns the mapping from authenticated hosts to session roles,
 one monitor per local role and the bodies held for out-of-order delivery.
-It is an opt-in transport for Chorus simulations; the crate's default
-transport is the Rust `warpnet::WarpNet`.
+It is the Warp transport for Chorus simulations.
 
 ## Connect
 
@@ -242,8 +241,7 @@ ACKs and padding. Shut down the mesh after success or failure.
 
 For direct access to the network model, use one `network::Network`
 per simulation and one `link::Lane` per
-direction. Rates are probabilities per million. For compatibility with
-WarpNet, call `simulated_cid` once before each simulated handshake. Keep
+direction. Rates are probabilities per million. Call `simulated_cid` once before each simulated handshake. Keep
 the seeded generator separate from live connection IDs and key material.
 
 1. Visit host pairs in order, starting with the lower-numbered sender.
@@ -265,8 +263,8 @@ can reclaim its transmit lease immediately.
 
 ## Verification
 
-[Coverage by reference test](TRANSPORT_TESTS.md) maps the Rust WarpNet and
-replicated-log tests to their Vesper counterparts.
+[Transport coverage](TRANSPORT_TESTS.md) lists the scenarios the Vesper tests
+exercise.
 
 `//crates/vesper-chorus:warp_differential` passes public test certificates
 and independent wire examples to two Vesper peers. The test drops the

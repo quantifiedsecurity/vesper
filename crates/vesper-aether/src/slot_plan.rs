@@ -144,7 +144,10 @@ impl KvmSlotPlan {
     }
 
     #[cfg(test)]
-    fn from_regions_reference(vm_id: u64, regions: Vec<PlannedRegion>) -> Result<Self, PlanError> {
+    pub(crate) fn from_regions_reference(
+        vm_id: u64,
+        regions: Vec<PlannedRegion>,
+    ) -> Result<Self, PlanError> {
         if regions.is_empty() {
             return Err(PlanError::Empty);
         }

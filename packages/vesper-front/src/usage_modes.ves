@@ -450,3 +450,60 @@ pub fn migrate_usage_modes(in source: Str) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
     }
     Result::Ok(output)
 }
+
+fn migrated_bytes(in source: Str) -> ChunkSeq[u8] {
+    match migrate_usage_modes(in source) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(message) => message,
+    }
+}
+
+fn migrates_to(in source: Str, in expected: Str) -> bool {
+    let got = migrated_bytes(in source);
+    got.as_slice().eq(in expected.as_bytes())
+}
+
+fn contains_text(in haystack: ChunkSeq[u8], in needle: Str) -> bool {
+    let all = haystack.as_slice();
+    let want = needle.as_bytes();
+    if want.len() > all.len() {
+        return false;
+    }
+    let last = all.len() -% want.len();
+    for i in 0..(last +% 1) {
+        if all[i..(i +% want.len())].eq(in want) {
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    fn test_migrates_bounds_function_types_and_fields() -> bool {
+        let source = "copy struct S { callback: fn @copy(u64) -> u64 @@copy, }\nfn id[T: mod copy + Ord](value: T) -> T { value }\ntrait Ops { type Out: mod affine; }\n";
+        let expected = "copy struct S { copy callback: copy fn(u64) -> u64, }\nfn id[T: copy + Ord](value: T) -> T { value }\ntrait Ops { type Out: affine; }\n";
+        migrates_to(in source, in expected) && migrates_to(in expected, in expected)
+    }
+
+    fn test_preserves_comments_and_literal_contents() -> bool {
+        let source = "affine struct S { callback: fn /* type */ @ /* usage */ affine () @@ /* field */ affine, }\nfn label() -> Str { r#\"fn @copy @@copy mod copy\"# }\n";
+        let migrated = migrated_bytes(in source);
+        contains_text(in migrated, in "/* type */")
+            && contains_text(in migrated, in "/* usage */")
+            && contains_text(in migrated, in "/* field */")
+            && contains_text(in migrated, in "fn @copy @@copy mod copy")
+            && contains_text(in migrated, in "affine callback: affine fn")
+    }
+
+    fn test_leaves_opaque_sugar_templates_intact() -> bool {
+        let source = "sugar keep: stmt { rule (keep) => { let callback: fn @copy() = || (); } }\nfn id[T: mod copy](value: T) -> T { value }\n";
+        let expected = "sugar keep: stmt { rule (keep) => { let callback: fn @copy() = || (); } }\nfn id[T: copy](value: T) -> T { value }\n";
+        migrates_to(in source, in expected)
+    }
+
+    fn test_preserves_mod_in_names_and_paths() -> bool {
+        let source = "use self::mod::{value};\nfn mod[T: mod copy](mod: T) -> T { mod }\n";
+        let expected = "use self::mod::{value};\nfn mod[T: copy](mod: T) -> T { mod }\n";
+        migrates_to(in source, in expected)
+    }
+}

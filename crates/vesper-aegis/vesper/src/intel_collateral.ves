@@ -1,0 +1,1490 @@
+// @vesper/aegis::intel_collateral: Intel DCAP collateral for TDX and SGX
+// quotes (`src/intel.rs` and `src/sgx.rs` of the Rust crate): the PCK
+// certificate's SGX extension, signed TCB info (v3, `id = "TDX"` or `"SGX"`),
+// the QE identity (v2, `id = "TD_QE"` or `"QE"`), and TCB status evaluation.
+//
+// The evaluation follows Intel's published algorithm for TDX and SGX TCB
+// info (PCS API v4, "TDX TCB Info" and "Enclave Identity"):
+//
+// 1. The first TCB level (levels are sorted, newest first) whose 16 SGX
+//    component SVNs are all `<=` the PCK certificate's, whose PCESVN is `<=`
+//    the PCK's, and (TDX) whose TDX component SVNs are all `<=` the TD
+//    report's `TEE_TCB_SVN` gives the platform status. TDX components are
+//    compared from index 2 when the TCB info has `tdxModuleIdentities` and
+//    `TEE_TCB_SVN[1] > 0` (the module's own levels cover indexes 0 and 1),
+//    otherwise from index 0, and then the selected level's component 1 must
+//    equal `TEE_TCB_SVN[1]`.
+// 2. The QE report must match the QE identity (MRSIGNER, ISVPRODID, masked
+//    MISCSELECT and ATTRIBUTES); the first QE level with `isvsvn <=` the
+//    QE's ISVSVN gives the QE status.
+// 3. (TDX) The TDX module must match `tdxModule` (or, for
+//    `TEE_TCB_SVN[1] > 0`, the `TDX_<major>` entry of `tdxModuleIdentities`,
+//    whose levels give a module status).
+// 4. Statuses converge as in Intel's QVL (`intel_tcb_converge`).
+//
+// Every input here is untrusted until its signature and chain are checked;
+// malformed, duplicated or unsupported fields raise a typed `AttestError`
+// whose text codes are in `what_tee`.
+use @vesper/crypto::zeros;
+use self::chain::{DerList, der_list_end, der_list_len, der_list_new, der_list_push, der_list_start};
+use self::claim_types::{
+    TcbStatus,
+    ct_eq,
+    tcb_status_code,
+    tcb_status_parse,
+};
+use self::error::AttestError;
+use self::intel_policy::{
+    COLLATERAL_FMSPC_MISMATCH,
+    COLLATERAL_OK,
+    FLOOR_ERR_QE_EVAL_NUM,
+    FLOOR_ERR_QE_ISSUE_DATE,
+    FLOOR_ERR_TCB_EVAL_NUM,
+    FLOOR_ERR_TCB_ISSUE_DATE,
+    TCB_OUT_OF_DATE,
+    TCB_REVOKED,
+    TCB_UP_TO_DATE,
+    intel_check_collateral_floor,
+    intel_check_window,
+    intel_collateral_match,
+    intel_evaluate_qe,
+    intel_evaluate_tdx_module,
+    intel_module_id_matches,
+    intel_tcb_converge,
+    intel_tdx_major_ok,
+    intel_tdx_platform_level_matches,
+    intel_tdx_use_identities,
+};
+use self::pcs_json::{parse_qe_identity, parse_sgx_tcb_info, parse_tdx_tcb_info};
+use self::pck_ext::parse_pck_ext;
+use self::pki_der::wget;
+use self::reader::byte;
+use self::quote_view::{
+    QUOTE_HEADER_LEN,
+    QeReport,
+    SgxQuote,
+    TEE_TCB_SVN_MAJOR,
+    TEE_TCB_SVN_MINOR,
+    TD_TEE_TCB_SVN_LEN,
+    TdxQuote,
+    span,
+};
+use self::sgx_policy::sgx_platform_level_matches;
+use self::time::iso8601_utc_to_unix;
+use self::what_tee::{
+    WT_DOWN_QE_EVAL,
+    WT_DOWN_QE_ISSUE,
+    WT_DOWN_TCB_EVAL,
+    WT_DOWN_TCB_ISSUE,
+    WT_ENCLAVE_IDENTITY,
+    WT_LEVELS_TCB_DATE,
+    WT_LEVEL_MODULE,
+    WT_LEVEL_MODULE_IDENTITY,
+    WT_LEVEL_QE,
+    WT_LEVEL_SGX_PLATFORM,
+    WT_LEVEL_TDX_PLATFORM,
+    WT_MISMATCH_FMSPC,
+    WT_MISMATCH_MODULE_ATTRIBUTES,
+    WT_MISMATCH_MODULE_MAJOR,
+    WT_MISMATCH_MODULE_MRSIGNER,
+    WT_MISMATCH_PCE_ID,
+    WT_MISMATCH_QE_ATTRIBUTES,
+    WT_MISMATCH_QE_ISVPRODID,
+    WT_MISMATCH_QE_MISCSELECT,
+    WT_MISMATCH_QE_MRSIGNER,
+    WT_MODULE_IDENTITIES_LEVELS,
+    WT_PCK_CERTIFICATE,
+    WT_PCK_SGX_EXTENSION,
+    WT_QE_ID,
+    WT_QE_ISSUE_DATE,
+    WT_QE_NEXT_UPDATE,
+    WT_QE_TCB_LEVELS,
+    WT_QE_VERSION,
+    WT_R_BAD_TIMESTAMP,
+    WT_R_BAD_UTF8,
+    WT_R_DUPLICATED,
+    WT_R_DUPLICATE_ID,
+    WT_R_EMPTY,
+    WT_R_INVALID_HEX,
+    WT_R_MALFORMED_DER,
+    WT_R_MALFORMED_JSON,
+    WT_R_MISSING,
+    WT_R_MISSING_FMSPC,
+    WT_R_MISSING_PCE_ID,
+    WT_R_MISSING_PPID,
+    WT_R_MISSING_SGX_TYPE,
+    WT_R_MISSING_TCB,
+    WT_R_NO_ISSUER_CN,
+    WT_R_NO_LEVELS,
+    WT_R_PLATFORM_NO_INSTANCE,
+    WT_R_PROCESSOR_INSTANCE,
+    WT_R_STATUS_NOT_ISV,
+    WT_R_TRAILING,
+    WT_R_UNEXPECTED_ID,
+    WT_R_UNEXPECTED_TYPE,
+    WT_R_UNEXPECTED_VERSION,
+    WT_R_UNKNOWN_ISSUER,
+    WT_R_UNKNOWN_STATUS,
+    WT_TCB_INFO,
+    WT_TCB_INFO_ID,
+    WT_TCB_INFO_ISSUE_DATE,
+    WT_TCB_INFO_MODULE_IDENTITIES,
+    WT_TCB_INFO_NEXT_UPDATE,
+    WT_TCB_INFO_TCB_LEVELS,
+    WT_TCB_INFO_TCB_TYPE,
+    WT_TCB_INFO_TDX_MODULE,
+    WT_TCB_INFO_VERSION,
+    WT_TCB_LEVELS,
+    WT_TCB_STATUS,
+};
+
+// SGX and TDX TCBs have sixteen one-byte SVN components.
+pub const TCB_COMPONENTS: u64 = 16;
+// The collateral formats read: TCB info version 3 with `tcbType` 0, and QE
+// identity version 2.
+const TCB_INFO_VERSION: u64 = 3;
+const TCB_TYPE: u64 = 0;
+const QE_IDENTITY_VERSION: u64 = 2;
+// The `id` of each collateral document.
+pub const TDX_TCB_INFO_ID: Str = "TDX";
+pub const TD_QE_IDENTITY_ID: Str = "TD_QE";
+pub const SGX_TCB_INFO_ID: Str = "SGX";
+pub const SGX_QE_IDENTITY_ID: Str = "QE";
+// TDX components 0 and 1 are covered by the module identity's own levels
+// when `tdxModuleIdentities` is used.
+const TDX_MODULE_COMPONENTS: u64 = 2;
+
+// Layout of the parsers' outputs (`pcs_json`).
+const ADV_SPAN_WORDS: u64 = 2;
+const QE_LVL_STRIDE: u64 = 7;
+const QE_LVL_ISVSVN: u64 = 0;
+const QE_LVL_DATE_START: u64 = 1;
+const QE_LVL_DATE_END: u64 = 2;
+const QE_LVL_STATUS_START: u64 = 3;
+const QE_LVL_STATUS_END: u64 = 4;
+const QE_LVL_ADV_START: u64 = 5;
+const QE_LVL_ADV_COUNT: u64 = 6;
+const QE_ERR_OK: u64 = 0;
+const QE_ERR_HEX: u64 = 2;
+const QE_ERR_CAPACITY: u64 = 3;
+
+const QE_OUT_ID_START: u64 = 0;
+const QE_OUT_ID_END: u64 = 1;
+const QE_OUT_VERSION: u64 = 2;
+const QE_OUT_ISSUE_DATE_START: u64 = 3;
+const QE_OUT_ISSUE_DATE_END: u64 = 4;
+const QE_OUT_NEXT_UPDATE_START: u64 = 5;
+const QE_OUT_NEXT_UPDATE_END: u64 = 6;
+const QE_OUT_TCB_EVAL_NUM: u64 = 7;
+const QE_OUT_ISV_PROD_ID: u64 = 8;
+const QE_OUT_LEVEL_COUNT: u64 = 9;
+const QE_OUT_LEN: u64 = 10;
+const QE_BYTES_MISC_OFF: u64 = 0;
+const QE_BYTES_MISC_MASK_OFF: u64 = 4;
+const QE_BYTES_ATTR_OFF: u64 = 8;
+const QE_BYTES_ATTR_MASK_OFF: u64 = 24;
+const QE_BYTES_MRSIGNER_OFF: u64 = 40;
+const QE_BYTES_TOTAL: u64 = 72;
+const QE_MISC_LEN: u64 = 4;
+const QE_ATTR_LEN: u64 = 16;
+const QE_MRSIGNER_LEN: u64 = 32;
+const QE_STACK_MAX_LEVELS: u64 = 32;
+const QE_STACK_MAX_ADVS: u64 = 64;
+
+const TDX_OUT_ID_START: u64 = 0;
+const TDX_OUT_ID_END: u64 = 1;
+const TDX_OUT_VERSION: u64 = 2;
+const TDX_OUT_ISSUE_DATE_START: u64 = 3;
+const TDX_OUT_ISSUE_DATE_END: u64 = 4;
+const TDX_OUT_NEXT_UPDATE_START: u64 = 5;
+const TDX_OUT_NEXT_UPDATE_END: u64 = 6;
+const TDX_OUT_TCB_TYPE: u64 = 7;
+const TDX_OUT_TCB_EVAL_NUM: u64 = 8;
+const TDX_OUT_LEVEL_COUNT: u64 = 9;
+const TDX_OUT_HAS_MOD: u64 = 10;
+const TDX_OUT_MOD_ID_COUNT: u64 = 11;
+const TDX_OUT_LEN: u64 = 12;
+const TDX_BYTES_FMSPC_OFF: u64 = 0;
+const TDX_BYTES_FMSPC_LEN: u64 = 6;
+const TDX_BYTES_PCEID_OFF: u64 = 6;
+const TDX_BYTES_PCEID_LEN: u64 = 2;
+const TDX_BYTES_MOD_MRSIGNER_OFF: u64 = 8;
+const TDX_BYTES_MOD_ATTR_OFF: u64 = 56;
+const TDX_BYTES_MOD_ATTR_MASK_OFF: u64 = 64;
+const TDX_BYTES_TOTAL: u64 = 72;
+const TDX_MOD_MRSIGNER_LEN: u64 = 48;
+const TDX_MOD_ATTR_LEN: u64 = 8;
+const TDX_MOD_BYTES_STRIDE: u64 = 64;
+const TDX_MOD_BYTES_ATTR_OFF: u64 = 48;
+const TDX_MOD_BYTES_MASK_OFF: u64 = 56;
+const TDX_MOD_STRIDE: u64 = 4;
+const TDX_MOD_ID_START: u64 = 0;
+const TDX_MOD_ID_END: u64 = 1;
+const TDX_MOD_LVL_START: u64 = 2;
+const TDX_MOD_LVL_COUNT: u64 = 3;
+const TDX_COMPS_STRIDE: u64 = 32;
+const TDX_COMPS_TDX_OFF: u64 = 16;
+const TDX_STACK_MAX_LEVELS: u64 = 32;
+const TDX_STACK_MAX_MODS: u64 = 8;
+const TDX_STACK_MAX_MOD_LVLS: u64 = 32;
+const TDX_STACK_MAX_ADVS: u64 = 128;
+
+const SGX_OUT_ID_START: u64 = 0;
+const SGX_OUT_ID_END: u64 = 1;
+const SGX_OUT_VERSION: u64 = 2;
+const SGX_OUT_ISSUE_DATE_START: u64 = 3;
+const SGX_OUT_ISSUE_DATE_END: u64 = 4;
+const SGX_OUT_NEXT_UPDATE_START: u64 = 5;
+const SGX_OUT_NEXT_UPDATE_END: u64 = 6;
+const SGX_OUT_TCB_TYPE: u64 = 7;
+const SGX_OUT_TCB_EVAL_NUM: u64 = 8;
+const SGX_OUT_LEVEL_COUNT: u64 = 9;
+const SGX_OUT_LEN: u64 = 10;
+const SGX_BYTES_FMSPC_OFF: u64 = 0;
+const SGX_BYTES_FMSPC_LEN: u64 = 6;
+const SGX_BYTES_PCEID_OFF: u64 = 6;
+const SGX_BYTES_PCEID_LEN: u64 = 2;
+const SGX_BYTES_TOTAL: u64 = 8;
+const SGX_COMPS_LEN: u64 = 16;
+const SGX_STACK_MAX_LEVELS: u64 = 32;
+const SGX_STACK_MAX_ADVS: u64 = 128;
+
+// Outputs of `parse_pck_ext`.
+const PCK_OUT_FLAGS: u64 = 0;
+const PCK_OUT_PCE_SVN: u64 = 1;
+const PCK_OUT_SGX_TYPE: u64 = 2;
+const PCK_OUT_CN_START: u64 = 3;
+const PCK_OUT_CN_END: u64 = 4;
+const PCK_OUT_PPID_START: u64 = 5;
+const PCK_OUT_PPID_END: u64 = 6;
+const PCK_OUT_PCEID_START: u64 = 7;
+const PCK_OUT_PCEID_END: u64 = 8;
+const PCK_OUT_FMSPC_START: u64 = 9;
+const PCK_OUT_FMSPC_END: u64 = 10;
+const PCK_OUT_CPUSVN_START: u64 = 11;
+const PCK_OUT_CPUSVN_END: u64 = 12;
+const PCK_OUT_INST_START: u64 = 13;
+const PCK_OUT_INST_END: u64 = 14;
+const PCK_OUT_LEN: u64 = 15;
+const PCK_FLAG_PPID: u64 = 1;
+const PCK_FLAG_TCB: u64 = 2;
+const PCK_FLAG_PCE_ID: u64 = 4;
+const PCK_FLAG_FMSPC: u64 = 8;
+const PCK_FLAG_SGX_TYPE: u64 = 16;
+const PCK_FLAG_INSTANCE_ID: u64 = 32;
+const PCK_FLAG_CONFIG: u64 = 64;
+const PCK_FLAG_DYN_SET: u64 = 128;
+const PCK_FLAG_DYN_VAL: u64 = 256;
+const PCK_FLAG_CACHED_SET: u64 = 512;
+const PCK_FLAG_CACHED_VAL: u64 = 1024;
+const PCK_FLAG_SMT_SET: u64 = 2048;
+const PCK_FLAG_SMT_VAL: u64 = 4096;
+const PCK_ERR_OK: u64 = 0;
+const PCK_ERR_TRAILING: u64 = 2;
+const PCK_ERR_MISSING_EXT: u64 = 3;
+const PCK_ERR_DUP_EXT: u64 = 4;
+const PCK_ERR_BAD_EXT: u64 = 5;
+const PCK_ERR_NO_CN: u64 = 6;
+const PCK_PPID_LEN: u64 = 16;
+const PCK_PCE_ID_LEN: u64 = 2;
+const PCK_FMSPC_LEN: u64 = 6;
+const PCK_CPU_SVN_LEN: u64 = 16;
+const PCK_INSTANCE_ID_LEN: u64 = 16;
+
+// Which Intel CA issued a PCK certificate (`PckExtensions.issuer`), and how
+// an optional boolean of the platform configuration is stored: absent, false
+// or true.
+pub const PCK_ISSUER_PROCESSOR: u64 = 0;
+pub const PCK_ISSUER_PLATFORM: u64 = 1;
+pub const OPT_ABSENT: u64 = 0;
+pub const OPT_FALSE: u64 = 1;
+pub const OPT_TRUE: u64 = 2;
+const PCK_ISSUER_PROCESSOR_CN: Str = "Intel SGX PCK Processor CA";
+const PCK_ISSUER_PLATFORM_CN: Str = "Intel SGX PCK Platform CA";
+
+// ---------------------------------------------------------------------------
+// Helpers.
+
+fn coll(what: u64, reason: u64) -> Never eff [Fail[AttestError]] {
+    Fail::raise(AttestError::AeCollateral(what, reason))
+}
+
+pub fn zero_words(n: u64) -> ChunkSeq[u64] {
+    let mut v: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    for _ in 0..n {
+        v.push(0);
+    }
+    v
+}
+
+pub fn copy_bytes(in b: Slice[u8], start: u64, len: u64) -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](len);
+    v.extend(in b[start..(start +% len)]);
+    v
+}
+
+// The byte boundaries of well-formed UTF-8 (RFC 3629): the lead-byte ranges of
+// the two-, three- and four-byte forms, the continuation range, and the second
+// byte limits that exclude overlong forms, surrogates and code points above
+// U+10FFFF.
+const UTF8_ASCII_LIMIT: u64 = 128;
+const UTF8_TWO_MIN: u64 = 194;
+const UTF8_TWO_MAX: u64 = 223;
+const UTF8_THREE_MIN: u64 = 224;
+const UTF8_THREE_MAX: u64 = 239;
+const UTF8_FOUR_MIN: u64 = 240;
+const UTF8_FOUR_MAX: u64 = 244;
+const UTF8_CONT_MIN: u64 = 128;
+const UTF8_CONT_MAX: u64 = 191;
+const UTF8_E0_SECOND_MIN: u64 = 160;
+const UTF8_ED_LEAD: u64 = 237;
+const UTF8_ED_SECOND_MAX: u64 = 159;
+const UTF8_F0_SECOND_MIN: u64 = 144;
+const UTF8_F4_SECOND_MAX: u64 = 143;
+
+// Whether `s` is well-formed UTF-8 (shortest forms, no surrogates, nothing
+// above U+10FFFF).
+pub fn utf8_valid(in s: Slice[u8]) -> bool {
+    let n = s.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let c = byte(in s, i);
+        if c < UTF8_ASCII_LIMIT {
+            i = i +% 1;
+        } else if c >= UTF8_TWO_MIN && c <= UTF8_TWO_MAX {
+            if (i +% 1) >= n || !is_cont(byte(in s, i +% 1)) {
+                return false;
+            }
+            i = i +% 2;
+        } else if c >= UTF8_THREE_MIN && c <= UTF8_THREE_MAX {
+            if (i +% 2) >= n {
+                return false;
+            }
+            let c1 = byte(in s, i +% 1);
+            let c2 = byte(in s, i +% 2);
+            if !is_cont(c1) || !is_cont(c2) {
+                return false;
+            }
+            if c == UTF8_THREE_MIN && c1 < UTF8_E0_SECOND_MIN {
+                return false;
+            }
+            if c == UTF8_ED_LEAD && c1 > UTF8_ED_SECOND_MAX {
+                return false;
+            }
+            i = i +% 3;
+        } else if c >= UTF8_FOUR_MIN && c <= UTF8_FOUR_MAX {
+            if (i +% 3) >= n {
+                return false;
+            }
+            let c1 = byte(in s, i +% 1);
+            let c2 = byte(in s, i +% 2);
+            let c3 = byte(in s, i +% 3);
+            if !is_cont(c1) || !is_cont(c2) || !is_cont(c3) {
+                return false;
+            }
+            if c == UTF8_FOUR_MIN && c1 < UTF8_F0_SECOND_MIN {
+                return false;
+            }
+            if c == UTF8_FOUR_MAX && c1 > UTF8_F4_SECOND_MAX {
+                return false;
+            }
+            i = i +% 4;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_cont(c: u64) -> bool {
+    c >= UTF8_CONT_MIN && c <= UTF8_CONT_MAX
+}
+
+// The UTF-8 text at `json[s..e]`; anything else raises `what`.
+fn text_at(in json: Slice[u8], s: u64, e: u64, what: u64) -> Slice[u8] eff [Fail[AttestError]] {
+    let t = json[s..e];
+    if !utf8_valid(in t) {
+        coll(what, WT_R_BAD_UTF8);
+    }
+    t
+}
+
+// A UTC timestamp at `json[s..e]` in Unix seconds.
+fn date_at(in json: Slice[u8], s: u64, e: u64, what: u64) -> u64 eff [Fail[AttestError]] {
+    let t = text_at(in json, s, e, what);
+    match iso8601_utc_to_unix(in t) {
+        Option::Some(v) => v,
+        Option::None => coll(what, WT_R_BAD_TIMESTAMP),
+    }
+}
+
+// The status of a TCB level at `json[s..e]` as a `TcbStatus` code.
+fn status_at(in json: Slice[u8], s: u64, e: u64, what: u64) -> u64 eff [Fail[AttestError]] {
+    let t = text_at(in json, s, e, what);
+    match tcb_status_parse(in t) {
+        Option::Some(st) => tcb_status_code(st),
+        Option::None => coll(WT_TCB_STATUS, WT_R_UNKNOWN_STATUS),
+    }
+}
+
+fn parse_failure(what: u64, rc: u64) -> Never eff [Fail[AttestError]] {
+    if rc == QE_ERR_HEX {
+        coll(what, WT_R_INVALID_HEX)
+    } else {
+        coll(what, WT_R_MALFORMED_JSON)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The SGX extension of a PCK certificate.
+
+pub struct PckExtensions {
+    pub ppid: ChunkSeq[u8],
+    // SGX TCB component SVNs 1 to 16.
+    pub sgx_components: ChunkSeq[u8],
+    pub pce_svn: u64,
+    pub cpu_svn: ChunkSeq[u8],
+    pub pce_id: ChunkSeq[u8],
+    pub fmspc: ChunkSeq[u8],
+    // 0 = Standard, 1 = Scalable, 2 = Scalable with integrity.
+    pub sgx_type: u64,
+    pub issuer: u64,
+    // Platform-instance data: present exactly in certificates issued by the
+    // PCK Platform CA.
+    pub has_instance: bool,
+    pub instance_id: ChunkSeq[u8],
+    pub has_configuration: bool,
+    pub dynamic_platform: u64,
+    pub cached_keys: u64,
+    pub smt_enabled: u64,
+}
+
+fn ext_err(reason: u64) -> Never eff [Fail[AttestError]] {
+    coll(WT_PCK_SGX_EXTENSION, reason)
+}
+
+fn opt_flag(flags: u64, set: u64, val: u64) -> u64 {
+    if (flags & set) == 0 {
+        OPT_ABSENT
+    } else if (flags & val) != 0 {
+        OPT_TRUE
+    } else {
+        OPT_FALSE
+    }
+}
+
+// The SGX extension of the PCK certificate `der`.
+pub fn parse_pck_extensions(in der: Slice[u8]) -> PckExtensions eff [Fail[AttestError]] {
+    let mut ow = zero_words(PCK_OUT_LEN);
+    let mut comps = zeros(TCB_COMPONENTS);
+    let rc = parse_pck_ext(in der, inout ow.as_slice_mut(), inout comps.as_slice_mut());
+    if rc == PCK_ERR_TRAILING {
+        coll(WT_PCK_CERTIFICATE, WT_R_TRAILING);
+    } else if rc == PCK_ERR_MISSING_EXT {
+        ext_err(WT_R_MISSING);
+    } else if rc == PCK_ERR_DUP_EXT {
+        ext_err(WT_R_DUPLICATED);
+    } else if rc == PCK_ERR_BAD_EXT {
+        ext_err(WT_R_MALFORMED_DER);
+    } else if rc == PCK_ERR_NO_CN {
+        coll(WT_PCK_CERTIFICATE, WT_R_NO_ISSUER_CN);
+    } else if rc != PCK_ERR_OK {
+        coll(WT_PCK_CERTIFICATE, WT_R_MALFORMED_DER);
+    }
+    let o = ow.as_slice();
+    let cn = der[wget(in o, PCK_OUT_CN_START)..wget(in o, PCK_OUT_CN_END)];
+    if !utf8_valid(in cn) {
+        coll(WT_PCK_CERTIFICATE, WT_R_NO_ISSUER_CN);
+    }
+    let issuer = if cn.eq(in PCK_ISSUER_PROCESSOR_CN.as_bytes()) {
+        PCK_ISSUER_PROCESSOR
+    } else if cn.eq(in PCK_ISSUER_PLATFORM_CN.as_bytes()) {
+        PCK_ISSUER_PLATFORM
+    } else {
+        coll(WT_PCK_CERTIFICATE, WT_R_UNKNOWN_ISSUER)
+    };
+    let flags = wget(in o, PCK_OUT_FLAGS);
+    if (flags & PCK_FLAG_TCB) == 0 {
+        ext_err(WT_R_MISSING_TCB);
+    }
+    if (flags & PCK_FLAG_PPID) == 0 {
+        ext_err(WT_R_MISSING_PPID);
+    }
+    if (flags & PCK_FLAG_PCE_ID) == 0 {
+        ext_err(WT_R_MISSING_PCE_ID);
+    }
+    if (flags & PCK_FLAG_FMSPC) == 0 {
+        ext_err(WT_R_MISSING_FMSPC);
+    }
+    if (flags & PCK_FLAG_SGX_TYPE) == 0 {
+        ext_err(WT_R_MISSING_SGX_TYPE);
+    }
+    let has_instance = (flags & PCK_FLAG_INSTANCE_ID) != 0;
+    let has_configuration = (flags & PCK_FLAG_CONFIG) != 0;
+    if issuer == PCK_ISSUER_PLATFORM {
+        if !has_instance {
+            ext_err(WT_R_PLATFORM_NO_INSTANCE);
+        }
+    } else if has_instance || has_configuration {
+        ext_err(WT_R_PROCESSOR_INSTANCE);
+    }
+    let instance_id = if has_instance {
+        copy_bytes(in der, wget(in o, PCK_OUT_INST_START), PCK_INSTANCE_ID_LEN)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    PckExtensions {
+        ppid: copy_bytes(in der, wget(in o, PCK_OUT_PPID_START), PCK_PPID_LEN),
+        sgx_components: comps,
+        pce_svn: wget(in o, PCK_OUT_PCE_SVN),
+        cpu_svn: copy_bytes(in der, wget(in o, PCK_OUT_CPUSVN_START), PCK_CPU_SVN_LEN),
+        pce_id: copy_bytes(in der, wget(in o, PCK_OUT_PCEID_START), PCK_PCE_ID_LEN),
+        fmspc: copy_bytes(in der, wget(in o, PCK_OUT_FMSPC_START), PCK_FMSPC_LEN),
+        sgx_type: wget(in o, PCK_OUT_SGX_TYPE),
+        issuer,
+        has_instance,
+        instance_id,
+        has_configuration,
+        dynamic_platform: if has_configuration { opt_flag(flags, PCK_FLAG_DYN_SET, PCK_FLAG_DYN_VAL) } else { OPT_ABSENT },
+        cached_keys: if has_configuration { opt_flag(flags, PCK_FLAG_CACHED_SET, PCK_FLAG_CACHED_VAL) } else { OPT_ABSENT },
+        smt_enabled: if has_configuration { opt_flag(flags, PCK_FLAG_SMT_SET, PCK_FLAG_SMT_VAL) } else { OPT_ABSENT },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collateral types.
+
+// Levels keyed by ISVSVN (the QE identity and the TDX module identities), one
+// entry per level in the order of the document (newest first). The advisory
+// IDs of level `k` are `advisories[adv_first[k] .. adv_first[k] + adv_count[k]]`.
+pub struct IsvLevels {
+    pub svn: ChunkSeq[u64],
+    pub date: ChunkSeq[u64],
+    pub status: ChunkSeq[u64],
+    pub adv_first: ChunkSeq[u64],
+    pub adv_count: ChunkSeq[u64],
+    pub advisories: DerList,
+}
+
+fn isv_levels_new() -> IsvLevels {
+    IsvLevels {
+        svn: ChunkSeq::new[u64](),
+        date: ChunkSeq::new[u64](),
+        status: ChunkSeq::new[u64](),
+        adv_first: ChunkSeq::new[u64](),
+        adv_count: ChunkSeq::new[u64](),
+        advisories: der_list_new(),
+    }
+}
+
+// Platform TCB levels of a TCB info: 16 SGX component SVNs per level in
+// `sgx_comps`, and (TDX) 16 TDX component SVNs per level in `tdx_comps`.
+pub struct PlatformLevels {
+    pub pce_svn: ChunkSeq[u64],
+    pub date: ChunkSeq[u64],
+    pub status: ChunkSeq[u64],
+    pub adv_first: ChunkSeq[u64],
+    pub adv_count: ChunkSeq[u64],
+    pub sgx_comps: ChunkSeq[u8],
+    pub tdx_comps: ChunkSeq[u8],
+    pub advisories: DerList,
+}
+
+fn platform_levels_new() -> PlatformLevels {
+    PlatformLevels {
+        pce_svn: ChunkSeq::new[u64](),
+        date: ChunkSeq::new[u64](),
+        status: ChunkSeq::new[u64](),
+        adv_first: ChunkSeq::new[u64](),
+        adv_count: ChunkSeq::new[u64](),
+        sgx_comps: ChunkSeq::new[u8](),
+        tdx_comps: ChunkSeq::new[u8](),
+        advisories: der_list_new(),
+    }
+}
+
+// The `tdxModuleIdentities` of a TDX TCB info: `ids` holds `TDX_<major>`,
+// and identity `m` has levels `levels[lvl_first[m] .. lvl_first[m] + lvl_count[m]]`.
+pub struct ModuleIdentities {
+    pub ids: DerList,
+    pub mr_signer: ChunkSeq[u8],
+    pub attributes: ChunkSeq[u8],
+    pub attributes_mask: ChunkSeq[u8],
+    pub lvl_first: ChunkSeq[u64],
+    pub lvl_count: ChunkSeq[u64],
+    pub levels: IsvLevels,
+}
+
+// A parsed TCB info (version 3): TDX (`is_tdx`) or SGX. Dates are Unix
+// seconds. The legacy `tdxModule` (TDX only) is `has_module` with its three
+// fields.
+pub struct TcbInfo {
+    pub is_tdx: bool,
+    pub fmspc: ChunkSeq[u8],
+    pub pce_id: ChunkSeq[u8],
+    pub issue_date: u64,
+    pub next_update: u64,
+    pub eval_num: u64,
+    pub has_module: bool,
+    pub module_mr_signer: ChunkSeq[u8],
+    pub module_attributes: ChunkSeq[u8],
+    pub module_attributes_mask: ChunkSeq[u8],
+    pub identities: ModuleIdentities,
+    pub levels: PlatformLevels,
+}
+
+// A parsed QE identity (version 2). MISCSELECT and its mask are the
+// big-endian values of the hex fields; ATTRIBUTES are in report byte order.
+pub struct QeIdentity {
+    pub issue_date: u64,
+    pub next_update: u64,
+    pub eval_num: u64,
+    pub misc_select: u64,
+    pub misc_select_mask: u64,
+    pub attributes: ChunkSeq[u8],
+    pub attributes_mask: ChunkSeq[u8],
+    pub mr_signer: ChunkSeq[u8],
+    pub isv_prod_id: u64,
+    pub levels: IsvLevels,
+}
+
+// The outcome of TCB evaluation: statuses are `TcbStatus` codes.
+pub struct TcbEvaluation {
+    pub status: u64,
+    pub platform_status: u64,
+    pub qe_status: u64,
+    pub has_module_status: bool,
+    pub module_status: u64,
+    pub advisories: DerList,
+    // `tcbDate` of the matched platform level (Unix seconds).
+    pub tcb_date: u64,
+    pub eval_num: u64,
+    pub fmspc: ChunkSeq[u8],
+}
+
+// ---------------------------------------------------------------------------
+// Parsing the signed bodies.
+
+// Read `count` levels keyed by ISVSVN from the parser's level and advisory
+// words into `dst`. `module_levels` restricts the status to the ones a TDX
+// module identity may carry. `what` names the document in errors.
+fn read_isv_levels(
+    in json: Slice[u8],
+    in lv: Slice[u64],
+    in advs: Slice[u64],
+    first: u64,
+    count: u64,
+    module_levels: bool,
+    what: u64,
+    inout dst: IsvLevels,
+) -> Unit eff [Fail[AttestError]] {
+    for k in 0..count {
+        let base = (first +% k) *% QE_LVL_STRIDE;
+        let status = status_at(
+            in json,
+            wget(in lv, base +% QE_LVL_STATUS_START),
+            wget(in lv, base +% QE_LVL_STATUS_END),
+            what,
+        );
+        if module_levels
+            && status != TCB_UP_TO_DATE
+            && status != TCB_OUT_OF_DATE
+            && status != TCB_REVOKED {
+            coll(what, WT_R_STATUS_NOT_ISV);
+        }
+        let date = date_at(
+            in json,
+            wget(in lv, base +% QE_LVL_DATE_START),
+            wget(in lv, base +% QE_LVL_DATE_END),
+            what,
+        );
+        let adv_start = wget(in lv, base +% QE_LVL_ADV_START);
+        let adv_count = wget(in lv, base +% QE_LVL_ADV_COUNT);
+        dst.adv_first.push(der_list_len(in dst.advisories));
+        dst.adv_count.push(adv_count);
+        for a in 0..adv_count {
+            let aoff = (adv_start +% a) *% ADV_SPAN_WORDS;
+            let id = text_at(in json, wget(in advs, aoff), wget(in advs, aoff +% 1), what);
+            der_list_push(inout dst.advisories, in id);
+        }
+        dst.svn.push(wget(in lv, base +% QE_LVL_ISVSVN));
+        dst.date.push(date);
+        dst.status.push(status);
+    }
+}
+
+// The big-endian value of 4 bytes.
+fn be_value4(in b: Slice[u8], start: u64) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..QE_MISC_LEN {
+        v = (v << 8) | byte(in b, start +% i);
+    }
+    v
+}
+
+// Parse an enclave identity JSON body (version 2) whose `id` must be
+// `expected_id` (`TD_QE` for TDX, `QE` for the SGX quoting enclave).
+pub fn qe_identity_parse(in json: Slice[u8], in expected_id: Slice[u8]) -> QeIdentity
+    eff [Fail[AttestError]] {
+    qe_identity_parse_at(in json, in expected_id, 1)
+}
+
+// `qe_identity_parse` with the parser's level and advisory capacity scaled by
+// `scale`; a capacity refusal retries with twice the scale.
+fn qe_identity_parse_at(in json: Slice[u8], in expected_id: Slice[u8], scale: u64) -> QeIdentity
+    eff [Fail[AttestError]] {
+    let mut ow = zero_words(QE_OUT_LEN);
+    let mut bytes = zeros(QE_BYTES_TOTAL);
+    let lvl_cap = QE_STACK_MAX_LEVELS *% scale;
+    let adv_cap = QE_STACK_MAX_ADVS *% scale;
+    let mut levels = zero_words(lvl_cap *% QE_LVL_STRIDE);
+    let mut advs = zero_words(adv_cap *% ADV_SPAN_WORDS);
+    let mut rc = parse_qe_identity(
+        in json,
+        inout ow.as_slice_mut(),
+        inout bytes.as_slice_mut(),
+        inout levels.as_slice_mut(),
+        inout advs.as_slice_mut(),
+    );
+    if rc == QE_ERR_CAPACITY {
+        return qe_identity_parse_at(in json, in expected_id, scale *% 2);
+    }
+    if rc != QE_ERR_OK {
+        parse_failure(WT_ENCLAVE_IDENTITY, rc);
+    }
+    let o = ow.as_slice();
+    let id = text_at(in json, wget(in o, QE_OUT_ID_START), wget(in o, QE_OUT_ID_END), WT_QE_ID);
+    if !id.eq(in expected_id) {
+        coll(WT_QE_ID, WT_R_UNEXPECTED_ID);
+    }
+    if wget(in o, QE_OUT_VERSION) != QE_IDENTITY_VERSION {
+        coll(WT_QE_VERSION, WT_R_UNEXPECTED_VERSION);
+    }
+    let issue_date = date_at(
+        in json,
+        wget(in o, QE_OUT_ISSUE_DATE_START),
+        wget(in o, QE_OUT_ISSUE_DATE_END),
+        WT_QE_ISSUE_DATE,
+    );
+    let next_update = date_at(
+        in json,
+        wget(in o, QE_OUT_NEXT_UPDATE_START),
+        wget(in o, QE_OUT_NEXT_UPDATE_END),
+        WT_QE_NEXT_UPDATE,
+    );
+    let mut lv = isv_levels_new();
+    read_isv_levels(
+        in json,
+        in levels.as_slice(),
+        in advs.as_slice(),
+        0,
+        wget(in o, QE_OUT_LEVEL_COUNT),
+        false,
+        WT_QE_TCB_LEVELS,
+        inout lv,
+    );
+    let bs = bytes.as_slice();
+    QeIdentity {
+        issue_date,
+        next_update,
+        eval_num: wget(in o, QE_OUT_TCB_EVAL_NUM),
+        misc_select: be_value4(in bs, QE_BYTES_MISC_OFF),
+        misc_select_mask: be_value4(in bs, QE_BYTES_MISC_MASK_OFF),
+        attributes: copy_bytes(in bs, QE_BYTES_ATTR_OFF, QE_ATTR_LEN),
+        attributes_mask: copy_bytes(in bs, QE_BYTES_ATTR_MASK_OFF, QE_ATTR_LEN),
+        mr_signer: copy_bytes(in bs, QE_BYTES_MRSIGNER_OFF, QE_MRSIGNER_LEN),
+        isv_prod_id: wget(in o, QE_OUT_ISV_PROD_ID),
+        levels: lv,
+    }
+}
+
+// Check the document-level fields every TCB info shares.
+fn check_tcb_info_header(
+    in json: Slice[u8],
+    id_start: u64,
+    id_end: u64,
+    expected_id: Str,
+    version: u64,
+    tcb_type: u64,
+    level_count: u64,
+) -> Unit eff [Fail[AttestError]] {
+    let id = text_at(in json, id_start, id_end, WT_TCB_INFO_ID);
+    if !id.eq(in expected_id.as_bytes()) {
+        coll(WT_TCB_INFO_ID, WT_R_UNEXPECTED_ID);
+    }
+    if version != TCB_INFO_VERSION {
+        coll(WT_TCB_INFO_VERSION, WT_R_UNEXPECTED_VERSION);
+    }
+    if tcb_type != TCB_TYPE {
+        coll(WT_TCB_INFO_TCB_TYPE, WT_R_UNEXPECTED_TYPE);
+    }
+    if level_count == 0 {
+        coll(WT_TCB_INFO_TCB_LEVELS, WT_R_EMPTY);
+    }
+}
+
+fn empty_identities() -> ModuleIdentities {
+    ModuleIdentities {
+        ids: der_list_new(),
+        mr_signer: ChunkSeq::new[u8](),
+        attributes: ChunkSeq::new[u8](),
+        attributes_mask: ChunkSeq::new[u8](),
+        lvl_first: ChunkSeq::new[u64](),
+        lvl_count: ChunkSeq::new[u64](),
+        levels: isv_levels_new(),
+    }
+}
+
+// Whether the list `l` already holds `id`.
+fn list_has(in l: DerList, in id: Slice[u8]) -> bool {
+    let n = der_list_len(in l);
+    for i in 0..n {
+        let item = l.blob.as_slice()[der_list_start(in l, i)..der_list_end(in l, i)];
+        if ct_eq(in item, in id) {
+            return true;
+        }
+    }
+    false
+}
+
+// Parse a TDX TCB info JSON body (the signed bytes). Only TDX version 3 is
+// accepted.
+pub fn tdx_tcb_info_parse(in json: Slice[u8]) -> TcbInfo eff [Fail[AttestError]] {
+    tdx_tcb_info_parse_at(in json, 1)
+}
+
+// `tdx_tcb_info_parse` with every parser capacity scaled by `scale`; a
+// capacity refusal retries with twice the scale.
+fn tdx_tcb_info_parse_at(in json: Slice[u8], scale: u64) -> TcbInfo eff [Fail[AttestError]] {
+    let mut ow = zero_words(TDX_OUT_LEN);
+    let mut bytes = zeros(TDX_BYTES_TOTAL);
+    let lvl_cap = TDX_STACK_MAX_LEVELS *% scale;
+    let mod_cap = TDX_STACK_MAX_MODS *% scale;
+    let mlvl_cap = TDX_STACK_MAX_MOD_LVLS *% scale;
+    let adv_cap = TDX_STACK_MAX_ADVS *% scale;
+    let mut levels = zero_words(lvl_cap *% QE_LVL_STRIDE);
+    let mut comps = zeros(lvl_cap *% TDX_COMPS_STRIDE);
+    let mut mods = zero_words(mod_cap *% TDX_MOD_STRIDE);
+    let mut mod_bytes = zeros(mod_cap *% TDX_MOD_BYTES_STRIDE);
+    let mut mod_lvls = zero_words(mlvl_cap *% QE_LVL_STRIDE);
+    let mut advs = zero_words(adv_cap *% ADV_SPAN_WORDS);
+    let mut rc = parse_tdx_tcb_info(
+        in json,
+        inout ow.as_slice_mut(),
+        inout bytes.as_slice_mut(),
+        inout levels.as_slice_mut(),
+        inout comps.as_slice_mut(),
+        inout mods.as_slice_mut(),
+        inout mod_bytes.as_slice_mut(),
+        inout mod_lvls.as_slice_mut(),
+        inout advs.as_slice_mut(),
+    );
+    if rc == QE_ERR_CAPACITY {
+        return tdx_tcb_info_parse_at(in json, scale *% 2);
+    }
+    if rc != QE_ERR_OK {
+        parse_failure(WT_TCB_INFO, rc);
+    }
+    let o = ow.as_slice();
+    let lvl_count = wget(in o, TDX_OUT_LEVEL_COUNT);
+    check_tcb_info_header(
+        in json,
+        wget(in o, TDX_OUT_ID_START),
+        wget(in o, TDX_OUT_ID_END),
+        TDX_TCB_INFO_ID,
+        wget(in o, TDX_OUT_VERSION),
+        wget(in o, TDX_OUT_TCB_TYPE),
+        lvl_count,
+    );
+    let bs = bytes.as_slice();
+    let has_module = wget(in o, TDX_OUT_HAS_MOD) != 0;
+    let mut module_mr_signer = ChunkSeq::new[u8]();
+    let mut module_attributes = ChunkSeq::new[u8]();
+    let mut module_attributes_mask = ChunkSeq::new[u8]();
+    if has_module {
+        module_mr_signer = copy_bytes(in bs, TDX_BYTES_MOD_MRSIGNER_OFF, TDX_MOD_MRSIGNER_LEN);
+        module_attributes = copy_bytes(in bs, TDX_BYTES_MOD_ATTR_OFF, TDX_MOD_ATTR_LEN);
+        module_attributes_mask = copy_bytes(in bs, TDX_BYTES_MOD_ATTR_MASK_OFF, TDX_MOD_ATTR_LEN);
+    }
+
+    let mut idents = empty_identities();
+    let mws = mods.as_slice();
+    let mbs = mod_bytes.as_slice();
+    let mod_count = wget(in o, TDX_OUT_MOD_ID_COUNT);
+    for m in 0..mod_count {
+        let mbase = m *% TDX_MOD_STRIDE;
+        let mid = text_at(
+            in json,
+            wget(in mws, mbase +% TDX_MOD_ID_START),
+            wget(in mws, mbase +% TDX_MOD_ID_END),
+            WT_TCB_INFO_MODULE_IDENTITIES,
+        );
+        if list_has(in idents.ids, in mid) {
+            coll(WT_TCB_INFO_MODULE_IDENTITIES, WT_R_DUPLICATE_ID);
+        }
+        let mlvl_start = wget(in mws, mbase +% TDX_MOD_LVL_START);
+        let mlvl_count = wget(in mws, mbase +% TDX_MOD_LVL_COUNT);
+        if mlvl_count == 0 {
+            coll(WT_MODULE_IDENTITIES_LEVELS, WT_R_NO_LEVELS);
+        }
+        idents.lvl_first.push(idents.levels.svn.len());
+        idents.lvl_count.push(mlvl_count);
+        read_isv_levels(
+            in json,
+            in mod_lvls.as_slice(),
+            in advs.as_slice(),
+            mlvl_start,
+            mlvl_count,
+            true,
+            WT_MODULE_IDENTITIES_LEVELS,
+            inout idents.levels,
+        );
+        let mbbase = m *% TDX_MOD_BYTES_STRIDE;
+        idents.mr_signer.extend(in mbs[mbbase..(mbbase +% TDX_MOD_MRSIGNER_LEN)]);
+        idents.attributes.extend(
+            in mbs[(mbbase +% TDX_MOD_BYTES_ATTR_OFF)..(mbbase +% TDX_MOD_BYTES_ATTR_OFF +% TDX_MOD_ATTR_LEN)]
+        );
+        idents.attributes_mask.extend(
+            in mbs[(mbbase +% TDX_MOD_BYTES_MASK_OFF)..(mbbase +% TDX_MOD_BYTES_MASK_OFF +% TDX_MOD_ATTR_LEN)]
+        );
+        der_list_push(inout idents.ids, in mid);
+    }
+
+    let mut plv = platform_levels_new();
+    let lws = levels.as_slice();
+    let cws = comps.as_slice();
+    for k in 0..lvl_count {
+        let base = k *% QE_LVL_STRIDE;
+        let cbase = k *% TDX_COMPS_STRIDE;
+        plv.sgx_comps.extend(in cws[cbase..(cbase +% TCB_COMPONENTS)]);
+        plv.tdx_comps.extend(
+            in cws[(cbase +% TDX_COMPS_TDX_OFF)..(cbase +% TDX_COMPS_TDX_OFF +% TCB_COMPONENTS)]
+        );
+        let date = date_at(
+            in json,
+            wget(in lws, base +% QE_LVL_DATE_START),
+            wget(in lws, base +% QE_LVL_DATE_END),
+            WT_LEVELS_TCB_DATE,
+        );
+        let status = status_at(
+            in json,
+            wget(in lws, base +% QE_LVL_STATUS_START),
+            wget(in lws, base +% QE_LVL_STATUS_END),
+            WT_TCB_STATUS,
+        );
+        let adv_start = wget(in lws, base +% QE_LVL_ADV_START);
+        let adv_count = wget(in lws, base +% QE_LVL_ADV_COUNT);
+        plv.adv_first.push(der_list_len(in plv.advisories));
+        plv.adv_count.push(adv_count);
+        for a in 0..adv_count {
+            let aoff = (adv_start +% a) *% ADV_SPAN_WORDS;
+            let aid = text_at(
+                in json,
+                wget(in advs.as_slice(), aoff),
+                wget(in advs.as_slice(), aoff +% 1),
+                WT_TCB_LEVELS,
+            );
+            der_list_push(inout plv.advisories, in aid);
+        }
+        plv.pce_svn.push(wget(in lws, base +% QE_LVL_ISVSVN));
+        plv.date.push(date);
+        plv.status.push(status);
+    }
+
+    let issue_date = date_at(
+        in json,
+        wget(in o, TDX_OUT_ISSUE_DATE_START),
+        wget(in o, TDX_OUT_ISSUE_DATE_END),
+        WT_TCB_INFO_ISSUE_DATE,
+    );
+    let next_update = date_at(
+        in json,
+        wget(in o, TDX_OUT_NEXT_UPDATE_START),
+        wget(in o, TDX_OUT_NEXT_UPDATE_END),
+        WT_TCB_INFO_NEXT_UPDATE,
+    );
+    TcbInfo {
+        is_tdx: true,
+        fmspc: copy_bytes(in bs, TDX_BYTES_FMSPC_OFF, TDX_BYTES_FMSPC_LEN),
+        pce_id: copy_bytes(in bs, TDX_BYTES_PCEID_OFF, TDX_BYTES_PCEID_LEN),
+        issue_date,
+        next_update,
+        eval_num: wget(in o, TDX_OUT_TCB_EVAL_NUM),
+        has_module,
+        module_mr_signer,
+        module_attributes,
+        module_attributes_mask,
+        identities: idents,
+        levels: plv,
+    }
+}
+
+// Parse an SGX TCB info JSON body (the signed bytes). Only version 3 with
+// `id = "SGX"` and `tcbType = 0` is accepted; a TDX TCB info is rejected.
+pub fn sgx_tcb_info_parse(in json: Slice[u8]) -> TcbInfo eff [Fail[AttestError]] {
+    sgx_tcb_info_parse_at(in json, 1)
+}
+
+// `sgx_tcb_info_parse` with every parser capacity scaled by `scale`; a
+// capacity refusal retries with twice the scale.
+fn sgx_tcb_info_parse_at(in json: Slice[u8], scale: u64) -> TcbInfo eff [Fail[AttestError]] {
+    let mut ow = zero_words(SGX_OUT_LEN);
+    let mut bytes = zeros(SGX_BYTES_TOTAL);
+    let lvl_cap = SGX_STACK_MAX_LEVELS *% scale;
+    let adv_cap = SGX_STACK_MAX_ADVS *% scale;
+    let mut levels = zero_words(lvl_cap *% QE_LVL_STRIDE);
+    let mut comps = zeros(lvl_cap *% SGX_COMPS_LEN);
+    let mut advs = zero_words(adv_cap *% ADV_SPAN_WORDS);
+    let mut rc = parse_sgx_tcb_info(
+        in json,
+        inout ow.as_slice_mut(),
+        inout bytes.as_slice_mut(),
+        inout levels.as_slice_mut(),
+        inout comps.as_slice_mut(),
+        inout advs.as_slice_mut(),
+    );
+    if rc == QE_ERR_CAPACITY {
+        return sgx_tcb_info_parse_at(in json, scale *% 2);
+    }
+    if rc != QE_ERR_OK {
+        parse_failure(WT_TCB_INFO, rc);
+    }
+    let o = ow.as_slice();
+    let lvl_count = wget(in o, SGX_OUT_LEVEL_COUNT);
+    check_tcb_info_header(
+        in json,
+        wget(in o, SGX_OUT_ID_START),
+        wget(in o, SGX_OUT_ID_END),
+        SGX_TCB_INFO_ID,
+        wget(in o, SGX_OUT_VERSION),
+        wget(in o, SGX_OUT_TCB_TYPE),
+        lvl_count,
+    );
+    let mut plv = platform_levels_new();
+    let lws = levels.as_slice();
+    let cws = comps.as_slice();
+    for k in 0..lvl_count {
+        let base = k *% QE_LVL_STRIDE;
+        let cbase = k *% SGX_COMPS_LEN;
+        plv.sgx_comps.extend(in cws[cbase..(cbase +% SGX_COMPS_LEN)]);
+        let date = date_at(
+            in json,
+            wget(in lws, base +% QE_LVL_DATE_START),
+            wget(in lws, base +% QE_LVL_DATE_END),
+            WT_LEVELS_TCB_DATE,
+        );
+        let status = status_at(
+            in json,
+            wget(in lws, base +% QE_LVL_STATUS_START),
+            wget(in lws, base +% QE_LVL_STATUS_END),
+            WT_TCB_STATUS,
+        );
+        let adv_start = wget(in lws, base +% QE_LVL_ADV_START);
+        let adv_count = wget(in lws, base +% QE_LVL_ADV_COUNT);
+        plv.adv_first.push(der_list_len(in plv.advisories));
+        plv.adv_count.push(adv_count);
+        for a in 0..adv_count {
+            let aoff = (adv_start +% a) *% ADV_SPAN_WORDS;
+            let aid = text_at(
+                in json,
+                wget(in advs.as_slice(), aoff),
+                wget(in advs.as_slice(), aoff +% 1),
+                WT_TCB_LEVELS,
+            );
+            der_list_push(inout plv.advisories, in aid);
+        }
+        plv.pce_svn.push(wget(in lws, base +% QE_LVL_ISVSVN));
+        plv.date.push(date);
+        plv.status.push(status);
+    }
+    let bs = bytes.as_slice();
+    let issue_date = date_at(
+        in json,
+        wget(in o, SGX_OUT_ISSUE_DATE_START),
+        wget(in o, SGX_OUT_ISSUE_DATE_END),
+        WT_TCB_INFO_ISSUE_DATE,
+    );
+    let next_update = date_at(
+        in json,
+        wget(in o, SGX_OUT_NEXT_UPDATE_START),
+        wget(in o, SGX_OUT_NEXT_UPDATE_END),
+        WT_TCB_INFO_NEXT_UPDATE,
+    );
+    TcbInfo {
+        is_tdx: false,
+        fmspc: copy_bytes(in bs, SGX_BYTES_FMSPC_OFF, SGX_BYTES_FMSPC_LEN),
+        pce_id: copy_bytes(in bs, SGX_BYTES_PCEID_OFF, SGX_BYTES_PCEID_LEN),
+        issue_date,
+        next_update,
+        eval_num: wget(in o, SGX_OUT_TCB_EVAL_NUM),
+        has_module: false,
+        module_mr_signer: ChunkSeq::new[u8](),
+        module_attributes: ChunkSeq::new[u8](),
+        module_attributes_mask: ChunkSeq::new[u8](),
+        identities: empty_identities(),
+        levels: plv,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation.
+
+const NANOS_PER_SECOND: u64 = 1000000000;
+const SEAM_ATTRIBUTES_OFFSET: u64 = 112;
+const TDX_MODULE_MRSIGNER_LEN: u64 = 48;
+const QE_RESULT_OK: u64 = 0;
+const QE_RESULT_MRSIGNER: u64 = 1;
+const QE_RESULT_ISVPRODID: u64 = 2;
+const QE_RESULT_MISCSELECT: u64 = 3;
+const QE_RESULT_ATTRIBUTES: u64 = 4;
+
+fn mismatch(what: u64) -> Never eff [Fail[AttestError]] {
+    Fail::raise(AttestError::AeCollateralMismatch(what))
+}
+
+fn not_found(what: u64) -> Never eff [Fail[AttestError]] {
+    Fail::raise(AttestError::AeTcbLevelNotFound(what))
+}
+
+// The TCB info must be for the PCK certificate's own platform (FMSPC, then
+// PCE-ID).
+pub fn check_collateral_match(in pck: PckExtensions, in info: TcbInfo) -> Unit
+    eff [Fail[AttestError]] {
+    let code = intel_collateral_match(
+        in pck.fmspc.as_slice(),
+        in info.fmspc.as_slice(),
+        in pck.pce_id.as_slice(),
+        in info.pce_id.as_slice(),
+    );
+    if code == COLLATERAL_OK {
+        return;
+    }
+    if code == COLLATERAL_FMSPC_MISMATCH {
+        mismatch(WT_MISMATCH_FMSPC);
+    }
+    mismatch(WT_MISMATCH_PCE_ID);
+}
+
+// Add the advisory IDs `src[first .. first + count]` not already in `out`.
+fn push_unique(inout dst: DerList, in src: DerList, first: u64, count: u64) {
+    for i in first..(first +% count) {
+        let id = src.blob.as_slice()[der_list_start(in src, i)..der_list_end(in src, i)];
+        if !list_has(in dst, in id) {
+            der_list_push(inout dst, in id);
+        }
+    }
+}
+
+// Check the QE report at `qe` (offsets into the quote bytes `b`) against the
+// QE identity and return the index of its level.
+pub fn evaluate_qe(in b: Slice[u8], qe: QeReport, in identity: QeIdentity) -> u64
+    eff [Fail[AttestError]] {
+    let res = intel_evaluate_qe(
+        in span(in b, qe.mr_signer, QE_MRSIGNER_LEN),
+        in identity.mr_signer.as_slice(),
+        qe.isv_prod_id,
+        identity.isv_prod_id,
+        qe.misc_select,
+        identity.misc_select,
+        identity.misc_select_mask,
+        in span(in b, qe.attributes, QE_ATTR_LEN),
+        in identity.attributes.as_slice(),
+        in identity.attributes_mask.as_slice(),
+        in identity.levels.svn.as_slice(),
+        qe.isv_svn,
+    );
+    if res.status == QE_RESULT_OK {
+        return res.level_idx;
+    }
+    if res.status == QE_RESULT_MRSIGNER {
+        mismatch(WT_MISMATCH_QE_MRSIGNER);
+    }
+    if res.status == QE_RESULT_ISVPRODID {
+        mismatch(WT_MISMATCH_QE_ISVPRODID);
+    }
+    if res.status == QE_RESULT_MISCSELECT {
+        mismatch(WT_MISMATCH_QE_MISCSELECT);
+    }
+    if res.status == QE_RESULT_ATTRIBUTES {
+        mismatch(WT_MISMATCH_QE_ATTRIBUTES);
+    }
+    not_found(WT_LEVEL_QE)
+}
+
+// Evaluate the TCB status of a TDX quote (already signature-checked) with
+// the 16-byte TEE TCB SVN at offset `tee` of `b`: `TEE_TCB_SVN` (the TCB the
+// TD was launched on), or `TEE_TCB_SVN_2` of a TD 1.5 body (the TCB running
+// now, which Intel's QVL also requires to be appraisable).
+pub fn evaluate_tdx_tcb(
+    in b: Slice[u8],
+    quote: TdxQuote,
+    tee: u64,
+    in pck: PckExtensions,
+    in info: TcbInfo,
+    in qe_identity: QeIdentity,
+) -> TcbEvaluation eff [Fail[AttestError]] {
+    check_collateral_match(in pck, in info);
+    let major = byte(in b, tee +% TEE_TCB_SVN_MAJOR);
+    let minor = byte(in b, tee +% TEE_TCB_SVN_MINOR);
+    let identity_count = der_list_len(in info.identities.ids);
+    let use_identities = intel_tdx_use_identities(major, identity_count);
+    let seam_attributes = span(in b, quote.tee_tcb_svn +% SEAM_ATTRIBUTES_OFFSET, TDX_MOD_ATTR_LEN);
+    let mr_signer_seam = span(in b, quote.mr_signer_seam, TDX_MODULE_MRSIGNER_LEN);
+
+    // The TDX module identity.
+    let mut has_module_status = false;
+    let mut module_status: u64 = 0;
+    let mut module_adv_first: u64 = 0;
+    let mut module_adv_count: u64 = 0;
+    if use_identities {
+        let mut found = identity_count;
+        for i in 0..identity_count {
+            let id = info.identities.ids.blob.as_slice()[der_list_start(in info.identities.ids, i)..der_list_end(in info.identities.ids, i)];
+            if found == identity_count && intel_module_id_matches(in id, major) {
+                found = i;
+            }
+        }
+        if found == identity_count {
+            not_found(WT_LEVEL_MODULE_IDENTITY);
+        }
+        let first = wget(in info.identities.lvl_first.as_slice(), found);
+        let count = wget(in info.identities.lvl_count.as_slice(), found);
+        let res = intel_evaluate_tdx_module(
+            true,
+            in info.identities.mr_signer.as_slice()[(found *% TDX_MODULE_MRSIGNER_LEN)..((found +% 1) *% TDX_MODULE_MRSIGNER_LEN)],
+            in mr_signer_seam,
+            in seam_attributes,
+            in info.identities.attributes.as_slice()[(found *% TDX_MOD_ATTR_LEN)..((found +% 1) *% TDX_MOD_ATTR_LEN)],
+            in info.identities.attributes_mask.as_slice()[(found *% TDX_MOD_ATTR_LEN)..((found +% 1) *% TDX_MOD_ATTR_LEN)],
+            in info.identities.levels.svn.as_slice()[first..(first +% count)],
+            minor,
+        );
+        if res.status == QE_RESULT_OK {
+            let at = first +% res.level_idx;
+            has_module_status = true;
+            module_status = wget(in info.identities.levels.status.as_slice(), at);
+            module_adv_first = wget(in info.identities.levels.adv_first.as_slice(), at);
+            module_adv_count = wget(in info.identities.levels.adv_count.as_slice(), at);
+        } else if res.status == QE_RESULT_MRSIGNER {
+            mismatch(WT_MISMATCH_MODULE_MRSIGNER);
+        } else if res.status == QE_RESULT_ATTRIBUTES {
+            mismatch(WT_MISMATCH_MODULE_ATTRIBUTES);
+        } else {
+            not_found(WT_LEVEL_MODULE);
+        }
+    } else {
+        if !info.has_module {
+            coll(WT_TCB_INFO_TDX_MODULE, WT_R_MISSING);
+        }
+        let no_levels = ChunkSeq::new[u64]();
+        let res = intel_evaluate_tdx_module(
+            false,
+            in info.module_mr_signer.as_slice(),
+            in mr_signer_seam,
+            in seam_attributes,
+            in info.module_attributes.as_slice(),
+            in info.module_attributes_mask.as_slice(),
+            in no_levels.as_slice(),
+            0,
+        );
+        if res.status == QE_RESULT_MRSIGNER {
+            mismatch(WT_MISMATCH_MODULE_MRSIGNER);
+        } else if res.status != QE_RESULT_OK {
+            mismatch(WT_MISMATCH_MODULE_ATTRIBUTES);
+        }
+    }
+
+    // The platform level.
+    let start = if use_identities { TDX_MODULE_COMPONENTS } else { 0 };
+    let level_count = info.levels.pce_svn.len();
+    let mut level = level_count;
+    for k in 0..level_count {
+        if level == level_count
+            && intel_tdx_platform_level_matches(
+                in pck.sgx_components.as_slice(),
+                in info.levels.sgx_comps.as_slice()[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
+                pck.pce_svn,
+                wget(in info.levels.pce_svn.as_slice(), k),
+                in span(in b, tee, TD_TEE_TCB_SVN_LEN),
+                in info.levels.tdx_comps.as_slice()[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
+                start,
+            ) {
+            level = k;
+        }
+    }
+    if level == level_count {
+        not_found(WT_LEVEL_TDX_PLATFORM);
+    }
+    let level_major = byte(in info.levels.tdx_comps.as_slice(), (level *% TCB_COMPONENTS) +% TEE_TCB_SVN_MAJOR);
+    if !intel_tdx_major_ok(use_identities, level_major, major) {
+        mismatch(WT_MISMATCH_MODULE_MAJOR);
+    }
+
+    let qe_idx = evaluate_qe(in b, quote.qe_report, in qe_identity);
+    let platform_status = wget(in info.levels.status.as_slice(), level);
+    let qe_status = wget(in qe_identity.levels.status.as_slice(), qe_idx);
+    let mut status = intel_tcb_converge(platform_status, qe_status);
+    if has_module_status {
+        status = intel_tcb_converge(status, module_status);
+    }
+    let mut advisories = der_list_new();
+    push_unique(
+        inout advisories,
+        in info.levels.advisories,
+        wget(in info.levels.adv_first.as_slice(), level),
+        wget(in info.levels.adv_count.as_slice(), level),
+    );
+    push_unique(
+        inout advisories,
+        in qe_identity.levels.advisories,
+        wget(in qe_identity.levels.adv_first.as_slice(), qe_idx),
+        wget(in qe_identity.levels.adv_count.as_slice(), qe_idx),
+    );
+    if has_module_status {
+        push_unique(inout advisories, in info.identities.levels.advisories, module_adv_first, module_adv_count);
+    }
+    TcbEvaluation {
+        status,
+        platform_status,
+        qe_status,
+        has_module_status,
+        module_status,
+        advisories,
+        tcb_date: wget(in info.levels.date.as_slice(), level),
+        eval_num: info.eval_num,
+        fmspc: copy_bytes(in info.fmspc.as_slice(), 0, info.fmspc.len()),
+    }
+}
+
+// Evaluate the TCB status of a signature-checked SGX quote.
+pub fn evaluate_sgx_tcb(
+    in b: Slice[u8],
+    quote: SgxQuote,
+    in pck: PckExtensions,
+    in info: TcbInfo,
+    in qe_identity: QeIdentity,
+) -> TcbEvaluation eff [Fail[AttestError]] {
+    check_collateral_match(in pck, in info);
+    let level_count = info.levels.pce_svn.len();
+    let mut level = level_count;
+    for k in 0..level_count {
+        if level == level_count
+            && sgx_platform_level_matches(
+                in pck.sgx_components.as_slice(),
+                in info.levels.sgx_comps.as_slice()[(k *% TCB_COMPONENTS)..((k +% 1) *% TCB_COMPONENTS)],
+                pck.pce_svn,
+                wget(in info.levels.pce_svn.as_slice(), k),
+            ) {
+            level = k;
+        }
+    }
+    if level == level_count {
+        not_found(WT_LEVEL_SGX_PLATFORM);
+    }
+    let qe_idx = evaluate_qe(in b, quote.qe_report, in qe_identity);
+    let platform_status = wget(in info.levels.status.as_slice(), level);
+    let qe_status = wget(in qe_identity.levels.status.as_slice(), qe_idx);
+    let mut advisories = der_list_new();
+    push_unique(
+        inout advisories,
+        in info.levels.advisories,
+        wget(in info.levels.adv_first.as_slice(), level),
+        wget(in info.levels.adv_count.as_slice(), level),
+    );
+    push_unique(
+        inout advisories,
+        in qe_identity.levels.advisories,
+        wget(in qe_identity.levels.adv_first.as_slice(), qe_idx),
+        wget(in qe_identity.levels.adv_count.as_slice(), qe_idx),
+    );
+    TcbEvaluation {
+        status: intel_tcb_converge(platform_status, qe_status),
+        platform_status,
+        qe_status,
+        has_module_status: false,
+        module_status: 0,
+        advisories,
+        tcb_date: wget(in info.levels.date.as_slice(), level),
+        eval_num: info.eval_num,
+        fmspc: copy_bytes(in info.fmspc.as_slice(), 0, info.fmspc.len()),
+    }
+}
+
+// `issueDate <= now < nextUpdate` (Unix seconds).
+pub fn check_window(issue: u64, next_update: u64, now_ns: u64, what: u64) -> Unit
+    eff [Fail[AttestError]] {
+    if !intel_check_window(issue, next_update, now_ns / NANOS_PER_SECOND) {
+        Fail::raise(AttestError::AeCollateralExpired(what));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The anti-rollback floor.
+
+// The newest collateral numbers a verifier has accepted for an FMSPC.
+// Collateral below the floor is a `AeCollateralDowngrade`, even if it is
+// signed and inside its own validity window.
+pub copy struct TdxCollateralFloor {
+    pub min_tcb_info_eval_num: u64,
+    pub min_qe_identity_eval_num: u64,
+    pub min_tcb_info_issue_date: u64,
+    pub min_qe_identity_issue_date: u64,
+}
+
+pub fn floor_zero() -> TdxCollateralFloor {
+    TdxCollateralFloor {
+        min_tcb_info_eval_num: 0,
+        min_qe_identity_eval_num: 0,
+        min_tcb_info_issue_date: 0,
+        min_qe_identity_issue_date: 0,
+    }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+// The floor after accepting collateral with these numbers: the componentwise
+// maximum, so the floor never moves down.
+pub fn floor_raised_by(
+    f: TdxCollateralFloor,
+    in info: TcbInfo,
+    in qe_identity: QeIdentity,
+) -> TdxCollateralFloor {
+    TdxCollateralFloor {
+        min_tcb_info_eval_num: max_u64(f.min_tcb_info_eval_num, info.eval_num),
+        min_qe_identity_eval_num: max_u64(f.min_qe_identity_eval_num, qe_identity.eval_num),
+        min_tcb_info_issue_date: max_u64(f.min_tcb_info_issue_date, info.issue_date),
+        min_qe_identity_issue_date: max_u64(f.min_qe_identity_issue_date, qe_identity.issue_date),
+    }
+}
+
+// Reject collateral below `f`.
+pub fn check_collateral_floor(
+    in info: TcbInfo,
+    in qe_identity: QeIdentity,
+    f: TdxCollateralFloor,
+) -> Unit eff [Fail[AttestError]] {
+    let code = intel_check_collateral_floor(
+        info.eval_num,
+        qe_identity.eval_num,
+        info.issue_date,
+        qe_identity.issue_date,
+        f.min_tcb_info_eval_num,
+        f.min_qe_identity_eval_num,
+        f.min_tcb_info_issue_date,
+        f.min_qe_identity_issue_date,
+    );
+    if code == FLOOR_ERR_TCB_EVAL_NUM {
+        Fail::raise(AttestError::AeCollateralDowngrade(WT_DOWN_TCB_EVAL, info.eval_num, f.min_tcb_info_eval_num));
+    }
+    if code == FLOOR_ERR_QE_EVAL_NUM {
+        Fail::raise(AttestError::AeCollateralDowngrade(WT_DOWN_QE_EVAL, qe_identity.eval_num, f.min_qe_identity_eval_num));
+    }
+    if code == FLOOR_ERR_TCB_ISSUE_DATE {
+        Fail::raise(AttestError::AeCollateralDowngrade(WT_DOWN_TCB_ISSUE, info.issue_date, f.min_tcb_info_issue_date));
+    }
+    if code == FLOOR_ERR_QE_ISSUE_DATE {
+        Fail::raise(AttestError::AeCollateralDowngrade(WT_DOWN_QE_ISSUE, qe_identity.issue_date, f.min_qe_identity_issue_date));
+    }
+}

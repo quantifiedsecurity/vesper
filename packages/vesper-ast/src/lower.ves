@@ -6301,7 +6301,8 @@ fn closure(inout l: L) -> u32 {
     } else {
         MODALITY_NONE
     };
-    let result = if eat(inout l, k_arrow()) {
+    let has_return_type = eat(inout l, k_arrow());
+    let result = if has_return_type {
         ty(inout l)
     } else {
         infer(inout l)
@@ -6321,7 +6322,12 @@ fn closure(inout l: L) -> u32 {
         };
         val_insert(inout l, pn);
     }
-    let body = expr(inout l);
+    // A closure with a return type has a block body.
+    let body = if has_return_type {
+        block(inout l)
+    } else {
+        expr(inout l)
+    };
     vals_restore(inout l, outer);
     let end = l.last;
     let flags = widen_u32(md) +% (if infer_effects { 256 } else { 0 });
@@ -6931,6 +6937,7 @@ fn binary(inout l: L, min: u8) -> u32 {
         let op = tok_name(inout l, oi);
         let token = idx(in l, 0);
         let suffix_operand = kind(in l) == k_suffixed_int();
+        let plain_operand = kind(in l) == k_int();
         let v = binary(inout l, 24);
         let vn = ex(in l, v);
         let end = l.last;
@@ -6941,9 +6948,24 @@ fn binary(inout l: L, min: u8) -> u32 {
             && w(vn.end) == tend(in l, token)
         {
             let operand = ex(in l, vn.b);
-            let n = negate(inout l, operand.a);
+            let operand_lit = lit_at(in l.ast, operand.a);
+            // A WideInt past `i128::MIN` is an error; the AST holds 0.
+            let n = if operand_lit.kind == 5 && !negatable(operand_lit) {
+                lit_wide(inout l, 1, false, 0, 0)
+            } else {
+                negate(inout l, operand.a)
+            };
             let numeric = mk(inout l, 1, w(operand.start), w(operand.end), n, none(), none());
             mk(inout l, 10, start, end, vn.a, numeric, none())
+        } else if k == k_minus()
+            && plain_operand
+            && vn.kind == 1
+            && lit_at(in l.ast, vn.a).kind == 5
+            && !negatable(lit_at(in l.ast, vn.a))
+        {
+            // `-` of a WideInt past `i128::MIN` is an error; the AST holds 0.
+            let zero = lit_wide(inout l, 1, false, 0, 0);
+            mk(inout l, 1, start, end, zero, none(), none())
         } else if k == k_minus() && vn.kind == 1 && negatable(lit_at(in l.ast, vn.a)) {
             let n = negate(inout l, vn.a);
             mk(inout l, 1, start, end, n, none(), none())
@@ -8689,6 +8711,12 @@ pub fn lower_source_tests(in source: Str, defer_constants: bool) -> L {
         ConstantLowering::Standalone
     };
     lower_core_source(in source, true, policy)
+}
+
+// `lower_source` of `parser::parse_for_package` (`defer_constants` false) or
+// `parse_expanded_package` (true).
+pub fn lower_package_source(in source: Str, defer_constants: bool) -> L {
+    lower_core_source(in source, false, package_constants(defer_constants))
 }
 
 pub fn lower_package_source_tests(in source: Str, defer_constants: bool) -> L {

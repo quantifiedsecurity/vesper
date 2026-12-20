@@ -290,7 +290,7 @@ of 4 KiB, or 2 MiB for huge pages, up to 1 GiB. The caller owns the
 descriptor on success. After filling the file and removing writable
 shared mappings, call `snapshot_seal(fd)` to apply and verify the four
 seals, or `snapshot_seals(fd)` to query them. Errors identify the
-operation and errno. The `vesper-port,uffd` adapter uses these calls
+operation and errno. The Linux x86-64 `uffd` adapter uses these calls
 for `SealedMemfd`, with Rust retaining the page source.
 
 For an immutable resident source, `SealedMemfd::from_source` calls
@@ -333,10 +333,10 @@ access. The Rust adapter does this on drop.
 
 ## Rust consumers
 
-On Linux x86-64, selecting both Cargo features `kvm` and `vesper-port`
+On Linux x86-64, the Cargo feature `kvm`
 routes the existing `host::probe_kvm`, `host::run_port_write_guest` and
 `host::run_pvh_guest` functions through the [native ABI](../kvm-abi/src/lib.ves).
-With only `kvm`, Cargo uses the Rust implementation. The ABI
+Tests retain the Rust host for comparison. The ABI
 is a separately built object. Bazel exposes it through
 `//crates/vesper-aether:aether_kvm` on Linux x86-64.
 
@@ -346,7 +346,7 @@ errors. The Rust adapter reconstructs a verified slot plan from the
 returned regions. As in the Rust implementation, the addresses describe
 the completed run and the mappings have already been released.
 
-With the same features, `host::PvhBoot` accepts a trusted guest ELF,
+With `kvm`, `host::PvhBoot` accepts a trusted guest ELF,
 command line, RAM size, backing and IRQ preference. Its `load` method
 copies the complete initialized image into a caller buffer and returns
 the entry address without opening KVM. The buffer size must equal
@@ -406,7 +406,7 @@ The host returns `PvhBootError::RestoreUnavailable` if the required fault
 mode or huge-page allocation is unavailable. The single-threaded
 [runner](../kvm/README.md) retains its fork-based helper.
 
-Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
+On Linux x86-64, selecting `uffd` routes `host::probe_userfaultfd`,
 `host::free_huge_pages` and `LazyRegion` and `MinorRegion` setup through
 Vesper. This path works without the `kvm` feature. Rust adopts the
 registered mapping and userfaultfd on success. On drop, it calls
@@ -419,7 +419,7 @@ uses byte-wide acquire loads and release stores from
 [libatomic](../kvm-abi/atomic-linux.vsys). A page read is a sequence of
 atomic byte accesses. Concurrent writers can change later bytes during
 the read. No Rust byte slice aliases the mapped memory. The Linux x86-64
-host object links with `-latomic`, also when only `vesper-port,kvm` is
+host object links with `-latomic`, also when only `kvm` is
 enabled. The standalone runner uses the original Linux host package.
 
 The Vesper host checks that each range supports the required operations
@@ -480,7 +480,7 @@ the final count and races for the last, possibly empty batch.
 The synchronous batch API also serves as the oracle for synthetic
 event and simultaneous-stop tests.
 
-For `vesper-port,uffd`, `MinorRegion` and resident `LazyRegion` sources
+With `uffd` on Linux x86-64, `MinorRegion` and resident `LazyRegion` sources
 start a [Vesper reader thread](src/reader.ves) with `start_reader`.
 Pass live userfaultfd and eventfd descriptors, both nonblocking.
 MINOR takes a null table and a count of zero. For MISSING, pass a
@@ -546,7 +546,7 @@ across clones. It holds the validated region table and PVH memory map.
 Clones have independent RAM. Vesper resolves each whole guest access
 before copying or clearing any bytes and decodes little-endian words
 directly from RAM. Reads, writes and zero fills cannot cross regions,
-even if adjacent. The VM generation device lends the resolved
+even if adjacent. By default the VM generation device lends the resolved
 range to Vesper. Its owned `VmGenIdState` keeps the current identifier,
 all published epoch and authority pairs, and the notification state.
 Increasing epochs append to the history. An out-of-order publication
@@ -592,8 +592,9 @@ Run the ABI tests with a configured port compiler.
 
 ```
 cargo +1.100.0 test -p vesper-aether --features vesper-port,kvm --lib kvm_port::
-cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib linux_host::uffd
-VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --test uffd --test shared_memfd
+cargo +1.100.0 test -p vesper-aether --features uffd --lib linux_host::uffd
+VESPER_REQUIRE_UFFD=1 aspect ci flip-gate -- aether-uffd --portable
+VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features uffd --test uffd --test shared_memfd --test huge_memfd -- --show-output
 ```
 
 On Linux x86-64, the Bazel `:host_port_tests` suite builds the shipped
@@ -601,8 +602,8 @@ Vesper runner and links the KVM, device, artifact, entropy and RNG objects into 
 integration tests. It supplies `VESPER_AETHER_KVM` and includes the
 runner tests normally ignored by Cargo. Its `:host_port` test library
 enables `vesper-port`, `kvm` and `uffd` without the Rust KVM crates.
-Both this suite and the `:port` library use the [clone entropy
-package](../entropy/README.md). The default crate keeps the Rust mixer.
+The suite, the `:port` library and the default Linux x86-64 build use
+the [Vesper clone entropy package](../entropy/README.md).
 
 ```
 bazel test --config=stage2-ports //crates/vesper-aether:host_port_tests
@@ -769,7 +770,8 @@ memory, worker scheduling for dynamic fills, unwind guards, page sources
 and callback buffers. It translates results and reconstructs verified
 plans for Rust callers.
 
-The default Linux implementation uses `kvm-ioctls` and `kvm-bindings`.
+The Rust KVM oracle uses `kvm-ioctls` and `kvm-bindings`. The Cargo
+feature still includes both dependencies pending separate cleanup.
 Linux AArch64 userfaultfd and the separate Windows WHPX backend are Rust.
 The Vesper hardware RNG packages cover RDRAND and RNDR on their supported
 targets. On Linux x86-64 the Vesper path also gathers OS entropy and mixes
@@ -778,4 +780,13 @@ orchestration, VMM thread setup and seccomp installation involve Rust.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
 reference suites for its differential run. Its ABBA list excludes the
-Linux host, and the default crate does not link the host ABI.
+Linux host. The separate `aether-uffd` gate exercises fault routing, COPY
+staging and atomic page access. Run the [standalone recording comparison](../kvm/README.md)
+with `VESPER_AETHER_KVM` pointing to the built runner. Set
+`VESPER_REQUIRE_HUGEPAGES=1` to require actual 2 MiB backing. Without
+reserved huge pages, only the fallback and failure paths can run. To check
+the KVM host separately, run
+`aspect ci flip-gate -- aether-kvm-host --portable` with `VESPER_AETHER_KVM`
+set. This requires ioctl replay even when the device refuses access. Set
+`VESPER_REQUIRE_KVM=1` to require live guests. ABBA measures PVH boot image
+preparation only.

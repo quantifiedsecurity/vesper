@@ -1,0 +1,395 @@
+// @vesper/aegis::quote_view: Intel TDX (v4, v5) and SGX (v3) DCAP quotes as
+// views over the quote's bytes (`src/tdx.rs` and `src/sgx.rs` of the Rust
+// crate). A parsed quote is the offsets of its fields in the input and the
+// scalars it holds; every byte array is read from the input the caller keeps,
+// so a quote costs no copy. The parsers (`tdx`, `sgx`) check every length,
+// reserved field and trailing byte first; a failure is an `AttestError` whose
+// parse part names the field.
+use self::{AErr, tdx_parse, sgx_parse};
+use self::error::{AttestError, attest_parse};
+use self::reader::byte;
+
+// The tail rules of a whole-input parse (`reader::tail`): nothing may
+// follow, the rest must be zero (a fixed-size DCAP quote buffer), or
+// anything may follow.
+pub const QUOTE_TAIL_EXACT: u64 = 0;
+pub const QUOTE_TAIL_PADDED: u64 = 1;
+pub const QUOTE_TAIL_PREFIX: u64 = 2;
+
+// Quote v5 body types.
+pub const TDX_BODY_TYPE_TD10: u64 = 2;
+pub const TDX_BODY_TYPE_TD15: u64 = 3;
+pub const TDX_BODY_TYPE_TD15_EX: u64 = 4;
+pub const TDX_QUOTE_VERSION_5: u64 = 5;
+
+// Layout of the quote bytes.
+pub const QUOTE_HEADER_LEN: u64 = 48;
+pub const TDX_BODY_DESCRIPTOR_LEN: u64 = 6;
+pub const TDX_BODY_LEN: u64 = 584;
+pub const TDX_BODY_TD15_LEN: u64 = 648;
+pub const TDX_BODY_TD15_EX_LEN: u64 = 885;
+pub const SGX_REPORT_BODY_LEN: u64 = 384;
+pub const QE_REPORT_LEN: u64 = 384;
+// Offsets inside a TD report body.
+pub const TD_TEE_TCB_SVN_LEN: u64 = 16;
+pub const TD_MR_LEN: u64 = 48;
+pub const TD_REPORT_DATA_LEN: u64 = 64;
+pub const QUOTE_SIG_LEN: u64 = 64;
+pub const ATTESTATION_KEY_LEN: u64 = 64;
+// `TEE_TCB_SVN` bytes 0 and 1: the TDX module's minor and major SVN.
+pub const TEE_TCB_SVN_MINOR: u64 = 0;
+pub const TEE_TCB_SVN_MAJOR: u64 = 1;
+// The registers a TD report carries.
+pub const RTMR_COUNT: u64 = 4;
+// `TDATTRIBUTES.DEBUG` (bit 0).
+pub const TD_ATTRIBUTE_DEBUG: u64 = 1;
+// Intel's QE vendor ID (`939A7233-F79C-4CA9-940A-0DB3957F0607`) as two
+// big-endian halves.
+pub const INTEL_QE_VENDOR_HIGH: u64 = 0x939A7233F79C4CA9;
+pub const INTEL_QE_VENDOR_LOW: u64 = 0x940A0DB3957F0607;
+
+// The QE report of a quote: its fields (scalars, and offsets of byte arrays).
+pub copy struct QeReport {
+    pub cpu_svn: u64,
+    pub misc_select: u64,
+    pub attributes: u64,
+    pub mr_enclave: u64,
+    pub mr_signer: u64,
+    pub isv_prod_id: u64,
+    pub isv_svn: u64,
+    pub report_data: u64,
+}
+
+// A parsed TDX quote. `body` is the offset of the TD report body (its
+// `tee_tcb_svn`); `signed_len` is the length of header, descriptor and body,
+// the bytes the attestation key signs. The `tee_tcb_svn2` and `mr_service_td`
+// offsets are 0 for a TD 1.0 body.
+pub copy struct TdxQuote {
+    pub used: u64,
+    pub version: u64,
+    pub att_key_type: u64,
+    pub qe_svn: u64,
+    pub pce_svn: u64,
+    pub qe_vendor_id: u64,
+    pub user_data: u64,
+    pub body_type: u64,
+    pub signed_len: u64,
+    pub tee_tcb_svn: u64,
+    pub mr_seam: u64,
+    pub mr_signer_seam: u64,
+    pub seam_attributes: u64,
+    pub td_attributes: u64,
+    pub xfam: u64,
+    pub mr_td: u64,
+    pub mr_config_id: u64,
+    pub mr_owner: u64,
+    pub mr_owner_config: u64,
+    pub rtmr0: u64,
+    pub rtmr1: u64,
+    pub rtmr2: u64,
+    pub rtmr3: u64,
+    pub report_data: u64,
+    pub tee_tcb_svn2: u64,
+    pub mr_service_td: u64,
+    pub quote_signature: u64,
+    pub attestation_key: u64,
+    pub qe_report: QeReport,
+    pub qe_report_raw: u64,
+    pub qe_report_signature: u64,
+    pub qe_auth_len: u64,
+    pub qe_auth_data: u64,
+    pub pck_chain_len: u64,
+    pub pck_chain: u64,
+}
+
+// A parsed SGX quote v3.
+pub copy struct SgxQuote {
+    pub used: u64,
+    pub version: u64,
+    pub att_key_type: u64,
+    pub qe_svn: u64,
+    pub pce_svn: u64,
+    pub qe_vendor_id: u64,
+    pub user_data: u64,
+    pub cpu_svn: u64,
+    pub misc_select: u64,
+    pub isv_ext_prod_id: u64,
+    pub attributes: u64,
+    pub mr_enclave: u64,
+    pub mr_signer: u64,
+    pub config_id: u64,
+    pub isv_prod_id: u64,
+    pub isv_svn: u64,
+    pub config_svn: u64,
+    pub isv_family_id: u64,
+    pub report_data: u64,
+    pub signed_len: u64,
+    pub quote_signature: u64,
+    pub attestation_key: u64,
+    pub qe_report: QeReport,
+    pub qe_report_raw: u64,
+    pub qe_report_signature: u64,
+    pub qe_auth_len: u64,
+    pub qe_auth_data: u64,
+    pub pck_chain_len: u64,
+    pub pck_chain: u64,
+}
+
+// The words of a parse: the count in word 0, then the fields in reading
+// order. A quote has fewer than 128 words.
+const QUOTE_WORDS: u64 = 128;
+
+fn zero_words(n: u64) -> ChunkSeq[u64] {
+    let mut v: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    for _ in 0..n {
+        v.push(0);
+    }
+    v
+}
+
+// A cursor over the words of a parse.
+copy struct Cur {
+    at: u64,
+}
+
+fn next(in w: Slice[u64], inout c: Cur) -> u64 {
+    c.at = c.at +% 1;
+    match w.try_get(c.at) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn qe_report_words(in w: Slice[u64], inout c: Cur) -> QeReport {
+    let cpu_svn = next(in w, inout c);
+    let misc_select = next(in w, inout c);
+    let attributes = next(in w, inout c);
+    let mr_enclave = next(in w, inout c);
+    let mr_signer = next(in w, inout c);
+    let isv_prod_id = next(in w, inout c);
+    let isv_svn = next(in w, inout c);
+    let report_data = next(in w, inout c);
+    QeReport {
+        cpu_svn,
+        misc_select,
+        attributes,
+        mr_enclave,
+        mr_signer,
+        isv_prod_id,
+        isv_svn,
+        report_data,
+    }
+}
+
+// The size of a TD report body of `body_type`.
+fn td_body_len(body_type: u64) -> u64 {
+    if body_type == TDX_BODY_TYPE_TD15 {
+        TDX_BODY_TD15_LEN
+    } else if body_type == TDX_BODY_TYPE_TD15_EX {
+        TDX_BODY_TD15_EX_LEN
+    } else {
+        TDX_BODY_LEN
+    }
+}
+
+// Parse a TDX quote with the tail rule `mode`.
+pub fn tdx_quote_parse(in b: Slice[u8], mode: u64) -> TdxQuote eff [Fail[AttestError]] {
+    let mut w = zero_words(QUOTE_WORDS);
+    let (used, failed, e) = handle Fail[AErr] in {
+        (tdx_parse(in b, mode, inout w.as_slice_mut()), false, AErr { kind: 0, format: 0, field: 0, a: 0, b: 0 })
+    } with {
+        return v => v,
+        raise(err, k) => (0, true, err)
+    };
+    if failed {
+        Fail::raise(attest_parse(e));
+    }
+    let ws = w.as_slice();
+    let mut c = Cur { at: 0 };
+    let version = next(in ws, inout c);
+    let att_key_type = next(in ws, inout c);
+    let _tee_type = next(in ws, inout c);
+    let qe_svn = next(in ws, inout c);
+    let pce_svn = next(in ws, inout c);
+    let qe_vendor_id = next(in ws, inout c);
+    let user_data = next(in ws, inout c);
+    let body_type = next(in ws, inout c);
+    let tee_tcb_svn = next(in ws, inout c);
+    let mr_seam = next(in ws, inout c);
+    let mr_signer_seam = next(in ws, inout c);
+    let seam_attributes = next(in ws, inout c);
+    let td_attributes = next(in ws, inout c);
+    let xfam = next(in ws, inout c);
+    let mr_td = next(in ws, inout c);
+    let mr_config_id = next(in ws, inout c);
+    let mr_owner = next(in ws, inout c);
+    let mr_owner_config = next(in ws, inout c);
+    let rtmr0 = next(in ws, inout c);
+    let rtmr1 = next(in ws, inout c);
+    let rtmr2 = next(in ws, inout c);
+    let rtmr3 = next(in ws, inout c);
+    let report_data = next(in ws, inout c);
+    let mut tee_tcb_svn2 = 0;
+    let mut mr_service_td = 0;
+    if body_type == TDX_BODY_TYPE_TD15 || body_type == TDX_BODY_TYPE_TD15_EX {
+        tee_tcb_svn2 = next(in ws, inout c);
+        mr_service_td = next(in ws, inout c);
+    }
+    if body_type == TDX_BODY_TYPE_TD15_EX {
+        // vm_index and the nine byte arrays after it.
+        c.at = c.at +% 10;
+    }
+    let quote_signature = next(in ws, inout c);
+    let attestation_key = next(in ws, inout c);
+    let qe_report = qe_report_words(in ws, inout c);
+    let qe_report_signature = next(in ws, inout c);
+    let qe_auth_len = next(in ws, inout c);
+    let qe_auth_data = next(in ws, inout c);
+    let pck_chain_len = next(in ws, inout c);
+    let pck_chain = next(in ws, inout c);
+    let descriptor = if version == TDX_QUOTE_VERSION_5 { TDX_BODY_DESCRIPTOR_LEN } else { 0 };
+    let signed_len = QUOTE_HEADER_LEN +% descriptor +% td_body_len(body_type);
+    TdxQuote {
+        used,
+        version,
+        att_key_type,
+        qe_svn,
+        pce_svn,
+        qe_vendor_id,
+        user_data,
+        body_type,
+        signed_len,
+        tee_tcb_svn,
+        mr_seam,
+        mr_signer_seam,
+        seam_attributes,
+        td_attributes,
+        xfam,
+        mr_td,
+        mr_config_id,
+        mr_owner,
+        mr_owner_config,
+        rtmr0,
+        rtmr1,
+        rtmr2,
+        rtmr3,
+        report_data,
+        tee_tcb_svn2,
+        mr_service_td,
+        quote_signature,
+        attestation_key,
+        qe_report,
+        qe_report_raw: qe_report_signature -% QE_REPORT_LEN,
+        qe_report_signature,
+        qe_auth_len,
+        qe_auth_data,
+        pck_chain_len,
+        pck_chain,
+    }
+}
+
+// Parse an SGX quote with the tail rule `mode`.
+pub fn sgx_quote_parse(in b: Slice[u8], mode: u64) -> SgxQuote eff [Fail[AttestError]] {
+    let mut w = zero_words(QUOTE_WORDS);
+    let (used, failed, e) = handle Fail[AErr] in {
+        (sgx_parse(in b, mode, inout w.as_slice_mut()), false, AErr { kind: 0, format: 0, field: 0, a: 0, b: 0 })
+    } with {
+        return v => v,
+        raise(err, k) => (0, true, err)
+    };
+    if failed {
+        Fail::raise(attest_parse(e));
+    }
+    let ws = w.as_slice();
+    let mut c = Cur { at: 0 };
+    let version = next(in ws, inout c);
+    let att_key_type = next(in ws, inout c);
+    let qe_svn = next(in ws, inout c);
+    let pce_svn = next(in ws, inout c);
+    let qe_vendor_id = next(in ws, inout c);
+    let user_data = next(in ws, inout c);
+    let cpu_svn = next(in ws, inout c);
+    let misc_select = next(in ws, inout c);
+    let isv_ext_prod_id = next(in ws, inout c);
+    let attributes = next(in ws, inout c);
+    let mr_enclave = next(in ws, inout c);
+    let mr_signer = next(in ws, inout c);
+    let config_id = next(in ws, inout c);
+    let isv_prod_id = next(in ws, inout c);
+    let isv_svn = next(in ws, inout c);
+    let config_svn = next(in ws, inout c);
+    let isv_family_id = next(in ws, inout c);
+    let report_data = next(in ws, inout c);
+    // The marker word the body ends with (always 0).
+    let _marker = next(in ws, inout c);
+    let quote_signature = next(in ws, inout c);
+    let attestation_key = next(in ws, inout c);
+    let qe_report_raw = next(in ws, inout c);
+    let qe_report = qe_report_words(in ws, inout c);
+    let qe_report_signature = next(in ws, inout c);
+    let qe_auth_len = next(in ws, inout c);
+    let qe_auth_data = next(in ws, inout c);
+    let pck_chain_len = next(in ws, inout c);
+    let pck_chain = next(in ws, inout c);
+    SgxQuote {
+        used,
+        version,
+        att_key_type,
+        qe_svn,
+        pce_svn,
+        qe_vendor_id,
+        user_data,
+        cpu_svn,
+        misc_select,
+        isv_ext_prod_id,
+        attributes,
+        mr_enclave,
+        mr_signer,
+        config_id,
+        isv_prod_id,
+        isv_svn,
+        config_svn,
+        isv_family_id,
+        report_data,
+        signed_len: QUOTE_HEADER_LEN +% SGX_REPORT_BODY_LEN,
+        quote_signature,
+        attestation_key,
+        qe_report,
+        qe_report_raw,
+        qe_report_signature,
+        qe_auth_len,
+        qe_auth_data,
+        pck_chain_len,
+        pck_chain,
+    }
+}
+
+// The bytes `[start, start + len)` of `b`.
+pub fn span(in b: Slice[u8], start: u64, len: u64) -> Slice[u8] {
+    b[start..(start +% len)]
+}
+
+// The little-endian value of `len` bytes at `start`.
+pub fn le_value(in b: Slice[u8], start: u64, len: u64) -> u64 {
+    let mut v: u64 = 0;
+    let mut i = len;
+    while i > 0 {
+        i = i -% 1;
+        v = (v << 8) | byte(in b, start +% i);
+    }
+    v
+}
+
+// The big-endian value of 8 bytes at `start`.
+pub fn be_value8(in b: Slice[u8], start: u64) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..8 {
+        v = (v << 8) | byte(in b, start +% i);
+    }
+    v
+}
+
+// Whether the 16-byte QE vendor ID at `start` is Intel's.
+pub fn is_intel_qe_vendor(in b: Slice[u8], start: u64) -> bool {
+    be_value8(in b, start) == INTEL_QE_VENDOR_HIGH && be_value8(in b, start +% 8) == INTEL_QE_VENDOR_LOW
+}

@@ -16,7 +16,7 @@
 //! key, generation id, epoch and fresh [`CloneEntropy`].
 #![forbid(unsafe_code)]
 
-#[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+#[cfg(not(target_arch = "x86_64"))]
 use crate::Error;
 use crate::PAGE_BYTES;
 use crate::entropy::CloneEntropy;
@@ -68,9 +68,9 @@ impl SealedSnapshot {
         Self::seal_with(image, true)
     }
     fn seal_with(image: &SnapshotImage, prefer_huge: bool) -> Result<Self, MappedForkError> {
-        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         let memfd = SealedMemfd::from_resident(&image.frozen_pages(), prefer_huge)?;
-        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+        #[cfg(not(target_arch = "x86_64"))]
         let memfd = {
             let fill = |i: usize, page: &mut [u8; crate::PAGE_BYTES]| match image
                 .page_bytes(i)

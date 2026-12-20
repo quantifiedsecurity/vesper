@@ -795,6 +795,83 @@ fn negated_int_exceeds_i128(in p: P, i: u64) -> bool {
     }
 }
 
+// The width of the integer kind a suffixed Int token spells, from the
+// suffix length: `u8`, `u16`/`u32`/`u64`, `u128`, `usize`.
+const SUFFIX_BYTE_WIDTH: u64 = 8;
+const SUFFIX_HALF_WIDTH: u64 = 16;
+const SUFFIX_WORD_WIDTH: u64 = 32;
+const SUFFIX_LONG_WIDTH: u64 = 64;
+const SUFFIX_USIZE_WIDTH: u64 = 64;
+const SUFFIX_WIDE_WIDTH: u64 = 128;
+// The suffix lengths (`u8`, `u16`, `u128`) and the ASCII digits that tell
+// `16` and `32` from `64`.
+const SUFFIX_BYTE_LEN: u64 = 2;
+const SUFFIX_NARROW_LEN: u64 = 3;
+const SUFFIX_WIDE_LEN: u64 = 4;
+const SUFFIX_DIGIT_ONE: u8 = 49;
+const SUFFIX_DIGIT_THREE: u8 = 51;
+
+fn suffix_bits(in src: Slice[u8], at: u64, end: u64) -> u64 {
+    let len = end -% at;
+    if len == SUFFIX_BYTE_LEN {
+        SUFFIX_BYTE_WIDTH
+    } else if len == SUFFIX_NARROW_LEN {
+        let digit = byte(in src, inc(at));
+        if digit == SUFFIX_DIGIT_ONE {
+            SUFFIX_HALF_WIDTH
+        } else if digit == SUFFIX_DIGIT_THREE {
+            SUFFIX_WORD_WIDTH
+        } else {
+            SUFFIX_LONG_WIDTH
+        }
+    } else if len == SUFFIX_WIDE_LEN {
+        SUFFIX_WIDE_WIDTH
+    } else {
+        SUFFIX_USIZE_WIDTH
+    }
+}
+
+// `suffixed_int_fits` (parser.rs): whether suffixed Int token `i` is one of
+// its kind's values, as written or negated. A magnitude past `u128` was
+// already reported and counts as fitting.
+fn suffixed_int_fits(in p: P, i: u64, negated: bool) -> bool {
+    let src = p.src.as_slice();
+    let start = tstart(in p, i);
+    let end = tend(in p, i);
+    let at = integer_suffix_start(in src, start, end);
+    let magnitude = match integer_wide(in src, start, at) {
+        Option::Some(m) => m,
+        Option::None => return true,
+    };
+    let bits = suffix_bits(in src, at, end);
+    let signed = byte(in src, at) == 105;
+    let one = widen_u128(1);
+    if negated {
+        if magnitude == widen_u128(0) {
+            true
+        } else {
+            signed && magnitude <= one <<% narrow(bits -% 1)
+        }
+    } else if signed {
+        magnitude < one <<% narrow(bits -% 1)
+    } else {
+        bits == SUFFIX_WIDE_WIDTH || magnitude < one <<% narrow(bits)
+    }
+}
+
+fn range_err(inout p: P, i: u64) {
+    if err_open(inout p) {
+        p.d.text.extend(in "integer literal outside the range of ".as_bytes());
+        let start = tstart(in p, i);
+        let end = tend(in p, i);
+        let at = integer_suffix_start(in p.src.as_slice(), start, end);
+        for j in at..end {
+            let c = u8_at(in p.src, j);
+            p.d.text.push(c);
+        }
+    }
+}
+
 // `Parser::literal`: the literal class (0 for none) and an Int's value (0
 // past `u64::MAX`).
 fn literal(inout p: P) -> (u8, u64) {
@@ -4153,13 +4230,35 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
     let mut lhs = if k0 == k_minus() || k0 == k_bang() || k0 == k_tilde() || k0 == k_star() {
         let start = cur_start(in p);
         bump(inout p);
-        let neg_wide_end = if k0 == k_minus() && negated_int_exceeds_i128(in p, idx(in p, 0)) {
-            tend(in p, idx(in p, 0))
+        let operand = idx(in p, 0);
+        let neg_wide_end = if k0 == k_minus() && negated_int_exceeds_i128(in p, operand) {
+            tend(in p, operand)
         } else {
             NO_TEXT
         };
+        let negated_suffixed = k0 == k_minus() && tk(in p, operand) == k_suffixed_int();
+        let outer_deferred = p.deferred_int;
+        let outer_misfit = p.deferred_misfit;
+        if negated_suffixed {
+            p.deferred_int = inc(operand);
+            p.deferred_misfit = false;
+        }
         let v = binary(inout p, 24);
-        if neg_wide_end != NO_TEXT && widen_u64(v.end) == neg_wide_end {
+        let deferred_misfit = p.deferred_misfit;
+        if negated_suffixed {
+            p.deferred_int = outer_deferred;
+            p.deferred_misfit = outer_misfit;
+        }
+        if negated_suffixed && widen_u64(v.end) == tend(in p, operand) {
+            // The literal alone: the negation folds into it.
+            if neg_wide_end != NO_TEXT {
+                err(inout p, in "integer literal exceeds i128 range when negated");
+            } else if !suffixed_int_fits(in p, operand, true) {
+                range_err(inout p, operand);
+            }
+        } else if negated_suffixed && deferred_misfit {
+            range_err(inout p, operand);
+        } else if neg_wide_end != NO_TEXT && widen_u64(v.end) == neg_wide_end {
             err(inout p, in "integer literal exceeds i128 range when negated");
         }
         let mut u = if k0 == k_minus() && v.k == x_int() {
@@ -4578,8 +4677,16 @@ fn primary_inner(inout p: P) -> Ex {
         return ex(x_unary(), start, last_end(in p), operand.h);
     }
     let k = kind(in p);
+    let literal_token = idx(in p, 0);
     let (lit, _) = literal(inout p);
     if lit != 0 {
+        if k == k_suffixed_int() && !suffixed_int_fits(in p, literal_token, false) {
+            if p.deferred_int == inc(literal_token) {
+                p.deferred_misfit = true;
+            } else {
+                range_err(inout p, literal_token);
+            }
+        }
         let mut l = ex(
             if k == k_character()
                 || k == k_byte()
@@ -4927,7 +5034,9 @@ fn pattern_atom(inout p: P) {
         pattern_phrase(inout p);
         return;
     }
-    let exceeds_neg_i128 = negative && negated_int_exceeds_i128(in p, idx(in p, 0));
+    let literal_token = idx(in p, 0);
+    let literal_kind = tk(in p, literal_token);
+    let exceeds_neg_i128 = negative && negated_int_exceeds_i128(in p, literal_token);
     let (lit, _) = literal(inout p);
     if lit != 0 {
         if negative && lit != l_int() && lit != l_float() {
@@ -4935,6 +5044,10 @@ fn pattern_atom(inout p: P) {
         }
         if exceeds_neg_i128 {
             err(inout p, in "integer literal exceeds i128 range when negated");
+        } else if literal_kind == k_suffixed_int()
+            && !suffixed_int_fits(in p, literal_token, negative)
+        {
+            range_err(inout p, literal_token);
         }
     } else {
         if negative {
@@ -5219,6 +5332,8 @@ fn parse_tokens_new(
         hdr_syms: ChunkSeq::new[u32](),
         item_start: 0,
         allow_or_pattern: false,
+        deferred_int: 0,
+        deferred_misfit: false,
         pipe_params: false,
         surface: false,
         template_scopes: false,

@@ -1,0 +1,258 @@
+diff --git a/crates/vesper-aegis/src/policy.rs b/crates/vesper-aegis/src/policy.rs
+index bb84c49de..624957de3 100644
+--- a/crates/vesper-aegis/src/policy.rs
++++ b/crates/vesper-aegis/src/policy.rs
+@@ -120,17 +120,30 @@ pub fn verify_attestation_claims(
+     for (_, m) in &policy.allowed_measurements {
+         pb.extend_from_slice(m);
+     }
+-    crate::port::vesper::verify_attestation_claims(&cw, &cb, &pw, &pb, expected_channel_binding)
+-        .map_err(crate::port::verify_error)
++    let mut rec = crate::chain_rec::begin("verify_attestation_claims");
++    rec.slice(&cw);
++    rec.bytes(&cb);
++    rec.slice(&pw);
++    rec.bytes(&pb);
++    rec.bytes(expected_channel_binding);
++    let raw = crate::port::vesper::verify_attestation_claims(&cw, &cb, &pw, &pb, expected_channel_binding);
++    match &raw {
++        Ok(()) => rec.ok_unit(),
++        Err(e) => rec.err_fields(vec![vesper_port_abi::record::token_words(&[e.kind, e.a, e.b, e.c])]),
++    }
++    raw.map_err(crate::port::verify_error)
+ }
+ 
+ /// Channel binding for an RA-TLS server key:
+ /// `SHA-384("vesper-aegis/ra-tls-key/v1\0" || SubjectPublicKeyInfo DER)`.
+ pub fn tls_key_channel_binding(spki_der: &[u8]) -> [u8; SHA384_LEN] {
++    let mut rec = crate::chain_rec::begin("tls_key_channel_binding");
++    rec.bytes(spki_der);
+     let digest =
+         crate::port::crypto::digest(crate::port::crypto::SHA384, &[RA_TLS_KEY_DOMAIN, spki_der]);
+     let mut out = [0u8; SHA384_LEN];
+     out.copy_from_slice(&digest);
++    rec.ok_bytes(&out);
+     out
+ }
+ 
+diff --git a/crates/vesper-aegis/src/port.rs b/crates/vesper-aegis/src/port.rs
+index bf0f54433..1ad391ee4 100644
+--- a/crates/vesper-aegis/src/port.rs
++++ b/crates/vesper-aegis/src/port.rs
+@@ -629,7 +629,12 @@ pub(crate) fn verify_error(e: vesper::PErr) -> AegisVerifyError {
+             min_required: e.b as u16,
+         },
+         3 => AegisVerifyError::StaleSnpTcbComponent {
+-            component: SNP_COMPONENTS[e.a as usize],
++            component: {
++                let mut rec = crate::chain_rec::begin("snp_component_name");
++                rec.abi(&e.a);
++                rec.ok_str(SNP_COMPONENTS[e.a as usize]);
++                SNP_COMPONENTS[e.a as usize]
++            },
+             actual: e.b as u8,
+             min_required: e.c as u8,
+         },
+diff --git a/crates/vesper-aegis/tests/policy_record_claims.rs b/crates/vesper-aegis/tests/policy_record_claims.rs
+new file mode 100644
+index 000000000..730d180ed
+--- /dev/null
++++ b/crates/vesper-aegis/tests/policy_record_claims.rs
+@@ -0,0 +1,169 @@
++//! Claims and policies with distinct bytes in every field (only used while recording).
++
++use vesper_aegis::claims::{SnpTcbVersion, SupplyChainEvidence};
++use vesper_aegis::policy::TcbFloors;
++use vesper_aegis::*;
++
++fn fill<const N: usize>(mul: usize, add: usize) -> [u8; N] {
++    let mut a = [0u8; N];
++    for (i, b) in a.iter_mut().enumerate() {
++        *b = (i * mul + add) as u8;
++    }
++    a
++}
++
++const BINDING_MUL: usize = 11;
++
++fn binding() -> [u8; 48] {
++    fill(BINDING_MUL, 4)
++}
++
++fn claims(arch: TeeArch) -> AttestationClaims {
++    let b = binding();
++    let mut prefix = [0u8; 8];
++    prefix.copy_from_slice(&b[..8]);
++    AttestationClaims {
++        arch,
++        tcb_svn: 10,
++        enclave_flags: ENCLAVE_FLAG_DEBUG_DISABLED,
++        mr_enclave_sha384: fill(3, 1),
++        loom_lock_blake3: fill(5, 2),
++        olean_spec_mif: fill(7, 3),
++        chan_binding_prefix: prefix,
++        channel_binding: b,
++        supply_chain_evidence: SupplyChainEvidence::RegisterReplay,
++        snp_reported_tcb: (arch == TeeArch::AmdSevSnp).then_some(SnpTcbVersion {
++            bootloader: 2,
++            tee: 1,
++            snp: 10,
++            microcode: 100,
++        }),
++        snp_vmpl: (arch == TeeArch::AmdSevSnp).then_some(1),
++    }
++}
++
++fn policy() -> RelyingPartyPolicy {
++    RelyingPartyPolicy {
++        allowed_archs: vec![TeeArch::IntelTdx15, TeeArch::AmdSevSnp, TeeArch::ArmCcaRealm],
++        tcb_floors: TcbFloors { tdx: 10, snp: 9, cca: 8 },
++        snp_component_floors: Some(SnpTcbVersion { bootloader: 2, tee: 1, snp: 10, microcode: 100 }),
++        snp_max_vmpl: 1,
++        allowed_measurements: vec![
++            (TeeArch::IntelTdx15, fill(3, 1)),
++            (TeeArch::AmdSevSnp, fill(3, 1)),
++            (TeeArch::ArmCcaRealm, fill(9, 5)),
++        ],
++        expected_loom_blake3: fill(5, 2),
++        expected_olean_mif: fill(7, 3),
++        require_register_replay: true,
++    }
++}
++
++fn run(c: &AttestationClaims, p: &RelyingPartyPolicy, b: &[u8; 48]) {
++    let _ = verify_attestation_claims(c, p, b);
++}
++
++#[test]
++fn distinct_bytes() {
++    let b = binding();
++    for arch in [TeeArch::IntelTdx15, TeeArch::AmdSevSnp] {
++        run(&claims(arch), &policy(), &b);
++        // One byte of each compared field differs, first and last.
++        for at in [0usize, 47] {
++            let mut c = claims(arch);
++            c.mr_enclave_sha384[at] ^= 1;
++            run(&c, &policy(), &b);
++            let mut c = claims(arch);
++            c.channel_binding[at] ^= 1;
++            run(&c, &policy(), &b);
++            let mut other = b;
++            other[at] ^= 1;
++            run(&claims(arch), &policy(), &other);
++        }
++        for at in [0usize, 31] {
++            let mut c = claims(arch);
++            c.loom_lock_blake3[at] ^= 1;
++            run(&c, &policy(), &b);
++            let mut c = claims(arch);
++            c.olean_spec_mif[at] ^= 1;
++            run(&c, &policy(), &b);
++        }
++        for at in [0usize, 7] {
++            let mut c = claims(arch);
++            c.chan_binding_prefix[at] ^= 1;
++            run(&c, &policy(), &b);
++        }
++        // A claim equal to the other digest of the policy.
++        let mut c = claims(arch);
++        c.loom_lock_blake3 = c.olean_spec_mif;
++        run(&c, &policy(), &b);
++        let mut p = policy();
++        p.expected_loom_blake3 = p.expected_olean_mif;
++        run(&claims(arch), &p, &b);
++    }
++    // Each allowed measurement is for its own architecture.
++    let mut c = claims(TeeArch::ArmCcaRealm);
++    run(&c, &policy(), &b);
++    c.mr_enclave_sha384 = fill(9, 5);
++    run(&c, &policy(), &b);
++    // Every SNP component, below and at its floor.
++    for which in 0..4 {
++        let mut c = claims(TeeArch::AmdSevSnp);
++        let mut t = c.snp_reported_tcb.unwrap();
++        match which {
++            0 => t.bootloader -= 1,
++            1 => t.tee -= 1,
++            2 => t.snp -= 1,
++            _ => t.microcode -= 1,
++        }
++        c.snp_reported_tcb = Some(t);
++        run(&c, &policy(), &b);
++        let mut c = claims(TeeArch::AmdSevSnp);
++        let mut t = c.snp_reported_tcb.unwrap();
++        match which {
++            0 => t.bootloader += 1,
++            1 => t.tee += 1,
++            2 => t.snp += 1,
++            _ => t.microcode += 1,
++        }
++        c.snp_reported_tcb = Some(t);
++        run(&c, &policy(), &b);
++    }
++    let mut c = claims(TeeArch::AmdSevSnp);
++    c.snp_reported_tcb = None;
++    run(&c, &policy(), &b);
++    let mut c = claims(TeeArch::AmdSevSnp);
++    c.snp_vmpl = None;
++    run(&c, &policy(), &b);
++    for vmpl in [0u32, 1, 2, 3] {
++        let mut c = claims(TeeArch::AmdSevSnp);
++        c.snp_vmpl = Some(vmpl);
++        run(&c, &policy(), &b);
++    }
++    // The floors of each architecture, below, at and above.
++    for arch in [TeeArch::IntelTdx15, TeeArch::AmdSevSnp, TeeArch::ArmCcaRealm] {
++        for svn in [0u16, 7, 8, 9, 10, 11, 65535] {
++            let mut c = claims(arch);
++            c.tcb_svn = svn;
++            run(&c, &policy(), &b);
++        }
++        let mut c = claims(arch);
++        c.supply_chain_evidence = SupplyChainEvidence::ReportDataOnly;
++        run(&c, &policy(), &b);
++        let mut c = claims(arch);
++        c.enclave_flags = 0;
++        run(&c, &policy(), &b);
++        let mut c = claims(arch);
++        c.enclave_flags = 0xffff_ffff;
++        run(&c, &policy(), &b);
++        let mut p = policy();
++        p.allowed_archs.retain(|a| *a != arch);
++        run(&claims(arch), &p, &b);
++        let mut p = policy();
++        p.allowed_measurements.retain(|(a, _)| *a != arch);
++        run(&claims(arch), &p, &b);
++        let mut p = policy();
++        p.allowed_archs.clear();
++        run(&claims(arch), &p, &b);
++    }
++}
+diff --git a/crates/vesper-aegis/tests/policy_record_extra.rs b/crates/vesper-aegis/tests/policy_record_extra.rs
+new file mode 100644
+index 000000000..7e05e7a60
+--- /dev/null
++++ b/crates/vesper-aegis/tests/policy_record_extra.rs
+@@ -0,0 +1,22 @@
++//! Channel bindings of RA-TLS keys of every size (only used while recording).
++
++use vesper_aegis::policy::tls_key_channel_binding;
++
++#[test]
++fn bindings() {
++    let mut spkis: Vec<Vec<u8>> = vec![Vec::new(), vec![0], vec![0xff; 3], (0..=255u8).collect()];
++    for len in [27, 28, 63, 64, 65, 91, 120, 121, 128, 129, 1000, 4096] {
++        spkis.push((0..len).map(|i| (i * 7 + 3) as u8).collect());
++    }
++    for key in [&rcgen::PKCS_ECDSA_P256_SHA256, &rcgen::PKCS_ECDSA_P384_SHA384] {
++        for _ in 0..3 {
++            use rcgen::PublicKeyData;
++            let pair = rcgen::KeyPair::generate_for(key).unwrap();
++            spkis.push(pair.subject_public_key_info());
++        }
++    }
++    for spki in &spkis {
++        let a = tls_key_channel_binding(spki);
++        assert_eq!(a, tls_key_channel_binding(spki));
++    }
++}

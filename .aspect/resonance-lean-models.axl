@@ -1,0 +1,190 @@
+"""Check the Lean models of Resonance: the SPSC ring with delay compensation, and filter stability.
+
+lean/ResonanceSpsc.lean models the single-producer single-consumer index protocol and the
+latency equations of delay compensation. lean/ResonanceStability.lean models the state-variable
+filter over exact rationals and the torque clamp. This task audits both sources as text (model
+identity, every theorem declared and its axioms printed, no proof escape hatch), compiles them,
+which kernel-checks every proof, and audits the `#print axioms` report. The theorems are about
+the models, not about the Vesper packages or `f32` arithmetic. Lean comes from `VESPER_LEAN`,
+`.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+
+_MODELS = [
+    struct(
+        file = "ResonanceSpsc",
+        namespace = "Vesper.ResonanceSpsc",
+        identity = "vesper.resonance.spsc-pdc-model/1",
+        theorems = [
+            "spsc_ring_occupancy_bounded",
+            "slot_distinct",
+            "producer_slot_not_readable",
+            "step_preserves",
+            "reachable_inv",
+            "spsc_no_shared_slot",
+            "pdc_equalizes_parallel_branch_latency",
+            "le_maxList",
+            "compiled_is_compensated",
+            "path_latency",
+            "pdc_paths_equal",
+        ],
+    ),
+    struct(
+        file = "ResonanceStability",
+        namespace = "Vesper.ResonanceStability",
+        identity = "vesper.resonance.stability-model/1",
+        theorems = [
+            "W_nonneg",
+            "W_coercive",
+            "svf_step_implicit",
+            "svf_energy_identity",
+            "svf_cross_bound",
+            "svf_stretch_identity",
+            "svf_state_from_mid",
+            "svf_lyapunov_combine",
+            "svf_lyapunov_step",
+            "svf_bound_combine",
+            "svf_step_bounded",
+            "svf_bound_mono",
+            "svf_bibo",
+            "svf_state_bounded",
+            "svf_output_bounded",
+            "clamp_mem",
+            "pid_torque_clamped",
+            "pid_integral_clamped",
+            "pid_invariant",
+        ],
+    ),
+]
+_NOT_A_PROOF = "not a proof about the Vesper implementation"
+_AXIOM_PRINT = "\n#print axioms "
+_AXIOM_LIST = " depends on axioms: ["
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit", "native_decide", "bv_decide", "ofReduceBool"]
+_WITHOUT_BODY = ["partial ", "unsafe "]
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + 2])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+def _declares(source: str, name: str) -> bool:
+    declaration = "theorem " + name
+    start = 0
+    for _ in range(len(source) + 1):
+        at = source.find(declaration, start)
+        if at < 0:
+            return False
+        after = source[at + len(declaration):at + len(declaration) + 1]
+        if after == "" or after in [" ", "\t", "\n", "\r"]:
+            return True
+        start = at + 1
+    return False
+
+def _audit(model, source: str) -> list:
+    path = "lean/%s.lean" % model.file
+    errors = []
+    if ("def modelId : String := \"%s\"" % model.identity) not in source:
+        errors.append("%s: missing model id %s" % (path, model.identity))
+    if _NOT_A_PROOF not in source:
+        errors.append("%s: missing the claim that the model is %s" % (path, _NOT_A_PROOF))
+    printed = len(source.split(_AXIOM_PRINT)) - 1
+    if printed != len(model.theorems):
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, printed, len(model.theorems)))
+    for name in model.theorems:
+        if not _declares(source, name):
+            errors.append("%s: missing theorem %s" % (path, name))
+        if ("#print axioms %s.%s\n" % (model.namespace, name)) not in source:
+            errors.append("%s: axioms of %s not printed" % (path, name))
+    code = _strip_comments(source)
+    for word in _FORBIDDEN + _WITHOUT_BODY:
+        if word in code:
+            errors.append("%s uses %s" % (path, word.strip()))
+    for line in code.splitlines():
+        if line.lstrip().startswith("axiom "):
+            errors.append("%s declares an axiom" % path)
+    return errors
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str, model):
+    # Lean names the module after its path relative to the working directory.
+    result = command(ctx, lean, ["-o", out + "/" + model.file + ".olean", model.file + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s%s" % (model.file, result.stdout, result.stderr))
+    audited = 0
+    for line in result.stdout.splitlines():
+        _, found, rest = line.partition(_AXIOM_LIST)
+        if not found or not rest.endswith("]"):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+        for axiom in rest[:-1].split(", "):
+            if axiom not in _STANDARD_AXIOMS:
+                ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, line))
+        audited += 1
+    if audited != len(model.theorems):
+        ctx.std.process.exit(1, "%s: %d axiom report lines, expected %d" % (model.file, audited, len(model.theorems)))
+
+def _check_resonance_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    errors = []
+    for model in _MODELS:
+        errors.extend(_audit(model, ctx.std.fs.read_to_string("%s/%s.lean" % (lean_dir, model.file))))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Resonance Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-resonance-lean-")
+    for model in _MODELS:
+        _compile(ctx, lean, lean_dir, out, model)
+    ctx.std.io.stdout.write("Resonance Lean models kernel-checked with standard axioms only\n")
+    return 0
+
+check_resonance_lean_models = task(
+    kind = "check-resonance-lean-models",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean models of Resonance",
+    implementation = _check_resonance_lean_models,
+)

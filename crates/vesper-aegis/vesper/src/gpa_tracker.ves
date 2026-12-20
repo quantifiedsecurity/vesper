@@ -1,0 +1,545 @@
+// Module gpa_tracker of @vesper/aegis: src/gpa.rs. Guest-physical page
+// acceptance (TDX `TDG.MEM.PAGE.ACCEPT`, SEV-SNP `PVALIDATE`) with linear
+// `UnacceptedGpaRange` owners. The host announces memory; the tracker mints
+// one owner per announced range and refuses announcements that overlap
+// accepted or pending pages (the VMM remap and replay attack). Owners can
+// be split and merged; the only exits are `accept` (which zeroes and accepts
+// the pages) and `relinquish` (which returns them to the host unaccepted).
+// Reads of unaccepted pages are typed errors. An owner cannot be dropped:
+// the source typing rules of `linear struct` replace the Rust leak ledger.
+use self::gpa::{
+    check_access as gpa_check_access,
+    covers as gpa_covers,
+    first_overlap as gpa_first_overlap,
+    insert as gpa_insert,
+    pages as gpa_pages,
+    remove as gpa_remove,
+};
+use self::policy::AegisVerifyError;
+use self::tee_error::TeeError;
+
+pub const PAGE_4K: u64 = 4096;
+// The highest page frame number plus one (52-bit guest physical addresses).
+pub const MAX_PFN: u64 = 1099511627776;
+// Words per interval: its start and end page frames.
+const INTERVAL_WORDS: u64 = 2;
+// The most pages a range owner holds (its count was a `u32`).
+const MAX_RANGE_PAGES: u64 = 4294967295;
+// The status code of a second accept of the same page.
+pub const SIM_PAGE_ALREADY_ACCEPTED: u64 = 3221227274;
+
+// Disjoint, non-adjacent half-open page-frame intervals, `[s0, e0, s1, ...]`.
+pub struct IntervalSet {
+    pub words: ChunkSeq[u64],
+}
+
+pub fn set_new() -> IntervalSet {
+    IntervalSet { words: ChunkSeq::new[u64]() }
+}
+
+pub fn set_count(in s: IntervalSet) -> u64 {
+    s.words.len() / INTERVAL_WORDS
+}
+
+// The first page in `[a, e)` that lies in the set.
+pub fn set_first_overlap(in s: IntervalSet, a: u64, e: u64) -> Option[u64] {
+    let p = gpa_first_overlap(in s.words.as_slice(), set_count(in s), a, e);
+    if p < MAX_PFN {
+        Option::Some(p)
+    } else {
+        Option::None
+    }
+}
+
+pub fn set_covers(in s: IntervalSet, a: u64, e: u64) -> bool {
+    gpa_covers(in s.words.as_slice(), set_count(in s), a, e) != 0
+}
+
+pub fn set_insert(inout s: IntervalSet, a: u64, e: u64) {
+    let count = set_count(in s);
+    s.words.push(0);
+    s.words.push(0);
+    let n = gpa_insert(inout s.words.as_slice_mut(), count, a, e);
+    s.words.resize(n *% INTERVAL_WORDS, 0);
+}
+
+pub fn set_remove(inout s: IntervalSet, a: u64, e: u64) {
+    let count = set_count(in s);
+    if count == 0 {
+        return;
+    }
+    s.words.push(0);
+    s.words.push(0);
+    let n = gpa_remove(inout s.words.as_slice_mut(), count, a, e);
+    s.words.resize(n *% INTERVAL_WORDS, 0);
+}
+
+pub fn set_pages(in s: IntervalSet) -> u64 {
+    gpa_pages(in s.words.as_slice(), set_count(in s))
+}
+
+// The first page of `[gpa, gpa + len)` outside the set.
+pub fn set_check_access(in s: IntervalSet, gpa: u64, len: u64) -> Option[u64] {
+    let p = gpa_check_access(in s.words.as_slice(), set_count(in s), gpa, len);
+    if p < MAX_PFN {
+        Option::Some(p)
+    } else {
+        Option::None
+    }
+}
+
+fn min_option(a: Option[u64], b: Option[u64]) -> Option[u64] {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => {
+                if x < y {
+                    Option::Some(x)
+                } else {
+                    Option::Some(y)
+                }
+            },
+            Option::None => Option::Some(x),
+        },
+        Option::None => b,
+    }
+}
+
+// A linear owner of a host-announced, not-yet-accepted GPA range.
+pub linear struct UnacceptedGpaRange {
+    gpa_base: u64,
+    page_count_4k: u64,
+    issuer: u64,
+}
+
+pub fn range_base(in r: UnacceptedGpaRange) -> u64 {
+    r.gpa_base
+}
+
+pub fn range_pages(in r: UnacceptedGpaRange) -> u64 {
+    r.page_count_4k
+}
+
+// An owner a call gave back with its error.
+pub linear struct RangeFailure {
+    pub range: UnacceptedGpaRange,
+    pub error: TeeError,
+}
+
+// The error a call gave an owner back with.
+pub fn failure_error(in f: RangeFailure) -> TeeError {
+    f.error
+}
+
+// The owner a call gave back.
+pub fn failure_range(sink f: RangeFailure) -> UnacceptedGpaRange {
+    let RangeFailure { range, error } = f;
+    range
+}
+
+pub linear struct RangePair {
+    pub head: UnacceptedGpaRange,
+    pub tail: UnacceptedGpaRange,
+}
+
+pub linear struct RangePairFailure {
+    pub first: UnacceptedGpaRange,
+    pub second: UnacceptedGpaRange,
+    pub error: TeeError,
+}
+
+// Splits into `[base, base + at)` and the rest. A bad split point returns
+// the owner.
+pub fn range_split(sink r: UnacceptedGpaRange, at: u64) -> Result[RangePair, RangeFailure] {
+    let UnacceptedGpaRange { gpa_base, page_count_4k, issuer } = r;
+    if at == 0 || at >= page_count_4k {
+        return Result::Err[RangePair, RangeFailure](RangeFailure {
+            range: UnacceptedGpaRange { gpa_base, page_count_4k, issuer },
+            error: TeeError::TeBadSplit { at, page_count_4k },
+        });
+    }
+    Result::Ok[RangePair, RangeFailure](RangePair {
+        head: UnacceptedGpaRange { gpa_base, page_count_4k: at, issuer },
+        tail: UnacceptedGpaRange {
+            gpa_base: gpa_base +% (at *% PAGE_4K),
+            page_count_4k: page_count_4k -% at,
+            issuer,
+        },
+    })
+}
+
+// Merges with an adjacent range of the same tracker, in either order. On
+// failure both owners come back.
+pub fn range_merge(
+    sink a: UnacceptedGpaRange,
+    sink b: UnacceptedGpaRange,
+) -> Result[UnacceptedGpaRange, RangePairFailure] {
+    let UnacceptedGpaRange { gpa_base: a_base, page_count_4k: a_pages, issuer: a_issuer } = a;
+    let UnacceptedGpaRange { gpa_base: b_base, page_count_4k: b_pages, issuer: b_issuer } = b;
+    if a_issuer != b_issuer {
+        return Result::Err[UnacceptedGpaRange, RangePairFailure](RangePairFailure {
+            first: UnacceptedGpaRange {
+                gpa_base: a_base,
+                page_count_4k: a_pages,
+                issuer: a_issuer
+            },
+            second: UnacceptedGpaRange {
+                gpa_base: b_base,
+                page_count_4k: b_pages,
+                issuer: b_issuer
+            },
+            error: TeeError::TeForeignOwner,
+        });
+    }
+    let a_first = a_base <= b_base;
+    let lo_base = if a_first { a_base } else { b_base };
+    let lo_pages = if a_first { a_pages } else { b_pages };
+    let hi_base = if a_first { b_base } else { a_base };
+    let hi_pages = if a_first { b_pages } else { a_pages };
+    let count = lo_pages +% hi_pages;
+    if (lo_base / PAGE_4K) +% lo_pages != hi_base / PAGE_4K || count > MAX_RANGE_PAGES {
+        return Result::Err[UnacceptedGpaRange, RangePairFailure](RangePairFailure {
+            first: UnacceptedGpaRange {
+                gpa_base: lo_base,
+                page_count_4k: lo_pages,
+                issuer: a_issuer
+            },
+            second: UnacceptedGpaRange {
+                gpa_base: hi_base,
+                page_count_4k: hi_pages,
+                issuer: a_issuer
+            },
+            error: TeeError::TeNotAdjacent,
+        });
+    }
+    Result::Ok[UnacceptedGpaRange, RangePairFailure](UnacceptedGpaRange {
+        gpa_base: lo_base,
+        page_count_4k: count,
+        issuer: a_issuer,
+    })
+}
+
+// Proof that a GPA range was accepted and zeroed by a tracker: a receipt,
+// not an owner (accepted private memory stays accepted).
+pub copy struct PrivatePageSlab {
+    pub gpa_base: u64,
+    pub page_count_4k: u64,
+    issuer: u64,
+}
+
+// Merges two adjacent slabs of the same tracker.
+pub fn slab_merge(a: PrivatePageSlab, b: PrivatePageSlab) -> Result[PrivatePageSlab, TeeError] {
+    if a.issuer != b.issuer {
+        return Result::Err[PrivatePageSlab, TeeError](TeeError::TeForeignOwner);
+    }
+    let a_first = a.gpa_base <= b.gpa_base;
+    let lo = if a_first { a } else { b };
+    let hi = if a_first { b } else { a };
+    let end = lo.gpa_base +% (lo.page_count_4k *% PAGE_4K);
+    let count = lo.page_count_4k +% hi.page_count_4k;
+    if end != hi.gpa_base || count > MAX_RANGE_PAGES {
+        return Result::Err[PrivatePageSlab, TeeError](TeeError::TeNotAdjacent);
+    }
+    Result::Ok[PrivatePageSlab, TeeError](PrivatePageSlab {
+        gpa_base: lo.gpa_base,
+        page_count_4k: count,
+        issuer: lo.issuer,
+    })
+}
+
+// Tracks accepted 4 KiB private GPA frames to block VMM replay attacks.
+// `issuer` names the tracker: owners of another tracker are refused.
+pub struct GpaTracker {
+    accepted: IntervalSet,
+    pending: IntervalSet,
+    issuer: u64,
+    leaked: u64,
+}
+
+pub fn tracker_new(issuer: u64) -> GpaTracker {
+    GpaTracker { accepted: set_new(), pending: set_new(), issuer, leaked: 0 }
+}
+
+// Gives up an owner without accepting or relinquishing it: its pages stay
+// pending, and the tracker counts it as leaked (the auditor's number).
+pub fn abandon(inout t: GpaTracker, sink range: UnacceptedGpaRange) {
+    let UnacceptedGpaRange { gpa_base, page_count_4k, issuer } = range;
+    t.leaked = t.leaked +% 1;
+}
+
+// The owners abandoned without `accept` or `relinquish`.
+pub fn leaked_ranges(in t: GpaTracker) -> u64 {
+    t.leaked
+}
+
+copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+fn check_range(gpa_base: u64, page_count_4k: u64) -> Result[Span, TeeError] {
+    let bad = TeeError::TeUnalignedOrZeroGpaRange { gpa_base, page_count_4k };
+    if page_count_4k == 0 || (gpa_base % PAGE_4K) != 0 {
+        return Result::Err[Span, TeeError](bad);
+    }
+    let s = gpa_base / PAGE_4K;
+    let e = s +% page_count_4k;
+    if e < s || e > MAX_PFN {
+        return Result::Err[Span, TeeError](bad);
+    }
+    Result::Ok[Span, TeeError](Span { start: s, end: e })
+}
+
+// The host announces `page_count_4k` pages at `gpa_base` (hotplug or
+// remap). Refuses ranges that are unaligned, empty, out of range, already
+// accepted (double accept), or overlap accepted or pending pages.
+pub fn announce(
+    inout t: GpaTracker,
+    gpa_base: u64,
+    page_count_4k: u64,
+) -> Result[UnacceptedGpaRange, TeeError] {
+    let span = match check_range(gpa_base, page_count_4k) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err[UnacceptedGpaRange, TeeError](e),
+    };
+    if set_covers(in t.accepted, span.start, span.end) {
+        return Result::Err[UnacceptedGpaRange, TeeError](TeeError::TeHypervisorGpaDoubleAccept {
+            gpa_page_4k: gpa_base,
+        });
+    }
+    match min_option(
+        set_first_overlap(in t.accepted, span.start, span.end),
+        set_first_overlap(in t.pending, span.start, span.end),
+    ) {
+        Option::Some(p) => {
+            return Result::Err[UnacceptedGpaRange, TeeError](TeeError::TeOverlappingGpaRange {
+                gpa_page_4k: p *% PAGE_4K,
+            });
+        },
+        Option::None => {},
+    }
+    set_insert(inout t.pending, span.start, span.end);
+    Result::Ok[UnacceptedGpaRange, TeeError](UnacceptedGpaRange {
+        gpa_base,
+        page_count_4k,
+        issuer: t.issuer,
+    })
+}
+
+// Software model of guest memory for tests and simulators: each page is
+// unaccepted (host-controlled stale bytes) until accepted, which zeroes it;
+// accepting twice fails like `TDX_PAGE_ALREADY_ACCEPTED`. It models the
+// protocol only; no hardware page state is touched. `host_gpas[i]` holds the
+// byte `host_bytes[i]` the host wrote there, later writes last.
+pub struct SimulatedGuestMemory {
+    host_gpas: ChunkSeq[u64],
+    host_bytes: ChunkSeq[u8],
+    accepted: IntervalSet,
+    // Fail the next accept at `fail_gpa` with `fail_code` (fault injection).
+    fail_armed: bool,
+    fail_gpa: u64,
+    fail_code: u64,
+}
+
+pub fn memory_new() -> SimulatedGuestMemory {
+    SimulatedGuestMemory {
+        host_gpas: ChunkSeq::new[u64](),
+        host_bytes: ChunkSeq::new[u8](),
+        accepted: set_new(),
+        fail_armed: false,
+        fail_gpa: 0,
+        fail_code: 0,
+    }
+}
+
+pub fn memory_fail_at(inout m: SimulatedGuestMemory, gpa: u64, code: u64) {
+    m.fail_armed = true;
+    m.fail_gpa = gpa;
+    m.fail_code = code;
+}
+
+// The host writes into a page that is not yet accepted. Accepted pages are
+// private: the write is refused.
+pub fn host_write(inout m: SimulatedGuestMemory, gpa: u64, byte: u8) -> Result[Unit, TeeError] {
+    let p = gpa / PAGE_4K;
+    if set_covers(in m.accepted, p, p +% 1) {
+        return Result::Err[Unit, TeeError](TeeError::TeHostWriteToPrivatePage {
+            gpa_page_4k: p *% PAGE_4K,
+        });
+    }
+    m.host_gpas.push(gpa);
+    m.host_bytes.push(byte);
+    Result::Ok[Unit, TeeError](())
+}
+
+// The guest reads a byte, gated by the tracker.
+pub fn guest_read(in m: SimulatedGuestMemory, in t: GpaTracker, gpa: u64) -> Result[u8, TeeError] {
+    match tracker_check_access(in t, gpa, 1) {
+        Result::Err(e) => return Result::Err[u8, TeeError](e),
+        Result::Ok(_) => {},
+    }
+    let mut found: u8 = 0;
+    for i in 0..m.host_gpas.len() {
+        if m.host_gpas.try_get(i).unwrap_or(0) == gpa {
+            found = m.host_bytes.try_get(i).unwrap_or(0);
+        }
+    }
+    Result::Ok[u8, TeeError](found)
+}
+
+// The hardware page-acceptance operation: accepts and zeroes one 4 KiB
+// page. `Option::None` is success; `Some(code)` is the backend status code.
+pub fn memory_accept_4k(inout m: SimulatedGuestMemory, gpa: u64) -> Option[u64] {
+    if m.fail_armed && m.fail_gpa == gpa {
+        m.fail_armed = false;
+        return Option::Some(m.fail_code);
+    }
+    let p = gpa / PAGE_4K;
+    if set_covers(in m.accepted, p, p +% 1) {
+        return Option::Some(SIM_PAGE_ALREADY_ACCEPTED);
+    }
+    set_insert(inout m.accepted, p, p +% 1);
+    // The stale bytes of the page are gone.
+    let mut gpas = ChunkSeq::new[u64]();
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..m.host_gpas.len() {
+        let g = m.host_gpas.try_get(i).unwrap_or(0);
+        if g / PAGE_4K != p {
+            gpas.push(g);
+            bytes.push(m.host_bytes.try_get(i).unwrap_or(0));
+        }
+    }
+    m.host_gpas = gpas;
+    m.host_bytes = bytes;
+    Option::None
+}
+
+// Accepts and zeroes every page of `range` through the simulated hardware,
+// consuming the owner. If the backend fails at page `k`, the pages before
+// `k` stay accepted and the owner of the remaining pages comes back with the
+// error.
+pub fn accept(
+    inout t: GpaTracker,
+    sink range: UnacceptedGpaRange,
+    inout mem: SimulatedGuestMemory,
+) -> Result[PrivatePageSlab, RangeFailure] {
+    let UnacceptedGpaRange { gpa_base, page_count_4k, issuer } = range;
+    if issuer != t.issuer {
+        return Result::Err[PrivatePageSlab, RangeFailure](RangeFailure {
+            range: UnacceptedGpaRange { gpa_base, page_count_4k, issuer },
+            error: TeeError::TeForeignOwner,
+        });
+    }
+    let s = gpa_base / PAGE_4K;
+    let e = s +% page_count_4k;
+    let mut pfn = s;
+    loop {
+        if pfn >= e {
+            break;
+        }
+        match memory_accept_4k(inout mem, pfn *% PAGE_4K) {
+            Option::None => {},
+            Option::Some(code) => {
+                let err = TeeError::TeAcceptBackend { gpa_page_4k: pfn *% PAGE_4K, code };
+                if pfn == s {
+                    return Result::Err[PrivatePageSlab, RangeFailure](RangeFailure {
+                        range: UnacceptedGpaRange { gpa_base, page_count_4k, issuer },
+                        error: err,
+                    });
+                }
+                set_remove(inout t.pending, s, pfn);
+                set_insert(inout t.accepted, s, pfn);
+                return Result::Err[PrivatePageSlab, RangeFailure](RangeFailure {
+                    range: UnacceptedGpaRange {
+                        gpa_base: pfn *% PAGE_4K,
+                        page_count_4k: e -% pfn,
+                        issuer,
+                    },
+                    error: err,
+                });
+            },
+        }
+        pfn = pfn +% 1;
+    }
+    set_remove(inout t.pending, s, e);
+    set_insert(inout t.accepted, s, e);
+    Result::Ok[PrivatePageSlab, RangeFailure](PrivatePageSlab {
+        gpa_base,
+        page_count_4k,
+        issuer: t.issuer,
+    })
+}
+
+// Gives an unaccepted range back to the host without accepting it.
+pub fn relinquish(inout t: GpaTracker, sink range: UnacceptedGpaRange) -> Option[RangeFailure] {
+    let UnacceptedGpaRange { gpa_base, page_count_4k, issuer } = range;
+    if issuer != t.issuer {
+        return Option::Some(RangeFailure {
+            range: UnacceptedGpaRange { gpa_base, page_count_4k, issuer },
+            error: TeeError::TeForeignOwner,
+        });
+    }
+    let s = gpa_base / PAGE_4K;
+    set_remove(inout t.pending, s, s +% page_count_4k);
+    Option::None
+}
+
+// Whether `[gpa, gpa + len)` lies entirely in accepted private pages.
+pub fn tracker_check_access(in t: GpaTracker, gpa: u64, len: u64) -> Result[Unit, TeeError] {
+    match set_check_access(in t.accepted, gpa, len) {
+        Option::None => Result::Ok[Unit, TeeError](()),
+        Option::Some(p) =>
+            Result::Err[Unit, TeeError](TeeError::TeUnacceptedPageAccess {
+                gpa_page_4k: p *% PAGE_4K,
+            }),
+    }
+}
+
+// The design's raw API: accepts a range given as plain numbers, refusing
+// any page already accepted. `announce` and `accept` also track pending
+// pages and owners.
+pub fn accept_gpa_range(
+    inout t: GpaTracker,
+    gpa_base: u64,
+    page_count_4k: u64,
+) -> Result[Unit, AegisVerifyError] {
+    let span = match check_range(gpa_base, page_count_4k) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            return Result::Err[Unit, AegisVerifyError](AegisVerifyError::VeUnalignedOrZeroGpaRange);
+        },
+    };
+    match min_option(
+        set_first_overlap(in t.accepted, span.start, span.end),
+        set_first_overlap(in t.pending, span.start, span.end),
+    ) {
+        Option::Some(p) => {
+            return Result::Err[Unit, AegisVerifyError](
+                AegisVerifyError::VeHypervisorGpaDoubleAccept {
+                    gpa_page_4k: p *% PAGE_4K,
+                }
+            );
+        },
+        Option::None => {},
+    }
+    set_insert(inout t.accepted, span.start, span.end);
+    Result::Ok[Unit, AegisVerifyError](())
+}
+
+pub fn is_accepted(in t: GpaTracker, gpa: u64) -> bool {
+    let p = gpa / PAGE_4K;
+    set_covers(in t.accepted, p, p +% 1)
+}
+
+pub fn is_pending(in t: GpaTracker, gpa: u64) -> bool {
+    let p = gpa / PAGE_4K;
+    set_covers(in t.pending, p, p +% 1)
+}
+
+pub fn accepted_pages(in t: GpaTracker) -> u64 {
+    set_pages(in t.accepted)
+}
+
+// The number of maximal accepted intervals (adjacent accepts merge).
+pub fn accepted_intervals(in t: GpaTracker) -> u64 {
+    set_count(in t.accepted)
+}

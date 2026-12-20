@@ -137,6 +137,77 @@ theorem binding_sources {search : LocalSearch} {seed : Scalar.Seeds} {r : Nested
     unfold reusedBinding
     split <;> exact sources
 
+-- Only unpromoted slots without a home can enter the spill read.
+def SpillSources (body : Body) (b : SessionBuilder) : Prop :=
+  ∀ slot : UInt64, slot.toNat < body.svar.size → at64 body.sreg slot = 0 →
+    at32 body.saddr slot = invalid → ∃ id, SourceAt b.raw (at32 body.svar slot) id
+
+theorem binding_spill_sources {search : LocalSearch} {seed : Scalar.Seeds} {r : NestedLocalRow}
+    {body : Body} {b : SessionBuilder} {lanes : Nat} {answer : BindingResult}
+    (sources : SpillSources body b)
+    (space : (∀ j : Nat, j < body.snames.size → body.snames[j]? ≠ some r.name) →
+      RegisterRoom b (lanes+1))
+    (installed : InstalledBinding search seed r body b lanes answer) :
+    SpillSources answer.body answer.builder := by
+  have binding := installed.binding
+  split at binding
+  · rename_i fresh
+    have step := binding.2
+    have room := space (installed.fresh.mp fresh)
+    rw [binding.1]
+    intro slot atV reg addr
+    simp only [zeroBinding,localBinding,slotBody,Array.size_push] at atV reg addr ⊢
+    by_cases old : slot.toNat < body.svar.size
+    · have registers : slot.toNat < body.sreg.size := by
+        have := installed.scope.registers
+        rw [binding.1] at this
+        simp only [zeroBinding,localBinding,slotBody,Array.size_push] at this
+        omega
+      have addresses : slot.toNat < body.saddr.size := by
+        have := installed.scope.slots
+        rw [binding.1] at this
+        simp only [zeroBinding,localBinding,slotBody,Array.size_push] at this
+        omega
+      have keep32 (xs : Array UInt32) (x : UInt32) (inside : slot.toNat < xs.size) :
+          at32 (xs.push x) slot = at32 xs slot := by
+        simp only [at32,«$block_at32_0»,Array.getElem?_push_lt inside,Array.getElem?_eq_getElem inside]
+      have keep64 (x : UInt64) : at64 (body.sreg.push x) slot = at64 body.sreg slot := by
+        simp only [at64,«$block_at64_0»,Array.getElem?_push_lt registers,Array.getElem?_eq_getElem registers]
+      rw [keep64] at reg
+      rw [keep32 _ _ addresses] at addr
+      rw [keep32 _ _ old]
+      obtain ⟨id,src⟩ := sources slot old reg addr
+      have name : LocalName b.raw (at32 body.svar slot) id :=
+        ⟨room.rows.ready,room.rows.writable,room.idle,room.stack,src.declared,src.read,src.live.valid.1⟩
+      obtain ⟨next,live⟩ := step.preserve name src.live
+      exact ⟨id,next.declared,next.read,live⟩
+    · have endSlot : slot.toNat = body.svar.size := by omega
+      have freshId : at32 (body.svar.push (nextVar b.raw)) slot = nextVar b.raw := by
+        simp only [at32,«$block_at32_0»,endSlot,Array.getElem?_push_size]
+        rfl
+      rw [freshId]
+      obtain ⟨id,live,typed,stored⟩ := step.bound
+      refine ⟨id,⟨⟨(lane_type r.lane).code,?_,typed⟩,?_,live⟩⟩
+      · simp only [step.names,widen,step.fresh,Array.getElem?_push_size]
+      · rw [step.pos]; exact stored.read
+  · rw [binding.1,binding.2]
+    unfold reusedBinding
+    split
+    · intro slot atV reg addr
+      apply sources slot atV _ addr
+      by_cases eq : answer.slot.toNat = slot.toNat
+      · have live : answer.slot.toNat < body.sreg.size := by
+          have := installed.scope.registers
+          rw [binding.1] at this
+          unfold reusedBinding at this
+          split at this <;> simp only [Array.size_setIfInBounds] at this <;>
+            (change slot.toNat < body.svar.size at atV; omega)
+        simp only [at64,«$block_at64_0»,← eq,Array.getElem?_setIfInBounds_self_of_lt live] at reg
+        contradiction
+      · simp only [at64,«$block_at64_0»,Array.getElem?_setIfInBounds_ne eq] at reg
+        exact reg
+    · exact sources
+
 structure ReuseSpace (b : SessionBuilder) : Prop where
   rows : RoomFor b freshSpillRows
   idle : b.raw.ssa.call_kind.size = 0
@@ -145,14 +216,15 @@ structure ReuseSpace (b : SessionBuilder) : Prop where
   names : b.raw.var_types.size < invalid.toNat
 
 theorem reuse_input (body : Body) (b : SessionBuilder) (slot : UInt64)
-    (valid : slot.toNat < body.svar.size) (sources : ScopeSources body b) (ok : ReuseSpace b) :
+    (valid : slot.toNat < body.svar.size) (sources : SpillSources body b)
+    (reg : at64 body.sreg slot = 0) (addr : at32 body.saddr slot = invalid) (ok : ReuseSpace b) :
     ∃ x : Value, LocalName b.raw (at32 body.svar slot) x.id ∧
       SpillInput x (spillCost b x) (x,b) := by
   have found : at32 body.svar slot = body.svar[slot.toNat] := by
     simp only [at32,«$block_at32_0»,Array.getElem?_eq_getElem valid]
     rfl
-  rw [found]
-  obtain ⟨id,src⟩ := sources _ (Array.getElem_mem valid)
+  obtain ⟨id,src⟩ := sources slot valid reg addr
+  rw [found] at src ⊢
   let x := Value.mk id
   have name : LocalName b.raw body.svar[slot.toNat] x.id :=
     ⟨ok.rows.ready,ok.rows.writable,ok.idle,ok.stack,src.declared,src.read,src.live.valid.1⟩
@@ -241,7 +313,7 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
     (answer : BindingResult) (widths : LocalWidths answer.body r.key.toNat)
     {search : LocalSearch} {body : Body} {b : SessionBuilder} {lanes : Nat}
     (installed : InstalledBinding search seed r body b lanes answer)
-    (sources : ScopeSources answer.body answer.builder)
+    (sources : SpillSources answer.body answer.builder)
     (typed : r.ptr.code ≠ invalid) (capacity : b.raw.f.slots.size < invalid.toNat)
     (ok : RowResources r answer lanes) :
     ∃ out : SpillResult, LocalWidths out.2.1 (r.key.toNat+1) ∧ SlotGrowth b 1 out.2.2 ∧
@@ -278,7 +350,8 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
           rfl
         rw [localId]
         exact fresh_input binding.2 resources
-      · exact reuse_input _ _ _ installed.live sources resources
+      · simp only [needsSpill,Bool.and_eq_true,beq_iff_eq] at need
+        exact reuse_input _ _ _ installed.live sources need.1.2 need.2 resources
     obtain ⟨x,source,input⟩ := sourceReady
     have variableAt : (var_at ext.locals r.key).id = at32 answer.body.svar answer.slot := by
       change at32 (answer.body.locals.push (at32 answer.body.svar answer.slot)) r.key = _
@@ -366,10 +439,42 @@ theorem initial_resources (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty
     · intro out _ _ charged
       exact ih _ _ _ _ _ (charged _ next)
 
+theorem finish_addresses (body : Body) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool) :
+    (finishLocal body r slot fresh).saddr = body.saddr := by
+  have tree (count : Nat) (i : UInt64) (state : Body) :
+      (copyTree r.rest r.treeStart count i state).saddr = state.saddr := by
+    induction count generalizing i state with
+    | zero => rfl
+    | succ n ih => rw [copyTree,ih]; rfl
+  unfold finishLocal
+  split
+  · split
+    · rw [tree]; rfl
+    · rfl
+  · rfl
+
+theorem prior_address {body : Body} {r : NestedLocalRow} {b : SessionBuilder} {k : Nat}
+    {slot : UInt64} {out : SpillResult} (success : spillFuel k r slot body b = some out)
+    (i : UInt64) (missing : at32 out.2.1.saddr i = invalid) :
+    at32 body.saddr i = invalid := by
+  unfold spillFuel at success
+  dsimp only at success
+  split at success
+  · rename_i needs
+    obtain ⟨state,_,rfl⟩ := Option.map_eq_some_iff.mp success
+    by_cases eq : slot.toNat = i.toNat
+    · simp only [needsSpill,Bool.and_eq_true,beq_iff_eq] at needs
+      rw [← UInt64.toNat_inj.mp eq]
+      exact needs.2
+    · simp only [commitSpill,appendLocal,at32,«$block_at32_0»,Array.getElem?_setIfInBounds_ne eq] at missing
+      exact missing
+  · cases success
+    exact missing
+
 theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Seeds)
     (ptr : Ty) (stop : UInt64) (n : Nat) (i : UInt64) (names : U) (w : Words)
     (body : Body) (b : SessionBuilder)
-    (sources : ScopeSources body b) (typed : ptr.code ≠ invalid)
+    (sources : SpillSources body b) (typed : ptr.code ≠ invalid)
     (capacity : b.raw.f.slots.size + n ≤ invalid.toNat)
     (widths : LocalWidths body i.toNat) (count : i.toNat + n = stop.toNat)
     (room : GraphResources search seed ptr stop n i names w body b) :
@@ -401,8 +506,8 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
         · exact ⟨widths.vars,widths.addresses,widths.kinds⟩
         · exact widths
     have ptrEq : r.ptr = ptr := by unfold r decodedLocal; dsimp only; split <;> rfl
-    have bound : ScopeSources answer.body answer.builder :=
-      binding_sources sources (by
+    have bound : SpillSources answer.body answer.builder :=
+      binding_spill_sources sources (by
         intro miss
         apply space
         have name : r.name = («Words::next» w).1 := by
@@ -411,11 +516,16 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
         exact miss) installed
     obtain ⟨out,next,growth,keeps,budget,q,run⟩ :=
       row_ready s seed r answer aligned installed bound (by rw [ptrEq]; exact typed) (by omega) input
-    have preserved : ScopeSources (finishLocal out.2.1 r answer.slot answer.fresh) out.2.2 := by
-      intro v atV
-      rw [(finish_frame _ _ _ _).vars,(spill_frame _ _ _ _ _ out (run q (Nat.le_refl _))).vars] at atV
-      obtain ⟨id,src⟩ := bound v atV
-      exact ⟨id,keeps v id src⟩
+    have preserved : SpillSources (finishLocal out.2.1 r answer.slot answer.fresh) out.2.2 := by
+      intro slot valid reg addr
+      have finish := finish_frame out.2.1 r answer.slot answer.fresh
+      have step := run q (Nat.le_refl _)
+      have spill := spill_frame _ _ _ _ _ out step
+      rw [finish.vars,spill.vars] at valid ⊢
+      rw [finish.registers,spill.registers] at reg
+      rw [finish_addresses] at addr
+      obtain ⟨id,src⟩ := bound slot valid reg (prior_address step slot addr)
+      exact ⟨id,keeps _ id src⟩
     have remaining : out.2.2.raw.f.slots.size + n ≤ invalid.toNat := by
       obtain ⟨tys,size,eq⟩ := growth
       rw [eq,Array.size_append,Array.size_map]
@@ -429,7 +539,7 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
 
 theorem graph_locals_ready (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty) (names : U)
     (w : Words) (body : Body) (b : SessionBuilder) (scope : Scoped body)
-    (empty : LocalWidths body 0) (sources : ScopeSources body b) (typed : ptr.code ≠ invalid)
+    (empty : LocalWidths body 0) (sources : SpillSources body b) (typed : ptr.code ≠ invalid)
     (capacity : b.raw.f.slots.size + («Words::next» w).1.toNat ≤ invalid.toNat)
     (small : body.snames.size + («Words::next» w).1.toNat < 2^64)
     (width : body.svar.size + («Words::next» w).1.toNat < 2^64)
@@ -445,7 +555,7 @@ theorem graph_locals_ready (s : ParkSeeds) (search : LocalSearch) (seed : Scalar
 
 theorem graph_locals_budget (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty) (names : U)
     (w : Words) (body : Body) (b : SessionBuilder) (scope : Scoped body)
-    (empty : LocalWidths body 0) (sources : ScopeSources body b) (typed : ptr.code ≠ invalid)
+    (empty : LocalWidths body 0) (sources : SpillSources body b) (typed : ptr.code ≠ invalid)
     (capacity : b.raw.f.slots.size + («Words::next» w).1.toNat ≤ invalid.toNat)
     (small : body.snames.size + («Words::next» w).1.toNat < 2^64)
     (width : body.svar.size + («Words::next» w).1.toNat < 2^64)

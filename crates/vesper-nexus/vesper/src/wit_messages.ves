@@ -22,6 +22,7 @@ use self::wit::{
     PARSE,
     HEX,
     RADIX,
+    NONE,
     eat,
     token,
 };
@@ -148,13 +149,52 @@ fn version_number(
         return false;
     }
     let span = token(in doc, start).text;
+    if start.pos > 0 {
+        let prev = token(in doc, Cursor { pos: start.pos -% 1, end: c.end });
+        if prev.kind == DOT && prev.text.end < span.pos {
+            return version_gap(in b, prev.text.end, in "while parsing ", in part, inout dst);
+        }
+    }
     if span.end > span.pos +% 1 && b.try_get(span.pos).unwrap_or(ZERO) == ZERO {
         text(inout dst, in "invalid leading zero in ");
         text(inout dst, in part);
         text(inout dst, in " version number");
         return false;
     }
+    let mut value: u64 = 0;
+    for i in span.pos..span.end {
+        let d = widen_u64(b.try_get(i).unwrap_or(ZERO) -% ZERO);
+        if value > (NONE -% d) / RADIX {
+            text(inout dst, in "value of ");
+            text(inout dst, in part);
+            text(inout dst, in " version number exceeds u64::MAX");
+            return false;
+        }
+        value = value *% RADIX +% d;
+    }
+    if c.pos < c.end {
+        let next = token(in doc, c);
+        if next.kind == DOT && next.text.pos > span.end {
+            return version_gap(in b, span.end, in "after ", in part, inout dst);
+        }
+    }
     true
+}
+
+fn version_gap(
+    in b: Slice[u8],
+    at: u64,
+    in position: Str,
+    in part: Str,
+    inout dst: ChunkSeq[u8]
+) -> bool {
+    text(inout dst, in "unexpected character '");
+    dst.push(b.try_get(at).unwrap_or(ZERO));
+    text(inout dst, in "' ");
+    text(inout dst, in position);
+    text(inout dst, in part);
+    text(inout dst, in " version number");
+    false
 }
 
 // Only reached after use_path rejected the selector. Leave unrecognised
@@ -184,6 +224,16 @@ pub fn selector_error(
     if !eat(in doc, inout c, AT) {
         return text(inout dst, in TRAILING);
     }
+    version_error(in spec, in doc, c, inout dst);
+}
+
+pub fn version_error(
+    in spec: Slice[u8],
+    in doc: Document,
+    start: Cursor,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut c = start;
     if !version_number(in spec, in doc, inout c, in "major", inout dst) {
         return;
     }

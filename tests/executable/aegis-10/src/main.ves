@@ -1,0 +1,354 @@
+// Replays data/aegis-10.calls: the calls the Rust tests of vesper-aegis made into the relying-party
+// policy of src/policy.rs, with the result they got. A policy call is the claims and the policy as the
+// words and bytes Rust passed to the decision (module claims, `check_policy`); the replay builds the
+// claims and policy values from them and checks `verify_attestation_claims` of module policy. An error
+// is the variant's number and payload words.
+use @vesper/aegis::claim_types::{
+    AttestationClaims,
+    SnpTcbVersion,
+    SupplyChainEvidence,
+    TeeArch,
+    arch_from_tag,
+    arch_tag,
+    snp_tcb_from_u64,
+};
+use @vesper/aegis::policy::{
+    AegisVerifyError,
+    RelyingPartyPolicy,
+    TcbFloors,
+    policy_allow_arch,
+    policy_allow_measurement,
+    policy_new,
+    snp_component_name,
+    tls_key_channel_binding,
+    verify_attestation_claims,
+};
+use @vesper-test/golden::{
+    Call, Index, arg, call, call_count, decode_bytes, decode_word, decode_words, index, matches,
+    name, push_bytes, push_words
+};
+
+const FN_VERIFY_CLAIMS: Str = "verify_attestation_claims";
+const FN_TLS_KEY: Str = "tls_key_channel_binding";
+const FN_COMPONENT_NAME: Str = "snp_component_name";
+const FUNCTIONS: u64 = 3;
+const SLOT_VERIFY_CLAIMS: u64 = 0;
+const SLOT_TLS_KEY: u64 = 1;
+const SLOT_COMPONENT_NAME: u64 = 2;
+// Recorded: 147 calls of verify_attestation_claims, 14 of tls_key_channel_binding and 4 of snp_component_name.
+const LEAST_VERIFY_CLAIMS: u64 = 73;
+const LEAST_TLS_KEY: u64 = 7;
+const LEAST_COMPONENT_NAME: u64 = 2;
+
+// The layouts of the words and bytes (module claims: `CW_*`, `CB_*`, `PW_*`, `PB_*`).
+const CW_ARCH: u64 = 0;
+const CW_TCB_SVN: u64 = 1;
+const CW_FLAGS: u64 = 2;
+const CW_REPLAYED: u64 = 3;
+const CW_HAS_VMPL: u64 = 4;
+const CW_VMPL: u64 = 5;
+const CW_HAS_REPORTED_TCB: u64 = 6;
+const CW_REPORTED_TCB: u64 = 7;
+const CB_MEASUREMENT: u64 = 0;
+const CB_LOOM_LOCK: u64 = 48;
+const CB_OLEAN_MIF: u64 = 80;
+const CB_PREFIX: u64 = 112;
+const CB_CHANNEL_BINDING: u64 = 120;
+const CB_LEN: u64 = 168;
+const PW_TDX_FLOOR: u64 = 0;
+const PW_SNP_FLOOR: u64 = 1;
+const PW_CCA_FLOOR: u64 = 2;
+const PW_HAS_COMPONENT_FLOORS: u64 = 3;
+const PW_COMPONENT_FLOORS: u64 = 4;
+const PW_MAX_VMPL: u64 = 5;
+const PW_REQUIRE_REPLAY: u64 = 6;
+const PW_NARCHS: u64 = 7;
+const PW_ARCHS: u64 = 8;
+const PB_LOOM_LOCK: u64 = 0;
+const PB_OLEAN_MIF: u64 = 32;
+const PB_MEASUREMENTS: u64 = 64;
+const MEASUREMENT_LEN: u64 = 48;
+const DIGEST_LEN: u64 = 32;
+const PREFIX_LEN: u64 = 8;
+
+// The numbers of the errors in the recording (the order of the checks).
+const KIND_ARCH: u64 = 0;
+const KIND_DEBUG: u64 = 1;
+const KIND_TCB_SVN: u64 = 2;
+const KIND_SNP_COMPONENT: u64 = 3;
+const KIND_MEASUREMENT: u64 = 4;
+const KIND_LOOM_LOCK: u64 = 5;
+const KIND_OLEAN: u64 = 6;
+const KIND_CHANNEL: u64 = 7;
+const KIND_REGISTER_REPLAY: u64 = 8;
+const KIND_VMPL: u64 = 9;
+// A kind the policy never fails with.
+const KIND_OTHER: u64 = 99;
+
+const EXIT_MISMATCH: u64 = 1;
+
+fn golden() -> Str {
+    include_str("data/aegis-10.calls")
+}
+
+fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_words(in text[a..b])
+}
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(0)
+}
+
+fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    b.try_get(i).unwrap_or(0)
+}
+
+fn bytes_of(in b: Slice[u8], start: u64, len: u64) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    for i in 0..len {
+        o.push(byte_at(in b, start +% i));
+    }
+    o
+}
+
+fn arch_at(word: u64) -> TeeArch {
+    arch_from_tag(word).unwrap_or(TeeArch::ArchTdx)
+}
+
+fn evidence_of(replayed: u64) -> SupplyChainEvidence {
+    if replayed == 1 {
+        SupplyChainEvidence::ScRegisterReplay
+    } else {
+        SupplyChainEvidence::ScReportDataOnly
+    }
+}
+
+fn tcb_option(has: u64, word: u64) -> Option[SnpTcbVersion] {
+    if has == 1 {
+        Option::Some(snp_tcb_from_u64(word))
+    } else {
+        Option::None
+    }
+}
+
+fn vmpl_option(has: u64, word: u64) -> Option[u64] {
+    if has == 1 {
+        Option::Some(word)
+    } else {
+        Option::None
+    }
+}
+
+fn claims_of(in cw: Slice[u64], in cb: Slice[u8]) -> AttestationClaims {
+    AttestationClaims {
+        arch: arch_at(word_at(in cw, CW_ARCH)),
+        tcb_svn: word_at(in cw, CW_TCB_SVN),
+        enclave_flags: word_at(in cw, CW_FLAGS),
+        mr_enclave_sha384: bytes_of(in cb, CB_MEASUREMENT, MEASUREMENT_LEN),
+        loom_lock_blake3: bytes_of(in cb, CB_LOOM_LOCK, DIGEST_LEN),
+        olean_spec_mif: bytes_of(in cb, CB_OLEAN_MIF, DIGEST_LEN),
+        chan_binding_prefix: bytes_of(in cb, CB_PREFIX, PREFIX_LEN),
+        channel_binding: bytes_of(in cb, CB_CHANNEL_BINDING, CB_LEN -% CB_CHANNEL_BINDING),
+        supply_chain_evidence: evidence_of(word_at(in cw, CW_REPLAYED)),
+        snp_reported_tcb: tcb_option(
+            word_at(in cw, CW_HAS_REPORTED_TCB),
+            word_at(in cw, CW_REPORTED_TCB)
+        ),
+        snp_vmpl: vmpl_option(word_at(in cw, CW_HAS_VMPL), word_at(in cw, CW_VMPL)),
+    }
+}
+
+fn policy_of(in pw: Slice[u64], in pb: Slice[u8]) -> RelyingPartyPolicy {
+    let floors = TcbFloors {
+        tdx: word_at(in pw, PW_TDX_FLOOR),
+        snp: word_at(in pw, PW_SNP_FLOOR),
+        cca: word_at(in pw, PW_CCA_FLOOR),
+    };
+    let loom = bytes_of(in pb, PB_LOOM_LOCK, DIGEST_LEN);
+    let olean = bytes_of(in pb, PB_OLEAN_MIF, DIGEST_LEN);
+    let mut p = policy_new(
+        floors,
+        tcb_option(word_at(in pw, PW_HAS_COMPONENT_FLOORS), word_at(in pw, PW_COMPONENT_FLOORS)),
+        word_at(in pw, PW_MAX_VMPL),
+        in loom.as_slice(),
+        in olean.as_slice(),
+        word_at(in pw, PW_REQUIRE_REPLAY) == 1,
+    );
+    let narchs = word_at(in pw, PW_NARCHS);
+    for i in 0..narchs {
+        policy_allow_arch(inout p, arch_at(word_at(in pw, PW_ARCHS +% i)));
+    }
+    let meas_words = PW_ARCHS +% narchs;
+    let nmeas = pw.len() -% meas_words;
+    for i in 0..nmeas {
+        let m = bytes_of(in pb, PB_MEASUREMENTS +% (i *% MEASUREMENT_LEN), MEASUREMENT_LEN);
+        policy_allow_measurement(
+            inout p,
+            arch_at(word_at(in pw, meas_words +% i)),
+            in m.as_slice()
+        );
+    }
+    p
+}
+
+fn push_error(inout w: ChunkSeq[u64], e: AegisVerifyError) {
+    match e {
+        AegisVerifyError::VeDisallowedTeeArchitecture(a) => {
+            push_kind(inout w, KIND_ARCH, arch_tag(a), 0, 0);
+        },
+        AegisVerifyError::VeEnclaveDebugModeEnabled => push_kind(inout w, KIND_DEBUG, 0, 0, 0),
+        AegisVerifyError::VeStaleTcbSvn { actual, min_required } => {
+            push_kind(inout w, KIND_TCB_SVN, actual, min_required, 0);
+        },
+        AegisVerifyError::VeStaleSnpTcbComponent { component, actual, min_required } => {
+            push_kind(inout w, KIND_SNP_COMPONENT, component, actual, min_required);
+        },
+        AegisVerifyError::VeBootMeasurementMismatch =>
+            push_kind(inout w, KIND_MEASUREMENT, 0, 0, 0),
+        AegisVerifyError::VeSupplyChainLoomLockMismatch =>
+            push_kind(inout w, KIND_LOOM_LOCK, 0, 0, 0),
+        AegisVerifyError::VeFormalOleanProofDigestMismatch =>
+            push_kind(inout w, KIND_OLEAN, 0, 0, 0),
+        AegisVerifyError::VeChannelTranscriptBindingMismatch =>
+            push_kind(inout w, KIND_CHANNEL, 0, 0, 0),
+        AegisVerifyError::VeSupplyChainNotRegisterMeasured(a) => {
+            push_kind(inout w, KIND_REGISTER_REPLAY, arch_tag(a), 0, 0);
+        },
+        AegisVerifyError::VeDisallowedVmpl { actual, max_allowed } => {
+            push_kind(inout w, KIND_VMPL, actual, max_allowed, 0);
+        },
+        _ => push_kind(inout w, KIND_OTHER, 0, 0, 0),
+    }
+}
+
+fn push_kind(inout w: ChunkSeq[u64], kind: u64, a: u64, b: u64, c: u64) {
+    w.push(kind);
+    w.push(a);
+    w.push(b);
+    w.push(c);
+}
+
+fn try_verify(
+    in claims: AttestationClaims,
+    in policy: RelyingPartyPolicy,
+    in expected: Slice[u8]
+) -> Result[Unit, AegisVerifyError] {
+    handle Fail[AegisVerifyError] in {
+        Result::Ok[Unit, AegisVerifyError](verify_attestation_claims(
+            in claims,
+            in policy,
+            in expected
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, AegisVerifyError](e),
+    }
+}
+
+fn check_verify_claims(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let cw = arg_words(in text, in ix, c, 0);
+    let cb = arg_bytes(in text, in ix, c, 1);
+    let pw = arg_words(in text, in ix, c, 2);
+    let pb = arg_bytes(in text, in ix, c, 3);
+    let expected = arg_bytes(in text, in ix, c, 4);
+    let claims = claims_of(in cw.as_slice(), in cb.as_slice());
+    let policy = policy_of(in pw.as_slice(), in pb.as_slice());
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_verify(in claims, in policy, in expected.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(e) => {
+            let mut w = ChunkSeq::new[u64]();
+            push_error(inout w, e);
+            push_words(inout got, in w.as_slice());
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_tls_key(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Ffi[Crypto]] {
+    let spki = arg_bytes(in text, in ix, c, 0);
+    let bound = tls_key_channel_binding(in spki.as_slice());
+    let mut got = ChunkSeq::new[u8]();
+    push_bytes(inout got, in bound.as_slice());
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn check_component_name(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let (a, b) = arg(in text, in ix, c, 0);
+    let component = decode_word(in text[a..b]);
+    let mut got = ChunkSeq::new[u8]();
+    push_bytes(inout got, in snp_component_name(component).as_bytes());
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn slot_of(in function: Slice[u8]) -> u64 {
+    if function.eq(in FN_VERIFY_CLAIMS.as_bytes()) {
+        return SLOT_VERIFY_CLAIMS;
+    }
+    if function.eq(in FN_TLS_KEY.as_bytes()) {
+        return SLOT_TLS_KEY;
+    }
+    if function.eq(in FN_COMPONENT_NAME.as_bytes()) {
+        return SLOT_COMPONENT_NAME;
+    }
+    FUNCTIONS
+}
+
+fn least(slot: u64) -> u64 {
+    if slot == SLOT_VERIFY_CLAIMS {
+        LEAST_VERIFY_CLAIMS
+    } else if slot == SLOT_TLS_KEY {
+        LEAST_TLS_KEY
+    } else {
+        LEAST_COMPONENT_NAME
+    }
+}
+
+fn check_call(in text: Slice[u8], in ix: Index, c: Call, slot: u64) -> bool eff [Ffi[Crypto]] {
+    if slot == SLOT_VERIFY_CLAIMS {
+        return check_verify_claims(in text, in ix, c);
+    }
+    if slot == SLOT_TLS_KEY {
+        return check_tls_key(in text, in ix, c);
+    }
+    check_component_name(in text, in ix, c)
+}
+
+fn replay_all() -> bool eff [Ffi[Crypto]] {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut counts = ChunkSeq::new[u64]();
+    for _ in 0..FUNCTIONS {
+        counts.push(0);
+    }
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let (fa, fb) = name(in text, c);
+        let slot = slot_of(in text[fa..fb]);
+        if slot < FUNCTIONS {
+            match counts.try_get_mut(slot) {
+                Option::Some(n) => {
+                    n = n +% 1;
+                },
+                Option::None => (),
+            }
+            all_match = check_call(in text, in ix, c, slot) && all_match;
+        }
+    }
+    for slot in 0..FUNCTIONS {
+        all_match = counts.try_get(slot).unwrap_or(0) >= least(slot) && all_match;
+    }
+    all_match
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    if replay_all() { 0 } else { EXIT_MISMATCH }
+}

@@ -239,12 +239,7 @@ fn forked_clones_restore_with_their_own_generation() {
         let (mut clone, ticket) = image.fork(&mut auth).unwrap();
         clone.write(3 * PAGE_BYTES + 9, &[marker]).unwrap();
         let unseeded = LazyRegion::new(4).unwrap();
-        #[cfg(all(
-            feature = "vesper-port",
-            feature = "uffd",
-            target_os = "linux",
-            target_arch = "x86_64"
-        ))]
+        #[cfg(all(feature = "uffd", target_os = "linux", target_arch = "x86_64"))]
         assert!(clone.resident_pages().is_none());
         assert_eq!(
             unseeded.serve(&clone, 8, |t| t.read_u8(0)).unwrap_err(),
@@ -264,12 +259,7 @@ fn forked_clones_restore_with_their_own_generation() {
             .unwrap();
         assert_eq!(order, [0, 1, 2, 3]);
         assert_eq!((stats.copied, stats.zeroed), (3, 1));
-        #[cfg(all(
-            feature = "vesper-port",
-            feature = "uffd",
-            target_os = "linux",
-            target_arch = "x86_64"
-        ))]
+        #[cfg(all(feature = "uffd", target_os = "linux", target_arch = "x86_64"))]
         {
             // Force the callback path on exactly the same source. Both
             // sessions must observe the private writes and the zero page.
@@ -309,12 +299,7 @@ fn forked_clones_restore_with_their_own_generation() {
     }
 }
 
-#[cfg(all(
-    feature = "vesper-port",
-    feature = "uffd",
-    target_os = "linux",
-    target_arch = "x86_64"
-))]
+#[cfg(all(feature = "uffd", target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn resident_reader_validates_table_and_joins_before_unwind() {
     if !available("resident_reader_validates_table_and_joins_before_unwind") {
@@ -385,12 +370,7 @@ fn resident_reader_validates_table_and_joins_before_unwind() {
     );
 }
 
-#[cfg(all(
-    feature = "vesper-port",
-    feature = "uffd",
-    target_os = "linux",
-    target_arch = "x86_64"
-))]
+#[cfg(all(feature = "uffd", target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn resident_snapshot_and_prefetch_match_the_dynamic_source_across_batch_boundaries() {
     use vesper_aether::hotset::{HotSet, PREFETCH_BATCH_PAGES};

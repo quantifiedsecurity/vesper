@@ -6,17 +6,26 @@
 
 use std::path::PathBuf;
 use vesper_nexus::guests::{BLOB_PLUGIN, scenario};
-use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitGenError, generate};
+use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitBindings, WitGenError, generate_reference};
 #[cfg(not(target_arch = "wasm32"))]
 use vesper_nexus::wit_gen::{
     WIT_COLLISION, WIT_COMPONENT, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD,
-    WitBindings, wit_bindings, wit_bindings_for, wit_diagnostic, wit_diagnostic_for,
-    wit_missing_export, wit_rust, wit_vesper,
+    wit_bindings, wit_bindings_for, wit_diagnostic, wit_diagnostic_for, wit_missing_export,
+    wit_rust, wit_vesper,
 };
 use vesper_nexus::{NexusConfig, NexusEngine, PLUGIN_WIT, PluginError, TenantId, WitHandle};
 
 const KV_WIT: &str = include_str!("wit/kv.wit");
 const HANDLES_WIT: &str = include_str!("wit/handles.wit");
+
+// Check the public API independently of which implementation it selects.
+// The expected bytes and typed errors always come from wit-parser.
+fn generate(source: &str, world: Option<&str>) -> Result<WitBindings, WitGenError> {
+    let reference = generate_reference(source, world);
+    let public = vesper_nexus::wit_gen::generate(source, world);
+    assert_eq!(public, reference, "public generator for {world:?}");
+    reference
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compare_diagnostic(wit: &str, world: &str, failure: Option<&WitGenError>) {
@@ -131,6 +140,28 @@ fn wit_world_selectors_parse_escaped_identifiers_and_trivia() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn world_selectors_are_independent_of_the_source_byte_limit() {
+    const SOURCE: &str = "package ex:choice; world selected {}";
+    let trivia = " ".repeat(MAX_WIT_BYTES);
+    let selector = format!("{trivia}ex:choice/selected");
+    let expected = generate(SOURCE, Some(&selector)).unwrap();
+    compare_port(SOURCE, &selector, &expected);
+    let selected = wit_bindings_for(SOURCE.as_bytes(), &selector).unwrap();
+    assert_eq!(
+        selected.as_ref().world().as_slice(),
+        expected.world.as_bytes()
+    );
+    let missing = format!("{trivia}unknown");
+    let WitGenError::World(message) = generate(SOURCE, Some(&missing)).unwrap_err() else {
+        panic!("expected an unknown world");
+    };
+    let diagnostic = wit_diagnostic_for(SOURCE.as_bytes(), &missing);
+    assert_eq!(diagnostic.as_ref().status(), WIT_WORLD);
+    assert_eq!(diagnostic.as_ref().message().as_slice(), message.as_bytes());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_bom_is_consumed_once_at_the_start_of_each_input() {
     let source = format!("\u{feff}{KV_WIT}");
     for selector in [
@@ -193,7 +224,7 @@ fn wit_disallowed_codepoints_are_checked_even_inside_comments() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn wit_long_identifiers_are_bounded_by_source_and_output_size() {
+fn wit_long_identifiers_and_repeated_names_match_the_generator() {
     use std::fmt::Write;
 
     for len in [256, 257, 4096] {
@@ -217,10 +248,9 @@ fn wit_long_identifiers_are_bounded_by_source_and_output_size() {
     }
     write!(source, " }} world w {{ import {interface}; }}").unwrap();
     assert!(source.len() < MAX_WIT_BYTES);
-    assert_eq!(
-        wit_bindings(source.as_bytes(), "").unwrap_err(),
-        WIT_TOO_LARGE
-    );
+    let expected = generate(&source, None).unwrap();
+    assert!(expected.vesper.len() > NAME_BYTES * RESOURCES);
+    compare_port(&source, "", &expected);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -304,6 +334,66 @@ fn wit_resources_resolve_through_plain_aliases() {
         }
         world main { import store; }";
     compare_port(source, "", &generate(source, None).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resource_handle_aliases_match_public_resolution_at_its_depth_limit() {
+    use std::fmt::Write;
+
+    const PUBLIC_DEPTH: usize = 64;
+    for depth in [PUBLIC_DEPTH - 1, PUBLIC_DEPTH, PUBLIC_DEPTH + 1] {
+        let mut source = String::from("package ex:handles; interface store { resource cursor;");
+        let mut previous = String::from("cursor");
+        for i in 0..depth {
+            let next = format!("t{i}");
+            write!(source, " type {next} = {previous};").unwrap();
+            previous = next;
+        }
+        let mut direct = source.clone();
+        write!(
+            direct,
+            " read: func(x: borrow<{previous}>) -> own<{previous}>; }} world w {{ import store; }}"
+        )
+        .unwrap();
+        compare_port(&direct, "", &generate(&direct, None).unwrap());
+        if depth > PUBLIC_DEPTH {
+            // Registration visits each imported interface's declarations
+            // before its functions, then moves to the next interface.
+            for earlier in [false, true] {
+                let mut grouped = source.clone();
+                if earlier {
+                    write!(grouped, " type handle = own<{previous}>;").unwrap();
+                }
+                write!(
+                    grouped,
+                    " resource other; read: func(x: borrow<{previous}>); }}"
+                )
+                .unwrap();
+                grouped.push_str(
+                    " interface second { resource item; } world w { import store; import second; }",
+                );
+                compare_port(&grouped, "", &generate(&grouped, None).unwrap());
+            }
+        }
+        write!(source, " }} interface api {{ use store.{{{previous} as position}}; read: func(x: borrow<position>) -> position; }} world w {{ import api; }}").unwrap();
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
+    let mut uses = String::from("package ex:chain; interface i0 { resource t0; }");
+    for i in 1..=PUBLIC_DEPTH {
+        let prior = i - 1;
+        write!(
+            uses,
+            " interface i{i} {{ use i{prior}.{{t{prior} as t{i}}}; }}"
+        )
+        .unwrap();
+    }
+    write!(uses, " interface api {{ use i{PUBLIC_DEPTH}.{{t{PUBLIC_DEPTH} as position}}; read: func(x: borrow<position>); }}").unwrap();
+    let imported = format!("{uses} world w {{ import api; }}");
+    compare_port(&imported, "", &generate(&imported, None).unwrap());
+    let exported = format!("{uses} world w {{ export api; }}");
+    let error = generate(&exported, None).unwrap_err();
+    compare_diagnostic(&exported, "", Some(&error));
 }
 
 /// The upstream directory also contains multi-file packages. The Nexus
@@ -448,6 +538,8 @@ fn check_wit_sources(
         expected_counts,
         "{root:?}"
     );
+    let selections = accepted + parse + world + unsupported + collisions;
+    println!("flip-gate differential differences=0 cases={selections}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1050,11 +1142,8 @@ fn world_includes_share_declarations_across_expanded_worlds() {
     };
     let full = chain(SCOPES, false);
     compare_port(&full, TARGET, &generate(&full, Some(TARGET)).unwrap());
-    let too_deep = chain(SCOPES + 1, false);
-    assert_eq!(
-        wit_bindings(too_deep.as_bytes(), TARGET).unwrap_err(),
-        WIT_TOO_LARGE
-    );
+    let deeper = chain(SCOPES + 1, false);
+    compare_port(&deeper, TARGET, &generate(&deeper, Some(TARGET)).unwrap());
     let large = chain(EXPANDING, true);
     for selector in [TARGET, "w45", "w90"] {
         compare_port(&large, selector, &generate(&large, Some(selector)).unwrap());
@@ -1095,8 +1184,198 @@ fn independent_scopes_do_not_consume_dependency_depth() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn ambiguous_world_diagnostic_keeps_every_qualified_name() {
+    use std::fmt::Write;
+
+    const PACKAGE_BYTES: usize = 65_536;
+    const WORLDS: usize = 260;
+    let mut source = format!("package ex:{};", "a".repeat(PACKAGE_BYTES));
+    for i in 0..WORLDS {
+        write!(source, " world w{i} {{}}").unwrap();
+    }
+    let WitGenError::World(expected) = generate(&source, None).unwrap_err() else {
+        panic!("expected the public ambiguous-world error");
+    };
+    let actual = wit_diagnostic(source.as_bytes(), "");
+    let view = actual.as_ref();
+    assert_eq!(view.status(), WIT_WORLD);
+    assert!(expected.len() > PACKAGE_BYTES * WORLDS);
+    assert_eq!(view.message().as_slice().len(), expected.len());
+    assert!(view.message().as_slice() == expected.as_bytes());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn generated_lengths_follow_expanded_guest_and_host_names() {
+    use std::fmt::Write;
+
+    const NAME_BYTES: usize = 45_000;
+    const LARGE_TEXT: usize = 16 * 1024 * 1024;
+    let name = "a".repeat(NAME_BYTES);
+    for (import, members) in [(true, 390), (false, 50)] {
+        let mut source = format!("package a:b; interface {name} {{");
+        for i in 0..members {
+            if import {
+                write!(source, " resource r{i};").unwrap();
+            } else {
+                write!(source, " op{i}: func();").unwrap();
+            }
+        }
+        let direction = if import { "import" } else { "export" };
+        write!(source, " }} world w {{ {direction} {name}; }}").unwrap();
+        assert!(source.len() < MAX_WIT_BYTES);
+        let expected = generate(&source, None).unwrap();
+        let large = if import {
+            &expected.vesper
+        } else {
+            &expected.rust
+        };
+        assert!(large.len() > LARGE_TEXT);
+        compare_port(&source, "", &expected);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn source_tables_scale_with_the_bounded_wit_input() {
+    use std::fmt::Write;
+
+    const WIDTH: usize = 4097;
+    const ELEMENTS: usize = 65537;
+    let mut source = String::from("package ex:large; world selected { export ping: func(); }");
+    for i in 0..WIDTH {
+        write!(source, " world w{i} {{}}").unwrap();
+    }
+    source.push_str(" interface types {");
+    for i in 0..WIDTH {
+        write!(source, " type t{i} = u8;").unwrap();
+    }
+    source.push_str(" record wide {");
+    for i in 0..WIDTH {
+        write!(source, " field{i}: u8,").unwrap();
+    }
+    source.push_str(" } type many = tuple<");
+    source.push_str(&"u8,".repeat(ELEMENTS));
+    source.push_str(">; }");
+    assert!(source.len() < MAX_WIT_BYTES);
+    let world = "selected";
+    compare_port(&source, world, &generate(&source, Some(world)).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn renames_across_worlds_do_not_share_a_declaration_quota() {
+    use std::fmt::Write;
+
+    const WIDTH: usize = 64;
+    let mut source = String::from("package ex:renames; world base {");
+    for i in 0..WIDTH {
+        write!(source, " export op{i}: func();").unwrap();
+    }
+    source.push_str(" }");
+    for world in 0..WIDTH {
+        write!(source, " world w{world} {{ include base with {{").unwrap();
+        for i in 0..WIDTH {
+            write!(source, " op{i} as step{world}x{i},").unwrap();
+        }
+        source.push_str(" } }");
+    }
+    let world = "w63";
+    compare_port(&source, world, &generate(&source, Some(world)).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repeated_world_includes_share_ranges_but_keep_selected_ownership() {
+    use std::fmt::Write;
+
+    const MEMBERS: usize = 512;
+    const COPIES: usize = 2048;
+    let mut source = String::from("package ex:copies; world base { type arg = u32;");
+    for i in 0..MEMBERS {
+        write!(source, " export op{i}: func(x: arg);").unwrap();
+    }
+    source.push_str(" }");
+    for i in 0..COPIES {
+        write!(source, " world w{i} {{ include base; }}").unwrap();
+    }
+    let world = "w2047";
+    compare_port(&source, world, &generate(&source, Some(world)).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deep_interface_uses_keep_the_import_and_export_order() {
+    use std::fmt::Write;
+
+    const LAST: usize = 256;
+    let mut source =
+        String::from("package ex:chain; interface i0 { record t { x: u32 } root: func(x: t); }");
+    for i in 1..=LAST {
+        write!(source, " interface i{i} {{ use i{}.{{t}};", i - 1).unwrap();
+        if i == LAST {
+            source.push_str(" leaf: func(x: t);");
+        }
+        source.push_str(" }");
+    }
+    write!(source, " world inbound {{ import i{LAST}; }}").unwrap();
+    write!(source, " world outbound {{ export i{LAST}; }}").unwrap();
+    for selector in ["inbound", "outbound"] {
+        compare_port(
+            &source,
+            selector,
+            &generate(&source, Some(selector)).unwrap(),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn transparent_aliases_do_not_consume_type_nesting_depth() {
+    use std::fmt::Write;
+
+    const LAST: usize = 128;
+    for base in ["u32", "string", "option<point>", "point"] {
+        let mut source = format!(
+            "package ex:chain; interface api {{ record point {{ x: u32 }} type t0 = {base};"
+        );
+        for i in 1..=LAST {
+            write!(source, " type t{i} = t{};", i - 1).unwrap();
+        }
+        write!(source, " read: func(x: t{LAST}) -> t{LAST}; }}").unwrap();
+        source.push_str(" world inbound { import api; } world outbound { export api; }");
+        for selector in ["inbound", "outbound"] {
+            compare_port(
+                &source,
+                selector,
+                &generate(&source, Some(selector)).unwrap(),
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_reader_enforces_its_source_and_depth_limits() {
+    use std::fmt::Write;
+
     const TYPE_DEPTH: usize = 100;
+    let wrapped = |depth| {
+        let mut source = String::from("package ex:chain; interface api { type t0 = u32;");
+        for i in 1..=depth {
+            write!(source, " type t{i} = option<t{}>;", i - 1).unwrap();
+        }
+        write!(
+            source,
+            " read: func() -> t{depth}; }} world w {{ import api; }}"
+        )
+        .unwrap();
+        source
+    };
+    for depth in [TYPE_DEPTH - 1, TYPE_DEPTH, 160] {
+        let source = wrapped(depth);
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
     let nested = |depth| {
         format!(
             "package a:b; world w {{ export f: func(x: {}u8{}); }}",
@@ -1129,14 +1408,14 @@ fn abba_wit_bindings() {
     use std::hint::black_box;
     use std::time::Instant;
 
-    const ROUNDS: usize = 7;
+    const ROUNDS: usize = 30;
     const SAMPLES: usize = 16;
     const SOURCES: [&str; 3] = [PLUGIN_WIT, KV_WIT, HANDLES_WIT];
     let reference = || {
         let start = Instant::now();
         for _ in 0..SAMPLES {
             for source in SOURCES {
-                black_box(generate(black_box(source), None).unwrap());
+                black_box(generate_reference(black_box(source), None).unwrap());
             }
         }
         start.elapsed()
@@ -1166,12 +1445,15 @@ fn abba_wit_bindings() {
     };
     let compare = |name: &str, run: &dyn Fn() -> std::time::Duration| {
         let mut ratios = Vec::with_capacity(ROUNDS);
+        let mut pairs = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
-            let first = run();
-            let rust = reference() + reference();
-            let vesper = first + run();
+            let first = reference();
+            let vesper = run() + run();
+            let rust = first + reference();
+            pairs.push(format!("{}:{}", rust.as_nanos(), vesper.as_nanos()));
             ratios.push(vesper.as_secs_f64() / rust.as_secs_f64());
         }
+        println!("flip-gate pairs {name} {}", pairs.join(" "));
         ratios.sort_by(f64::total_cmp);
         println!(
             "{name} median={:.3}x range=[{:.3}, {:.3}]",
@@ -3857,20 +4139,34 @@ fn wit_stability_and_version_errors_reject_invalid_packages() {
         "@since(version = 2.11.0)",
         "@since(version = 3.0.0)",
         "@since(version = 2.10.05)",
+        "@since(version = 02.0.0)",
+        "@since(version = 18446744073709551616.10.5)",
+        "@since(version = 2.10. 5)",
+        "@since(version = 2 .10.5)",
+        "@since(version = 2.10 .5)",
         "@since(version = 2. 10.5)",
         "@since(version = 2.10)",
         "@since(version = 1.0.0) @since(version = 1.0.0)",
         "@since(version = 1.0.0) @unstable(feature = test)",
+        "@unstable(feature = test) @since(version = 1.0.0)",
+        "@unstable(key = test)",
+        "@since(version = 1.0.0) @deprecated(version = 1.0.0) @deprecated(version = 1.0.0)",
         "@unstable(feature = test) @unstable(feature = active)",
         "@deprecated(version = 1.0.0)",
         "@bogus(version = 1.0.0)",
+        "@bogus",
     ] {
         let invalid = format!("package a:b@2.10.5; world w {{ {annotation} export run: func(); }}");
-        assert!(generate(&invalid, None).is_err(), "{invalid}");
+        let failure = generate(&invalid, None).unwrap_err();
+        assert!(matches!(failure, WitGenError::Parse(_)), "{invalid}");
+        compare_diagnostic(&invalid, "", Some(&failure));
         for emit in [wit_vesper, wit_rust] {
             assert_eq!(emit(invalid.as_bytes(), ""), Err(WIT_PARSE), "{invalid}");
         }
     }
+    let unversioned = "package a:b; world w { @since(version = 1.0.0) export run: func(); }";
+    let failure = generate(unversioned, None).unwrap_err();
+    compare_diagnostic(unversioned, "", Some(&failure));
 }
 
 /// Mode computation is linear in the number of types: a chain of records

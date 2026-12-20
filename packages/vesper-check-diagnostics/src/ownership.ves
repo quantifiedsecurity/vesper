@@ -65,6 +65,7 @@ use self::projections::{
     path_count,
     path_pass,
     projections_sound,
+    receiver_projection,
 };
 use self::slice_proof::{disjoint_intervals, distinct_indices};
 use self::linear::{
@@ -2557,6 +2558,53 @@ fn disjoint_method_arg(
     false
 }
 
+// Whether the argument `arg_id` of a method call on the whole binding
+// (`builder.add(ns, in builder.scratch.as_slice())`) reads a field place the
+// method's declared `inout self.{..}` paths do not cover: a shared view of
+// that field, or the field itself, lent next to the reserved partial receiver.
+fn disjoint_projected_receiver(
+    inout ck: Ck,
+    in proj: Projections,
+    callee: Ex,
+    arg_id: u32
+) -> bool {
+    let receiver = ck.ex(callee.x);
+    if receiver.kind != E_NAME || receiver.y != 0 {
+        return false;
+    }
+    let pi = receiver_projection(in ck, in proj, ex_type(in ck, callee.x), callee.y);
+    if pi == NONE64 {
+        return false;
+    }
+    let arg = ck.ex(arg_id);
+    let mut place = arg_id;
+    if arg.kind == E_CALL {
+        let inner = ck.ex(arg.x);
+        if arg.n != 0
+            || inner.kind != E_FIELD
+            || receiver_pass(inout ck, arg_id, arg, inner) != P_IN
+        {
+            return false;
+        }
+        place = inner.x;
+    }
+    let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    let root = field_chain(in ck, place, inout path);
+    let mut disjoint = root != NONE32
+        && !path.is_empty()
+        && ck.ex(root).x == receiver.x
+        && ex_site(in ck, root) == ex_site(in ck, callee.x);
+    if disjoint {
+        for k in 0..path_count(in proj, pi) {
+            if overlaps(in declared_path(in proj, pi, k), in path) {
+                disjoint = false;
+            }
+        }
+    }
+    return_vector[u32](inout ck.work.ids, sink path);
+    disjoint
+}
+
 // Whether typing already reported the source argument at `start..end` as a
 // read of the sequence its call writes (E0301): Rust adds no loan row.
 fn self_source(in ck: Ck, start: u64, end: u64) -> bool {
@@ -2646,6 +2694,7 @@ fn call_conflicts(
                             && !disjoint_field_arg(inout ck, in uses, callee.x, a, arg.expr)
                             && !disjoint_method_arg(inout ck, in uses, callee.x, a, arg.expr)
                             && !disjoint_match_arg(inout ck, in uses, callee.x, a, arg.expr)
+                            && !disjoint_projected_receiver(inout ck, in proj, callee, arg.expr)
                             && !(arg_pass(inout ck, ex, i, arg) != P_INOUT
                                 && reads_only(inout ck, in uses, root, arg.expr))
                             && !(place_root(in ck, arg.expr) == NONE32

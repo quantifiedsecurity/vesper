@@ -18,8 +18,8 @@ The input to `@vesper-std/hash` BLAKE3 key derivation is the hardware
 presence byte, any hardware bytes, the OS presence byte and any OS bytes.
 The context is `vesper.aether.clone-entropy/1`.
 
-The Linux x86-64 Cargo feature `vesper-port` and Bazel `:port` and
-`:host_port` libraries select this path for `CloneEntropy::gather`.
+On Linux x86-64, `CloneEntropy::gather` uses Vesper by default. Other
+platforms continue to gather and mix the sources in Rust.
 The Rust wrapper owns the output and clears it on drop. The Vesper code
 clears the source and mixing buffers before releasing them. This does
 not guarantee erasure of temporary copies inside the hash implementation.
@@ -33,7 +33,8 @@ compare OS source availability on the live host.
 
 ```
 vesper test crates/vesper-aether/vesper/entropy
-cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --lib entropy::
+aspect ci flip-gate -- aether-entropy --portable
+cargo +1.100.0 test --locked -p vesper-aether --lib entropy::
 bazel test --config=stage2-ports //crates/vesper-aether:port_fork_test
 ```
 

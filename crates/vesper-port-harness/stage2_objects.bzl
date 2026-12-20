@@ -53,7 +53,6 @@ STAGE2_OBJECTS = [
     "router",
     "simpulse",
     "widen",
-    "resonance",
 ]
 
 # Libraries whose Stage 2 object builds and reproduces but

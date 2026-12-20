@@ -1,5 +1,6 @@
 // @export abi 4
-// Linux Kafka stream I/O over a caller-owned, connected TCP descriptor.
+// Linux Kafka stream I/O over a caller-owned, connected TCP descriptor, and
+// dialing a broker.
 use @vesper/pulse::{
     EpollDriver,
     EpollPoller,
@@ -242,4 +243,145 @@ pub fn kafka_exchange(
         Fail::raise(SocketError::BadResponse);
     }
     response
+}
+
+// Dialing a broker. The descriptor is nonblocking and TCP_NODELAY is set;
+// the caller owns it and closes it with `tcp_close`.
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+const SOCK_STREAM: i32 = 1;
+const SOCK_CLOEXEC: i32 = 524288;
+const SOCK_NONBLOCK: i32 = 2048;
+const SOCKADDR_IN: u32 = 16;
+const SOCKADDR_IN6: u32 = 28;
+const EINPROGRESS: u32 = 115;
+const POLLOUT: u16 = 4;
+const SOL_SOCKET: i32 = 1;
+const SO_ERROR: i32 = 4;
+const SOCKET_OPTION_BYTES: u32 = 4;
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: i32 = 1;
+const ENABLED: i32 = 1;
+const CLOCK_MONOTONIC: i32 = 1;
+const MILLIS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+
+// A writable socket can indicate a failed connection. Read SO_ERROR before
+// sending the TLS ClientHello. Report interrupted waits to the retry policy.
+fn connect_to(fd: i32, in addr: TcpAddress, timeout_ms: i32) eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let size = if addr.family == AF_INET6 {
+        SOCKADDR_IN6
+    } else {
+        SOCKADDR_IN
+    };
+    let (rc, code) = FluxTcp::connect(fd, in addr, size);
+    if rc == 0 {
+        return;
+    }
+    if code != EINPROGRESS {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    let mut item = TcpWait { fd, events: POLLOUT, returned: 0 };
+    let (ready, wait_error) = FluxTcp::poll(inout item, 1, timeout_ms);
+    if ready < 0 {
+        Fail::raise(SocketError::SocketIo { errno: wait_error });
+    }
+    if ready == 0 {
+        Fail::raise(SocketError::SocketTimeout);
+    }
+    let mut pending: i32 = 0;
+    let mut len = SOCKET_OPTION_BYTES;
+    let (result, option_error) = FluxTcp::getsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_ERROR,
+        inout pending,
+        inout len,
+    );
+    if result < 0 {
+        Fail::raise(SocketError::SocketIo { errno: option_error });
+    }
+    if pending != 0 {
+        Fail::raise(SocketError::SocketIo { errno: wrapping_u32(pending) });
+    }
+}
+
+// Connect to one resolved address within `timeout_ms`. Words are the address
+// octets in network order, four for IPv6 and the first alone for IPv4.
+pub fn tcp_open(
+    ipv6: bool,
+    port: u16,
+    scope_id: u32,
+    first: u32,
+    second: u32,
+    third: u32,
+    fourth: u32,
+    timeout_ms: i32,
+) -> i32 eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let word = FluxTcp::htonl(first);
+    let addr = TcpAddress {
+        family: if ipv6 { AF_INET6 } else { AF_INET },
+        port: FluxTcp::htons(port),
+        ipv4_or_flow: if ipv6 { 0 } else { word },
+        first: if ipv6 { word } else { 0 },
+        second: FluxTcp::htonl(second),
+        third: FluxTcp::htonl(third),
+        fourth: FluxTcp::htonl(fourth),
+        scope_id,
+    };
+    let kind = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK;
+    let (fd, code) = FluxTcp::socket(wrapping_i32(widen_u64(addr.family)), kind, 0);
+    if fd < 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    handle Fail[SocketError] in {
+        connect_to(fd, in addr, timeout_ms);
+    } with {
+        return value => value,
+        raise(error, _) => {
+            let _ = FluxTcp::close(fd);
+            Fail::raise(error)
+        },
+    };
+    let enabled = ENABLED;
+    let (rc, option_error) = FluxTcp::setsockopt(
+        fd,
+        IPPROTO_TCP,
+        TCP_NODELAY,
+        in enabled,
+        SOCKET_OPTION_BYTES,
+    );
+    if rc != 0 {
+        let _ = FluxTcp::close(fd);
+        Fail::raise(SocketError::SocketIo { errno: option_error });
+    }
+    fd
+}
+
+pub fn tcp_close(fd: i32) eff [Ffi[FluxTcp]] {
+    let _ = FluxTcp::close(fd);
+}
+
+// Milliseconds on a monotonic clock.
+pub fn tcp_now_ms() -> u64 eff [Ffi[FluxClock], Fail[SocketError]] {
+    let mut ts = ClockTime { sec: 0, nsec: 0 };
+    let (rc, code) = FluxClock::clock_gettime(CLOCK_MONOTONIC, inout ts);
+    if rc != 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
+    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+}
+
+// Sleep on the monotonic clock. A signal ends the sleep early with an error
+// the retry policy sees instead of spinning.
+pub fn tcp_sleep_ms(millis: u64) eff [Ffi[FluxClock], Fail[SocketError]] {
+    let request = ClockTime {
+        sec: millis / MILLIS_PER_SECOND,
+        nsec: millis % MILLIS_PER_SECOND *% NANOS_PER_MILLI,
+    };
+    let mut rest = ClockTime { sec: 0, nsec: 0 };
+    let (rc, code) = FluxClock::nanosleep(in request, inout rest);
+    if rc != 0 {
+        Fail::raise(SocketError::SocketIo { errno: code });
+    }
 }

@@ -163,11 +163,20 @@ fn verify(vm: u64, regions: &[Region], reported: Limits) -> Result<VerifiedKvmSl
     KvmSlotPlan::from_regions(vm, regions)?.verify(&limits(reported))
 }
 
+fn port_error(error: Error) -> KvmError {
+    match error {
+        Error::UnexpectedExit(kvm_bindings::KVM_EXIT_HLT) => {
+            KvmError::UnexpectedExit("halted without port write".into())
+        }
+        other => guest_error(other, PORT_SLOTS),
+    }
+}
+
 fn port(value: u8, replay: bool) -> Result<GuestRun, KvmError> {
     let mut regions = [EMPTY_REGION; PORT_SLOTS];
     let mut byte = [0];
-    let run = binding::host_guest(false, value, replay, &mut regions, &mut byte)
-        .map_err(|error| guest_error(error, regions.len()))?;
+    let run =
+        binding::host_guest(false, value, replay, &mut regions, &mut byte).map_err(port_error)?;
     Ok(GuestRun {
         port: run.port,
         value: byte[0],
@@ -786,6 +795,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "vesper-port")]
     #[test]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
     fn abba_pvh_boot_image() {
@@ -986,6 +996,10 @@ mod tests {
 
     #[test]
     fn guest_setup_errors_match_the_rust_operations() {
+        assert_eq!(
+            port_error(Error::UnexpectedExit(kvm_bindings::KVM_EXIT_HLT)),
+            KvmError::UnexpectedExit("halted without port write".into())
+        );
         let limits_raw = binding::host_probe(true).unwrap();
         let single = Limits {
             max_slots: 1,
@@ -1023,19 +1037,50 @@ mod tests {
             binding::host_probe(true).map(limits),
             Ok(KvmHostLimits::default())
         );
+        let limits = KvmHostLimits::default();
+        let code = PlannedRegion {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: 0x1000,
+            memory_size: crate::PAGE_SIZE_4K,
+            userspace_addr: 0x10_0000,
+        };
+        let data = PlannedRegion {
+            slot: 1,
+            flags: KVM_MEM_READONLY,
+            guest_phys_addr: 0x2000,
+            userspace_addr: code.userspace_addr + code.memory_size,
+            ..code
+        };
+        let expected = KvmSlotPlan::from_regions_reference(GUEST_VM_ID, vec![code, data])
+            .unwrap()
+            .verify_reference(&limits)
+            .unwrap();
+        let mut cases = 0;
         for value in u8::MIN..=u8::MAX {
             let run = port(value, true).unwrap();
             assert_eq!((run.port, run.value), (GUEST_PORT, value));
             assert_eq!(run.exits, 3);
-            assert_eq!(run.plan.vm_id(), GUEST_VM_ID);
-            assert_eq!(run.plan.regions().len(), PORT_SLOTS);
-            assert_eq!(run.plan.regions()[1].flags, KVM_MEM_READONLY);
+            assert_eq!(comparable(&run.plan), comparable(&expected));
+            cases += 1;
         }
+        let ram = PlannedRegion {
+            guest_phys_addr: 0,
+            memory_size: REPLAY_RAM as u64,
+            ..code
+        };
+        let expected = KvmSlotPlan::from_regions_reference(PVH_VM_ID, vec![ram])
+            .unwrap()
+            .verify_reference(&KvmHostLimits {
+                readonly_mem: false,
+                ..limits
+            })
+            .unwrap();
         let run = pvh(true).unwrap();
         assert_eq!(run.port_bytes, [0x78, 1]);
-        assert_eq!(run.plan.vm_id(), PVH_VM_ID);
-        assert_eq!(run.plan.regions().len(), 1);
-        assert_eq!(run.plan.regions()[0].memory_size, 2 << 20);
+        assert_eq!(comparable(&run.plan), comparable(&expected));
+        cases += 1;
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
     #[test]
@@ -1071,6 +1116,10 @@ mod tests {
     fn comparable(plan: &VerifiedKvmSlotPlan) -> (u64, KvmHostLimits, Vec<PlannedRegion>) {
         // Each run allocates its own host addresses. Both constructors
         // verify alignment, coverage and disjointness before returning.
+        KvmSlotPlan::from_regions_reference(plan.vm_id(), plan.regions().to_vec())
+            .unwrap()
+            .verify_reference(&plan.limits())
+            .unwrap();
         let mut regions = plan.regions().to_vec();
         for region in &mut regions {
             region.userspace_addr = 0;

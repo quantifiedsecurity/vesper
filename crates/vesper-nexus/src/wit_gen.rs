@@ -173,6 +173,12 @@ impl std::error::Error for WitGenError {}
 /// `plugin`, or a qualified one) of the single WIT package in `source`.
 /// `None` selects the package's only world.
 pub fn generate(source: &str, world: Option<&str>) -> Result<WitBindings, WitGenError> {
+    generate_reference(source, world)
+}
+
+/// The independent wit-parser implementation for differential and ABBA tests.
+#[doc(hidden)]
+pub fn generate_reference(source: &str, world: Option<&str>) -> Result<WitBindings, WitGenError> {
     if source.len() > MAX_WIT_BYTES {
         return Err(WitGenError::TooLarge {
             len: source.len(),

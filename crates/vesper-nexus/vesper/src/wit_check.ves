@@ -25,12 +25,12 @@ use self::wit::{
     KEYWORD,
     LOWER_A,
     LPAREN,
-    MAX_ITEMS,
     METHOD,
     Member,
     NONE,
     NUMBER,
     OPEN,
+    PARSE,
     RADIX,
     RECORD,
     RESOURCE,
@@ -39,7 +39,6 @@ use self::wit::{
     SETTER,
     STATIC,
     Scope,
-    TOO_LARGE,
     UNDERSCORE,
     UPPER_A,
     UPPER_Z,
@@ -80,61 +79,68 @@ pub copy struct Edge {
     target: u64,
 }
 
-// Width and recursion are independent. Remember the longest resolved
-// path from every node, including paths visited through a shared suffix.
-const MAX_SCOPE_DEPTH: u64 = 256;
-const UNSEEN: u64 = 0;
-const VISITING: u64 = NONE;
+const UNSEEN: u8 = 0;
+const VISITING: u8 = 1;
+const RESOLVED: u8 = 2;
 
-fn visit_dependency(
-    id: u64,
-    depth: u64,
-    in edges: Slice[Edge],
-    inout heights: ChunkSeq[u64]
-) -> u64 eff [Fail[u64]] {
-    let state = heights.try_get(id).unwrap_or(VISITING);
-    check(state != VISITING);
-    if state != UNSEEN {
-        return NONE;
+// Iterative depth-first traversal. Each node retains the next outgoing
+// edge to inspect after its current dependency has been resolved.
+pub fn dependency_order(
+    count: u64,
+    in edges: Slice[Edge]
+) -> Result[ChunkSeq[u64], u64] eff [Fail[u64]] {
+    let mut next = ChunkSeq::with_capacity[u64](count);
+    next.resize(count, NONE);
+    let mut links = ChunkSeq::with_capacity[u64](edges.len());
+    links.resize(edges.len(), NONE);
+    // Link in reverse so each adjacency list follows declaration order.
+    let mut index = edges.len();
+    while index > 0 {
+        index = index -% 1;
+        let edge = match edges.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Fail::raise(PARSE),
+        };
+        links.try_set(index, next.try_get(edge.source).unwrap_or(NONE));
+        next.try_set(edge.source, index);
     }
-    if depth >= MAX_SCOPE_DEPTH {
-        return Fail::raise(TOO_LARGE);
-    }
-    heights.try_set(id, VISITING);
-    let mut height: u64 = 1;
-    for edge in edges {
-        if edge.source != id {
+    let mut state = ChunkSeq::with_capacity[u8](count);
+    state.resize(count, UNSEEN);
+    let mut order = ChunkSeq::with_capacity[u64](count);
+    let mut parent = ChunkSeq::with_capacity[u64](count);
+    parent.resize(count, NONE);
+    for root in 0..count {
+        if state.try_get(root).unwrap_or(UNSEEN) == RESOLVED {
             continue;
         }
-        if heights.try_get(edge.target).unwrap_or(UNSEEN) == VISITING {
-            return id;
-        }
-        let cycle = visit_dependency(edge.target, depth +% 1, in edges, inout heights);
-        if cycle != NONE {
-            return cycle;
-        }
-        let child = heights.try_get(edge.target).unwrap_or(UNSEEN);
-        if child >= MAX_SCOPE_DEPTH {
-            return Fail::raise(TOO_LARGE);
-        }
-        if height <= child {
-            height = child +% 1;
+        let mut node = root;
+        state.try_set(root, VISITING);
+        while node != NONE {
+            let current = next.try_get(node).unwrap_or(NONE);
+            if current == NONE {
+                state.try_set(node, RESOLVED);
+                order.push(node);
+                node = parent.try_get(node).unwrap_or(NONE);
+                continue;
+            }
+            next.try_set(node, links.try_get(current).unwrap_or(NONE));
+            let edge = match edges.try_get(current) {
+                Option::Some(value) => value,
+                Option::None => return Fail::raise(PARSE),
+            };
+            let target = edge.target;
+            let status = state.try_get(target).unwrap_or(VISITING);
+            if status == VISITING {
+                return Result::Err(node);
+            }
+            if status == UNSEEN {
+                state.try_set(target, VISITING);
+                parent.try_set(target, node);
+                node = target;
+            }
         }
     }
-    heights.try_set(id, height);
-    NONE
-}
-
-pub fn dependency_cycle(count: u64, in edges: Slice[Edge]) -> u64 eff [Fail[u64]] {
-    let mut heights = ChunkSeq::with_capacity[u64](count);
-    heights.resize(count, UNSEEN);
-    for i in 0..count {
-        let cycle = visit_dependency(i, 0, in edges, inout heights);
-        if cycle != NONE {
-            return cycle;
-        }
-    }
-    NONE
+    Result::Ok(order)
 }
 
 fn canonical(in b: Slice[u8], inout word.{pos}: Cursor, end: u64) -> u8 {
@@ -573,9 +579,6 @@ fn fields(
                 reject(inout message, in "`");
             }
         }
-        if names.len() >= MAX_ITEMS {
-            return Fail::raise(TOO_LARGE);
-        }
         names.push(name);
         if params || m.kind == RECORD {
             expect(in doc, inout body, COLON);
@@ -759,8 +762,18 @@ pub fn validate(in b: Slice[u8], in doc: Document, inout message: ChunkSeq[u8]) 
         }
         check(body.pos == body.end);
     }
+    // Check identical inherited ranges once, in diagnostic source order.
+    let mut checked = ChunkSeq::with_capacity[bool](doc.scopes.len());
+    checked.resize(doc.scopes.len(), false);
     for id in 0..doc.scopes.len() {
         let s = scope(in doc, id);
+        if s.world && s.members.pos < s.members.end {
+            let owner = item(in doc, s.members.pos).owner;
+            if checked.try_get(owner).unwrap_or(false) {
+                continue;
+            }
+            checked.try_set(owner, true);
+        }
         names(in b, in doc, s, inout message);
         let mut exports = false;
         for i in s.members.pos..s.members.end {

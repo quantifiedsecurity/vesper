@@ -18,7 +18,7 @@
 use crate::PAGE_SIZE_4K;
 use crate::fork::VmGenId;
 use crate::guest_mem::{GuestMemory, MemError};
-#[cfg(any(not(feature = "vesper-port"), test))]
+#[cfg(test)]
 use std::collections::BTreeSet;
 
 pub const VMGENID_BYTES: u64 = 16;
@@ -65,13 +65,10 @@ pub struct VmGenIdDtNode {
 pub struct VmGenIdDevice {
     gpa: u64,
     interrupt: u32,
-    #[cfg(feature = "vesper-port")]
     state: crate::binding::VmGenIdState,
-    #[cfg(not(feature = "vesper-port"))]
-    state: RustState,
 }
 
-#[cfg(any(not(feature = "vesper-port"), test))]
+#[cfg(test)]
 #[derive(Debug, Default)]
 struct RustState {
     current: Option<VmGenId>,
@@ -89,10 +86,7 @@ impl VmGenIdDevice {
         Ok(Self {
             gpa,
             interrupt,
-            #[cfg(feature = "vesper-port")]
             state: crate::binding::vmgenid_new(),
-            #[cfg(not(feature = "vesper-port"))]
-            state: RustState::default(),
         })
     }
     #[doc(hidden)]
@@ -115,35 +109,14 @@ impl VmGenIdDevice {
         b
     }
     pub fn current(&self) -> Option<VmGenId> {
-        #[cfg(feature = "vesper-port")]
-        {
-            crate::binding::vmgenid_current(&self.state).map(|(lo, hi)| VmGenId { lo, hi })
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            self.state.current
-        }
+        crate::binding::vmgenid_current(&self.state).map(|(lo, hi)| VmGenId { lo, hi })
     }
     pub fn notifications(&self) -> u64 {
-        #[cfg(feature = "vesper-port")]
-        {
-            crate::binding::vmgenid_notifications(&self.state)
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            self.state.notifications
-        }
+        crate::binding::vmgenid_notifications(&self.state)
     }
     /// Takes the pending notification (the VMM injects the interrupt).
     pub fn take_notification(&mut self) -> bool {
-        #[cfg(feature = "vesper-port")]
-        {
-            crate::binding::vmgenid_take(&mut self.state)
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            self.state.take_notification()
-        }
+        crate::binding::vmgenid_take(&mut self.state)
     }
     /// ACPI `ADDR` method result: low and high 32 bits of the id's address.
     pub fn acpi_addr_package(&self) -> [u32; 2] {
@@ -163,27 +136,22 @@ impl VmGenIdDevice {
         id: VmGenId,
         notify: bool,
     ) -> Result<(), VmGenIdError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            use crate::port_types::VmGenIdFault;
-            crate::binding::vmgenid_update(
-                &mut self.state,
-                id.lo,
-                id.hi,
-                notify,
-                memory.device_range_mut(self.gpa, VMGENID_LEN),
-            )
-            .map_err(|fault| match fault {
-                VmGenIdFault::ZeroId => VmGenIdError::ZeroId,
-                VmGenIdFault::Reused => VmGenIdError::Reused,
-                VmGenIdFault::Unmapped => VmGenIdError::Memory(MemError::OutOfBounds {
-                    gpa: self.gpa,
-                    len: VMGENID_BYTES,
-                }),
-            })
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        self.state.publish(self.gpa, memory, id, notify)
+        use crate::port_types::VmGenIdFault;
+        crate::binding::vmgenid_update(
+            &mut self.state,
+            id.lo,
+            id.hi,
+            notify,
+            memory.device_range_mut(self.gpa, VMGENID_LEN),
+        )
+        .map_err(|fault| match fault {
+            VmGenIdFault::ZeroId => VmGenIdError::ZeroId,
+            VmGenIdFault::Reused => VmGenIdError::Reused,
+            VmGenIdFault::Unmapped => VmGenIdError::Memory(MemError::OutOfBounds {
+                gpa: self.gpa,
+                len: VMGENID_BYTES,
+            }),
+        })
     }
 
     /// Initial id at boot: written, no notification.
@@ -206,7 +174,7 @@ impl VmGenIdDevice {
     }
 }
 
-#[cfg(any(not(feature = "vesper-port"), test))]
+#[cfg(test)]
 impl RustState {
     fn take_notification(&mut self) -> bool {
         std::mem::take(&mut self.notify_pending)
@@ -225,9 +193,6 @@ impl RustState {
         if self.published.contains(&id) {
             return Err(VmGenIdError::Reused);
         }
-        #[cfg(not(feature = "vesper-port"))]
-        memory.write(gpa, &VmGenIdDevice::encode(id))?;
-        #[cfg(feature = "vesper-port")]
         memory.write_reference(gpa, &VmGenIdDevice::encode_reference(id))?;
         self.published.insert(id);
         self.current = Some(id);
@@ -239,12 +204,52 @@ impl RustState {
     }
 }
 
-#[cfg(all(test, feature = "vesper-port"))]
+#[cfg(test)]
 mod publication {
     use super::*;
+    #[cfg(feature = "vesper-port")]
     use std::hint::black_box;
 
     const GPA: u64 = PAGE_SIZE_4K - VMGENID_BYTES;
+
+    #[test]
+    fn publication_matches_across_mapped_and_missing_addresses() {
+        let mut cases = 0;
+        let layout = [(0, PAGE_SIZE_4K), (2 * PAGE_SIZE_4K, PAGE_SIZE_4K)];
+        let mut guest = GuestMemory::new(&layout).unwrap();
+        let mut reference = GuestMemory::new_reference(&layout).unwrap();
+        for base in [
+            0,
+            PAGE_SIZE_4K,
+            2 * PAGE_SIZE_4K,
+            u64::MAX - (PAGE_SIZE_4K - 1),
+        ] {
+            for offset in (0..PAGE_SIZE_4K).step_by(VMGENID_ALIGN as usize) {
+                let address = base + offset;
+                let device = VmGenIdDevice::new(address, 5);
+                if !VmGenIdDevice::valid_addr_reference(address) {
+                    assert_eq!(device.unwrap_err(), VmGenIdError::BadAddress);
+                    cases += 1;
+                    continue;
+                }
+                let mut device = device.unwrap();
+                let mut rust = RustState::default();
+                for (lo, notify) in [(1, false), (2, true), (2, true), (3, false)] {
+                    let id = VmGenId { lo, hi: address };
+                    assert_eq!(
+                        device.publish(&mut guest, id, notify),
+                        rust.publish(address, &mut reference, id, notify)
+                    );
+                    assert_state(&device, &rust);
+                    assert_eq!(guest.port_view(), reference.port_view());
+                    cases += 1;
+                }
+                assert_eq!(device.take_notification(), rust.take_notification());
+            }
+        }
+        assert_eq!(cases, 8_180);
+        println!("\nflip-gate differential differences=0 cases={cases}");
+    }
 
     #[test]
     fn boot_restore_and_error_precedence_match_rust() {
@@ -325,8 +330,10 @@ mod publication {
         let mut rust = RustState::default();
         let mut guest = GuestMemory::new(&[(0, PAGE_SIZE_4K)]).unwrap();
         let mut reference = guest.clone();
+        let mut cases = 0;
         for authority in [u64::MAX, 0, 1, u64::MAX, 1, 0] {
             for i in 0..EPOCHS {
+                cases += 1;
                 let id = VmGenId {
                     lo: (i * SHUFFLE) % EPOCHS,
                     hi: authority,
@@ -341,9 +348,12 @@ mod publication {
             assert_state(&device, &rust);
             assert_eq!(guest.port_view(), reference.port_view());
         }
+        assert_eq!(cases, 3_072);
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
     #[test]
+    #[cfg(feature = "vesper-port")]
     #[ignore = "benchmark; run in release with --ignored --nocapture"]
     fn abba_vmgenid_publish() {
         fn run(memory: &mut GuestMemory, port: bool) -> u64 {

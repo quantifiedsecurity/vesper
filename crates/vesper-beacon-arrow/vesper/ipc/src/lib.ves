@@ -23,7 +23,7 @@ use self::flat::{
     target,
     vector,
 };
-use @vesper/beacon-arrow::{otap_delta_decode, otap_quasi_decode};
+use @vesper/beacon-arrow::otap_delta_decode;
 use @vesper/beacon-arrow::fb::{Fb, fb_new, padding};
 use @vesper/beacon-arrow::ipc::{framed_len, message, write_eos, write_framed};
 use @vesper/beacon-arrow::ipc_read::{
@@ -42,7 +42,7 @@ use @vesper/beacon-arrow::scalars::{
 };
 use @vesper/flux-compression::CompressionError;
 use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
-use self::columns::{Dictionaries, assemble, dictionaries};
+use self::columns::{Dictionaries, assemble, begin, dictionaries, finish};
 use self::plan::{Payload, TRACE_BYTES, otap_schema};
 use self::schema::{Column, Layout, Type, dictionary, empty, schema};
 
@@ -494,6 +494,7 @@ pub struct Writer {
     failed: bool,
     stream: Stream,
     dictionaries: Dictionaries,
+    row_indices: ChunkSeq[u32],
     wire: ChunkSeq[u8],
 }
 
@@ -507,6 +508,7 @@ pub fn writer_new(payload: u64, plain: bool, compressed: bool, cap: u64) -> Writ
         failed: false,
         stream: stream_new(),
         dictionaries: dictionaries(),
+        row_indices: ChunkSeq::new[u32](),
         wire: ChunkSeq::new[u8](),
     }
 }
@@ -521,12 +523,37 @@ pub fn writer_batch(
     in lengths: Slice[i64],
     in bytes: Slice[u8],
 ) -> bool {
+    write_batch(inout w, rows, in lengths, in bytes, false)
+}
+
+// Row-major scalar/list cells in schema order, with absolute identifiers.
+// The writer plans the columns and applies the schema's transport encoding.
+pub fn writer_rows(
+    inout w: Writer,
+    rows: u64,
+    in lengths: Slice[i64],
+    in bytes: Slice[u8],
+) -> bool {
+    write_batch(inout w, rows, in lengths, in bytes, true)
+}
+
+fn write_batch(
+    inout w: Writer,
+    rows: u64,
+    in lengths: Slice[i64],
+    in bytes: Slice[u8],
+    row_major: bool,
+) -> bool {
     if w.failed {
         return false;
     }
     w.wire.clear();
     let ok = handle Fail[Error] in {
-        assemble(inout w, rows, in lengths, in bytes);
+        if row_major && rows > 0 {
+            plan_rows(inout w, rows, in lengths, in bytes);
+        } else {
+            assemble(inout w, rows, in lengths, in bytes);
+        }
         true
     } with {
         return value => value,
@@ -534,6 +561,7 @@ pub fn writer_batch(
     };
     w.failed = !ok;
     if !ok {
+        w.row_indices.clear();
         w.wire.clear();
     }
     ok
@@ -589,9 +617,29 @@ fn column_end(start: u64, in lengths: Slice[i64], limit: u64) -> u64 eff [Fail[E
     end
 }
 
+fn parent_id(
+    id: u64,
+    prior: u64,
+    limit: u64,
+    repeat: bool,
+    encode: bool,
+    inout parents: ChunkSeq[u32],
+) -> u64 eff [Fail[Error]] {
+    let base = if repeat { prior } else { 0 };
+    if encode {
+        check(id >= base);
+        parents.push(wrapping_u32(id -% base));
+        return id;
+    }
+    check(id <= limit -% base);
+    parents.push(wrapping_u32(base +% id));
+    base +% id
+}
+
 fn attribute_ids(
     width: u64,
     plain: bool,
+    encode: bool,
     in lengths: Slice[i64],
     in cells: Slice[u8],
     inout parents: ChunkSeq[u32],
@@ -611,10 +659,10 @@ fn attribute_ids(
     let mut prior_key = Range { start: 0, len: 0 };
     let mut prior_value = prior_key;
     let mut prior_type: u64 = 0;
-    let mut raw = ChunkSeq::with_capacity[u8](n *% WORD);
-    let mut same = ChunkSeq::with_capacity[u8](n);
-    let mut decoded = ChunkSeq::with_capacity[u8](n *% WORD);
+    let max_id = if width == WORD { ID32_MAX } else { ID16_MAX };
+    let mut prior_id: u64 = 0;
     for i in 0..n {
+        let mut id: u64 = 0;
         let mut key = Range { start: 0, len: 0 };
         let mut value = key;
         let mut tag: u64 = 0;
@@ -626,10 +674,7 @@ fn attribute_ids(
             cursors.try_set(col, at +% len);
             if col == 0 {
                 check(len == width);
-                raw.extend(in cells[at..at +% width]);
-                for j in width..WORD {
-                    raw.push(0);
-                }
+                id = read(in cells, at, width);
             } else if col == KEY_COLUMN {
                 check(size >= 0 && is_utf8(in cells, at, at +% len));
                 key = Range { start: at, len };
@@ -661,26 +706,10 @@ fn attribute_ids(
             && selected != SERIALIZED_COLUMN
             && matching_cells(in cells, key, prior_key, false)
             && matching_cells(in cells, value, prior_value, tag == ATTR_DOUBLE);
-        same.push(if repeat { 1 } else { 0 });
+        prior_id = parent_id(id, prior_id, max_id, repeat, encode, inout parents);
         prior_key = key;
         prior_type = tag;
         prior_value = value;
-    }
-    for i in 0..raw.len() {
-        decoded.push(0);
-    }
-    let max_id = if width == WORD { ID32_MAX } else { ID16_MAX };
-    check(
-        otap_quasi_decode(
-            in raw.as_slice(),
-            in same.as_slice(),
-            max_id,
-            inout decoded.as_slice_mut(),
-        )
-            == 0
-    );
-    for i in 0..n {
-        parents.push(wrapping_u32(read(in decoded.as_slice(), i *% WORD, WORD)));
     }
 }
 
@@ -692,13 +721,17 @@ pub fn attribute_parents(
     inout parents: ChunkSeq[u32],
 ) -> bool {
     parents.clear();
-    handle Fail[Error] in {
-        attribute_ids(width, plain, in lengths, in cells, inout parents);
+    let ok = handle Fail[Error] in {
+        attribute_ids(width, plain, false, in lengths, in cells, inout parents);
         true
     } with {
         return value => value,
         raise(_, _) => false,
+    };
+    if !ok {
+        parents.clear();
     }
+    ok
 }
 
 const EVENT_COLUMNS: u64 = 5;
@@ -797,19 +830,123 @@ fn child_ids(
             && i > 0
             && real == prior_real
             && matching_cells(in cells, current, prior, real);
-        let base = if repeat { prior_id } else { 0 };
-        if encode {
-            check(id >= base);
-            parents.push(wrapping_u32(id -% base));
-            prior_id = id;
-        } else {
-            check(id <= max_id -% base);
-            prior_id = base +% id;
-            parents.push(wrapping_u32(prior_id));
-        }
+        prior_id = parent_id(id, prior_id, max_id, repeat, encode, inout parents);
         prior = current;
         prior_real = real;
     }
+}
+
+const RESOURCE_ID: u64 = 1;
+const SCOPE_ID: u64 = 4;
+
+fn write_id(inout cells: ChunkSeq[u8], at: u64, width: u64, id: u64) {
+    if width == SHORT {
+        let _ = cells.try_write_u16_le(at, wrapping_u16(id));
+    } else {
+        let _ = cells.try_write_u32_le(at, wrapping_u32(id));
+    }
+}
+
+fn plan_rows(inout w: Writer, rows: u64, in sizes: Slice[i64], in raw: Slice[u8])
+    eff [Fail[Error]] {
+    let continuing = begin(inout w, rows, raw.len());
+    let mut columns: u64 = 0;
+    let mut item = false;
+    for field in w.stream.layout.cols.as_slice() {
+        if !item && field.tag != Type::Structure {
+            columns = columns +% 1;
+        }
+        item = field.tag == Type::List;
+    }
+    check(sizes.len() == rows *% columns);
+    // MAX_BODY bounds byte offsets to u32. Reuse their storage for the
+    // parent column once the transpose has consumed the offsets.
+    w.row_indices.clear();
+    let mut cursor: u64 = 0;
+    for size in sizes {
+        w.row_indices.push(wrapping_u32(cursor));
+        check(size >= -1);
+        if size > 0 {
+            check(wrapping_u64(size) <= raw.len() -% cursor);
+            cursor = cursor +% wrapping_u64(size);
+        }
+    }
+    check(cursor == raw.len());
+    let payload = w.payload;
+    let main = payload == Payload::Logs || payload == Payload::Spans || payload == Payload::Metrics;
+    let points = payload == Payload::Numbers
+        || payload == Payload::Histograms
+        || payload == Payload::ExpHistograms;
+    let child = payload == Payload::Events
+        || payload == Payload::Links
+        || payload == Payload::NumberExemplars
+        || payload == Payload::HistogramExemplars
+        || payload == Payload::ExpHistogramExemplars;
+    let mut lengths = ChunkSeq::with_capacity[i64](sizes.len());
+    let mut cells = ChunkSeq::with_capacity[u8](raw.len());
+    let mut parent_at: u64 = 0;
+    for col in 0..columns {
+        if child && col == PARENT_COLUMN {
+            parent_at = cells.len();
+        }
+        let primary = col == 0 && (main || points || child);
+        let delta = primary
+            || (main && (col == RESOURCE_ID || col == SCOPE_ID))
+            || (points && col == PARENT_COLUMN);
+        let width = if primary && !main { WORD } else { SHORT };
+        let mut prior: u64 = 0;
+        for row in 0..rows {
+            let index = row *% columns +% col;
+            let size = sizes.try_get(index).unwrap_or(-1);
+            lengths.push(size);
+            if size >= 0 {
+                let at = wrapping_u64(w.row_indices.try_get(index).unwrap_or(0));
+                let begin = cells.len();
+                cells.extend(in raw[at..at +% wrapping_u64(size)]);
+                if delta && !w.plain {
+                    check(size == wrapping_i64(width));
+                    let id = read(in raw, at, width);
+                    check(id >= prior);
+                    write_id(inout cells, begin, width, id -% prior);
+                    prior = id;
+                }
+            }
+        }
+    }
+    w.row_indices.clear();
+    if !main && !points {
+        let parent = if child { PARENT_COLUMN } else { 0 };
+        let width = match w.stream.layout.cols.try_get(parent) {
+            Option::Some(c) => c.width,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        if child {
+            child_ids(
+                payload,
+                w.plain,
+                true,
+                in lengths.as_slice(),
+                in cells.as_slice(),
+                inout w.row_indices,
+            );
+        } else {
+            attribute_ids(
+                width,
+                w.plain,
+                true,
+                in lengths.as_slice(),
+                in cells.as_slice(),
+                inout w.row_indices,
+            );
+        }
+        check(w.row_indices.len() == rows);
+        for i in 0..rows {
+            let id = w.row_indices.try_get(i).unwrap_or(0);
+            write_id(inout cells, parent_at +% i *% width, width, wrapping_u64(id));
+        }
+        w.row_indices.clear();
+    }
+    finish(inout w, rows, in lengths.as_slice(), in cells.as_slice(), continuing);
 }
 
 // Transform the canonical parent_id column between absolute and wire IDs.

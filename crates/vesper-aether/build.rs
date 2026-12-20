@@ -56,14 +56,8 @@ fn main() {
         ("aarch64", "macos") => Some("aarch64-macos"),
         _ => None,
     };
-    // Rust remains the default host. Only the explicit Linux x86-64
-    // Vesper port + KVM or userfaultfd needs the Linux syscall bindings.
-    if cfg!(all(
-        feature = "vesper-port",
-        any(feature = "kvm", feature = "uffd")
-    )) && arch == "x86_64"
-        && os == "linux"
-    {
+    // Linux x86-64 userfaultfd and KVM both use the Vesper host ABI by default.
+    if cfg!(any(feature = "uffd", feature = "kvm")) && arch == "x86_64" && os == "linux" {
         vesper_port_harness::Port::new("aether_kvm", "vesper/kvm-abi")
             .binding("port/kvm_binding.rs")
             .build();
@@ -73,7 +67,7 @@ fn main() {
             .binding("port/artifact_binding.rs")
             .build();
     }
-    if cfg!(feature = "vesper-port") && arch == "x86_64" && os == "linux" {
+    if arch == "x86_64" && os == "linux" {
         vesper_port_harness::Port::new("aether_entropy", "vesper/entropy")
             .binding("port/entropy_binding.rs")
             .build();

@@ -5,7 +5,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-crypto:package"],
+            deps = [
+                "//crates/vesper-vault:port_package",
+                "//packages/vesper-crypto:package",
+            ],
         ),
     ],
     "crates/vesper-aether": [
@@ -380,7 +383,6 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:tls_package",
                 "//crates/vesper-flux:wire_package",
             ],
-            vsys = ["tcp-linux.vsys"],
         ),
         struct(
             name = "client_package",
@@ -405,6 +407,14 @@ LOOM_CRATES = {
             name = "pulse_package",
             directory = "vesper/pulse",
             deps = ["//crates/vesper-pulse/vesper:package"],
+            vsys = [
+                "clock-linux.vsys",
+                "clock-macos.vsys",
+                "clock-windows.vsys",
+                "tcp-linux.vsys",
+                "tcp-macos.vsys",
+                "tcp-windows.vsys",
+            ],
         ),
         struct(
             name = "records_package",
@@ -904,12 +914,6 @@ LOOM_CRATES = {
                 "//packages/vesper-quarry-tree:package",
                 "//packages/vesper-std/hash:package",
             ],
-        ),
-    ],
-    "crates/vesper-resonance": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
         ),
     ],
     "crates/vesper-silicon": [

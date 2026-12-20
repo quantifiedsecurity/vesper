@@ -11,11 +11,11 @@ The protocol follows `lean/ResonanceSpsc.lean`. `parallel_for` runs sequentially
 
 ## Output port and lease
 
-`port_new` builds an output port of preallocated period buffers. `lease` hands out one period as a `BufferLease`, a `linear struct`: it must end in `commit`, `emergency_silence_and_commit` or `abandon`, and a lease that is dropped without one is a compile-time error.
+`port_new` builds an output port of preallocated period buffers. `lease` hands out one period as a `BufferLease`, a `linear struct`: it must end in `commit`, `emergency_silence_and_commit`, `abandon` or `forfeit`, and a lease that is dropped without one is a compile-time error.
 
 * `write_frame` writes frames in order and checks the channel count and finiteness through `@vesper/resonance`.
 * `commit` takes a fully written period and hands an incomplete one back. `emergency_silence_and_commit` zero-fills the unwritten frames. A lease from another port is always handed back.
-* `abandon` gives a lease up deliberately; the audit counts it as leaked and the buffer is not recycled.
+* `abandon` gives a lease up deliberately; the audit counts it as leaked and the buffer is not recycled. A lease from another port is handed back unchanged and nothing is counted; `forfeit` ends such a lease and returns the id of the port that issued it.
 * `complete` is the driver side: it copies the oldest committed period out in commit order and recycles the buffer. `audit` returns the issued, committed, silenced and leaked counts.
 
 ## Denormals and the stress test

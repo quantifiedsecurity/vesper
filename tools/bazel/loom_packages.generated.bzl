@@ -186,6 +186,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-quarry-txn-probe",
     "packages/vesper-quarry-wal",
     "packages/vesper-quarry-wal-probe",
+    "packages/vesper-resonance",
     "packages/vesper-resonance-rt",
     "packages/vesper-run",
     "packages/vesper-run-host",

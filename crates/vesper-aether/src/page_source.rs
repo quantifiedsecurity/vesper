@@ -32,12 +32,7 @@ pub trait PageSource {
     /// Each entry must agree with `fill`. A missing entry denotes a zero
     /// page. Return `None` for the entire view if a read could fail or needs
     /// a callback, for example to verify a CAS blob on demand.
-    #[cfg(all(
-        feature = "vesper-port",
-        feature = "uffd",
-        target_os = "linux",
-        target_arch = "x86_64"
-    ))]
+    #[cfg(all(feature = "uffd", target_os = "linux", target_arch = "x86_64"))]
     fn resident_pages(&self) -> Option<Vec<Option<&[u8; PAGE_BYTES]>>> {
         None
     }

@@ -36,6 +36,7 @@ use @vesper/quarry-tree::leaf::{
     HEAD_WORDS,
 };
 use @vesper/quarry-tree::mem::{MemPager, mem_has, mem_ids, mem_pager};
+use @vesper/quarry-tree::secondary::{apply, row_prefixes};
 use @vesper/quarry-tree::tree::{Visitor, insert, new_leaf, remove, tree_check, tree_pages, visit};
 use @vesper/tool-kit::{
     Arguments, argument, argument_count, arguments, parse_decimal, print, push_decimal
@@ -48,6 +49,7 @@ const SCRIPT_ARGUMENT: u64 = 0;
 const LINE_FEED: u8 = 10;
 const SPACE: u8 = 32;
 const DASH: u8 = 45;
+const COLON: u8 = 58;
 const LETTER_S: u8 = 115;
 const LETTER_W: u8 = 119;
 const DIGIT_ZERO: u8 = 48;
@@ -310,6 +312,88 @@ fn run_check(in pager: MemPager, root: u64, in tags: Slice[u8], inout text: Chun
     }
 }
 
+// The set of `PX:VALUE` words `lo..hi` of an `apply` line, one column.
+fn prefix_set(in words: Slice[ChunkSeq[u8]], lo: u64, hi: u64) -> Entries {
+    let mut e = entries_new(1);
+    for i in lo..hi {
+        match words.try_get(i) {
+            Option::Some(w) => {
+                let s = w.as_slice();
+                let mut colon: u64 = 0;
+                for k in 0..s.len() {
+                    if s.try_get(k).unwrap_or(0) == COLON {
+                        colon = k;
+                        break;
+                    }
+                }
+                let mut px: u64 = 0;
+                let _ = parse_decimal(in s[0..colon], inout px);
+                e.n = e.n +% 1;
+                e.flat.push(px);
+                e.flat.push(0);
+                e.flat.push(0);
+                push_value(inout e, in s[colon +% 1..s.len()]);
+            },
+            Option::None => {},
+        }
+    }
+    e
+}
+
+fn run_rowpx(
+    in pager: MemPager,
+    root: u64,
+    in tags: Slice[u8],
+    inout text: ChunkSeq[u8],
+    in words: Slice[ChunkSeq[u8]]
+) {
+    match row_prefixes(
+        in pager,
+        in tags,
+        root,
+        word_number(in words, 1),
+        word_number(in words, 2)
+    ) {
+        Result::Ok(found) => {
+            push_text(inout text, in " ok ");
+            push_number(inout text, found.n);
+            text.push(LINE_FEED);
+            for i in 0..found.n {
+                push_entry_line(inout text, in found, i);
+            }
+        },
+        Result::Err(err) => push_error(inout text, err),
+    }
+}
+
+fn run_apply(
+    inout pager: MemPager,
+    inout root: u64,
+    cfg: TreeCfg,
+    in tags: Slice[u8],
+    inout text: ChunkSeq[u8],
+    in words: Slice[ChunkSeq[u8]],
+) {
+    let mut sep = words.len();
+    for k in 2..words.len() {
+        if word_is(in words, k, in "/") {
+            sep = k;
+            break;
+        }
+    }
+    let before = prefix_set(in words, 2, sep);
+    let after = prefix_set(in words, sep +% 1, words.len());
+    match apply(inout pager, cfg, in tags, root, word_number(in words, 1), in before, in after) {
+        Result::Ok(r) => {
+            root = r;
+            push_text(inout text, in " ok ");
+            push_number(inout text, r);
+            text.push(LINE_FEED);
+        },
+        Result::Err(err) => push_error(inout text, err),
+    }
+}
+
 fn command(
     inout pager: MemPager,
     inout root: u64,
@@ -356,6 +440,12 @@ fn command(
     } else if word_is(in words, 0, in "vis") {
         push_text(inout text, in "vis");
         run_visit(in pager, tags.len(), root, inout text, in words);
+    } else if word_is(in words, 0, in "rowpx") {
+        push_text(inout text, in "rowpx");
+        run_rowpx(in pager, root, in tags, inout text, in words);
+    } else if word_is(in words, 0, in "apply") {
+        push_text(inout text, in "apply");
+        run_apply(inout pager, inout root, cfg, in tags, inout text, in words);
     } else if word_is(in words, 0, in "pages") {
         push_text(inout text, in "pages");
         run_pages(in pager, root, inout text);

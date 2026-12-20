@@ -4,9 +4,9 @@
 Model identifier: `vesper.resonance.stability-model/1`.
 
 Two models over exact rational arithmetic (`Rat`), each proved in full. Neither
-is a theorem about Rust code or about IEEE-754 `f32` arithmetic:
-`crates/vesper-resonance` evaluates the same equations in `f32` (scalar and
-`std::arch` SIMD), and its tests check boundedness on concrete runs.
+is a theorem about code or about IEEE-754 `f32` arithmetic:
+`packages/vesper-resonance` evaluates the same equations in `f32` (scalar and
+SIMD), and its replay tests check boundedness on concrete runs.
 
 ## 1. TPT state-variable filter (the `SvfBank` voice)
 
@@ -45,7 +45,7 @@ Lyapunov function `V(c) = W k c = c1² + k c1 c2 + c2²` (positive definite for
 
 Gains `kp ki kd dt`, torque limit `τ ≥ 0` and integrator limit `ι ≥ 0`. A sample
 is `some (setpoint, measurement)` or `none` (a non-finite sample, which the
-Rust controller reports as a fault). On a sample the integrator becomes
+controller reports as a fault). On a sample the integrator becomes
 `clamp (-ι) ι (i + ki e dt)` and the command is `clamp (-τ) τ u`; on a fault
 the command is safe torque `0` and the state is unchanged.
 
@@ -55,7 +55,7 @@ the command is safe torque `0` and the state is unchanged.
 * `pid_invariant`: along any sample sequence (faults included) every state
   keeps `-ι ≤ i ≤ ι` and every command keeps `-τ ≤ u ≤ τ`.
 
-Rational arithmetic has no NaN or overflow; the Rust controller turns those
+Rational arithmetic has no NaN or overflow; the controller turns those
 into typed faults before committing state, which is the `none` branch here.
 -/
 
@@ -63,7 +63,7 @@ namespace Vesper.ResonanceStability
 
 def modelId : String := "vesper.resonance.stability-model/1"
 def modelClaim : String :=
-  "SVF BIBO and torque-clamp models over Rat; not a proof about the Rust implementation or f32"
+  "SVF BIBO and torque-clamp models over Rat; not a proof about the Vesper implementation or f32"
 
 /-! ## Algebraic helpers -/
 

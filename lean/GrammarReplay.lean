@@ -1,7 +1,7 @@
 import GrammarCertificate
 
 /-! Differential replay of the production, table and decision rows exported by
-vesper-syntax. Symbols and tokens remain distinct even when spelled alike. -/
+vesper-oracles. Symbols and tokens remain distinct even when spelled alike. -/
 
 namespace Vesper.GrammarNonMalleability.LL.Certificate
 

@@ -1,0 +1,809 @@
+// Module corim_store of @vesper/aegis: the CCA endorsement store of
+// src/corim.rs: `CcaCorimStore::add` (validate a CoRIM against the CCA
+// endorsement profiles and keep its reference values and attestation keys)
+// and the reference-value and attestation-key bookkeeping around the
+// checks of module corim_cca. The checks themselves are corim_cca's; this
+// module packs the model into the words they read and builds the store's
+// entries from what they accepted (src/port.rs `corim_validate_cca_and_add`).
+use self::AtErr;
+use self::cbor_call::zeros_u64;
+use self::cca_error::cca_attest_error;
+use self::cca_types::CcaEndorsement;
+use self::chain::ec_public_key_from_pem;
+use self::corim_cca::corim_validate_cca;
+use self::corim_types::{
+    AttestKeyTriple,
+    CcaPlatformReference,
+    CcaRealmReference,
+    CcaRotpkReference,
+    CcaCorimStore,
+    CcaSwReference,
+    ClassId,
+    Comid,
+    Corim,
+    CorimProfile,
+    CryptoKey,
+    Digest,
+    Instance,
+    Measurement,
+    Mkey,
+    RawValue,
+    ReferenceTriple,
+};
+use self::error::AttestError;
+
+// The two CCA endorsement profiles (corim.rs).
+const CCA_PLATFORM_ENDORSEMENT_PROFILE: Str = "tag:arm.com,2025:cca_platform#1.0.0";
+const CCA_REALM_ENDORSEMENT_PROFILE: Str = "tag:arm.com,2025:cca_realm#1.0.0";
+const NANOS_PER_SECOND: u64 = 1000000000;
+
+// Words that the packers hand to corim_validate_cca (corim_cca.ves): the
+// operation, then for each class ID, mkey, crypto key and instance its kind.
+const VALIDATE_OP_CORIM: u64 = 0;
+const VALIDATE_OP_PLATFORM_REFS: u64 = 1;
+const VALIDATE_OP_PLATFORM_AK: u64 = 2;
+const CLASS_ID_ABSENT: u64 = 0;
+const CLASS_ID_BYTES: u64 = 1;
+const CLASS_ID_OTHER: u64 = 2;
+const MKEY_ABSENT: u64 = 0;
+const MKEY_TEXT: u64 = 1;
+const MKEY_OTHER: u64 = 2;
+const CRYPTO_KEY_BYTES: u64 = 0;
+const CRYPTO_KEY_PKIX: u64 = 1;
+const CRYPTO_KEY_OTHER: u64 = 2;
+const INSTANCE_ABSENT: u64 = 0;
+const INSTANCE_UEID: u64 = 1;
+const INSTANCE_OTHER: u64 = 2;
+// corim_validate_cca's result for a platform (not realm) CoRIM.
+const VALIDATE_MODE_PLATFORM: u64 = 0;
+
+// The measurement keys of the CCA profiles.
+const MKEY_SOFTWARE_COMPONENT: Str = "cca.software-component";
+const MKEY_PLATFORM_CONFIG: Str = "cca.platform-config";
+const MKEY_PLATFORM_MANUFACTURING_CONFIG: Str = "cca.platform-manufacturing-config";
+const MKEY_ROTPK_PREFIX: Str = "cca.rotpk.";
+const MKEY_ROTPK_PREFIX_LEN: u64 = 10;
+const MKEY_REM0: Str = "cca.rem0";
+const MKEY_REM1: Str = "cca.rem1";
+const MKEY_REM2: Str = "cca.rem2";
+const MKEY_REM3: Str = "cca.rem3";
+const MKEY_RIM: Str = "cca.rim";
+const MKEY_RPV: Str = "cca.rpv";
+const ASCII_DOT: u8 = 46;
+const ASCII_ZERO: u8 = 48;
+const DECIMAL_BASE: u64 = 10;
+const CCA_REMS: u64 = 4;
+
+// Initial capacity of the words and bytes handed to the validator.
+const PACK_WORDS_CAPACITY: u64 = 256;
+const PACK_BYTES_CAPACITY: u64 = 2048;
+
+// A byte string appended to `b`; its offset and length are pushed to `w`.
+fn push_bytes(inout b: ChunkSeq[u8], in s: Slice[u8]) -> (u64, u64) {
+    let off = b.len();
+    b.extend(in s);
+    (off, s.len())
+}
+
+fn b2w(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+fn text_is(in t: Slice[u8], lit: Str) -> bool {
+    t.eq(in lit.as_bytes())
+}
+
+// A copy of a byte string.
+pub fn copy_bytes(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut c: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](s.len());
+    c.extend(in s);
+    c
+}
+
+pub fn copy_opt_bytes(in o: Option[ChunkSeq[u8]]) -> Option[ChunkSeq[u8]] {
+    match o {
+        Option::Some(v) => Option::Some(copy_bytes(in v.as_slice())),
+        Option::None => Option::None,
+    }
+}
+
+fn copy_raw(in r: RawValue) -> RawValue {
+    RawValue { value: copy_bytes(in r.value.as_slice()), mask: copy_opt_bytes(in r.mask) }
+}
+
+fn copy_digests(in ds: ChunkSeq[Digest]) -> ChunkSeq[Digest] {
+    let mut copies: ChunkSeq[Digest] = ChunkSeq::new[Digest]();
+    let mut i = 0;
+    loop {
+        if i == ds.len() {
+            break;
+        }
+        match ds.try_get(i) {
+            Option::Some(d) =>
+                copies.push(Digest { alg: d.alg, value: copy_bytes(in d.value.as_slice()) }),
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    copies
+}
+
+// The class ID of `env` when it is tagged bytes, else empty.
+fn class_bytes(in t: ReferenceTriple) -> ChunkSeq[u8] {
+    match t.environment.class_id {
+        Option::Some(c) => match c {
+            ClassId::ClBytes(b) => copy_bytes(in b.as_slice()),
+            _ => ChunkSeq::new[u8](),
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// The packed class ID: its kind, and for tagged bytes its length (platform
+// packing) or its offset and length in `b` (realm packing).
+fn pack_class_len(inout w: ChunkSeq[u64], in c: Option[ClassId]) {
+    match c {
+        Option::None => {
+            w.push(CLASS_ID_ABSENT);
+            w.push(0);
+        }
+        Option::Some(id) => match id {
+            ClassId::ClBytes(bytes) => {
+                w.push(CLASS_ID_BYTES);
+                w.push(bytes.len());
+            }
+            _ => {
+                w.push(CLASS_ID_OTHER);
+                w.push(0);
+            }
+        },
+    }
+}
+
+fn pack_class_at(inout w: ChunkSeq[u64], inout b: ChunkSeq[u8], in c: Option[ClassId]) {
+    match c {
+        Option::None => {
+            w.push(CLASS_ID_ABSENT);
+            w.push(0);
+            w.push(0);
+        }
+        Option::Some(id) => match id {
+            ClassId::ClBytes(bytes) => {
+                let (off, len) = push_bytes(inout b, in bytes.as_slice());
+                w.push(CLASS_ID_BYTES);
+                w.push(off);
+                w.push(len);
+            }
+            _ => {
+                w.push(CLASS_ID_OTHER);
+                w.push(0);
+                w.push(0);
+            }
+        },
+    }
+}
+
+fn pack_measurements(
+    in ms: ChunkSeq[Measurement],
+    copy_digest_bytes: bool,
+    inout w: ChunkSeq[u64],
+    inout b: ChunkSeq[u8],
+) {
+    w.push(ms.len());
+    let mut i = 0;
+    loop {
+        if i == ms.len() {
+            break;
+        }
+        match ms.try_get(i) {
+            Option::Some(m) => pack_measurement(in m, copy_digest_bytes, inout w, inout b),
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+}
+
+fn pack_measurement(
+    in m: Measurement,
+    copy_digest_bytes: bool,
+    inout w: ChunkSeq[u64],
+    inout b: ChunkSeq[u8],
+) {
+    w.push(b2w(m.has_authorized_by));
+    match m.mkey {
+        Option::None => {
+            w.push(MKEY_ABSENT);
+            w.push(0);
+            w.push(0);
+        }
+        Option::Some(k) => match k {
+            Mkey::MkText(t) => {
+                let (off, len) = push_bytes(inout b, in t.as_slice());
+                w.push(MKEY_TEXT);
+                w.push(off);
+                w.push(len);
+            }
+            _ => {
+                w.push(MKEY_OTHER);
+                w.push(0);
+                w.push(0);
+            }
+        },
+    }
+    w.push(b2w(m.values.other_keys.len() != 0));
+    w.push(b2w(match m.values.version {
+        Option::Some(_) => true,
+        Option::None => false,
+    }));
+    w.push(b2w(m.values.version_has_scheme));
+    w.push(m.values.digests.len());
+    let mut d = 0;
+    loop {
+        if d == m.values.digests.len() {
+            break;
+        }
+        match m.values.digests.try_get(d) {
+            Option::Some(dg) => {
+                w.push(wrapping_u64(dg.alg));
+                if copy_digest_bytes {
+                    let (off, len) = push_bytes(inout b, in dg.value.as_slice());
+                    w.push(off);
+                    w.push(len);
+                } else {
+                    w.push(0);
+                    w.push(dg.value.len());
+                }
+            }
+            Option::None => {}
+        }
+        d = d +% 1;
+    }
+    match m.values.raw_value {
+        Option::None => {
+            w.push(0);
+            w.push(0);
+            w.push(0);
+            w.push(0);
+        }
+        Option::Some(rv) => {
+            w.push(1);
+            w.push(rv.value.len());
+            match rv.mask {
+                Option::Some(mask) => {
+                    w.push(1);
+                    w.push(mask.len());
+                }
+                Option::None => {
+                    w.push(0);
+                    w.push(0);
+                }
+            }
+        }
+    }
+    w.push(b2w(match m.values.name {
+        Option::Some(_) => true,
+        Option::None => false,
+    }));
+    w.push(m.values.cryptokeys.len());
+    let mut k = 0;
+    loop {
+        if k == m.values.cryptokeys.len() {
+            break;
+        }
+        match m.values.cryptokeys.try_get(k) {
+            Option::Some(ck) => match ck {
+                CryptoKey::CkBytes(bytes) => {
+                    w.push(CRYPTO_KEY_BYTES);
+                    w.push(bytes.len());
+                }
+                CryptoKey::CkPkixBase64Key(_) => {
+                    w.push(CRYPTO_KEY_PKIX);
+                    w.push(0);
+                }
+                CryptoKey::CkOther(_) => {
+                    w.push(CRYPTO_KEY_OTHER);
+                    w.push(0);
+                }
+            },
+            Option::None => {}
+        }
+        k = k +% 1;
+    }
+}
+
+fn has_instance(in t: ReferenceTriple) -> bool {
+    match t.environment.instance {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn pack_plat_refs(in c: Comid, inout w: ChunkSeq[u64], inout b: ChunkSeq[u8]) {
+    w.push(c.reference_values.len());
+    let mut i = 0;
+    loop {
+        if i == c.reference_values.len() {
+            break;
+        }
+        match c.reference_values.try_get(i) {
+            Option::Some(t) => {
+                w.push(b2w(t.environment.has_group));
+                w.push(b2w(has_instance(in t)));
+                w.push(b2w(t.environment.has_class));
+                pack_class_len(inout w, in t.environment.class_id);
+                pack_measurements(in t.measurements, false, inout w, inout b);
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+}
+
+fn pack_realm_comid(in c: Comid, inout w: ChunkSeq[u64], inout b: ChunkSeq[u8]) {
+    w.push(c.attest_keys.len());
+    w.push(c.reference_values.len());
+    let mut i = 0;
+    loop {
+        if i == c.reference_values.len() {
+            break;
+        }
+        match c.reference_values.try_get(i) {
+            Option::Some(t) => {
+                w.push(b2w(t.environment.has_group));
+                w.push(b2w(has_instance(in t)));
+                w.push(b2w(t.environment.has_class));
+                pack_class_at(inout w, inout b, in t.environment.class_id);
+                pack_measurements(in t.measurements, true, inout w, inout b);
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+}
+
+fn pack_plat_ak(i: u64, in t: AttestKeyTriple, inout w: ChunkSeq[u64]) {
+    w.push(VALIDATE_OP_PLATFORM_AK);
+    w.push(i);
+    w.push(b2w(t.has_conditions));
+    w.push(b2w(t.environment.has_group));
+    w.push(b2w(t.environment.has_class));
+    pack_class_len(inout w, in t.environment.class_id);
+    match t.environment.instance {
+        Option::None => {
+            w.push(INSTANCE_ABSENT);
+            w.push(0);
+            w.push(0);
+        }
+        Option::Some(inst) => match inst {
+            Instance::InUeid(u) => {
+                w.push(INSTANCE_UEID);
+                w.push(u.len());
+                w.push(match u.try_get(0) {
+                    Option::Some(first) => widen_u64(first),
+                    Option::None => 0,
+                });
+            }
+            _ => {
+                w.push(INSTANCE_OTHER);
+                w.push(0);
+                w.push(0);
+            }
+        },
+    }
+    w.push(t.keys.len());
+    let first_pkix = match t.keys.try_get(0) {
+        Option::Some(k) => match k {
+            CryptoKey::CkPkixBase64Key(_) => true,
+            _ => false,
+        },
+        Option::None => false,
+    };
+    w.push(b2w(first_pkix));
+}
+
+// The words of a corim_validate_cca call that need no bytes.
+fn validate_ak(now_sec: u64, in w: ChunkSeq[u64]) -> u64 eff [Fail[AttestError]] {
+    let empty = "".as_bytes();
+    handle Fail[AtErr] in {
+        corim_validate_cca(now_sec, in w.as_slice(), in empty)
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(cca_attest_error(e))
+    }
+}
+
+fn validate(now_sec: u64, in w: ChunkSeq[u64], in b: ChunkSeq[u8]) -> u64 eff [Fail[AttestError]] {
+    handle Fail[AtErr] in {
+        corim_validate_cca(now_sec, in w.as_slice(), in b.as_slice())
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(cca_attest_error(e))
+    }
+}
+
+pub fn cca_corim_store_new() -> CcaCorimStore {
+    CcaCorimStore {
+        platform: ChunkSeq::new[CcaPlatformReference](),
+        realm: ChunkSeq::new[CcaRealmReference](),
+        endorsements: ChunkSeq::new[CcaEndorsement](),
+    }
+}
+
+// The profile URI of a CoRIM, when it has one.
+fn profile_is(in corim: Corim, lit: Str) -> bool {
+    match corim.profile {
+        Option::Some(p) => match p {
+            CorimProfile::CpUri(u) => text_is(in u.as_slice(), lit),
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn total_attest_keys(in corim: Corim) -> u64 {
+    let mut total: u64 = 0;
+    let mut i = 0;
+    loop {
+        if i == corim.comids.len() {
+            break;
+        }
+        match corim.comids.try_get(i) {
+            Option::Some(c) => total = total +% c.attest_keys.len(),
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    total
+}
+
+// The software-component reference of a validated measurement.
+fn build_sw_reference(in m: Measurement) -> CcaSwReference {
+    let signer_id = match m.values.cryptokeys.try_get(0) {
+        Option::Some(ck) => match ck {
+            CryptoKey::CkBytes(b) => copy_bytes(in b.as_slice()),
+            _ => ChunkSeq::new[u8](),
+        },
+        Option::None => ChunkSeq::new[u8](),
+    };
+    CcaSwReference {
+        name: copy_opt_bytes(in m.values.name),
+        version: copy_opt_bytes(in m.values.version),
+        digests: copy_digests(in m.values.digests),
+        signer_id,
+    }
+}
+
+fn copy_raw_opt(in r: Option[RawValue]) -> Option[RawValue] {
+    match r {
+        Option::Some(v) => Option::Some(copy_raw(in v)),
+        Option::None => Option::None,
+    }
+}
+
+// The index in "cca.rotpk.<CM|DM>.<n>": the decimal digits after the last
+// dot.
+fn rotpk_index(in key: Slice[u8], dot: u64) -> u64 {
+    let mut n: u64 = 0;
+    let mut i = dot +% 1;
+    loop {
+        if i >= key.len() {
+            break;
+        }
+        n = n *% DECIMAL_BASE
+            +% (widen_u64(key.try_get(i).unwrap_or(ASCII_ZERO)) -% widen_u64(ASCII_ZERO));
+        i = i +% 1;
+    }
+    n
+}
+
+// The reference of a validated "cca.rotpk.<name>.<n>" measurement.
+fn build_rotpk_reference(in key: Slice[u8], in m: Measurement) -> CcaRotpkReference {
+    let prefix_len: u64 = MKEY_ROTPK_PREFIX_LEN;
+    let mut dot = prefix_len;
+    let mut i = prefix_len;
+    loop {
+        if i >= key.len() {
+            break;
+        }
+        if key.try_get(i).unwrap_or(0) == ASCII_DOT {
+            dot = i;
+            break;
+        }
+        i = i +% 1;
+    }
+    let mut hashes: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut k = 0;
+    loop {
+        if k == m.values.cryptokeys.len() {
+            break;
+        }
+        match m.values.cryptokeys.try_get(k) {
+            Option::Some(ck) => match ck {
+                CryptoKey::CkBytes(b) => hashes.push(copy_bytes(in b.as_slice())),
+                _ => {}
+            },
+            Option::None => {}
+        }
+        k = k +% 1;
+    }
+    CcaRotpkReference {
+        name: copy_bytes(key[prefix_len..dot]),
+        index: rotpk_index(in key, dot),
+        hashes,
+    }
+}
+
+// build_plat_ref: the platform reference of a validated reference triple.
+fn build_plat_ref(in t: ReferenceTriple) -> CcaPlatformReference {
+    let mut sw_components: ChunkSeq[CcaSwReference] = ChunkSeq::new[CcaSwReference]();
+    let mut config: Option[RawValue] = Option::None;
+    let mut manufacturing_config: Option[RawValue] = Option::None;
+    let mut rotpks: ChunkSeq[CcaRotpkReference] = ChunkSeq::new[CcaRotpkReference]();
+    let mut i = 0;
+    loop {
+        if i == t.measurements.len() {
+            break;
+        }
+        match t.measurements.try_get(i) {
+            Option::Some(m) => match m.mkey {
+                Option::Some(mk) => match mk {
+                    Mkey::MkText(key) => {
+                        if text_is(in key.as_slice(), MKEY_SOFTWARE_COMPONENT) {
+                            sw_components.push(build_sw_reference(in m));
+                        } else if text_is(in key.as_slice(), MKEY_PLATFORM_CONFIG) {
+                            config = copy_raw_opt(in m.values.raw_value);
+                        } else if text_is(in key.as_slice(), MKEY_PLATFORM_MANUFACTURING_CONFIG) {
+                            manufacturing_config = copy_raw_opt(in m.values.raw_value);
+                        } else {
+                            rotpks.push(build_rotpk_reference(in key.as_slice(), in m));
+                        }
+                    }
+                    _ => {}
+                },
+                Option::None => {}
+            },
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    CcaPlatformReference {
+        implementation_id: class_bytes(in t),
+        sw_components,
+        config,
+        manufacturing_config,
+        rotpks,
+    }
+}
+
+fn first_digest_value(in m: Measurement) -> Option[ChunkSeq[u8]] {
+    match m.values.digests.try_get(0) {
+        Option::Some(d) => Option::Some(copy_bytes(in d.value.as_slice())),
+        Option::None => Option::None,
+    }
+}
+
+// build_realm_ref: the realm reference of a validated reference triple.
+fn build_realm_ref(in t: ReferenceTriple) -> CcaRealmReference {
+    let mut rems: ChunkSeq[Option[ChunkSeq[u8]]] = ChunkSeq::new[Option[ChunkSeq[u8]]]();
+    let mut r = 0;
+    loop {
+        if r == CCA_REMS {
+            break;
+        }
+        rems.push(Option::None);
+        r = r +% 1;
+    }
+    let mut personalization: Option[ChunkSeq[u8]] = Option::None;
+    let mut i = 0;
+    loop {
+        if i == t.measurements.len() {
+            break;
+        }
+        match t.measurements.try_get(i) {
+            Option::Some(m) => match m.mkey {
+                Option::Some(mk) => match mk {
+                    Mkey::MkText(key) => {
+                        if text_is(in key.as_slice(), MKEY_REM0) {
+                            rems.try_set(0, first_digest_value(in m));
+                        } else if text_is(in key.as_slice(), MKEY_REM1) {
+                            rems.try_set(1, first_digest_value(in m));
+                        } else if text_is(in key.as_slice(), MKEY_REM2) {
+                            rems.try_set(2, first_digest_value(in m));
+                        } else if text_is(in key.as_slice(), MKEY_REM3) {
+                            rems.try_set(3, first_digest_value(in m));
+                        } else if text_is(in key.as_slice(), MKEY_RPV) {
+                            personalization = match m.values.raw_value {
+                                Option::Some(rv) =>
+                                    Option::Some(copy_bytes(in rv.value.as_slice())),
+                                Option::None => Option::None,
+                            };
+                        }
+                    }
+                    _ => {}
+                },
+                Option::None => {}
+            },
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    CcaRealmReference { rim: class_bytes(in t), rems, personalization }
+}
+
+// The endorsement of one validated attestation-key triple.
+fn build_endorsement(in t: AttestKeyTriple) -> CcaEndorsement eff [Fail[AttestError]] {
+    let implementation_id = match t.environment.class_id {
+        Option::Some(c) => match c {
+            ClassId::ClBytes(bytes) => copy_bytes(in bytes.as_slice()),
+            _ => ChunkSeq::new[u8](),
+        },
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let instance_id = match t.environment.instance {
+        Option::Some(inst) => match inst {
+            Instance::InUeid(u) => copy_bytes(in u.as_slice()),
+            _ => ChunkSeq::new[u8](),
+        },
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let mut pem: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match t.keys.try_get(0) {
+        Option::Some(k) => match k {
+            CryptoKey::CkPkixBase64Key(p) => pem.extend(in p.as_slice()),
+            _ => {}
+        },
+        Option::None => {}
+    }
+    let cpak = ec_public_key_from_pem(in pem.as_slice());
+    CcaEndorsement { instance_id, implementation_id: Option::Some(implementation_id), cpak }
+}
+
+// CcaCorimStore::add: validate `corim` against its CCA endorsement profile
+// (platform or realm, from the CoRIM's profile URI) and add its reference
+// values and attestation keys. The CoRIM's validity, if any, must hold at
+// `now_ns`. Validation follows Veraison's corim/profiles/cca; a CoRIM with
+// any profile violation adds nothing.
+pub fn cca_corim_store_add(
+    inout store: CcaCorimStore,
+    in corim: Corim,
+    now_ns: u64
+) eff [Fail[AttestError]] {
+    let now_sec = now_ns / NANOS_PER_SECOND;
+    let total_aks = total_attest_keys(in corim);
+    let mut w: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](PACK_WORDS_CAPACITY);
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](PACK_BYTES_CAPACITY);
+    w.push(VALIDATE_OP_CORIM);
+    match corim.validity {
+        Option::None => w.push(0),
+        Option::Some(v) => {
+            w.push(1);
+            w.push(b2w(match v.not_before {
+                Option::Some(_) => true,
+                Option::None => false,
+            }));
+            w.push(v.not_before.unwrap_or(0));
+            w.push(v.not_after);
+        }
+    }
+    match corim.profile {
+        Option::Some(p) => match p {
+            CorimProfile::CpUri(u) => {
+                let (off, len) = push_bytes(inout b, in u.as_slice());
+                w.push(1);
+                w.push(off);
+                w.push(len);
+            }
+            _ => {
+                w.push(0);
+                w.push(0);
+                w.push(0);
+            }
+        },
+        Option::None => {
+            w.push(0);
+            w.push(0);
+            w.push(0);
+        }
+    }
+    let is_realm = profile_is(in corim, CCA_REALM_ENDORSEMENT_PROFILE);
+    let run_comids = is_realm || total_aks == 0;
+    w.push(b2w(run_comids));
+    if run_comids {
+        w.push(corim.comids.len());
+        let mut i = 0;
+        loop {
+            if i == corim.comids.len() {
+                break;
+            }
+            match corim.comids.try_get(i) {
+                Option::Some(c) => if is_realm {
+                    pack_realm_comid(in c, inout w, inout b);
+                } else {
+                    pack_plat_refs(in c, inout w, inout b);
+                },
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+    }
+    let mode = validate(now_sec, in w, in b);
+    // Validation of every item comes first, so a failing CoRIM adds nothing.
+    let mut i = 0;
+    loop {
+        if i == corim.comids.len() {
+            break;
+        }
+        match corim.comids.try_get(i) {
+            Option::Some(c) => {
+                if mode == VALIDATE_MODE_PLATFORM {
+                    if !run_comids {
+                        let mut w1: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        let mut b1: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        w1.push(VALIDATE_OP_PLATFORM_REFS);
+                        pack_plat_refs(in c, inout w1, inout b1);
+                        validate(now_sec, in w1, in b1);
+                    }
+                    let mut a = 0;
+                    loop {
+                        if a == c.attest_keys.len() {
+                            break;
+                        }
+                        match c.attest_keys.try_get(a) {
+                            Option::Some(t) => {
+                                let mut w2: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                                pack_plat_ak(a, in t, inout w2);
+                                validate_ak(now_sec, in w2);
+                                // The key must decode too, so a failure here adds nothing.
+                                build_endorsement(in t);
+                            }
+                            Option::None => {}
+                        }
+                        a = a +% 1;
+                    }
+                }
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    let mut j = 0;
+    loop {
+        if j == corim.comids.len() {
+            break;
+        }
+        match corim.comids.try_get(j) {
+            Option::Some(c) => {
+                let mut r = 0;
+                loop {
+                    if r == c.reference_values.len() {
+                        break;
+                    }
+                    match c.reference_values.try_get(r) {
+                        Option::Some(t) => if mode == VALIDATE_MODE_PLATFORM {
+                            store.platform.push(build_plat_ref(in t));
+                        } else {
+                            store.realm.push(build_realm_ref(in t));
+                        },
+                        Option::None => {}
+                    }
+                    r = r +% 1;
+                }
+                if mode == VALIDATE_MODE_PLATFORM {
+                    let mut a = 0;
+                    loop {
+                        if a == c.attest_keys.len() {
+                            break;
+                        }
+                        match c.attest_keys.try_get(a) {
+                            Option::Some(t) => store.endorsements.push(build_endorsement(in t)),
+                            Option::None => {}
+                        }
+                        a = a +% 1;
+                    }
+                }
+            }
+            Option::None => {}
+        }
+        j = j +% 1;
+    }
+}

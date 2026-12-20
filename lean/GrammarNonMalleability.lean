@@ -203,7 +203,7 @@ theorem canonical_leb128_boundary_vectors :
     simp [encodeCanonicalLeb_eq, stepDecode]
 
 /-!
-The LL(k) conflict test in `crates/vesper-syntax/src/ll2_grammar.rs`.
+The LL(k) conflict test in `crates/vesper-oracles/tests/ll2_grammar.rs`.
 Alternatives have indices within each left-hand side, even if two right-hand
 sides coincide. The hypotheses below are local table closure at convergence
 and an empty conflict report. Neither mentions any complete derivation.

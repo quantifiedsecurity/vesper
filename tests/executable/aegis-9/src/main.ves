@@ -1,0 +1,706 @@
+// Replays data/aegis-9.calls: every call the Rust tests of vesper-aegis made into
+// the certificate-path glue of src/chain.rs and the pinned roots of src/roots.rs,
+// with the result they got (recorded by the patch tools/goldens/rust-aegis-chain-recorder.patch).
+// A row is a function name and its arguments; an error is the name of its variant and its text.
+use @vesper/aegis::chain::{
+    Curve,
+    DerList,
+    EcPublicKey,
+    RevocationScope,
+    crl_this_update,
+    der_list_new,
+    der_list_push,
+    ec_from_raw_xy,
+    ec_from_sec1,
+    ec_public_key_from_pem,
+    ec_verify_fixed,
+    parse_spki_ec,
+    pem_certificates,
+    trust_root_from_der,
+    verify_by_certificate,
+    verify_chain,
+    verify_chain_with_crls,
+    verify_issued_by,
+    verify_path,
+};
+use @vesper/aegis::error::{AttestError, ParseError, what_text};
+use @vesper/aegis::roots::{pinned_at, pinned_der};
+use @vesper-test/golden::{
+    Call, Index, arg, call, call_count, decode_bytes, decode_word, decode_words, index, matches,
+    name, push_bytes, push_word, push_words
+};
+
+const FN_TRUST_ROOT: Str = "trust_root_from_der";
+const FN_VERIFY_CHAIN: Str = "verify_chain";
+const FN_VERIFY_CHAIN_CRLS: Str = "verify_chain_with_crls";
+const FN_VERIFY_PATH: Str = "verify_path";
+const FN_CRL_THIS_UPDATE: Str = "crl_this_update";
+const FN_EC_VERIFY_FIXED: Str = "ec_verify_fixed";
+const FN_VERIFY_BY_CERT: Str = "verify_by_certificate";
+const FN_EC_FROM_RAW_XY: Str = "ec_from_raw_xy";
+const FN_EC_FROM_SEC1: Str = "ec_from_sec1";
+const FN_PARSE_SPKI_EC: Str = "parse_spki_ec";
+const FN_EC_FROM_PEM: Str = "ec_public_key_from_pem";
+const FN_PEM_CERTIFICATES: Str = "pem_certificates";
+const FN_VERIFY_ISSUED_BY: Str = "verify_issued_by";
+const FN_PINNED_DER: Str = "pinned_der";
+
+// Recorded: 28 calls of trust_root_from_der.
+const LEAST_TRUST_ROOT: u64 = 14;
+// Recorded: 85 calls of verify_chain.
+const LEAST_VERIFY_CHAIN: u64 = 40;
+// Recorded: 117 calls of verify_chain_with_crls.
+const LEAST_VERIFY_CHAIN_CRLS: u64 = 58;
+// Recorded: 183 calls of verify_path.
+const LEAST_VERIFY_PATH: u64 = 90;
+// Recorded: 10 calls of crl_this_update.
+const LEAST_CRL_THIS_UPDATE: u64 = 5;
+// Recorded: 12 calls of ec_verify_fixed.
+const LEAST_EC_VERIFY_FIXED: u64 = 6;
+// Recorded: 12 calls of verify_by_certificate.
+const LEAST_VERIFY_BY_CERT: u64 = 6;
+// Recorded: 13 calls of ec_from_raw_xy.
+const LEAST_EC_FROM_RAW_XY: u64 = 6;
+// Recorded: 22 calls of ec_from_sec1.
+const LEAST_EC_FROM_SEC1: u64 = 11;
+// Recorded: 11 calls of parse_spki_ec.
+const LEAST_PARSE_SPKI_EC: u64 = 5;
+// Recorded: 20 calls of ec_public_key_from_pem.
+const LEAST_EC_FROM_PEM: u64 = 10;
+// Recorded: 13 calls of pem_certificates.
+const LEAST_PEM_CERTIFICATES: u64 = 6;
+// Recorded: 23 calls of verify_issued_by.
+const LEAST_VERIFY_ISSUED_BY: u64 = 11;
+// Recorded: 10 calls of pinned_der.
+const LEAST_PINNED_DER: u64 = 10;
+
+const FUNCTIONS: u64 = 14;
+const SLOT_TRUST_ROOT: u64 = 0;
+const SLOT_VERIFY_CHAIN: u64 = 1;
+const SLOT_VERIFY_CHAIN_CRLS: u64 = 2;
+const SLOT_VERIFY_PATH: u64 = 3;
+const SLOT_CRL_THIS_UPDATE: u64 = 4;
+const SLOT_EC_VERIFY_FIXED: u64 = 5;
+const SLOT_VERIFY_BY_CERT: u64 = 6;
+const SLOT_EC_FROM_RAW_XY: u64 = 7;
+const SLOT_EC_FROM_SEC1: u64 = 8;
+const SLOT_PARSE_SPKI_EC: u64 = 9;
+const SLOT_EC_FROM_PEM: u64 = 10;
+const SLOT_PEM_CERTIFICATES: u64 = 11;
+const SLOT_VERIFY_ISSUED_BY: u64 = 12;
+const SLOT_PINNED_DER: u64 = 13;
+
+// A separator between the tokens of a result.
+const TOKEN_SEPARATOR: u8 = 32;
+// The words of a curve and a scope in a row.
+const CURVE_P384: u64 = 1;
+const SCOPE_EVERY_CERTIFICATE: u64 = 1;
+const SCOPE_ISSUED_BY_ROOT: u64 = 2;
+// The exit status of a replay that found a mismatch.
+const EXIT_MISMATCH: u64 = 1;
+
+fn golden() -> Str {
+    include_str("data/aegis-9.calls")
+}
+
+fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_words(in text[a..b])
+}
+
+fn push_separator(inout got: ChunkSeq[u8]) {
+    if got.len() != 0 {
+        got.push(TOKEN_SEPARATOR);
+    }
+}
+
+fn curve_of(n: u64) -> Curve {
+    if n == CURVE_P384 {
+        Curve::CurveP384
+    } else {
+        Curve::CurveP256
+    }
+}
+
+fn curve_word(c: Curve) -> u64 {
+    match c {
+        Curve::CurveP256 => 0,
+        Curve::CurveP384 => CURVE_P384,
+    }
+}
+
+fn scope_of(n: u64) -> RevocationScope {
+    if n == SCOPE_EVERY_CERTIFICATE {
+        RevocationScope::RsEveryCertificate
+    } else if n == SCOPE_ISSUED_BY_ROOT {
+        RevocationScope::RsIssuedByRoot
+    } else {
+        RevocationScope::RsNone
+    }
+}
+
+// The items of the list written as its bytes and the end of each.
+fn der_list_of(in blob: Slice[u8], in ends: Slice[u64]) -> DerList {
+    let mut list = der_list_new();
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        der_list_push(inout list, in blob[start..end]);
+        start = end;
+    }
+    list
+}
+
+fn put_text(inout got: ChunkSeq[u8], t: Str) {
+    push_separator(inout got);
+    push_bytes(inout got, in t.as_bytes());
+}
+
+// An error as its variant's name and its text (the Rust payload).
+fn put_error(inout got: ChunkSeq[u8], e: AttestError, plain_signature: bool) {
+    match e {
+        AttestError::AeParse(p) => {
+            push_bytes(inout got, in "Parse".as_bytes());
+            match p {
+                ParseError::PePem(code) => put_text(inout got, what_text(code)),
+                _ => put_text(inout got, ""),
+            }
+        },
+        AttestError::AeCertificateChain(code) => {
+            push_bytes(inout got, in "CertificateChain".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeUnexpectedKeyType(code) => {
+            push_bytes(inout got, in "UnexpectedKeyType".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeBadSignature(code) => {
+            push_bytes(inout got, in "BadSignature".as_bytes());
+            if plain_signature {
+                put_text(inout got, "");
+            } else {
+                put_text(inout got, what_text(code));
+            }
+        },
+        AttestError::AeUnsupportedAlgorithm(code, value) => {
+            push_bytes(inout got, in "UnsupportedAlgorithm".as_bytes());
+            put_text(inout got, what_text(code));
+            push_separator(inout got);
+            push_word(inout got, wrapping_u64(value));
+        },
+        AttestError::AeRevoked(code) => {
+            push_bytes(inout got, in "Revoked".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeMissingCollateral(code) => {
+            push_bytes(inout got, in "MissingCollateral".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeCollateralExpired(code) => {
+            push_bytes(inout got, in "CollateralExpired".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AeCertificateExpired => {
+            push_bytes(inout got, in "CertificateExpired".as_bytes());
+            put_text(inout got, "");
+        },
+        AttestError::AeCertificateNotYetValid => {
+            push_bytes(inout got, in "CertificateNotYetValid".as_bytes());
+            put_text(inout got, "");
+        },
+        AttestError::AeCrl(code) => {
+            push_bytes(inout got, in "Crl".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        AttestError::AePinnedRootDigestMismatch(code) => {
+            push_bytes(inout got, in "PinnedRootDigestMismatch".as_bytes());
+            put_text(inout got, what_text(code));
+        },
+        _ => {
+            push_bytes(inout got, in "Other".as_bytes());
+            put_text(inout got, "");
+        },
+    }
+}
+
+fn put_key(inout got: ChunkSeq[u8], in k: EcPublicKey) {
+    push_word(inout got, curve_word(k.curve));
+    push_separator(inout got);
+    push_bytes(inout got, in k.sec1.as_slice());
+}
+
+// Runs `f` of a recorded row to a `Result`.
+fn try_key(
+    in c: Call,
+    f: u64,
+    in text: Slice[u8],
+    in ix: Index
+) -> Result[EcPublicKey, AttestError] eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        Result::Ok[EcPublicKey, AttestError](run_key(c, f, in text, in ix))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[EcPublicKey, AttestError](e),
+    }
+}
+
+const KEY_VERIFY_CHAIN: u64 = 0;
+const KEY_VERIFY_CHAIN_CRLS: u64 = 1;
+const KEY_EC_FROM_RAW_XY: u64 = 2;
+const KEY_EC_FROM_SEC1: u64 = 3;
+const KEY_PARSE_SPKI_EC: u64 = 4;
+const KEY_EC_FROM_PEM: u64 = 5;
+
+fn run_key(
+    c: Call,
+    f: u64,
+    in text: Slice[u8],
+    in ix: Index
+) -> EcPublicKey eff [Fail[AttestError], Ffi[Crypto]] {
+    if f == KEY_VERIFY_CHAIN || f == KEY_VERIFY_CHAIN_CRLS {
+        let leaf = arg_bytes(in text, in ix, c, 0);
+        let inter_blob = arg_bytes(in text, in ix, c, 1);
+        let inter_ends = arg_words(in text, in ix, c, 2);
+        let root_der = arg_bytes(in text, in ix, c, 3);
+        let now = arg_word(in text, in ix, c, 4);
+        let curve = curve_of(arg_word(in text, in ix, c, 5));
+        let inter = der_list_of(in inter_blob.as_slice(), in inter_ends.as_slice());
+        let root = trust_root_from_der(in root_der.as_slice());
+        if f == KEY_VERIFY_CHAIN {
+            return verify_chain(in leaf.as_slice(), in inter, in root, now, curve);
+        }
+        let crl_blob = arg_bytes(in text, in ix, c, 6);
+        let crl_ends = arg_words(in text, in ix, c, 7);
+        let scope = scope_of(arg_word(in text, in ix, c, 8));
+        let crls = der_list_of(in crl_blob.as_slice(), in crl_ends.as_slice());
+        return verify_chain_with_crls(
+            in leaf.as_slice(),
+            in inter,
+            in root,
+            now,
+            curve,
+            in crls,
+            scope
+        );
+    }
+    if f == KEY_EC_FROM_RAW_XY {
+        let xy = arg_bytes(in text, in ix, c, 1);
+        return ec_from_raw_xy(curve_of(arg_word(in text, in ix, c, 0)), in xy.as_slice());
+    }
+    if f == KEY_EC_FROM_SEC1 {
+        let sec1 = arg_bytes(in text, in ix, c, 1);
+        return ec_from_sec1(curve_of(arg_word(in text, in ix, c, 0)), in sec1.as_slice());
+    }
+    if f == KEY_PARSE_SPKI_EC {
+        let spki = arg_bytes(in text, in ix, c, 0);
+        return parse_spki_ec(in spki.as_slice());
+    }
+    let pem = arg_bytes(in text, in ix, c, 0);
+    ec_public_key_from_pem(in pem.as_slice())
+}
+
+fn check_key(in text: Slice[u8], in ix: Index, c: Call, f: u64) -> bool eff [Ffi[Crypto]] {
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_key(c, f, in text, in ix) {
+        Result::Ok(k) => {
+            put_key(inout got, in k);
+            true
+        },
+        Result::Err(e) => {
+            put_error(inout got, e, false);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn try_unit(
+    in c: Call,
+    f: u64,
+    in text: Slice[u8],
+    in ix: Index
+) -> Result[Unit, AttestError] eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        Result::Ok[Unit, AttestError](run_unit(c, f, in text, in ix))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, AttestError](e),
+    }
+}
+
+const UNIT_EC_VERIFY_FIXED: u64 = 0;
+const UNIT_VERIFY_BY_CERT: u64 = 1;
+const UNIT_VERIFY_ISSUED_BY: u64 = 2;
+// The text code the replay gives a signature check; the error text of a signature
+// is the caller's, so a row holds only the variant.
+const WHAT_ANY: u64 = 0;
+
+fn run_unit(
+    c: Call,
+    f: u64,
+    in text: Slice[u8],
+    in ix: Index
+) -> Unit eff [Fail[AttestError], Ffi[Crypto]] {
+    if f == UNIT_EC_VERIFY_FIXED {
+        let sec1 = arg_bytes(in text, in ix, c, 1);
+        let message = arg_bytes(in text, in ix, c, 2);
+        let sig = arg_bytes(in text, in ix, c, 3);
+        let key = ec_from_sec1_unchecked(
+            curve_of(arg_word(in text, in ix, c, 0)),
+            in sec1.as_slice()
+        );
+        ec_verify_fixed(in key, in message.as_slice(), in sig.as_slice(), WHAT_ANY);
+        return;
+    }
+    if f == UNIT_VERIFY_BY_CERT {
+        let cert = arg_bytes(in text, in ix, c, 0);
+        let message = arg_bytes(in text, in ix, c, 2);
+        let sig = arg_bytes(in text, in ix, c, 3);
+        verify_by_certificate(
+            in cert.as_slice(),
+            curve_of(arg_word(in text, in ix, c, 1)),
+            in message.as_slice(),
+            in sig.as_slice(),
+            WHAT_ANY
+        );
+        return;
+    }
+    let child = arg_bytes(in text, in ix, c, 0);
+    let issuer = arg_bytes(in text, in ix, c, 1);
+    verify_issued_by(in child.as_slice(), in issuer.as_slice());
+}
+
+// A key the row holds as it was given to the Rust call (its point need not be
+// well formed: the check refuses it).
+fn ec_from_sec1_unchecked(curve: Curve, in sec1: Slice[u8]) -> EcPublicKey {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](sec1.len());
+    bytes.extend(in sec1);
+    EcPublicKey { curve, sec1: bytes }
+}
+
+fn check_unit(in text: Slice[u8], in ix: Index, c: Call, f: u64) -> bool eff [Ffi[Crypto]] {
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_unit(c, f, in text, in ix) {
+        Result::Ok(_) => true,
+        Result::Err(e) => {
+            put_error(inout got, e, f != UNIT_VERIFY_ISSUED_BY);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+// A byte range.
+copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+fn try_path(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call
+) -> Result[Span, AttestError] eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        let leaf = arg_bytes(in text, in ix, c, 0);
+        let inter_blob = arg_bytes(in text, in ix, c, 1);
+        let inter_ends = arg_words(in text, in ix, c, 2);
+        let root_der = arg_bytes(in text, in ix, c, 3);
+        let now = arg_word(in text, in ix, c, 4);
+        let crl_blob = arg_bytes(in text, in ix, c, 6);
+        let crl_ends = arg_words(in text, in ix, c, 7);
+        let scope = scope_of(arg_word(in text, in ix, c, 8));
+        let inter = der_list_of(in inter_blob.as_slice(), in inter_ends.as_slice());
+        let crls = der_list_of(in crl_blob.as_slice(), in crl_ends.as_slice());
+        let root = trust_root_from_der(in root_der.as_slice());
+        let (s, e) = verify_path(in leaf.as_slice(), in inter, in root, now, in crls, scope);
+        Result::Ok[Span, AttestError](Span { start: s, end: e })
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Span, AttestError](e),
+    }
+}
+
+fn check_verify_path(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Ffi[Crypto]] {
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_path(in text, in ix, c) {
+        Result::Ok(span) => {
+            push_word(inout got, span.start);
+            push_separator(inout got);
+            push_word(inout got, span.end);
+            true
+        },
+        Result::Err(e) => {
+            put_error(inout got, e, false);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn try_trust_root(in der: Slice[u8]) -> Result[ChunkSeq[u8], AttestError] {
+    handle Fail[AttestError] in {
+        let root = trust_root_from_der(in der);
+        Result::Ok[ChunkSeq[u8], AttestError](root.der)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], AttestError](e),
+    }
+}
+
+fn check_trust_root(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let der = arg_bytes(in text, in ix, c, 0);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_trust_root(in der.as_slice()) {
+        Result::Ok(kept) => {
+            push_bytes(inout got, in kept.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_error(inout got, e, false);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn try_crl_this_update(in der: Slice[u8]) -> Result[u64, AttestError] {
+    handle Fail[AttestError] in {
+        Result::Ok[u64, AttestError](crl_this_update(in der))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, AttestError](e),
+    }
+}
+
+fn check_crl_this_update(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let der = arg_bytes(in text, in ix, c, 0);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_crl_this_update(in der.as_slice()) {
+        Result::Ok(t) => {
+            push_word(inout got, t);
+            true
+        },
+        Result::Err(e) => {
+            put_error(inout got, e, false);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn try_pem_certificates(in pem: Slice[u8]) -> Result[DerList, AttestError] {
+    handle Fail[AttestError] in {
+        Result::Ok[DerList, AttestError](pem_certificates(in pem))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[DerList, AttestError](e),
+    }
+}
+
+fn check_pem_certificates(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let pem = arg_bytes(in text, in ix, c, 0);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_pem_certificates(in pem.as_slice()) {
+        Result::Ok(list) => {
+            push_bytes(inout got, in list.blob.as_slice());
+            push_separator(inout got);
+            push_words(inout got, in list.ends.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_error(inout got, e, false);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn try_pinned(at: u64) -> Result[ChunkSeq[u8], AttestError] eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        match pinned_at(at) {
+            Option::Some(p) => Result::Ok[ChunkSeq[u8], AttestError](pinned_der(p)),
+            Option::None => Result::Ok[ChunkSeq[u8], AttestError](ChunkSeq::new[u8]()),
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], AttestError](e),
+    }
+}
+
+fn check_pinned_der(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Ffi[Crypto]] {
+    let at = arg_word(in text, in ix, c, 0);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_pinned(at) {
+        Result::Ok(der) => {
+            push_bytes(inout got, in der.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_error(inout got, e, false);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn is(in function: Slice[u8], s: Str) -> bool {
+    function.eq(in s.as_bytes())
+}
+
+// The slot of a function in the counts, or FUNCTIONS for a function the replay does not know.
+fn slot_of(in function: Slice[u8]) -> u64 {
+    if is(in function, FN_TRUST_ROOT) {
+        return SLOT_TRUST_ROOT;
+    }
+    if is(in function, FN_VERIFY_CHAIN) {
+        return SLOT_VERIFY_CHAIN;
+    }
+    if is(in function, FN_VERIFY_CHAIN_CRLS) {
+        return SLOT_VERIFY_CHAIN_CRLS;
+    }
+    if is(in function, FN_VERIFY_PATH) {
+        return SLOT_VERIFY_PATH;
+    }
+    if is(in function, FN_CRL_THIS_UPDATE) {
+        return SLOT_CRL_THIS_UPDATE;
+    }
+    if is(in function, FN_EC_VERIFY_FIXED) {
+        return SLOT_EC_VERIFY_FIXED;
+    }
+    if is(in function, FN_VERIFY_BY_CERT) {
+        return SLOT_VERIFY_BY_CERT;
+    }
+    if is(in function, FN_EC_FROM_RAW_XY) {
+        return SLOT_EC_FROM_RAW_XY;
+    }
+    if is(in function, FN_EC_FROM_SEC1) {
+        return SLOT_EC_FROM_SEC1;
+    }
+    if is(in function, FN_PARSE_SPKI_EC) {
+        return SLOT_PARSE_SPKI_EC;
+    }
+    if is(in function, FN_EC_FROM_PEM) {
+        return SLOT_EC_FROM_PEM;
+    }
+    if is(in function, FN_PEM_CERTIFICATES) {
+        return SLOT_PEM_CERTIFICATES;
+    }
+    if is(in function, FN_VERIFY_ISSUED_BY) {
+        return SLOT_VERIFY_ISSUED_BY;
+    }
+    if is(in function, FN_PINNED_DER) {
+        return SLOT_PINNED_DER;
+    }
+    FUNCTIONS
+}
+
+fn check_call(in text: Slice[u8], in ix: Index, c: Call, slot: u64) -> bool eff [Ffi[Crypto]] {
+    if slot == SLOT_TRUST_ROOT {
+        return check_trust_root(in text, in ix, c);
+    }
+    if slot == SLOT_VERIFY_CHAIN {
+        return check_key(in text, in ix, c, KEY_VERIFY_CHAIN);
+    }
+    if slot == SLOT_VERIFY_CHAIN_CRLS {
+        return check_key(in text, in ix, c, KEY_VERIFY_CHAIN_CRLS);
+    }
+    if slot == SLOT_VERIFY_PATH {
+        return check_verify_path(in text, in ix, c);
+    }
+    if slot == SLOT_CRL_THIS_UPDATE {
+        return check_crl_this_update(in text, in ix, c);
+    }
+    if slot == SLOT_EC_VERIFY_FIXED {
+        return check_unit(in text, in ix, c, UNIT_EC_VERIFY_FIXED);
+    }
+    if slot == SLOT_VERIFY_BY_CERT {
+        return check_unit(in text, in ix, c, UNIT_VERIFY_BY_CERT);
+    }
+    if slot == SLOT_EC_FROM_RAW_XY {
+        return check_key(in text, in ix, c, KEY_EC_FROM_RAW_XY);
+    }
+    if slot == SLOT_EC_FROM_SEC1 {
+        return check_key(in text, in ix, c, KEY_EC_FROM_SEC1);
+    }
+    if slot == SLOT_PARSE_SPKI_EC {
+        return check_key(in text, in ix, c, KEY_PARSE_SPKI_EC);
+    }
+    if slot == SLOT_EC_FROM_PEM {
+        return check_key(in text, in ix, c, KEY_EC_FROM_PEM);
+    }
+    if slot == SLOT_PEM_CERTIFICATES {
+        return check_pem_certificates(in text, in ix, c);
+    }
+    if slot == SLOT_VERIFY_ISSUED_BY {
+        return check_unit(in text, in ix, c, UNIT_VERIFY_ISSUED_BY);
+    }
+    if slot == SLOT_PINNED_DER {
+        return check_pinned_der(in text, in ix, c);
+    }
+    true
+}
+
+// The least rows of each function a golden holds (see the counts at recording).
+fn least(slot: u64) -> u64 {
+    match slot {
+        SLOT_TRUST_ROOT => LEAST_TRUST_ROOT,
+        SLOT_VERIFY_CHAIN => LEAST_VERIFY_CHAIN,
+        SLOT_VERIFY_CHAIN_CRLS => LEAST_VERIFY_CHAIN_CRLS,
+        SLOT_VERIFY_PATH => LEAST_VERIFY_PATH,
+        SLOT_CRL_THIS_UPDATE => LEAST_CRL_THIS_UPDATE,
+        SLOT_EC_VERIFY_FIXED => LEAST_EC_VERIFY_FIXED,
+        SLOT_VERIFY_BY_CERT => LEAST_VERIFY_BY_CERT,
+        SLOT_EC_FROM_RAW_XY => LEAST_EC_FROM_RAW_XY,
+        SLOT_EC_FROM_SEC1 => LEAST_EC_FROM_SEC1,
+        SLOT_PARSE_SPKI_EC => LEAST_PARSE_SPKI_EC,
+        SLOT_EC_FROM_PEM => LEAST_EC_FROM_PEM,
+        SLOT_PEM_CERTIFICATES => LEAST_PEM_CERTIFICATES,
+        SLOT_VERIFY_ISSUED_BY => LEAST_VERIFY_ISSUED_BY,
+        SLOT_PINNED_DER => LEAST_PINNED_DER,
+        _ => 0,
+    }
+}
+
+// Replays every recorded call; all must match and each function must have its floor of rows.
+fn replay_all() -> bool eff [Ffi[Crypto]] {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut counts = ChunkSeq::new[u64]();
+    for i in 0..FUNCTIONS {
+        counts.push(0);
+    }
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let (fa, fb) = name(in text, c);
+        let slot = slot_of(in text[fa..fb]);
+        if slot < FUNCTIONS {
+            match counts.try_get_mut(slot) {
+                Option::Some(n) => {
+                    n = n +% 1;
+                },
+                Option::None => (),
+            }
+            all_match = check_call(in text, in ix, c, slot) && all_match;
+        }
+    }
+    for slot in 0..FUNCTIONS {
+        all_match = counts.try_get(slot).unwrap_or(0) >= least(slot) && all_match;
+    }
+    all_match
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    if replay_all() { 0 } else { EXIT_MISMATCH }
+}

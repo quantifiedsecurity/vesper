@@ -10,7 +10,7 @@ can fail.
 | --- | --- | --- |
 | Library tests of a port crate | every call the tests made into the Vesper package, with its result | `crates/<name>/replay`, or `tests/goldens/<name>` and `tests/replay/<name>` for a library with no crate left |
 | Library whose package links native objects | the same | `tests/executable/<name>`, built into an executable |
-| Parser tests of `vesper-syntax` | the digest of the rows each parser entry gave for every source the tests fed it | `tests/replay/syntax-1` and `syntax-2`, through `tests/replay/syntax-glue` |
+| Parser tests | the digest of the rows each parser entry gave for every source the tests fed it; the update kind of each incremental update; the digest of each sugar expansion; the digest of the module of each parse | `tests/replay/syntax-1`, `syntax-2`, `syntax-3` and `syntax-4`, through `tests/replay/syntax-glue` |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
 ## The golden format: `calls v1`
@@ -94,6 +94,10 @@ A package's sources and the files it embeds with `include_str` are limited to
 library, as `tests/executable/fmt-glue` does for `fmt` and `fmt-large-1` to
 `fmt-large-4`.
 
+A golden larger than that stays one package when its `main` reads it from `$VESPER_REPO` at run
+time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper sim` rows of the
+scenario decode, validation and fiber suites that way.
+
 ## Mutants
 
 A replay that no change can fail proves nothing. `mutants.json` beside a
@@ -105,8 +109,8 @@ mismatch, not exhausted fuel.
 
 ## Syntax replays
 
-The tests of the `vesper-syntax` parser are replayed as parse digests, not as
-the assertions they made on the Rust syntax tree. `tests/replay/syntax-1` and
+The parser tests are replays of parse digests recorded from the Rust parser,
+not assertions on a Rust syntax tree. `tests/replay/syntax-1` and
 `tests/replay/syntax-2` hold the sources the tests fed to the parser entries,
 with the limits they passed, and for each the digest of the rows that the Rust
 parser's table twin gave: `parse_core_cst`, `parse_surface_cst`,
@@ -127,20 +131,55 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
   unit: `r<prefix hex>.<unit hex>.<count hex>.<suffix hex>`. The glue builds
   the text from whole pieces, because `String::from_utf8` of a megabyte costs
   many times its size in memory.
-- A call named `declined_<entry>` is one the front end does not answer as the
-  Rust parser did. The replay requires its digest to differ, and fails when it
-  starts to match: rename the call. The suffixed integer literals out of their
-  type's range are declined this way (issue 8721).
 - A test must fit the fuel of one run (`--fuel 400000000`). `replay_shard`
   replays every n-th call of a function, so `parse_tables` is 16 tests and the
   limited core parse 4.
+- The lexer is replayed through the parse of the sources that the lexer tests
+  lexed (the token rows of a table are the lexer's tokens). A call named
+  `parse_tables_with_depth` also passes the parse depth that a test chose;
+  a depth outside `1..=128` is the Configuration limit that Rust returns.
+- `tests/replay/syntax-3` replays the incremental parse and the sugar
+  expansion. `incremental_update <old> <new>` and `incremental_open <source>`
+  are answered by `recovery_mirror` of `@vesper/lsp-session`; the digest is the
+  fold of the bytes it writes (the tag of an opened, unchanged, body reparse or
+  full reparse, or an unavailable document and its reason). Only documents with
+  the default limits are recorded. `sugar_expand <input> n<include_tests>` is
+  answered by `sugar_expand_scoped_words` of `@vesper/sugar`, whose input text
+  holds the source, the imports, their scopes and the names visible; the digest
+  folds the words of the expansion (the source, its fresh prefix, each region's
+  spans, holes, places and passes, call, rule and import, and the source
+  mappings) or of the diagnostic (code, message, span and labels). The
+  effects of a region's `emits` row are not folded, because the Rust code keeps
+  them parsed.
 - Not recorded: the sources of the repository's own `.ves` files (they change
-  with the repository), calls with a parse depth other than the hard one (the
-  entries take no depth), and editor or macro limits that the packed words
-  cannot hold.
-- Not replayed: the `Module` of `parse`, the tokens of the lexer, the text of
-  a sugar expansion and the update kinds of an incremental parse, because no
-  table entry returns them.
+  with the repository), a surface parse with a depth other than the hard one,
+  editor or macro limits that the packed words cannot hold, and incremental
+  documents with limits other than the default.
+- `tests/replay/syntax-4` replays the `Module` that `parse` returns. Each
+  `ast_dump <source>` row holds the digest of the canonical dump of the Rust
+  module (one line per node, in preorder; the format of
+  `packages/vesper-ast/src/dump.ves`), and the replay folds the words of
+  `ast_dump` of `@vesper/ast` for the same source (the dump's byte length, the
+  count of tokens the lowering consumed out of step with the front end, which
+  must be 0, then the dump packed eight bytes to a word). Only parses with the
+  default limits are recorded. An `ast_package_dump <source> n<mode>` row does
+  the same for the package parses: mode 0 is `parse_for_package` and mode 1 is
+  `parse_expanded_package`, which keep constant array lengths and value enums
+  as the package resolver binds them, where `parse` leaves array lengths
+  symbolic and `ast_dump` expands them. A `declined_ast_dump` row is a source
+  whose Rust module the standalone Vesper AST does not give; the replay
+  requires its digest to differ, and fails when it starts to match: rename the
+  row. The sources are the ten with constants, value enums or array lengths
+  (their package rows match), four with generators (the lowered constructors
+  are named and numbered differently) and one with repeated region parameters
+  (the Vesper AST holds the specialised function); issue 8769.
+- Not replayed: what a test asserted about the sharing of green nodes between
+  two syntax trees.
+- The unit tests of the pieces around the parser are `test` blocks of the
+  Vesper packages: the test attributes in `packages/vesper-test-runner/src/attrs.ves`,
+  the usage-mode migration in `packages/vesper-front/src/usage_modes.ves`, and the
+  sugar matcher, template renderer and scope abort channels in
+  `packages/vesper-sugar/src/lib.ves`.
 
 ## Command-line replays
 
@@ -165,6 +204,10 @@ banner, so the tool replays run on x86_64 Linux.
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
 no run row). It also links the object of `box_fail_exit` with its allocation counter and runs it.
+`tests/cli/stage2-exe-2` holds the other command-line cases of that test: the `build` argument errors,
+`run` options and refusals, `emit` of objects for several `main` shapes, split optimizer flags
+and bare-metal triples, `check --json` on a package with thousands of names, `migrate --usage-modes`,
+single-file builds, and `build --lib` with its interface and binding.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C

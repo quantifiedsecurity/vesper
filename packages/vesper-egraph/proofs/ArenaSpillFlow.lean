@@ -217,21 +217,22 @@ theorem restore_room (b mid : SessionBuilder) (v : Value) (out : Ssa) (cost : Na
   · change out.results.size < 2^64
     rw [stack,frame.ssa]; exact room.stack
 
-theorem local_spill_sources (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) (b : SessionBuilder)
+theorem spill_after_read (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) (b : SessionBuilder)
     (ty : Ty) (key : UInt64) (x : Value) (valid : key.toNat < body.addresses.size)
-    (source : LocalName b.raw (var_at body.locals key).id x.id) (typed : ty.code ≠ invalid) :
-    let ready := commitRaw b (afterUse b)
+    (used : SessionBuilder)
+    (readable : ∃ u, ∀ k ≥ u, «use_var$fuel» (m := Option) k b (var_at body.locals key) = some (x,used)) (typed : ty.code ≠ invalid) :
+    let ready := commitRaw b used
     SpillInput x (spillCost ready x) (x,ready) → ready.raw.f.slots.size < invalid.toNat →
     ∃ (state : SessionBuilder) (address : Var), address.id ≠ invalid ∧
       (spillAddress body key address).addresses[key.toNat]? = some address.id ∧
-      state.raw.f.slots = b.raw.f.slots.push ⟨spillWidth (value_type ready x).1,spillAlignShift⟩ ∧
-      PreservesSources b.raw state.raw ∧ SpillRoom ready state (spillCost ready x) ∧
+      state.raw.f.slots = ready.raw.f.slots.push ⟨spillWidth (value_type ready x).1,spillAlignShift⟩ ∧
+      PreservesSources ready.raw state.raw ∧ SpillRoom ready state (spillCost ready x) ∧
       ∃ bound, ∀ k ≥ bound, «Body::spill$fuel» (m := Option) k body b ty key =
         some ((),spillAddress body key address,state) := by
   intro ready input slots
   let plan := planSlot ready x
   let words := spillWords ready x
-  obtain ⟨u,read⟩ := use_local seed.resolver b (var_at body.locals key) x source
+  obtain ⟨u,read⟩ := readable
   obtain ⟨_,_,allocated⟩ := slot_input ready x _ input slots
   obtain ⟨ptr,next,start,same,slotsAfter,p,addr⟩ := address_input seed plan.2.2 x ty plan.2.1
     (spillTailCost+words*clearCost) allocated typed
@@ -253,8 +254,6 @@ theorem local_spill_sources (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) 
     refine Eq.trans ((written_slots (commitRaw cleared out.2) ptr out.1 0).trans
       (convertedSlots.slots.trans ((cleared_slots ptr words 0 next).trans slotsAfter.slots))) ?_
     rw [show plan.2.2.raw.f.slots = _ from planned_slots ready x _ input]
-    exact congrArg (fun slots => slots.push ⟨spillWidth (value_type ready x).1,spillAlignShift⟩)
-      (ensured_slots b.raw)
   · have planFrame : SpillFrame ready.raw plan.2.2.raw := by
       have good := no_error _ input.space.ready
       simp only [plan,planSlot,spill_type ready x x _ input,commitRaw,slot_create,good,ite_true]
@@ -268,8 +267,7 @@ theorem local_spill_sources (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) 
     have capacity : state.raw.var_types.size < invalid.toNat := by rw [path.names]; exact input.names
     constructor
     · intro v id original
-      exact written_sources state ptr saved capacity storedDef v id (path.sources v id
-        (read_sources b source.ready source.writable v id original))
+      exact written_sources state ptr saved capacity storedDef v id (path.sources v id original)
     refine ⟨?_,spillBudget (bound+8) ready x + 4,?_⟩
     · obtain ⟨cap,_,_⟩ := spill_store s body cleared ptr x out.1 key out.2 0 ok.space ok.live
       refine restore_room ready state ptr saved _ path ?_ cap storedDef
@@ -289,11 +287,31 @@ theorem local_spill_sources (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) 
     have fuel : bound ≤ spillBudget (j+8) ready x := by unfold spillBudget; omega
     have finish := done j hj
     unfold bound at hj fuel
-    rw [spill_execution (j+8) body b ty key x ptr (afterUse b) next
-      (read (spillBudget (j+8) ready x+2) (by omega)).2
+    rw [spill_execution (j+8) body b ty key x ptr used next
+      (read (spillBudget (j+8) ready x+2) (by omega))
       (addr (spillBudget (j+8) ready x) (by omega))]
     rw [same,clear (j+8+1) (by omega),Option.bind_some]
     exact finish.1
+
+theorem local_spill_sources (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) (b : SessionBuilder)
+    (ty : Ty) (key : UInt64) (x : Value) (valid : key.toNat < body.addresses.size)
+    (source : LocalName b.raw (var_at body.locals key).id x.id) (typed : ty.code ≠ invalid) :
+    let ready := commitRaw b (afterUse b)
+    SpillInput x (spillCost ready x) (x,ready) → ready.raw.f.slots.size < invalid.toNat →
+    ∃ (state : SessionBuilder) (address : Var), address.id ≠ invalid ∧
+      (spillAddress body key address).addresses[key.toNat]? = some address.id ∧
+      state.raw.f.slots = b.raw.f.slots.push ⟨spillWidth (value_type ready x).1,spillAlignShift⟩ ∧
+      PreservesSources b.raw state.raw ∧ SpillRoom ready state (spillCost ready x) ∧
+      ∃ bound, ∀ k ≥ bound, «Body::spill$fuel» (m := Option) k body b ty key =
+        some ((),spillAddress body key address,state) := by
+  intro ready input slots
+  obtain ⟨u,read⟩ := use_local seed.resolver b (var_at body.locals key) x source
+  obtain ⟨state,address,fresh,stored,descriptors,keeps,rest⟩ :=
+    spill_after_read s seed body b ty key x valid (afterUse b) ⟨u,fun k hk => (read k hk).2⟩ typed input slots
+  refine ⟨state,address,fresh,stored,?_,?_,rest⟩
+  · exact descriptors.trans (congrArg (fun slots => slots.push ⟨spillWidth (value_type ready x).1,spillAlignShift⟩)
+      (ensured_slots b.raw))
+  · exact fun v id src => keeps v id (read_sources b source.ready source.writable v id src)
 
 theorem local_spill_slots (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) (b : SessionBuilder)
     (ty : Ty) (key : UInt64) (x : Value) (valid : key.toNat < body.addresses.size)

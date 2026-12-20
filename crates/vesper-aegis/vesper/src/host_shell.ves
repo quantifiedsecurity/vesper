@@ -1,0 +1,514 @@
+// Module host_shell of @vesper/aegis: src/host.rs. Host-shared versus private
+// memory, single-fetch snapshots, and Iago validators for values returned
+// across VM exits. The decisions are module host; this module holds the
+// state: the clock, the mapping table, the bounce aperture with its linear
+// grants, and the private region.
+//
+// Shared memory is modelled with atomics so that a concurrent "hypervisor"
+// worker can mutate it through a shared borrow of the aperture. This is a
+// software model of the protocol, not an encrypted-memory implementation.
+use self::gpa_tracker::{IntervalSet, PAGE_4K, set_new};
+use self::host::{
+    accept_mmap as host_accept_mmap,
+    flush_fits,
+    grant_is_ours,
+    grant_slot,
+    len_within,
+    region_alloc,
+    release_slot,
+    slot_granted,
+    unmap as host_unmap,
+    validate_clock,
+};
+use self::tee_error::TeeError;
+use self::what_policy::WP_ATTEST_UNAVAILABLE;
+
+// Words per interval: its start and end page frames.
+const INTERVAL_WORDS: u64 = 2;
+// The answers of the decisions in module host.
+const CLOCK_OK: u64 = 0;
+const CLOCK_NON_MONOTONIC: u64 = 1;
+const MMAP_ERR_INVALID: u64 = 18446744073709551615;
+const MMAP_ERR_CONFLICT: u64 = 18446744073709551614;
+const WITHIN: u64 = 0;
+const GRANT_OK: u64 = 0;
+const REGION_EXHAUSTED: u64 = 18446744073709551615;
+const NOT_GRANTED: u64 = 0;
+const FOREIGN: u64 = 0;
+// The size of a Vault frame header (`vesper_vault::FRAME_HEADER_LEN`).
+pub const FRAME_HEADER_LEN: u64 = 28;
+
+// A value returned by the untrusted host (VMGEXIT, #VE, RSI host call). The
+// raw bits are private; the validators are the way out.
+pub copy struct UntrustedHostVal {
+    raw_bits: u64,
+}
+
+pub fn host_val(raw_bits: u64) -> UntrustedHostVal {
+    UntrustedHostVal { raw_bits }
+}
+
+// Runs a caller-supplied check over the raw value: the value when it holds.
+pub fn validate_by(v: UntrustedHostVal, check: copy fn(u64) -> bool) -> Option[u64] {
+    if check(v.raw_bits) {
+        Option::Some(v.raw_bits)
+    } else {
+        Option::None
+    }
+}
+
+// A length in `0..=cap`.
+pub fn validate_len(v: UntrustedHostVal, cap: u64) -> Result[u64, TeeError] {
+    if len_within(v.raw_bits, cap) != WITHIN {
+        return Result::Err[u64, TeeError](TeeError::TeHostLengthOutOfRange {
+            reported: v.raw_bits,
+            cap,
+        });
+    }
+    Result::Ok[u64, TeeError](v.raw_bits)
+}
+
+// A transferred byte count, which must not exceed what was requested.
+pub fn validate_byte_count(v: UntrustedHostVal, requested: u64) -> Result[u64, TeeError] {
+    if len_within(v.raw_bits, requested) != WITHIN {
+        return Result::Err[u64, TeeError](TeeError::TeHostByteCountExceedsRequest {
+            reported: v.raw_bits,
+            requested,
+        });
+    }
+    Result::Ok[u64, TeeError](v.raw_bits)
+}
+
+// Rejects host clocks that go backwards or jump too far (nanoseconds on the
+// host-provided clock being validated).
+pub copy struct HostClockValidator {
+    has_last: bool,
+    last: u64,
+    max_step: u64,
+}
+
+pub fn clock_new(max_step_ns: u64) -> HostClockValidator {
+    HostClockValidator { has_last: false, last: 0, max_step: max_step_ns }
+}
+
+pub fn clock_accept(
+    inout c: HostClockValidator,
+    reported: UntrustedHostVal
+) -> Result[u64, TeeError] {
+    let t = reported.raw_bits;
+    let has_prev = if c.has_last { 1 } else { 0 };
+    let verdict = validate_clock(has_prev, c.last, c.max_step, t);
+    if verdict == CLOCK_OK {
+        c.has_last = true;
+        c.last = t;
+        return Result::Ok[u64, TeeError](t);
+    }
+    if verdict == CLOCK_NON_MONOTONIC {
+        return Result::Err[u64, TeeError](TeeError::TeHostTimeNonMonotonic {
+            previous: c.last,
+            reported: t,
+        });
+    }
+    Result::Err[u64, TeeError](TeeError::TeHostTimeJump {
+        previous: c.last,
+        reported: t,
+        max_step: c.max_step,
+    })
+}
+
+// A mapping reply as the untrusted host returned it: the raw address and
+// length are private; `accept_mmap` is the way out.
+pub copy struct UntrustedHostMmap {
+    raw_addr: u64,
+    raw_len: u64,
+}
+
+pub fn host_mmap_val(raw_addr: u64, raw_len: u64) -> UntrustedHostMmap {
+    UntrustedHostMmap { raw_addr, raw_len }
+}
+
+// A validated host reply to a mapping request.
+pub copy struct HostMmapReply {
+    pub addr: u64,
+    pub len: u64,
+}
+
+// Validates host mapping replies against a guest-chosen window and the
+// mappings already handed out (the classic Iago `mmap` overlap attack).
+pub struct HostMappingTable {
+    window_start: u64,
+    window_end: u64,
+    mapped: IntervalSet,
+}
+
+// Host mappings must lie in `[window_start, window_end)`, page aligned.
+pub fn mapping_table_new(window_start: u64, window_end: u64) -> HostMappingTable {
+    HostMappingTable { window_start, window_end, mapped: set_new() }
+}
+
+fn mapped_count(in t: HostMappingTable) -> u64 {
+    t.mapped.words.len() / INTERVAL_WORDS
+}
+
+pub fn accept_mmap(
+    inout t: HostMappingTable,
+    reply: UntrustedHostMmap,
+    requested_len: u64,
+) -> Result[HostMmapReply, TeeError] {
+    let addr = reply.raw_addr;
+    let len = reply.raw_len;
+    let count = mapped_count(in t);
+    t.mapped.words.push(0);
+    t.mapped.words.push(0);
+    let res = host_accept_mmap(
+        inout t.mapped.words.as_slice_mut(),
+        count,
+        t.window_start,
+        t.window_end,
+        addr,
+        len,
+        requested_len,
+    );
+    if res == MMAP_ERR_INVALID {
+        t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
+        return Result::Err[HostMmapReply, TeeError](TeeError::TeHostMmapInvalid { addr, len });
+    }
+    if res == MMAP_ERR_CONFLICT {
+        t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
+        return Result::Err[HostMmapReply, TeeError](TeeError::TeHostMmapOverlap { addr, len });
+    }
+    t.mapped.words.resize(res *% INTERVAL_WORDS, 0);
+    Result::Ok[HostMmapReply, TeeError](HostMmapReply { addr, len })
+}
+
+// Records a successful unmap the guest itself requested. This does not
+// perform the unmap or verify that the host completed it. A page-aligned
+// partial removal is allowed only when its whole range is currently
+// tracked; invalid requests leave all tracked ranges intact.
+pub fn unmap(inout t: HostMappingTable, m: HostMmapReply) -> Result[Unit, TeeError] {
+    let addr = m.addr;
+    let len = m.len;
+    let count = mapped_count(in t);
+    t.mapped.words.push(0);
+    t.mapped.words.push(0);
+    let res = host_unmap(
+        inout t.mapped.words.as_slice_mut(),
+        count,
+        t.window_start,
+        t.window_end,
+        addr,
+        len,
+    );
+    if res == MMAP_ERR_INVALID {
+        t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
+        return Result::Err[Unit, TeeError](TeeError::TeHostMmapInvalid { addr, len });
+    }
+    if res == MMAP_ERR_CONFLICT {
+        t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
+        return Result::Err[Unit, TeeError](TeeError::TeHostMmapUntracked { addr, len });
+    }
+    t.mapped.words.resize(res *% INTERVAL_WORDS, 0);
+    Result::Ok[Unit, TeeError](())
+}
+
+// A quarantined bounce aperture of fixed-size host-shared slots. `cells` is
+// the shared (unencrypted) memory, `slot_cap` bytes per slot, which the host
+// can read and write at any time, concurrently with the guest.
+pub struct BounceAperture {
+    cells: ChunkSeq[Atomic[u8]],
+    slot_cap: u64,
+    // One byte per slot, kept by module host.
+    granted: ChunkSeq[u8],
+    issuer: u64,
+    leaked: u64,
+}
+
+pub fn aperture_new(issuer: u64, slots: u64, slot_cap: u64) -> BounceAperture {
+    let mut cells = ChunkSeq::new[Atomic[u8]]();
+    for _ in 0..(slots *% slot_cap) {
+        let cell: Atomic[u8] = Atomic::new(0);
+        cells.push(sink cell);
+    }
+    let mut granted = ChunkSeq::new[u8]();
+    for _ in 0..slots {
+        granted.push(0);
+    }
+    BounceAperture { cells, slot_cap, granted, issuer, leaked: 0 }
+}
+
+fn cell_store(in a: BounceAperture, idx: u64, value: u8) {
+    handle Fail[RuntimeError] in {
+        a.cells[idx].store(value, MemoryOrder::Relaxed);
+    } with {
+        return v => v,
+        raise(e, _) => (),
+    }
+}
+
+fn cell_load(in a: BounceAperture, idx: u64) -> u8 {
+    handle Fail[RuntimeError] in {
+        a.cells[idx].load(MemoryOrder::Relaxed)
+    } with {
+        return v => v,
+        raise(e, _) => 0,
+    }
+}
+
+// The host writes into slot `slot` at `offset`; bytes outside the slot are
+// dropped (the model host cannot write outside the aperture).
+pub fn host_write(in a: BounceAperture, slot: u64, offset: u64, in data: Slice[u8]) {
+    let base = slot *% a.slot_cap;
+    for i in 0..data.len() {
+        let at = offset +% i;
+        if at >= offset && at < a.slot_cap {
+            cell_store(in a, base +% at, data.try_get(i).unwrap_or(0));
+        }
+    }
+}
+
+// The host reads `count` bytes of slot `slot` from `offset`; bytes outside
+// the aperture read as zero.
+pub fn host_read(in a: BounceAperture, slot: u64, offset: u64, count: u64) -> ChunkSeq[u8] {
+    let base = slot *% a.slot_cap;
+    let mut o = ChunkSeq::new[u8]();
+    for i in 0..count {
+        o.push(cell_load(in a, base +% offset +% i));
+    }
+    o
+}
+
+// A linear lease over one host-shared bounce slot.
+pub linear struct HostBounceGrant {
+    slot_idx: u64,
+    byte_cap: u64,
+    issuer: u64,
+}
+
+pub fn grant_slot_idx(in g: HostBounceGrant) -> u64 {
+    g.slot_idx
+}
+
+pub fn grant_byte_cap(in g: HostBounceGrant) -> u64 {
+    g.byte_cap
+}
+
+// Leases slot `slot_idx` for one host exchange.
+pub fn aperture_grant(inout a: BounceAperture, slot_idx: u64) -> Result[HostBounceGrant, TeeError] {
+    if grant_slot(inout a.granted.as_slice_mut(), slot_idx) == GRANT_OK {
+        return Result::Ok[HostBounceGrant, TeeError](HostBounceGrant {
+            slot_idx,
+            byte_cap: a.slot_cap,
+            issuer: a.issuer,
+        });
+    }
+    Result::Err[HostBounceGrant, TeeError](TeeError::TeBadBounceSlot { slot_idx })
+}
+
+fn grant_ours(in a: BounceAperture, in g: HostBounceGrant) -> bool {
+    grant_is_ours(g.issuer, a.issuer) != FOREIGN
+}
+
+// Private (encrypted guest) memory: a fixed-capacity bump region, allocated
+// once and zeroized on reset.
+pub struct PrivateRegion {
+    pub bytes: ChunkSeq[u8],
+    used: u64,
+}
+
+// A slice of private memory: where it starts and how long it is.
+pub copy struct PrivateSlice {
+    pub start: u64,
+    pub len: u64,
+}
+
+pub fn region_new(cap: u64) -> PrivateRegion {
+    let mut bytes = ChunkSeq::new[u8]();
+    for _ in 0..cap {
+        bytes.push(0);
+    }
+    PrivateRegion { bytes, used: 0 }
+}
+
+pub fn region_alloc_slice(inout r: PrivateRegion, len: u64) -> Result[PrivateSlice, TeeError] {
+    let cap = r.bytes.len();
+    let free = cap -% r.used;
+    let used = region_alloc(r.used, cap, len);
+    if used == REGION_EXHAUSTED {
+        return Result::Err[PrivateSlice, TeeError](TeeError::TePrivateRegionExhausted {
+            need: len,
+            free,
+        });
+    }
+    let start = r.used;
+    r.used = used;
+    Result::Ok[PrivateSlice, TeeError](PrivateSlice { start, len })
+}
+
+// The bytes of a private slice.
+pub fn private_bytes(in r: PrivateRegion, s: PrivateSlice) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    for i in 0..s.len {
+        o.push(r.bytes.try_get(s.start +% i).unwrap_or(0));
+    }
+    o
+}
+
+// Writes `value` at `i` of a private slice (a slice never leaves its region).
+pub fn private_set(inout r: PrivateRegion, s: PrivateSlice, i: u64, value: u8) {
+    if i < s.len {
+        r.bytes.try_set(s.start +% i, value);
+    }
+}
+
+// Zeroizes and reuses the region.
+pub fn region_reset(inout r: PrivateRegion) {
+    for i in 0..r.used {
+        r.bytes.try_set(i, 0);
+    }
+    r.used = 0;
+}
+
+pub fn region_used(in r: PrivateRegion) -> u64 {
+    r.used
+}
+
+// Validates the host-reported length against the slot capacity, then copies
+// that many bytes exactly once into `dest`. Everything after this reads only
+// the private copy.
+pub fn snapshot_from_host_bounce(
+    in a: BounceAperture,
+    in bounce: HostBounceGrant,
+    untrusted_len: UntrustedHostVal,
+    inout dest: PrivateRegion,
+) -> Result[PrivateSlice, TeeError] {
+    if !grant_ours(in a, in bounce) {
+        return Result::Err[PrivateSlice, TeeError](TeeError::TeForeignGrant);
+    }
+    let len = match validate_len(untrusted_len, bounce.byte_cap) {
+        Result::Ok(n) => n,
+        Result::Err(e) => return Result::Err[PrivateSlice, TeeError](e),
+    };
+    let slice = match region_alloc_slice(inout dest, len) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err[PrivateSlice, TeeError](e),
+    };
+    let base = bounce.slot_idx *% a.slot_cap;
+    for i in 0..len {
+        private_set(inout dest, slice, i, cell_load(in a, base +% i));
+    }
+    Result::Ok[PrivateSlice, TeeError](slice)
+}
+
+// A grant a call gave back, with its error.
+pub linear struct GrantFailure {
+    pub grant: HostBounceGrant,
+    pub error: TeeError,
+}
+
+// Sealed output for egress: `header || ciphertext`, the only thing allowed
+// to cross into shared memory.
+pub struct CiphertextSlice {
+    head: ChunkSeq[u8],
+    ciphertext: ChunkSeq[u8],
+}
+
+// `header[28] || ciphertext` (the Vault frame layout); a header of another
+// size is not a sealed frame.
+pub fn ciphertext_from_vault_sealed(
+    in header: Slice[u8],
+    in ciphertext: Slice[u8],
+) -> Option[CiphertextSlice] {
+    if header.len() != FRAME_HEADER_LEN {
+        return Option::None;
+    }
+    let mut head = ChunkSeq::new[u8]();
+    head.extend(in header);
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in ciphertext);
+    Option::Some(CiphertextSlice { head, ciphertext: body })
+}
+
+pub fn ciphertext_len(in c: CiphertextSlice) -> u64 {
+    c.head.len() +% c.ciphertext.len()
+}
+
+// Copies only sealed ciphertext out to the slot, scrubs the rest of the
+// slot, and releases the grant.
+pub fn flush_ciphertext_and_release(
+    inout a: BounceAperture,
+    sink bounce: HostBounceGrant,
+    in sealed: CiphertextSlice,
+) -> Option[GrantFailure] {
+    if !grant_ours(in a, in bounce) {
+        return Option::Some(GrantFailure { grant: bounce, error: TeeError::TeForeignGrant });
+    }
+    let total = ciphertext_len(in sealed);
+    if flush_fits(sealed.head.len(), sealed.ciphertext.len(), a.slot_cap) != WITHIN {
+        return Option::Some(GrantFailure {
+            grant: bounce,
+            error: TeeError::TeCiphertextTooLarge { len: total, cap: a.slot_cap },
+        });
+    }
+    let base = bounce.slot_idx *% a.slot_cap;
+    for i in 0..sealed.head.len() {
+        cell_store(in a, base +% i, sealed.head.try_get(i).unwrap_or(0));
+    }
+    for i in 0..sealed.ciphertext.len() {
+        cell_store(in a, base +% sealed.head.len() +% i, sealed.ciphertext.try_get(i).unwrap_or(0));
+    }
+    for i in total..a.slot_cap {
+        cell_store(in a, base +% i, 0);
+    }
+    release(inout a, sink bounce);
+    Option::None
+}
+
+fn release(inout a: BounceAperture, sink bounce: HostBounceGrant) {
+    let HostBounceGrant { slot_idx, byte_cap, issuer } = bounce;
+    release_slot(inout a.granted.as_slice_mut(), slot_idx);
+}
+
+// Scrubs the whole slot and releases the grant (error paths). A grant of
+// another aperture comes back untouched.
+pub fn abort_and_scrub_bounce(
+    inout a: BounceAperture,
+    sink bounce: HostBounceGrant,
+) -> Option[HostBounceGrant] {
+    if !grant_ours(in a, in bounce) {
+        return Option::Some(bounce);
+    }
+    let base = bounce.slot_idx *% a.slot_cap;
+    for i in 0..a.slot_cap {
+        cell_store(in a, base +% i, 0);
+    }
+    release(inout a, sink bounce);
+    Option::None
+}
+
+// Gives up a grant without flushing or scrubbing it: the slot stays granted
+// and the aperture counts it as leaked.
+pub fn abandon_grant(inout a: BounceAperture, sink bounce: HostBounceGrant) {
+    let HostBounceGrant { slot_idx, byte_cap, issuer } = bounce;
+    a.leaked = a.leaked +% 1;
+}
+
+pub fn is_granted(in a: BounceAperture, slot_idx: u64) -> bool {
+    slot_granted(in a.granted.as_slice(), slot_idx) != NOT_GRANTED
+}
+
+// The grants abandoned without a flush or a scrub.
+pub fn leaked_grants(in a: BounceAperture) -> u64 {
+    a.leaked
+}
+
+// §33.2 `attest_channel_binding`: asks the TEE for a quote or report whose
+// report data binds `transcript_hash`. No hardware backend exists, so this
+// always fails with `HardwareUnavailable` and writes nothing to `dest`.
+pub fn attest_channel_binding(
+    inout dest: PrivateRegion,
+    in transcript_hash: Slice[u8]
+) -> Result[PrivateSlice, TeeError] {
+    Result::Err[PrivateSlice, TeeError](TeeError::TeHardwareUnavailable {
+        what: WP_ATTEST_UNAVAILABLE
+    })
+}

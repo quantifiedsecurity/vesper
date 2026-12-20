@@ -2156,6 +2156,10 @@ fn expected_failure(in h: Driver) -> bool {
         Fixture::PvhBadRegisters => failed_operation(in h, Operation::SetSegments),
         Fixture::IrqRefused => failed_operation(in h, Operation::InjectInterrupt),
         Fixture::Fault => failed_operation(in h, Operation::RunCpu),
+        Fixture::NoWrite => match h.failure {
+            KvmError::UnexpectedExit(reason) => reason == EXIT_HLT,
+            _ => false,
+        },
         Fixture::Exhausted => match h.failure {
             KvmError::ExitBudget => true,
             _ => false,
@@ -2278,13 +2282,11 @@ pub fn complete(in h: Driver, status: i64) -> bool {
     match h.fixture {
         Fixture::Kernel => false,
         Fixture::ProbeOnly => h.calls == PROBE_CALLS && status == 0,
-        Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
-        Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::Guest | Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::BlockGuest => h.calls == IO_RUN +% PVH_BLOCK_HALT && status == 0,
         Fixture::NetworkClosed => h.calls == IO_RUN +% NETWORK_CLOSED_HALT && status == 0,
         Fixture::NetworkLocal => h.calls == IO_RUN +% NETWORK_LOCAL_HALT && status == 0,
         Fixture::NetworkMulti => h.calls == IO_RUN +% NETWORK_MULTI_HALT && status == 0,
-        Fixture::NetworkMergeShort => h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
         Fixture::NetworkMergeBad => h.calls == IO_RUN +% PAIR_NOTIFY +% 1 && status == 1,
         Fixture::NetworkMerge | Fixture::NetworkHint =>
             h.calls == IO_RUN +% NETWORK_RETRY_HALT && status == 0,
@@ -2295,15 +2297,19 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         | Fixture::SocketControl
         | Fixture::Network =>
             h.calls == IO_RUN +% PAIR_HALT && status == 0 && h.output.try_get(0) == Option::None,
-        Fixture::SocketShortRx | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
-            h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
+        Fixture::NetworkMergeShort
+        | Fixture::SocketShortRx
+        | Fixture::NetworkTxWritable
+        | Fixture::NetworkRxTable => h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
         Fixture::Block =>
             h.calls == IO_RUN +% BLOCK_HALT && status == 0 && h.output.try_get(0) == Option::None,
         Fixture::BlockReadOnly => h.calls == IO_RUN +% READ_ONLY_HALT && status == 0,
         Fixture::BlockIndirect | Fixture::BlockMulti =>
             h.calls == IO_RUN +% BLOCK_HALT && status == 0,
-        Fixture::BlockTableAlias | Fixture::BlockMissingMq =>
-            h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
+        Fixture::BlockTableAlias
+        | Fixture::BlockMissingMq
+        | Fixture::BlockMissingStatus
+        | Fixture::BlockTableWrite => h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
         Fixture::PackedBlock | Fixture::PackedBlockMulti =>
             h.calls == IO_RUN +% PACKED_BLOCK_HALT && status == 0,
         Fixture::PackedTx =>
@@ -2315,9 +2321,6 @@ pub fn complete(in h: Driver, status: i64) -> bool {
             h.calls == IO_RUN +% PACKED_NOTIFY
                 && status == 1
                 && h.output.try_get(0) == Option::None,
-        Fixture::BlockAbsent => h.calls == IO_RUN && status == 1,
-        Fixture::BlockMissingStatus | Fixture::BlockTableWrite =>
-            h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
         Fixture::IrqRefused => h.calls == IO_RUN +% TX_NOTIFY && status == 1,
         Fixture::IrqWindow =>
             h.calls == IO_RUN +% TX_HALT +% EXTRA_EXITS
@@ -2352,10 +2355,13 @@ pub fn complete(in h: Driver, status: i64) -> bool {
             h.calls == IO_RUN +% TX_NOTIFY && status == 1 && h.output.try_get(0) == Option::None,
         Fixture::TxOverlap => h.calls == IO_RUN +% TX_READY && status == 1,
         Fixture::Config => h.calls == IO_RUN +% CONFIG_STEPS && status == 0,
-        Fixture::ConfigWidth | Fixture::ConfigOverrun | Fixture::ConfigWrite =>
-            h.calls == IO_RUN && status == 1,
         Fixture::Mmio => h.calls == IO_RUN +% MMIO_STEPS && status == 0,
-        Fixture::MmioBadWidth
+        Fixture::BlockAbsent
+        | Fixture::PvhReversed
+        | Fixture::ConfigWidth
+        | Fixture::ConfigOverrun
+        | Fixture::ConfigWrite
+        | Fixture::MmioBadWidth
         | Fixture::MmioOutside
         | Fixture::MmioReadOnly
         | Fixture::MmioBadStatus => h.calls == IO_RUN && status == 1,
@@ -2366,7 +2372,6 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::ConsoleBadWidth | Fixture::ConsoleWrongPort =>
             h.calls == IO_RUN && status == 1 && h.output.try_get(0) == Option::None,
         Fixture::PvhMissingVersion => h.calls == HALT_RUN && status == 1,
-        Fixture::PvhReversed => h.calls == IO_RUN && status == 1,
         Fixture::PvhBadRegisters => h.calls == WRITE_SEGMENTS && status == 1,
         Fixture::PvhExtraByte => h.calls == HALT_RUN +% 1 && status == 1,
         Fixture::KvmApiRefused => h.calls == 1 && status == 77,
@@ -2376,12 +2381,11 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         | Fixture::SmallWithoutReadonly => h.calls == PROBE_CALLS && status == 77,
         Fixture::InvalidRunMapping => h.calls == CODE_SLOT && status == 77,
         Fixture::RunSizeRefused => h.calls == CODE_SLOT && status == 1,
-        Fixture::CpuRefused => h.calls == CREATE_CPU +% 1 && status == 1,
+        Fixture::CpuRefused | Fixture::MapRefused => h.calls == CREATE_CPU +% 1 && status == 1,
         Fixture::SegmentsReadRefused => h.calls == READ_SEGMENTS +% 1 && status == 1,
         Fixture::GeneralReadRefused => h.calls == READ_GENERAL +% 1 && status == 1,
         Fixture::VmRefused => h.calls == READ_RUN_SIZE && status == 1,
         Fixture::RegionRefused => h.calls == DATA_SLOT +% 1 && status == 1,
-        Fixture::MapRefused => h.calls == CREATE_CPU +% 1 && status == 1,
         Fixture::RegisterRefused => h.calls == WRITE_GENERAL +% 1 && status == 1,
         Fixture::Fault => h.calls == FIRST_RUN +% 1 && status == 1,
         Fixture::Exhausted => h.calls == FIRST_RUN +% 16 && status == 1,

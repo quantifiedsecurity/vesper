@@ -78,7 +78,7 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "            if count > rc.n {",
     ),
     // replog.ves: elections require strictly more votes than nodes
-    // (caught by replicated_log_converges_over_lossy_partitioned_warp_links).
+    // (caught by replica_rejects_an_ack_relayed_under_the_wrong_identity).
     (
         "replog",
         "    if votes > rp.n / 2 {",

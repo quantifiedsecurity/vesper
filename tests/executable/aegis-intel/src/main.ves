@@ -1,0 +1,742 @@
+// Replays data/intel.calls: every call the Rust tests of vesper-aegis made into the Intel TDX and SGX
+// verifiers and parsers (recorded once at the rust-compiler-final tag) is made again with its recorded
+// arguments, and the canonical text of the result (or of the error) must be the recorded one. The data is
+// read at run time from the repository root: a golden this size does not fit in package source.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/aegis::chain::{
+    DerList,
+    TrustRoot,
+    der_list_end,
+    der_list_len,
+    der_list_new,
+    der_list_push,
+    der_list_start,
+    trust_root_from_der,
+};
+use @vesper/aegis::claim_types::{
+    AttestationClaims,
+    GuestRuntimeClaims,
+    SupplyChainEvidence,
+    arch_tag,
+    tcb_status_from_code,
+    tcb_status_text,
+};
+use @vesper/aegis::error::{
+    AttestError,
+    Format,
+    ParseError,
+    format_index,
+    what_text,
+    parse_error_field,
+};
+use @vesper/aegis::names::cbor_reason_name;
+use @vesper/aegis::intel_collateral::{
+    PckExtensions,
+    QeIdentity,
+    TcbEvaluation,
+    TcbInfo,
+    PCK_ISSUER_PLATFORM,
+    OPT_FALSE,
+    OPT_TRUE,
+    parse_pck_extensions,
+    qe_identity_parse,
+    sgx_tcb_info_parse,
+    tdx_tcb_info_parse,
+};
+use @vesper/aegis::intel_verify::{
+    PCS_FIELD_ENCLAVE_IDENTITY,
+    PCS_FIELD_TCB_INFO,
+    SignedCollateral,
+    TdxCollateral,
+    signed_from_pcs_response,
+    verify_sgx_collateral,
+    verify_sgx_quote_signatures_only,
+    verify_tdx_collateral,
+    verify_tdx_quote,
+};
+use @vesper/tool-kit::print;
+
+const DATA_PATH: Str = "tests/executable/aegis-intel/data/intel.calls";
+const EXIT_OK: u64 = 0;
+const EXIT_MISMATCH: u64 = 1;
+const EXIT_NO_DATA: u64 = 2;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+
+// ---------------------------------------------------------------------------
+// Text.
+
+fn put(inout o: ChunkSeq[u8], s: Str) {
+    o.extend(in s.as_bytes());
+}
+
+fn put_bytes(inout o: ChunkSeq[u8], in s: Slice[u8]) {
+    o.extend(in s);
+}
+
+fn put_dec(inout o: ChunkSeq[u8], n: u64) {
+    if n == 0 {
+        o.push(48);
+        return;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    let mut v = n;
+    while v > 0 {
+        digits.push(wrapping_u8(48 +% (v % 10)));
+        v = v / 10;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i = i -% 1;
+        match digits.as_slice().try_get(i) {
+            Option::Some(d) => o.push(d),
+            Option::None => (),
+        }
+    }
+}
+
+fn hex_digit(v: u64) -> u8 {
+    if v < 10 { wrapping_u8(48 +% v) } else { wrapping_u8(87 +% v) }
+}
+
+fn put_hex(inout o: ChunkSeq[u8], in b: Slice[u8]) {
+    for i in 0..b.len() {
+        let v = match b.try_get(i) {
+            Option::Some(x) => widen_u64(x),
+            Option::None => 0,
+        };
+        o.push(hex_digit(v >> 4));
+        o.push(hex_digit(v & 15));
+    }
+}
+
+fn hex_val(c: u64) -> u64 {
+    if c >= 48 && c <= 57 {
+        c -% 48
+    } else if c >= 97 && c <= 102 {
+        (c -% 97) +% 10
+    } else {
+        0
+    }
+}
+
+fn byte(in b: Slice[u8], i: u64) -> u64 {
+    match b.try_get(i) {
+        Option::Some(x) => widen_u64(x),
+        Option::None => 0,
+    }
+}
+
+fn unhex(in h: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    let n = h.len() / 2;
+    for i in 0..n {
+        r.push(wrapping_u8((hex_val(byte(in h, 2 *% i)) << 4) | hex_val(byte(in h, (2 *% i) +% 1))));
+    }
+    r
+}
+
+fn parse_dec(in s: Slice[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..s.len() {
+        v = (v *% 10) +% (byte(in s, i) -% 48);
+    }
+    v
+}
+
+fn item(in l: DerList, i: u64) -> Slice[u8] {
+    l.blob.as_slice()[der_list_start(in l, i)..der_list_end(in l, i)]
+}
+
+// ---------------------------------------------------------------------------
+// Canonical text of results.
+
+fn format_name(f: Format) -> Str {
+    let i = format_index(f);
+    if i == 0 {
+        "TdxQuoteV4"
+    } else if i == 1 {
+        "SgxQuoteV3"
+    } else if i == 2 {
+        "SnpReport"
+    } else if i == 3 {
+        "Corim"
+    } else if i == 4 {
+        "CcaToken"
+    } else {
+        "ClaimsWire"
+    }
+}
+
+fn put_error(inout o: ChunkSeq[u8], e: AttestError) {
+    match e {
+        AttestError::AeParse(p) => match p {
+            ParseError::PeTruncated(f, field, need, have) => {
+                put(inout o, "Parse:Truncated:");
+                put(inout o, format_name(f));
+                o.push(58);
+                put(inout o, parse_error_field(p));
+                o.push(58);
+                put_dec(inout o, need);
+                o.push(58);
+                put_dec(inout o, have);
+            },
+            ParseError::PeTrailingBytes(f, extra) => {
+                put(inout o, "Parse:Trailing:");
+                put(inout o, format_name(f));
+                o.push(58);
+                put_dec(inout o, extra);
+            },
+            ParseError::PeUnsupportedValue(f, field, v) => {
+                put(inout o, "Parse:Unsupported:");
+                put(inout o, format_name(f));
+                o.push(58);
+                put(inout o, parse_error_field(p));
+                o.push(58);
+                put_dec(inout o, v);
+            },
+            ParseError::PeNonZeroReserved(f, field) => {
+                put(inout o, "Parse:Reserved:");
+                put(inout o, format_name(f));
+                o.push(58);
+                put(inout o, parse_error_field(p));
+            },
+            ParseError::PeOverBudget(f, field, limit, v) => {
+                put(inout o, "Parse:OverBudget:");
+                put(inout o, format_name(f));
+                o.push(58);
+                put(inout o, parse_error_field(p));
+                o.push(58);
+                put_dec(inout o, limit);
+                o.push(58);
+                put_dec(inout o, v);
+            },
+            ParseError::PeCbor(field, reason) => {
+                put(inout o, "Parse:Cbor:");
+                put(inout o, parse_error_field(p));
+                o.push(58);
+                put(inout o, cbor_reason_name(reason));
+            },
+            ParseError::PePem(w) => {
+                put(inout o, "Parse:Pem:");
+                put(inout o, what_text(w));
+            },
+        },
+        AttestError::AeCertificateChain(w) => { put(inout o, "Chain:"); put(inout o, what_text(w)); },
+        AttestError::AeUnexpectedKeyType(w) => { put(inout o, "KeyType:"); put(inout o, what_text(w)); },
+        AttestError::AeBadSignature(w) => { put(inout o, "BadSignature:"); put(inout o, what_text(w)); },
+        AttestError::AeUnsupportedAlgorithm(w, v) => {
+            put(inout o, "Algorithm:");
+            put(inout o, what_text(w));
+        },
+        AttestError::AeBindingMismatch(w) => { put(inout o, "Binding:"); put(inout o, what_text(w)); },
+        AttestError::AeRegisterReplayMismatch(w) => { put(inout o, "Register:"); put(inout o, what_text(w)); },
+        AttestError::AeRevoked(w) => { put(inout o, "Revoked:"); put(inout o, what_text(w)); },
+        AttestError::AeMissingCollateral(w) => { put(inout o, "Missing:"); put(inout o, what_text(w)); },
+        AttestError::AeCollateralExpired(w) => { put(inout o, "Expired:"); put(inout o, what_text(w)); },
+        AttestError::AeCertificateExpired => put(inout o, "CertExpired"),
+        AttestError::AeCertificateNotYetValid => put(inout o, "CertNotYetValid"),
+        AttestError::AeCrl(w) => { put(inout o, "Crl:"); put(inout o, what_text(w)); },
+        AttestError::AeCollateral(w, r) => { put(inout o, "Collateral:"); put(inout o, what_text(w)); },
+        AttestError::AeCollateralMismatch(w) => { put(inout o, "Mismatch:"); put(inout o, what_text(w)); },
+        AttestError::AeTcbLevelNotFound(w) => { put(inout o, "NoLevel:"); put(inout o, what_text(w)); },
+        AttestError::AePinnedRootDigestMismatch(w) => { put(inout o, "Pinned:"); put(inout o, what_text(w)); },
+        AttestError::AeCollateralDowngrade(w, have, floor) => {
+            put(inout o, "Downgrade:");
+            put(inout o, what_text(w));
+            o.push(58);
+            put_dec(inout o, have);
+            o.push(58);
+            put_dec(inout o, floor);
+        },
+        AttestError::AeReferenceValueMismatch(w) => { put(inout o, "RefMismatch:"); put(inout o, what_text(w)); },
+        AttestError::AeReferenceValueMissing(w) => { put(inout o, "RefMissing:"); put(inout o, what_text(w)); },
+        AttestError::AeUnsupportedReferenceValue(w) => { put(inout o, "RefUnsupported:"); put(inout o, what_text(w)); },
+    }
+}
+
+fn put_status(inout o: ChunkSeq[u8], code: u64) {
+    put(inout o, tcb_status_text(tcb_status_from_code(code)));
+}
+
+fn put_opt(inout o: ChunkSeq[u8], v: u64) {
+    if v == OPT_TRUE {
+        o.push(116);
+    } else if v == OPT_FALSE {
+        o.push(102);
+    } else {
+        o.push(45);
+    }
+}
+
+fn put_pck(inout o: ChunkSeq[u8], in p: PckExtensions) {
+    put(inout o, "pck{ppid=");
+    put_hex(inout o, in p.ppid.as_slice());
+    put(inout o, ";comps=");
+    put_hex(inout o, in p.sgx_components.as_slice());
+    put(inout o, ";pce_svn=");
+    put_dec(inout o, p.pce_svn);
+    put(inout o, ";cpu=");
+    put_hex(inout o, in p.cpu_svn.as_slice());
+    put(inout o, ";pce_id=");
+    put_hex(inout o, in p.pce_id.as_slice());
+    put(inout o, ";fmspc=");
+    put_hex(inout o, in p.fmspc.as_slice());
+    put(inout o, ";type=");
+    put_dec(inout o, p.sgx_type);
+    put(inout o, ";issuer=");
+    put_dec(inout o, p.issuer);
+    put(inout o, ";inst=");
+    if !p.has_instance {
+        o.push(45);
+    } else {
+        put_hex(inout o, in p.instance_id.as_slice());
+        o.push(47);
+        if !p.has_configuration {
+            o.push(45);
+        } else {
+            put_opt(inout o, p.dynamic_platform);
+            put_opt(inout o, p.cached_keys);
+            put_opt(inout o, p.smt_enabled);
+        }
+    }
+    o.push(125);
+}
+
+// The advisory IDs `adv[first .. first + count]` joined by `;`.
+fn put_advisories(inout o: ChunkSeq[u8], in adv: DerList, first: u64, count: u64) {
+    for a in 0..count {
+        if a > 0 {
+            o.push(59);
+        }
+        put_bytes(inout o, in item(in adv, first +% a));
+    }
+}
+
+fn wget(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+// The ISV levels `first .. first + count` of a level table.
+fn put_isv(
+    inout o: ChunkSeq[u8],
+    in svn: Slice[u64],
+    in date: Slice[u64],
+    in status: Slice[u64],
+    in adv_first: Slice[u64],
+    in adv_count: Slice[u64],
+    in adv: DerList,
+    first: u64,
+    count: u64,
+) {
+    for k in first..(first +% count) {
+        o.push(40);
+        put_dec(inout o, wget(in svn, k));
+        o.push(44);
+        put_dec(inout o, wget(in date, k));
+        o.push(44);
+        put_status(inout o, wget(in status, k));
+        o.push(44);
+        put_advisories(inout o, in adv, wget(in adv_first, k), wget(in adv_count, k));
+        o.push(41);
+    }
+}
+
+fn put_header(inout o: ChunkSeq[u8], in i: TcbInfo) {
+    put(inout o, "fmspc=");
+    put_hex(inout o, in i.fmspc.as_slice());
+    put(inout o, ";pce=");
+    put_hex(inout o, in i.pce_id.as_slice());
+    put(inout o, ";issue=");
+    put_dec(inout o, i.issue_date);
+    put(inout o, ";next=");
+    put_dec(inout o, i.next_update);
+    put(inout o, ";eval=");
+    put_dec(inout o, i.eval_num);
+    o.push(59);
+}
+
+fn put_tdx_info(inout o: ChunkSeq[u8], in i: TcbInfo) {
+    put(inout o, "tdxinfo{");
+    put_header(inout o, in i);
+    if !i.has_module {
+        put(inout o, "mod=-;");
+    } else {
+        put(inout o, "mod=");
+        put_hex(inout o, in i.module_mr_signer.as_slice());
+        o.push(44);
+        put_hex(inout o, in i.module_attributes.as_slice());
+        o.push(44);
+        put_hex(inout o, in i.module_attributes_mask.as_slice());
+        o.push(59);
+    }
+    put(inout o, "ids=");
+    for m in 0..der_list_len(in i.identities.ids) {
+        o.push(91);
+        put_bytes(inout o, in item(in i.identities.ids, m));
+        o.push(58);
+        put_hex(inout o, in i.identities.mr_signer.as_slice()[(m *% 48)..((m +% 1) *% 48)]);
+        o.push(58);
+        put_hex(inout o, in i.identities.attributes.as_slice()[(m *% 8)..((m +% 1) *% 8)]);
+        o.push(58);
+        put_hex(inout o, in i.identities.attributes_mask.as_slice()[(m *% 8)..((m +% 1) *% 8)]);
+        o.push(58);
+        put_isv(
+            inout o,
+            in i.identities.levels.svn.as_slice(),
+            in i.identities.levels.date.as_slice(),
+            in i.identities.levels.status.as_slice(),
+            in i.identities.levels.adv_first.as_slice(),
+            in i.identities.levels.adv_count.as_slice(),
+            in i.identities.levels.advisories,
+            wget(in i.identities.lvl_first.as_slice(), m),
+            wget(in i.identities.lvl_count.as_slice(), m),
+        );
+        o.push(93);
+    }
+    put(inout o, ";levels=");
+    for k in 0..i.levels.pce_svn.len() {
+        o.push(91);
+        put_hex(inout o, in i.levels.sgx_comps.as_slice()[(k *% 16)..((k +% 1) *% 16)]);
+        o.push(44);
+        put_dec(inout o, wget(in i.levels.pce_svn.as_slice(), k));
+        o.push(44);
+        put_hex(inout o, in i.levels.tdx_comps.as_slice()[(k *% 16)..((k +% 1) *% 16)]);
+        o.push(44);
+        put_dec(inout o, wget(in i.levels.date.as_slice(), k));
+        o.push(44);
+        put_status(inout o, wget(in i.levels.status.as_slice(), k));
+        o.push(44);
+        put_advisories(inout o, in i.levels.advisories, wget(in i.levels.adv_first.as_slice(), k), wget(in i.levels.adv_count.as_slice(), k));
+        o.push(93);
+    }
+    o.push(125);
+}
+
+fn put_sgx_info(inout o: ChunkSeq[u8], in i: TcbInfo) {
+    put(inout o, "sgxinfo{");
+    put_header(inout o, in i);
+    put(inout o, "levels=");
+    for k in 0..i.levels.pce_svn.len() {
+        o.push(91);
+        put_hex(inout o, in i.levels.sgx_comps.as_slice()[(k *% 16)..((k +% 1) *% 16)]);
+        o.push(44);
+        put_dec(inout o, wget(in i.levels.pce_svn.as_slice(), k));
+        o.push(44);
+        put_dec(inout o, wget(in i.levels.date.as_slice(), k));
+        o.push(44);
+        put_status(inout o, wget(in i.levels.status.as_slice(), k));
+        o.push(44);
+        put_advisories(inout o, in i.levels.advisories, wget(in i.levels.adv_first.as_slice(), k), wget(in i.levels.adv_count.as_slice(), k));
+        o.push(93);
+    }
+    o.push(125);
+}
+
+fn put_qe(inout o: ChunkSeq[u8], in q: QeIdentity) {
+    put(inout o, "qe{issue=");
+    put_dec(inout o, q.issue_date);
+    put(inout o, ";next=");
+    put_dec(inout o, q.next_update);
+    put(inout o, ";eval=");
+    put_dec(inout o, q.eval_num);
+    put(inout o, ";misc=");
+    put_dec(inout o, q.misc_select);
+    o.push(44);
+    put_dec(inout o, q.misc_select_mask);
+    put(inout o, ";attr=");
+    put_hex(inout o, in q.attributes.as_slice());
+    o.push(44);
+    put_hex(inout o, in q.attributes_mask.as_slice());
+    put(inout o, ";mr=");
+    put_hex(inout o, in q.mr_signer.as_slice());
+    put(inout o, ";prod=");
+    put_dec(inout o, q.isv_prod_id);
+    put(inout o, ";levels=");
+    put_isv(
+        inout o,
+        in q.levels.svn.as_slice(),
+        in q.levels.date.as_slice(),
+        in q.levels.status.as_slice(),
+        in q.levels.adv_first.as_slice(),
+        in q.levels.adv_count.as_slice(),
+        in q.levels.advisories,
+        0,
+        q.levels.svn.len(),
+    );
+    o.push(125);
+}
+
+fn put_eval(inout o: ChunkSeq[u8], in e: TcbEvaluation) {
+    put(inout o, "eval{status=");
+    put_status(inout o, e.status);
+    put(inout o, ";platform=");
+    put_status(inout o, e.platform_status);
+    put(inout o, ";qe=");
+    put_status(inout o, e.qe_status);
+    put(inout o, ";module=");
+    if e.has_module_status {
+        put_status(inout o, e.module_status);
+    } else {
+        o.push(45);
+    }
+    put(inout o, ";adv=");
+    put_advisories(inout o, in e.advisories, 0, der_list_len(in e.advisories));
+    put(inout o, ";date=");
+    put_dec(inout o, e.tcb_date);
+    put(inout o, ";num=");
+    put_dec(inout o, e.eval_num);
+    put(inout o, ";fmspc=");
+    put_hex(inout o, in e.fmspc.as_slice());
+    o.push(125);
+}
+
+fn put_claims(inout o: ChunkSeq[u8], in c: AttestationClaims) {
+    put(inout o, "claims{arch=");
+    put_dec(inout o, arch_tag(c.arch));
+    put(inout o, ";tcb=");
+    put_dec(inout o, c.tcb_svn);
+    put(inout o, ";flags=");
+    put_dec(inout o, c.enclave_flags);
+    put(inout o, ";mr=");
+    put_hex(inout o, in c.mr_enclave_sha384.as_slice());
+    put(inout o, ";lock=");
+    put_hex(inout o, in c.loom_lock_blake3.as_slice());
+    put(inout o, ";olean=");
+    put_hex(inout o, in c.olean_spec_mif.as_slice());
+    put(inout o, ";prefix=");
+    put_hex(inout o, in c.chan_binding_prefix.as_slice());
+    put(inout o, ";binding=");
+    put_hex(inout o, in c.channel_binding.as_slice());
+    put(inout o, ";sce=");
+    match c.supply_chain_evidence {
+        SupplyChainEvidence::ScRegisterReplay => put(inout o, "RegisterReplay"),
+        SupplyChainEvidence::ScReportDataOnly => put(inout o, "ReportDataOnly"),
+    }
+    o.push(125);
+}
+
+// ---------------------------------------------------------------------------
+// The calls.
+
+fn collateral_of(in b: DerList, first: u64) -> TdxCollateral {
+    TdxCollateral {
+        tcb_info: SignedCollateral { body: copy_of(in item(in b, first +% 0)), signature: copy_of(in item(in b, first +% 1)) },
+        tcb_info_issuer_chain_pem: copy_of(in item(in b, first +% 2)),
+        qe_identity: SignedCollateral { body: copy_of(in item(in b, first +% 3)), signature: copy_of(in item(in b, first +% 4)) },
+        qe_identity_issuer_chain_pem: copy_of(in item(in b, first +% 5)),
+        pck_crl_der: copy_of(in item(in b, first +% 6)),
+        root_ca_crl_der: copy_of(in item(in b, first +% 7)),
+    }
+}
+
+fn copy_of(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut v = ChunkSeq::new[u8]();
+    v.extend(in s);
+    v
+}
+
+// The result text of one call: `args` are its byte arguments, `now` its time.
+fn run_call(in op: Slice[u8], in args: DerList, now: u64) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut o = ChunkSeq::new[u8]();
+    let (failed, e) = handle Fail[AttestError] in {
+        run_ok(in op, in args, now, inout o);
+        (false, AttestError::AeCertificateExpired)
+    } with {
+        return v => v,
+        raise(err, _) => (true, err),
+    };
+    if failed {
+        let mut err = ChunkSeq::new[u8]();
+        put(inout err, "ERR ");
+        put_error(inout err, e);
+        err
+    } else {
+        let mut ok = ChunkSeq::new[u8]();
+        put(inout ok, "OK ");
+        ok.extend(in o.as_slice());
+        ok
+    }
+}
+
+fn is(in op: Slice[u8], name: Str) -> bool {
+    op.eq(in name.as_bytes())
+}
+
+fn run_ok(in op: Slice[u8], in args: DerList, now: u64, inout o: ChunkSeq[u8])
+    eff [Fail[AttestError], Ffi[Crypto]] {
+    if is(in op, "tdx_collateral") {
+        let col = collateral_of(in args, 1);
+        let root = trust_root_from_der(in item(in args, 9));
+        let v = verify_tdx_collateral(in item(in args, 0), in col, in root, now);
+        put_eval(inout o, in v.evaluation);
+        put(inout o, " cur=");
+        if v.has_current {
+            put_eval(inout o, in v.current);
+        } else {
+            o.push(45);
+        }
+        o.push(32);
+        put_pck(inout o, in v.pck);
+        o.push(32);
+        put_tdx_info(inout o, in v.tcb_info);
+        o.push(32);
+        put_qe(inout o, in v.qe_identity);
+    } else if is(in op, "sgx_collateral") {
+        let col = collateral_of(in args, 1);
+        let root = trust_root_from_der(in item(in args, 9));
+        let v = verify_sgx_collateral(in item(in args, 0), in col, in root, now);
+        put_eval(inout o, in v.evaluation);
+        o.push(32);
+        put_pck(inout o, in v.pck);
+        o.push(32);
+        put_sgx_info(inout o, in v.tcb_info);
+        o.push(32);
+        put_qe(inout o, in v.qe_identity);
+    } else if is(in op, "sgx_sig_only") {
+        let root = trust_root_from_der(in item(in args, 1));
+        let (q, p) = verify_sgx_quote_signatures_only(in item(in args, 0), in root, now);
+        put_pck(inout o, in p);
+    } else if is(in op, "tdx_quote") {
+        let root = trust_root_from_der(in item(in args, 1));
+        let runtime = GuestRuntimeClaims {
+            channel_binding: copy_of(in item(in args, 2)),
+            loom_lock_blake3: copy_of(in item(in args, 3)),
+            olean_spec_mif: copy_of(in item(in args, 4)),
+        };
+        let c = verify_tdx_quote(in item(in args, 0), in root, now, in runtime);
+        put_claims(inout o, in c);
+    } else if is(in op, "tdx_info_parse") {
+        let i = tdx_tcb_info_parse(in item(in args, 0));
+        put_tdx_info(inout o, in i);
+    } else if is(in op, "sgx_info_parse") {
+        let i = sgx_tcb_info_parse(in item(in args, 0));
+        put_sgx_info(inout o, in i);
+    } else if is(in op, "qe_parse") {
+        let q = qe_identity_parse(in item(in args, 0), in item(in args, 1));
+        put_qe(inout o, in q);
+    } else if is(in op, "pck_parse") {
+        let p = parse_pck_extensions(in item(in args, 0));
+        put_pck(inout o, in p);
+    } else if is(in op, "pcs_response") {
+        let field = if is(in item(in args, 1), "tcbInfo") { PCS_FIELD_TCB_INFO } else { PCS_FIELD_ENCLAVE_IDENTITY };
+        let s = signed_from_pcs_response(in item(in args, 0), field);
+        put(inout o, "body=");
+        put_hex(inout o, in s.body.as_slice());
+        put(inout o, " sig=");
+        put_hex(inout o, in s.signature.as_slice());
+    }
+}
+
+fn load() -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in DATA_PATH.as_bytes())
+    } with {
+        return v => v,
+        raise(e, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The position of the next `\n` at or after `from`.
+fn line_end(in d: Slice[u8], from: u64) -> u64 {
+    let mut i = from;
+    while i < d.len() && byte(in d, i) != 10 {
+        i = i +% 1;
+    }
+    i
+}
+
+// The end of the space-delimited token starting at `from`.
+fn token_end(in d: Slice[u8], from: u64, limit: u64) -> u64 {
+    let mut i = from;
+    while i < limit && byte(in d, i) != 32 {
+        i = i +% 1;
+    }
+    i
+}
+
+// The position of " => " in the line `[from, limit)`.
+fn arrow(in d: Slice[u8], from: u64, limit: u64) -> u64 {
+    let mut i = from;
+    while (i +% 3) < limit {
+        if byte(in d, i) == 32 && byte(in d, i +% 1) == 61 && byte(in d, i +% 2) == 62 && byte(in d, i +% 3) == 32 {
+            return i;
+        }
+        i = i +% 1;
+    }
+    limit
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[Crypto]] {
+    let data = load();
+    if data.len() == 0 {
+        return EXIT_NO_DATA;
+    }
+    let d = data.as_slice();
+    let mut blobs = der_list_new();
+    let mut pos: u64 = 0;
+    let mut failures: u64 = 0;
+    let mut calls: u64 = 0;
+    while pos < d.len() {
+        let end = line_end(in d, pos);
+        if byte(in d, pos) == 66 {
+            // `B <id> <hex>`
+            let id_end = token_end(in d, pos +% 2, end);
+            let blob = unhex(in d[(id_end +% 1)..end]);
+            der_list_push(inout blobs, in blob.as_slice());
+        } else if byte(in d, pos) == 67 {
+            // `C <op> <args and scalars> => <result>`
+            let split = arrow(in d, pos, end);
+            let op_end = token_end(in d, pos +% 2, split);
+            let op = d[(pos +% 2)..op_end];
+            let mut args = der_list_new();
+            let mut now: u64 = 0;
+            let mut at = op_end +% 1;
+            while at < split {
+                let te = token_end(in d, at, split);
+                let tok = d[at..te];
+                let c0 = byte(in tok, 0);
+                if c0 == 35 {
+                    let idx = parse_dec(in tok[1..tok.len()]);
+                    der_list_push(inout args, in item(in blobs, idx));
+                } else if c0 == 45 {
+                    let empty = ChunkSeq::new[u8]();
+                    der_list_push(inout args, in empty.as_slice());
+                } else {
+                    now = parse_dec(in tok);
+                }
+                at = te +% 1;
+            }
+            let want = d[(split +% 4)..end];
+            let got = run_call(in op, in args, now);
+            if !got.as_slice().eq(in want) {
+                failures = failures +% 1;
+                let mut m = ChunkSeq::new[u8]();
+                put(inout m, "call ");
+                put_dec(inout m, calls);
+                o_line(inout m, in op, in want, in got.as_slice());
+                print(in m.as_slice());
+            }
+            calls = calls +% 1;
+        }
+        pos = end +% 1;
+    }
+    if failures == 0 { EXIT_OK } else { EXIT_MISMATCH }
+}
+
+fn o_line(inout m: ChunkSeq[u8], in op: Slice[u8], in want: Slice[u8], in got: Slice[u8]) {
+    m.push(32);
+    m.extend(in op);
+    put(inout m, "\n  want ");
+    m.extend(in want[0..min_len(want.len(), 400)]);
+    put(inout m, "\n  got  ");
+    m.extend(in got[0..min_len(got.len(), 400)]);
+    m.push(10);
+}
+
+fn min_len(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}

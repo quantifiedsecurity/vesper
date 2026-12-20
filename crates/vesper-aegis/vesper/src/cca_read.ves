@@ -1,0 +1,370 @@
+// Module cca_read of @vesper/aegis: the typed readers of src/port.rs for
+// the CCA claims and tokens. Each calls its parser of module cca or cose
+// with the buffers module cbor_call sizes, and rebuilds the model of module
+// cca_types from the words it wrote; no layout knowledge lives anywhere
+// else. Failures are the parsers' AErr, with the CBOR item they decoded
+// named as ParseError::Cbor does.
+use self::AErr;
+use self::cbor::K_NEED_SCRATCH;
+use self::cbor_call::{
+    FIRST_RESULT_WORD,
+    map_what,
+    node_buffer,
+    node_slack,
+    output_buffer,
+    rbytes,
+    ropt_bytes,
+    rw,
+    stack_buffer,
+    zeros_u8,
+};
+use self::cca::{cca_token_parse, platform_claims, realm_claims};
+use self::cca_types::{
+    CcaCollection,
+    CcaPlatformClaims,
+    CcaPlatformProfile,
+    CcaRealmClaims,
+    CcaRealmProfile,
+    CcaSwComponent,
+    CcaToken,
+    CcaTbbRotpk,
+    CoseAlg,
+    CoseMeta,
+    CoseSign1,
+};
+use self::claim_types::RegisterHash;
+use self::cose::{F_COSE_SIGN1, R_MALFORMED_COSE_SIGN1, sign1_parse};
+
+// CBOR_FIELDS of src/port.rs: the items these readers decode.
+const CBOR_REALM_CLAIMS: u64 = 0;
+const CBOR_PLATFORM_CLAIMS: u64 = 1;
+const CBOR_TOKEN_COLLECTION: u64 = 30;
+// Extra node words of a call that may need scratch.
+const SCRATCH_CALL_NODE_SLACK: u64 = 16;
+// The scratch grows to at least the node words of the input plus slack.
+const SCRATCH_SLACK: u64 = 64;
+const NODE_WORDS_PER_BYTE: u64 = 4;
+// The word reports of the register hash, the collection, the profiles and
+// the COSE algorithm kinds (cca.ves, cose.ves).
+const HASH_SHA256: u64 = 0;
+const HASH_SHA384: u64 = 1;
+const HASH_SHA512: u64 = 2;
+const COLLECTION_TAG399: u64 = 0;
+const PLATFORM_PROFILE_SSD: u64 = 0;
+const PLATFORM_PROFILE_2023: u64 = 1;
+const REALM_PROFILE_UNSPECIFIED: u64 = 0;
+const REALM_PROFILE_2023: u64 = 1;
+const ALG_NONE: u64 = 0;
+const ALG_ASSIGNED: u64 = 1;
+const ALG_PRIVATE: u64 = 2;
+// The corim-meta flags: absent, present but not bytes, bytes.
+const META_ABSENT: u64 = 0;
+const META_NOT_BYTES: u64 = 0;
+
+// A register hash from its word.
+fn rhash(in w: Slice[u64], inout pos: u64) -> RegisterHash {
+    let h = rw(in w, inout pos);
+    if h == HASH_SHA256 {
+        RegisterHash::RhSha256
+    } else if h == HASH_SHA384 {
+        RegisterHash::RhSha384
+    } else {
+        RegisterHash::RhSha512
+    }
+}
+
+// read_platform_claims: the words of cca::platform_claims.
+fn read_platform_claims(
+    in w: Slice[u64],
+    inout pos: u64,
+    in b: Slice[u8],
+    in s: Slice[u8],
+) -> CcaPlatformClaims {
+    let lifecycle = rw(in w, inout pos);
+    let sw_count = rw(in w, inout pos);
+    let mut sw_components: ChunkSeq[CcaSwComponent] = ChunkSeq::new[CcaSwComponent]();
+    let mut i = 0;
+    loop {
+        if i == sw_count {
+            break;
+        }
+        let measurement_type = ropt_bytes(in w, inout pos, in b, in s);
+        let measurement_value = rbytes(in w, inout pos, in b, in s);
+        let version = ropt_bytes(in w, inout pos, in b, in s);
+        let signer_id = rbytes(in w, inout pos, in b, in s);
+        let measurement_description = ropt_bytes(in w, inout pos, in b, in s);
+        sw_components.push(CcaSwComponent {
+            measurement_type,
+            measurement_value,
+            version,
+            signer_id,
+            measurement_description,
+        });
+        i = i +% 1;
+    }
+    let config = ropt_bytes(in w, inout pos, in b, in s);
+    let manufacturing_config = ropt_bytes(in w, inout pos, in b, in s);
+    let rotpk_count = rw(in w, inout pos);
+    let mut tbb_rotpks: ChunkSeq[CcaTbbRotpk] = ChunkSeq::new[CcaTbbRotpk]();
+    let mut j = 0;
+    loop {
+        if j == rotpk_count {
+            break;
+        }
+        let name = rbytes(in w, inout pos, in b, in s);
+        let index = rw(in w, inout pos);
+        let hash = rbytes(in w, inout pos, in b, in s);
+        tbb_rotpks.push(CcaTbbRotpk { name, index, hash });
+        j = j +% 1;
+    }
+    let challenge = rbytes(in w, inout pos, in b, in s);
+    let instance_id = rbytes(in w, inout pos, in b, in s);
+    let implementation_id = rbytes(in w, inout pos, in b, in s);
+    let hash_algo = rhash(in w, inout pos);
+    CcaPlatformClaims {
+        challenge,
+        instance_id,
+        implementation_id,
+        lifecycle,
+        hash_algo,
+        sw_components,
+        config,
+        manufacturing_config,
+        tbb_rotpks,
+    }
+}
+
+// read_realm_claims: the words of cca::realm_claims.
+fn read_realm_claims(
+    in w: Slice[u64],
+    inout pos: u64,
+    in b: Slice[u8],
+    in s: Slice[u8],
+) -> CcaRealmClaims {
+    let hash_algo = rhash(in w, inout pos);
+    let initial_measurement = rbytes(in w, inout pos, in b, in s);
+    let mut extensible_measurements: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut i = 0;
+    loop {
+        if i == REM_COUNT {
+            break;
+        }
+        extensible_measurements.push(rbytes(in w, inout pos, in b, in s));
+        i = i +% 1;
+    }
+    let challenge = rbytes(in w, inout pos, in b, in s);
+    let personalization = rbytes(in w, inout pos, in b, in s);
+    let public_key = rbytes(in w, inout pos, in b, in s);
+    let public_key_hash_algo = rhash(in w, inout pos);
+    CcaRealmClaims {
+        challenge,
+        personalization,
+        hash_algo,
+        public_key,
+        public_key_hash_algo,
+        initial_measurement,
+        extensible_measurements,
+    }
+}
+
+// Realm extensible measurement registers (RMM REM[0..4]).
+const REM_COUNT: u64 = 4;
+
+// read_sign1: the words of cose::parse_sign1_node.
+pub fn read_sign1(
+    in w: Slice[u64],
+    inout pos: u64,
+    in b: Slice[u8],
+    in s: Slice[u8],
+) -> CoseSign1 {
+    let protected_raw = rbytes(in w, inout pos, in b, in s);
+    let alg_kind = rw(in w, inout pos);
+    let alg_val = rw(in w, inout pos);
+    let alg = if alg_kind == ALG_NONE {
+        CoseAlg::CaNone
+    } else if alg_kind == ALG_ASSIGNED {
+        CoseAlg::CaAssigned(wrapping_i64(alg_val))
+    } else if alg_kind == ALG_PRIVATE {
+        CoseAlg::CaPrivate(wrapping_i64(alg_val))
+    } else {
+        CoseAlg::CaText
+    };
+    let content_type = ropt_bytes(in w, inout pos, in b, in s);
+    let has_meta = rw(in w, inout pos);
+    let meta_is_bytes = rw(in w, inout pos);
+    let corim_meta = if has_meta == META_ABSENT {
+        CoseMeta::CmAbsent
+    } else if meta_is_bytes == META_NOT_BYTES {
+        CoseMeta::CmNotBytes
+    } else {
+        CoseMeta::CmBytes(rbytes(in w, inout pos, in b, in s))
+    };
+    let payload = ropt_bytes(in w, inout pos, in b, in s);
+    let signature = rbytes(in w, inout pos, in b, in s);
+    CoseSign1 { protected_raw, alg, content_type, corim_meta, payload, signature }
+}
+
+// CcaRealmClaims::from_cbor.
+pub fn realm_claims_from_cbor(in b: Slice[u8]) -> CcaRealmClaims eff [Fail[AErr]] {
+    let mut n = node_buffer(b.len(), node_slack());
+    let mut st = stack_buffer();
+    let mut w = output_buffer(n.len());
+    handle Fail[AErr] in {
+        realm_claims(in b, inout n.as_slice_mut(), inout st.as_slice_mut(), inout w.as_slice_mut());
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(map_what(e, CBOR_REALM_CLAIMS))
+    };
+    let mut pos = FIRST_RESULT_WORD;
+    read_realm_claims(in w.as_slice(), inout pos, in b, in "".as_bytes())
+}
+
+// CcaPlatformClaims::from_cbor.
+pub fn platform_claims_from_cbor(in b: Slice[u8]) -> CcaPlatformClaims eff [Fail[AErr]] {
+    let mut n = node_buffer(b.len(), node_slack());
+    let mut st = stack_buffer();
+    let mut w = output_buffer(n.len());
+    handle Fail[AErr] in {
+        platform_claims(
+            in b,
+            inout n.as_slice_mut(),
+            inout st.as_slice_mut(),
+            inout w.as_slice_mut()
+        );
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(map_what(e, CBOR_PLATFORM_CLAIMS))
+    };
+    let mut pos = FIRST_RESULT_WORD;
+    read_platform_claims(in w.as_slice(), inout pos, in b, in "".as_bytes())
+}
+
+// The result of one attempt of a call that may need scratch: 0 when it
+// succeeded, else one more than the scratch words it asked for.
+fn scratch_need(e: AErr) -> u64 {
+    e.a +% 1
+}
+
+// CcaToken::parse.
+pub fn cca_token_from_bytes(in b: Slice[u8]) -> CcaToken eff [Fail[AErr]] {
+    let mut s = zeros_u8(0);
+    let mut n = node_buffer(b.len(), SCRATCH_CALL_NODE_SLACK);
+    let mut st = stack_buffer();
+    let mut w = output_buffer(n.len());
+    loop {
+        n.try_set(0, 0);
+        w.try_set(0, 0);
+        let need: u64 = handle Fail[AErr] in {
+            cca_token_parse(
+                in b,
+                inout s.as_slice_mut(),
+                inout n.as_slice_mut(),
+                inout st.as_slice_mut(),
+                inout w.as_slice_mut(),
+            );
+            0
+        } with {
+            return v => v,
+            raise(e, k) => if e.kind == K_NEED_SCRATCH {
+                scratch_need(e)
+            } else {
+                Fail::raise(map_what(e, CBOR_TOKEN_COLLECTION))
+            }
+        };
+        if need == 0 {
+            break;
+        }
+        let new_len = grown_scratch(s.len(), need, b.len());
+        s.resize(new_len, 0);
+    }
+    let mut pos = FIRST_RESULT_WORD;
+    let ws = w.as_slice();
+    let ss = s.as_slice();
+    let collection = if rw(in ws, inout pos) == COLLECTION_TAG399 {
+        CcaCollection::CcTag399
+    } else {
+        CcaCollection::CcCmw907
+    };
+    let platform = read_sign1(in ws, inout pos, in b, in ss);
+    let realm = read_sign1(in ws, inout pos, in b, in ss);
+    let platform_claims = read_platform_claims(in ws, inout pos, in b, in ss);
+    let realm_claims = read_realm_claims(in ws, inout pos, in b, in ss);
+    let pp = rw(in ws, inout pos);
+    let platform_profile = if pp == PLATFORM_PROFILE_SSD {
+        CcaPlatformProfile::CppCcaSsd1
+    } else if pp == PLATFORM_PROFILE_2023 {
+        CcaPlatformProfile::CppPlatform2023
+    } else {
+        CcaPlatformProfile::CppPlatform2024
+    };
+    let rp = rw(in ws, inout pos);
+    let realm_profile = if rp == REALM_PROFILE_UNSPECIFIED {
+        CcaRealmProfile::CrpUnspecified
+    } else if rp == REALM_PROFILE_2023 {
+        CcaRealmProfile::CrpRealm2023
+    } else {
+        CcaRealmProfile::CrpRealm2024
+    };
+    CcaToken {
+        collection,
+        platform_profile,
+        realm_profile,
+        platform,
+        platform_claims,
+        realm,
+        realm_claims,
+    }
+}
+
+// The scratch length after a call asked for more: at least what it
+// needed, the node words of the input plus slack, and twice the old one.
+fn grown_scratch(old_len: u64, need: u64, input_len: u64) -> u64 {
+    let want = need -% 1;
+    let min_len = NODE_WORDS_PER_BYTE *% input_len +% SCRATCH_SLACK;
+    let more: u64 = if want > min_len { want } else { min_len };
+    let doubled: u64 = old_len *% 2 +% SCRATCH_SLACK;
+    if more > doubled { more } else { doubled }
+}
+
+// cose_sign1_parse (port.rs): a tagged COSE_Sign1 whose failures name the
+// CBOR item `field` and the reason `reason`.
+pub fn cose_sign1_from_bytes(
+    in b: Slice[u8],
+    field: u64,
+    reason: u64
+) -> CoseSign1 eff [Fail[AErr]] {
+    let mut s = zeros_u8(0);
+    let mut n = node_buffer(b.len(), SCRATCH_CALL_NODE_SLACK);
+    let mut st = stack_buffer();
+    let mut w = output_buffer(n.len());
+    loop {
+        n.try_set(0, 0);
+        w.try_set(0, 0);
+        let need: u64 = handle Fail[AErr] in {
+            sign1_parse(
+                in b,
+                inout s.as_slice_mut(),
+                inout n.as_slice_mut(),
+                inout st.as_slice_mut(),
+                inout w.as_slice_mut(),
+                field,
+                reason,
+            );
+            0
+        } with {
+            return v => v,
+            raise(e, k) => if e.kind == K_NEED_SCRATCH {
+                scratch_need(e)
+            } else {
+                Fail::raise(map_what(e, field))
+            }
+        };
+        if need == 0 {
+            break;
+        }
+        let new_len = grown_scratch(s.len(), need, b.len());
+        s.resize(new_len, 0);
+    }
+    let mut pos = FIRST_RESULT_WORD;
+    read_sign1(in w.as_slice(), inout pos, in b, in s.as_slice())
+}

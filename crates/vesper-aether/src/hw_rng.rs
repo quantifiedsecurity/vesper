@@ -19,10 +19,7 @@ pub fn instruction() -> Option<&'static str> {
 }
 
 /// One 64-bit word from the CPU's hardware generator.
-#[cfg(any(
-    test,
-    not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
-))]
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
 pub fn word() -> Option<u64> {
     let mut w = 0;
     crate::rng_binding::rng_word(&mut w).then_some(w)

@@ -2,7 +2,7 @@
 
 load("./lib/cargo.axl", "test_artifacts")
 load("./lib/port_checks.axl", "divergence", "port_checks")
-load("./lib/process.axl", "check", "command", "scratch_dir")
+load("./lib/process.axl", "check")
 
 _FEATURE = ["--features", "vesper-port-divergent"]
 _SERIAL = ["--", "--test-threads=1"]
@@ -22,39 +22,6 @@ ignis_check = port_checks(
     after = _ignis,
 )
 
-def _realtime_output(ctx: TaskContext, root: str, compiler: str, entry: str, policy: str, output: str, target: str = ""):
-    package = "crates/vesper-resonance/vesper"
-    argv = ["emit", package, "--emit", "object", "-o", output, "--entry", entry]
-    if target:
-        argv.extend(["--target", target])
-    argv.extend(["--verify-realtime", "--verify-policy", package + "/../port/" + policy])
-    return command(ctx, compiler, argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
-
-def _realtime(ctx: TaskContext, root: str):
-    compiler = ctx.std.env.var("VESPER_PORT_COMPILER")
-    if not compiler:
-        ctx.std.process.exit(1, "Set VESPER_PORT_COMPILER to run the realtime verifier")
-    artifact = scratch_dir(ctx, "vesper-realtime-") + "/audio.o"
-    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]:
-        result = _realtime_output(ctx, root, compiler, "rt_audio", "realtime-policy.json", artifact, target)
-        log = result.stdout + "\n" + result.stderr
-        lines = log.splitlines()
-        finding = any([line.endswith("native verifier finding(s)") for line in lines])
-        unexpected = any([
-            line.startswith("error:") or ("error[" in line and "error[realtime/rt-unbounded-loop]" not in line)
-            for line in lines
-        ])
-        if (not result.status.success and not finding) or unexpected or "panicked" in log or "was not emitted" in log:
-            ctx.std.io.stderr.write(log)
-            ctx.std.process.exit(1, "The realtime verifier rejected the port's audio path on " + target)
-
-    result = _realtime_output(ctx, root, compiler, "compile_schedule", "realtime-control.json", artifact)
-    log = result.stdout + "\n" + result.stderr
-    if "error[realtime/rt-unknown-callee]" not in log:
-        ctx.std.io.stderr.write(log)
-        ctx.std.process.exit(1, "The realtime verifier's positive control was not rejected")
-    ctx.std.io.stdout.write("Realtime verifier accepted both audio targets and rejected the allocation control\n")
-
 prism_test_port = port_checks(
     "prism", "test-port",
     [
@@ -71,26 +38,6 @@ prism_test_port = port_checks(
             ("connection", "connection", "out_of_order_completions_cannot_starve_the_earliest_response", "single_byte_feed_issues_each_request_once"),
         ]
     ],
-)
-
-resonance_test_port = port_checks(
-    "resonance", "test-port",
-    [
-        ["-p", "vesper-resonance"],
-    ],
-    [
-        divergence(area, _FEATURE + ["--test", suite] + _SERIAL, [failed], [passed])
-        for area, suite, failed, passed in [
-            ("kernels", "simd", "bank_render_matches_reference_with_events", "host_reports_its_paths"),
-            ("events", "realtime", "malformed_event_streams_are_typed_errors", "emergency_silence_zeroes_the_rest_and_drops_are_counted"),
-            ("lease", "realtime", "lease_must_be_fully_written_to_commit", "emergency_silence_zeroes_the_rest_and_drops_are_counted"),
-            ("pdc", "pdc", "parallel_branches_get_compensation_delays", "buffer_liveness_reuses_buffers"),
-            ("slab", "slab", "delay_slab_read_write_wraps_and_clones_cleanly", "clones_are_realigned_and_hold_the_same_samples"),
-            ("simd", "simd", "tick_is_bit_identical_over_filter_range", "host_reports_its_paths"),
-            ("confine", "confinement", "allocation_two_calls_deep_is_rejected_with_its_path", "loops_follow_the_policy"),
-        ]
-    ],
-    after = _realtime,
 )
 
 loom_cas_test_port = port_checks(

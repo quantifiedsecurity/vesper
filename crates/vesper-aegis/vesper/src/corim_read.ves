@@ -1,0 +1,423 @@
+// Module corim_read of @vesper/aegis: the typed readers of src/port.rs for
+// CoRIMs: the words of corim::corim_parse and corim::corim_meta_parse
+// rebuilt as the model of module corim_types.
+use self::AErr;
+use self::cbor::K_NEED_SCRATCH;
+use self::cbor_call::{
+    FIRST_RESULT_WORD,
+    map_what,
+    node_buffer,
+    node_slack,
+    output_buffer,
+    rbytes,
+    ropt_bytes,
+    ropt_word,
+    rw,
+    stack_buffer,
+    zeros_u8,
+};
+use self::corim::{corim_meta_parse, corim_parse};
+use self::corim_types::{
+    AttestKeyTriple,
+    ClassId,
+    Comid,
+    Corim,
+    CorimEntity,
+    CorimId,
+    CorimProfile,
+    CorimSigner,
+    CorimValidity,
+    CryptoKey,
+    Digest,
+    Environment,
+    Instance,
+    Measurement,
+    MeasurementValues,
+    Mkey,
+    RawValue,
+    ReferenceTriple,
+};
+
+// CBOR_FIELDS of src/port.rs: the items these readers decode.
+const CBOR_CORIM: u64 = 34;
+const CBOR_CORIM_META: u64 = 79;
+// Extra node words of a call that may need scratch, and the scratch growth.
+const SCRATCH_CALL_NODE_SLACK: u64 = 16;
+const SCRATCH_SLACK: u64 = 64;
+const NODE_WORDS_PER_BYTE: u64 = 4;
+
+// The kinds the words report (corim.ves).
+const ID_TEXT: u64 = 0;
+const PROFILE_ABSENT: u64 = 0;
+const PROFILE_URI: u64 = 1;
+const CLASS_ABSENT: u64 = 0;
+const CLASS_UUID: u64 = 1;
+const CLASS_OID: u64 = 2;
+const INSTANCE_ABSENT: u64 = 0;
+const INSTANCE_UEID: u64 = 1;
+const INSTANCE_UUID: u64 = 2;
+const INSTANCE_BYTES: u64 = 3;
+const MKEY_ABSENT: u64 = 0;
+const MKEY_TEXT: u64 = 1;
+const MKEY_UINT: u64 = 2;
+const MKEY_UUID: u64 = 3;
+const CKEY_PKIX: u64 = 0;
+const CKEY_BYTES: u64 = 1;
+const MVAL_VERSION: u64 = 0;
+const MVAL_DIGESTS: u64 = 1;
+const MVAL_RAW: u64 = 2;
+const MVAL_NAME: u64 = 3;
+const MVAL_KEYS: u64 = 4;
+const TRIPLE_REFERENCE: u64 = 0;
+const TRIPLE_ATTEST_KEY: u64 = 1;
+
+fn read_id(in w: Slice[u64], inout pos: u64, in b: Slice[u8], in s: Slice[u8]) -> CorimId {
+    if rw(in w, inout pos) == ID_TEXT {
+        CorimId::CidText(rbytes(in w, inout pos, in b, in s))
+    } else {
+        CorimId::CidUuid(rbytes(in w, inout pos, in b, in s))
+    }
+}
+
+fn read_validity(in w: Slice[u64], inout pos: u64) -> CorimValidity {
+    let not_before = ropt_word(in w, inout pos);
+    let not_after = rw(in w, inout pos);
+    CorimValidity { not_before, not_after }
+}
+
+fn read_crypto_key(
+    in w: Slice[u64],
+    inout pos: u64,
+    in b: Slice[u8],
+    in s: Slice[u8]
+) -> CryptoKey {
+    let kind = rw(in w, inout pos);
+    if kind == CKEY_PKIX {
+        CryptoKey::CkPkixBase64Key(rbytes(in w, inout pos, in b, in s))
+    } else if kind == CKEY_BYTES {
+        CryptoKey::CkBytes(rbytes(in w, inout pos, in b, in s))
+    } else {
+        CryptoKey::CkOther(rw(in w, inout pos))
+    }
+}
+
+fn read_env(in w: Slice[u64], inout pos: u64, in b: Slice[u8], in s: Slice[u8]) -> Environment {
+    let has_class = rw(in w, inout pos) != 0;
+    let mut class_id: Option[ClassId] = Option::None;
+    let mut vendor: Option[ChunkSeq[u8]] = Option::None;
+    let mut model: Option[ChunkSeq[u8]] = Option::None;
+    let mut layer: Option[u64] = Option::None;
+    let mut index: Option[u64] = Option::None;
+    if has_class {
+        let k = rw(in w, inout pos);
+        if k == CLASS_ABSENT {
+            class_id = Option::None;
+        } else if k == CLASS_UUID {
+            class_id = Option::Some(ClassId::ClUuid(rbytes(in w, inout pos, in b, in s)));
+        } else if k == CLASS_OID {
+            class_id = Option::Some(ClassId::ClOid(rbytes(in w, inout pos, in b, in s)));
+        } else {
+            class_id = Option::Some(ClassId::ClBytes(rbytes(in w, inout pos, in b, in s)));
+        }
+        vendor = ropt_bytes(in w, inout pos, in b, in s);
+        model = ropt_bytes(in w, inout pos, in b, in s);
+        layer = ropt_word(in w, inout pos);
+        index = ropt_word(in w, inout pos);
+    }
+    let ik = rw(in w, inout pos);
+    let instance = if ik == INSTANCE_ABSENT {
+        Option::None
+    } else if ik == INSTANCE_UEID {
+        Option::Some(Instance::InUeid(rbytes(in w, inout pos, in b, in s)))
+    } else if ik == INSTANCE_UUID {
+        Option::Some(Instance::InUuid(rbytes(in w, inout pos, in b, in s)))
+    } else if ik == INSTANCE_BYTES {
+        Option::Some(Instance::InBytes(rbytes(in w, inout pos, in b, in s)))
+    } else {
+        Option::Some(Instance::InOther(rw(in w, inout pos)))
+    };
+    let has_group = rw(in w, inout pos) != 0;
+    Environment { class_id, vendor, model, layer, index, has_class, instance, has_group }
+}
+
+fn read_measurement(
+    in w: Slice[u64],
+    inout pos: u64,
+    in b: Slice[u8],
+    in s: Slice[u8]
+) -> Measurement {
+    let mk = rw(in w, inout pos);
+    let mkey = if mk == MKEY_ABSENT {
+        Option::None
+    } else if mk == MKEY_TEXT {
+        Option::Some(Mkey::MkText(rbytes(in w, inout pos, in b, in s)))
+    } else if mk == MKEY_UINT {
+        Option::Some(Mkey::MkUint(rw(in w, inout pos)))
+    } else if mk == MKEY_UUID {
+        Option::Some(Mkey::MkUuid(rbytes(in w, inout pos, in b, in s)))
+    } else {
+        Option::Some(Mkey::MkOid(rbytes(in w, inout pos, in b, in s)))
+    };
+    let mut version: Option[ChunkSeq[u8]] = Option::None;
+    let mut version_has_scheme = false;
+    let mut digests: ChunkSeq[Digest] = ChunkSeq::new[Digest]();
+    let mut raw_value: Option[RawValue] = Option::None;
+    let mut name: Option[ChunkSeq[u8]] = Option::None;
+    let mut cryptokeys: ChunkSeq[CryptoKey] = ChunkSeq::new[CryptoKey]();
+    let mut other_keys: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    let count = rw(in w, inout pos);
+    let mut i = 0;
+    loop {
+        if i == count {
+            break;
+        }
+        let tag = rw(in w, inout pos);
+        if tag == MVAL_VERSION {
+            version = Option::Some(rbytes(in w, inout pos, in b, in s));
+            version_has_scheme = rw(in w, inout pos) != 0;
+        } else if tag == MVAL_DIGESTS {
+            let dc = rw(in w, inout pos);
+            let mut d = 0;
+            loop {
+                if d == dc {
+                    break;
+                }
+                let alg = wrapping_i64(rw(in w, inout pos));
+                let value = rbytes(in w, inout pos, in b, in s);
+                digests.push(Digest { alg, value });
+                d = d +% 1;
+            }
+        } else if tag == MVAL_RAW {
+            let value = rbytes(in w, inout pos, in b, in s);
+            let mask = ropt_bytes(in w, inout pos, in b, in s);
+            raw_value = Option::Some(RawValue { value, mask });
+        } else if tag == MVAL_NAME {
+            name = Option::Some(rbytes(in w, inout pos, in b, in s));
+        } else if tag == MVAL_KEYS {
+            let kc = rw(in w, inout pos);
+            let mut k = 0;
+            loop {
+                if k == kc {
+                    break;
+                }
+                cryptokeys.push(read_crypto_key(in w, inout pos, in b, in s));
+                k = k +% 1;
+            }
+        } else {
+            other_keys.push(wrapping_i64(rw(in w, inout pos)));
+        }
+        i = i +% 1;
+    }
+    let has_authorized_by = rw(in w, inout pos) != 0;
+    Measurement {
+        mkey,
+        values: MeasurementValues {
+            version,
+            version_has_scheme,
+            digests,
+            raw_value,
+            name,
+            cryptokeys,
+            other_keys,
+        },
+        has_authorized_by,
+    }
+}
+
+fn read_comid(in w: Slice[u64], inout pos: u64, in b: Slice[u8], in s: Slice[u8]) -> Comid {
+    let tag_id = read_id(in w, inout pos, in b, in s);
+    let tag_version = rw(in w, inout pos);
+    let mut reference_values: ChunkSeq[ReferenceTriple] = ChunkSeq::new[ReferenceTriple]();
+    let mut attest_keys: ChunkSeq[AttestKeyTriple] = ChunkSeq::new[AttestKeyTriple]();
+    let mut other_triples: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    let tcount = rw(in w, inout pos);
+    let mut t = 0;
+    loop {
+        if t == tcount {
+            break;
+        }
+        let tag = rw(in w, inout pos);
+        if tag == TRIPLE_REFERENCE {
+            let rc = rw(in w, inout pos);
+            let mut r = 0;
+            loop {
+                if r == rc {
+                    break;
+                }
+                let environment = read_env(in w, inout pos, in b, in s);
+                let mc = rw(in w, inout pos);
+                let mut measurements: ChunkSeq[Measurement] = ChunkSeq::new[Measurement]();
+                let mut m = 0;
+                loop {
+                    if m == mc {
+                        break;
+                    }
+                    measurements.push(read_measurement(in w, inout pos, in b, in s));
+                    m = m +% 1;
+                }
+                reference_values.push(ReferenceTriple { environment, measurements });
+                r = r +% 1;
+            }
+        } else if tag == TRIPLE_ATTEST_KEY {
+            let ac = rw(in w, inout pos);
+            let mut a = 0;
+            loop {
+                if a == ac {
+                    break;
+                }
+                let environment = read_env(in w, inout pos, in b, in s);
+                let kc = rw(in w, inout pos);
+                let mut keys: ChunkSeq[CryptoKey] = ChunkSeq::new[CryptoKey]();
+                let mut k = 0;
+                loop {
+                    if k == kc {
+                        break;
+                    }
+                    keys.push(read_crypto_key(in w, inout pos, in b, in s));
+                    k = k +% 1;
+                }
+                let has_conditions = rw(in w, inout pos) != 0;
+                attest_keys.push(AttestKeyTriple { environment, keys, has_conditions });
+                a = a +% 1;
+            }
+        } else {
+            other_triples.push(wrapping_i64(rw(in w, inout pos)));
+        }
+        t = t +% 1;
+    }
+    Comid { tag_id, tag_version, reference_values, attest_keys, other_triples }
+}
+
+fn scratch_need(e: AErr) -> u64 {
+    e.a +% 1
+}
+
+fn grown_scratch(old_len: u64, need: u64, input_len: u64) -> u64 {
+    let want = need -% 1;
+    let min_len = NODE_WORDS_PER_BYTE *% input_len +% SCRATCH_SLACK;
+    let more: u64 = if want > min_len { want } else { min_len };
+    let doubled: u64 = old_len *% 2 +% SCRATCH_SLACK;
+    if more > doubled { more } else { doubled }
+}
+
+// Corim::parse_unsigned: the CoRIM of tag 501 in `b`.
+pub fn corim_from_bytes(in b: Slice[u8]) -> Corim eff [Fail[AErr]] {
+    let mut s = zeros_u8(0);
+    let mut n = node_buffer(b.len(), SCRATCH_CALL_NODE_SLACK);
+    let mut st = stack_buffer();
+    let mut w = output_buffer(n.len());
+    loop {
+        n.try_set(0, 0);
+        w.try_set(0, 0);
+        let need: u64 = handle Fail[AErr] in {
+            corim_parse(
+                in b,
+                inout s.as_slice_mut(),
+                inout n.as_slice_mut(),
+                inout st.as_slice_mut(),
+                inout w.as_slice_mut(),
+            );
+            0
+        } with {
+            return v => v,
+            raise(e, k) => if e.kind == K_NEED_SCRATCH {
+                scratch_need(e)
+            } else {
+                Fail::raise(map_what(e, CBOR_CORIM))
+            }
+        };
+        if need == 0 {
+            break;
+        }
+        let new_len = grown_scratch(s.len(), need, b.len());
+        s.resize(new_len, 0);
+    }
+    let ws = w.as_slice();
+    let ss = s.as_slice();
+    let mut pos = FIRST_RESULT_WORD;
+    let other_tags = rw(in ws, inout pos);
+    let comid_count = rw(in ws, inout pos);
+    let mut comids: ChunkSeq[Comid] = ChunkSeq::new[Comid]();
+    let mut i = 0;
+    loop {
+        if i == comid_count {
+            break;
+        }
+        comids.push(read_comid(in ws, inout pos, in b, in ss));
+        i = i +% 1;
+    }
+    let pk = rw(in ws, inout pos);
+    let profile = if pk == PROFILE_ABSENT {
+        Option::None
+    } else if pk == PROFILE_URI {
+        Option::Some(CorimProfile::CpUri(rbytes(in ws, inout pos, in b, in ss)))
+    } else {
+        Option::Some(CorimProfile::CpOid(rbytes(in ws, inout pos, in b, in ss)))
+    };
+    let id = read_id(in ws, inout pos, in b, in ss);
+    let validity = if rw(in ws, inout pos) != 0 {
+        Option::Some(read_validity(in ws, inout pos))
+    } else {
+        Option::None
+    };
+    let entity_count = rw(in ws, inout pos);
+    let mut entities: ChunkSeq[CorimEntity] = ChunkSeq::new[CorimEntity]();
+    let mut e = 0;
+    loop {
+        if e == entity_count {
+            break;
+        }
+        let rc = rw(in ws, inout pos);
+        let mut roles: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut r = 0;
+        loop {
+            if r == rc {
+                break;
+            }
+            roles.push(rw(in ws, inout pos));
+            r = r +% 1;
+        }
+        let name = rbytes(in ws, inout pos, in b, in ss);
+        let regid = ropt_bytes(in ws, inout pos, in b, in ss);
+        entities.push(CorimEntity { name, regid, roles });
+        e = e +% 1;
+    }
+    Corim {
+        id,
+        profile,
+        validity,
+        entities,
+        comids,
+        other_tags,
+        signer: Option::None,
+    }
+}
+
+// The corim-meta header of a signed CoRIM.
+pub fn corim_meta_from_bytes(in b: Slice[u8]) -> CorimSigner eff [Fail[AErr]] {
+    let mut n = node_buffer(b.len(), node_slack());
+    let mut st = stack_buffer();
+    let mut w = output_buffer(n.len());
+    handle Fail[AErr] in {
+        corim_meta_parse(
+            in b,
+            inout n.as_slice_mut(),
+            inout st.as_slice_mut(),
+            inout w.as_slice_mut()
+        );
+    } with {
+        return v => v,
+        raise(e, k) => Fail::raise(map_what(e, CBOR_CORIM_META))
+    };
+    let mut pos = FIRST_RESULT_WORD;
+    let ws = w.as_slice();
+    let empty = "".as_bytes();
+    let name = rbytes(in ws, inout pos, in b, in empty);
+    let uri = ropt_bytes(in ws, inout pos, in b, in empty);
+    let signature_validity = if rw(in ws, inout pos) != 0 {
+        Option::Some(read_validity(in ws, inout pos))
+    } else {
+        Option::None
+    };
+    CorimSigner { name, uri, signature_validity }
+}

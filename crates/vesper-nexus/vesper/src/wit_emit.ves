@@ -14,14 +14,14 @@ use self::wit::{
     eat,
     UNSUPPORTED,
     PARSE,
-    TOO_LARGE,
+    append_output,
+    NONE,
     COLLISION,
     USE,
     IMPORT,
     EXPORT,
     IMPORT_FUNC,
     EXPORT_FUNC,
-    RESOURCE,
     FUNCTION,
     STATIC,
     CONSTRUCTOR,
@@ -34,7 +34,7 @@ use self::wit::{
     LPAREN,
     RPAREN,
     ALIAS,
-    MAX_OUTPUT,
+    check_output,
     full_name,
     NORMAL,
     INLINE_EXPORT,
@@ -58,9 +58,14 @@ use self::wit_types::{
     check_claims,
     claim_parameter,
     declaration_order,
+    direct_alias,
+    resource_order,
+    resource_member,
     definition,
     docs,
-    lookup,
+    exports_resource,
+    new_export_handle,
+    has_id,
     names,
     raw,
     snake,
@@ -76,6 +81,7 @@ pub struct Plan {
     exports: ChunkSeq[u64],
     modes: ChunkSeq[u8],
     declarations: ChunkSeq[u64],
+    resources: ChunkSeq[u64],
     claims: Names,
     block_names: ChunkSeq[Claim],
     operation_names: ChunkSeq[Claim],
@@ -94,6 +100,9 @@ copy struct Dependency {
     exported: bool,
     required: bool,
     visiting: bool,
+    parent: u64,
+    next: u64,
+    expose: bool,
 }
 
 fn dependency(in graph: Slice[Dependency], id: u64) -> Dependency eff [Fail[u64]] {
@@ -103,46 +112,63 @@ fn dependency(in graph: Slice[Dependency], id: u64) -> Dependency eff [Fail[u64]
     }
 }
 
+// Save each suspended walk on its own interface. Its position and
+// export mode are local to this visit, even when another path imports it.
 fn visit(
     in doc: Document,
-    id: u64,
-    exporting: bool,
+    root: u64,
     from_export: bool,
     inout graph: ChunkSeq[Dependency],
     inout p.{imports, exports}: Plan,
 ) -> bool eff [Fail[u64]] {
-    let mut d = dependency(in graph.as_slice(), id);
-    check(!d.visiting);
-    let expose = exporting && d.export_requested;
-    let require = from_export && !expose;
-    if (expose && d.required) || (require && d.exported) {
-        return false;
-    }
-    if (expose && d.exported) || (require && d.required) || (!from_export && d.imported) {
-        return true;
-    }
-    d.visiting = true;
-    graph.try_set(id, d);
-    let s = scope(in doc, id);
-    for i in s.members.pos..s.members.end {
-        let m = item(in doc, i);
-        if m.kind == USE {
-            let target = m.target;
-            if !visit(in doc, target, expose, from_export, inout graph, inout p) {
+    let mut id = root;
+    let mut parent = NONE;
+    while id != NONE {
+        let mut d = dependency(in graph.as_slice(), id);
+        let members = scope(in doc, id).members;
+        if !d.visiting {
+            let exporting = parent == NONE || dependency(in graph.as_slice(), parent).expose;
+            d.expose = from_export && exporting && d.export_requested;
+            let require = from_export && !d.expose;
+            if (d.expose && d.required) || (require && d.exported) {
                 return false;
             }
+            if (d.expose && d.exported) || (require && d.required) || (!from_export && d.imported) {
+                id = parent;
+                continue;
+            }
+            d.visiting = true;
+            d.parent = parent;
+            d.next = members.pos;
         }
+        let mut child = NONE;
+        while d.next < members.end {
+            let m = item(in doc, d.next);
+            d.next = d.next +% 1;
+            if m.kind == USE {
+                child = m.target;
+                break;
+            }
+        }
+        if child != NONE {
+            graph.try_set(id, d);
+            check(!dependency(in graph.as_slice(), child).visiting);
+            parent = id;
+            id = child;
+            continue;
+        }
+        d.visiting = false;
+        d.required = d.required || (from_export && !d.expose);
+        if d.expose {
+            d.exported = true;
+            p.exports.push(id);
+        } else if !d.imported {
+            d.imported = true;
+            p.imports.push(id);
+        }
+        graph.try_set(id, d);
+        id = d.parent;
     }
-    d.visiting = false;
-    d.required = d.required || require;
-    if expose {
-        d.exported = true;
-        p.exports.push(id);
-    } else if !d.imported {
-        d.imported = true;
-        p.imports.push(id);
-    }
-    graph.try_set(id, d);
     true
 }
 
@@ -173,6 +199,7 @@ fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fa
         exports: ChunkSeq::new[u64](),
         modes: ChunkSeq::new[u8](),
         declarations: ChunkSeq::new[u64](),
+        resources: ChunkSeq::new[u64](),
         claims: names(),
         block_names: ChunkSeq::new[Claim](),
         operation_names: ChunkSeq::new[Claim](),
@@ -190,6 +217,9 @@ fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fa
             exported: false,
             required: false,
             visiting: false,
+            parent: NONE,
+            next: 0,
+            expose: false,
         });
     }
     let world = scope(in doc, selected);
@@ -222,20 +252,20 @@ fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fa
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == IMPORT {
-            check(visit(in doc, m.target, false, false, inout graph, inout p));
+            check(visit(in doc, m.target, false, inout graph, inout p));
         }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == USE {
             let target = m.target;
-            check(visit(in doc, target, false, false, inout graph, inout p));
+            check(visit(in doc, target, false, inout graph, inout p));
         }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if (m.extension == INLINE_EXPORT || m.kind == EXPORT)
-            && !visit(in doc, m.target, true, true, inout graph, inout p)
+            && !visit(in doc, m.target, true, inout graph, inout p)
         {
             return Result::Err(m);
         }
@@ -305,8 +335,18 @@ pub fn label(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8
 }
 
 pub fn imported(in imports: Slice[u64], owner: u64) -> bool {
-    for id in imports {
-        if id == owner {
+    has_id(in imports, owner)
+}
+
+pub fn has_capability(in doc: Document, in p: Plan, s: Scope) -> bool eff [Fail[u64]] {
+    for i in p.resources.as_slice() {
+        if i >= s.members.pos && i < s.members.end {
+            return true;
+        }
+    }
+    for i in s.members.pos..s.members.end {
+        let kind = item(in doc, i).kind;
+        if kind == FUNCTION || kind == IMPORT_FUNC {
             return true;
         }
     }
@@ -317,13 +357,11 @@ fn resources(
     in b: Slice[u8],
     in doc: Document,
     in members: Slice[u64],
-    inout p.{claims, modes, output, imports, active}: Plan,
+    inout p.{claims, modes, output, imports, active, resources}: Plan,
 ) eff [Fail[u64]] {
-    for i in members {
-        let m = item(in doc, i);
-        if m.kind != RESOURCE {
-            continue;
-        }
+    p.resources = resource_order(in b, in doc, in members, in p.imports.as_slice());
+    for i in p.resources.as_slice() {
+        let m = resource_member(in doc, i);
         p.active = i;
         // A shared interface must finish lowering its imports before a
         // guest-exported resource can be diagnosed in the export block.
@@ -343,9 +381,6 @@ fn resources(
         claim(inout p.claims, TYPE_SPACE, in p.output[start..p.output.len()]);
         text(inout p.output, in " {\n    rep_idx: u32,\n    generation: u32,\n}\n");
         p.modes.try_set(i, LINEAR);
-        if p.output.len() > MAX_OUTPUT {
-            Fail::raise(TOO_LARGE);
-        }
     }
 }
 
@@ -441,10 +476,7 @@ fn operation(
         snake(in b, param, true, inout p.output);
         claim_parameter(inout params, inout p.claims, param, in p.output[pos..p.output.len()]);
         text(inout p.output, in ": ");
-        p.output.extend(in scratch.as_slice());
-        if p.output.len() > MAX_OUTPUT {
-            Fail::raise(TOO_LARGE);
-        }
+        append_output(inout p.output, in scratch.as_slice());
         separator = true;
         if !eat(in doc, inout c, COMMA) {
             expect(in doc, inout c, RPAREN);
@@ -485,7 +517,7 @@ fn operation(
     }
     check(c.pos == c.end);
     if guest {
-        p.output.extend(in p.row.as_slice());
+        append_output(inout p.output, in p.row.as_slice());
     }
     text(inout p.output, in ";\n");
 }
@@ -517,7 +549,7 @@ fn block(
     in doc: Document,
     id: u64,
     guest: bool,
-    inout p.{active, block_names, claims, modes, operation_names, output, row}: Plan,
+    inout p.{active, block_names, claims, modes, operation_names, output, row, resources}: Plan,
     inout scratch: ChunkSeq[u8],
 ) eff [Fail[u64]] {
     let s = scope(in doc, id);
@@ -526,10 +558,7 @@ fn block(
         if !s.world {
             for i in s.members.pos..s.members.end {
                 let m = item(in doc, i);
-                if m.kind == RESOURCE
-                    || (m.kind == USE
-                        && item(in doc, lookup(in b, in doc, id, m.name)).kind == RESOURCE)
-                {
+                if exports_resource(in b, in doc, m) {
                     p.active = i;
                     Fail::raise(UNSUPPORTED);
                 }
@@ -579,7 +608,7 @@ fn block(
         } else {
             text(inout p.row, in " eff [");
         }
-        p.row.extend(in p.output[start..p.output.len()]);
+        append_output(inout p.row, in p.output[start..p.output.len()]);
     }
     text(inout p.output, in " {\n");
     for i in s.members.pos..s.members.end {
@@ -593,21 +622,18 @@ fn block(
             || (!guest && m.kind == IMPORT_FUNC)
         {
             p.active = i;
-            operation(in b, in doc, m, s, guest, inout p, inout scratch);
-            if p.output.len() > MAX_OUTPUT {
-                Fail::raise(TOO_LARGE);
+            if guest && new_export_handle(in b, in doc, m, in p.resources.as_slice()) {
+                return Fail::raise(UNSUPPORTED);
             }
+            operation(in b, in doc, m, s, guest, inout p, inout scratch);
         }
     }
     if !guest {
-        for i in s.members.pos..s.members.end {
-            let m = item(in doc, i);
-            if m.kind == RESOURCE {
+        for i in p.resources.as_slice() {
+            if i >= s.members.pos && i < s.members.end {
+                let m = resource_member(in doc, i);
                 p.active = i;
                 destructor(in b, m, inout p);
-                if p.output.len() > MAX_OUTPUT {
-                    Fail::raise(TOO_LARGE);
-                }
             }
         }
     }
@@ -631,6 +657,13 @@ fn lower_declaration(
 ) eff [Fail[u64]] {
     let m = item(in doc, i);
     if m.kind == ALIAS {
+        let target = direct_alias(in b, in doc, m);
+        if target != NONE {
+            let mode = modes.try_get(target).unwrap_or(UNDEFINED);
+            check(mode != UNDEFINED);
+            modes.try_set(i, mode);
+            return;
+        }
         let mut c = m.body;
         scratch.clear();
         let mode = value_type(in b, in doc, m.owner, in modes.as_slice(), inout c, inout scratch);
@@ -689,19 +722,12 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
             inout p.output,
             inout scratch
         );
-        if p.output.len() > MAX_OUTPUT {
-            Fail::raise(TOO_LARGE);
-        }
     }
     for i in 0..p.imports.len() {
         let id = p.imports.try_get(i).unwrap_or(doc.selected);
         let s = scope(in doc, id);
-        for j in s.members.pos..s.members.end {
-            let kind = item(in doc, j).kind;
-            if kind == RESOURCE || kind == IMPORT_FUNC || kind == FUNCTION {
-                block(in b, in doc, id, false, inout p, inout scratch);
-                break;
-            }
+        if has_capability(in doc, in p, s) {
+            block(in b, in doc, id, false, inout p, inout scratch);
         }
     }
     if p.row.len() > 0 {
@@ -715,7 +741,5 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
     // Check effects and traits before checking operations and export fields.
     check_claims(inout p.claims, in p.block_names.as_slice());
     check_claims(inout p.claims, in p.operation_names.as_slice());
-    if p.output.len() > MAX_OUTPUT {
-        return Fail::raise(TOO_LARGE);
-    }
+    check_output(p.output.len(), 0);
 }

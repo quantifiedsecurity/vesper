@@ -13,8 +13,10 @@
 //! set).
 use super::btree::{self, Pager, TreeCfg};
 use super::error::{StoreError, StoreErrorKind, StoreResult};
+use super::index;
 use super::pages::{new_page, Entry, Key, Page};
 use crate::{ScalarType, Value};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,6 +45,14 @@ const INSERT_CUTOFF: u64 = 55;
 const REMOVE_CUTOFF: u64 = 80;
 const VISIT_CUTOFF: u64 = 88;
 const CHECK_CUTOFF: u64 = 96;
+const ROW_PREFIX_CUTOFF: u64 = 98;
+const INDEX_SCRIPTS: u64 = 60;
+const INDEX_OPS: u64 = 120;
+const INDEX_ROWS: u64 = 12;
+const INDEX_ITEMS: u64 = 3;
+const INDEX_ALPHABET: u64 = 2;
+const INDEX_TEXT_BYTES: u64 = 12;
+const FAULT_ONE_IN: u64 = 25;
 
 /// SplitMix64.
 struct Rng(u64);
@@ -221,6 +231,28 @@ fn failure(e: &StoreError) -> String {
     format!(" err {:?}: {}\n", e.kind, e.message)
 }
 
+/// The value a token (`-`, `w<bits>` or `s<hex>`) holds in a column of type `ty`.
+fn value_of(ty: ScalarType, token: &str) -> Value {
+    if token == "-" {
+        return Value::Null;
+    }
+    if let Some(bits) = token.strip_prefix('w') {
+        let bits: u64 = bits.parse().unwrap();
+        return match ty {
+            ScalarType::U64 => Value::U64(bits),
+            ScalarType::I64 => Value::I64(bits as i64),
+            ScalarType::F64 => Value::F64(f64::from_bits(bits)),
+            ScalarType::Bool => Value::Bool(bits != 0),
+            _ => unreachable!("fixed value for a variable column"),
+        };
+    }
+    let bytes = unhex(&token[1..]);
+    match ty {
+        ScalarType::Text => Value::Text(String::from_utf8(bytes).unwrap()),
+        _ => Value::Bytes(bytes),
+    }
+}
+
 fn entry_of(types: &[ScalarType], words: &[&str]) -> Entry {
     let rowid: u64 = words[1].parse().unwrap();
     let inv_ts: u64 = words[2].parse().unwrap();
@@ -231,27 +263,7 @@ fn entry_of(types: &[ScalarType], words: &[&str]) -> Entry {
         types
             .iter()
             .enumerate()
-            .map(|(c, &ty)| {
-                let token = words[4 + c];
-                if token == "-" {
-                    return Value::Null;
-                }
-                if let Some(bits) = token.strip_prefix('w') {
-                    let bits: u64 = bits.parse().unwrap();
-                    return match ty {
-                        ScalarType::U64 => Value::U64(bits),
-                        ScalarType::I64 => Value::I64(bits as i64),
-                        ScalarType::F64 => Value::F64(f64::from_bits(bits)),
-                        ScalarType::Bool => Value::Bool(bits != 0),
-                        _ => unreachable!("fixed value for a variable column"),
-                    };
-                }
-                let bytes = unhex(&token[1..]);
-                match ty {
-                    ScalarType::Text => Value::Text(String::from_utf8(bytes).unwrap()),
-                    _ => Value::Bytes(bytes),
-                }
-            })
+            .map(|(c, &ty)| value_of(ty, words[4 + c]))
             .collect()
     };
     Entry {
@@ -259,6 +271,17 @@ fn entry_of(types: &[ScalarType], words: &[&str]) -> Entry {
         tomb,
         values,
     }
+}
+
+/// The prefix set of the `PX:VALUE` words of an `apply` line.
+fn prefix_set(ty: ScalarType, words: &[&str]) -> BTreeMap<u64, Value> {
+    words
+        .iter()
+        .map(|w| {
+            let (px, token) = w.split_once(':').unwrap();
+            (px.parse().unwrap(), value_of(ty, token))
+        })
+        .collect()
 }
 
 /// The transcript of `script` on the Rust tree.
@@ -343,6 +366,34 @@ fn reference(script: &str) -> String {
                     Ok(()) => {
                         writeln!(text, " ok {seen}").unwrap();
                         text.push_str(&lines);
+                    }
+                    Err(e) => text.push_str(&failure(&e)),
+                }
+            }
+            "rowpx" => {
+                text.push_str("rowpx");
+                let rowid: u64 = words[1].parse().unwrap();
+                let column: usize = words[2].parse().unwrap();
+                match index::row_prefixes(&mut pager, root, rowid, column) {
+                    Ok(found) => {
+                        writeln!(text, " ok {}", found.len()).unwrap();
+                        for (px, v) in &found {
+                            writeln!(text, "  e {px} 0 0 {}", value_word(v)).unwrap();
+                        }
+                    }
+                    Err(e) => text.push_str(&failure(&e)),
+                }
+            }
+            "apply" => {
+                text.push_str("apply");
+                let rowid: u64 = words[1].parse().unwrap();
+                let sep = words.iter().position(|w| *w == "/").unwrap();
+                let before = prefix_set(types[0], &words[2..sep]);
+                let after = prefix_set(types[0], &words[sep + 1..]);
+                match index::apply(&mut pager, cfg, types[0], root, rowid, &before, &after) {
+                    Ok(r) => {
+                        root = r;
+                        writeln!(text, " ok {r}").unwrap();
                     }
                     Err(e) => text.push_str(&failure(&e)),
                 }
@@ -480,11 +531,23 @@ fn generate(seed: u64) -> String {
             .unwrap();
         } else if pick < CHECK_CUTOFF {
             script.push_str("check\n");
+        } else if pick < ROW_PREFIX_CUTOFF {
+            writeln!(
+                script,
+                "rowpx {} {}",
+                rng.range(0, MAX_ROWID),
+                // One past the last column is a corrupt index definition.
+                rng.range(0, ncols)
+            )
+            .unwrap();
         } else {
             script.push_str("pages\n");
         }
     }
     script.push_str("check\npages\nvis 0 0 90 3 1000\n");
+    for rowid in 0..=MAX_ROWID {
+        writeln!(script, "rowpx {rowid} {}", rowid % ncols).unwrap();
+    }
     script
 }
 
@@ -529,4 +592,87 @@ fn the_vesper_tree_matches_the_rust_tree() {
         operations += script.lines().count();
     }
     eprintln!("{SCRIPTS} scripts, {operations} operations, 0 differences");
+}
+
+/// A token for the one indexed column: few distinct values, so several
+/// texts share a prefix.
+fn index_token(rng: &mut Rng, tag: u64) -> String {
+    match tag {
+        1 | 2 => format!("w{}", rng.range(0, 6) << rng.range(0, 60)),
+        3 => format!("w{}", (rng.range(0, 4) << 62) | rng.range(0, 3)),
+        4 => format!("w{}", rng.range(0, 1)),
+        _ => {
+            let len = rng.range(0, INDEX_TEXT_BYTES);
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| b'a' + rng.range(0, INDEX_ALPHABET - 1) as u8)
+                .collect();
+            format!("s{}", hex(&bytes))
+        }
+    }
+}
+
+/// A script of `INDEX_OPS` index updates on rows that change their values.
+fn generate_index(seed: u64) -> String {
+    let mut rng = Rng(seed.wrapping_mul(SEED_STRIDE).wrapping_add(3));
+    let tag = rng.range(1, TYPE_TAGS);
+    let ty = scalar(tag);
+    let fanout = FANOUTS[rng.range(0, FANOUTS.len() as u64 - 1) as usize];
+    let leaf_max = LEAF_MAXES[rng.range(0, LEAF_MAXES.len() as u64 - 1) as usize];
+    let first = FIRST_IDS[rng.range(0, FIRST_IDS.len() as u64 - 1) as usize];
+    let mut script = format!("init {first} {fanout} {leaf_max} {tag}\nnew\n");
+    let mut current: BTreeMap<u64, BTreeMap<u64, String>> = BTreeMap::new();
+    let items = |set: &BTreeMap<u64, String>| -> String {
+        set.iter()
+            .map(|(px, token)| format!(" {px}:{token}"))
+            .collect()
+    };
+    for _ in 0..INDEX_OPS {
+        let pick = rng.range(0, ALLOC_CHOICES - 1);
+        if pick >= CHECK_CUTOFF {
+            script.push_str(if pick.is_multiple_of(2) {
+                "check\n"
+            } else {
+                "pages\n"
+            });
+            continue;
+        }
+        let rowid = rng.range(0, INDEX_ROWS - 1);
+        let mut after = BTreeMap::new();
+        for _ in 0..rng.range(0, INDEX_ITEMS) {
+            let token = index_token(&mut rng, tag);
+            if let Some(px) = index::prefix(&value_of(ty, &token)) {
+                after.entry(px).or_insert(token);
+            }
+        }
+        let mut before = current.get(&rowid).cloned().unwrap_or_default();
+        if rng.range(0, FAULT_ONE_IN - 1) == 0 {
+            // An entry the index never held.
+            let token = index_token(&mut rng, tag);
+            if let Some(px) = index::prefix(&value_of(ty, &token)) {
+                before.entry(px).or_insert(token);
+            }
+        }
+        writeln!(script, "apply {rowid}{} /{}", items(&before), items(&after)).unwrap();
+        current.insert(rowid, after);
+    }
+    script.push_str("check\npages\n");
+    script
+}
+
+#[test]
+fn the_vesper_index_matches_the_rust_index() {
+    let Some(exe) = probe() else { return };
+    let mut operations = 0;
+    for seed in 0..INDEX_SCRIPTS {
+        let script = generate_index(seed);
+        let want = reference(&script);
+        let got = run_probe(exe, &script, &format!("index{seed}"));
+        assert!(
+            want == got,
+            "index script {seed} differs: {}\n{script}",
+            first_difference(&want, &got)
+        );
+        operations += script.lines().count();
+    }
+    eprintln!("{INDEX_SCRIPTS} index scripts, {operations} operations, 0 differences");
 }

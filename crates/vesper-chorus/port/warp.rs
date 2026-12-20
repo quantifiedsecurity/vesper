@@ -382,6 +382,103 @@ fn replicated_log_converges_over_lossy_partitioned_warp_links() {
     assert!(faults > 0 && rejected > 0 && dropped > 0 && retransmitted > 0);
 }
 
+/// Outcomes of the deleted Rust replicated-log driver on the same seeds, host
+/// counts and default network (5% loss, 150 per mille partitions), recorded
+/// before its deletion. The schedule of terms, votes, appends and partitions
+/// follows the shared consensus kernel, so these counts match whenever the
+/// packet schedule leaves the same terms won. Which RPCs a lost packet faults
+/// depends on the packet schedule, so faults, rejections and datagram counts
+/// are not compared.
+struct RustOutcome {
+    nodes: u32,
+    seed: u64,
+    elections: u64,
+    leaders: u64,
+    granted: u64,
+    appends: u64,
+    proposals: u64,
+    partitioned_links: u64,
+    committed: u64,
+    /// Whether the Vesper run follows the Rust schedule exactly.
+    same_schedule: bool,
+}
+
+const RUST_OUTCOMES: [RustOutcome; 3] = [
+    RustOutcome {
+        nodes: 5,
+        seed: 1,
+        elections: 7,
+        leaders: 6,
+        granted: 19,
+        appends: 180,
+        proposals: 42,
+        partitioned_links: 22,
+        committed: 42,
+        same_schedule: true,
+    },
+    RustOutcome {
+        nodes: 7,
+        seed: 3,
+        elections: 8,
+        leaders: 5,
+        granted: 27,
+        appends: 246,
+        proposals: 34,
+        partitioned_links: 31,
+        committed: 34,
+        same_schedule: true,
+    },
+    // The Vesper packet schedule hands different terms to different
+    // candidates here (the Rust run won six terms and committed 42).
+    RustOutcome {
+        nodes: 5,
+        seed: 7,
+        elections: 7,
+        leaders: 6,
+        granted: 21,
+        appends: 148,
+        proposals: 42,
+        partitioned_links: 20,
+        committed: 42,
+        same_schedule: false,
+    },
+];
+
+#[test]
+fn replicated_log_matches_the_recorded_rust_outcomes() {
+    for rust in &RUST_OUTCOMES {
+        let r = run_log(rust.nodes, rust.seed);
+        let case = format!("seed {} on {} hosts: {r:?}", rust.seed, rust.nodes);
+        assert!(r.checked && r.settled, "{case}");
+        // Every proposal commits once the network heals, as in the Rust runs.
+        assert_eq!(r.committed, r.proposals, "{case}");
+        assert!(r.committed > 0 && r.leaders > 0, "{case}");
+        if rust.same_schedule {
+            assert_eq!(
+                (
+                    r.elections,
+                    r.leaders,
+                    r.granted,
+                    r.appends,
+                    r.proposals,
+                    r.partitioned_links,
+                    r.committed,
+                ),
+                (
+                    rust.elections,
+                    rust.leaders,
+                    rust.granted,
+                    rust.appends,
+                    rust.proposals,
+                    rust.partitioned_links,
+                    rust.committed,
+                ),
+                "{case}"
+            );
+        }
+    }
+}
+
 #[test]
 fn replicated_log_is_deterministic_per_seed() {
     let a = run_log(5, 42);

@@ -1,0 +1,173 @@
+// @vesper/quarry-tree::secondary: maintenance of a secondary index tree
+// (`row_prefixes` and `apply` in `src/store/index.rs`). An index holds the key
+// `(prefix(v), rowid)` exactly when some stored version of the row has the
+// non-null value `v` in the column. A set of prefixes is an `Entries` of one
+// column, keyed `(prefix, 0)`, in ascending prefix order.
+use self::{Key, Pager, TreeCfg, TreeError};
+use self::entries::{
+    Entries,
+    entries_new,
+    entries_range,
+    is_tomb,
+    key_at,
+    push_entry,
+    word,
+};
+use self::index::prefix;
+use self::leaf::{
+    COL_FIRST,
+    COL_KIND,
+    COL_LENGTH,
+    COL_NULL,
+    COL_VAR,
+    COL_WORDS,
+    HEAD_WORDS,
+};
+use self::pages::corrupt;
+use self::tree::{Visitor, insert, remove, visit};
+
+const COLUMN_BEYOND_ROW: Str = "index column beyond the row";
+const ENTRY_VANISHED: Str = "index entry vanished";
+const NO_TS: u64 = 0;
+const MAX_TS: u64 = 18446744073709551615;
+const PREFIX_WORDS: u64 = 1;
+
+// A one-entry, one-column set keyed `(px, inv_ts)` holding column `c` of
+// entry `i` of `src`.
+fn single(in src: Entries, i: u64, c: u64, px: u64, inv_ts: u64) -> Entries {
+    let at = (i *% (HEAD_WORDS +% (COL_WORDS *% src.ncols))) +% HEAD_WORDS +% (COL_WORDS *% c);
+    let kind = word(src.flat.as_slice(), at +% COL_KIND);
+    let first = word(src.flat.as_slice(), at +% COL_FIRST);
+    let len = word(src.flat.as_slice(), at +% COL_LENGTH);
+    let mut res = entries_new(1);
+    res.n = 1;
+    res.flat.push(px);
+    res.flat.push(inv_ts);
+    res.flat.push(0);
+    res.flat.push(kind);
+    if kind == COL_VAR {
+        res.flat.push(0);
+        res.pool.extend(in src.pool[first..first +% len]);
+    } else {
+        res.flat.push(first);
+    }
+    res.flat.push(len);
+    res
+}
+
+// Whether `px` is in the ascending set `s`, and the position it is or would
+// be at.
+fn locate(in s: Entries, px: u64) -> (u64, bool) {
+    let mut at: u64 = 0;
+    for i in 0..s.n {
+        let have = key_at(in s, i).rowid;
+        if have == px {
+            return (i, true);
+        }
+        if have > px {
+            break;
+        }
+        at = i +% 1;
+    }
+    (at, false)
+}
+
+fn has_prefix(in s: Entries, px: u64) -> bool {
+    let (_, found) = locate(in s, px);
+    found
+}
+
+affine struct RowPrefixes {
+    column: u64,
+    tags: ChunkSeq[u8],
+    found: Entries,
+}
+
+impl Visitor for RowPrefixes {
+    fn entry(inout self, in e: Entries, i: u64) -> Result[bool, TreeError] {
+        if is_tomb(in e, i) {
+            return Result::Ok(true);
+        }
+        if self.column >= e.ncols {
+            return Result::Err(corrupt(COLUMN_BEYOND_ROW));
+        }
+        let ent = single(in e, i, self.column, 0, NO_TS);
+        let kind = word(ent.flat.as_slice(), HEAD_WORDS +% COL_KIND);
+        if kind == COL_NULL {
+            return Result::Ok(true);
+        }
+        let first = if kind == COL_VAR {
+            0
+        } else {
+            word(ent.flat.as_slice(), HEAD_WORDS +% COL_FIRST)
+        };
+        let tag = widen_u64(self.tags.try_get(self.column).unwrap_or(0));
+        let mut px = ChunkSeq::new[u64]();
+        px.resize(PREFIX_WORDS, 0);
+        if prefix(tag, first, in ent.pool.as_slice(), inout px[0..PREFIX_WORDS]) == 0 {
+            return Result::Ok(true);
+        }
+        let at = word(px.as_slice(), 0);
+        let (pos, found) = locate(in self.found, at);
+        if found {
+            return Result::Ok(true);
+        }
+        let mut grown = entries_range(in self.found, 0, pos);
+        let one = single(in e, i, self.column, at, NO_TS);
+        push_entry(inout grown, in one, 0);
+        for j in pos..self.found.n {
+            push_entry(inout grown, in self.found, j);
+        }
+        self.found = grown;
+        Result::Ok(true)
+    }
+}
+
+// Distinct value prefixes, one value each (the first met), over every stored
+// version of `rowid` in the table tree at `root`, ascending.
+pub fn row_prefixes[P: Pager](
+    in p: P,
+    in tags: Slice[u8],
+    root: u64,
+    rowid: u64,
+    column: u64,
+) -> Result[Entries, TreeError] {
+    let mut v = RowPrefixes { column, tags: ChunkSeq::new[u8](), found: entries_new(1) };
+    v.tags.extend(in tags);
+    let lo = Key { rowid, inv_ts: NO_TS };
+    let hi = Key { rowid, inv_ts: MAX_TS };
+    let _ = visit(in p, inout v, tags.len(), root, lo, hi)?;
+    Result::Ok(v.found)
+}
+
+// Brings the index at `root` (one column of type `ty`) from the row's
+// prefixes `before` to `after`; returns the index root.
+pub fn apply[P: Pager](
+    inout p: P,
+    cfg: TreeCfg,
+    in ty: Slice[u8],
+    root: u64,
+    rowid: u64,
+    in before: Entries,
+    in after: Entries
+) -> Result[u64, TreeError] {
+    let mut at = root;
+    for i in 0..before.n {
+        let px = key_at(in before, i).rowid;
+        if !has_prefix(in after, px) {
+            let r = remove(inout p, cfg, in ty, at, Key { rowid: px, inv_ts: rowid })?;
+            if !r.existed {
+                return Result::Err(corrupt(ENTRY_VANISHED));
+            }
+            at = r.root;
+        }
+    }
+    for i in 0..after.n {
+        let px = key_at(in after, i).rowid;
+        if !has_prefix(in before, px) {
+            let one = single(in after, i, 0, px, rowid);
+            at = insert(inout p, cfg, in ty, at, in one, 0)?;
+        }
+    }
+    Result::Ok(at)
+}

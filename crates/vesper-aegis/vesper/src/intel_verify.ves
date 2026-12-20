@@ -1,0 +1,715 @@
+// @vesper/aegis::intel_verify: verifying Intel TDX and SGX DCAP quotes end to
+// end (`verify_*` of `src/tdx.rs`, `src/sgx.rs` and `src/intel.rs` of the
+// Rust crate).
+//
+// A TDX quote (v4, or v5 with a TD 1.0, 1.5 or 1.5-ex body) is checked
+// against Intel collateral:
+//
+// - the PCK chain to the root, with the PCK CRL and the root CA CRL (every
+//   certificate below the root must be covered, CRLs must be current);
+// - the PCK signature over the QE report, the QE report data binding of the
+//   attestation key, and the attestation-key signature over the quote;
+// - TCB info and QE identity signatures by the TCB-signing certificate
+//   (chained to the root, checked against the root CA CRL) and their
+//   `issueDate <= now < nextUpdate` windows;
+// - FMSPC/PCE-ID, QE identity and TDX module identity matches, and the TCB
+//   status, and for TD 1.5 bodies also the current TCB, which must find a
+//   level.
+//
+// The PCK and issuer chains must end with a byte-identical copy of the root.
+// Zero padding after the quote's declared length is accepted (DCAP quote
+// buffers have a fixed size); any other trailing byte is an error. The TCB
+// status is returned, not judged (`tcb_acceptance_check`).
+use self::chain::{
+    Curve,
+    DerList,
+    RevocationScope,
+    TrustRoot,
+    der_list_end,
+    der_list_len,
+    der_list_new,
+    der_list_push,
+    der_list_start,
+    ec_from_raw_xy,
+    ec_verify_fixed,
+    pem_certificates,
+    verify_by_certificate,
+    verify_chain,
+    verify_chain_with_crls,
+};
+use self::claim_types::{
+    AttestationClaims,
+    ENCLAVE_FLAG_DEBUG_DISABLED,
+    GuestRuntimeClaims,
+    REPORT_DATA_LEN,
+    RegisterHash,
+    SHA256_LEN,
+    SHA384_LEN,
+    SupplyChainEvidence,
+    TeeArch,
+    claims_from_runtime,
+    ct_eq,
+    register_hash_code,
+    report_data,
+    single_extend,
+};
+use self::error::{AttestError, WHAT_CHAIN_NOT_ROOTED};
+use self::intel_collateral::{
+    PckExtensions,
+    QeIdentity,
+    SGX_QE_IDENTITY_ID,
+    TD_QE_IDENTITY_ID,
+    TcbEvaluation,
+    TcbInfo,
+    check_window,
+    copy_bytes,
+    evaluate_sgx_tcb,
+    evaluate_tdx_tcb,
+    parse_pck_extensions,
+    qe_identity_parse,
+    sgx_tcb_info_parse,
+    tdx_tcb_info_parse,
+    zero_words,
+};
+use self::intel_policy::intel_hex_decode;
+use self::reader::byte;
+use self::pcs_json::parse_pcs_envelope;
+use self::pki_der::wget;
+use self::quote_view::{
+    ATTESTATION_KEY_LEN,
+    QE_REPORT_LEN,
+    QUOTE_SIG_LEN,
+    QUOTE_TAIL_PADDED,
+    QUOTE_TAIL_PREFIX,
+    RTMR_COUNT,
+    SgxQuote,
+    TD_ATTRIBUTE_DEBUG,
+    TD_MR_LEN,
+    TD_REPORT_DATA_LEN,
+    TEE_TCB_SVN_MAJOR,
+    TEE_TCB_SVN_MINOR,
+    TdxQuote,
+    is_intel_qe_vendor,
+    sgx_quote_parse,
+    span,
+    tdx_quote_parse,
+};
+use self::sgx_policy::sgx_check_enclave_policy;
+use self::sigs::digest;
+const SGX_MR_LEN: u64 = 32;
+const SGX_POLICY_OK: u64 = 0;
+const SGX_POLICY_NOT_INITTED: u64 = 1;
+const SGX_POLICY_DEBUG_DISALLOWED: u64 = 2;
+const SGX_POLICY_MR_ENCLAVE_MISMATCH: u64 = 3;
+const SGX_POLICY_MR_SIGNER_MISMATCH: u64 = 4;
+const SGX_POLICY_ISV_PROD_ID_MISMATCH: u64 = 5;
+const SGX_POLICY_ISV_SVN_TOO_LOW: u64 = 6;
+
+use self::what_tee::{
+    WT_BIND_SGX_DEBUG,
+    WT_BIND_SGX_ISVPRODID,
+    WT_BIND_SGX_ISVSVN,
+    WT_BIND_SGX_MRENCLAVE,
+    WT_BIND_SGX_MRSIGNER,
+    WT_BIND_SGX_NOT_INITTED,
+    WT_BIND_SGX_REPORT_DATA,
+    WT_BIND_QE_REPORT_DATA,
+    WT_BIND_TD_REPORT_DATA,
+    WT_COLLATERAL_SIGNATURE,
+    WT_MISMATCH_QE_VENDOR,
+    WT_PCS_RESPONSE,
+    WT_R_BOTH_FIELDS,
+    WT_R_HEX_LENGTH,
+    WT_R_INVALID_HEX,
+    WT_R_INVALID_HEX_SIGNATURE,
+    WT_R_MALFORMED_ENVELOPE,
+    WT_R_MISSING_FIELD,
+    WT_REGISTER_RTMR2,
+    WT_REGISTER_RTMR3,
+    WT_SIG_QE_IDENTITY,
+    WT_SIG_SGX_QE_REPORT,
+    WT_SIG_SGX_QUOTE,
+    WT_SIG_TCB_INFO,
+    WT_SIG_TDX_QE_REPORT,
+    WT_SIG_TDX_QUOTE,
+    WT_WINDOW_QE_IDENTITY,
+    WT_WINDOW_TCB_INFO,
+};
+
+// A chain that embeds the root holds at least the leaf and that copy.
+const MIN_EMBEDDED_ROOT_CHAIN_LEN: u64 = 2;
+// The fields of a PCS/PCCS response that carry a signed body.
+pub const PCS_FIELD_TCB_INFO: u64 = 0;
+pub const PCS_FIELD_ENCLAVE_IDENTITY: u64 = 1;
+const PCS_OUT_BODY_START: u64 = 0;
+const PCS_OUT_BODY_END: u64 = 1;
+const PCS_OUT_LEN: u64 = 2;
+const PCS_ERR_OK: u64 = 0;
+const PCS_ERR_MISSING_FIELD: u64 = 2;
+const PCS_ERR_BOTH_FIELDS: u64 = 3;
+const PCS_ERR_BAD_SIG: u64 = 4;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const HEX_OK: u64 = 0;
+const HEX_ERR_LEN: u64 = 1;
+const RTMR_LOOM_LOCK: u64 = 2;
+const RTMR_OLEAN: u64 = 3;
+const RTMR_EXTEND_DATA_LEN: u64 = 48;
+
+// ---------------------------------------------------------------------------
+// Signed collateral.
+
+// A signed JSON collateral body (TCB info or enclave identity): the exact
+// bytes Intel signed, and the ECDSA P-256 `r || s` signature.
+pub struct SignedCollateral {
+    pub body: ChunkSeq[u8],
+    pub signature: ChunkSeq[u8],
+}
+
+// Everything needed to evaluate a quote offline: the two signed documents
+// with their PEM issuer chains (leaf first), the PCK CRL (issued by the PCK's
+// CA) and the root CA CRL, both DER. SGX collateral has the same parts.
+pub struct TdxCollateral {
+    pub tcb_info: SignedCollateral,
+    pub tcb_info_issuer_chain_pem: ChunkSeq[u8],
+    pub qe_identity: SignedCollateral,
+    pub qe_identity_issuer_chain_pem: ChunkSeq[u8],
+    pub pck_crl_der: ChunkSeq[u8],
+    pub root_ca_crl_der: ChunkSeq[u8],
+}
+
+// The signature of a collateral document from its hex text.
+fn signature_from_hex(in hex: Slice[u8]) -> ChunkSeq[u8] eff [Fail[AttestError]] {
+    let mut sig = ChunkSeq::new[u8]();
+    for _ in 0..QUOTE_SIG_LEN {
+        sig.push(0);
+    }
+    let rc = intel_hex_decode(in hex, inout sig.as_slice_mut());
+    if rc == HEX_ERR_LEN {
+        Fail::raise(AttestError::AeCollateral(WT_COLLATERAL_SIGNATURE, WT_R_HEX_LENGTH));
+    }
+    if rc != HEX_OK {
+        Fail::raise(AttestError::AeCollateral(WT_COLLATERAL_SIGNATURE, WT_R_INVALID_HEX));
+    }
+    sig
+}
+
+// From the signed body and the hex signature (as in Intel's
+// `sgx_ql_qve_collateral_t` and PCCS caches).
+pub fn signed_new(in body: Slice[u8], in signature_hex: Slice[u8]) -> SignedCollateral
+    eff [Fail[AttestError]] {
+    let sig = signature_from_hex(in signature_hex);
+    SignedCollateral { body: copy_bytes(in body, 0, body.len()), signature: sig }
+}
+
+// From a PCS/PCCS response body `{"<field>": {...}, "signature": "<hex>"}`;
+// `field` is `PCS_FIELD_TCB_INFO` or `PCS_FIELD_ENCLAVE_IDENTITY`. The
+// signed bytes are the field's JSON value exactly as it appears in the
+// response.
+pub fn signed_from_pcs_response(in response: Slice[u8], field: u64) -> SignedCollateral
+    eff [Fail[AttestError]] {
+    let mut o = zero_words(PCS_OUT_LEN);
+    let mut sig = ChunkSeq::new[u8]();
+    for _ in 0..QUOTE_SIG_LEN {
+        sig.push(0);
+    }
+    let rc = parse_pcs_envelope(in response, field, inout o.as_slice_mut(), inout sig.as_slice_mut());
+    if rc == PCS_ERR_MISSING_FIELD {
+        Fail::raise(AttestError::AeCollateral(WT_PCS_RESPONSE, WT_R_MISSING_FIELD));
+    }
+    if rc == PCS_ERR_BOTH_FIELDS {
+        Fail::raise(AttestError::AeCollateral(WT_PCS_RESPONSE, WT_R_BOTH_FIELDS));
+    }
+    if rc == PCS_ERR_BAD_SIG {
+        Fail::raise(AttestError::AeCollateral(WT_COLLATERAL_SIGNATURE, WT_R_INVALID_HEX_SIGNATURE));
+    }
+    if rc != PCS_ERR_OK {
+        Fail::raise(AttestError::AeCollateral(WT_PCS_RESPONSE, WT_R_MALFORMED_ENVELOPE));
+    }
+    let start = wget(in o.as_slice(), PCS_OUT_BODY_START);
+    let end = wget(in o.as_slice(), PCS_OUT_BODY_END);
+    SignedCollateral { body: copy_bytes(in response, start, end -% start), signature: sig }
+}
+
+// ---------------------------------------------------------------------------
+// Chains.
+
+// The items `from..` of `l` as a list of their own.
+fn der_tail(in l: DerList, from: u64) -> DerList {
+    let mut t = der_list_new();
+    for i in from..der_list_len(in l) {
+        der_list_push(inout t, in l.blob.as_slice()[der_list_start(in l, i)..der_list_end(in l, i)]);
+    }
+    t
+}
+
+fn der_first(in l: DerList) -> ChunkSeq[u8] {
+    copy_bytes(in l.blob.as_slice(), der_list_start(in l, 0), der_list_end(in l, 0) -% der_list_start(in l, 0))
+}
+
+// Intel's chains (PCK certification data, collateral issuer chains) end with
+// a copy of the root. The path check ignores that copy (the pinned anchor is
+// used), so a corrupted copy would otherwise pass unnoticed: it must be
+// byte-identical to the anchor.
+pub fn check_embedded_root(in certs: DerList, in root: TrustRoot) -> Unit eff [Fail[AttestError]] {
+    let n = der_list_len(in certs);
+    if n >= MIN_EMBEDDED_ROOT_CHAIN_LEN {
+        let last = certs.blob.as_slice()[der_list_start(in certs, n -% 1)..der_list_end(in certs, n -% 1)];
+        if last.eq(in root.der.as_slice()) {
+            return;
+        }
+    }
+    Fail::raise(AttestError::AeCertificateChain(WHAT_CHAIN_NOT_ROOTED));
+}
+
+fn crl_pair(in a: Slice[u8], in b: Slice[u8]) -> DerList {
+    let mut l = der_list_new();
+    der_list_push(inout l, in a);
+    der_list_push(inout l, in b);
+    l
+}
+
+// Verify a signed collateral body: the issuer chain to `root` (with the root
+// CA CRL) and the ECDSA P-256 signature over the exact body bytes.
+pub fn verify_signed(
+    in signed: SignedCollateral,
+    in issuer_chain_pem: Slice[u8],
+    in root: TrustRoot,
+    in root_ca_crl: Slice[u8],
+    now_ns: u64,
+    what: u64,
+) -> Unit eff [Fail[AttestError], Ffi[Crypto]] {
+    let certs = pem_certificates(in issuer_chain_pem);
+    check_embedded_root(in certs, in root);
+    let leaf = der_first(in certs);
+    let rest = der_tail(in certs, 1);
+    let mut crls = der_list_new();
+    der_list_push(inout crls, in root_ca_crl);
+    verify_chain_with_crls(
+        in leaf.as_slice(),
+        in rest,
+        in root,
+        now_ns,
+        Curve::CurveP256,
+        in crls,
+        RevocationScope::RsEveryCertificate,
+    );
+    verify_by_certificate(
+        in leaf.as_slice(),
+        Curve::CurveP256,
+        in signed.body.as_slice(),
+        in signed.signature.as_slice(),
+        what,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Quote signatures.
+
+// `SHA-256(attestation_key || qe_auth_data)` followed by 32 zero bytes: what
+// the QE places in its report data.
+fn expected_qe_report_data(in b: Slice[u8], ak: u64, auth: u64, auth_len: u64) -> ChunkSeq[u8]
+    eff [Ffi[Crypto]] {
+    let mut msg = ChunkSeq::new[u8]();
+    msg.extend(in span(in b, ak, ATTESTATION_KEY_LEN));
+    msg.extend(in span(in b, auth, auth_len));
+    let mut d = ChunkSeq::new[u8]();
+    for _ in 0..SHA256_LEN {
+        d.push(0);
+    }
+    digest(register_hash_code(RegisterHash::RhSha256), in msg.as_slice(), inout d.as_slice_mut());
+    for _ in SHA256_LEN..REPORT_DATA_LEN {
+        d.push(0);
+    }
+    d
+}
+
+// The signatures inside a quote, given the PCK key from a verified chain:
+// the PCK signature over the QE report, the QE report data binding the
+// attestation key and QE auth data, and the attestation-key signature over
+// the signed part of the quote.
+fn verify_signatures(
+    in b: Slice[u8],
+    qe_report_raw: u64,
+    qe_report_signature: u64,
+    qe_report_data: u64,
+    attestation_key: u64,
+    qe_auth_data: u64,
+    qe_auth_len: u64,
+    signed_len: u64,
+    quote_signature: u64,
+    in pck_key: self::chain::EcPublicKey,
+    what_qe: u64,
+    what_quote: u64,
+) -> Unit eff [Fail[AttestError], Ffi[Crypto]] {
+    ec_verify_fixed(
+        in pck_key,
+        in span(in b, qe_report_raw, QE_REPORT_LEN),
+        in span(in b, qe_report_signature, QUOTE_SIG_LEN),
+        what_qe,
+    );
+    let expected = expected_qe_report_data(in b, attestation_key, qe_auth_data, qe_auth_len);
+    if !ct_eq(in span(in b, qe_report_data, REPORT_DATA_LEN), in expected.as_slice()) {
+        Fail::raise(AttestError::AeBindingMismatch(WT_BIND_QE_REPORT_DATA));
+    }
+    let ak = ec_from_raw_xy(Curve::CurveP256, in span(in b, attestation_key, ATTESTATION_KEY_LEN));
+    ec_verify_fixed(
+        in ak,
+        in span(in b, 0, signed_len),
+        in span(in b, quote_signature, QUOTE_SIG_LEN),
+        what_quote,
+    );
+}
+
+fn verify_tdx_signatures(in b: Slice[u8], q: TdxQuote, in pck_key: self::chain::EcPublicKey)
+    -> Unit eff [Fail[AttestError], Ffi[Crypto]] {
+    verify_signatures(
+        in b,
+        q.qe_report_raw,
+        q.qe_report_signature,
+        q.qe_report.report_data,
+        q.attestation_key,
+        q.qe_auth_data,
+        q.qe_auth_len,
+        q.signed_len,
+        q.quote_signature,
+        in pck_key,
+        WT_SIG_TDX_QE_REPORT,
+        WT_SIG_TDX_QUOTE,
+    );
+}
+
+fn verify_sgx_signatures(in b: Slice[u8], q: SgxQuote, in pck_key: self::chain::EcPublicKey)
+    -> Unit eff [Fail[AttestError], Ffi[Crypto]] {
+    verify_signatures(
+        in b,
+        q.qe_report_raw,
+        q.qe_report_signature,
+        q.qe_report.report_data,
+        q.attestation_key,
+        q.qe_auth_data,
+        q.qe_auth_len,
+        q.signed_len,
+        q.quote_signature,
+        in pck_key,
+        WT_SIG_SGX_QE_REPORT,
+        WT_SIG_SGX_QUOTE,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TDX.
+
+// A TDX quote whose signatures, PCK chain, revocation and collateral all
+// verified. `current` is the evaluation of `TEE_TCB_SVN_2` of a TD 1.5 body
+// (the TCB running now), which must also find a level.
+pub struct VerifiedTdxQuote {
+    pub quote: TdxQuote,
+    pub pck: PckExtensions,
+    pub tcb_info: TcbInfo,
+    pub qe_identity: QeIdentity,
+    pub evaluation: TcbEvaluation,
+    pub has_current: bool,
+    pub current: TcbEvaluation,
+}
+
+// The leaf of the PEM chain at `pem` and the certificates below it, which
+// end with the copy of the root.
+fn pck_chain(in b: Slice[u8], pem: u64, pem_len: u64) -> DerList eff [Fail[AttestError]] {
+    pem_certificates(in span(in b, pem, pem_len))
+}
+
+// The quote's PCK chain to `root` with the PCK CRL and the root CA CRL.
+fn verify_pck_chain(
+    in certs: DerList,
+    in collateral: TdxCollateral,
+    in root: TrustRoot,
+    now_ns: u64,
+) -> self::chain::EcPublicKey eff [Fail[AttestError], Ffi[Crypto]] {
+    check_embedded_root(in certs, in root);
+    let leaf = der_first(in certs);
+    let rest = der_tail(in certs, 1);
+    let crls = crl_pair(in collateral.pck_crl_der.as_slice(), in collateral.root_ca_crl_der.as_slice());
+    verify_chain_with_crls(
+        in leaf.as_slice(),
+        in rest,
+        in root,
+        now_ns,
+        Curve::CurveP256,
+        in crls,
+        RevocationScope::RsEveryCertificate,
+    )
+}
+
+// The collateral half of verification, after the quote's own checks: the
+// signed TCB info and QE identity, their windows, and the parsed documents.
+fn verify_documents(
+    in collateral: TdxCollateral,
+    in root: TrustRoot,
+    now_ns: u64,
+    sgx: bool,
+) -> (TcbInfo, QeIdentity) eff [Fail[AttestError], Ffi[Crypto]] {
+    verify_signed(
+        in collateral.tcb_info,
+        in collateral.tcb_info_issuer_chain_pem.as_slice(),
+        in root,
+        in collateral.root_ca_crl_der.as_slice(),
+        now_ns,
+        WT_SIG_TCB_INFO,
+    );
+    let info = if sgx {
+        sgx_tcb_info_parse(in collateral.tcb_info.body.as_slice())
+    } else {
+        tdx_tcb_info_parse(in collateral.tcb_info.body.as_slice())
+    };
+    check_window(info.issue_date, info.next_update, now_ns, WT_WINDOW_TCB_INFO);
+
+    verify_signed(
+        in collateral.qe_identity,
+        in collateral.qe_identity_issuer_chain_pem.as_slice(),
+        in root,
+        in collateral.root_ca_crl_der.as_slice(),
+        now_ns,
+        WT_SIG_QE_IDENTITY,
+    );
+    let qe_id = if sgx { SGX_QE_IDENTITY_ID } else { TD_QE_IDENTITY_ID };
+    let qe_identity = qe_identity_parse(in collateral.qe_identity.body.as_slice(), in qe_id.as_bytes());
+    check_window(qe_identity.issue_date, qe_identity.next_update, now_ns, WT_WINDOW_QE_IDENTITY);
+    (info, qe_identity)
+}
+
+// Verify a TDX quote against Intel collateral, end to end (see the module
+// comment). `bytes` is the quote with optional zero padding.
+pub fn verify_tdx_collateral(
+    in bytes: Slice[u8],
+    in collateral: TdxCollateral,
+    in root: TrustRoot,
+    now_ns: u64,
+) -> VerifiedTdxQuote eff [Fail[AttestError], Ffi[Crypto]] {
+    let quote = tdx_quote_parse(in bytes, QUOTE_TAIL_PADDED);
+    let certs = pck_chain(in bytes, quote.pck_chain, quote.pck_chain_len);
+    let pck_key = verify_pck_chain(in certs, in collateral, in root, now_ns);
+    verify_tdx_signatures(in bytes, quote, in pck_key);
+    let leaf = der_first(in certs);
+    let pck = parse_pck_extensions(in leaf.as_slice());
+    let (info, qe_identity) = verify_documents(in collateral, in root, now_ns, false);
+    let evaluation = evaluate_tdx_tcb(in bytes, quote, quote.tee_tcb_svn, in pck, in info, in qe_identity);
+    let has_current = quote.tee_tcb_svn2 != 0;
+    let current = if has_current {
+        evaluate_tdx_tcb(in bytes, quote, quote.tee_tcb_svn2, in pck, in info, in qe_identity)
+    } else {
+        copy_evaluation(in evaluation)
+    };
+    VerifiedTdxQuote {
+        quote,
+        pck,
+        tcb_info: info,
+        qe_identity,
+        evaluation,
+        has_current,
+        current,
+    }
+}
+
+fn copy_evaluation(in e: TcbEvaluation) -> TcbEvaluation {
+    let mut advisories = der_list_new();
+    for i in 0..der_list_len(in e.advisories) {
+        der_list_push(
+            inout advisories,
+            in e.advisories.blob.as_slice()[der_list_start(in e.advisories, i)..der_list_end(in e.advisories, i)],
+        );
+    }
+    TcbEvaluation {
+        status: e.status,
+        platform_status: e.platform_status,
+        qe_status: e.qe_status,
+        has_module_status: e.has_module_status,
+        module_status: e.module_status,
+        advisories,
+        tcb_date: e.tcb_date,
+        eval_num: e.eval_num,
+        fmspc: copy_bytes(in e.fmspc.as_slice(), 0, e.fmspc.len()),
+    }
+}
+
+// The Vesper binding of a signature-verified TDX quote: the report data
+// equals the binding of `runtime`, and RTMR[2] and RTMR[3] equal one extend
+// with the claimed Loom.lock and `.olean` digests; the normalized claims.
+pub fn tdx_vesper_claims(in b: Slice[u8], q: TdxQuote, in runtime: GuestRuntimeClaims)
+    -> AttestationClaims eff [Fail[AttestError], Ffi[Crypto]] {
+    let expected = report_data(in runtime);
+    if !ct_eq(in span(in b, q.report_data, TD_REPORT_DATA_LEN), in expected.as_slice()) {
+        Fail::raise(AttestError::AeBindingMismatch(WT_BIND_TD_REPORT_DATA));
+    }
+    let lock = single_extend(RegisterHash::RhSha384, RTMR_EXTEND_DATA_LEN, in runtime.loom_lock_blake3.as_slice());
+    if !ct_eq(in span(in b, q.rtmr2, TD_MR_LEN), in lock.as_slice()) {
+        Fail::raise(AttestError::AeRegisterReplayMismatch(WT_REGISTER_RTMR2));
+    }
+    let olean = single_extend(RegisterHash::RhSha384, RTMR_EXTEND_DATA_LEN, in runtime.olean_spec_mif.as_slice());
+    if !ct_eq(in span(in b, q.rtmr3, TD_MR_LEN), in olean.as_slice()) {
+        Fail::raise(AttestError::AeRegisterReplayMismatch(WT_REGISTER_RTMR3));
+    }
+    let mut flags: u64 = 0;
+    if (q.td_attributes & TD_ATTRIBUTE_DEBUG) == 0 {
+        flags = flags | ENCLAVE_FLAG_DEBUG_DISABLED;
+    }
+    let minor = byte(in b, q.tee_tcb_svn +% TEE_TCB_SVN_MINOR);
+    let major = byte(in b, q.tee_tcb_svn +% TEE_TCB_SVN_MAJOR);
+    claims_from_runtime(
+        TeeArch::ArchTdx,
+        minor | (major << 8),
+        flags,
+        in span(in b, q.mr_td, TD_MR_LEN),
+        in runtime,
+        SupplyChainEvidence::ScRegisterReplay,
+    )
+}
+
+// Verify a TDX quote without Intel collateral: the PCK chain to `root` at
+// `now_ns`, the signatures inside the quote, and the Vesper binding. Not
+// checked: TCB info, QE identity and CRLs (`verify_tdx_quote_with_collateral`
+// does).
+pub fn verify_tdx_quote(
+    in bytes: Slice[u8],
+    in root: TrustRoot,
+    now_ns: u64,
+    in runtime: GuestRuntimeClaims,
+) -> AttestationClaims eff [Fail[AttestError], Ffi[Crypto]] {
+    let quote = tdx_quote_parse(in bytes, 0);
+    let certs = pck_chain(in bytes, quote.pck_chain, quote.pck_chain_len);
+    let leaf = der_first(in certs);
+    let rest = der_tail(in certs, 1);
+    let pck_key = verify_chain(in leaf.as_slice(), in rest, in root, now_ns, Curve::CurveP256);
+    verify_tdx_signatures(in bytes, quote, in pck_key);
+    tdx_vesper_claims(in bytes, quote, in runtime)
+}
+
+// `verify_tdx_collateral` followed by the Vesper binding. The TCB status is
+// in the verified quote.
+pub fn verify_tdx_quote_with_collateral(
+    in bytes: Slice[u8],
+    in collateral: TdxCollateral,
+    in root: TrustRoot,
+    now_ns: u64,
+    in runtime: GuestRuntimeClaims,
+) -> (AttestationClaims, VerifiedTdxQuote) eff [Fail[AttestError], Ffi[Crypto]] {
+    let verified = verify_tdx_collateral(in bytes, in collateral, in root, now_ns);
+    let claims = tdx_vesper_claims(in bytes, verified.quote, in runtime);
+    (claims, verified)
+}
+
+// ---------------------------------------------------------------------------
+// SGX.
+
+// An SGX quote whose signatures, PCK chain, revocation and collateral all
+// verified. The application enclave is not judged here
+// (`self::sgx_policy`).
+pub struct VerifiedSgxQuote {
+    pub quote: SgxQuote,
+    pub pck: PckExtensions,
+    pub tcb_info: TcbInfo,
+    pub qe_identity: QeIdentity,
+    pub evaluation: TcbEvaluation,
+}
+
+fn check_vendor(in b: Slice[u8], q: SgxQuote) -> Unit eff [Fail[AttestError]] {
+    if !is_intel_qe_vendor(in b, q.qe_vendor_id) {
+        Fail::raise(AttestError::AeCollateralMismatch(WT_MISMATCH_QE_VENDOR));
+    }
+}
+
+// Verify the quote's own signatures and its PCK chain to `root` (no CRLs, no
+// TCB collateral): enough to show that an Intel-certified platform's QE signed
+// the report, not that the platform is current.
+pub fn verify_sgx_quote_signatures_only(in bytes: Slice[u8], in root: TrustRoot, now_ns: u64)
+    -> (SgxQuote, PckExtensions) eff [Fail[AttestError], Ffi[Crypto]] {
+    let quote = sgx_quote_parse(in bytes, QUOTE_TAIL_PADDED);
+    check_vendor(in bytes, quote);
+    let certs = pck_chain(in bytes, quote.pck_chain, quote.pck_chain_len);
+    check_embedded_root(in certs, in root);
+    let leaf = der_first(in certs);
+    let rest = der_tail(in certs, 1);
+    let pck_key = verify_chain(in leaf.as_slice(), in rest, in root, now_ns, Curve::CurveP256);
+    verify_sgx_signatures(in bytes, quote, in pck_key);
+    let pck = parse_pck_extensions(in leaf.as_slice());
+    (quote, pck)
+}
+
+// Verify an SGX DCAP quote v3 against Intel collateral, end to end: the QE
+// vendor ID is Intel's, and the same checks as `verify_tdx_collateral` with
+// the SGX documents (`id = "SGX"`, `"QE"`) and the SGX platform level.
+pub fn verify_sgx_collateral(
+    in bytes: Slice[u8],
+    in collateral: TdxCollateral,
+    in root: TrustRoot,
+    now_ns: u64,
+) -> VerifiedSgxQuote eff [Fail[AttestError], Ffi[Crypto]] {
+    let quote = sgx_quote_parse(in bytes, QUOTE_TAIL_PADDED);
+    check_vendor(in bytes, quote);
+    let certs = pck_chain(in bytes, quote.pck_chain, quote.pck_chain_len);
+    let pck_key = verify_pck_chain(in certs, in collateral, in root, now_ns);
+    verify_sgx_signatures(in bytes, quote, in pck_key);
+    let leaf = der_first(in certs);
+    let pck = parse_pck_extensions(in leaf.as_slice());
+    let (info, qe_identity) = verify_documents(in collateral, in root, now_ns, true);
+    let evaluation = evaluate_sgx_tcb(in bytes, quote, in pck, in info, in qe_identity);
+    VerifiedSgxQuote { quote, pck, tcb_info: info, qe_identity, evaluation }
+}
+
+// What a relying party requires of the application enclave. A check that is
+// not requested (`has_*` false) is skipped; `min_isv_svn` and `allow_debug`
+// always apply. Nothing about the enclave is accepted by default.
+pub struct SgxEnclavePolicy {
+    pub has_mr_enclave: bool,
+    pub mr_enclave: ChunkSeq[u8],
+    pub has_mr_signer: bool,
+    pub mr_signer: ChunkSeq[u8],
+    pub has_isv_prod_id: bool,
+    pub isv_prod_id: u64,
+    pub min_isv_svn: u64,
+    // Debug enclaves are refused unless this is set.
+    pub allow_debug: bool,
+    pub has_report_data: bool,
+    pub report_data: ChunkSeq[u8],
+}
+
+// The enclave report body of a verified quote against the policy.
+pub fn sgx_enclave_policy_check(in b: Slice[u8], q: SgxQuote, in p: SgxEnclavePolicy) -> Unit
+    eff [Fail[AttestError]] {
+    let code = sgx_check_enclave_policy(
+        byte(in b, q.attributes),
+        p.allow_debug,
+        p.has_mr_enclave,
+        in p.mr_enclave.as_slice(),
+        in span(in b, q.mr_enclave, SGX_MR_LEN),
+        p.has_mr_signer,
+        in p.mr_signer.as_slice(),
+        in span(in b, q.mr_signer, SGX_MR_LEN),
+        p.has_isv_prod_id,
+        p.isv_prod_id,
+        q.isv_prod_id,
+        p.min_isv_svn,
+        q.isv_svn,
+        p.has_report_data,
+        in p.report_data.as_slice(),
+        in span(in b, q.report_data, REPORT_DATA_LEN),
+    );
+    if code == SGX_POLICY_OK {
+        return;
+    }
+    let what = if code == SGX_POLICY_NOT_INITTED {
+        WT_BIND_SGX_NOT_INITTED
+    } else if code == SGX_POLICY_DEBUG_DISALLOWED {
+        WT_BIND_SGX_DEBUG
+    } else if code == SGX_POLICY_MR_ENCLAVE_MISMATCH {
+        WT_BIND_SGX_MRENCLAVE
+    } else if code == SGX_POLICY_MR_SIGNER_MISMATCH {
+        WT_BIND_SGX_MRSIGNER
+    } else if code == SGX_POLICY_ISV_PROD_ID_MISMATCH {
+        WT_BIND_SGX_ISVPRODID
+    } else if code == SGX_POLICY_ISV_SVN_TOO_LOW {
+        WT_BIND_SGX_ISVSVN
+    } else {
+        WT_BIND_SGX_REPORT_DATA
+    };
+    Fail::raise(AttestError::AeBindingMismatch(what));
+}

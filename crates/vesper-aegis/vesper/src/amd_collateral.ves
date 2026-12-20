@@ -1,0 +1,377 @@
+// Module amd_collateral of @vesper/aegis (see lib.ves): the Vesper-native
+// AMD SEV-SNP collateral of src/amd.rs: the decoded `TCB_VERSION`, the
+// relying party's TCB baseline, the VCEK/VLEK certificate extensions, the
+// collateral and verified-report values and the ARK CRL anti-rollback
+// floor. The decisions stay in module amd_policy and the extension parser
+// in module pki_der; this module reads their answers into typed values.
+use self::error::AttestError;
+use self::amd_policy::{
+    amd_check_crl_floor,
+    amd_hw_id_len,
+    amd_tcb_at_least,
+    amd_tcb_from_raw,
+    amd_tcb_to_raw,
+};
+use self::der_cert::parse_amd_cert_ext;
+use self::roots::{AmdProduct, AmdSigningKey, amd_product_name};
+use self::snp_report::{SNP_SIGNING_KEY_VCEK, SNP_SIGNING_KEY_VLEK};
+use self::what_snp::{
+    REASON_CERT_TRAILING,
+    REASON_CSP_ID_UTF8,
+    REASON_DUPLICATE_EXTENSION,
+    REASON_FMC_OUTSIDE_TURIN,
+    REASON_HW_ID_LENGTH,
+    REASON_MALFORMED_DER,
+    REASON_NO_BL_SPL,
+    REASON_NO_FMC,
+    REASON_NO_PRODUCT_NAME,
+    REASON_NO_SNP_SPL,
+    REASON_NO_TEE_SPL,
+    REASON_NO_UCODE_SPL,
+    REASON_PRODUCT_NAME_UTF8,
+    REASON_RESERVED_NOT_ZERO,
+    REASON_RESERVED_SPL,
+    REASON_UNKNOWN_EXTENSION,
+    WHAT_AMD_EXTENSION,
+    WHAT_CERT_PRODUCT_NAME,
+    WHAT_CRL_FLOOR_MISSING,
+    WHAT_CRL_THIS_UPDATE,
+    WHAT_TCB_VERSION,
+};
+
+// AMD's arc for VCEK/VLEK extensions (the parser of module pki_der matches
+// it): 1.3.6.1.4.1.3704.1.
+// The word parser's output (`parse_amd_cert_ext`): flags, the SPLs, and the
+// start and end offsets of productName, hwID and cspID.
+const AMD_OUT_FLAGS: u64 = 0;
+const AMD_OUT_BL: u64 = 1;
+const AMD_OUT_TEE: u64 = 2;
+const AMD_OUT_SNP: u64 = 3;
+const AMD_OUT_UCODE: u64 = 4;
+const AMD_OUT_FMC: u64 = 5;
+const AMD_OUT_PROD_START: u64 = 6;
+const AMD_OUT_PROD_END: u64 = 7;
+const AMD_OUT_HWID_START: u64 = 8;
+const AMD_OUT_HWID_END: u64 = 9;
+const AMD_OUT_CSP_START: u64 = 10;
+const AMD_OUT_CSP_END: u64 = 11;
+const AMD_OUT_LEN: u64 = 12;
+const AMD_FLAG_PROD: u64 = 1;
+const AMD_FLAG_BL: u64 = 2;
+const AMD_FLAG_TEE: u64 = 4;
+const AMD_FLAG_SNP: u64 = 8;
+const AMD_FLAG_UCODE: u64 = 16;
+const AMD_FLAG_FMC: u64 = 32;
+const AMD_FLAG_HWID: u64 = 64;
+const AMD_FLAG_CSP: u64 = 128;
+// The parser's status codes.
+const AMD_ERR_OK: u64 = 0;
+const AMD_ERR_TRAILING: u64 = 2;
+const AMD_ERR_RESERVED_SPL: u64 = 4;
+const AMD_ERR_UNKNOWN_EXT: u64 = 5;
+const AMD_ERR_DUP_EXT: u64 = 6;
+// `product` of the family before the first '-' of `Milan-B0`.
+const PRODUCT_NAME_SEPARATOR: u8 = 45;
+// Report flag bit 1: `MASK_CHIP_ID` (chip ID reported as zero).
+pub const SNP_FLAG_MASK_CHIP_ID: u64 = 2;
+// The verdicts of `amd_check_report_product`, `amd_check_signing_key` and
+// `amd_check_cert_binding` (module amd_policy).
+const CRL_FLOOR_MISSING: u64 = 1;
+const CRL_FLOOR_DOWNGRADE: u64 = 2;
+const NO_VALUE: u64 = 0;
+
+// A decoded SEV-SNP `TCB_VERSION`. Milan and Genoa: bootloader, TEE, 4
+// reserved bytes, SNP, microcode. Turin: FMC, bootloader, TEE, SNP, 3
+// reserved bytes, microcode.
+pub copy struct AmdTcb {
+    // Turin only.
+    pub fmc: Option[u8],
+    pub bootloader: u8,
+    pub tee: u8,
+    pub snp: u8,
+    pub microcode: u8,
+}
+
+// The relying party's view of the current AMD TCB for a product (for
+// example from AMD security bulletins).
+pub copy struct SnpTcbBaseline {
+    pub latest: AmdTcb,
+}
+
+// Values from a VCEK or VLEK certificate's AMD extensions.
+pub struct AmdCertExtensions {
+    // For example `Milan-B0`.
+    pub product_name: String,
+    pub tcb: AmdTcb,
+    // VCEK only: the chip ID (64 bytes on Milan/Genoa, 8 on Turin).
+    pub hw_id: Option[ChunkSeq[u8]],
+    // VLEK only: the cloud service provider ID.
+    pub csp_id: Option[String],
+}
+
+// Collateral for one SEV-SNP report.
+pub struct SnpCollateral {
+    pub product: AmdProduct,
+    pub signing_key: AmdSigningKey,
+    // The VCEK or VLEK (DER).
+    pub leaf_der: ChunkSeq[u8],
+    // The ASK/ASVK (DER); `None` uses the pinned one for
+    // `(product, signing_key)`.
+    pub intermediate_der: Option[ChunkSeq[u8]],
+    // The ARK's CRL for the product (DER). `None` skips revocation, which
+    // `VerifiedSnpReport::revocation_checked` records.
+    pub crl_der: Option[ChunkSeq[u8]],
+}
+
+fn is_turin(product: AmdProduct) -> bool {
+    match product {
+        AmdProduct::ProductTurin => true,
+        _ => false,
+    }
+}
+
+// The code `SIGNING_KEY` of a report's flags names for `key`.
+pub fn signing_key_code(key: AmdSigningKey) -> u64 {
+    match key {
+        AmdSigningKey::KeyVcek => SNP_SIGNING_KEY_VCEK,
+        AmdSigningKey::KeyVlek => SNP_SIGNING_KEY_VLEK,
+    }
+}
+
+fn raise_collateral(what: u64, reason: u64) -> Never eff [Fail[AttestError]] {
+    Fail::raise(AttestError::AeCollateral(what, reason))
+}
+
+fn ext_err(reason: u64) -> Never eff [Fail[AttestError]] {
+    raise_collateral(WHAT_AMD_EXTENSION, reason)
+}
+
+// Decode a raw `TCB_VERSION`; reserved bytes must be zero.
+pub fn amd_tcb_decode(product: AmdProduct, raw: u64) -> AmdTcb eff [Fail[AttestError]] {
+    let turin = is_turin(product);
+    let d = amd_tcb_from_raw(turin, raw);
+    if !d.ok {
+        raise_collateral(WHAT_TCB_VERSION, REASON_RESERVED_NOT_ZERO);
+    }
+    AmdTcb {
+        fmc: if turin {
+            Option::Some(wrapping_u8(d.fmc))
+        } else {
+            Option::None
+        },
+        bootloader: wrapping_u8(d.bootloader),
+        tee: wrapping_u8(d.tee),
+        snp: wrapping_u8(d.snp),
+        microcode: wrapping_u8(d.microcode),
+    }
+}
+
+fn fmc_word(in t: AmdTcb) -> u64 {
+    widen_u64(t.fmc.unwrap_or(0))
+}
+
+pub fn amd_tcb_encode(in t: AmdTcb, product: AmdProduct) -> u64 {
+    amd_tcb_to_raw(
+        is_turin(product),
+        fmc_word(in t),
+        widen_u64(t.bootloader),
+        widen_u64(t.tee),
+        widen_u64(t.snp),
+        widen_u64(t.microcode),
+    )
+}
+
+// Every component at least `floor`'s.
+pub fn amd_tcb_ge(in t: AmdTcb, in floor: AmdTcb) -> bool {
+    amd_tcb_at_least(
+        fmc_word(in t),
+        widen_u64(t.bootloader),
+        widen_u64(t.tee),
+        widen_u64(t.snp),
+        widen_u64(t.microcode),
+        fmc_word(in floor),
+        widen_u64(floor.bootloader),
+        widen_u64(floor.tee),
+        widen_u64(floor.snp),
+        widen_u64(floor.microcode),
+    )
+}
+
+// Whether the reported TCB is at or above the baseline.
+pub fn baseline_up_to_date(in b: SnpTcbBaseline, in reported: AmdTcb) -> bool {
+    amd_tcb_ge(in reported, in b.latest)
+}
+
+// The KDS `hwID` length: 8 bytes on Turin, the 64-byte chip ID before.
+pub fn hw_id_len(product: AmdProduct) -> u64 {
+    amd_hw_id_len(is_turin(product))
+}
+
+fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The length of the product family of `Milan-B0`: the bytes before the
+// first '-' (all of it without one).
+fn family_len(in name: Slice[u8]) -> u64 {
+    for i in 0..name.len() {
+        if name.try_get(i).unwrap_or(0) == PRODUCT_NAME_SEPARATOR {
+            return i;
+        }
+    }
+    name.len()
+}
+
+// Whether the product family of `name` (`Milan` of `Milan-B0`) is `product`.
+fn family_is(in name: String, product: AmdProduct) -> bool {
+    let name_bytes = name.as_bytes();
+    let wanted = amd_product_name(product).as_bytes();
+    bytes_eq(in name_bytes[0..family_len(in name_bytes)], in wanted)
+}
+
+fn text_of(
+    in der: Slice[u8],
+    in words: Slice[u64],
+    start: u64,
+    end: u64,
+    reason: u64
+) -> String eff [Fail[AttestError]] {
+    match String::from_utf8(
+        in der[words.try_get(start).unwrap_or(0)..words.try_get(end).unwrap_or(0)]
+    ) {
+        Option::Some(s) => s,
+        Option::None => ext_err(reason),
+    }
+}
+
+// Parse the AMD extensions of a VCEK/VLEK certificate (DER).
+pub fn parse_amd_cert_extensions(
+    in cert_der: Slice[u8],
+    product: AmdProduct,
+) -> AmdCertExtensions eff [Fail[AttestError]] {
+    let want_hwid = hw_id_len(product);
+    let mut fields = ChunkSeq::new[u64]();
+    fields.resize(AMD_OUT_LEN, 0);
+    let rc = parse_amd_cert_ext(in cert_der, want_hwid, inout fields[0..AMD_OUT_LEN]);
+    if rc == AMD_ERR_TRAILING {
+        ext_err(REASON_CERT_TRAILING);
+    }
+    if rc == AMD_ERR_RESERVED_SPL {
+        ext_err(REASON_RESERVED_SPL);
+    }
+    if rc == AMD_ERR_UNKNOWN_EXT {
+        ext_err(REASON_UNKNOWN_EXTENSION);
+    }
+    if rc == AMD_ERR_DUP_EXT {
+        ext_err(REASON_DUPLICATE_EXTENSION);
+    }
+    if rc != AMD_ERR_OK {
+        ext_err(REASON_MALFORMED_DER);
+    }
+    let o = fields.as_slice();
+    let flags = o.try_get(AMD_OUT_FLAGS).unwrap_or(0);
+    if (flags & AMD_FLAG_PROD) == 0 {
+        ext_err(REASON_NO_PRODUCT_NAME);
+    }
+    let product_name = text_of(
+        in cert_der,
+        in o,
+        AMD_OUT_PROD_START,
+        AMD_OUT_PROD_END,
+        REASON_PRODUCT_NAME_UTF8
+    );
+    if !family_is(in product_name, product) {
+        Fail::raise(AttestError::AeCollateralMismatch(WHAT_CERT_PRODUCT_NAME));
+    }
+    let has_fmc = (flags & AMD_FLAG_FMC) != 0;
+    let turin = is_turin(product);
+    if turin && !has_fmc {
+        ext_err(REASON_NO_FMC);
+    }
+    if !turin && has_fmc {
+        ext_err(REASON_FMC_OUTSIDE_TURIN);
+    }
+    let hw_id = if (flags & AMD_FLAG_HWID) != 0 {
+        let a = o.try_get(AMD_OUT_HWID_START).unwrap_or(0);
+        let b = o.try_get(AMD_OUT_HWID_END).unwrap_or(0);
+        if b -% a != want_hwid {
+            ext_err(REASON_HW_ID_LENGTH);
+        }
+        let mut h = ChunkSeq::new[u8]();
+        h.extend(in cert_der[a..b]);
+        Option::Some(h)
+    } else {
+        Option::None
+    };
+    let csp_id = if (flags & AMD_FLAG_CSP) != 0 {
+        Option::Some(text_of(
+            in cert_der,
+            in o,
+            AMD_OUT_CSP_START,
+            AMD_OUT_CSP_END,
+            REASON_CSP_ID_UTF8
+        ))
+    } else {
+        Option::None
+    };
+    if (flags & AMD_FLAG_BL) == 0 {
+        ext_err(REASON_NO_BL_SPL);
+    }
+    if (flags & AMD_FLAG_TEE) == 0 {
+        ext_err(REASON_NO_TEE_SPL);
+    }
+    if (flags & AMD_FLAG_SNP) == 0 {
+        ext_err(REASON_NO_SNP_SPL);
+    }
+    if (flags & AMD_FLAG_UCODE) == 0 {
+        ext_err(REASON_NO_UCODE_SPL);
+    }
+    AmdCertExtensions {
+        product_name,
+        tcb: AmdTcb {
+            fmc: if turin {
+                Option::Some(wrapping_u8(o.try_get(AMD_OUT_FMC).unwrap_or(0)))
+            } else {
+                Option::None
+            },
+            bootloader: wrapping_u8(o.try_get(AMD_OUT_BL).unwrap_or(0)),
+            tee: wrapping_u8(o.try_get(AMD_OUT_TEE).unwrap_or(0)),
+            snp: wrapping_u8(o.try_get(AMD_OUT_SNP).unwrap_or(0)),
+            microcode: wrapping_u8(o.try_get(AMD_OUT_UCODE).unwrap_or(0)),
+        },
+        hw_id,
+        csp_id,
+    }
+}
+
+// Reject an ARK CRL older than one the verifier already accepted: `floor`
+// is the latest `thisUpdate` (Unix seconds) seen for the product, and
+// `have` the `thisUpdate` of the verification being checked (`None` when it
+// used no CRL). A verification without a CRL passes only when `floor` is
+// `None`.
+pub fn check_snp_crl_floor(have: Option[u64], floor: Option[u64]) -> Unit eff [Fail[AttestError]] {
+    let verdict = amd_check_crl_floor(
+        floor.is_some(),
+        floor.unwrap_or(NO_VALUE),
+        have.is_some(),
+        have.unwrap_or(NO_VALUE),
+    );
+    if verdict == CRL_FLOOR_MISSING {
+        Fail::raise(AttestError::AeMissingCollateral(WHAT_CRL_FLOOR_MISSING));
+    }
+    if verdict == CRL_FLOOR_DOWNGRADE {
+        Fail::raise(AttestError::AeCollateralDowngrade(
+            WHAT_CRL_THIS_UPDATE,
+            have.unwrap_or(NO_VALUE),
+            floor.unwrap_or(NO_VALUE),
+        ));
+    }
+}

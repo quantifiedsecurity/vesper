@@ -3,10 +3,11 @@
 
 Model identifier: `vesper.resonance.spsc-pdc-model/1`.
 
-Two small models, each proved in full. Neither is a theorem about Rust code:
-`crates/vesper-resonance` uses the `rtrb` ring (whose index protocol is the
-one modelled here) and its own PDC compiler (whose latency equations are the
-ones modelled here); Rust tests check the same properties on concrete runs.
+Two small models, each proved in full. Neither is a theorem about code:
+`packages/vesper-resonance-rt` implements a ring whose index protocol is the
+one modelled here and `packages/vesper-resonance` a PDC compiler whose latency
+equations are the ones modelled here; their Vesper tests check the same
+properties on concrete runs.
 
 ## 1. SPSC index protocol
 
@@ -56,7 +57,7 @@ namespace Vesper.ResonanceSpsc
 
 def modelId : String := "vesper.resonance.spsc-pdc-model/1"
 def modelClaim : String :=
-  "SPSC index-protocol and PDC latency models; not a proof about the Rust implementation or rtrb"
+  "SPSC index-protocol and PDC latency models; not a proof about the Vesper implementation"
 
 /-! ## SPSC ring -/
 

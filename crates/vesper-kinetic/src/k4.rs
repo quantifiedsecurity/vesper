@@ -13,6 +13,8 @@ const KIND_DISTANCE: u32 = 0;
 const KIND_VOLUME: u32 = 1;
 const CONFIG_WORDS: usize = 8;
 const SEEDS: u64 = 6;
+// Word of the packed configuration that says whether a ground plane exists.
+const GROUND_FLAG_WORD: usize = 5;
 
 fn config_words(c: &SoftConfig) -> [u32; CONFIG_WORDS] {
     [
@@ -538,5 +540,29 @@ fn construction_and_step_failures_agree() {
     let (mut rust, mut vesper) = construct(base, &blown, &[]).unwrap();
     let ran = run(&mut rust, &mut vesper, 4);
     assert!(ran < 4, "the step overflows (ran {ran})");
+    // A packed constraint with a kind tag that is neither distance nor volume
+    // is malformed, even when its other words describe a valid tetrahedron.
+    let pw: Vec<u32> = particles.iter().flat_map(particle_words).collect();
+    let mut cw: Vec<u32> = constraints.iter().flat_map(constraint_words).collect();
+    let volume = cw
+        .chunks(CONSTRAINT_WORDS)
+        .position(|c| c[0] == KIND_VOLUME)
+        .expect("a box has a tetrahedron");
+    assert!(port::soft_world_new(&config_words(&base), &pw, &cw).is_ok());
+    cw[volume * CONSTRAINT_WORDS] = KIND_VOLUME + 1;
+    assert!(port::soft_world_new(&config_words(&base), &pw, &cw).is_err());
+    let mut bad_flag = config_words(&base);
+    bad_flag[GROUND_FLAG_WORD] = 2;
+    assert!(
+        port::soft_world_new(
+            &bad_flag,
+            &pw,
+            &constraints
+                .iter()
+                .flat_map(constraint_words)
+                .collect::<Vec<u32>>()
+        )
+        .is_err()
+    );
     let _ = rng.next();
 }

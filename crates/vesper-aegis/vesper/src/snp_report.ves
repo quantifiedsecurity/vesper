@@ -1,0 +1,467 @@
+// Module snp_report of @vesper/aegis (see lib.ves): the Vesper-native
+// SnpReport and SnpEtcb of src/snp.rs: the typed values, parsing over the
+// word parser of module snp, and the byte encoders (`signed_bytes`,
+// `encode`, `SnpEtcb::to_bytes`). Errors are `AttestError` values; the
+// layout and every reserved-field rule stay in module snp.
+use self::AErr;
+use self::error::{AttestError, attest_parse};
+use self::snp::{parse, parse_etcb};
+use self::amd_policy::{
+    amd_cpuid_product as amd_cpuid_product_words,
+    amd_is_venice as amd_is_venice_words,
+};
+
+// The report: 1184 bytes, of which bytes 0..672 are signed (0x2A0).
+pub const SNP_REPORT_LEN: u64 = 1184;
+pub const SNP_SIGNED_LEN: u64 = 672;
+// The signature algorithm field: ECDSA P-384 with SHA-384.
+pub const SNP_SIG_ALGO_ECDSA_P384_SHA384: u32 = 1;
+// A signature component: a 72-byte little-endian field holding a 48-byte
+// P-384 scalar, zero-extended.
+const SIG_COMPONENT_LE_LEN: u64 = 72;
+const P384_SCALAR_LEN: u64 = 48;
+pub const SNP_SIGNATURE_LEN: u64 = 96;
+// An `ETCB_VERSION`: fourteen one-byte SVNs and 18 reserved bytes.
+pub const SNP_ETCB_LEN: u64 = 32;
+pub const SNP_ETCB_SVNS: u64 = 14;
+// Guest policy bit 16: SMT allowed. Bit 19: debugging allowed.
+pub const SNP_POLICY_SMT: u64 = 65536;
+pub const SNP_POLICY_DEBUG: u64 = 524288;
+// `SIGNING_KEY` (flags bits 4:2): the VCEK and the VLEK.
+pub const SNP_SIGNING_KEY_VCEK: u64 = 0;
+pub const SNP_SIGNING_KEY_VLEK: u64 = 1;
+// Reserved fields of the signed bytes, named as in the parser's field
+// table: 0x04C..0x050, 0x18B..0x1A0, 0x1EB, 0x1EF, 0x208..0x220 and
+// 0x280..0x2A0.
+const RESERVED0_LEN: u64 = 4;
+const RESERVED1_LEN: u64 = 21;
+const RESERVED2_LEN: u64 = 1;
+const RESERVED3_LEN: u64 = 1;
+const RESERVED5_LEN: u64 = 24;
+const RESERVED7_LEN: u64 = 32;
+// The signature's reserved tail, 0x330..0x4A0.
+const SIG_RESERVED_LEN: u64 = 368;
+// Field lengths.
+const ID_LEN: u64 = 16;
+const REPORT_DATA_LEN: u64 = 64;
+const DIGEST_LEN: u64 = 48;
+const HOST_DATA_LEN: u64 = 32;
+const REPORT_ID_LEN: u64 = 32;
+const CHIP_ID_LEN: u64 = 64;
+const CPUID_LEN: u64 = 3;
+const VERSION_TRIPLE_LEN: u64 = 3;
+// Indexes of the CPUID family and model in `cpuid`.
+const CPUID_FAMILY: u64 = 0;
+const CPUID_MODEL: u64 = 1;
+// The word parser's output: `w[0]` counts the words after it. Words, in
+// order (module snp): version, guest_svn, policy, family_id, image_id,
+// vmpl, signature_algo, current_tcb, platform_info, flags, report_data,
+// measurement, host_data, id_key_digest, author_key_digest, report_id,
+// report_id_ma, reported_tcb, cpuid, chip_id, committed_tcb,
+// current_version, committed_version, launch_tcb, launch_mit_vector,
+// current_mit_vector, has_etcbs, the three ETCBs' offsets (if present).
+const WORDS_CAP: u64 = 40;
+// The Vesper report layout: the parser's `d` holds `r || s`.
+const ETCB_PRESENT: u64 = 1;
+// Byte masks and shifts.
+const BYTE_MASK: u64 = 255;
+const WORD_BYTES: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+const U32_BYTES: u64 = 4;
+const SIGNING_KEY_SHIFT: u64 = 2;
+const SIGNING_KEY_MASK: u64 = 7;
+
+// An `ETCB_VERSION` (version-6 reports on Venice): fourteen one-byte SVNs,
+// little-endian from bit 0, in AMD's order. Bytes 14..32 are reserved and
+// must be zero.
+pub copy struct SnpEtcb {
+    // Bits 7:0, IP Key Manager (ASP) firmware.
+    pub ip_key_manager: u8,
+    // Bits 15:8, MP1 (power management) firmware.
+    pub mp1: u8,
+    // Bits 23:16, AMD Root of Trust FMC.
+    pub art_fmc: u8,
+    // Bits 31:24, AMD Root of Trust runtime.
+    pub art_rt: u8,
+    // Bits 39:32, High Availability and Debuggability firmware.
+    pub had_driver: u8,
+    // Bits 47:40, boot driver (ASP).
+    pub boot_driver: u8,
+    // Bits 55:48, PreEsid driver (ASP).
+    pub pre_esid: u8,
+    // Bits 63:56, TMPM firmware.
+    pub tmpm: u8,
+    // Bits 71:64, lowest microcode patch level of all cores.
+    pub microcode: u8,
+    // Bits 79:72, SoC driver (ASP).
+    pub soc_driver: u8,
+    // Bits 87:80, ASP OS driver.
+    pub asp_os_driver: u8,
+    // Bits 95:88, FHP driver (ASP).
+    pub fhp_driver: u8,
+    // Bits 103:96, DPE driver (ASP).
+    pub dpe_driver: u8,
+    // Bits 111:104, AMD Root Guest.
+    pub arg: u8,
+}
+
+// An optional ETCB (`Option<SnpEtcb>` of src/snp.rs).
+pub copy enum SnpEtcbSlot {
+    NoEtcb,
+    HasEtcb(SnpEtcb),
+}
+
+// `ATTESTATION_REPORT` (1184 bytes), signed with ECDSA P-384/SHA-384 by the
+// VCEK or VLEK, as src/snp.rs `SnpReport`: the byte-array fields are
+// owned byte sequences of their fixed lengths.
+pub struct SnpReport {
+    pub version: u32,
+    pub guest_svn: u32,
+    pub policy: u64,
+    pub family_id: ChunkSeq[u8],
+    pub image_id: ChunkSeq[u8],
+    pub vmpl: u32,
+    pub signature_algo: u32,
+    pub current_tcb: u64,
+    pub platform_info: u64,
+    // Bit 0 AUTHOR_KEY_EN, bit 1 MASK_CHIP_KEY, bits 4:2 SIGNING_KEY.
+    pub flags: u32,
+    pub report_data: ChunkSeq[u8],
+    pub measurement: ChunkSeq[u8],
+    pub host_data: ChunkSeq[u8],
+    pub id_key_digest: ChunkSeq[u8],
+    pub author_key_digest: ChunkSeq[u8],
+    pub report_id: ChunkSeq[u8],
+    pub report_id_ma: ChunkSeq[u8],
+    pub reported_tcb: u64,
+    // Version 3 and later (zero in version 2): CPUID family, model,
+    // stepping.
+    pub cpuid: ChunkSeq[u8],
+    pub chip_id: ChunkSeq[u8],
+    pub committed_tcb: u64,
+    pub current_version: ChunkSeq[u8],
+    pub committed_version: ChunkSeq[u8],
+    pub launch_tcb: u64,
+    // Version 5 and later (zero before): mitigation vector at launch and
+    // now.
+    pub launch_mit_vector: u64,
+    pub current_mit_vector: u64,
+    // Version 6 on Venice only (`NoEtcb` otherwise, where the bytes are
+    // zero): extended TCB now, at launch, and committed.
+    pub current_etcb: SnpEtcbSlot,
+    pub launch_etcb: SnpEtcbSlot,
+    pub committed_etcb: SnpEtcbSlot,
+    // Big-endian `r || s` (converted from the report's little-endian,
+    // zero-extended 72-byte components).
+    pub signature_r_s: ChunkSeq[u8],
+}
+
+// The byte at `i` of `c`, or 0 past its end.
+pub fn byte_at(in c: ChunkSeq[u8], i: u64) -> u64 {
+    match c.as_slice().try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn le_u32(in w: Slice[u64], i: u64) -> u32 {
+    wrapping_u32(word_at(in w, i))
+}
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// `n` bytes of `b` at the offset the parser's word `i` gives.
+fn field(in b: Slice[u8], in w: Slice[u64], i: u64, n: u64) -> ChunkSeq[u8] {
+    let at = word_at(in w, i);
+    let mut o = ChunkSeq::new[u8]();
+    o.extend(in b[at..at +% n]);
+    o
+}
+
+fn etcb_from_svns(in s: Slice[u8]) -> SnpEtcb {
+    SnpEtcb {
+        ip_key_manager: s.try_get(0).unwrap_or(0),
+        mp1: s.try_get(1).unwrap_or(0),
+        art_fmc: s.try_get(2).unwrap_or(0),
+        art_rt: s.try_get(3).unwrap_or(0),
+        had_driver: s.try_get(4).unwrap_or(0),
+        boot_driver: s.try_get(5).unwrap_or(0),
+        pre_esid: s.try_get(6).unwrap_or(0),
+        tmpm: s.try_get(7).unwrap_or(0),
+        microcode: s.try_get(8).unwrap_or(0),
+        soc_driver: s.try_get(9).unwrap_or(0),
+        asp_os_driver: s.try_get(10).unwrap_or(0),
+        fhp_driver: s.try_get(11).unwrap_or(0),
+        dpe_driver: s.try_get(12).unwrap_or(0),
+        arg: s.try_get(13).unwrap_or(0),
+    }
+}
+
+// The fourteen SVNs in wire order (byte 0 first).
+pub fn etcb_svns(in e: SnpEtcb) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    o.push(e.ip_key_manager);
+    o.push(e.mp1);
+    o.push(e.art_fmc);
+    o.push(e.art_rt);
+    o.push(e.had_driver);
+    o.push(e.boot_driver);
+    o.push(e.pre_esid);
+    o.push(e.tmpm);
+    o.push(e.microcode);
+    o.push(e.soc_driver);
+    o.push(e.asp_os_driver);
+    o.push(e.fhp_driver);
+    o.push(e.dpe_driver);
+    o.push(e.arg);
+    o
+}
+
+// The 32 bytes of an `ETCB_VERSION`: the SVNs, then zeros.
+pub fn etcb_to_bytes(in e: SnpEtcb) -> ChunkSeq[u8] {
+    let mut o = etcb_svns(in e);
+    push_zeros(inout o, SNP_ETCB_LEN -% SNP_ETCB_SVNS);
+    o
+}
+
+// `SnpEtcb::parse` of a 32-byte `ETCB_VERSION`; the reserved bytes must be
+// zero.
+pub fn parse_snp_etcb(in b: Slice[u8]) -> SnpEtcb eff [Fail[AttestError]] {
+    let mut w = ChunkSeq::new[u64]();
+    w.resize(WORDS_CAP, 0);
+    handle Fail[AErr] in {
+        parse_etcb(in b, inout w[0..WORDS_CAP]);
+        etcb_from_svns(in b[0..SNP_ETCB_SVNS])
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(attest_parse(e)),
+    }
+}
+
+// Every component at least `floor`'s (a component-wise, not
+// lexicographic, comparison).
+pub fn etcb_at_least(in e: SnpEtcb, in floor: SnpEtcb) -> bool {
+    let a = etcb_svns(in e);
+    let f = etcb_svns(in floor);
+    for i in 0..SNP_ETCB_SVNS {
+        if byte_at(in a, i) < byte_at(in f, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn etcb_slot(in b: Slice[u8], in w: Slice[u64], i: u64) -> SnpEtcbSlot {
+    let at = word_at(in w, i);
+    SnpEtcbSlot::HasEtcb(etcb_from_svns(in b[at..at +% SNP_ETCB_SVNS]))
+}
+
+// Output word slots of snp::parse (see src/snp.ves for the layout).
+const SLOT_VERSION: u64 = 1;
+const SLOT_GUEST_SVN: u64 = 2;
+const SLOT_POLICY: u64 = 3;
+const SLOT_FAMILY_ID: u64 = 4;
+const SLOT_IMAGE_ID: u64 = 5;
+const SLOT_VMPL: u64 = 6;
+const SLOT_SIGNATURE_ALGO: u64 = 7;
+const SLOT_CURRENT_TCB: u64 = 8;
+const SLOT_PLATFORM_INFO: u64 = 9;
+const SLOT_FLAGS: u64 = 10;
+const SLOT_REPORT_DATA: u64 = 11;
+const SLOT_MEASUREMENT: u64 = 12;
+const SLOT_HOST_DATA: u64 = 13;
+const SLOT_ID_KEY_DIGEST: u64 = 14;
+const SLOT_AUTHOR_KEY_DIGEST: u64 = 15;
+const SLOT_REPORT_ID: u64 = 16;
+const SLOT_REPORT_ID_MA: u64 = 17;
+const SLOT_REPORTED_TCB: u64 = 18;
+const SLOT_CPUID: u64 = 19;
+const SLOT_CHIP_ID: u64 = 20;
+const SLOT_COMMITTED_TCB: u64 = 21;
+const SLOT_CURRENT_VERSION: u64 = 22;
+const SLOT_COMMITTED_VERSION: u64 = 23;
+const SLOT_LAUNCH_TCB: u64 = 24;
+const SLOT_LAUNCH_MIT_VECTOR: u64 = 25;
+const SLOT_CURRENT_MIT_VECTOR: u64 = 26;
+const SLOT_ETCB_PRESENT: u64 = 27;
+const SLOT_CURRENT_ETCB: u64 = 28;
+const SLOT_LAUNCH_ETCB: u64 = 29;
+const SLOT_COMMITTED_ETCB: u64 = 30;
+
+// `SnpReport::parse`: the parser of module snp over the bytes, then the
+// typed value.
+pub fn parse_snp_report(in b: Slice[u8]) -> SnpReport eff [Fail[AttestError]] {
+    let mut w = ChunkSeq::new[u64]();
+    w.resize(WORDS_CAP, 0);
+    let mut d = ChunkSeq::new[u8]();
+    d.resize(SNP_SIGNATURE_LEN, 0);
+    handle Fail[AErr] in {
+        parse(in b, inout w[0..WORDS_CAP], inout d[0..SNP_SIGNATURE_LEN]);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(attest_parse(e)),
+    };
+    let ws = w.as_slice();
+    let has_etcbs = word_at(in ws, SLOT_ETCB_PRESENT) == ETCB_PRESENT;
+    SnpReport {
+        version: le_u32(in ws, SLOT_VERSION),
+        guest_svn: le_u32(in ws, SLOT_GUEST_SVN),
+        policy: word_at(in ws, SLOT_POLICY),
+        family_id: field(in b, in ws, SLOT_FAMILY_ID, ID_LEN),
+        image_id: field(in b, in ws, SLOT_IMAGE_ID, ID_LEN),
+        vmpl: le_u32(in ws, SLOT_VMPL),
+        signature_algo: le_u32(in ws, SLOT_SIGNATURE_ALGO),
+        current_tcb: word_at(in ws, SLOT_CURRENT_TCB),
+        platform_info: word_at(in ws, SLOT_PLATFORM_INFO),
+        flags: le_u32(in ws, SLOT_FLAGS),
+        report_data: field(in b, in ws, SLOT_REPORT_DATA, REPORT_DATA_LEN),
+        measurement: field(in b, in ws, SLOT_MEASUREMENT, DIGEST_LEN),
+        host_data: field(in b, in ws, SLOT_HOST_DATA, HOST_DATA_LEN),
+        id_key_digest: field(in b, in ws, SLOT_ID_KEY_DIGEST, DIGEST_LEN),
+        author_key_digest: field(in b, in ws, SLOT_AUTHOR_KEY_DIGEST, DIGEST_LEN),
+        report_id: field(in b, in ws, SLOT_REPORT_ID, REPORT_ID_LEN),
+        report_id_ma: field(in b, in ws, SLOT_REPORT_ID_MA, REPORT_ID_LEN),
+        reported_tcb: word_at(in ws, SLOT_REPORTED_TCB),
+        cpuid: field(in b, in ws, SLOT_CPUID, CPUID_LEN),
+        chip_id: field(in b, in ws, SLOT_CHIP_ID, CHIP_ID_LEN),
+        committed_tcb: word_at(in ws, SLOT_COMMITTED_TCB),
+        current_version: field(in b, in ws, SLOT_CURRENT_VERSION, VERSION_TRIPLE_LEN),
+        committed_version: field(in b, in ws, SLOT_COMMITTED_VERSION, VERSION_TRIPLE_LEN),
+        launch_tcb: word_at(in ws, SLOT_LAUNCH_TCB),
+        launch_mit_vector: word_at(in ws, SLOT_LAUNCH_MIT_VECTOR),
+        current_mit_vector: word_at(in ws, SLOT_CURRENT_MIT_VECTOR),
+        current_etcb: if has_etcbs {
+            etcb_slot(in b, in ws, SLOT_CURRENT_ETCB)
+        } else {
+            SnpEtcbSlot::NoEtcb
+        },
+        launch_etcb: if has_etcbs {
+            etcb_slot(in b, in ws, SLOT_LAUNCH_ETCB)
+        } else {
+            SnpEtcbSlot::NoEtcb
+        },
+        committed_etcb: if has_etcbs {
+            etcb_slot(in b, in ws, SLOT_COMMITTED_ETCB)
+        } else {
+            SnpEtcbSlot::NoEtcb
+        },
+        signature_r_s: d,
+    }
+}
+
+fn push_zeros(inout o: ChunkSeq[u8], n: u64) {
+    for _ in 0..n {
+        o.push(0);
+    }
+}
+
+fn push_le(inout o: ChunkSeq[u8], v: u64, n: u64) {
+    for i in 0..n {
+        o.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(i *% BITS_PER_BYTE))));
+    }
+}
+
+fn push_etcb(inout o: ChunkSeq[u8], in e: SnpEtcbSlot) {
+    match e {
+        SnpEtcbSlot::HasEtcb(x) => {
+            let bytes = etcb_to_bytes(in x);
+            o.extend(in bytes.as_slice());
+        },
+        SnpEtcbSlot::NoEtcb => push_zeros(inout o, SNP_ETCB_LEN),
+    }
+}
+
+// Bytes 0x000..0x2A0, which the VCEK or VLEK signs.
+pub fn snp_signed_bytes(in r: SnpReport) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_le(inout o, widen_u64(r.version), U32_BYTES);
+    push_le(inout o, widen_u64(r.guest_svn), U32_BYTES);
+    push_le(inout o, r.policy, WORD_BYTES);
+    o.extend(in r.family_id.as_slice());
+    o.extend(in r.image_id.as_slice());
+    push_le(inout o, widen_u64(r.vmpl), U32_BYTES);
+    push_le(inout o, widen_u64(r.signature_algo), U32_BYTES);
+    push_le(inout o, r.current_tcb, WORD_BYTES);
+    push_le(inout o, r.platform_info, WORD_BYTES);
+    push_le(inout o, widen_u64(r.flags), U32_BYTES);
+    push_zeros(inout o, RESERVED0_LEN);
+    o.extend(in r.report_data.as_slice());
+    o.extend(in r.measurement.as_slice());
+    o.extend(in r.host_data.as_slice());
+    o.extend(in r.id_key_digest.as_slice());
+    o.extend(in r.author_key_digest.as_slice());
+    o.extend(in r.report_id.as_slice());
+    o.extend(in r.report_id_ma.as_slice());
+    push_le(inout o, r.reported_tcb, WORD_BYTES);
+    o.extend(in r.cpuid.as_slice());
+    push_zeros(inout o, RESERVED1_LEN);
+    o.extend(in r.chip_id.as_slice());
+    push_le(inout o, r.committed_tcb, WORD_BYTES);
+    o.extend(in r.current_version.as_slice());
+    push_zeros(inout o, RESERVED2_LEN);
+    o.extend(in r.committed_version.as_slice());
+    push_zeros(inout o, RESERVED3_LEN);
+    push_le(inout o, r.launch_tcb, WORD_BYTES);
+    push_le(inout o, r.launch_mit_vector, WORD_BYTES);
+    push_le(inout o, r.current_mit_vector, WORD_BYTES);
+    push_zeros(inout o, RESERVED5_LEN);
+    push_etcb(inout o, in r.current_etcb);
+    push_etcb(inout o, in r.launch_etcb);
+    push_etcb(inout o, in r.committed_etcb);
+    push_zeros(inout o, RESERVED7_LEN);
+    o
+}
+
+// One signature half, big-endian in `r_s[from..from + 48]`, as the report
+// stores it: little-endian, zero-extended to 72 bytes.
+fn push_signature_half(inout o: ChunkSeq[u8], in r_s: Slice[u8], from: u64) {
+    for i in 0..P384_SCALAR_LEN {
+        o.push(r_s.try_get(from +% (P384_SCALAR_LEN -% 1 -% i)).unwrap_or(0));
+    }
+    push_zeros(inout o, SIG_COMPONENT_LE_LEN -% P384_SCALAR_LEN);
+}
+
+// The 1184 bytes of the report.
+pub fn snp_encode(in r: SnpReport) -> ChunkSeq[u8] {
+    let mut o = snp_signed_bytes(in r);
+    let s = r.signature_r_s.as_slice();
+    push_signature_half(inout o, in s, 0);
+    push_signature_half(inout o, in s, P384_SCALAR_LEN);
+    push_zeros(inout o, SIG_RESERVED_LEN);
+    o
+}
+
+fn cpuid_at(in r: SnpReport, i: u64) -> u64 {
+    byte_at(in r.cpuid, i)
+}
+
+// Whether the CPUID fields (version 3 and later) name a "Venice"
+// processor (family 1Ah, model 50h..5Fh or C0h..CFh).
+pub fn snp_is_venice(in r: SnpReport) -> bool {
+    amd_is_venice_words(
+        widen_u64(r.version),
+        cpuid_at(in r, CPUID_FAMILY),
+        cpuid_at(in r, CPUID_MODEL)
+    )
+}
+
+// `SIGNING_KEY` field: 0 = VCEK, 1 = VLEK, 7 = none.
+pub fn snp_signing_key(in r: SnpReport) -> u64 {
+    (widen_u64(r.flags) >> SIGNING_KEY_SHIFT) & SIGNING_KEY_MASK
+}
+
+// The processor code of the report's CPUID fields (module amd_policy:
+// 0 none, 1 Milan, 2 Genoa, 3 Turin).
+pub fn snp_product_code(in r: SnpReport) -> u64 {
+    amd_cpuid_product_words(
+        widen_u64(r.version),
+        cpuid_at(in r, CPUID_FAMILY),
+        cpuid_at(in r, CPUID_MODEL)
+    )
+}

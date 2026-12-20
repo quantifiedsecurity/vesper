@@ -24,6 +24,7 @@ use self::lex::{
     lex,
     lex_raw,
     lex_sugar_with_limits,
+    lex_preflight,
     lex_with_limits,
     max_diagnostics,
     max_source_bytes,
@@ -165,6 +166,11 @@ pub struct P {
     // Start of the span of the last declaration (`item_span`).
     item_start: u64,
     allow_or_pattern: bool,
+    // The suffixed integer token (index plus 1, 0 for none) that follows a
+    // unary `-` and is still being read, and whether its positive value is
+    // out of its kind's range (`Parser::deferred_suffixed_int`).
+    deferred_int: u64,
+    deferred_misfit: bool,
     // Set while closure parameters are read, where `|` closes them.
     pipe_params: bool,
     // The surface profile (`Parser::surface`, sugar.ves): sugar
@@ -281,6 +287,41 @@ pub fn parse_tables_with_packed_limits(
     counts: u64,
 ) -> ChunkSeq[u64] {
     parse_tables_with_limits(in source, max_source_bytes, counts & 4294967295, counts >> 32)
+}
+
+// `parse_tables_with_packed_limits` with the parse depth `max_depth` of
+// `ParseLimits`, which is one of 1 ..= `hard_depth()`; any other depth is
+// the Configuration limit that Rust returns, as one E0003 at 0..0.
+pub fn parse_tables_with_depth(
+    in source: Str,
+    max_source_bytes: u64,
+    counts: u64,
+    max_depth: u64,
+) -> ChunkSeq[u64] {
+    let b = source.as_bytes();
+    let max_diagnostics = counts >> 32;
+    let mut d = diags_new();
+    // Rust validates the lexical limits, then the depth, and only then lexes.
+    let mut config = ChunkSeq::new[u8]();
+    if lex_preflight(inout config, 0, max_source_bytes, counts & 4294967295, max_diagnostics) != 0 {
+        diag_push(inout d, 3, 0, 0, in config.as_slice());
+        return report_rejected(in d);
+    }
+    if max_depth == 0 || max_depth > hard_depth() {
+        let mut m = ChunkSeq::new[u8]();
+        limit_message_observed(inout m, 4, hard_depth(), max_depth, 0);
+        let mut rejected = diags_new();
+        diag_push(inout rejected, 3, 0, 0, in m.as_slice());
+        return report_rejected(in rejected);
+    }
+    let t = lex_with_limits(in b, inout d, max_source_bytes, counts & 4294967295, max_diagnostics);
+    if t.rejected {
+        return report_rejected(in d);
+    }
+    let p = parse_tokens(in b, sink t, sink d, max_diagnostics, max_depth);
+    let mut tree = tree_new();
+    build_tree(inout tree, in p);
+    report(in tree, in p)
 }
 
 // The sugar surface profile, as the tables of `parse_tables`:

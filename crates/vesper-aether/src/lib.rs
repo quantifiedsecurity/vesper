@@ -34,7 +34,7 @@ mod binding;
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/rng_binding.rs"]
 mod rng_binding;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[rustfmt::skip]
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/entropy_binding.rs"]
