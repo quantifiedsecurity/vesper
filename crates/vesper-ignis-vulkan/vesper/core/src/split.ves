@@ -1,0 +1,258 @@
+// Pairing of D3D12 split-barrier halves within one queue stream.
+//
+// The planner emits a split barrier as a *begin* half (`SyncAfter = SPLIT`)
+// after the producer and an *end* half (`SyncBefore = SPLIT`) before the
+// consumer, on the same queue, with every other field equal. Vulkan needs the
+// whole dependency at both ends (`vkCmdSetEvent2` and `vkCmdWaitEvents2` must
+// be given identical `VkDependencyInfo`s), so each stream is scanned first and
+// every half is matched with its partner: the whole barrier is the begin half
+// with the end half's `SyncAfter`. Unmatched or inconsistent halves are errors
+// before anything is recorded.
+use self::stream::{BarrierRec, CMD_BARRIERS, Cmd, row};
+use self::translate::SYNC_SPLIT;
+
+// What one barrier of a stream is after pairing.
+pub const ROLE_PLAIN: u32 = 0;
+// The begin half of a pair (`vkCmdSetEvent2`).
+pub const ROLE_BEGIN: u32 = 1;
+// The end half of a pair (`vkCmdWaitEvents2`).
+pub const ROLE_END: u32 = 2;
+
+pub copy enum SplitError {
+    Paired,
+    // An end half with no earlier begin half on the same stream.
+    UnmatchedEnd,
+    // A begin half that no later end half closes.
+    UnmatchedBegin,
+    // A second begin half for a resource whose split is still open.
+    Reopened,
+    // The halves disagree on accesses, layouts or the producer scope.
+    Mismatch,
+    // A half with `SPLIT` on both sides, or `SPLIT` combined with other bits.
+    Malformed,
+}
+
+// The pairing of one stream. `roles[r]` and `role_pair[r]` describe barrier
+// row `r`; `pairs[n]` is the whole barrier of pair `n` and `end_command[n]` the
+// command index of its end half. On an error, `texture` and `resource` name the
+// resource the error is about.
+pub struct Pairing {
+    err: SplitError,
+    texture: bool,
+    resource: u64,
+    roles: ChunkSeq[u32],
+    role_pair: ChunkSeq[u64],
+    pairs: ChunkSeq[BarrierRec],
+    end_command: ChunkSeq[u64],
+}
+
+// A begin half waiting for its end.
+copy struct Open {
+    rec: BarrierRec,
+    command: u64,
+    row: u64,
+}
+
+pub fn role(in p: Pairing, barrier_row: u64) -> u32 {
+    match p.roles.try_get(barrier_row) {
+        Option::Some(r) => r,
+        Option::None => ROLE_PLAIN,
+    }
+}
+
+pub fn role_pair(in p: Pairing, barrier_row: u64) -> u64 {
+    match p.role_pair.try_get(barrier_row) {
+        Option::Some(n) => n,
+        Option::None => 0,
+    }
+}
+
+fn failed(err: SplitError, r: BarrierRec, rows: u64) -> Pairing {
+    let mut roles = ChunkSeq::new[u32]();
+    let mut role_pair = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    while i < rows {
+        roles.push(ROLE_PLAIN);
+        role_pair.push(0);
+        i = i +% 1;
+    }
+    Pairing {
+        err,
+        texture: r.texture,
+        resource: r.resource,
+        roles,
+        role_pair,
+        pairs: ChunkSeq::new[BarrierRec](),
+        end_command: ChunkSeq::new[u64](),
+    }
+}
+
+// Orders keys the way the planner's resource keys sort: buffers before
+// textures, then by resource, then by the six range fields.
+fn key_less(a: BarrierRec, b: BarrierRec) -> bool {
+    if a.texture != b.texture {
+        return !a.texture;
+    }
+    if a.resource != b.resource {
+        return a.resource < b.resource;
+    }
+    if !a.texture {
+        return false;
+    }
+    let ar = a.subresources;
+    let br = b.subresources;
+    if ar.first_mip != br.first_mip {
+        return ar.first_mip < br.first_mip;
+    }
+    if ar.mip_count != br.mip_count {
+        return ar.mip_count < br.mip_count;
+    }
+    if ar.first_slice != br.first_slice {
+        return ar.first_slice < br.first_slice;
+    }
+    if ar.slice_count != br.slice_count {
+        return ar.slice_count < br.slice_count;
+    }
+    if ar.first_plane != br.first_plane {
+        return ar.first_plane < br.first_plane;
+    }
+    ar.plane_count < br.plane_count
+}
+
+fn same_key(a: BarrierRec, b: BarrierRec) -> bool {
+    !key_less(a, b) && !key_less(b, a)
+}
+
+// The index of the open half with `rec`'s key, if any.
+fn find_open(in open: Slice[Open], rec: BarrierRec) -> Option[u64] {
+    let mut i: u64 = 0;
+    while i < open.len() {
+        match open.try_get(i) {
+            Option::Some(o) => {
+                if same_key(o.rec, rec) {
+                    return Option::Some(i);
+                }
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+fn same_fields(a: BarrierRec, b: BarrierRec) -> bool {
+    a.access_before == b.access_before
+        && a.access_after == b.access_after
+        && a.layout_before == b.layout_before
+        && a.layout_after == b.layout_after
+}
+
+// Pairs the split halves of one stream's commands. `barriers` is the shared
+// barrier table the `Barriers` commands index.
+pub fn pair(in commands: Slice[Cmd], in barriers: Slice[BarrierRec]) -> Pairing {
+    let rows = barriers.len();
+    let mut roles = ChunkSeq::new[u32]();
+    let mut role_pair = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    while i < rows {
+        roles.push(ROLE_PLAIN);
+        role_pair.push(0);
+        i = i +% 1;
+    }
+    let mut pairs = ChunkSeq::new[BarrierRec]();
+    let mut end_command = ChunkSeq::new[u64]();
+    let mut open = ChunkSeq::new[Open]();
+    let mut ci: u64 = 0;
+    while ci < commands.len() {
+        let c = match commands.try_get(ci) {
+            Option::Some(c) => c,
+            Option::None => return failed(SplitError::Malformed, row(in barriers, 0), rows),
+        };
+        if c.kind == CMD_BARRIERS {
+            let mut k: u64 = 0;
+            while k < c.b {
+                let barrier_row = c.a +% k;
+                let b = row(in barriers, barrier_row);
+                let begin = (b.sync_after & SYNC_SPLIT) != 0;
+                let end = (b.sync_before & SYNC_SPLIT) != 0;
+                if (begin && (end || b.sync_after != SYNC_SPLIT))
+                    || (end && b.sync_before != SYNC_SPLIT)
+                {
+                    return failed(SplitError::Malformed, b, rows);
+                }
+                if begin {
+                    if find_open(in open.as_slice(), b) != Option::None {
+                        return failed(SplitError::Reopened, b, rows);
+                    }
+                    open.push(Open { rec: b, command: ci, row: barrier_row });
+                } else if end {
+                    let at = match find_open(in open.as_slice(), b) {
+                        Option::Some(at) => at,
+                        Option::None => return failed(SplitError::UnmatchedEnd, b, rows),
+                    };
+                    let first = match open.try_get(at) {
+                        Option::Some(o) => o,
+                        Option::None => return failed(SplitError::UnmatchedEnd, b, rows),
+                    };
+                    // The whole barrier is the begin half with the end half's
+                    // `SyncAfter`; the halves must agree on everything else.
+                    if first.rec.texture != b.texture || !same_fields(first.rec, b) {
+                        return failed(SplitError::Mismatch, b, rows);
+                    }
+                    let mut whole = first.rec;
+                    whole.sync_after = b.sync_after;
+                    let n = pairs.len();
+                    pairs.push(whole);
+                    end_command.push(ci);
+                    let _ = roles.try_set(first.row, ROLE_BEGIN);
+                    let _ = role_pair.try_set(first.row, n);
+                    let _ = roles.try_set(barrier_row, ROLE_END);
+                    let _ = role_pair.try_set(barrier_row, n);
+                    // Close the pair: drop the open half by moving the last into
+                    // its place.
+                    let last = open.len() -% 1;
+                    if at != last {
+                        match open.try_get(last) {
+                            Option::Some(moved) => {
+                                let _ = open.try_set(at, moved);
+                            }
+                            Option::None => {}
+                        }
+                    }
+                    open.truncate(last);
+                }
+                k = k +% 1;
+            }
+        }
+        ci = ci +% 1;
+    }
+    if open.len() > 0 {
+        // Report the open half with the smallest key.
+        let mut best = match open.try_get(0) {
+            Option::Some(o) => o.rec,
+            Option::None => row(in barriers, 0),
+        };
+        let mut j: u64 = 1;
+        while j < open.len() {
+            match open.try_get(j) {
+                Option::Some(o) => {
+                    if key_less(o.rec, best) {
+                        best = o.rec;
+                    }
+                }
+                Option::None => {}
+            }
+            j = j +% 1;
+        }
+        return failed(SplitError::UnmatchedBegin, best, rows);
+    }
+    Pairing {
+        err: SplitError::Paired,
+        texture: false,
+        resource: 0,
+        roles,
+        role_pair,
+        pairs,
+        end_command,
+    }
+}

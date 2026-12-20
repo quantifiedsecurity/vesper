@@ -70,6 +70,47 @@ impl Abi for CapturePoll {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CaptureResult {
+    Complete(bool),
+    ReleaseError(i64),
+    WaitError(i64),
+    DrainError(i64),
+}
+
+impl Abi for CaptureResult {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            CaptureResult::Complete(f0) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            CaptureResult::ReleaseError(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            CaptureResult::WaitError(f0) => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            CaptureResult::DrainError(f0) => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => CaptureResult::Complete(Abi::get(&words[1..])),
+            1 => CaptureResult::ReleaseError(Abi::get(&words[1..])),
+            2 => CaptureResult::WaitError(Abi::get(&words[1..])),
+            3 => CaptureResult::DrainError(Abi::get(&words[1..])),
+            tag => panic!("invalid CaptureResult tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CaptureStart {
     Ready(Capture),
     OpenFailed(i64),
@@ -298,6 +339,7 @@ const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<AuxWindow as Abi>::WORDS == 3);
 const _: () = assert!(<Capture as Abi>::WORDS == 6);
 const _: () = assert!(<CapturePoll as Abi>::WORDS == 4);
+const _: () = assert!(<CaptureResult as Abi>::WORDS == 2);
 const _: () = assert!(<CaptureStart as Abi>::WORDS == 7);
 const _: () = assert!(<Option<bool> as Abi>::WORDS == 2);
 const _: () = assert!(<PerfSetup as Abi>::WORDS == 6);
@@ -312,6 +354,7 @@ unsafe extern "C" {
     fn vesper_chrono_perf_live_allocations() -> i64;
     fn vesper_chrono_perf_perf_attach(result: *mut u64, opened: i64, data_pages: i64, aux_pages: i64) -> i64;
     fn vesper_chrono_perf_perf_close(fd: i64) -> i64;
+    fn vesper_chrono_perf_perf_collect(result: *mut u64, stage: *mut u64, pid: i64, release_fd: i64, bytes: *mut u64) -> i64;
     fn vesper_chrono_perf_perf_disable(fd: i64) -> i64;
     fn vesper_chrono_perf_perf_drain(result: *mut u64, rings: *mut u64, window: *mut u64, dst: *mut u64) -> i64;
     fn vesper_chrono_perf_perf_end(stage: *mut u64) -> i64;
@@ -356,6 +399,16 @@ pub fn perf_close(fd: u64) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_perf_perf_close(fd as i64) };
     { let _ = raw; }
+}
+
+/// Calls `perf_collect` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_collect`).
+pub fn perf_collect(stage: &repr::Capture, pid: u32, release_fd: i32, bytes: &mut Vec<u8>) -> CaptureResult {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_chrono_perf_perf_collect` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq_mut(RUNTIME, bytes, |seq_bytes| unsafe { vesper_chrono_perf_perf_collect(result.as_mut_ptr(), (stage as *const repr::Capture).cast_mut().cast::<u64>(), pid as i64, release_fd as i64, seq_bytes) });
+    <CaptureResult as Abi>::get(&result[0..])
 }
 
 /// Calls `perf_disable` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_disable`).

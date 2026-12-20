@@ -32,37 +32,25 @@
 // The port-backed build calls the Vesper port (vesper/src/crmath.ves over
 // vesper/src/bignum.ves).
 
-#[cfg(vesper_port)]
 use std::cell::RefCell;
 
 /// How often this thread's calls hit the evaluator's precision cap
 /// (expected: never). The port does not count, so its build reports 0.
 pub fn precision_cap_hits() -> u64 {
-    #[cfg(vesper_port)]
-    {
-        0
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::crmath::precision_cap_hits()
-    }
+    0
 }
 
 // The port keeps pi and ln 2 in a per-thread cache this module lends it
 // (the layout is crmath.ves `constant`'s).
 /// Header words of the port's constant cache: the precision held and the
 /// limb counts of pi and ln 2.
-#[cfg(vesper_port)]
 const PORT_CACHE_HEADER_WORDS: usize = 3;
 /// Constants the cache holds: pi and ln 2.
-#[cfg(vesper_port)]
 const PORT_CACHE_CONSTANTS: usize = 2;
 /// Limbs per cached constant: enough for the widest reduction at the
 /// precision cap (a 32,768-bit constant).
-#[cfg(vesper_port)]
 const PORT_CACHE_CONSTANT_LIMBS: usize = 1100;
 
-#[cfg(vesper_port)]
 thread_local! {
     // The header, then pi and ln 2 at up to PORT_CACHE_CONSTANT_LIMBS limbs
     // each.
@@ -73,7 +61,6 @@ thread_local! {
     ]);
 }
 
-#[cfg(vesper_port)]
 fn with_cache<T>(f: impl FnOnce(&mut [u32]) -> T) -> T {
     PORT_CACHE.with(|c| f(&mut c.borrow_mut()))
 }
@@ -82,25 +69,11 @@ macro_rules! pair {
     ($f64name:ident, $f32name:ident, $port64:ident, $port32:ident, $doc:literal) => {
         #[doc = concat!("Correctly rounded ", $doc, " (binary64).")]
         pub fn $f64name(x: f64) -> f64 {
-            #[cfg(vesper_port)]
-            {
-                with_cache(|c| crate::port::$port64(x, c))
-            }
-            #[cfg(not(vesper_port))]
-            {
-                crate::engine::crmath::$f64name(x)
-            }
+            { with_cache(|c| crate::port::$port64(x, c)) }
         }
         #[doc = concat!("Correctly rounded ", $doc, " (binary32).")]
         pub fn $f32name(x: f32) -> f32 {
-            #[cfg(vesper_port)]
-            {
-                f32::from_bits(with_cache(|c| crate::port::$port32(x.to_bits(), c)))
-            }
-            #[cfg(not(vesper_port))]
-            {
-                crate::engine::crmath::$f32name(x)
-            }
+            { f32::from_bits(with_cache(|c| crate::port::$port32(x.to_bits(), c))) }
         }
     };
 }
@@ -112,26 +85,14 @@ pair!(cos, cosf, crmath_cos, crmath_cosf, "cosine");
 
 /// Correctly rounded `atan2(y, x)` (binary64), C99 Annex F special values.
 pub fn atan2(y: f64, x: f64) -> f64 {
-    #[cfg(vesper_port)]
-    {
-        with_cache(|c| crate::port::crmath_atan2(y, x, c))
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::crmath::atan2(y, x)
-    }
+    with_cache(|c| crate::port::crmath_atan2(y, x, c))
 }
 
 /// Correctly rounded `atan2(y, x)` (binary32), C99 Annex F special values.
 pub fn atan2f(y: f32, x: f32) -> f32 {
-    #[cfg(vesper_port)]
     {
         f32::from_bits(with_cache(|c| {
             crate::port::crmath_atan2f(y.to_bits(), x.to_bits(), c)
         }))
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::crmath::atan2f(y, x)
     }
 }

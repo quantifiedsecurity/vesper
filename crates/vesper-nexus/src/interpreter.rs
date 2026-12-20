@@ -23,6 +23,10 @@
 //! without invoking a filter. `wasm_read_grant` and `wasm_tenant_grant`
 //! decode its five fields, locating it by the validated lease even when
 //! the guest has changed its contents.
+//! `wasm_add_wasmi_filter` and `wasm_tenant_add_wasmi` select the
+//! ring-host fuel schedule. Each guest function pays for translation
+//! once, then prepays blocks. This profile accepts numeric scalar and
+//! SIMD filters. Bulk and table operations return `LINK_ERROR`.
 //! `wasm_filter_text` lowers the ring's WAT subset to a binary module.
 //! Registration accepts either encoding and validates the binary before
 //! running startup. `wasm_core_text` also lowers the WasmFX Yield profile.
@@ -88,6 +92,9 @@
 //! slot and ticket arenas. Each call runs on a fresh core image. Use the
 //! reusable host to retain guest state.
 //!
+//! `wasm_epoch_host` enables a shared epoch clock ticking once per
+//! dispatched slice. `wasm_epoch` reads the clock. Each instance gets a
+//! separate deadline relative to its creation, including across batches.
 //! `wasm_host` compiles a reusable blob plugin with shared, bounded
 //! resource and ticket tables. Both registration paths accept component
 //! binaries or the plugin text profile of `wasm_component_text`.
@@ -115,6 +122,13 @@
 //! same requests on a fresh equivalent host and call `wasm_replay`
 //! with both the original choices and the resulting events. Discard
 //! that host on divergence because replay runs real guest operations.
+//!
+//! `wasm_run_plan` admits the requests and executes recorded scheduler
+//! choices until the trace fills or the batch ends. Provide one outcome
+//! per input request and one notification byte per choice. An idle poll
+//! or exhausted plan invokes fallback while work remains. Only terminal
+//! events write an outcome. A partial batch stays active and can continue
+//! with `wasm_dispatch` or be cancelled with `wasm_cancel`.
 //!
 //! `wasm_record_journal` drives an admitted batch with SimPulse and
 //! returns its version-one JSON journal. `wasm_play_journal` accepts
@@ -175,20 +189,31 @@ pub use crate::binding::{
         PluginEvent, PluginExit, PluginRejection, PluginRequest, PluginState, RingLease,
         ScheduleResult, WasmRun,
     },
-    wasm_add_filter, wasm_admit, wasm_apply_filter, wasm_attach_core, wasm_attach_member,
-    wasm_attach_pair, wasm_call, wasm_call_handles, wasm_call_kv, wasm_cancel, wasm_component_text,
-    wasm_core, wasm_core_text, wasm_destroy, wasm_dispatch, wasm_drain, wasm_filter_metrics,
-    wasm_filter_ring, wasm_filter_text, wasm_host, wasm_import_storage, wasm_install_elements,
-    wasm_instantiate, wasm_instantiate_component, wasm_invoke, wasm_invoke_member,
-    wasm_invoke_shared, wasm_job, wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core,
-    wasm_link_libraries, wasm_open_core, wasm_open_handles, wasm_open_kv, wasm_play_journal,
-    wasm_plugin, wasm_poll, wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
-    wasm_register_component, wasm_release_slot, wasm_replay, wasm_run_isolated, wasm_run_scoped,
-    wasm_schedule, wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state,
-    wasm_take_rejections, wasm_tenant_add, wasm_tenant_apply, wasm_tenant_free, wasm_tenant_id,
-    wasm_tenant_lease, wasm_tenant_metrics, wasm_tenant_read, wasm_tenant_release,
-    wasm_tenant_remove, wasm_tenant_rings, wasm_tenant_write, wasm_validate_core, wasm_values,
+    wasm_add_filter, wasm_add_wasmi_filter, wasm_admit, wasm_apply_filter, wasm_attach_core,
+    wasm_attach_member, wasm_attach_pair, wasm_call, wasm_call_handles, wasm_call_kv, wasm_cancel,
+    wasm_component_text, wasm_core, wasm_core_text, wasm_destroy, wasm_dispatch, wasm_drain,
+    wasm_epoch, wasm_epoch_host, wasm_filter_metrics, wasm_filter_ring, wasm_filter_text,
+    wasm_host, wasm_import_storage, wasm_install_elements, wasm_instantiate,
+    wasm_instantiate_component, wasm_invoke, wasm_invoke_member, wasm_invoke_shared, wasm_job,
+    wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core, wasm_link_libraries,
+    wasm_open_core, wasm_open_handles, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll,
+    wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
+    wasm_register_component, wasm_release_slot, wasm_replay, wasm_run_isolated, wasm_run_plan,
+    wasm_run_scoped, wasm_schedule, wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state,
+    wasm_take_rejections, wasm_tenant_add, wasm_tenant_add_wasmi, wasm_tenant_apply,
+    wasm_tenant_free, wasm_tenant_id, wasm_tenant_lease, wasm_tenant_metrics, wasm_tenant_read,
+    wasm_tenant_release, wasm_tenant_remove, wasm_tenant_rings, wasm_tenant_write,
+    wasm_validate_core, wasm_values,
 };
+
+/// Maximum recorded scheduler offers in one plan, including idle polls.
+pub const MAX_PLAN_OFFERS: usize = 65_536;
+/// An idle poll or unused choice received no scheduler callback.
+pub const PLAN_NONE: u8 = 0;
+/// The scheduler received the token back for requeue.
+pub const PLAN_PREEMPTED: u8 = 1;
+/// The scheduler retired the token, including invalid and final offers.
+pub const PLAN_FINISHED: u8 = 2;
 
 /// Blob host operations that can report table rejections.
 pub const REJECT_UNLEND: u64 = 5;
@@ -245,6 +270,10 @@ pub const JOURNAL_IO_CANCELLED: u64 = 2;
 pub const JOURNAL_TASK_RUNNING: u64 = 4;
 pub const JOURNAL_MISMATCH: u64 = 10;
 
+pub use crate::binding::{
+    repr::PluginGrant, wasm_publish_grant, wasm_read_grant, wasm_tenant_grant,
+};
+
 pub const OK: u64 = 0;
 pub const INVALID: u64 = 1;
 pub const LINK_ERROR: u64 = 2;
@@ -283,7 +312,3 @@ pub const FILTER_CONTRACT: u64 = 34;
 pub const UNSUPPORTED_WAT: u64 = 35;
 /// Bit set on immediate i31 values, including zero.
 pub const I31_MARKER: u64 = 1 << 31;
-
-pub use crate::binding::{
-    repr::PluginGrant, wasm_publish_grant, wasm_read_grant, wasm_tenant_grant,
-};

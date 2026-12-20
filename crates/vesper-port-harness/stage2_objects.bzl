@@ -25,7 +25,6 @@ STAGE2_OBJECTS = [
     "bbr",
     "bench",
     "ebpf",
-    "crucible",
     "flux",
     "fmt",
     "fnptrs",

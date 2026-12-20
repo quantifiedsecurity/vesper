@@ -10,8 +10,9 @@ use vesper_beacon::{PrimaryAttribute, SpanPool, SpanSchema, TelemetryRing};
 use vesper_beacon_arrow::otap::DecodeLimits;
 use vesper_beacon_arrow::otap::proto::{ArrowPayloadType as Kind, BatchArrowRecords};
 use vesper_beacon_arrow::otap::{
-    EncoderConfig, IpcCompression, LogRecord, LogsEncoder, MetricsEncoder, NumberPoint,
-    NumberValue, OtapSpan, Severity, SpanEvent, TraceEncoder,
+    EncoderConfig, Exemplar, ExpHistogramPoint, HistogramPoint, IpcCompression, LogRecord,
+    LogsEncoder, MetricsEncoder, NumberPoint, NumberValue, OtapSpan, Severity, SpanEvent, SpanLink,
+    TraceEncoder,
 };
 use vesper_beacon_arrow::otap::{IdEncoding, schema};
 
@@ -1000,6 +1001,239 @@ fn attribute_runs_use_typed_equality_and_checked_parent_widths() {
             ));
             assert!(parents.is_empty());
         }
+    }
+}
+
+// The Rust writer supplies the wire IDs. The input row positions supply
+// the independently known absolute IDs, including gaps between parents.
+fn check_child_ids(batch: &BatchArrowRecords, kind: Kind, config: EncoderConfig, expected: &[u32]) {
+    let plain = config.id_encoding == IdEncoding::Plain;
+    let payload = batch
+        .arrow_payloads
+        .iter()
+        .find(|p| p.r#type == kind as i32)
+        .unwrap();
+    let mut lengths = Vec::new();
+    let mut cells = Vec::new();
+    assert!(beacon_ipc::Reader::new().payload(
+        &payload.record,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        &mut lengths,
+        &mut cells
+    ));
+    let mut parents = Vec::new();
+    assert!(beacon_ipc::child_parents(
+        kind as u64,
+        plain,
+        false,
+        &lengths,
+        &cells,
+        &mut parents
+    ));
+    assert_eq!(parents, expected);
+    let n = expected.len();
+    let start = lengths[..n]
+        .iter()
+        .map(|&len| len.max(0) as usize)
+        .sum::<usize>();
+    let width = lengths[n] as usize;
+    let wire = cells[start..start + n * width].to_vec();
+    for (i, id) in expected.iter().enumerate() {
+        let at = start + i * width;
+        cells[at..at + width].copy_from_slice(&id.to_le_bytes()[..width]);
+    }
+    assert!(beacon_ipc::child_parents(
+        kind as u64,
+        plain,
+        true,
+        &lengths,
+        &cells,
+        &mut parents
+    ));
+    let encoded: Vec<_> = parents
+        .iter()
+        .flat_map(|id| id.to_le_bytes().into_iter().take(width))
+        .collect();
+    assert_eq!(encoded, wire);
+    cells[start..start + encoded.len()].copy_from_slice(&encoded);
+    let compressed = config.ipc_compression == IpcCompression::Zstd;
+    let mut writer = Writer::new(
+        kind as u64,
+        plain,
+        compressed,
+        config.max_dictionary_entries as u64,
+    );
+    assert!(writer.batch(n as u64, &lengths, &cells));
+    let output = writer.as_ref().wire();
+    if !compressed {
+        assert_same(&payload.record, output.as_slice());
+    }
+    let read = |data: &[u8]| {
+        let stream = [data, EOS].concat();
+        let mut batches = StreamReader::try_new(stream.as_slice(), None).unwrap();
+        let batch = batches.next().unwrap().unwrap();
+        assert!(batches.next().is_none());
+        batch
+    };
+    assert_eq!(read(&payload.record), read(output.as_slice()));
+    for end in 0..cells.len() {
+        assert!(!beacon_ipc::child_parents(
+            kind as u64,
+            plain,
+            false,
+            &lengths,
+            &cells[..end],
+            &mut parents
+        ));
+        assert!(parents.is_empty());
+    }
+}
+
+#[test]
+fn event_link_and_exemplar_runs_match_rust_arrow_batches() {
+    let pool = SpanPool::<2>::new(17, NonZeroU64::MIN, 1).unwrap();
+    let mut ring = TelemetryRing::<2>::default();
+    pool.start_span(None, SpanSchema::Request, 1_000, 10)
+        .unwrap()
+        .finish_ok(&mut ring, 25, PrimaryAttribute::ItemCount(10))
+        .unwrap();
+    let mut spans = vec![OtapSpan::from(ring.records().next().unwrap()); 6];
+    for (row, name, trace) in [
+        (1, "start", 7),
+        (1, "start", 7),
+        (3, "start", 7),
+        (4, "λ", 8),
+        (5, "λ", 8),
+    ] {
+        spans[row].events.push(SpanEvent::new(name, 1_001));
+        spans[row].links.push(SpanLink::new(trace, row as u64));
+    }
+    let histogram = vesper_beacon::FastLogHistogram::default();
+    let exponential = vesper_beacon::ExponentialHistogram::default();
+    let mut points = Vec::new();
+    for value in [
+        NumberValue::Int(0),
+        NumberValue::Int(0),
+        NumberValue::Int(0),
+        NumberValue::Double(0.0),
+        NumberValue::Double(-0.0),
+        NumberValue::Double(f64::NAN),
+        NumberValue::Double(f64::NAN),
+        NumberValue::Double(f64::INFINITY),
+        NumberValue::Double(f64::INFINITY),
+    ] {
+        let mut point = NumberPoint::gauge("work", "", 20, NumberValue::Int(5));
+        point.exemplars.push(Exemplar::new(19, value));
+        points.push(point.into());
+        let mut hist = HistogramPoint::new("latency", "ns", 10, 20, &histogram);
+        hist.exemplars.push(Exemplar::new(19, value));
+        points.push(hist.into());
+        let mut exp = ExpHistogramPoint::from_histogram("duration", "ns", 10, 20, &exponential);
+        exp.exemplars.push(Exemplar::new(19, value));
+        points.push(exp.into());
+    }
+    for id_encoding in [IdEncoding::Plain, IdEncoding::Transport] {
+        for ipc_compression in [IpcCompression::None, IpcCompression::Zstd] {
+            let config = EncoderConfig {
+                id_encoding,
+                ipc_compression,
+                ..EncoderConfig::default()
+            };
+            let traces = TraceEncoder::new(config).encode_spans(&spans).unwrap();
+            for kind in [Kind::SpanEvents, Kind::SpanLinks] {
+                check_child_ids(&traces, kind, config, &[1, 1, 3, 4, 5]);
+            }
+            let metrics = MetricsEncoder::new(config).encode_points(&points).unwrap();
+            for kind in [
+                Kind::NumberDpExemplars,
+                Kind::HistogramDpExemplars,
+                Kind::ExpHistogramDpExemplars,
+            ] {
+                check_child_ids(&metrics, kind, config, &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            }
+        }
+    }
+}
+
+#[test]
+fn child_parent_failures_leave_no_partial_column() {
+    let mut parents = vec![1];
+    let events = Kind::SpanEvents as u64;
+    let lengths = [-1, -1, 2, 2, -1, -1, 1, 1, -1, -1];
+    let cells = [255, 255, 1, 0, b'a', b'a'];
+    for encode in [false, true] {
+        assert!(!beacon_ipc::child_parents(
+            events,
+            false,
+            encode,
+            &lengths,
+            &cells,
+            &mut parents
+        ));
+        assert!(parents.is_empty());
+        assert!(beacon_ipc::child_parents(
+            events,
+            true,
+            encode,
+            &lengths,
+            &cells,
+            &mut parents
+        ));
+        assert_eq!(parents, [u16::MAX as u32, 1]);
+    }
+    for bad in [b"\xffa", b"a\xff"] {
+        let mut malformed = cells;
+        malformed[4..].copy_from_slice(bad);
+        assert!(!beacon_ipc::child_parents(
+            events,
+            true,
+            false,
+            &lengths,
+            &malformed,
+            &mut parents
+        ));
+        assert!(parents.is_empty());
+    }
+    for kind in [
+        Kind::NumberDpExemplars,
+        Kind::HistogramDpExemplars,
+        Kind::ExpHistogramDpExemplars,
+    ] {
+        let missing = [-1, 4, 8, -1, -1, -1, -1];
+        assert!(!beacon_ipc::child_parents(
+            kind as u64,
+            false,
+            false,
+            &missing,
+            &[0; 12],
+            &mut parents
+        ));
+        assert!(parents.is_empty());
+        let both = [-1, -1, 4, 4, 8, 8, 8, 8, 8, 8, -1, -1, -1, -1];
+        let mut cells = [0; 56];
+        cells[..8].copy_from_slice(&[7, 0, 0, 0, 2, 0, 0, 0]);
+        cells[48..].copy_from_slice(&1f64.to_le_bytes());
+        assert!(beacon_ipc::child_parents(
+            kind as u64,
+            false,
+            false,
+            &both,
+            &cells,
+            &mut parents
+        ));
+        assert_eq!(parents, [7, 9]);
+        cells[..4].fill(255);
+        assert!(!beacon_ipc::child_parents(
+            kind as u64,
+            false,
+            false,
+            &both,
+            &cells,
+            &mut parents
+        ));
+        assert!(parents.is_empty());
     }
 }
 

@@ -459,6 +459,7 @@ pub struct TraitInfo {
     capability_sources: ChunkSeq[Pair],
     traits: ChunkSeq[TraitRow],
     methods: ChunkSeq[u32],
+    method_has_self: ChunkSeq[u8],
     stubs: ChunkSeq[u32],
     trait_generics: ChunkSeq[Generic],
     trait_gen_defaults: ChunkSeq[u32],
@@ -493,6 +494,7 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
         capability_sources: ChunkSeq::new[Pair](),
         traits: ChunkSeq::new[TraitRow](),
         methods: ChunkSeq::new[u32](),
+        method_has_self: ChunkSeq::new[u8](),
         stubs: ChunkSeq::new[u32](),
         trait_generics: ChunkSeq::new[Generic](),
         trait_gen_defaults: ChunkSeq::new[u32](),
@@ -649,7 +651,7 @@ fn trait_at(in tr: TraitInfo, i: u64) -> TraitRow {
     }
 }
 
-fn conf_at(in tr: TraitInfo, i: u64) -> ConfRow {
+pub fn conf_at(in tr: TraitInfo, i: u64) -> ConfRow {
     match tr.confs.try_get(i) {
         Option::Some(c) => c,
         Option::None => ConfRow {
@@ -693,6 +695,38 @@ pub fn stub_of(in tr: TraitInfo, name: u32, method: u32) -> u32 {
     NONE32
 }
 
+// Whether method `method` of trait `name` declares a `self` receiver.
+pub fn trait_method_has_self(in tr: TraitInfo, name: u32, method: u32) -> bool {
+    let ti = trait_index(in tr, name);
+    if ti == NONE64 {
+        return true;
+    }
+    let t = trait_at(in tr, ti);
+    for k in 0..w(t.mn) {
+        let mi = w(t.m0) +% k;
+        if u32_at(in tr.methods, mi) == method {
+            return tr.method_has_self.try_get(mi).unwrap_or(1) != 0;
+        }
+    }
+    true
+}
+
+// First receiverless static method on trait `name`, or NONE32 if all methods take `self`.
+pub fn trait_first_static_method(in tr: TraitInfo, name: u32) -> u32 {
+    let ti = trait_index(in tr, name);
+    if ti == NONE64 {
+        return NONE32;
+    }
+    let t = trait_at(in tr, ti);
+    for k in 0..w(t.mn) {
+        let mi = w(t.m0) +% k;
+        if tr.method_has_self.try_get(mi).unwrap_or(1) == 0 {
+            return u32_at(in tr.methods, mi);
+        }
+    }
+    NONE32
+}
+
 // The trait whose method `stub` is, or NONE32.
 pub fn stub_trait(in tr: TraitInfo, stub: u32) -> u32 {
     for ti in 0..tr.traits.len() {
@@ -715,6 +749,17 @@ pub fn bound_method(
     trait_name: u32,
     method: u32,
 ) -> Option[(u32, BoundRow)] {
+    bound_method_mode(in tr, owner, param, trait_name, method, false)
+}
+
+pub fn bound_method_mode(
+    in tr: TraitInfo,
+    owner: u32,
+    param: u32,
+    trait_name: u32,
+    method: u32,
+    require_self: bool,
+) -> Option[(u32, BoundRow)] {
     let mut rows = trait_cursor(in tr.bounds_by_owner, owner, tr.bounds.len());
     while let Option::Some(i) = next_trait_row(in tr.bounds_by_owner, inout rows) {
         match tr.bounds.try_get(i) {
@@ -724,7 +769,9 @@ pub fn bound_method(
                     && (trait_name == NONE32 || b.trait_name == trait_name)
                 {
                     let s = stub_of(in tr, b.trait_name, method);
-                    if s != NONE32 {
+                    if s != NONE32
+                        && (!require_self || trait_method_has_self(in tr, b.trait_name, method))
+                    {
                         return Option::Some((s, b));
                     }
                 }
@@ -804,7 +851,7 @@ pub fn conf_fn(in tr: TraitInfo, ci: u64, method: u32) -> u32 {
     NONE32
 }
 
-fn bind_conf_vars(
+pub fn bind_conf_vars(
     in tr: TraitInfo,
     inout types: Types,
     ci: u64,
@@ -912,7 +959,28 @@ pub fn select_conf(
     recv: u32,
     span: u64,
 ) -> u64 {
-    select_conf_application(in tr, inout types, trait_name, NONE32, method, recv, span)
+    select_conf_application_mode(in tr, inout types, trait_name, NONE32, method, recv, span, false)
+}
+
+pub fn select_conf_mode(
+    in tr: TraitInfo,
+    inout types: Types,
+    trait_name: u32,
+    method: u32,
+    recv: u32,
+    span: u64,
+    require_self: bool,
+) -> u64 {
+    select_conf_application_mode(
+        in tr,
+        inout types,
+        trait_name,
+        NONE32,
+        method,
+        recv,
+        span,
+        require_self,
+    )
 }
 
 pub fn select_conf_application(
@@ -923,6 +991,28 @@ pub fn select_conf_application(
     method: u32,
     recv: u32,
     span: u64,
+) -> u64 {
+    select_conf_application_mode(
+        in tr,
+        inout types,
+        trait_name,
+        trait_type,
+        method,
+        recv,
+        span,
+        false,
+    )
+}
+
+fn select_conf_application_mode(
+    in tr: TraitInfo,
+    inout types: Types,
+    trait_name: u32,
+    trait_type: u32,
+    method: u32,
+    recv: u32,
+    span: u64,
+    require_self: bool,
 ) -> u64 {
     let mod_idx = n32(span >> 32);
     let pos = span & LOW32;
@@ -938,7 +1028,14 @@ pub fn select_conf_application(
         }
         let mut rows = trait_cursor(in tr.confs_by_trait, trait_name, tr.confs.len());
         while let Option::Some(ci) = next_trait_row(in tr.confs_by_trait, inout rows) {
-            if conf_at(in tr, ci).model != u.model {
+            let c_row = conf_at(in tr, ci);
+            if c_row.model != u.model {
+                continue;
+            }
+            if require_self
+                && method != NONE32
+                && !trait_method_has_self(in tr, c_row.trait_name, method)
+            {
                 continue;
             }
             if !conf_covers(in tr, inout types, ci, trait_name, trait_type, method, recv) {
@@ -961,7 +1058,11 @@ pub fn select_conf_application(
     }
     let mut rows = trait_cursor(in tr.confs_by_trait, trait_name, tr.confs.len());
     while let Option::Some(ci) = next_trait_row(in tr.confs_by_trait, inout rows) {
-        if conf_at(in tr, ci).model == NONE32
+        let c_row = conf_at(in tr, ci);
+        if c_row.model == NONE32
+            && (!require_self
+                || method == NONE32
+                || trait_method_has_self(in tr, c_row.trait_name, method))
             && conf_covers(in tr, inout types, ci, trait_name, trait_type, method, recv)
         {
             return ci;
@@ -976,10 +1077,7 @@ pub copy struct ProjectionSite {
     owner_fn: u32,
 }
 
-pub fn projection_owner(in tr: TraitInfo, function: u32) -> u64 {
-    if tr.associated.is_empty() {
-        return NONE64;
-    }
+pub fn conformance_owner(in tr: TraitInfo, function: u32) -> u64 {
     for ci in 0..tr.confs.len() {
         let conf = conf_at(in tr, ci);
         for i in 0..w(conf.fnn) {
@@ -989,6 +1087,13 @@ pub fn projection_owner(in tr: TraitInfo, function: u32) -> u64 {
         }
     }
     NONE64
+}
+
+pub fn projection_owner(in tr: TraitInfo, function: u32) -> u64 {
+    if tr.associated.is_empty() {
+        return NONE64;
+    }
+    conformance_owner(in tr, function)
 }
 
 fn associated_binding(in tr: TraitInfo, conf: u64, assoc: u32) -> u32 {
@@ -1396,6 +1501,7 @@ pub copy struct TraitCall {
     // On a boxed object `Box[dyn trait_name]`: the call goes through the
     // object's vtable stub `vtable$Trait$method`.
     boxed: bool,
+    drop_first_targ: bool,
     trait_name: u32,
     stream_bound: u32,
     method: u32,
@@ -1454,6 +1560,7 @@ impl TraitCalls {
                         recv: conf.self_ty,
                         stub: false,
                         boxed: false,
+                        drop_first_targ: false,
                         trait_name: conf.trait_name,
                         stream_bound: NONE32,
                         method,
@@ -1593,6 +1700,7 @@ pub copy struct Rename {
     target: u32,
     pass0: u8,
     inst: bool,
+    drop_first_targ: bool,
 }
 
 // A vtable slot function `name` (`Elaborator::dyn_thunk`): method
@@ -1714,6 +1822,7 @@ fn copy_renames(in seq: Slice[Rename]) -> ChunkSeq[Rename] {
                 target: v.target,
                 pass0: v.pass0,
                 inst: v.inst,
+                drop_first_targ: v.drop_first_targ,
             }),
             Option::None => {},
         }
@@ -1985,7 +2094,21 @@ fn push_rename(
     pass0: u8,
     inst: bool,
 ) {
-    p.plan.renames.push(Rename { ctx, s0, s1, site, target, pass0, inst });
+    push_rename_ext(inout p, ctx, s0, s1, site, target, pass0, inst, false);
+}
+
+fn push_rename_ext(
+    inout p.{plan.renames}: Planner,
+    ctx: u32,
+    s0: u64,
+    s1: u64,
+    site: u8,
+    target: u32,
+    pass0: u8,
+    inst: bool,
+    drop_first_targ: bool,
+) {
+    p.plan.renames.push(Rename { ctx, s0, s1, site, target, pass0, inst, drop_first_targ });
 }
 
 // `Mono::instance`: the instance of `origin` at `vars` (in the order of
@@ -2832,7 +2955,7 @@ fn visit(
                 );
                 push_rename(inout p, ctx, c.s0, c.s1, c.site, name, first_pass(in a, target), true);
             } else {
-                push_rename(
+                push_rename_ext(
                     inout p,
                     ctx,
                     c.s0,
@@ -2841,10 +2964,11 @@ fn visit(
                     target,
                     first_pass(in a, target),
                     false,
+                    c.drop_first_targ,
                 );
             }
         } else if !needs_instance(in tr, c.target) {
-            push_rename(
+            push_rename_ext(
                 inout p,
                 ctx,
                 c.s0,
@@ -2853,6 +2977,7 @@ fn visit(
                 c.target,
                 first_pass(in a, c.target),
                 false,
+                c.drop_first_targ,
             );
         }
     }
@@ -3054,6 +3179,7 @@ fn sort_renames(inout rs: ChunkSeq[Rename]) {
 pub copy enum MonoFailure {
     InstanceLimit,
     MissingBound(MissingEvidence),
+    NotObjectSafe(u32, u32),
 }
 
 // `Elaborator::monomorphize`'s instances and the calls the second pass
@@ -3066,6 +3192,23 @@ pub fn mono_plan(
     inout types: Types,
     in world: World,
 ) -> Result[MonoPlan, MonoFailure] {
+    let obj_sym = names.intern(in OBJECT_TYPE.as_bytes());
+    for ti in 0..types.nodes.len() {
+        let ty = n32(ti);
+        if types.kind(ty) == TyKind::Named
+            && types.arity(ty) == 1
+            && (types.name(ty) == obj_sym || types.name(ty) == types.s_dyn)
+        {
+            let inner = types.arg(ty, 0);
+            if types.kind(inner) == TyKind::Named {
+                let tname = types.name(inner);
+                let static_m = trait_first_static_method(in tr, tname);
+                if static_m != NONE32 {
+                    return Result::Err(MonoFailure::NotObjectSafe(tname, static_m));
+                }
+            }
+        }
+    }
     let mut plan = mono_plan_new();
     plan.active = true;
     let mut p = Planner {
@@ -4338,6 +4481,7 @@ test {
                 target: n32(i),
                 pass0: 0,
                 inst: true,
+                drop_first_targ: false,
             });
         }
         sort_renames(inout plan.renames);

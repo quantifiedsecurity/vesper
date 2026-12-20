@@ -69,7 +69,7 @@ mod native {
         RedactionPolicy,
     };
     use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
-    use vesper_fiber_abi::{FiberConfig, ImageError, Resumption};
+    use vesper_fiber_abi::{Fiber, FiberConfig, ImageError, Resumption};
     use vesper_native_encoder_tests::{fiber::Prototype, prototype};
 
     /// Fixed-address tests free a reservation and then map the same range
@@ -115,6 +115,15 @@ mod native {
         let e = resume_value(a, 8).exited().unwrap();
         assert!(e.completed());
         e.result
+    }
+
+    // Each restore consumes its template. Reuse the address to detect a
+    // leaked reservation on either the decoded or the installed error path.
+    fn refusal(c: &ActivationCheckpoint, template: impl Fn() -> Fiber) -> CheckpointError {
+        let expected = c.restore_image(template()).unwrap_err();
+        #[cfg(vesper_watch)]
+        assert_eq!(c.restore_image_vesper(template()).unwrap_err(), expected);
+        expected
     }
 
     #[test]
@@ -200,13 +209,11 @@ mod native {
         let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
         let expected = finish_read(a);
 
-        let err = c
-            .restore_image(
-                proto
-                    .spawn_pulse_read_with(ARG + 1, ev.clone(), config)
-                    .unwrap(),
-            )
-            .unwrap_err();
+        let err = refusal(&c, || {
+            proto
+                .spawn_pulse_read_with(ARG + 1, ev.clone(), config)
+                .unwrap()
+        });
         assert_eq!(
             err,
             CheckpointError::Image(ImageError::ArgumentMismatch {
@@ -214,13 +221,11 @@ mod native {
                 template: ARG + 1
             })
         );
-        let err = c
-            .restore_image(
-                other
-                    .spawn_pulse_read_with(ARG, ev.clone(), config)
-                    .unwrap(),
-            )
-            .unwrap_err();
+        let err = refusal(&c, || {
+            other
+                .spawn_pulse_read_with(ARG, ev.clone(), config)
+                .unwrap()
+        });
         assert!(
             matches!(
                 err,
@@ -230,9 +235,11 @@ mod native {
         );
         let mut registry = EvidenceRegistry::new();
         let nested = prototype::nested_evidence(&mut registry).unwrap();
-        let err = c
-            .restore_image(proto.spawn_nested_with(ARG, nested, config).unwrap())
-            .unwrap_err();
+        let err = refusal(&c, || {
+            proto
+                .spawn_nested_with(ARG, nested.clone(), config)
+                .unwrap()
+        });
         assert!(
             matches!(
                 err,
@@ -241,9 +248,11 @@ mod native {
             "{err:?}"
         );
         let (other_ev, _) = evidence();
-        let err = c
-            .restore_image(proto.spawn_pulse_read_with(ARG, other_ev, config).unwrap())
-            .unwrap_err();
+        let err = refusal(&c, || {
+            proto
+                .spawn_pulse_read_with(ARG, other_ev.clone(), config)
+                .unwrap()
+        });
         assert_eq!(err, CheckpointError::Image(ImageError::EvidenceMismatch));
         // Hold the captured range so that the other base is elsewhere.
         let holder = proto
@@ -251,13 +260,11 @@ mod native {
             .unwrap();
         let elsewhere = fixed();
         drop(holder);
-        let err = c
-            .restore_image(
-                proto
-                    .spawn_pulse_read_with(ARG, ev.clone(), elsewhere)
-                    .unwrap(),
-            )
-            .unwrap_err();
+        let err = refusal(&c, || {
+            proto
+                .spawn_pulse_read_with(ARG, ev.clone(), elsewhere)
+                .unwrap()
+        });
         assert!(
             matches!(
                 err,
@@ -271,24 +278,20 @@ mod native {
         let image = bad.image.as_mut().unwrap();
         let mid = image.len() / 2;
         image[mid] ^= 1;
-        let err = bad
-            .restore_image(
-                proto
-                    .spawn_pulse_read_with(ARG, ev.clone(), config)
-                    .unwrap(),
-            )
-            .unwrap_err();
+        let err = refusal(&bad, || {
+            proto
+                .spawn_pulse_read_with(ARG, ev.clone(), config)
+                .unwrap()
+        });
         assert_eq!(err, CheckpointError::Image(ImageError::BadSeal));
         // An image of another park.
         let mut swapped = c.clone();
         swapped.generation += 2;
-        let err = swapped
-            .restore_image(
-                proto
-                    .spawn_pulse_read_with(ARG, ev.clone(), config)
-                    .unwrap(),
-            )
-            .unwrap_err();
+        let err = refusal(&swapped, || {
+            proto
+                .spawn_pulse_read_with(ARG, ev.clone(), config)
+                .unwrap()
+        });
         assert_eq!(err, CheckpointError::ImageMismatch("generation"));
 
         // The matching template still restores.
@@ -324,6 +327,249 @@ mod native {
         let err = c.restore_image(template).unwrap_err();
         assert_eq!(err, CheckpointError::NoImage);
         drop(a);
+    }
+
+    #[test]
+    fn image_rejections_preserve_first_error_and_release_the_fixed_stack() {
+        let _serial = serial();
+        let proto = Prototype::load();
+        let (ev, clock) = evidence();
+        let config = fixed();
+        let spawn = |arg| {
+            proto
+                .spawn_pulse_read_with(arg, ev.clone(), config)
+                .unwrap()
+        };
+        let first = parked(RecordedActivation::start(spawn(ARG)).unwrap());
+        let mut live = parked(resume_value(first, 0));
+        live.data_mut()[prototype::INBOX] ^= 1;
+        let saved = checkpoint_support::round_trip(live.checkpoint().unwrap());
+        assert_ne!(saved.data_at_park, saved.data);
+        let expected = finish_read(live);
+
+        // Decoding precedes identity, generation and delivered-frame checks.
+        // The native template is installed only after all three succeed.
+        let mut broken = saved.clone();
+        broken.fiber_id ^= 1;
+        broken.generation ^= 1;
+        broken.data[prototype::INBOX] ^= 1;
+        broken.park.op ^= 1;
+        let wrong_arg = || spawn(ARG + 1);
+        let intact = broken.image.take().unwrap();
+        assert_eq!(refusal(&broken, wrong_arg), CheckpointError::NoImage);
+        broken.image = Some(vec![]);
+        assert_eq!(
+            refusal(&broken, wrong_arg),
+            CheckpointError::Image(ImageError::Truncated)
+        );
+        broken.image = Some(intact.clone());
+        broken.image.as_mut().unwrap()[0] ^= 1;
+        assert_eq!(
+            refusal(&broken, wrong_arg),
+            CheckpointError::Image(ImageError::BadMagic)
+        );
+        broken.image = Some(intact);
+        assert_eq!(
+            refusal(&broken, wrong_arg),
+            CheckpointError::ImageMismatch("fiber id")
+        );
+        broken.fiber_id = saved.fiber_id;
+        assert_eq!(
+            refusal(&broken, wrong_arg),
+            CheckpointError::ImageMismatch("generation")
+        );
+        broken.generation = saved.generation;
+        assert_eq!(
+            refusal(&broken, wrong_arg),
+            CheckpointError::ImageMismatch("data frame")
+        );
+        broken.data = saved.data.clone();
+        for offset in 0..saved.data.len() {
+            broken.data[offset] ^= 1;
+            assert_eq!(
+                refusal(&broken, wrong_arg),
+                CheckpointError::ImageMismatch("data frame"),
+                "changed byte {offset}"
+            );
+            broken.data[offset] ^= 1;
+        }
+        for len in 0..saved.data.len() {
+            broken.data = saved.data[..len].to_vec();
+            assert_eq!(
+                refusal(&broken, wrong_arg),
+                CheckpointError::ImageMismatch("data frame"),
+                "truncated to {len} bytes"
+            );
+        }
+        broken.data = saved.data.clone();
+        broken.data.push(0);
+        assert_eq!(
+            refusal(&broken, wrong_arg),
+            CheckpointError::ImageMismatch("data frame")
+        );
+        broken.data.pop();
+        assert_eq!(
+            refusal(&broken, wrong_arg),
+            CheckpointError::Image(ImageError::ArgumentMismatch {
+                captured: ARG,
+                template: ARG + 1,
+            })
+        );
+
+        let template = |layout| {
+            proto
+                .spawn_pulse_read_with(ARG, ev.clone(), layout)
+                .unwrap()
+        };
+        let larger_frame = FiberConfig {
+            data_bytes: config.data_bytes + 1,
+            ..config
+        };
+        assert_eq!(
+            refusal(&broken, || template(larger_frame)),
+            CheckpointError::Image(ImageError::DataSize {
+                captured: config.data_bytes,
+                template: larger_frame
+                    .data_bytes
+                    .next_multiple_of(vesper_fiber_abi::abi::WORD_BYTES),
+            })
+        );
+        let shorter_stack = FiberConfig {
+            stack_size: config.stack_size / 2,
+            ..config
+        };
+        assert!(matches!(
+            refusal(&broken, || template(shorter_stack)),
+            CheckpointError::Image(ImageError::StackSize { .. })
+        ));
+        let floating = FiberConfig {
+            fixed_stack_base: None,
+            ..config
+        };
+        assert_eq!(
+            refusal(&broken, || template(floating)),
+            CheckpointError::Image(ImageError::NotFixedAddress)
+        );
+
+        // Each park mismatch is detected after installation and must cancel
+        // the continuation before a new template can reuse its reservation.
+        let p = saved.park;
+        for changed in [
+            ParkPoint {
+                evidence_depth: p.evidence_depth ^ 1,
+                ..p
+            },
+            ParkPoint { op: p.op ^ 1, ..p },
+            ParkPoint {
+                flags: p.flags ^ 1,
+                ..p
+            },
+            ParkPoint { arg0: !p.arg0, ..p },
+            ParkPoint { arg1: !p.arg1, ..p },
+        ] {
+            broken.park = changed;
+            assert_eq!(
+                refusal(&broken, || spawn(ARG)),
+                CheckpointError::ImageMismatch("park")
+            );
+        }
+        #[cfg(vesper_watch)]
+        {
+            let restored = saved.restore_image_vesper(spawn(ARG)).unwrap();
+            assert_eq!(restored.stack_displacement, 0);
+            assert_eq!(restored.activation.journal(), saved.journal);
+            assert_eq!(restored.activation.checkpoint().unwrap().data, saved.data);
+            assert_eq!(finish_read(restored.activation), expected);
+        }
+        assert_eq!(
+            finish_read(saved.restore_image(spawn(ARG)).unwrap().activation),
+            expected
+        );
+        assert_eq!(unsafe { *clock }, 1);
+    }
+
+    #[test]
+    #[cfg(vesper_watch)]
+    #[ignore = "ABBA timing of fixed-address restoration with live stack watches"]
+    fn abba_image_restore() {
+        use vesper_bench::{BenchCase, Invocation, RunConfig, run_abba};
+        use vesper_chrono::checkpoint::Restored;
+
+        type Restore = fn(&ActivationCheckpoint, Fiber) -> Result<Restored, CheckpointError>;
+        struct Arm<'a> {
+            spawn: &'a dyn Fn() -> Fiber,
+            image: &'a ActivationCheckpoint,
+            restore: Restore,
+            expected: u64,
+        }
+        impl BenchCase for Arm<'_> {
+            type Input = Fiber;
+            type Output = Restored;
+            type Error = CheckpointError;
+
+            fn setup(&mut self, _: Invocation) -> Result<Fiber, CheckpointError> {
+                Ok((self.spawn)())
+            }
+
+            fn run(&mut self, template: Fiber) -> Result<Restored, CheckpointError> {
+                (self.restore)(self.image, template)
+            }
+
+            fn teardown(&mut self, mut result: Restored) -> Result<(), CheckpointError> {
+                assert_eq!(result.stack_displacement, 0);
+                assert!(
+                    result
+                        .activation
+                        .take_dirty_stack_pages()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(finish_read(result.activation), self.expected);
+                Ok(())
+            }
+        }
+
+        let _serial = serial();
+        let proto = Prototype::load();
+        let (ev, clock) = evidence();
+        let config = fixed();
+        let spawn = || {
+            proto
+                .spawn_pulse_read_with(ARG, ev.clone(), config)
+                .unwrap()
+        };
+        let first = parked(RecordedActivation::start(spawn()).unwrap());
+        let live = parked(resume_value(first, 0));
+        let image = checkpoint_support::round_trip(live.checkpoint().unwrap());
+        let expected = finish_read(live);
+        let arm = |restore| Arm {
+            spawn: &spawn,
+            image: &image,
+            restore,
+            expected,
+        };
+        let config = RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            // All templates must occupy the same fixed address.
+            operations_per_window: 1,
+            max_total_calls: 1_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        };
+        let report = run_abba(
+            config,
+            &mut arm(ActivationCheckpoint::restore_image),
+            &mut arm(ActivationCheckpoint::restore_image_vesper),
+        )
+        .unwrap();
+        assert_eq!(unsafe { *clock }, 1);
+        let samples = report
+            .pairs()
+            .iter()
+            .map(|pair| format!("{}:{}", pair.baseline_total(), pair.candidate_total()))
+            .collect::<Vec<_>>();
+        println!("flip-gate pairs image_restore {}", samples.join(" "));
     }
 
     #[test]

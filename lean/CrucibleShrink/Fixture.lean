@@ -1,8 +1,8 @@
 import CrucibleShrink
 
 /-! Differential fixture: reads lines `a1,a2,...;b1,b2,...` (either side may
-be empty) and prints `smallerB a b` for each, after a header line. The Rust
-test compares the answers with `ShrinkKey::smaller_than`. -/
+be empty) and prints `smallerB a b` for each, after a header line. The check-crucible-lean-models
+task compares the answers with the `(length, sum)` order of `ShrinkKey`. -/
 
 open CrucibleShrink
 

@@ -206,7 +206,6 @@ pub fn solve_ground(
 
 /// The scalar reference: each lane is the scalar `project` sequence.
 fn pair_portable(i: &PairLanes, inv_h2: f32, o: &mut PairSolved) {
-    #[cfg(vesper_port)]
     {
         let mut pa = [0u32; 3 * LANES];
         let mut pb = [0u32; 3 * LANES];
@@ -256,46 +255,9 @@ fn pair_portable(i: &PairLanes, inv_h2: f32, o: &mut PairSolved) {
             o.w[l] = f32::from_bits(out_w[l]);
         }
     }
-    #[cfg(not(vesper_port))]
-    for l in 0..LANES {
-        let mut d = [
-            det::sub(i.pa[0][l], i.pb[0][l]),
-            det::sub(i.pa[1][l], i.pb[1][l]),
-            det::sub(i.pa[2][l], i.pb[2][l]),
-        ];
-        let mut len = det::sqrt(det::add(
-            det::add(det::mul(d[0], d[0]), det::mul(d[1], d[1])),
-            det::mul(d[2], d[2]),
-        ));
-        if len <= EPS {
-            len = 0.0;
-            d = [0.0, 1.0, 0.0];
-        }
-        let c = det::sub(len, i.target[l]);
-        let w = det::add(i.wa[l], i.wb[l]);
-        let ineq = i.inequality >> l & 1 == 1;
-        let active = !(ineq && c >= 0.0) && w != 0.0;
-        let alpha_tilde = det::mul(i.alpha[l], inv_h2);
-        let denom = det::max(det::add(w, alpha_tilde), EPS);
-        let d_lambda = det::div(det::neg(c), denom);
-        let inv_len = if len == 0.0 { 1.0 } else { det::div(1.0, len) };
-        let sa = det::mul(i.wa[l], d_lambda);
-        let sb = det::mul(i.wb[l], d_lambda);
-        for (k, component) in d.into_iter().enumerate() {
-            let n = det::mul(component, inv_len);
-            o.normal[k][l] = n;
-            o.na[k][l] = det::add(i.pa[k][l], det::mul(sa, n));
-            o.nb[k][l] = det::sub(i.pb[k][l], det::mul(sb, n));
-        }
-        o.sa[l] = sa;
-        o.sb[l] = sb;
-        o.w[l] = w;
-        o.active |= u16::from(active) << l;
-    }
 }
 
 fn ground_portable(i: &GroundLanes, ground: f32, inv_h2: f32, o: &mut GroundSolved) {
-    #[cfg(vesper_port)]
     {
         let py: [u32; LANES] = i.py.map(f32::to_bits);
         let radius: [u32; LANES] = i.radius.map(f32::to_bits);
@@ -317,17 +279,6 @@ fn ground_portable(i: &GroundLanes, ground: f32, inv_h2: f32, o: &mut GroundSolv
             o.y[l] = f32::from_bits(out_y[l]);
             o.corr[l] = f32::from_bits(out_corr[l]);
         }
-    }
-    #[cfg(not(vesper_port))]
-    for l in 0..LANES {
-        let c = det::sub(det::sub(i.py[l], i.radius[l]), ground);
-        let active = !(c >= 0.0 || i.wa[l] == 0.0);
-        let alpha_tilde = det::mul(i.alpha[l], inv_h2);
-        let denom = det::max(det::add(i.wa[l], alpha_tilde), EPS);
-        let d_lambda = det::div(det::neg(c), denom);
-        o.y[l] = det::add(i.py[l], det::mul(i.wa[l], d_lambda));
-        o.corr[l] = det::mul(i.wa[l], d_lambda);
-        o.active |= u16::from(active) << l;
     }
 }
 

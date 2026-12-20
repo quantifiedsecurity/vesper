@@ -891,7 +891,7 @@ fn frontend_source_unit_tests_pass() {
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn ported_crate_source_unit_tests_pass() {
     check_source_unit_tests(&[
-        ("crates/vesper-crucible/vesper/src/lib.ves", 239),
+        ("packages/vesper-crucible/src/lib.ves", 239),
         ("packages/vesper-lean-syntax/src/lib.ves", 174),
         ("crates/vesper-simpulse/vesper/src/lib.ves", 25),
     ]);

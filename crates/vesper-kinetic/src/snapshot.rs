@@ -36,7 +36,6 @@ impl std::error::Error for HeaderError {}
 
 impl KineticSnapshotWireHdr {
     /// Little-endian wire bytes.
-    #[cfg(vesper_port)]
     pub fn encode(&self) -> [u8; SNAPSHOT_HEADER_LEN] {
         let mut out = [0u8; SNAPSHOT_HEADER_LEN];
         let ok = crate::port::snapshot_header_encode(
@@ -51,7 +50,6 @@ impl KineticSnapshotWireHdr {
     }
 
     /// Parse wire bytes; any length other than 48 is rejected.
-    #[cfg(vesper_port)]
     pub fn decode(bytes: &[u8]) -> Result<Self, HeaderError> {
         let mut meta = [0u64; 3];
         let mut hash = [0u8; 32];
@@ -104,14 +102,9 @@ pub fn hash_world(tick: u64, bodies: &TiledBodies) -> WorldHashes {
             bodies.collider(i),
             bodies.layer_mask(i),
         ];
-        #[cfg(vesper_port)]
         {
             let ok = crate::port::snapshot_body_record_encode(&words, &mut record);
             debug_assert!(ok);
-        }
-        #[cfg(not(vesper_port))]
-        for (chunk, w) in record.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-            chunk.copy_from_slice(&w.to_le_bytes());
         }
         feed(&record);
     }

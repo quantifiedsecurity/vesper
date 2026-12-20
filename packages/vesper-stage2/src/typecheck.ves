@@ -202,11 +202,15 @@ use self::traits::{
     TraitCallSite,
     TraitCalls,
     TraitInfo,
+    bind_conf_vars,
     bound_method,
+    bound_method_mode,
     bound_stream_signature,
     boxed_trait,
     captured_argument,
+    conf_at,
     conf_fn,
+    conformance_owner,
     fn_of as find_fn,
     has_bound_method,
     infer_bound_trait_generics,
@@ -218,12 +222,14 @@ use self::traits::{
     prepare_row_captures,
     select_conf,
     select_conf_application,
+    select_conf_mode,
     split_last_colon,
     stub_of,
     stub_trait,
     trait_calls_new,
     trait_index,
     trait_info_new,
+    trait_method_has_self,
 };
 use self::vector_types::{
     ARRAY_SET_ARGS,
@@ -2825,6 +2831,7 @@ fn record_stream_pact(
             recv: receiver,
             stub: target.bound_stub,
             boxed: stream_object(in tc.names, in tc.types, receiver) != NONE32,
+            drop_first_targ: false,
             trait_name,
             stream_bound: target.bound_type,
             method: tc.names.lookup(in member.as_bytes()),
@@ -4246,6 +4253,21 @@ fn check_fn_call(
     ce: Ex,
     expected: u32,
 ) -> u32 {
+    check_fn_call_preset(inout tc, in a, f, receiver_ty, e, ce, expected, NONE32, NONE64, NONE32)
+}
+
+fn check_fn_call_preset(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    receiver_ty: u32,
+    e: Ex,
+    ce: Ex,
+    expected: u32,
+    preset_self: u32,
+    preset_conf: u64,
+    preset_conf_recv: u32,
+) -> u32 {
     let mut arg_types = take_vector[u32](inout tc.types.work.ids);
     let mut gnames = take_vector[u32](inout tc.types.work.ids);
     let mut params = take_vector[u32](inout tc.types.work.ids);
@@ -4257,6 +4279,9 @@ fn check_fn_call(
         e,
         ce,
         expected,
+        preset_self,
+        preset_conf,
+        preset_conf_recv,
         inout arg_types,
         inout gnames,
         inout params,
@@ -4275,6 +4300,9 @@ fn check_fn_call_with_buffers(
     e: Ex,
     ce: Ex,
     expected: u32,
+    preset_self: u32,
+    preset_conf: u64,
+    preset_conf_recv: u32,
     inout arg_types: ChunkSeq[u32],
     inout gnames: ChunkSeq[u32],
     inout params: ChunkSeq[u32],
@@ -4338,12 +4366,35 @@ fn check_fn_call_with_buffers(
         return result;
     }
     let mut vars = vars_new();
+    let mut conf_gen_off: u64 = 0;
+    if preset_conf != NONE64 && preset_conf_recv != NONE32 {
+        let cr = conf_at(in tc.tr, preset_conf);
+        if cr.gn > 0 {
+            let _ = bind_conf_vars(
+                in tc.tr,
+                inout tc.types,
+                preset_conf,
+                NONE32,
+                preset_conf_recv,
+                inout vars,
+            );
+            conf_gen_off = w(cr.gn);
+        }
+    }
+    let self_gen_off: u64 = if preset_self != NONE32 { 1 } else { 0 };
+    let targ_gen_off = if self_gen_off > 0 {
+        self_gen_off
+    } else {
+        conf_gen_off
+    };
     for gi in 0..f.generic_count {
         match a.gens.try_get(f.generic_start +% gi) {
             Option::Some(gn) => {
                 gnames.push(gn.name);
-                if gi < e.m {
-                    let ta = call_type_argument(inout tc, in a, e, gi);
+                if preset_self != NONE32 && gi == 0 {
+                    vars.set(gn.name, preset_self);
+                } else if gi >= targ_gen_off && (gi -% targ_gen_off) < e.m {
+                    let ta = call_type_argument(inout tc, in a, e, gi -% targ_gen_off);
                     let arg = if gn.is_row {
                         captured_argument(in tc.tr, tc.cur_fn, e, ta)
                     } else {
@@ -4357,7 +4408,14 @@ fn check_fn_call_with_buffers(
     }
     // An explicit prefix (in particular the clock argument of delay[k])
     // leaves later parameters to be inferred from the arguments and result.
-    let infer_remaining = e.m < f.generic_count;
+    let mut infer_remaining = (targ_gen_off +% e.m) < f.generic_count;
+    if !infer_remaining && (preset_self != NONE32 || preset_conf != NONE64) {
+        for gi in 0..gnames.len() {
+            if vars.get(u32_at(in gnames, gi)) == NONE32 {
+                infer_remaining = true;
+            }
+        }
+    }
     if infer_remaining && tc.types.kind(expected) != TyKind::Infer {
         infer(inout tc.types, tc.world.k, f.result, expected, in gnames, inout vars);
     }
@@ -4385,6 +4443,15 @@ fn check_fn_call_with_buffers(
             match a.pms.try_get(f.param_start +% pi) {
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
+                    if preset_self != NONE32 || f.generic_count > 0 {
+                        pt = normalize_associated(
+                            in tc.tr,
+                            in tc.names,
+                            inout tc.types,
+                            pt,
+                            ProjectionSite { span: e.s0, conf: NONE64, owner_fn: tc.cur_fn },
+                        );
+                    }
                     let argument = a.ex(av);
                     if infer_remaining
                         && (argument.kind == X_STRUCT
@@ -4433,7 +4500,16 @@ fn check_fn_call_with_buffers(
                         };
                         infer(inout tc.types, tc.world.k, pm.ty, inferred, in gnames, inout vars);
                     }
-                    let target = substitute(inout tc.types, pm.ty, in vars);
+                    let mut target = substitute(inout tc.types, pm.ty, in vars);
+                    if preset_self != NONE32 || f.generic_count > 0 {
+                        target = normalize_associated(
+                            in tc.tr,
+                            in tc.names,
+                            inout tc.types,
+                            target,
+                            ProjectionSite { span: e.s0, conf: NONE64, owner_fn: tc.cur_fn },
+                        );
+                    }
                     check_later(inout tc, target, at, a.ex(av));
                     record_stream_argument(inout tc, target, at, a.ex(av));
                     check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, target, at);
@@ -4540,6 +4616,15 @@ fn check_fn_call_with_buffers(
     // In the second trait pass an erased call names its vtable stub.
     // The object's item argument still fixes the result of this poll.
     let mut substituted = substitute(inout tc.types, f.result, in vars);
+    if preset_self != NONE32 || f.generic_count > 0 {
+        substituted = normalize_associated(
+            in tc.tr,
+            in tc.names,
+            inout tc.types,
+            substituted,
+            ProjectionSite { span: e.s0, conf: NONE64, owner_fn: tc.cur_fn },
+        );
+    }
     if e.n == 1 && is_stream_poll_stub(in tc.names, f.name) {
         let arg = a.ex(call_arg_expr(in a, e, 0));
         let recv = span_ty(in tc, arg.s0, arg.s1);
@@ -7257,29 +7342,156 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
                         }
                     }
-                    if tc.tr.active && e.n > 0 {
+                    if tc.tr.active && lookup_var(in tc, cname) == NONE32 {
                         let (tq, tm) = split_last_colon(inout tc.names, cname);
-                        if tq != NONE32 && trait_index(in tc.tr, tq) != NONE64 {
-                            // `Trait::method(x, ...)`: the first argument is the
-                            // receiver.
-                            let recv = check_expr(
-                                inout tc,
-                                in a,
-                                call_arg_expr(in a, e, 0),
-                                tc.infer_ty,
-                            );
-                            let mut rest = e;
-                            rest.b = e.b +% CALL_ARG_WORDS;
-                            rest.n = e.n -% 1;
-                            match trait_call(inout tc, in a, tq, tm, recv, rest, ce, expected) {
-                                Option::Some(rt) => return rt,
-                                Option::None => {},
-                            }
-                        } else {
-                            let target = tc.trait_calls
-                                .record_model_method(in tc.tr, tc.cur_fn, tq, tm, e);
-                            if let Option::Some(f) = find_fn(in a, target) {
-                                return check_fn_call(inout tc, in a, f, NONE32, e, ce, expected);
+                        if tq != NONE32 {
+                            if trait_index(in tc.tr, tq) != NONE64 {
+                                if trait_method_has_self(in tc.tr, tq, tm) {
+                                    if e.n > 0 {
+                                        // `Trait::method(x, ...)`: the first argument is the
+                                        // receiver.
+                                        let recv = check_expr(
+                                            inout tc,
+                                            in a,
+                                            call_arg_expr(in a, e, 0),
+                                            tc.infer_ty,
+                                        );
+                                        let mut rest = e;
+                                        rest.b = e.b +% CALL_ARG_WORDS;
+                                        rest.n = e.n -% 1;
+                                        if let Option::Some(rt) = trait_call_ext(
+                                            inout tc,
+                                            in a,
+                                            tq,
+                                            tm,
+                                            recv,
+                                            rest,
+                                            ce,
+                                            expected,
+                                            true,
+                                            true,
+                                            false,
+                                        ) {
+                                            return rt;
+                                        }
+                                    }
+                                } else if stub_of(in tc.tr, tq, tm) != NONE32 {
+                                    // Static `Trait::method[SelfTy](...)` or return-type-inferred
+                                    // `Trait::method(...)`.
+                                    let mut self_ty = NONE32;
+                                    let mut drop_first = false;
+                                    let mut call_e = e;
+                                    if e.m > 0 {
+                                        self_ty = call_type_argument(inout tc, in a, e, 0);
+                                        drop_first = true;
+                                        call_e.c = e.c +% 1;
+                                        call_e.m = e.m -% 1;
+                                    } else {
+                                        self_ty = infer_self_from_stub_result(
+                                            inout tc,
+                                            in a,
+                                            stub_of(in tc.tr, tq, tm),
+                                            expected,
+                                        );
+                                    }
+                                    if self_ty != NONE32
+                                        && tc.types.kind(self_ty) != TyKind::Infer
+                                    {
+                                        if let Option::Some(rt) = trait_call_ext(
+                                            inout tc,
+                                            in a,
+                                            tq,
+                                            tm,
+                                            self_ty,
+                                            call_e,
+                                            ce,
+                                            expected,
+                                            false,
+                                            false,
+                                            drop_first,
+                                        ) {
+                                            return rt;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let target = tc.trait_calls
+                                    .record_model_method(in tc.tr, tc.cur_fn, tq, tm, e);
+                                if let Option::Some(f) = find_fn(in a, target) {
+                                    return check_fn_call(
+                                        inout tc,
+                                        in a,
+                                        f,
+                                        NONE32,
+                                        e,
+                                        ce,
+                                        expected,
+                                    );
+                                }
+                                if find_fn(in a, cname).is_none()
+                                    && math_op(in tc.names, cname) == FloatMath::None
+                                    && find_eop(in a, inout tc.names, cname).is_none()
+                                {
+                                    let (ctor_adt, _, _) = ctor_info(inout tc, cname, tc.infer_ty);
+                                    let self_ty = if ctor_adt != NONE32 {
+                                        NONE32
+                                    } else if tc.names.spells(tq, in "Self".as_bytes()) {
+                                        let owner_ci = conformance_owner(in tc.tr, tc.cur_fn);
+                                        if owner_ci != NONE64 {
+                                            let owner_conf = conf_at(in tc.tr, owner_ci);
+                                            if owner_conf.model != NONE32 {
+                                                let mtarget = tc.trait_calls.record_model_method(
+                                                    in tc.tr,
+                                                    tc.cur_fn,
+                                                    owner_conf.model,
+                                                    tm,
+                                                    e,
+                                                );
+                                                if let Option::Some(mf) = find_fn(in a, mtarget) {
+                                                    return check_fn_call(
+                                                        inout tc,
+                                                        in a,
+                                                        mf,
+                                                        NONE32,
+                                                        e,
+                                                        ce,
+                                                        expected,
+                                                    );
+                                                }
+                                            }
+                                            owner_conf.self_ty
+                                        } else {
+                                            NONE32
+                                        }
+                                    } else if is_known_static_head(inout tc, in a, tq) {
+                                        if tc.types.kind(expected) == TyKind::Named
+                                            && tc.types.name(expected) == tq
+                                        {
+                                            expected
+                                        } else {
+                                            tc.types.named0(tq)
+                                        }
+                                    } else {
+                                        NONE32
+                                    };
+                                    if self_ty != NONE32 {
+                                        if let Option::Some(rt) = trait_call_ext(
+                                            inout tc,
+                                            in a,
+                                            NONE32,
+                                            tm,
+                                            self_ty,
+                                            e,
+                                            ce,
+                                            expected,
+                                            false,
+                                            false,
+                                            false,
+                                        ) {
+                                            return rt;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -8584,6 +8796,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 recv: r.recv,
                 stub: r.stub,
                 boxed: r.boxed,
+                drop_first_targ: r.drop_first_targ,
                 trait_name: r.trait_name,
                 stream_bound: r.stream_bound,
                 method: r.method,
@@ -8643,6 +8856,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 recv: r.recv,
                 stub: r.stub,
                 boxed: r.boxed,
+                drop_first_targ: r.drop_first_targ,
                 trait_name: r.trait_name,
                 stream_bound: r.stream_bound,
                 method: r.method,
@@ -9479,6 +9693,57 @@ fn is_own_generic(in tc: Tc, in a: Ast, ty: u32) -> bool {
 // receiver of type `recv`, the call's arguments after the receiver in `e`:
 // on a bounded parameter, the bound's stub; else the generated function of
 // the conformance for `recv` (`TraitCalls::resolve`). Records the call.
+fn is_known_static_head(inout tc: Tc, in a: Ast, head: u32) -> bool {
+    let head_ty = tc.types.named0(head);
+    if is_own_generic(in tc, in a, head_ty) {
+        return true;
+    }
+    if u32_at(in tc.world.by_name, w(head)) != 0 {
+        return true;
+    }
+    let k = tc.world.k;
+    head == k.u8_
+        || head == k.u16_
+        || head == k.u32_
+        || head == k.u64_
+        || head == k.usize_
+        || head == k.u128_
+        || head == k.i8_
+        || head == k.i16_
+        || head == k.i32_
+        || head == k.i64_
+        || head == k.isize_
+        || head == k.i128_
+        || head == k.f32_
+        || head == k.f64_
+        || head == k.bool_
+        || head == k.string
+        || head == k.str_
+        || head == k.chunk_seq
+        || head == k.slice
+        || head == k.tiled_seq
+        || head == k.box_
+        || head == k.option
+        || head == k.nonzero_u64
+        || tc.names.spells(head, in "char".as_bytes())
+}
+
+fn infer_self_from_stub_result(inout tc: Tc, in a: Ast, stub_sym: u32, expected: u32) -> u32 {
+    if stub_sym == NONE32 || tc.types.kind(expected) == TyKind::Infer {
+        return NONE32;
+    }
+    let stub_fn = match find_fn(in a, stub_sym) {
+        Option::Some(v) => v,
+        Option::None => return NONE32,
+    };
+    let self_sym = tc.names.intern(in "Self".as_bytes());
+    let mut gnames = ChunkSeq::new[u32]();
+    gnames.push(self_sym);
+    let mut iv = vars_new();
+    infer(inout tc.types, tc.world.k, stub_fn.result, expected, in gnames, inout iv);
+    iv.get(self_sym)
+}
+
 fn trait_call(
     inout tc: Tc,
     in a: Ast,
@@ -9489,9 +9754,26 @@ fn trait_call(
     ce: Ex,
     expected: u32,
 ) -> Option[u32] {
+    trait_call_ext(inout tc, in a, trait_name, method, recv, e, ce, expected, true, true, false)
+}
+
+fn trait_call_ext(
+    inout tc: Tc,
+    in a: Ast,
+    trait_name: u32,
+    method: u32,
+    recv: u32,
+    e: Ex,
+    ce: Ex,
+    expected: u32,
+    has_receiver_arg: bool,
+    require_self: bool,
+    drop_first_targ: bool,
+) -> Option[u32] {
     let mut stub = false;
     let mut boxed = false;
     let mut target = NONE32;
+    let mut selected_conf = NONE64;
     let mut tname = trait_name;
     let mut application = NONE32;
     let stream = stream_object(in tc.names, in tc.types, recv);
@@ -9506,6 +9788,9 @@ fn trait_call(
         if trait_name != NONE32 && trait_name != object_trait {
             return Option::None;
         }
+        if require_self && !trait_method_has_self(in tc.tr, object_trait, method) {
+            return Option::None;
+        }
         target = stub_of(in tc.tr, object_trait, method);
         boxed = true;
         tname = object_trait;
@@ -9513,12 +9798,13 @@ fn trait_call(
             application = tc.types.arg(stream, 0);
         }
     } else if is_own_generic(in tc, in a, recv) {
-        if let Option::Some((bound_target, bound)) = bound_method(
+        if let Option::Some((bound_target, bound)) = bound_method_mode(
             in tc.tr,
             tc.cur_fn,
             tc.types.name(recv),
             trait_name,
             method,
+            require_self,
         ) {
             target = bound_target;
             tname = bound.trait_name;
@@ -9527,7 +9813,19 @@ fn trait_call(
         }
     } else {
         // A `use model` in scope at the call selects its model (§7.2).
-        let conf = select_conf(in tc.tr, inout tc.types, trait_name, method, recv, e.s0);
+        let conf = select_conf_mode(
+            in tc.tr,
+            inout tc.types,
+            trait_name,
+            method,
+            recv,
+            e.s0,
+            require_self,
+        );
+        selected_conf = conf;
+        if conf != NONE64 {
+            tname = conf_at(in tc.tr, conf).trait_name;
+        }
         target = conf_fn(in tc.tr, conf, method);
     }
     if target == NONE32 {
@@ -9579,11 +9877,30 @@ fn trait_call(
         recv,
         stub,
         boxed,
+        drop_first_targ,
         trait_name: tname,
         stream_bound: application,
         method,
     });
-    Option::Some(check_fn_call(inout tc, in a, f, recv, e, ce, expected))
+    let call_recv_ty = if has_receiver_arg { recv } else { NONE32 };
+    let preset_self = if stub { recv } else { NONE32 };
+    let preset_conf_recv = if selected_conf != NONE64 {
+        recv
+    } else {
+        NONE32
+    };
+    Option::Some(check_fn_call_preset(
+        inout tc,
+        in a,
+        f,
+        call_recv_ty,
+        e,
+        ce,
+        expected,
+        preset_self,
+        selected_conf,
+        preset_conf_recv,
+    ))
 }
 
 test {

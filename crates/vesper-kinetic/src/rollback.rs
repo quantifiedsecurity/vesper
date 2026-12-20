@@ -121,10 +121,7 @@ impl SnapshotRing {
     /// restores that world, so restored collider ids and joint indices always
     /// refer to the tables they were captured with.
     pub fn new(world: &World, capacity: usize) -> Result<Self, RollbackError> {
-        #[cfg(vesper_port)]
         let cap_ok = crate::port::rollback_capacity_ok(capacity as u64);
-        #[cfg(not(vesper_port))]
-        let cap_ok = capacity != 0 && capacity <= usize::from(u16::MAX) + 1;
         if !cap_ok {
             return Err(RollbackError::InvalidCapacity(capacity));
         }
@@ -146,7 +143,6 @@ impl SnapshotRing {
     }
 
     fn check_world(&self, world: &World) -> Result<(), RollbackError> {
-        #[cfg(vesper_port)]
         {
             match crate::port::rollback_check_world(
                 world.id,
@@ -162,26 +158,12 @@ impl SnapshotRing {
                 }),
             }
         }
-        #[cfg(not(vesper_port))]
-        {
-            if world.id != self.world_id {
-                return Err(RollbackError::ForeignWorld);
-            }
-            if world.bodies.len() != self.body_count {
-                return Err(RollbackError::WorldShape {
-                    expected: self.body_count,
-                    found: world.bodies.len(),
-                });
-            }
-            Ok(())
-        }
     }
 
     /// Copy `world` into a free slot (`capture_checkpoint`).
     pub fn capture(&mut self, world: &World) -> Result<RollbackTicket, RollbackError> {
         self.check_world(world)?;
         let n = self.slots.len();
-        #[cfg(vesper_port)]
         let slot = {
             let mut occupied = [0u8; 65536];
             for (i, s) in self.slots.iter().enumerate() {
@@ -193,22 +175,12 @@ impl SnapshotRing {
             }
             found as usize
         };
-        #[cfg(not(vesper_port))]
-        let slot = (0..n)
-            .map(|k| (self.next + k) % n)
-            .find(|&s| !self.slots[s].occupied)
-            .ok_or(RollbackError::RingFull)?;
         let entry = &mut self.slots[slot];
         entry.tiles.copy_from_slice(&world.bodies.tiles);
         entry.tick = world.tick;
         entry.occupied = true;
-        #[cfg(vesper_port)]
         {
             self.next = crate::port::rollback_next_slot(slot as u64, n as u64) as usize;
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.next = (slot + 1) % n;
         }
         Ok(RollbackTicket {
             saved_tick: world.tick,
@@ -220,10 +192,7 @@ impl SnapshotRing {
     }
 
     fn check_ticket(&self, ticket: &RollbackTicket) -> Result<(), RollbackError> {
-        #[cfg(vesper_port)]
         let ok = crate::port::rollback_check_ticket(ticket.ring_id, self.id);
-        #[cfg(not(vesper_port))]
-        let ok = ticket.ring_id == self.id;
         if !ok {
             return Err(RollbackError::ForeignTicket);
         }
@@ -300,7 +269,6 @@ impl SnapshotRing {
 
     /// Slots currently holding a checkpoint.
     pub fn occupied(&self) -> usize {
-        #[cfg(vesper_port)]
         {
             let mut occupied = [0u8; 65536];
             let n = self.slots.len();
@@ -309,8 +277,6 @@ impl SnapshotRing {
             }
             crate::port::rollback_count_occupied(&occupied[..n]) as usize
         }
-        #[cfg(not(vesper_port))]
-        self.slots.iter().filter(|s| s.occupied).count()
     }
 
     /// Total slots.

@@ -1,0 +1,142 @@
+// The ring-host engine meters a translated function in blocks. Planning
+// against the validated instruction stream leaves ordinary core programs
+// unchanged. Translation is charged once per function and broker instance.
+use self::binary::{LINK_ERROR, OUT_OF_FUEL, INVALID};
+use self::module::{Module, function_at};
+use self::ops::{
+    BLOCK,
+    BR_TABLE,
+    CONST32,
+    DROP,
+    ELSE,
+    END,
+    GLOBAL_SET,
+    IF,
+    LOOP,
+    MEM_FILL,
+    MEM_INIT,
+    MEM_SIZE,
+    MISC_PREFIX,
+    NOP,
+    REF_NULL,
+    RETURN_CALL_INDIRECT,
+    SIMD,
+    cost,
+    is_memory,
+};
+use self::validate::Program;
+
+const TRANSLATE_BYTE: u64 = 7;
+const LOCALS_PER_FUEL: u64 = 8;
+const BLOCK_COST: u64 = 1;
+const BYTES_PER_FUEL: u64 = 64;
+
+pub copy struct Debit {
+    cold: u64,
+    block: u64,
+}
+
+// Memory growth and table operations require their own variable-size debits.
+fn supported(op: u8, sub: u64) -> bool {
+    op <= ELSE
+        || (op >= END && op <= RETURN_CALL_INDIRECT)
+        || (op >= DROP && op <= GLOBAL_SET)
+        || is_memory(op)
+        || op == MEM_SIZE
+        || (op == MISC_PREFIX && sub >= MEM_INIT && sub <= MEM_FILL)
+        || op == SIMD
+        || (op >= CONST32 && op < REF_NULL)
+}
+
+fn bump(inout debits: Slice[Debit], pc: u64, amount: u64) eff [Fail[u64]] {
+    if let Option::Some(mut debit) = debits.try_get(pc) {
+        debit.block = debit.block +% amount;
+        debits.try_set(pc, debit);
+    } else {
+        Fail::raise(INVALID);
+    }
+}
+
+pub fn plan(in module: Module, in program: Program, inout debits: ChunkSeq[Debit]) eff [Fail[u64]] {
+    for i in 0..program.code.len() {
+        debits.push(Debit { cold: 0, block: 0 });
+    }
+    let mut parents = ChunkSeq::new[u64]();
+    for i in 0..program.starts.len() {
+        let f = function_at(in module, i);
+        let root = program.starts.try_get(i).unwrap_or(program.code.len());
+        let end = match program.code.try_get(root) {
+            Option::Some(opening) => opening.end,
+            Option::None => return Fail::raise(INVALID),
+        };
+        let mut pc = root +% 1;
+        let mut site = pc;
+        let locals = f.count -% f.signature.arity;
+        debits.try_set(
+            site,
+            Debit {
+                cold: TRANSLATE_BYTE *% f.encoded_bytes,
+                block: BLOCK_COST +% (locals +% LOCALS_PER_FUEL -% 1) / LOCALS_PER_FUEL,
+            },
+        );
+        let mut previous = NOP;
+        while pc < end {
+            let inst = match program.code.try_get(pc) {
+                Option::Some(item) => item,
+                Option::None => return Fail::raise(INVALID),
+            };
+            let op = inst.op;
+            if !supported(op, inst.arg) {
+                return Fail::raise(LINK_ERROR);
+            }
+            bump(inout debits.as_slice_mut(), site, cost(op));
+            pc = pc +% 1;
+            // Plain blocks inherit their parent's debit. Loop headers
+            // and conditional arms create new ones. A branch table has
+            // one dispatch cost and a row of target descriptors.
+            if op == BLOCK || op == LOOP || op == IF {
+                parents.push(site);
+            }
+            if op == LOOP || (op == IF && previous != CONST32) || op == ELSE {
+                site = pc;
+                bump(inout debits.as_slice_mut(), site, BLOCK_COST);
+            } else if op == END {
+                site = parents.pop().unwrap_or(site);
+            } else if op == BR_TABLE {
+                pc = pc +% inst.arg +% 1;
+            }
+            previous = op;
+        }
+    }
+}
+
+// An insufficient debit leaves the counter unchanged. If translation
+// succeeded before the block failed, the next call is already warm.
+pub fn prepay(inout debits: Slice[Debit], pc: u64, budget: u64, inout consumed: u64)
+    eff [Fail[u64]] {
+    let mut debit = match debits.try_get(pc) {
+        Option::Some(item) => item,
+        Option::None => return Fail::raise(INVALID),
+    };
+    if debit.cold > 0 {
+        if debit.cold > budget -% consumed {
+            return Fail::raise(OUT_OF_FUEL);
+        }
+        consumed = consumed +% debit.cold;
+        debit.cold = 0;
+        debits.try_set(pc, debit);
+    }
+    debit_fuel(debit.block, budget, inout consumed);
+}
+
+fn debit_fuel(amount: u64, budget: u64, inout consumed: u64) eff [Fail[u64]] {
+    if amount > budget -% consumed {
+        return Fail::raise(OUT_OF_FUEL);
+    }
+    consumed = consumed +% amount;
+}
+
+// Wasmi charges whole units after checking both ranges and before writing.
+pub fn prepay_bytes(count: u64, budget: u64, inout consumed: u64) eff [Fail[u64]] {
+    debit_fuel(count / BYTES_PER_FUEL, budget, inout consumed);
+}

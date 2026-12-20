@@ -8,12 +8,13 @@ use self::{
     CoreInstance,
     FilterMetrics,
     WasmRun,
-    wasm_invoke,
     wasm_filter_ring,
     wasm_add_filter,
+    wasm_add_wasmi_filter,
     PAGE_BYTES,
 };
 use self::binary::{BOUNDS, CONFIG, I32, LINK_ERROR, TENANT_BUSY};
+use self::machine::{CALL_ONLY, FuelMode, Meter, launch_core};
 use self::module::{function_at, lookup};
 use self::ops::{STORE32, STORE64, memory};
 use self::schedule::MAX_JOBS;
@@ -44,6 +45,7 @@ pub copy struct Slot {
 pub struct Filter {
     tenant: u64,
     guest: CoreInstance,
+    fuel: Meter,
     budget: u64,
     stats: FilterMetrics,
     args: ChunkSeq[u64],
@@ -75,6 +77,7 @@ pub fn add_private(
     slot_bytes: u64,
     in bytes: Slice[u8],
     budget: u64,
+    mode: FuelMode,
 ) -> u64 eff [Fail[u64]] {
     if tenant_index(in images.as_slice(), tenant) < images.len() {
         return Fail::raise(TENANT_BUSY);
@@ -100,7 +103,17 @@ pub fn add_private(
     for i in 0..(ring.image_size / ZERO_BLOCK_BYTES) {
         memory.extend(in zeros.as_slice());
     }
-    let _ = wasm_add_filter(inout ring, tenant, in bytes, inout memory.as_slice_mut(), budget);
+    if let FuelMode::Wasmi = mode {
+        let _ = wasm_add_wasmi_filter(
+            inout ring,
+            tenant,
+            in bytes,
+            inout memory.as_slice_mut(),
+            budget,
+        );
+    } else {
+        let _ = wasm_add_filter(inout ring, tenant, in bytes, inout memory.as_slice_mut(), budget);
+    }
     // Install only after decoding, startup and export checks succeed.
     let image = TenantImage { tenant, ring, memory };
     images.push(sink image);
@@ -142,7 +155,9 @@ pub fn check_registration(in h: FilterRing, tenant: u64, size: u64) eff [Fail[u6
     }
 }
 
-pub fn filter(sink guest: CoreInstance, tenant: u64, budget: u64) -> Filter eff [Fail[u64]] {
+pub fn filter(sink instance: CoreInstance, tenant: u64, budget: u64, sink fuel: Meter) -> Filter
+    eff [Fail[u64]] {
+    let mut guest = instance;
     let id = lookup(in guest.source.as_slice(), in guest.module, in FILTER_EXPORT);
     let entry = function_at(in guest.module, id);
     if entry.signature.arity != 1
@@ -151,6 +166,7 @@ pub fn filter(sink guest: CoreInstance, tenant: u64, budget: u64) -> Filter eff 
     {
         return Fail::raise(LINK_ERROR);
     }
+    guest.module.entry = id;
     let mut args = ChunkSeq::new[u64]();
     let mut results = ChunkSeq::new[u64]();
     args.push(0);
@@ -162,7 +178,7 @@ pub fn filter(sink guest: CoreInstance, tenant: u64, budget: u64) -> Filter eff 
         bytes_in: 0,
         bytes_out: 0,
     };
-    Filter { tenant, guest, budget, stats, args, results }
+    Filter { tenant, guest, fuel, budget, stats, args, results }
 }
 
 pub fn metrics(in h: FilterRing, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
@@ -289,13 +305,17 @@ fn publish(
 fn invoke_filter(
     inout f.{
         args,
-        guest,
+        guest.storage,
+        guest.module,
+        guest.program,
+        guest.source,
         stats.bytes_in,
         stats.bytes_out,
         stats.fuel_consumed,
         stats.udf_invocations,
         stats.udf_traps,
         budget,
+        fuel,
         results
     }: Filter,
     inout mem: Slice[u8],
@@ -303,12 +323,17 @@ fn invoke_filter(
     length: u64,
 ) -> WasmRun {
     f.args.try_set(0, at);
-    let mut run = wasm_invoke(
-        inout f.guest,
-        in FILTER_EXPORT,
+    let mut run = launch_core(
+        in f.guest.source.as_slice(),
+        in f.guest.module,
+        in f.guest.program,
         in f.args.as_slice(),
         inout mem,
         f.budget,
+        CALL_ONLY,
+        inout f.fuel,
+        true,
+        inout f.guest.storage,
         inout f.results.as_slice_mut(),
     );
     f.stats.fuel_consumed = f.stats.fuel_consumed +% run.consumed;

@@ -244,6 +244,82 @@ pub fn perf_next(stage: Capture, pid: u32) -> CapturePoll eff [Ffi[ChronoPerfSys
     }
 }
 
+pub copy enum CaptureResult {
+    Complete(bool),
+    ReleaseError(i64),
+    WaitError(i64),
+    DrainError(i64),
+}
+
+const RELEASE_NEWLINE: u8 = 10;
+const EIO: u32 = 5;
+const EOVERFLOW: u32 = 75;
+
+fn release_child(fd: i32) -> i64 eff [Ffi[ChronoPerfSys]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new();
+    line.push(RELEASE_NEWLINE);
+    loop {
+        let (n, code) = ChronoPerfSys::write(fd, in line.as_slice());
+        if n == 1 {
+            return 0;
+        }
+        if n == 0 {
+            return neg_errno(EIO);
+        }
+        if code != EINTR {
+            return neg_errno(code);
+        }
+    }
+}
+
+// A loss record can arrive in a snapshot with no AUX bytes. Retain that
+// flag across subsequent drains, including the snapshot after disable.
+fn collect_rings(stage: Capture, pid: u32, inout bytes: ChunkSeq[u8]) -> CaptureResult
+    eff [Ffi[ChronoPerfSys]] {
+    let mut lost = false;
+    loop {
+        let (window, done) = match perf_next(stage, pid) {
+            CapturePoll::WaitError(code) => return CaptureResult::WaitError(code),
+            CapturePoll::More(w) => (w, false),
+            CapturePoll::Final(w) => (w, true),
+        };
+        let start = bytes.len();
+        if start > MAX_MAPPING -% window.count {
+            return CaptureResult::DrainError(neg_errno(EOVERFLOW));
+        }
+        let end = start +% window.count;
+        bytes.resize(end, 0);
+        match perf_drain(stage.rings, window, inout bytes[start..end]) {
+            Option::None => return CaptureResult::DrainError(neg_errno(EINVAL)),
+            Option::Some(truncated) => lost = lost || truncated,
+        }
+        if done {
+            return CaptureResult::Complete(lost);
+        }
+    }
+}
+
+// Takes ownership of the release pipe, mappings and event descriptor.
+// Closing stdin after the newline lets an exec'd program read EOF. The
+// caller still owns the child and must reap or terminate it on return.
+pub fn perf_collect(
+    stage: Capture,
+    pid: u32,
+    release_fd: i32,
+    inout bytes: ChunkSeq[u8],
+) -> CaptureResult eff [Ffi[ChronoPerfSys]] {
+    bytes.truncate(0);
+    let code = release_child(release_fd);
+    let _ = ChronoPerfSys::close(release_fd);
+    let result = if code == 0 {
+        collect_rings(stage, pid, inout bytes)
+    } else {
+        CaptureResult::ReleaseError(code)
+    };
+    perf_end(stage);
+    result
+}
+
 fn neg_errno(e: u32) -> i64 {
     wrapping_i64(0 -% widen_u64(e))
 }

@@ -10,12 +10,51 @@ use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitGenError, generate};
 #[cfg(not(target_arch = "wasm32"))]
 use vesper_nexus::wit_gen::{
     WIT_COLLISION, WIT_COMPONENT, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD,
-    WitBindings, wit_bindings, wit_missing_export, wit_rust, wit_vesper,
+    WitBindings, wit_bindings, wit_diagnostic, wit_missing_export, wit_rust, wit_vesper,
 };
 use vesper_nexus::{NexusConfig, NexusEngine, PLUGIN_WIT, PluginError, TenantId, WitHandle};
 
 const KV_WIT: &str = include_str!("wit/kv.wit");
 const HANDLES_WIT: &str = include_str!("wit/handles.wit");
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compare_diagnostic(wit: &str, world: &str, failure: Option<&WitGenError>) {
+    let actual = wit_diagnostic(wit.as_bytes(), world);
+    let d = actual.as_ref();
+    let mut unsupported = ("", "");
+    let mut collision = ("", "", "");
+    let expected = match failure {
+        None => 0,
+        Some(WitGenError::TooLarge { .. }) => WIT_TOO_LARGE,
+        Some(WitGenError::Parse(_)) => WIT_PARSE,
+        Some(WitGenError::World(_)) => WIT_WORLD,
+        Some(WitGenError::Unsupported { item, construct }) => {
+            unsupported = (item.as_str(), *construct);
+            WIT_UNSUPPORTED
+        }
+        Some(WitGenError::NameCollision {
+            name,
+            first,
+            second,
+        }) => {
+            collision = (name.as_str(), first.as_str(), second.as_str());
+            WIT_COLLISION
+        }
+    };
+    assert_eq!(d.status(), expected, "{world}: {wit}");
+    fn read(bytes: &[u8]) -> &str {
+        std::str::from_utf8(bytes).unwrap()
+    }
+    assert_eq!(read(d.item().as_slice()), unsupported.0, "{world}: {wit}");
+    assert_eq!(
+        read(d.construct().as_slice()),
+        unsupported.1,
+        "{world}: {wit}"
+    );
+    assert_eq!(read(d.name().as_slice()), collision.0, "{world}: {wit}");
+    assert_eq!(read(d.first().as_slice()), collision.1, "{world}: {wit}");
+    assert_eq!(read(d.second().as_slice()), collision.2, "{world}: {wit}");
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compare_port(wit: &str, world: &str, expected: &WitBindings) {
@@ -144,7 +183,9 @@ fn upstream_wit_single_sources() {
         }
         for selector in &cases {
             let selected = (!selector.is_empty()).then_some(selector.as_str());
-            let status = match generate(&source, selected) {
+            let generated = generate(&source, selected);
+            compare_diagnostic(&source, selector, generated.as_ref().err());
+            let status = match generated {
                 Ok(expected) => {
                     compare_port(&source, selector, &expected);
                     accepted += 1;
@@ -1938,12 +1979,29 @@ fn kv_instance(source: &str) -> (Store<KvHost>, kv_bindings::Exports) {
 }
 
 fn open_kv_instance(source: &[u8]) -> (Store<KvHost>, wasmtime::component::Instance) {
+    let (store, instance) = instantiate_kv_at(source, KV_BUDGET);
+    (store, instance.unwrap())
+}
+
+fn instantiate_kv_at(
+    source: &[u8],
+    budget: u64,
+) -> (
+    Store<KvHost>,
+    wasmtime::Result<wasmtime::component::Instance>,
+) {
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap();
-    let linker = kv_linker(&engine);
+    let mut linker: Linker<KvHost> = Linker::new(&engine);
+    kv_bindings::store::add_to_linker(&mut linker, |s| s as &mut dyn kv_bindings::store::Host)
+        .unwrap();
+    kv_bindings::plugin_kv::add_to_linker(&mut linker, |s| {
+        s as &mut dyn kv_bindings::plugin_kv::Host
+    })
+    .unwrap();
     let component = Component::new(&engine, source).unwrap();
     let mut store = Store::new(&engine, KvHost::default());
-    store.set_fuel(KV_BUDGET).unwrap();
-    let instance = linker.instantiate(&mut store, &component).unwrap();
+    store.set_fuel(budget).unwrap();
+    let instance = linker.instantiate(&mut store, &component);
     (store, instance)
 }
 
@@ -1951,17 +2009,6 @@ fn kv_instance_bytes(source: &[u8]) -> (Store<KvHost>, kv_bindings::Exports) {
     let (mut store, instance) = open_kv_instance(source);
     let exports = kv_bindings::Exports::new(&mut store, &instance).unwrap();
     (store, exports)
-}
-
-fn kv_linker(engine: &Engine) -> Linker<KvHost> {
-    let mut linker: Linker<KvHost> = Linker::new(engine);
-    kv_bindings::store::add_to_linker(&mut linker, |s| s as &mut dyn kv_bindings::store::Host)
-        .unwrap();
-    kv_bindings::plugin_kv::add_to_linker(&mut linker, |s| {
-        s as &mut dyn kv_bindings::plugin_kv::Host
-    })
-    .unwrap();
-    linker
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2329,13 +2376,8 @@ fn kv_reuses_startup_globals_memory_and_canonical_results() {
     );
     // The binding meters guest startup above the price of bare instantiation.
     let baseline_cost = KV_BUDGET - baseline.get_fuel().unwrap();
-    let engine = store.engine();
-    let linker = kv_linker(engine);
-    let component = Component::new(engine, &bytes).unwrap();
     for budget in 0..=start.consumed + 1 {
-        let mut started = Store::new(engine, KvHost::default());
-        started.set_fuel(baseline_cost + budget).unwrap();
-        let expected = linker.instantiate(&mut started, &component);
+        let (started, expected) = instantiate_kv_at(&bytes, baseline_cost + budget);
         let mut fresh = wasm_open_kv(&bytes).unwrap();
         let mut messages = [0; 2];
         let actual = wasm_start_kv(&mut fresh, budget, 0, 0, &mut messages);
@@ -2479,7 +2521,10 @@ fn unsupported(wit: &str) -> &'static str {
         Err(WIT_UNSUPPORTED),
         "{wit}"
     );
-    match generate(wit, None) {
+    let generated = generate(wit, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    compare_diagnostic(wit, "", generated.as_ref().err());
+    match generated {
         Err(WitGenError::Unsupported { construct, .. }) => construct,
         other => panic!("expected Unsupported, got {other:?}"),
     }
@@ -2490,6 +2535,14 @@ fn unsupported_constructs_are_typed_errors() {
     let world =
         |body: &str| format!("package a:b;\ninterface i {{\n{body}\n}}\nworld w {{ import i; }}\n");
     assert_eq!(unsupported(&world("f: func(x: list<u8>);")), "list");
+    assert_eq!(
+        unsupported(&world("f: func(x: list<tuple<u8,u16>>);")),
+        "list"
+    );
+    assert_eq!(
+        unsupported(&world("f: func(x: list<tuple<u8,u16>, 4>);")),
+        "fixed-length list"
+    );
     assert_eq!(unsupported(&world("f: func(x: map<string, u64>);")), "map");
     assert_eq!(
         unsupported(&world("f: func() -> error-context;")),
@@ -2569,6 +2622,11 @@ fn malformed_input_and_bad_worlds_are_typed_errors() {
 
 #[test]
 fn colliding_generated_names_are_rejected() {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_collision(wit: &str) {
+        assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
+        compare_diagnostic(wit, "", generate(wit, None).as_ref().err());
+    }
     // `a-b` and `a-B`... WIT names are case-insensitive kebab; use a
     // record and a resource whose camel names coincide across interfaces.
     let wit = "package a:b;\n\
@@ -2580,7 +2638,9 @@ fn colliding_generated_names_are_rejected() {
         Err(WitGenError::NameCollision { name, .. }) if name == "Thing"
     ));
     #[cfg(not(target_arch = "wasm32"))]
-    assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
+    check_collision(wit);
+    #[cfg(not(target_arch = "wasm32"))]
+    check_collision(&wit.replace("import x; import y;", "import y; import x;"));
     // A constructor and a function that both lower to `blob_new`, and a
     // function shadowing the synthesized destructor.
     for body in [
@@ -2593,7 +2653,7 @@ fn colliding_generated_names_are_rejected() {
             "{body}"
         );
         #[cfg(not(target_arch = "wasm32"))]
-        assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
+        check_collision(&wit);
     }
     // Two exports whose flattened Rust fields coincide.
     let wit = "package a:b;\ninterface t { f: func(); }\n\
@@ -2603,7 +2663,7 @@ fn colliding_generated_names_are_rejected() {
         Err(WitGenError::NameCollision { name, .. }) if name == "t_f"
     ));
     #[cfg(not(target_arch = "wasm32"))]
-    assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
+    check_collision(wit);
     // An interface named like the world-level import effect.
     let wit = "package a:b;\ninterface w-imports { f: func(); }\n\
                world w { import w-imports; import g: func(); }\n";
@@ -2612,7 +2672,16 @@ fn colliding_generated_names_are_rejected() {
         Err(WitGenError::NameCollision { name, .. }) if name == "WImports"
     ));
     #[cfg(not(target_arch = "wasm32"))]
-    assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
+    check_collision(wit);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_method_receiver_collisions_keep_the_resource_and_parameter_origins() {
+    let wit = "package a:b; interface store { resource entry { swap: func(entry: u32); } } world w { import store; }";
+    let generated = generate(wit, None);
+    assert!(matches!(&generated, Err(WitGenError::NameCollision { name, .. }) if name == "entry"));
+    compare_diagnostic(wit, "", generated.as_ref().err());
 }
 
 #[test]
@@ -2859,9 +2928,17 @@ fn combined_bindings_preserve_errors_and_own_independent_texts() {
             WIT_COLLISION,
         ),
     ] {
+        let selected = (!selector.is_empty()).then_some(selector);
+        compare_diagnostic(source, selector, generate(source, selected).as_ref().err());
         assert_eq!(wit_bindings(source.as_bytes(), selector).unwrap_err(), code);
     }
     let oversized = vec![b' '; MAX_WIT_BYTES + 1];
+    let oversized_source = std::str::from_utf8(&oversized).unwrap();
+    compare_diagnostic(
+        oversized_source,
+        "",
+        generate(oversized_source, None).as_ref().err(),
+    );
     assert_eq!(wit_bindings(&oversized, "").unwrap_err(), WIT_TOO_LARGE);
     let mut source = PLUGIN_WIT.as_bytes().to_vec();
     let first = wit_bindings(&source, "").unwrap();

@@ -250,7 +250,7 @@ call every function and fail in every way a call fails. `vesper-glue merge
 
 When the Rust tests never reach an edge, add a test at the tag that calls the
 exports at that edge and merge its trimmed rows. The recorder patch carries
-such tests, for example `vesper-crucible`'s `tests/record_depth.rs` and a
+such tests, for example `vesper-ebpf`'s `tests/record_depth.rs` and a
 `vesper-serde` test that reads the float boundaries in
 `tools/goldens/serde-float-boundaries.txt`.
 

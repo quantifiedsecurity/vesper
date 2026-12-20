@@ -37,6 +37,7 @@ use self::wit::{
     NORMAL,
     INLINE_EXPORT,
     FLAGS,
+    SETTER,
 };
 use self::wit_types::{
     BORROW,
@@ -44,13 +45,16 @@ use self::wit_types::{
     EXPORT_SPACE,
     LINEAR,
     Names,
+    Origin,
     TYPE_SPACE,
     UNDEFINED,
     camel,
     claim,
+    claim_parameter,
     declaration_order,
     definition,
     docs,
+    lookup,
     names,
     raw,
     snake,
@@ -67,6 +71,7 @@ pub struct Plan {
     modes: ChunkSeq[u8],
     declarations: ChunkSeq[u64],
     claims: Names,
+    active: u64,
     row: ChunkSeq[u8],
     output: ChunkSeq[u8],
 }
@@ -134,6 +139,7 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
         modes: ChunkSeq::new[u8](),
         declarations: ChunkSeq::new[u64](),
         claims: names(),
+        active: 0,
         row: ChunkSeq::new[u8](),
         output: ChunkSeq::new[u8](),
     };
@@ -202,7 +208,7 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
     p
 }
 
-fn ordered_members(in doc: Document, in p: Plan) -> ChunkSeq[u64] eff [Fail[u64]] {
+fn ordered_members(in doc: Document, inout p: Plan) -> ChunkSeq[u64] eff [Fail[u64]] {
     let mut members = ChunkSeq::new[u64]();
     let mut seen = ChunkSeq::new[bool]();
     for i in 0..doc.scopes.len() {
@@ -219,7 +225,13 @@ fn ordered_members(in doc: Document, in p: Plan) -> ChunkSeq[u64] eff [Fail[u64]
             let s = scope(in doc, id);
             for j in s.members.pos..s.members.end {
                 let extension = item(in doc, j).extension;
+                // Every setter has a validated getter. The resolved pair
+                // starts with the getter, even across a world include.
+                if extension == SETTER {
+                    continue;
+                }
                 if extension != NORMAL && extension != FLAGS {
+                    p.active = j;
                     return Fail::raise(UNSUPPORTED);
                 }
                 members.push(j);
@@ -248,13 +260,14 @@ fn resources(
     in b: Slice[u8],
     in doc: Document,
     in members: Slice[u64],
-    inout p.{claims, modes, output, exports}: Plan,
+    inout p.{claims, modes, output, exports, active}: Plan,
 ) eff [Fail[u64]] {
     for i in members {
         let m = item(in doc, i);
         if m.kind != RESOURCE {
             continue;
         }
+        p.active = i;
         for j in 0..p.exports.len() {
             if m.owner != doc.selected && p.exports.try_get(j).unwrap_or(doc.selected) == m.owner {
                 Fail::raise(UNSUPPORTED);
@@ -269,8 +282,9 @@ fn resources(
         text(inout p.output, in "linear struct ");
         let start = p.output.len();
         camel(in b, m.name, inout p.output);
+        p.claims.current = Origin::Declared(i);
         claim(inout p.claims, TYPE_SPACE, in p.output[start..p.output.len()]);
-        text(inout p.output, in " {\n    rep_idx: u32,\n    generation: u32\n}\n");
+        text(inout p.output, in " {\n    rep_idx: u32,\n    generation: u32,\n}\n");
         p.modes.try_set(i, LINEAR);
     }
 }
@@ -295,7 +309,7 @@ fn operation(
     m: Member,
     s: Scope,
     guest: bool,
-    inout p.{claims, output, modes, row}: Plan,
+    inout p.{claims, output, modes, row, active}: Plan,
 ) eff [Fail[u64]] {
     docs(in b, m.docs, in INDENT, inout p.output);
     text(inout p.output, in "    fn ");
@@ -308,8 +322,10 @@ fn operation(
             field.push(UNDERSCORE);
         }
         field.extend(in p.output[start..p.output.len()]);
+        p.claims.current = Origin::ExportField(p.active);
         claim(inout p.claims, EXPORT_SPACE, in field.as_slice());
     } else {
+        p.claims.current = Origin::Operation(p.active);
         claim(inout p.claims, m.owner, in p.output[start..p.output.len()]);
     }
     let mut c = m.body;
@@ -327,7 +343,7 @@ fn operation(
         text(inout p.output, in "in ");
         let pos = p.output.len();
         snake(in b, m.prefix, true, inout p.output);
-        claim(inout params, TYPE_SPACE, in p.output[pos..p.output.len()]);
+        claim_parameter(inout params, inout p.claims, m.prefix, in p.output[pos..p.output.len()]);
         text(inout p.output, in ": ");
         camel(in b, m.prefix, inout p.output);
         separator = true;
@@ -351,7 +367,7 @@ fn operation(
         }
         let pos = p.output.len();
         snake(in b, param, true, inout p.output);
-        claim(inout params, TYPE_SPACE, in p.output[pos..p.output.len()]);
+        claim_parameter(inout params, inout p.claims, param, in p.output[pos..p.output.len()]);
         text(inout p.output, in ": ");
         p.output.extend(in ty.as_slice());
         separator = true;
@@ -386,11 +402,12 @@ fn operation(
     text(inout p.output, in ";\n");
 }
 
-fn destructor(in b: Slice[u8], m: Member, inout p.{claims, output}: Plan) eff [Fail[u64]] {
+fn destructor(in b: Slice[u8], m: Member, inout p.{claims, output, active}: Plan) eff [Fail[u64]] {
     text(inout p.output, in "    // Drops the handle; rejected while a borrow is live.\n    fn ");
     let start = p.output.len();
     snake(in b, m.name, false, inout p.output);
     text(inout p.output, in "_drop");
+    p.claims.current = Origin::Destructor(p.active);
     claim(inout p.claims, m.owner, in p.output[start..p.output.len()]);
     text(inout p.output, in "(sink ");
     snake(in b, m.name, true, inout p.output);
@@ -402,6 +419,18 @@ fn destructor(in b: Slice[u8], m: Member, inout p.{claims, output}: Plan) eff [F
 fn block(in b: Slice[u8], in doc: Document, id: u64, guest: bool, inout p: Plan) eff [Fail[u64]] {
     let s = scope(in doc, id);
     if guest {
+        // Rust checks re-exported resources only after lowering imports.
+        if !s.world {
+            for i in s.members.pos..s.members.end {
+                let m = item(in doc, i);
+                if m.kind == USE
+                    && item(in doc, lookup(in b, in doc, id, m.name)).kind == RESOURCE
+                {
+                    p.active = i;
+                    Fail::raise(UNSUPPORTED);
+                }
+            }
+        }
         text(
             inout p.output,
             in if s.world {
@@ -429,6 +458,11 @@ fn block(in b: Slice[u8], in doc: Document, id: u64, guest: bool, inout p: Plan)
     if !s.world && guest {
         text(inout p.output, in "Export");
     }
+    p.claims.current = if guest {
+        Origin::Exported(id)
+    } else {
+        Origin::Imported(id)
+    };
     claim(inout p.claims, TYPE_SPACE, in p.output[start..p.output.len()]);
     if !guest {
         if p.row.len() > 0 {
@@ -446,6 +480,7 @@ fn block(in b: Slice[u8], in doc: Document, id: u64, guest: bool, inout p: Plan)
             || (guest && m.kind == EXPORT_FUNC)
             || (!guest && m.kind == IMPORT_FUNC)
         {
+            p.active = i;
             operation(in b, in doc, m, s, guest, inout p);
             if p.output.len() > MAX_OUTPUT {
                 Fail::raise(TOO_LARGE);
@@ -456,6 +491,7 @@ fn block(in b: Slice[u8], in doc: Document, id: u64, guest: bool, inout p: Plan)
         for i in s.members.pos..s.members.end {
             let m = item(in doc, i);
             if m.kind == RESOURCE {
+                p.active = i;
                 destructor(in b, m, inout p);
             }
         }
@@ -491,8 +527,13 @@ fn lower_declaration(
 }
 
 pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
-    let selected = scope(in doc, doc.selected);
     let mut p = plan(in doc, doc.selected);
+    emit(in b, in doc, inout p);
+    p
+}
+
+pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
+    let selected = scope(in doc, doc.selected);
     for i in 0..doc.items.len() {
         p.modes.push(UNDEFINED);
     }
@@ -503,7 +544,7 @@ pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
         in "`. Do not edit.\n// WIT own<T> is a linear handle passed `sink`; borrow<T> is an `in` projection.\n",
     );
     docs(in b, selected.docs, in "", inout p.output);
-    let members = ordered_members(in doc, in p);
+    let members = ordered_members(in doc, inout p);
     resources(in b, in doc, in members.as_slice(), inout p);
     let order = declaration_order(in b, in doc, in members.as_slice());
     p.declarations = visible(
@@ -512,8 +553,11 @@ pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
         in order.as_slice(),
         in p.imports.as_slice(),
         in p.exports.as_slice(),
+        inout p.active,
     );
     for i in p.declarations.as_slice() {
+        p.active = i;
+        p.claims.current = Origin::Declared(i);
         lower_declaration(in b, in doc, i, inout p.modes, inout p.claims, inout p.output);
     }
     for i in 0..p.imports.len() {
@@ -537,5 +581,4 @@ pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
     if p.output.len() > MAX_OUTPUT {
         return Fail::raise(TOO_LARGE);
     }
-    p
 }

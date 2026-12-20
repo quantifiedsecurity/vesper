@@ -879,7 +879,6 @@ mod reusable {
             );
             let direct = wasm_plugin(input, &args, FUEL, A, &mut [], &mut []);
             assert_eq!((direct.status, direct.value), (OK, expected));
-            assert_eq!(direct.consumed, hosted_consumed);
             let mut job = wasm_job(input, &args, FUEL, A, QUANTUM).unwrap();
             let mut slices = 0;
             loop {
@@ -921,6 +920,7 @@ mod reusable {
                 (scoped.instances, scoped.cancelled, scoped.poisoned),
                 (2, 0, 0)
             );
+            assert_eq!(direct.consumed, hosted_consumed);
             assert_eq!(
                 &scoped_trace[..result.count as usize],
                 &events[..result.count as usize]

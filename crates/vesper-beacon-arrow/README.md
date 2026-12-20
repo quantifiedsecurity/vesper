@@ -136,7 +136,13 @@ directly through their generated native bindings.
   64-bit values return the packed items. A list's child uses its own row
   coordinates. `reader_columns` builds the column-major lengths and data
   for `writer_batch`. It rejects null structures or null list elements
-  that the writer cannot represent. Tests rebuild logs, metrics including
+  that the writer cannot represent. For span events, links and metric
+  exemplars, `child_parents` converts the parent column between absolute
+  IDs and wire IDs. Transport encoding uses differences within runs of
+  equal event names, link trace IDs or typed exemplar values. Plain
+  encoding leaves the IDs unchanged. The function rejects invalid keys
+  or unrepresentable differences and clears the output on failure.
+  Tests rebuild logs, metrics including
   empty and populated histograms, and traces from resolved values and
   compare every decoded Arrow batch. The lower-level `stream_next`
   remains available to consumers that manage their own dictionary storage.

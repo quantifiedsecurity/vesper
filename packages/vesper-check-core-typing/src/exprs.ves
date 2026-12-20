@@ -505,7 +505,9 @@ pub const QUERY_METHOD: u64 = 2;
 pub const QUERY_RECEIVER: u64 = 3;
 pub const QUERY_ENCLOSING: u64 = 4;
 pub const QUERY_PATH: u64 = 5;
-pub const QUERY_WIDTH: u64 = 6;
+pub const QUERY_EXPECTED: u64 = 6;
+pub const QUERY_TARG0: u64 = 7;
+pub const QUERY_WIDTH: u64 = 8;
 // A call row (`Ck::calls`): start, end, variable count.
 pub const CALL_ROW_COUNT: u64 = 2;
 pub const CALL_ROW_WIDTH: u64 = 3;
@@ -9396,26 +9398,61 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         if op != NONE32 {
             return op_call(inout ck, ex, ck.fsig(op));
         }
-        if ex.n != 0 && is_path_name(in ck, callee.x) {
-            // `Trait::method(receiver, ..)` or `Model::method(..)`: a trait
-            // call on the first argument's type.
-            let receiver_ty = receiver_type(inout ck, actual_arg(in ck, ex, 0).expr);
-            if !ck.skip && receiver_ty != hole {
-                let index = trait_call_index(
-                    inout ck,
-                    receiver_ty,
-                    callee.x,
-                    ex.start,
-                    ex.end,
-                    true,
-                    true,
-                );
-                if index == TRAIT_REPORTED {
-                    return hole;
+        if is_path_name(in ck, callee.x) {
+            // `Trait::method(..)`, `Model::method(..)`, `Type::method(..)`, or
+            // `T::method(..)`: receiver-based or receiverless static trait call.
+            let mut consumed_targ0 = false;
+            let mut receiver_ty = NONE32;
+            if callee.y != 0 && callee.y != NONE32 {
+                let head_sym = callee.y -% 1;
+                let adt_idx = ck.ctx.world.lookup(head_sym);
+                if adt_idx != NONE32 {
+                    let adt = ck.ctx.world.adt(adt_idx);
+                    if adt.gn != 0 && w(ex.m) == w(adt.gn) {
+                        let targs = explicit_types(inout ck, ex);
+                        receiver_ty = ck.ctx.types.named(head_sym, in targs);
+                    }
                 }
-                if index != NONE32 {
-                    return apply(inout ck, ck.fsig(index), ex, NONE32, expected);
+            }
+            let already_answered = answered_function(in ck, ex.start, ex.end) != NONE32
+                || answered_diagnostic(in ck, ex.start, ex.end);
+            if !already_answered && receiver_ty == NONE32 && ex.n != 0 {
+                let saved_skip = ck.skip;
+                let saved_queries = ck.queries.len();
+                let arg0_ty = receiver_type(inout ck, actual_arg(in ck, ex, 0).expr);
+                if !ck.skip && arg0_ty != hole {
+                    receiver_ty = arg0_ty;
+                } else {
+                    ck.queries.truncate(saved_queries);
                 }
+                ck.skip = saved_skip;
+            }
+            let targ0_ty = if !already_answered && ex.m != 0 {
+                call_type_argument(inout ck, ex, 0)
+            } else {
+                NONE32
+            };
+            let expected_ty = if expected == hole { NONE32 } else { expected };
+            let index = trait_path_call_index(
+                inout ck,
+                receiver_ty,
+                expected_ty,
+                targ0_ty,
+                callee.x,
+                ex.start,
+                ex.end,
+                inout consumed_targ0,
+            );
+            if index == TRAIT_REPORTED {
+                return hole;
+            }
+            if index != NONE32 {
+                let mut call_ex = ex;
+                if consumed_targ0 && ex.m != 0 {
+                    call_ex.b = inc32w(ex.b);
+                    call_ex.m = ex.m -% 1;
+                }
+                return apply(inout ck, ck.fsig(index), call_ex, NONE32, expected);
             }
         }
         if unknown_callee(in ck, callee.x) {
@@ -9871,6 +9908,58 @@ pub fn trait_call_index(
     report: bool,
     path: bool,
 ) -> u32 {
+    let mut consumed = false;
+    trait_call_index_ext(
+        inout ck,
+        receiver_ty,
+        NONE32,
+        NONE32,
+        method,
+        start,
+        end,
+        report,
+        path,
+        inout consumed,
+    )
+}
+
+pub fn trait_path_call_index(
+    inout ck: Ck,
+    receiver_ty: u32,
+    expected_ty: u32,
+    targ0_ty: u32,
+    method: u32,
+    start: u64,
+    end: u64,
+    inout consumed_targ0: bool,
+) -> u32 {
+    trait_call_index_ext(
+        inout ck,
+        receiver_ty,
+        expected_ty,
+        targ0_ty,
+        method,
+        start,
+        end,
+        true,
+        true,
+        inout consumed_targ0,
+    )
+}
+
+fn trait_call_index_ext(
+    inout ck: Ck,
+    receiver_ty: u32,
+    expected_ty: u32,
+    targ0_ty: u32,
+    method: u32,
+    start: u64,
+    end: u64,
+    report: bool,
+    path: bool,
+    inout consumed_targ0: bool,
+) -> u32 {
+    consumed_targ0 = false;
     let answers = ck.answers.len() / ANSWER_WIDTH;
     for a in 0..answers {
         let row = a *% ANSWER_WIDTH;
@@ -9879,6 +9968,7 @@ pub fn trait_call_index(
         {
             let first = u64_at(in ck.answers, add(row, ANSWER_A));
             if u64_at(in ck.answers, add(row, ANSWER_KIND)) == ANSWER_FUNCTION {
+                consumed_targ0 = u64_at(in ck.answers, add(row, ANSWER_B)) != 0;
                 return fn_index(in ck, n32(first));
             }
             if report {
@@ -9911,6 +10001,8 @@ pub fn trait_call_index(
     ck.queries.push(w(receiver_ty));
     ck.queries.push(w(ck.current));
     ck.queries.push(if path { 1 } else { 0 });
+    ck.queries.push(w(expected_ty));
+    ck.queries.push(w(targ0_ty));
     NONE32
 }
 

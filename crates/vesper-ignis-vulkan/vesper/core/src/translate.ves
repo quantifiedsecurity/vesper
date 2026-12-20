@@ -1,0 +1,783 @@
+// Translation of the planner's D3D12 enhanced-barrier vocabulary to Vulkan
+// synchronization2 (`VkPipelineStageFlags2`, `VkAccessFlags2`,
+// `VkImageLayout`).
+//
+// This module is pure data mapping. The mapping is conservative: aggregate
+// D3D12 scopes become the smallest Vulkan stage set that covers every scope
+// they supersede, and every D3D12 access becomes all of the Vulkan accesses it
+// can perform (a UAV is a read and a write). Scopes and accesses that need
+// features this backend does not enable (ray tracing, transform feedback,
+// variable-rate shading, split barriers) are rejected with a `TranslateError`,
+// never dropped.
+//
+// Bit sets cross the module boundary as raw `u32` patterns, the way the
+// planner exports them; layouts are the position in the planner's layout enum.
+use self::format::{ASPECT_COLOR, ASPECT_DEPTH, ASPECT_STENCIL, Planes};
+
+// `D3D12_BARRIER_SYNC` bits.
+pub const SYNC_NONE: u32 = 0;
+pub const SYNC_ALL: u32 = 0x1;
+pub const SYNC_DRAW: u32 = 0x2;
+pub const SYNC_INDEX_INPUT: u32 = 0x4;
+pub const SYNC_VERTEX_SHADING: u32 = 0x8;
+pub const SYNC_PIXEL_SHADING: u32 = 0x10;
+pub const SYNC_DEPTH_STENCIL: u32 = 0x20;
+pub const SYNC_RENDER_TARGET: u32 = 0x40;
+pub const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub const SYNC_RAYTRACING: u32 = 0x100;
+pub const SYNC_COPY: u32 = 0x200;
+pub const SYNC_RESOLVE: u32 = 0x400;
+pub const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+pub const SYNC_ALL_SHADING: u32 = 0x1000;
+pub const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+pub const SYNC_EMIT_RTAS_POSTBUILD_INFO: u32 = 0x4000;
+pub const SYNC_CLEAR_UAV: u32 = 0x8000;
+pub const SYNC_BUILD_RTAS: u32 = 0x800000;
+pub const SYNC_COPY_RTAS: u32 = 0x1000000;
+pub const SYNC_SPLIT: u32 = 0x80000000;
+
+// `D3D12_BARRIER_ACCESS` bits (COMMON is 0).
+pub const ACCESS_COMMON: u32 = 0;
+pub const ACCESS_VERTEX_BUFFER: u32 = 0x1;
+pub const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+pub const ACCESS_INDEX_BUFFER: u32 = 0x4;
+pub const ACCESS_RENDER_TARGET: u32 = 0x8;
+pub const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+pub const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+pub const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+pub const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+pub const ACCESS_STREAM_OUTPUT: u32 = 0x100;
+pub const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
+pub const ACCESS_COPY_DEST: u32 = 0x400;
+pub const ACCESS_COPY_SOURCE: u32 = 0x800;
+pub const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+pub const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+pub const ACCESS_RTAS_READ: u32 = 0x4000;
+pub const ACCESS_RTAS_WRITE: u32 = 0x8000;
+pub const ACCESS_SHADING_RATE_SOURCE: u32 = 0x10000;
+pub const ACCESS_NO_ACCESS: u32 = 0x80000000;
+
+// Layouts, numbered in the planner's enum order.
+pub const LAYOUT_UNDEFINED: u32 = 0;
+pub const LAYOUT_COMMON: u32 = 1;
+pub const LAYOUT_GENERIC_READ: u32 = 2;
+pub const LAYOUT_RENDER_TARGET: u32 = 3;
+pub const LAYOUT_UNORDERED_ACCESS: u32 = 4;
+pub const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 5;
+pub const LAYOUT_DEPTH_STENCIL_READ: u32 = 6;
+pub const LAYOUT_SHADER_RESOURCE: u32 = 7;
+pub const LAYOUT_COPY_SOURCE: u32 = 8;
+pub const LAYOUT_COPY_DEST: u32 = 9;
+pub const LAYOUT_RESOLVE_SOURCE: u32 = 10;
+pub const LAYOUT_RESOLVE_DEST: u32 = 11;
+pub const LAYOUT_SHADING_RATE_SOURCE: u32 = 12;
+pub const LAYOUT_DIRECT_COMMON: u32 = 13;
+pub const LAYOUT_DIRECT_GENERIC_READ: u32 = 14;
+pub const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 15;
+pub const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 16;
+pub const LAYOUT_DIRECT_COPY_SOURCE: u32 = 17;
+pub const LAYOUT_DIRECT_COPY_DEST: u32 = 18;
+pub const LAYOUT_COMPUTE_COMMON: u32 = 19;
+pub const LAYOUT_COMPUTE_GENERIC_READ: u32 = 20;
+pub const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 21;
+pub const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 22;
+pub const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 23;
+pub const LAYOUT_COMPUTE_COPY_DEST: u32 = 24;
+
+// `VkPipelineStageFlagBits2`.
+pub const STAGE_NONE: u64 = 0;
+pub const STAGE_TOP_OF_PIPE: u64 = 0x1;
+pub const STAGE_DRAW_INDIRECT: u64 = 0x2;
+pub const STAGE_VERTEX_INPUT: u64 = 0x4;
+pub const STAGE_VERTEX_SHADER: u64 = 0x8;
+pub const STAGE_TESS_CONTROL_SHADER: u64 = 0x10;
+pub const STAGE_TESS_EVALUATION_SHADER: u64 = 0x20;
+pub const STAGE_GEOMETRY_SHADER: u64 = 0x40;
+pub const STAGE_FRAGMENT_SHADER: u64 = 0x80;
+pub const STAGE_EARLY_FRAGMENT_TESTS: u64 = 0x100;
+pub const STAGE_LATE_FRAGMENT_TESTS: u64 = 0x200;
+pub const STAGE_COLOR_ATTACHMENT_OUTPUT: u64 = 0x400;
+pub const STAGE_COMPUTE_SHADER: u64 = 0x800;
+pub const STAGE_ALL_TRANSFER: u64 = 0x1000;
+pub const STAGE_BOTTOM_OF_PIPE: u64 = 0x2000;
+pub const STAGE_HOST: u64 = 0x4000;
+pub const STAGE_ALL_GRAPHICS: u64 = 0x8000;
+pub const STAGE_ALL_COMMANDS: u64 = 0x10000;
+pub const STAGE_COPY: u64 = 0x100000000;
+pub const STAGE_RESOLVE: u64 = 0x200000000;
+pub const STAGE_BLIT: u64 = 0x400000000;
+pub const STAGE_CLEAR: u64 = 0x800000000;
+pub const STAGE_INDEX_INPUT: u64 = 0x1000000000;
+pub const STAGE_VERTEX_ATTRIBUTE_INPUT: u64 = 0x2000000000;
+pub const STAGE_PRE_RASTERIZATION_SHADERS: u64 = 0x4000000000;
+
+// `VkAccessFlagBits2`.
+pub const VK_ACCESS_NONE: u64 = 0;
+pub const VK_ACCESS_INDIRECT_COMMAND_READ: u64 = 0x1;
+pub const VK_ACCESS_INDEX_READ: u64 = 0x2;
+pub const VK_ACCESS_VERTEX_ATTRIBUTE_READ: u64 = 0x4;
+pub const VK_ACCESS_UNIFORM_READ: u64 = 0x8;
+pub const VK_ACCESS_INPUT_ATTACHMENT_READ: u64 = 0x10;
+pub const VK_ACCESS_COLOR_ATTACHMENT_READ: u64 = 0x80;
+pub const VK_ACCESS_COLOR_ATTACHMENT_WRITE: u64 = 0x100;
+pub const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ: u64 = 0x200;
+pub const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE: u64 = 0x400;
+pub const VK_ACCESS_TRANSFER_READ: u64 = 0x800;
+pub const VK_ACCESS_TRANSFER_WRITE: u64 = 0x1000;
+pub const VK_ACCESS_MEMORY_READ: u64 = 0x8000;
+pub const VK_ACCESS_MEMORY_WRITE: u64 = 0x10000;
+pub const VK_ACCESS_SHADER_SAMPLED_READ: u64 = 0x100000000;
+pub const VK_ACCESS_SHADER_STORAGE_READ: u64 = 0x200000000;
+pub const VK_ACCESS_SHADER_STORAGE_WRITE: u64 = 0x400000000;
+
+// `VkImageLayout`.
+pub const IMAGE_UNDEFINED: u32 = 0;
+pub const IMAGE_GENERAL: u32 = 1;
+pub const IMAGE_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+pub const IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
+pub const IMAGE_DEPTH_STENCIL_READ_ONLY_OPTIMAL: u32 = 4;
+pub const IMAGE_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
+pub const IMAGE_TRANSFER_SRC_OPTIMAL: u32 = 6;
+pub const IMAGE_TRANSFER_DST_OPTIMAL: u32 = 7;
+
+// `VK_REMAINING_MIP_LEVELS` and `VK_REMAINING_ARRAY_LAYERS`, and the planner's
+// "all remaining planes".
+pub const REMAINING: u32 = 4294967295;
+
+pub copy enum TranslateError {
+    Translated,
+    // Sync bits with no supported Vulkan stage (`rest` holds them).
+    UnsupportedSync,
+    // Access bits with no supported Vulkan access (`rest` holds them).
+    UnsupportedAccess,
+    UnsupportedLayout,
+    // A `SYNC_SPLIT` half reached the per-barrier translation. Split barriers
+    // are paired per queue stream first (split.ves) and translated as the
+    // whole barrier; an unpaired half is this error.
+    SplitBarrier,
+    // The planner never emits `LayoutAfter = UNDEFINED`; a hand-built one is
+    // rejected because Vulkan forbids transitioning *to* `UNDEFINED`.
+    UndefinedLayoutAfter,
+    // The subresource range has no plane this image's format exposes.
+    PlaneOutOfRange,
+}
+
+// A translated mask, or the error with the raw bits that have no translation.
+pub copy struct Mask {
+    err: TranslateError,
+    bits: u64,
+    rest: u32,
+}
+
+pub copy struct Layout {
+    err: TranslateError,
+    layout: u32,
+}
+
+fn mask_ok(bits: u64) -> Mask {
+    Mask { err: TranslateError::Translated, bits, rest: 0 }
+}
+
+fn mask_err(err: TranslateError, rest: u32) -> Mask {
+    Mask { err, bits: 0, rest }
+}
+
+// The accumulator of a table-driven translation: D3D12 bits still to place
+// and the Vulkan mask so far.
+copy struct Acc {
+    rest: u32,
+    bits: u64,
+}
+
+fn take(inout acc: Acc, d3d: u32, vk: u64) {
+    if (acc.rest & d3d) != 0 {
+        acc.bits = acc.bits | vk;
+        acc.rest = acc.rest ^ (acc.rest & d3d);
+    }
+}
+
+// Maps a D3D12 sync scope to Vulkan stages. `SYNC_NONE` maps to `STAGE_NONE`.
+pub fn stages(sync: u32) -> Mask {
+    if (sync & SYNC_SPLIT) != 0 && sync != SYNC_NONE {
+        return mask_err(TranslateError::SplitBarrier, 0);
+    }
+    let mut acc = Acc { rest: sync, bits: STAGE_NONE };
+    take(inout acc, SYNC_ALL, STAGE_ALL_COMMANDS);
+    take(inout acc, SYNC_DRAW, STAGE_ALL_GRAPHICS);
+    // D3D12 index input is the input assembler, which also fetches vertex
+    // buffers; VERTEX_INPUT is INDEX_INPUT | VERTEX_ATTRIBUTE_INPUT.
+    take(inout acc, SYNC_INDEX_INPUT, STAGE_VERTEX_INPUT);
+    // D3D12 VERTEX_BUFFER accesses synchronize with VERTEX_SHADING.
+    take(inout acc, SYNC_VERTEX_SHADING, STAGE_VERTEX_SHADER | STAGE_VERTEX_ATTRIBUTE_INPUT);
+    take(inout acc, SYNC_PIXEL_SHADING, STAGE_FRAGMENT_SHADER);
+    take(inout acc, SYNC_DEPTH_STENCIL, STAGE_EARLY_FRAGMENT_TESTS | STAGE_LATE_FRAGMENT_TESTS);
+    take(inout acc, SYNC_RENDER_TARGET, STAGE_COLOR_ATTACHMENT_OUTPUT);
+    take(inout acc, SYNC_COMPUTE_SHADING, STAGE_COMPUTE_SHADER);
+    // `vkCmdFillBuffer` and `vkCmdClearColorImage` run in the CLEAR stage,
+    // which D3D12 counts as copy work.
+    take(inout acc, SYNC_COPY, STAGE_COPY | STAGE_CLEAR);
+    take(inout acc, SYNC_RESOLVE, STAGE_RESOLVE);
+    take(inout acc, SYNC_EXECUTE_INDIRECT, STAGE_DRAW_INDIRECT);
+    take(
+        inout acc,
+        SYNC_ALL_SHADING,
+        STAGE_PRE_RASTERIZATION_SHADERS
+            | STAGE_VERTEX_ATTRIBUTE_INPUT
+            | STAGE_FRAGMENT_SHADER
+            | STAGE_COMPUTE_SHADER,
+    );
+    take(
+        inout acc,
+        SYNC_NON_PIXEL_SHADING,
+        STAGE_PRE_RASTERIZATION_SHADERS | STAGE_VERTEX_ATTRIBUTE_INPUT | STAGE_COMPUTE_SHADER,
+    );
+    take(inout acc, SYNC_CLEAR_UAV, STAGE_CLEAR);
+    if acc.rest != 0 {
+        return mask_err(TranslateError::UnsupportedSync, acc.rest);
+    }
+    mask_ok(acc.bits)
+}
+
+// Maps a D3D12 access to Vulkan accesses performed under `stage_mask`.
+//
+// `ACCESS_NO_ACCESS`, or any access under an empty stage mask, is none.
+// `ACCESS_COMMON` (zero) is any access compatible with the common layout, so
+// it conservatively becomes `MEMORY_READ | MEMORY_WRITE`.
+pub fn accesses(access: u32, stage_mask: u64) -> Mask {
+    if access == ACCESS_NO_ACCESS || stage_mask == STAGE_NONE {
+        return mask_ok(VK_ACCESS_NONE);
+    }
+    if access == ACCESS_COMMON {
+        return mask_ok(VK_ACCESS_MEMORY_READ | VK_ACCESS_MEMORY_WRITE);
+    }
+    let mut acc = Acc { rest: access, bits: VK_ACCESS_NONE };
+    take(inout acc, ACCESS_VERTEX_BUFFER, VK_ACCESS_VERTEX_ATTRIBUTE_READ);
+    take(inout acc, ACCESS_CONSTANT_BUFFER, VK_ACCESS_UNIFORM_READ);
+    take(inout acc, ACCESS_INDEX_BUFFER, VK_ACCESS_INDEX_READ);
+    take(
+        inout acc,
+        ACCESS_RENDER_TARGET,
+        VK_ACCESS_COLOR_ATTACHMENT_READ | VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+    );
+    take(
+        inout acc,
+        ACCESS_UNORDERED_ACCESS,
+        VK_ACCESS_SHADER_STORAGE_READ | VK_ACCESS_SHADER_STORAGE_WRITE,
+    );
+    take(
+        inout acc,
+        ACCESS_DEPTH_STENCIL_WRITE,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+    );
+    take(inout acc, ACCESS_DEPTH_STENCIL_READ, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ);
+    take(
+        inout acc,
+        ACCESS_SHADER_RESOURCE,
+        VK_ACCESS_SHADER_SAMPLED_READ | VK_ACCESS_SHADER_STORAGE_READ,
+    );
+    take(inout acc, ACCESS_INDIRECT_ARGUMENT, VK_ACCESS_INDIRECT_COMMAND_READ);
+    take(inout acc, ACCESS_COPY_DEST, VK_ACCESS_TRANSFER_WRITE);
+    take(inout acc, ACCESS_COPY_SOURCE, VK_ACCESS_TRANSFER_READ);
+    take(inout acc, ACCESS_RESOLVE_DEST, VK_ACCESS_TRANSFER_WRITE);
+    take(inout acc, ACCESS_RESOLVE_SOURCE, VK_ACCESS_TRANSFER_READ);
+    if acc.rest != 0 {
+        return mask_err(TranslateError::UnsupportedAccess, acc.rest);
+    }
+    mask_ok(acc.bits)
+}
+
+fn layout_ok(layout: u32) -> Layout {
+    Layout { err: TranslateError::Translated, layout }
+}
+
+// Maps a D3D12 layout to a Vulkan image layout. Queue-specific D3D12 layouts
+// map to the same Vulkan layout as their generic form: Vulkan expresses queue
+// affinity through queue families, not layouts. An unknown value is
+// `UnsupportedLayout`.
+pub fn image_layout(layout: u32) -> Layout {
+    match layout {
+        0 => layout_ok(IMAGE_UNDEFINED),
+        1 => layout_ok(IMAGE_GENERAL),
+        // READ_ONLY_OPTIMAL does not admit transfer reads; GENERAL does.
+        2 => layout_ok(IMAGE_GENERAL),
+        3 => layout_ok(IMAGE_COLOR_ATTACHMENT_OPTIMAL),
+        4 => layout_ok(IMAGE_GENERAL),
+        5 => layout_ok(IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        6 => layout_ok(IMAGE_DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+        7 => layout_ok(IMAGE_SHADER_READ_ONLY_OPTIMAL),
+        8 => layout_ok(IMAGE_TRANSFER_SRC_OPTIMAL),
+        9 => layout_ok(IMAGE_TRANSFER_DST_OPTIMAL),
+        10 => layout_ok(IMAGE_TRANSFER_SRC_OPTIMAL),
+        11 => layout_ok(IMAGE_TRANSFER_DST_OPTIMAL),
+        13 => layout_ok(IMAGE_GENERAL),
+        14 => layout_ok(IMAGE_GENERAL),
+        15 => layout_ok(IMAGE_GENERAL),
+        16 => layout_ok(IMAGE_SHADER_READ_ONLY_OPTIMAL),
+        17 => layout_ok(IMAGE_TRANSFER_SRC_OPTIMAL),
+        18 => layout_ok(IMAGE_TRANSFER_DST_OPTIMAL),
+        19 => layout_ok(IMAGE_GENERAL),
+        20 => layout_ok(IMAGE_GENERAL),
+        21 => layout_ok(IMAGE_GENERAL),
+        22 => layout_ok(IMAGE_SHADER_READ_ONLY_OPTIMAL),
+        23 => layout_ok(IMAGE_TRANSFER_SRC_OPTIMAL),
+        24 => layout_ok(IMAGE_TRANSFER_DST_OPTIMAL),
+        _ => Layout { err: TranslateError::UnsupportedLayout, layout: IMAGE_UNDEFINED },
+    }
+}
+
+// The planner's `SubresourceRange`, in declaration order.
+pub copy struct SubresourceRange {
+    first_mip: u32,
+    mip_count: u32,
+    first_slice: u32,
+    slice_count: u32,
+    first_plane: u32,
+    plane_count: u32,
+}
+
+pub fn range_all() -> SubresourceRange {
+    SubresourceRange {
+        first_mip: 0,
+        mip_count: REMAINING,
+        first_slice: 0,
+        slice_count: REMAINING,
+        first_plane: 0,
+        plane_count: REMAINING,
+    }
+}
+
+// `VkImageSubresourceRange`.
+pub copy struct ImageRange {
+    err: TranslateError,
+    aspect_mask: u32,
+    base_mip_level: u32,
+    level_count: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+fn range_err() -> ImageRange {
+    ImageRange {
+        err: TranslateError::PlaneOutOfRange,
+        aspect_mask: 0,
+        base_mip_level: 0,
+        level_count: 0,
+        base_array_layer: 0,
+        layer_count: 0,
+    }
+}
+
+fn total_planes(planes: Planes) -> u32 {
+    match planes {
+        Planes::DepthStencil => 2,
+        _ => 1,
+    }
+}
+
+// The Vulkan aspect of D3D12 plane `plane` (depth is plane 0, stencil 1).
+fn plane_aspect(planes: Planes, plane: u32) -> u32 {
+    match planes {
+        Planes::Color => ASPECT_COLOR,
+        _ => {
+            if plane == 0 {
+                ASPECT_DEPTH
+            } else {
+                ASPECT_STENCIL
+            }
+        }
+    }
+}
+
+// Maps a D3D12 subresource box to a `VkImageSubresourceRange`. The all-ones
+// counts are `VK_REMAINING_*`, which has the same value.
+pub fn subresource_range(range: SubresourceRange, planes: Planes) -> ImageRange {
+    let total = total_planes(planes);
+    if range.first_plane >= total || range.plane_count == 0 {
+        return range_err();
+    }
+    let mut last = total;
+    if range.plane_count != REMAINING {
+        let end = range.first_plane +% range.plane_count;
+        // `first_plane < total` and `plane_count != REMAINING` keep the sum from
+        // wrapping.
+        if end > total {
+            return range_err();
+        }
+        last = end;
+    }
+    let mut aspect_mask: u32 = 0;
+    let mut plane = range.first_plane;
+    while plane < last {
+        aspect_mask = aspect_mask | plane_aspect(planes, plane);
+        plane = plane +% 1;
+    }
+    ImageRange {
+        err: TranslateError::Translated,
+        aspect_mask,
+        base_mip_level: range.first_mip,
+        level_count: range.mip_count,
+        base_array_layer: range.first_slice,
+        layer_count: range.slice_count,
+    }
+}
+
+// A planner buffer barrier.
+pub copy struct BufferBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+}
+
+// A planner texture barrier.
+pub copy struct TextureBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    layout_before: u32,
+    layout_after: u32,
+    subresources: SubresourceRange,
+}
+
+// A translated synchronization2 buffer barrier (no Vulkan handles). `err` is
+// the first translation failure; the masks are then zero.
+pub copy struct BufferBarrier2 {
+    err: TranslateError,
+    rest: u32,
+    src_stage: u64,
+    src_access: u64,
+    dst_stage: u64,
+    dst_access: u64,
+}
+
+// A translated synchronization2 image barrier (no Vulkan handles).
+pub copy struct ImageBarrier2 {
+    err: TranslateError,
+    rest: u32,
+    src_stage: u64,
+    src_access: u64,
+    dst_stage: u64,
+    dst_access: u64,
+    old_layout: u32,
+    new_layout: u32,
+    range: ImageRange,
+}
+
+fn buffer_failed(err: TranslateError, rest: u32) -> BufferBarrier2 {
+    BufferBarrier2 { err, rest, src_stage: 0, src_access: 0, dst_stage: 0, dst_access: 0 }
+}
+
+pub fn buffer_barrier(b: BufferBarrier) -> BufferBarrier2 {
+    let src_stage = stages(b.sync_before);
+    if src_stage.err != TranslateError::Translated {
+        return buffer_failed(src_stage.err, src_stage.rest);
+    }
+    let dst_stage = stages(b.sync_after);
+    if dst_stage.err != TranslateError::Translated {
+        return buffer_failed(dst_stage.err, dst_stage.rest);
+    }
+    let src_access = accesses(b.access_before, src_stage.bits);
+    if src_access.err != TranslateError::Translated {
+        return buffer_failed(src_access.err, src_access.rest);
+    }
+    let dst_access = accesses(b.access_after, dst_stage.bits);
+    if dst_access.err != TranslateError::Translated {
+        return buffer_failed(dst_access.err, dst_access.rest);
+    }
+    BufferBarrier2 {
+        err: TranslateError::Translated,
+        rest: 0,
+        src_stage: src_stage.bits,
+        src_access: src_access.bits,
+        dst_stage: dst_stage.bits,
+        dst_access: dst_access.bits,
+    }
+}
+
+fn image_failed(err: TranslateError, rest: u32) -> ImageBarrier2 {
+    ImageBarrier2 {
+        err,
+        rest,
+        src_stage: 0,
+        src_access: 0,
+        dst_stage: 0,
+        dst_access: 0,
+        old_layout: IMAGE_UNDEFINED,
+        new_layout: IMAGE_UNDEFINED,
+        range: range_err(),
+    }
+}
+
+pub fn image_barrier(b: TextureBarrier, planes: Planes) -> ImageBarrier2 {
+    if b.layout_after == LAYOUT_UNDEFINED {
+        return image_failed(TranslateError::UndefinedLayoutAfter, 0);
+    }
+    let src = stages(b.sync_before);
+    if src.err != TranslateError::Translated {
+        return image_failed(src.err, src.rest);
+    }
+    let dst = stages(b.sync_after);
+    if dst.err != TranslateError::Translated {
+        return image_failed(dst.err, dst.rest);
+    }
+    let mut src_stage = src.bits;
+    let mut dst_stage = dst.bits;
+    let src_access = accesses(b.access_before, src_stage);
+    if src_access.err != TranslateError::Translated {
+        return image_failed(src_access.err, src_access.rest);
+    }
+    let dst_access = accesses(b.access_after, dst_stage);
+    if dst_access.err != TranslateError::Translated {
+        return image_failed(dst_access.err, dst_access.rest);
+    }
+    let old_layout = image_layout(b.layout_before);
+    if old_layout.err != TranslateError::Translated {
+        return image_failed(old_layout.err, 0);
+    }
+    let new_layout = image_layout(b.layout_after);
+    if new_layout.err != TranslateError::Translated {
+        return image_failed(new_layout.err, 0);
+    }
+    if old_layout.layout != new_layout.layout {
+        // D3D12 queue handoffs put `SyncAfter = NONE` before a fence signal and
+        // `SyncBefore = NONE` after a fence wait, relying on fences to order the
+        // layout change. In Vulkan an empty stage mask on either side of a
+        // layout transition does not chain with the semaphore signal or wait,
+        // so the transition would be unordered. Widen the empty side to
+        // ALL_COMMANDS (execution only; no access is added).
+        if src_stage == STAGE_NONE {
+            src_stage = STAGE_ALL_COMMANDS;
+        }
+        if dst_stage == STAGE_NONE {
+            dst_stage = STAGE_ALL_COMMANDS;
+        }
+    }
+    let range = subresource_range(b.subresources, planes);
+    if range.err != TranslateError::Translated {
+        return image_failed(range.err, 0);
+    }
+    ImageBarrier2 {
+        err: TranslateError::Translated,
+        rest: 0,
+        src_stage,
+        src_access: src_access.bits,
+        dst_stage,
+        dst_access: dst_access.bits,
+        old_layout: old_layout.layout,
+        new_layout: new_layout.layout,
+        range,
+    }
+}
+
+// The planner's queue kinds, numbered in its enum order.
+pub const QUEUE_DIRECT: u32 = 0;
+pub const QUEUE_COMPUTE: u32 = 1;
+pub const QUEUE_COPY: u32 = 2;
+
+// `VkQueueFlagBits`.
+pub const QUEUE_FLAG_GRAPHICS: u32 = 0x1;
+pub const QUEUE_FLAG_COMPUTE: u32 = 0x2;
+
+// What a queue can execute, from its Vulkan family flags and its Ignis queue
+// kind (a D3D12 compute queue never runs graphics work, even on a universal
+// Vulkan family).
+pub copy struct QueueCaps {
+    graphics: bool,
+    compute: bool,
+}
+
+pub fn caps_universal() -> QueueCaps {
+    QueueCaps { graphics: true, compute: true }
+}
+
+pub fn caps_compute() -> QueueCaps {
+    QueueCaps { graphics: false, compute: true }
+}
+
+pub fn caps_transfer() -> QueueCaps {
+    QueueCaps { graphics: false, compute: false }
+}
+
+// Capabilities of an Ignis queue of `kind` on a family with `flags`.
+pub fn caps_new(kind: u32, flags: u32) -> QueueCaps {
+    let mut graphics = false;
+    let mut compute = false;
+    if kind == QUEUE_DIRECT {
+        graphics = true;
+        compute = true;
+    } else if kind == QUEUE_COMPUTE {
+        compute = true;
+    }
+    QueueCaps {
+        graphics: graphics && (flags & QUEUE_FLAG_GRAPHICS) != 0,
+        compute: compute && (flags & QUEUE_FLAG_COMPUTE) != 0,
+    }
+}
+
+// `vkCmdSetEvent2` and `vkCmdWaitEvents2` need a graphics or compute capable
+// command pool; transfer-only queues collapse split barriers.
+pub fn caps_events(caps: QueueCaps) -> bool {
+    caps.graphics || caps.compute
+}
+
+const GRAPHICS_STAGES: u64 = STAGE_DRAW_INDIRECT
+    | STAGE_VERTEX_INPUT
+    | STAGE_INDEX_INPUT
+    | STAGE_VERTEX_ATTRIBUTE_INPUT
+    | STAGE_VERTEX_SHADER
+    | STAGE_TESS_CONTROL_SHADER
+    | STAGE_TESS_EVALUATION_SHADER
+    | STAGE_GEOMETRY_SHADER
+    | STAGE_PRE_RASTERIZATION_SHADERS
+    | STAGE_FRAGMENT_SHADER
+    | STAGE_EARLY_FRAGMENT_TESTS
+    | STAGE_LATE_FRAGMENT_TESTS
+    | STAGE_COLOR_ATTACHMENT_OUTPUT
+    | STAGE_ALL_GRAPHICS
+    | STAGE_RESOLVE
+    | STAGE_BLIT;
+const COMPUTE_STAGES: u64 = STAGE_COMPUTE_SHADER | STAGE_DRAW_INDIRECT;
+const ANY_QUEUE_STAGES: u64 = STAGE_TOP_OF_PIPE
+    | STAGE_BOTTOM_OF_PIPE
+    | STAGE_ALL_COMMANDS
+    | STAGE_HOST
+    | STAGE_COPY
+    | STAGE_CLEAR
+    | STAGE_ALL_TRANSFER;
+
+// Removes the stages a queue with `caps` cannot execute
+// (`VUID-vkCmdPipelineBarrier2-srcStageMask-03849` and friends). A non-empty
+// mask that loses every stage becomes `ALL_COMMANDS`, so the execution
+// dependency is kept (conservatively) rather than dropped.
+pub fn filter_stages(stage_mask: u64, caps: QueueCaps) -> u64 {
+    if stage_mask == STAGE_NONE {
+        return STAGE_NONE;
+    }
+    let mut allowed = ANY_QUEUE_STAGES;
+    if caps.graphics {
+        allowed = allowed | GRAPHICS_STAGES;
+    }
+    if caps.compute {
+        allowed = allowed | COMPUTE_STAGES;
+    }
+    let kept = stage_mask & allowed;
+    if kept == 0 { STAGE_ALL_COMMANDS } else { kept }
+}
+
+const SHADER_STAGES: u64 = STAGE_VERTEX_SHADER
+    | STAGE_TESS_CONTROL_SHADER
+    | STAGE_TESS_EVALUATION_SHADER
+    | STAGE_GEOMETRY_SHADER
+    | STAGE_PRE_RASTERIZATION_SHADERS
+    | STAGE_FRAGMENT_SHADER;
+const TRANSFER_STAGES: u64 = STAGE_COPY
+    | STAGE_CLEAR
+    | STAGE_RESOLVE
+    | STAGE_BLIT
+    | STAGE_ALL_TRANSFER;
+const DEPTH_TEST_STAGES: u64 = STAGE_EARLY_FRAGMENT_TESTS | STAGE_LATE_FRAGMENT_TESTS;
+
+// Drops `bit` from `access` unless `keep` holds.
+fn restrict(access: u64, bit: u64, keep: bool) -> u64 {
+    if keep {
+        access
+    } else {
+        access & (access ^ (access & bit))
+    }
+}
+
+// Removes the accesses none of `stage_mask` can perform
+// (`VUID-VkMemoryBarrier2-srcAccessMask-*`): for example the depth attachment
+// accesses of a D3D12 `ALL_SHADING` scope on a compute queue.
+pub fn filter_accesses(access: u64, stage_mask: u64) -> u64 {
+    if (stage_mask & STAGE_ALL_COMMANDS) != 0 {
+        return access;
+    }
+    let graphics = (stage_mask & STAGE_ALL_GRAPHICS) != 0;
+    let shader = graphics || (stage_mask & SHADER_STAGES) != 0;
+    let compute_shader = (stage_mask & STAGE_COMPUTE_SHADER) != 0;
+    let any_shader = shader || compute_shader;
+    let transfer = graphics || (stage_mask & TRANSFER_STAGES) != 0;
+    let mut narrowed = access;
+    narrowed = restrict(
+        narrowed,
+        VK_ACCESS_INDIRECT_COMMAND_READ,
+        (stage_mask & STAGE_DRAW_INDIRECT) != 0 || graphics,
+    );
+    narrowed = restrict(
+        narrowed,
+        VK_ACCESS_INDEX_READ,
+        graphics || (stage_mask & (STAGE_VERTEX_INPUT | STAGE_INDEX_INPUT)) != 0,
+    );
+    narrowed = restrict(
+        narrowed,
+        VK_ACCESS_VERTEX_ATTRIBUTE_READ,
+        graphics || (stage_mask & (STAGE_VERTEX_INPUT | STAGE_VERTEX_ATTRIBUTE_INPUT)) != 0,
+    );
+    narrowed = restrict(narrowed, VK_ACCESS_UNIFORM_READ, any_shader);
+    narrowed = restrict(narrowed, VK_ACCESS_SHADER_SAMPLED_READ, any_shader);
+    narrowed = restrict(narrowed, VK_ACCESS_SHADER_STORAGE_READ, any_shader);
+    narrowed = restrict(narrowed, VK_ACCESS_SHADER_STORAGE_WRITE, any_shader);
+    narrowed = restrict(
+        narrowed,
+        VK_ACCESS_INPUT_ATTACHMENT_READ,
+        graphics || (stage_mask & STAGE_FRAGMENT_SHADER) != 0,
+    );
+    narrowed = restrict(
+        narrowed,
+        VK_ACCESS_COLOR_ATTACHMENT_READ,
+        graphics || (stage_mask & STAGE_COLOR_ATTACHMENT_OUTPUT) != 0,
+    );
+    narrowed = restrict(
+        narrowed,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        graphics || (stage_mask & STAGE_COLOR_ATTACHMENT_OUTPUT) != 0,
+    );
+    narrowed = restrict(
+        narrowed,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ,
+        graphics || (stage_mask & DEPTH_TEST_STAGES) != 0,
+    );
+    narrowed = restrict(
+        narrowed,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+        graphics || (stage_mask & DEPTH_TEST_STAGES) != 0,
+    );
+    narrowed = restrict(narrowed, VK_ACCESS_TRANSFER_READ, transfer);
+    narrowed = restrict(narrowed, VK_ACCESS_TRANSFER_WRITE, transfer);
+    narrowed
+}
+
+// Narrows a translated buffer barrier to what a queue with `caps` can execute
+// and access.
+pub fn filter_buffer_barrier(b: BufferBarrier2, caps: QueueCaps) -> BufferBarrier2 {
+    let src_stage = filter_stages(b.src_stage, caps);
+    let dst_stage = filter_stages(b.dst_stage, caps);
+    BufferBarrier2 {
+        err: b.err,
+        rest: b.rest,
+        src_stage,
+        src_access: filter_accesses(b.src_access, src_stage),
+        dst_stage,
+        dst_access: filter_accesses(b.dst_access, dst_stage),
+    }
+}
+
+// Narrows a translated image barrier to what a queue with `caps` can execute
+// and access.
+pub fn filter_image_barrier(b: ImageBarrier2, caps: QueueCaps) -> ImageBarrier2 {
+    let src_stage = filter_stages(b.src_stage, caps);
+    let dst_stage = filter_stages(b.dst_stage, caps);
+    ImageBarrier2 {
+        err: b.err,
+        rest: b.rest,
+        src_stage,
+        src_access: filter_accesses(b.src_access, src_stage),
+        dst_stage,
+        dst_access: filter_accesses(b.dst_access, dst_stage),
+        old_layout: b.old_layout,
+        new_layout: b.new_layout,
+        range: b.range,
+    }
+}

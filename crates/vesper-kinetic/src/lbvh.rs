@@ -17,7 +17,6 @@
 // The port-backed build forwards Lbvh::build and Lbvh::overlapping_pairs to
 // the Vesper port (vesper/src/lbvh.ves); the seed build calls the frozen
 // Rust engine in seed/src/engine/lbvh.rs.
-#![cfg_attr(vesper_port, allow(dead_code))]
 
 use crate::world::det;
 
@@ -29,40 +28,19 @@ pub const MORTON64_AXIS_MAX: u32 = (1 << MORTON64_AXIS_BITS) - 1;
 /// Spread the low 21 bits of `v` so bit `i` lands on bit `3i`.
 #[inline]
 pub fn spread21(v: u32) -> u64 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::lbvh_spread21(v)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::lbvh::spread21(v)
-    }
+    crate::port::lbvh_spread21(v)
 }
 
 /// Inverse of [`spread21`].
 #[inline]
 pub fn compact21(code: u64) -> u32 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::lbvh_compact21(code)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::lbvh::compact21(code)
-    }
+    crate::port::lbvh_compact21(code)
 }
 
 /// 63-bit Morton code of three 21-bit coordinates (`x` on bit 0).
 #[inline]
 pub fn morton64(x: u32, y: u32, z: u32) -> u64 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::lbvh_morton64(x, y, z)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::lbvh::morton64(x, y, z)
-    }
+    crate::port::lbvh_morton64(x, y, z)
 }
 
 /// Decode a [`morton64`] code.
@@ -154,28 +132,22 @@ pub struct Lbvh {
     pub(crate) nodes: Vec<Node>,
     pub(crate) node_bounds: Vec<Aabb>,
     pub(crate) order: Vec<u32>,
-    pub(crate) stack: Vec<Child>,
-    #[cfg(vesper_port)]
     port: LbvhPort,
 }
 
 /// Words of a box in the port's flat buffers: six f32 bit patterns (min x,
 /// y, z, max x, y, z).
-#[cfg(vesper_port)]
 pub(crate) const PORT_BOX_WORDS: usize = 6;
 /// Pair slots reserved per primitive at construction (more by
 /// [`Lbvh::reserve_pairs`]).
-#[cfg(vesper_port)]
 const PORT_PAIRS_PER_PRIMITIVE: usize = 4;
 /// High word of a port child word that marks a leaf (`2^32 + i`).
-#[cfg(vesper_port)]
 const PORT_LEAF_TAG: u64 = 1;
 
 /// The port-backed build's buffers, lent to the Vesper port: boxes as six
 /// f32 bit patterns (min x, y, z, max x, y, z), the sorted codes and
 /// primitives, child words (`2^32 + i` for leaf `i`, `k` for node `k`) and
 /// packed pairs `(a << 32) | b`.
-#[cfg(vesper_port)]
 #[derive(Debug, Clone, Default)]
 struct LbvhPort {
     boxes: Vec<u32>,
@@ -193,7 +165,6 @@ struct LbvhPort {
     hist: Vec<u32>,
 }
 
-#[cfg(vesper_port)]
 impl LbvhPort {
     fn with_capacity(n: usize) -> Self {
         let inner = n.saturating_sub(1);
@@ -216,7 +187,6 @@ impl LbvhPort {
 }
 
 /// Flatten `boxes` into six f32 bit patterns each.
-#[cfg(vesper_port)]
 pub(crate) fn box_bits(boxes: &[Aabb], out: &mut Vec<u32>) {
     out.clear();
     for b in boxes {
@@ -224,7 +194,6 @@ pub(crate) fn box_bits(boxes: &[Aabb], out: &mut Vec<u32>) {
     }
 }
 
-#[cfg(vesper_port)]
 fn child_of(word: u64) -> Child {
     if word >> u32::BITS == PORT_LEAF_TAG {
         Child::Leaf(word as u32)
@@ -243,10 +212,6 @@ impl Lbvh {
             nodes: Vec::with_capacity(capacity.saturating_sub(1)),
             node_bounds: Vec::with_capacity(capacity.saturating_sub(1)),
             order: Vec::with_capacity(capacity.saturating_sub(1)),
-            // A root-to-leaf path is at most n − 1 internal nodes deep, and
-            // the traversal keeps at most one sibling per level.
-            stack: Vec::with_capacity(capacity + 1),
-            #[cfg(vesper_port)]
             port: LbvhPort::with_capacity(capacity),
         }
     }
@@ -254,14 +219,11 @@ impl Lbvh {
     /// Reserve pair storage for `max_pairs` pairs, so later queries with
     /// that bound do not allocate (the Rust build needs no pair scratch).
     pub fn reserve_pairs(&mut self, max_pairs: usize) {
-        #[cfg(vesper_port)]
         {
             let p = &mut self.port;
             p.pairs.reserve(max_pairs.saturating_sub(p.pairs.len()));
             p.tk.reserve(max_pairs.saturating_sub(p.tk.len()));
         }
-        #[cfg(not(vesper_port))]
-        let _ = max_pairs;
     }
 
     /// Primitives reserved for.
@@ -303,19 +265,11 @@ impl Lbvh {
                 capacity: self.capacity,
             });
         }
-        #[cfg(vesper_port)]
-        {
-            self.build_port(boxes)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            crate::engine::lbvh::build(self, boxes)
-        }
+        self.build_port(boxes)
     }
 
     /// The port-backed build of [`Lbvh::build`] after the capacity check
     /// (which sizes the buffers): the port validates and builds.
-    #[cfg(vesper_port)]
     fn build_port(&mut self, boxes: &[Aabb]) -> Result<(), LbvhError> {
         let n = boxes.len();
         let inner = n.saturating_sub(1);
@@ -368,7 +322,6 @@ impl Lbvh {
         if n < 2 {
             return Ok(());
         }
-        #[cfg(vesper_port)]
         {
             let p = &mut self.port;
             let max = max_pairs.min(u64::MAX as usize - 1) as u64;
@@ -416,10 +369,6 @@ impl Lbvh {
                 );
                 return Ok(());
             }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            crate::engine::lbvh::overlapping_pairs(self, out, max_pairs)
         }
     }
 }

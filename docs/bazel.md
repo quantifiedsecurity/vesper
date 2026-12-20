@@ -162,20 +162,6 @@ Edit the crate's `BUILD.bazel` (see existing ones for examples):
 - `integration_compile_data`, `test_data_by_target` and `test_path_binaries`:
   narrow the compile-time and runtime inputs of individual targets.
 
-### GTK builds on Linux
-
-On Linux, `//crates/vesper-aura-gtk` enables the crate's `gtk` feature and
-builds GTK 4's X11 backend and its native dependencies from pinned Bazel
-Central Registry sources. The sys crates use those C libraries directly, with
-their `pkg-config` build scripts disabled. macOS and Windows keep the portable
-helpers without the GTK feature.
-
-```sh
-bazel test //crates/vesper-aura-gtk:vesper-aura-gtk_unit_test
-```
-
-Cargo builds with `--features gtk` need system GTK development libraries.
-
 ### How tests see their environment
 
 Tests run through a small launcher (`tools/bazel/test_launcher`) that does

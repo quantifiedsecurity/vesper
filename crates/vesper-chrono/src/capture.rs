@@ -306,7 +306,13 @@ pub fn capture_command_vesper(
     {
         return Err(BAD_RING_SIZE);
     }
-    linux_vesper::capture(&probe, program, args, config)
+    linux_vesper::capture(
+        &probe,
+        program,
+        args,
+        config,
+        linux_vesper::Collector::Vesper,
+    )
 }
 
 /// Trace `program args...` from its `exec` to its exit.
@@ -322,7 +328,7 @@ pub fn capture_command(
     }
     #[cfg(vesper_perf)]
     {
-        linux_vesper::capture(&probe, program, args, config)
+        linux_vesper::capture(&probe, program, args, config, linux_vesper::Collector::Host)
     }
     #[cfg(all(target_os = "linux", not(vesper_perf)))]
     {
@@ -706,8 +712,15 @@ pub(crate) mod linux_vesper {
     use super::linux::{open_error, release_child, spawn_child};
     use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
     use crate::port::perf;
+    use std::os::fd::IntoRawFd;
 
     struct Capture(perf::repr::Capture);
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Collector {
+        Host,
+        Vesper,
+    }
 
     impl Drop for Capture {
         fn drop(&mut self) {
@@ -770,9 +783,10 @@ pub(crate) mod linux_vesper {
         program: &str,
         args: &[&str],
         config: CaptureConfig,
+        collector: Collector,
     ) -> Result<CapturedTrace, CaptureError> {
         let mut child = spawn_child(program, args)?;
-        let result = trace_child(probe, &mut child, config);
+        let result = trace_child(probe, &mut child, config, collector);
         if result.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -784,6 +798,7 @@ pub(crate) mod linux_vesper {
         probe: &PmuProbe,
         child: &mut std::process::Child,
         config: CaptureConfig,
+        collector: Collector,
     ) -> Result<CapturedTrace, CaptureError> {
         let capture = match perf::perf_start(
             u64::from(probe.event_type),
@@ -793,9 +808,7 @@ pub(crate) mod linux_vesper {
             config.data_pages as u64,
             config.aux_pages as u64,
         ) {
-            perf::CaptureStart::Ready(session) => {
-                Capture(perf::repr::Capture::from_value(&session))
-            }
+            perf::CaptureStart::Ready(session) => perf::repr::Capture::from_value(&session),
             perf::CaptureStart::OpenFailed(error) => return Err(open_error((-error) as i32)),
             perf::CaptureStart::BadGeometry => {
                 return Err(CaptureError::InvalidConfig("invalid perf ring layout"));
@@ -813,11 +826,57 @@ pub(crate) mod linux_vesper {
                 });
             }
         };
-        release_child(child)?;
+        collect_session(capture, child, probe.pmu, collector)
+    }
+
+    pub(crate) fn collect_session(
+        capture: perf::repr::Capture,
+        child: &mut std::process::Child,
+        pmu: super::TracePmu,
+        collector: Collector,
+    ) -> Result<CapturedTrace, CaptureError> {
         let mut ring = Rings::default();
-        let status = ring.collect(&capture.0, child)?;
+        let status = match collector {
+            Collector::Host => {
+                let capture = Capture(capture);
+                release_child(child)?;
+                ring.collect(&capture.0, child)?
+            }
+            Collector::Vesper => {
+                let Some(pipe) = child.stdin.take() else {
+                    perf::perf_end(&capture);
+                    return Err(CaptureError::Child {
+                        detail: "child stdin missing".into(),
+                    });
+                };
+                // The call consumes both the release pipe and the session.
+                ring.truncated = match perf::perf_collect(
+                    &capture,
+                    child.id(),
+                    pipe.into_raw_fd(),
+                    &mut ring.bytes,
+                ) {
+                    perf::CaptureResult::Complete(lost) => lost,
+                    perf::CaptureResult::ReleaseError(code)
+                    | perf::CaptureResult::WaitError(code) => {
+                        return Err(CaptureError::Child {
+                            detail: std::io::Error::from_raw_os_error((-code) as i32).to_string(),
+                        });
+                    }
+                    perf::CaptureResult::DrainError(code) => {
+                        return Err(CaptureError::Os {
+                            call: "drain(perf aux)",
+                            errno: (-code) as i32,
+                        });
+                    }
+                };
+                child.wait().map_err(|error| CaptureError::Child {
+                    detail: error.to_string(),
+                })?
+            }
+        };
         Ok(CapturedTrace {
-            pmu: probe.pmu,
+            pmu,
             aux: ring.bytes,
             wrapped: ring.truncated,
             exit_code: status.code(),

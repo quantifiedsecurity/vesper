@@ -1,0 +1,142 @@
+// Queue-family ownership transfer planning.
+//
+// With `VK_SHARING_MODE_EXCLUSIVE` resources, a resource used by a queue family
+// other than the one that owns it needs a *release* barrier on the owning
+// family's queue and a matching *acquire* barrier on the new one, ordered by a
+// semaphore (Vulkan spec, "Queue Family Ownership Transfer"). Ignis plans
+// cross-queue handoffs with timeline fences already, so this module only
+// decides where the two halves go: given the segments of one submission in
+// submission order, each tagged with its queue family and the resources it
+// touches, it returns one `Transfer` per ownership change. The release goes at
+// the end of the last segment that used the resource on the old family (before
+// that segment's signals), and the acquire at the start of the first segment on
+// the new family (after its waits). A use whose contents are discarded (a
+// texture whose first barrier starts from `UNDEFINED`) takes ownership without
+// a transfer, as the spec allows.
+
+// One resource use by a segment.
+pub copy struct Use {
+    segment: u64,
+    resource: u64,
+    // The segment discards the previous contents (no transfer is needed).
+    discards: bool,
+}
+
+// The owning family of a resource.
+pub copy struct Owner {
+    resource: u64,
+    family: u32,
+}
+
+// An ownership change of `resource` from `from_family` to `to_family`.
+pub copy struct Transfer {
+    resource: u64,
+    // The segment that releases ownership; meaningful when `released` holds. A
+    // resource last used by an earlier submission on `from_family` is released
+    // there.
+    released: bool,
+    release_in: u64,
+    acquire_in: u64,
+    from_family: u32,
+    to_family: u32,
+}
+
+// The family that owns `resource`, if any.
+pub fn owner_of(in owners: Slice[Owner], resource: u64) -> Option[u32] {
+    let mut i: u64 = 0;
+    while i < owners.len() {
+        match owners.try_get(i) {
+            Option::Some(o) => {
+                if o.resource == resource {
+                    return Option::Some(o.family);
+                }
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+fn set_owner(inout owners: ChunkSeq[Owner], resource: u64, family: u32) {
+    let mut i: u64 = 0;
+    while i < owners.len() {
+        match owners.try_get(i) {
+            Option::Some(o) => {
+                if o.resource == resource {
+                    let _ = owners.try_set(i, Owner { resource, family });
+                    return;
+                }
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    owners.push(Owner { resource, family });
+}
+
+// The last segment that used `resource` before the current use, if any.
+fn last_use(in uses_done: Slice[Use], resource: u64) -> Option[u64] {
+    let mut i = uses_done.len();
+    while i > 0 {
+        i = i -% 1;
+        match uses_done.try_get(i) {
+            Option::Some(u) => {
+                if u.resource == resource {
+                    return Option::Some(u.segment);
+                }
+            }
+            Option::None => {}
+        }
+    }
+    Option::None
+}
+
+// Plans the transfers of one submission. `families[i]` is the queue family of
+// segment `i`, and `uses` lists the resource uses in submission order (by
+// segment, then position). `owners` holds each resource's owning family before
+// the submission and is updated to the owners after it.
+pub fn plan(
+    in families: Slice[u32],
+    in uses: Slice[Use],
+    inout owners: ChunkSeq[Owner],
+) -> ChunkSeq[Transfer] {
+    let mut transfers = ChunkSeq::new[Transfer]();
+    let mut done = ChunkSeq::new[Use]();
+    let mut i: u64 = 0;
+    while i < uses.len() {
+        let u = match uses.try_get(i) {
+            Option::Some(u) => u,
+            Option::None => return transfers,
+        };
+        let family = match families.try_get(u.segment) {
+            Option::Some(f) => f,
+            Option::None => return transfers,
+        };
+        match owner_of(in owners.as_slice(), u.resource) {
+            Option::Some(owner) => {
+                if owner != family && !u.discards {
+                    // Several uses of one resource in one segment transfer once:
+                    // the owner is updated below.
+                    let release = last_use(in done.as_slice(), u.resource);
+                    transfers.push(Transfer {
+                        resource: u.resource,
+                        released: release != Option::None,
+                        release_in: match release {
+                            Option::Some(s) => s,
+                            Option::None => 0,
+                        },
+                        acquire_in: u.segment,
+                        from_family: owner,
+                        to_family: family,
+                    });
+                }
+            }
+            Option::None => {}
+        }
+        set_owner(inout owners, u.resource, family);
+        done.push(u);
+        i = i +% 1;
+    }
+    transfers
+}

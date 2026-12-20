@@ -42,25 +42,20 @@ impl std::error::Error for MortonError {}
 // lookup tables).
 
 /// Bit of a packed port result that marks a failure.
-#[cfg(vesper_port)]
 const PORT_FAILURE_BIT: u32 = u64::BITS - 1;
 /// Bits per axis in a packed port word (`x | y << 10 | z << 20`).
-#[cfg(vesper_port)]
 const PORT_AXIS_BITS: u64 = 10;
 /// Shift of the failing axis index in a packed encode failure (its value is
 /// in the low 16 bits).
-#[cfg(vesper_port)]
 const PORT_FAILED_AXIS_SHIFT: u32 = u16::BITS;
 
 /// Spread the low 10 bits of `v` so bit `i` lands at bit `3i`.
-#[cfg(vesper_port)]
 #[inline]
 pub fn spread(v: u32) -> u32 {
     crate::port::morton_spread(v)
 }
 
 /// Inverse of [`spread`]: gather bits `0, 3, 6, ...` into the low 10 bits.
-#[cfg(vesper_port)]
 #[inline]
 pub fn compact(v: u32) -> u32 {
     crate::port::morton_compact(v)
@@ -68,7 +63,6 @@ pub fn compact(v: u32) -> u32 {
 
 /// Branchless encode of three coordinates that are already known to be in
 /// range; higher bits are masked off, never carried into other axes.
-#[cfg(vesper_port)]
 #[inline]
 pub fn encode_masked(x: u16, y: u16, z: u16) -> u32 {
     crate::port::morton_encode_masked(x, y, z)
@@ -76,7 +70,6 @@ pub fn encode_masked(x: u16, y: u16, z: u16) -> u32 {
 
 /// Encode with range checking.
 pub fn encode(x: u16, y: u16, z: u16) -> Result<u32, MortonError> {
-    #[cfg(vesper_port)]
     {
         // The packed export: the code, or bit 63 with the axis and value.
         let word = crate::port::morton_encode_packed(x, y, z);
@@ -89,14 +82,9 @@ pub fn encode(x: u16, y: u16, z: u16) -> Result<u32, MortonError> {
             })
         }
     }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::morton::encode(x, y, z)
-    }
 }
 
 /// The axes of a packed decode, `x | y << 10 | z << 20`.
-#[cfg(vesper_port)]
 #[inline]
 fn unpack(word: u64) -> (u16, u16, u16) {
     let axis = |shift: u64| ((word >> shift) & u64::from(AXIS_MAX)) as u16;
@@ -104,7 +92,6 @@ fn unpack(word: u64) -> (u16, u16, u16) {
 }
 
 /// Branchless decode of the low 30 bits.
-#[cfg(vesper_port)]
 #[inline]
 pub fn decode_masked(code: u32) -> (u16, u16, u16) {
     unpack(u64::from(crate::port::morton_decode_masked_packed(code)))
@@ -112,7 +99,6 @@ pub fn decode_masked(code: u32) -> (u16, u16, u16) {
 
 /// Decode with range checking.
 pub fn decode(code: u32) -> Result<(u16, u16, u16), MortonError> {
-    #[cfg(vesper_port)]
     {
         // The packed export: x | y << 10 | z << 20, or bit 63.
         let word = crate::port::morton_decode_packed(code);
@@ -121,10 +107,6 @@ pub fn decode(code: u32) -> Result<(u16, u16, u16), MortonError> {
         } else {
             Err(MortonError::CodeOutOfRange(code))
         }
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::morton::decode(code)
     }
 }
 

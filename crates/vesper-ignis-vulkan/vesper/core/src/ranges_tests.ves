@@ -1,0 +1,119 @@
+// Unit tests for ranges.ves, mirroring the Rust `ranges::tests` of
+// crates/vesper-ignis-vulkan.
+test {
+    use self::ranges::{Bytes, TO_END, Touch, barrier_range, bytes_whole, is_whole};
+    use self::stream::{BarrierRec, CMD_BARRIERS, CMD_EXECUTE, Cmd, cmd};
+    use self::translate::{ACCESS_COPY_DEST, LAYOUT_UNDEFINED, SYNC_COPY, range_all};
+
+    const BUFFER: u64 = 3;
+    const OTHER_BUFFER: u64 = 4;
+
+    fn copy_barrier(buffer: u64) -> BarrierRec {
+        BarrierRec {
+            texture: false,
+            resource: buffer,
+            sync_before: SYNC_COPY,
+            sync_after: SYNC_COPY,
+            access_before: ACCESS_COPY_DEST,
+            access_after: ACCESS_COPY_DEST,
+            layout_before: LAYOUT_UNDEFINED,
+            layout_after: LAYOUT_UNDEFINED,
+            subresources: range_all(),
+        }
+    }
+
+    // pass0, barrier, pass1, pass2, barrier, pass3 over one buffer; the table
+    // holds one row per barrier.
+    fn commands() -> ChunkSeq[Cmd] {
+        let mut c = ChunkSeq::new[Cmd]();
+        c.push(cmd(CMD_EXECUTE, 0, 0));
+        c.push(cmd(CMD_BARRIERS, 0, 1));
+        c.push(cmd(CMD_EXECUTE, 1, 0));
+        c.push(cmd(CMD_EXECUTE, 2, 0));
+        c.push(cmd(CMD_BARRIERS, 1, 1));
+        c.push(cmd(CMD_EXECUTE, 3, 0));
+        c
+    }
+
+    fn table(buffer: u64) -> ChunkSeq[BarrierRec] {
+        let mut t = ChunkSeq::new[BarrierRec]();
+        t.push(copy_barrier(buffer));
+        t.push(copy_barrier(buffer));
+        t
+    }
+
+    fn touches() -> ChunkSeq[Touch] {
+        let mut t = ChunkSeq::new[Touch]();
+        t.push(Touch { pass: 0, buffer: BUFFER, range: Bytes { offset: 0, size: 8 } });
+        t.push(Touch { pass: 1, buffer: BUFFER, range: Bytes { offset: 64, size: 32 } });
+        t.push(Touch { pass: 2, buffer: BUFFER, range: Bytes { offset: 128, size: 16 } });
+        t.push(Touch { pass: 3, buffer: BUFFER, range: bytes_whole() });
+        // A pass touching another buffer does not widen the hull.
+        t.push(Touch { pass: 1, buffer: OTHER_BUFFER, range: Bytes { offset: 4096, size: 4 } });
+        t
+    }
+
+    fn test_narrows_to_the_hull_of_later_accesses_until_the_next_barrier() -> bool {
+        let c = commands();
+        let b = table(BUFFER);
+        let t = touches();
+        let hull = barrier_range(in c.as_slice(), in b.as_slice(), 1, BUFFER, in t.as_slice());
+        hull.offset == 64 && hull.size == 80
+    }
+
+    fn test_a_whole_access_keeps_the_barrier_whole() -> bool {
+        let c = commands();
+        let b = table(BUFFER);
+        let t = touches();
+        is_whole(barrier_range(in c.as_slice(), in b.as_slice(), 4, BUFFER, in t.as_slice()))
+    }
+
+    // Nothing after the barrier touches the buffer: stay whole.
+    fn test_no_later_access_stays_whole() -> bool {
+        let b = table(BUFFER);
+        let t = touches();
+        let mut short = ChunkSeq::new[Cmd]();
+        short.push(cmd(CMD_EXECUTE, 0, 0));
+        short.push(cmd(CMD_BARRIERS, 0, 1));
+        is_whole(barrier_range(in short.as_slice(), in b.as_slice(), 1, BUFFER, in t.as_slice()))
+    }
+
+    // A barrier naming another buffer does not end the hull of this one.
+    fn test_other_buffers_barriers_do_not_end_the_range() -> bool {
+        let c = commands();
+        let b = table(OTHER_BUFFER);
+        let t = touches();
+        let hull = barrier_range(in c.as_slice(), in b.as_slice(), 1, BUFFER, in t.as_slice());
+        // Passes 1, 2 and 3 all count; pass 3 touches the whole buffer.
+        is_whole(hull)
+    }
+
+    fn test_ranges_that_wrap_saturate() -> bool {
+        let c = commands();
+        let b = table(BUFFER);
+        let mut t = ChunkSeq::new[Touch]();
+        t.push(Touch { pass: 1, buffer: BUFFER, range: Bytes { offset: TO_END -% 3, size: 100 } });
+        let hull = barrier_range(in c.as_slice(), in b.as_slice(), 1, BUFFER, in t.as_slice());
+        hull.offset == TO_END -% 3 && hull.size == 3
+    }
+
+    // A zero-size touch has an empty hull, so the barrier stays whole.
+    fn test_empty_hulls_stay_whole() -> bool {
+        let c = commands();
+        let b = table(BUFFER);
+        let mut t = ChunkSeq::new[Touch]();
+        t.push(Touch { pass: 1, buffer: BUFFER, range: Bytes { offset: 64, size: 0 } });
+        is_whole(barrier_range(in c.as_slice(), in b.as_slice(), 1, BUFFER, in t.as_slice()))
+    }
+
+    // A touch that runs to the end of the buffer makes the hull whole even
+    // when others start later.
+    fn test_a_touch_to_the_end_keeps_the_barrier_whole() -> bool {
+        let c = commands();
+        let b = table(BUFFER);
+        let mut t = ChunkSeq::new[Touch]();
+        t.push(Touch { pass: 1, buffer: BUFFER, range: Bytes { offset: 16, size: TO_END } });
+        t.push(Touch { pass: 2, buffer: BUFFER, range: Bytes { offset: 128, size: 16 } });
+        is_whole(barrier_range(in c.as_slice(), in b.as_slice(), 1, BUFFER, in t.as_slice()))
+    }
+}

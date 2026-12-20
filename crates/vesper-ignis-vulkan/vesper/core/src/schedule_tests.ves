@@ -1,0 +1,228 @@
+// Unit tests for schedule.ves: segmentation and ordering of a three-queue
+// submission, mirroring tests/schedule.rs of crates/vesper-ignis-vulkan with a
+// hand-written submission in place of planner output.
+test {
+    use self::schedule::{Reached, ScheduleError, Segment, StreamRec, reached_after, schedule};
+    use self::stream::{CMD_BARRIERS, CMD_EXECUTE, CMD_SCRATCH, CMD_SIGNAL, CMD_WAIT, Cmd, cmd};
+
+    const DIRECT: u64 = 100;
+    const COMPUTE: u64 = 101;
+    const COPY: u64 = 102;
+
+    // Copy fills a buffer, direct draws, compute reads both, direct copies out:
+    // the copy stream signals 1; the direct stream draws, signals 1; the
+    // compute stream waits for both, reads, signals 1; the direct stream then
+    // waits for compute and copies out, signalling 2.
+    fn commands() -> ChunkSeq[Cmd] {
+        let mut c = ChunkSeq::new[Cmd]();
+        // Direct (0..7)
+        c.push(cmd(CMD_BARRIERS, 0, 1));
+        c.push(cmd(CMD_EXECUTE, 1, 0));
+        c.push(cmd(CMD_SIGNAL, DIRECT, 1));
+        c.push(cmd(CMD_WAIT, COMPUTE, 1));
+        c.push(cmd(CMD_EXECUTE, 3, 0));
+        c.push(cmd(CMD_SIGNAL, DIRECT, 2));
+        // Compute (6..10)
+        c.push(cmd(CMD_WAIT, COPY, 1));
+        c.push(cmd(CMD_WAIT, DIRECT, 1));
+        c.push(cmd(CMD_EXECUTE, 2, 0));
+        c.push(cmd(CMD_SIGNAL, COMPUTE, 1));
+        // Copy (10..12)
+        c.push(cmd(CMD_EXECUTE, 0, 0));
+        c.push(cmd(CMD_SIGNAL, COPY, 1));
+        c
+    }
+
+    fn streams() -> ChunkSeq[StreamRec] {
+        let mut s = ChunkSeq::new[StreamRec]();
+        s.push(StreamRec { timeline: DIRECT, first: 0, count: 6 });
+        s.push(StreamRec { timeline: COMPUTE, first: 6, count: 4 });
+        s.push(StreamRec { timeline: COPY, first: 10, count: 2 });
+        s
+    }
+
+    fn zero() -> ChunkSeq[Reached] {
+        let mut r = ChunkSeq::new[Reached]();
+        r.push(Reached { timeline: DIRECT, value: 0 });
+        r.push(Reached { timeline: COMPUTE, value: 0 });
+        r.push(Reached { timeline: COPY, value: 0 });
+        r
+    }
+
+    fn test_every_wait_follows_its_signal_in_submission_order() -> bool {
+        let c = commands();
+        let s = streams();
+        let r = zero();
+        let done = schedule(in s.as_slice(), in c.as_slice(), in r.as_slice());
+        if done.err != ScheduleError::Scheduled || done.order.len() != 4 {
+            return false;
+        }
+        let first = done.order.try_get(0);
+        let second = done.order.try_get(1);
+        let third = done.order.try_get(2);
+        let fourth = done.order.try_get(3);
+        // Lower streams go first, and a batch waits until its signals exist:
+        // direct draws, then copy fills (its wait-free batch), then compute,
+        // which waits for both, then the direct copy-out.
+        let want_first = Option::Some(Segment {
+            stream: 0,
+            first: 0,
+            waits: 0,
+            body: 2,
+            signals: 1,
+        });
+        let want_second = Option::Some(Segment {
+            stream: 2,
+            first: 10,
+            waits: 0,
+            body: 1,
+            signals: 1,
+        });
+        let want_third = Option::Some(Segment {
+            stream: 1,
+            first: 6,
+            waits: 2,
+            body: 1,
+            signals: 1,
+        });
+        let want_fourth = Option::Some(Segment {
+            stream: 0,
+            first: 3,
+            waits: 1,
+            body: 1,
+            signals: 1,
+        });
+        if first != want_first
+            || second != want_second
+            || third != want_third
+            || fourth != want_fourth
+        {
+            return false;
+        }
+        // Every body command lands in exactly one segment.
+        let mut direct_body: u64 = 0;
+        let mut i: u64 = 0;
+        while i < done.order.len() {
+            match done.order.try_get(i) {
+                Option::Some(seg) => {
+                    if seg.stream == 0 {
+                        direct_body = direct_body +% seg.body;
+                    }
+                }
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+        direct_body == 3
+            && reached_after(in done.order.as_slice(), in c.as_slice(), in r.as_slice(), DIRECT)
+                == 2
+            && reached_after(in done.order.as_slice(), in c.as_slice(), in r.as_slice(), COMPUTE)
+                == 1
+            && reached_after(in done.order.as_slice(), in c.as_slice(), in r.as_slice(), COPY) == 1
+    }
+
+    // The planner's segments split a stream at a wait that follows work.
+    fn test_a_wait_after_work_starts_a_new_segment() -> bool {
+        let c = commands();
+        let s = streams();
+        let r = zero();
+        let done = schedule(in s.as_slice(), in c.as_slice(), in r.as_slice());
+        let mut direct: u64 = 0;
+        let mut i: u64 = 0;
+        while i < done.order.len() {
+            match done.order.try_get(i) {
+                Option::Some(seg) => {
+                    if seg.stream == 0 {
+                        direct = direct +% 1;
+                    }
+                }
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+        direct == 2
+    }
+
+    fn test_a_wait_that_is_never_signalled_stalls_before_submission() -> bool {
+        let mut c = ChunkSeq::new[Cmd]();
+        c.push(cmd(CMD_WAIT, COPY, 101));
+        c.push(cmd(CMD_EXECUTE, 0, 0));
+        let mut s = ChunkSeq::new[StreamRec]();
+        s.push(StreamRec { timeline: DIRECT, first: 0, count: 2 });
+        let r = zero();
+        let stalled = schedule(in s.as_slice(), in c.as_slice(), in r.as_slice());
+        if stalled.err != ScheduleError::Stalled || stalled.remaining != 1 {
+            return false;
+        }
+        // Satisfied by work submitted in an earlier frame.
+        let mut ahead = ChunkSeq::new[Reached]();
+        ahead.push(Reached { timeline: DIRECT, value: 0 });
+        ahead.push(Reached { timeline: COPY, value: 101 });
+        schedule(in s.as_slice(), in c.as_slice(), in ahead.as_slice()).err
+            == ScheduleError::Scheduled
+    }
+
+    fn test_scratch_unknown_timelines_and_stale_signals_are_errors() -> bool {
+        let mut c = commands();
+        let s = streams();
+        let r = zero();
+        // Scratch in the middle of the copy stream.
+        let mut with_scratch = ChunkSeq::new[Cmd]();
+        with_scratch.push(cmd(CMD_SCRATCH, 0, 0));
+        let mut one = ChunkSeq::new[StreamRec]();
+        one.push(StreamRec { timeline: DIRECT, first: 0, count: 1 });
+        let scratch = schedule(in one.as_slice(), in with_scratch.as_slice(), in r.as_slice());
+        if scratch.err != ScheduleError::ScratchUnsupported
+            || scratch.stream != 0
+            || scratch.command != 0
+        {
+            return false;
+        }
+        let mut partial = ChunkSeq::new[Reached]();
+        partial.push(Reached { timeline: DIRECT, value: 0 });
+        partial.push(Reached { timeline: COPY, value: 0 });
+        let unknown = schedule(in s.as_slice(), in c.as_slice(), in partial.as_slice());
+        if unknown.err != ScheduleError::UnknownTimeline || unknown.timeline != COMPUTE {
+            return false;
+        }
+        let mut stale = ChunkSeq::new[Reached]();
+        stale.push(Reached { timeline: DIRECT, value: 0 });
+        stale.push(Reached { timeline: COMPUTE, value: 0 });
+        stale.push(Reached { timeline: COPY, value: 50 });
+        let late = schedule(in s.as_slice(), in c.as_slice(), in stale.as_slice());
+        if late.err != ScheduleError::NonMonotonicSignal
+            || late.timeline != COPY
+            || late.value != 1
+        {
+            return false;
+        }
+        // A wait on a timeline the backend does not own is the same error.
+        c.push(cmd(CMD_WAIT, 999, 1));
+        let mut tail = ChunkSeq::new[StreamRec]();
+        tail.push(StreamRec { timeline: COPY, first: 12, count: 1 });
+        schedule(in tail.as_slice(), in c.as_slice(), in r.as_slice()).err
+            == ScheduleError::UnknownTimeline
+    }
+
+    // A wait after work without any signal still starts a new batch, and an
+    // equal signal value is stale.
+    fn test_waits_cut_after_body_and_equal_signals_are_stale() -> bool {
+        let mut c = ChunkSeq::new[Cmd]();
+        c.push(cmd(CMD_EXECUTE, 0, 0));
+        c.push(cmd(CMD_WAIT, COPY, 0));
+        c.push(cmd(CMD_EXECUTE, 1, 0));
+        c.push(cmd(CMD_SIGNAL, DIRECT, 1));
+        let mut s = ChunkSeq::new[StreamRec]();
+        s.push(StreamRec { timeline: DIRECT, first: 0, count: 4 });
+        let r = zero();
+        let done = schedule(in s.as_slice(), in c.as_slice(), in r.as_slice());
+        if done.err != ScheduleError::Scheduled || done.order.len() != 2 {
+            return false;
+        }
+        let mut equal = ChunkSeq::new[Reached]();
+        equal.push(Reached { timeline: DIRECT, value: 1 });
+        equal.push(Reached { timeline: COPY, value: 0 });
+        schedule(in s.as_slice(), in c.as_slice(), in equal.as_slice()).err
+            == ScheduleError::NonMonotonicSignal
+    }
+}

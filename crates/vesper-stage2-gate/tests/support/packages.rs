@@ -1046,6 +1046,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/pact, canonical trait goals, tabled resolution, coherence and derivation checking in Vesper, built under Stage 2 as a dependency of @vesper/check-pact; its Rust tests are replayed from tests/goldens/pact (the Rust crate retired)",
     ),
     (
+        "vesper-crucible",
+        "@vesper/crucible, the choice tape, SplitMix64 generator, shrinker, fuzzer and schedule search of Vesper Crucible, built under Stage 2 as a dependency of @vesper/sim-driver, @vesper/verify-source, @vesper/tool-fuzz-kit, @vesper/coma and @vesper/sundance; its Rust tests are replayed from tests/goldens/crucible (the Rust crate retired)",
+    ),
+    (
         "vesper-span",
         "@vesper/span, the line table, UTF-16 coordinate conversions, edit checks and application, and diagnostic checks in Vesper, built under Stage 2 as a dependency of @vesper/lsp-documents, @vesper/lsp-features, @vesper/lsp-format and @vesper/lsp-proof-run; its Rust tests are replayed from tests/goldens/span (the Rust crate retired)",
     ),

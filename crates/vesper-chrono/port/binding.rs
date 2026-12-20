@@ -53,6 +53,38 @@ impl Abi for FlowSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImageMismatch {
+    FiberId,
+    Generation,
+    Data,
+}
+
+impl Abi for ImageMismatch {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            ImageMismatch::FiberId => {
+                out[0] = 0;
+            }
+            ImageMismatch::Generation => {
+                out[0] = 1;
+            }
+            ImageMismatch::Data => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => ImageMismatch::FiberId,
+            1 => ImageMismatch::Generation,
+            2 => ImageMismatch::Data,
+            tag => panic!("invalid ImageMismatch tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JournalHeader { pub park: vesper__chrono__checkpoint__ParkPoint, pub tag: u8, pub value: u64, pub len: u64 }
 
 impl Abi for JournalHeader {
@@ -2362,7 +2394,9 @@ impl<'a> vesper__chrono__timeline__ChronoTimelineIndexRef<'a> {
 const _: () = assert!(<ArenaDeltaCheckResult as Abi>::WORDS == 3);
 const _: () = assert!(<CheckpointHeader as Abi>::WORDS == 10);
 const _: () = assert!(<FlowSummary as Abi>::WORDS == 4);
+const _: () = assert!(<ImageMismatch as Abi>::WORDS == 1);
 const _: () = assert!(<JournalHeader as Abi>::WORDS == 8);
+const _: () = assert!(<Option<ImageMismatch> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<RestoreFault> as Abi>::WORDS == 13);
 const _: () = assert!(<Option<vesper__chrono__ete_1flow__A64Flow> as Abi>::WORDS == 4);
 const _: () = assert!(<Option<vesper__chrono__ete__EteError> as Abi>::WORDS == 5);
@@ -2480,11 +2514,13 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_replay_plan(result: *mut u64, session: *mut u64, seq: i64, snapshots: i64, image: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_reverse(result: *mut u64, session: *mut u64, place: i64) -> i64;
     fn vesper_chrono_chrono_replay_seek(result: *mut u64, session: *mut u64, seq: i64) -> i64;
+    fn vesper_chrono_chrono_same_park(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_chrono_chrono_stack_displacement(result: *mut u64, original: *mut u64, rebuilt: *mut u64, fixed: i64) -> i64;
     fn vesper_chrono_chrono_timeline(result: *mut u64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_delta_check(result: *mut u64, arena_len: i64, arena_shard_len: i64, arena_shard_count: i64, arena_epoch: i64, delta_len: i64, delta_shard_len: i64, delta_epoch: i64, is_keyframe: i64, require_keyframe: i64, shard_pairs: *mut u64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_dirty(shard_count: i64, pages_per_shard: i64, pending: *mut u64, pages: *mut u64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_geometry(len: i64, shard_len: i64, page: i64, min_shard_len: i64, max_shard_len: i64) -> i64;
+    fn vesper_chrono_chrono_verify_image(result: *mut u64, saved: *mut u64, saved_data: *mut u64, fiber_id: i64, generation: i64, image_data: *mut u64) -> i64;
     fn vesper_chrono_chrono_verify_journal(result: *mut u64, index: i64, entry: *mut u64, found: *mut u64, data_len: i64) -> i64;
     fn vesper_chrono_chrono_verify_rebuilt(result: *mut u64, saved: *mut u64, saved_frame: *mut u64, saved_size: i64, saved_words: *mut u64, current: *mut u64, current_frame: *mut u64, current_size: i64, current_words: *mut u64) -> i64;
     fn vesper_chrono_deformat(bytes: *mut u64, mode: i64, max_output: i64, data: *mut u64, runs: *mut u64, w: *mut u64) -> i64;
@@ -2949,6 +2985,19 @@ pub fn chrono_replay_seek(session: &mut vesper__chrono__replay__ReplaySession, s
     <Result<vesper__chrono_2bundle__wire__TraceCursor, u32> as Abi>::get(&result[0..])
 }
 
+/// Calls `chrono_same_park` of the Vesper library `chrono` (`vesper_chrono_chrono_same_park`).
+pub fn chrono_same_park(a: vesper__chrono__checkpoint__ParkPoint, b: vesper__chrono__checkpoint__ParkPoint) -> bool {
+    let mut arg_a = [0u64; <vesper__chrono__checkpoint__ParkPoint as Abi>::WORDS];
+    Abi::put(&a, &mut arg_a);
+    let mut arg_b = [0u64; <vesper__chrono__checkpoint__ParkPoint as Abi>::WORDS];
+    Abi::put(&b, &mut arg_b);
+    // SAFETY: `vesper_chrono_chrono_same_park` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_same_park(arg_a.as_mut_ptr(), arg_b.as_mut_ptr()) };
+    raw != 0
+}
+
 /// Calls `chrono_stack_displacement` of the Vesper library `chrono` (`vesper_chrono_chrono_stack_displacement`).
 pub fn chrono_stack_displacement(original: Option<u64>, rebuilt: Option<u64>, fixed: bool) -> Result<u64, RestoreFault> {
     let mut result = [0u64; 13];
@@ -2999,6 +3048,18 @@ pub fn chrono_tracked_arena_geometry(len: u64, shard_len: u64, page: u64, min_sh
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_tracked_arena_geometry(len as i64, shard_len as i64, page as i64, min_shard_len as i64, max_shard_len as i64) };
     raw as u64
+}
+
+/// Calls `chrono_verify_image` of the Vesper library `chrono` (`vesper_chrono_chrono_verify_image`).
+pub fn chrono_verify_image(saved: CheckpointHeader, saved_data: &[u8], fiber_id: u64, generation: u64, image_data: &[u8]) -> Option<ImageMismatch> {
+    let mut result = [0u64; 2];
+    let mut arg_saved = [0u64; <CheckpointHeader as Abi>::WORDS];
+    Abi::put(&saved, &mut arg_saved);
+    // SAFETY: `vesper_chrono_chrono_verify_image` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(saved_data, |view_saved_data| vesper_port_abi::with_slice(image_data, |view_image_data| unsafe { vesper_chrono_chrono_verify_image(result.as_mut_ptr(), arg_saved.as_mut_ptr(), view_saved_data, fiber_id as i64, generation as i64, view_image_data) }));
+    <Option<ImageMismatch> as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_verify_journal` of the Vesper library `chrono` (`vesper_chrono_chrono_verify_journal`).

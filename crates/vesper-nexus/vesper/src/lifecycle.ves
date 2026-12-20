@@ -23,8 +23,8 @@ use self::{
     wasm_cancel,
     wasm_call,
 };
-use self::batch::round_robin;
-use self::binary::{BATCH_ACTIVE, CONFIG, FINISHED, PREEMPTED};
+use self::batch::{QuantumScheduler, RoundRobin, Selection, drive, round_robin_queue};
+use self::binary::{BATCH_ACTIVE, CONFIG, EPOCH_DEADLINE, FINISHED, PREEMPTED};
 use self::schedule::MAX_JOBS;
 
 pub const FOREIGN_INSTANCE: u64 = 36;
@@ -178,6 +178,56 @@ pub fn forget_revoked(in registry: Registry, sink live: Live) -> Result[(), Dest
     Result::Ok(())
 }
 
+pub fn run_scheduled[T, S: QuantumScheduler[T]](
+    inout registry: Registry,
+    in requests: Slice[Request],
+    inout scheduler: S,
+    inout trace: Slice[PluginEvent],
+    inout outcomes: Slice[PluginEvent],
+) -> Result[BatchState, u64] {
+    if outcomes.len() != requests.len() {
+        return Result::Err(CONFIG);
+    }
+    if let Result::Err(code) = admit(inout registry, in requests) {
+        return Result::Err(code);
+    }
+    scheduled[T, S](inout registry, inout scheduler, true, inout trace, inout outcomes)
+}
+
+pub fn resume_scheduled[T, S: QuantumScheduler[T]](
+    inout registry: Registry,
+    inout scheduler: S,
+    inout trace: Slice[PluginEvent],
+    inout outcomes: Slice[PluginEvent],
+) -> Result[BatchState, u64] {
+    if outcomes.len() != progress(in registry).admitted {
+        return Result::Err(CONFIG);
+    }
+    scheduled[T, S](inout registry, inout scheduler, false, inout trace, inout outcomes)
+}
+
+fn scheduled[T, S: QuantumScheduler[T]](
+    inout registry: Registry,
+    inout scheduler: S,
+    start: bool,
+    inout trace: Slice[PluginEvent],
+    inout outcomes: Slice[PluginEvent],
+) -> Result[BatchState, u64] {
+    handle Fail[u64] in {
+        drive[T, S](
+            inout registry.host.runtime,
+            inout registry.host.batch,
+            inout scheduler,
+            start,
+            inout trace,
+            inout outcomes,
+        )
+    } with {
+        return state => Result::Ok(state),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
 fn execute_batch(
     inout host: PluginHost,
     in calls: Slice[PluginCall],
@@ -200,18 +250,17 @@ fn execute_batch(
         }
     }
     let _ = wasm_admit(inout host, in requests.as_slice());
-    for i in 0..trace.len() {
-        if wasm_progress(in host).remaining == 0 {
-            break;
-        }
-        let event = round_robin(inout host.runtime, inout host.batch);
-        trace.try_set(i, event);
-    }
-    if wasm_progress(in host).remaining == 0 {
-        0
-    } else {
-        PREEMPTED
-    }
+    let mut scheduler = round_robin_queue();
+    let mut outcomes = ChunkSeq::new[PluginEvent]();
+    let state = drive[u64, RoundRobin](
+        inout host.runtime,
+        inout host.batch,
+        inout scheduler,
+        true,
+        inout trace,
+        inout outcomes.as_slice_mut(),
+    );
+    if state.remaining == 0 { 0 } else { PREEMPTED }
 }
 
 // A fresh host owns all guest ids. Drain on success, cancellation, failed
@@ -394,8 +443,183 @@ test {
             && released
     }
 
+    const GUEST: Str = "(component (core module $m (func (export \"run\") (param i32 i64) (result i64) (if (local.get 0) (then (loop $l (br $l)))) (local.get 1))) (core instance $i (instantiate $m)) (func (export \"run\") (param \"scenario\" u32) (param \"arg\" u64) (result s64) (canon lift (core func $i \"run\"))))";
+
+    linear struct Ticket { index: u64 }
+
+    struct Recorder {
+        admitted: u64,
+        polls: u64,
+        returned: u64,
+        finished_count: u64,
+        ok: bool,
+    }
+
+    impl QuantumScheduler[Ticket] for Recorder {
+        fn admit(inout self, job: u64, tenant: u64) {
+            self.ok = self.ok && self.admitted == job && tenant == job +% 7;
+            self.admitted = self.admitted +% 1;
+        }
+
+        fn next_job(inout self) -> Option[Selection[Ticket]] {
+            self.polls = self.polls +% 1;
+            // Preempt, idle, finish, repeat the finished job, and
+            // offer another token after all jobs have completed.
+            if self.polls == 2 {
+                return Option::None;
+            }
+            let job: u64 = if self.polls == 1 { 0 } else { 1 };
+            Option::Some(Selection { job, token: Ticket { index: self.polls } })
+        }
+
+        fn preempted(inout self, sink token: Ticket) {
+            let Ticket { index } = token;
+            self.ok = self.ok && index == 1;
+            self.returned = self.returned +% 1;
+        }
+
+        fn finished(inout self, sink token: Ticket) {
+            let Ticket { index } = token;
+            self.ok = self.ok && index == 3 +% self.finished_count;
+            self.finished_count = self.finished_count +% 1;
+        }
+    }
+
+    fn schedule_pair(inout registry: Registry, in a: Live, in b: Live) -> bool {
+        let empty = PluginEvent {
+            job: 0,
+            tenant: 0,
+            slice: 0,
+            status: CONFIG,
+            consumed: 0,
+            value: 0,
+        };
+        let mut trace = ChunkSeq::new[PluginEvent]();
+        let mut results = ChunkSeq::new[PluginEvent]();
+        results.push(empty);
+        results.push(empty);
+        let mut jobs = ChunkSeq::new[Request]();
+        jobs.push(request(in a, 1, 0, 1, 2));
+        jobs.push(request(in b, 0, 42, 0, 5));
+        let mut scheduler = Recorder {
+            admitted: 0,
+            polls: 0,
+            returned: 0,
+            finished_count: 0,
+            ok: true,
+        };
+        let invalid = run_scheduled[Ticket, Recorder](
+            inout registry,
+            in jobs.as_slice(),
+            inout scheduler,
+            inout trace.as_slice_mut(),
+            inout results.as_slice_mut(),
+        );
+        let rejected = match invalid {
+            Result::Ok(_) => false,
+            Result::Err(status) => status == CONFIG,
+        };
+        if !rejected || scheduler.admitted != 0 {
+            return false;
+        }
+        jobs.try_set(1, request(in b, 0, 42, 100, 5));
+        let start = run_scheduled[Ticket, Recorder](
+            inout registry,
+            in jobs.as_slice(),
+            inout scheduler,
+            inout trace.as_slice_mut(),
+            inout results.as_slice_mut(),
+        );
+        let started = match start {
+            Result::Ok(state) => state.remaining == 2 && state.epoch == 0,
+            Result::Err(_) => false,
+        };
+        if !started || scheduler.admitted != 2 || scheduler.polls != 0 {
+            return false;
+        }
+        trace.push(empty);
+        for i in 0..4 {
+            let state = match resume_scheduled[Ticket, Recorder](
+                inout registry,
+                inout scheduler,
+                inout trace.as_slice_mut(),
+                inout results.as_slice_mut(),
+            ) {
+                Result::Ok(state) => state,
+                Result::Err(_) => return false,
+            };
+            let event = trace.try_get(0).unwrap_or(empty);
+            let expected: u64 = if i == 2 { 1 } else { 0 };
+            if state.epoch != i +% 1
+                || expected != event.job
+                || (i < 2 && event.status != PREEMPTED)
+            {
+                return false;
+            }
+        }
+        let expired = results.try_get(0).unwrap_or(empty);
+        let normal = results.try_get(1).unwrap_or(empty);
+        let final_state = progress(in registry);
+        let done = resume_scheduled[Ticket, Recorder](
+            inout registry,
+            inout scheduler,
+            inout trace.as_slice_mut(),
+            inout results.as_slice_mut(),
+        );
+        let closed = match done {
+            Result::Ok(_) => false,
+            Result::Err(status) => status == FINISHED,
+        };
+        closed
+            && final_state.violations == 3
+            && final_state.remaining == 0
+            && expired.status == EPOCH_DEADLINE
+            && expired.slice == 3
+            && normal.status == 0
+            && normal.value == 42
+            && normal.slice == 1
+            && scheduler.ok
+            && scheduler.polls == 5
+            && scheduler.returned == 1
+            && scheduler.finished_count == 3
+    }
+
+    fn test_scheduled_tokens_and_input_order_survive_trace_boundaries() -> bool {
+        let opened: Result[Registry, u64] = handle Fail[u64] in {
+            open(1, in GUEST.as_bytes(), 1)
+        } with {
+            return host => Result::Ok(host),
+            raise(status, _) => Result::Err(status),
+        };
+        let mut registry = match opened {
+            Result::Ok(host) => host,
+            Result::Err(_) => return false,
+        };
+        let a = match instantiate(inout registry, PRIMARY, 7, 100) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let b = match instantiate(inout registry, PRIMARY, 8, 100) {
+            Result::Ok(item) => item,
+            Result::Err(_) => {
+                let Live { issuer: _, id: _ } = a;
+                return false;
+            },
+        };
+        let ok = schedule_pair(inout registry, in a, in b);
+        let first = match destroy(inout registry, sink a) {
+            Result::Ok(state) => state.poisoned,
+            Result::Err(err) => failed(sink err),
+        };
+        let second = match destroy(inout registry, sink b) {
+            Result::Ok(state) => !state.poisoned,
+            Result::Err(err) => failed(sink err),
+        };
+        ok && first && second
+    }
+
     fn exercise() -> bool eff [Fail[u64]] {
-        let text = "(component (core module $m (func (export \"run\") (param i32 i64) (result i64) (if (local.get 0) (then (loop $l (br $l)))) (local.get 1))) (core instance $i (instantiate $m)) (func (export \"run\") (param \"scenario\" u32) (param \"arg\" u64) (result s64) (canon lift (core func $i \"run\"))))";
+        let text = GUEST;
         let mut a = open(1, in text.as_bytes(), 1);
         let mut b = open(2, in text.as_bytes(), 1);
         let component = match register(inout b, in text.as_bytes()) {

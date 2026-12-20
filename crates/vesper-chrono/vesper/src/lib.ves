@@ -679,11 +679,17 @@ pub fn chrono_replay_first(in session: ReplaySession) -> u64 {
     session.bundle.first_seq
 }
 
-pub fn chrono_replay_seek(inout session: ReplaySession, seq: u64) -> Result[TraceCursor, u32] {
+pub fn chrono_replay_seek(
+    inout session.{bundle.first_seq, bundle.next_seq, cursor, timeline}: ReplaySession,
+    seq: u64,
+) -> Result[TraceCursor, u32] {
     seek(inout session, seq)
 }
 
-pub fn chrono_replay_reverse(inout session: ReplaySession, place: u64) -> Result[TraceCursor, u32] {
+pub fn chrono_replay_reverse(
+    inout session.{cursor, timeline}: ReplaySession,
+    place: u64,
+) -> Result[TraceCursor, u32] {
     reverse_watch_inout(inout session, place)
 }
 
@@ -966,12 +972,51 @@ pub copy enum RestoreFault {
     AddressUnknown,
 }
 
-fn same_park(a: ParkPoint, b: ParkPoint) -> bool {
+pub fn chrono_same_park(a: ParkPoint, b: ParkPoint) -> bool {
     a.evidence_depth == b.evidence_depth
         && a.op == b.op
         && a.flags == b.flags
         && a.arg0 == b.arg0
         && a.arg1 == b.arg1
+}
+
+fn same_frame(in saved: Slice[u8], in current: Slice[u8]) -> bool {
+    if saved.len() != current.len() {
+        return false;
+    }
+    for i in 0..saved.len() {
+        if saved.try_get(i) != current.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub copy enum ImageMismatch {
+    FiberId,
+    Generation,
+    Data,
+}
+
+// Unlike journal replay, an authenticated byte image belongs to the
+// original fiber. Check the delivered frame before installing the image.
+pub fn chrono_verify_image(
+    saved: CheckpointHeader,
+    in saved_data: Slice[u8],
+    fiber_id: u64,
+    generation: u64,
+    in image_data: Slice[u8],
+) -> Option[ImageMismatch] {
+    if saved.fiber_id != fiber_id {
+        return Option::Some(ImageMismatch::FiberId);
+    }
+    if saved.generation != generation {
+        return Option::Some(ImageMismatch::Generation);
+    }
+    if !same_frame(in saved_data, in image_data) {
+        return Option::Some(ImageMismatch::Data);
+    }
+    Option::None
 }
 
 pub fn chrono_verify_journal(
@@ -980,7 +1025,7 @@ pub fn chrono_verify_journal(
     found: ParkPoint,
     data_len: u64,
 ) -> Option[RestoreFault] {
-    if !same_park(entry.park, found) {
+    if !chrono_same_park(entry.park, found) {
         return Option::Some(RestoreFault::Diverged { index, expected: entry.park, found });
     }
     if entry.len != data_len {
@@ -1021,19 +1066,14 @@ pub fn chrono_verify_rebuilt(
     current_size: u64,
     in current_words: Slice[StackWord],
 ) -> Option[RestoreFault] {
-    if !same_park(saved.park, current.park) {
+    if !chrono_same_park(saved.park, current.park) {
         return Option::Some(RestoreFault::ParkMismatch);
     }
     if saved.generation != current.generation {
         return Option::Some(RestoreFault::GenerationMismatch);
     }
-    if saved_frame.len() != current_frame.len() {
+    if !same_frame(in saved_frame, in current_frame) {
         return Option::Some(RestoreFault::FrameMismatch);
-    }
-    for i in 0..saved_frame.len() {
-        if saved_frame.try_get(i) != current_frame.try_get(i) {
-            return Option::Some(RestoreFault::FrameMismatch);
-        }
     }
     if saved_size != current_size {
         return Option::Some(RestoreFault::DeliverySizeMismatch);

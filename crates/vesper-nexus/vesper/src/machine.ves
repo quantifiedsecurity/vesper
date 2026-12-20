@@ -1,12 +1,13 @@
 // Every executable loop edge includes a charged branch. Metering follows
 // Wasmtime's default integer operator schedule, including function entry.
-use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
+use self::{BlobSlot, WasmRun, fuel_charge, PAGE_BYTES, U32_MAX_U64};
 use self::arrays::{allocation_size, array_op};
 use self::binary::{
     BAD_CAST,
     BAD_SIGNATURE,
     BOUNDS,
     EMPTY,
+    EPOCH_DEADLINE,
     EXNREF,
     F32,
     I32,
@@ -155,6 +156,7 @@ use self::ops::{
     unary,
     unpack_field,
 };
+use self::prepaid::{Debit, prepay, prepay_bytes};
 use self::simd_float::{float_inputs, float_op};
 use self::simd_int::{BINARY_INPUTS, TERNARY_INPUTS, operate, reduce, scalar_result, shift_input};
 use self::simd_relaxed::{relaxed_inputs, relaxed_op};
@@ -708,6 +710,7 @@ fn bulk_memory(
     dst: u64,
     src: u64,
     count: u64,
+    prepaid: bool,
     inout charged: u64,
     budget: u64,
     inout consumed: u64,
@@ -744,7 +747,12 @@ fn bulk_memory(
         }
         payload = segment.data.pos +% src;
     }
-    charge(inout charged, budget, count *% BULK_COST_PER_BYTE, inout consumed);
+    if prepaid {
+        prepay_bytes(count, budget, inout consumed);
+        charged = consumed;
+    } else {
+        charge(inout charged, budget, count *% BULK_COST_PER_BYTE, inout consumed);
+    }
     let start = if source == 0 {
         src
     } else {
@@ -913,10 +921,21 @@ pub copy enum FuelMode {
     EveryInstruction,
     GuestEntry,
     PluginEntry,
+    Wasmi,
+}
+
+pub struct Meter {
+    mode: FuelMode,
+    debits: ChunkSeq[Debit],
+}
+
+pub fn meter(mode: FuelMode) -> Meter {
+    Meter { mode, debits: ChunkSeq::new[Debit]() }
 }
 
 pub struct Timer {
     quantum: u64,
+    expired: bool,
     paused: bool,
     initializing: bool,
     phase: u8,
@@ -939,6 +958,7 @@ pub fn arena() -> Arena {
         handlers: ChunkSeq::new[Handler](),
         timer: Timer {
             quantum: 0,
+            expired: false,
             paused: false,
             initializing: false,
             phase: START_AND_CALL,
@@ -951,6 +971,70 @@ pub fn arena() -> Arena {
             },
         },
     }
+}
+
+pub fn launch_core(
+    in bytes: Slice[u8],
+    in module: Module,
+    in program: Program,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    phase: u8,
+    inout meter: Meter,
+    tuple: bool,
+    inout storage: Storage,
+    inout results: Slice[u64],
+) -> WasmRun {
+    let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
+    let mut pool = arena();
+    pool.timer.phase = phase;
+    swap(inout storage, inout pool.storage);
+    let outcome = handle Fail[u64] in {
+        check_entry(in module, args.len(), false);
+        let outputs = function_at(in module, module.entry).signature.returns;
+        let count = outputs.end -% outputs.pos;
+        if (tuple && count != results.len()) || (!tuple && count > 1) {
+            Fail::raise(LINK_ERROR);
+        }
+        if phase == START_AND_CALL {
+            initialize(in bytes, in module, inout mem, inout pool.storage.bank);
+        }
+        let mut slots = ChunkSeq::new[BlobSlot]();
+        let mut tickets = ChunkSeq::new[BlobSlot]();
+        resume_metered(
+            in module,
+            in program,
+            in args,
+            inout mem,
+            budget,
+            inout run.consumed,
+            meter.mode,
+            inout meter.debits.as_slice_mut(),
+            0,
+            inout slots.as_slice_mut(),
+            inout tickets.as_slice_mut(),
+            inout pool,
+        )
+    } with {
+        return value => WasmRun { status: 0, value, consumed: 0 },
+        raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
+    };
+    swap(inout storage, inout pool.storage);
+    drain(inout pool);
+    run.status = outcome.status;
+    run.value = outcome.value;
+    if tuple && run.status == 0 {
+        if results.len() == 1 {
+            results.try_set(0, outcome.value);
+        } else {
+            for i in 0..results.len() {
+                results.try_set(i, pool.timer.saved.vm.stack.try_get(i).unwrap_or(0));
+            }
+        }
+        run.value = results.len();
+    }
+    run
 }
 
 pub fn execute(
@@ -1046,6 +1130,37 @@ pub fn resume_guest(
     inout tickets: Slice[BlobSlot],
     inout pool: Arena,
 ) -> u64 eff [Fail[u64]] {
+    let mut debits = ChunkSeq::new[Debit]();
+    resume_metered(
+        in module,
+        in program,
+        in args,
+        inout mem,
+        budget,
+        inout consumed,
+        fuel,
+        inout debits.as_slice_mut(),
+        tenant,
+        inout slots,
+        inout tickets,
+        inout pool,
+    )
+}
+
+fn resume_metered(
+    in module: Module,
+    in program: Program,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout consumed: u64,
+    fuel: FuelMode,
+    inout debits: Slice[Debit],
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot],
+    inout pool: Arena,
+) -> u64 eff [Fail[u64]] {
     prepare_storage(in module, inout pool.storage);
     run(
         in module,
@@ -1055,6 +1170,7 @@ pub fn resume_guest(
         budget,
         inout consumed,
         fuel,
+        inout debits,
         tenant,
         inout slots,
         inout tickets,
@@ -1130,6 +1246,7 @@ fn run(
     budget: u64,
     inout consumed: u64,
     fuel: FuelMode,
+    inout debits: Slice[Debit],
     tenant: u64,
     inout slots: Slice[BlobSlot],
     inout tickets: Slice[BlobSlot],
@@ -1141,9 +1258,13 @@ fn run(
 ) -> u64 eff [Fail[u64]] {
     let entry = function_at(in module, module.entry);
     let sig = entry.signature;
+    let prepaid = match fuel {
+        FuelMode::Wasmi => true,
+        _ => false,
+    };
     let component_host = match fuel {
         FuelMode::EveryInstruction => false,
-        _ => true,
+        _ => !prepaid,
     };
     // Host words can represent external identities, never guest objects.
     if !timer.paused && timer.phase != START_ONLY {
@@ -1164,7 +1285,8 @@ fn run(
     } else {
         (timer.phase == START_ONLY || timer.phase == START_AND_CALL) && module.start != NO_START
     };
-    let slice_start = consumed;
+    let mut checkpoint = true;
+    let mut slice_start = consumed;
     let mut charged = consumed;
     let mut active = if timer.paused {
         timer.paused = false;
@@ -1182,10 +1304,15 @@ fn run(
             if let FuelMode::PluginEntry = fuel {
                 charge_entry(inout charged, budget, component_host, inout consumed);
             }
+            if timer.expired {
+                return Fail::raise(EPOCH_DEADLINE);
+            }
             // Module startup calls the guest's start function. Wasmtime
             // meters that call separately from the guest's entry cost.
-            charge(inout charged, budget, cost(CALL), inout consumed);
-            consumed = charged;
+            if !prepaid {
+                charge(inout charged, budget, cost(CALL), inout consumed);
+                consumed = charged;
+            }
             module.start
         } else {
             host_args(
@@ -1198,7 +1325,9 @@ fn run(
             );
             module.entry
         };
-        charge_entry(inout charged, budget, component_host, inout consumed);
+        if !prepaid {
+            charge_entry(inout charged, budget, component_host, inout consumed);
+        }
         enter(in module, in program, first, inout vm)
     };
     let mut token = timer.token;
@@ -1209,6 +1338,32 @@ fn run(
         scratch: ChunkSeq::new[Continuation](),
     };
     loop {
+        if checkpoint {
+            if component_host && charged == budget {
+                consumed = charged;
+                return Fail::raise(OUT_OF_FUEL);
+            }
+            // Wasmtime checks the current fuel interval at loop headers
+            // and guest function entries. A slice can therefore finish a
+            // straight-line block after crossing the quantum.
+            if timer.quantum > 0 && charged -% slice_start >= timer.quantum && charged < budget {
+                timer.paused = true;
+                timer.initializing = initializing;
+                timer.token = token;
+                timer.retained = retained;
+                timer.saved.active = active;
+                swap(inout vm, inout timer.saved.vm);
+                swap(inout callers, inout timer.saved.callers);
+                consumed = charged;
+                return 0;
+            }
+            // Wasmtime checks the fuel interval first. With a single unit
+            // quantum even a newly entered function yields before expiry.
+            if timer.expired {
+                return Fail::raise(EPOCH_DEADLINE);
+            }
+            checkpoint = false;
+        }
         if active.pc == active.end {
             consumed = charged;
             unwind(inout vm.stack, active.height, active.results);
@@ -1232,12 +1387,16 @@ fn run(
                                 timer.phase = POST_RETURN;
                                 charge_entry(inout charged, budget, component_host, inout consumed);
                                 active = enter(in module, in program, module.post, inout vm);
+                                checkpoint = true;
                                 continue;
                             }
                             if timer.phase == START_ONLY {
                                 return 0;
                             }
                             initializing = false;
+                            // A scheduled call gets a fresh quantum after
+                            // startup, as when a host admits an existing store.
+                            slice_start = charged;
                             host_args(
                                 in module,
                                 in args,
@@ -1248,6 +1407,7 @@ fn run(
                             );
                             active = enter(in module, in program, module.entry, inout vm);
                             charge_entry(inout charged, budget, component_host, inout consumed);
+                            checkpoint = true;
                             continue;
                         },
                     };
@@ -1272,12 +1432,15 @@ fn run(
             Option::None => return Fail::raise(INVALID),
         };
         let op = inst.op;
-        let mut checkpoint = op == LOOP;
+        checkpoint = op == LOOP;
         active.pc = active.pc +% 1;
         // Wasmtime batches scalar costs between fuel checks. A component can
         // finish a straight-line block at zero remaining fuel. Guest entries
         // and loop headers check the counter before executing another block.
-        if component_host {
+        if prepaid {
+            prepay(inout debits, active.pc -% 1, budget, inout consumed);
+            charged = consumed;
+        } else if component_host {
             charged = fuel_charge(budget -% charged, charged, cost(op)).consumed;
         } else {
             charge(inout charged, budget, cost(op), inout consumed);
@@ -1690,7 +1853,9 @@ fn run(
                     checkpoint = true;
                     let callee = inst.arg -% module.imports.len();
                     active = enter(in module, in program, callee, inout vm);
-                    charge_entry(inout charged, budget, component_host, inout consumed);
+                    if !prepaid {
+                        charge_entry(inout charged, budget, component_host, inout consumed);
+                    }
                 },
             }
         } else if op == SIMD {
@@ -1759,6 +1924,7 @@ fn run(
                     dst,
                     src,
                     count,
+                    prepaid,
                     inout charged,
                     budget,
                     inout consumed,
@@ -1821,28 +1987,6 @@ fn run(
             let b = pop(inout vm.stack);
             let a = pop(inout vm.stack);
             vm.stack.push(binary(op, a, b));
-        }
-        if component_host && checkpoint && charged == budget {
-            consumed = charged;
-            return Fail::raise(OUT_OF_FUEL);
-        }
-        // Wasmtime checks the current fuel interval at loop headers
-        // and guest function entries. A slice can therefore finish a
-        // straight-line block after crossing the quantum.
-        if timer.quantum > 0
-            && checkpoint
-            && charged -% slice_start >= timer.quantum
-            && charged < budget
-        {
-            timer.paused = true;
-            timer.initializing = initializing;
-            timer.token = token;
-            timer.retained = retained;
-            timer.saved.active = active;
-            swap(inout vm, inout timer.saved.vm);
-            swap(inout callers, inout timer.saved.callers);
-            consumed = charged;
-            return 0;
         }
     }
     if sig.result == MULTI_RESULT {

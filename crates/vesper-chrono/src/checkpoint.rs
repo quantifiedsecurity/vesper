@@ -831,24 +831,26 @@ mod native {
         pub fn restore_image(&self, template: Fiber) -> Result<Restored, CheckpointError> {
             self.restore_image_with(
                 template,
+                Self::verify_image,
+                |expected, actual| expected == actual,
                 #[cfg(target_os = "linux")]
                 StackWatch::rust,
             )
         }
 
-        /// Restore the byte image, then begin a clean Vesper stack epoch.
+        /// Validate the sealed image's identity, generation and delivered data
+        /// in Vesper, then verify the installed park with a clean stack watch.
         #[cfg(vesper_watch)]
         pub fn restore_image_vesper(&self, template: Fiber) -> Result<Restored, CheckpointError> {
-            self.restore_image_with(template, StackWatch::vesper)
+            self.restore_image_with(
+                template,
+                vesper::verify_image,
+                vesper::same_park,
+                StackWatch::vesper,
+            )
         }
 
-        fn restore_image_with(
-            &self,
-            template: Fiber,
-            #[cfg(target_os = "linux")] register: RegisterWatch,
-        ) -> Result<Restored, CheckpointError> {
-            let bytes = self.image.as_ref().ok_or(CheckpointError::NoImage)?;
-            let image = FiberImage::decode(bytes).map_err(CheckpointError::Image)?;
+        fn verify_image(&self, image: &FiberImage) -> Result<(), CheckpointError> {
             if image.fiber_id() != self.fiber_id {
                 return Err(CheckpointError::ImageMismatch("fiber id"));
             }
@@ -858,6 +860,19 @@ mod native {
             if image.data() != self.data.as_slice() {
                 return Err(CheckpointError::ImageMismatch("data frame"));
             }
+            Ok(())
+        }
+
+        fn restore_image_with(
+            &self,
+            template: Fiber,
+            check_image: impl FnOnce(&Self, &FiberImage) -> Result<(), CheckpointError>,
+            same_park: impl FnOnce(ParkPoint, ParkPoint) -> bool,
+            #[cfg(target_os = "linux")] register: RegisterWatch,
+        ) -> Result<Restored, CheckpointError> {
+            let bytes = self.image.as_ref().ok_or(CheckpointError::NoImage)?;
+            let image = FiberImage::decode(bytes).map_err(CheckpointError::Image)?;
+            check_image(self, &image)?;
             let parked =
                 Fiber::from_image(template, &image).map_err(|r| CheckpointError::Image(r.error))?;
             let activation = RecordedActivation {
@@ -868,7 +883,7 @@ mod native {
                 journal: self.journal.clone(),
             };
             match activation.park_point() {
-                Ok(p) if p == self.park => {}
+                Ok(p) if same_park(self.park, p) => {}
                 Ok(_) => return Err(cancel(activation, CheckpointError::ImageMismatch("park"))),
                 Err(e) => return Err(cancel(activation, e)),
             }

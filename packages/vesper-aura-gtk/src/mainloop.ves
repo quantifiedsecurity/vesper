@@ -1,0 +1,385 @@
+// Cooperative tasks beside GTK (manuscript §18.4, the port of `mainloop.rs`).
+//
+// A `Co` runs tasks, values of one type that implement `CoTask`, in slices on
+// the thread that owns it. A task is resumed with an event and answers with a
+// step: it finishes with a result, fails with a text, yields to its siblings,
+// or waits until a descriptor is readable. The scheduler never blocks on a
+// descriptor: it asks `poll(2)` with a zero timeout whether a waiting task's
+// descriptor can be read, and resumes the task once it can.
+//
+// Two ways to run a `Co`:
+//
+// * `co_turn` runs it on the GTK main thread. Each turn lets GLib dispatch
+//   what is ready (input and redraws), resumes at most `slice` tasks, and
+//   returns to the caller, so the caller's loop decides when to look at GTK
+//   events. While only I/O is in flight a turn sleeps on a bounded
+//   exponential backoff.
+// * `co_worker_run` runs it on a thread of its own and posts every result to
+//   the UI through a `Dispatcher`. The worker has no GTK handle, so the only
+//   way to reach the UI is a message; a message is one word, so a result is
+//   posted as its tag (shifted left by one) and a failure as the length of
+//   its text (shifted left by one, with the low bit set). A worker whose
+//   inbox is gone, or closed while it waits for I/O, stops and reports
+//   `broken`.
+use self::dispatch::{
+    dispatcher_from_word,
+    dispatcher_is_open,
+    dispatcher_send_word,
+    SEND_FULL,
+    SEND_OK,
+};
+
+const NULL: u64 = 0;
+const GBOOLEAN_FALSE: i32 = 0;
+const NO_FD: i32 = -1;
+const POLL_NOW: i32 = 0;
+// `struct pollfd` packed in one word: fd, then events, then revents.
+const POLL_EVENTS_SHIFT: u32 = 32;
+const POLL_REVENTS_SHIFT: u32 = 48;
+const POLL_FIELD_MASK: u64 = 65535;
+const POLLIN: u64 = 1;
+const POLLERR: u64 = 8;
+const POLLHUP: u64 = 16;
+const FD_MASK: u64 = 4294967295;
+// Non-blocking GLib iterations between two looks at the caller's condition.
+pub const MAX_ITERATIONS_PER_DRAIN: u64 = 64;
+// A worker whose inbox is full retries after this many microseconds.
+const FULL_INBOX_RETRY_US: u64 = 200;
+const BACKOFF_FACTOR: u64 = 2;
+const MESSAGE_FAILED_BIT: u64 = 1;
+const MESSAGE_SHIFT: u32 = 1;
+const MICROS_PER_MILLI: u64 = 1000;
+
+// What a task is resumed with.
+pub copy enum CoEvent {
+    // The first resume.
+    Start,
+    // The task yielded and its turn came again.
+    Yield,
+    // The descriptor the task waited for can be read.
+    Readable,
+}
+
+// A finished task: a tag the host recognizes it by and its bytes.
+pub struct CoResult {
+    pub tag: u64,
+    pub bytes: ChunkSeq[u8],
+}
+
+// What a task asks for after a resume.
+pub enum CoStep {
+    Done(CoResult),
+    Failed(ChunkSeq[u8]),
+    Yield,
+    WaitReadable(i32),
+}
+
+// What the scheduler reports for a task.
+pub enum CoOutput {
+    Completed(CoResult),
+    Failed(ChunkSeq[u8]),
+}
+
+pub trait CoTask {
+    fn resume(inout self, event: CoEvent) -> CoStep eff [Ffi[AuraLibc]];
+}
+
+// How a `Co` shares its thread.
+pub copy struct CoSchedule {
+    // Tasks resumed per dispatch before returning (at least 1).
+    pub slice: u64,
+    // First and largest wait, in microseconds, while only I/O is in flight.
+    pub min_wait_us: u64,
+    pub max_wait_us: u64,
+}
+
+pub copy struct CoStats {
+    // Tasks resumed.
+    pub resumed: u64,
+    // Dispatches (each resumes at most `slice` tasks).
+    pub dispatches: u64,
+    // Turns that returned with runnable work left.
+    pub yields: u64,
+    // Timed waits while only I/O was in flight.
+    pub io_waits: u64,
+    // Largest number of resumes in one dispatch.
+    pub max_slice: u64,
+}
+
+pub enum CoFault {
+    // A slice of 0, a wait of 0, or a largest wait below the first.
+    InvalidSchedule,
+}
+
+pub copy struct WorkerEnd {
+    // Results and failures posted to the inbox.
+    pub posted: u64,
+    // The inbox was gone or closed before every task finished.
+    pub broken: bool,
+}
+
+struct Slot[T: CoTask] {
+    task: T,
+    event: CoEvent,
+    fd: i32,
+}
+
+pub struct Co[T: CoTask] {
+    ready: ChunkSeq[Slot[T]],
+    // Tasks that yielded in the current pass; they run after `ready` empties.
+    next: ChunkSeq[Slot[T]],
+    waiting: ChunkSeq[Slot[T]],
+    outputs: ChunkSeq[CoOutput],
+    stats: CoStats,
+    config: CoSchedule,
+    wait_us: u64,
+}
+
+pub fn co_schedule_default() -> CoSchedule {
+    CoSchedule { slice: 32, min_wait_us: 250, max_wait_us: 8000 }
+}
+
+pub fn co_new[T: CoTask](config: CoSchedule) -> Result[Co[T], CoFault] {
+    if config.slice == 0 || config.min_wait_us == 0 || config.max_wait_us < config.min_wait_us {
+        return Result::Err(CoFault::InvalidSchedule);
+    }
+    Result::Ok(Co {
+        ready: ChunkSeq::new[Slot[T]](),
+        next: ChunkSeq::new[Slot[T]](),
+        waiting: ChunkSeq::new[Slot[T]](),
+        outputs: ChunkSeq::new[CoOutput](),
+        stats: CoStats { resumed: 0, dispatches: 0, yields: 0, io_waits: 0, max_slice: 0 },
+        wait_us: config.min_wait_us,
+        config,
+    })
+}
+
+pub fn co_spawn[T: CoTask](inout co: Co[T], sink task: T) -> () {
+    co.ready.push(Slot { task, event: CoEvent::Start, fd: NO_FD });
+}
+
+pub fn co_is_idle[T: CoTask](in co: Co[T]) -> bool {
+    co.ready.len() == 0 && co.next.len() == 0 && co.waiting.len() == 0
+}
+
+pub fn co_stats[T: CoTask](in co: Co[T]) -> CoStats {
+    co.stats
+}
+
+// The oldest unreported result, most recent first among equals.
+pub fn co_take_output[T: CoTask](inout co: Co[T]) -> Option[CoOutput] {
+    co.outputs.pop()
+}
+
+// Stop every task, running or waiting. Their results are not reported.
+pub fn co_cancel_all[T: CoTask](inout co: Co[T]) -> () {
+    co.ready.clear();
+    co.next.clear();
+    co.waiting.clear();
+}
+
+fn fd_readable(fd: i32) -> bool eff [Ffi[AuraLibc]] {
+    let mut fds: [u64; 1] = [0; 1];
+    fds[0] = (wrapping_u64(fd) & FD_MASK) | wrapping_shl_u64(POLLIN, POLL_EVENTS_SHIFT);
+    let found = AuraLibc::poll(inout fds[0..1], POLL_NOW);
+    if found <= 0 {
+        return false;
+    }
+    let revents = wrapping_shr_u64(fds[0], POLL_REVENTS_SHIFT) & POLL_FIELD_MASK;
+    // A hung-up or failed descriptor is readable: the read reports it.
+    (revents & (POLLIN | POLLERR | POLLHUP)) != 0
+}
+
+// Move the waiting tasks whose descriptor can be read to the ready queue.
+fn wake_waiting[T: CoTask](inout co: Co[T]) eff [Ffi[AuraLibc]] {
+    let mut still: ChunkSeq[Slot[T]] = ChunkSeq::new[Slot[T]]();
+    loop {
+        match co.waiting.pop() {
+            Option::Some(slot) => {
+                let mut s = slot;
+                if fd_readable(s.fd) {
+                    s.event = CoEvent::Readable;
+                    s.fd = NO_FD;
+                    co.ready.push(sink s);
+                } else {
+                    still.push(sink s);
+                }
+            }
+            Option::None => break,
+        }
+    }
+    loop {
+        match still.pop() {
+            Option::Some(slot) => co.waiting.push(sink slot),
+            Option::None => break,
+        }
+    }
+}
+
+fn refill[T: CoTask](inout co: Co[T]) -> bool {
+    if co.ready.len() != 0 {
+        return true;
+    }
+    loop {
+        match co.next.pop() {
+            Option::Some(slot) => co.ready.push(sink slot),
+            Option::None => break,
+        }
+    }
+    co.ready.len() != 0
+}
+
+// Resume at most `slice` tasks; returns how many were resumed. Waiting tasks
+// whose descriptor became readable run first.
+pub fn co_dispatch[T: CoTask](inout co: Co[T]) -> u64 eff [Ffi[AuraLibc]] {
+    co.stats.dispatches = co.stats.dispatches +% 1;
+    wake_waiting(inout co);
+    let mut resumed: u64 = 0;
+    loop {
+        if resumed >= co.config.slice || !refill(inout co) {
+            break;
+        }
+        match co.ready.pop() {
+            Option::Some(slot) => {
+                let mut s = slot;
+                let step = s.task.resume(s.event);
+                resumed = resumed +% 1;
+                match step {
+                    CoStep::Done(result) => co.outputs.push(CoOutput::Completed(result)),
+                    CoStep::Failed(text) => co.outputs.push(CoOutput::Failed(text)),
+                    CoStep::Yield => {
+                        s.event = CoEvent::Yield;
+                        co.next.push(sink s);
+                    }
+                    CoStep::WaitReadable(fd) => {
+                        s.fd = fd;
+                        co.waiting.push(sink s);
+                    }
+                }
+            }
+            Option::None => break,
+        }
+    }
+    co.stats.resumed = co.stats.resumed +% resumed;
+    if resumed > co.stats.max_slice {
+        co.stats.max_slice = resumed;
+    }
+    resumed
+}
+
+// Dispatch ready GLib sources without blocking, at most
+// MAX_ITERATIONS_PER_DRAIN times, so a source that is always ready cannot
+// trap the caller.
+pub fn main_drain() -> () eff [Ffi[AuraGlib]] {
+    for _ in 0..MAX_ITERATIONS_PER_DRAIN {
+        if AuraGlib::g_main_context_iteration(NULL, GBOOLEAN_FALSE) == GBOOLEAN_FALSE {
+            break;
+        }
+    }
+}
+
+// One turn on the GTK main thread: let GLib dispatch what is ready, resume at
+// most `slice` tasks, and with only I/O in flight sleep on the backoff.
+// Returns false once every task has finished.
+pub fn co_turn[T: CoTask](inout co: Co[T]) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    main_drain();
+    let resumed = co_dispatch(inout co);
+    if co_is_idle(in co) {
+        return false;
+    }
+    if resumed > 0 {
+        co.stats.yields = co.stats.yields +% 1;
+        co.wait_us = co.config.min_wait_us;
+    } else {
+        co.stats.io_waits = co.stats.io_waits +% 1;
+        AuraGlib::g_usleep(co.wait_us);
+        co.wait_us = backoff(co.wait_us, co.config.max_wait_us);
+    }
+    true
+}
+
+fn backoff(wait_us: u64, max_us: u64) -> u64 {
+    let doubled = wait_us *% BACKOFF_FACTOR;
+    if doubled > max_us { max_us } else { doubled }
+}
+
+// Run `co` on this thread until it is idle, posting each result to the
+// inbox behind `dispatcher_word` (the word `dispatcher_word` returns). A
+// full inbox is retried after a short sleep. While nothing is runnable the
+// worker polls the descriptors without waiting and sleeps on the backoff,
+// checking between polls whether the inbox is still open, so closing the
+// inbox stops a worker whose I/O never completes.
+pub fn co_worker_run[T: CoTask](inout co: Co[T], dispatcher: u64) -> WorkerEnd
+    eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let mut posted: u64 = 0;
+    let mut wait_us = co.config.min_wait_us;
+    loop {
+        if co_is_idle(in co) {
+            break;
+        }
+        if !dispatcher_is_open(in dispatcher_from_word(dispatcher)) {
+            co_cancel_all(inout co);
+            return WorkerEnd { posted, broken: true };
+        }
+        let resumed = co_dispatch(inout co);
+        if resumed > 0 {
+            wait_us = co.config.min_wait_us;
+        } else {
+            AuraGlib::g_usleep(wait_us);
+            wait_us = backoff(wait_us, co.config.max_wait_us);
+        }
+        loop {
+            let message = match co.outputs.pop() {
+                Option::Some(CoOutput::Completed(result)) => {
+                    wrapping_shl_u64(result.tag, MESSAGE_SHIFT)
+                },
+                Option::Some(CoOutput::Failed(text)) => {
+                    wrapping_shl_u64(text.len(), MESSAGE_SHIFT) | MESSAGE_FAILED_BIT
+                },
+                Option::None => break,
+            };
+            loop {
+                let status = dispatcher_send_word(dispatcher, message);
+                if status == SEND_OK {
+                    posted = posted +% 1;
+                    break;
+                }
+                if status != SEND_FULL {
+                    co_cancel_all(inout co);
+                    return WorkerEnd { posted, broken: true };
+                }
+                AuraGlib::g_usleep(FULL_INBOX_RETRY_US);
+            }
+        }
+    }
+    WorkerEnd { posted, broken: false }
+}
+
+// Microseconds on a monotonic clock, for deadlines.
+pub fn monotonic_micros() -> u64 eff [Ffi[AuraGlib]] {
+    wrapping_u64(AuraGlib::g_get_monotonic_time())
+}
+
+pub fn millis_to_micros(millis: u64) -> u64 {
+    millis *% MICROS_PER_MILLI
+}
+
+// The bytes `fd` holds now, at most `max`; `ok` is false when the read
+// failed. An empty result with `ok` is end of file.
+pub struct CoRead {
+    pub ok: bool,
+    pub bytes: ChunkSeq[u8],
+}
+
+pub fn co_read(fd: i32, max: u64) -> CoRead eff [Ffi[AuraLibc]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..max {
+        buf.push(0);
+    }
+    let n = AuraLibc::read(fd, inout buf.as_slice_mut());
+    if n < 0 {
+        return CoRead { ok: false, bytes: ChunkSeq::new[u8]() };
+    }
+    buf.truncate(wrapping_u64(n));
+    CoRead { ok: true, bytes: buf }
+}

@@ -41,9 +41,9 @@ constructs lists with this property for every explored prefix,
 preemption bounding; state caching; timers that are disabled by deliveries
 (Crucible makes them dependent with everything, so `Commutes` is only needed
 for pairs it calls independent); and the agreement of Crucible's declared
-footprints with the steps they describe. This is not a theorem about the Rust
-code in crates/vesper-crucible: `tests/lean_model.rs` compares the model's
-explored final states with the Rust explorers on concrete programs, which is
+footprints with the steps they describe. This is not a theorem about the
+package packages/vesper-crucible: `aspect ci check-crucible-lean-models` compares the model's
+explored final states with every interleaving of concrete programs, which is
 a differential test, not a refinement proof.
 -/
 

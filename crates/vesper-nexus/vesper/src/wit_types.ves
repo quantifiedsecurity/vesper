@@ -47,6 +47,7 @@ use self::wit::{
     type_name,
     type_reference,
 };
+use self::wit_check::{LIST, MAP};
 
 pub const COPY: u8 = 0;
 pub const AFFINE: u8 = 1;
@@ -65,32 +66,86 @@ pub const RUST_ROOT: u8 = 2;
 const RESULT_ARITY: u64 = 2;
 const SCALARS: Str = "bool u8 u16 u32 u64 f32 f64 char";
 
+// Keep the source declaration with each generated name. Diagnostics
+// render the two origins only if a namespace actually conflicts.
+pub copy enum Origin {
+    Unclaimed,
+    Declared(u64),
+    Imported(u64),
+    Exported(u64),
+    Operation(u64),
+    ExportField(u64),
+    Destructor(u64),
+    Parameter(Cursor),
+}
+
 pub copy struct Claim {
     space: u64,
     name: Cursor,
+    origin: Origin,
 }
 
 pub struct Names {
     claims: ChunkSeq[Claim],
     text: ChunkSeq[u8],
+    current: Origin,
+    prior: Origin,
+    duplicate: Cursor,
 }
 
 pub fn names() -> Names {
-    Names { claims: ChunkSeq::new[Claim](), text: ChunkSeq::new[u8]() }
+    Names {
+        claims: ChunkSeq::new[Claim](),
+        text: ChunkSeq::new[u8](),
+        current: Origin::Unclaimed,
+        prior: Origin::Unclaimed,
+        duplicate: Cursor { pos: 0, end: 0 },
+    }
 }
 
-pub fn claim(inout names: Names, space: u64, in text: Slice[u8]) eff [Fail[u64]] {
+fn try_claim(
+    inout names.{claims, duplicate, prior, text}: Names,
+    origin: Origin,
+    space: u64,
+    in text: Slice[u8],
+) -> bool {
     let pos = names.text.len();
     names.text.extend(in text);
     let name = Cursor { pos, end: names.text.len() };
     for i in 0..names.claims.len() {
         if let Option::Some(old) = names.claims.try_get(i) {
             if old.space == space && same(in names.text.as_slice(), old.name, name) {
-                Fail::raise(COLLISION);
+                names.duplicate = name;
+                names.prior = old.origin;
+                return false;
             }
         }
     }
-    names.claims.push(Claim { space, name });
+    names.claims.push(Claim { space, name, origin });
+    true
+}
+
+pub fn claim(inout names: Names, space: u64, in text: Slice[u8]) eff [Fail[u64]] {
+    let origin = names.current;
+    if !try_claim(inout names, origin, space, in text) {
+        Fail::raise(COLLISION);
+    }
+}
+
+// Parameter names only have to be unique within one function. Retain the
+// local table for diagnostics on failure and discard it on success.
+pub fn claim_parameter(
+    inout local: Names,
+    inout global: Names,
+    source: Cursor,
+    in spelling: Slice[u8],
+) eff [Fail[u64]] {
+    local.current = Origin::Parameter(source);
+    let origin = local.current;
+    if !try_claim(inout local, origin, TYPE_SPACE, in spelling) {
+        swap(inout local, inout global);
+        Fail::raise(COLLISION);
+    }
 }
 
 pub fn text(inout dst: ChunkSeq[u8], in s: Str) {
@@ -330,6 +385,7 @@ fn expose(
     id: u64,
     inout seen: ChunkSeq[bool],
     inout result: ChunkSeq[u64],
+    inout active: u64,
     depth: u64,
 ) eff [Fail[u64]] {
     if seen.try_get(id).unwrap_or(true) {
@@ -341,6 +397,7 @@ fn expose(
     seen.try_set(id, true);
     let m = item(in doc, id);
     if m.extension == FLAGS {
+        active = id;
         return Fail::raise(UNSUPPORTED);
     }
     let mut c = m.body;
@@ -350,7 +407,7 @@ fn expose(
         c.pos = c.pos +% 1;
         if type_reference(in doc, m.kind, t, c, inout nesting) {
             let target = lookup(in b, in doc, m.owner, t.text);
-            expose(in b, in doc, target, inout seen, inout result, depth +% 1);
+            expose(in b, in doc, target, inout seen, inout result, inout active, depth +% 1);
         }
     }
     if m.kind != FUNCTION {
@@ -364,6 +421,7 @@ pub fn visible(
     in order: Slice[u64],
     in imports: Slice[u64],
     in exports: Slice[u64],
+    inout active: u64,
 ) -> ChunkSeq[u64] eff [Fail[u64]] {
     let mut seen = ChunkSeq::new[bool]();
     let mut result = ChunkSeq::new[u64]();
@@ -379,6 +437,7 @@ pub fn visible(
     for id in order {
         if seen.try_get(id).unwrap_or(false) {
             if item(in doc, id).extension == FLAGS {
+                active = id;
                 return Fail::raise(UNSUPPORTED);
             }
             result.push(id);
@@ -389,12 +448,7 @@ pub fn visible(
         for i in range.pos..range.end {
             let m = item(in doc, i);
             if m.kind == FUNCTION {
-                expose(in b, in doc, i, inout seen, inout result, 0);
-            } else if m.kind == USE && owner != doc.selected {
-                let dep = lookup(in b, in doc, owner, m.name);
-                if item(in doc, dep).kind == RESOURCE {
-                    return Fail::raise(UNSUPPORTED);
-                }
+                expose(in b, in doc, i, inout seen, inout result, inout active, 0);
             }
         }
     }
@@ -465,6 +519,14 @@ fn combine(a: u8, b: u8) -> u8 eff [Fail[u64]] {
     if a > b { a } else { b }
 }
 
+pub fn unsupported_type(in b: Slice[u8], name: Cursor) -> bool {
+    named(in b, name, in LIST)
+        || named(in b, name, in MAP)
+        || named(in b, name, in "error-context")
+        || named(in b, name, in "stream")
+        || named(in b, name, in "future")
+}
+
 fn type_arg(
     in b: Slice[u8],
     in doc: Document,
@@ -501,12 +563,7 @@ fn type_arg(
         text(inout dst, in "String");
         return AFFINE;
     }
-    if named(in b, name, in "list")
-        || named(in b, name, in "map")
-        || named(in b, name, in "error-context")
-        || named(in b, name, in "stream")
-        || named(in b, name, in "future")
-    {
+    if unsupported_type(in b, name) {
         return Fail::raise(UNSUPPORTED);
     }
     let borrow = named(in b, name, in "borrow");
@@ -672,9 +729,6 @@ pub fn definition(
     let mut body = ChunkSeq::new[u8]();
     let mut fields = names();
     while c.pos < c.end {
-        if c.pos != m.body.pos {
-            text(inout body, in ",");
-        }
         text(inout body, in "\n    ");
         let field = ident(in doc, inout c);
         let pos = body.len();
@@ -698,6 +752,7 @@ pub fn definition(
                 body.push(RPAREN);
             }
         }
+        body.push(COMMA);
         if !eat(in doc, inout c, COMMA) {
             break;
         }

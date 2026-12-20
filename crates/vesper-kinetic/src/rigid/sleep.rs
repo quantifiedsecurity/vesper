@@ -18,7 +18,6 @@
 
 use super::{RigidError, RigidWorld, dot};
 
-#[cfg(vesper_port)]
 #[derive(Debug)]
 pub(super) struct SleepScratch {
     is_dyn: Vec<u8>,
@@ -29,7 +28,6 @@ pub(super) struct SleepScratch {
     asleep: Vec<u8>,
 }
 
-#[cfg(vesper_port)]
 impl SleepScratch {
     pub(super) fn new(n: usize) -> Self {
         Self {
@@ -104,7 +102,6 @@ impl RigidWorld {
         }
     }
 
-    #[cfg(vesper_port)]
     fn fill_sleep_inputs(&mut self, check_quiet: Option<(f32, f32)>) {
         let n = self.bodies.len();
         self.sleep_scratch.is_dyn.resize(n, 0);
@@ -151,7 +148,6 @@ impl RigidWorld {
 
     /// Wake every island that holds an awake body, colliding the deferred
     /// pairs that woken bodies reach, until nothing more wakes.
-    #[cfg(vesper_port)]
     pub(super) fn wake_islands(&mut self) -> Result<(), RigidError> {
         let n = self.bodies.len();
         loop {
@@ -190,7 +186,6 @@ impl RigidWorld {
 
     /// After a successful step: count quiet ticks and put quiet islands to
     /// sleep.
-    #[cfg(vesper_port)]
     pub(super) fn update_sleep(&mut self) {
         let Some(cfg) = self.sleep else {
             return;

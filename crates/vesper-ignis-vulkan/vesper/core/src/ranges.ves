@@ -1,0 +1,111 @@
+// Buffer sub-range barriers.
+//
+// D3D12 enhanced buffer barriers must cover the whole buffer, so the planner
+// emits whole-buffer barriers even though it tracks hazards per byte range.
+// Vulkan buffer memory barriers take an `offset` and `size`, so the backend
+// narrows each one to the bytes the GPU work it protects can touch: the hull of
+// the ranges that the passes after the barrier, on the same stream and up to
+// the next barrier batch naming the same buffer, access. Every hazard the
+// barrier resolves lies in that range (a hazard needs an access on the
+// barrier's second side), so the narrowing never drops a needed dependency;
+// work on other queues is ordered by semaphores, which carry full memory
+// dependencies. When no later pass on the stream touches the buffer (a handoff
+// before a signal), or one touches it as a whole, the barrier stays whole.
+use self::stream::{BarrierRec, CMD_BARRIERS, CMD_EXECUTE, Cmd, row};
+
+// `size` of a range that runs to the end of the buffer.
+pub const TO_END: u64 = 18446744073709551615;
+
+// A byte range `offset..offset + size`; `size == TO_END` is the rest of the
+// buffer.
+pub copy struct Bytes {
+    offset: u64,
+    size: u64,
+}
+
+pub fn bytes_whole() -> Bytes {
+    Bytes { offset: 0, size: TO_END }
+}
+
+pub fn is_whole(b: Bytes) -> bool {
+    b.offset == 0 && b.size == TO_END
+}
+
+// What one pass's recorded work accesses of one buffer.
+pub copy struct Touch {
+    pass: u64,
+    buffer: u64,
+    range: Bytes,
+}
+
+fn saturating_add(a: u64, b: u64) -> u64 {
+    let sum = a +% b;
+    if sum < a { TO_END } else { sum }
+}
+
+// True when the barrier command `c` names `buffer`.
+fn names(c: Cmd, in barriers: Slice[BarrierRec], buffer: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < c.b {
+        let r = row(in barriers, c.a +% i);
+        if !r.texture && r.resource == buffer {
+            return true;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+// The range a buffer barrier at command `at` of a stream needs to cover.
+// `touches` lists the ranges each pass's recorded work accesses on each
+// buffer. Returns the whole range when the barrier cannot be narrowed.
+pub fn barrier_range(
+    in commands: Slice[Cmd],
+    in barriers: Slice[BarrierRec],
+    at: u64,
+    buffer: u64,
+    in touches: Slice[Touch],
+) -> Bytes {
+    let mut lo = TO_END;
+    let mut hi: u64 = 0;
+    let mut any = false;
+    let mut ci = at +% 1;
+    while ci < commands.len() {
+        let c = match commands.try_get(ci) {
+            Option::Some(c) => c,
+            Option::None => return bytes_whole(),
+        };
+        if c.kind == CMD_BARRIERS && names(c, in barriers, buffer) {
+            break;
+        }
+        if c.kind == CMD_EXECUTE {
+            let mut t: u64 = 0;
+            while t < touches.len() {
+                match touches.try_get(t) {
+                    Option::Some(touch) => {
+                        if touch.pass == c.a && touch.buffer == buffer {
+                            if touch.range.size == TO_END {
+                                return bytes_whole();
+                            }
+                            any = true;
+                            let end = saturating_add(touch.range.offset, touch.range.size);
+                            if touch.range.offset < lo {
+                                lo = touch.range.offset;
+                            }
+                            if end > hi {
+                                hi = end;
+                            }
+                        }
+                    }
+                    Option::None => {}
+                }
+                t = t +% 1;
+            }
+        }
+        ci = ci +% 1;
+    }
+    if !any || hi <= lo {
+        return bytes_whole();
+    }
+    Bytes { offset: lo, size: hi -% lo }
+}

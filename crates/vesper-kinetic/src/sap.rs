@@ -42,11 +42,9 @@ pub const WORKGROUP: usize = 256;
 
 /// Buckets of the port's radix-sort histogram (`RADIX_BUCKETS` in
 /// vesper/src/sap.ves: one per 8-bit digit value).
-#[cfg(vesper_port)]
 pub(crate) const RADIX: usize = 256;
 
 /// Lanes of a box's sorted min (or max) bound in the port: one per axis.
-#[cfg(vesper_port)]
 const PORT_BOUND_LANES: usize = 3;
 
 /// Typed sort-and-sweep failures.
@@ -89,14 +87,7 @@ pub fn dispatch(n: usize, mut kernel: impl FnMut(usize, std::ops::Range<usize>))
 /// below `+0.0`).
 #[inline]
 pub fn sortable(x: f32) -> u32 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::sap_sortable(x.to_bits())
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::sap::sortable(x)
-    }
+    crate::port::sap_sortable(x.to_bits())
 }
 
 /// A sort-and-sweep broadphase over flat arrays.
@@ -106,23 +97,13 @@ pub struct SweepAndPrune {
     pub(crate) axis: usize,
     pub(crate) keys: Vec<u64>,
     pub(crate) order: Vec<u32>,
-    #[cfg(not(vesper_port))]
-    pub(crate) min: Vec<[f32; 3]>,
-    #[cfg(not(vesper_port))]
-    pub(crate) max: Vec<[f32; 3]>,
     pub(crate) counts: Vec<u32>,
-    #[cfg(not(vesper_port))]
-    pub(crate) pair_keys: Vec<u64>,
-    #[cfg(not(vesper_port))]
-    pub(crate) sort: crate::engine::sap::SortScratch,
-    #[cfg(vesper_port)]
     port: SapPort,
 }
 
 /// The port-backed build's buffers, lent to the Vesper port: boxes as six
 /// f32 bit patterns, the sorted bounds as three lanes each, radix-sort
 /// scratch and the packed pairs `(a << 32) | b`.
-#[cfg(vesper_port)]
 #[derive(Debug, Default)]
 struct SapPort {
     boxes: Vec<u32>,
@@ -134,7 +115,6 @@ struct SapPort {
     out: Vec<u64>,
 }
 
-#[cfg(vesper_port)]
 impl SapPort {
     fn with_capacity(n: usize) -> Self {
         Self {
@@ -158,16 +138,7 @@ impl SweepAndPrune {
             axis: 0,
             keys: Vec::with_capacity(capacity),
             order: Vec::with_capacity(capacity),
-            #[cfg(not(vesper_port))]
-            min: Vec::with_capacity(capacity),
-            #[cfg(not(vesper_port))]
-            max: Vec::with_capacity(capacity),
             counts: Vec::with_capacity(capacity),
-            #[cfg(not(vesper_port))]
-            pair_keys: Vec::new(),
-            #[cfg(not(vesper_port))]
-            sort: crate::engine::sap::SortScratch::with_capacity(capacity),
-            #[cfg(vesper_port)]
             port: SapPort::with_capacity(capacity),
         }
     }
@@ -175,16 +146,6 @@ impl SweepAndPrune {
     /// Reserve pair storage for `max_pairs` pairs, so later queries with
     /// that bound do not allocate.
     pub fn reserve_pairs(&mut self, max_pairs: usize) {
-        #[cfg(not(vesper_port))]
-        {
-            self.pair_keys
-                .reserve(max_pairs.saturating_sub(self.pair_keys.len()));
-            self.sort
-                .keys_tmp
-                .reserve(max_pairs.saturating_sub(self.sort.keys_tmp.len()));
-            self.sort.reserve(max_pairs);
-        }
-        #[cfg(vesper_port)]
         {
             let p = &mut self.port;
             p.out.reserve(max_pairs.saturating_sub(p.out.len()));
@@ -216,7 +177,6 @@ impl SweepAndPrune {
                 capacity: self.capacity,
             });
         }
-        #[cfg(vesper_port)]
         {
             let p = &mut self.port;
             crate::lbvh::box_bits(boxes, &mut p.boxes);
@@ -241,10 +201,6 @@ impl SweepAndPrune {
             )? as usize;
             Ok(())
         }
-        #[cfg(not(vesper_port))]
-        {
-            crate::engine::sap::build(self, boxes)
-        }
     }
 
     /// Kernels 6–9: every pair `(a, b)`, `a < b`, of boxes from the last
@@ -257,7 +213,6 @@ impl SweepAndPrune {
         max_pairs: usize,
     ) -> Result<(), SapError> {
         out.clear();
-        #[cfg(vesper_port)]
         {
             let p = &mut self.port;
             self.counts.clear();
@@ -288,10 +243,6 @@ impl SweepAndPrune {
             );
             out.extend(p.out.iter().map(|&k| ((k >> u32::BITS) as u32, k as u32)));
             Ok(())
-        }
-        #[cfg(not(vesper_port))]
-        {
-            crate::engine::sap::overlapping_pairs(self, out, max_pairs)
         }
     }
 }

@@ -30,7 +30,6 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, and tests tagged `stage2_gate` |
 | Stage 2 runner tests | Tests tagged `stage2_runner` |
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
-| Aura GTK tests | `//crates/vesper-aura-gtk/...`, which builds GTK 4 from source |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
 | Lean replay 2 | The other half of `aspect ci test-lean-replay` |
 | Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source`; then it starts Platforms for the pull request |

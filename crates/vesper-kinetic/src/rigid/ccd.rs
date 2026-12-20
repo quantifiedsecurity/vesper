@@ -40,45 +40,31 @@ use super::{
     normalize_q, qmul, scale, sub, world_core,
 };
 use crate::gjk;
-#[cfg(vesper_port)]
 use crate::gjk::{PORT_POINT_WORDS, PORT_SEPARATION_WORDS, PortShapeKind};
 
 /// Word offsets of a body in the port's CCD pose record: position, linear
 /// velocity, orientation, angular velocity, inverse mass.
-#[cfg(vesper_port)]
 const PORT_POSE_X: usize = 0;
-#[cfg(vesper_port)]
 const PORT_POSE_V: usize = 3;
-#[cfg(vesper_port)]
 const PORT_POSE_Q: usize = 6;
-#[cfg(vesper_port)]
 const PORT_POSE_W: usize = 10;
-#[cfg(vesper_port)]
 const PORT_POSE_INV_MASS: usize = 13;
 /// Words of a CCD pose record.
-#[cfg(vesper_port)]
 const PORT_POSE_WORDS: usize = 14;
 /// Word offsets of a time-of-impact pose the port writes back: position,
 /// then orientation.
-#[cfg(vesper_port)]
 const PORT_HIT_X: usize = 0;
-#[cfg(vesper_port)]
 const PORT_HIT_Q: usize = 3;
 /// Words of a time-of-impact pose.
-#[cfg(vesper_port)]
 const PORT_HIT_WORDS: usize = 7;
 /// `ccd_pair_toi` results: no hit, a hit, and the narrowphase failures this
 /// build reads (any other is [`gjk::GjkError::Degenerate`]). The port
 /// returns 2 plus the GJK status (1 invalid shape, 2 no convergence, 3
 /// degenerate), which gives 3, 4 and 5, so the failure codes look one off;
 /// kept as they are.
-#[cfg(vesper_port)]
 const PORT_TOI_MISS: u64 = 0;
-#[cfg(vesper_port)]
 const PORT_TOI_HIT: u64 = 1;
-#[cfg(vesper_port)]
 const PORT_TOI_INVALID_SHAPE: u64 = 4;
-#[cfg(vesper_port)]
 const PORT_TOI_NO_CONVERGENCE: u64 = 5;
 
 /// When CCD runs.
@@ -251,34 +237,9 @@ impl RigidWorld {
         let margin = f64::from(self.config.contact_margin);
         let target = 0.5 * margin;
         let (sa0, sb0) = (self.bodies[a], self.bodies[b]);
-        #[cfg(vesper_port)]
-        {
-            self.ccd_pair_port(a, b, &sa0, &sb0, margin, target, mu, cfg, va, vb)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            let mut d = self.distance_at(a, b, &sa0, &sb0, va, vb)?;
-            if d <= margin {
-                return Ok(None);
-            }
-            let mut s = 0.0f64;
-            for _ in 0..cfg.max_iterations {
-                let step = (d - target) / mu;
-                s += step;
-                if s > 1.0 {
-                    return Ok(None);
-                }
-                let (pa, pb) = (self.pose_at(a, s as f32), self.pose_at(b, s as f32));
-                d = self.distance_at(a, b, &pa, &pb, va, vb)?;
-                if d <= margin {
-                    return Ok(Some((s, pa, pb)));
-                }
-            }
-            Ok(None)
-        }
+        self.ccd_pair_port(a, b, &sa0, &sb0, margin, target, mu, cfg, va, vb)
     }
 
-    #[cfg(vesper_port)]
     #[allow(clippy::too_many_arguments)]
     fn ccd_pair_port(
         &self,
@@ -614,7 +575,6 @@ impl RigidWorld {
     }
 }
 
-#[cfg(vesper_port)]
 fn pack_ccd_pose(st: &State, out: &mut [f32]) {
     out[PORT_POSE_X..PORT_POSE_V].copy_from_slice(&st.x);
     out[PORT_POSE_V..PORT_POSE_Q].copy_from_slice(&st.v);
@@ -623,7 +583,6 @@ fn pack_ccd_pose(st: &State, out: &mut [f32]) {
     out[PORT_POSE_INV_MASS] = st.inv_mass;
 }
 
-#[cfg(vesper_port)]
 fn pack_local_shape(shape: &super::ColliderShape, out: &mut [f64]) -> (u32, usize, f64) {
     use super::{
         ColliderShape, PORT_BOX_CORNERS, PORT_BOX_X_BIT, PORT_BOX_Y_BIT, PORT_BOX_Z_BIT,

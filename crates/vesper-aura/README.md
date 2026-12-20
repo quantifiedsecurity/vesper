@@ -13,7 +13,7 @@ decode the results.
 
 Native backends built on this core:
 
-- GTK 4: [`vesper-aura-gtk`](../vesper-aura-gtk/README.md).
+- GTK 4: [`@vesper/aura-gtk`](../../packages/vesper-aura-gtk/README.md).
 - SwiftUI on macOS: [`@vesper/aura-swiftui`](../../packages/vesper-aura-swiftui/README.md).
 - WinUI 3 on Windows: the WinUI projection in this package, shown by the
   kitchen-sink example below.

@@ -16,6 +16,7 @@ pub copy struct Instance {
     tenant: u64,
     budget: u64,
     consumed: u64,
+    created_at: u64,
     poisoned: bool,
 }
 
@@ -41,6 +42,8 @@ pub struct Runtime {
     local: ChunkSeq[Local],
     live: ChunkSeq[Instance],
     next: u64,
+    epoch: u64,
+    epoch_limit: Option[u64],
     slots: ChunkSeq[BlobSlot],
     tickets: ChunkSeq[BlobSlot],
 }
@@ -84,6 +87,8 @@ pub fn compile(in bytes: Slice[u8], capacity: u64) -> Runtime eff [Fail[u64]] {
         local: ChunkSeq::new[Local](),
         live: ChunkSeq::new[Instance](),
         next: 1,
+        epoch: 0,
+        epoch_limit: Option::None,
         slots: table(capacity),
         tickets: table(capacity),
     };
@@ -91,9 +96,19 @@ pub fn compile(in bytes: Slice[u8], capacity: u64) -> Runtime eff [Fail[u64]] {
     host
 }
 
-pub fn run_task(inout h: Runtime, component: u64, position: u64, inout job: Task) -> WasmRun {
+// Every store gets a fresh interval at instantiation. Compare elapsed
+// epochs so that specifying a large interval cannot overflow a deadline.
+fn expired(in h: Runtime, created_at: u64) -> bool {
+    match h.epoch_limit {
+        Option::Some(limit) => h.epoch -% created_at >= limit,
+        Option::None => false
+    }
+}
+
+pub fn run_task(inout h: Runtime, inst: Instance, position: u64, inout job: Task) -> WasmRun {
+    job.pool.timer.expired = expired(in h, inst.created_at);
     swap(inout h.audit, inout job.pool.host.audit);
-    let outcome = run_instance(inout h, component, position, inout job);
+    let outcome = run_instance(inout h, inst.component, position, inout job);
     swap(inout h.audit, inout job.pool.host.audit);
     outcome
 }
@@ -156,7 +171,15 @@ pub fn instantiate(inout h: Runtime, component: u64, tenant: u64, budget: u64) -
     if h.live.len() >= MAX_JOBS || h.next == 0 {
         return Fail::raise(CONFIG);
     }
-    let mut inst = Instance { id: h.next, component, tenant, budget, consumed: 0, poisoned: false };
+    let mut inst = Instance {
+        id: h.next,
+        component,
+        tenant,
+        budget,
+        consumed: 0,
+        created_at: h.epoch,
+        poisoned: false,
+    };
     let mut startup = false;
     let mut exported = false;
     let mut storage = empty_storage();
@@ -173,7 +196,7 @@ pub fn instantiate(inout h: Runtime, component: u64, tenant: u64, budget: u64) -
     if startup {
         let mut job = task(tenant, 0, 0, budget, 0);
         job.pool.timer.phase = START_ONLY;
-        let outcome = run_task(inout h, component, position, inout job);
+        let outcome = run_task(inout h, inst, position, inout job);
         let status = outcome.status;
         if status != 0 {
             let _ = release(inout h, inst, position);
@@ -202,7 +225,7 @@ pub fn call(inout h: Runtime, id: u64, scenario: u32, arg: u64) -> WasmRun {
             let mut job = task(inst.tenant, widen_u64(scenario), arg, inst.budget, 0);
             job.pool.timer.phase = CALL_ONLY;
             job.consumed = inst.consumed;
-            let outcome = run_task(inout h, inst.component, i, inout job);
+            let outcome = run_task(inout h, inst, i, inout job);
             inst.poisoned = outcome.status != 0;
             inst.consumed = outcome.consumed;
             h.live.try_set(i, inst);

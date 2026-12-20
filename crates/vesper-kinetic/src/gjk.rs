@@ -142,18 +142,10 @@ impl Shape<'_> {
 /// Distance between `a` and `b` (GJK), or penetration depth (EPA) as a
 /// negative distance, with the contact normal and witness points.
 pub fn separation(a: &Shape, b: &Shape) -> Result<Separation, GjkError> {
-    #[cfg(vesper_port)]
-    {
-        separation_port(a, b)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::gjk::separation(a, b)
-    }
+    separation_port(a, b)
 }
 
 /// The port's shape kinds (`kind` in the port's module gjk).
-#[cfg(vesper_port)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum PortShapeKind {
@@ -166,38 +158,27 @@ pub(crate) enum PortShapeKind {
 }
 
 /// Words of one point in the port's flat shape and result buffers.
-#[cfg(vesper_port)]
 pub(crate) const PORT_POINT_WORDS: usize = 3;
 /// Word offset of a sphere's radius (after its centre).
-#[cfg(vesper_port)]
 pub(crate) const PORT_SPHERE_RADIUS: usize = PORT_POINT_WORDS;
 /// Words of a sphere in the port: centre and radius.
-#[cfg(vesper_port)]
 pub(crate) const PORT_SPHERE_WORDS: usize = PORT_SPHERE_RADIUS + 1;
 /// Word offset of a capsule's radius (after its two segment ends).
-#[cfg(vesper_port)]
 pub(crate) const PORT_CAPSULE_RADIUS: usize = 2 * PORT_POINT_WORDS;
 /// Words of a capsule in the port: two segment ends and radius.
-#[cfg(vesper_port)]
 pub(crate) const PORT_CAPSULE_WORDS: usize = PORT_CAPSULE_RADIUS + 1;
 
 /// Word offsets of a separation the port writes: distance, normal (3),
 /// point on `a` (3), point on `b` (3).
-#[cfg(vesper_port)]
 const PORT_SEP_DISTANCE: usize = 0;
-#[cfg(vesper_port)]
 const PORT_SEP_NORMAL: usize = 1;
-#[cfg(vesper_port)]
 const PORT_SEP_POINT_A: usize = PORT_SEP_NORMAL + PORT_POINT_WORDS;
-#[cfg(vesper_port)]
 const PORT_SEP_POINT_B: usize = PORT_SEP_POINT_A + PORT_POINT_WORDS;
 /// Words of a separation the port writes.
-#[cfg(vesper_port)]
 pub(crate) const PORT_SEPARATION_WORDS: usize = PORT_SEP_POINT_B + PORT_POINT_WORDS;
 
 /// A shape as the port lends it: kind and numbers (see the port's module
 /// gjk). Spheres and capsules use `buf`; a polytope lends its vertices.
-#[cfg(vesper_port)]
 fn port_shape<'a>(s: &'a Shape, buf: &'a mut [f64; PORT_CAPSULE_WORDS]) -> (u32, &'a [f64]) {
     match *s {
         Shape::Sphere { center, radius } => {
@@ -215,7 +196,6 @@ fn port_shape<'a>(s: &'a Shape, buf: &'a mut [f64; PORT_CAPSULE_WORDS]) -> (u32,
     }
 }
 
-#[cfg(vesper_port)]
 fn separation_port(a: &Shape, b: &Shape) -> Result<Separation, GjkError> {
     let (mut ba, mut bb) = ([0.0; PORT_CAPSULE_WORDS], [0.0; PORT_CAPSULE_WORDS]);
     let (ka, da) = port_shape(a, &mut ba);

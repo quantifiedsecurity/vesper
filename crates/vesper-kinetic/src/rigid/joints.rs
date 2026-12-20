@@ -157,26 +157,18 @@ pub(super) struct JointState {
 impl JointState {}
 
 /// f32 lanes of a packed joint (`jf` of vesper/src/solve.ves; `ju` has 5).
-#[cfg(vesper_port)]
 pub(super) const JOINT_F32: usize = 37;
 
 /// Lanes of a packed joint the port solver writes back (`J_*` in
 /// vesper/src/solve.ves).
-#[cfg(vesper_port)]
 const J_LAMBDA_POS: usize = 26;
-#[cfg(vesper_port)]
 const J_LAMBDA_ANG: usize = 27;
-#[cfg(vesper_port)]
 const J_LAMBDA_LIM: usize = 28;
-#[cfg(vesper_port)]
 const J_LAST_LAMBDA: usize = 29;
-#[cfg(vesper_port)]
 const J_LAMBDA_DRIVE: usize = 31;
-#[cfg(vesper_port)]
 const J_COORD_START: usize = 32;
 
 /// The port solver's joint kind tag.
-#[cfg(vesper_port)]
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum PortJointKind {
@@ -186,7 +178,6 @@ enum PortJointKind {
 }
 
 /// The port solver's joint drive tag.
-#[cfg(vesper_port)]
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum PortDrive {
@@ -195,7 +186,6 @@ enum PortDrive {
     Position = 2,
 }
 
-#[cfg(vesper_port)]
 impl JointState {
     /// Appends the joint's lanes for the port solver.
     pub(super) fn pack(&self, f: &mut Vec<f32>, u: &mut Vec<u32>) {

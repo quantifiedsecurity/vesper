@@ -1,0 +1,106 @@
+// Unit tests for ownership.ves, mirroring the Rust `ownership::tests` of
+// crates/vesper-ignis-vulkan.
+test {
+    use self::ownership::{Owner, Transfer, Use, owner_of, plan};
+
+    fn used(segment: u64, resource: u64) -> Use {
+        Use { segment, resource, discards: false }
+    }
+
+    // Family 0 (graphics) writes 1, family 1 (compute) reads it and writes 2,
+    // family 0 reads both back.
+    fn test_handoffs_between_families_release_and_acquire_once() -> bool {
+        let mut families = ChunkSeq::new[u32]();
+        families.push(0);
+        families.push(1);
+        families.push(0);
+        let mut uses = ChunkSeq::new[Use]();
+        uses.push(used(0, 1));
+        uses.push(used(1, 1));
+        uses.push(used(1, 1));
+        uses.push(used(1, 2));
+        uses.push(used(2, 1));
+        uses.push(used(2, 2));
+        let mut owners = ChunkSeq::new[Owner]();
+        let t = plan(in families.as_slice(), in uses.as_slice(), inout owners);
+        if t.len() != 3 {
+            return false;
+        }
+        let first = t.try_get(0);
+        let second = t.try_get(1);
+        let third = t.try_get(2);
+        first
+            == Option::Some(Transfer {
+                resource: 1,
+                released: true,
+                release_in: 0,
+                acquire_in: 1,
+                from_family: 0,
+                to_family: 1,
+            })
+            && second
+                == Option::Some(
+                    Transfer {
+                        resource: 1,
+                        released: true,
+                        release_in: 1,
+                        acquire_in: 2,
+                        from_family: 1,
+                        to_family: 0,
+                    }
+                )
+            && third
+                == Option::Some(
+                    Transfer {
+                        resource: 2,
+                        released: true,
+                        release_in: 1,
+                        acquire_in: 2,
+                        from_family: 1,
+                        to_family: 0,
+                    }
+                )
+            && owners.len() == 2
+            && owner_of(in owners.as_slice(), 1) == Option::Some(0)
+            && owner_of(in owners.as_slice(), 2) == Option::Some(0)
+    }
+
+    fn test_discarded_contents_and_one_family_need_no_transfer() -> bool {
+        let mut families = ChunkSeq::new[u32]();
+        families.push(0);
+        families.push(0);
+        let mut uses = ChunkSeq::new[Use]();
+        uses.push(Use { segment: 0, resource: 7, discards: true });
+        uses.push(used(1, 7));
+        uses.push(used(1, 8));
+        let mut owners = ChunkSeq::new[Owner]();
+        owners.push(Owner { resource: 7, family: 1 });
+        let none = plan(in families.as_slice(), in uses.as_slice(), inout owners);
+        if none.len() != 0 {
+            return false;
+        }
+        // Ownership carried from an earlier submission is released there.
+        let mut one = ChunkSeq::new[u32]();
+        one.push(0);
+        let mut single = ChunkSeq::new[Use]();
+        single.push(used(0, 7));
+        let mut earlier = ChunkSeq::new[Owner]();
+        earlier.push(Owner { resource: 7, family: 1 });
+        let t = plan(in one.as_slice(), in single.as_slice(), inout earlier);
+        match t.try_get(0) {
+            Option::Some(x) =>
+                !x.released && x.from_family == 1 && x.to_family == 0 && x.acquire_in == 0,
+            Option::None => false,
+        }
+    }
+
+    fn test_a_use_in_an_unknown_segment_plans_nothing_further() -> bool {
+        let mut families = ChunkSeq::new[u32]();
+        families.push(0);
+        let mut uses = ChunkSeq::new[Use]();
+        uses.push(used(5, 1));
+        let mut owners = ChunkSeq::new[Owner]();
+        let planned = plan(in families.as_slice(), in uses.as_slice(), inout owners);
+        planned.len() == 0 && owners.len() == 0
+    }
+}

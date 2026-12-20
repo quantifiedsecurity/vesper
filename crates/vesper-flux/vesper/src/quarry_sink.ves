@@ -1,9 +1,9 @@
 // Module sink of @vesper/flux: QuarrySink commit validation and record/epoch/output codecs (sink.rs).
-use self::{SinkErr, SinkScan};
+use self::{SinkErr, SinkScan, ZErr, zs_consolidate};
 use self::cdc::{le16, le32};
 use self::cdc_codec::{byte_at, put_u16, put_u32, put_u64};
 use self::image::le64;
-use self::sort::sort_rows;
+use self::sort::{sort_by_column, sort_rows};
 use self::util::{cell, word};
 
 const RECORD_TAG: u8 = 1;
@@ -180,6 +180,132 @@ pub fn sink_decode_output(in b: Slice[u8], max_columns: u64) -> ChunkSeq[i64] ef
         r#out.push(wrapping_i64(le64(in b, at)));
     }
     r#out
+}
+
+// Keep the unsigned epoch order across the signed row sort. Equal keys
+// retain scan order, so the last declaration supplies the epoch width.
+const EPOCH_SIGN: u64 = 9223372036854775808;
+const MARKER_WORDS: u64 = 2;
+const ALL_ROWS: u64 = 18446744073709551615;
+
+fn epoch_index(in epochs: ChunkSeq[u64], epoch: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = epochs.len();
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) >> 1);
+        if word(in epochs, mid) < epoch {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// As in QuarrySink::outputs, decode every declaration before examining
+// output rows. Other record kinds are handled by the separate recovery scan.
+pub fn sink_outputs(
+    in bytes: Slice[u8],
+    in ends: Slice[u64],
+    max_columns: u64,
+    inout headers: ChunkSeq[u64],
+) -> ChunkSeq[i64] eff [Fail[SinkErr]] {
+    headers.clear();
+    let mut markers = ChunkSeq::new[i64]();
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        if end < start || end > bytes.len() {
+            Fail::raise(SinkErr::Record);
+        }
+        if end > start && byte_at(in bytes, start) == EPOCH_TAG {
+            let (epoch, width) = sink_decode_epoch(in bytes[start..end], max_columns);
+            markers.push(wrapping_i64(epoch +% EPOCH_SIGN));
+            markers.push(wrapping_i64(width));
+        }
+        start = end;
+    }
+    if start != bytes.len() {
+        Fail::raise(SinkErr::Record);
+    }
+    let sorted = sort_rows(in markers.as_slice(), markers.len() / MARKER_WORDS, 1);
+    let mut epochs = ChunkSeq::new[u64]();
+    let mut widths = ChunkSeq::new[u64]();
+    for i in 0..sorted.len() {
+        let at = word(in sorted, i) *% MARKER_WORDS;
+        let epoch = wrapping_u64(cell(in markers.as_slice(), at)) -% EPOCH_SIGN;
+        if i +% 1 == sorted.len()
+            || cell(in markers.as_slice(), word(in sorted, i +% 1) *% MARKER_WORDS)
+                != cell(in markers.as_slice(), at)
+        {
+            epochs.push(epoch);
+            widths.push(wrapping_u64(cell(in markers.as_slice(), at +% 1)));
+        }
+    }
+
+    // Check each width in scan order before consolidation can overflow.
+    let mut slots = ChunkSeq::new[i64]();
+    let mut offsets = ChunkSeq::new[u64]();
+    start = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        if end > start && byte_at(in bytes, start) == OUTPUT_TAG {
+            let (epoch, width, _) = output_header(in bytes[start..end], max_columns);
+            let slot = epoch_index(in epochs, epoch);
+            if slot == epochs.len()
+                || word(in epochs, slot) != epoch
+                || word(in widths, slot) != width
+            {
+                Fail::raise(SinkErr::WidthMismatch);
+            }
+            slots.push(wrapping_i64(slot));
+            offsets.push(start);
+        }
+        start = end;
+    }
+    let order = sort_by_column(in slots.as_slice(), slots.len(), 1, 0);
+    let mut result = ChunkSeq::new[i64]();
+    let mut cells = ChunkSeq::new[i64]();
+    let mut pos: u64 = 0;
+    for slot in 0..epochs.len() {
+        let width = word(in widths, slot);
+        cells.clear();
+        let first = pos;
+        while pos < order.len() {
+            let row = word(in order, pos);
+            if cell(in slots.as_slice(), row) != wrapping_i64(slot) {
+                break;
+            }
+            let offset = word(in offsets, row);
+            for column in 0..width {
+                cells.push(wrapping_i64(le64(
+                    in bytes,
+                    offset +% OUTPUT_HEAD_BYTES +% CELL_BYTES *% column,
+                )));
+            }
+            cells.push(wrapping_i64(le64(in bytes, offset +% OUTPUT_WEIGHT_AT)));
+            pos = pos +% 1;
+        }
+        let mut budget = ALL_ROWS;
+        let merged = handle Fail[ZErr] in {
+            zs_consolidate(
+                width,
+                in cells.as_slice(),
+                pos -% first,
+                max_columns,
+                ALL_ROWS,
+                inout budget,
+            )
+        } with {
+            return value => value,
+            raise(_, _) => Fail::raise(SinkErr::Overflow),
+        };
+        result.extend(in merged.as_slice());
+        headers.push(word(in epochs, slot));
+        headers.push(width);
+        headers.push(result.len());
+    }
+    result
 }
 
 // Stable row sort groups equal epochs and puts their declaration first.

@@ -2,7 +2,7 @@
 //! the Rust capture it replaces (`capture::linux`): the ring drains on
 //! generated ring contents, and the system calls on generated arguments, with
 //! ABBA timings that print the flip gate's `flip-gate pairs` line
-//! (crates/vesper-chrono/flip-gate.toml). No trace PMU is needed: the rings
+//! (crates/vesper-chrono/flip-gate.json). No trace PMU is needed: the rings
 //! are anonymous memory laid out like the kernel's.
 #![allow(unsafe_code)]
 
@@ -405,6 +405,181 @@ fn file_backed_setup_publishes_aux_layout_and_drains_mapped_bytes() {
 }
 
 #[test]
+fn perf_collect_releases_and_drains_real_children_against_rust() {
+    use std::os::fd::IntoRawFd;
+    use std::process::{Command, Stdio};
+
+    const SESSION_CASES: usize = 64;
+    let mut rng = Rng(0x95a2_f27e_1fb3_7564);
+    let mut losses = 0;
+    for index in 0..SESSION_CASES {
+        let reference = generate(&mut rng);
+        let mapped = Case::new(reference.data_pages, reference.aux_pages);
+        mapped.copy_from(&reference);
+        let (expected, lost) = drain_rust(&reference);
+        losses += usize::from(lost);
+        // cat echoes the release byte and exits only when its stdin closes.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdin.take().unwrap();
+        let session = perf::repr::Capture {
+            fd: std::fs::File::open("/dev/null").unwrap().into_raw_fd() as u64,
+            rings: mapped.rings(),
+        };
+        // perf_collect takes ownership and unmaps both anonymous mappings.
+        std::mem::forget(mapped);
+        let mut bytes = vec![0xff];
+        let result = perf::perf_collect(&session, child.id(), pipe.into_raw_fd(), &mut bytes);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"\n");
+        assert_eq!(result, perf::CaptureResult::Complete(lost), "case {index}");
+        assert!(bytes == expected, "AUX mismatch in case {index}");
+    }
+    assert!((1..SESSION_CASES).contains(&losses));
+    println!("flip-gate differential differences=0 cases={SESSION_CASES}");
+}
+
+#[test]
+fn perf_collect_retains_data_only_loss_across_publications() {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+    const POLL: Duration = Duration::from_millis(1);
+    const RECORD_BYTES: u64 = 8;
+    const SIZE_SHIFT: u32 = 48;
+    let path = std::env::temp_dir().join(format!("vesper-chrono-publish-{}", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let page = perf::perf_page_size();
+    let aux = 2 * page;
+    file.set_len(aux + page).unwrap();
+    let fd = file.try_clone().unwrap().into_raw_fd();
+    let perf::CaptureStart::Ready(session) = perf::perf_attach(i64::from(fd), 1, 1) else {
+        panic!("failed to map test rings");
+    };
+    let session = perf::repr::Capture::from_value(&session);
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    reader.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    // Keep the child alive until the collector acknowledges each publication.
+    // File I/O keeps the producer independent of the mappings' lifetime.
+    let producer = std::thread::spawn(move || {
+        let mut release = [0];
+        reader.read_exact(&mut release).unwrap();
+        assert_eq!(release, *b"\n");
+        let deadline = Instant::now() + DEADLINE;
+        let wait_for = |tail: usize, expected: u64| {
+            let mut word = [0; 8];
+            loop {
+                file.read_exact_at(&mut word, tail as u64).unwrap();
+                if u64::from_le_bytes(word) == expected {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "tail {tail} failed to reach {expected}"
+                );
+                std::thread::sleep(POLL);
+            }
+        };
+        let lost = PERF_RECORD_LOST | (RECORD_BYTES << SIZE_SHIFT);
+        file.write_all_at(&lost.to_le_bytes(), page).unwrap();
+        file.write_all_at(&RECORD_BYTES.to_le_bytes(), DATA_HEAD as u64)
+            .unwrap();
+        wait_for(DATA_TAIL, RECORD_BYTES);
+        file.write_all_at(b"abc", aux).unwrap();
+        file.write_all_at(&3u64.to_le_bytes(), AUX_HEAD as u64)
+            .unwrap();
+        wait_for(AUX_TAIL, 3);
+        file.write_all_at(b"def", aux + 3).unwrap();
+        file.write_all_at(&6u64.to_le_bytes(), AUX_HEAD as u64)
+            .unwrap();
+        drop(stdin);
+    });
+    let mut bytes = Vec::new();
+    let result = perf::perf_collect(&session, child.id(), writer.into_raw_fd(), &mut bytes);
+    assert!(child.wait().unwrap().success());
+    producer.join().unwrap();
+    assert_eq!(result, perf::CaptureResult::Complete(true));
+    assert_eq!(bytes, b"abcdef");
+}
+
+#[test]
+fn perf_collect_releases_maps_and_descriptors_on_child_errors() {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let name = format!("vesper-chrono-perf-collect-{}", std::process::id());
+    let path = std::env::temp_dir().join(&name);
+    let has_mapping = || {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .contains(&name)
+    };
+    let has_fd = || {
+        std::fs::read_dir("/proc/self/fd").unwrap().any(|entry| {
+            std::fs::read_link(entry.unwrap().path())
+                .is_ok_and(|target| target.to_string_lossy().contains(&name))
+        })
+    };
+    let pages = 3; // header, data, AUX
+    for release_fails in [true, false] {
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_len(pages * perf::perf_page_size()).unwrap();
+        let (mut peer, writer) = UnixStream::pair().unwrap();
+        let release_fd = if release_fails {
+            // An owned read-only descriptor gives a deterministic EBADF.
+            std::fs::File::open(&path).unwrap().into_raw_fd()
+        } else {
+            writer.into_raw_fd()
+        };
+        std::fs::remove_file(&path).unwrap();
+        let perf::CaptureStart::Ready(session) =
+            perf::perf_attach(i64::from(file.into_raw_fd()), 1, 1)
+        else {
+            panic!("failed to map test rings");
+        };
+        assert!(has_mapping() && has_fd());
+        let session = perf::repr::Capture::from_value(&session);
+        let mut bytes = vec![1, 2];
+        // A process is never its own child, so waitid reports ECHILD.
+        let result = perf::perf_collect(&session, std::process::id(), release_fd, &mut bytes);
+        if release_fails {
+            assert_eq!(
+                result,
+                perf::CaptureResult::ReleaseError(-i64::from(libc::EBADF))
+            );
+        } else {
+            assert_eq!(
+                result,
+                perf::CaptureResult::WaitError(-i64::from(libc::ECHILD))
+            );
+            peer.set_nonblocking(true).unwrap();
+            let mut sent = vec![];
+            peer.read_to_end(&mut sent).unwrap();
+            assert_eq!(sent, b"\n");
+        }
+        assert!(bytes.is_empty());
+        assert!(!has_mapping());
+        assert!(!has_fd());
+    }
+}
+
+#[test]
 fn ring_drains_agree_on_generated_rings() {
     let mut r = Rng(0x9e37_79b9_7f4a_7c15);
     let (mut lapped, mut lost_or_cut, mut empty) = (0, 0, 0);
@@ -429,6 +604,7 @@ fn ring_drains_agree_on_generated_rings() {
     assert!((2_000..18_000).contains(&lapped), "{lapped} truncated");
     assert!(lost_or_cut > 500, "{lost_or_cut} truncated within one lap");
     assert!(empty > 500, "{empty} empty");
+    println!("flip-gate differential differences=0 cases={CASES}");
 }
 
 /// The raw `perf_event_open` of the Rust capture, as `linux::trace_child`
@@ -620,14 +796,82 @@ fn report(name: &str, run: RunConfig, rust: impl FnMut() -> u64, port: impl FnMu
     }
 }
 
+const ABBA_DATA_PAGES: usize = 8;
+const ABBA_AUX_PAGES: usize = 256;
+const ABBA_PENDING_BYTES: u64 = 128 * 1024;
+
+fn collect_child(
+    collector: linux_vesper::Collector,
+    program: &str,
+) -> crate::capture::CapturedTrace {
+    use std::os::fd::IntoRawFd;
+
+    let mapped = Case::new(ABBA_DATA_PAGES, ABBA_AUX_PAGES);
+    put_u64(&mapped.base, AUX_HEAD, ABBA_PENDING_BYTES);
+    let mut child = linux::spawn_child(program, &[]).unwrap();
+    let session = perf::repr::Capture {
+        fd: std::fs::File::open("/dev/null").unwrap().into_raw_fd() as u64,
+        rings: mapped.rings(),
+    };
+    // Both session owners release the mappings and event descriptor.
+    std::mem::forget(mapped);
+    linux_vesper::collect_session(
+        session,
+        &mut child,
+        crate::capture::TracePmu::IntelPt,
+        collector,
+    )
+    .unwrap()
+}
+
+#[test]
+fn session_collectors_agree_on_child_status_and_payload() {
+    use linux_vesper::Collector;
+
+    for (program, status) in [("/bin/true", 0), ("/bin/false", 1)] {
+        let host = collect_child(Collector::Host, program);
+        let vesper = collect_child(Collector::Vesper, program);
+        assert_eq!(host.exit_code, Some(status));
+        assert_eq!(host.aux.len() as u64, ABBA_PENDING_BYTES);
+        assert!(!host.wrapped);
+        assert!(host == vesper, "session mismatch for {program}");
+    }
+}
+
+/// Include the same anonymous ring creation and child launch on both arms.
+/// The host arm invokes perf_next and perf_drain from Rust for each window.
+#[test]
+#[ignore = "timing; launches a real child per invocation"]
+fn abba_collect() {
+    use linux_vesper::Collector;
+
+    let run = RunConfig {
+        epochs: 30,
+        warmup_epochs: 2,
+        operations_per_window: 1,
+        max_total_calls: 1_000,
+        max_elapsed_nanos: 600_000_000_000,
+        layout_seed: 1,
+    };
+    let arm = |collector| {
+        let trace = collect_child(collector, "/bin/true");
+        assert_eq!(trace.exit_code, Some(0));
+        assert_eq!(trace.aux.len() as u64, ABBA_PENDING_BYTES);
+        black_box(trace.aux).len() as u64
+    };
+    report(
+        "collect",
+        run,
+        || arm(Collector::Host),
+        || arm(Collector::Vesper),
+    );
+}
+
 /// Drain 128 KiB of a 1 MiB AUX area (the default capture's rings) and its
 /// data ring, resetting the header each call.
 #[test]
 #[ignore = "timing; run by the flip gate"]
 fn abba_drain() {
-    const ABBA_DATA_PAGES: usize = 8;
-    const ABBA_AUX_PAGES: usize = 256;
-    const ABBA_PENDING_BYTES: u64 = 128 * 1024;
     let mut r = Rng(0xfeed_beef_0000_0007);
     let case = Case::new(ABBA_DATA_PAGES, ABBA_AUX_PAGES);
     for b in bytes_mut(&case.aux) {

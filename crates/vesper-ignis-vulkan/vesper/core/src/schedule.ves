@@ -1,0 +1,325 @@
+// Splitting a lifecycle submission into Vulkan queue batches and ordering them
+// so that no batch is submitted before the signal it waits for.
+//
+// Each queue stream is cut at every `Wait` that follows work and after every run
+// of `Signal`s, giving segments of the form *waits, body, signals*. Each
+// segment becomes one `vkQueueSubmit2` batch with timeline-semaphore wait and
+// signal infos. Several Ignis queues may share one `VkQueue` (Mesa lavapipe
+// exposes a single queue), and a batch that waits for a signal submitted
+// *later* to the same in-order queue would never run, so segments are submitted
+// in an order in which every wait's signal has already been submitted. The
+// planner's output is acyclic, so such an order exists for valid plans;
+// otherwise `ScheduleError::Stalled` is returned before any work is submitted.
+use self::stream::{CMD_BARRIERS, CMD_EXECUTE, CMD_SCRATCH, CMD_SIGNAL, CMD_WAIT, Cmd};
+
+// One stream of a submission: its own timeline and the run
+// `cmds[first..first + count]` of the shared command table.
+pub copy struct StreamRec {
+    timeline: u64,
+    first: u64,
+    count: u64,
+}
+
+// The highest value already submitted for signalling on a timeline the backend
+// owns (work from earlier frames).
+pub copy struct Reached {
+    timeline: u64,
+    value: u64,
+}
+
+// One `vkQueueSubmit2` batch: the commands `cmds[first..first + count]`, which
+// are `waits` waits, then `body` barrier and execute commands, then `signals`
+// signals.
+pub copy struct Segment {
+    stream: u64,
+    first: u64,
+    waits: u64,
+    body: u64,
+    signals: u64,
+}
+
+pub copy enum ScheduleError {
+    Scheduled,
+    // Work-graph scratch is a D3D12 work-graph concept with no Vulkan
+    // equivalent here. `stream` and `command` (an index within the stream) say
+    // where.
+    ScratchUnsupported,
+    // A wait or signal names a timeline this backend does not own (`timeline`).
+    UnknownTimeline,
+    // A signal does not exceed the timeline's last submitted value (`timeline`
+    // and `value` name it).
+    NonMonotonicSignal,
+    // No remaining segment can be submitted without waiting for a signal that is
+    // never submitted first; `remaining` counts them.
+    Stalled,
+}
+
+// The ordered segments, or the error with its details.
+pub struct Scheduled {
+    err: ScheduleError,
+    stream: u64,
+    command: u64,
+    timeline: u64,
+    value: u64,
+    remaining: u64,
+    order: ChunkSeq[Segment],
+}
+
+fn failure(
+    err: ScheduleError,
+    stream: u64,
+    command: u64,
+    timeline: u64,
+    value: u64,
+    remaining: u64,
+) -> Scheduled {
+    Scheduled { err, stream, command, timeline, value, remaining, order: ChunkSeq::new[Segment]() }
+}
+
+fn cmd_at(in cmds: Slice[Cmd], i: u64) -> Cmd {
+    match cmds.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => Cmd { kind: CMD_SCRATCH, a: 0, b: 0 },
+    }
+}
+
+fn reached_index(in reached: Slice[Reached], timeline: u64) -> Option[u64] {
+    let mut i: u64 = 0;
+    while i < reached.len() {
+        match reached.try_get(i) {
+            Option::Some(r) => {
+                if r.timeline == timeline {
+                    return Option::Some(i);
+                }
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+fn reached_value(in reached: Slice[Reached], at: u64) -> u64 {
+    match reached.try_get(at) {
+        Option::Some(r) => r.value,
+        Option::None => 0,
+    }
+}
+
+// Cuts one stream into segments, appending them to `segments`. Returns the
+// stream-local index of the first scratch command, or the stream length when
+// there is none.
+fn cut(in cmds: Slice[Cmd], s: u64, stream: StreamRec, inout segments: ChunkSeq[Segment]) -> u64 {
+    let mut waits: u64 = 0;
+    let mut body: u64 = 0;
+    let mut signals: u64 = 0;
+    let mut first = stream.first;
+    let mut i: u64 = 0;
+    while i < stream.count {
+        let c = cmd_at(in cmds, stream.first +% i);
+        if c.kind == CMD_SCRATCH {
+            return i;
+        }
+        let mut flush = false;
+        if c.kind == CMD_WAIT {
+            flush = body > 0 || signals > 0;
+        } else if c.kind == CMD_BARRIERS || c.kind == CMD_EXECUTE {
+            flush = signals > 0;
+        }
+        if flush {
+            segments.push(Segment { stream: s, first, waits, body, signals });
+            first = stream.first +% i;
+            waits = 0;
+            body = 0;
+            signals = 0;
+        }
+        if c.kind == CMD_WAIT {
+            waits = waits +% 1;
+        } else if c.kind == CMD_SIGNAL {
+            signals = signals +% 1;
+        } else {
+            body = body +% 1;
+        }
+        i = i +% 1;
+    }
+    if waits > 0 || body > 0 || signals > 0 {
+        segments.push(Segment { stream: s, first, waits, body, signals });
+    }
+    stream.count
+}
+
+// Orders the submission's segments for in-order submission. `submitted` holds,
+// for every timeline the backend owns, the highest value already submitted for
+// signalling; it is not modified. Waits on values at or below it are satisfied.
+pub fn schedule(
+    in streams: Slice[StreamRec],
+    in cmds: Slice[Cmd],
+    in submitted: Slice[Reached],
+) -> Scheduled {
+    let mut segments = ChunkSeq::new[Segment]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut s: u64 = 0;
+    while s < streams.len() {
+        let stream = match streams.try_get(s) {
+            Option::Some(r) => r,
+            Option::None => return failure(ScheduleError::Stalled, 0, 0, 0, 0, 0),
+        };
+        starts.push(segments.len());
+        let stop = cut(in cmds, s, stream, inout segments);
+        if stop < stream.count {
+            return failure(ScheduleError::ScratchUnsupported, s, stop, 0, 0, 0);
+        }
+        s = s +% 1;
+    }
+    starts.push(segments.len());
+    let mut reached = ChunkSeq::new[Reached]();
+    let mut r: u64 = 0;
+    while r < submitted.len() {
+        match submitted.try_get(r) {
+            Option::Some(x) => reached.push(x),
+            Option::None => {}
+        }
+        r = r +% 1;
+    }
+    let mut k: u64 = 0;
+    while k < streams.len() {
+        match streams.try_get(k) {
+            Option::Some(st) => {
+                if reached_index(in reached.as_slice(), st.timeline) == Option::None {
+                    return failure(ScheduleError::UnknownTimeline, k, 0, st.timeline, 0, 0);
+                }
+            }
+            Option::None => {}
+        }
+        k = k +% 1;
+    }
+    let total = segments.len();
+    let mut cursors = ChunkSeq::new[u64]();
+    let mut c: u64 = 0;
+    while c < streams.len() {
+        cursors.push(match starts.try_get(c) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        });
+        c = c +% 1;
+    }
+    let mut order = ChunkSeq::new[Segment]();
+    while order.len() < total {
+        let mut progressed = false;
+        let mut q: u64 = 0;
+        while q < streams.len() && !progressed {
+            let cursor = match cursors.try_get(q) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let end = match starts.try_get(q +% 1) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if cursor < end {
+                let seg = match segments.try_get(cursor) {
+                    Option::Some(v) => v,
+                    Option::None => return failure(ScheduleError::Stalled, 0, 0, 0, 0, 0),
+                };
+                let mut ready = true;
+                let mut w: u64 = 0;
+                while w < seg.waits {
+                    let wait = cmd_at(in cmds, seg.first +% w);
+                    match reached_index(in reached.as_slice(), wait.a) {
+                        Option::None =>
+                            return failure(ScheduleError::UnknownTimeline, q, 0, wait.a, wait.b, 0),
+                        Option::Some(at) => {
+                            if reached_value(in reached.as_slice(), at) < wait.b {
+                                ready = false;
+                            }
+                        }
+                    }
+                    w = w +% 1;
+                }
+                if ready {
+                    let mut g: u64 = 0;
+                    while g < seg.signals {
+                        let signal = cmd_at(in cmds, seg.first +% seg.waits +% seg.body +% g);
+                        match reached_index(in reached.as_slice(), signal.a) {
+                            Option::None =>
+                                return failure(
+                                    ScheduleError::UnknownTimeline,
+                                    q,
+                                    0,
+                                    signal.a,
+                                    signal.b,
+                                    0,
+                                ),
+                            Option::Some(at) => {
+                                if signal.b <= reached_value(in reached.as_slice(), at) {
+                                    return failure(
+                                        ScheduleError::NonMonotonicSignal,
+                                        q,
+                                        0,
+                                        signal.a,
+                                        signal.b,
+                                        0,
+                                    );
+                                }
+                                let _ = reached.try_set(
+                                    at,
+                                    Reached { timeline: signal.a, value: signal.b },
+                                );
+                            }
+                        }
+                        g = g +% 1;
+                    }
+                    order.push(seg);
+                    let _ = cursors.try_set(q, cursor +% 1);
+                    // Restart from the first stream so lower streams go first.
+                    progressed = true;
+                }
+            }
+            q = q +% 1;
+        }
+        if !progressed {
+            return failure(ScheduleError::Stalled, 0, 0, 0, 0, total -% order.len());
+        }
+    }
+    Scheduled {
+        err: ScheduleError::Scheduled,
+        stream: 0,
+        command: 0,
+        timeline: 0,
+        value: 0,
+        remaining: 0,
+        order,
+    }
+}
+
+// The highest value reached on `timeline` after all of `order` was submitted
+// on top of `submitted`; zero for an unknown timeline.
+pub fn reached_after(
+    in order: Slice[Segment],
+    in cmds: Slice[Cmd],
+    in submitted: Slice[Reached],
+    timeline: u64,
+) -> u64 {
+    let mut value = match reached_index(in submitted, timeline) {
+        Option::Some(at) => reached_value(in submitted, at),
+        Option::None => 0,
+    };
+    let mut i: u64 = 0;
+    while i < order.len() {
+        match order.try_get(i) {
+            Option::Some(seg) => {
+                let mut g: u64 = 0;
+                while g < seg.signals {
+                    let signal = cmd_at(in cmds, seg.first +% seg.waits +% seg.body +% g);
+                    if signal.a == timeline {
+                        value = signal.b;
+                    }
+                    g = g +% 1;
+                }
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    value
+}

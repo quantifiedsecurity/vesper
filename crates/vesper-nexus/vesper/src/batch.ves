@@ -129,6 +129,225 @@ pub fn round_robin(inout h: Runtime, inout q: Queue) -> PluginEvent eff [Fail[u6
     step(inout h, inout q, id)
 }
 
+// Tokens belong to the scheduler. Each offered token comes back once,
+// including a stale job or a final offer after the batch completed.
+pub struct Selection[T] {
+    pub job: u64,
+    pub token: T,
+}
+
+pub trait QuantumScheduler[T] {
+    fn admit(inout self, job: u64, tenant: u64);
+    fn next_job(inout self) -> Option[Selection[T]];
+    fn preempted(inout self, sink token: T);
+    fn finished(inout self, sink token: T);
+}
+
+pub struct RoundRobin {
+    jobs: ChunkSeq[u64],
+    head: u64,
+    length: u64,
+}
+
+pub fn round_robin_queue() -> RoundRobin {
+    RoundRobin { jobs: ChunkSeq::new[u64](), head: 0, length: 0 }
+}
+
+fn wrap(index: u64, n: u64) -> u64 {
+    if index >= n { index -% n } else { index }
+}
+
+fn enqueue(inout q.{jobs, length}: RoundRobin, head: u64, job: u64) {
+    if q.length == q.jobs.len() {
+        q.jobs.push(job);
+    } else {
+        let at = wrap(head +% q.length, q.jobs.len());
+        q.jobs.try_set(at, job);
+    }
+    q.length = q.length +% 1;
+}
+
+impl QuantumScheduler[u64] for RoundRobin {
+    fn admit(inout self, job: u64, tenant: u64) {
+        if job == 0 {
+            self.head = 0;
+            self.length = 0;
+        }
+        let head = self.head;
+        enqueue(inout self, head, job);
+    }
+
+    fn next_job(inout self) -> Option[Selection[u64]] {
+        if self.length == 0 {
+            return Option::None;
+        }
+        let job = self.jobs.try_get(self.head).unwrap_or(MAX_JOBS);
+        self.length = self.length -% 1;
+        self.head = wrap(self.head +% 1, self.jobs.len());
+        Option::Some(Selection { job, token: job })
+    }
+
+    fn preempted(inout self, sink token: u64) {
+        let head = self.head;
+        enqueue(inout self, head, token);
+    }
+
+    fn finished(inout self, sink token: u64) {}
+}
+
+fn next_slice[T, S: QuantumScheduler[T]](
+    inout h: Runtime,
+    inout q: Queue,
+    inout scheduler: S,
+) -> PluginEvent eff [Fail[u64]] {
+    let choice = match scheduler.next_job() {
+        Option::None => return step(inout h, inout q, MAX_JOBS),
+        Option::Some(pick) => pick,
+    };
+    let Selection { job, token } = choice;
+    if !ready(in q, job) {
+        scheduler.finished(sink token);
+        return step(inout h, inout q, job);
+    }
+    let result: Result[PluginEvent, u64] = handle Fail[u64] in {
+        step(inout h, inout q, job)
+    } with {
+        return event => Result::Ok(event),
+        raise(code, _) => Result::Err(code),
+    };
+    let event = match result {
+        Result::Ok(event) => event,
+        Result::Err(code) => {
+            scheduler.finished(sink token);
+            return Fail::raise(code);
+        },
+    };
+    if event.status == PREEMPTED {
+        scheduler.preempted(sink token);
+    } else {
+        scheduler.finished(sink token);
+    }
+    event
+}
+
+// Admission has checked the entire request list. Notify exactly once,
+// even when the first trace buffer is empty. A partial run can resume
+// with the same scheduler and the same input-order outcome slots.
+pub fn drive[T, S: QuantumScheduler[T]](
+    inout h: Runtime,
+    inout q: Queue,
+    inout scheduler: S,
+    start: bool,
+    inout trace: Slice[PluginEvent],
+    inout outcomes: Slice[PluginEvent],
+) -> BatchState eff [Fail[u64]] {
+    if start {
+        for i in 0..q.work.len() {
+            if let Option::Some(work) = q.work.try_get(i) {
+                scheduler.admit(i, work.guest.tenant);
+            }
+        }
+    } else if q.progress.remaining == 0 {
+        return Fail::raise(FINISHED);
+    }
+    for i in 0..trace.len() {
+        if q.progress.remaining == 0 {
+            break;
+        }
+        let event = next_slice[T, S](inout h, inout q, inout scheduler);
+        trace.try_set(i, event);
+        if event.status != PREEMPTED && outcomes.len() > 0 {
+            outcomes.try_set(event.job, event);
+        }
+    }
+    if q.progress.remaining == 0 {
+        match scheduler.next_job() {
+            Option::Some(extra) => {
+                let Selection { job: _, token } = extra;
+                scheduler.finished(sink token);
+                q.progress.violations = q.progress.violations +% 1;
+            },
+            Option::None => {},
+        }
+    }
+    q.progress
+}
+
+// A recorded offer names a job or an idle poll. The position in the
+// recording is the scheduler's opaque token, even for repeated jobs.
+const MAX_PLAN_OFFERS: u64 = 65536;
+const PLAN_IDLE: u64 = 18446744073709551615;
+const PLAN_NONE: u8 = 0;
+const PLAN_PREEMPTED: u8 = 1;
+const PLAN_FINISHED: u8 = 2;
+
+linear struct Offer { index: u64 }
+
+struct Plan {
+    jobs: ChunkSeq[u64],
+    notifications: ChunkSeq[u8],
+    cursor: u64,
+}
+
+impl QuantumScheduler[Offer] for Plan {
+    fn admit(inout self, job: u64, tenant: u64) {}
+
+    fn next_job(inout self) -> Option[Selection[Offer]] {
+        let index = self.cursor;
+        if index == self.jobs.len() {
+            return Option::None;
+        }
+        self.cursor = index +% 1;
+        let job = self.jobs.try_get(index).unwrap_or(PLAN_IDLE);
+        if job == PLAN_IDLE {
+            return Option::None;
+        }
+        Option::Some(Selection { job, token: Offer { index } })
+    }
+
+    fn preempted(inout self, sink token: Offer) {
+        let Offer { index } = token;
+        self.notifications.try_set(index, PLAN_PREEMPTED);
+    }
+
+    fn finished(inout self, sink token: Offer) {
+        let Offer { index } = token;
+        self.notifications.try_set(index, PLAN_FINISHED);
+    }
+}
+
+pub fn run_plan(
+    inout h: Runtime,
+    inout q: Queue,
+    in requests: Slice[PluginRequest],
+    in choices: Slice[u64],
+    inout trace: Slice[PluginEvent],
+    inout outcomes: Slice[PluginEvent],
+    inout notifications: Slice[u8],
+) -> BatchState eff [Fail[u64]] {
+    if choices.len() > MAX_PLAN_OFFERS
+        || notifications.len() != choices.len()
+        || outcomes.len() != requests.len()
+    {
+        return Fail::raise(CONFIG);
+    }
+    let _ = admit(in h, inout q, in requests);
+    let mut plan = Plan {
+        jobs: ChunkSeq::with_capacity[u64](choices.len()),
+        notifications: ChunkSeq::with_capacity[u8](choices.len()),
+        cursor: 0,
+    };
+    plan.jobs.extend(in choices);
+    for i in 0..choices.len() {
+        plan.notifications.push(PLAN_NONE);
+    }
+    let state = drive[Offer, Plan](inout h, inout q, inout plan, true, inout trace, inout outcomes);
+    for i in 0..choices.len() {
+        notifications.try_set(i, plan.notifications.try_get(i).unwrap_or(PLAN_NONE));
+    }
+    state
+}
+
 fn next_ready(inout q: Queue) -> u64 eff [Fail[u64]] {
     for i in 0..q.work.len() {
         if q.cursor >= q.work.len() {
@@ -148,7 +367,7 @@ fn run_slice(inout h: Runtime, inout v: Invocation, job: u64, epoch: u64) -> Plu
         v.job.done = true;
         WasmRun { status: EPOCH_DEADLINE, value: 0, consumed: v.job.consumed }
     } else {
-        run_task(inout h, v.guest.component, v.position, inout v.job)
+        run_task(inout h, v.guest, v.position, inout v.job)
     };
     v.guest.consumed = outcome.consumed;
     v.guest.poisoned = outcome.status != 0 && outcome.status != PREEMPTED;
@@ -190,6 +409,10 @@ pub fn step(inout h: Runtime, inout q: Queue, candidate: u64) -> PluginEvent eff
         Option::Some(v) => run_slice(inout h, inout v, job, epoch),
         Option::None => return Fail::raise(FINISHED),
     };
+    // The host clock survives new batches. Only dispatched slices tick it.
+    if h.epoch_limit.is_some() {
+        h.epoch = h.epoch +% 1;
+    }
     q.progress.epoch = epoch +% 1;
     if event.status != PREEMPTED {
         q.progress.remaining = q.progress.remaining -% 1;

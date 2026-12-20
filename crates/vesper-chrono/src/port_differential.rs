@@ -1,6 +1,6 @@
 //! The Vesper port against the crate's Rust code for the same modules:
 //! differentials on generated inputs, and ABBA timings that print the flip
-//! gate's `flip-gate pairs` line (crates/vesper-chrono/flip-gate.toml).
+//! gate's `flip-gate pairs` line (crates/vesper-chrono/flip-gate.json).
 use std::hint::black_box;
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 
@@ -218,9 +218,10 @@ fn replay_recorded_coresight_frames() {
 
 #[test]
 fn deformat_matches_the_rust_deformatter() {
+    const FORMATTER_CASES: usize = 20_000;
     let mut r = Rng(0xC0DE_5167);
     let mut ok = 0;
-    for case in 0..20_000 {
+    for case in 0..FORMATTER_CASES {
         let mode = if case % 2 == 0 {
             FormatterMode::Frames
         } else {
@@ -245,7 +246,11 @@ fn deformat_matches_the_rust_deformatter() {
         ok += usize::from(rust.is_ok());
     }
     // Both outcomes are well covered.
-    assert!((4_000..16_000).contains(&ok), "{ok} of 20000 decoded");
+    assert!(
+        (4_000..16_000).contains(&ok),
+        "{ok} of {FORMATTER_CASES} decoded"
+    );
+    println!("flip-gate differential differences=0 cases={FORMATTER_CASES}");
 }
 
 struct Arm<F: FnMut() -> u64>(F);
@@ -1642,6 +1647,7 @@ fn x86_decoder_matches_seed_on_generated_streams() {
         "e978092af06c39413e7245e52d14a445b2f2cc5c9495f161a244a8bbe5798026";
     assert_eq!(digest.finalize().to_hex().as_str(), ICED_1_21_DIGEST);
     assert!(valid > X86_CASES / 4 && valid < X86_CASES, "{valid} valid");
+    println!("flip-gate differential differences=0 cases={X86_CASES}");
 }
 
 #[test]

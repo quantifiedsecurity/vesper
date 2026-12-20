@@ -1,0 +1,162 @@
+// Unit tests for split.ves, mirroring the Rust `split::tests` of
+// crates/vesper-ignis-vulkan.
+test {
+    use self::split::{ROLE_BEGIN, ROLE_END, ROLE_PLAIN, SplitError, pair, role, role_pair};
+    use self::stream::{BarrierRec, CMD_BARRIERS, Cmd, cmd};
+    use self::translate::{
+        ACCESS_RENDER_TARGET,
+        ACCESS_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE,
+        LAYOUT_RENDER_TARGET,
+        LAYOUT_SHADER_RESOURCE,
+        SYNC_COMPUTE_SHADING,
+        SYNC_RENDER_TARGET,
+        SYNC_SPLIT,
+        range_all,
+    };
+
+    const TEXTURE: u64 = 2;
+
+    fn half(texture: u64, before: u32, after: u32) -> BarrierRec {
+        BarrierRec {
+            texture: true,
+            resource: texture,
+            sync_before: before,
+            sync_after: after,
+            access_before: ACCESS_RENDER_TARGET,
+            access_after: ACCESS_SHADER_RESOURCE,
+            layout_before: LAYOUT_RENDER_TARGET,
+            layout_after: LAYOUT_SHADER_RESOURCE,
+            subresources: range_all(),
+        }
+    }
+
+    // One `Barriers` command per row.
+    fn commands(rows: u64) -> ChunkSeq[Cmd] {
+        let mut c = ChunkSeq::new[Cmd]();
+        let mut i: u64 = 0;
+        while i < rows {
+            c.push(cmd(CMD_BARRIERS, i, 1));
+            i = i +% 1;
+        }
+        c
+    }
+
+    fn test_halves_pair_into_the_whole_barrier() -> bool {
+        let mut t = ChunkSeq::new[BarrierRec]();
+        t.push(half(TEXTURE, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        t.push(half(TEXTURE, SYNC_SPLIT, SYNC_COMPUTE_SHADING));
+        let c = commands(2);
+        let p = pair(in c.as_slice(), in t.as_slice());
+        if p.err != SplitError::Paired {
+            return false;
+        }
+        let whole = p.pairs.try_get(0);
+        role(in p, 0) == ROLE_BEGIN
+            && role(in p, 1) == ROLE_END
+            && role_pair(in p, 0) == 0
+            && role_pair(in p, 1) == 0
+            && p.end_command.try_get(0) == Option::Some(1)
+            && whole == Option::Some(half(TEXTURE, SYNC_RENDER_TARGET, SYNC_COMPUTE_SHADING))
+    }
+
+    fn test_plain_barriers_stay_plain() -> bool {
+        let mut t = ChunkSeq::new[BarrierRec]();
+        t.push(half(TEXTURE, SYNC_RENDER_TARGET, SYNC_COMPUTE_SHADING));
+        let c = commands(1);
+        let p = pair(in c.as_slice(), in t.as_slice());
+        p.err == SplitError::Paired && role(in p, 0) == ROLE_PLAIN && p.pairs.len() == 0
+    }
+
+    fn test_unmatched_halves_are_errors() -> bool {
+        let mut end_only = ChunkSeq::new[BarrierRec]();
+        end_only.push(half(TEXTURE, SYNC_SPLIT, SYNC_COMPUTE_SHADING));
+        let c1 = commands(1);
+        let e = pair(in c1.as_slice(), in end_only.as_slice());
+        if e.err != SplitError::UnmatchedEnd || !e.texture || e.resource != TEXTURE {
+            return false;
+        }
+        let mut begin_only = ChunkSeq::new[BarrierRec]();
+        begin_only.push(half(TEXTURE, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        let b = pair(in c1.as_slice(), in begin_only.as_slice());
+        if b.err != SplitError::UnmatchedBegin || b.resource != TEXTURE {
+            return false;
+        }
+        let mut twice = ChunkSeq::new[BarrierRec]();
+        twice.push(half(TEXTURE, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        twice.push(half(TEXTURE, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        let c2 = commands(2);
+        pair(in c2.as_slice(), in twice.as_slice()).err == SplitError::Reopened
+    }
+
+    fn test_inconsistent_halves_are_errors() -> bool {
+        let mut other = half(TEXTURE, SYNC_SPLIT, SYNC_COMPUTE_SHADING);
+        other.layout_after = LAYOUT_COPY_SOURCE;
+        let mut mismatched = ChunkSeq::new[BarrierRec]();
+        mismatched.push(half(TEXTURE, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        mismatched.push(other);
+        let c2 = commands(2);
+        if pair(in c2.as_slice(), in mismatched.as_slice()).err != SplitError::Mismatch {
+            return false;
+        }
+        let mut both = ChunkSeq::new[BarrierRec]();
+        both.push(half(TEXTURE, SYNC_SPLIT, SYNC_SPLIT));
+        let c1 = commands(1);
+        if pair(in c1.as_slice(), in both.as_slice()).err != SplitError::Malformed {
+            return false;
+        }
+        let mut mixed = ChunkSeq::new[BarrierRec]();
+        mixed.push(half(TEXTURE, SYNC_RENDER_TARGET, SYNC_SPLIT | SYNC_COMPUTE_SHADING));
+        pair(in c1.as_slice(), in mixed.as_slice()).err == SplitError::Malformed
+    }
+
+    // Halves of different textures, or of different subresource ranges of one
+    // texture, pair independently; the unmatched half with the smallest key is
+    // the one reported.
+    fn test_pairs_are_per_resource_and_the_smallest_open_key_is_reported() -> bool {
+        let mut t = ChunkSeq::new[BarrierRec]();
+        t.push(half(5, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        t.push(half(3, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        t.push(half(5, SYNC_SPLIT, SYNC_COMPUTE_SHADING));
+        let c = commands(3);
+        let p = pair(in c.as_slice(), in t.as_slice());
+        p.err == SplitError::UnmatchedBegin && p.resource == 3 && p.texture
+    }
+
+    fn test_two_pairs_in_one_stream_keep_their_own_roles() -> bool {
+        let mut t = ChunkSeq::new[BarrierRec]();
+        t.push(half(1, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        t.push(half(2, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        t.push(half(2, SYNC_SPLIT, SYNC_COMPUTE_SHADING));
+        t.push(half(1, SYNC_SPLIT, SYNC_COMPUTE_SHADING));
+        let c = commands(4);
+        let p = pair(in c.as_slice(), in t.as_slice());
+        p.err == SplitError::Paired
+            && p.pairs.len() == 2
+            && role(in p, 0) == ROLE_BEGIN
+            && role(in p, 3) == ROLE_END
+            && role_pair(in p, 0) == role_pair(in p, 3)
+            && role_pair(in p, 1) == role_pair(in p, 2)
+            && role_pair(in p, 1) != role_pair(in p, 0)
+            && p.end_command.try_get(role_pair(in p, 1)) == Option::Some(2)
+            && p.end_command.try_get(role_pair(in p, 0)) == Option::Some(3)
+    }
+
+    // With two unmatched halves open, the one with the smaller key is reported
+    // whichever was opened first.
+    fn test_the_smaller_open_key_wins_in_either_order() -> bool {
+        let mut a = ChunkSeq::new[BarrierRec]();
+        a.push(half(3, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        a.push(half(5, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        let mut b = ChunkSeq::new[BarrierRec]();
+        b.push(half(5, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        b.push(half(3, SYNC_RENDER_TARGET, SYNC_SPLIT));
+        let c = commands(2);
+        let first = pair(in c.as_slice(), in a.as_slice());
+        let second = pair(in c.as_slice(), in b.as_slice());
+        first.err == SplitError::UnmatchedBegin
+            && first.resource == 3
+            && second.err == SplitError::UnmatchedBegin
+            && second.resource == 3
+    }
+}

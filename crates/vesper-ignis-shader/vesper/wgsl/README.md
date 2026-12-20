@@ -6,6 +6,8 @@ The supported profile includes compute, vertex and fragment entries, scalar and 
 
 This profile has deliberately narrow entry signatures, record and vector constructors, and decimal ranges. Value-returning helpers support empty and typed argument lists, nested calls and trailing commas. The differential suite covers up to 64 arguments. It does not provide general WGSL validation, a Slang compiler or a drop-in replacement for all naga diagnostics.
 
+See [the Vulkan coverage inventory](../../../vesper-ignis-vulkan/vesper/present/README.md) for the test and integration boundaries.
+
 ## Compile in memory
 
 The CLI calls `@vesper/ignis-wgsl` in [core](core). Pass a byte slice to

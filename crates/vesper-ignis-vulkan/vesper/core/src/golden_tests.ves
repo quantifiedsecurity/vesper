@@ -1,0 +1,122 @@
+// Unit tests for golden.ves, mirroring the Rust `golden::tests` of
+// crates/vesper-ignis-vulkan.
+test {
+    use self::golden::{GoldenError, bgra_to_rgba, compare, from_pam, image_valid, to_pam};
+
+    const HUGE_PAM: Str = "P7\nWIDTH 99999\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+    const P6_PAM: Str = "P6\n1 1\n255\n\0\0\0";
+    const BAD_MAXVAL_PAM: Str = "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n\0\0\0\0";
+    const UNKNOWN_KEY_PAM: Str = "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nCOLOR red\nENDHDR\n\0\0\0\0";
+    const NO_SIZE_PAM: Str = "P7\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+    const NON_NUMERIC_PAM: Str = "P7\nWIDTH x\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n\0\0\0\0";
+    const JUNK_BYTE: u8 = 255;
+    const JUNK_LENGTH: u64 = 64;
+    const EXAMPLE_LENGTH: u64 = 8;
+
+    fn example() -> ChunkSeq[u8] {
+        let mut px = ChunkSeq::new[u8]();
+        let mut i: u8 = 1;
+        while i <= 8 {
+            px.push(i);
+            i = i +% 1;
+        }
+        px
+    }
+
+    fn test_pam_round_trips() -> bool {
+        let px = example();
+        let pam = to_pam(2, 1, in px.as_slice());
+        let decoded = from_pam(in pam.as_slice());
+        if decoded.err != GoldenError::Accepted || decoded.width != 2 || decoded.height != 1 {
+            return false;
+        }
+        if pam.len() != decoded.offset +% EXAMPLE_LENGTH {
+            return false;
+        }
+        let mut i: u64 = 0;
+        while i < EXAMPLE_LENGTH {
+            if pam.try_get(decoded.offset +% i) != px.try_get(i) {
+                return false;
+            }
+            i = i +% 1;
+        }
+        true
+    }
+
+    fn test_size_rules() -> bool {
+        let px = example();
+        let rejected = to_pam(1, 1, in px.as_slice());
+        image_valid(2, 1, in px.as_slice())
+            && !image_valid(1, 1, in px.as_slice())
+            && !image_valid(0, 1, in px.as_slice())
+            && !image_valid(5000, 1, in px.as_slice())
+            && rejected.len() == 0
+    }
+
+    fn test_malformed_input_is_rejected() -> bool {
+        let px = example();
+        let mut short = to_pam(2, 1, in px.as_slice());
+        short.truncate(short.len() -% 1);
+        if from_pam(in short.as_slice()).err != GoldenError::Size {
+            return false;
+        }
+        if from_pam(in HUGE_PAM.as_bytes()).err != GoldenError::Size {
+            return false;
+        }
+        if from_pam(in P6_PAM.as_bytes()).err != GoldenError::NoEndHeader {
+            return false;
+        }
+        if from_pam(in BAD_MAXVAL_PAM.as_bytes()).err != GoldenError::Unsupported {
+            return false;
+        }
+        if from_pam(in UNKNOWN_KEY_PAM.as_bytes()).err != GoldenError::UnknownKey {
+            return false;
+        }
+        if from_pam(in NO_SIZE_PAM.as_bytes()).err != GoldenError::MissingSize {
+            return false;
+        }
+        if from_pam(in NON_NUMERIC_PAM.as_bytes()).err != GoldenError::BadHeaderLine {
+            return false;
+        }
+        let mut junk = ChunkSeq::new[u8]();
+        let mut i: u64 = 0;
+        while i < JUNK_LENGTH {
+            junk.push(JUNK_BYTE);
+            i = i +% 1;
+        }
+        from_pam(in junk.as_slice()).err == GoldenError::NoEndHeader
+    }
+
+    fn test_bgra_swaps_red_and_blue() -> bool {
+        let mut px = ChunkSeq::new[u8]();
+        px.push(3);
+        px.push(2);
+        px.push(1);
+        px.push(4);
+        bgra_to_rgba(inout px);
+        px.try_get(0) == Option::Some(1)
+            && px.try_get(1) == Option::Some(2)
+            && px.try_get(2) == Option::Some(3)
+            && px.try_get(3) == Option::Some(4)
+    }
+
+    fn test_diff_counts_and_bounds() -> bool {
+        let a = example();
+        let mut b = example();
+        let _ = b.try_set(7, 18);
+        let d = compare(in a.as_slice(), in b.as_slice(), 2);
+        if !d.ok || d.diff.differing != 1 || d.diff.max_delta != 10 || d.diff.pixels != 2 {
+            return false;
+        }
+        let same = compare(in a.as_slice(), in a.as_slice(), 0);
+        if !same.ok || same.diff.differing != 0 || same.diff.max_delta != 0 {
+            return false;
+        }
+        let mut other = ChunkSeq::new[u8]();
+        other.push(0);
+        other.push(0);
+        other.push(0);
+        other.push(0);
+        !compare(in a.as_slice(), in other.as_slice(), 0).ok
+    }
+}

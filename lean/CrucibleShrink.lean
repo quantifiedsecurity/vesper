@@ -19,8 +19,8 @@ What is proved, about this model only:
   proposes tapes satisfying it, the result satisfies it.
 * `shrink_le`: the result is the start tape or `Smaller` than it.
 
-This is not a proof about the Rust code in crates/vesper-crucible, and it says
-nothing about global minimality. The Rust shrinker enforces the same
+This is not a proof about the package packages/vesper-crucible, and it says
+nothing about global minimality. The shrinker enforces the same
 acceptance rule at run time (`ShrinkKey` comparison before accepting).
 -/
 
@@ -37,7 +37,7 @@ def key (t : List Nat) : Nat × Nat := (t.length, tapeSum t)
 def Smaller (a b : List Nat) : Prop :=
   Prod.Lex (· < ·) (· < ·) (key a) (key b)
 
-/-- Executable decision procedure, compared with Rust's `ShrinkKey` order. -/
+/-- Executable decision procedure, compared with the `(length, sum)` order of `ShrinkKey`. -/
 def smallerB (a b : List Nat) : Bool :=
   decide (a.length < b.length) || (a.length == b.length && decide (tapeSum a < tapeSum b))
 

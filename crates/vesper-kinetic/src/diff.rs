@@ -155,7 +155,6 @@ impl Tape {
     }
 
     /// Adjoints of every tape entry for the seeds.
-    #[cfg(vesper_port)]
     fn backward(&self, seeds: &[(Var, f64)]) -> Vec<f64> {
         let mut adj = vec![0.0; self.val.len()];
         for (v, s) in seeds {
@@ -281,14 +280,11 @@ fn validate_contacts(scene: &DiffScene, c: &DiffContacts) -> Result<(), DiffErro
 /// `margin + sweep_i`, with `sweep = |v|₁·dt + |g|₁·dt²` for dynamic
 /// particles.
 /// Fewest contact slots the port's search starts with.
-#[cfg(vesper_port)]
 const PORT_MIN_CONTACT_SLOTS: usize = 16;
 /// `diff_detect_contacts` result when the slots ran out (they are doubled
 /// and the search runs again).
-#[cfg(vesper_port)]
 const PORT_CONTACTS_OVERFLOW: u64 = u64::MAX;
 
-#[cfg(vesper_port)]
 fn detect(
     scene: &DiffScene,
     c: &DiffContacts,

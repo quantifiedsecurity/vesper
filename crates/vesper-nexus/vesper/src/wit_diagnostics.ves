@@ -1,0 +1,293 @@
+// Keep input spelling and scope information until a failed emission
+// can be described. A successful generation never formats these labels.
+use self::{WitDiagnostic};
+use self::binary::{Cursor, named};
+use self::wit::{
+    ALIAS,
+    ASYNC,
+    CLOSE,
+    COLLISION,
+    COMMA,
+    Document,
+    EXPORT_FUNC,
+    FLAGS,
+    GETTER,
+    INLINE,
+    KEYWORD,
+    Member,
+    OPEN,
+    RECORD,
+    RESOURCE,
+    SETTER,
+    UNSUPPORTED,
+    USE,
+    VARIANT,
+    full_name,
+    item,
+    parse,
+    scope,
+    token,
+};
+use self::wit_check::LIST;
+use self::wit_emit::{Plan, emit, plan};
+use self::wit_host::function_name;
+use self::wit_types::{Origin, raw, text, unsupported_type};
+
+fn quoted(in b: Slice[u8], name: Cursor, inout dst: ChunkSeq[u8]) {
+    text(inout dst, in "`");
+    raw(in b, name, inout dst);
+    text(inout dst, in "`");
+}
+
+fn context(in b: Slice[u8], in doc: Document, in p: Plan, m: Member, inout dst: ChunkSeq[u8])
+    eff [Fail[u64]] {
+    let s = scope(in doc, m.owner);
+    if s.world {
+        text(
+            inout dst,
+            in if m.kind == EXPORT_FUNC {
+                "world export"
+            } else {
+                "world import"
+            },
+        );
+    } else {
+        let mut importing = false;
+        for id in p.imports.as_slice() {
+            importing = importing || id == m.owner;
+        }
+        text(inout dst, in if importing { "import " } else { "export " });
+        quoted(in b, s.name, inout dst);
+    }
+    if m.kind != ALIAS {
+        text(inout dst, in " function `");
+        function_name(in b, m, inout dst);
+        text(inout dst, in "`");
+    }
+}
+
+// Only a comma directly inside list<...> denotes the fixed-size form.
+// A nested tuple or result may also contain commas.
+fn fixed(in doc: Document, body: Cursor) -> bool eff [Fail[u64]] {
+    let mut c = body;
+    let mut depth: u64 = 0;
+    while c.pos < c.end {
+        let kind = token(in doc, c).kind;
+        if kind == OPEN {
+            depth = depth +% 1;
+        } else if kind == CLOSE {
+            if depth <= 1 {
+                return false;
+            }
+            depth = depth -% 1;
+        } else if kind == COMMA && depth == 1 {
+            return true;
+        }
+        c.pos = c.pos +% 1;
+    }
+    false
+}
+
+fn unsupported(
+    in b: Slice[u8],
+    in doc: Document,
+    in p: Plan,
+    inout d.{construct, item}: WitDiagnostic,
+) eff [Fail[u64]] {
+    let m = item(in doc, p.active);
+    let s = scope(in doc, m.owner);
+    if m.extension == INLINE {
+        raw(in b, m.name, inout d.item);
+        text(
+            inout d.construct,
+            in if m.kind == EXPORT_FUNC {
+                "an inline or renamed interface export"
+            } else {
+                "an inline or renamed interface import"
+            },
+        );
+        return;
+    }
+    if m.kind == RESOURCE || m.kind == USE {
+        text(inout d.item, in "export `");
+        full_name(in b, in doc, s, inout d.item);
+        text(inout d.item, in "`");
+        text(inout d.construct, in "a guest-exported resource");
+        return;
+    }
+    if m.kind == RECORD || m.kind == VARIANT {
+        text(inout d.item, in "type ");
+        quoted(in b, m.name, inout d.item);
+    } else if s.world && m.kind == ALIAS {
+        text(inout d.item, in "world type");
+    } else {
+        context(in b, in doc, in p, m, inout d.item);
+    }
+    if m.extension == FLAGS {
+        text(inout d.construct, in "flags");
+    } else if m.extension == ASYNC {
+        text(inout d.construct, in "an async function");
+    } else if m.extension == GETTER || m.extension == SETTER {
+        text(inout d.construct, in "a getter or setter");
+    } else {
+        let mut c = m.body;
+        while c.pos < c.end {
+            let t = token(in doc, c);
+            c.pos = c.pos +% 1;
+            if t.kind == KEYWORD && unsupported_type(in b, t.text) {
+                if named(in b, t.text, in LIST) && fixed(in doc, c) {
+                    text(inout d.construct, in "fixed-length list");
+                } else {
+                    raw(in b, t.text, inout d.construct);
+                }
+                return;
+            }
+        }
+        text(
+            inout d.construct,
+            in if m.kind == RECORD {
+                "a borrow handle stored in a record"
+            } else if m.kind == VARIANT {
+                "a borrow handle stored in a variant"
+            } else {
+                "a borrow handle in a result"
+            },
+        );
+    }
+}
+
+fn origin(
+    in b: Slice[u8],
+    in doc: Document,
+    in p: Plan,
+    source: Origin,
+    first: bool,
+    inout dst: ChunkSeq[u8],
+) eff [Fail[u64]] {
+    match source {
+        Origin::Declared(i) => {
+            let m = item(in doc, i);
+            text(
+                inout dst,
+                in if m.kind == RESOURCE {
+                    "resource "
+                } else {
+                    "type "
+                },
+            );
+            quoted(in b, m.name, inout dst);
+        },
+        Origin::Imported(i) => {
+            let s = scope(in doc, i);
+            text(inout dst, in "import `");
+            if s.world {
+                raw(in b, s.name, inout dst);
+            } else {
+                full_name(in b, in doc, s, inout dst);
+            }
+            text(inout dst, in "`");
+        },
+        Origin::Exported(i) => {
+            let s = scope(in doc, i);
+            text(inout dst, in if s.world { "world " } else { "export " });
+            quoted(in b, s.name, inout dst);
+        },
+        Origin::Operation(i) => {
+            text(inout dst, in "function `");
+            function_name(in b, item(in doc, i), inout dst);
+            text(inout dst, in "`");
+        },
+        Origin::ExportField(i) => {
+            text(inout dst, in "export ");
+            quoted(in b, item(in doc, i).name, inout dst);
+        },
+        Origin::Destructor(i) => {
+            text(inout dst, in "destructor of ");
+            quoted(in b, item(in doc, i).name, inout dst);
+        },
+        Origin::Parameter(name) => {
+            context(in b, in doc, in p, item(in doc, p.active), inout dst);
+            text(inout dst, in " parameter");
+            if !first {
+                text(inout dst, in " ");
+                quoted(in b, name, inout dst);
+            }
+        },
+        Origin::Unclaimed => (),
+    }
+}
+
+// The resource pass runs before record lowering. Restore declaration
+// order across imports when reporting a type/resource collision.
+fn reversed(in doc: Document, in p: Plan) -> bool eff [Fail[u64]] {
+    if let Origin::Declared(a) = p.claims.prior {
+        if let Origin::Declared(b) = p.claims.current {
+            let first = item(in doc, a);
+            let second = item(in doc, b);
+            if first.kind == RESOURCE && second.kind != RESOURCE {
+                if first.owner == second.owner {
+                    return b < a;
+                }
+                for id in p.imports.as_slice() {
+                    if id == first.owner || id == second.owner {
+                        return id == second.owner;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn inspect(in b: Slice[u8], in world: Str, inout d: WitDiagnostic) eff [Fail[u64]] {
+    let doc = parse(in b, in world);
+    let mut p = plan(in doc, doc.selected);
+    let status = handle Fail[u64] in {
+        emit(in b, in doc, inout p);
+        0
+    } with {
+        return success => success,
+        raise(code, _) => code,
+    };
+    d.status = status;
+    if status == UNSUPPORTED {
+        unsupported(in b, in doc, in p, inout d);
+    } else if status == COLLISION {
+        raw(in p.claims.text.as_slice(), p.claims.duplicate, inout d.name);
+        let reverse = reversed(in doc, in p);
+        let first = if reverse {
+            p.claims.current
+        } else {
+            p.claims.prior
+        };
+        let second = if reverse {
+            p.claims.prior
+        } else {
+            p.claims.current
+        };
+        origin(in b, in doc, in p, first, true, inout d.first);
+        origin(in b, in doc, in p, second, false, inout d.second);
+    }
+}
+
+pub fn diagnose(in b: Slice[u8], in world: Str) -> WitDiagnostic {
+    let mut d = WitDiagnostic {
+        status: 0,
+        item: ChunkSeq::new[u8](),
+        construct: ChunkSeq::new[u8](),
+        name: ChunkSeq::new[u8](),
+        first: ChunkSeq::new[u8](),
+        second: ChunkSeq::new[u8](),
+    };
+    let status = handle Fail[u64] in {
+        inspect(in b, in world, inout d);
+        0
+    } with {
+        return success => success,
+        raise(code, _) => code,
+    };
+    if status != 0 {
+        d.status = status;
+    }
+    d
+}

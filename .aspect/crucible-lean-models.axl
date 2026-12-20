@@ -1,0 +1,382 @@
+"""Check the Lean models of Crucible: shrinking order and sleep-set exploration.
+
+lean/CrucibleShrink.lean models the `(length, sum)` order of tape shrinking and
+lean/CrucibleDpor.lean models sleep-set exploration. This task audits both
+sources as text, compiles them (which kernel-checks every proof), audits the
+`#print axioms` report, and compares the executable fixtures with references
+written here:
+
+* `smallerB` of the shrink model against the `(length, sum)` order on random
+  tapes, including words near the top of the 64-bit range;
+* the final states of the DPOR model against every interleaving of random
+  read/write programs.
+
+Agreement on inputs is a differential test, not a proof that Crucible's
+package refines the models. Lean comes from `VESPER_LEAN`, `.ci-lean-path`, the
+Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "exit_code", "root_path", "scratch_dir")
+
+_SHRINK_MODEL = "CrucibleShrink"
+_DPOR_MODEL = "CrucibleDpor"
+_FIXTURE = "/Fixture.lean"
+_SHRINK_ID = "vesper.crucible.shrink-model/1"
+_SHRINK_CLAIM = "Lean model of tape shrinking; proofs cover the model, not Rust"
+_DPOR_ID = "vesper.crucible.dpor-model/1"
+_DPOR_CLAIM = "Lean model of sleep-set exploration; every trace class is visited; proofs cover the model, not Rust"
+_AUDITED_THEOREMS = 8
+_AXIOM_PRINT = "\n#print axioms "
+_NO_AXIOMS = " does not depend on any axioms"
+_AXIOM_LIST = " depends on axioms: ["
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit", "native_decide", "bv_decide", "ofReduceBool", "decreasing_trivial"]
+_SHRINK_ITEMS = [
+    "theorem smaller_wf",
+    "theorem choice_tape_shrink_terminates",
+    "theorem smallerB_correct",
+    "theorem delete_span_smaller",
+    "theorem lower_pointwise_smaller",
+    "theorem set_lower_smaller",
+    "def shrink",
+    "termination_by",
+    "theorem shrink_preserves",
+    "theorem shrink_le",
+]
+_DPOR_ITEMS = [
+    "inductive Equiv",
+    "def Commutes",
+    "def explore",
+    "theorem equiv_symm",
+    "theorem run_equiv",
+    "theorem explore_sound",
+    "theorem explore_complete",
+    "theorem every_trace_class_visited",
+    "def Persistent",
+    "theorem move_selected",
+    "theorem backtrack_complete",
+]
+
+# The generator is a 64-bit linear congruential generator; the high bits are used.
+_WORD_MODULUS = 18446744073709551616
+_WORD_MAX = 18446744073709551615
+_LCG_MULTIPLIER = 6364136223846793005
+_LCG_INCREMENT = 1442695040888963407
+_LCG_OUTPUT_SHIFT = 33
+_SHRINK_SEED = 201326111
+_DPOR_SEED = 3640421101
+
+# Shrink cases: tapes of at most four words; a quarter are zero, a quarter sit
+# within two of the top of the word range, the rest are at most six.
+_SHRINK_CASES = 2000
+_TAPE_MAX_LENGTH = 4
+_TAPE_KINDS = 4
+_TAPE_ZERO_KIND = 0
+_TAPE_TOP_KIND = 1
+_TAPE_TOP_SPAN = 3
+_TAPE_SMALL_SPAN = 7
+
+# DPOR cases: two or three fibers of one to three operations on two cells.
+_DPOR_CASES = 100
+_DPOR_MIN_FIBERS = 2
+_DPOR_EXTRA_FIBERS = 2
+_DPOR_MAX_OPS = 3
+_DPOR_CELL_CHOICES = 2
+_DPOR_CELLS = 3
+_WRITE_FIBER_BASE = 100
+_STATE_STEP_LIMIT = 100000
+
+def _next_word(state: int) -> int:
+    return (state * _LCG_MULTIPLIER + _LCG_INCREMENT) % _WORD_MODULUS
+
+def _draw(state: int, below: int):
+    state = _next_word(state)
+    return struct(state = state, value = (state >> _LCG_OUTPUT_SHIFT) % below)
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + 2])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+def _audit_code(path: str, source: str, errors: list):
+    code = _strip_comments(source)
+    for word in _FORBIDDEN:
+        if word in code:
+            errors.append("%s uses %s" % (path, word))
+    for line in code.splitlines():
+        if line.lstrip().startswith("axiom "):
+            errors.append("%s declares an axiom" % path)
+
+def _audit_model(path: str, source: str, identity: str, claim: str, items: list, errors: list):
+    if ("def modelId : String := \"%s\"" % identity) not in source:
+        errors.append("%s: missing model id %s" % (path, identity))
+    if ("\"%s\"" % claim) not in source:
+        errors.append("%s: missing model claim" % path)
+    printed = len(source.split(_AXIOM_PRINT)) - 1
+    if printed != _AUDITED_THEOREMS:
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, printed, _AUDITED_THEOREMS))
+    for item in items:
+        if item not in source:
+            errors.append("%s: missing %s" % (path, item))
+    _audit_code(path, source, errors)
+
+def _audit_sources(ctx: TaskContext, lean_dir: str) -> list:
+    errors = []
+    shrink = lean_dir + "/" + _SHRINK_MODEL + ".lean"
+    source = ctx.std.fs.read_to_string(shrink)
+    _audit_model(shrink, source, _SHRINK_ID, _SHRINK_CLAIM, _SHRINK_ITEMS, errors)
+    if "partial " in _strip_comments(source) or "unsafe " in _strip_comments(source):
+        errors.append(shrink + " has a partial or unsafe definition")
+    dpor = lean_dir + "/" + _DPOR_MODEL + ".lean"
+    source = ctx.std.fs.read_to_string(dpor)
+    _audit_model(dpor, source, _DPOR_ID, _DPOR_CLAIM, _DPOR_ITEMS, errors)
+    if "partial " in _strip_comments(source) or "unsafe " in _strip_comments(source):
+        errors.append(dpor + " has a partial or unsafe definition")
+    fixture = lean_dir + "/" + _DPOR_MODEL + _FIXTURE
+    _audit_code(fixture, ctx.std.fs.read_to_string(fixture), errors)
+    return errors
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str, module: str):
+    # Lean names the module after its path relative to the working directory.
+    result = command(ctx, lean, ["-o", out + "/" + module + ".olean", module + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s%s" % (module, result.stdout, result.stderr))
+    audited = 0
+    for line in result.stdout.splitlines():
+        if line.endswith(_NO_AXIOMS):
+            audited += 1
+            continue
+        _, found, rest = line.partition(_AXIOM_LIST)
+        if not found or not rest.endswith("]"):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+        for axiom in rest[:-1].split(", "):
+            if axiom not in _STANDARD_AXIOMS:
+                ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, line))
+        audited += 1
+    if audited != _AUDITED_THEOREMS:
+        ctx.std.process.exit(1, "%s: %d axiom report lines, expected %d" % (module, audited, _AUDITED_THEOREMS))
+
+# Run a fixture with `payload` on its standard input; returns the output lines
+# after the header.
+def _run_fixture(ctx: TaskContext, lean: str, lean_dir: str, out: str, work: str, module: str, header: str, payload: str) -> list:
+    child = command(ctx, lean, ["--run", lean_dir + "/" + module + _FIXTURE], lean_dir, {"LEAN_PATH": out}).stdin("piped").stdout(
+        ctx.std.fs.create(work + "/stdout"),
+    ).stderr(ctx.std.fs.create(work + "/stderr")).spawn()
+    data = bytes(payload)
+    stream = child.stdin()
+    offset = 0
+    for _ in range(len(data)):
+        if offset == len(data):
+            break
+        written = stream.write(data[offset:])
+        if not written:
+            ctx.std.process.exit(1, "Lean fixture stopped accepting input")
+        offset += written
+    stream.close()
+    status = child.wait()
+    output = ctx.std.fs.read_to_string(work + "/stdout")
+    if not status.success:
+        ctx.std.process.exit(exit_code(status), "Lean fixture %s failed\n%s%s" % (module, output, ctx.std.fs.read_to_string(work + "/stderr")))
+    lines = output.splitlines()
+    if not lines or lines[0] != header:
+        ctx.std.process.exit(1, "Unexpected fixture header for " + module)
+    return lines[1:]
+
+def _tape(state: int):
+    draw = _draw(state, _TAPE_MAX_LENGTH + 1)
+    state = draw.state
+    words = []
+    for _ in range(draw.value):
+        kind = _draw(state, _TAPE_KINDS)
+        state = kind.state
+        if kind.value == _TAPE_ZERO_KIND:
+            words.append(0)
+        elif kind.value == _TAPE_TOP_KIND:
+            offset = _draw(state, _TAPE_TOP_SPAN)
+            state = offset.state
+            words.append(_WORD_MAX - offset.value)
+        else:
+            small = _draw(state, _TAPE_SMALL_SPAN)
+            state = small.state
+            words.append(small.value)
+    return struct(state = state, words = words)
+
+def _render(words: list) -> str:
+    return ",".join([str(word) for word in words])
+
+def _total(words: list) -> int:
+    total = 0
+    for word in words:
+        total += word
+    return total
+
+# The `(length, sum)` order of Crucible's ShrinkKey.
+def _smaller(left: list, right: list) -> bool:
+    if len(left) != len(right):
+        return len(left) < len(right)
+    return _total(left) < _total(right)
+
+def _check_shrink_order(ctx: TaskContext, lean: str, lean_dir: str, out: str, work: str):
+    state = _SHRINK_SEED
+    lines = []
+    expected = []
+    for _ in range(_SHRINK_CASES):
+        left = _tape(state)
+        right = _tape(left.state)
+        state = right.state
+        lines.append(_render(left.words) + ";" + _render(right.words))
+        expected.append("true" if _smaller(left.words, right.words) else "false")
+    got = _run_fixture(ctx, lean, lean_dir, out, work, _SHRINK_MODEL, _SHRINK_ID + " | " + _SHRINK_CLAIM, "\n".join(lines) + "\n")
+    if got != expected:
+        ctx.std.process.exit(1, "The Lean shrink order differs from the (length, sum) order")
+    ctx.std.io.stdout.write("shrink order: %d cases agree\n" % _SHRINK_CASES)
+
+def _program(state: int):
+    fibers = _draw(state, _DPOR_EXTRA_FIBERS)
+    state = fibers.state
+    program = []
+    for _ in range(_DPOR_MIN_FIBERS + fibers.value):
+        count = _draw(state, _DPOR_MAX_OPS)
+        state = count.state
+        ops = []
+        for _ in range(1 + count.value):
+            kind = _draw(state, 2)
+            cell = _draw(kind.state, _DPOR_CELL_CHOICES)
+            state = cell.state
+            ops.append((kind.value == 0, cell.value))
+        program.append(ops)
+    return struct(state = state, program = program)
+
+def _render_program(program: list) -> str:
+    return ";".join([",".join([("r" if read else "w") + str(cell) for read, cell in ops]) for ops in program])
+
+def _show_state(cells: list, logs: list) -> str:
+    return ".".join([str(cell) for cell in cells]) + "/" + ":".join([".".join([str(entry) for entry in log]) for log in logs])
+
+# Every final state of every interleaving. A read appends its cell to the
+# fiber's log; a write stores `100 * (fiber + 1) + index + 1`. A state is
+# the program counters, cells and logs, searched without recursion.
+def _final_states(program: list) -> dict:
+    start = (tuple([0 for _ in program]), tuple([0 for _ in range(_DPOR_CELLS)]), tuple([() for _ in program]))
+    stack = [start]
+    seen = {start: True}
+    finals = {}
+    for _ in range(_STATE_STEP_LIMIT):
+        if not stack:
+            break
+        counters, cells, logs = stack.pop()
+        moved = False
+        for fiber in range(len(program)):
+            index = counters[fiber]
+            if index >= len(program[fiber]):
+                continue
+            moved = True
+            read, cell = program[fiber][index]
+            next_cells = list(cells)
+            next_logs = list(logs)
+            if read:
+                next_logs[fiber] = logs[fiber] + (cells[cell],)
+            else:
+                next_cells[cell] = _WRITE_FIBER_BASE * (fiber + 1) + index + 1
+            next_counters = list(counters)
+            next_counters[fiber] = index + 1
+            following = (tuple(next_counters), tuple(next_cells), tuple(next_logs))
+            if following not in seen:
+                seen[following] = True
+                stack.append(following)
+        if not moved:
+            finals[_show_state(cells, logs)] = True
+    if stack:
+        fail("Exploration step limit reached")
+    return finals
+
+def _check_dpor_states(ctx: TaskContext, lean: str, lean_dir: str, out: str, work: str):
+    state = _DPOR_SEED
+    programs = []
+    lines = []
+    for _ in range(_DPOR_CASES):
+        drawn = _program(state)
+        state = drawn.state
+        programs.append(drawn.program)
+        lines.append(_render_program(drawn.program))
+    got = _run_fixture(ctx, lean, lean_dir, out, work, _DPOR_MODEL, _DPOR_ID + " | " + _DPOR_CLAIM, "\n".join(lines) + "\n")
+    if len(got) != len(programs):
+        ctx.std.process.exit(1, "The DPOR fixture answered %d of %d programs" % (len(got), len(programs)))
+    explored = 0
+    for program, line in zip(programs, got):
+        count, _, states = line.partition("|")
+        lean_states = states.split(" ")
+        if int(count) != len(lean_states):
+            ctx.std.process.exit(1, "DPOR model execution count differs from its state list for " + line)
+        # Different trace classes can reach the same final state.
+        distinct = {state: True for state in lean_states}
+        if sorted(distinct.keys()) != sorted(_final_states(program).keys()):
+            ctx.std.process.exit(1, "DPOR model final states differ from all interleavings of " + _render_program(program))
+        explored += int(count)
+    ctx.std.io.stdout.write("DPOR model: %d programs, %d executions, same final states as every interleaving\n" % (len(programs), explored))
+
+def _check_crucible_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    errors = _audit_sources(ctx, lean_dir)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Crucible Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-crucible-lean-")
+    work = scratch_dir(ctx, "vesper-crucible-fixture-")
+    for module in [_SHRINK_MODEL, _DPOR_MODEL]:
+        _compile(ctx, lean, lean_dir, out, module)
+    _check_shrink_order(ctx, lean, lean_dir, out, work)
+    _check_dpor_states(ctx, lean, lean_dir, out, work)
+    return 0
+
+check_crucible_lean_models = task(
+    kind = "check-crucible-lean-models",
+    group = ["ci"],
+    summary = "Audit, kernel-check and differentially test the Lean models of Crucible",
+    implementation = _check_crucible_lean_models,
+)

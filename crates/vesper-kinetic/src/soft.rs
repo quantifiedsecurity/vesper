@@ -209,14 +209,12 @@ pub struct SoftWorld {
     threads: usize,
     parallel_threshold: usize,
     tick: u64,
-    #[cfg(vesper_port)]
     port: PortState,
 }
 
 /// The port substeps' state (`SoftWorld::step_port`): the constraints,
 /// packed once (the topology is fixed), and the per-tick particle words,
 /// reserved at construction so a step stays allocation-free.
-#[cfg(vesper_port)]
 #[derive(Debug)]
 struct PortState {
     constraints: Vec<u64>,
@@ -226,40 +224,29 @@ struct PortState {
 
 /// Words of a particle in the port's tick state (`PARTICLE` in
 /// vesper/src/soft.ves): position x|y, z|inverse mass, velocity u|v, w|0.
-#[cfg(vesper_port)]
 const PORT_PARTICLE_WORDS: usize = 4;
 /// Offsets of the particle words read back after the substeps.
-#[cfg(vesper_port)]
 const PORT_PARTICLE_XY: usize = 0;
-#[cfg(vesper_port)]
 const PORT_PARTICLE_Z: usize = 1;
-#[cfg(vesper_port)]
 const PORT_PARTICLE_UV: usize = 2;
-#[cfg(vesper_port)]
 const PORT_PARTICLE_W: usize = 3;
 /// Words of a particle's substep start state (`PREV` in vesper/src/soft.ves).
-#[cfg(vesper_port)]
 const PORT_PREV_WORDS: usize = 2;
 /// Words of a packed constraint (`CONSTRAINT` in vesper/src/soft.ves).
-#[cfg(vesper_port)]
 const PORT_CONSTRAINT_WORDS: usize = 3;
 /// Third-particle lane that marks a distance constraint (`DISTANCE` in
 /// vesper/src/soft.ves).
-#[cfg(vesper_port)]
 const PORT_DISTANCE_TAG: u32 = u32::MAX;
 
 /// Two 32-bit lanes in one word (low, high), as the port reads them.
-#[cfg(vesper_port)]
 fn lanes(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << u32::BITS)
 }
 
-#[cfg(vesper_port)]
 fn flanes(lo: f32, hi: f32) -> u64 {
     lanes(lo.to_bits(), hi.to_bits())
 }
 
-#[cfg(vesper_port)]
 fn unlanes(w: u64) -> [f32; 2] {
     [
         f32::from_bits(w as u32),
@@ -267,7 +254,6 @@ fn unlanes(w: u64) -> [f32; 2] {
     ]
 }
 
-#[cfg(vesper_port)]
 impl PortState {
     fn new(particles: usize, constraints: &[SoftConstraint]) -> Self {
         let mut packed = Vec::with_capacity(PORT_CONSTRAINT_WORDS * constraints.len());
@@ -405,7 +391,6 @@ impl SoftWorld {
             threads: 1,
             parallel_threshold: 64,
             tick: 0,
-            #[cfg(vesper_port)]
             port: PortState::new(particles.len(), constraints),
         })
     }
@@ -703,17 +688,13 @@ impl SoftWorld {
 
     /// Advance one tick. On error the world is unchanged.
     pub fn step(&mut self) -> Result<WorldHashes, SoftError> {
-        #[cfg(vesper_port)]
-        return self.step_port();
-        #[cfg(not(vesper_port))]
-        self.step_with(&mut |_: &mut [V3], _: &mut [V3], _: &[f32], _: f32| {})
+        self.step_port()
     }
 
     /// [`SoftWorld::step`] in the port (`@vesper/kinetic::soft`): the same
     /// substeps as the one-thread pass, which every thread count equals.
     /// The particles are packed per tick and written back only when every
     /// lane is finite, so a failed step leaves the world unchanged.
-    #[cfg(vesper_port)]
     fn step_port(&mut self) -> Result<WorldHashes, SoftError> {
         let next = self.tick.checked_add(1).ok_or(SoftError::TickOverflow)?;
         let p = &mut self.port;

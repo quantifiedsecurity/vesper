@@ -37,126 +37,56 @@ pub const F32_MAX_ULP: u64 = 1;
 
 /// `e^x` (binary64), within [`F64_MAX_ULP`] of the correctly rounded value.
 pub fn exp(x: f64) -> f64 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::fastmath_exp(x)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::fastmath::exp(x)
-    }
+    crate::port::fastmath_exp(x)
 }
 
 /// Natural logarithm (binary64), within [`F64_MAX_ULP`] of the correctly
 /// rounded value.
 pub fn log(x: f64) -> f64 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::fastmath_log(x)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::fastmath::log(x)
-    }
+    crate::port::fastmath_log(x)
 }
 
 /// Sine (binary64), within [`F64_MAX_ULP`] of the correctly rounded value.
 pub fn sin(x: f64) -> f64 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::fastmath_sin(x)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::fastmath::sin(x)
-    }
+    crate::port::fastmath_sin(x)
 }
 
 /// Cosine (binary64), within [`F64_MAX_ULP`] of the correctly rounded value.
 pub fn cos(x: f64) -> f64 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::fastmath_cos(x)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::fastmath::cos(x)
-    }
+    crate::port::fastmath_cos(x)
 }
 
 /// `atan2(y, x)` (binary64), within [`F64_MAX_ULP`] of the correctly rounded
 /// value, C99 Annex F special values.
 pub fn atan2(y: f64, x: f64) -> f64 {
-    #[cfg(vesper_port)]
-    {
-        crate::port::fastmath_atan2(y, x)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        crate::engine::fastmath::atan2(y, x)
-    }
+    crate::port::fastmath_atan2(y, x)
 }
 
 // ----- binary32 --------------------------------------------------------------
 
 /// `e^x` (binary32), within [`F32_MAX_ULP`] of the correctly rounded value.
 pub fn expf(x: f32) -> f32 {
-    #[cfg(vesper_port)]
-    {
-        f32::from_bits(crate::port::fastmath_expf(x.to_bits()))
-    }
-    #[cfg(not(vesper_port))]
-    {
-        exp(f64::from(x)) as f32
-    }
+    f32::from_bits(crate::port::fastmath_expf(x.to_bits()))
 }
 
 /// Natural logarithm (binary32).
 pub fn logf(x: f32) -> f32 {
-    #[cfg(vesper_port)]
-    {
-        f32::from_bits(crate::port::fastmath_logf(x.to_bits()))
-    }
-    #[cfg(not(vesper_port))]
-    {
-        log(f64::from(x)) as f32
-    }
+    f32::from_bits(crate::port::fastmath_logf(x.to_bits()))
 }
 
 /// Sine (binary32).
 pub fn sinf(x: f32) -> f32 {
-    #[cfg(vesper_port)]
-    {
-        f32::from_bits(crate::port::fastmath_sinf(x.to_bits()))
-    }
-    #[cfg(not(vesper_port))]
-    {
-        sin(f64::from(x)) as f32
-    }
+    f32::from_bits(crate::port::fastmath_sinf(x.to_bits()))
 }
 
 /// Cosine (binary32).
 pub fn cosf(x: f32) -> f32 {
-    #[cfg(vesper_port)]
-    {
-        f32::from_bits(crate::port::fastmath_cosf(x.to_bits()))
-    }
-    #[cfg(not(vesper_port))]
-    {
-        cos(f64::from(x)) as f32
-    }
+    f32::from_bits(crate::port::fastmath_cosf(x.to_bits()))
 }
 
 /// `atan2(y, x)` (binary32).
 pub fn atan2f(y: f32, x: f32) -> f32 {
-    #[cfg(vesper_port)]
-    {
-        f32::from_bits(crate::port::fastmath_atan2f(y.to_bits(), x.to_bits()))
-    }
-    #[cfg(not(vesper_port))]
-    {
-        atan2(f64::from(y), f64::from(x)) as f32
-    }
+    f32::from_bits(crate::port::fastmath_atan2f(y.to_bits(), x.to_bits()))
 }
 
 /// Distance between `a` and `b` in steps between adjacent binary64 values

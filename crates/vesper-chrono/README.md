@@ -47,7 +47,7 @@ instruction decoder, the CoreSight formatter, the PT code-image geometry and
 parts of the timeline, ring and capture modules. Further Vesper paths
 are opt-in through `*_vesper` functions and `vesper` submodules, described
 below; the Rust versions remain the defaults there. Rust supplies file reads,
-child launch and reaping, the capture session guard, and the default
+child launch and reaping, the default capture session guard, and the default
 discovery and replay paths.
 
 ## Lens reverse watchpoints
@@ -195,12 +195,17 @@ AUX head and copies directly into the caller's result. The Vesper wait
 loop observes only the named child with `waitid(WNOWAIT)`. On exit,
 it disables the event before the final snapshot. It closes the descriptor
 on setup errors and releases both mappings before closing a successful
-session. Rust owns the session guard, child launch, reaping and result
-allocation.
+session. Rust launches and reaps the child in both paths. In
+`capture_command`, Rust also owns the release pipe, collection loop and
+session guard. In `capture_command_vesper`, Vesper sends the release
+newline, closes the pipe, grows the payload, preserves loss notifications
+across drains and releases the session on success or error.
 
 The differential suite uses real child processes with generated rings
 and file-backed mappings to cover data-only loss events, wraps, overruns,
 failed mappings, a final publication and recovery after a rejected drain.
+It compares 64 child sessions with the Rust drain and checks descriptor and
+mapping cleanup after release and wait failures.
 Live acquisition requires a trace PMU and permission to open a perf event.
 Set `VESPER_CHRONO_REQUIRE_CAPTURE=1` and run
 `cargo test -p vesper-chrono --lib live_capture_agrees_with_the_rust_host -- --nocapture`
@@ -211,6 +216,9 @@ Without a trace PMU the required-capture test fails explicitly.
 `capture_differential::abba_drain` times a 128 KiB drain from a generated
 1 MiB AUX ring and its data ring. It excludes child setup, polling and
 hardware acquisition.
+`capture_differential::abba_collect` compares the Rust and Vesper collection
+loops including anonymous ring setup, 128 KiB of payload, child launch,
+release, exit, reaping and cleanup. It requires no trace PMU.
 
 The opt-in `capture::probe_vesper` uses Vesper to choose the first
 available trace device and combine its timestamp and branch format masks.

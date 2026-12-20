@@ -107,6 +107,10 @@ fn interpreter_matches_tenant_filters_across_full_images() {
 #[cfg(not(target_arch = "wasm32"))]
 mod owned_images {
     use super::*;
+    #[cfg(not(feature = "ring-host"))]
+    use port::wasm_tenant_add as private_add;
+    #[cfg(feature = "ring-host")]
+    use port::wasm_tenant_add_wasmi as private_add;
     use vesper_nexus::interpreter as port;
     use vesper_nexus::ring::GRANT_BYTES;
 
@@ -115,7 +119,7 @@ mod owned_images {
     const C: u64 = 3;
 
     fn register(h: &mut port::TenantRings, tenant: u64, wat: &str) -> Result<u64, u64> {
-        port::wasm_tenant_add(
+        private_add(
             h,
             tenant,
             SLOTS.into(),
@@ -133,7 +137,7 @@ mod owned_images {
             assert!(binary.starts_with(&actual));
             let mut h = port::wasm_tenant_rings(ISSUER);
             assert_eq!(
-                port::wasm_tenant_add(&mut h, A, SLOTS.into(), SLOT_BYTES.into(), &binary, FUEL),
+                private_add(&mut h, A, SLOTS.into(), SLOT_BYTES.into(), &binary, FUEL),
                 Ok(1)
             );
             assert_eq!(register(&mut h, B, source), Ok(2));
@@ -208,14 +212,7 @@ mod owned_images {
                     reference.udf_traps
                 )
             );
-            if cfg!(feature = "ring-host") {
-                // With both features enabled the ring engine is still Wasmi.
-                let limit = reference.udf_invocations * FUEL;
-                assert!((1..=limit).contains(&reference.fuel_consumed));
-                assert!((1..=limit).contains(&metrics.fuel_consumed));
-            } else {
-                assert_eq!(metrics.fuel_consumed, reference.fuel_consumed);
-            }
+            assert_eq!(metrics.fuel_consumed, reference.fuel_consumed);
             rust.release(tenant, lease).unwrap();
             let free = port::wasm_tenant_release(&mut h, tenant, &token).unwrap();
             assert_eq!(free as usize, rust.free_slots(tenant).unwrap());

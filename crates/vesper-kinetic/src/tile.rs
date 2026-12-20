@@ -65,10 +65,7 @@ const fn split(index: usize) -> (usize, usize) {
 impl TiledBodies {
     /// Pack `bodies` into tiles.
     pub fn from_bodies(bodies: &[Body]) -> Self {
-        #[cfg(vesper_port)]
         let tile_count = crate::port::tile_count_for_bodies(bodies.len() as u64) as usize;
-        #[cfg(not(vesper_port))]
-        let tile_count = bodies.len().div_ceil(TILE_WIDTH);
         let mut tiles = vec![RigidBodyTile::EMPTY; tile_count];
         for (i, b) in bodies.iter().enumerate() {
             let (t, l) = split(i);
@@ -107,10 +104,7 @@ impl TiledBodies {
 
     /// Read body `index`; `None` past the end.
     pub fn get(&self, index: usize) -> Option<Body> {
-        #[cfg(vesper_port)]
         let ok = crate::port::tile_in_bounds(index as u64, self.len as u64);
-        #[cfg(not(vesper_port))]
-        let ok = index < self.len;
         if !ok {
             return None;
         }

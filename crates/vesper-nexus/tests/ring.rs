@@ -107,6 +107,10 @@ fn grant_wire_layout_matches_section_30_2() {
 #[cfg(not(target_arch = "wasm32"))]
 mod interpreted {
     use super::*;
+    #[cfg(not(feature = "ring-host"))]
+    use vesper_nexus::interpreter::wasm_add_filter as shared_add;
+    #[cfg(feature = "ring-host")]
+    use vesper_nexus::interpreter::wasm_add_wasmi_filter as shared_add;
     use vesper_nexus::interpreter::*;
 
     const BUDGET: u64 = 1_000_000;
@@ -117,8 +121,167 @@ mod interpreted {
     const STAMP: u64 = 0xfedc_ba98_7654_3210;
     const RECORD: u64 = RECORD_BYTES as u64;
 
+    #[test]
+    fn ring_fuel_matches_guest_entry_loop_headers_and_startup() {
+        #[cfg(not(feature = "ring-host"))]
+        const MAX_BUDGET: u64 = 48;
+        #[cfg(feature = "ring-host")]
+        const MAX_BUDGET: u64 = 768;
+        #[cfg(not(feature = "ring-host"))]
+        use wasm_tenant_add as private_add;
+        #[cfg(feature = "ring-host")]
+        use wasm_tenant_add_wasmi as private_add;
+        const ENTRY: &str = r#"(module (import "nexus" "ring" (memory 1))
+            (func (export "filter") (param $grant i32) (result i32)
+                (i32.store8 (i32.load (local.get $grant)) (i32.const 77))
+                (i32.load offset=4 (local.get $grant))))"#;
+        const START: &str = r#"(module (import "nexus" "ring" (memory 1))
+            (func $s (i32.store8 (i32.const 25) (i32.const 88))) (start $s)
+            (func (export "filter") (param $grant i32) (result i32)
+                (i32.load offset=4 (local.get $grant))))"#;
+        // This binary uses a direct call outside the filter text reader.
+        // The callee can run out of fuel independently of the caller.
+        const NESTED: &str = r#"(module (import "nexus" "ring" (memory 1))
+            (func $size (param i32) (result i32)
+                (local i32 i32 i32 i32 i32 i32 i32 i32 i32)
+                (i32.load offset=4 (local.get 0)))
+            (func (export "filter") (param i32) (result i32)
+                (call $size (local.get 0))))"#;
+        // Cover the byte debit cliff, overlapping copies, passive data and
+        // bounds checks both on a cold call and after translation is paid.
+        #[cfg(feature = "ring-host")]
+        const BULK: &[&str] = &[
+            r#"(module (import "nexus" "ring" (memory 1))
+                (func (export "filter") (param $g i32) (result i32)
+                    (memory.fill (i32.load (local.get $g)) (i32.const 77) (i32.const 63))
+                    (memory.fill (i32.load (local.get $g)) (i32.const 88) (i32.const 128))
+                    (memory.copy (i32.load (local.get $g)) (i32.const 0) (i32.const 64))
+                    (i32.load offset=4 (local.get $g))))"#,
+            r#"(module (import "nexus" "ring" (memory 1))
+                (data $p "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                (func (export "filter") (param $g i32) (result i32)
+                    (memory.init $p (i32.load (local.get $g)) (i32.const 0) (i32.const 64))
+                    (data.drop $p)
+                    (i32.load offset=4 (local.get $g))))"#,
+            r#"(module (import "nexus" "ring" (memory 1))
+                (func (export "filter") (param $g i32) (result i32)
+                    (memory.copy (i32.load (local.get $g)) (i32.const 65535) (i32.const 128))
+                    (i32.load offset=4 (local.get $g))))"#,
+        ];
+        #[cfg(not(feature = "ring-host"))]
+        const BULK: &[&str] = &[];
+        for text in [
+            ENTRY,
+            NESTED,
+            START,
+            FILTER_EVEN_DOUBLE_WAT,
+            FILTER_THRESHOLD_WAT,
+            INCREMENT_WAT,
+        ]
+        .into_iter()
+        .chain(BULK.iter().copied())
+        {
+            let binary = wat::parse_str(text).unwrap();
+            let source = if text == NESTED || BULK.contains(&text) {
+                binary.as_slice()
+            } else {
+                text.as_bytes()
+            };
+            for budget in 0..=MAX_BUDGET {
+                let mut broker = StreamFilterBroker::new(SLOTS as u32, STRIDE as u32).unwrap();
+                let mut h = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
+                let mut image = vec![0; PAGE_BYTES];
+                let mut private = wasm_tenant_rings(ISSUER);
+                let expected = broker.add_tenant(A, &binary, budget);
+                let shared = shared_add(&mut h, A, source, &mut image, budget);
+                let owned = private_add(&mut private, A, SLOTS, STRIDE, &binary, budget);
+                if expected == Err(FilterError::InitOutOfFuel) {
+                    assert_eq!(shared, Err(OUT_OF_FUEL), "budget {budget}");
+                    assert_eq!(owned, Err(OUT_OF_FUEL), "budget {budget}");
+                    continue;
+                }
+                expected.unwrap();
+                shared.unwrap();
+                owned.unwrap();
+                let lease = broker.lease(A).unwrap();
+                let token = wasm_lease_slot(&mut h, A).unwrap();
+                let own = wasm_tenant_lease(&mut private, A).unwrap();
+                let offset = token.payload as usize;
+                if text != START {
+                    let input = [(4, 123)];
+                    fill(broker.payload_mut(&lease).unwrap(), &input);
+                    fill(&mut image[offset..], &input);
+                    wasm_tenant_write(
+                        &mut private,
+                        A,
+                        &own,
+                        &image[offset..offset + RECORD_BYTES as usize],
+                    )
+                    .unwrap();
+                }
+                for _ in 0..2 {
+                    let before = broker.metrics(A).unwrap().fuel_consumed;
+                    let expected = broker.apply(&lease, RECORD_BYTES, SCHEMA, STAMP);
+                    let actual =
+                        wasm_apply_filter(&mut h, A, &token, &mut image, RECORD, SCHEMA, STAMP)
+                            .unwrap();
+                    let tenant =
+                        wasm_tenant_apply(&mut private, A, &own, RECORD, SCHEMA, STAMP).unwrap();
+                    let cost = broker.metrics(A).unwrap().fuel_consumed - before;
+                    for run in [actual, tenant] {
+                        assert_eq!(run.consumed, cost, "budget {budget}: {text}");
+                        match expected {
+                            Ok(n) => assert_eq!(
+                                (run.status, run.value),
+                                (OK, u64::from(n)),
+                                "budget {budget}: {text}"
+                            ),
+                            Err(FilterError::OutOfFuel) => {
+                                assert_eq!(run.status, OUT_OF_FUEL, "budget {budget}: {text}")
+                            }
+                            Err(FilterError::GuestTrapped(_)) if BULK.contains(&text) => {
+                                assert_eq!(run.status, BOUNDS, "budget {budget}: {text}")
+                            }
+                            Err(ref error) => panic!("{error:?}"),
+                        }
+                    }
+                    let mut output = [0; RECORD_BYTES as usize];
+                    wasm_tenant_read(&private, A, &own, false, &mut output).unwrap();
+                    let payload = broker.payload(&lease, RECORD_BYTES).unwrap();
+                    assert_eq!(payload, &image[offset..offset + output.len()]);
+                    assert_eq!(payload, output);
+                }
+                broker.release(lease).unwrap();
+                wasm_release_slot(&mut h, A, &token).unwrap();
+                wasm_tenant_release(&mut private, A, &own).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_wasmi_debits_leave_registration_and_image_untouched() {
+        const GROW: &str = r#"(module (import "nexus" "ring" (memory 1))
+            (func $s (i32.store8 (i32.const 25) (i32.const 88))) (start $s)
+            (func (export "filter") (param i32) (result i32)
+                (drop (memory.grow (i32.const 1)))
+                i32.const 0))"#;
+        let binary = wat::parse_str(GROW).unwrap();
+        let mut h = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
+        let mut image = vec![0; PAGE_BYTES];
+        assert_eq!(
+            wasm_add_wasmi_filter(&mut h, A, &binary, &mut image, BUDGET),
+            Err(LINK_ERROR)
+        );
+        assert!(image.iter().all(|&v| v == 0));
+        assert_eq!(
+            wasm_add_filter(&mut h, A, &binary, &mut image, BUDGET),
+            Ok(1)
+        );
+        assert_eq!(image[25], 88);
+    }
+
     fn register(h: &mut FilterRing, tenant: u64, image: &mut [u8], text: &str) {
-        wasm_add_filter(h, tenant, text.as_bytes(), image, BUDGET).unwrap();
+        shared_add(h, tenant, text.as_bytes(), image, BUDGET).unwrap();
     }
 
     fn check_grant(actual: PluginGrant, expected: vesper_nexus::ring::PluginSliceGrant) {
@@ -436,7 +599,6 @@ mod interpreted {
                 assert_eq!(actual.udf_traps, want.udf_traps);
                 assert_eq!(actual.bytes_in, want.bytes_in);
                 assert_eq!(actual.bytes_out, want.bytes_out);
-                #[cfg(not(feature = "ring-host"))]
                 assert_eq!(actual.fuel_consumed, want.fuel_consumed);
             }
             reference.release(lease).unwrap();
@@ -630,19 +792,20 @@ fn wasmtime_filter_cost(bytes: &[u8], image: &[u8], budget: u64) -> u64 {
     budget - store.get_fuel().unwrap()
 }
 
+// Add one to the value lane of an in-place (key, value) record.
+const INCREMENT_WAT: &str = r#"
+    (module (import "nexus" "ring" (memory 1))
+      (func (export "filter") (param $grant i32) (result i32)
+        (local $at i32)
+        (local.set $at (i32.load (local.get $grant)))
+        (v128.store (local.get $at)
+          (i64x2.add (v128.load (local.get $at)) (v128.const i64x2 0 1)))
+        (i32.load offset=4 (local.get $grant))))
+"#;
+
 #[test]
 fn binary_and_text_filters_transform_the_same_records() {
     const FILTER_BUDGET: u64 = 1_000_000;
-    // Add one to the value lane of an in-place (key, value) record.
-    const INCREMENT_WAT: &str = r#"
-        (module (import "nexus" "ring" (memory 1))
-          (func (export "filter") (param $grant i32) (result i32)
-            (local $at i32)
-            (local.set $at (i32.load (local.get $grant)))
-            (v128.store (local.get $at)
-              (i64x2.add (v128.load (local.get $at)) (v128.const i64x2 0 1)))
-            (i32.load offset=4 (local.get $grant))))
-    "#;
     let binary = wat::parse_str(INCREMENT_WAT).expect("binary filter");
     #[cfg(not(target_arch = "wasm32"))]
     {

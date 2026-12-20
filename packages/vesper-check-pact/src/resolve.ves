@@ -272,15 +272,131 @@ fn split_path_sym(inout names: Names, callee: u32) -> (bool, u32, u32) {
     (false, NONE32, NONE32)
 }
 
-fn trait_has_method(in decls: Decls, tr_idx: u64, method: u32) -> bool {
+fn sig_has_self_par(in decls: Decls, syms: Sy, sig: Sig) -> bool {
+    sig.par_count > 0 && par_at(in decls, w(sig.par_start)).name == syms.self_param
+}
+
+fn trait_method_sig(in decls: Decls, tr_idx: u64, method: u32) -> (bool, Sig) {
     let trait_row = trait_at(in decls, tr_idx);
     for i in 0..w(trait_row.method_count) {
         let sig = sig_at(in decls, add(w(trait_row.method_start), i));
         if sig.name == method {
+            return (true, sig);
+        }
+    }
+    (false, sig_at(in decls, NONE64))
+}
+
+fn trait_has_method(in decls: Decls, tr_idx: u64, method: u32) -> bool {
+    let (found, _) = trait_method_sig(in decls, tr_idx, method);
+    found
+}
+
+fn trait_has_receiver_method(in decls: Decls, syms: Sy, tr_idx: u64, method: u32) -> bool {
+    let (found, sig) = trait_method_sig(in decls, tr_idx, method);
+    found && sig_has_self_par(in decls, syms, sig)
+}
+
+fn trait_has_any_static_method(in decls: Decls, syms: Sy, trait_row: TraitRow) -> bool {
+    for i in 0..w(trait_row.method_count) {
+        let sig = sig_at(in decls, add(w(trait_row.method_start), i));
+        if !sig_has_self_par(in decls, syms, sig) {
             return true;
         }
     }
     false
+}
+
+fn is_builtin_type_head(in names: Names, sym: u32) -> bool {
+    sym_eq_str(in names, sym, "u8")
+        || sym_eq_str(in names, sym, "u16")
+        || sym_eq_str(in names, sym, "u32")
+        || sym_eq_str(in names, sym, "u64")
+        || sym_eq_str(in names, sym, "u128")
+        || sym_eq_str(in names, sym, "i8")
+        || sym_eq_str(in names, sym, "i16")
+        || sym_eq_str(in names, sym, "i32")
+        || sym_eq_str(in names, sym, "i64")
+        || sym_eq_str(in names, sym, "i128")
+        || sym_eq_str(in names, sym, "f32")
+        || sym_eq_str(in names, sym, "f64")
+        || sym_eq_str(in names, sym, "bool")
+        || sym_eq_str(in names, sym, "char")
+        || sym_eq_str(in names, sym, "Str")
+        || sym_eq_str(in names, sym, "String")
+        || sym_eq_str(in names, sym, "Option")
+        || sym_eq_str(in names, sym, "Result")
+}
+
+fn is_known_type_head(in sess: PactSession, in context: CxHeader, head: u32) -> bool {
+    for i in 0..context.env_params.len() {
+        let g = gen_at(in context.env_params, i);
+        if !g.row && g.name == head {
+            return true;
+        }
+    }
+    for i in 0..sess.decls.items.len() {
+        let item = sess.decls.item(i);
+        if item.adt && item.name == head {
+            return true;
+        }
+    }
+    is_builtin_type_head(in sess.ctx.names, head)
+}
+
+fn infer_self_from_type(in types: Types, syms: Sy, pattern: u32, actual: u32) -> u32 {
+    if actual == NONE32 || is_projection(in types, syms, pattern) {
+        return NONE32;
+    }
+    let p_node = node_at(in types, pattern);
+    let a_node = node_at(in types, actual);
+    if a_node.kind == K_INFER {
+        return NONE32;
+    }
+    if p_node.kind == K_NAMED && p_node.n == 0 && p_node.name == syms.self_ty {
+        return actual;
+    }
+    if p_node.kind == K_NAMED
+        && a_node.kind == K_NAMED
+        && p_node.name == a_node.name
+        && p_node.n == a_node.n
+    {
+        let mut found = NONE32;
+        for i in 0..w(p_node.n) {
+            let sub = infer_self_from_type(
+                in types,
+                syms,
+                u32_at(in types.items, add(w(p_node.a), i)),
+                u32_at(in types.items, add(w(a_node.a), i)),
+            );
+            if sub != NONE32 {
+                if found != NONE32 && !same_type(in types, syms, found, sub) {
+                    return NONE32;
+                }
+                found = sub;
+            }
+        }
+        return found;
+    }
+    if p_node.kind == K_TUPLE && a_node.kind == K_TUPLE && p_node.n == a_node.n {
+        let mut found = NONE32;
+        for i in 0..w(p_node.n) {
+            let sub = infer_self_from_type(
+                in types,
+                syms,
+                u32_at(in types.items, add(w(p_node.a), i)),
+                u32_at(in types.items, add(w(a_node.a), i)),
+            );
+            if sub != NONE32 {
+                if found != NONE32 && !same_type(in types, syms, found, sub) {
+                    return NONE32;
+                }
+                found = sub;
+            }
+        }
+        return found;
+    }
+    NONE32
 }
 
 pub fn find_trait_idx(in decls: Decls, name: u32) -> u64 {
@@ -705,7 +821,11 @@ fn bound_stub(
     put_sym(inout r#out, in sess.ctx.names, trait_row.name);
     r#out.push(36);
     put_sym(inout r#out, in sess.ctx.names, method);
-    if !dyn_mode && (trait_row.gen_count > 0 || trait_row.assoc_count > 0) {
+    if !dyn_mode
+        && (trait_row.gen_count > 0
+            || trait_row.assoc_count > 0
+            || trait_has_any_static_method(in sess.decls, sess.syms, trait_row))
+    {
         let recv_node = node_at(in sess.ctx.types, receiver);
         let mut tagged = false;
         if recv_node.kind == K_NAMED && recv_node.n == 0 {
@@ -1136,7 +1256,51 @@ fn resolve_call_one(
     span_start: u64,
     span_end: u64,
 ) -> ResolveOutcome {
-    let receiver = default_type(inout sess.ctx.types, raw_receiver);
+    let mut consumed_targ0 = false;
+    resolve_call_one_core(
+        inout sess,
+        in context,
+        fn_name,
+        callee,
+        is_path,
+        raw_receiver,
+        NONE32,
+        NONE32,
+        span_start,
+        span_end,
+        inout consumed_targ0,
+    )
+}
+
+fn resolve_call_one_core(
+    inout sess: PactSession,
+    in context: CxHeader,
+    fn_name: u32,
+    callee: u32,
+    is_path: bool,
+    raw_receiver: u32,
+    raw_expected: u32,
+    raw_targ0: u32,
+    span_start: u64,
+    span_end: u64,
+    inout consumed_targ0: bool,
+) -> ResolveOutcome {
+    let mut receiver = if raw_receiver == NONE32 {
+        NONE32
+    } else {
+        default_type(inout sess.ctx.types, raw_receiver)
+    };
+    let expected = if raw_expected == NONE32 {
+        NONE32
+    } else {
+        default_type(inout sess.ctx.types, raw_expected)
+    };
+    let targ0 = if raw_targ0 == NONE32 {
+        NONE32
+    } else {
+        default_type(inout sess.ctx.types, raw_targ0)
+    };
+    consumed_targ0 = false;
     let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
     keys.resize(sess.decls.traits.len(), 0);
     let mut key_count: u64 = 0;
@@ -1153,32 +1317,165 @@ fn resolve_call_one(
         if tr_idx != NONE64 {
             let _ = keys.try_set(key_count, n32(tr_idx));
             key_count = key_count +% 1;
+            let (found_sig, sig) = trait_method_sig(in sess.decls, tr_idx, method);
+            if found_sig && !sig_has_self_par(in sess.decls, sess.syms, sig) {
+                if targ0 != NONE32 && node_at(in sess.ctx.types, targ0).kind != K_INFER {
+                    receiver = targ0;
+                    consumed_targ0 = true;
+                } else {
+                    let from_res = infer_self_from_type(
+                        in sess.ctx.types,
+                        sess.syms,
+                        sig.result,
+                        expected,
+                    );
+                    if from_res != NONE32 {
+                        receiver = from_res;
+                    } else if sig.par_count > 0 && receiver != NONE32 {
+                        let par0 = par_at(in sess.decls, w(sig.par_start));
+                        let from_par = infer_self_from_type(
+                            in sess.ctx.types,
+                            sess.syms,
+                            par0.ty,
+                            receiver,
+                        );
+                        receiver = from_par;
+                    } else {
+                        receiver = NONE32;
+                    }
+                }
+                if receiver == NONE32 || node_at(in sess.ctx.types, receiver).kind == K_INFER {
+                    let mut msg = diag_prefix("E0607", span_start, span_end);
+                    let body = msg.len();
+                    put_str(inout msg, "cannot infer Self for static trait function '");
+                    put_sym(inout msg, in sess.ctx.names, head);
+                    put_str(inout msg, "::");
+                    put_sym(inout msg, in sess.ctx.names, method);
+                    put_str(inout msg, "'; call Type::");
+                    put_sym(inout msg, in sess.ctx.names, method);
+                    put_str(inout msg, "(...) or ");
+                    put_sym(inout msg, in sess.ctx.names, head);
+                    put_str(inout msg, "::");
+                    put_sym(inout msg, in sess.ctx.names, method);
+                    put_str(inout msg, "[Type](...)");
+                    return finish_diag(sink msg, body);
+                }
+            }
         } else {
             let model_conf_idx = find_model_conf_idx(in sess.decls, head);
-            if model_conf_idx == NONE64 {
+            if model_conf_idx != NONE64 {
+                let model_conf = conf_at(in sess.decls, model_conf_idx);
+                let tref = tref_at(in sess.decls, w(model_conf.tref));
+                let model_trait_idx = find_trait_idx(in sess.decls, tref.name);
+                if model_trait_idx == NONE64 {
+                    return none_outcome();
+                }
+                let _ = keys.try_set(key_count, n32(model_trait_idx));
+                key_count = key_count +% 1;
+                brand = head;
+                let (found_sig, sig) = trait_method_sig(in sess.decls, model_trait_idx, method);
+                if found_sig && !sig_has_self_par(in sess.decls, sess.syms, sig) {
+                    if model_conf.gen_count == 0 {
+                        receiver = model_conf.self_ty;
+                    } else if targ0 != NONE32 && node_at(in sess.ctx.types, targ0).kind != K_INFER {
+                        receiver = targ0;
+                    } else {
+                        let from_res = infer_self_from_type(
+                            in sess.ctx.types,
+                            sess.syms,
+                            sig.result,
+                            expected,
+                        );
+                        if from_res != NONE32 {
+                            receiver = from_res;
+                        }
+                    }
+                }
+            } else if head == sess.syms.self_ty {
+                let mut found_self = NONE32;
+                let mut has_model = false;
+                let mut found_model_name: u32 = NONE32;
+                let mut scratch_target = ChunkSeq::new[u8]();
+                for ci in 0..sess.decls.confs.len() {
+                    let conf = conf_at(in sess.decls, ci);
+                    if conf_has_generated_fn(in sess, conf, fn_name, inout scratch_target) {
+                        found_self = conf.self_ty;
+                        has_model = conf.model;
+                        found_model_name = conf.model_name;
+                        break;
+                    }
+                }
+                if found_self == NONE32 {
+                    return none_outcome();
+                }
+                receiver = found_self;
+                if has_model {
+                    brand = found_model_name;
+                }
+                for ti in 0..sess.decls.traits.len() {
+                    if trait_has_method(in sess.decls, ti, method) {
+                        let _ = keys.try_set(key_count, n32(ti));
+                        key_count = key_count +% 1;
+                    }
+                }
+                if key_count == 0 {
+                    return none_outcome();
+                }
+            } else if is_known_type_head(in sess, in context, head) {
+                for ti in 0..sess.decls.traits.len() {
+                    if trait_has_method(in sess.decls, ti, method) {
+                        let _ = keys.try_set(key_count, n32(ti));
+                        key_count = key_count +% 1;
+                    }
+                }
+                if key_count == 0 {
+                    return none_outcome();
+                }
+                if receiver != NONE32
+                    && node_at(in sess.ctx.types, receiver).kind == K_NAMED
+                    && node_at(in sess.ctx.types, receiver).name == head
+                {
+                    // Keep parameterized `Head[...]` supplied by the caller.
+                } else if expected != NONE32
+                    && node_at(in sess.ctx.types, expected).kind == K_NAMED
+                    && node_at(in sess.ctx.types, expected).name == head
+                {
+                    receiver = expected;
+                } else {
+                    receiver = sess.ctx.types.named0(head);
+                }
+            } else {
                 return none_outcome();
             }
-            let model_conf = conf_at(in sess.decls, model_conf_idx);
-            let tref = tref_at(in sess.decls, w(model_conf.tref));
-            let model_trait_idx = find_trait_idx(in sess.decls, tref.name);
-            if model_trait_idx == NONE64 {
-                return none_outcome();
-            }
-            let _ = keys.try_set(key_count, n32(model_trait_idx));
-            key_count = key_count +% 1;
-            brand = head;
         }
     } else {
         method = callee;
+        let mut any_static = false;
         for ti in 0..sess.decls.traits.len() {
-            if trait_has_method(in sess.decls, ti, callee) {
+            if trait_has_receiver_method(in sess.decls, sess.syms, ti, callee) {
                 let _ = keys.try_set(key_count, n32(ti));
                 key_count = key_count +% 1;
+            } else if trait_has_method(in sess.decls, ti, callee) {
+                any_static = true;
             }
         }
         if key_count == 0 {
+            if any_static {
+                let mut msg = diag_prefix("E0608", span_start, span_end);
+                let body = msg.len();
+                put_str(inout msg, "static trait function '");
+                put_sym(inout msg, in sess.ctx.names, callee);
+                put_str(inout msg, "' has no 'self' receiver; call it as Type::");
+                put_sym(inout msg, in sess.ctx.names, callee);
+                put_str(inout msg, "(...)");
+                return finish_diag(sink msg, body);
+            }
             return none_outcome();
         }
+    }
+
+    if receiver == NONE32 {
+        return none_outcome();
     }
 
     keys.truncate(key_count);
@@ -2415,20 +2712,73 @@ pub fn resolve_trait_call(
     span_start: u64,
     span_end: u64,
 ) -> ResolveOutcome {
-    let ty = copy_type(
+    let (outcome, _) = resolve_trait_call_ext(
+        inout sess,
         in src_types,
         in src_names,
-        inout sess.ctx.types,
-        inout sess.ctx.names,
+        in env,
+        fn_name,
+        callee,
+        is_path,
         receiver,
+        NONE32,
+        NONE32,
+        span_start,
+        span_end,
     );
-    if ty == NONE32 {
-        return none_outcome();
+    outcome
+}
+
+pub fn resolve_trait_call_ext(
+    inout sess: PactSession,
+    in src_types: Types,
+    in src_names: Names,
+    in env: ResolveEnv,
+    fn_name: u32,
+    callee: u32,
+    is_path: bool,
+    receiver: u32,
+    expected: u32,
+    targ0: u32,
+    span_start: u64,
+    span_end: u64,
+) -> (ResolveOutcome, bool) {
+    let ty = if receiver == NONE32 {
+        NONE32
+    } else {
+        copy_type(in src_types, in src_names, inout sess.ctx.types, inout sess.ctx.names, receiver)
+    };
+    if ty == NONE32 && !is_path {
+        return (none_outcome(), false);
     }
+    let exp_ty = if expected == NONE32 {
+        NONE32
+    } else {
+        copy_type(in src_types, in src_names, inout sess.ctx.types, inout sess.ctx.names, expected)
+    };
+    let targ_ty = if targ0 == NONE32 {
+        NONE32
+    } else {
+        copy_type(in src_types, in src_names, inout sess.ctx.types, inout sess.ctx.names, targ0)
+    };
     let fn_sym = sess.ctx.names.intern_from(in src_names, fn_name);
     let callee_sym = sess.ctx.names.intern_from(in src_names, callee);
     let context = scope_context(inout sess, in env);
-    resolve_call_one(inout sess, in context, fn_sym, callee_sym, is_path, ty, span_start, span_end)
+    let mut consumed_targ0 = false;
+    let outcome = resolve_call_one_core(
+        inout sess,
+        in context,
+        fn_sym,
+        callee_sym,
+        is_path,
+        ty,
+        exp_ty,
+        targ_ty,
+        span_start,
+        span_end,
+        inout consumed_targ0,
+    );
+    (outcome, consumed_targ0)
 }
 
 // Normalize a signature in the same generic scope as its body's calls.

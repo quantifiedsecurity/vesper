@@ -1144,6 +1144,7 @@ unsafe extern "C" {
     fn vesper_flux_sk_encode_epoch(epoch: i64, width: i64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_encode_output(epoch: i64, row: *mut u64, weight: i64, max_value: i64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_encode_record(fingerprint: *mut u64, after_epoch: i64, workers: i64, global: *mut u64) -> i64;
+    fn vesper_flux_sk_outputs(bytes: *mut u64, ends: *mut u64, max_columns: i64, headers: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_scan_finish(result: *mut u64, scan: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_scan_new(result: *mut u64) -> i64;
     fn vesper_flux_sk_scan_row(scan: *mut u64, bytes: *mut u64, max_columns: i64, fail: *mut u64) -> i64;
@@ -2605,6 +2606,20 @@ pub fn sk_encode_record(fingerprint: &[u8], after_epoch: u64, workers: u64, glob
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(fingerprint, |view_fingerprint| vesper_port_abi::with_slice(global, |view_global| unsafe { vesper_flux_sk_encode_record(view_fingerprint, after_epoch as i64, workers as i64, view_global) }));
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `sk_outputs` of the Vesper library `flux` (`vesper_flux_sk_outputs`).
+pub fn sk_outputs(bytes: &[u8], ends: &[u64], max_columns: u64, headers: &mut Vec<u64>) -> Result<Vec<i64>, SinkErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_sk_outputs` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(ends, |view_ends| vesper_port_abi::with_seq_mut(RUNTIME, headers, |seq_headers| unsafe { vesper_flux_sk_outputs(view_bytes, view_ends, max_columns as i64, seq_headers, fail.as_mut_ptr()) })));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<i64>(RUNTIME, raw as u64) }),
+        1 => Err(<SinkErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_sk_outputs"),
+    }
 }
 
 /// Calls `sk_scan_finish` of the Vesper library `flux` (`vesper_flux_sk_scan_finish`).

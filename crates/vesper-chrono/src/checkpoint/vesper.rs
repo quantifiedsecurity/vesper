@@ -251,6 +251,33 @@ fn restore_fault(error: RestoreFault) -> CheckpointError {
     }
 }
 
+#[cfg(vesper_watch)]
+pub(super) fn verify_image(
+    saved: &ActivationCheckpoint,
+    image: &vesper_fiber_abi::FiberImage,
+) -> Result<(), CheckpointError> {
+    use crate::port::vesper::{ImageMismatch, chrono_verify_image};
+
+    let field = match chrono_verify_image(
+        header(saved),
+        &saved.data,
+        image.fiber_id(),
+        image.generation(),
+        image.data(),
+    ) {
+        None => return Ok(()),
+        Some(ImageMismatch::FiberId) => "fiber id",
+        Some(ImageMismatch::Generation) => "generation",
+        Some(ImageMismatch::Data) => "data frame",
+    };
+    Err(CheckpointError::ImageMismatch(field))
+}
+
+#[cfg(vesper_watch)]
+pub(super) fn same_park(expected: ParkPoint, actual: ParkPoint) -> bool {
+    crate::port::vesper::chrono_same_park(expected.into(), actual.into())
+}
+
 /// Check a park and its frame length before replaying the recorded delivery.
 pub fn verify_entry(
     index: usize,

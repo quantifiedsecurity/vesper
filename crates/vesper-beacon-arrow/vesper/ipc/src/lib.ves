@@ -43,7 +43,7 @@ use @vesper/beacon-arrow::scalars::{
 use @vesper/flux-compression::CompressionError;
 use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
 use self::columns::{Dictionaries, assemble, dictionaries};
-use self::plan::otap_schema;
+use self::plan::{Payload, TRACE_BYTES, otap_schema};
 use self::schema::{Column, Layout, Type, dictionary, empty, schema};
 
 const PREFIX: u64 = 8;
@@ -577,6 +577,18 @@ fn matching_cells(in cells: Slice[u8], a: Range, b: Range, real: bool) -> bool e
     true
 }
 
+fn column_end(start: u64, in lengths: Slice[i64], limit: u64) -> u64 eff [Fail[Error]] {
+    let mut end = start;
+    for size in lengths {
+        check(size >= -1);
+        if size > 0 {
+            check(wrapping_u64(size) <= limit -% end);
+            end = end +% wrapping_u64(size);
+        }
+    }
+    end
+}
+
 fn attribute_ids(
     width: u64,
     plain: bool,
@@ -592,14 +604,8 @@ fn attribute_ids(
     let mut end: u64 = 0;
     for col in 0..ATTR_COLUMNS {
         cursors.push(end);
-        for i in 0..n {
-            let size = lengths.try_get(col *% n +% i).unwrap_or(-1);
-            check(size >= -1);
-            if size > 0 {
-                check(wrapping_u64(size) <= cells.len() -% end);
-                end = end +% wrapping_u64(size);
-            }
-        }
+        let begin = col *% n;
+        end = column_end(end, in lengths[begin..begin +% n], cells.len());
     }
     check(end == cells.len());
     let mut prior_key = Range { start: 0, len: 0 };
@@ -693,6 +699,141 @@ pub fn attribute_parents(
         return value => value,
         raise(_, _) => false,
     }
+}
+
+const EVENT_COLUMNS: u64 = 5;
+const LINK_COLUMNS: u64 = 7;
+const EXEMPLAR_COLUMNS: u64 = 7;
+const PARENT_COLUMN: u64 = 1;
+const LINK_TRACE: u64 = 2;
+const EVENT_NAME: u64 = 3;
+const EXEMPLAR_INT: u64 = 3;
+const EXEMPLAR_DOUBLE: u64 = 4;
+
+// A run is keyed by event name, link trace ID, or the typed exemplar
+// value. Integer values take precedence when a peer supplies both columns.
+fn child_ids(
+    payload: u64,
+    plain: bool,
+    encode: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    inout parents: ChunkSeq[u32],
+) eff [Fail[Error]] {
+    let exemplar = payload == Payload::NumberExemplars
+        || payload == Payload::HistogramExemplars
+        || payload == Payload::ExpHistogramExemplars;
+    check(exemplar || payload == Payload::Events || payload == Payload::Links);
+    let columns = if exemplar {
+        EXEMPLAR_COLUMNS
+    } else if payload == Payload::Events {
+        EVENT_COLUMNS
+    } else {
+        LINK_COLUMNS
+    };
+    let n = if exemplar {
+        lengths.len() / EXEMPLAR_COLUMNS
+    } else if payload == Payload::Events {
+        lengths.len() / EVENT_COLUMNS
+    } else {
+        lengths.len() / LINK_COLUMNS
+    };
+    check(n <= MAX_ROWS && lengths.len() == n *% columns && cells.len() <= MAX_BODY);
+    let width = if exemplar { WORD } else { SHORT };
+    let max_id = if exemplar { ID32_MAX } else { ID16_MAX };
+    let key = if exemplar {
+        EXEMPLAR_INT
+    } else if payload == Payload::Events {
+        EVENT_NAME
+    } else {
+        LINK_TRACE
+    };
+    let mut parent: u64 = 0;
+    let mut at: u64 = 0;
+    let mut real_at: u64 = 0;
+    let mut end: u64 = 0;
+    for col in 0..columns {
+        if col == PARENT_COLUMN {
+            parent = end;
+        }
+        if col == key {
+            at = end;
+        }
+        if col == EXEMPLAR_DOUBLE {
+            real_at = end;
+        }
+        let begin = col *% n;
+        end = column_end(end, in lengths[begin..begin +% n], cells.len());
+    }
+    check(end == cells.len());
+    let mut prior = Range { start: 0, len: 0 };
+    let mut prior_real = false;
+    let mut prior_id: u64 = 0;
+    for i in 0..n {
+        check(lengths.try_get(PARENT_COLUMN *% n +% i).unwrap_or(-1) == wrapping_i64(width));
+        let id = read(in cells, parent, width);
+        parent = parent +% width;
+        let size = lengths.try_get(key *% n +% i).unwrap_or(-1);
+        let real = exemplar && size < 0;
+        let start = if real { real_at } else { at };
+        if exemplar {
+            let other = lengths.try_get(EXEMPLAR_DOUBLE *% n +% i).unwrap_or(-1);
+            check(size == -1 || size == wrapping_i64(LONG));
+            check(other == wrapping_i64(LONG) || (!real && other == -1));
+            if other >= 0 {
+                real_at = real_at +% LONG;
+            }
+        } else if payload == Payload::Links {
+            check(size == wrapping_i64(TRACE_BYTES));
+        } else {
+            check(size >= 0 && is_utf8(in cells, at, at +% wrapping_u64(size)));
+        }
+        let len = if real { LONG } else { wrapping_u64(size) };
+        if !real {
+            at = at +% len;
+        }
+        let current = Range { start, len };
+        let repeat = !plain
+            && i > 0
+            && real == prior_real
+            && matching_cells(in cells, current, prior, real);
+        let base = if repeat { prior_id } else { 0 };
+        if encode {
+            check(id >= base);
+            parents.push(wrapping_u32(id -% base));
+            prior_id = id;
+        } else {
+            check(id <= max_id -% base);
+            prior_id = base +% id;
+            parents.push(wrapping_u32(prior_id));
+        }
+        prior = current;
+        prior_real = real;
+    }
+}
+
+// Transform the canonical parent_id column between absolute and wire IDs.
+// Invalid shapes and arithmetic failures never expose a partial column.
+pub fn child_parents(
+    payload: u64,
+    plain: bool,
+    encode: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    inout parents: ChunkSeq[u32],
+) -> bool {
+    parents.clear();
+    let ok = handle Fail[Error] in {
+        child_ids(payload, plain, encode, in lengths, in cells, inout parents);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !ok {
+        parents.clear();
+    }
+    ok
 }
 
 // Stable row permutations keep each parent's events in transmission order.

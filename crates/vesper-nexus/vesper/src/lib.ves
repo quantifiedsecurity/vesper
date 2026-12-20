@@ -14,7 +14,7 @@ use self::binary::{
     V128,
 };
 use self::attach::{attach, member_slot};
-use self::batch::{Queue, admit, cancel, queue, replay, step};
+use self::batch::{Queue, admit, cancel, queue, replay, run_plan, step};
 use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
 use self::casts::host_word;
 use self::component::{link, plugin_memory};
@@ -29,6 +29,7 @@ use self::lifecycle::{run as run_isolated, run_scoped};
 use self::machine::{
     CALL_ONLY,
     FuelMode,
+    Meter,
     START_AND_CALL,
     START_ONLY,
     Storage,
@@ -39,8 +40,9 @@ use self::machine::{
     empty_storage,
     empty_tables,
     execute,
+    launch_core,
+    meter,
     prepare_storage,
-    resume_guest,
 };
 use self::module::{
     FUNCTION_IMPORT,
@@ -65,6 +67,7 @@ use self::module::{
 };
 use self::ops::REF_FUNC;
 use self::ownership::insert_slot;
+use self::prepaid::plan;
 use self::ring::{
     Filter,
     Slot,
@@ -85,6 +88,7 @@ use self::ring::{
 use self::schedule::{Guest, MAX_SLOTS, Task, initialize_guest, poll, release, schedule, task};
 use self::validate::{Program, append_callbacks, link_program, validate, validate_bodies};
 use self::wat::compile as compile_wat;
+use self::wit_diagnostics::diagnose;
 use self::wit_emit::generate;
 use self::wit_lookup::lookup as missing_export;
 use self::wit_rust::generate_bindings;
@@ -207,6 +211,17 @@ pub fn wasm_host(in bytes: Slice[u8], capacity: u64) -> PluginHost eff [Fail[u64
     PluginHost { runtime: compile(in bytes, capacity), batch: queue() }
 }
 
+pub fn wasm_epoch_host(in bytes: Slice[u8], capacity: u64, deadline_slices: u64) -> PluginHost
+    eff [Fail[u64]] {
+    let mut host = wasm_host(in bytes, capacity);
+    host.runtime.epoch_limit = Option::Some(deadline_slices);
+    host
+}
+
+pub fn wasm_epoch(in h: PluginHost) -> u64 {
+    h.runtime.epoch
+}
+
 pub fn wasm_instantiate(
     inout h.{batch.progress.remaining, runtime}: PluginHost,
     tenant: u64,
@@ -308,12 +323,40 @@ pub fn wasm_cancel(inout h.{batch, runtime.live}: PluginHost) -> u64 {
     cancel(inout h.runtime, inout h.batch)
 }
 
+pub fn wasm_run_plan(
+    inout h: PluginHost,
+    in requests: Slice[PluginRequest],
+    in choices: Slice[u64],
+    inout trace: Slice[PluginEvent],
+    inout outcomes: Slice[PluginEvent],
+    inout notifications: Slice[u8],
+) -> BatchState eff [Fail[u64]] {
+    run_plan(
+        inout h.runtime,
+        inout h.batch,
+        in requests,
+        in choices,
+        inout trace,
+        inout outcomes,
+        inout notifications,
+    )
+}
+
 pub fn wasm_replay(
     inout h: PluginHost,
     in choices: Slice[u64],
     in events: Slice[PluginEvent],
 ) -> u64 eff [Fail[u64]] {
     replay(inout h.runtime, inout h.batch, in choices, in events)
+}
+
+pub struct WitDiagnostic {
+    status: u64,
+    item: ChunkSeq[u8],
+    construct: ChunkSeq[u8],
+    name: ChunkSeq[u8],
+    first: ChunkSeq[u8],
+    second: ChunkSeq[u8],
 }
 
 pub struct GeneratedWit {
@@ -325,6 +368,10 @@ pub struct GeneratedWit {
 pub fn wit_missing_export(in source: Slice[u8], in world: Str, in guest: Slice[u8]) -> ChunkSeq[u8]
     eff [Fail[u64]] {
     missing_export(in source, in world, in guest)
+}
+
+pub fn wit_diagnostic(in source: Slice[u8], in world: Str) -> WitDiagnostic {
+    diagnose(in source, in world)
 }
 
 pub fn wit_bindings(in source: Slice[u8], in world: Str) -> GeneratedWit eff [Fail[u64]] {
@@ -378,6 +425,7 @@ fn run_core(
         let module = decode(in bytes, range, in export, mem.len(), namespace, in links.as_slice());
         let program = validate(in bytes, in module);
         let mut storage = empty_storage();
+        let mut fuel = meter(FuelMode::EveryInstruction);
         launch_core(
             in bytes,
             in module,
@@ -386,6 +434,7 @@ fn run_core(
             inout mem,
             budget,
             START_AND_CALL,
+            inout fuel,
             tuple,
             inout storage,
             inout results,
@@ -458,11 +507,17 @@ pub fn wasm_validate_core(in bytes: Slice[u8]) -> u64 {
 
 pub fn wasm_open_core(in bytes: Slice[u8], inout mem: Slice[u8], budget: u64) -> CoreInstance
     eff [Fail[u64]] {
-    open_core(in bytes, inout mem, budget, false)
+    let mut fuel = meter(FuelMode::EveryInstruction);
+    open_core(in bytes, inout mem, budget, false, inout fuel)
 }
 
-fn open_core(in bytes: Slice[u8], inout mem: Slice[u8], budget: u64, ring: bool) -> CoreInstance
-    eff [Fail[u64]] {
+fn open_core(
+    in bytes: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64,
+    ring: bool,
+    inout fuel: Meter,
+) -> CoreInstance eff [Fail[u64]] {
     let range = Cursor { pos: 0, end: bytes.len() };
     let namespace = Cursor { pos: 0, end: 0 };
     let links = ChunkSeq::new[Link]();
@@ -471,7 +526,10 @@ fn open_core(in bytes: Slice[u8], inout mem: Slice[u8], budget: u64, ring: bool)
     if ring && !module.imported_memory {
         return Fail::raise(LINK_ERROR);
     }
-    let storage = open_storage(in bytes, inout module, in program, inout mem, budget);
+    if let FuelMode::Wasmi = fuel.mode {
+        plan(in module, in program, inout fuel.debits);
+    }
+    let storage = open_storage(in bytes, inout module, in program, inout mem, budget, inout fuel);
     let mut source = ChunkSeq::new[u8]();
     source.extend(in bytes);
     CoreInstance {
@@ -594,7 +652,15 @@ pub fn wasm_link_libraries(
         in secondary,
         in aliases.as_slice(),
     );
-    let storage = open_storage(in source.as_slice(), inout module, in program, inout mem, budget);
+    let mut fuel = meter(FuelMode::EveryInstruction);
+    let storage = open_storage(
+        in source.as_slice(),
+        inout module,
+        in program,
+        inout mem,
+        budget,
+        inout fuel,
+    );
     CoreInstance {
         storage,
         members: ChunkSeq::new[MemberExport](),
@@ -940,6 +1006,7 @@ pub fn wasm_import_storage(
         prepare_storage(in module, inout storage);
         swap(inout storage.tables, inout shared.tables);
     }
+    let mut fuel = meter(FuelMode::EveryInstruction);
     let status = handle Fail[u64] in {
         start_module(
             in source.as_slice(),
@@ -948,6 +1015,7 @@ pub fn wasm_import_storage(
             inout storage,
             inout mem,
             budget,
+            inout fuel,
         )
     } with {
         return code => code,
@@ -979,9 +1047,18 @@ fn open_storage(
     in program: Program,
     inout mem: Slice[u8],
     budget: u64,
+    inout fuel: Meter,
 ) -> Storage eff [Fail[u64]] {
     let mut storage = empty_storage();
-    let status = start_module(in bytes, inout module, in program, inout storage, inout mem, budget);
+    let status = start_module(
+        in bytes,
+        inout module,
+        in program,
+        inout storage,
+        inout mem,
+        budget,
+        inout fuel,
+    );
     if status != 0 {
         return Fail::raise(status);
     }
@@ -995,6 +1072,7 @@ fn start_module(
     inout storage: Storage,
     inout mem: Slice[u8],
     budget: u64,
+    inout fuel: Meter,
 ) -> u64 eff [Fail[u64]] {
     initialize(in bytes, in module, inout mem, inout storage.bank);
     if module.start != NO_START {
@@ -1009,6 +1087,7 @@ fn start_module(
             inout mem,
             budget,
             START_ONLY,
+            inout fuel,
             true,
             inout storage,
             inout results.as_slice_mut(),
@@ -1044,6 +1123,7 @@ fn start_member(
     owner.module.entry = start;
     let args = ChunkSeq::new[u64]();
     let mut results = ChunkSeq::new[u64]();
+    let mut fuel = meter(FuelMode::EveryInstruction);
     let outcome = launch_core(
         in owner.source.as_slice(),
         in owner.module,
@@ -1052,6 +1132,7 @@ fn start_member(
         inout mem,
         budget,
         CALL_ONLY,
+        inout fuel,
         true,
         inout owner.storage,
         inout results.as_slice_mut(),
@@ -1213,6 +1294,7 @@ fn invoke(
             member_slot(in instance, member, in export, FUNCTION_IMPORT)
         };
         instance.module.entry = index;
+        let mut fuel = meter(FuelMode::EveryInstruction);
         launch_core(
             in instance.source.as_slice(),
             in instance.module,
@@ -1221,6 +1303,7 @@ fn invoke(
             inout mem,
             budget,
             CALL_ONLY,
+            inout fuel,
             true,
             inout instance.storage,
             inout results,
@@ -1229,68 +1312,6 @@ fn invoke(
         return run => run,
         raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
     }
-}
-
-fn launch_core(
-    in bytes: Slice[u8],
-    in module: Module,
-    in program: Program,
-    in args: Slice[u64],
-    inout mem: Slice[u8],
-    budget: u64,
-    phase: u8,
-    tuple: bool,
-    inout storage: Storage,
-    inout results: Slice[u64],
-) -> WasmRun {
-    let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
-    let mut pool = arena();
-    pool.timer.phase = phase;
-    swap(inout storage, inout pool.storage);
-    let outcome = handle Fail[u64] in {
-        check_entry(in module, args.len(), false);
-        let outputs = function_at(in module, module.entry).signature.returns;
-        let count = outputs.end -% outputs.pos;
-        if (tuple && count != results.len()) || (!tuple && count > 1) {
-            Fail::raise(LINK_ERROR);
-        }
-        if phase == START_AND_CALL {
-            initialize(in bytes, in module, inout mem, inout pool.storage.bank);
-        }
-        let mut slots = ChunkSeq::new[BlobSlot]();
-        let mut tickets = ChunkSeq::new[BlobSlot]();
-        resume_guest(
-            in module,
-            in program,
-            in args,
-            inout mem,
-            budget,
-            inout run.consumed,
-            FuelMode::EveryInstruction,
-            0,
-            inout slots.as_slice_mut(),
-            inout tickets.as_slice_mut(),
-            inout pool,
-        )
-    } with {
-        return value => WasmRun { status: 0, value, consumed: 0 },
-        raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
-    };
-    swap(inout storage, inout pool.storage);
-    drain(inout pool);
-    run.status = outcome.status;
-    run.value = outcome.value;
-    if tuple && run.status == 0 {
-        if results.len() == 1 {
-            results.try_set(0, outcome.value);
-        } else {
-            for i in 0..results.len() {
-                results.try_set(i, pool.timer.saved.vm.stack.try_get(i).unwrap_or(0));
-            }
-        }
-        run.value = results.len();
-    }
-    run
 }
 
 pub struct HandleInstance {
@@ -1767,14 +1788,36 @@ pub fn wasm_add_filter(
     inout mem: Slice[u8],
     budget: u64,
 ) -> u64 eff [Fail[u64]] {
+    register_filter(inout h, tenant, in bytes, inout mem, budget, FuelMode::PluginEntry)
+}
+
+pub fn wasm_add_wasmi_filter(
+    inout h: FilterRing,
+    tenant: u64,
+    in bytes: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64,
+) -> u64 eff [Fail[u64]] {
+    register_filter(inout h, tenant, in bytes, inout mem, budget, FuelMode::Wasmi)
+}
+
+fn register_filter(
+    inout h: FilterRing,
+    tenant: u64,
+    in bytes: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64,
+    mode: FuelMode,
+) -> u64 eff [Fail[u64]] {
     check_registration(in h, tenant, mem.len());
+    let mut fuel = meter(mode);
     let instance = if bytes.try_get(0).unwrap_or(0) == 0 {
-        open_core(in bytes, inout mem, budget, true)
+        open_core(in bytes, inout mem, budget, true, inout fuel)
     } else {
         let binary = wasm_filter_text(in bytes);
-        open_core(in binary.as_slice(), inout mem, budget, true)
+        open_core(in binary.as_slice(), inout mem, budget, true, inout fuel)
     };
-    let guest = filter(sink instance, tenant, budget);
+    let guest = filter(sink instance, tenant, budget, sink fuel);
     h.filters.push(sink guest);
     h.filters.len()
 }
@@ -1858,7 +1901,36 @@ pub fn wasm_tenant_add(
     in bytes: Slice[u8],
     budget: u64,
 ) -> u64 eff [Fail[u64]] {
-    add_private(inout h.images, h.issuer, tenant, slots, slot_bytes, in bytes, budget)
+    add_private(
+        inout h.images,
+        h.issuer,
+        tenant,
+        slots,
+        slot_bytes,
+        in bytes,
+        budget,
+        FuelMode::PluginEntry,
+    )
+}
+
+pub fn wasm_tenant_add_wasmi(
+    inout h.{images, issuer}: TenantRings,
+    tenant: u64,
+    slots: u64,
+    slot_bytes: u64,
+    in bytes: Slice[u8],
+    budget: u64,
+) -> u64 eff [Fail[u64]] {
+    add_private(
+        inout h.images,
+        h.issuer,
+        tenant,
+        slots,
+        slot_bytes,
+        in bytes,
+        budget,
+        FuelMode::Wasmi,
+    )
 }
 
 pub fn wasm_tenant_id(in h: TenantRings, index: u64) -> u64 eff [Fail[u64]] {

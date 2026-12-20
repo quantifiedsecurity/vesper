@@ -198,14 +198,12 @@ impl From<ColoringError> for StepError {
 
 /// The port's Morton-cell contact search failures (`ContactSearchError` in
 /// vesper/src/lib.ves), each the [`StepError`] variant of the same name.
-#[cfg(vesper_port)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ContactSearchError {
     ContactOverflow { capacity: usize },
     SweepTooLarge { body: usize },
 }
 
-#[cfg(vesper_port)]
 impl From<ContactSearchError> for StepError {
     fn from(e: ContactSearchError) -> Self {
         match e {
@@ -505,40 +503,30 @@ pub struct World {
     pair_backend: Option<std::sync::Mutex<Box<dyn PairBackend>>>,
     last_layer_count: usize,
     last_manifolds: usize,
-    #[cfg(vesper_port)]
     port: PortScratch,
 }
 
 /// Words of a body in the port's tick state (`BODY` in
 /// vesper/src/world.ves): position x|y, z|inverse mass, radius|compliance,
 /// velocity u|v, w|0.
-#[cfg(vesper_port)]
 const PORT_BODY_WORDS: usize = 5;
 /// Offsets of the body words read back after the substeps.
-#[cfg(vesper_port)]
 const PORT_BODY_XY: usize = 0;
-#[cfg(vesper_port)]
 const PORT_BODY_Z: usize = 1;
-#[cfg(vesper_port)]
 const PORT_BODY_UV: usize = 3;
-#[cfg(vesper_port)]
 const PORT_BODY_W: usize = 4;
 /// Words of a body's substep start state (`PREV` in vesper/src/world.ves).
-#[cfg(vesper_port)]
 const PORT_PREV_WORDS: usize = 4;
 /// Words of a contact's solver state.
-#[cfg(vesper_port)]
 const PORT_CONTACT_STATE_WORDS: usize = 2;
 /// Words of a body in the port's contact search (`BODY` in
 /// vesper/src/cells.ves): position x|y, z|inverse mass, radius|layer mask,
 /// velocity u|v, w|0.
-#[cfg(vesper_port)]
 const PORT_SEARCH_BODY_WORDS: usize = 5;
 
 /// The port's packed tick state (`World::detect_cells_port`,
 /// `World::substeps_port`), reserved at construction so a step stays
 /// allocation-free.
-#[cfg(vesper_port)]
 #[derive(Debug)]
 struct PortScratch {
     bodies: Vec<u64>,
@@ -553,7 +541,6 @@ struct PortScratch {
     state: Vec<u64>,
 }
 
-#[cfg(vesper_port)]
 impl PortScratch {
     fn new(bodies: usize, joints: usize, contacts: usize) -> Self {
         Self {
@@ -570,19 +557,16 @@ impl PortScratch {
 }
 
 /// Two 32-bit lanes in one word (low, high), as the port reads them.
-#[cfg(vesper_port)]
 fn lanes(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << u32::BITS)
 }
 
 /// Two f32 lanes as bit patterns in one word.
-#[cfg(vesper_port)]
 fn flanes(lo: f32, hi: f32) -> u64 {
     lanes(lo.to_bits(), hi.to_bits())
 }
 
 /// The low and high f32 lanes of a port word.
-#[cfg(vesper_port)]
 fn unlanes(w: u64) -> [f32; 2] {
     [
         f32::from_bits(w as u32),
@@ -601,7 +585,6 @@ struct LbvhScratch {
 
 /// Bytes of per-step scratch for `bodies` bodies and `contacts` contacts.
 fn scratch_bytes(bodies: usize, contacts: usize) -> Option<usize> {
-    #[cfg(vesper_port)]
     {
         let n = crate::port::world_scratch_bytes(bodies as u64, contacts as u64);
         if n == u64::MAX {
@@ -609,13 +592,6 @@ fn scratch_bytes(bodies: usize, contacts: usize) -> Option<usize> {
         } else {
             usize::try_from(n).ok()
         }
-    }
-    #[cfg(not(vesper_port))]
-    {
-        let cells = bodies.checked_mul(8)?;
-        let pairs = contacts.checked_mul(8)?;
-        let state = contacts.checked_mul(16)?;
-        state.checked_add(pairs)?.checked_add(cells)
     }
 }
 
@@ -628,7 +604,6 @@ impl World {
         colliders: &[SphereCollider],
         joints: &[DistanceConstraint],
     ) -> Result<Self, StepError> {
-        #[cfg(vesper_port)]
         {
             let gravity = config.gravity.map(f32::to_bits);
             let grid_origin = config.grid_origin.map(f32::to_bits);
@@ -662,44 +637,7 @@ impl World {
                 }
             }
         }
-        #[cfg(not(vesper_port))]
-        {
-            if !(finite(config.dt) && config.dt > 0.0) {
-                return Err(StepError::InvalidConfig("dt must be finite and positive"));
-            }
-            if config.substeps == 0 || config.substeps > 64 {
-                return Err(StepError::InvalidConfig("substeps must be in 1..=64"));
-            }
-            if !(config.gravity.iter().all(|g| finite(*g))
-                && config.grid_origin.iter().all(|g| finite(*g))
-                && config.ground_y.is_none_or(finite))
-            {
-                return Err(StepError::InvalidConfig("non-finite vector"));
-            }
-            if !(finite(config.cell_size) && config.cell_size > 0.0) {
-                return Err(StepError::InvalidConfig("cell_size must be positive"));
-            }
-            if !(finite(config.contact_margin) && config.contact_margin >= 0.0) {
-                return Err(StepError::InvalidConfig("contact_margin must be >= 0"));
-            }
-            if bodies.len() > u32::MAX as usize / 2 {
-                return Err(StepError::InvalidConfig("too many bodies"));
-            }
-            let mut max_diameter = 0.0f32;
-            for c in colliders {
-                if !(finite(c.radius) && c.radius > 0.0) {
-                    return Err(StepError::InvalidConfig("collider radius must be positive"));
-                }
-                max_diameter = det::max(det::add(c.radius, c.radius), max_diameter);
-            }
-            if det::add(max_diameter, config.contact_margin) > config.cell_size {
-                return Err(StepError::InvalidConfig(
-                    "cell_size smaller than largest collider diameter plus margin",
-                ));
-            }
-        }
         for (i, b) in bodies.iter().enumerate() {
-            #[cfg(vesper_port)]
             {
                 let pv = [
                     b.pos[0].to_bits(),
@@ -743,36 +681,8 @@ impl World {
                     }
                 }
             }
-            #[cfg(not(vesper_port))]
-            {
-                if !b.pos.iter().chain(&b.vel).all(|v| finite(*v)) {
-                    return Err(StepError::InvalidBody {
-                        body: i,
-                        field: "position or velocity",
-                    });
-                }
-                if !(finite(b.inv_mass) && b.inv_mass >= 0.0) {
-                    return Err(StepError::InvalidBody {
-                        body: i,
-                        field: "inv_mass",
-                    });
-                }
-                if !(finite(b.compliance_alpha) && b.compliance_alpha >= 0.0) {
-                    return Err(StepError::InvalidBody {
-                        body: i,
-                        field: "compliance_alpha",
-                    });
-                }
-                if b.collider_asset_id as usize >= colliders.len() {
-                    return Err(StepError::UnknownCollider {
-                        body: i,
-                        collider: b.collider_asset_id,
-                    });
-                }
-            }
         }
         for (j, joint) in joints.iter().enumerate() {
-            #[cfg(vesper_port)]
             {
                 match crate::port::world_joint_check(
                     joint.a,
@@ -800,31 +710,6 @@ impl World {
                             reason: "rest length and compliance must be finite and >= 0",
                         });
                     }
-                }
-            }
-            #[cfg(not(vesper_port))]
-            {
-                if joint.a as usize >= bodies.len() || joint.b as usize >= bodies.len() {
-                    return Err(StepError::InvalidJoint {
-                        joint: j,
-                        reason: "unknown body",
-                    });
-                }
-                if joint.a == joint.b {
-                    return Err(StepError::InvalidJoint {
-                        joint: j,
-                        reason: "links a body to itself",
-                    });
-                }
-                if !(finite(joint.rest_length)
-                    && joint.rest_length >= 0.0
-                    && finite(joint.compliance)
-                    && joint.compliance >= 0.0)
-                {
-                    return Err(StepError::InvalidJoint {
-                        joint: j,
-                        reason: "rest length and compliance must be finite and >= 0",
-                    });
                 }
             }
         }
@@ -866,7 +751,6 @@ impl World {
             pair_backend: None,
             last_layer_count: 0,
             last_manifolds: 0,
-            #[cfg(vesper_port)]
             port: PortScratch::new(bodies.len(), joints.len(), config.max_contacts),
         })
     }
@@ -940,10 +824,7 @@ impl World {
     /// zero-allocation guarantee of [`World::step_in`] holds for one thread
     /// only. Only the batched solver is parallel.
     pub fn set_solver_threads(&mut self, threads: usize) -> Result<(), StepError> {
-        #[cfg(vesper_port)]
         let threads_ok = crate::port::world_solver_threads_ok(threads as u64);
-        #[cfg(not(vesper_port))]
-        let threads_ok = threads != 0 && threads <= MAX_SOLVER_THREADS;
         if !threads_ok {
             return Err(StepError::InvalidConfig("solver threads must be in 1..=64"));
         }
@@ -1031,7 +912,6 @@ impl World {
     /// The most candidate pairs a step's AABB broadphase may report (`4 ·
     /// max_contacts + bodies`), for sizing a [`PairBackend`].
     pub fn max_candidate_pairs(&self) -> usize {
-        #[cfg(vesper_port)]
         {
             usize::try_from(crate::port::world_max_candidate_pairs(
                 self.config.max_contacts as u64,
@@ -1039,11 +919,6 @@ impl World {
             ))
             .unwrap_or(usize::MAX)
         }
-        #[cfg(not(vesper_port))]
-        self.config
-            .max_contacts
-            .saturating_mul(4)
-            .saturating_add(self.bodies.len())
     }
 
     /// The contact material.
@@ -1053,7 +928,6 @@ impl World {
 
     /// Set friction and restitution for every contact.
     pub fn set_contact_material(&mut self, material: ContactMaterial) -> Result<(), StepError> {
-        #[cfg(vesper_port)]
         {
             match crate::port::world_contact_material_check(
                 material.static_friction.to_bits(),
@@ -1066,23 +940,6 @@ impl World {
                 _ => return Err(StepError::InvalidMaterial("restitution must be in [0, 1]")),
             }
         }
-        #[cfg(not(vesper_port))]
-        {
-            let ContactMaterial {
-                static_friction,
-                dynamic_friction,
-                restitution,
-            } = material;
-            if !(finite(static_friction) && static_friction >= 0.0) {
-                return Err(StepError::InvalidMaterial("static_friction must be >= 0"));
-            }
-            if !(finite(dynamic_friction) && dynamic_friction >= 0.0) {
-                return Err(StepError::InvalidMaterial("dynamic_friction must be >= 0"));
-            }
-            if !(finite(restitution) && (0.0..=1.0).contains(&restitution)) {
-                return Err(StepError::InvalidMaterial("restitution must be in [0, 1]"));
-            }
-        }
         self.material = material;
         Ok(())
     }
@@ -1090,7 +947,6 @@ impl World {
     /// Add `dv` to the velocity of a dynamic body (a rollback "input").
     /// Rejects unknown bodies, static bodies and non-finite deltas.
     pub fn apply_velocity_change(&mut self, body: usize, dv: [f32; 3]) -> Result<(), StepError> {
-        #[cfg(vesper_port)]
         {
             if body >= self.bodies.len() {
                 return Err(StepError::InvalidBody {
@@ -1137,35 +993,6 @@ impl World {
                 }),
             }
         }
-        #[cfg(not(vesper_port))]
-        {
-            if body >= self.bodies.len() || !dv.iter().all(|v| finite(*v)) {
-                return Err(StepError::InvalidBody {
-                    body,
-                    field: "velocity change",
-                });
-            }
-            if self.bodies.inv_mass(body) == 0.0 {
-                return Err(StepError::InvalidBody {
-                    body,
-                    field: "velocity change on a static body",
-                });
-            }
-            let v = self.bodies.vel(body);
-            let next = [
-                det::add(v[0], dv[0]),
-                det::add(v[1], dv[1]),
-                det::add(v[2], dv[2]),
-            ];
-            if !next.iter().all(|x| finite(*x)) {
-                return Err(StepError::InvalidBody {
-                    body,
-                    field: "velocity change overflows",
-                });
-            }
-            self.bodies.set_vel(body, next);
-            Ok(())
-        }
     }
 
     fn radius(&self, body: usize) -> f32 {
@@ -1177,7 +1004,6 @@ impl World {
     /// L2 distance covered by the substeps' ballistic motion; constraint
     /// corrections are not included).
     fn sweep_of(&self, i: usize) -> f32 {
-        #[cfg(vesper_port)]
         {
             let v = self.bodies.vel(i);
             let g = self.config.gravity;
@@ -1192,40 +1018,23 @@ impl World {
                 self.config.dt.to_bits(),
             ))
         }
-        #[cfg(not(vesper_port))]
-        {
-            if self.bodies.inv_mass(i) == 0.0 {
-                return 0.0;
-            }
-            let v = self.bodies.vel(i);
-            let g = self.config.gravity;
-            let dt = self.config.dt;
-            let speed = det::add(det::add(v[0].abs(), v[1].abs()), v[2].abs());
-            let accel = det::add(det::add(g[0].abs(), g[1].abs()), g[2].abs());
-            det::add(det::mul(speed, dt), det::mul(det::mul(accel, dt), dt))
-        }
     }
 
     /// Whether bodies `i < j` are a contact this tick (exact narrowphase).
     fn pair_in_reach(&self, i: usize, j: usize) -> bool {
         let wi = self.bodies.inv_mass(i);
         let wj = self.bodies.inv_mass(j);
-        #[cfg(vesper_port)]
         let can_collide = crate::port::world_pair_can_collide(
             wi.to_bits(),
             wj.to_bits(),
             self.bodies.layer_mask(i),
             self.bodies.layer_mask(j),
         );
-        #[cfg(not(vesper_port))]
-        let can_collide = !(wi == 0.0 && wj == 0.0)
-            && (self.bodies.layer_mask(i) & self.bodies.layer_mask(j) != 0);
         if !can_collide {
             return false;
         }
         let pi = self.bodies.pos(i);
         let pj = self.bodies.pos(j);
-        #[cfg(vesper_port)]
         {
             crate::port::world_pair_dist_in_reach(
                 pi[0].to_bits(),
@@ -1241,22 +1050,6 @@ impl World {
                 self.sweep[j].to_bits(),
             )
         }
-        #[cfg(not(vesper_port))]
-        {
-            let d = [
-                det::sub(pi[0], pj[0]),
-                det::sub(pi[1], pj[1]),
-                det::sub(pi[2], pj[2]),
-            ];
-            let reach = det::add(
-                det::add(
-                    det::add(self.radius(i), self.radius(j)),
-                    self.config.contact_margin,
-                ),
-                det::add(self.sweep[i], self.sweep[j]),
-            );
-            det::dot(d, d) < det::mul(reach, reach)
-        }
     }
 
     fn ground_in_reach(&self, i: usize) -> bool {
@@ -1264,7 +1057,6 @@ impl World {
             Some(ground) => {
                 let wi = self.bodies.inv_mass(i);
                 let pi = self.bodies.pos(i);
-                #[cfg(vesper_port)]
                 {
                     crate::port::world_ground_in_reach(
                         wi.to_bits(),
@@ -1274,12 +1066,6 @@ impl World {
                         self.config.contact_margin.to_bits(),
                         self.sweep[i].to_bits(),
                     )
-                }
-                #[cfg(not(vesper_port))]
-                {
-                    wi > 0.0
-                        && det::sub(det::sub(pi[1], self.radius(i)), ground)
-                            < det::add(self.config.contact_margin, self.sweep[i])
                 }
             }
             None => false,
@@ -1297,13 +1083,10 @@ impl World {
     ) -> Result<usize, StepError> {
         if self.broadphase == BroadphaseMode::MortonCells {
             // The port sorts its own cell words (`PortScratch::cells`).
-            #[cfg(vesper_port)]
             {
                 let _ = cells;
                 return self.detect_cells_port(contacts);
             }
-            #[cfg(not(vesper_port))]
-            return self.detect_cells(cells, contacts);
         }
         let n = self.bodies.len();
         self.update_sweeps()?;
@@ -1403,7 +1186,6 @@ impl World {
     /// The Morton-cell broadphase and narrowphase in the port
     /// (vesper/src/cells.ves): the sweeps, the sorted cells and the
     /// neighbour-cell search in one call over the bodies packed once.
-    #[cfg(vesper_port)]
     fn detect_cells_port(&mut self, contacts: &mut [[u32; 2]]) -> Result<usize, StepError> {
         let n = self.bodies.len();
         let p = &mut self.port;
@@ -1581,7 +1363,6 @@ impl World {
         // The port runs the serial solvers' substeps (Batched16 performs the
         // scalar operation sequence, colour by colour on disjoint bodies);
         // the multi-threaded Batched16 solver stays here.
-        #[cfg(vesper_port)]
         let substeps = if self.solver == SolverMode::Scalar || !self.parallel_worthwhile() {
             let ts = std::time::Instant::now();
             self.substeps_port(contacts);
@@ -1590,8 +1371,6 @@ impl World {
         } else {
             self.config.substeps
         };
-        #[cfg(not(vesper_port))]
-        let substeps = self.config.substeps;
         for _ in 0..substeps {
             for i in 0..n {
                 let p = self.bodies.pos(i);
@@ -1703,7 +1482,6 @@ impl World {
 
     /// Every substep of this tick in the port (vesper/src/world.ves): the
     /// bodies, joints, contacts and colour layers are packed once.
-    #[cfg(vesper_port)]
     fn substeps_port(&mut self, contacts: &[[u32; 2]]) {
         let n = self.bodies.len();
         let p = &mut self.port;

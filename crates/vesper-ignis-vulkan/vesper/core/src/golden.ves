@@ -1,0 +1,373 @@
+// Golden-image encoding and comparison.
+//
+// Goldens are stored as Netpbm PAM files (`P7`, `TUPLTYPE RGB_ALPHA`, 8 bits
+// per channel): a plain, lossless format that needs no codec dependency and
+// that common image tools open. Decoding is strict and bounded; a malformed or
+// oversized file is an error code and never a trap.
+
+// Largest accepted golden dimension.
+pub const MAX_DIMENSION: u32 = 4096;
+
+// One 8-bit channel each of red, green, blue and alpha (the PAM `DEPTH`).
+pub const PIXEL_BYTES: u64 = 4;
+const RED: u64 = 0;
+const BLUE: u64 = 2;
+// The PAM `MAXVAL` of 8-bit channels.
+const MAXVAL: u32 = 255;
+const MAGIC: Str = "P7\n";
+const WIDTH_KEY: Str = "WIDTH ";
+const HEIGHT_KEY: Str = "HEIGHT ";
+const DEPTH_KEY: Str = "DEPTH ";
+const MAXVAL_KEY: Str = "MAXVAL ";
+const TUPLTYPE_KEY: Str = "TUPLTYPE ";
+const TUPLE_TYPE: Str = "RGB_ALPHA";
+const END_HEADER: Str = "ENDHDR\n";
+// How far into a file the header end is searched for.
+const MAX_HEADER_BYTES: u64 = 1024;
+const NEWLINE: u8 = 10;
+const ZERO_DIGIT: u8 = 48;
+const NINE_DIGIT: u8 = 57;
+const DECIMAL: u64 = 10;
+// A dimension with more digits than this cannot fit in u32.
+const MAX_DIGITS: u64 = 10;
+const U32_MAX: u64 = 4294967295;
+
+pub copy enum GoldenError {
+    Accepted,
+    // No `ENDHDR` in the first KiB.
+    NoEndHeader,
+    MissingMagic,
+    // A header line is not `KEY VALUE`, or its value is not a number.
+    BadHeaderLine,
+    UnknownKey,
+    // Only 8-bit RGB_ALPHA is supported.
+    Unsupported,
+    MissingSize,
+    // The image is larger than `MAX_DIMENSION` or its byte count is not
+    // `width * height * 4`.
+    Size,
+}
+
+// A decoded PAM: the pixel bytes are `bytes[offset..]`.
+pub copy struct Decoded {
+    err: GoldenError,
+    width: u32,
+    height: u32,
+    offset: u64,
+}
+
+pub copy struct Diff {
+    // Pixels with any channel differing by more than the tolerance.
+    differing: u64,
+    // Largest per-channel difference seen.
+    max_delta: u8,
+    pixels: u64,
+}
+
+fn size_ok(width: u32, height: u32, byte_count: u64) -> bool {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return false;
+    }
+    byte_count == widen_u64(width) *% widen_u64(height) *% PIXEL_BYTES
+}
+
+// True when `rgba` holds exactly `width * height` pixels within the bound.
+pub fn image_valid(width: u32, height: u32, in rgba: Slice[u8]) -> bool {
+    size_ok(width, height, rgba.len())
+}
+
+// Converts BGRA bytes (a `B8G8R8A8` swapchain or X11 image) to RGBA in place.
+pub fn bgra_to_rgba(inout px: ChunkSeq[u8]) {
+    let mut i: u64 = 0;
+    while i +% PIXEL_BYTES <= px.len() {
+        let b = px.try_get(i +% RED);
+        let r = px.try_get(i +% BLUE);
+        match b {
+            Option::Some(bv) => {
+                match r {
+                    Option::Some(rv) => {
+                        let _ = px.try_set(i +% RED, rv);
+                        let _ = px.try_set(i +% BLUE, bv);
+                    }
+                    Option::None => {}
+                }
+            }
+            Option::None => {}
+        }
+        i = i +% PIXEL_BYTES;
+    }
+}
+
+fn put(inout dest: ChunkSeq[u8], in text: Str) {
+    let bytes = text.as_bytes();
+    let mut i: u64 = 0;
+    while i < bytes.len() {
+        match bytes.try_get(i) {
+            Option::Some(b) => dest.push(b),
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+}
+
+fn put_number(inout dest: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    if rest == 0 {
+        digits.push(ZERO_DIGIT);
+    }
+    while rest > 0 {
+        digits.push(ZERO_DIGIT +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+    }
+    let mut n = digits.len();
+    while n > 0 {
+        n = n -% 1;
+        match digits.try_get(n) {
+            Option::Some(d) => dest.push(d),
+            Option::None => {}
+        }
+    }
+}
+
+fn put_line(inout dest: ChunkSeq[u8], in key: Str, value: u64) {
+    put(inout dest, in key);
+    put_number(inout dest, value);
+    dest.push(NEWLINE);
+}
+
+// The PAM bytes of an RGBA image, or an empty sequence when the size is
+// invalid.
+pub fn to_pam(width: u32, height: u32, in rgba: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dest = ChunkSeq::new[u8]();
+    if !size_ok(width, height, rgba.len()) {
+        return dest;
+    }
+    put(inout dest, in MAGIC);
+    put_line(inout dest, in WIDTH_KEY, widen_u64(width));
+    put_line(inout dest, in HEIGHT_KEY, widen_u64(height));
+    put_line(inout dest, in DEPTH_KEY, PIXEL_BYTES);
+    put_line(inout dest, in MAXVAL_KEY, widen_u64(MAXVAL));
+    put(inout dest, in TUPLTYPE_KEY);
+    put(inout dest, in TUPLE_TYPE);
+    dest.push(NEWLINE);
+    put(inout dest, in END_HEADER);
+    let mut i: u64 = 0;
+    while i < rgba.len() {
+        match rgba.try_get(i) {
+            Option::Some(b) => dest.push(b),
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    dest
+}
+
+fn starts_with(in bytes: Slice[u8], at: u64, in text: Str) -> bool {
+    let needle = text.as_bytes();
+    if at +% needle.len() > bytes.len() {
+        return false;
+    }
+    bytes[at..at +% needle.len()].eq(in needle)
+}
+
+// Offset of the first `ENDHDR\n` that starts within the first KiB.
+fn end_header(in bytes: Slice[u8]) -> Option[u64] {
+    let mut i: u64 = 0;
+    while i < MAX_HEADER_BYTES && i < bytes.len() {
+        if starts_with(in bytes, i, in END_HEADER) {
+            return Option::Some(i);
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+// A decimal number at `at` ending at `stop`; `stop + 1` is returned when the
+// text is not one number of at most `MAX_DIGITS` digits that fits in u32.
+fn parse_number(in bytes: Slice[u8], at: u64, stop: u64) -> Option[u64] {
+    if at >= stop || stop -% at > MAX_DIGITS {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    let mut i = at;
+    while i < stop {
+        match bytes.try_get(i) {
+            Option::Some(b) => {
+                if b < ZERO_DIGIT || b > NINE_DIGIT {
+                    return Option::None;
+                }
+                value = value *% DECIMAL +% widen_u64(b -% ZERO_DIGIT);
+            }
+            Option::None => return Option::None,
+        }
+        i = i +% 1;
+    }
+    if value > U32_MAX {
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
+fn line_end(in bytes: Slice[u8], at: u64, stop: u64) -> u64 {
+    let mut i = at;
+    while i < stop {
+        if bytes.try_get(i) == Option::Some(NEWLINE) {
+            return i;
+        }
+        i = i +% 1;
+    }
+    stop
+}
+
+fn decode_error(err: GoldenError) -> Decoded {
+    Decoded { err, width: 0, height: 0, offset: 0 }
+}
+
+// Decodes a PAM written by `to_pam`: strict header, 8-bit RGB_ALPHA only.
+pub fn from_pam(in bytes: Slice[u8]) -> Decoded {
+    let header = match end_header(in bytes) {
+        Option::Some(h) => h,
+        Option::None => return decode_error(GoldenError::NoEndHeader),
+    };
+    if !starts_with(in bytes, 0, in MAGIC) {
+        return decode_error(GoldenError::MissingMagic);
+    }
+    let mut width: u64 = 0;
+    let mut height: u64 = 0;
+    let mut depth: u64 = 0;
+    let mut maxval: u64 = 0;
+    let mut have_width = false;
+    let mut have_height = false;
+    let mut have_depth = false;
+    let mut have_maxval = false;
+    let mut have_tuple = false;
+    let mut tuple_ok = false;
+    let mut at = text_len(in MAGIC);
+    while at < header {
+        let stop = line_end(in bytes, at, header);
+        if starts_with(in bytes, at, in WIDTH_KEY) {
+            match parse_number(in bytes, at +% text_len(in WIDTH_KEY), stop) {
+                Option::Some(v) => {
+                    width = v;
+                    have_width = true;
+                }
+                Option::None => return decode_error(GoldenError::BadHeaderLine),
+            }
+        } else if starts_with(in bytes, at, in HEIGHT_KEY) {
+            match parse_number(in bytes, at +% text_len(in HEIGHT_KEY), stop) {
+                Option::Some(v) => {
+                    height = v;
+                    have_height = true;
+                }
+                Option::None => return decode_error(GoldenError::BadHeaderLine),
+            }
+        } else if starts_with(in bytes, at, in DEPTH_KEY) {
+            match parse_number(in bytes, at +% text_len(in DEPTH_KEY), stop) {
+                Option::Some(v) => {
+                    depth = v;
+                    have_depth = true;
+                }
+                Option::None => return decode_error(GoldenError::BadHeaderLine),
+            }
+        } else if starts_with(in bytes, at, in MAXVAL_KEY) {
+            match parse_number(in bytes, at +% text_len(in MAXVAL_KEY), stop) {
+                Option::Some(v) => {
+                    maxval = v;
+                    have_maxval = true;
+                }
+                Option::None => return decode_error(GoldenError::BadHeaderLine),
+            }
+        } else if starts_with(in bytes, at, in TUPLTYPE_KEY) {
+            let value = at +% text_len(in TUPLTYPE_KEY);
+            have_tuple = true;
+            tuple_ok = stop -% value == text_len(in TUPLE_TYPE)
+                && starts_with(in bytes, value, in TUPLE_TYPE);
+        } else {
+            return decode_error(GoldenError::UnknownKey);
+        }
+        at = stop +% 1;
+    }
+    if !have_depth
+        || !have_maxval
+        || !have_tuple
+        || depth != PIXEL_BYTES
+        || maxval != widen_u64(MAXVAL)
+        || !tuple_ok
+    {
+        return decode_error(GoldenError::Unsupported);
+    }
+    if !have_width || !have_height {
+        return decode_error(GoldenError::MissingSize);
+    }
+    let offset = header +% text_len(in END_HEADER);
+    if width > widen_u64(MAX_DIMENSION) || height > widen_u64(MAX_DIMENSION) {
+        return decode_error(GoldenError::Size);
+    }
+    if !size_ok(wrapping_u32(width), wrapping_u32(height), bytes.len() -% offset) {
+        return decode_error(GoldenError::Size);
+    }
+    Decoded {
+        err: GoldenError::Accepted,
+        width: wrapping_u32(width),
+        height: wrapping_u32(height),
+        offset,
+    }
+}
+
+fn abs_diff(a: u8, b: u8) -> u8 {
+    if a > b { a -% b } else { b -% a }
+}
+
+// Compares two RGBA images of equal size channel by channel. `ok` is false when
+// the sizes differ.
+pub copy struct Compared {
+    ok: bool,
+    diff: Diff,
+}
+
+pub fn compare(in actual: Slice[u8], in expected: Slice[u8], tolerance: u8) -> Compared {
+    let none = Diff { differing: 0, max_delta: 0, pixels: 0 };
+    if actual.len() != expected.len() || actual.len() % PIXEL_BYTES != 0 {
+        return Compared { ok: false, diff: none };
+    }
+    let pixels = actual.len() / PIXEL_BYTES;
+    let mut differing: u64 = 0;
+    let mut max_delta: u8 = 0;
+    let mut p: u64 = 0;
+    while p < pixels {
+        let mut delta: u8 = 0;
+        let mut c: u64 = 0;
+        while c < PIXEL_BYTES {
+            let i = p *% PIXEL_BYTES +% c;
+            match actual.try_get(i) {
+                Option::Some(a) => {
+                    match expected.try_get(i) {
+                        Option::Some(e) => {
+                            let d = abs_diff(a, e);
+                            if d > delta {
+                                delta = d;
+                            }
+                        }
+                        Option::None => {}
+                    }
+                }
+                Option::None => {}
+            }
+            c = c +% 1;
+        }
+        if delta > max_delta {
+            max_delta = delta;
+        }
+        if delta > tolerance {
+            differing = differing +% 1;
+        }
+        p = p +% 1;
+    }
+    Compared { ok: true, diff: Diff { differing, max_delta, pixels } }
+}
+
+fn text_len(in text: Str) -> u64 {
+    let bytes = text.as_bytes();
+    bytes.len()
+}

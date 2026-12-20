@@ -5,8 +5,8 @@ by `;`, operations by `,`: `rC` reads cell `C` into the process's log, `wC`
 writes `100 * (p + 1) + k + 1` (process `p`, operation `k`) to cell `C`.
 For each program it runs the model's `explore` and prints the number of
 explored executions and the final state of each, as
-`count|cells/log:log:... cells/log:...`. The Rust test compares the set of
-final states with Crucible's DPOR and exhaustive explorers. -/
+`count|cells/log:log:... cells/log:...`. The `check-crucible-lean-models` task compares the set of
+final states with every interleaving of the program. -/
 
 open CrucibleDpor
 

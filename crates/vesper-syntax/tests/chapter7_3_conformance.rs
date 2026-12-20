@@ -153,3 +153,66 @@ fn manuscript_chapter7_3_model_brands_and_existentials_parse_and_lower_losslessl
         )
     );
 }
+
+#[test]
+fn receiverless_static_trait_functions_and_call_forms_parse_losslessly() {
+    let source = r#"pub trait WireCodec {
+    type Wire: mod copy;
+    fn encode(in self) -> Self::Wire;
+    fn decode(w: Self::Wire) -> Self;
+    fn magic() -> u64;
+}
+
+pub copy struct Uuid {
+    bits: u64,
+}
+
+impl WireCodec for Uuid {
+    type Wire = u64;
+    fn encode(in self) -> u64 { self.bits }
+    fn decode(w: u64) -> Self { Uuid { bits: w +% Self::magic() } }
+    fn magic() -> u64 { 10 }
+}
+
+pub model BigEndianUuidCodec: WireCodec for Uuid {
+    type Wire = u64;
+    fn encode(in self) -> u64 { self.bits }
+    fn decode(w: u64) -> Self { Uuid { bits: w +% Self::magic() } }
+    fn magic() -> u64 { 20 }
+}
+
+pub fn round_trip[T: WireCodec](in x: T) -> T {
+    let w = x.encode();
+    let _ = T::magic();
+    let _ = WireCodec::decode[T](w);
+    T::decode(w)
+}
+
+pub fn run_all() -> Uuid {
+    let a = Uuid::decode(1);
+    let b = BigEndianUuidCodec::decode(a.bits);
+    let c = WireCodec::decode[Uuid](b.bits);
+    let d: Uuid = WireCodec::decode(c.bits);
+    d
+}
+"#;
+    let parsed = parse_clean(source);
+    let Item::Trait(wire_trait) = &parsed.module.items[FIRST_INDEX] else {
+        panic!("expected WireCodec Trait");
+    };
+    assert_eq!(wire_trait.name, "WireCodec");
+    assert_eq!(wire_trait.methods.len(), 3);
+    assert_eq!(wire_trait.methods[FIRST_INDEX].name, "encode");
+    assert_eq!(
+        wire_trait.methods[FIRST_INDEX].params[FIRST_INDEX].name,
+        "self"
+    );
+    assert_eq!(wire_trait.methods[SECOND_INDEX].name, "decode");
+    assert_eq!(wire_trait.methods[SECOND_INDEX].params.len(), 1);
+    assert_eq!(
+        wire_trait.methods[SECOND_INDEX].params[FIRST_INDEX].name,
+        "w"
+    );
+    assert_eq!(wire_trait.methods[THIRD_INDEX].name, "magic");
+    assert!(wire_trait.methods[THIRD_INDEX].params.is_empty());
+}

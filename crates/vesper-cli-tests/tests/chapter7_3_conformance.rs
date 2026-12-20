@@ -288,4 +288,128 @@ fn tier3_chapter7_3_wasm_builds_succeed() {
         EXISTENTIAL_POLYMORPHISM_PROGRAM,
         WASM_TARGET,
     );
+    assert_build_ok(
+        "ch7_3_static_trait_fn_wasm",
+        STATIC_TRAIT_FN_PROGRAM,
+        WASM_TARGET,
+    );
+}
+
+const STATIC_TRAIT_FN_PROGRAM: &str = r#"pub trait WireCodec {
+    type Wire: mod copy;
+    fn encode(in self) -> Self::Wire;
+    fn decode(w: Self::Wire) -> Self;
+    fn magic() -> u64;
+}
+
+copy struct Uuid {
+    bits: u64,
+}
+
+impl WireCodec for Uuid {
+    type Wire = u64;
+    fn encode(in self) -> u64 { self.bits }
+    fn decode(w: u64) -> Self { Uuid { bits: w +% Self::magic() } }
+    fn magic() -> u64 { 3 }
+}
+
+pub model BigEndianUuidCodec: WireCodec for Uuid {
+    type Wire = u64;
+    fn encode(in self) -> u64 { self.bits }
+    fn decode(w: u64) -> Self { Uuid { bits: w +% Self::magic() } }
+    fn magic() -> u64 { 8 }
+}
+
+fn round_trip[T: WireCodec](in x: T) -> T {
+    let _ = T::magic();
+    T::decode(x.encode())
+}
+
+fn main() -> u64 {
+    let a = Uuid::decode(1);
+    let b = {
+        use model BigEndianUuidCodec;
+        Uuid::decode(2)
+    };
+    let c = BigEndianUuidCodec::decode(1);
+    let d = round_trip(in Uuid { bits: 2 });
+    let e = WireCodec::decode[Uuid](3);
+    let f: Uuid = WireCodec::decode(5);
+    a.bits +% b.bits +% c.bits +% d.bits +% e.bits +% f.bits
+}
+"#;
+
+#[test]
+fn tier1_receiverless_static_trait_functions_run() {
+    assert_accepted("ch7_3_static_trait_fns", STATIC_TRAIT_FN_PROGRAM);
+    assert_run_prints(
+        "ch7_3_static_trait_fns_run",
+        STATIC_TRAIT_FN_PROGRAM,
+        EXPECTED_42,
+    );
+}
+
+#[test]
+fn tier2_static_trait_function_diagnostics_are_enforced() {
+    assert_rejected(
+        "ch7_3_static_self_mismatch",
+        r#"pub trait Zero {
+    fn zero() -> Self;
+}
+copy struct S { x: u64 }
+impl Zero for S {
+    fn zero(in self) -> S { self }
+}
+fn main() -> u64 { 0 }
+"#,
+        "E0602",
+        "",
+    );
+
+    assert_rejected(
+        "ch7_3_static_unconstrained_self",
+        r#"pub trait Tag {
+    fn tag() -> u64;
+}
+copy struct S { x: u64 }
+impl Tag for S {
+    fn tag() -> u64 { 1 }
+}
+fn main() -> u64 { Tag::tag() }
+"#,
+        "E0607",
+        "",
+    );
+
+    assert_rejected(
+        "ch7_3_static_dot_call",
+        r#"pub trait WireCodec {
+    fn decode(w: u64) -> Self;
+}
+copy struct Uuid { bits: u64 }
+impl WireCodec for Uuid {
+    fn decode(w: u64) -> Self { Uuid { bits: w } }
+}
+fn main() -> u64 {
+    let u = Uuid { bits: 1 };
+    let v = u.decode(2);
+    v.bits
+}
+"#,
+        "E0608",
+        "",
+    );
+
+    assert_rejected(
+        "ch7_3_static_dyn_object_safety",
+        r#"pub trait WireCodec {
+    fn encode(in self) -> u64;
+    fn decode(w: u64) -> Self;
+}
+fn bad(in x: dyn WireCodec) -> u64 { 0 }
+fn main() -> u64 { 0 }
+"#,
+        "E0630",
+        "",
+    );
 }

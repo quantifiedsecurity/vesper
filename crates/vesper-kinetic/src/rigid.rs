@@ -42,7 +42,6 @@
 
 use crate::coloring::{Colorer, ColoringError, ConstraintBodies};
 use crate::gjk::{GjkError, Shape};
-#[cfg(vesper_port)]
 use crate::gjk::{
     PORT_CAPSULE_RADIUS, PORT_CAPSULE_WORDS, PORT_POINT_WORDS, PORT_SEPARATION_WORDS,
     PORT_SPHERE_RADIUS, PORT_SPHERE_WORDS, PortShapeKind,
@@ -516,52 +515,35 @@ impl State {
 /// Word offsets of a body's fields in the port's packed f32 body record:
 /// position, orientation, linear and angular velocity, then the inverse
 /// mass, inverse inertia, inertia frame and frame flag.
-#[cfg(vesper_port)]
 const PORT_BODY_X: usize = 0;
-#[cfg(vesper_port)]
 const PORT_BODY_Q: usize = 3;
-#[cfg(vesper_port)]
 const PORT_BODY_V: usize = 7;
-#[cfg(vesper_port)]
 const PORT_BODY_W: usize = 10;
 /// Words of a body record in the port solver (`BODY` in solve.ves).
-#[cfg(vesper_port)]
 const PORT_BODY_WORDS: usize = 22;
 /// Words of a quaternion.
-#[cfg(vesper_port)]
 const PORT_QUAT_WORDS: usize = 4;
 /// Frame flag of a body record: the body has an inertia frame.
-#[cfg(vesper_port)]
 const PORT_FRAME_SET: f32 = 1.0;
 /// Frame flag of a body record: the body has no inertia frame.
-#[cfg(vesper_port)]
 const PORT_FRAME_UNSET: f32 = 0.0;
 /// The port's "no body" index (a manifold or joint against the world).
-#[cfg(vesper_port)]
 const PORT_NO_BODY: u32 = u32::MAX;
 /// Core points of a lone point (sphere) and of a segment (capsule).
-#[cfg(vesper_port)]
 const PORT_SINGLE_POINT: usize = 1;
-#[cfg(vesper_port)]
 const PORT_CAPSULE_POINTS: usize = 2;
 /// Words of the largest shape the port takes: a full hull's points, or a
 /// core and its radius.
-#[cfg(vesper_port)]
 pub(crate) const PORT_SHAPE_MAX_WORDS: usize = PORT_POINT_WORDS * MAX_HULL_VERTICES + 1;
 /// A box's corners, and the bits of a corner index that pick `+x`, `+y`
 /// and `+z`.
-#[cfg(vesper_port)]
 const PORT_BOX_CORNERS: usize = 8;
-#[cfg(vesper_port)]
 const PORT_BOX_X_BIT: usize = 1;
-#[cfg(vesper_port)]
 const PORT_BOX_Y_BIT: usize = 2;
-#[cfg(vesper_port)]
 const PORT_BOX_Z_BIT: usize = 4;
 
 /// The port solver's packed tick state (`RigidWorld::solve`), kept to
 /// reuse its buffers.
-#[cfg(vesper_port)]
 #[derive(Debug, Default)]
 struct SolveScratch {
     bodies: Vec<f32>,
@@ -581,12 +563,6 @@ pub struct RigidWorld {
     bodies: Vec<State>,
     tick: u64,
     // Per-tick scratch.
-    #[cfg(not(vesper_port))]
-    prev: Vec<(V3, Q)>,
-    #[cfg(not(vesper_port))]
-    prev_vel: Vec<(V3, V3)>,
-    #[cfg(not(vesper_port))]
-    integrated: Vec<(V3, Q)>,
     manifolds: Vec<ContactManifold>,
     saved_manifolds: Vec<ContactManifold>,
     constraint_bodies: Vec<ConstraintBodies>,
@@ -610,11 +586,7 @@ pub struct RigidWorld {
     saved_asleep: Vec<bool>,
     saved_sleep_ticks: Vec<u32>,
     island: Vec<u32>,
-    #[cfg(not(vesper_port))]
-    island_awake: Vec<bool>,
-    #[cfg(vesper_port)]
     sleep_scratch: sleep::SleepScratch,
-    #[cfg(vesper_port)]
     solve_scratch: SolveScratch,
     deferred: Vec<u32>,
     // Continuous collision detection.
@@ -891,7 +863,6 @@ fn gjk_shape(core: &[[f64; 3]], radius: f64) -> Shape<'_> {
     }
 }
 
-#[cfg(vesper_port)]
 fn pack_world_shape<'a>(
     core: &[[f64; 3]],
     radius: f64,
@@ -926,27 +897,20 @@ fn pack_world_shape<'a>(
 
 /// Word offsets of a contact candidate in the port's manifold buffers:
 /// the point on `a` (3), the point on `b` (3), the depth.
-#[cfg(vesper_port)]
 const PORT_CAND_POINT_A: usize = 0;
-#[cfg(vesper_port)]
 const PORT_CAND_POINT_B: usize = 3;
-#[cfg(vesper_port)]
 const PORT_CAND_DEPTH: usize = 6;
 /// Words of a contact candidate.
-#[cfg(vesper_port)]
 const PORT_CANDIDATE_WORDS: usize = 7;
 /// Most candidates one pair yields in the port: the separation's witness
 /// pair and one per core vertex of either shape.
-#[cfg(vesper_port)]
 const PORT_MAX_CANDIDATES: usize = 1 + 2 * MAX_HULL_VERTICES;
 /// `rigid_pair_manifold` results above [`MAX_MANIFOLD_POINTS`] that this
 /// build reads as a narrowphase failure (any other is
 /// [`GjkError::Degenerate`]). The port returns 5 plus the GJK status
 /// (1 invalid shape, 2 no convergence, 3 degenerate), which gives 6, 7
 /// and 8, so these look one off; kept as they are.
-#[cfg(vesper_port)]
 const PORT_MANIFOLD_INVALID_SHAPE: u64 = 7;
-#[cfg(vesper_port)]
 const PORT_MANIFOLD_NO_CONVERGENCE: u64 = 8;
 
 /// A candidate contact in world coordinates: points on `a` and `b` and the
@@ -1176,12 +1140,6 @@ impl RigidWorld {
             colliders: colliders.to_vec(),
             bodies: states,
             tick: 0,
-            #[cfg(not(vesper_port))]
-            prev: vec![([0.0; 3], [0.0, 0.0, 0.0, 1.0]); n],
-            #[cfg(not(vesper_port))]
-            prev_vel: vec![([0.0; 3], [0.0; 3]); n],
-            #[cfg(not(vesper_port))]
-            integrated: vec![([0.0; 3], [0.0, 0.0, 0.0, 1.0]); n],
             manifolds: Vec::with_capacity(config.max_manifolds),
             saved_manifolds: Vec::with_capacity(config.max_manifolds),
             constraint_bodies: Vec::with_capacity(config.max_manifolds),
@@ -1203,11 +1161,7 @@ impl RigidWorld {
             saved_asleep: vec![false; n],
             saved_sleep_ticks: vec![0; n],
             island: vec![0; n],
-            #[cfg(not(vesper_port))]
-            island_awake: vec![false; n],
-            #[cfg(vesper_port)]
             sleep_scratch: sleep::SleepScratch::new(n),
-            #[cfg(vesper_port)]
             solve_scratch: SolveScratch::default(),
             deferred: Vec::with_capacity(max_pairs),
             ccd: None,
@@ -1896,7 +1850,6 @@ impl RigidWorld {
         let tol = MANIFOLD_MARGIN_FRACTION * f64::from(self.config.contact_margin)
             + MANIFOLD_REL_TOL * (scale + 1.0);
         let merge = CONTACT_MERGE_REL * (scale + CONTACT_MERGE_FLOOR);
-        #[cfg(vesper_port)]
         {
             self.pair_manifold_port(
                 a,
@@ -1914,81 +1867,8 @@ impl RigidWorld {
                 merge,
             )
         }
-        #[cfg(not(vesper_port))]
-        {
-            let shape_a = gjk_shape(verts_a, ra);
-            let shape_b = gjk_shape(verts_b, rb);
-            let sep = gjk::separation(&shape_a, &shape_b)
-                .map_err(|error| RigidError::Narrowphase { a, b, error })?;
-            if sep.distance > margin {
-                return Ok(None);
-            }
-            // Normal from b to a.
-            let n = [-sep.normal[0], -sep.normal[1], -sep.normal[2]];
-            let neg_n = sep.normal;
-            // Extents along n: a's lowest, b's highest.
-            let a_min = dot64(shape_a.support(neg_n), n);
-            let b_max = dot64(shape_b.support(n), n);
-            let mut cands = vec![Candidate {
-                pa: sep.point_a,
-                pb: sep.point_b,
-                depth: -sep.distance,
-            }];
-            // Vertices of b against a's support plane.
-            if verts_a.len() > 1 || verts_b.len() > 1 {
-                for v in verts_b.iter() {
-                    let s = axpy64(*v, rb, n);
-                    let depth = dot64(s, n) - a_min;
-                    if depth > -margin {
-                        let pa = axpy64(s, -depth, n);
-                        let probe = Shape::Sphere {
-                            center: pa,
-                            radius: 0.0,
-                        };
-                        if gjk::distance(&probe, &shape_a).is_ok_and(|d| d <= tol) {
-                            cands.push(Candidate { pa, pb: s, depth });
-                        }
-                    }
-                }
-                for u in verts_a.iter() {
-                    let s = axpy64(*u, -ra, n);
-                    let depth = b_max - dot64(s, n);
-                    if depth > -margin {
-                        let pb = axpy64(s, depth, n);
-                        let probe = Shape::Sphere {
-                            center: pb,
-                            radius: 0.0,
-                        };
-                        if gjk::distance(&probe, &shape_b).is_ok_and(|d| d <= tol) {
-                            cands.push(Candidate { pa: s, pb, depth });
-                        }
-                    }
-                }
-            }
-            reduce(&mut cands, n, merge);
-            let material = combine(ca.material, cb.material);
-            let mut m = ContactManifold {
-                a: a as u32,
-                b: Some(b as u32),
-                normal: n.map(|v| v as f32),
-                count: cands.len(),
-                points: [ContactPoint::default(); MAX_MANIFOLD_POINTS],
-                radius_a: ra as f32,
-                radius_b: rb as f32,
-                material,
-            };
-            for (p, c) in m.points.iter_mut().zip(&cands) {
-                let core_a = axpy64(c.pa, ra, n);
-                let core_b = axpy64(c.pb, -rb, n);
-                p.local_a = rotate64(conj(sa.q), sub64(core_a, to64(sa.x))).map(|v| v as f32);
-                p.local_b = rotate64(conj(sb.q), sub64(core_b, to64(sb.x))).map(|v| v as f32);
-                p.depth = c.depth as f32;
-            }
-            Ok(Some(m))
-        }
     }
 
-    #[cfg(vesper_port)]
     #[allow(clippy::too_many_arguments)]
     fn pair_manifold_port(
         &self,
@@ -2075,7 +1955,6 @@ impl RigidWorld {
 
     /// The substep solver in the port (vesper/src/solve.ves): the bodies,
     /// manifolds, joints and colour layers are packed once per tick.
-    #[cfg(vesper_port)]
     fn solve(&mut self) {
         /// Words of a manifold's header: the normal, the two radii and the
         /// four material coefficients.
@@ -2189,21 +2068,15 @@ impl RigidWorld {
 
 /// Words of a body record in `@vesper/kinetic::couple`: the solver's
 /// record and the bounding radius.
-#[cfg(vesper_port)]
 const COUPLE_BODY_STRIDE: usize = PORT_BODY_WORDS + 1;
-#[cfg(vesper_port)]
 const COUPLE_SHAPE_META_STRIDE: usize = 3;
-#[cfg(vesper_port)]
 const COUPLE_NO_PTS: u64 = 0;
-#[cfg(vesper_port)]
 const COUPLE_SINGLE_PT: u64 = PORT_SINGLE_POINT as u64;
-#[cfg(vesper_port)]
 const COUPLE_CAPSULE_NPTS: u64 = PORT_CAPSULE_POINTS as u64;
 
 impl RigidWorld {
     /// Pack rigid-body poses, inertia parameters, bounding radii and local
     /// collider core shapes for `@vesper/kinetic::couple`.
-    #[cfg(vesper_port)]
     pub(crate) fn pack_couple_state(
         &self,
         bodies: &mut Vec<f32>,
@@ -2288,7 +2161,6 @@ impl RigidWorld {
 
     /// Write back dynamic body positions and orientations projected during
     /// `@vesper/kinetic::couple`.
-    #[cfg(vesper_port)]
     pub(crate) fn unpack_couple_poses(&mut self, bodies: &[f32]) {
         for (b, s) in self.bodies.iter_mut().enumerate() {
             if s.inv_mass != 0.0 {
