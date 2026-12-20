@@ -1,13 +1,8 @@
 // @export abi 4
 
 use @vesper/codegen-freestanding::util::push64;
-use self::aarch64::{
-    encode as encode_aarch64,
-    encode_darwin_function,
-    encode_leaf,
-    encode_system_v_function as encode_aarch64_system_v,
-    encode_target as encode_aarch64_target,
-};
+use self::aarch64::{encode_leaf, encoded_block};
+
 use self::coff::write_coff;
 use self::dwarf::{absolute_frame, write_eh_frame};
 use self::elf::{write_elf, write_elf_unwind, write_riscv64_elf};
@@ -23,55 +18,78 @@ pub fn aarch64_integer_leaf(in words: Slice[u64]) -> ChunkSeq[u8] {
     encode_leaf(in words)
 }
 
+copy enum X86Output {
+    Leaf,
+    Relocatable,
+    WindowsFunction,
+    SystemVFunction,
+    WindowsFunctionDwarf,
+}
+
+// Keep the side tables paired with the exact code bytes they describe.
+fn x86_code(
+    in words: Slice[u64],
+    output: X86Output,
+) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u64]) {
+    let mut relocations = ChunkSeq::new[u64]();
+    let mut program = ChunkSeq::new[u8]();
+    let code = match output {
+        X86Output::Leaf => encode_block(in words, false, inout relocations),
+        X86Output::Relocatable => encode_block(in words, true, inout relocations),
+        X86Output::WindowsFunction =>
+            encode_windows_function(in words, inout relocations, inout program),
+        X86Output::SystemVFunction =>
+            encode_system_v_function(in words, inout relocations, inout program),
+        X86Output::WindowsFunctionDwarf =>
+            encode_dwarf_function(in words, true, inout relocations, inout program),
+    };
+    (code, program, relocations)
+}
+
 // An empty result declines the block before its symbol is defined.
 pub fn x86_64_integer_block(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut relocations = ChunkSeq::new[u64]();
-    encode_block(in words, false, inout relocations)
+    let (code, _program, _relocations) = x86_code(in words, X86Output::Leaf);
+    code
 }
 
 // Length-prefixed code followed by (displacement offset, relocation kind,
 // symbol ID) records, all fields encoded as little-endian u64s.
 pub fn x86_64_relocatable_block(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut relocations = ChunkSeq::new[u64]();
-    let code = encode_block(in words, true, inout relocations);
+    let (code, _program, relocations) = x86_code(in words, X86Output::Relocatable);
+
     relocation_packet(in code, in relocations)
 }
 
 // Length-prefixed code and Windows UNWIND_INFO, followed by relocation records.
 pub fn x86_64_windows_function(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut unwind = ChunkSeq::new[u8]();
-    let mut relocations = ChunkSeq::new[u64]();
-    let code = encode_windows_function(in words, inout relocations, inout unwind);
-    unwind_packet(in code, in unwind, in relocations)
+    let (code, program, relocations) = x86_code(in words, X86Output::WindowsFunction);
+
+    unwind_packet(in code, in program, in relocations)
 }
 
 // Length-prefixed code and DWARF call-frame instructions, followed by
 // relocation records. Offsets in the program are relative to the code start.
 pub fn x86_64_system_v_function(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut program = ChunkSeq::new[u8]();
-    let mut relocations = ChunkSeq::new[u64]();
-    let code = encode_system_v_function(in words, inout relocations, inout program);
+    let (code, program, relocations) = x86_code(in words, X86Output::SystemVFunction);
+
     unwind_packet(in code, in program, in relocations)
 }
 
 pub fn aarch64_system_v_function(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut program = ChunkSeq::new[u8]();
-    let mut relocations = ChunkSeq::new[u64]();
-    let code = encode_aarch64_system_v(in words, inout relocations, inout program);
+    let (code, program, relocations) = encoded_block(in words, true, false, true);
+
     unwind_packet(in code, in program, in relocations)
 }
 
 pub fn aarch64_darwin_function(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut program = ChunkSeq::new[u8]();
-    let mut relocations = ChunkSeq::new[u64]();
-    let code = encode_darwin_function(in words, inout relocations, inout program);
+    let (code, program, relocations) = encoded_block(in words, true, true, true);
+
     unwind_packet(in code, in program, in relocations)
 }
 
 pub fn x86_64_windows_dwarf_function(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut program = ChunkSeq::new[u8]();
-    let mut relocations = ChunkSeq::new[u64]();
-    let code = encode_dwarf_function(in words, true, inout relocations, inout program);
+    let (code, program, relocations) = x86_code(in words, X86Output::WindowsFunctionDwarf);
+
     unwind_packet(in code, in program, in relocations)
 }
 
@@ -103,14 +121,14 @@ pub fn aarch64_eh_frame(in functions: Slice[u64], in programs: Slice[u8]) -> Chu
 }
 
 pub fn aarch64_relocatable_block(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut relocations = ChunkSeq::new[u64]();
-    let code = encode_aarch64(in words, true, inout relocations);
+    let (code, _program, relocations) = encoded_block(in words, true, false, false);
+
     relocation_packet(in code, in relocations)
 }
 
 pub fn aarch64_darwin_relocatable_block(in words: Slice[u64]) -> ChunkSeq[u8] {
-    let mut relocations = ChunkSeq::new[u64]();
-    let code = encode_aarch64_target(in words, true, true, inout relocations);
+    let (code, _program, relocations) = encoded_block(in words, true, true, false);
+
     relocation_packet(in code, in relocations)
 }
 

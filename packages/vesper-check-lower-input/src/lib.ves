@@ -85,7 +85,6 @@ use @vesper/ast::{
     none,
     param_at,
     pat_at,
-    push_symbol,
     saturate_trait_defaults,
     symbol_eq,
     symbol_eq_bytes,
@@ -1123,10 +1122,8 @@ fn prepare_contracts_and_emit(in a: Ast) -> Option[Ast] {
     if needs_emit_effect(in prepared) {
         ensure_emit_effect(inout prepared);
     }
-    if has_contracts(in prepared) {
-        if elaborate_contracts(inout prepared).is_some() {
-            return Option::None;
-        }
+    if has_contracts(in prepared) && elaborate_contracts(inout prepared).is_some() {
+        return Option::None;
     }
     Option::Some(prepared)
 }
@@ -1496,6 +1493,18 @@ fn typed_of_prepared(
     }
 }
 
+fn generator_step_answers(in ck: Ck, in a: Ast) -> Option[ChunkSeq[u64]] {
+    if ck.queries.is_empty() {
+        return Option::None;
+    }
+    let mut answers = ChunkSeq::new[u64]();
+    if answer_generator_step_queries(in ck, in a, inout answers) {
+        Option::Some(answers)
+    } else {
+        Option::None
+    }
+}
+
 fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) -> Option[Typed] {
     let typing = if generators {
         lowering_typing_input_words_of(in source, in a)
@@ -1507,7 +1516,7 @@ fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) 
         return Option::None;
     }
     let w = checked_collected_of(in a);
-    let mut answers = ChunkSeq::new[u64]();
+    let answers = ChunkSeq::new[u64]();
     let answer_texts = ChunkSeq::new[u8]();
     // The front end found the module clean before a lowering is asked for: the
     // lowered generators' own bodies may still report rows the diagnostics
@@ -1525,12 +1534,12 @@ fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) 
             in answers,
             in answer_texts,
         );
-        if !ck.queries.is_empty() && answer_generator_step_queries(in ck, in a, inout answers) {
+        if let Option::Some(resolved) = generator_step_answers(in ck, in a) {
             ck = run_core_typing(
                 in typing,
                 false,
                 verification_regions,
-                in answers,
+                in resolved,
                 in answer_texts,
             );
         }
@@ -4184,10 +4193,8 @@ fn optimizer_types_kind(
     if needs_emit_effect(in ast) {
         ensure_emit_effect(inout ast);
     }
-    if has_contracts(in ast) {
-        if elaborate_contracts(inout ast).is_some() {
-            return Option::None;
-        }
+    if has_contracts(in ast) && elaborate_contracts(inout ast).is_some() {
+        return Option::None;
     }
     let mut code = PRODUCED;
     if has_modal(in ast) {
@@ -4298,15 +4305,15 @@ pub fn expression_type_rows_why(
     // projection: the marker bounds of its declarations are not Pact traits.
     if has_modal(in a) {
         let runtime = project(in a, source.len(), true);
-        return expression_type_rows_plain(in source, in runtime, in spans, inout why);
+        return expression_type_rows_plain(in source, in runtime, in spans.as_slice(), inout why);
     }
-    expression_type_rows_plain(in source, in a, in spans, inout why)
+    expression_type_rows_plain(in source, in a, in spans.as_slice(), inout why)
 }
 
 fn expression_type_rows_plain(
     in source: Str,
     in a: Ast,
-    in spans: ChunkSeq[u64],
+    in spans: Slice[u64],
     inout why: u64,
 ) -> Option[TypeRows] {
     let base = stage2_heap_mark();
@@ -4737,9 +4744,7 @@ fn put_pact_bytes(inout words: ChunkSeq[u64], in bytes: Slice[u8]) {
 }
 
 fn put_pact_sym(in a: Ast, sym: u32, inout words: ChunkSeq[u64]) {
-    let mut buf = ChunkSeq::new[u8]();
-    push_symbol(in a, sym, inout buf);
-    put_pact_bytes(inout words, in buf.as_slice());
+    put_pact_bytes(inout words, in name_text(in a, sym).as_bytes());
 }
 
 fn lookup_conf_assoc_ty(in a: Ast, conf_assoc_list: u32, assoc_sym: u32) -> u32 {
@@ -4761,9 +4766,7 @@ fn symbol_eq_bytes_ast(in a: Ast, left: u32, right: u32) -> bool {
     if left == right {
         return true;
     }
-    let mut right_bytes = ChunkSeq::new[u8]();
-    push_symbol(in a, right, inout right_bytes);
-    symbol_eq_bytes(in a, left, in right_bytes.as_slice())
+    symbol_eq_bytes(in a, left, in name_text(in a, right).as_bytes())
 }
 
 fn put_pact_type(
@@ -4870,18 +4873,7 @@ fn lowered_has_function(in lowered_mod: Ast, in target_bytes: Slice[u8]) -> bool
     false
 }
 
-fn append_pact_lean_section(
-    in orig: Ast,
-    in lowered_mod: Ast,
-    source_len: u64,
-    inout words: ChunkSeq[u64],
-) {
-    if orig.traits.is_empty() && orig.confs.is_empty() {
-        return;
-    }
-    let mut sat = ast_clone_in_heap(in orig);
-    saturate_trait_defaults(inout sat);
-
+fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u32], ChunkSeq[u32]) {
     let mut trait_ids = ChunkSeq::new[u32]();
     let mut conf_ids = ChunkSeq::new[u32]();
     for i in 0..sat.m_items.len() {
@@ -4925,6 +4917,44 @@ fn append_pact_lean_section(
             }
         }
     }
+    (trait_ids, conf_ids)
+}
+
+// Encode the count and each type generic in source order. Return whether
+// this list also contained a row generic.
+fn put_type_generics(in sat: Ast, generics: u32, inout words: ChunkSeq[u64]) -> bool {
+    let count_at = words.len();
+    words.push(0);
+    let mut count: u64 = 0;
+    let mut has_row = false;
+    for g in 0..list_len(in sat, generics) {
+        let gid = list_at(in sat, generics, g);
+        if let Option::Some(gn) = sat.generics.get(idx_from_raw[GenericNode](gid)) {
+            if gn.row {
+                has_row = true;
+            } else {
+                count = count +% 1;
+                put_pact_sym(in sat, gn.name, inout words);
+            }
+        }
+    }
+    let _ = words.try_set(count_at, count);
+    has_row
+}
+
+fn append_pact_lean_section(
+    in orig: Ast,
+    in lowered_mod: Ast,
+    source_len: u64,
+    inout words: ChunkSeq[u64],
+) {
+    if orig.traits.is_empty() && orig.confs.is_empty() {
+        return;
+    }
+    let mut sat = ast_clone_in_heap(in orig);
+    saturate_trait_defaults(inout sat);
+
+    let (trait_ids, conf_ids) = pact_items(in sat, in lowered_mod, source_len);
     if trait_ids.is_empty() && conf_ids.is_empty() {
         return;
     }
@@ -4938,18 +4968,9 @@ fn append_pact_lean_section(
             Option::None => continue,
         };
         put_pact_sym(in sat, tr.name, inout words);
-        let mut type_gens = ChunkSeq::new[u32]();
-        let mut has_row_gen = false;
-        for g in 0..list_len(in sat, tr.generics) {
-            let gid = list_at(in sat, tr.generics, g);
-            if let Option::Some(gn) = sat.generics.get(idx_from_raw[GenericNode](gid)) {
-                if gn.row {
-                    has_row_gen = true;
-                } else {
-                    type_gens.push(gn.name);
-                }
-            }
-        }
+        let monad_at = words.len();
+        words.push(0);
+        let has_row_gen = put_type_generics(in sat, tr.generics, inout words);
         let mut any_method_eff = false;
         let method_total = list_len(in sat, tr.methods);
         for m in 0..method_total {
@@ -4960,11 +4981,7 @@ fn append_pact_lean_section(
             }
         }
         let has_monad: u64 = if has_row_gen || any_method_eff { 1 } else { 0 };
-        words.push(has_monad);
-        words.push(type_gens.len());
-        for g in 0..type_gens.len() {
-            put_pact_sym(in sat, type_gens.try_get(g).unwrap_or(0), inout words);
-        }
+        let _ = words.try_set(monad_at, has_monad);
         let assoc_total = list_len(in sat, tr.assoc);
         words.push(assoc_total);
         for a_idx in 0..assoc_total {
@@ -5023,19 +5040,7 @@ fn append_pact_lean_section(
         if has_model {
             put_pact_sym(in sat, cf.model, inout words);
         }
-        let mut type_gens = ChunkSeq::new[u32]();
-        for g in 0..list_len(in sat, cf.generics) {
-            let gid = list_at(in sat, cf.generics, g);
-            if let Option::Some(gn) = sat.generics.get(idx_from_raw[GenericNode](gid)) {
-                if !gn.row {
-                    type_gens.push(gn.name);
-                }
-            }
-        }
-        words.push(type_gens.len());
-        for g in 0..type_gens.len() {
-            put_pact_sym(in sat, type_gens.try_get(g).unwrap_or(0), inout words);
-        }
+        let _ = put_type_generics(in sat, cf.generics, inout words);
         let where_total = list_len(in sat, cf.wheres);
         words.push(where_total);
         for k in 0..where_total {

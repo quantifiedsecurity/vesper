@@ -5,6 +5,7 @@
 // which @vesper/resonance already ports (`verify_realtime`, confine.ves),
 // with the Rust wrapper's effect numbering and finding text.
 
+use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/resonance::verify_realtime;
 use self::input::{
     B_INSTS,
@@ -54,14 +55,14 @@ use self::util::{NONE, contains, filled, find_row, g, intern_str, put, putn, put
 // Whether function `func`'s CFG has a cycle reachable from its entry block
 // (`has_loops`: natural loops are such cycles, and the DFS also finds the
 // irreducible ones).
-fn has_loops(in ctx: Cx, func: u64) -> bool {
+fn has_loops(inout ctx: Cx, func: u64) -> bool {
     let block_count = fw(in ctx, func, F_NBLOCKS);
     if block_count == 0 {
         return false;
     }
     let mut state = filled(block_count, Color::White);
     // (block, next successor index)
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut stack = take_vector[u64](inout ctx.work.words);
     stack.push(0);
     stack.push(0);
     st(inout state, 0, Color::Grey);
@@ -97,11 +98,14 @@ fn has_loops(in ctx: Cx, func: u64) -> bool {
                 stack.push(succ);
                 stack.push(0);
             } else if succ_state == Color::Grey {
+                return_vector[u64](inout ctx.work.words, sink stack);
                 return true;
             }
         }
     }
-    false
+    let answer = false;
+    return_vector[u64](inout ctx.work.words, sink stack);
+    answer
 }
 
 // The realtime graph: per node name, known, frame, loops, bound, effects
@@ -288,7 +292,7 @@ pub fn verify(
         }
         let mut loops: u64 = Loops::None;
         let mut bound: u64 = 0;
-        if has_loops(in ctx, i) {
+        if has_loops(inout ctx, i) {
             let policy_row = find_row(in ctx.policy.rt_loop_bounds, KV_ROW_WORDS, name);
             if policy_row == NONE {
                 loops = Loops::Unbounded;
@@ -297,7 +301,7 @@ pub fn verify(
                 bound = g(in ctx.policy.rt_loop_bounds, (policy_row *% KV_ROW_WORDS) +% KV_VALUE);
             }
         }
-        let mut effects: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut effects = take_vector[u64](inout ctx.work.words);
         policy_effects(in ctx, name, inout effects);
         // Effects of inlined functions (#959).
         let inlined_at = fw(in ctx, i, F_INLINED);
@@ -305,9 +309,10 @@ pub fn verify(
             policy_effects(in ctx, pw(in ctx, inlined_at +% k), inout effects);
         }
         let node = add_node(inout graph, name, 1, frame, loops, bound, in effects);
+        return_vector[u64](inout ctx.work.words, sink effects);
     }
     // Calls, with call-site positions in layout order.
-    let mut sites: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut sites = take_vector[u64](inout ctx.work.words);
     for i in 0..ctx.fn_count {
         let caller_name = fw(in ctx, i, F_KEY);
         let first = fw(in ctx, i, F_INSTS);
@@ -332,6 +337,7 @@ pub fn verify(
                             put(inout ctx.error_text, ":");
                             putn(inout ctx.error_text, index);
                             ctx.failed = true;
+                            return_vector[u64](inout ctx.work.words, sink sites);
                             return;
                         }
                     } else if ext_kind == EXT_TESTCASE || ext_kind == EXT_LIBCALL {
@@ -343,6 +349,7 @@ pub fn verify(
                         puts(inout ctx.error_text, in ctx.names, pw(in ctx, ext_at +% X_S2));
                         put(inout ctx.error_text, ")");
                         ctx.failed = true;
+                        return_vector[u64](inout ctx.work.words, sink sites);
                         return;
                     }
                     let mut callee = find_node(in graph, callee_name);
@@ -352,7 +359,7 @@ pub fn verify(
                             RT_SYMBOL_WORDS,
                             callee_name,
                         );
-                        let mut effects: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        let mut effects = take_vector[u64](inout ctx.work.words);
                         if policy_row == NONE {
                             callee = add_node(
                                 inout graph,
@@ -385,6 +392,7 @@ pub fn verify(
                                 in effects,
                             );
                         }
+                        return_vector[u64](inout ctx.work.words, sink effects);
                     }
                     graph.calls.push(i);
                     graph.calls.push(callee);
@@ -400,7 +408,7 @@ pub fn verify(
     }
     let node_count = graph.nodes.len() / NW;
     // Roots.
-    let mut roots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut roots = take_vector[u64](inout ctx.work.words);
     for k in 0..ctx.policy.rt_roots.len() / RT_ROOT_WORDS {
         let base = k *% RT_ROOT_WORDS;
         let root = g(in ctx.policy.rt_roots, base +% ROW_KEY);
@@ -410,6 +418,8 @@ pub fn verify(
             puts(inout ctx.error_text, in ctx.names, root);
             put(inout ctx.error_text, "' was not emitted");
             ctx.failed = true;
+            return_vector[u64](inout ctx.work.words, sink roots);
+            return_vector[u64](inout ctx.work.words, sink sites);
             return;
         }
         roots.push(id);
@@ -417,9 +427,9 @@ pub fn verify(
         roots.push(g(in ctx.policy.rt_roots, base +% RT_ROOT_BUDGET));
     }
     // Effect codes: distinct effect names in first-use order.
-    let mut effect_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fns: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut pool: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut effect_names = take_vector[u64](inout ctx.work.words);
+    let mut fns = take_vector[u64](inout ctx.work.words);
+    let mut pool = take_vector[u64](inout ctx.work.words);
     for i in 0..node_count {
         let base = i *% NW;
         let eff_first = pool.len();
@@ -448,7 +458,7 @@ pub fn verify(
         fns.push(site_first);
         fns.push(site_count);
     }
-    let mut allowed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut allowed = take_vector[u64](inout ctx.work.words);
     if ctx.policy.rt_has_allowed {
         for k in 0..ctx.policy.rt_allowed.len() {
             let code = intern_effect(inout effect_names, g(in ctx.policy.rt_allowed, k));
@@ -488,6 +498,12 @@ pub fn verify(
         put(inout ctx.error_text, "realtime verifier: unknown function id ");
         putn(inout ctx.error_text, g(in result, UNKNOWN_ID_WORD));
         ctx.failed = true;
+        return_vector[u64](inout ctx.work.words, sink allowed);
+        return_vector[u64](inout ctx.work.words, sink pool);
+        return_vector[u64](inout ctx.work.words, sink fns);
+        return_vector[u64](inout ctx.work.words, sink effect_names);
+        return_vector[u64](inout ctx.work.words, sink roots);
+        return_vector[u64](inout ctx.work.words, sink sites);
         return;
     }
     if status == Status::UnknownIndirectSite {
@@ -496,6 +512,12 @@ pub fn verify(
         put(inout ctx.error_text, " in fn ");
         putn(inout ctx.error_text, g(in result, UNKNOWN_ID_WORD));
         ctx.failed = true;
+        return_vector[u64](inout ctx.work.words, sink allowed);
+        return_vector[u64](inout ctx.work.words, sink pool);
+        return_vector[u64](inout ctx.work.words, sink fns);
+        return_vector[u64](inout ctx.work.words, sink effect_names);
+        return_vector[u64](inout ctx.work.words, sink roots);
+        return_vector[u64](inout ctx.work.words, sink sites);
         return;
     }
     let mut cursor: u64 = FIRST_FINDING_WORD;
@@ -589,6 +611,12 @@ pub fn verify(
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-stack-budget", message_at);
         }
     }
+    return_vector[u64](inout ctx.work.words, sink allowed);
+    return_vector[u64](inout ctx.work.words, sink pool);
+    return_vector[u64](inout ctx.work.words, sink fns);
+    return_vector[u64](inout ctx.work.words, sink effect_names);
+    return_vector[u64](inout ctx.work.words, sink roots);
+    return_vector[u64](inout ctx.work.words, sink sites);
 }
 
 fn intern_effect(inout effects: ChunkSeq[u64], effect: u64) -> u64 {

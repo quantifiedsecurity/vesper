@@ -2030,6 +2030,30 @@ pub fn ingest_dir(
     ingest_at(inout r, in root, durable, domain, in path, 0);
 }
 
+struct DirectoryListing {
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+struct TreeMetadata {
+    kinds: ChunkSeq[u8],
+    digests: ChunkSeq[u8],
+    sizes: ChunkSeq[u64],
+}
+
+struct FoldedNames {
+    folded: ChunkSeq[u8],
+    fends: ChunkSeq[u64],
+}
+
+struct TreeEntries {
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    kinds: ChunkSeq[u8],
+    digests: ChunkSeq[u8],
+    sizes: ChunkSeq[u64],
+}
+
 fn ingest_at(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
@@ -2041,26 +2065,29 @@ fn ingest_at(
     if depth >= MAX_TREE_DEPTH {
         fail_too_deep(inout r);
     }
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut listing = DirectoryListing { names: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
     let mut lerr: u64 = 0;
-    list_dir(inout r, in dir, inout names, inout ends, inout lerr);
-    let count = ends.len();
+    list_dir(inout r, in dir, inout listing.names, inout listing.ends, inout lerr);
+    let count = listing.ends.len();
     let mut slots = slot_table(count);
-    let mut folded: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](names.len());
-    let mut fends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut kinds: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count);
-    let mut digests: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count *% 32);
-    let mut sizes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut canonical = FoldedNames {
+        folded: ChunkSeq::with_capacity[u8](listing.names.len()),
+        fends: ChunkSeq::with_capacity[u64](count),
+    };
+    let mut meta = TreeMetadata {
+        kinds: ChunkSeq::with_capacity[u8](count),
+        digests: ChunkSeq::with_capacity[u8](count *% 32),
+        sizes: ChunkSeq::with_capacity[u64](count),
+    };
     let mut k: u64 = 0;
     loop {
         if k >= count {
             break;
         }
-        let a = start_of(in ends.as_slice(), k);
-        let b = word(in ends.as_slice(), k);
-        let path = join_path(in dir, in names[a..b]);
-        let code = name_code(in names[a..b]);
+        let a = start_of(in listing.ends.as_slice(), k);
+        let b = word(in listing.ends.as_slice(), k);
+        let path = join_path(in dir, in listing.names[a..b]);
+        let code = name_code(in listing.names[a..b]);
         if code != 0 {
             begin(inout r);
             rep_bytes(inout r, in path.as_slice());
@@ -2074,9 +2101,9 @@ fn ingest_at(
         }
         if m.kind == K_DIR {
             ingest_at(inout r, in root, durable, domain, in path.as_slice(), depth +% 1);
-            kinds.push(3);
-            digests.extend(in r[2..ID_BYTES]);
-            sizes.push(0);
+            meta.kinds.push(3);
+            meta.digests.extend(in r[2..ID_BYTES]);
+            meta.sizes.push(0);
         } else if m.kind == K_FILE {
             let f = open_input(inout r, in path.as_slice());
             let mut xerr: u64 = 0;
@@ -2088,26 +2115,31 @@ fn ingest_at(
                 put_core_file(inout r, in root, durable, domain, sink f);
             }
             if exec != 0 {
-                kinds.push(2);
+                meta.kinds.push(2);
             } else {
-                kinds.push(1);
+                meta.kinds.push(1);
             }
-            digests.extend(in r[2..ID_BYTES]);
-            sizes.push(read_word(in r.as_slice(), ID_BYTES));
+            meta.digests.extend(in r[2..ID_BYTES]);
+            meta.sizes.push(read_word(in r.as_slice(), ID_BYTES));
         } else {
             fail_unsupported(inout r, in path.as_slice(), kind_code(m.kind));
         }
-        fold_into(in names[a..b], inout folded);
-        fends.push(folded.len());
-        let prev = fold_insert(in folded.as_slice(), in fends.as_slice(), inout slots, k);
+        fold_into(in listing.names[a..b], inout canonical.folded);
+        canonical.fends.push(canonical.folded.len());
+        let prev = fold_insert(
+            in canonical.folded.as_slice(),
+            in canonical.fends.as_slice(),
+            inout slots,
+            k,
+        );
         if prev != 0 {
             let j = prev -% 1;
-            let c = start_of(in ends.as_slice(), j);
-            let d = word(in ends.as_slice(), j);
+            let c = start_of(in listing.ends.as_slice(), j);
+            let d = word(in listing.ends.as_slice(), j);
             begin(inout r);
             r.push(T_CASE_COLLISION);
-            rep_bytes(inout r, in names[c..d]);
-            rep_bytes(inout r, in names[a..b]);
+            rep_bytes(inout r, in listing.names[c..d]);
+            rep_bytes(inout r, in listing.names[a..b]);
             raise_code(inout r, E_INVALID_TREE);
         }
         k = k +% 1;
@@ -2115,34 +2147,36 @@ fn ingest_at(
     if lerr != 0 {
         fail_io(inout r, OP_READ_DIR, in dir, lerr);
     }
-    let order = sorted_names(in names.as_slice(), in ends.as_slice(), count);
-    let mut snames: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](names.len());
-    let mut sends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut skinds: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count);
-    let mut sdigests: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count *% 32);
-    let mut ssizes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let order = sorted_names(in listing.names.as_slice(), in listing.ends.as_slice(), count);
+    let mut sorted = TreeEntries {
+        names: ChunkSeq::with_capacity[u8](listing.names.len()),
+        ends: ChunkSeq::with_capacity[u64](count),
+        kinds: ChunkSeq::with_capacity[u8](count),
+        digests: ChunkSeq::with_capacity[u8](count *% 32),
+        sizes: ChunkSeq::with_capacity[u64](count),
+    };
     let mut i: u64 = 0;
     loop {
         if i >= count {
             break;
         }
         let e = word(in order.as_slice(), i);
-        let a = start_of(in ends.as_slice(), e);
-        let b = word(in ends.as_slice(), e);
-        snames.extend(in names[a..b]);
-        sends.push(snames.len());
-        skinds.push(byte(in kinds.as_slice(), e));
+        let a = start_of(in listing.ends.as_slice(), e);
+        let b = word(in listing.ends.as_slice(), e);
+        sorted.names.extend(in listing.names[a..b]);
+        sorted.ends.push(sorted.names.len());
+        sorted.kinds.push(byte(in meta.kinds.as_slice(), e));
         let d = e *% 32;
-        sdigests.extend(in digests[d..(d +% 32)]);
-        ssizes.push(word(in sizes.as_slice(), e));
+        sorted.digests.extend(in meta.digests[d..(d +% 32)]);
+        sorted.sizes.push(word(in meta.sizes.as_slice(), e));
         i = i +% 1;
     }
     let enc = tree_encode_into(
-        in snames.as_slice(),
-        in sends.as_slice(),
-        in skinds.as_slice(),
-        in sdigests.as_slice(),
-        in ssizes.as_slice(),
+        in sorted.names.as_slice(),
+        in sorted.ends.as_slice(),
+        in sorted.kinds.as_slice(),
+        in sorted.digests.as_slice(),
+        in sorted.sizes.as_slice(),
     );
     check_children(inout r, in root, domain, in enc.as_slice());
     put_core_bytes(
@@ -2167,8 +2201,10 @@ fn tree_ok(in enc: Slice[u8]) -> bool {
     }
     let entries = (words -% 3) / 5;
     let mut slots = slot_table(entries);
-    let mut folded: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut fends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](entries);
+    let mut canonical = FoldedNames {
+        folded: ChunkSeq::new[u8](),
+        fends: ChunkSeq::with_capacity[u64](entries),
+    };
     let mut i: u64 = 0;
     loop {
         if i >= entries {
@@ -2180,9 +2216,16 @@ fn tree_ok(in enc: Slice[u8]) -> bool {
         }
         let at = word(in scan.as_slice(), w);
         let nlen = word(in scan.as_slice(), w +% 1);
-        fold_into(in enc[at..(at +% nlen)], inout folded);
-        fends.push(folded.len());
-        if fold_insert(in folded.as_slice(), in fends.as_slice(), inout slots, i) != 0 {
+        fold_into(in enc[at..(at +% nlen)], inout canonical.folded);
+        canonical.fends.push(canonical.folded.len());
+        if fold_insert(
+            in canonical.folded.as_slice(),
+            in canonical.fends.as_slice(),
+            inout slots,
+            i,
+        )
+            != 0
+        {
             return false;
         }
         i = i +% 1;
@@ -2577,19 +2620,18 @@ fn shard_entries(
     inout pends: ChunkSeq[u64],
     inout nlens: ChunkSeq[u64],
 ) eff [Ffi[CasFs], Fail[StoreErr]] {
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut listing = DirectoryListing { names: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
     let mut lerr: u64 = 0;
-    list_dir(inout r, in shard_path, inout names, inout ends, inout lerr);
+    list_dir(inout r, in shard_path, inout listing.names, inout listing.ends, inout lerr);
     let mut k: u64 = 0;
     loop {
-        if k >= ends.len() {
+        if k >= listing.ends.len() {
             break;
         }
-        let a = start_of(in ends.as_slice(), k);
-        let b = word(in ends.as_slice(), k);
-        let path = join_path(in shard_path, in names[a..b]);
-        if starts_with(in names[a..b], in shard) {
+        let a = start_of(in listing.ends.as_slice(), k);
+        let b = word(in listing.ends.as_slice(), k);
+        let path = join_path(in shard_path, in listing.names[a..b]);
+        if starts_with(in listing.names[a..b], in shard) {
             push_path(inout paths, inout pends, in path.as_slice());
             nlens.push(b -% a);
         } else {
@@ -2600,6 +2642,12 @@ fn shard_entries(
     if lerr != 0 {
         fail_io(inout r, OP_READ_DIR, in shard_path, lerr);
     }
+}
+
+struct ShardPaths {
+    raw: ChunkSeq[u8],
+    raw_ends: ChunkSeq[u64],
+    raw_nlens: ChunkSeq[u64],
 }
 
 // `shard_files`: the `<base>/<aa>/<hex>` files, sorted by path, as
@@ -2613,12 +2661,13 @@ fn shard_files(
     inout pends: ChunkSeq[u64],
     inout nlens: ChunkSeq[u64],
 ) eff [Ffi[CasFs], Fail[StoreErr]] {
-    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut raw_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut raw_nlens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut staged = ShardPaths {
+        raw: ChunkSeq::new[u8](),
+        raw_ends: ChunkSeq::new[u64](),
+        raw_nlens: ChunkSeq::new[u64](),
+    };
     let mut oerr: u64 = 0;
-    let mut shards: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut listing = DirectoryListing { names: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
     let mut lerr: u64 = 0;
     match CasFs::cfs_read_dir(in base, inout oerr) {
         Option::None => {
@@ -2627,43 +2676,43 @@ fn shard_files(
             }
             fail_io(inout r, OP_READ_DIR, in base, oerr);
         },
-        Option::Some(listing) => {
-            let mut d = listing;
+        Option::Some(directory) => {
+            let mut d = directory;
             let mut name = zeros(256);
             loop {
                 name.resize(256, 0);
                 if !dir_next(inout d, inout name, inout lerr) {
                     break;
                 }
-                shards.extend(in name.as_slice());
-                ends.push(shards.len());
+                listing.names.extend(in name.as_slice());
+                listing.ends.push(listing.names.len());
             }
             CasFs::cfs_dir_close(sink d);
         },
     }
     let mut k: u64 = 0;
     loop {
-        if k >= ends.len() {
+        if k >= listing.ends.len() {
             break;
         }
-        let a = start_of(in ends.as_slice(), k);
-        let b = word(in ends.as_slice(), k);
-        let shard_path = join_path(in base, in shards[a..b]);
+        let a = start_of(in listing.ends.as_slice(), k);
+        let b = word(in listing.ends.as_slice(), k);
+        let shard_path = join_path(in base, in listing.names[a..b]);
         let mut m = new_meta();
         let is_dir = meta_of(in shard_path.as_slice(), inout m) == 0 && m.kind == K_DIR;
         // `to_string_lossy` of a name that is not UTF-8 is never 2 bytes.
-        if !is_dir || (b -% a) != 2 || !is_utf8(in shards[a..b]) {
+        if !is_dir || (b -% a) != 2 || !is_utf8(in listing.names[a..b]) {
             push_path(inout stray, inout stray_ends, in shard_path.as_slice());
         } else {
             shard_entries(
                 inout r,
                 in shard_path.as_slice(),
-                in shards[a..b],
+                in listing.names[a..b],
                 inout stray,
                 inout stray_ends,
-                inout raw,
-                inout raw_ends,
-                inout raw_nlens,
+                inout staged.raw,
+                inout staged.raw_ends,
+                inout staged.raw_nlens,
             );
         }
         k = k +% 1;
@@ -2671,18 +2720,18 @@ fn shard_files(
     if lerr != 0 {
         fail_io(inout r, OP_READ_DIR, in base, lerr);
     }
-    let n = raw_ends.len();
-    let order = sorted_names(in raw.as_slice(), in raw_ends.as_slice(), n);
+    let n = staged.raw_ends.len();
+    let order = sorted_names(in staged.raw.as_slice(), in staged.raw_ends.as_slice(), n);
     let mut i: u64 = 0;
     loop {
         if i >= n {
             break;
         }
         let e = word(in order.as_slice(), i);
-        let a = start_of(in raw_ends.as_slice(), e);
-        let b = word(in raw_ends.as_slice(), e);
-        push_path(inout paths, inout pends, in raw[a..b]);
-        nlens.push(word(in raw_nlens.as_slice(), e));
+        let a = start_of(in staged.raw_ends.as_slice(), e);
+        let b = word(in staged.raw_ends.as_slice(), e);
+        push_path(inout paths, inout pends, in staged.raw[a..b]);
+        nlens.push(word(in staged.raw_nlens.as_slice(), e));
         i = i +% 1;
     }
 }
@@ -3547,6 +3596,14 @@ fn push_u32(inout r: ChunkSeq[u8], v: u64) {
     r.try_write_u32_le(at, wrapping_u32(v));
 }
 
+struct PackContents {
+    ids: ChunkSeq[u8],
+    data: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    heights: ChunkSeq[u64],
+    active: ChunkSeq[u8],
+}
+
 // `export_pack`: the pack bytes.
 pub fn export_pack(
     inout r: ChunkSeq[u8],
@@ -3563,12 +3620,14 @@ pub fn export_pack(
     if pack < PACK_HEADER_BYTES {
         fail_limit(inout r, N_PACK_BYTES);
     }
-    let mut ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut heights: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pack = PackContents {
+        ids: ChunkSeq::new[u8](),
+        data: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        heights: ChunkSeq::new[u64](),
+        active: ChunkSeq::new[u8](),
+    };
     let mut records_cap: u64 = 0;
-    let mut active: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut active_cap: u64 = 0;
     let mut pack_bytes = PACK_HEADER_BYTES;
     let i = export_visit(
@@ -3577,12 +3636,12 @@ pub fn export_pack(
         in root,
         in root_id,
         1,
-        inout ids,
-        inout data,
-        inout ends,
-        inout heights,
+        inout pack.ids,
+        inout pack.data,
+        inout pack.ends,
+        inout pack.heights,
         inout records_cap,
-        inout active,
+        inout pack.active,
         inout active_cap,
         inout pack_bytes,
     );
@@ -3593,7 +3652,7 @@ pub fn export_pack(
     push_u32(inout r, 1);
     push_u32(inout r, 1);
     r.extend(in root_id);
-    let count = heights.len();
+    let count = pack.heights.len();
     push_u32(inout r, count);
     let mut k: u64 = 0;
     loop {
@@ -3601,11 +3660,11 @@ pub fn export_pack(
             break;
         }
         let at = k *% ID_BYTES;
-        r.extend(in ids[at..(at +% ID_BYTES)]);
-        let a = start_of(in ends.as_slice(), k);
-        let e = word(in ends.as_slice(), k);
+        r.extend(in pack.ids[at..(at +% ID_BYTES)]);
+        let a = start_of(in pack.ends.as_slice(), k);
+        let e = word(in pack.ends.as_slice(), k);
         rep_u64(inout r, e -% a);
-        r.extend(in data[a..e]);
+        r.extend(in pack.data[a..e]);
         k = k +% 1;
     }
     r.push(0);
@@ -3758,11 +3817,13 @@ fn import_visit(
 fn reencode_tree(in enc: Slice[u8]) -> ChunkSeq[u8] {
     let scan = tree_scan(in enc);
     let entries = (scan.len() -% 3) / 5;
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](entries);
-    let mut kinds: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](entries);
-    let mut digests: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](entries *% 32);
-    let mut sizes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](entries);
+    let mut entries_buf = TreeEntries {
+        names: ChunkSeq::new[u8](),
+        ends: ChunkSeq::with_capacity[u64](entries),
+        kinds: ChunkSeq::with_capacity[u8](entries),
+        digests: ChunkSeq::with_capacity[u8](entries *% 32),
+        sizes: ChunkSeq::with_capacity[u64](entries),
+    };
     let mut i: u64 = 0;
     loop {
         if i >= entries {
@@ -3772,21 +3833,29 @@ fn reencode_tree(in enc: Slice[u8]) -> ChunkSeq[u8] {
         let at = word(in scan.as_slice(), w);
         let nlen = word(in scan.as_slice(), w +% 1);
         let end = at +% nlen;
-        names.extend(in enc[at..end]);
-        ends.push(names.len());
-        kinds.push(wrapping_u8(word(in scan.as_slice(), w +% 2)));
+        entries_buf.names.extend(in enc[at..end]);
+        entries_buf.ends.push(entries_buf.names.len());
+        entries_buf.kinds.push(wrapping_u8(word(in scan.as_slice(), w +% 2)));
         let d = end +% 1;
-        digests.extend(in enc[d..(d +% 32)]);
-        sizes.push(word(in scan.as_slice(), w +% 3));
+        entries_buf.digests.extend(in enc[d..(d +% 32)]);
+        entries_buf.sizes.push(word(in scan.as_slice(), w +% 3));
         i = i +% 1;
     }
     tree_encode_into(
-        in names.as_slice(),
-        in ends.as_slice(),
-        in kinds.as_slice(),
-        in digests.as_slice(),
-        in sizes.as_slice(),
+        in entries_buf.names.as_slice(),
+        in entries_buf.ends.as_slice(),
+        in entries_buf.kinds.as_slice(),
+        in entries_buf.digests.as_slice(),
+        in entries_buf.sizes.as_slice(),
     )
+}
+
+struct PackIndex {
+    ats: ChunkSeq[u64],
+    payloads: ChunkSeq[u64],
+    lens: ChunkSeq[u64],
+    states: ChunkSeq[u8],
+    heights: ChunkSeq[u64],
 }
 
 // `import_pack` into the store at `store_path`: the `TransferReport`
@@ -3839,9 +3908,13 @@ pub fn import_pack(
     }
     let mut records_cap: u64 = 0;
     reserve_metadata(inout r, inout b, 0, inout records_cap, count, IMPORT_RECORD_SIZE);
-    let mut ats: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut payloads: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut lens: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut index = PackIndex {
+        ats: ChunkSeq::with_capacity[u64](count),
+        payloads: ChunkSeq::with_capacity[u64](count),
+        lens: ChunkSeq::with_capacity[u64](count),
+        states: ChunkSeq::with_capacity[u8](count),
+        heights: ChunkSeq::with_capacity[u64](count),
+    };
     let mut pos = PACK_HEADER_BYTES;
     let mut payload_bytes: u64 = 0;
     let mut k: u64 = 0;
@@ -3857,7 +3930,7 @@ pub fn import_pack(
                 break;
             }
             work(inout r, inout b, 1);
-            let other = word(in ats.as_slice(), e);
+            let other = word(in index.ats.as_slice(), e);
             if same(in bytes[other..(other +% ID_BYTES)], in bytes[at..(at +% ID_BYTES)]) {
                 fail_pack(inout r, N_DUPLICATE_OBJECT);
             }
@@ -3888,34 +3961,32 @@ pub fn import_pack(
                 fail_pack(inout r, N_NONCANONICAL_TREE);
             }
         }
-        ats.push(at);
-        payloads.push(p);
-        lens.push(len);
+        index.ats.push(at);
+        index.payloads.push(p);
+        index.lens.push(len);
         k = k +% 1;
     }
     if pos != total {
         fail_pack(inout r, N_TRAILING_BYTES);
     }
-    let last = word(in ats.as_slice(), count -% 1);
+    let last = word(in index.ats.as_slice(), count -% 1);
     if !same(in bytes[last..(last +% ID_BYTES)], in bytes[16..50]) {
         fail_pack(inout r, N_ROOT_NOT_LAST);
     }
     let mut visits_cap: u64 = 0;
     reserve_metadata(inout r, inout b, 0, inout visits_cap, count, VISIT_SIZE);
-    let mut states: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count);
-    states.resize(count, 0);
-    let mut heights: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    heights.resize(count, 0);
+    index.states.resize(count, 0);
+    index.heights.resize(count, 0);
     let mut next: u64 = 0;
     let top = import_visit(
         inout r,
         inout b,
         in bytes,
-        in ats.as_slice(),
-        in payloads.as_slice(),
-        in lens.as_slice(),
-        inout states,
-        inout heights,
+        in index.ats.as_slice(),
+        in index.payloads.as_slice(),
+        in index.lens.as_slice(),
+        inout index.states,
+        inout index.heights,
         inout next,
         count -% 1,
         1,
@@ -3943,8 +4014,8 @@ pub fn import_pack(
         if i >= count {
             break;
         }
-        let at = word(in ats.as_slice(), i);
-        let len = word(in lens.as_slice(), i);
+        let at = word(in index.ats.as_slice(), i);
+        let len = word(in index.lens.as_slice(), i);
         let buffers = t_mul(
             inout r,
             PUBLICATION_IO_BUFFER_BYTES,
@@ -3959,7 +4030,7 @@ pub fn import_pack(
         );
         let mut child_paths: u64 = 0;
         if byte(in bytes, at +% 1) == 2 {
-            let tree_entries = read_word(in bytes, word(in payloads.as_slice(), i) +% 8);
+            let tree_entries = read_word(in bytes, word(in index.payloads.as_slice(), i) +% 8);
             child_paths = t_mul(
                 inout r,
                 tree_entries,
@@ -3989,9 +4060,9 @@ pub fn import_pack(
         if i >= count {
             break;
         }
-        let at = word(in ats.as_slice(), i);
-        let p = word(in payloads.as_slice(), i);
-        let pe = p +% word(in lens.as_slice(), i);
+        let at = word(in index.ats.as_slice(), i);
+        let p = word(in index.payloads.as_slice(), i);
+        let pe = p +% word(in index.lens.as_slice(), i);
         let domain = byte(in bytes, at);
         if byte(in bytes, at +% 1) == 2 {
             check_children(inout r, in root.as_slice(), domain, in bytes[p..pe]);

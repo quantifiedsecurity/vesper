@@ -115,6 +115,7 @@ const FIELD_VECTOR: u64 = 7;
 
 // The counts of the function being read.
 struct Counts {
+    vectors: ChunkSeq[u64],
     instructions: u64,
     vector: u64,
 }
@@ -315,13 +316,7 @@ fn is_word_at(in text: Slice[u8], from: u64, end: u64, in name: Str) -> bool {
 
 // Counts one instruction line `text[from..end]` (blanks and any source
 // location already skipped) into `f`, and marks its vector results.
-fn count_instruction(
-    in text: Slice[u8],
-    from: u64,
-    end: u64,
-    inout f: Counts,
-    inout vectors: ChunkSeq[u64],
-) {
+fn count_instruction(in text: Slice[u8], from: u64, end: u64, inout f: Counts) {
     f.instructions = f.instructions +% 1;
     let separator = find(in text, from, end, in RESULTS_SEPARATOR);
     let opcode_start = if separator == end {
@@ -331,7 +326,7 @@ fn count_instruction(
     };
     let opcode_end = word_end(in text, opcode_start, end);
     let typed_vector = names_vector_type(in text, opcode_start, end);
-    let reads = reads_vector(in text, opcode_end, end, in vectors);
+    let reads = reads_vector(in text, opcode_end, end, in f.vectors);
     if typed_vector || reads {
         f.vector = f.vector +% 1;
     }
@@ -342,15 +337,14 @@ fn count_instruction(
     let opcode_vector = names_vector_type(in text, opcode_start, opcode_end);
     let untyped_vector = !has_suffix && reads && !is_reduction(in text, opcode_start, end);
     if opcode_vector || untyped_vector {
-        mark_values(in text, from, separator, inout vectors);
+        mark_values(in text, from, separator, inout f.vectors);
     }
 }
 
 // Every function of the CLIF `text`, with its counts.
 fn listed_functions(in text: Slice[u8]) -> ChunkSeq[u64] {
     let mut functions = ChunkSeq::new[u64]();
-    let mut vectors = ChunkSeq::new[u64]();
-    let mut counts = Counts { instructions: 0, vector: 0 };
+    let mut counts = Counts { vectors: ChunkSeq::new[u64](), instructions: 0, vector: 0 };
     let mut function_start: u64 = 0;
     let mut function_name_start: u64 = 0;
     let mut function_name_end: u64 = 0;
@@ -378,13 +372,14 @@ fn listed_functions(in text: Slice[u8]) -> ChunkSeq[u64] {
             while name_end < line_end && at(in text, name_end) != OPEN_PAREN {
                 name_end = name_end +% 1;
             }
-            counts = Counts { instructions: 0, vector: 0 };
+            counts.instructions = 0;
+            counts.vector = 0;
             function_start = line;
             function_name_start = name_start;
             function_name_end = name_end;
             function_source_start = source_start;
             function_source_end = source_end;
-            vectors = ChunkSeq::new[u64]();
+            counts.vectors.clear();
             source_start = 0;
             source_end = 0;
             inside = true;
@@ -410,7 +405,7 @@ fn listed_functions(in text: Slice[u8]) -> ChunkSeq[u64] {
             let code = i != line_end && at(in text, i) != SEMICOLON;
             if code && starts(in text, i, line_end, in BLOCK_PREFIX) {
                 in_blocks = true;
-                mark_vector_params(in text, i, line_end, inout vectors);
+                mark_vector_params(in text, i, line_end, inout counts.vectors);
             } else if code && in_blocks {
                 let after = skip_blanks(in text, word_end(in text, i, line_end), line_end);
                 let alias = value_at(in text, i, line_end).is_some()
@@ -420,7 +415,7 @@ fn listed_functions(in text: Slice[u8]) -> ChunkSeq[u64] {
                     while code_end < line_end && at(in text, code_end) != SEMICOLON {
                         code_end = code_end +% 1;
                     }
-                    count_instruction(in text, i, code_end, inout counts, inout vectors);
+                    count_instruction(in text, i, code_end, inout counts);
                 }
             }
         }
@@ -430,11 +425,7 @@ fn listed_functions(in text: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 fn put_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], from: u64, end: u64) {
-    let mut bytes = ChunkSeq::new[u8]();
-    for i in from..end {
-        bytes.push(at(in text, i));
-    }
-    put_string(inout r#out, in bytes.as_slice());
+    put_string(inout r#out, in text[from..end]);
 }
 
 fn append_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], from: u64, end: u64) {
@@ -449,6 +440,12 @@ fn listing_error(in message: Str) -> ChunkSeq[u8] {
     put_string(inout r#out, in message.as_bytes());
     put(inout r#out, in "}");
     r#out
+}
+
+// Disassembly contributes to the two views in one pass.
+struct Listing {
+    text: ChunkSeq[u8],
+    json: ChunkSeq[u8],
 }
 
 // The answer's `asm` object for the CLIF `clif` of the kernel built for
@@ -466,8 +463,10 @@ pub fn asm_listing(
     if functions.is_empty() {
         return listing_error(in NO_FUNCTIONS);
     }
-    let mut text = ChunkSeq::new[u8]();
-    let mut entries = ChunkSeq::new[u8]();
+    let mut views = Listing { text: ChunkSeq::new[u8](), json: ChunkSeq::new[u8]() };
+    put(inout views.json, in "{\"ok\":{\"data\":{\"target\":");
+    put_string(inout views.json, in target);
+    put(inout views.json, in ",\"functions\":[");
     let mut total_vector: u64 = 0;
     let count = functions.len() / FIELDS;
     for k in 0..count {
@@ -480,50 +479,54 @@ pub fn asm_listing(
         let instructions = field(in functions.as_slice(), k, FIELD_INSTRUCTIONS);
         let vector = field(in functions.as_slice(), k, FIELD_VECTOR);
         total_vector = total_vector +% vector;
-        text.extend(in ";; ".as_bytes());
-        append_range(inout text, in clif, name_start, name_end);
+        views.text.extend(in ";; ".as_bytes());
+        append_range(inout views.text, in clif, name_start, name_end);
         if source_end > source_start {
-            text.extend(in " (".as_bytes());
-            append_range(inout text, in clif, source_start, source_end);
-            text.extend(in ")".as_bytes());
+            views.text.extend(in " (".as_bytes());
+            append_range(inout views.text, in clif, source_start, source_end);
+            views.text.extend(in ")".as_bytes());
         }
-        text.extend(in ": ".as_bytes());
-        put_u64(inout text, instructions);
-        text.extend(in " CLIF instructions, ".as_bytes());
-        put_u64(inout text, vector);
-        text.extend(in " vector-typed\n".as_bytes());
-        append_range(inout text, in clif, start, end);
-        text.extend(in "\n".as_bytes());
+        views.text.extend(in ": ".as_bytes());
+        put_u64(inout views.text, instructions);
+        views.text.extend(in " CLIF instructions, ".as_bytes());
+        put_u64(inout views.text, vector);
+        views.text.extend(in " vector-typed\n".as_bytes());
+        append_range(inout views.text, in clif, start, end);
+        views.text.extend(in "\n".as_bytes());
         if k != 0 {
-            put(inout entries, in ",");
+            put(inout views.json, in ",");
         }
-        put(inout entries, in "{\"symbol\":");
-        put_range(inout entries, in clif, name_start, name_end);
-        put(inout entries, in ",\"source\":");
-        put_range(inout entries, in clif, source_start, source_end);
-        put(inout entries, in ",\"clif\":");
-        put_range(inout entries, in clif, start, end);
-        put(inout entries, in ",\"clif_instructions\":");
-        put_u64(inout entries, instructions);
-        put(inout entries, in ",\"vector_clif_instructions\":");
-        put_u64(inout entries, vector);
-        put(inout entries, in "}");
+        put(inout views.json, in "{\"symbol\":");
+        put_range(inout views.json, in clif, name_start, name_end);
+        put(inout views.json, in ",\"source\":");
+        put_range(inout views.json, in clif, source_start, source_end);
+        put(inout views.json, in ",\"clif\":");
+        put_range(inout views.json, in clif, start, end);
+        put(inout views.json, in ",\"clif_instructions\":");
+        put_u64(inout views.json, instructions);
+        put(inout views.json, in ",\"vector_clif_instructions\":");
+        put_u64(inout views.json, vector);
+        put(inout views.json, in "}");
     }
     // The machine code of every function of the object.
     let machine_rows = object_functions(in object);
     let machine_count = machine_rows.len() / OBJECT_FIELDS;
-    let mut machine = ChunkSeq::new[u8]();
+    put(inout views.json, in "],\"object_bytes\":");
+    put_u64(inout views.json, object_bytes);
+    put(inout views.json, in ",\"object_blake3\":");
+    put_string(inout views.json, in object_blake3);
+    put(inout views.json, in ",\"machine_functions\":[");
     if machine_count == 0 {
-        text.extend(in ";; no machine code listing (".as_bytes());
+        views.text.extend(in ";; no machine code listing (".as_bytes());
     } else {
-        text.extend(in ";; machine code (".as_bytes());
+        views.text.extend(in ";; machine code (".as_bytes());
     }
-    text.extend(in target);
-    text.extend(in "): object ".as_bytes());
-    put_u64(inout text, object_bytes);
-    text.extend(in " bytes, blake3 ".as_bytes());
-    text.extend(in object_blake3);
-    text.extend(in "\n".as_bytes());
+    views.text.extend(in target);
+    views.text.extend(in "): object ".as_bytes());
+    put_u64(inout views.text, object_bytes);
+    views.text.extend(in " bytes, blake3 ".as_bytes());
+    views.text.extend(in object_blake3);
+    views.text.extend(in "\n".as_bytes());
     for k in 0..machine_count {
         let rows = machine_rows.as_slice();
         let name_start = object_field(in rows, k, OBJECT_NAME_START);
@@ -537,47 +540,36 @@ pub fn asm_listing(
         let lines = listing(object_field(in rows, k, OBJECT_ARCH), in code.as_slice());
         let vector_lines = vector_register_lines(in lines.as_slice());
         let code_bytes = code_end -% code_start;
-        text.extend(in ";; ".as_bytes());
-        append_range(inout text, in object, name_start, name_stop);
-        text.extend(in ": ".as_bytes());
-        put_u64(inout text, code_bytes);
-        text.extend(in " code bytes\n".as_bytes());
-        text.extend(in lines.as_slice());
+        views.text.extend(in ";; ".as_bytes());
+        append_range(inout views.text, in object, name_start, name_stop);
+        views.text.extend(in ": ".as_bytes());
+        put_u64(inout views.text, code_bytes);
+        views.text.extend(in " code bytes\n".as_bytes());
+        views.text.extend(in lines.as_slice());
         if k != 0 {
-            put(inout machine, in ",");
+            put(inout views.json, in ",");
         }
-        put(inout machine, in "{\"symbol\":");
-        put_range(inout machine, in object, name_start, name_stop);
-        put(inout machine, in ",\"code_bytes\":");
-        put_u64(inout machine, code_bytes);
-        put(inout machine, in ",\"machine\":");
-        put_string(inout machine, in lines.as_slice());
-        put(inout machine, in ",\"machine_vector_register_lines\":");
-        put_u64(inout machine, vector_lines);
-        put(inout machine, in "}");
+        put(inout views.json, in "{\"symbol\":");
+        put_range(inout views.json, in object, name_start, name_stop);
+        put(inout views.json, in ",\"code_bytes\":");
+        put_u64(inout views.json, code_bytes);
+        put(inout views.json, in ",\"machine\":");
+        put_string(inout views.json, in lines.as_slice());
+        put(inout views.json, in ",\"machine_vector_register_lines\":");
+        put_u64(inout views.json, vector_lines);
+        put(inout views.json, in "}");
     }
-    let mut r#out = ChunkSeq::new[u8]();
-    put(inout r#out, in "{\"ok\":{\"data\":{\"target\":");
-    put_string(inout r#out, in target);
-    put(inout r#out, in ",\"functions\":[");
-    r#out.extend(in entries.as_slice());
-    put(inout r#out, in "],\"object_bytes\":");
-    put_u64(inout r#out, object_bytes);
-    put(inout r#out, in ",\"object_blake3\":");
-    put_string(inout r#out, in object_blake3);
-    put(inout r#out, in ",\"machine_functions\":[");
-    r#out.extend(in machine.as_slice());
-    put(inout r#out, in "]");
-    put(inout r#out, in ",\"scope\":");
+    put(inout views.json, in "]");
+    put(inout views.json, in ",\"scope\":");
     if machine_count == 0 {
-        put_string(inout r#out, in UNLISTED_SCOPE.as_bytes());
+        put_string(inout views.json, in UNLISTED_SCOPE.as_bytes());
     } else {
-        put_string(inout r#out, in LISTING_SCOPE.as_bytes());
+        put_string(inout views.json, in LISTING_SCOPE.as_bytes());
     }
-    put(inout r#out, in "},\"text\":");
-    put_string(inout r#out, in text.as_slice());
-    put(inout r#out, in ",\"vector_instructions\":");
-    put_u64(inout r#out, total_vector);
-    put(inout r#out, in "}}");
-    r#out
+    put(inout views.json, in "},\"text\":");
+    put_string(inout views.json, in views.text.as_slice());
+    put(inout views.json, in ",\"vector_instructions\":");
+    put_u64(inout views.json, total_vector);
+    put(inout views.json, in "}}");
+    views.json
 }

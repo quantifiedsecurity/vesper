@@ -559,20 +559,18 @@ fn hash_text(in data: Slice[u8]) -> ChunkSeq[u8] {
     for i in 0..data.len() {
         h = (h ^ widen_u64(byte(in data, i))) *% FNV_PRIME;
     }
-    // The digits least significant first, then reversed.
-    let mut reversed = ChunkSeq::new[u8]();
-    for _ in 0..HASH_DIGITS {
+    // Fill from the right, including leading zeroes.
+    let mut digits = ChunkSeq::new[u8]();
+    digits.resize(HASH_DIGITS, DIGIT_ZERO);
+    for k in 0..HASH_DIGITS {
         let nibble = h % NIBBLE_RADIX;
         h = h / NIBBLE_RADIX;
-        if nibble < HEX_LETTER_FIRST {
-            reversed.push(wrapping_u8(nibble +% widen_u64(DIGIT_ZERO)));
+        let digit = if nibble < HEX_LETTER_FIRST {
+            wrapping_u8(nibble +% widen_u64(DIGIT_ZERO))
         } else {
-            reversed.push(wrapping_u8(nibble -% HEX_LETTER_FIRST +% widen_u64(LOWER_A)));
-        }
-    }
-    let mut digits = ChunkSeq::new[u8]();
-    for k in 0..HASH_DIGITS {
-        digits.push(byte(in reversed.as_slice(), HASH_DIGITS -% 1 -% k));
+            wrapping_u8(nibble -% HEX_LETTER_FIRST +% widen_u64(LOWER_A))
+        };
+        let _ = digits.try_set(HASH_DIGITS -% 1 -% k, digit);
     }
     digits
 }
@@ -1283,6 +1281,37 @@ fn replay_unit(
     }
 }
 
+fn replay_rows(
+    in compiler: Str,
+    in repo: Str,
+    in text: Slice[u8],
+    in ix: Index,
+    from: u64,
+    to: u64,
+    report: bool,
+) -> (ChunkSeq[u64], ChunkSeq[u64]) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let (ids, steps) = chains(in text, in ix);
+    let mut rows = ChunkSeq::new[u64]();
+    let mut outcomes = ChunkSeq::new[u64]();
+    for i in from..to {
+        if i < call_count(in ix) {
+            replay_unit(
+                in compiler,
+                in repo,
+                in text,
+                in ix,
+                in ids.as_slice(),
+                in steps.as_slice(),
+                i,
+                report,
+                inout rows,
+                inout outcomes,
+            );
+        }
+    }
+    (rows, outcomes)
+}
+
 // Replays every row of the golden; false if there are fewer than `least`. A
 // row that differs is named on standard error, to be dropped from the golden
 // (`vesper-glue drop`) when the compiler it was recorded on was not the
@@ -1291,23 +1320,15 @@ fn replay_unit(
 pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let ix = index(in text);
-    let (ids, steps) = chains(in text, in ix);
-    let mut rows = ChunkSeq::new[u64]();
-    let mut outcomes = ChunkSeq::new[u64]();
-    for i in 0..call_count(in ix) {
-        replay_unit(
-            in compiler,
-            in repo,
-            in text,
-            in ix,
-            in ids.as_slice(),
-            in steps.as_slice(),
-            i,
-            true,
-            inout rows,
-            inout outcomes,
-        );
-    }
+    let (rows, outcomes) = replay_rows(
+        in compiler,
+        in repo,
+        in text,
+        in ix,
+        0,
+        call_count(in ix),
+        true,
+    );
     let mut all_match = true;
     for k in 0..rows.len() {
         let i = rows.try_get(k).unwrap_or(0);
@@ -1333,23 +1354,15 @@ pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64
 pub fn replay_declined(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let ix = index(in text);
-    let (ids, steps) = chains(in text, in ix);
-    let mut rows = ChunkSeq::new[u64]();
-    let mut outcomes = ChunkSeq::new[u64]();
-    for i in 0..call_count(in ix) {
-        replay_unit(
-            in compiler,
-            in repo,
-            in text,
-            in ix,
-            in ids.as_slice(),
-            in steps.as_slice(),
-            i,
-            false,
-            inout rows,
-            inout outcomes,
-        );
-    }
+    let (rows, outcomes) = replay_rows(
+        in compiler,
+        in repo,
+        in text,
+        in ix,
+        0,
+        call_count(in ix),
+        false,
+    );
     let mut all_differ = true;
     for k in 0..rows.len() {
         let i = rows.try_get(k).unwrap_or(0);
@@ -1385,25 +1398,7 @@ fn report_matched(i: u64) eff [Ffi[StdFs]] {
 pub fn replay_range(in compiler: Str, in repo: Str, in text: Slice[u8], from: u64, to: u64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let ix = index(in text);
-    let (ids, steps) = chains(in text, in ix);
-    let mut rows = ChunkSeq::new[u64]();
-    let mut outcomes = ChunkSeq::new[u64]();
-    for i in from..to {
-        if i < call_count(in ix) {
-            replay_unit(
-                in compiler,
-                in repo,
-                in text,
-                in ix,
-                in ids.as_slice(),
-                in steps.as_slice(),
-                i,
-                true,
-                inout rows,
-                inout outcomes,
-            );
-        }
-    }
+    let (_, outcomes) = replay_rows(in compiler, in repo, in text, in ix, from, to, true);
     let mut all_match = true;
     for k in 0..outcomes.len() {
         all_match = all_match && outcomes.try_get(k).unwrap_or(OUTCOME_FAILED) == OUTCOME_MATCHED;

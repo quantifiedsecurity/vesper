@@ -29,14 +29,18 @@ use @vesper/check-data::input::{
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types, Vars, display, substitute, vars_new};
 use @vesper/check-data::util::{
+    WorkVectors,
     add,
     inc,
     n32,
+    return_vector,
     stage2_heap_mark,
     stage2_heap_reset,
+    take_vector,
     u32_at,
     u64_at,
     w,
+    work_vectors,
 };
 use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol};
 use @vesper/check-layout::layouts_new;
@@ -384,7 +388,7 @@ fn instance_plans_from(
     if first == calls.tasks.len() {
         return r#out;
     }
-    let mut roots: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut roots: ChunkSeq[u32] = take_vector[u32](inout c.types.work.ids);
     roots.push(calls.task(first).entry);
     let mut tj = inc(first);
     loop {
@@ -413,6 +417,7 @@ fn instance_plans_from(
                 let ok = r#out.generic.try_set(i, 1);
             }
         }
+        return_vector[u32](inout c.types.work.ids, sink roots);
         return r#out;
     }
     if batch {
@@ -420,6 +425,7 @@ fn instance_plans_from(
     }
     let mut ls = layouts_new();
     let abis = instance_abis(inout ls, inout c, in calls, k, in found, in roots, optimize);
+    return_vector[u32](inout c.types.work.ids, sink roots);
     let facts_mode = mode == INSTANCE_FACTS || mode == INSTANCE_FACTS_PARTS;
     if optimize && facts_mode {
         let (o, can) = main_facts(inout c, in p, in calls, k, in abis);
@@ -512,7 +518,7 @@ fn instance_plans_from(
         }
         if fixed_input.pool.is_empty() {
             // The world declarations and the original pool stay fixed.
-            fixed_input = instance_fixed_input(in c, in p);
+            fixed_input = instance_fixed_input(inout c, in p);
         }
         // Renew each reserve before measuring the instance's scratch.
         // Crossing the first reserve must not disable later resets.
@@ -544,8 +550,12 @@ fn instance_plans_from(
         // Below the mark: the table the instance's heap is freed back to.
         given.sync(in c.names);
         let mark = stage2_heap_mark();
+        // These buffers can grow above the mark. Keep them local to the instance
+        // so resetting the heap cannot invalidate any retained capacity.
+        let mut scratch = work_vectors();
         let (input, row, planned_from) = if inlined {
             let (bytes, from) = mini_input(
+                inout scratch,
                 inout c,
                 in p,
                 in fixed_input,
@@ -559,6 +569,7 @@ fn instance_plans_from(
             (bytes, from.row, from)
         } else {
             let (bytes, at) = instance_input(
+                inout scratch,
                 inout c,
                 in p,
                 in rows_by_name,
@@ -594,7 +605,7 @@ fn instance_plans_from(
             Option::None => {},
         }
         // The program's nested calls, in the walk's instructions.
-        let mut nested_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut nested_words: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
         if inlined {
             let mut at_plan: u64 = 0;
             loop {
@@ -614,7 +625,8 @@ fn instance_plans_from(
                         let ok = r#out.why.try_set(i, why_of(WHY_INSTANCE, 1));
                         nested_words.push(NONE_WORD);
                     } else {
-                        nested_words = walked;
+                        nested_words.clear();
+                        nested_words.extend(in walked.as_slice());
                     }
                 }
                 at_plan = add(first, n);
@@ -625,7 +637,7 @@ fn instance_plans_from(
         }
         let mut fits = true;
         // The instance's result homes entry, which follows its plan words.
-        let mut home: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut home: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
         if optimize {
             let entry = home_entry(in homes, row);
             if entry < homes.len() {
@@ -662,6 +674,7 @@ fn instance_plans_from(
             }
             j = add(start, n);
         }
+        return_vector[u64](inout scratch.words, sink home);
         // The slice parameters and sequence fields the walk reads once at
         // entry (`entry_views`): the instance's own graph, read back from
         // its input. Any other header hoist leaves it to the walk.
@@ -675,11 +688,12 @@ fn instance_plans_from(
             // `out.views` through an `inout` place left the buffer
             // dangling after the reset below (the next generic instance
             // trapped in `__alloc`).
-            let mut graph_rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut graph_rows: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
             let hoist = graph_views(inout ic, in ip, row, inout graph_rows);
             if hoist == HOIST_NONE {
                 r#out.views.extend(in graph_rows.as_slice());
             }
+            return_vector[u64](inout scratch.words, sink graph_rows);
             if hoist == HOIST_NONE {
                 let n = (r#out.views.len() -% row_at) -% 1;
                 let ok = r#out.views.try_set(row_at, n);
@@ -698,6 +712,7 @@ fn instance_plans_from(
             r#out.nested.push(nested_words.len());
             r#out.nested.extend(in nested_words.as_slice());
         }
+        return_vector[u64](inout scratch.words, sink nested_words);
         if fits && !inlined && c.names.len() == names_before && c.types.size() == types_before {
             stage2_heap_reset(mark);
         }
@@ -727,25 +742,24 @@ pub fn instance_batch(
         return (false, ChunkSeq::new[u8]());
     }
     let rows = (batch.next -% start) *% BATCH_ROW_WORDS;
-    let mut header = ChunkSeq::with_capacity[u64](add(BATCH_HEADER_WORDS, rows));
-    header.push(batch.at.len());
-    header.push(start);
-    header.push(batch.next);
-    header.push(batch.words.len());
-    header.push(batch.views.len());
-    header.push(batch.nested.len());
-    for i in start..batch.next {
-        header.push(u64_of(in batch.at.as_slice(), i));
-        header.push(u64_of(in batch.view_at.as_slice(), i));
-        header.push(u64_of(in batch.generic.as_slice(), i));
-        header.push(u64_of(in batch.why.as_slice(), i));
-    }
     let size = add(
-        header.len(),
+        add(BATCH_HEADER_WORDS, rows),
         add(batch.words.len(), add(batch.views.len(), batch.nested.len())),
     );
     let mut bytes = ChunkSeq::with_capacity[u8](size *% WORD_BYTES);
-    put_words_raw(inout bytes, in header);
+    put_word(inout bytes, batch.at.len());
+    put_word(inout bytes, start);
+    put_word(inout bytes, batch.next);
+    put_word(inout bytes, batch.words.len());
+    put_word(inout bytes, batch.views.len());
+    put_word(inout bytes, batch.nested.len());
+    for i in start..batch.next {
+        put_word(inout bytes, u64_of(in batch.at.as_slice(), i));
+        put_word(inout bytes, u64_of(in batch.view_at.as_slice(), i));
+        put_word(inout bytes, u64_of(in batch.generic.as_slice(), i));
+        put_word(inout bytes, u64_of(in batch.why.as_slice(), i));
+    }
+
     put_words_raw(inout bytes, in batch.words);
     put_words_raw(inout bytes, in batch.views);
     put_words_raw(inout bytes, in batch.nested);
@@ -1048,12 +1062,14 @@ fn instance_prepare(inout c: Ctx, in p: Program, fi: u64, in vars: IVars) {
     let text = instance_name(in c, p.function(fi).name, in vars);
     let name = c.names.intern(in text.as_slice());
     let subst_vars = vars.vars();
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
     let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_graph(inout words, inout c.types, in p, fi, name, in subst_vars, true, in no_renames);
+    return_vector[u64](inout c.types.work.words, sink words);
 }
 
 fn instance_input(
+    inout scratch.{ids, words}: WorkVectors,
     inout c: Ctx,
     in p: Program,
     in rows_by_name: ChunkSeq[u32],
@@ -1072,7 +1088,7 @@ fn instance_input(
     let subst_vars = vars.vars();
     let all = callees(in p, in rows_by_name, fi);
     // The callees by name, with the instance at its place among them.
-    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut rows: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     for j in 0..all.len() {
         let x = u64_of(in all.as_slice(), j);
         let mut pos = rows.len();
@@ -1101,7 +1117,7 @@ fn instance_input(
             break;
         }
     }
-    let mut section: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut section: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
     section.push(inc(rows.len()));
     for q in 0..rows.len() {
@@ -1136,8 +1152,8 @@ fn instance_input(
     // instance as its key with its arguments.
     let none_rows = row_vars_none();
     if optimize {
-        let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut order: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
+        let mut keys: ChunkSeq[u32] = take_vector[u32](inout scratch.ids);
         for q in 0..rows.len() {
             if q == row {
                 order.push(fi);
@@ -1164,11 +1180,13 @@ fn instance_input(
             in subst_vars,
             in none_rows,
         );
+        return_vector[u64](inout scratch.words, sink order);
+        return_vector[u32](inout scratch.ids, sink keys);
     } else if calls.view_spans_known {
         section.push(WORLD_VIEW_SPANS);
         put_view_spans(inout section, in calls.view_spans);
     }
-    let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut o: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     if optimize {
         put_names_after(inout o, in c.names, given.len());
     } else {
@@ -1176,15 +1194,18 @@ fn instance_input(
     }
     put_types(inout o, in c.types);
     let spans = instance_span_words(in c.world, in p, fi, in rows);
+    return_vector[u64](inout scratch.words, sink rows);
     let fixed_bytes = add(fixed_input.declarations.len(), fixed_input.pool.len());
     let words = add(add(o.len(), spans.len()), section.len());
     let bytes = add(fixed_bytes, words *% WORD_BYTES);
     let mut r#out = ChunkSeq::with_capacity[u8](bytes);
     put_words_raw(inout r#out, in o);
+    return_vector[u64](inout scratch.words, sink o);
     r#out.extend(in fixed_input.declarations.as_slice());
     put_words_raw(inout r#out, in spans);
     r#out.extend(in fixed_input.pool.as_slice());
     put_words_raw(inout r#out, in section);
+    return_vector[u64](inout scratch.words, sink section);
     (r#out, row)
 }
 
@@ -1193,8 +1214,11 @@ struct InstanceStaticInput {
     pool: ChunkSeq[u8],
 }
 
-fn instance_fixed_input(in c: Ctx, in p: Program) -> InstanceStaticInput {
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+fn instance_fixed_input(
+    inout c.{types.work.words, world}: Ctx,
+    in p: Program,
+) -> InstanceStaticInput {
+    let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
     put_world_declarations(in c.world, inout words);
     let mut declarations = ChunkSeq::with_capacity[u8](words.len() *% WORD_BYTES);
     put_words_raw(inout declarations, in words);
@@ -1202,6 +1226,7 @@ fn instance_fixed_input(in c: Ctx, in p: Program) -> InstanceStaticInput {
     put_pool_and_paths(inout words, in p);
     let mut pool = ChunkSeq::with_capacity[u8](words.len() *% WORD_BYTES);
     put_words_raw(inout pool, in words);
+    return_vector[u64](inout c.types.work.words, sink words);
     InstanceStaticInput { declarations, pool }
 }
 
@@ -1349,8 +1374,8 @@ fn main_facts(
     k: Syms,
     in abis: Abis,
 ) -> (ChunkSeq[u64], ChunkSeq[u8]) {
-    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut rows: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
+    let mut keys: ChunkSeq[u32] = take_vector[u32](inout c.types.work.ids);
     let mut can: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](p.fn_count());
     for fi in 0..p.fn_count() {
         rows.push(fi);
@@ -1375,6 +1400,8 @@ fn main_facts(
         in vars_new(),
         in none_rows,
     );
+    return_vector[u64](inout c.types.work.words, sink rows);
+    return_vector[u32](inout c.types.work.ids, sink keys);
     (o, can)
 }
 
@@ -1444,19 +1471,26 @@ pub fn main_from_input(
         at = end;
     }
     let ok = r#out.try_set(size_at, r#out.len() -% first);
-    keep_two(in r#out, in why, planned_from)
+    keep_two(sink r#out, sink why, planned_from)
 }
 
 // `a` and `b` kept below `from` and everything above it freed: copied to
 // the heap's top, then, once the copies are known to fit between `from`
 // and the top, back down to `from`. Copies that do not fit stay where
 // they are; outside Stage 2's heap nothing is freed.
-fn keep_two(in a: ChunkSeq[u64], in b: ChunkSeq[u64], from: u64) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+fn keep_two(
+    sink a: ChunkSeq[u64],
+    sink b: ChunkSeq[u64],
+    from: u64,
+) -> (ChunkSeq[u64], ChunkSeq[u64]) {
     let top = stage2_heap_mark();
+    if from == NO_HEAP_MARK || top < from {
+        return (a, b);
+    }
     let high_a = dup_u64s(in a);
     let high_b = dup_u64s(in b);
     let need = stage2_heap_mark() -% top;
-    if from == NO_HEAP_MARK || top < from || need > (top -% from) {
+    if need > (top -% from) {
         return (high_a, high_b);
     }
     stage2_heap_reset(from);
@@ -1877,6 +1911,7 @@ fn mini_input_none() -> MiniInput {
 
 // `instance_input` for a program of its own.
 fn mini_input(
+    inout scratch.{ids, words}: WorkVectors,
     inout c: Ctx,
     in p: Program,
     in fixed_input: InstanceStaticInput,
@@ -1888,7 +1923,7 @@ fn mini_input(
     in given: GivenNames,
 ) -> (ChunkSeq[u8], MiniInput) {
     // The graphs by name, as the program's `BTreeMap` has them.
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut order: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     for g in 0..m.src.len() {
         let mut pos = order.len();
         for q in 0..order.len() {
@@ -1908,7 +1943,7 @@ fn mini_input(
     let mut row: u64 = 0;
     let mut src: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut first: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut section: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut section: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     section.push(order.len());
     let mut at: u64 = 0;
     for q in 0..order.len() {
@@ -1934,12 +1969,11 @@ fn mini_input(
         at = add(at, graph_instructions(in p, from));
     }
     if optimize {
-        let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut keys: ChunkSeq[u32] = take_vector[u32](inout scratch.ids);
         let mut row_vars = row_vars_none();
         for q in 0..order.len() {
             let g = u64_of(in order.as_slice(), q);
-            rows.push(u64_of(in src.as_slice(), q));
+
             keys.push(u32_at(in m.key, g));
             // The root's arguments are `put_facts`'s own instance's.
             if g == 0 {
@@ -1956,37 +1990,38 @@ fn mini_input(
             k,
             in abis,
             in p,
-            in rows,
+            in src,
             in keys,
             row,
             in root_vars,
             in row_vars,
         );
+        return_vector[u32](inout scratch.ids, sink keys);
     } else if calls.view_spans_known {
         section.push(WORLD_VIEW_SPANS);
         put_view_spans(inout section, in calls.view_spans);
     }
-    let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    return_vector[u64](inout scratch.words, sink order);
+    let mut o: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     if optimize {
         put_names_after(inout o, in c.names, given.len());
     } else {
         put_names(inout o, in c.names);
     }
     put_types(inout o, in c.types);
-    let mut others: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for q in 0..src.len() {
-        others.push(u64_of(in src.as_slice(), q));
-    }
-    let spans = instance_span_words(in c.world, in p, u64_at(in m.src, 0), in others);
+
+    let spans = instance_span_words(in c.world, in p, u64_at(in m.src, 0), in src);
     let fixed_bytes = add(fixed_input.declarations.len(), fixed_input.pool.len());
     let words = add(add(o.len(), spans.len()), section.len());
     let bytes = add(fixed_bytes, words *% WORD_BYTES);
     let mut r#out = ChunkSeq::with_capacity[u8](bytes);
     put_words_raw(inout r#out, in o);
+    return_vector[u64](inout scratch.words, sink o);
     r#out.extend(in fixed_input.declarations.as_slice());
     put_words_raw(inout r#out, in spans);
     r#out.extend(in fixed_input.pool.as_slice());
     put_words_raw(inout r#out, in section);
+    return_vector[u64](inout scratch.words, sink section);
     (r#out, MiniInput { row, src, first })
 }
 

@@ -23,6 +23,48 @@ pub struct ClauseDatabase {
     pub offsets: ChunkSeq[u64],
 }
 
+pub fn extend_database(
+    in input: ChunkSeq[u64],
+    in boundaries: ChunkSeq[u64],
+    new_clauses: u64,
+) -> ClauseDatabase {
+    let mut db = ClauseDatabase {
+        literals: ChunkSeq::with_capacity[u64](input.len()),
+        offsets: ChunkSeq::with_capacity[u64](boundaries.len() +% new_clauses),
+    };
+    db.literals.extend(in input.as_slice());
+    db.offsets.extend(in boundaries.as_slice());
+    db
+}
+
+struct RatWork {
+    resolvent: ChunkSeq[u64],
+    assigned: ChunkSeq[u64],
+}
+
+// Text and binary LRAT readers share a live-ID table and reuse one
+// addition's storage. The database receives only checked additions.
+pub struct LratRows {
+    pub known: ChunkSeq[u64],
+    pub active: ChunkSeq[bool],
+    pub clause: ChunkSeq[u64],
+    pub hints: ChunkSeq[u64],
+}
+
+pub fn lrat_rows(originals: u64) -> LratRows {
+    let mut rows = LratRows {
+        known: ChunkSeq::with_capacity[u64](originals),
+        active: ChunkSeq::with_capacity[bool](originals),
+        clause: ChunkSeq::new[u64](),
+        hints: ChunkSeq::new[u64](),
+    };
+    for i in 0..originals {
+        rows.known.push(input_clause_id(i));
+        rows.active.push(true);
+    }
+    rows
+}
+
 // Encode output iff (left AND right), preserving receipt clause IDs and order.
 // @verify ensures literals.len() == wrapping_add(old(literals.len()), 7)
 // @verify     && offsets.len() == wrapping_add(old(offsets.len()), 3)
@@ -73,13 +115,20 @@ pub fn check_rup(
     in candidate: ChunkSeq[u64],
     in hints: ChunkSeq[u64],
 ) -> bool {
-    valid_database(in literals, in offsets)
-        && check_rup_validated(
-            in literals.as_slice(),
-            in offsets.as_slice(),
-            in candidate,
-            in hints.as_slice(),
-        )
+    if !valid_database(in literals, in offsets) {
+        return false;
+    }
+    let mut work = RatWork {
+        assigned: ChunkSeq::with_capacity[u64](candidate.len() +% hints.len()),
+        resolvent: ChunkSeq::new[u64](),
+    };
+    check_rup_validated(
+        in literals.as_slice(),
+        in offsets.as_slice(),
+        in candidate.as_slice(),
+        in hints.as_slice(),
+        inout work.assigned,
+    )
 }
 
 fn valid_database(in literals: ChunkSeq[u64], in offsets: ChunkSeq[u64]) -> bool {
@@ -95,6 +144,7 @@ fn valid_database(in literals: ChunkSeq[u64], in offsets: ChunkSeq[u64]) -> bool
 pub struct RupDatabase {
     literals: ChunkSeq[u64],
     offsets: ChunkSeq[u64],
+    assigned: ChunkSeq[u64],
 }
 
 // @verify ensures match result { Option::Some(_) => valid_database(in literals, in offsets),
@@ -103,7 +153,11 @@ pub fn rup_database(in literals: ChunkSeq[u64], in offsets: ChunkSeq[u64]) -> Op
     if !valid_database(in literals, in offsets) {
         return Option::None;
     }
-    let mut db = RupDatabase { literals: ChunkSeq::new[u64](), offsets: ChunkSeq::new[u64]() };
+    let mut db = RupDatabase {
+        assigned: ChunkSeq::new[u64](),
+        literals: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+    };
     db.literals.extend(in literals.as_slice());
     db.offsets.extend(in offsets.as_slice());
     Option::Some(db)
@@ -116,15 +170,20 @@ pub fn append_rup(
     in clause: ChunkSeq[u64],
     in hints: ChunkSeq[u64],
 ) -> bool {
+    append_rup_slice(inout db, in clause.as_slice(), in hints.as_slice())
+}
+
+fn append_rup_slice(inout db: RupDatabase, in clause: Slice[u64], in hints: Slice[u64]) -> bool {
     if !check_rup_validated(
         in db.literals.as_slice(),
         in db.offsets.as_slice(),
         in clause,
-        in hints.as_slice(),
+        in hints,
+        inout db.assigned,
     ) {
         return false;
     }
-    db.literals.extend(in clause.as_slice());
+    db.literals.extend(in clause);
     db.offsets.push(db.literals.len());
     true
 }
@@ -134,11 +193,12 @@ pub fn append_rup(
 fn check_rup_validated(
     in literals: Slice[u64],
     in offsets: Slice[u64],
-    in candidate: ChunkSeq[u64],
+    in candidate: Slice[u64],
     in hints: Slice[u64],
+    inout assigned: ChunkSeq[u64],
 ) -> bool {
-    let mut assigned = ChunkSeq::new[u64]();
-    for lit in candidate.as_slice() {
+    assigned.clear();
+    for lit in candidate {
         if !literal_valid(lit) || contains(in assigned, lit) {
             // This restricted checker does not admit tautological candidates.
             return false;
@@ -216,6 +276,7 @@ pub fn check_rat(
             return false;
         }
     }
+    let mut work = RatWork { resolvent: ChunkSeq::new[u64](), assigned: ChunkSeq::new[u64]() };
     let mut target_index: u64 = 0;
     for clause in 0..(offsets.len() -% 1) {
         let start = offsets.try_get(clause).unwrap_or(0);
@@ -232,21 +293,21 @@ pub fn check_rat(
             {
                 return false;
             }
-            let mut resolvent = ChunkSeq::new[u64]();
+            work.resolvent.clear();
             for i in 0..candidate.len() {
                 let lit = candidate.try_get(i).unwrap_or(0);
                 if lit != pivot {
-                    resolvent.push(lit);
+                    work.resolvent.push(lit);
                 }
             }
             let mut tautological = false;
             for i in start..end {
                 let lit = literals.try_get(i).unwrap_or(0);
                 if lit != negate(pivot) {
-                    if contains(in resolvent, negate(lit)) {
+                    if contains(in work.resolvent, negate(lit)) {
                         tautological = true;
                     }
-                    resolvent.push(lit);
+                    work.resolvent.push(lit);
                 }
             }
             let hint_start = hint_offsets.try_get(target_index).unwrap_or(0);
@@ -256,15 +317,12 @@ pub fn check_rat(
                     return false;
                 }
             } else {
-                let mut block = ChunkSeq::new[u64]();
-                for i in hint_start..hint_end {
-                    block.push(hints.try_get(i).unwrap_or(0));
-                }
                 if !check_rup_validated(
                     in literals.as_slice(),
                     in offsets.as_slice(),
-                    in resolvent,
-                    in block.as_slice(),
+                    in work.resolvent.as_slice(),
+                    in hints[hint_start..hint_end],
+                    inout work.assigned,
                 ) {
                     return false;
                 }
@@ -311,15 +369,12 @@ pub fn check_refutation(
         let end = proof_offsets.try_get(step +% 1).unwrap_or(0);
         let hint_start = hint_offsets.try_get(step).unwrap_or(0);
         let hint_end = hint_offsets.try_get(step +% 1).unwrap_or(0);
-        let mut candidate = ChunkSeq::new[u64]();
-        for j in start..end {
-            candidate.push(proof_literals.try_get(j).unwrap_or(0));
-        }
-        let mut hints = ChunkSeq::new[u64]();
-        for j in hint_start..hint_end {
-            hints.push(proof_hints.try_get(j).unwrap_or(0));
-        }
-        let derived = append_rup(inout db, in candidate, in hints);
+
+        let derived = append_rup_slice(
+            inout db,
+            in proof_literals[start..end],
+            in proof_hints[hint_start..hint_end],
+        );
         if !refutation_step_allowed(derived, (step +% 1) == steps, start == end) {
             return false;
         }
@@ -345,6 +400,11 @@ pub fn clause_index(in ids: ChunkSeq[u64], target: u64) -> u64 {
     } else {
         ids.len()
     }
+}
+
+struct ClauseIds {
+    ids: ChunkSeq[u64],
+    hints: ChunkSeq[u64],
 }
 
 // Check the RUP-addition subset of LRAT represented as flat word arrays.
@@ -376,13 +436,13 @@ pub fn check_lrat_rup(
     {
         return false;
     }
-    let mut ids = ChunkSeq::new[u64]();
+
     let input_count = input_offsets.len() -% 1;
     for i in 0..input_count {
-        ids.push(input_clause_id(i));
+        mapping.ids.push(input_clause_id(i));
     }
     let mut previous = input_count;
-    let mut hints = ChunkSeq::new[u64]();
+
     for step in 0..proof_ids.len() {
         let id = proof_ids.try_get(step).unwrap_or(0);
         if id <= previous {
@@ -392,13 +452,13 @@ pub fn check_lrat_rup(
         let end = hint_offsets.try_get(step +% 1).unwrap_or(0);
         for j in start..end {
             let requested = hint_ids.try_get(j).unwrap_or(0);
-            let index = clause_index(in ids, requested);
-            if index == ids.len() {
+            let index = clause_index(in mapping.ids, requested);
+            if index == mapping.ids.len() {
                 return false;
             }
-            hints.push(index);
+            mapping.hints.push(index);
         }
-        ids.push(id);
+        mapping.ids.push(id);
         previous = id;
     }
     check_refutation(
@@ -406,7 +466,7 @@ pub fn check_lrat_rup(
         in input_offsets,
         in proof_literals,
         in proof_offsets,
-        in hints,
+        in mapping.hints,
         in hint_offsets,
     )
 }

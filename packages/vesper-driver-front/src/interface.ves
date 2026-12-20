@@ -359,7 +359,7 @@ fn begin(inout j.{depth, open, r#out}: J, c: u8) {
     j.depth = j.depth +% 1;
 }
 
-fn end(inout j: J, c: u8) {
+fn end(inout j.{depth, open, r#out, pretty}: J, c: u8) {
     let top = j.open.len() -% 1;
     let any = match j.open.try_get(top) {
         Option::Some(v) => v == 1,
@@ -390,7 +390,7 @@ fn end_array(inout j: J) {
 }
 
 // Before an element or member.
-fn elem(inout j: J) {
+fn elem(inout j.{depth, open, r#out, pretty}: J) {
     let top = j.open.len() -% 1;
     let any = match j.open.try_get(top) {
         Option::Some(v) => v == 1,
@@ -485,9 +485,10 @@ fn map_order(
     let n = starts.len();
     let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut t: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    a.resize(n, 0);
+    t.resize(n, 0);
     for i in 0..n {
-        a.push(i);
-        t.push(i);
+        let _ = a.try_set(i, i);
     }
     // Bottom-up merge sort (stable).
     let mut width: u64 = 1;
@@ -948,54 +949,7 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
 
 // `Exporter::effects` of the effects at `p` (`effects_error` passed).
 fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
-    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut args_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut linear: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let n = num(in b, inout p);
-    for _ in 0..n {
-        num(in b, inout p);
-        let (s, l) = text(in b, inout p);
-        let e = eff_find(in b, in x, s, l);
-        let m = meter(in b, p);
-        // A builtin never aborts the computation it measures.
-        linear.push(
-            if e == NONE {
-                1
-            } else {
-                word(in x.eff_linear.as_slice(), e)
-            }
-        );
-        args_at.push(p);
-        let args = num(in b, inout p);
-        // The identity: the effect and the compact JSON of its own arguments.
-        let start = pool.len();
-        ids.push(start);
-        if e == NONE {
-            pool.extend(in BUILTIN_PACKAGE.as_bytes());
-            pool.extend(in EFFECT_PATH.as_bytes());
-            pool.extend(in b[s..s +% l]);
-        } else {
-            put_id(inout pool, in b, in x, "effect", s, l);
-        }
-        ids.push(pool.len());
-        pool.push(58);
-        let mut c = writer(false);
-        begin_array(inout c);
-        for _ in 0..m.args {
-            elem(inout c);
-            ty(inout c, in b, in x, inout p, gp);
-        }
-        for _ in m.args..args {
-            skip_ty(in b, inout p);
-        }
-        end_array(inout c);
-        pool.extend(in c.r#out.as_slice());
-        starts.push(start);
-        lens.push(pool.len() -% start);
-    }
+    let (pool, starts, lens, ids, args_at, linear) = effect_keys(in b, in x, inout p, gp);
     let tail = num(in b, inout p) == 1;
     let (ts, tl) = text(in b, inout p);
     begin_object(inout j);
@@ -1055,6 +1009,63 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
     end_object(inout j);
 }
 
+fn effect_keys(
+    in b: Slice[u8],
+    in x: X,
+    inout p: u64,
+    gp: u64,
+) -> (ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut args_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut linear: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let n = num(in b, inout p);
+    for _ in 0..n {
+        num(in b, inout p);
+        let (s, l) = text(in b, inout p);
+        let e = eff_find(in b, in x, s, l);
+        let m = meter(in b, p);
+        // A builtin never aborts the computation it measures.
+        linear.push(
+            if e == NONE {
+                1
+            } else {
+                word(in x.eff_linear.as_slice(), e)
+            }
+        );
+        args_at.push(p);
+        let args = num(in b, inout p);
+        // The identity: the effect and the compact JSON of its own arguments.
+        let start = pool.len();
+        ids.push(start);
+        if e == NONE {
+            pool.extend(in BUILTIN_PACKAGE.as_bytes());
+            pool.extend(in EFFECT_PATH.as_bytes());
+            pool.extend(in b[s..s +% l]);
+        } else {
+            put_id(inout pool, in b, in x, "effect", s, l);
+        }
+        ids.push(pool.len());
+        pool.push(58);
+        let mut c = writer(false);
+        begin_array(inout c);
+        for _ in 0..m.args {
+            elem(inout c);
+            ty(inout c, in b, in x, inout p, gp);
+        }
+        for _ in m.args..args {
+            skip_ty(in b, inout p);
+        }
+        end_array(inout c);
+        pool.extend(in c.r#out.as_slice());
+        starts.push(start);
+        lens.push(pool.len() -% start);
+    }
+    (pool, starts, lens, ids, args_at, linear)
+}
+
 fn projection(inout j: J, in b: Slice[u8], p: u64) {
     let mut q = p;
     let n = num(in b, inout q);
@@ -1064,14 +1075,14 @@ fn projection(inout j: J, in b: Slice[u8], p: u64) {
     }
     // The paths as a BTreeSet: sorted, without repeats.
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _ in 0..n {
+    at.resize(n, 0);
+    for i in 0..n {
         let path = q;
         let parts = num(in b, inout q);
         for _ in 0..parts {
             text(in b, inout q);
         }
-        let mut k = at.len();
-        at.push(path);
+        let mut k = i;
         loop {
             if k == 0 {
                 break;
@@ -1164,31 +1175,7 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64) {
     skip_generics(in b, inout q);
     let is_enum = num(in b, inout q) == 1;
     let n = num(in b, inout q);
-    // Names, `named` flags and field lists of the variants; the fields.
-    let mut vs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vl: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vat: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fl: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fat: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut named = false;
-    for _ in 0..n {
-        let (s, l) = text(in b, inout q);
-        vs.push(s);
-        vl.push(l);
-        if num(in b, inout q) == 1 {
-            named = true;
-        }
-        vat.push(q);
-        let fields = num(in b, inout q);
-        for _ in 0..fields {
-            let (s, l) = text(in b, inout q);
-            fs.push(s);
-            fl.push(l);
-            fat.push(q);
-            skip_ty(in b, inout q);
-        }
-    }
+    let (vs, vl, vat, fs, fl, fat, named) = variant_fields(in b, inout q, n);
     if is_enum && named {
         unsupported(inout j, "named enum payloads require field-name contracts");
         return;
@@ -1241,6 +1228,47 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64) {
     end_object(inout j);
 }
 
+fn variant_fields(
+    in b: Slice[u8],
+    inout q: u64,
+    n: u64,
+) -> (
+    ChunkSeq[u64],
+    ChunkSeq[u64],
+    ChunkSeq[u64],
+    ChunkSeq[u64],
+    ChunkSeq[u64],
+    ChunkSeq[u64],
+    bool,
+) {
+    // Names, `named` flags and field lists of the variants; the fields.
+    let mut vs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut vl: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut vat: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut fs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut fl: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut fat: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut named = false;
+    for _ in 0..n {
+        let (s, l) = text(in b, inout q);
+        vs.push(s);
+        vl.push(l);
+        if num(in b, inout q) == 1 {
+            named = true;
+        }
+        vat.push(q);
+        let fields = num(in b, inout q);
+        for _ in 0..fields {
+            let (s, l) = text(in b, inout q);
+            fs.push(s);
+            fl.push(l);
+            fat.push(q);
+            skip_ty(in b, inout q);
+        }
+    }
+    (vs, vl, vat, fs, fl, fat, named)
+}
+
 // `Exporter::effect` of the effect declaration at `p`.
 fn effect(inout j: J, in b: Slice[u8], in x: X, p: u64) {
     let mut q = p;
@@ -1252,7 +1280,10 @@ fn effect(inout j: J, in b: Slice[u8], in x: X, p: u64) {
     let mut os: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut ol: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut oat: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _ in 0..n {
+    os.resize(n, 0);
+    ol.resize(n, 0);
+    oat.resize(n, 0);
+    for i in 0..n {
         let (s, l) = text(in b, inout q);
         if num(in b, inout q) == 1 {
             unsupported(
@@ -1261,9 +1292,9 @@ fn effect(inout j: J, in b: Slice[u8], in x: X, p: u64) {
             );
             return;
         }
-        os.push(s);
-        ol.push(l);
-        oat.push(q);
+        let _ = os.try_set(i, s);
+        let _ = ol.try_set(i, l);
+        let _ = oat.try_set(i, q);
         skip_function(in b, inout q);
     }
     begin_object(inout j);
@@ -1490,104 +1521,7 @@ fn interface_render(
         x.eff_generics.push(num(in b, inout p));
         x.eff_linear.push(num(in b, inout p));
     }
-    // The exports: their ids (in `pool`), kinds and positions.
-    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut aux: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for a in 0..adts {
-        at.push(p);
-        let (s, l) = text(in b, inout p);
-        starts.push(pool.len());
-        put_id(inout pool, in b, in x, "type", s, l);
-        kinds.push(E_ADT);
-        aux.push(a);
-        skip_generics(in b, inout p);
-        num(in b, inout p);
-        let n = num(in b, inout p);
-        for _ in 0..n {
-            text(in b, inout p);
-            num(in b, inout p);
-            let fields = num(in b, inout p);
-            for _ in 0..fields {
-                text(in b, inout p);
-                skip_ty(in b, inout p);
-            }
-        }
-        lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
-    }
-    for _ in 0..effs {
-        at.push(p);
-        let (s, l) = text(in b, inout p);
-        starts.push(pool.len());
-        put_id(inout pool, in b, in x, "effect", s, l);
-        lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
-        kinds.push(E_EFFECT);
-        aux.push(0);
-        num(in b, inout p);
-        skip_generics(in b, inout p);
-        let n = num(in b, inout p);
-        for _ in 0..n {
-            text(in b, inout p);
-            num(in b, inout p);
-            skip_function(in b, inout p);
-        }
-    }
-    let traits = num(in b, inout p);
-    for _ in 0..traits {
-        at.push(p);
-        let (s, l) = text(in b, inout p);
-        starts.push(pool.len());
-        put_id(inout pool, in b, in x, "trait", s, l);
-        lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
-        kinds.push(E_TRAIT);
-        aux.push(0);
-    }
-    let conformances = num(in b, inout p);
-    for _ in 0..conformances {
-        at.push(p);
-        let has_model = num(in b, inout p) == 1;
-        let (ms, ml) = text(in b, inout p);
-        text(in b, inout p);
-        let (ts, tl) = text(in b, inout p);
-        let (ss, sl) = text(in b, inout p);
-        let start = pool.len();
-        starts.push(start);
-        if has_model {
-            put_id(inout pool, in b, in x, "model", ms, ml);
-        } else {
-            // `<trait>.<self type>`, in the pool's tail first.
-            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            name.extend(in b[ts..(ts +% tl)]);
-            name.push(46);
-            name.extend(in b[ss..(ss +% sl)]);
-            pool.extend(in b[x.pkg_start..(x.pkg_start +% x.pkg_len)]);
-            pool.extend(in "::impl::".as_bytes());
-            pool.extend(in name.as_slice());
-        }
-        lens.push(pool.len() -% start);
-        kinds.push(E_CONFORMANCE);
-        aux.push(0);
-    }
-    // Functions the elaboration generated are not exports.
-    let functions = num(in b, inout p);
-    for _ in 0..functions {
-        let q = p;
-        let (s, l) = text(in b, inout p);
-        let generated = num(in b, inout p) == 1;
-        if !generated {
-            at.push(q);
-            starts.push(pool.len());
-            put_id(inout pool, in b, in x, "fn", s, l);
-            lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
-            kinds.push(E_FUNCTION);
-            aux.push(0);
-        }
-        skip_generics(in b, inout p);
-        skip_function(in b, inout p);
-    }
+    let (pool, starts, lens, kinds, at, aux) = export_keys(in b, in x, inout p, adts, effs);
     if !deps.is_empty() {
         let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let order = map_order(in pool.as_slice(), in starts, in lens);
@@ -1686,6 +1620,111 @@ fn interface_render(
     end_object(inout j);
     end_object(inout j);
     j.r#out
+}
+
+fn export_keys(
+    in b: Slice[u8],
+    in x: X,
+    inout p: u64,
+    adts: u64,
+    effs: u64,
+) -> (ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64]) {
+    // The exports: their ids (in `pool`), kinds and positions.
+    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut aux: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for a in 0..adts {
+        at.push(p);
+        let (s, l) = text(in b, inout p);
+        starts.push(pool.len());
+        put_id(inout pool, in b, in x, "type", s, l);
+        kinds.push(E_ADT);
+        aux.push(a);
+        skip_generics(in b, inout p);
+        num(in b, inout p);
+        let n = num(in b, inout p);
+        for _ in 0..n {
+            text(in b, inout p);
+            num(in b, inout p);
+            let fields = num(in b, inout p);
+            for _ in 0..fields {
+                text(in b, inout p);
+                skip_ty(in b, inout p);
+            }
+        }
+        lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
+    }
+    for _ in 0..effs {
+        at.push(p);
+        let (s, l) = text(in b, inout p);
+        starts.push(pool.len());
+        put_id(inout pool, in b, in x, "effect", s, l);
+        lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
+        kinds.push(E_EFFECT);
+        aux.push(0);
+        num(in b, inout p);
+        skip_generics(in b, inout p);
+        let n = num(in b, inout p);
+        for _ in 0..n {
+            text(in b, inout p);
+            num(in b, inout p);
+            skip_function(in b, inout p);
+        }
+    }
+    let traits = num(in b, inout p);
+    for _ in 0..traits {
+        at.push(p);
+        let (s, l) = text(in b, inout p);
+        starts.push(pool.len());
+        put_id(inout pool, in b, in x, "trait", s, l);
+        lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
+        kinds.push(E_TRAIT);
+        aux.push(0);
+    }
+    let conformances = num(in b, inout p);
+    for _ in 0..conformances {
+        at.push(p);
+        let has_model = num(in b, inout p) == 1;
+        let (ms, ml) = text(in b, inout p);
+        text(in b, inout p);
+        let (ts, tl) = text(in b, inout p);
+        let (ss, sl) = text(in b, inout p);
+        let start = pool.len();
+        starts.push(start);
+        if has_model {
+            put_id(inout pool, in b, in x, "model", ms, ml);
+        } else {
+            pool.extend(in b[x.pkg_start..(x.pkg_start +% x.pkg_len)]);
+            pool.extend(in "::impl::".as_bytes());
+            pool.extend(in b[ts..(ts +% tl)]);
+            pool.extend(in ".".as_bytes());
+            pool.extend(in b[ss..(ss +% sl)]);
+        }
+        lens.push(pool.len() -% start);
+        kinds.push(E_CONFORMANCE);
+        aux.push(0);
+    }
+    // Functions the elaboration generated are not exports.
+    let functions = num(in b, inout p);
+    for _ in 0..functions {
+        let q = p;
+        let (s, l) = text(in b, inout p);
+        let generated = num(in b, inout p) == 1;
+        if !generated {
+            at.push(q);
+            starts.push(pool.len());
+            put_id(inout pool, in b, in x, "fn", s, l);
+            lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
+            kinds.push(E_FUNCTION);
+            aux.push(0);
+        }
+        skip_generics(in b, inout p);
+        skip_function(in b, inout p);
+    }
+    (pool, starts, lens, kinds, at, aux)
 }
 
 test {

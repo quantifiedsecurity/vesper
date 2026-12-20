@@ -6,6 +6,8 @@
 // words), so the substep solver reads it without a copy; its collider and
 // layer mask are separate u32 columns.
 
+use self::{ColoringError, LbvhError, RigidFailure};
+use self::coloring::color_pairs;
 use self::hash::{
     HASHES_BYTES,
     HEADER_BYTES as HASH_HEADER_BYTES,
@@ -15,10 +17,9 @@ use self::hash::{
     WORD_BYTES,
     hashers_new,
 };
-use self::coloring::color_pairs;
 use self::lbvh::{BOX_FLOATS as LBVH_BOX_WORDS, build as lbvh_build_tree, pairs as lbvh_overlaps};
-use self::sap::RADIX_BUCKETS as RADIX;
 use self::manifold::{pair_manifold, reduce_cands};
+use self::sap::RADIX_BUCKETS as RADIX;
 use self::solve::{
     BODY as BODY_WORDS,
     MAN as MAN_WORDS,
@@ -33,7 +34,7 @@ use self::solve::{
     rotate_inv,
     solve as run_solve,
 };
-use self::{ColoringError, LbvhError, RigidFailure};
+use self::util::{is_zero32, same_value32};
 
 const U64_MAX: u64 = 0xffffffffffffffff;
 // The empty sum of f64 in Rust (`Iterator::sum`) is -0.0.
@@ -319,7 +320,7 @@ pub fn new(
     in cfg: Slice[u32],
     max_manifolds: u64,
     in cw: Slice[u32],
-    in bw: Slice[u32]
+    in bw: Slice[u32],
 ) -> RigidWorld eff [Fail[RigidFailure]] {
     if cfg.len() != CONFIG_WORDS
         || word(in cfg, CFG_HAS_GROUND) > 1
@@ -422,7 +423,7 @@ pub fn new(
         if widen_u64(collider) >= kinds {
             raise_rigid(RigidFailure::UnknownCollider { body: wrapping_usize(i), collider });
         }
-        let fixed = f(inv_mass) == 0.0;
+        let fixed = is_zero32(f(inv_mass));
         for k in 0..3 {
             bodies.try_set(at +% BODY_X +% k, f(word(in bw, base +% IN_POS +% k)));
             if fixed {
@@ -434,17 +435,17 @@ pub fn new(
                 bodies.try_set(at +% BODY_W +% k, f(word(in bw, base +% IN_ANG +% k)));
                 bodies.try_set(
                     at +% BODY_INV_INERTIA +% k,
-                    f(word(in bw, base +% IN_INV_INERTIA +% k))
+                    f(word(in bw, base +% IN_INV_INERTIA +% k)),
                 );
             }
         }
         bodies.try_set(at +% BODY_INV_MASS, f(inv_mass));
         normalize_into(in bw, base +% IN_Q, inout bodies.as_slice_mut(), at +% BODY_Q);
         // The frame is kept only when it is not the identity.
-        let identity = f(word(in bw, base +% IN_FRAME)) == 0.0
-            && f(word(in bw, base +% IN_FRAME +% 1)) == 0.0
-            && f(word(in bw, base +% IN_FRAME +% 2)) == 0.0
-            && f(word(in bw, base +% IN_FRAME +% 3)) == 1.0;
+        let identity = is_zero32(f(word(in bw, base +% IN_FRAME)))
+            && is_zero32(f(word(in bw, base +% IN_FRAME +% 1)))
+            && is_zero32(f(word(in bw, base +% IN_FRAME +% 2)))
+            && same_value32(f(word(in bw, base +% IN_FRAME +% 3)), 1.0);
         if identity {
             bodies.try_set(at +% BODY_FRAME +% 3, 1.0);
             bodies.try_set(at +% BODY_FRAME_FLAG, 0.0);
@@ -488,7 +489,7 @@ pub fn new(
     }
 }
 
-fn body_word(in b: ChunkSeq[f32], i: u64, k: u64) -> f32 {
+fn body_word(in b: Slice[f32], i: u64, k: u64) -> f32 {
     b.try_get((i *% BODY_WORDS) +% k).unwrap_or(0.0)
 }
 
@@ -508,19 +509,37 @@ impl RigidWorld {
             return false;
         }
         for k in 0..3 {
-            dst.try_set(IN_POS +% k, to_bits_f32(body_word(in self.bodies, i, BODY_X +% k)));
-            dst.try_set(IN_VEL +% k, to_bits_f32(body_word(in self.bodies, i, BODY_V +% k)));
-            dst.try_set(IN_ANG +% k, to_bits_f32(body_word(in self.bodies, i, BODY_W +% k)));
+            dst.try_set(
+                IN_POS +% k,
+                to_bits_f32(body_word(in self.bodies.as_slice(), i, BODY_X +% k)),
+            );
+            dst.try_set(
+                IN_VEL +% k,
+                to_bits_f32(body_word(in self.bodies.as_slice(), i, BODY_V +% k)),
+            );
+            dst.try_set(
+                IN_ANG +% k,
+                to_bits_f32(body_word(in self.bodies.as_slice(), i, BODY_W +% k)),
+            );
             dst.try_set(
                 IN_INV_INERTIA +% k,
-                to_bits_f32(body_word(in self.bodies, i, BODY_INV_INERTIA +% k))
+                to_bits_f32(body_word(in self.bodies.as_slice(), i, BODY_INV_INERTIA +% k)),
             );
         }
         for k in 0..4 {
-            dst.try_set(IN_Q +% k, to_bits_f32(body_word(in self.bodies, i, BODY_Q +% k)));
-            dst.try_set(IN_FRAME +% k, to_bits_f32(body_word(in self.bodies, i, BODY_FRAME +% k)));
+            dst.try_set(
+                IN_Q +% k,
+                to_bits_f32(body_word(in self.bodies.as_slice(), i, BODY_Q +% k)),
+            );
+            dst.try_set(
+                IN_FRAME +% k,
+                to_bits_f32(body_word(in self.bodies.as_slice(), i, BODY_FRAME +% k)),
+            );
         }
-        dst.try_set(IN_INV_MASS, to_bits_f32(body_word(in self.bodies, i, BODY_INV_MASS)));
+        dst.try_set(
+            IN_INV_MASS,
+            to_bits_f32(body_word(in self.bodies.as_slice(), i, BODY_INV_MASS)),
+        );
         dst.try_set(IN_COLLIDER, self.collider_of.try_get(i).unwrap_or(0));
         dst.try_set(IN_LAYER, self.layer_of.try_get(i).unwrap_or(0));
         true
@@ -548,17 +567,17 @@ impl RigidWorld {
             for k in 0..HASH_BODY_FIELDS {
                 let _ = record.try_write_u32_le(
                     at *% WORD_BYTES,
-                    to_bits_f32(body_word(in self.bodies, i, k))
+                    to_bits_f32(body_word(in self.bodies.as_slice(), i, k)),
                 );
                 at = at +% 1;
             }
             let _ = record.try_write_u32_le(
                 HASH_BODY_FIELDS *% WORD_BYTES,
-                self.collider_of.try_get(i).unwrap_or(0)
+                self.collider_of.try_get(i).unwrap_or(0),
             );
             let _ = record.try_write_u32_le(
                 (HASH_BODY_FIELDS +% 1) *% WORD_BYTES,
-                self.layer_of.try_get(i).unwrap_or(0)
+                self.layer_of.try_get(i).unwrap_or(0),
             );
             h.feed(in record.as_slice());
         }
@@ -568,14 +587,14 @@ impl RigidWorld {
         let mut index = zeros_u8(INDEX_BYTES);
         let mut bits = zeros_u8(WORD_BYTES);
         for i in 0..n {
-            if body_word(in self.bodies, i, BODY_FRAME_FLAG) != 0.0 {
+            if !is_zero32(body_word(in self.bodies.as_slice(), i, BODY_FRAME_FLAG)) {
                 h.feed(in tag.as_slice()[0..FRAME_TAG_BYTES]);
                 let _ = index.try_write_u64_le(0, i);
                 h.feed(in index.as_slice());
                 for k in 0..4 {
                     let _ = bits.try_write_u32_le(
                         0,
-                        to_bits_f32(body_word(in self.bodies, i, BODY_FRAME +% k))
+                        to_bits_f32(body_word(in self.bodies.as_slice(), i, BODY_FRAME +% k)),
                     );
                     h.feed(in bits.as_slice());
                 }
@@ -770,7 +789,7 @@ fn get3(in s: Slice[f64], at: u64) -> D3 {
     d3(
         s.try_get(at).unwrap_or(0.0),
         s.try_get(at +% 1).unwrap_or(0.0),
-        s.try_get(at +% 2).unwrap_or(0.0)
+        s.try_get(at +% 2).unwrap_or(0.0),
     )
 }
 
@@ -845,7 +864,7 @@ fn world_core(
     collider: u64,
     x: V3,
     q: Q4,
-    inout dst: Slice[f64]
+    inout dst: Slice[f64],
 ) -> Core {
     let base = collider *% COLLIDER_WORDS;
     let kind = word(in colliders, base +% COL_KIND);
@@ -907,7 +926,7 @@ fn begin_manifold(
     normal: V3,
     radius_a: f32,
     radius_b: f32,
-    mat: Mat
+    mat: Mat,
 ) eff [Fail[RigidFailure]] {
     if mu.len() / MU_WORDS == max_manifolds {
         raise_rigid(RigidFailure::ManifoldOverflow { capacity: wrapping_usize(max_manifolds) });
@@ -940,7 +959,7 @@ fn set_point(
     k: u64,
     local_a: D3,
     local_b: D3,
-    depth: f64
+    depth: f64,
 ) {
     let m = (mf.len() / MAN_WORDS) -% 1;
     let at = (m *% MAN_WORDS) +% MAN_HEADER +% (k *% POINT_WORDS);
@@ -980,9 +999,9 @@ fn sweep_of(
     collider: u64,
     i: u64,
     dt: f32,
-    gravity: V3
+    gravity: V3,
 ) -> f32 {
-    if get_f(in bodies, (i *% BODY_WORDS) +% BODY_INV_MASS) == 0.0 {
+    if is_zero32(get_f(in bodies, (i *% BODY_WORDS) +% BODY_INV_MASS)) {
         return 0.0;
     }
     let v = get_v3(in bodies, i, BODY_V);
@@ -1013,7 +1032,7 @@ fn pack_shape(core: Core, in verts: Slice[f64], inout dst: Slice[f64]) -> Shape 
         return Shape {
             kind: SHAPE_CAPSULE,
             n: CAPSULE_POINTS,
-            len: (CAPSULE_POINTS *% POINT_COORDS) +% 1
+            len: (CAPSULE_POINTS *% POINT_COORDS) +% 1,
         };
     }
     Shape { kind: SHAPE_POLYTOPE, n: core.n, len: core.n *% POINT_COORDS }
@@ -1022,7 +1041,27 @@ fn pack_shape(core: Core, in verts: Slice[f64], inout dst: Slice[f64]) -> Shape 
 impl RigidWorld {
     // The ground manifold of body `i`, whose core points (`core.n`, rounding
     // radius `core.r`) are in `verts_a`.
-    fn ground_contact(inout self, i: u64, core: Core) eff [Fail[RigidFailure]] {
+    fn ground_contact(
+        inout self.{
+            scratch.cands,
+            scratch.next_depths,
+            scratch.next_mf,
+            scratch.next_mu,
+            bodies,
+            collider_of,
+            colliders,
+            contact_margin,
+            ground_height,
+            ground_material,
+            max_manifolds,
+            scratch.kept,
+            scratch.out_cands,
+            scratch.sweeps,
+            scratch.verts_a
+        },
+        i: u64,
+        core: Core,
+    ) eff [Fail[RigidFailure]] {
         let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
         let x = get_v3(in self.bodies.as_slice(), i, BODY_X);
         let q = get_q(in self.bodies.as_slice(), i, BODY_Q);
@@ -1041,7 +1080,7 @@ impl RigidWorld {
                 put3(
                     inout self.scratch.cands.as_slice_mut(),
                     at +% POINT_COORDS,
-                    d3(pa.x, h, pa.z)
+                    d3(pa.x, h, pa.z),
                 );
                 self.scratch.cands.try_set(at +% CAND_DEPTH, depth);
                 nc = nc +% 1;
@@ -1112,13 +1151,37 @@ impl RigidWorld {
         self.layers
     }
 
-    pub fn set_gyroscopic(inout self, on: bool) {
+    pub fn set_gyroscopic(inout self.{gyroscopic}, on: bool) {
         self.gyroscopic = on;
     }
 
     // The narrowphase of the pair `(a, b)` from the start-of-tick state;
     // appends its manifold, if any.
-    fn collide_pair(inout self, a: u64, b: u64) eff [Fail[RigidFailure]] {
+    fn collide_pair(
+        inout self.{
+            scratch.next_depths,
+            scratch.next_mf,
+            scratch.next_mu,
+            bodies,
+            collider_of,
+            colliders,
+            contact_margin,
+            max_manifolds,
+            scratch.cands,
+            scratch.gjk_out,
+            scratch.kept,
+            scratch.out_cands,
+            scratch.out_normal,
+            scratch.probe,
+            scratch.shape_a,
+            scratch.shape_b,
+            scratch.sweeps,
+            scratch.verts_a,
+            scratch.verts_b
+        },
+        a: u64,
+        b: u64,
+    ) eff [Fail[RigidFailure]] {
         let ca = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
         let cb = widen_u64(self.collider_of.try_get(b).unwrap_or(0));
         let xa = get_v3(in self.bodies.as_slice(), a, BODY_X);
@@ -1242,11 +1305,7 @@ impl RigidWorld {
     fn collide(inout self) eff [Fail[RigidFailure]] {
         let n = self.len();
         let margin = f(self.contact_margin);
-        let gravity = V3 {
-            x: f(self.gravity_x),
-            y: f(self.gravity_y),
-            z: f(self.gravity_z),
-        };
+        let gravity = V3 { x: f(self.gravity_x), y: f(self.gravity_y), z: f(self.gravity_z) };
         let dt = f(self.dt);
         self.scratch.next_mf.clear();
         self.scratch.next_mu.clear();
@@ -1315,7 +1374,7 @@ impl RigidWorld {
             let inv_b = get_f(in self.bodies.as_slice(), (b *% BODY_WORDS) +% BODY_INV_MASS);
             let layers = self.layer_of.try_get(a).unwrap_or(0)
                 & self.layer_of.try_get(b).unwrap_or(0);
-            if (inv_a == 0.0 && inv_b == 0.0) || layers == 0 {
+            if (is_zero32(inv_a) && is_zero32(inv_b)) || layers == 0 {
                 continue;
             }
             self.collide_pair(a, b);

@@ -8,7 +8,7 @@
 // and lock_json of @vesper/loom-calculus and decode.ves, so the error texts
 // are serde_json's (see input.rs of crates/vesper-loom-audit).
 use @vesper/loom-audit::{A, audit, validate_catalog, validate_policy};
-use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_byte};
 use @vesper/loom-calculus::validate_solution;
 use @vesper/loom-calculus::lock_json::solution_from_json;
 use @vesper/loom-calculus::lock_words::solution_words;
@@ -18,6 +18,7 @@ use self::decode::{Dec, decode_catalog, decode_policy};
 use self::dom::{dom_json, member, node};
 use self::report::{Rep, catalog_json, error_json, limits_json, policy_json, report_json};
 use self::words::{
+    Enc,
     MAX_INPUT_BYTES,
     MAX_JSON_DEPTH,
     MAX_JSON_NODES,
@@ -26,8 +27,8 @@ use self::words::{
     new_enc,
     put_catalog,
     put_head,
-    put_licenses,
     put_policy,
+    put_str,
     words,
 };
 
@@ -113,9 +114,7 @@ fn error_display(
 ) {
     if kind == KIND_SOLUTION {
         put(inout buf, SOLUTION_PREFIX);
-        let mut n: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        push_decimal_text(inout n, diagnostics);
-        buf.extend(in n.as_slice());
+        push_decimal_text(inout buf, diagnostics);
         put(inout buf, SOLUTION_DIAGNOSTICS);
         return;
     }
@@ -166,21 +165,20 @@ fn parse_tree(in bytes: Slice[u8], inout message: ChunkSeq[u8]) -> Option[SeedDo
     Option::Some(doc)
 }
 
-fn hex_of(in bytes: Slice[u8], inout o: ChunkSeq[u8]) {
-    for i in 0..bytes.len() {
-        let b = bytes.try_get(i).unwrap_or(0);
-        o.push(hex_digit(b >> NIBBLE_SHIFT));
-        o.push(hex_digit(b));
-    }
-}
-
 // The context digest: BLAKE3 `derive_key` of `material` under `domain`, in
 // hexadecimal.
 fn context_digest(in domain: Str, in material: Slice[u8], inout o: ChunkSeq[u8]) {
     let d = blake3_derive_key(in domain, in material);
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    digest_bytes(d, inout bytes);
-    hex_of(in bytes.as_slice(), inout o);
+    let mut i = 0;
+    loop {
+        let b = match digest_byte(d, i) {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        o.push(hex_digit(b >> NIBBLE_SHIFT));
+        o.push(hex_digit(b));
+        i = i +% 1;
+    }
 }
 
 // The number of validation diagnostics of the solution: the calculus
@@ -193,7 +191,8 @@ fn diagnostic_count(in sol_words: Slice[u64], in sol_text: Slice[u8]) -> u64 {
 
 // The licenses of the selections, from the snapshot's tree: whether each has
 // one, and its span in the tree's string pool.
-fn collect_licenses(in doc: SeedDoc, inout has: ChunkSeq[bool], inout spans: ChunkSeq[u64]) {
+fn collect_licenses(in doc: SeedDoc, inout e: Enc) {
+    e.lic.push(0);
     let packages = member(in doc, 0, "packages");
     if packages == SEED_NONE {
         return;
@@ -208,16 +207,20 @@ fn collect_licenses(in doc: SeedDoc, inout has: ChunkSeq[bool], inout spans: Chu
         let lic = member(in doc, pkg, "license");
         let n = node(in doc, lic);
         if lic != SEED_NONE && n.kind == SKind::Text {
-            has.push(true);
-            spans.push(n.a);
-            spans.push(n.b);
+            let id = put_str(inout e, in doc.st.as_slice(), n.a, n.b);
+            e.lic.push(1);
+            e.lic.push(id);
+            e.lic_spans.push(n.a);
+            e.lic_spans.push(n.b);
         } else {
-            has.push(false);
-            spans.push(0);
-            spans.push(0);
+            e.lic.push(0);
+            e.lic_spans.push(0);
+            e.lic_spans.push(0);
         }
         c = node(in doc, c).next;
     }
+    let count = e.lic_spans.len() / 2;
+    let _ = e.lic.try_set(0, count);
 }
 
 // The snapshot, read: its tree and the solution's JSON text.
@@ -348,14 +351,11 @@ pub fn audit_run(
         }
         return false;
     }
-    let mut lic_has: ChunkSeq[bool] = ChunkSeq::new[bool]();
-    let mut lic_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    collect_licenses(in snap.sdoc, inout lic_has, inout lic_spans);
     let mut e = enc_from_solution(in sol_words.as_slice(), in sol_text.as_slice());
     put_head(inout e, true, true, true);
     put_catalog(inout e, in cat.cat, in cat.cdoc.st.as_slice());
     put_policy(inout e, in pol.pol, in pol.pdoc.st.as_slice());
-    put_licenses(inout e, in lic_has, in snap.sdoc.st.as_slice(), in lic_spans);
+    collect_licenses(in snap.sdoc, inout e);
     let w = words(in e);
     let a = audit(in w.as_slice(), in e.text.as_slice());
     if out_word(in a, 0) != 0 {
@@ -382,7 +382,7 @@ pub fn audit_run(
     context_digest(DOMAIN_POLICY, in pol.text.as_slice(), inout digests);
     let limits_text = limits_json();
     context_digest(DOMAIN_LIMITS, in limits_text.as_slice(), inout digests);
-    let mut r = Rep { w: a.r#out, dp: a.dp, at: 1, table: ChunkSeq::new[u64](), outcome: 0 };
+    let mut r = Rep { w: a.r#out, at: 1, table: ChunkSeq::new[u64](), outcome: 0 };
     report = report_json(
         inout r,
         in e,
@@ -391,9 +391,9 @@ pub fn audit_run(
         in digests.as_slice(),
         cat.cat.id_a,
         cat.cat.id_b,
-        in lic_has,
+        in a.dp.as_slice(),
         in snap.sdoc.st.as_slice(),
-        in lic_spans,
+        in e.lic_spans,
     );
     outcome = r.outcome;
     true

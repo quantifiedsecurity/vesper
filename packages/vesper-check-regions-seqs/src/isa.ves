@@ -34,7 +34,7 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/ast::lower::lower_source;
-use @vesper/check-data::util::push_decimal;
+use @vesper/check-data::util::{WorkVectors, push_decimal, return_vector, take_vector, work_vectors};
 
 const NONE: u32 = 4294967295;
 const NO_TY: u32 = 4294967295;
@@ -220,6 +220,7 @@ fn intern_seq(inout ast.{names}: Ast, in bytes: ChunkSeq[u8]) -> u32 {
 
 // The walk's state.
 pub struct I {
+    work: WorkVectors,
     // types: kind, name symbol, items ty_items[ty_item_start..+ty_item_count]
     // (a Function's range indexes its effect row in effect_name/effect_arg)
     ty_kind: ChunkSeq[u8],
@@ -262,6 +263,7 @@ pub struct I {
 
 fn i_new(inout ast.{names}: Ast) -> I {
     let mut walk = I {
+        work: work_vectors(),
         ty_kind: ChunkSeq::new[u8](),
         ty_name: ChunkSeq::new[u32](),
         ty_item_start: ChunkSeq::new[u64](),
@@ -406,8 +408,35 @@ impl Rd {
 }
 
 fn read_ty(inout reader: Rd, in bytes: Slice[u8], inout ast: Ast, inout walk: I) -> u32 {
+    let mut items = take_vector[u32](inout walk.work.ids);
+    let mut effect_names = take_vector[u32](inout walk.work.ids);
+    let mut effect_args = take_vector[u32](inout walk.work.ids);
+    let result = read_ty_with_buffers(
+        inout reader,
+        in bytes,
+        inout ast,
+        inout walk,
+        inout items,
+        inout effect_names,
+        inout effect_args,
+    );
+    return_vector[u32](inout walk.work.ids, sink effect_args);
+    return_vector[u32](inout walk.work.ids, sink effect_names);
+    return_vector[u32](inout walk.work.ids, sink items);
+    result
+}
+
+fn read_ty_with_buffers(
+    inout reader: Rd,
+    in bytes: Slice[u8],
+    inout ast: Ast,
+    inout walk: I,
+    inout items: ChunkSeq[u32],
+    inout effect_names: ChunkSeq[u32],
+    inout effect_args: ChunkSeq[u32],
+) -> u32 {
     let tag = reader.word(in bytes);
-    let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     if tag == 1 {
         let name = reader.text(inout ast, in bytes);
         let count = reader.word(in bytes);
@@ -426,8 +455,8 @@ fn read_ty(inout reader: Rd, in bytes: Slice[u8], inout ast: Ast, inout walk: I)
     if tag == 3 {
         // A function type: its effect row.
         let count = reader.word(in bytes);
-        let mut effect_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut effect_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        effect_names.clear();
+        effect_args.clear();
         for i in 0..count {
             effect_names.push(reader.text(inout ast, in bytes));
             let arg_count = reader.word(in bytes);
@@ -576,10 +605,13 @@ fn elem_bits_of(in ast: Ast, sym: u32) -> u64 {
 // A lane count: `u16`'s parse of the name's text, `strict` for
 // `is_lane_count` (digits only, no sign). NONE when not one.
 fn lane_count(in ast: Ast, sym: u32, strict: bool) -> u64 {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    sym_text(in ast, sym, inout text);
+    let mut spelling = String::new();
+    if sym != NONE {
+        let _ = ast.names.resolve_into(symbol_from_id(sym), inout spelling);
+    }
+    let text = spelling.as_bytes();
     let mut i: u64 = 0;
-    if !strict && u8_at(in text.as_slice(), 0) == 43 {
+    if !strict && u8_at(in text, 0) == 43 {
         i = 1;
     }
     if i >= text.len() {
@@ -590,7 +622,7 @@ fn lane_count(in ast: Ast, sym: u32, strict: bool) -> u64 {
         if i >= text.len() {
             break;
         }
-        let byte = u8_at(in text.as_slice(), i);
+        let byte = u8_at(in text, i);
         if byte < 48 || byte > 57 {
             return 4294967295;
         }
@@ -695,8 +727,11 @@ fn required_profile(bits: u64) -> u8 {
 
 // `Intrinsic::lookup`, in the classes the walk distinguishes.
 fn intrinsic(in ast: Ast, name: u32) -> u8 {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    sym_text(in ast, name, inout text);
+    let mut spelling = String::new();
+    if name != NONE {
+        let _ = ast.names.resolve_into(symbol_from_id(name), inout spelling);
+    }
+    let text = spelling.as_bytes();
     // Split at the first `::`.
     let mut sep_at: u64 = 0;
     let mut found = false;
@@ -704,7 +739,7 @@ fn intrinsic(in ast: Ast, name: u32) -> u8 {
         if (sep_at +% 1) >= text.len() {
             break;
         }
-        if u8_at(in text.as_slice(), sep_at) == 58 && u8_at(in text.as_slice(), sep_at +% 1) == 58 {
+        if u8_at(in text, sep_at) == 58 && u8_at(in text, sep_at +% 1) == 58 {
             found = true;
             break;
         }
@@ -785,13 +820,13 @@ fn intrinsic(in ast: Ast, name: u32) -> u8 {
 }
 
 // Whether `bytes[start..end]` is `text`.
-fn range_is(in bytes: ChunkSeq[u8], start: u64, end: u64, in text: Str) -> bool {
+fn range_is(in bytes: Slice[u8], start: u64, end: u64, in text: Str) -> bool {
     let expected = text.as_bytes();
     if (end -% start) != expected.len() {
         return false;
     }
     for i in 0..expected.len() {
-        if u8_at(in bytes.as_slice(), start +% i) != byte_at(in expected, i) {
+        if u8_at(in bytes, start +% i) != byte_at(in expected, i) {
             return false;
         }
     }
@@ -799,7 +834,7 @@ fn range_is(in bytes: ChunkSeq[u8], start: u64, end: u64, in text: Str) -> bool 
 }
 
 // Whether `bytes[start..end]` is one of the space-separated words of `list`.
-fn word_in(in bytes: ChunkSeq[u8], start: u64, end: u64, in list: Str) -> bool {
+fn word_in(in bytes: Slice[u8], start: u64, end: u64, in list: Str) -> bool {
     let list_bytes = list.as_bytes();
     let len = end -% start;
     let mut word_start: u64 = 0;
@@ -812,9 +847,7 @@ fn word_in(in bytes: ChunkSeq[u8], start: u64, end: u64, in list: Str) -> bool {
             if (i -% word_start) == len {
                 let mut same = true;
                 for k in 0..len {
-                    if u8_at(in bytes.as_slice(), start +% k)
-                        != byte_at(in list_bytes, word_start +% k)
-                    {
+                    if u8_at(in bytes, start +% k) != byte_at(in list_bytes, word_start +% k) {
                         same = false;
                         break;
                     }
@@ -946,6 +979,19 @@ fn expr_type(in ast: Ast, in walk: I, expr_id: u32) -> u32 {
 // `substitute` of `ty` with the ADT's generics `g` bound to `args` (of the
 // type `owner`); only Named and Tuple types are rebuilt.
 fn subst(inout walk: I, ty: u32, adt: u64, owner: u32) -> u32 {
+    let mut items = take_vector[u32](inout walk.work.ids);
+    let result = subst_with_buffers(inout walk, ty, adt, owner, inout items);
+    return_vector[u32](inout walk.work.ids, sink items);
+    result
+}
+
+fn subst_with_buffers(
+    inout walk: I,
+    ty: u32,
+    adt: u64,
+    owner: u32,
+    inout items: ChunkSeq[u32],
+) -> u32 {
     let kind = walk.kind(ty);
     if kind == TK_NAMED {
         let name = walk.name(ty);
@@ -971,7 +1017,7 @@ fn subst(inout walk: I, ty: u32, adt: u64, owner: u32) -> u32 {
             }
             return ty;
         }
-        let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        items.clear();
         for i in 0..count {
             let item = walk.item(ty, i);
             items.push(subst(inout walk, item, adt, owner));
@@ -979,7 +1025,7 @@ fn subst(inout walk: I, ty: u32, adt: u64, owner: u32) -> u32 {
         return walk.ty(TK_NAMED, name, in items);
     }
     if kind == TK_TUPLE {
-        let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        items.clear();
         for i in 0..walk.count(ty) {
             let item = walk.item(ty, i);
             items.push(subst(inout walk, item, adt, owner));
@@ -1080,16 +1126,42 @@ fn require(
 
 // `IsaWalker::vector_width`.
 fn vector_width(
-    inout walk.{r#out}: I,
+    inout walk.{r#out, work.bytes}: I,
     bits: u64,
     in available: ChunkSeq[u8],
     in name: ChunkSeq[u8],
     start: u32,
     end: u32,
 ) {
+    let mut operation = take_vector[u8](inout walk.work.bytes);
+    let mut what = take_vector[u8](inout walk.work.bytes);
+    vector_width_with_buffers(
+        inout walk,
+        bits,
+        in available,
+        in name,
+        start,
+        end,
+        inout operation,
+        inout what,
+    );
+    return_vector[u8](inout walk.work.bytes, sink what);
+    return_vector[u8](inout walk.work.bytes, sink operation);
+}
+
+fn vector_width_with_buffers(
+    inout walk.{r#out}: I,
+    bits: u64,
+    in available: ChunkSeq[u8],
+    in name: ChunkSeq[u8],
+    start: u32,
+    end: u32,
+    inout operation: ChunkSeq[u8],
+    inout what: ChunkSeq[u8],
+) {
     if bits == SHAPE_SVE || bits == SHAPE_RVV {
         let needed = if bits == SHAPE_SVE { P_SVE } else { P_RVV };
-        let mut operation = ChunkSeq::new[u8]();
+        operation.clear();
         operation.push(39);
         operation.extend(in name.as_slice());
         operation.extend(in "' on scalable vectors".as_bytes());
@@ -1101,7 +1173,7 @@ fn vector_width(
             return;
         }
     }
-    let mut what: ChunkSeq[u8] = ChunkSeq::new[u8]();
+
     what.push(39);
     what.extend(in name.as_slice());
     what.extend(in "' on ".as_bytes());
@@ -1182,6 +1254,32 @@ fn is_comparison(in ast: Ast, op: u32) -> bool {
 
 // `IsaWalker::expr`.
 fn expr(inout ast: Ast, inout walk: I, id: u32, in available: ChunkSeq[u8]) {
+    let mut name = take_vector[u8](inout walk.work.bytes);
+    let mut profiles = take_vector[u8](inout walk.work.bytes);
+    let mut own = take_vector[u8](inout walk.work.bytes);
+    expr_with_buffers(
+        inout ast,
+        inout walk,
+        id,
+        in available,
+        inout name,
+        inout profiles,
+        inout own,
+    );
+    return_vector[u8](inout walk.work.bytes, sink own);
+    return_vector[u8](inout walk.work.bytes, sink profiles);
+    return_vector[u8](inout walk.work.bytes, sink name);
+}
+
+fn expr_with_buffers(
+    inout ast: Ast,
+    inout walk: I,
+    id: u32,
+    in available: ChunkSeq[u8],
+    inout name: ChunkSeq[u8],
+    inout profiles: ChunkSeq[u8],
+    inout own: ChunkSeq[u8],
+) {
     if id == NONE {
         return;
     }
@@ -1219,7 +1317,7 @@ fn expr(inout ast: Ast, inout walk: I, id: u32, in available: ChunkSeq[u8]) {
                     let result = walk.recorded(node.start, node.end);
                     let bits = op_shape(in ast, in walk, intrinsic_class, node.b, node.c, result);
                     if bits != 0 {
-                        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        name.clear();
                         sym_text(in ast, callee_name, inout name);
                         vector_width(inout walk, bits, in available, in name, node.start, node.end);
                         let result_bits = shape_of(in ast, in walk, result);
@@ -1246,7 +1344,7 @@ fn expr(inout ast: Ast, inout walk: I, id: u32, in available: ChunkSeq[u8]) {
                 };
                 load_tile_vec(in ast, inout walk, profile, node, in available);
             } else if func != 0 {
-                let mut profiles: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                profiles.clear();
                 fn_profiles(in walk, func -% 1, inout profiles);
                 let what = calling(in ast, callee_name);
                 require_profiles(
@@ -1259,7 +1357,7 @@ fn expr(inout ast: Ast, inout walk: I, id: u32, in available: ChunkSeq[u8]) {
                 );
             } else {
                 let callee_ty = walk.recorded(callee.start, callee.end);
-                let mut profiles: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                profiles.clear();
                 if fn_type_profiles(in ast, in walk, callee_ty, inout profiles) {
                     let what = calling(in ast, callee_name);
                     require_profiles(
@@ -1286,7 +1384,7 @@ fn expr(inout ast: Ast, inout walk: I, id: u32, in available: ChunkSeq[u8]) {
                     };
                     load_tile_vec(in ast, inout walk, profile, node, in available);
                 } else {
-                    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    name.clear();
                     if walk.kind(base_ty) == TK_NAMED {
                         sym_text(in ast, walk.name(base_ty), inout name);
                     }
@@ -1295,7 +1393,7 @@ fn expr(inout ast: Ast, inout walk: I, id: u32, in available: ChunkSeq[u8]) {
                     let method_sym = intern_seq(inout ast, in name);
                     let func = walk.function(method_sym);
                     if func != 0 {
-                        let mut profiles: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        profiles.clear();
                         fn_profiles(in walk, func -% 1, inout profiles);
                         let what = calling(in ast, method_sym);
                         require_profiles(
@@ -1310,7 +1408,7 @@ fn expr(inout ast: Ast, inout walk: I, id: u32, in available: ChunkSeq[u8]) {
                 }
             }
             let callee_ty = walk.recorded(callee.start, callee.end);
-            let mut profiles: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            profiles.clear();
             if fn_type_profiles(in ast, in walk, callee_ty, inout profiles) {
                 let mut what: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 what.extend(in "calling this function value".as_bytes());
@@ -1342,7 +1440,7 @@ fn expr(inout ast: Ast, inout walk: I, id: u32, in available: ChunkSeq[u8]) {
     } else if kind == E_CLOSURE {
         // A closure may run outside this scope: only its own row grants
         // it a profile.
-        let mut own: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        own.clear();
         ast_row_profiles(in ast, node.d, inout own);
         expr(inout ast, inout walk, node.e, in own);
     } else if kind == E_HANDLE {
@@ -1453,7 +1551,7 @@ pub fn isa_text_of(
     let mut reader = Rd { pos: 0 };
     // ADTs.
     let adt_count = reader.word(in bytes);
-    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut spans = take_vector[u64](inout walk.work.words);
     for i in 0..adt_count {
         let name = reader.text(inout ast, in bytes);
         spans.push(reader.word(in bytes));
@@ -1467,19 +1565,16 @@ pub fn isa_text_of(
             walk.generic_names.push(generic);
         }
         let field_count = reader.word(in bytes);
-        let mut field_tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for j in 0..field_count {
-            field_tys.push(read_ty(inout reader, in bytes, inout ast, inout walk));
-        }
         walk.adt_field_start.push(walk.field_tys.len());
         walk.adt_field_count.push(field_count);
         for j in 0..field_count {
-            walk.field_tys.push(u32_at(in field_tys.as_slice(), j));
+            let ty = read_ty(inout reader, in bytes, inout ast, inout walk);
+            walk.field_tys.push(ty);
         }
     }
     // Functions.
     let fn_count = reader.word(in bytes);
-    let mut bodies: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bodies = take_vector[u64](inout walk.work.words);
     for i in 0..fn_count {
         let name = reader.text(inout ast, in bytes);
         walk.fn_name.push(name);
@@ -1564,9 +1659,12 @@ pub fn isa_text_of(
             walk.r#out.push(10);
             continue;
         }
-        let mut available: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut available = take_vector[u8](inout walk.work.bytes);
         fn_profiles(in walk, i, inout available);
         expr(inout ast, inout walk, body, in available);
+        return_vector[u8](inout walk.work.bytes, sink available);
     }
+    return_vector[u64](inout walk.work.words, sink spans);
+    return_vector[u64](inout walk.work.words, sink bodies);
     walk.r#out
 }

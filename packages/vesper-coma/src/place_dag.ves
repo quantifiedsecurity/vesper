@@ -191,8 +191,7 @@ pub fn return_goal_relaxed(
     expected: Option[u64],
     relaxed_branch: Option[u64],
 ) -> Option[u64] {
-    let mut edges = ChunkSeq::new[u64]();
-    visit_dag(
+    let (goal, _edges) = visit_dag(
         in p,
         function,
         in names,
@@ -202,8 +201,8 @@ pub fn return_goal_relaxed(
         expected,
         relaxed_branch,
         false,
-        inout edges,
-    )
+    )?;
+    Option::Some(goal)
 }
 
 // Each consecutive pair denotes the rows reaching a conditional's two exits.
@@ -217,8 +216,7 @@ pub fn branch_guards(
     in root_names: ChunkSeq[u64],
     in root_nodes: ChunkSeq[u64],
 ) -> Option[ChunkSeq[u64]] {
-    let mut edges = ChunkSeq::new[u64]();
-    let _goal = visit_dag(
+    let (_goal, edges) = visit_dag(
         in p,
         function,
         in names,
@@ -228,9 +226,19 @@ pub fn branch_guards(
         Option::None,
         Option::None,
         true,
-        inout edges,
     )?;
     Option::Some(edges)
+}
+
+struct DefinitionTable {
+    all_values: ChunkSeq[u64],
+    all_nodes: ChunkSeq[u64],
+    definitions: ChunkSeq[u64],
+}
+
+struct BlockInputs {
+    values: ChunkSeq[u64],
+    nodes: ChunkSeq[u64],
 }
 
 fn visit_dag(
@@ -243,8 +251,8 @@ fn visit_dag(
     expected: Option[u64],
     relaxed_branch: Option[u64],
     collect: bool,
-    inout edges: ChunkSeq[u64],
-) -> Option[u64] {
+) -> Option[(u64, ChunkSeq[u64])] {
+    let mut edges = ChunkSeq::new[u64]();
     if function >= p.fn_count() {
         return Option::None;
     }
@@ -280,9 +288,11 @@ fn visit_dag(
     exit_count.resize(graph.blocks, 0);
     let mut exit_values = ChunkSeq::new[u64]();
     let mut exit_nodes = ChunkSeq::new[u64]();
-    let mut all_values = ChunkSeq::new[u64]();
-    let mut all_nodes = ChunkSeq::new[u64]();
-    let mut definitions = ChunkSeq::new[u64]();
+    let mut defs = DefinitionTable {
+        all_values: ChunkSeq::new[u64](),
+        all_nodes: ChunkSeq::new[u64](),
+        definitions: ChunkSeq::new[u64](),
+    };
     for step in 0..graph.order.len() {
         let block_id = at(in graph.order.as_slice(), step);
         let block = p.block(f.b0 +% block_id);
@@ -307,7 +317,9 @@ fn visit_dag(
         let param_count = p.op(suffix +% 1);
         for parameter in 0..param_count {
             let id = p.op((suffix +% HEADER_PREFIX) +% parameter);
-            if find(in all_values, id) != all_values.len() || all_values.len() >= MAX_VALUES {
+            if find(in defs.all_values, id) != defs.all_values.len()
+                || defs.all_values.len() >= MAX_VALUES
+            {
                 return Option::None;
             }
             let mut phi = falsity;
@@ -351,27 +363,26 @@ fn visit_dag(
                     };
                 }
             }
-            all_values.push(id);
-            all_nodes.push(phi);
-            definitions.push(block_id);
+            defs.all_values.push(id);
+            defs.all_nodes.push(phi);
+            defs.definitions.push(block_id);
         }
-        let mut values = ChunkSeq::new[u64]();
-        let mut nodes = ChunkSeq::new[u64]();
-        for i in 0..all_values.len() {
-            if dominates(in graph, at(in definitions.as_slice(), i), block_id) {
-                values.push(at(in all_values.as_slice(), i));
-                nodes.push(at(in all_nodes.as_slice(), i));
+        let mut seeds = BlockInputs { values: ChunkSeq::new[u64](), nodes: ChunkSeq::new[u64]() };
+        for i in 0..defs.all_values.len() {
+            if dominates(in graph, at(in defs.definitions.as_slice(), i), block_id) {
+                seeds.values.push(at(in defs.all_values.as_slice(), i));
+                seeds.nodes.push(at(in defs.all_nodes.as_slice(), i));
             }
         }
-        let seed_count = values.len();
+        let seed_count = seeds.values.len();
         let mut evaluated = match self::place_bool::block_with_roots(
             in p,
             function,
             block_id,
             in names,
             in work,
-            in values,
-            in nodes,
+            in seeds.values,
+            in seeds.nodes,
             in root_names,
             in root_nodes,
         ) {
@@ -389,12 +400,14 @@ fn visit_dag(
         }
         for i in seed_count..evaluated.values.len() {
             let id = at(in evaluated.values.as_slice(), i);
-            if find(in all_values, id) != all_values.len() || all_values.len() >= MAX_VALUES {
+            if find(in defs.all_values, id) != defs.all_values.len()
+                || defs.all_values.len() >= MAX_VALUES
+            {
                 return Option::None;
             }
-            all_values.push(id);
-            all_nodes.push(at(in evaluated.nodes.as_slice(), i));
-            definitions.push(block_id);
+            defs.all_values.push(id);
+            defs.all_nodes.push(at(in evaluated.nodes.as_slice(), i));
+            defs.definitions.push(block_id);
         }
         let start = exit_values.len();
         exit_values.extend(in evaluated.values.as_slice());
@@ -471,7 +484,7 @@ fn visit_dag(
     formula.tags = work.tags;
     formula.a = work.a;
     formula.b = work.b;
-    Option::Some(goals)
+    Option::Some((goals, edges))
 }
 
 test {

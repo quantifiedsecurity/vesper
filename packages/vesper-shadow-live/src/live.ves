@@ -4,12 +4,6 @@
 // reply: the parent never repeats a foreign call, and a setup failure never falls back to
 // unprotected code.
 use self::isolated::IsolationFailure;
-use self::protocol::{
-    Comparison,
-    RESULT_BYTES,
-    compare_buffers,
-    live_reply,
-};
 use @vesper/isolation::{
     CallError,
     ChildExit,
@@ -33,6 +27,7 @@ use @vesper/isolation::{
     send_frame,
 };
 use @vesper/shadow::{Outcome, PanicKind, ShadowConfig, SplitMix64, rng_new};
+use self::protocol::{Comparison, RESULT_BYTES, compare_buffers, live_reply};
 
 // Exit status of a child that could not restrict its rights (reported as a builtin fault).
 const REFUSED_EXIT: i32 = 101;
@@ -52,11 +47,8 @@ pub copy struct LiveWork {
     pub boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
     pub generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
     // Mutates its argument in place and returns a result word.
-    pub legacy: copy fn(in u64, inout ChunkSeq[u8]) -> u64 eff [
-        Ffi[Isolation],
-        Fail[RuntimeError],
-        Fail[ArithOverflow]
-    ],
+    pub legacy: copy fn(in u64, inout ChunkSeq[u8]) -> u64
+        eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]],
 }
 
 // The first input on which the legacy reply and the replacement's bytes differ. Both are a
@@ -105,16 +97,17 @@ pub fn live_agreed(in r: LiveReport) -> bool {
     !diverged && !failed
 }
 
-fn live_body(
-    r: Reporter,
-    in w: LiveWork
-) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+fn live_input(in w: LiveWork) -> ChunkSeq[u8] {
+    if w.case < w.boundary_len {
+        return (w.boundary)(in w.ctx, in w.case);
+    }
     let mut rng = w.rng;
-    let mut arg = if w.case < w.boundary_len {
-        (w.boundary)(in w.ctx, in w.case)
-    } else {
-        (w.generate)(in w.ctx, inout rng)
-    };
+    (w.generate)(in w.ctx, inout rng)
+}
+
+fn live_body(r: Reporter, in w: LiveWork)
+    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut arg = live_input(in w);
     match revoke_now(w.key, Revoke::RevokeWrite) {
         Option::None => {
             // The hardware did not apply the restriction: do not run the legacy call.
@@ -162,7 +155,7 @@ fn call(e: CallError) -> LiveError {
 fn observe_replacement(
     side: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]],
     in ctx: u64,
-    inout bytes: ChunkSeq[u8]
+    inout bytes: ChunkSeq[u8],
 ) -> Outcome[u64] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
@@ -178,7 +171,7 @@ fn observe_replacement(
 }
 
 fn live_loop(
-    inout d: Domain,
+    in d: Domain,
     region: RegionId,
     config: ShadowConfig,
     ctx: u64,
@@ -193,7 +186,10 @@ fn live_loop(
         Fail[RuntimeError],
         Fail[ArithOverflow]
     ],
-    replacement: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]]
+    replacement: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
 ) -> Result[LiveReport, LiveError] eff [Ffi[Isolation]] {
     let mut rng = rng_new(config.seed);
     let mut report = LiveReport {
@@ -203,7 +199,7 @@ fn live_loop(
         divergence: Option::None,
         failure: Option::None,
     };
-    let total = wrapping_add(boundary_len, config.cases);
+    let total = boundary_len +% config.cases;
     for case in 0..total {
         let before = rng;
         let input = if case < boundary_len {
@@ -216,7 +212,7 @@ fn live_loop(
                 input.len()
             ))));
         }
-        report.cases_run = wrapping_add(case, 1);
+        report.cases_run = case +% 1;
         let mut bytes = copy_bytes(input.as_slice());
         let result = match observe_replacement(replacement, in ctx, inout bytes) {
             Outcome::Returned(v) => v,
@@ -266,7 +262,7 @@ fn live_loop(
                 },
             },
         };
-        let mut expected = zeroed(wrapping_add(RESULT_BYTES, input.len()));
+        let mut expected = zeroed(RESULT_BYTES +% input.len());
         match region_read(in d, region, 0, inout expected.as_slice_mut()) {
             Result::Err(e) => {
                 return Result::Err[LiveReport, LiveError](call(setup(e)));
@@ -278,13 +274,12 @@ fn live_loop(
                 return Result::Err[LiveReport, LiveError](call(CallError::InvalidReply));
             },
             Comparison::Different => {
-                report
-                    .divergence = Option::Some(LiveDivergence {
-                        case,
-                        input,
-                        legacy: reply,
-                        replacement: expected,
-                    });
+                report.divergence = Option::Some(LiveDivergence {
+                    case,
+                    input,
+                    legacy: reply,
+                    replacement: expected,
+                });
                 return Result::Ok[LiveReport, LiveError](report);
             },
             Comparison::Same => {},
@@ -309,16 +304,19 @@ pub fn run_live(
         Fail[RuntimeError],
         Fail[ArithOverflow]
     ],
-    replacement: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]]
+    replacement: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
 ) -> Result[LiveReport, LiveError] eff [Ffi[Isolation]] {
-    let capacity = wrapping_add(max_bytes, RESULT_BYTES);
+    let capacity = max_bytes +% RESULT_BYTES;
     if capacity < max_bytes {
         return Result::Err[LiveReport, LiveError](call(setup(DomainError::RegionLength(
             max_bytes
         ))));
     }
     // A workload that overflows is refused, not shortened to nothing.
-    if wrapping_add(boundary_len, config.cases) < boundary_len {
+    if boundary_len +% config.cases < boundary_len {
         return Result::Err[LiveReport, LiveError](call(CallError::InvalidReply));
     }
     let mut d = match domain_new() {
@@ -337,7 +335,7 @@ pub fn run_live(
         Result::Ok(r) => r,
     };
     let outcome = live_loop(
-        inout d,
+        in d,
         region,
         config,
         ctx,
@@ -348,7 +346,7 @@ pub fn run_live(
         capacity,
         timeout_ms,
         legacy,
-        replacement
+        replacement,
     );
     domain_close(sink d);
     outcome

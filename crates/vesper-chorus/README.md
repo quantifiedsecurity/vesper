@@ -67,6 +67,14 @@ transports' trait glue. [`vesper/warp`](vesper/warp/README.md) holds
   `tests/vesper_durable.rs` runs generated scripts of operations, crashes
   and damaged files on both and requires equal results, states, counters
   and file bytes.
+- `replog::Replica` is one node's replicated-log endpoint for a transport
+  the caller supplies: it campaigns, votes, counts an election, proposes,
+  prepares a batch for a peer, applies a batch and processes the reply, all
+  on encoded frames. The module `replica` of `@vesper/chorus`
+  (`vesper/src/replica.ves`) is the same endpoint in Vesper;
+  `tests/vesper_replica.rs` runs generated scripts of operations, cut and
+  damaged frames and rebuilds on three replicas of each and requires equal
+  results, terms, votes, commit indexes and logs.
 - `rdma::RdmaFabric` models region registration and `InFlightRdmaWrite`
   leases that keep the source buffer immutable until the completion.
 

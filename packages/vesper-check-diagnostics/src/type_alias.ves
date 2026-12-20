@@ -48,7 +48,6 @@ use @vesper/ast::{
 use @vesper/check-collect::name_text;
 use @vesper/check-data::util::{n32, push_decimal, u32_at};
 use self::alias_sites::{SITE_EFFECTS, SITE_TYPE, collect_sites};
-use self::pact_mono::list_of;
 
 // Rust's `MAX_DEPTH` and `MAX_EXPANDED_NODES`: the deepest type the pass
 // follows and the most nodes it visits or copies.
@@ -147,11 +146,11 @@ fn node_done(in x: Expander, t: u32) -> bool {
         || x.done.try_get(widen_u64(t)).unwrap_or(NODE_PENDING) == NODE_DONE
 }
 
-fn mark_done(inout x: Expander, t: u32) {
+fn mark_done(inout x.{done}: Expander, t: u32) {
     let _ = x.done.try_set(widen_u64(t), NODE_DONE);
 }
 
-fn charge(inout x: Expander) -> bool {
+fn charge(inout x.{failed, work}: Expander) -> bool {
     if x.work == 0 {
         x.failed = true;
         return false;
@@ -160,9 +159,9 @@ fn charge(inout x: Expander) -> bool {
     true
 }
 
-fn bound_has(in bound: ChunkSeq[u32], name: u32) -> bool {
+fn bound_has(in bound: Slice[u32], name: u32) -> bool {
     for i in 0..bound.len() {
-        if u32_at(in bound, i) == name {
+        if bound.try_get(i).unwrap_or(none()) == name {
             return true;
         }
     }
@@ -182,7 +181,7 @@ fn expand_effects(
     inout a: Ast,
     inout x: Expander,
     effects: u32,
-    in bound: ChunkSeq[u32],
+    in bound: Slice[u32],
     depth: u64,
 ) {
     let node = a.effects
@@ -235,7 +234,7 @@ fn reject(
 const TOO_DEEP: Str = "type alias expansion is too deep";
 const TOO_MANY_NODES: Str = "expanded type aliases exceed the node limit";
 
-fn reject_text(inout a: Ast, inout x: Expander, text: Str) {
+fn reject_text(in a: Ast, inout x: Expander, text: Str) {
     let mut message = ChunkSeq::new[u8]();
     message.extend(in text.as_bytes());
     reject(in a, inout x, sink message, false, alias_at(in a, 0));
@@ -259,7 +258,7 @@ fn resolve_alias(inout a: Ast, inout x: Expander, k: u64, depth: u64) -> u32 {
         let bound = param_names(in a, alias);
         let outer = x.body;
         x.body = k;
-        expand(inout a, inout x, alias.ty, in bound, depth);
+        expand(inout a, inout x, alias.ty, in bound.as_slice(), depth);
         x.body = outer;
         let _ = x.state.try_set(k, ALIAS_DONE);
     }
@@ -268,16 +267,16 @@ fn resolve_alias(inout a: Ast, inout x: Expander, k: u64, depth: u64) -> u32 {
 
 // Expand every alias use under type node `t`, in place. `bound` are the
 // parameters of the alias being resolved: they hide an alias of that name.
-fn expand(inout a: Ast, inout x: Expander, t: u32, in bound: ChunkSeq[u32], depth: u64) {
+fn expand(inout a: Ast, inout x: Expander, t: u32, in bound: Slice[u32], depth: u64) {
     if x.failed || node_done(in x, t) {
         return;
     }
     if depth >= MAX_DEPTH {
-        reject_text(inout a, inout x, TOO_DEEP);
+        reject_text(in a, inout x, TOO_DEEP);
         return;
     }
     if x.top != NO_TOP && !charge(inout x) {
-        reject_text(inout a, inout x, TOO_MANY_NODES);
+        reject_text(in a, inout x, TOO_MANY_NODES);
         return;
     }
     let next = depth +% 1;
@@ -342,9 +341,7 @@ fn apply_alias(inout a: Ast, inout x: Expander, t: u32, node: TypeNode, k: u64, 
     if x.failed {
         return;
     }
-    let mut values = ChunkSeq::new[u32]();
     for i in 0..list_len(in a, node.b) {
-        values.push(list_at(in a, node.b, i));
         if x.body != NO_TOP {
             x.orphan_root.push(list_at(in a, node.b, i));
             x.orphan_owner.push(x.body);
@@ -355,7 +352,7 @@ fn apply_alias(inout a: Ast, inout x: Expander, t: u32, node: TypeNode, k: u64, 
     let target = if parameter_count == 0 {
         root
     } else {
-        substitute_type(inout a, inout x, in names, in values, root, 0)
+        substitute_type(inout a, inout x, in names, node.b, root, 0)
     };
     if x.failed {
         return;
@@ -365,7 +362,7 @@ fn apply_alias(inout a: Ast, inout x: Expander, t: u32, node: TypeNode, k: u64, 
     // size, not the few nodes the shared tree holds.
     let size = unfolded_size(in a, inout x, target, 0);
     if size > x.work {
-        reject_text(inout a, inout x, TOO_MANY_NODES);
+        reject_text(in a, inout x, TOO_MANY_NODES);
         return;
     }
     x.work = x.work -% size;
@@ -454,16 +451,16 @@ fn substitute_type(
     inout a: Ast,
     inout x: Expander,
     in names: ChunkSeq[u32],
-    in values: ChunkSeq[u32],
+    values: u32,
     t: u32,
     depth: u64,
 ) -> u32 {
     if depth >= MAX_DEPTH {
-        reject_text(inout a, inout x, TOO_DEEP);
+        reject_text(in a, inout x, TOO_DEEP);
         return t;
     }
     if !charge(inout x) {
-        reject_text(inout a, inout x, TOO_MANY_NODES);
+        reject_text(in a, inout x, TOO_MANY_NODES);
         return t;
     }
     let next = depth +% 1;
@@ -472,12 +469,12 @@ fn substitute_type(
         if list_len(in a, node.b) == 0 {
             for i in 0..names.len() {
                 if u32_at(in names, i) == node.a {
-                    return u32_at(in values, i);
+                    return list_at(in a, values, i);
                 }
             }
             return t;
         }
-        let list = substitute_list(inout a, inout x, in names, in values, node.b, 1, 0, next);
+        let list = substitute_list(inout a, inout x, in names, values, node.b, 1, 0, next);
         if list == node.b {
             return t;
         }
@@ -485,7 +482,7 @@ fn substitute_type(
             .raw();
     }
     if node.kind == TYPE_TUPLE {
-        let list = substitute_list(inout a, inout x, in names, in values, node.a, 1, 0, next);
+        let list = substitute_list(inout a, inout x, in names, values, node.a, 1, 0, next);
         if list == node.a {
             return t;
         }
@@ -497,14 +494,14 @@ fn substitute_type(
             inout a,
             inout x,
             in names,
-            in values,
+            values,
             node.a,
             FUNCTION_PARAM_WORDS,
             FUNCTION_PARAM_TYPE,
             next,
         );
-        let result = substitute_type(inout a, inout x, in names, in values, node.b, next);
-        let effects = substitute_effects(inout a, inout x, in names, in values, node.c, next);
+        let result = substitute_type(inout a, inout x, in names, values, node.b, next);
+        let effects = substitute_effects(inout a, inout x, in names, values, node.c, next);
         if params == node.a && result == node.b && effects == node.c {
             return t;
         }
@@ -518,7 +515,7 @@ fn substitute_type(
             .raw();
     }
     if node.kind == TYPE_ROW {
-        let effects = substitute_effects(inout a, inout x, in names, in values, node.a, next);
+        let effects = substitute_effects(inout a, inout x, in names, values, node.a, next);
         if effects == node.a {
             return t;
         }
@@ -540,14 +537,14 @@ fn substitute_list(
     inout a: Ast,
     inout x: Expander,
     in names: ChunkSeq[u32],
-    in values: ChunkSeq[u32],
+    values: u32,
     list: u32,
     stride: u64,
     offset: u64,
     depth: u64,
 ) -> u32 {
     let len = list_len(in a, list);
-    let mut items = ChunkSeq::new[u32]();
+    let mark = a.list_mark();
     let mut changed = false;
     // The column inside the current entry, counted rather than taken as
     // `i % stride`: the native hook refuses a division it cannot prove nonzero.
@@ -555,11 +552,11 @@ fn substitute_list(
     for i in 0..len {
         let word = list_at(in a, list, i);
         if column == offset {
-            let replaced = substitute_type(inout a, inout x, in names, in values, word, depth);
+            let replaced = substitute_type(inout a, inout x, in names, values, word, depth);
             changed = changed || replaced != word;
-            items.push(replaced);
+            a.list_word(replaced);
         } else {
-            items.push(word);
+            a.list_word(word);
         }
         column = column +% 1;
         if column == stride {
@@ -567,22 +564,23 @@ fn substitute_list(
         }
     }
     if !changed {
+        a.list_spare.truncate(mark);
         return list;
     }
-    list_of(inout a, in items)
+    a.finish_list(mark)
 }
 
 fn substitute_effects(
     inout a: Ast,
     inout x: Expander,
     in names: ChunkSeq[u32],
-    in values: ChunkSeq[u32],
+    values: u32,
     effects: u32,
     depth: u64,
 ) -> u32 {
     let node = a.effects
         .get_or(idx_from_raw[EffectsNode](effects), EffectsNode { instances: 0, tail: none() });
-    let mut instances = ChunkSeq::new[u32]();
+    let mark = a.list_mark();
     let mut changed = false;
     for i in 0..list_len(in a, node.instances) {
         let id = list_at(in a, node.instances, i);
@@ -590,19 +588,20 @@ fn substitute_effects(
             idx_from_raw[EffectNode](id),
             EffectNode { label: none(), name: none(), args: 0 },
         );
-        let args = substitute_list(inout a, inout x, in names, in values, effect.args, 1, 0, depth);
+        let args = substitute_list(inout a, inout x, in names, values, effect.args, 1, 0, depth);
         if args == effect.args {
-            instances.push(id);
+            a.list_word(id);
         } else {
             changed = true;
-            let copy = EffectNode { label: effect.label, name: effect.name, args: args };
-            instances.push(a.effect_nodes.alloc(copy).raw());
+            let copy = EffectNode { label: effect.label, name: effect.name, args };
+            a.list_word(a.effect_nodes.alloc(copy).raw());
         }
     }
     if !changed {
+        a.list_spare.truncate(mark);
         return effects;
     }
-    let list = list_of(inout a, in instances);
+    let list = a.finish_list(mark);
     a.effects.alloc(EffectsNode { instances: list, tail: node.tail }).raw()
 }
 
@@ -635,7 +634,7 @@ fn blank_parameters(
     let node = type_at(in a, t);
     let mut mentions = false;
     if node.kind == TYPE_NAMED {
-        if bound_has(in names, node.a) {
+        if bound_has(in names.as_slice(), node.a) {
             mentions = true;
         }
         for i in 0..list_len(in a, node.b) {
@@ -710,7 +709,7 @@ fn blank_effects(
 // (`type_aliases::expand`'s first loop): a repeated parameter, or a name
 // another alias, ADT, effect or trait holds. Also fills the name table, and
 // notes the generic parameters that hide an alias.
-fn declarations_valid(inout a: Ast, inout x: Expander) -> bool {
+fn declarations_valid(in a: Ast, inout x: Expander) -> bool {
     for k in 0..a.type_aliases.len() {
         let alias = alias_at(in a, k);
         x.top = k;
@@ -963,7 +962,7 @@ fn builtin_arity(in a: Ast, name: u32) -> u64 {
     NO_ARITY
 }
 
-fn argument_arity(in a: Ast, in x: Expander, name: u32, in bound: ChunkSeq[u32]) -> u64 {
+fn argument_arity(in a: Ast, in x: Expander, name: u32, in bound: Slice[u32]) -> u64 {
     // `Self` is bound by every trait, conformance and impl (Rust adds it to
     // the scope of the first two).
     if bound_has(in bound, name) || name_text(in a, name).as_str() == SELF_TYPE {
@@ -996,11 +995,11 @@ fn validate_argument(
     inout a: Ast,
     inout x: Expander,
     t: u32,
-    in bound: ChunkSeq[u32],
+    in bound: Slice[u32],
     depth: u64,
 ) -> bool {
     if depth >= MAX_DEPTH {
-        reject_text(inout a, inout x, TOO_DEEP);
+        reject_text(in a, inout x, TOO_DEEP);
         return false;
     }
     let next = depth +% 1;
@@ -1089,7 +1088,7 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
         x.done.push(NODE_PENDING);
     }
     let mut copy = ast_clone_in_heap(in a);
-    if !declarations_valid(inout copy, inout x) {
+    if !declarations_valid(in copy, inout x) {
         return answer_of(sink x);
     }
     // Every alias is resolved, used or not: a cycle is an error either way.
@@ -1110,11 +1109,9 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
     for i in 0..sites.root.len() {
         x.site_start = u32_at(in sites.start, i);
         x.site_end = u32_at(in sites.end, i);
-        let mut bound = ChunkSeq::new[u32]();
         let first = widen_u64(u32_at(in sites.scope_first, i));
-        for j in 0..widen_u64(u32_at(in sites.scope_len, i)) {
-            bound.push(u32_at(in sites.pool, first +% j));
-        }
+        let end = first +% widen_u64(u32_at(in sites.scope_len, i));
+        let bound = sites.pool[first..end];
         let root = u32_at(in sites.root, i);
         if sites.kind.try_get(i).unwrap_or(SITE_TYPE) == SITE_EFFECTS {
             expand_effects(inout copy, inout x, root, in bound, 0);
@@ -1131,7 +1128,7 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
     x.fallback = true;
     let none_bound = ChunkSeq::new[u32]();
     for t in 0..x.done.len() {
-        expand(inout copy, inout x, n32(t), in none_bound, 0);
+        expand(inout copy, inout x, n32(t), in none_bound.as_slice(), 0);
     }
     if x.failed {
         return answer_of(sink x);
@@ -1145,9 +1142,7 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
         }
         let names = param_names(in copy, alias);
         let mut seen = ChunkSeq::new[u8]();
-        for _ in 0.. copy.types.len() {
-            seen.push(BLANK_UNSEEN);
-        }
+        seen.resize(copy.types.len(), BLANK_UNSEEN);
         let parameter_count = names.len();
         if parameter_count != 0 {
             let _ = blank_parameters(inout copy, in names, inout seen, alias.ty, 0);
@@ -1159,7 +1154,7 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
             }
         }
     }
-    blank_unreachable_alias_types(inout copy, in sites.root, in sites.kind);
+    blank_unreachable_alias_types(inout copy, in sites.root, in sites.kind.as_slice());
     for i in 0..x.collide.len() {
         if x.collide.try_get(i).unwrap_or(0) != 0 {
             copy.shadowed.push(n32(i));
@@ -1297,12 +1292,10 @@ fn blank_dead_subtree(inout a: Ast, t: u32, in live: ChunkSeq[bool], depth: u64)
 fn blank_unreachable_alias_types(
     inout a: Ast,
     in site_roots: ChunkSeq[u32],
-    in site_kinds: ChunkSeq[u8],
+    in site_kinds: Slice[u8],
 ) {
     let mut live = ChunkSeq::new[bool]();
-    for _ in 0..a.types.len() {
-        live.push(false);
-    }
+    live.resize(a.types.len(), false);
     for i in 0..site_roots.len() {
         let root = u32_at(in site_roots, i);
         if site_kinds.try_get(i).unwrap_or(SITE_TYPE) == SITE_EFFECTS {

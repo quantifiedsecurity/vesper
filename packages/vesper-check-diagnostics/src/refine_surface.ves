@@ -111,7 +111,7 @@ fn has_surface(in a: Ast) -> bool {
         || spelled(in a, in WHERE_PREDICATE_NAME) != none()
 }
 
-fn list_of_three(inout w: Ast, x: u32, y: u32, z: u32) -> u32 {
+fn list_of_three(inout w.{lists, pool}: Ast, x: u32, y: u32, z: u32) -> u32 {
     let first = n32(w.pool.len());
     w.pool.push(x);
     w.pool.push(y);
@@ -120,12 +120,12 @@ fn list_of_three(inout w: Ast, x: u32, y: u32, z: u32) -> u32 {
     list.raw()
 }
 
-fn type_node(inout w: Ast, kind: u8, a: u32, b: u32) -> u32 {
+fn type_node(inout w.{types}: Ast, kind: u8, a: u32, b: u32) -> u32 {
     let node = w.types.alloc(TypeNode { kind: kind, a: a, b: b, c: 0, d: 0 });
     node.raw()
 }
 
-fn expression(inout w: Ast, kind: u8, start: u32, end: u32, a: u32, b: u32, c: u32) -> u32 {
+fn expression(inout w.{exprs}: Ast, kind: u8, start: u32, end: u32, a: u32, b: u32, c: u32) -> u32 {
     let node = w.exprs.alloc(ExprNode {
         kind: kind,
         start: start,
@@ -139,7 +139,14 @@ fn expression(inout w: Ast, kind: u8, start: u32, end: u32, a: u32, b: u32, c: u
     node.raw()
 }
 
-fn binary(inout w: Ast, in operator: Str, start: u32, end: u32, left: u32, right: u32) -> u32 {
+fn binary(
+    inout w.{exprs, names}: Ast,
+    in operator: Str,
+    start: u32,
+    end: u32,
+    left: u32,
+    right: u32,
+) -> u32 {
     let symbol = w.names.intern(in operator).id();
     expression(inout w, EX_BINARY, start, end, symbol, left, right)
 }
@@ -580,8 +587,9 @@ fn rewrite_where(inout w: Ast) -> bool {
         return false;
     }
     let mut changed = false;
-    let mut kept = ChunkSeq::new[u32]();
-    let mut moved = ChunkSeq::new[u32]();
+    // Defer renaming until all predicates have been resolved.
+    let mut moved = ChunkSeq::new[bool]();
+    moved.resize(w.m_bounds.len(), false);
     for slot in 0..w.m_bounds.len() {
         let id = w.m_bounds.try_get(slot).unwrap_or(none());
         let bound = match w.bounds.get(idx_from_raw[BoundNode](id)) {
@@ -591,7 +599,6 @@ fn rewrite_where(inout w: Ast) -> bool {
         let predicate = match where_predicate(in w, bound) {
             Option::Some(p) => p,
             Option::None => {
-                kept.push(id);
                 continue;
             },
         };
@@ -610,10 +617,8 @@ fn rewrite_where(inout w: Ast) -> bool {
             }
         }
         if placed {
-            moved.push(id);
+            let _ = moved.try_set(slot, true);
             changed = true;
-        } else {
-            kept.push(id);
         }
     }
     if !changed {
@@ -622,8 +627,16 @@ fn rewrite_where(inout w: Ast) -> bool {
     // A moved predicate no longer names a bound: the trait reference takes a
     // harmless name and the bound leaves the module's list.
     let discharged = w.names.intern(in DISCHARGED_WHERE).id();
+    let mut kept: u64 = 0;
     for slot in 0..moved.len() {
-        let id = moved.try_get(slot).unwrap_or(none());
+        let id = w.m_bounds.try_get(slot).unwrap_or(none());
+        if !moved.try_get(slot).unwrap_or(false) {
+            if let Option::Some(_) = w.bounds.get(idx_from_raw[BoundNode](id)) {
+                let _ = w.m_bounds.try_set(kept, id);
+                kept = kept +% 1;
+            }
+            continue;
+        }
         if let Option::Some(bound) = w.bounds.get(idx_from_raw[BoundNode](id)) {
             let at = idx_from_raw[TraitRefNode](bound.trait_ref);
             if let Option::Some(reference) = w.trait_refs.get(at) {
@@ -633,10 +646,7 @@ fn rewrite_where(inout w: Ast) -> bool {
             }
         }
     }
-    w.m_bounds.clear();
-    for slot in 0..kept.len() {
-        w.m_bounds.push(kept.try_get(slot).unwrap_or(none()));
-    }
+    w.m_bounds.truncate(kept);
     true
 }
 

@@ -28,7 +28,7 @@ use self::disk::{
     sync_file,
     truncate_file,
 };
-use self::error::{StorageError, corrupt, corrupt_text, invalid, push_number};
+use self::error::{StorageError, corrupt_text, invalid, push_number};
 
 const META: Str = "meta";
 const SNAPSHOT: Str = "snapshot";
@@ -155,7 +155,7 @@ fn no_recovery() -> Recovery {
 fn push_be64(inout buf: ChunkSeq[u8], value: u64) {
     for i in 0..U64_LEN {
         let shift = (U64_LEN -% 1 -% i) *% BYTE_BITS;
-        buf.push(wrapping_u8(wrapping_shr_u64(value, shift) & BYTE_MASK));
+        buf.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(shift)) & BYTE_MASK));
     }
 }
 
@@ -163,7 +163,7 @@ fn push_be32(inout buf: ChunkSeq[u8], value: u32) {
     let wide = widen_u64(value);
     for i in 0..CRC_LEN {
         let shift = (CRC_LEN -% 1 -% i) *% BYTE_BITS;
-        buf.push(wrapping_u8(wrapping_shr_u64(wide, shift) & BYTE_MASK));
+        buf.push(wrapping_u8(wrapping_shr_u64(wide, wrapping_u32(shift)) & BYTE_MASK));
     }
 }
 
@@ -171,7 +171,8 @@ fn push_be32(inout buf: ChunkSeq[u8], value: u32) {
 fn be64(in b: Slice[u8], at: u64) -> u64 {
     let mut value: u64 = 0;
     for i in 0..U64_LEN {
-        value = wrapping_shl_u64(value, BYTE_BITS) | widen_u64(b.try_get(at +% i).unwrap_or(0));
+        value = wrapping_shl_u64(value, wrapping_u32(BYTE_BITS))
+            | widen_u64(b.try_get(at +% i).unwrap_or(0));
     }
     value
 }
@@ -179,7 +180,8 @@ fn be64(in b: Slice[u8], at: u64) -> u64 {
 fn be32(in b: Slice[u8], at: u64) -> u32 {
     let mut value: u64 = 0;
     for i in 0..CRC_LEN {
-        value = wrapping_shl_u64(value, BYTE_BITS) | widen_u64(b.try_get(at +% i).unwrap_or(0));
+        value = wrapping_shl_u64(value, wrapping_u32(BYTE_BITS))
+            | widen_u64(b.try_get(at +% i).unwrap_or(0));
     }
     wrapping_u32(value)
 }
@@ -272,7 +274,7 @@ pub affine struct Snapshot {
 }
 
 fn last_term(in image: Slice[Entry]) -> u64 {
-    if image.len() == 0 {
+    if image.is_empty() {
         return 0;
     }
     match image.try_get(image.len() -% 1) {
@@ -322,13 +324,15 @@ fn log_header(base: u64) -> ChunkSeq[u8] {
 }
 
 fn encode_record(index: u64, e: Entry, inout out_buf: ChunkSeq[u8]) {
-    let mut payload = ChunkSeq::new[u8]();
-    push_be64(inout payload, index);
-    push_be64(inout payload, e.term);
-    push_be64(inout payload, e.cmd);
     push_be32(inout out_buf, wrapping_u32(ENTRY_PAYLOAD));
-    push_be32(inout out_buf, crc32c(in payload.as_slice()));
-    out_buf.extend(in payload.as_slice());
+    let crc_at = out_buf.len();
+    push_be32(inout out_buf, 0);
+    let start = out_buf.len();
+    push_be64(inout out_buf, index);
+    push_be64(inout out_buf, e.term);
+    push_be64(inout out_buf, e.cmd);
+    let checksum = crc32c(in out_buf[start..out_buf.len()]);
+    let _ = out_buf.try_write_u32_be(crc_at, checksum);
 }
 
 // The offset of the payload of a well-formed record at `at`, if there is one.
@@ -393,10 +397,12 @@ fn parse_log(in b: Slice[u8]) -> Result[ParsedLog, StorageError] {
                     match record_at(in b, next) {
                         Option::Some(p) => {
                             if be64(in b, p) > expect {
-                                let mut reason = ChunkSeq::new[u8]();
-                                reason.extend(in "damaged record for index ".as_bytes());
-                                push_number(inout reason, expect);
-                                return Result::Err(corrupt(in LOG, in reason.as_slice()));
+                                let mut error = corrupt_text(
+                                    in LOG,
+                                    in "damaged record for index ",
+                                );
+                                push_number(inout error.text, expect);
+                                return Result::Err(error);
                             }
                         },
                         Option::None => {},
@@ -408,12 +414,11 @@ fn parse_log(in b: Slice[u8]) -> Result[ParsedLog, StorageError] {
             Option::Some(p) => {
                 let index = be64(in b, p);
                 if index != expect {
-                    let mut reason = ChunkSeq::new[u8]();
-                    reason.extend(in "record index ".as_bytes());
-                    push_number(inout reason, index);
-                    reason.extend(in ", expected ".as_bytes());
-                    push_number(inout reason, expect);
-                    return Result::Err(corrupt(in LOG, in reason.as_slice()));
+                    let mut error = corrupt_text(in LOG, in "record index ");
+                    push_number(inout error.text, index);
+                    error.text.extend(in ", expected ".as_bytes());
+                    push_number(inout error.text, expect);
+                    return Result::Err(error);
                 }
                 records.push(Record {
                     index,
@@ -583,7 +588,17 @@ fn replace(
 }
 
 // Writes a fresh log file holding `state.log` after the snapshot point.
-fn rewrite_log(inout log: DurableLog) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+fn rewrite_log(
+    inout log.{
+        dirty,
+        log_len,
+        offsets,
+        stats.log_rewrites,
+        disk,
+        persisted.log,
+        persisted.snapshot_index
+    }: DurableLog
+) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
     let mut b = log_header(log.persisted.snapshot_index);
     let mut offsets = ChunkSeq::new[u64]();
     let mut k: u64 = 0;
@@ -602,7 +617,7 @@ fn rewrite_log(inout log: DurableLog) -> Result[bool, StorageError] eff [Ffi[Dur
 
 // Durably records the current term and vote (synced on return).
 pub fn set_term_vote(
-    inout log: DurableLog,
+    inout log.{persisted.term, persisted.voted_for, stats.meta_writes, disk}: DurableLog,
     term: u64,
     voted_for: Option[u32],
 ) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
@@ -629,19 +644,19 @@ pub fn set_term_vote(
 // Appends entries after the last one (durable after `sync`).
 pub fn append(inout log: DurableLog, in entries: Slice[Entry]) -> Result[bool, StorageError]
     eff [Ffi[DurableOs]] {
-    if entries.len() == 0 {
+    if entries.is_empty() {
         return Result::Ok(true);
     }
     let mut b = ChunkSeq::new[u8]();
     let mut index = last_index(in log);
-    let mut added = ChunkSeq::new[u64]();
     for e in entries {
         index = index +% 1;
-        added.push(log.log_len +% b.len());
         encode_record(index, e, inout b);
     }
     append_file(in log.disk, in LOG, in b.as_slice())?;
-    log.offsets.extend(in added.as_slice());
+    for i in 0..entries.len() {
+        log.offsets.push(log.log_len +% i *% RECORD_LEN);
+    }
     log.log_len = log.log_len +% b.len();
     log.persisted.log.extend(in entries);
     log.dirty = true;
@@ -672,7 +687,8 @@ pub fn truncate_after(inout log: DurableLog, index: u64) -> Result[bool, Storage
 }
 
 // Makes appends and truncations durable.
-pub fn sync(inout log: DurableLog) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+pub fn sync(inout log.{dirty, stats.syncs, disk}: DurableLog) -> Result[bool, StorageError]
+    eff [Ffi[DurableOs]] {
     if log.dirty {
         sync_file(in log.disk, in LOG)?;
         log.dirty = false;
@@ -685,7 +701,19 @@ pub fn sync(inout log: DurableLog) -> Result[bool, StorageError] eff [Ffi[Durabl
 // it, writing the snapshot first and then a new log (both synced on return).
 // `image` is the whole prefix `1..=index`.
 pub fn install(
-    inout log: DurableLog,
+    inout log.{
+        dirty,
+        disk,
+        log_len,
+        offsets,
+        persisted.log,
+        persisted.snapshot_image,
+        persisted.snapshot_index,
+        persisted.snapshot_term,
+        stats.log_rewrites,
+        stats.snapshots,
+        stats.syncs
+    }: DurableLog,
     index: u64,
     term: u64,
     in image: Slice[Entry],

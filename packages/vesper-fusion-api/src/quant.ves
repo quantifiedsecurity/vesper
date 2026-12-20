@@ -160,14 +160,14 @@ fn encode_fp16(value: f32) -> u16 {
         | wrapping_u16(round_shift((wrapping_u32(e) << F32_MANT_BITS) | mantissa, F32_TO_F16_SHIFT))
 }
 
-fn byte_at(in b: ChunkSeq[u8], i: u64) -> u8 {
+fn byte_at(in b: Slice[u8], i: u64) -> u8 {
     match b.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0
     }
 }
 
-fn word_at(in b: ChunkSeq[u32], i: u64) -> u32 {
+fn word_at(in b: Slice[u32], i: u64) -> u32 {
     match b.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0
@@ -176,7 +176,10 @@ fn word_at(in b: ChunkSeq[u32], i: u64) -> u32 {
 
 // The binary16 scale of the block at byte `at`.
 fn half_at(in b: ChunkSeq[u8], at: u64) -> f32 {
-    decode_fp16(widen_u16(byte_at(in b, at)) | (widen_u16(byte_at(in b, at +% 1)) << BYTE_BITS))
+    decode_fp16(
+        widen_u16(byte_at(in b.as_slice(), at))
+            | (widen_u16(byte_at(in b.as_slice(), at +% 1)) << BYTE_BITS)
+    )
 }
 
 // A row-major `[rows, cols]` matrix: FP32 elements as bit patterns in
@@ -236,6 +239,16 @@ pub fn matrix_quantized(
     cols: u64,
     in bytes: Slice[u8],
 ) -> Result[Matrix, Error] {
+    let width = match quantized_width(format, rows, cols, bytes.len()) {
+        Result::Ok(w) => w,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let mut owned = ChunkSeq::with_capacity[u8](bytes.len());
+    owned.extend(in bytes);
+    owned_quantized(format, rows, cols, width, sink owned)
+}
+
+fn quantized_width(format: u64, rows: u64, cols: u64, n: u64) -> Result[u64, Error] {
     if rows == 0 || cols == 0 || rows > MAX_ELEMENTS || cols > MAX_ELEMENTS {
         return Result::Err(Error::BadShape(SHAPE_MATRIX_DIMENSIONS));
     }
@@ -250,16 +263,25 @@ pub fn matrix_quantized(
     } else {
         Q4_0_BYTES
     };
-    if (rows *% (row_bytes(format, cols))) != bytes.len() {
+    if (rows *% (row_bytes(format, cols))) != n {
         return Result::Err(Error::BadShape(SHAPE_MATRIX_LENGTH));
     }
-    let mut owned: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](bytes.len());
-    owned.extend(in bytes);
+    Result::Ok(width)
+}
+
+fn owned_quantized(
+    format: u64,
+    rows: u64,
+    cols: u64,
+    width: u64,
+    sink owned: ChunkSeq[u8],
+) -> Result[Matrix, Error] {
     let blocks = if format == Format::Q8_0 {
-        bytes.len() / Q8_0_BYTES
+        owned.len() / Q8_0_BYTES
     } else {
-        bytes.len() / Q4_0_BYTES
+        owned.len() / Q4_0_BYTES
     };
+
     for b in 0..blocks {
         let d = half_at(in owned, b *% width);
         if !finite_bits(to_bits_f32(d)) {
@@ -291,7 +313,7 @@ impl Matrix {
         if self.format == Format::F32 {
             let base = row *% self.cols;
             for c in 0..self.cols {
-                r#out.try_set(c, word_at(in self.values, base +% c));
+                r#out.try_set(c, word_at(in self.values.as_slice(), base +% c));
             }
             return Result::Ok(());
         }
@@ -308,12 +330,12 @@ impl Matrix {
             let base = b *% BLOCK;
             if self.format == Format::Q8_0 {
                 for i in 0..BLOCK {
-                    let q = wrapping_i8(byte_at(in self.bytes, (at +% 2) +% i));
+                    let q = wrapping_i8(byte_at(in self.bytes.as_slice(), (at +% 2) +% i));
                     r#out.try_set(base +% i, to_bits_f32(d * widen_f32(q)));
                 }
             } else {
                 for i in 0..Q4_0_PAIRS {
-                    let packed = byte_at(in self.bytes, (at +% 2) +% i);
+                    let packed = byte_at(in self.bytes.as_slice(), (at +% 2) +% i);
                     let lo = (widen_i16(packed & NIBBLE)) -% Q4_0_BIAS;
                     let hi = (widen_i16(packed >> 4)) -% Q4_0_BIAS;
                     r#out.try_set(base +% i, to_bits_f32(d * widen_f32(lo)));
@@ -360,12 +382,16 @@ impl Matrix {
                 quantize_block_q4_0(in self.values, base, inout bytes);
             }
         }
-        matrix_quantized(format, self.rows, self.cols, in bytes.as_slice())
+        let width = match quantized_width(format, self.rows, self.cols, bytes.len()) {
+            Result::Ok(w) => w,
+            Result::Err(e) => return Result::Err(e),
+        };
+        owned_quantized(format, self.rows, self.cols, width, sink bytes)
     }
 }
 
 fn f_at(in data: ChunkSeq[u32], i: u64) -> f32 {
-    from_bits_f32(word_at(in data, i))
+    from_bits_f32(word_at(in data.as_slice(), i))
 }
 
 fn push_half(inout r#out: ChunkSeq[u8], bits: u16) {
@@ -380,7 +406,11 @@ fn quantize_block_q8_0(in data: ChunkSeq[u32], base: u64, inout r#out: ChunkSeq[
         amax = max(amax, abs(f_at(in data, base +% i)));
     }
     let d = amax / Q8_MAX;
-    let id: f32 = if d != 0.0 { 1.0 / d } else { 0.0 };
+    let id: f32 = if (to_bits_f32(d) & (F32_SIGN -% 1)) != 0 {
+        1.0 / d
+    } else {
+        0.0
+    };
     push_half(inout r#out, encode_fp16(d));
     for i in 0..BLOCK {
         r#out.push(wrapping_u8(saturating_i8(round(f_at(in data, base +% i) * id))));
@@ -408,7 +438,11 @@ fn quantize_block_q4_0(in data: ChunkSeq[u32], base: u64, inout r#out: ChunkSeq[
         }
     }
     let d = mx / -8.0;
-    let id: f32 = if d != 0.0 { 1.0 / d } else { 0.0 };
+    let id: f32 = if (to_bits_f32(d) & (F32_SIGN -% 1)) != 0 {
+        1.0 / d
+    } else {
+        0.0
+    };
     push_half(inout r#out, encode_fp16(d));
     for j in 0..Q4_0_PAIRS {
         let lo = q4(f_at(in data, base +% j), id);

@@ -892,7 +892,7 @@ fn add_grade(inout p.{invalid}: Proof, at: ExprNode, left: u64, right: u64) -> u
 // its EscrowMem does not reach the caller.
 fn charge(
     in a: Ast,
-    inout p: Proof,
+    inout p.{invalid, work.ids, live}: Proof,
     at: ExprNode,
     f: FnNode,
     floor: u64,
@@ -938,7 +938,7 @@ fn charge(
             return;
         }
     }
-    let mut custom_grades = ChunkSeq::new[u32]();
+    let mut custom_grades = take_vector[u32](inout p.work.ids);
     collect_custom_reaper_symbols(in a, row, inout custom_grades);
     collect_custom_reaper_symbols(in a, f.effects, inout custom_grades);
     for i in floor..p.live.len() {
@@ -965,12 +965,13 @@ fn charge(
         let operations = ceiling_by_symbol(in a, f.effects, sym);
         if ops > operations {
             fail(inout p, at, GateReason::QuarantinePeak(sym, ops, operations));
-            return;
+            break;
         }
     }
+    return_vector[u32](inout p.work.ids, sink custom_grades);
 }
 
-fn scaled(inout p: Proof, at: ExprNode, value: u64, scale: u64) -> u64 {
+fn scaled(inout p.{invalid}: Proof, at: ExprNode, value: u64, scale: u64) -> u64 {
     // `checked_mul_u64` rather than dividing back: the native hook refuses a
     // division whose divisor it cannot prove nonzero.
     match checked_mul_u64(value, scale) {
@@ -1018,7 +1019,7 @@ fn pool_proof(fibers: u64, cell: u64, pool: u64) -> Option[bool] {
 // so each may detach up to the worker's ceilings. Their escrow cells
 // come from the pool, so fibers times the worker's EscrowMem must fit in
 // N; the reaper grades still reach the caller, once per fiber.
-fn escrow_pool(in a: Ast, inout p: Proof, f: FnNode, x: ExprNode) {
+fn escrow_pool(in a: Ast, inout p.{invalid, live, work.ids}: Proof, f: FnNode, x: ExprNode) {
     let worker = expr_at(in a, arg(in a, x.c, POOL_WORKER_ARG).expr);
     let fibers = literal_word(in a, arg(in a, x.c, POOL_FIBERS_ARG).expr);
     let pool = literal_word(in a, arg(in a, x.c, POOL_BYTES_ARG).expr);
@@ -2860,7 +2861,14 @@ fn lower_segment_with_buffers(
                 visit_stmt(in a, inout p, f, stmt);
                 let mut reaped = ChunkSeq::new[Ticket]();
                 if reaps_on_err(in a, in p, f, stmt, inout reaped) {
-                    let (split, normal) = split_try(in a, inout p, f, body, index, in reaped);
+                    let (split, normal) = split_try(
+                        in a,
+                        inout p,
+                        f,
+                        body,
+                        index,
+                        in reaped.as_slice(),
+                    );
                     block(inout p, id, in before, split);
                     lower_segment(
                         in a,
@@ -3004,10 +3012,11 @@ fn lower_segment_with_buffers(
         }
         if stateful {
             let state = fresh(inout p, EX_NAME, pat_at(in p.ast, state_pattern).a, none(), none());
-            let mut pair = ChunkSeq::new[u32]();
+            let mut pair = take_vector[u32](inout p.work.ids);
             pair.push(result);
             pair.push(state);
             let fields = words(inout p, in pair);
+            return_vector[u32](inout p.work.ids, sink pair);
             result = fresh(inout p, EX_TUPLE, fields, none(), none());
         }
         let tail = returned_tail(in a, inout p, ret, inout before, result);
@@ -3170,12 +3179,13 @@ fn early_reap(
     if !reaps_on_err(in a, in p, f, stmt, inout reaped) {
         return none();
     }
-    let (split, normal) = split_try(in a, inout p, f, body, i, in reaped);
-    let mut kept = ChunkSeq::new[u32]();
+    let (split, normal) = split_try(in a, inout p, f, body, i, in reaped.as_slice());
+    let mut kept = take_vector[u32](inout p.work.ids);
     for j in from..i {
         kept.push(list_at(in a, body.a, j));
     }
     block(inout p, target, in kept, split);
+    return_vector[u32](inout p.work.ids, sink kept);
     normal
 }
 
@@ -3218,11 +3228,24 @@ fn reaps_on_err(
 // after it, which a caller may lower further.
 fn split_try(
     in a: Ast,
-    inout p: Proof,
+    inout p.{
+        ast.args,
+        ast.exprs,
+        ast.list_spare,
+        ast.lists,
+        ast.names,
+        ast.pats,
+        ast.pool,
+        ast.stmts,
+        invalid,
+        live,
+        next,
+        work.ids
+    }: Proof,
     f: FnNode,
     body: ExprNode,
     i: u64,
-    in reaped: ChunkSeq[Ticket],
+    in reaped: Slice[Ticket],
 ) -> (u32, u32) {
     let stmt = statement(in a, body, i);
     let x = expr_at(in a, stmt.value);
@@ -3257,19 +3280,21 @@ fn split_try(
             })
             .raw();
     }
-    let mut rest = ChunkSeq::new[u32]();
+    let mut rest = take_vector[u32](inout p.work.ids);
     let next = i +% 1;
     for j in next..list_len(in a, body.a) {
         rest.push(list_at(in a, body.a, j));
     }
     let rest_list = words(inout p, in rest);
+    return_vector[u32](inout p.work.ids, sink rest);
     // A later reaping `?` rewrites `normal`, so the rebinding stays outside it.
     let normal = fresh(inout p, EX_BLOCK, rest_list, body.b, none());
     let mut ok_arm = normal;
     if rebind != none() {
-        let mut bound = ChunkSeq::new[u32]();
+        let mut bound = take_vector[u32](inout p.work.ids);
         bound.push(rebind);
         let bound_list = words(inout p, in bound);
+        return_vector[u32](inout p.work.ids, sink bound);
         ok_arm = fresh(inout p, EX_BLOCK, bound_list, normal, none());
     }
     if stmt.kind == STMT_EXPR {
@@ -3288,7 +3313,7 @@ fn split_try(
     let error_pat = p.ast.pats
         .alloc(PatNode { kind: BIND, start: x.start, end: x.end, a: error, b: none(), c: none() })
         .raw();
-    let mut reaps = ChunkSeq::new[u32]();
+    let mut reaps = take_vector[u32](inout p.work.ids);
     let mut k = reaped.len();
     while k != 0 {
         k = k -% 1;
@@ -3300,19 +3325,22 @@ fn split_try(
     let err_ctor = p.ast.names.intern(in RESULT_ERR).id();
     let callee = fresh(inout p, EX_NAME, err_ctor, none(), none());
     let payload = fresh(inout p, EX_NAME, error, none(), none());
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout p.work.ids);
     args.push(argument(inout p, TyPass::Sink, payload));
     let arg_list = words(inout p, in args);
+    return_vector[u32](inout p.work.ids, sink args);
     let exit_value = fresh(inout p, EX_CALL, callee, 0, arg_list);
     let exit = fresh(inout p, EX_RETURN, exit_value, none(), none());
     let reap_list = words(inout p, in reaps);
+    return_vector[u32](inout p.work.ids, sink reaps);
     let failure = fresh(inout p, EX_BLOCK, reap_list, exit, none());
-    let mut arms = ChunkSeq::new[u32]();
+    let mut arms = take_vector[u32](inout p.work.ids);
     arms.push(try_pattern(inout p, x, in RESULT_OK, ok_pat));
     arms.push(ok_arm);
     arms.push(try_pattern(inout p, x, in RESULT_ERR, error_pat));
     arms.push(failure);
     let cases = words(inout p, in arms);
+    return_vector[u32](inout p.work.ids, sink arms);
     let split = fresh(inout p, EX_MATCH, x.a, cases, none());
     (split, normal)
 }

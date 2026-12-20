@@ -20,7 +20,7 @@
 // parameter is the `fn` type of its callback (`callback_fn_type`).
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{EffNode, TyKind, Types};
-use @vesper/check-data::util::{inc32, n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{inc32, n32, return_vector, take_vector, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, EffectRow, Field, Generic, Variant, World, set_by_symbol};
 use @vesper/ffi-lowering::{
     BODY_CALL_CPU,
@@ -286,25 +286,33 @@ fn effect_sym(in st: S, lib_name: u32, inout names: Names) -> u32 {
 // A type of the mapping as a checker type, or NONE32 (a function type).
 fn ty_of(in st: S, ty: u32, inout names: Names, inout types: Types) -> u32 {
     let node = st.tn(ty);
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout types.work.ids);
     for i in 0..node.n {
         let a = ty_of(in st, st.targ(node.a +% i), inout names, inout types);
         if a == NONE32 {
+            return_vector[u32](inout types.work.ids, sink args);
             return NONE32;
         }
         args.push(a);
     }
     if node.kind == TK_TUPLE {
-        return types.tuple(in args);
+        let resolved = types.tuple(in args);
+        return_vector[u32](inout types.work.ids, sink args);
+        return resolved;
     }
     if node.kind == TK_FN {
-        return callback_fn_type(in st, in args, inout names, inout types);
+        let resolved = callback_fn_type(in st, in args, inout names, inout types);
+        return_vector[u32](inout types.work.ids, sink args);
+        return resolved;
     }
     if node.kind != TK_NAMED {
+        return_vector[u32](inout types.work.ids, sink args);
         return NONE32;
     }
     let name = intern_sym(in st, node.name, inout names);
-    types.named(name, in args)
+    let resolved = types.named(name, in args);
+    return_vector[u32](inout types.work.ids, sink args);
+    resolved
 }
 
 // The checker type of a Vesper function C calls (`Generated::callback_type`):
@@ -321,8 +329,8 @@ fn callback_fn_type(
         return NONE32;
     }
     let param_count = args.len() -% 1;
-    let mut params = ChunkSeq::new[u32]();
-    let mut passes = ChunkSeq::new[u8]();
+    let mut params = take_vector[u32](inout types.work.ids);
+    let mut passes = take_vector[u8](inout types.work.bytes);
     for i in 0..param_count {
         params.push(u32_at(in args, i));
         passes.push(PASS_IN);
@@ -343,7 +351,10 @@ fn callback_fn_type(
     effs.push(EffNode { label: 0, name: names.intern(in REALTIME_EFFECT.as_bytes()), a: 0, n: 0 });
     let no_args = ChunkSeq::new[u32]();
     let row = types.mk_row(in effs, in no_args, 0);
-    types.mk_with(TyKind::Fn, MODE_COPY, 0, in params, in passes, result, row, 0)
+    let resolved = types.mk_with(TyKind::Fn, MODE_COPY, 0, in params, in passes, result, row, 0);
+    return_vector[u32](inout types.work.ids, sink params);
+    return_vector[u8](inout types.work.bytes, sink passes);
+    resolved
 }
 
 // The generated declaration of one ADT: its variants `vnames`, variant
@@ -504,7 +515,7 @@ pub fn add_foreign_decls(
         let lib = f.st.lib(u64_at(in f.order, k));
         let ename = effect_sym(in f.st, lib.name, inout cp.names);
         let oa = n32(cp.eff_ops.len());
-        let mut syms = ChunkSeq::new[u32]();
+        let mut syms = take_vector[u32](inout cp.types.work.ids);
         for i in 0..lib.fun_count {
             syms.push(n32(lib.fun_start +% i));
         }
@@ -551,6 +562,7 @@ pub fn add_foreign_decls(
                 result,
             });
         }
+        return_vector[u32](inout cp.types.work.ids, sink syms);
         let on = n32(cp.eff_ops.len()) -% oa;
         cp.eff_decls.push(EffDeclInfo { name: ename, linear: true, ga: 0, gn: 0, oa, on });
         let eidx = n32(cp.world.effects.len());
@@ -1229,7 +1241,7 @@ pub fn close_foreign_ops(
         if ei == NONE64 {
             continue;
         }
-        let mut syms = ChunkSeq::new[u32]();
+        let mut syms = take_vector[u32](inout types.work.ids);
         for i in 0..lib.fun_count {
             syms.push(n32(lib.fun_start +% i));
         }
@@ -1265,7 +1277,7 @@ pub fn close_foreign_ops(
             let base_op = a.eops.try_get(base)
                 .unwrap_or(Eop { name: sym, param_start: 0, param_count: 0, result: 0 });
             let sh = f.st.sh(fi);
-            let mut mine = ChunkSeq::new[u64]();
+            let mut mine = take_vector[u64](inout types.work.words);
             for u in 0..uses.len() {
                 match uses.try_get(u) {
                     Option::Some(x) => {
@@ -1303,20 +1315,28 @@ pub fn close_foreign_ops(
                         slice_at = slice_at +% 1;
                         let elem = ty_of(in f.st, p.ty, inout names, inout types);
                         let mut t = if n == NONE64 {
-                            let mut args = ChunkSeq::new[u32]();
+                            let mut args = take_vector[u32](inout types.work.ids);
                             args.push(elem);
-                            types.named(names.intern(in SLICE_TYPE.as_bytes()), in args)
+                            let resolved = types.named(
+                                names.intern(in SLICE_TYPE.as_bytes()),
+                                in args,
+                            );
+                            return_vector[u32](inout types.work.ids, sink args);
+                            resolved
                         } else {
-                            let mut args = ChunkSeq::new[u32]();
+                            let mut args = take_vector[u32](inout types.work.ids);
                             for _r in 0..n {
                                 args.push(elem);
                             }
-                            types.tuple(in args)
+                            let resolved = types.tuple(in args);
+                            return_vector[u32](inout types.work.ids, sink args);
+                            resolved
                         };
                         if p.nullable {
-                            let mut args = ChunkSeq::new[u32]();
+                            let mut args = take_vector[u32](inout types.work.ids);
                             args.push(t);
                             t = types.named(names.intern(in OPTION_TYPE.as_bytes()), in args);
+                            return_vector[u32](inout types.work.ids, sink args);
                         }
                         pm.ty = t;
                     }
@@ -1334,7 +1354,9 @@ pub fn close_foreign_ops(
                     result: base_op.result,
                 });
             }
+            return_vector[u64](inout types.work.words, sink mine);
         }
+        return_vector[u32](inout types.work.ids, sink syms);
         let mut ef = old;
         ef.op_start = oa;
         ef.op_count = a.eops.len() -% oa;
@@ -1421,12 +1443,7 @@ fn operation_base(inout names: Names, op: u32) -> u32 {
     op
 }
 
-fn host_libraries(
-    in f: Foreign,
-    in used: Slice[bool],
-    in symbols: Slice[u32],
-    inout selected: ChunkSeq[ChunkSeq[u8]],
-) {
+fn host_libraries(in f: Foreign, in used: Slice[bool], inout selected: ChunkSeq[ChunkSeq[u8]]) {
     for i in 0..f.order.len() {
         let li = u64_at(in f.order, i);
         let lib = f.st.lib(li);
@@ -1437,17 +1454,23 @@ fn host_libraries(
             }
             let sym = direct_symbol(in f, lib.fun_start +% j);
             if sym != NONE32 {
-                for k in 0..symbols.len() {
-                    if symbols.try_get(k) == Option::Some(sym) {
-                        needed = true;
-                        break;
-                    }
-                }
+                needed = used.try_get(f.order.len() +% w(sym)).unwrap_or(false);
             }
         }
         if needed {
             selected.push(sym_bytes(in f.st, lib.name));
         }
+    }
+}
+
+// Library flags come first. The remaining flags index interned direct symbols.
+fn mark_host_symbol(inout used: ChunkSeq[bool], libraries: u64, symbol: u32) {
+    if symbol != NONE32 {
+        let slot = libraries +% w(symbol);
+        if slot >= used.len() {
+            used.resize(slot +% 1, false);
+        }
+        let _ = used.try_set(slot, true);
     }
 }
 
@@ -1496,10 +1519,10 @@ test {
         used.push(true);
         used.push(false);
         used.push(false);
-        let mut symbols = ChunkSeq::new[u32]();
-        symbols.push(direct_symbol(in f, fi));
+
+        mark_host_symbol(inout used, f.order.len(), direct_symbol(in f, fi));
         let mut selected = ChunkSeq::new[ChunkSeq[u8]]();
-        host_libraries(in f, in used.as_slice(), in symbols.as_slice(), inout selected);
+        host_libraries(in f, in used.as_slice(), inout selected);
         if selected.len() != 2 {
             return false;
         }
@@ -1584,7 +1607,7 @@ pub fn jit_calls_checked(
 ) -> bool {
     let mut used = ChunkSeq::new[bool]();
     used.resize(f.order.len(), false);
-    let mut symbols = ChunkSeq::new[u32]();
+
     for i in 0..p.insts.len() {
         let inst = p.inst(i);
         if inst.op != Op::Call {
@@ -1610,7 +1633,7 @@ pub fn jit_calls_checked(
         let _ = used.try_set(li, true);
         let symbol = direct_symbol(in f, fi);
         if symbol != NONE32 {
-            symbols.push(symbol);
+            mark_host_symbol(inout used, f.order.len(), symbol);
         }
         let decl = a.effect_decl(a.effect_index(effect));
         if !decl.linear || decl.generic_count != 0 {
@@ -1643,7 +1666,7 @@ pub fn jit_calls_checked(
             return false;
         }
     }
-    host_libraries(in f, in used.as_slice(), in symbols.as_slice(), inout selected);
+    host_libraries(in f, in used.as_slice(), inout selected);
     true
 }
 
@@ -1742,21 +1765,20 @@ fn put_text_words(inout o: ChunkSeq[u64], in bytes: Slice[u8], a: u64, e: u64) {
     }
 }
 
-// Whether rows `x` and `y` (`words[at[r]..at[r]+n[r]]`) have the same
-// words.
-fn same_row_words(
-    in words: Slice[u64],
-    in at: Slice[u64],
-    in n: Slice[u64],
-    x: u64,
-    y: u64,
-) -> bool {
-    let nx = n.try_get(x).unwrap_or(0);
-    if nx != n.try_get(y).unwrap_or(1) {
+copy struct ForeignRow {
+    callee: u32,
+    symbol: u32,
+    start: u64,
+    count: u64,
+}
+
+fn same_row_words(in words: Slice[u64], x: ForeignRow, y: ForeignRow) -> bool {
+    let nx = x.count;
+    if nx != y.count {
         return false;
     }
-    let ax = at.try_get(x).unwrap_or(0);
-    let ay = at.try_get(y).unwrap_or(0);
+    let ax = x.start;
+    let ay = y.start;
     for k in 0..nx {
         if words.try_get(ax +% k).unwrap_or(0) != words.try_get(ay +% k).unwrap_or(1) {
             return false;
@@ -1769,28 +1791,30 @@ fn same_row_words(
 // (`body_signature`).
 fn same_row_signature(
     in words: Slice[u64],
-    in at: Slice[u64],
-    in n: Slice[u64],
-    x: u64,
-    y: u64,
+    x: ForeignRow,
+    y: ForeignRow,
+    inout signatures: ChunkSeq[u64],
 ) -> bool {
-    let mut kx: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ky: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let ax = at.try_get(x).unwrap_or(0);
-    let ay = at.try_get(y).unwrap_or(0);
-    let ex = ax +% n.try_get(x).unwrap_or(0);
-    let ey = ay +% n.try_get(y).unwrap_or(0);
+    let base = signatures.len();
+    let ax = x.start;
+    let ay = y.start;
+    let ex = ax +% x.count;
+    let ey = ay +% y.count;
     if ex > words.len() || ey > words.len() {
         return false;
     }
-    if !body_signature(in words[ax..ex], inout kx) || !body_signature(in words[ay..ey], inout ky) {
+    if !body_signature(in words[ax..ex], inout signatures) {
         return false;
     }
-    if kx.len() != ky.len() {
+    let split = signatures.len();
+    if !body_signature(in words[ay..ey], inout signatures) {
         return false;
     }
-    for k in 0..kx.len() {
-        if kx.try_get(k).unwrap_or(0) != ky.try_get(k).unwrap_or(1) {
+    if split -% base != signatures.len() -% split {
+        return false;
+    }
+    for k in 0..(split -% base) {
+        if signatures.try_get(base +% k) != signatures.try_get(split +% k) {
             return false;
         }
     }
@@ -1980,7 +2004,7 @@ pub fn put_foreign_facts(
     let os_error = body_os_error(in os);
     let apple = body_apple(in os);
     // The foreign callees, once each, in name order.
-    let mut callees: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let base = o.len();
     for i in 0..p.insts.len() {
         let inst = p.inst(i);
         if inst.op != Op::Call {
@@ -1991,8 +2015,8 @@ pub fn put_foreign_facts(
             continue;
         }
         let mut seen = false;
-        for k in 0..callees.len() {
-            if callees.try_get(k).unwrap_or(NONE32) == callee {
+        for k in base..o.len() {
+            if o.try_get(k) == Option::Some(w(callee)) {
                 seen = true;
             }
         }
@@ -2000,31 +2024,30 @@ pub fn put_foreign_facts(
             continue;
         }
         // Inserted in order: moved down past each later name.
-        callees.push(callee);
-        let mut j = callees.len() -% 1;
+        o.push(w(callee));
+        let mut j = o.len() -% 1;
         loop {
-            if j == 0 {
+            if j == base {
                 break;
             }
-            let before = callees.try_get(j -% 1).unwrap_or(NONE32);
+            let before = n32(o.try_get(j -% 1).unwrap_or(NONE64));
             if !name_before(in names, callee, before) {
                 break;
             }
-            let ok = callees.try_set(j, before);
-            let ok2 = callees.try_set(j -% 1, callee);
+            let _ = o.try_set(j, w(before));
+            let _ = o.try_set(j -% 1, w(callee));
             j = j -% 1;
         }
     }
     // Per row: its callee (a name), its C symbol (of `f.st`) and its
     // words `words[at..at+n]`.
-    let mut row_callee: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut row_symbol: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut row_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut row_n: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut rows = ChunkSeq::new[ForeignRow]();
+
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for k in 0..callees.len() {
-        let callee = callees.try_get(k).unwrap_or(NONE32);
+
+    for k in base..o.len() {
+        let callee = n32(o.try_get(k).unwrap_or(NONE64));
         let sep = path_sep_at(in names, callee);
         if sep == NONE64 {
             continue;
@@ -2033,19 +2056,15 @@ pub fn put_foreign_facts(
         names.write(callee, inout bytes);
         let eff = f.st.intern(in bytes[0..sep]);
         let op = f.st.intern(in bytes[(sep +% PATH_SEP.len())..bytes.len()]);
-        let mut row: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let symbol = body_call(inout f.st, eff, op, os_error, apple, true, inout row);
+        let start = words.len();
+        let symbol = body_call(inout f.st, eff, op, os_error, apple, true, inout words);
         if symbol == NONE32 {
+            words.truncate(start);
             continue;
         }
-        row_callee.push(callee);
-        row_symbol.push(symbol);
-        row_at.push(words.len());
-        row_n.push(row.len());
-        for j in 0..row.len() {
-            words.push(row.try_get(j).unwrap_or(0));
-        }
+        rows.push(ForeignRow { callee, symbol, start, count: words.len() -% start });
     }
+    o.truncate(base);
     // A symbol two operations import with different C signatures (or one
     // the walk calls another way) stays on the walk (foreign_facts.rs):
     // the walk calls the later one through the first one's address. Two
@@ -2053,9 +2072,16 @@ pub fn put_foreign_facts(
     // callback, #2909) are both direct calls, and so are two with different
     // signatures: the plan calls the later ones through the first's address.
     // A runtime symbol's shared calls never clash (`foreign_import`).
-    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for k in 0..row_callee.len() {
-        let call = words.try_get(row_at.try_get(k).unwrap_or(0)).unwrap_or(BODY_CALL_OTHER);
+    o.push(FOREIGN_FACTS);
+    let count_at = o.len();
+    o.push(0);
+    let mut count: u64 = 0;
+
+    for k in 0..rows.len() {
+        let Option::Some(current) = rows.try_get(k) else {
+            continue;
+        };
+        let call = words.try_get(current.start).unwrap_or(BODY_CALL_OTHER);
         if call != BODY_CALL_DIRECT
             && call != BODY_CALL_INDIRECT
             && call != BODY_CALL_SHARED
@@ -2063,13 +2089,16 @@ pub fn put_foreign_facts(
         {
             continue;
         }
-        let symbol = row_symbol.try_get(k).unwrap_or(NONE32);
+        let symbol = current.symbol;
         let mut alone = true;
-        for j in 0..row_callee.len() {
-            if row_symbol.try_get(j).unwrap_or(NONE32) != symbol {
+        for j in 0..rows.len() {
+            let Option::Some(candidate) = rows.try_get(j) else {
+                continue;
+            };
+            if candidate.symbol != symbol {
                 continue;
             }
-            let other = words.try_get(row_at.try_get(j).unwrap_or(0)).unwrap_or(BODY_CALL_OTHER);
+            let other = words.try_get(candidate.start).unwrap_or(BODY_CALL_OTHER);
             // Two direct calls with different C signatures are both planned
             // (the later one through the first one's address), and a
             // runtime symbol's calls are each made with their own C
@@ -2080,39 +2109,36 @@ pub fn put_foreign_facts(
             {
                 continue;
             }
-            if !same_row_words(in words.as_slice(), in row_at.as_slice(), in row_n.as_slice(), j, k)
-                && !same_row_signature(
-                    in words.as_slice(),
-                    in row_at.as_slice(),
-                    in row_n.as_slice(),
-                    j,
-                    k,
-                )
-            {
-                alone = false;
+            if !same_row_words(in words.as_slice(), candidate, current) {
+                let mark = o.len();
+                let same = same_row_signature(in words.as_slice(), candidate, current, inout o);
+                o.truncate(mark);
+                if !same {
+                    alone = false;
+                    break;
+                }
             }
         }
-        if alone {
-            kept.push(k);
+        if !alone {
+            continue;
         }
-    }
-    if kept.is_empty() {
-        return;
-    }
-    o.push(FOREIGN_FACTS);
-    o.push(kept.len());
-    for k in 0..kept.len() {
-        let r = kept.try_get(k).unwrap_or(0);
+        count = count +% 1;
         bytes.clear();
-        names.write(row_callee.try_get(r).unwrap_or(NONE32), inout bytes);
+        let entry = current;
+        names.write(entry.callee, inout bytes);
         put_text_words(inout o, in bytes.as_slice(), 0, bytes.len());
-        let symbol = row_symbol.try_get(r).unwrap_or(NONE32);
+        let symbol = entry.symbol;
         put_text_words(inout o, in f.st.text.as_slice(), f.st.start(symbol), f.st.end(symbol));
-        let n = row_n.try_get(r).unwrap_or(0);
+        let n = entry.count;
         o.push(n);
-        let a = row_at.try_get(r).unwrap_or(0);
+        let a = entry.start;
         for j in 0..n {
             o.push(words.try_get(a +% j).unwrap_or(0));
         }
+    }
+    if count == 0 {
+        o.truncate(base);
+    } else {
+        let _ = o.try_set(count_at, count);
     }
 }

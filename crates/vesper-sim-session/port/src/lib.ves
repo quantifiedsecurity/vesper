@@ -337,27 +337,19 @@ pub fn link_state_transmit(
     } else {
         at_ns
     };
-    let departure = match add(start, service_ns(p.rate_bytes_per_sec, bytes)) {
-        Option::Some(d) => d,
-        Option::None => {
-            return TransmitOutcome::TimeOverflow;
-        },
+    let Option::Some(departure) = add(start, service_ns(p.rate_bytes_per_sec, bytes)) else {
+        return TransmitOutcome::TimeOverflow;
     };
     let reorder_extra_ns = if reordered {
         p.reorder_extra_delay_ns
     } else {
         0
     };
-    let arrive_at_ns = match add(departure, p.base_delay_ns) {
-        Option::Some(t) => match add(t, reorder_extra_ns) {
-            Option::Some(t) => t,
-            Option::None => {
-                return TransmitOutcome::TimeOverflow;
-            },
-        },
-        Option::None => {
-            return TransmitOutcome::TimeOverflow;
-        },
+    let Option::Some(base_arrival) = add(departure, p.base_delay_ns) else {
+        return TransmitOutcome::TimeOverflow;
+    };
+    let Option::Some(arrive_at_ns) = add(base_arrival, reorder_extra_ns) else {
+        return TransmitOutcome::TimeOverflow;
     };
     insert_departure(inout l, departure);
     TransmitOutcome::Arrived(ge_bad, departure -% at_ns, reorder_extra_ns, arrive_at_ns)
@@ -1355,12 +1347,16 @@ pub fn parse_ack(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         r#out.push(widen_u64(ERR_BAD_ACK));
         return r#out;
     }
-    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    ranges.push(lo);
-    ranges.push(hi);
+    r#out.push(widen_u64(QUIC_OK));
+    r#out.push(dcid);
+    r#out.push(largest);
+    r#out.push(ack_delay_ns);
+    r#out.push(lo);
+    r#out.push(hi);
     let mut at_byte = SHORT_HEADER_BYTES +% fixed;
     for _ in 0..count {
         if (at_byte +% ACK_RANGE_BYTES) > n {
+            r#out.clear();
             r#out.push(widen_u64(ERR_BAD_ACK));
             return r#out;
         }
@@ -1368,23 +1364,20 @@ pub fn parse_ack(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         let len = be64(in bytes, at_byte +% 8);
         at_byte = at_byte +% ACK_RANGE_BYTES;
         if gap > lo || (lo -% gap) < ACK_GAP_BIAS {
+            r#out.clear();
             r#out.push(widen_u64(ERR_BAD_ACK));
             return r#out;
         }
         hi = (lo -% gap) -% ACK_GAP_BIAS;
         if len > hi {
+            r#out.clear();
             r#out.push(widen_u64(ERR_BAD_ACK));
             return r#out;
         }
         lo = hi -% len;
-        ranges.push(lo);
-        ranges.push(hi);
+        r#out.push(lo);
+        r#out.push(hi);
     }
-    r#out.push(widen_u64(QUIC_OK));
-    r#out.push(dcid);
-    r#out.push(largest);
-    r#out.push(ack_delay_ns);
-    r#out.extend(in ranges.as_slice());
     r#out
 }
 

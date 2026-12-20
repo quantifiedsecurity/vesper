@@ -423,7 +423,7 @@ fn opened(
 // `PerfEventSet::open`: resolve every requested event, open the groups, and
 // keep why an event is missing. Opening never fails because one event is.
 pub fn open_events(in requested: Slice[u64], inout plan: EventPlan) eff [Ffi[StdFs], Ffi[PerfSys]] {
-    let sorted = sorted_events(in requested);
+    let mut sorted = sorted_events(in requested);
     plan.requested.extend(in sorted.as_slice());
     if !perf_linux() || (arch() != arch_x86_64() && arch() != arch_aarch64()) {
         plan.whole_status = EVT_UNSUPPORTED;
@@ -436,9 +436,9 @@ pub fn open_events(in requested: Slice[u64], inout plan: EventPlan) eff [Ffi[Std
     };
     let _ = list_names(in EVENT_SOURCE_DEVICES.as_bytes(), inout devices);
     // The resolved events: singles open alone, the TMA pair together.
-    let mut singles: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut single_encodings: ChunkSeq[Encoding] = ChunkSeq::new[Encoding]();
-    let mut tma: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut lead = EVENT_TMA_SLOTS;
+    let mut follow = EVENT_TMA_BACKEND_BOUND;
     let mut tma_encodings: ChunkSeq[Encoding] = ChunkSeq::new[Encoding]();
     for i in 0..sorted.len() {
         let index = match sorted.try_get(i) {
@@ -450,16 +450,21 @@ pub fn open_events(in requested: Slice[u64], inout plan: EventPlan) eff [Ffi[Std
         if status != EV_OK {
             fail_event(inout plan, index, status, 0);
         } else if is_tma(index) {
-            tma.push(index);
+            if tma_encodings.is_empty() {
+                lead = index;
+            } else if tma_encodings.len() == 1 {
+                follow = index;
+            }
             tma_encodings.push(enc);
         } else {
-            singles.push(index);
+            // Compact resolved singles into the consumed prefix.
+            let _ = sorted.try_set(single_encodings.len(), index);
             single_encodings.push(enc);
         }
     }
     let syscall = perf_syscall_number();
-    for i in 0..singles.len() {
-        let index = match singles.try_get(i) {
+    for i in 0..single_encodings.len() {
+        let index = match sorted.try_get(i) {
             Option::Some(x) => x,
             Option::None => continue,
         };
@@ -483,12 +488,12 @@ pub fn open_events(in requested: Slice[u64], inout plan: EventPlan) eff [Ffi[Std
             fail_event(inout plan, index, open.status, open.errno);
         }
     }
-    if !tma.is_empty() {
+    if !tma_encodings.is_empty() {
         let first = match tma_encodings.try_get(0) {
             Option::Some(e) => e,
             Option::None => Encoding { event_type: 0, config: 0, extra: 0 },
         };
-        let paired = tma.len() == widen_u64(PAIRED_MEMBERS);
+        let paired = tma_encodings.len() == widen_u64(PAIRED_MEMBERS);
         let second = match tma_encodings.try_get(1) {
             Option::Some(e) => e,
             Option::None => Encoding { event_type: 0, config: 0, extra: 0 },
@@ -507,14 +512,6 @@ pub fn open_events(in requested: Slice[u64], inout plan: EventPlan) eff [Ffi[Std
             second.config,
             second.extra,
         );
-        let lead = match tma.try_get(0) {
-            Option::Some(x) => x,
-            Option::None => EVENT_TMA_SLOTS,
-        };
-        let follow = match tma.try_get(1) {
-            Option::Some(x) => x,
-            Option::None => EVENT_TMA_BACKEND_BOUND,
-        };
         if open.status == EV_OK {
             opened(inout plan, open, lead, follow, paired);
         } else {

@@ -202,15 +202,16 @@ fn expected(id: u64, x: u64) -> u64 {
     y
 }
 
-fn path(in dir: Str, in part: Str, id: u64) -> String {
-    let mut result = ChunkSeq::new[u8]();
+fn path(inout result: ChunkSeq[u8], in dir: Str, in part: Str, id: u64) -> String {
+    result.clear();
     append(inout result, in dir);
     render(inout result, in part, id, 0);
     String::from_utf8(in result.as_slice()).unwrap_or(String::new())
 }
 
-fn put(in dir: Str, in name: Str, id: u64, in text: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
-    let file = path(in dir, in name, id);
+fn put(inout scratch: ChunkSeq[u8], in dir: Str, in name: Str, id: u64, in text: Slice[u8])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let file = path(inout scratch, in dir, in name, id);
     create_new(in file.as_str(), in text);
 }
 
@@ -230,57 +231,67 @@ fn mix_call(inout body: ChunkSeq[u8], in call: Str, id: u64) {
 
 // Depth-first traversal for the reference value. Each generated call
 // observes its predecessor and each module owns distinct coefficients.
-fn package_node(in root: Str, id: u64, count: u64, seed_value: u64) -> u64
-    eff [Ffi[StdFs], Fail[IoError]] {
-    let dir = path(in root, in "/p#", id);
-    let src = path(in dir.as_str(), in SOURCE_DIR, id);
+fn package_node(
+    inout scratch: ChunkSeq[u8],
+    in root: Str,
+    id: u64,
+    count: u64,
+    seed_value: u64,
+) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let dir = path(inout scratch, in root, in "/p#", id);
+    let src = path(inout scratch, in dir.as_str(), in SOURCE_DIR, id);
     create_dir(in dir.as_str());
     create_dir(in src.as_str());
     let mut manifest = ChunkSeq::new[u8]();
     let mut imports = ChunkSeq::new[u8]();
-    let mut body = ChunkSeq::new[u8]();
     let mut syntax = ChunkSeq::new[u8]();
     render(inout manifest, in BASE, id, 0);
     render(inout syntax, in RULE, id +% 1, 0);
     render(inout imports, in "use self::macros::{perturb#};\n", id +% 1, 0);
+    let first = id *% FANOUT +% 1;
+    for child in first..(first +% FANOUT) {
+        if child < count {
+            render(inout imports, in "use @scale/p#::{run#};\n", child, 0);
+        }
+    }
+    for i in 0..KERNELS {
+        let index = id *% KERNELS +% i +% 1;
+        render(inout imports, in "use self::k#::{fold#};\n", index, 0);
+    }
     render(
-        inout body,
+        inout imports,
         in "pub fn run#(input: u64) -> u64 {\nlet mut result = perturb~!(input);\n",
         id,
         id +% 1,
     );
     let mut value = seed_value +% id +% 1;
-    let first = id *% FANOUT +% 1;
     if first < count {
         append(inout manifest, in "[dependencies]\n");
         for child in first..(first +% FANOUT) {
             if child < count {
                 render(inout manifest, in DEPENDENCY, child, 0);
-                render(inout imports, in "use @scale/p#::{run#};\n", child, 0);
-                mix_call(inout body, in "run#(result);\n", child);
-                let result = package_node(in root, child, count, value);
+                mix_call(inout imports, in "run#(result);\n", child);
+                let result = package_node(inout scratch, in root, child, count, value);
                 value = mix(value, result);
             }
         }
     }
     for i in 0..KERNELS {
         let index = id *% KERNELS +% i +% 1;
-        render(inout imports, in "use self::k#::{fold#};\n", index, 0);
-        mix_call(inout body, in "fold#(result);\n", index);
+        mix_call(inout imports, in "fold#(result);\n", index);
         let text = kernel(index);
-        put(in src.as_str(), in "/k#.ves", index, in text.as_slice());
+        put(inout scratch, in src.as_str(), in "/k#.ves", index, in text.as_slice());
         value = mix(value, expected(index, value));
     }
-    append(inout body, in "result\n}\n");
+    append(inout imports, in "result\n}\n");
     if id == 0 {
-        number(inout body, in "pub fn main() -> u64 { if run0(", SEED);
-        number(inout body, in ") == ", value);
-        append(inout body, in "u64 { 0 } else { 1 } }\n");
+        number(inout imports, in "pub fn main() -> u64 { if run0(", SEED);
+        number(inout imports, in ") == ", value);
+        append(inout imports, in "u64 { 0 } else { 1 } }\n");
     }
-    imports.extend(in body.as_slice());
-    put(in dir.as_str(), in "/Loom.toml", id, in manifest.as_slice());
-    put(in src.as_str(), in "/macros.ves", id, in syntax.as_slice());
-    put(in src.as_str(), in "/lib.ves", id, in imports.as_slice());
+    put(inout scratch, in dir.as_str(), in "/Loom.toml", id, in manifest.as_slice());
+    put(inout scratch, in src.as_str(), in "/macros.ves", id, in syntax.as_slice());
+    put(inout scratch, in src.as_str(), in "/lib.ves", id, in imports.as_slice());
     value
 }
 
@@ -401,7 +412,8 @@ fn run() -> bool eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
     number(inout line, in " sugar_calls=", count);
     number(inout line, in " generic_calls=", count *% KERNELS);
     create_dir(in root.as_str());
-    let checksum = package_node(in root.as_str(), 0, count, SEED);
+    let mut scratch = directory;
+    let checksum = package_node(inout scratch, in root.as_str(), 0, count, SEED);
     number(inout line, in " checksum=", checksum);
     append(inout line, in "\n");
     write_stdout(in line.as_slice());

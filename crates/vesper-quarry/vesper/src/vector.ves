@@ -1151,8 +1151,9 @@ fn scan_slots(inout v: V, in q: Q, n: u64) {
 
 // The scan predicates and then the filters, innermost first (`flatten`);
 // returns the scan node.
-fn flatten(in q: Q, n: u64, inout preds: ChunkSeq[u64]) -> u64 {
+fn predicates(in q: Q, n: u64) -> ChunkSeq[u64] {
     let x = node(in q, n);
+    let mut preds = ChunkSeq::new[u64]();
     if x.kind == 0 {
         let mut l = x.f;
         loop {
@@ -1163,11 +1164,21 @@ fn flatten(in q: Q, n: u64, inout preds: ChunkSeq[u64]) -> u64 {
             preds.push(k.expr);
             l = k.next;
         }
-        n
     } else {
-        let s = flatten(in q, x.b, inout preds);
         preds.push(x.a);
-        s
+    }
+    preds
+}
+
+fn flatten(in q: Q, n: u64) -> (u64, ChunkSeq[u64]) {
+    let x = node(in q, n);
+    if x.kind == 0 {
+        (n, predicates(in q, n))
+    } else {
+        let (scan, lower) = flatten(in q, x.b);
+        let mut preds = lower;
+        preds.push(x.a);
+        (scan, preds)
     }
 }
 
@@ -1203,8 +1214,7 @@ fn drive_scan(
     mode: u64,
     inout accs: ChunkSeq[Acc],
 ) {
-    let mut preds = ChunkSeq::new[u64]();
-    let scan = flatten(in q, root, inout preds);
+    let (scan, preds) = flatten(in q, root);
     let x = node(in q, scan);
     let r = scan_rel(in v, in q, in ds, in prog, scan);
     let mut nodes: u64 = 0;
@@ -1372,6 +1382,12 @@ fn fill_idx(inout idx: ChunkSeq[u64], n: u64, ti: u64) {
     }
 }
 
+struct GroupIndex {
+    ia: ChunkSeq[u64],
+    ib: ChunkSeq[u64],
+    cursor: ChunkSeq[u64],
+}
+
 // Hash groups of the non-null keys `slots` of tuples `base .. base + n`
 // of `t` (rows are numbered from 0).
 fn groups(
@@ -1393,12 +1409,15 @@ fn groups(
     }
     g.size = size;
     g.table.resize(size, none());
-    let mut ia = ChunkSeq::new[u64]();
-    let mut ib = ChunkSeq::new[u64]();
+    let mut buckets = GroupIndex {
+        ia: ChunkSeq::new[u64](),
+        ib: ChunkSeq::new[u64](),
+        cursor: ChunkSeq::new[u64](),
+    };
     let ns = slots.len();
     for j in 0..n {
-        fill_idx(inout ia, ns, base +% j);
-        let (null, h) = key_hash(in v, in q, in prog, in t, in ia, in slots);
+        fill_idx(inout buckets.ia, ns, base +% j);
+        let (null, h) = key_hash(in v, in q, in prog, in t, in buckets.ia, in slots);
         if null {
             g.gid.push(none());
         } else {
@@ -1413,8 +1432,18 @@ fn groups(
                     g.gid.push(id);
                     break;
                 }
-                fill_idx(inout ib, ns, base +% cw(in g.rep, e));
-                if key_eq(in v, in q, in prog, in t, in ia, in slots, in t, in ib, in slots) {
+                fill_idx(inout buckets.ib, ns, base +% cw(in g.rep, e));
+                if key_eq(
+                    in v,
+                    in q,
+                    in prog,
+                    in t,
+                    in buckets.ia,
+                    in slots,
+                    in t,
+                    in buckets.ib,
+                    in slots,
+                ) {
                     g.count.try_set(e, inc(cw(in g.count, e)));
                     g.gid.push(e);
                     break;
@@ -1424,19 +1453,18 @@ fn groups(
         }
     }
     let mut s: u64 = 0;
-    let mut cursor = ChunkSeq::new[u64]();
     for e in 0..g.rep.len() {
         g.start.push(s);
-        cursor.push(s);
+        buckets.cursor.push(s);
         s = s +% cw(in g.count, e);
     }
     g.members.resize(s, 0);
     for j in 0..n {
         let e = cw(in g.gid, j);
         if e != none() {
-            let c = cw(in cursor, e);
+            let c = cw(in buckets.cursor, e);
             g.members.try_set(c, j);
-            cursor.try_set(e, inc(c));
+            buckets.cursor.try_set(e, inc(c));
         }
     }
     g
@@ -1507,6 +1535,11 @@ fn merge_tuple(in v: V, inout dst: ChunkSeq[u64], di: u64, in src: ChunkSeq[u64]
     }
 }
 
+struct InnerRelations {
+    leaves: ChunkSeq[u64],
+    on: ChunkSeq[u64],
+}
+
 // `Run::rel`.
 fn rel(inout v: V, inout q: Q, in ds: D, in prog: Slice[u64], n: u64) -> Rel {
     if q.err != 0 {
@@ -1517,28 +1550,27 @@ fn rel(inout v: V, inout q: Q, in ds: D, in prog: Slice[u64], n: u64) -> Rel {
         let src = scan_rel(in v, in q, in ds, in prog, n);
         let cols = if x.e > 1 { x.e } else { 1 };
         tick(inout q, src.n *% cols);
-        let mut preds = ChunkSeq::new[u64]();
-        let mut l = x.f;
-        loop {
-            if l == none() {
-                break;
-            }
-            let k = link(in q, l);
-            preds.push(k.expr);
-            l = k.next;
-        }
+        let preds = predicates(in q, n);
         filter(inout v, inout q, in ds, in prog, sink src, in preds)
     } else if x.kind == 1 {
         let input = rel(inout v, inout q, in ds, in prog, x.b);
-        let mut preds = ChunkSeq::new[u64]();
-        preds.push(x.a);
+        let preds = predicates(in q, n);
         filter(inout v, inout q, in ds, in prog, sink input, in preds)
     } else {
-        let mut leaves = ChunkSeq::new[u64]();
-        let mut on = ChunkSeq::new[u64]();
-        flatten_inner(in q, n, inout leaves, inout on);
-        if leaves.len() >= 3 {
-            return inner_chain(inout v, inout q, in ds, in prog, in leaves, in on);
+        let mut relations = InnerRelations {
+            leaves: ChunkSeq::new[u64](),
+            on: ChunkSeq::new[u64](),
+        };
+        flatten_inner(in q, n, inout relations.leaves, inout relations.on);
+        if relations.leaves.len() >= 3 {
+            return inner_chain(
+                inout v,
+                inout q,
+                in ds,
+                in prog,
+                in relations.leaves,
+                in relations.on,
+            );
         }
         let l = rel(inout v, inout q, in ds, in prog, x.b);
         let r = rel(inout v, inout q, in ds, in prog, x.c);
@@ -1638,6 +1670,24 @@ fn bget(in s: Slice[bool], i: u64) -> bool {
     }
 }
 
+struct JoinKeys {
+    parts: ChunkSeq[u64],
+    lkeys: ChunkSeq[u64],
+    rkeys: ChunkSeq[u64],
+    residual: ChunkSeq[u64],
+}
+
+struct JoinRows {
+    out_l: ChunkSeq[u64],
+    out_r: ChunkSeq[u64],
+    right_hit: ChunkSeq[bool],
+    left_hit: ChunkSeq[bool],
+    cand_l: ChunkSeq[u64],
+    cand_r: ChunkSeq[u64],
+    idx: ChunkSeq[u64],
+    scratch: ChunkSeq[u64],
+}
+
 // `Run::join`: a two-input join with a streaming probe.
 fn join(
     inout v: V,
@@ -1657,25 +1707,27 @@ fn join(
     }
     let lb = bindings(in q, lhs);
     let rb = bindings(in q, rhs);
-    let mut parts = ChunkSeq::new[u64]();
-    conjuncts(in q, on, inout parts);
-    let mut lkeys = ChunkSeq::new[u64]();
-    let mut rkeys = ChunkSeq::new[u64]();
-    let mut residual = ChunkSeq::new[u64]();
-    for k in 0..parts.len() {
-        let p = cw(in parts, k);
+    let mut keys = JoinKeys {
+        parts: ChunkSeq::new[u64](),
+        lkeys: ChunkSeq::new[u64](),
+        rkeys: ChunkSeq::new[u64](),
+        residual: ChunkSeq::new[u64](),
+    };
+    conjuncts(in q, on, inout keys.parts);
+    for k in 0..keys.parts.len() {
+        let p = cw(in keys.parts, k);
         let (eq, sa, ba, sb, bb) = column_equality(in q, p);
         if eq && (lb & bit(ba)) != 0 && (rb & bit(bb)) != 0 {
-            lkeys.push(sa);
-            rkeys.push(sb);
+            keys.lkeys.push(sa);
+            keys.rkeys.push(sb);
         } else if eq && (lb & bit(bb)) != 0 && (rb & bit(ba)) != 0 {
-            lkeys.push(sb);
-            rkeys.push(sa);
+            keys.lkeys.push(sb);
+            keys.rkeys.push(sa);
         } else {
-            residual.push(p);
+            keys.residual.push(p);
         }
     }
-    let nk = lkeys.len();
+    let nk = keys.lkeys.len();
     let mut g = new_g();
     if nk == 0 {
         let pairs = l.n *% r.n;
@@ -1687,7 +1739,7 @@ fn join(
             return r#out;
         }
     } else {
-        g = groups(in v, in q, in prog, in r.t, 0, r.n, in rkeys);
+        g = groups(in v, in q, in prog, in r.t, 0, r.n, in keys.rkeys);
         tick(inout q, r.n *% nk);
         tick(inout q, l.n *% nk);
         if q.err != 0 {
@@ -1696,16 +1748,18 @@ fn join(
     }
     let outer_left = kind == 1 || kind == 3;
     let batch = v.batch;
-    let mut out_l = ChunkSeq::new[u64]();
-    let mut out_r = ChunkSeq::new[u64]();
-    let mut right_hit = ChunkSeq::new[bool]();
-    right_hit.resize(r.n, false);
-    let mut left_hit = ChunkSeq::new[bool]();
-    left_hit.resize(l.n, false);
-    let mut cand_l = ChunkSeq::with_capacity[u64](batch);
-    let mut cand_r = ChunkSeq::with_capacity[u64](batch);
-    let mut idx = ChunkSeq::new[u64]();
-    let mut scratch = ChunkSeq::new[u64]();
+    let mut rows = JoinRows {
+        out_l: ChunkSeq::new[u64](),
+        out_r: ChunkSeq::new[u64](),
+        right_hit: ChunkSeq::new[bool](),
+        left_hit: ChunkSeq::new[bool](),
+        cand_l: ChunkSeq::with_capacity[u64](batch),
+        cand_r: ChunkSeq::with_capacity[u64](batch),
+        idx: ChunkSeq::new[u64](),
+        scratch: ChunkSeq::new[u64](),
+    };
+    rows.right_hit.resize(r.n, false);
+    rows.left_hit.resize(l.n, false);
     let mut i: u64 = 0;
     let mut k: u64 = 0;
     // The current match list: group members from `cur` (or every right row
@@ -1714,10 +1768,10 @@ fn join(
     let mut cur_n: u64 = 0;
     let mut closed: u64 = 0;
     loop {
-        cand_l.truncate(0);
-        cand_r.truncate(0);
+        rows.cand_l.truncate(0);
+        rows.cand_r.truncate(0);
         loop {
-            if cand_l.len() >= batch || i >= l.n {
+            if rows.cand_l.len() >= batch || i >= l.n {
                 break;
             }
             if k == 0 {
@@ -1725,7 +1779,7 @@ fn join(
                     cur = 0;
                     cur_n = r.n;
                 } else {
-                    fill_idx(inout idx, nk, i);
+                    fill_idx(inout rows.idx, nk, i);
                     let e = lookup(
                         in v,
                         in q,
@@ -1733,11 +1787,11 @@ fn join(
                         in g,
                         in r.t,
                         0,
-                        in rkeys,
+                        in keys.rkeys,
                         in l.t,
-                        in idx,
-                        in lkeys,
-                        inout scratch,
+                        in rows.idx,
+                        in keys.lkeys,
+                        inout rows.scratch,
                     );
                     if e == none() {
                         cur = 0;
@@ -1753,17 +1807,17 @@ fn join(
                     }
                 }
             }
-            let room = batch -% cand_l.len();
+            let room = batch -% rows.cand_l.len();
             let left = cur_n -% k;
             let take = if room < left { room } else { left };
             for x in 0..take {
-                cand_l.push(i);
+                rows.cand_l.push(i);
                 let j = if nk == 0 {
                     k +% x
                 } else {
                     cw(in g.members, (cur +% k) +% x)
                 };
-                cand_r.push(j);
+                rows.cand_r.push(j);
             }
             k = k +% take;
             if k == cur_n {
@@ -1771,45 +1825,53 @@ fn join(
                 k = 0;
             }
         }
-        let n = cand_l.len();
+        let n = rows.cand_l.len();
         if n == 0 {
             break;
         }
-        if residual.is_empty() {
+        if keys.residual.is_empty() {
             v.sel.truncate(0);
             v.sel.resize(n, 1);
         } else {
-            let pair = pair_batch(in v, inout q, in prog, in l, in r, in cand_l, in cand_r);
+            let pair = pair_batch(
+                in v,
+                inout q,
+                in prog,
+                in l,
+                in r,
+                in rows.cand_l,
+                in rows.cand_r,
+            );
             if q.err != 0 {
                 return r#out;
             }
-            tick(inout q, n *% (residual.len() +% width(in q)));
+            tick(inout q, n *% (keys.residual.len() +% width(in q)));
             if q.err != 0 {
                 return r#out;
             }
-            mask(inout v, inout q, in ds, in prog, in pair, 0, n, in residual);
+            mask(inout v, inout q, in ds, in prog, in pair, 0, n, in keys.residual);
             if q.err != 0 {
                 return r#out;
             }
         }
         for c in 0..n {
-            let li = cw(in cand_l, c);
-            let rj = cw(in cand_r, c);
+            let li = cw(in rows.cand_l, c);
+            let rj = cw(in rows.cand_r, c);
             loop {
                 if closed >= li {
                     break;
                 }
-                if outer_left && !bget(in left_hit.as_slice(), closed) {
-                    out_l.push(closed);
-                    out_r.push(none());
+                if outer_left && !bget(in rows.left_hit.as_slice(), closed) {
+                    rows.out_l.push(closed);
+                    rows.out_r.push(none());
                 }
                 closed = inc(closed);
             }
             if cb(in v.sel, c) == 1 {
-                out_l.push(li);
-                out_r.push(rj);
-                left_hit.try_set(li, true);
-                right_hit.try_set(rj, true);
+                rows.out_l.push(li);
+                rows.out_r.push(rj);
+                rows.left_hit.try_set(li, true);
+                rows.right_hit.try_set(rj, true);
             }
         }
     }
@@ -1817,21 +1879,21 @@ fn join(
         if closed >= l.n {
             break;
         }
-        if outer_left && !bget(in left_hit.as_slice(), closed) {
-            out_l.push(closed);
-            out_r.push(none());
+        if outer_left && !bget(in rows.left_hit.as_slice(), closed) {
+            rows.out_l.push(closed);
+            rows.out_r.push(none());
         }
         closed = inc(closed);
     }
     if kind == 2 || kind == 3 {
         for j in 0..r.n {
-            if !bget(in right_hit.as_slice(), j) {
-                out_l.push(none());
-                out_r.push(j);
+            if !bget(in rows.right_hit.as_slice(), j) {
+                rows.out_l.push(none());
+                rows.out_r.push(j);
             }
         }
     }
-    let m = out_l.len();
+    let m = rows.out_l.len();
     produced(inout v, inout q, m);
     tick(inout q, m *% width(in q));
     if q.err != 0 {
@@ -1839,16 +1901,16 @@ fn join(
     }
     let mut cells: u64 = 0;
     for c in 0..m {
-        cells = cells +% tuple_bytes(in v, in q, in prog, in l.t, cw(in out_l, c), l.mask);
-        cells = cells +% tuple_bytes(in v, in q, in prog, in r.t, cw(in out_r, c), r.mask);
+        cells = cells +% tuple_bytes(in v, in q, in prog, in l.t, cw(in rows.out_l, c), l.mask);
+        cells = cells +% tuple_bytes(in v, in q, in prog, in r.t, cw(in rows.out_r, c), r.mask);
     }
     materialize(inout v, inout q, m, cells);
     if q.err != 0 {
         return r#out;
     }
     for c in 0..m {
-        push_tuple(in v, inout r#out.t, in l.t, cw(in out_l, c));
-        merge_tuple(in v, inout r#out.t, c, in r.t, cw(in out_r, c));
+        push_tuple(in v, inout r#out.t, in l.t, cw(in rows.out_l, c));
+        merge_tuple(in v, inout r#out.t, c, in r.t, cw(in rows.out_r, c));
     }
     r#out.n = m;
     r#out
@@ -1875,6 +1937,7 @@ fn join_order(
     in lmask: ChunkSeq[u64],
     in on: ChunkSeq[u64],
     inout order_out: ChunkSeq[u64],
+    inout kslots: ChunkSeq[u64],
 ) {
     let m = ln.len();
     let mut start: u64 = 0;
@@ -1896,7 +1959,7 @@ fn join_order(
         let mut bi: u64 = 0;
         for c in 0..m {
             if (in_order & bit(c)) == 0 {
-                let mut kslots = ChunkSeq::new[u64]();
+                kslots.clear();
                 for e in 0..on.len() {
                     let (eq, sa, ba, sb, bb) = column_equality(in q, cw(in on, e));
                     if eq {
@@ -2109,6 +2172,27 @@ fn keep(
     cand.truncate(0);
 }
 
+struct JoinInputs {
+    all: ChunkSeq[u64],
+    lbase: ChunkSeq[u64],
+    ln: ChunkSeq[u64],
+    lmask: ChunkSeq[u64],
+    ord: ChunkSeq[u64],
+}
+
+struct JoinStep {
+    kleaf: ChunkSeq[u64],
+    kslot: ChunkSeq[u64],
+    cslot: ChunkSeq[u64],
+    idx: ChunkSeq[u64],
+    scratch: ChunkSeq[u64],
+    residual: ChunkSeq[u64],
+    cand: ChunkSeq[u64],
+    next: ChunkSeq[u64],
+    order_idx: ChunkSeq[u64],
+    sorted: ChunkSeq[u64],
+}
+
 // `Run::inner_chain`: a chain of three or more inner joins, reordered.
 fn inner_chain(
     inout v: V,
@@ -2121,31 +2205,56 @@ fn inner_chain(
     let m = leaves.len();
     let nb = v.nb;
     // Every input materialized, one after the other in `all`.
-    let mut all = ChunkSeq::new[u64]();
-    let mut lbase = ChunkSeq::new[u64]();
-    let mut ln = ChunkSeq::new[u64]();
-    let mut lmask = ChunkSeq::new[u64]();
+    let mut inputs = JoinInputs {
+        all: ChunkSeq::new[u64](),
+        lbase: ChunkSeq::new[u64](),
+        ln: ChunkSeq::new[u64](),
+        lmask: ChunkSeq::new[u64](),
+        ord: ChunkSeq::new[u64](),
+    };
     for i in 0..m {
         let r = rel(inout v, inout q, in ds, in prog, cw(in leaves, i));
         if q.err != 0 {
             return new_rel(0);
         }
-        lbase.push(quot(all.len(), nb));
-        ln.push(r.n);
-        lmask.push(bindings(in q, cw(in leaves, i)));
+        inputs.lbase.push(quot(inputs.all.len(), nb));
+        inputs.ln.push(r.n);
+        inputs.lmask.push(bindings(in q, cw(in leaves, i)));
         for k in 0..r.t.len() {
-            all.push(cw(in r.t, k));
+            inputs.all.push(cw(in r.t, k));
         }
     }
-    let mut ord = ChunkSeq::new[u64]();
-    join_order(in v, inout q, in prog, in all, in lbase, in ln, in lmask, in on, inout ord);
+    let mut stage = JoinStep {
+        kleaf: ChunkSeq::new[u64](),
+        kslot: ChunkSeq::new[u64](),
+        cslot: ChunkSeq::new[u64](),
+        idx: ChunkSeq::new[u64](),
+        scratch: ChunkSeq::new[u64](),
+        residual: ChunkSeq::new[u64](),
+        cand: ChunkSeq::new[u64](),
+        next: ChunkSeq::new[u64](),
+        order_idx: ChunkSeq::new[u64](),
+        sorted: ChunkSeq::new[u64](),
+    };
+    join_order(
+        in v,
+        inout q,
+        in prog,
+        in inputs.all,
+        in inputs.lbase,
+        in inputs.ln,
+        in inputs.lmask,
+        in on,
+        inout inputs.ord,
+        inout stage.kslot,
+    );
     if q.err != 0 {
         return new_rel(0);
     }
     v.orders.push(m);
     for k in 0..m {
         let off = q.pool.len();
-        leaf_name(inout q, cw(in leaves, cw(in ord, k)));
+        leaf_name(inout q, cw(in leaves, cw(in inputs.ord, k)));
         v.orders.push(off);
         v.orders.push(q.pool.len() -% off);
     }
@@ -2155,39 +2264,37 @@ fn inner_chain(
     let mut joined: u64 = 0;
     let mut tuples = ChunkSeq::new[u64]();
     let batch = v.batch;
-    let mut kleaf = ChunkSeq::new[u64]();
-    let mut kslot = ChunkSeq::new[u64]();
-    let mut cslot = ChunkSeq::new[u64]();
-    let mut idx = ChunkSeq::new[u64]();
-    let mut scratch = ChunkSeq::new[u64]();
     for step in 0..m {
-        let c = cw(in ord, step);
+        stage.residual.clear();
+        stage.cand.clear();
+        stage.next.clear();
+        let c = cw(in inputs.ord, step);
         let mut present: u64 = 0;
         for x in 0..m {
             if (joined & bit(x)) != 0 {
-                present = present | cw(in lmask, x);
+                present = present | cw(in inputs.lmask, x);
             }
         }
-        kleaf.truncate(0);
-        kslot.truncate(0);
-        cslot.truncate(0);
+        stage.kleaf.truncate(0);
+        stage.kslot.truncate(0);
+        stage.cslot.truncate(0);
         if step > 0 {
             for e in 0..on.len() {
                 if !bget(in applied.as_slice(), e) {
                     let (eq, sa, ba, sb, bb) = column_equality(in q, cw(in on, e));
                     if eq {
-                        let la = leaf_of(in lmask, ba);
-                        let lb = leaf_of(in lmask, bb);
+                        let la = leaf_of(in inputs.lmask, ba);
+                        let lb = leaf_of(in inputs.lmask, bb);
                         if la != none() && lb != none() {
                             if (joined & bit(la)) != 0 && lb == c {
-                                kleaf.push(la);
-                                kslot.push(sa);
-                                cslot.push(sb);
+                                stage.kleaf.push(la);
+                                stage.kslot.push(sa);
+                                stage.cslot.push(sb);
                                 applied.try_set(e, true);
                             } else if (joined & bit(lb)) != 0 && la == c {
-                                kleaf.push(lb);
-                                kslot.push(sb);
-                                cslot.push(sa);
+                                stage.kleaf.push(lb);
+                                stage.kslot.push(sb);
+                                stage.cslot.push(sa);
                                 applied.try_set(e, true);
                             }
                         }
@@ -2195,21 +2302,20 @@ fn inner_chain(
                 }
             }
         }
-        present = present | cw(in lmask, c);
-        let mut residual = ChunkSeq::new[u64]();
+        present = present | cw(in inputs.lmask, c);
         for e in 0..on.len() {
             let p = cw(in on, e);
             if !bget(in applied.as_slice(), e) && (deps(in q, p) & ~present) == 0 {
-                residual.push(p);
+                stage.residual.push(p);
                 applied.try_set(e, true);
             }
         }
-        let nk = kleaf.len();
-        let cbase = cw(in lbase, c);
-        let cn = cw(in ln, c);
+        let nk = stage.kleaf.len();
+        let cbase = cw(in inputs.lbase, c);
+        let cn = cw(in inputs.ln, c);
         let mut g = new_g();
         if step > 0 && nk > 0 {
-            g = groups(in v, in q, in prog, in all, cbase, cn, in cslot);
+            g = groups(in v, in q, in prog, in inputs.all, cbase, cn, in stage.cslot);
             tick(inout q, cn *% nk);
             if q.err != 0 {
                 return new_rel(0);
@@ -2217,8 +2323,6 @@ fn inner_chain(
         }
         let nbase = if step == 0 { 1 } else { quot(tuples.len(), m) };
         let members = joined | bit(c);
-        let mut next = ChunkSeq::new[u64]();
-        let mut cand = ChunkSeq::new[u64]();
         for tb in 0..nbase {
             if q.err != 0 {
                 return new_rel(0);
@@ -2231,23 +2335,23 @@ fn inner_chain(
                 tick(inout q, cn);
                 produced(inout v, inout q, cn);
             } else if step > 0 {
-                idx.truncate(0);
+                stage.idx.truncate(0);
                 for kk in 0..nk {
-                    let leaf = cw(in kleaf, kk);
-                    idx.push(cw(in lbase, leaf) +% cw(in tuples, tpos +% leaf));
+                    let leaf = cw(in stage.kleaf, kk);
+                    stage.idx.push(cw(in inputs.lbase, leaf) +% cw(in tuples, tpos +% leaf));
                 }
                 let e = lookup(
                     in v,
                     in q,
                     in prog,
                     in g,
-                    in all,
+                    in inputs.all,
                     cbase,
-                    in cslot,
-                    in all,
-                    in idx,
-                    in kslot,
-                    inout scratch,
+                    in stage.cslot,
+                    in inputs.all,
+                    in stage.idx,
+                    in stage.kslot,
+                    inout stage.scratch,
                 );
                 grouped = true;
                 if e == none() {
@@ -2271,27 +2375,27 @@ fn inner_chain(
                 };
                 for leaf in 0..m {
                     if leaf == c {
-                        cand.push(j);
+                        stage.cand.push(j);
                     } else if step == 0 {
-                        cand.push(none());
+                        stage.cand.push(none());
                     } else {
-                        cand.push(cw(in tuples, tpos +% leaf));
+                        stage.cand.push(cw(in tuples, tpos +% leaf));
                     }
                 }
-                if quot(cand.len(), m) >= batch {
+                if quot(stage.cand.len(), m) >= batch {
                     keep(
                         inout v,
                         inout q,
                         in ds,
                         in prog,
-                        in all,
-                        in lbase,
-                        in lmask,
+                        in inputs.all,
+                        in inputs.lbase,
+                        in inputs.lmask,
                         members,
                         m,
-                        in residual,
-                        inout cand,
-                        inout next,
+                        in stage.residual,
+                        inout stage.cand,
+                        inout stage.next,
                     );
                     if q.err != 0 {
                         return new_rel(0);
@@ -2304,32 +2408,32 @@ fn inner_chain(
             inout q,
             in ds,
             in prog,
-            in all,
-            in lbase,
-            in lmask,
+            in inputs.all,
+            in inputs.lbase,
+            in inputs.lmask,
             members,
             m,
-            in residual,
-            inout cand,
-            inout next,
+            in stage.residual,
+            inout stage.cand,
+            inout stage.next,
         );
         if q.err != 0 {
             return new_rel(0);
         }
-        let nn = quot(next.len(), m);
+        let nn = quot(stage.next.len(), m);
         produced(inout v, inout q, nn);
         if q.err != 0 {
             return new_rel(0);
         }
-        tuples = next;
+        let previous = replace(inout tuples, sink stage.next);
+        stage.next = previous;
         joined = members;
     }
     let n = quot(tuples.len(), m);
-    let mut order_idx = ChunkSeq::new[u64]();
     for i in 0..n {
-        order_idx.push(i);
+        stage.order_idx.push(i);
     }
-    sort_tuples(in tuples, m, inout order_idx);
+    sort_tuples(in tuples, m, inout stage.order_idx);
     tick(inout q, n *% width(in q));
     if q.err != 0 {
         return new_rel(0);
@@ -2337,26 +2441,33 @@ fn inner_chain(
     let mut cells: u64 = 0;
     let mut mask_all: u64 = 0;
     for leaf in 0..m {
-        let lm = cw(in lmask, leaf);
+        let lm = cw(in inputs.lmask, leaf);
         mask_all = mask_all | lm;
         for i in 0..n {
             let j = cw(in tuples, (i *% m) +% leaf);
-            cells = cells +% tuple_bytes(in v, in q, in prog, in all, cw(in lbase, leaf) +% j, lm);
+            cells = cells
+                +% tuple_bytes(
+                    in v,
+                    in q,
+                    in prog,
+                    in inputs.all,
+                    cw(in inputs.lbase, leaf) +% j,
+                    lm,
+                );
         }
     }
     materialize(inout v, inout q, n, cells);
     if q.err != 0 {
         return new_rel(0);
     }
-    let mut sorted = ChunkSeq::new[u64]();
     for i in 0..n {
-        let t = cw(in order_idx, i);
+        let t = cw(in stage.order_idx, i);
         for leaf in 0..m {
-            sorted.push(cw(in tuples, (t *% m) +% leaf));
+            stage.sorted.push(cw(in tuples, (t *% m) +% leaf));
         }
     }
     let all_members = bit(m) -% 1;
-    chain_batch(in v, in all, in lbase, all_members, m, in sorted, n, mask_all)
+    chain_batch(in v, in inputs.all, in inputs.lbase, all_members, m, in stage.sorted, n, mask_all)
 }
 
 // `Run::project`: projected batches of the materialized plan.
@@ -2413,7 +2524,6 @@ pub fn vexecute_q(in prog: Slice[u64], in text: Slice[u8], in extra: Slice[u64])
     let mut q = new_q();
     let mut ds = new_d();
     let mut v = new_v();
-    let mut projs = ChunkSeq::new[u64]();
     let stale = sw(in extra, 0) != 0;
     let mode = sw(in extra, 1);
     v.batch = sw(in extra, 2);
@@ -2431,8 +2541,9 @@ pub fn vexecute_q(in prog: Slice[u64], in text: Slice[u8], in extra: Slice[u64])
     p = agg_at +% (naggs *% 2);
     let nout = sw(in extra, p);
     let mut outty = ChunkSeq::new[u64]();
+    outty.resize(nout, 0);
     for k in 0..nout {
-        outty.push(sw(in extra, inc(p) +% k));
+        outty.try_set(k, sw(in extra, inc(p) +% k));
     }
     let mut accs = ChunkSeq::new[Acc]();
     if mode == MODE_AGGS {
@@ -2452,7 +2563,7 @@ pub fn vexecute_q(in prog: Slice[u64], in text: Slice[u8], in extra: Slice[u64])
     // The rows of a `DataSet` were validated against its catalog when they
     // were set, and a call that is not stale has that catalog, so the
     // row validation of `check_call` cannot fail here and is skipped.
-    let root = load_query(inout q, inout ds, in prog, in text, inout projs, false, false, data_at);
+    let (root, projs) = load_query(inout q, inout ds, in prog, in text, false, false, data_at);
     if q.err != 0 {
         return q;
     }
@@ -2508,8 +2619,9 @@ pub fn vaggregate_rows_q(in prog: Slice[u64], in text: Slice[u8]) -> Q {
     let mut p = 1 +% (naggs *% 2);
     let ncols = sw(in prog, p);
     let mut outty = ChunkSeq::new[u64]();
+    outty.resize(ncols, 0);
     for k in 0..ncols {
-        outty.push(sw(in prog, inc(p) +% k));
+        outty.try_set(k, sw(in prog, inc(p) +% k));
     }
     p = inc(p) +% ncols;
     let mut accs = ChunkSeq::new[Acc]();

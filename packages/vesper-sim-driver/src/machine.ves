@@ -11,6 +11,7 @@
 // the sequence number of its I/O and the chosen result, a timer is tagged 2
 // over the fiber and the sequence number of its timer. The words sort in the
 // canonical order of the enabled processes (fibers, deliveries, clock).
+use self::validate::text_of;
 use @vesper/json-doc::json::{
     ARRAY,
     BOOL,
@@ -54,7 +55,8 @@ use @vesper/simpulse::{
     kernel_task_state,
     kernel_yield_task,
 };
-use @vesper/tool-kit::{json_string, push_decimal, same};
+use @vesper/tool-kit::{json_string, push_decimal, return_vector, same, take_vector};
+use self::world::{SimWork, sim_work};
 
 // The tags of a process word.
 const PROC_TAG_SHIFT: u64 = 62;
@@ -222,6 +224,7 @@ const SPACE: u8 = 32;
 
 // What a host call needs besides the machines it holds.
 pub struct Hostc {
+    work: SimWork,
     host: SimHost,
     // The machine of the next `begin` (the connection counter of machine.rs).
     next: u64,
@@ -229,11 +232,12 @@ pub struct Hostc {
 }
 
 pub fn hostc_new(sink host: SimHost, fuel: u64) -> Hostc {
-    Hostc { host, next: 0, fuel }
+    Hostc { work: sim_work(), host, next: 0, fuel }
 }
 
 // One execution: the world, the fibers and the SimPulse kernel.
 pub struct Run {
+    work: SimWork,
     kernel: Kernel,
     max_fibers: u64,
     steps: u64,
@@ -306,6 +310,7 @@ pub copy struct Footprint {
 
 pub fn run_new(max_fibers: u64, seed: u64) -> Run {
     Run {
+        work: sim_work(),
         kernel: kernel_new(seed),
         max_fibers,
         steps: 0,
@@ -709,8 +714,7 @@ pub fn run_nexts(in z: Run, inout triples: ChunkSeq[u64]) {
             triples.push(fp.key);
         }
     }
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    deliveries(in z, inout words);
+    let words = sorted_deliveries(in z);
     for k in 0..words.len() {
         triples.push(get(in words.as_slice(), k));
         triples.push(FOOTPRINT_NONE);
@@ -723,6 +727,12 @@ pub fn run_nexts(in z: Run, inout triples: ChunkSeq[u64]) {
             triples.push(0);
         }
     }
+}
+
+fn sorted_deliveries(in z: Run) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    deliveries(in z, inout words);
+    words
 }
 
 fn contains(in words: Slice[u64], p: u64) -> bool {
@@ -766,8 +776,21 @@ fn set_completion(
 }
 
 // Execute `p`, which must be enabled.
-pub fn run_execute(inout z: Run, inout h: Hostc, in facts: Doc, p: u64) -> u64 {
-    let mut enabled: ChunkSeq[u64] = ChunkSeq::new[u64]();
+pub fn run_execute(inout z: Run, inout h.{fuel, host, next}: Hostc, in facts: Doc, p: u64) -> u64 {
+    let mut enabled = take_vector[u64](inout z.work.words);
+    let result = run_execute_with_buffers(inout z, inout h, in facts, p, inout enabled);
+    return_vector[u64](inout z.work.words, sink enabled);
+    result
+}
+
+fn run_execute_with_buffers(
+    inout z: Run,
+    inout h.{fuel, host, next}: Hostc,
+    in facts: Doc,
+    p: u64,
+    inout enabled: ChunkSeq[u64],
+) -> u64 {
+    enabled.clear();
     run_enabled(in z, inout enabled);
     if !contains(in enabled.as_slice(), p) {
         z.error.clear();
@@ -876,7 +899,7 @@ fn arm(
     MACHINE_OK
 }
 
-fn step_task(inout z: Run, inout h: Hostc, in facts: Doc, p: u64) -> u64 {
+fn step_task(inout z: Run, inout h.{fuel, host, next}: Hostc, in facts: Doc, p: u64) -> u64 {
     let i = p;
     // Dispatch until SimPulse hands out fiber `i`, deferring the others.
     let token = loop {
@@ -1205,7 +1228,7 @@ fn host_call(
 // `Suspension::resume` and `Runtime::begin_external`: the host's reply to a
 // request of fiber `i` as the step it ends in.
 fn reply_step(
-    inout z.{action, action_a, action_b, arguments, detail, entry, live, machine}: Run,
+    inout z.{action, action_a, action_b, arguments, detail, entry, live, machine, work.bytes}: Run,
     inout h.{host}: Hostc,
     in facts: Doc,
     i: u64,
@@ -1302,15 +1325,48 @@ fn uint_arg(in doc: Doc, node: u64) -> Option[u64] {
 // fiber's next action (`Fiber::suspend`). False when the request is invalid:
 // `detail` says why.
 fn suspend(
-    inout z.{action, action_a, action_b, arguments, detail, entry}: Run,
+    inout z.{action, action_a, action_b, arguments, detail, entry, work.bytes}: Run,
     in facts: Doc,
     i: u64,
     in doc: Doc,
     request: u64,
 ) -> bool {
-    let mut effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut effect = take_vector[u8](inout z.work.bytes);
+    let mut operation = take_vector[u8](inout z.work.bytes);
+    let mut name = take_vector[u8](inout z.work.bytes);
+    let mut wire = take_vector[u8](inout z.work.bytes);
+    let result = suspend_with_buffers(
+        inout z,
+        in facts,
+        i,
+        in doc,
+        request,
+        inout effect,
+        inout operation,
+        inout name,
+        inout wire,
+    );
+    return_vector[u8](inout z.work.bytes, sink wire);
+    return_vector[u8](inout z.work.bytes, sink name);
+    return_vector[u8](inout z.work.bytes, sink operation);
+    return_vector[u8](inout z.work.bytes, sink effect);
+    result
+}
+
+fn suspend_with_buffers(
+    inout z.{action, action_a, action_b, arguments, detail, entry}: Run,
+    in facts: Doc,
+    i: u64,
+    in doc: Doc,
+    request: u64,
+    inout effect: ChunkSeq[u8],
+    inout operation: ChunkSeq[u8],
+    inout name: ChunkSeq[u8],
+    inout wire: ChunkSeq[u8],
+) -> bool {
+    effect.clear();
     put_str_of(inout effect, in doc, field(in doc, request, in MEMBER_EFFECT));
-    let mut operation: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    operation.clear();
     put_str_of(inout operation, in doc, field(in doc, request, in MEMBER_OPERATION));
     let args = field(in doc, request, in MEMBER_ARGUMENTS);
     let n = items(in doc, args);
@@ -1320,12 +1376,12 @@ fn suspend(
     if is_sched && same(in op, in OP_SPAWN.as_bytes()) && n >= 1 {
         let first = item(in doc, args, 0);
         if kind(in doc, first) == OBJECT && field(in doc, first, in MEMBER_STRING) != NONE {
-            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            name.clear();
             put_str_of(inout name, in doc, field(in doc, first, in MEMBER_STRING));
             if !check_entry(in facts, in name.as_slice(), n -% 1, inout z.detail) {
                 return false;
             }
-            let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            wire.clear();
             wire.push(OPEN_BRACKET);
             for k in 1..n {
                 match uint_arg(in doc, item(in doc, args, k)) {
@@ -1455,6 +1511,33 @@ fn advance(
     reason_rk: u64,
     reason_rv: u64,
 ) -> Advance {
+    let mut value = take_vector[u8](inout z.work.bytes);
+    let result = advance_with_buffers(
+        inout z,
+        inout h,
+        in facts,
+        i,
+        cancel_requested,
+        reason_kind,
+        reason_rk,
+        reason_rv,
+        inout value,
+    );
+    return_vector[u8](inout z.work.bytes, sink value);
+    result
+}
+
+fn advance_with_buffers(
+    inout z: Run,
+    inout h.{fuel, host, next}: Hostc,
+    in facts: Doc,
+    i: u64,
+    cancel_requested: bool,
+    reason_kind: u64,
+    reason_rk: u64,
+    reason_rv: u64,
+    inout value: ChunkSeq[u8],
+) -> Advance {
     let action = get(in z.action.as_slice(), i);
     let a = get(in z.action_a.as_slice(), i);
     let b = get(in z.action_b.as_slice(), i);
@@ -1475,7 +1558,7 @@ fn advance(
         put_u64(inout request, h.fuel);
         put_text(inout request, in BEGIN_CLOSE);
     } else {
-        let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        value.clear();
         if action == ACTION_SPAWN {
             z.child_entry = copy_text(in get_text(in z.entry.as_slice(), i).as_slice());
             z.child_arguments = copy_text(in get_text(in z.arguments.as_slice(), i).as_slice());
@@ -1760,9 +1843,7 @@ pub fn check_entry(
     let instances = field(in facts, row, in MEMBER_INSTANCES);
     let effects = field(in facts, world, in MEMBER_EFFECTS);
     for k in 0..items(in facts, instances) {
-        let mut effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_str_of(
-            inout effect,
+        let effect = text_of(
             in facts,
             field(in facts, item(in facts, instances, k), in MEMBER_NAME),
         );
@@ -1788,8 +1869,7 @@ pub fn check_entry(
         let ops = field(in facts, declared, in MEMBER_OPS);
         for m in 0..items(in facts, ops) {
             let op = item(in facts, ops, m);
-            let mut op_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            put_str_of(inout op_name, in facts, field(in facts, op, in MEMBER_NAME));
+            let op_name = text_of(in facts, field(in facts, op, in MEMBER_NAME));
             let op_params = field(in facts, op, in MEMBER_PARAMS);
             let expected = expected_result(in facts, sched, in op_name.as_slice(), op_params);
             if expected == EXPECT_NONE {

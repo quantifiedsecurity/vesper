@@ -112,25 +112,41 @@ fn budget(in calls: Slice[u64], in starts: Slice[u64], in own: Slice[u64]) -> St
     ""
 }
 
-fn validate(in p: Program, entry: u32) -> Str {
+pub struct BatchGraph {
+    queue: ChunkSeq[u64],
+    calls: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    own: ChunkSeq[u64],
+}
+
+pub fn batch_graph() -> BatchGraph {
+    BatchGraph {
+        queue: ChunkSeq::new[u64](),
+        calls: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        own: ChunkSeq::new[u64](),
+    }
+}
+
+fn validate(inout graph: BatchGraph, in p: Program, entry: u32) -> Str {
     let root = function_index(in p, entry);
     if root == p.fn_count() {
         return LOWER_ERROR;
     }
-    let mut queue = ChunkSeq::new[u64]();
-    queue.push(root);
-    let mut calls = ChunkSeq::new[u64]();
-    let mut starts = ChunkSeq::new[u64]();
-    let mut own = ChunkSeq::new[u64]();
+    graph.queue.clear();
+    graph.queue.push(root);
+    graph.calls.clear();
+    graph.starts.clear();
+    graph.own.clear();
     let mut blocks = 0u64;
     let mut insts = 0u64;
     let mut at = 0u64;
-    starts.push(0);
+    graph.starts.push(0);
     loop {
-        if at == queue.len() {
+        if at == graph.queue.len() {
             break;
         }
-        let f = p.function(queue.try_get(at).unwrap_or(root));
+        let f = p.function(graph.queue.try_get(at).unwrap_or(root));
         blocks = blocks +% f.bc;
         let mut work = f.bc;
         for j in f.b0..(f.b0 +% f.bc) {
@@ -149,19 +165,19 @@ fn validate(in p: Program, entry: u32) -> Str {
                     }
                     let mut slot = 0u64;
                     loop {
-                        if slot == queue.len() {
-                            if (queue.len() +% 1) >= MAX_FUNCTIONS {
+                        if slot == graph.queue.len() {
+                            if (graph.queue.len() +% 1) >= MAX_FUNCTIONS {
                                 return "native batch reachable function limit";
                             }
-                            queue.push(callee);
+                            graph.queue.push(callee);
                             break;
                         }
-                        if queue.try_get(slot) == Option::Some(callee) {
+                        if graph.queue.try_get(slot) == Option::Some(callee) {
                             break;
                         }
                         slot = slot +% 1;
                     }
-                    calls.push(slot);
+                    graph.calls.push(slot);
                 } else if inst.fallible != 0 {
                     return "native batch fallible primitive unsupported";
                 } else if inst.op == Op::Loop {
@@ -185,14 +201,14 @@ fn validate(in p: Program, entry: u32) -> Str {
         if !acyclic(in p, f) {
             return "native batch cyclic CFG unsupported";
         }
-        own.push(work);
-        starts.push(calls.len());
+        graph.own.push(work);
+        graph.starts.push(graph.calls.len());
         at = at +% 1;
     }
-    budget(in calls.as_slice(), in starts.as_slice(), in own.as_slice())
+    budget(in graph.calls.as_slice(), in graph.starts.as_slice(), in graph.own.as_slice())
 }
 
-pub fn batch_error(in source: Str, in name: Str) -> Str {
+pub fn batch_error(inout graph: BatchGraph, in source: Str, in name: Str) -> Str {
     let mut code = 0u64;
     let mut atomic = false;
     let lowered = match lowered_run_source(in source, inout atomic, inout code) {
@@ -200,5 +216,5 @@ pub fn batch_error(in source: Str, in name: Str) -> Str {
         Option::None => return LOWER_ERROR,
     };
     let entry = lowered.ctx.names.lookup(in name.as_bytes());
-    validate(in lowered.program, entry)
+    validate(inout graph, in lowered.program, entry)
 }

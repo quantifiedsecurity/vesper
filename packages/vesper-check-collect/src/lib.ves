@@ -415,11 +415,16 @@ fn quoted(in a: Ast, sym: u32, in rest: Str) -> ChunkSeq[u8] {
 }
 
 fn prefixed(in head: Str, in a: Ast, sym: u32) -> ChunkSeq[u8] {
+    let mut m = message_start(in head, in a, sym);
+    m.push(APOSTROPHE);
+    m
+}
+
+fn message_start(in head: Str, in a: Ast, sym: u32) -> ChunkSeq[u8] {
     let mut m = ChunkSeq::new[u8]();
     m.extend(in head.as_bytes());
     m.push(APOSTROPHE);
     put_name(inout m, in a, sym);
-    m.push(APOSTROPHE);
     m
 }
 
@@ -442,7 +447,7 @@ fn is_wrapping_intrinsic(in a: Ast, sym: u32) -> bool {
 // `skip`, an `impl` method the module defines itself (`defined`) is left
 // out (the string and option preludes).
 fn collect_item(
-    inout c: Collect,
+    inout c.{adts, constants, diags, effects, functions, region_prelude}: Collect,
     in a: Ast,
     src: u8,
     it: ItemNode,
@@ -538,9 +543,7 @@ fn collect_item(
             let ok = a.names.resolve_into(symbol_from_id(n.name), inout key);
             let entry = Entry { src, node: f, imp: it.node };
             if insert(inout c.functions, in key, entry) {
-                let mut m = ChunkSeq::new[u8]();
-                m.extend(in "duplicate method '".as_bytes());
-                put_name(inout m, in a, ty);
+                let mut m = message_start(in "duplicate method ", in a, ty);
                 m.extend(in "::".as_bytes());
                 put_name(inout m, in a, n.name);
                 m.push(APOSTROPHE);
@@ -1491,11 +1494,15 @@ fn w_grade(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
         if x.kind == EX_LITERAL {
             let l = lit_at(in a, x.a);
             if l.kind == LIT_INT && !l.neg && l.hi == 0 {
-                let mut digits = ChunkSeq::new[u8]();
-                put_u64(inout digits, l.bits);
+                let mut digits: u64 = 1;
+                let mut remaining = l.bits;
+                while remaining >= DECIMAL {
+                    remaining = remaining / DECIMAL;
+                    digits = digits +% 1;
+                }
                 w_n(inout o, W_NAMED);
-                w_n(inout o, digits.len());
-                o.extend(in digits.as_slice());
+                w_n(inout o, digits);
+                put_u64(inout o, l.bits);
                 w_n(inout o, 0);
                 return;
             }
@@ -1910,8 +1917,9 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
         );
     }
     let mut args = ChunkSeq::new[u8]();
+    args.resize(nargs, MODE_NONE);
     for i in 0..nargs {
-        args.push(mode_visit(in w, in a, list_at(in a, n.b, i), in b, inout seen));
+        let _ = args.try_set(i, mode_visit(in w, in a, list_at(in a, n.b, i), in b, inout seen));
     }
     adt_mode(in w, in name.as_str(), in args, inout seen)
 }
@@ -2092,9 +2100,7 @@ pub fn nominal_mode(in w: Collected, in a: Ast, x: u32, in key: Str) -> u8 {
         };
     }
     let mut args = ChunkSeq::new[u8]();
-    for _ in 0..gn {
-        args.push(MODE_COPY);
-    }
+    args.resize(gn, MODE_COPY);
     let mut seen = seen_new();
     adt_mode(in w, in key, in args, inout seen)
 }
@@ -2531,9 +2537,9 @@ fn names_path_under(in a: Ast, sym: u32, head: u32) -> bool {
 // that no expression or type of the module names: no associated types, no
 // default bodies, no trait reference anywhere (bounds, supertraits,
 // conformances), and no use of the trait's name or of its method names.
-fn traits_unused(in a: Ast) -> bool {
+fn unused_trait_names(in a: Ast) -> Option[(ChunkSeq[u32], ChunkSeq[u32])] {
     if a.trait_refs.len() != 0 {
-        return false;
+        return Option::None;
     }
     let mut heads = ChunkSeq::new[u32]();
     let mut methods = ChunkSeq::new[u32]();
@@ -2544,20 +2550,28 @@ fn traits_unused(in a: Ast) -> bool {
         }
         let t = match a.traits.get(idx_from_raw[TraitNode](it.node)) {
             Option::Some(t) => t,
-            Option::None => return false,
+            Option::None => return Option::None,
         };
         if list_len(in a, t.assoc) != 0 {
-            return false;
+            return Option::None;
         }
         heads.push(t.name);
         for j in 0..list_len(in a, t.methods) {
             let f = fn_node(in a, list_at(in a, t.methods, j));
             if f.body != none() {
-                return false;
+                return Option::None;
             }
             methods.push(f.name);
         }
     }
+    Option::Some((heads, methods))
+}
+
+fn traits_unused(in a: Ast) -> bool {
+    let (heads, methods) = match unused_trait_names(in a) {
+        Option::Some(names) => names,
+        Option::None => return false,
+    };
     for k in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(k));
         if e.kind == EX_NAME || e.kind == EX_STRUCT {
@@ -2826,7 +2840,7 @@ fn names_path_ending(in a: Ast, sym: u32, tail: u32) -> bool {
 fn conformance_names_plain(
     in a: Ast,
     in heads: ChunkSeq[u32],
-    in conformed: ChunkSeq[u32],
+    inout conformed: ChunkSeq[u32],
     in methods: ChunkSeq[u32],
 ) -> bool {
     for k in 0..a.exprs.len() {
@@ -2850,10 +2864,6 @@ fn conformance_names_plain(
     }
     // Parsing `impl Trait for T` leaves the type node of `Trait` behind: one
     // per conformance of the trait, and no other.
-    let mut spare = ChunkSeq::new[u32]();
-    for i in 0..conformed.len() {
-        spare.push(word32(in conformed, i));
-    }
     for k in 0..a.types.len() {
         let n = type_at(in a, wrapping_u32(k));
         if n.kind != T_NAMED {
@@ -2866,9 +2876,9 @@ fn conformance_names_plain(
             let head = word32(in heads, h);
             if n.a == head {
                 let mut left = false;
-                for s in 0..spare.len() {
-                    if word32(in spare, s) == head {
-                        let _ = spare.try_set(s, none());
+                for s in 0..conformed.len() {
+                    if word32(in conformed, s) == head {
+                        let _ = conformed.try_set(s, none());
                         left = true;
                         break;
                     }
@@ -2895,7 +2905,10 @@ fn conformance_names_plain(
 // receiver) stays one core typing already declines (`trait_methods`). The
 // declaration diagnostics are the caller's (`declaration_diagnostics`), from
 // the module as written.
-pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
+fn plain_conformances(
+    in source: Str,
+    in a: Ast,
+) -> Option[(ChunkSeq[u32], ChunkSeq[u32], ChunkSeq[u32], ChunkSeq[u32])] {
     if a.m_bounds.len() > 0 || a.m_model_uses.len() > 0 || needs_other_frontend(in source, in a) {
         return Option::None;
     }
@@ -2958,7 +2971,13 @@ pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
             }
         }
     }
-    if !conformance_names_plain(in a, in heads, in conformed, in methods) {
+    Option::Some((confs, heads, conformed, methods))
+}
+
+pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
+    let (confs, heads, bound_names, methods) = plain_conformances(in source, in a)?;
+    let mut conformed = bound_names;
+    if !conformance_names_plain(in a, in heads, inout conformed, in methods) {
         return Option::None;
     }
     let mut b = ast_clone_in_heap(in a);
@@ -3539,7 +3558,7 @@ pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
 fn w_adt_head(inout o: ChunkSeq[u8], in w: Collected, e: Entry, in key: String) {
     if e.src == SRC_BOX {
         w_n(inout o, 1);
-        w_n(inout o, widen_u64(nominal_box(in w)));
+        w_n(inout o, widen_u64(NOMINAL_BOX_MODE));
         return;
     }
     if e.src == SRC_BASE {
@@ -3563,12 +3582,8 @@ fn w_adt_head(inout o: ChunkSeq[u8], in w: Collected, e: Entry, in key: String) 
     }
 }
 
-fn nominal_box(in w: Collected) -> u8 {
-    let mut args = ChunkSeq::new[u8]();
-    args.push(MODE_COPY);
-    let mut seen = seen_new();
-    box_mode(in w, in args, inout seen)
-}
+// The nominal Box<T: copy> joins the affine box with its copy payload.
+const NOMINAL_BOX_MODE: u8 = MODE_AFFINE;
 
 fn w_adt_index(inout o: ChunkSeq[u8], in w: Collected, in a: Ast, x: u32, in key: Str) {
     w_n(inout o, list_len(in a, adt_node(in a, x).generics));
@@ -4106,7 +4121,7 @@ fn declared_mode(in a: Ast, x: u32) -> u8 {
 
 fn f_adt_entry(inout o: ChunkSeq[u8], in w: Collected, e: Entry, in key: String, inout ok: bool) {
     if e.src == SRC_BOX {
-        f_box(inout o, nominal_box(in w));
+        f_box(inout o, NOMINAL_BOX_MODE);
         return;
     }
     if e.src == SRC_BASE {

@@ -103,16 +103,10 @@ pub copy struct IsolatedWork {
     pub boundary_len: u64,
     pub boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
     pub generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
-    pub legacy: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
-        Ffi[Isolation],
-        Fail[RuntimeError],
-        Fail[ArithOverflow]
-    ],
-    pub replacement: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
-        Ffi[Isolation],
-        Fail[RuntimeError],
-        Fail[ArithOverflow]
-    ],
+    pub legacy: copy fn(in u64, in ChunkSeq[u8]) -> u64
+        eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]],
+    pub replacement: copy fn(in u64, in ChunkSeq[u8]) -> u64
+        eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]],
 }
 
 pub fn isolated_work(
@@ -131,7 +125,7 @@ pub fn isolated_work(
         Ffi[Isolation],
         Fail[RuntimeError],
         Fail[ArithOverflow]
-    ]
+    ],
 ) -> IsolatedWork {
     IsolatedWork {
         key: domain_key_raw(in domain),
@@ -146,27 +140,18 @@ pub fn isolated_work(
     }
 }
 
-fn observe_legacy(in w: IsolatedWork, in input: ChunkSeq[u8]) -> Outcome[u64] eff [Ffi[Isolation]] {
-    handle Fail[RuntimeError] in {
-        handle Fail[ArithOverflow] in {
-            Outcome::Returned[u64]((w.legacy)(in w.ctx, in input))
-        } with {
-            return v => v,
-            raise(_, _) => Outcome::Failed[u64](PanicKind::ArithmeticFault),
-        }
-    } with {
-        return v => v,
-        raise(_, _) => Outcome::Failed[u64](PanicKind::RuntimeFault),
-    }
-}
-
-fn observe_replacement(
-    in w: IsolatedWork,
-    in input: ChunkSeq[u8]
+fn observe(
+    side: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
+    in ctx: u64,
+    in input: ChunkSeq[u8],
 ) -> Outcome[u64] eff [Ffi[Isolation]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
-            Outcome::Returned[u64]((w.replacement)(in w.ctx, in input))
+            Outcome::Returned[u64](side(in ctx, in input))
         } with {
             return v => v,
             raise(_, _) => Outcome::Failed[u64](PanicKind::ArithmeticFault),
@@ -189,17 +174,15 @@ fn input_for(in w: IsolatedWork, inout rng: SplitMix64, case: u64) -> ChunkSeq[u
 pub fn isolated_input(in w: IsolatedWork, case: u64) -> ChunkSeq[u8] {
     let mut rng = rng_new(w.seed);
     let mut input = input_for(in w, inout rng, 0);
-    for n in 1..wrapping_add(case, 1) {
+    for n in 1..(case +% 1) {
         input = input_for(in w, inout rng, n);
     }
     input
 }
 
-fn isolated_body(
-    r: Reporter,
-    in w: IsolatedWork
-) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let total = wrapping_add(w.boundary_len, w.cases);
+fn isolated_body(r: Reporter, in w: IsolatedWork)
+    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let total = w.boundary_len +% w.cases;
     let mut rng = rng_new(w.seed);
     for n in 0..total {
         let input = input_for(in w, inout rng, n);
@@ -210,9 +193,9 @@ fn isolated_body(
                 Isolation::_exit(REFUSED_EXIT);
             },
             Option::Some(saved) => {
-                let l = observe_legacy(in w, in input);
+                let l = observe(w.legacy, in w.ctx, in input);
                 restore_rights(saved);
-                let rep = observe_replacement(in w, in input);
+                let rep = observe(w.replacement, in w.ctx, in input);
                 if !same_outcome(l, rep) {
                     send(r, encode_progress(n, PROGRESS_DIVERGED));
                     let frame = encode_pair(l, rep);
@@ -264,10 +247,10 @@ pub fn run_isolated(
     config: ShadowConfig,
     in work: IsolatedWork,
     in domain: Domain,
-    timeout_ms: u64
+    timeout_ms: u64,
 ) -> IsolatedReport eff [Ffi[Isolation]] {
     let mut report = empty_report(config.seed);
-    let total = wrapping_add(work.boundary_len, work.cases);
+    let total = work.boundary_len +% work.cases;
     if total < work.boundary_len || total > MAX_PROGRESS_CASES {
         report.error = Option::Some(CallError::InvalidReply);
         return report;
@@ -289,7 +272,7 @@ pub fn run_isolated(
     let case = if started == 0 {
         Option::None
     } else {
-        Option::Some(wrapping_sub(started, 1))
+        Option::Some(started -% 1)
     };
     match status {
         ProgressStatus::ProgressFailed => {
@@ -301,7 +284,7 @@ pub fn run_isolated(
         },
         ProgressStatus::ProgressMismatch => {
             // The frame follows the `Diverged` word that ends the start words.
-            let frame = rest_after(in child, wrapping_add(started, 1));
+            let frame = rest_after(in child, started +% 1);
             match decode_reply(in frame, MAX_OUTCOME_BYTES) {
                 Result::Err(e) => {
                     report.error = Option::Some(e);
@@ -311,12 +294,11 @@ pub fn run_isolated(
                         if same_outcome(p.legacy, p.replacement) {
                             report.error = Option::Some(CallError::InvalidReply);
                         } else {
-                            report
-                                .divergence = Option::Some(Divergence {
-                                    case: wrapping_sub(started, 1),
-                                    legacy: p.legacy,
-                                    replacement: p.replacement,
-                                });
+                            report.divergence = Option::Some(Divergence {
+                                case: started -% 1,
+                                legacy: p.legacy,
+                                replacement: p.replacement,
+                            });
                         }
                     },
                     Option::None => {

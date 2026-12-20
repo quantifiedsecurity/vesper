@@ -1,0 +1,332 @@
+// Frame records: the frames of each sent packet, and the section 13.3 repairs when RFC 9002 reports a packet
+// acknowledged or lost.
+use self::{
+    BIDI,
+    MAX_FRAMES_PER_PACKET,
+    NONE,
+    PacketFrames,
+    Sent,
+    SentFrame,
+    StreamEvent,
+    StreamSet,
+    blank_new_cid,
+    blank_retire_cid,
+    event,
+    find,
+    frames_at,
+    frames_new,
+    frames_push,
+    kind_of,
+    maybe_retire,
+    num,
+    s_on_ack,
+    s_on_lost,
+    set_crypto_on_ack,
+    set_crypto_on_lost,
+    stream_at,
+    stream_put,
+    stream_recv_state,
+    stream_send_state,
+};
+use @vesper/warp::{RecvState, SendState};
+
+fn sent_at(in set: StreamSet, i: u64) -> Sent {
+    set.sent.try_get(i).unwrap_or(Sent { pn: 0, frame: SentFrame::SfMaxData })
+}
+
+// Records the frames of a sent packet against its packet number (packet numbers are committed in increasing
+// order). A full table treats the oldest packet's frames as lost.
+pub fn set_commit(inout set: StreamSet, pn: u64, in rec: PacketFrames) {
+    for j in 0..rec.len {
+        if set.sent.len() == set.cfg.tracked_frames {
+            let oldest = sent_at(in set, 0).pn;
+            set.stats.records_evicted = set.stats.records_evicted +% 1;
+            set_on_packet_lost(inout set, oldest);
+        }
+        set.sent.push(Sent { pn, frame: frames_at(in rec, j) });
+    }
+}
+
+// The packet carrying `rec` was never sent: everything in it is queued again.
+pub fn set_requeue(inout set: StreamSet, in rec: PacketFrames) {
+    for j in 0..rec.len {
+        frame_lost(inout set, frames_at(in rec, j));
+    }
+}
+
+// The index of the first record with a packet number of at least `pn`.
+fn partition_point(in set: StreamSet, pn: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = set.sent.len();
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2;
+        if sent_at(in set, mid).pn < pn {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// Removes the records of packet `pn` and returns their frames (at most one packet's worth).
+fn take_packet(inout set: StreamSet, pn: u64) -> PacketFrames {
+    let mut frames = frames_new();
+    let start = partition_point(in set, pn);
+    let n = set.sent.len();
+    let mut end = start;
+    while end < n && sent_at(in set, end).pn == pn {
+        if frames.len < MAX_FRAMES_PER_PACKET {
+            frames_push(inout frames, sent_at(in set, end).frame);
+        }
+        end = end +% 1;
+    }
+    if end > start {
+        let gap = end -% start;
+        let mut j = end;
+        while j < n {
+            let moved = sent_at(in set, j);
+            set.sent.try_set(j -% gap, moved);
+            j = j +% 1;
+        }
+        set.sent.truncate(n -% gap);
+    }
+    frames
+}
+
+// Every recorded packet was lost at once: a client whose 0-RTT packets a Retry discarded queues their frames
+// again.
+pub fn set_on_all_packets_lost(inout set: StreamSet) {
+    while set.sent.len() > 0 {
+        let pn = sent_at(in set, 0).pn;
+        set_on_packet_lost(inout set, pn);
+    }
+}
+
+// RFC 9002 acknowledged a packet: its ranges free buffer space.
+pub fn set_on_packet_acked(inout set: StreamSet, pn: u64) {
+    let frames = take_packet(inout set, pn);
+    if frames.len == 0 {
+        return;
+    }
+    set.stats.packets_acked = set.stats.packets_acked +% 1;
+    for j in 0..frames.len {
+        frame_acked(inout set, frames_at(in frames, j));
+    }
+}
+
+// RFC 9002 declared a packet lost: section 13.3 repairs for its frames.
+pub fn set_on_packet_lost(inout set: StreamSet, pn: u64) {
+    let frames = take_packet(inout set, pn);
+    if frames.len == 0 {
+        return;
+    }
+    set.stats.packets_lost = set.stats.packets_lost +% 1;
+    for j in 0..frames.len {
+        frame_lost(inout set, frames_at(in frames, j));
+    }
+}
+
+fn frame_acked(inout set: StreamSet, f: SentFrame) {
+    match f {
+        SentFrame::SfStream { stream_id, offset, len, fin } => {
+            let i = find(in set, stream_id);
+            if i == NONE {
+                return;
+            }
+            let mut s = stream_at(in set, i);
+            if !s.has_send || s.has_reset {
+                return;
+            }
+            let before = s.st.cap -% (s.st.end -% s.st.base);
+            s_on_ack(inout set, inout s, offset, len);
+            if fin {
+                s.fin_acked = true;
+                s.fin_pending = false;
+            }
+            let freed = (s.st.cap -% (s.st.end -% s.st.base)) > before;
+            let writable = freed && s.want_writable && !s.has_fin;
+            if writable {
+                s.want_writable = false;
+            }
+            let finished = match stream_send_state(s) {
+                SendState::DataRecvd => true,
+                _ => false,
+            };
+            stream_put(inout set, i, s);
+            if writable {
+                event(inout set, StreamEvent::EvWritable { id: stream_id });
+            }
+            if finished {
+                event(inout set, StreamEvent::EvFinished { id: stream_id });
+                maybe_retire(inout set, i);
+            }
+        },
+        SentFrame::SfCrypto { space, offset, len } => {
+            set_crypto_on_ack(inout set, space, offset, len);
+        },
+        SentFrame::SfResetStream { stream_id } => {
+            let i = find(in set, stream_id);
+            if i != NONE {
+                let mut s = stream_at(in set, i);
+                if s.has_send {
+                    s.reset_acked = true;
+                    s.reset_pending = false;
+                    stream_put(inout set, i, s);
+                    maybe_retire(inout set, i);
+                }
+            }
+        },
+        SentFrame::SfHandshakeDone => {
+            set.handshake_done_acked = true;
+            set.handshake_done_pending = false;
+        },
+        SentFrame::SfNewConnectionId { seq } => {
+            for k in 0..8 {
+                let c = set.new_cids.try_get(k).unwrap_or(blank_new_cid());
+                if c.used && c.seq == seq && !c.pending {
+                    set.new_cids.try_set(k, blank_new_cid());
+                }
+            }
+        },
+        SentFrame::SfRetireConnectionId { seq } => {
+            for k in 0..8 {
+                let c = set.retire_cids.try_get(k).unwrap_or(blank_retire_cid());
+                if c.used && c.seq == seq && !c.pending {
+                    set.retire_cids.try_set(k, blank_retire_cid());
+                }
+            }
+        },
+        SentFrame::SfNewToken => {
+            if set.has_token && !set.token_pending {
+                set.has_token = false;
+            }
+        },
+        _ => {},
+    }
+}
+
+fn frame_lost(inout set: StreamSet, f: SentFrame) {
+    match f {
+        SentFrame::SfStream { stream_id, offset, len, fin } => {
+            set.stats.stream_frames_lost = set.stats.stream_frames_lost +% 1;
+            let i = find(in set, stream_id);
+            if i != NONE {
+                let mut s = stream_at(in set, i);
+                if s.has_send && !s.has_reset {
+                    s_on_lost(inout set, inout s, offset, len);
+                    if fin && !s.fin_acked {
+                        s.fin_pending = true;
+                    }
+                    stream_put(inout set, i, s);
+                }
+            }
+        },
+        SentFrame::SfCrypto { space, offset, len } => {
+            set_crypto_on_lost(inout set, space, offset, len);
+        },
+        _ => {
+            set.stats.control_frames_lost = set.stats.control_frames_lost +% 1;
+            control_lost(inout set, f);
+        },
+    }
+}
+
+fn control_lost(inout set: StreamSet, f: SentFrame) {
+    match f {
+        SentFrame::SfResetStream { stream_id } => {
+            let i = find(in set, stream_id);
+            if i != NONE {
+                let mut s = stream_at(in set, i);
+                if s.has_send && !s.reset_acked {
+                    s.reset_pending = true;
+                    stream_put(inout set, i, s);
+                }
+            }
+        },
+        SentFrame::SfStopSending { stream_id } => {
+            let i = find(in set, stream_id);
+            if i != NONE {
+                let mut s = stream_at(in set, i);
+                let live = match stream_recv_state(s) {
+                    RecvState::Recv | RecvState::SizeKnown => true,
+                    _ => false,
+                };
+                if s.has_recv && live {
+                    s.stop_pending = true;
+                    stream_put(inout set, i, s);
+                }
+            }
+        },
+        SentFrame::SfMaxData => {
+            set.max_data_pending = true;
+        },
+        SentFrame::SfHandshakeDone => {
+            if !set.handshake_done_acked {
+                set.handshake_done_pending = true;
+            }
+        },
+        SentFrame::SfMaxStreamData { stream_id } => {
+            let i = find(in set, stream_id);
+            if i != NONE {
+                let mut s = stream_at(in set, i);
+                let recv = match stream_recv_state(s) {
+                    RecvState::Recv => true,
+                    _ => false,
+                };
+                if s.has_recv && recv {
+                    s.r_max_pending = true;
+                    stream_put(inout set, i, s);
+                }
+            }
+        },
+        SentFrame::SfMaxStreams { uni } => {
+            set.max_streams_pending.try_set(kind_of(uni), true);
+        },
+        SentFrame::SfDataBlocked { limit } => {
+            if set.tx_max_data == limit {
+                set.data_blocked_pending = true;
+            }
+        },
+        SentFrame::SfStreamDataBlocked { stream_id, limit } => {
+            let i = find(in set, stream_id);
+            if i != NONE {
+                let mut s = stream_at(in set, i);
+                if s.has_send && s.s_max == limit && !s.has_reset {
+                    s.blocked_pending = true;
+                    stream_put(inout set, i, s);
+                }
+            }
+        },
+        SentFrame::SfStreamsBlocked { uni, limit } => {
+            let k = kind_of(uni);
+            if num(in set.peer_max_streams, k) == limit {
+                set.streams_blocked_pending.try_set(k, true);
+            }
+        },
+        SentFrame::SfNewConnectionId { seq } => {
+            for k in 0..8 {
+                let mut c = set.new_cids.try_get(k).unwrap_or(blank_new_cid());
+                if c.used && c.seq == seq {
+                    c.pending = true;
+                    set.new_cids.try_set(k, c);
+                }
+            }
+        },
+        SentFrame::SfRetireConnectionId { seq } => {
+            for k in 0..8 {
+                let mut c = set.retire_cids.try_get(k).unwrap_or(blank_retire_cid());
+                if c.used && c.seq == seq {
+                    c.pending = true;
+                    set.retire_cids.try_set(k, c);
+                }
+            }
+        },
+        SentFrame::SfNewToken => {
+            if set.has_token {
+                set.token_pending = true;
+            }
+        },
+        _ => {},
+    }
+}

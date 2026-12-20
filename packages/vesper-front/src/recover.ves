@@ -53,9 +53,7 @@ use self::tree::{Event, NodeKind, build_events, report_into, tree_new};
 use self::util::{add, byte, inc, narrow, shl, u32_at, u64_at, u8_at, w32};
 use self::words::{w_alias, w_fip, w_model, w_pub, w_test, w_tiled, w_trait, w_use};
 
-fn none() -> u64 {
-    18446744073709551615
-}
+fn none() -> u64 { 18446744073709551615 }
 
 // ---------------------------------------------------------------- limits
 
@@ -357,8 +355,9 @@ fn macro_end(
     open: u64,
     limit: u64,
     inout work: u64,
+    inout stack: ChunkSeq[u8],
 ) -> (u64, u64) {
-    let mut stack = ChunkSeq::new[u8]();
+    stack.clear();
     stack.push(closing(kind_at(in t, open)));
     let mut i = inc(open);
     loop {
@@ -432,6 +431,8 @@ fn extent(
     opaque: u64,
     inout work: u64,
     inout macros: ChunkSeq[u64],
+    inout stack: ChunkSeq[u8],
+    inout macro_stack: ChunkSeq[u8],
 ) -> Extent {
     let n = b.len();
     let eof = last(in t);
@@ -461,7 +462,7 @@ fn extent(
         }
     }
     let mut i = if kind == DECL_OTHER { start } else { inc(head) };
-    let mut stack = ChunkSeq::new[u8]();
+    stack.clear();
     let mut body_start = none();
     let mut uncertain = false;
     loop {
@@ -476,7 +477,7 @@ fn extent(
         }
         let open = macro_start(in b, in t, i);
         if open != none() {
-            let (e, found) = macro_end(in t, in lim, open, eof, inout work);
+            let (e, found) = macro_end(in t, in lim, open, eof, inout work, inout macro_stack);
             if e != 0 {
                 return extent_of(e, 0, none(), 0, false);
             }
@@ -683,6 +684,14 @@ fn failed(code: u64) -> Recovered {
 }
 
 // `parse_recovery(source, limits)`.
+// Reuse the delimiter stacks and span buffers across declarations.
+struct RecoveryScratch {
+    info: ChunkSeq[u64],
+    spans: ChunkSeq[u64],
+    declaration_stack: ChunkSeq[u8],
+    macro_stack: ChunkSeq[u8],
+}
+
 pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
     let n = b.len();
     let pre = preflight(in lim, n, l_work(in lim));
@@ -733,10 +742,14 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
     // the name token, the work of the body context names (none when there
     // is no context) and the first node of the declaration.
     let mut decls = ChunkSeq::new[u64]();
-    let mut info = ChunkSeq::new[u64]();
+    let mut scratch = RecoveryScratch {
+        info: ChunkSeq::new[u64](),
+        spans: ChunkSeq::new[u64](),
+        declaration_stack: ChunkSeq::new[u8](),
+        macro_stack: ChunkSeq::new[u8](),
+    };
     let mut sites = ChunkSeq::new[u64]();
     let mut names_bytes: u64 = 0;
-    let mut macros = ChunkSeq::new[u64]();
     let mut ev = ChunkSeq::with_capacity[u32](add(ntok, ntok >> 1));
     ev.push(Event::NodeStartBase +% NodeKind::Module);
     let mut nodes: u64 = 1;
@@ -761,8 +774,19 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
         }
         let (pk, name) = prefix(in t, start);
         let kind = if pk == none() { DECL_OTHER } else { pk };
-        macros.clear();
-        let ext = extent(in b, in t, in lim, start, kind, opaque, inout work, inout macros);
+        scratch.spans.clear();
+        let ext = extent(
+            in b,
+            in t,
+            in lim,
+            start,
+            kind,
+            opaque,
+            inout work,
+            inout scratch.spans,
+            inout scratch.declaration_stack,
+            inout scratch.macro_stack,
+        );
         if ext.err != 0 {
             return failed(ext.err);
         }
@@ -780,7 +804,7 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
         let test_block = word(in t, start, w_test())
             && kind_at(in t, next(in t, inc(start))) == k_l_brace();
         let opaque_item = lexical
-            || !macros.is_empty()
+            || !scratch.spans.is_empty()
             || (kind == DECL_OTHER && !test_block)
             || (ext.uncertain && kind != DECL_FUNCTION)
             || (name == none() && kind != DECL_IMPL && kind != DECL_USE && !test_block);
@@ -803,9 +827,9 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
                     return failed(14);
                 }
             }
-            for j in 0..(macros.len() >> 1) {
-                let ms = u64_at(in macros, shl(j, 1));
-                let me = u64_at(in macros, inc(shl(j, 1)));
+            for j in 0..(scratch.spans.len() >> 1) {
+                let ms = u64_at(in scratch.spans, shl(j, 1));
+                let me = u64_at(in scratch.spans, inc(shl(j, 1)));
                 if !push_site(inout sites, in lim, ms, me, 4, owner, 0) {
                     return failed(14);
                 }
@@ -942,9 +966,9 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
         decls.push(green_start);
         decls.push(green_end);
         decls.push(status);
-        info.push(name);
-        info.push(context);
-        info.push(first_node);
+        scratch.info.push(name);
+        scratch.info.push(context);
+        scratch.info.push(first_node);
         cursor = end;
     }
     ev.push(Event::NodeFinish);
@@ -963,7 +987,8 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
         in tree,
         in d,
         in decls,
-        in info,
+        in scratch.info,
+        inout scratch.spans,
         in sites,
         inout assembled,
     );
@@ -1041,7 +1066,7 @@ const SPAN_BYTES: u64 = 16;
 // The work `charge_inventory` charges for the recovery syntax of `b`
 // under `lim`, or `none()` when parsing fails.
 pub fn recovery_inventory(in b: Slice[u8], in lim: ChunkSeq[u64]) -> u64 {
-    let r = recover(in b, in lim);
+    let mut r = recover(in b, in lim);
     if r.code != 0 {
         return none();
     }
@@ -1057,9 +1082,10 @@ pub fn recovery_inventory(in b: Slice[u8], in lim: ChunkSeq[u64]) -> u64 {
         let at = j *% SITE_WORDS;
         let root = u64_at(in r.sites, add(at, SITE_ROOT_WORD));
         if root != 0 {
-            let mut scratch = ChunkSeq::new[u64]();
+            // The declaration inventory is complete. Reuse its word storage.
+            r.decls.clear();
             let projections = receiver_projections(
-                inout scratch,
+                inout r.decls,
                 in r.t,
                 root -% 1,
                 u64_at(in r.sites, at),
@@ -1138,7 +1164,7 @@ fn token_kind_ok(in t: Tokens, i: u64, receiver: bool, projection: bool) -> bool
     if projection {
         return k == k_int();
     }
-    ! receiver && k == k_upper()
+    !receiver && k == k_upper()
 }
 
 // The token of `t` that spans `start..end`, else none.
@@ -1175,6 +1201,7 @@ fn assemble(
     in d: Diags,
     in decls: ChunkSeq[u64],
     in info: ChunkSeq[u64],
+    inout members: ChunkSeq[u64],
     in sites: ChunkSeq[u64],
     inout cost: u64,
 ) -> u64 {
@@ -1364,7 +1391,7 @@ fn assemble(
             if !token_kind_ok(in t, r, true, false) {
                 return 4;
             }
-            let mut members = ChunkSeq::new[u64]();
+            members.clear();
             let count = receiver_projections(inout members, in t, r, start);
             if !spend(inout used, count, max) {
                 return 17;

@@ -90,7 +90,9 @@ fn push_number(inout text: ChunkSeq[u8], value: u64) {
 fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
     let digits = HEX_DIGITS.as_bytes();
     let wide = widen_u64(byte);
-    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(
+        digits.try_get(wrapping_shr_u64(wide, wrapping_u32(NIBBLE_BITS)) & NIBBLE_MASK).unwrap_or(0)
+    );
     text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
 }
 
@@ -125,7 +127,7 @@ fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
     words
 }
 
-fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+fn word_is(in words: Slice[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
     match words.try_get(i) {
         Option::Some(w) => {
             if w.len() != text.len() {
@@ -143,7 +145,7 @@ fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
     }
 }
 
-fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+fn word_number(in words: Slice[ChunkSeq[u8]], i: u64) -> u64 {
     match words.try_get(i) {
         Option::Some(w) => {
             let mut value: u64 = 0;
@@ -265,7 +267,9 @@ fn push_scan(inout text: ChunkSeq[u8], in scan: LogScan) {
     }
     text.push(LINE_FEED);
     for i in 0..scan.records.len() {
-        push_record(inout text, in scan.records[i]);
+        if let Option::Some(record) = scan.records.try_get(i) {
+            push_record(inout text, in record);
+        }
     }
 }
 
@@ -309,7 +313,7 @@ fn push_log(inout text: ChunkSeq[u8], in log: StoreLog, opened: bool) {
     text.push(LINE_FEED);
 }
 
-fn push_device(inout text: ChunkSeq[u8], in device: Device) {
+fn push_device(inout text: ChunkSeq[u8], in device: Device) eff [Ffi[QuarryOs]] {
     push_text(inout text, in "device wal=");
     match device_len(in device, FileId::Wal) {
         Result::Ok(n) => push_number(inout text, n),
@@ -321,7 +325,7 @@ fn push_device(inout text: ChunkSeq[u8], in device: Device) {
 }
 
 // The group of records `words` holds from `start` on.
-fn parse_group(in words: ChunkSeq[ChunkSeq[u8]], start: u64) -> ChunkSeq[StoreRecord] {
+fn parse_group(in words: Slice[ChunkSeq[u8]], start: u64) -> ChunkSeq[StoreRecord] {
     let mut group = ChunkSeq::new[StoreRecord]();
     let mut i = start;
     while i < words.len() {
@@ -332,7 +336,7 @@ fn parse_group(in words: ChunkSeq[ChunkSeq[u8]], start: u64) -> ChunkSeq[StoreRe
         } else if word_is(in words, i, in "diff") {
             let mut record = page_diff(
                 word_number(in words, i +% 1),
-                word_number(in words, i +% 2)
+                word_number(in words, i +% 2),
             );
             let count = word_number(in words, i +% 3);
             for k in 0..count {
@@ -352,7 +356,7 @@ fn parse_group(in words: ChunkSeq[ChunkSeq[u8]], start: u64) -> ChunkSeq[StoreRe
     group
 }
 
-fn choice_of(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> CrashChoice {
+fn choice_of(in words: Slice[ChunkSeq[u8]], i: u64) -> CrashChoice {
     if word_is(in words, i, in "keep") {
         return CrashChoice::KeepUnsynced;
     }
@@ -374,7 +378,7 @@ fn command(
     inout log: StoreLog,
     inout opened: bool,
     inout text: ChunkSeq[u8],
-    in words: ChunkSeq[ChunkSeq[u8]],
+    in words: Slice[ChunkSeq[u8]],
 ) eff [Ffi[QuarryOs]] {
     if word_is(in words, 0, in "reset") {
         push_text(inout text, in "reset");
@@ -382,7 +386,7 @@ fn command(
             inout device,
             word_number(in words, 1) *% KIB,
             word_number(in words, 2),
-            word_number(in words, 3)
+            word_number(in words, 3),
         ) {
             Result::Ok(fresh) => {
                 opened = true;
@@ -437,7 +441,7 @@ fn command(
             inout device,
             FileId::Wal,
             word_number(in words, 1),
-            in bytes.as_slice()
+            in bytes.as_slice(),
         ) {
             Result::Ok(_) => push_text(inout text, in " ok\n"),
             Result::Err(_) => push_text(inout text, in " err\n"),
@@ -505,7 +509,8 @@ fn run_script(in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
     for i in 0..lines.len() {
         match lines.try_get(i) {
             Option::Some(l) => {
-                let words = split_words(in l.as_slice());
+                let split = split_words(in l.as_slice());
+                let words = split.as_slice();
                 push_number(inout text, i +% 1);
                 text.push(SPACE);
                 command(inout device, inout log, inout opened, inout text, in words);

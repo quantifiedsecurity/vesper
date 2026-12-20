@@ -4,8 +4,8 @@
 // accepts RAT target hints. Both accept comments between records. Deletions are
 // enforced while reading hints; the final RUP replay may retain deleted
 // clauses because each addition was justified using only live premises.
-use self::check_lrat_rup;
-use self::clause_id::input_clause_id;
+use self::{lrat_rows, rup_database, append_rup};
+
 use self::live::{add_record, delete_record, hint, hint_assembly, records_new};
 
 const MAX_BYTES: u64 = 16777216;
@@ -117,21 +117,17 @@ pub fn check_rup(
     if text.len() > MAX_BYTES || input_offsets.is_empty() {
         return false;
     }
-    let mut proof = ChunkSeq::new[u64]();
-    let mut proof_offsets = ChunkSeq::new[u64]();
-    let mut ids = ChunkSeq::new[u64]();
-    let mut hints = ChunkSeq::new[u64]();
-    let mut hint_offsets = ChunkSeq::new[u64]();
-    let mut known = ChunkSeq::new[u64]();
-    let mut active = ChunkSeq::new[bool]();
+    let mut db = match rup_database(in input_literals, in input_offsets) {
+        Option::Some(db) => db,
+        Option::None => return false
+    };
+
     let original_count = input_offsets.len() -% 1;
-    for i in 0..original_count {
-        known.push(input_clause_id(i));
-        active.push(true);
-    }
+    let mut rows = lrat_rows(original_count);
+    let mut complete = false;
+
     let mut previous = original_count;
-    proof_offsets.push(0);
-    hint_offsets.push(0);
+
     let mut pos: u64 = 0;
     loop {
         pos = skip_records(in text, pos);
@@ -164,18 +160,19 @@ pub fn check_rup(
                 if deleted.value == 0 {
                     break;
                 }
-                let index = find(in known.as_slice(), deleted.value);
-                if index == known.len() || !active.try_get(index).unwrap_or(false) {
+                let index = find(in rows.known.as_slice(), deleted.value);
+                if index == rows.known.len() || !rows.active.try_get(index).unwrap_or(false) {
                     return false;
                 }
-                let ok = active.try_set(index, false);
+                let ok = rows.active.try_set(index, false);
             }
             continue;
         }
-        if ids.len() >= MAX_STEPS || id.value <= previous {
+        if (rows.known.len() -% original_count) >= MAX_STEPS || id.value <= previous {
             return false;
         }
-        ids.push(id.value);
+        rows.clause.clear();
+        rows.hints.clear();
         loop {
             let lit = match token(in text, pos) {
                 Option::Some(v) => v,
@@ -192,9 +189,9 @@ pub fn check_rup(
                 return false;
             }
             let encoded = lit.value *% 2;
-            proof.push(if lit.negative { encoded +% 1 } else { encoded });
+            rows.clause.push(if lit.negative { encoded +% 1 } else { encoded });
         }
-        proof_offsets.push(proof.len());
+
         loop {
             let hint = match token(in text, pos) {
                 Option::Some(v) => v,
@@ -207,26 +204,21 @@ pub fn check_rup(
             if hint.value == 0 {
                 break;
             }
-            let index = find(in known.as_slice(), hint.value);
-            if index == known.len() || !active.try_get(index).unwrap_or(false) {
+            let index = find(in rows.known.as_slice(), hint.value);
+            if index == rows.known.len() || !rows.active.try_get(index).unwrap_or(false) {
                 return false;
             }
-            hints.push(hint.value);
+            rows.hints.push(index);
         }
-        hint_offsets.push(hints.len());
-        known.push(id.value);
-        active.push(true);
+        if !append_rup(inout db, in rows.clause, in rows.hints) {
+            return false;
+        }
+        complete = rows.clause.is_empty();
+        rows.known.push(id.value);
+        rows.active.push(true);
         previous = id.value;
     }
-    check_lrat_rup(
-        in input_literals,
-        in input_offsets,
-        in proof,
-        in proof_offsets,
-        in ids,
-        in hints,
-        in hint_offsets,
-    )
+    complete
 }
 
 // Use the fast RUP path when possible and the mixed checker for RAT records.

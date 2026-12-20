@@ -7,6 +7,8 @@
 //
 // The Warp section is typed in warp.ves; `validate_model` runs the checks
 // before it, `validate_failures` those after it.
+use @vesper/tool-kit::{take_vector, return_vector};
+use @vesper-std/toml::debug::put_debug_str;
 use @vesper/serde-typed::{
     FLAG_DEFAULT,
     FLAG_OPTION,
@@ -32,8 +34,8 @@ use @vesper/serde-typed::{
     ty_vec,
     word,
 };
-use @vesper-std/toml::debug::put_debug_str;
 use @vesper/tool-kit::push_decimal;
+use self::world::SimWork;
 
 // The hard bounds of src/model/mod.rs.
 const MAX_EVENTS: u64 = 1000000;
@@ -390,9 +392,11 @@ fn timeline_ok(in events: Slice[u64]) -> bool {
     let n = events.len() / EVENT_WORDS;
     let mut times: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut crashes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    times.resize(n, 0);
+    crashes.resize(n, 0);
     for i in 0..n {
-        times.push(events.try_get((i *% EVENT_WORDS) +% EVENT_AT).unwrap_or(0));
-        crashes.push(events.try_get((i *% EVENT_WORDS) +% EVENT_CRASH).unwrap_or(0));
+        let _ = times.try_set(i, events.try_get((i *% EVENT_WORDS) +% EVENT_AT).unwrap_or(0));
+        let _ = crashes.try_set(i, events.try_get((i *% EVENT_WORDS) +% EVENT_CRASH).unwrap_or(0));
     }
     // Insertion sort by (time, crash).
     for k in 1..n {
@@ -438,6 +442,49 @@ pub fn put_number(inout message: ChunkSeq[u8], value: u64) {
 // `spec`, up to the Warp section: whether it is valid, with the error in
 // `message`. `initial_tasks` is the scenario's task count.
 pub fn validate_model(
+    inout work.{words}: SimWork,
+    in p: Parsed,
+    in s: Schema,
+    in ids: Ids,
+    spec: u64,
+    initial_tasks: u64,
+    max_virtual_ns: u64,
+    inout message: ChunkSeq[u8],
+) -> Option[ChunkSeq[u64]] {
+    let mut crashing = ChunkSeq::new[u64]();
+    let mut addresses = take_vector[u64](inout work.words);
+    let mut restart_lens = take_vector[u64](inout work.words);
+    let mut log_process = take_vector[u64](inout work.words);
+    let mut timeline = take_vector[u64](inout work.words);
+    let mut events = take_vector[u64](inout work.words);
+    let result = validate_model_with_buffers(
+        in p,
+        in s,
+        in ids,
+        spec,
+        initial_tasks,
+        max_virtual_ns,
+        inout crashing,
+        inout message,
+        inout addresses,
+        inout restart_lens,
+        inout log_process,
+        inout timeline,
+        inout events,
+    );
+    return_vector[u64](inout work.words, sink events);
+    return_vector[u64](inout work.words, sink timeline);
+    return_vector[u64](inout work.words, sink log_process);
+    return_vector[u64](inout work.words, sink restart_lens);
+    return_vector[u64](inout work.words, sink addresses);
+    if result {
+        Option::Some(crashing)
+    } else {
+        Option::None
+    }
+}
+
+fn validate_model_with_buffers(
     in p: Parsed,
     in s: Schema,
     in ids: Ids,
@@ -446,6 +493,11 @@ pub fn validate_model(
     max_virtual_ns: u64,
     inout crashing: ChunkSeq[u64],
     inout message: ChunkSeq[u8],
+    inout addresses: ChunkSeq[u64],
+    inout restart_lens: ChunkSeq[u64],
+    inout log_process: ChunkSeq[u64],
+    inout timeline: ChunkSeq[u64],
+    inout events: ChunkSeq[u64],
 ) -> bool {
     let lay = layout(in p, in s, in ids, spec);
     let max_events = word(in p.words, spec +% LIMIT_EVENTS);
@@ -490,8 +542,8 @@ pub fn validate_model(
             }
         }
     }
-    let mut addresses: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut restart_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    addresses.clear();
+    restart_lens.clear();
     for i in 0..procs.len() {
         let at = procs.try_get(i).unwrap_or(0);
         let mut duplicate = false;
@@ -542,7 +594,7 @@ pub fn validate_model(
             cursor = tape_end(in p.words, in s, ty_struct(ids.task), 0, cursor);
         }
     }
-    let mut log_process: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    log_process.clear();
     for i in 0..logs.len() {
         let at = logs.try_get(i).unwrap_or(0);
         let mut duplicate = false;
@@ -638,7 +690,7 @@ pub fn validate_model(
     // Faults: known targets, bounded times, per-process crash and restart
     // order. The timeline holds (process, time, crash) triples.
     let faults = starts(in p, in s, ids.fault, lay.faults);
-    let mut timeline: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    timeline.clear();
     let mut crashes: u64 = 0;
     for i in 0..faults.len() {
         let at = faults.try_get(i).unwrap_or(0);
@@ -718,8 +770,9 @@ pub fn validate_model(
     }
     // The processes in name order, as the Rust `BTreeMap` visits them.
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    order.resize(procs.len(), 0);
     for i in 0..procs.len() {
-        order.push(i);
+        let _ = order.try_set(i, i);
         let mut k = i;
         while k > 0 {
             let before = order.try_get(k -% 1).unwrap_or(0);
@@ -740,7 +793,7 @@ pub fn validate_model(
     let mut instances = initial_tasks;
     for o in 0..order.len() {
         let owner = order.try_get(o).unwrap_or(0);
-        let mut events: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        events.clear();
         let mut restarts: u64 = 0;
         let mut t: u64 = 0;
         while t < timeline.len() {

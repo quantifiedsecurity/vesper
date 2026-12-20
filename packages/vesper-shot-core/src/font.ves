@@ -203,6 +203,7 @@ pub struct Font {
 
 // What shaping produced: parallel arrays, one entry per glyph.
 pub struct Shaped {
+    pub work: ChunkSeq[ChunkSeq[u64]],
     pub glyphs: ChunkSeq[u64],
     // Byte offset in the shaped text of the first character of the glyph.
     pub clusters: ChunkSeq[u64],
@@ -222,8 +223,24 @@ pub struct Shaped {
     pub attach: ChunkSeq[i64],
 }
 
+// Nested substitutions can borrow another position list while the outer
+// match is still live. Return each cleared list to the same shaping run.
+pub fn take_indices(inout pool: ChunkSeq[ChunkSeq[u64]]) -> ChunkSeq[u64] {
+    match pool.pop() {
+        Option::Some(indices) => indices,
+        Option::None => ChunkSeq::new[u64](),
+    }
+}
+
+pub fn return_indices(inout pool: ChunkSeq[ChunkSeq[u64]], sink indices: ChunkSeq[u64]) {
+    let mut buf = indices;
+    buf.clear();
+    pool.push(sink buf);
+}
+
 pub fn shaped_new() -> Shaped {
     Shaped {
+        work: ChunkSeq::new[ChunkSeq[u64]](),
         glyphs: ChunkSeq::new[u64](),
         clusters: ChunkSeq::new[u64](),
         advances: ChunkSeq::new[u64](),
@@ -511,7 +528,8 @@ fn family_of(in b: Slice[u8], name: u64, inout family: ChunkSeq[u8]) -> bool {
     }
     let count = u16_at(in b, name +% NAME_COUNT_AT);
     let strings = name +% u16_at(in b, name +% NAME_STRINGS_AT);
-    let mut fallback = ChunkSeq::new[u8]();
+    let mut fallback_at: u64 = 0;
+    let mut fallback_len: u64 = 0;
     let mut have_fallback = false;
     let mut i: u64 = 0;
     while i < count {
@@ -529,23 +547,24 @@ fn family_of(in b: Slice[u8], name: u64, inout family: ChunkSeq[u8]) -> bool {
         let length = u16_at(in b, r +% FIELD_4);
         let at = strings +% u16_at(in b, r +% FIELD_5);
         if id == NAME_ID_TYPOGRAPHIC_FAMILY {
-            let mut text = ChunkSeq::new[u8]();
-            if utf16_name(in b, at, length, inout text) {
-                family.extend(in text.as_slice());
+            family.clear();
+            if utf16_name(in b, at, length, inout family) {
                 return true;
             }
         } else if id == NAME_ID_FAMILY && !have_fallback {
-            let mut text = ChunkSeq::new[u8]();
-            if utf16_name(in b, at, length, inout text) {
-                fallback.extend(in text.as_slice());
+            family.clear();
+            if utf16_name(in b, at, length, inout family) {
+                fallback_at = at;
+                fallback_len = length;
                 have_fallback = true;
             }
         }
     }
+    family.clear();
     if have_fallback {
-        family.extend(in fallback.as_slice());
+        return utf16_name(in b, fallback_at, fallback_len, inout family);
     }
-    have_fallback
+    false
 }
 
 // The lookups of the features of the default language system of `latn`, else
@@ -557,6 +576,7 @@ fn family_of(in b: Slice[u8], name: u64, inout family: ChunkSeq[u8]) -> bool {
 fn collect_lookups(
     in b: Slice[u8],
     table: u64,
+    keep_first: bool,
     inout first: ChunkSeq[u64],
     inout second: ChunkSeq[u64],
     inout frac_mask: u64,
@@ -629,7 +649,9 @@ fn collect_lookups(
         while k < count {
             let lookup = u16_at(in b, (feature +% FIELD_2 +% k *% U16_BYTES));
             if tag == tag_of(in FEATURE_RVRN) {
-                insert_sorted(inout first, lookup, mask);
+                if keep_first {
+                    insert_sorted(inout first, lookup, mask);
+                }
             } else {
                 insert_sorted(inout second, lookup, mask);
             }
@@ -733,12 +755,12 @@ fn tag_of(in text: Str) -> u64 {
 }
 
 // Parses face 0 of the font bytes, with the checks `ShotFont::parse` makes.
-pub fn open(bytes: ChunkSeq[u8], inout font: Font) -> Str {
-    open_face(bytes, PRIMARY, inout font)
+pub fn open(sink bytes: ChunkSeq[u8], inout font: Font) -> Str {
+    open_face(sink bytes, PRIMARY, inout font)
 }
 
 // Select the script before collecting the face's OpenType features.
-pub fn open_face(bytes: ChunkSeq[u8], face: u64, inout font: Font) -> Str {
+pub fn open_face(sink bytes: ChunkSeq[u8], face: u64, inout font: Font) -> Str {
     let b = bytes.as_slice();
     let head = table(in b, tag_of(in TAG_HEAD));
     let hhea = table(in b, tag_of(in TAG_HHEA));
@@ -804,6 +826,7 @@ pub fn open_face(bytes: ChunkSeq[u8], face: u64, inout font: Font) -> Str {
     collect_lookups(
         in b,
         gsub,
+        true,
         inout first,
         inout second,
         inout frac_mask,
@@ -812,7 +835,6 @@ pub fn open_face(bytes: ChunkSeq[u8], face: u64, inout font: Font) -> Str {
         face,
         false,
     );
-    let mut hangul_first = ChunkSeq::new[u64]();
     let mut hangul_second = ChunkSeq::new[u64]();
     let mut hangul_frac: u64 = 0;
     let mut hangul_numr: u64 = 0;
@@ -820,7 +842,8 @@ pub fn open_face(bytes: ChunkSeq[u8], face: u64, inout font: Font) -> Str {
     collect_lookups(
         in b,
         gsub,
-        inout hangul_first,
+        false,
+        inout first,
         inout hangul_second,
         inout hangul_frac,
         inout hangul_numr,
@@ -834,14 +857,14 @@ pub fn open_face(bytes: ChunkSeq[u8], face: u64, inout font: Font) -> Str {
         gpos_lookup_list = gpos +% u16_at(in b, gpos +% GSUB_LOOKUPS_AT);
     }
     let mut gpos_stage = ChunkSeq::new[u64]();
-    let mut gpos_unused = ChunkSeq::new[u64]();
     let mut gpos_frac: u64 = 0;
     let mut gpos_numr: u64 = 0;
     let mut gpos_dnom: u64 = 0;
     collect_lookups(
         in b,
         gpos,
-        inout gpos_unused,
+        false,
+        inout first,
         inout gpos_stage,
         inout gpos_frac,
         inout gpos_numr,
@@ -885,8 +908,7 @@ pub fn open_face(bytes: ChunkSeq[u8], face: u64, inout font: Font) -> Str {
         ChunkSeq::new[u64]()
     };
     font.ucd = ucd_new();
-    font.bytes = ChunkSeq::with_capacity[u8](b.len());
-    font.bytes.extend(in b);
+    font.bytes = bytes;
     ""
 }
 

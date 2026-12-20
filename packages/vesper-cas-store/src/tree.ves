@@ -55,12 +55,14 @@ fn push_range(inout r#out: ChunkSeq[u8], in s: Slice[u8], from: u64, to: u64) {
     r#out.extend(in s[from..to]);
 }
 
+// One kind byte, a 32-byte digest and an eight-byte little-endian size.
+pub const TREE_RECORD_BYTES: u64 = 41;
+
 pub fn tree_encode_into(
     in names: Slice[u8],
     in ends: Slice[u64],
-    in kinds: Slice[u8],
-    in digests: Slice[u8],
-    in sizes: Slice[u64],
+    in records: Slice[u8],
+    in order: Slice[u64],
 ) -> ChunkSeq[u8] {
     // Size the output once (43 fixed bytes per entry plus its name), then
     // write each field in place through one view of it.
@@ -69,7 +71,7 @@ pub fn tree_encode_into(
     let total = (16 +% (n *% 43)) +% name_bytes;
     let mut r#out = ChunkSeq::with_capacity[u8](total);
     r#out.resize(total, 0);
-    write_entries(inout r#out.as_slice_mut(), in names, in ends, in kinds, in digests, in sizes);
+    write_entries(inout r#out.as_slice_mut(), in names, in ends, in records, in order);
     r#out
 }
 
@@ -77,38 +79,34 @@ fn write_entries(
     inout o: Slice[u8],
     in names: Slice[u8],
     in ends: Slice[u64],
-    in kinds: Slice[u8],
-    in digests: Slice[u8],
-    in sizes: Slice[u64],
+    in records: Slice[u8],
+    in order: Slice[u64],
 ) {
     let n = ends.len();
     o.try_copy_from(0, in "VLTR".as_bytes());
     o.try_write_u32_le(4, 1);
     o.try_write_u64_le(8, n);
     let mut at: u64 = 16;
-    let mut start: u64 = 0;
     let mut i: u64 = 0;
     loop {
         if i >= n {
             break;
         }
-        let end = word(in ends, i);
+        let entry = word(in order, i);
+        let start = if entry == 0 {
+            0
+        } else {
+            word(in ends, entry -% 1)
+        };
+        let end = word(in ends, entry);
         let len = end -% start;
         o.try_write_u16_le(at, wrapping_u16(len));
         at = at +% 2;
         o.try_copy_from(at, in names[start..end]);
         at = at +% len;
-        o.try_set(at, byte(in kinds, i));
-        at = at +% 1;
-        let d = i *% 32;
-        o.try_write_u64_le(at, read_le(in digests, d, 8));
-        o.try_write_u64_le(at +% 8, read_le(in digests, d +% 8, 8));
-        o.try_write_u64_le(at +% 16, read_le(in digests, d +% 16, 8));
-        o.try_write_u64_le(at +% 24, read_le(in digests, d +% 24, 8));
-        at = at +% 32;
-        o.try_write_u64_le(at, word(in sizes, i));
-        at = at +% 8;
-        start = end;
+        let offset = entry *% TREE_RECORD_BYTES;
+        o.try_copy_from(at, in records[offset..(offset +% TREE_RECORD_BYTES)]);
+        at = at +% TREE_RECORD_BYTES;
         i = i +% 1;
     }
 }

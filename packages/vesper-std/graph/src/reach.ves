@@ -6,39 +6,55 @@ use self::util::{filled_bool, get32, get64, get_bool};
 // Which nodes are reachable from `root` (including `root`); all `false`
 // when `root` is not a node.
 pub fn reachable_from(in g: Graph, root: u32) -> ChunkSeq[bool] {
-    let mut roots: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    roots.push(root);
-    reachable_from_all(in g, in roots.as_slice())
+    let n = g.node_count();
+    let mut state = search(n);
+    if widen_u64(root) < n {
+        mark(inout state, root);
+    }
+    finish_search(in g, sink state)
+}
+
+struct Search {
+    seen: ChunkSeq[bool],
+    work: ChunkSeq[u32],
+}
+
+fn search(n: u64) -> Search {
+    Search { seen: filled_bool(n, false), work: ChunkSeq::new[u32]() }
 }
 
 // Which nodes are reachable from any of `roots`; non-nodes are skipped.
 pub fn reachable_from_all(in g: Graph, in roots: Slice[u32]) -> ChunkSeq[bool] {
     let n = g.node_count();
-    let mut seen = filled_bool(n, false);
-    let mut work: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut state = search(n);
     for root in roots {
         if widen_u64(root) < n {
-            mark(inout seen, inout work, root);
+            mark(inout state, root);
         }
     }
+    finish_search(in g, sink state)
+}
+
+fn finish_search(in g: Graph, sink initial: Search) -> ChunkSeq[bool] {
+    let mut state = initial;
     loop {
-        guard let Option::Some(v) = work.pop() else {
+        guard let Option::Some(v) = state.work.pop() else {
             break;
         };
         let (lo, hi) = g.succ_range(v);
         for e in lo..hi {
-            mark(inout seen, inout work, g.succ_edge(e));
+            mark(inout state, g.succ_edge(e));
         }
     }
-    seen
+    state.seen
 }
 
 // Mark `v` seen and queue it on `work`, unless it was seen already.
-fn mark(inout seen: ChunkSeq[bool], inout work: ChunkSeq[u32], v: u32) {
+fn mark(inout state: Search, v: u32) {
     let index = widen_u64(v);
-    if !get_bool(in seen.as_slice(), index) {
-        seen.try_set(index, true);
-        work.push(v);
+    if !get_bool(in state.seen.as_slice(), index) {
+        state.seen.try_set(index, true);
+        state.work.push(v);
     }
 }
 
@@ -50,11 +66,10 @@ pub fn reaches(in g: Graph, a: u32, b: u32) -> bool {
     } else if a == b {
         true
     } else {
-        let mut seen = filled_bool(n, false);
-        let mut work: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        mark(inout seen, inout work, a);
+        let mut state = search(n);
+        mark(inout state, a);
         loop {
-            guard let Option::Some(v) = work.pop() else {
+            guard let Option::Some(v) = state.work.pop() else {
                 break false;
             };
             let (lo, hi) = g.succ_range(v);
@@ -63,10 +78,15 @@ pub fn reaches(in g: Graph, a: u32, b: u32) -> bool {
                 if w == b {
                     return true;
                 }
-                mark(inout seen, inout work, w);
+                mark(inout state, w);
             }
         }
     }
+}
+
+struct DfsStack {
+    call_node: ChunkSeq[u32],
+    call_edge: ChunkSeq[u64],
 }
 
 // The nodes reachable from `root` in depth-first postorder (successors in
@@ -76,35 +96,37 @@ pub fn postorder(in g: Graph, root: u32) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     if widen_u64(root) < n {
         let mut seen = filled_bool(n, false);
-        let mut call_node: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut call_edge: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut stack = DfsStack {
+            call_node: ChunkSeq::new[u32](),
+            call_edge: ChunkSeq::new[u64](),
+        };
         seen.try_set(widen_u64(root), true);
         let (first_edge, _) = g.succ_range(root);
-        call_node.push(root);
-        call_edge.push(first_edge);
+        stack.call_node.push(root);
+        stack.call_edge.push(first_edge);
         loop {
-            let depth = call_node.len();
+            let depth = stack.call_node.len();
             if depth == 0 {
                 break;
             }
             let top = depth -% 1;
-            let v = get32(in call_node.as_slice(), top, 0);
-            let e = get64(in call_edge.as_slice(), top, 0);
+            let v = get32(in stack.call_node.as_slice(), top, 0);
+            let e = get64(in stack.call_edge.as_slice(), top, 0);
             let (_, end) = g.succ_range(v);
             if e < end {
-                call_edge.try_set(top, e +% 1);
+                stack.call_edge.try_set(top, e +% 1);
                 let w = g.succ_edge(e);
                 let wk = widen_u64(w);
                 if !get_bool(in seen.as_slice(), wk) {
                     seen.try_set(wk, true);
                     let (w_first_edge, _) = g.succ_range(w);
-                    call_node.push(w);
-                    call_edge.push(w_first_edge);
+                    stack.call_node.push(w);
+                    stack.call_edge.push(w_first_edge);
                 }
             } else {
                 // Every edge of `v` is done: it is next in postorder.
-                call_node.truncate(top);
-                call_edge.truncate(top);
+                stack.call_node.truncate(top);
+                stack.call_edge.truncate(top);
                 r#out.push(v);
             }
         }

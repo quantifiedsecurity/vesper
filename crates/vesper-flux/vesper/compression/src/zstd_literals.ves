@@ -77,12 +77,14 @@ fn fse_weights(in src: Slice[u8]) -> ChunkSeq[u64] eff [Fail[CompressionError]] 
 pub fn read_tree(inout tree: Huffman, in src: Slice[u8]) -> u64 eff [Fail[CompressionError]] {
     require_bytes(in src, 0, 1);
     let header = byte_at(in src, 0);
-    let mut weights = ChunkSeq::new[u64]();
+
     let mut used: u64 = 1;
-    if header >= DIRECT_WEIGHTS {
+    let weights = if header >= DIRECT_WEIGHTS {
         let n = header -% DIRECT_WEIGHTS +% 1;
         used = used +% ((n +% 1) >> 1);
         require_bytes(in src, 0, used);
+        let mut digits = ChunkSeq::new[u64]();
+        digits.resize(n, 0);
         for i in 0..n {
             let byte = byte_at(in src, 1 +% (i >> 1));
             let weight = if (i & 1) == 0 {
@@ -90,13 +92,14 @@ pub fn read_tree(inout tree: Huffman, in src: Slice[u8]) -> u64 eff [Fail[Compre
             } else {
                 byte & WEIGHT_MASK
             };
-            weights.push(weight);
+            digits.try_set(i, weight);
         }
+        digits
     } else {
         used = used +% header;
         require_bytes(in src, 0, used);
-        weights = fse_weights(in src[1..used]);
-    }
+        fse_weights(in src[1..used])
+    };
     let mut sum: u64 = 0;
     for i in 0..weights.len() {
         let weight = weights.try_get(i).unwrap_or(0);
@@ -112,15 +115,16 @@ pub fn read_tree(inout tree: Huffman, in src: Slice[u8]) -> u64 eff [Fail[Compre
     if sum == 0 || bits > MAX_WEIGHT || (remainder & (remainder -% 1)) != 0 {
         Fail::raise(CompressionError::CorruptBatch);
     }
-    weights.push(log2(remainder) +% 1);
+    // The last weight is inferred and has no source nibble.
+    let implied = log2(remainder) +% 1;
     tree.bits = bits;
     tree.codes.clear();
     let mut lowest: u64 = 0;
     for weight in 1..bits +% 1 {
         let width = bits +% 1 -% weight;
         let copies = pow2(weight -% 1);
-        for symbol in 0..weights.len() {
-            if weights.try_get(symbol).unwrap_or(0) == weight {
+        for symbol in 0..weights.len() +% 1 {
+            if weights.try_get(symbol).unwrap_or(implied) == weight {
                 if weight == 1 {
                     lowest = lowest +% 1;
                 }

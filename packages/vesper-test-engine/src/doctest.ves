@@ -4,7 +4,6 @@
 // guard, wrappers, generate, verdict, doc_text), @vesper/check-lower-input,
 // and @vesper/run-input.
 
-use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::lower::lower_source;
 use @vesper/check-diagnostics::CheckedFields;
 use @vesper/check-lower-input::checked_all;
@@ -349,7 +348,12 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
         return error_run(in path, in ERR_SOURCE_BYTES.as_bytes(), json);
     }
     let mut checked_bytes: u64 = 0;
-    let mut base_diags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut batch = DoctestBatch {
+        base_diags: ChunkSeq::new[u8](),
+        merged: ChunkSeq::new[u8](),
+        run_names: ChunkSeq::new[u8](),
+        run_meta: ChunkSeq::new[u64](),
+    };
     match check_source(in source, inout checked_bytes) {
         SourceCheck::DocCheckDeclined => return declined(),
         SourceCheck::DocCheckError(msg) => return error_run(in path, in msg.as_slice(), json),
@@ -359,7 +363,7 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
             }
             let mut p: u64 = 0;
             let count = read_u64_le(in fields.as_slice(), inout p);
-            put_word(inout base_diags, count);
+            put_word(inout batch.base_diags, count);
             for _ in 0..count {
                 let cl = read_u64_le(in fields.as_slice(), inout p);
                 let ca = p;
@@ -370,17 +374,17 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
                 let ds = read_u64_le(in fields.as_slice(), inout p);
                 let _de = read_u64_le(in fields.as_slice(), inout p);
                 let (ln, col) = line_col(in source, ds);
-                put_word(inout base_diags, ln);
-                put_word(inout base_diags, col);
-                put_text(inout base_diags, in fields.as_slice()[ca..(ca +% cl)]);
-                put_text(inout base_diags, in fields.as_slice()[ma..(ma +% ml)]);
+                put_word(inout batch.base_diags, ln);
+                put_word(inout batch.base_diags, col);
+                put_text(inout batch.base_diags, in fields.as_slice()[ca..(ca +% cl)]);
+                put_text(inout batch.base_diags, in fields.as_slice()[ma..(ma +% ml)]);
             }
             let empty_ex = examples_new();
-            let stdout = render_doc_text(in path, in base_diags.as_slice(), in empty_ex);
+            let stdout = render_doc_text(in path, in batch.base_diags.as_slice(), in empty_ex);
             return Run { declined: false, stdout, error: str_bytes(in ERR_DOCTESTS_FAILED) };
         },
         SourceCheck::DocCheckClean => {
-            put_word(inout base_diags, 0);
+            put_word(inout batch.base_diags, 0);
         },
     }
     let mut ext_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -430,15 +434,8 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
                 Option::Some(fn_node) => fn_node,
                 Option::None => continue,
             };
-            let mut name_buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            let (name_start, name_end) = base_ast.names.span(symbol_from_id(f.name));
-            for j in name_start..name_end {
-                match base_ast.names.text_byte(j) {
-                    Option::Some(b) => name_buf.push(b),
-                    Option::None => {}
-                }
-            }
-            put_text(inout wrap_in, in name_buf.as_slice());
+            let name = @vesper/test-runner::source::name_bytes(in base_ast, f.name);
+            put_text(inout wrap_in, in name.as_slice());
         }
     }
     put_word(inout wrap_in, example_count);
@@ -476,11 +473,8 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
         return error_run(in path, in msg.as_slice(), json);
     }
     let mut examples = examples_new();
-    let mut merged: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    merged.extend(in source);
-    let mut run_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    batch.merged.extend(in source);
     // Per runnable: (example_index, name_start, name_end, frag_start, frag_end).
-    let mut run_meta: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut run_count: u64 = 0;
     let mut ep2: u64 = 2;
     let mut wp: u64 = 2;
@@ -641,22 +635,22 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
             );
         } else {
             let code_len = gen_src.len() -% snippet_start;
-            let next_merged = (merged.len() +% code_len) +% 1;
+            let next_merged = (batch.merged.len() +% code_len) +% 1;
             if next_merged > MAX_COMBINED_BYTES {
                 return error_run(in path, in ERR_MERGED_BYTES.as_bytes(), json);
             }
-            merged.push(NEWLINE);
-            let frag_start = merged.len();
-            merged.extend(in gen_src.as_slice()[snippet_start..gen_src.len()]);
-            let frag_end = merged.len();
-            let name_start = run_names.len();
-            run_names.extend(in gen_entry.as_slice());
-            let name_end = run_names.len();
-            run_meta.push(ex);
-            run_meta.push(name_start);
-            run_meta.push(name_end);
-            run_meta.push(frag_start);
-            run_meta.push(frag_end);
+            batch.merged.push(NEWLINE);
+            let frag_start = batch.merged.len();
+            batch.merged.extend(in gen_src.as_slice()[snippet_start..gen_src.len()]);
+            let frag_end = batch.merged.len();
+            let name_start = batch.run_names.len();
+            batch.run_names.extend(in gen_entry.as_slice());
+            let name_end = batch.run_names.len();
+            batch.run_meta.push(ex);
+            batch.run_meta.push(name_start);
+            batch.run_meta.push(name_end);
+            batch.run_meta.push(frag_start);
+            batch.run_meta.push(frag_end);
             run_count = run_count +% 1;
             let pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
             push_example(inout examples, ex, ex_line, ex_col, false, sink pending, sink ex_diags);
@@ -665,7 +659,7 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
     if run_count != 0 {
         let mut merged_codes: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut merged_ok = true;
-        match check_source(in merged.as_slice(), inout checked_bytes) {
+        match check_source(in batch.merged.as_slice(), inout checked_bytes) {
             SourceCheck::DocCheckDeclined => return declined(),
             SourceCheck::DocCheckError(msg) => return error_run(in path, in msg.as_slice(), json),
             SourceCheck::DocCheckErrors(fields) => {
@@ -691,11 +685,16 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
         if merged_ok {
             for r in 0..run_count {
                 let base = r *% 5;
-                let ns = u64_at(in run_meta.as_slice(), base +% 1);
-                let ne = u64_at(in run_meta.as_slice(), base +% 2);
-                let fs = u64_at(in run_meta.as_slice(), base +% 3);
-                let fe = u64_at(in run_meta.as_slice(), base +% 4);
-                if !has_fn_in_range(in merged.as_slice(), in run_names.as_slice()[ns..ne], fs, fe) {
+                let ns = u64_at(in batch.run_meta.as_slice(), base +% 1);
+                let ne = u64_at(in batch.run_meta.as_slice(), base +% 2);
+                let fs = u64_at(in batch.run_meta.as_slice(), base +% 3);
+                let fe = u64_at(in batch.run_meta.as_slice(), base +% 4);
+                if !has_fn_in_range(
+                    in batch.merged.as_slice(),
+                    in batch.run_names.as_slice()[ns..ne],
+                    fs,
+                    fe,
+                ) {
                     merged_ok = false;
                 }
             }
@@ -705,12 +704,12 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
             msg.extend(in merged_codes.as_slice());
             for r in 0..run_count {
                 let base = r *% 5;
-                let ex_idx = u64_at(in run_meta.as_slice(), base);
+                let ex_idx = u64_at(in batch.run_meta.as_slice(), base);
                 let copy = bytes_of(in msg.as_slice());
                 let _ = examples.messages.try_set(ex_idx, sink copy);
             }
         } else {
-            let mtext = match String::from_utf8(in merged.as_slice()) {
+            let mtext = match String::from_utf8(in batch.merged.as_slice()) {
                 Option::Some(t) => t,
                 Option::None => return declined(),
             };
@@ -721,12 +720,12 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
             };
             for r in 0..run_count {
                 let base = r *% 5;
-                let ex_idx = u64_at(in run_meta.as_slice(), base);
-                let ns = u64_at(in run_meta.as_slice(), base +% 1);
-                let ne = u64_at(in run_meta.as_slice(), base +% 2);
+                let ex_idx = u64_at(in batch.run_meta.as_slice(), base);
+                let ns = u64_at(in batch.run_meta.as_slice(), base +% 1);
+                let ne = u64_at(in batch.run_meta.as_slice(), base +% 2);
                 // `run_checked` takes the entry as a `Str`; a slice view is not one,
                 // so the name is copied into a `String`.
-                let entry_text = match String::from_utf8(in run_names.as_slice()[ns..ne]) {
+                let entry_text = match String::from_utf8(in batch.run_names.as_slice()[ns..ne]) {
                     Option::Some(t) => t,
                     Option::None => return declined(),
                 };
@@ -786,11 +785,18 @@ pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) ->
             all_passed = false;
         }
     }
-    let stdout = render_doc_text(in path, in base_diags.as_slice(), in examples);
+    let stdout = render_doc_text(in path, in batch.base_diags.as_slice(), in examples);
     let err = if all_passed {
         ChunkSeq::new[u8]()
     } else {
         str_bytes(in ERR_DOCTESTS_FAILED)
     };
     Run { declined: false, stdout, error: err }
+}
+
+struct DoctestBatch {
+    base_diags: ChunkSeq[u8],
+    merged: ChunkSeq[u8],
+    run_names: ChunkSeq[u8],
+    run_meta: ChunkSeq[u64],
 }

@@ -115,7 +115,8 @@ fn word(in words: Slice[u64], index: u64) -> u64 {
 }
 
 // `JsonBudget`.
-copy struct Budget {
+struct Budget {
+    stack: ChunkSeq[u64],
     limits: Plimits,
     nodes: u64,
     strings: u64,
@@ -194,6 +195,7 @@ fn skip(in words: Slice[u64], start: u64) -> u64 {
 // `JsonBudget::value`: the same stack walk, so the same limit fires first.
 fn value(
     inout budget.{
+        stack,
         limits.max_json_nodes,
         limits.max_json_string_bytes,
         limits.max_json_total_string_bytes,
@@ -208,21 +210,21 @@ fn value(
 ) -> Unit eff [Fail[Perr]] {
     bound(add(budget.nodes, 1), budget.limits.max_json_nodes, Perr::PJsonLimit);
     bound(1, budget.remaining, Perr::PWorkLimit);
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new();
-    stack.push(start);
-    stack.push(start_depth);
+    budget.stack.clear();
+    budget.stack.push(start);
+    budget.stack.push(start_depth);
     loop {
-        if stack.is_empty() {
+        if budget.stack.is_empty() {
             break;
         }
-        let depth = stack.pop().unwrap_or(0);
-        let pos = stack.pop().unwrap_or(0);
+        let depth = budget.stack.pop().unwrap_or(0);
+        let pos = budget.stack.pop().unwrap_or(0);
         node(inout budget);
         let tag = word(in words, pos);
         if tag == Tag::Array || tag == Tag::Object {
             bound(depth, budget.limits.max_json_depth, Perr::PJsonLimit);
         }
-        let pending = stack.len() / FRAME_WORDS;
+        let pending = budget.stack.len() / FRAME_WORDS;
         if tag == Tag::String {
             text(inout budget, word(in words, pos +% Value::StringLen));
         } else if tag == Tag::Array {
@@ -235,8 +237,8 @@ fn value(
             work(inout budget, n);
             let mut child_pos = pos +% Value::Words;
             for i in 0..n {
-                stack.push(child_pos);
-                stack.push(depth +% 1);
+                budget.stack.push(child_pos);
+                budget.stack.push(depth +% 1);
                 child_pos = skip(in words, child_pos);
             }
         } else if tag == Tag::Object {
@@ -255,8 +257,8 @@ fn value(
             for i in 0..n {
                 key(inout budget, word(in words, child_pos +% Value::StringLen));
                 child_pos = child_pos +% Value::StringWords;
-                stack.push(child_pos);
-                stack.push(depth +% 1);
+                budget.stack.push(child_pos);
+                budget.stack.push(depth +% 1);
                 child_pos = skip(in words, child_pos);
             }
         }
@@ -298,7 +300,13 @@ fn container(in words: Slice[u64], pos: u64) -> bool {
 fn validate_output(in words: Slice[u64], limits: Plimits) -> Budget eff [Fail[Perr]] {
     validate(limits);
     bound(Depth::Envelope, limits.max_json_depth, Perr::PJsonLimit);
-    let mut budget = Budget { limits, nodes: 0, strings: 0, remaining: limits.max_json_work };
+    let mut budget = Budget {
+        stack: ChunkSeq::new[u64](),
+        limits,
+        nodes: 0,
+        strings: 0,
+        remaining: limits.max_json_work,
+    };
     node(inout budget);
     key(inout budget, Key::Jsonrpc);
     node(inout budget);

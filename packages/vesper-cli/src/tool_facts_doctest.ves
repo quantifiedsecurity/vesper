@@ -112,6 +112,14 @@ fn skip_word_text(in words: Slice[u64], inout pos: u64) {
     pos = pos +% word_count;
 }
 
+struct DoctestBuffers {
+    reasons: ChunkSeq[u8],
+    rcount: u64,
+    names: ChunkSeq[u8],
+    merged: ChunkSeq[u8],
+    run_meta: ChunkSeq[u64],
+}
+
 fn str_bytes(in text: Str) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in text.as_bytes());
@@ -325,13 +333,18 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
     if source.len() > MAX_SOURCE_BYTES {
         return DoctestOutcome::DoctestError(str_bytes(in ERR_SOURCE_BYTES));
     }
+    let mut work = DoctestBuffers {
+        reasons: ChunkSeq::new[u8](),
+        rcount: 0,
+        names: ChunkSeq::new[u8](),
+        merged: ChunkSeq::new[u8](),
+        run_meta: ChunkSeq::new[u64](),
+    };
     let mut checked_bytes: u64 = 0;
     match check_source(in source, inout checked_bytes) {
         SourceCheck::CheckDeclined => return DoctestOutcome::DoctestDeclined,
         SourceCheck::CheckError(msg) => return DoctestOutcome::DoctestError(msg),
         SourceCheck::CheckErrors(fields) => {
-            let mut reasons: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            let mut rcount: u64 = 0;
             let mut p: u64 = 0;
             let count = read_u64_le(in fields.as_slice(), inout p);
             for i in 0..count {
@@ -345,15 +358,15 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
                 let _s = read_u64_le(in fields.as_slice(), inout p);
                 let _e = read_u64_le(in fields.as_slice(), inout p);
                 append_code_message(
-                    inout reasons,
-                    inout rcount,
+                    inout work.reasons,
+                    inout work.rcount,
                     in fields.as_slice()[code_at..(code_at +% code_len)],
                     in fields.as_slice()[msg_at..(msg_at +% msg_len)],
                 );
             }
             return DoctestOutcome::DoctestVerdict(
                 false,
-                make_verdict_json(false, in reasons.as_slice()),
+                make_verdict_json(false, in work.reasons.as_slice()),
             );
         },
         SourceCheck::CheckClean => (),
@@ -403,9 +416,9 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
                 Option::Some(fn_node) => fn_node,
                 Option::None => continue,
             };
-            let mut name_buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            put_name(inout name_buf, in base_ast, f.name);
-            put_text(inout wrap_in, in name_buf.as_slice());
+            work.names.clear();
+            put_name(inout work.names, in base_ast, f.name);
+            put_text(inout wrap_in, in work.names.as_slice());
         }
     }
     put_word(inout wrap_in, example_count);
@@ -447,14 +460,10 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
         return DoctestOutcome::DoctestError(read_word_text(in wrap_out.as_slice(), inout p));
     }
     // Second pass: generate, check, verdict, and collect runnable examples.
-    let mut reasons: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut rcount: u64 = 0;
     let mut all_passed = true;
-    let mut merged: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    merged.extend(in source);
+    work.merged.extend(in source);
     // Runnable entries: packed entry names + (entry_start, entry_end, frag_start, frag_end).
-    let mut run_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut run_meta: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    work.names.clear();
     let mut run_count: u64 = 0;
     let mut ep2: u64 = 2;
     let mut wp: u64 = 2;
@@ -599,15 +608,15 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
             let ex_msg = read_word_text(in v_out.as_slice(), inout vp);
             if !ex_passed {
                 all_passed = false;
-                append_reason(inout reasons, inout rcount, in ex_msg.as_slice());
+                append_reason(inout work.reasons, inout work.rcount, in ex_msg.as_slice());
                 let mut dp = diags_pos;
                 for d in 0..diag_count {
                     let dc = read_word_text(in v_out.as_slice(), inout dp);
                     let dm = read_word_text(in v_out.as_slice(), inout dp);
                     dp = dp +% 4;
                     append_code_message(
-                        inout reasons,
-                        inout rcount,
+                        inout work.reasons,
+                        inout work.rcount,
                         in dc.as_slice(),
                         in dm.as_slice(),
                     );
@@ -615,21 +624,21 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
             }
         } else {
             let code_len = gen_src.len() -% snippet_start;
-            let next_merged = (merged.len() +% code_len) +% 1;
+            let next_merged = (work.merged.len() +% code_len) +% 1;
             if next_merged > MAX_COMBINED_BYTES {
                 return DoctestOutcome::DoctestError(str_bytes(in ERR_MERGED_BYTES));
             }
-            merged.push(NEWLINE);
-            let frag_start = merged.len();
-            merged.extend(in gen_src.as_slice()[snippet_start..gen_src.len()]);
-            let frag_end = merged.len();
-            let name_start = run_names.len();
-            run_names.extend(in gen_entry.as_slice());
-            let name_end = run_names.len();
-            run_meta.push(name_start);
-            run_meta.push(name_end);
-            run_meta.push(frag_start);
-            run_meta.push(frag_end);
+            work.merged.push(NEWLINE);
+            let frag_start = work.merged.len();
+            work.merged.extend(in gen_src.as_slice()[snippet_start..gen_src.len()]);
+            let frag_end = work.merged.len();
+            let name_start = work.names.len();
+            work.names.extend(in gen_entry.as_slice());
+            let name_end = work.names.len();
+            work.run_meta.push(name_start);
+            work.run_meta.push(name_end);
+            work.run_meta.push(frag_start);
+            work.run_meta.push(frag_end);
             run_count = run_count +% 1;
         }
     }
@@ -637,7 +646,7 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
     if run_count != 0 {
         let mut merged_codes: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut merged_ok = true;
-        match check_source(in merged.as_slice(), inout checked_bytes) {
+        match check_source(in work.merged.as_slice(), inout checked_bytes) {
             SourceCheck::CheckDeclined => return DoctestOutcome::DoctestDeclined,
             SourceCheck::CheckError(msg) => return DoctestOutcome::DoctestError(msg),
             SourceCheck::CheckErrors(fields) => {
@@ -663,11 +672,16 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
         if merged_ok {
             for r in 0..run_count {
                 let base = r *% 4;
-                let ns = u64_at(in run_meta.as_slice(), base);
-                let ne = u64_at(in run_meta.as_slice(), base +% 1);
-                let fs = u64_at(in run_meta.as_slice(), base +% 2);
-                let fe = u64_at(in run_meta.as_slice(), base +% 3);
-                if !has_fn_in_range(in merged.as_slice(), in run_names.as_slice()[ns..ne], fs, fe) {
+                let ns = u64_at(in work.run_meta.as_slice(), base);
+                let ne = u64_at(in work.run_meta.as_slice(), base +% 1);
+                let fs = u64_at(in work.run_meta.as_slice(), base +% 2);
+                let fe = u64_at(in work.run_meta.as_slice(), base +% 3);
+                if !has_fn_in_range(
+                    in work.merged.as_slice(),
+                    in work.names.as_slice()[ns..ne],
+                    fs,
+                    fe,
+                ) {
                     merged_ok = false;
                 }
             }
@@ -677,16 +691,16 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
             let mut msg = str_bytes(in ERR_MERGED_CHECK_PREFIX);
             msg.extend(in merged_codes.as_slice());
             for r in 0..run_count {
-                append_reason(inout reasons, inout rcount, in msg.as_slice());
+                append_reason(inout work.reasons, inout work.rcount, in msg.as_slice());
             }
         } else if !run_merged_entries(
-            in merged.as_slice(),
-            in run_names.as_slice(),
-            in run_meta.as_slice(),
+            in work.merged.as_slice(),
+            in work.names.as_slice(),
+            in work.run_meta.as_slice(),
             run_count,
             inout all_passed,
-            inout reasons,
-            inout rcount,
+            inout work.reasons,
+            inout work.rcount,
         ) {
             return DoctestOutcome::DoctestDeclined;
         }
@@ -694,6 +708,6 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
     let final_passed = all_passed && example_count == 1;
     DoctestOutcome::DoctestVerdict(
         final_passed,
-        make_verdict_json(final_passed, in reasons.as_slice()),
+        make_verdict_json(final_passed, in work.reasons.as_slice()),
     )
 }

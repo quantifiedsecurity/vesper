@@ -8,16 +8,7 @@
 // With `DirectMode::Prefer` or `Require`, block-aligned reads and writes of
 // the data file go through a second handle opened with `O_DIRECT`, in page
 // aligned scratch memory; the log and unaligned requests stay buffered.
-use self::types::{
-    DeviceError,
-    ErrorKind,
-    FileId,
-    error_of,
-    io_error,
-    io_text,
-    locked,
-    short_read,
-};
+use self::types::{DeviceError, ErrorKind, FileId, error_of, io_error, io_text, locked, short_read};
 
 const DATA_FILE: Str = "quarry.data";
 const WAL_FILE: Str = "quarry.wal";
@@ -117,7 +108,7 @@ fn make_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[Quar
 }
 
 fn sync_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    let fd = open_path(in path, QuarryOs::O_RDONLY | QuarryOs::O_DIRECTORY)?;
+    let fd = open_path(in path, QuarryOs::O_DIRECTORY)?;
     let synced = sync_fd(fd);
     close_fd(fd);
     synced
@@ -157,14 +148,14 @@ fn pread_exact(
     fd: i32,
     offset: u64,
     inout buffer: Aligned,
-    length: u64
+    length: u64,
 ) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
     let mut have: u64 = 0;
     while have < length {
         let (n, code) = QuarryOs::pread(
             fd,
             inout buffer.data[have..length],
-            wrapping_i64(offset +% have)
+            wrapping_i64(offset +% have),
         );
         if n < 0 {
             if code == QuarryOs::EINTR {
@@ -180,18 +171,14 @@ fn pread_exact(
     Result::Ok(true)
 }
 
-fn pwrite_all(
-    fd: i32,
-    offset: u64,
-    in buffer: Aligned,
-    length: u64
-) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+fn pwrite_all(fd: i32, offset: u64, in buffer: Aligned, length: u64) -> Result[bool, DeviceError]
+    eff [Ffi[QuarryOs]] {
     let mut sent: u64 = 0;
     while sent < length {
         let (n, code) = QuarryOs::pwrite(
             fd,
             in buffer.data[sent..length],
-            wrapping_i64(offset +% sent)
+            wrapping_i64(offset +% sent),
         );
         if n < 0 {
             if code == QuarryOs::EINTR {
@@ -210,7 +197,7 @@ fn probe_direct(in dir: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryO
     let path = join(in dir, in PROBE_FILE);
     let fd = open_path(
         in path.as_slice(),
-        QuarryOs::O_RDWR | QuarryOs::O_CREAT | QuarryOs::O_DIRECT
+        QuarryOs::O_RDWR | QuarryOs::O_CREAT | QuarryOs::O_DIRECT,
     )?;
     let result = probe_io(fd);
     close_fd(fd);
@@ -281,28 +268,26 @@ pub fn open(in dir: Slice[u8]) -> Result[FsDevice, DeviceError] eff [Ffi[QuarryO
     open_with(in dir, DirectMode::Off)
 }
 
-// Opens the store directory `dir`, creating it and the files; with
-// `DirectMode::Prefer` or `Require` also an `O_DIRECT` handle to the data
-// file.
-pub fn open_with(
-    in dir: Slice[u8],
-    mode: DirectMode
-) -> Result[FsDevice, DeviceError] eff [Ffi[QuarryOs]] {
-    // The directories made here, outermost first, ended by `dir` itself.
+// The directories made here, outermost first, ending with the requested directory.
+fn create_directories(in dir: Slice[u8]) -> Result[ChunkSeq[u64], DeviceError] eff [Ffi[QuarryOs]] {
     let mut made = ChunkSeq::new[u64]();
-    let mut prefix = ChunkSeq::new[u8]();
     for i in 0..dir.len() {
-        let byte = dir.try_get(i).unwrap_or(0);
-        if byte == PATH_SEPARATOR && i > 0 {
-            if make_directory(in prefix.as_slice())? {
-                made.push(prefix.len());
-            }
+        if dir.try_get(i).unwrap_or(0) == PATH_SEPARATOR && i > 0 && make_directory(in dir[0..i])? {
+            made.push(i);
         }
-        prefix.push(byte);
     }
     if make_directory(in dir)? {
         made.push(dir.len());
     }
+    Result::Ok(sink made)
+}
+
+// Opens the store directory `dir`, creating it and the files; with
+// `DirectMode::Prefer` or `Require` also an `O_DIRECT` handle to the data
+// file.
+pub fn open_with(in dir: Slice[u8], mode: DirectMode) -> Result[FsDevice, DeviceError]
+    eff [Ffi[QuarryOs]] {
+    let made = create_directories(in dir)?;
     let lock = open_file(in dir, in LOCK_FILE)?;
     let (locked_now, code) = QuarryOs::flock(lock, QuarryOs::LOCK_EXCLUSIVE_NOWAIT);
     if locked_now < 0 {
@@ -383,10 +368,8 @@ pub fn direct_reason(in device: FsDevice) -> ChunkSeq[u8] {
 
 // Syncs `dir` and the parent of every directory created, where `made` holds
 // the length of each created directory's path.
-fn sync_names(
-    in dir: Slice[u8],
-    in made: Slice[u64]
-) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+fn sync_names(in dir: Slice[u8], in made: Slice[u64]) -> Result[bool, DeviceError]
+    eff [Ffi[QuarryOs]] {
     sync_directory(in dir)?;
     for length in made {
         let mut parent = length;
@@ -482,7 +465,7 @@ pub fn read_at(
 fn read_direct(
     in device: FsDevice,
     offset: u64,
-    inout buf: ChunkSeq[u8]
+    inout buf: ChunkSeq[u8],
 ) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
     let count = buf.len();
     let mut scratch = match aligned(count) {
@@ -528,11 +511,8 @@ pub fn write_at(
     Result::Ok(true)
 }
 
-fn write_direct(
-    in device: FsDevice,
-    offset: u64,
-    in data: Slice[u8]
-) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+fn write_direct(in device: FsDevice, offset: u64, in data: Slice[u8]) -> Result[bool, DeviceError]
+    eff [Ffi[QuarryOs]] {
     let count = data.len();
     let mut scratch = match aligned(count) {
         Option::Some(buffer) => buffer,
@@ -546,11 +526,8 @@ fn write_direct(
     written
 }
 
-pub fn set_len(
-    in device: FsDevice,
-    file: FileId,
-    length: u64
-) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+pub fn set_len(in device: FsDevice, file: FileId, length: u64) -> Result[bool, DeviceError]
+    eff [Ffi[QuarryOs]] {
     let (r, code) = QuarryOs::ftruncate(fd_of(in device, file), wrapping_i64(length));
     if r < 0 {
         return Result::Err(io_error(in "ftruncate", code));

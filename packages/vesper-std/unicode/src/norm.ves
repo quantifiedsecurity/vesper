@@ -263,40 +263,42 @@ pub fn compose_pair(first: u64, second: u64) -> u64 {
 
 // Compose the canonically ordered, decomposed `buf` and append it as UTF-8
 // to `dst` (the canonical composition algorithm of UAX #15).
-fn compose_into(in buf: Slice[u64], inout dst: ChunkSeq[u8]) {
-    let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
+fn compose_into(inout buf: ChunkSeq[u64], inout dst: ChunkSeq[u8]) {
+    // Composition only shortens the segment, so write into its consumed prefix.
+    let mut written: u64 = 0;
     let mut starter: u64 = 0;
     let mut have_starter = false;
     let mut last_cc: u64 = 0;
     let n = buf.len();
     let mut i: u64 = 0;
     while i < n {
-        let c = at(in buf, i);
+        let c = at(in buf.as_slice(), i);
         let cc = ccc(c);
         // `c` composes with the starter unless a char between them blocks it:
         // one with a class at least `cc` (every char between is a mark).
-        let between = have_starter && (starter +% 1) < res.len();
+        let between = have_starter && (starter +% 1) < written;
         let open = have_starter && (!between || last_cc < cc);
         let mut composed = false;
         if open {
-            let p = compose_pair(at(in res.as_slice(), starter), c);
+            let p = compose_pair(at(in buf.as_slice(), starter), c);
             if p != 0 {
-                res[? starter] = p;
+                buf[? starter] = p;
                 composed = true;
             }
         }
         if !composed {
             if cc == 0 {
-                starter = res.len();
+                starter = written;
                 have_starter = true;
             }
             last_cc = cc;
-            res.push(c);
+            buf.try_set(written, c);
+            written = written +% 1;
         }
         i = i +% 1;
     }
-    for k in 0..res.len() {
-        encode_into(inout dst, at(in res.as_slice(), k));
+    for k in 0..written {
+        encode_into(inout dst, at(in buf.as_slice(), k));
     }
 }
 
@@ -306,32 +308,52 @@ fn copy_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
     }
 }
 
+struct Normalization {
+    segment: ChunkSeq[u64],
+    offset: u64,
+}
+
+fn flush_segment(inout segment: ChunkSeq[u64], inout dst: ChunkSeq[u8], compose: bool) {
+    canonical_order(inout segment);
+    if compose {
+        compose_into(inout segment, inout dst);
+    } else {
+        for k in 0..segment.len() {
+            encode_into(inout dst, at(in segment.as_slice(), k));
+        }
+    }
+    segment.clear();
+}
+
+// A new starter terminates the previous segment if it has no decomposition
+// (NFD), or cannot compose backwards (NFC).
+fn normalize_into(in s: Slice[u8], inout dst: ChunkSeq[u8], compose: bool) {
+    let mut run = Normalization { segment: ChunkSeq::new[u64](), offset: 0 };
+    while run.offset < s.len() {
+        let d = decode_at(in s, run.offset);
+        let c = code_point(d);
+        if ccc(c) == 0 {
+            let quick = if compose {
+                nfc_quick_char(c)
+            } else {
+                nfd_quick_char(c)
+            };
+            if quick == QUICK_YES {
+                flush_segment(inout run.segment, inout dst, compose);
+            }
+        }
+        push_decomposed(inout run.segment, c);
+        run.offset = run.offset +% byte_len(d);
+    }
+    flush_segment(inout run.segment, inout dst, compose);
+}
+
 // Append the NFD of `s` to `dst`.
 pub fn nfd_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
     if nfd_quick(in s) == QUICK_YES {
         copy_into(in s, inout dst);
-        return;
-    }
-    let len = s.len();
-    let mut buf: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut i: u64 = 0;
-    while i < len {
-        let d = decode_at(in s, i);
-        let c = code_point(d);
-        // A starter with no decomposition ends the run to reorder.
-        if ccc(c) == 0 && nfd_quick_char(c) == QUICK_YES {
-            canonical_order(inout buf);
-            for k in 0..buf.len() {
-                encode_into(inout dst, at(in buf.as_slice(), k));
-            }
-            buf.clear();
-        }
-        push_decomposed(inout buf, c);
-        i = i +% byte_len(d);
-    }
-    canonical_order(inout buf);
-    for k in 0..buf.len() {
-        encode_into(inout dst, at(in buf.as_slice(), k));
+    } else {
+        normalize_into(in s, inout dst, false);
     }
 }
 
@@ -339,25 +361,15 @@ pub fn nfd_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
 pub fn nfc_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
     if nfc_quick(in s) == QUICK_YES {
         copy_into(in s, inout dst);
-        return;
+    } else {
+        normalize_into(in s, inout dst, true);
     }
-    let len = s.len();
-    let mut buf: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut i: u64 = 0;
-    while i < len {
-        let d = decode_at(in s, i);
-        let c = code_point(d);
-        // A starter that never composes backward starts a new segment.
-        if ccc(c) == 0 && nfc_quick_char(c) == QUICK_YES {
-            canonical_order(inout buf);
-            compose_into(in buf.as_slice(), inout dst);
-            buf.clear();
-        }
-        push_decomposed(inout buf, c);
-        i = i +% byte_len(d);
-    }
-    canonical_order(inout buf);
-    compose_into(in buf.as_slice(), inout dst);
+}
+
+fn composed_bytes(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    normalize_into(in s, inout text, true);
+    text
 }
 
 // Whether `s` is in NFC.
@@ -369,22 +381,8 @@ pub fn is_nfc(in s: Slice[u8]) -> bool {
     if q == QUICK_NO {
         return false;
     }
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    nfc_into(in s, inout text);
-    let n = s.len();
-    if text.len() != n {
-        return false;
-    }
-    for k in 0..n {
-        if at8(in text.as_slice(), k) != at8(in s, k) {
-            return false;
-        }
-    }
-    true
-}
-
-fn at8(in s: Slice[u8], i: u64) -> u8 {
-    s.try_get(i).unwrap_or(0)
+    let text = composed_bytes(in s);
+    text.as_slice().eq(in s)
 }
 
 test {

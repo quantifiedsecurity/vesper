@@ -57,11 +57,18 @@ fn bump(inout debits: Slice[Debit], pc: u64, amount: u64) eff [Fail[u64]] {
     }
 }
 
+// Nested control frames charge their enclosing site until a loop header
+// or conditional arm establishes a new one.
+struct DebitPath {
+    site: u64,
+    parents: ChunkSeq[u64],
+}
+
 pub fn plan(in module: Module, in program: Program, inout debits: ChunkSeq[Debit]) eff [Fail[u64]] {
     for i in 0..program.code.len() {
         debits.push(Debit { cold: 0, block: 0 });
     }
-    let mut parents = ChunkSeq::new[u64]();
+    let mut path = DebitPath { site: 0, parents: ChunkSeq::new[u64]() };
     for i in 0..program.starts.len() {
         let f = function_at(in module, i);
         let root = program.starts.try_get(i).unwrap_or(program.code.len());
@@ -70,10 +77,10 @@ pub fn plan(in module: Module, in program: Program, inout debits: ChunkSeq[Debit
             Option::None => return Fail::raise(INVALID),
         };
         let mut pc = root +% 1;
-        let mut site = pc;
+        path.site = pc;
         let locals = f.count -% f.signature.arity;
         debits.try_set(
-            site,
+            path.site,
             Debit {
                 cold: TRANSLATE_BYTE *% f.encoded_bytes,
                 block: BLOCK_COST +% (locals +% LOCALS_PER_FUEL -% 1) / LOCALS_PER_FUEL,
@@ -89,19 +96,19 @@ pub fn plan(in module: Module, in program: Program, inout debits: ChunkSeq[Debit
             if !supported(op, inst.arg) {
                 return Fail::raise(LINK_ERROR);
             }
-            bump(inout debits.as_slice_mut(), site, cost(op));
+            bump(inout debits.as_slice_mut(), path.site, cost(op));
             pc = pc +% 1;
             // Plain blocks inherit their parent's debit. Loop headers
             // and conditional arms create new ones. A branch table has
             // one dispatch cost and a row of target descriptors.
             if op == BLOCK || op == LOOP || op == IF {
-                parents.push(site);
+                path.parents.push(path.site);
             }
             if op == LOOP || (op == IF && previous != CONST32) || op == ELSE {
-                site = pc;
-                bump(inout debits.as_slice_mut(), site, BLOCK_COST);
+                path.site = pc;
+                bump(inout debits.as_slice_mut(), path.site, BLOCK_COST);
             } else if op == END {
-                site = parents.pop().unwrap_or(site);
+                path.site = path.parents.pop().unwrap_or(path.site);
             } else if op == BR_TABLE {
                 pc = pc +% inst.arg +% 1;
             }

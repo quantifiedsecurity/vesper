@@ -151,11 +151,11 @@ fn insert_sorted(inout set: ChunkSeq[u32], in names: Names, sym: u32) {
 
 // The parameter names of the program function named `name` (none when the
 // program has no such function).
-fn graph_params(in p: Program, in names: Names, in name: Slice[u8]) -> ChunkSeq[u32] {
-    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+fn graph_params(in p: Program, in names: Names, in name: Slice[u8], inout r#out: ChunkSeq[u32]) {
+    r#out.clear();
     let sym = names.lookup(in name);
     if sym == NONE32 {
-        return r#out;
+        return;
     }
     for fi in 0..p.fns.len() {
         let row = match p.fns.try_get(fi) {
@@ -173,9 +173,8 @@ fn graph_params(in p: Program, in names: Names, in name: Slice[u8]) -> ChunkSeq[
             let projections = u64_at(in p.ops, at +% PARAM_PROJECTIONS);
             at = at +% (PARAM_WORDS +% projections);
         }
-        return r#out;
+        return;
     }
-    r#out
 }
 
 // The names clause `c`'s patterns bind.
@@ -207,17 +206,17 @@ fn clause_free(
     in l: L,
     c: Cl,
     in graph: Slice[u8],
-    in skip: ChunkSeq[u32],
-    inout free: ChunkSeq[u32],
+    skip: Option[u32],
+    inout captures: CaptureNames,
 ) {
     let binds = clause_binds(in l.ast, c);
-    let params = graph_params(in l.program, in l.ctx.names, in graph);
-    for k in 0..params.len() {
-        let sym = params.try_get(k).unwrap_or(NONE32);
-        if has_sym(in binds.as_slice(), sym) || has_sym(in skip.as_slice(), sym) {
+    graph_params(in l.program, in l.ctx.names, in graph, inout captures.params);
+    for k in 0..captures.params.len() {
+        let sym = captures.params.try_get(k).unwrap_or(NONE32);
+        if has_sym(in binds.as_slice(), sym) || skip == Option::Some(sym) {
             continue;
         }
-        insert_sorted(inout free, in l.ctx.names, sym);
+        insert_sorted(inout captures.free, in l.ctx.names, sym);
     }
 }
 
@@ -320,8 +319,20 @@ fn put_graph(
     index.try_set(key, row)
 }
 
+// Reuse the parameter and capture vectors for every graph in a section.
+struct CaptureNames {
+    params: ChunkSeq[u32],
+    free: ChunkSeq[u32],
+}
+
 // The facts of handler `h`.
-fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd, inout index: ChunkSeq[ReplayGraph]) -> bool {
+fn put_handler(
+    inout o: ChunkSeq[u64],
+    in l: L,
+    h: Hd,
+    inout index: ChunkSeq[ReplayGraph],
+    inout captures: CaptureNames,
+) -> bool {
     put_name(inout o, in l.ctx.names, h.eff_name);
     o.push(h.arg_ty_count);
     for k in 0..h.arg_ty_count {
@@ -360,15 +371,15 @@ fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd, inout index: ChunkSeq[Rep
         return false;
     }
     // A state's pattern binds in every clause.
-    let mut state: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut state: Option[u32] = Option::None;
     if h.has_state {
         let pt = l.ast.pt(h.state_pattern);
         if pt.kind == Pat::Bind {
-            state.push(n32(pt.a));
+            state = Option::Some(n32(pt.a));
         }
     }
-    let mut free: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    clause_free(in l, ret, in ret_graph.as_slice(), in state, inout free);
+    captures.free.clear();
+    clause_free(in l, ret, in ret_graph.as_slice(), state, inout captures);
     o.push(h.op_count);
     for k in 0..h.op_count {
         let c = l.ast.clause(h.return_clause +% (k +% 1));
@@ -382,29 +393,27 @@ fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd, inout index: ChunkSeq[Rep
         if !put_graph(inout o, in l.ctx.names, in graph.as_slice(), inout index) {
             return false;
         }
-        clause_free(in l, c, in graph.as_slice(), in state, inout free);
+        clause_free(in l, c, in graph.as_slice(), state, inout captures);
     }
-    o.push(free.len());
-    for k in 0..free.len() {
-        put_name(inout o, in l.ctx.names, free.try_get(k).unwrap_or(NONE32));
+    o.push(captures.free.len());
+    for k in 0..captures.free.len() {
+        put_name(inout o, in l.ctx.names, captures.free.try_get(k).unwrap_or(NONE32));
     }
     // `check::free_names` of the whole expression, as far as the planner
     // reads them (the locals a handler names): the body's captures and
     // the clauses'.
-    let mut used: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let params = graph_params(in l.program, in l.ctx.names, in body.as_slice());
-    for k in 0..params.len() {
-        let sym = params.try_get(k).unwrap_or(NONE32);
-        if !has_sym(in state.as_slice(), sym) {
-            insert_sorted(inout used, in l.ctx.names, sym);
+
+    graph_params(in l.program, in l.ctx.names, in body.as_slice(), inout captures.params);
+    for k in 0..captures.params.len() {
+        let sym = captures.params.try_get(k).unwrap_or(NONE32);
+        if state != Option::Some(sym) {
+            insert_sorted(inout captures.free, in l.ctx.names, sym);
         }
     }
-    for k in 0..free.len() {
-        insert_sorted(inout used, in l.ctx.names, free.try_get(k).unwrap_or(NONE32));
-    }
-    o.push(used.len());
-    for k in 0..used.len() {
-        put_name(inout o, in l.ctx.names, used.try_get(k).unwrap_or(NONE32));
+
+    o.push(captures.free.len());
+    for k in 0..captures.free.len() {
+        put_name(inout o, in l.ctx.names, captures.free.try_get(k).unwrap_or(NONE32));
     }
     true
 }
@@ -423,11 +432,12 @@ fn handler_section(in l: L, inout o: ChunkSeq[u64], inout index: ChunkSeq[Replay
     }
     o.push(POOL_HANDLER_FACTS);
     o.push(n);
+    let mut captures = CaptureNames { params: ChunkSeq::new[u32](), free: ChunkSeq::new[u32]() };
     for k in 0..n {
         match l.ast.hds.try_get(k) {
             Option::Some(h) => {
                 o.push(h.pool);
-                if !put_handler(inout o, in l, h, inout index) {
+                if !put_handler(inout o, in l, h, inout index, inout captures) {
                     return false;
                 }
             },

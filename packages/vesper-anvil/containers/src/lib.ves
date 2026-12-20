@@ -1,5 +1,5 @@
+use @vesper-std/fmt::text::push_u64;
 use @vesper-std/fs::{IoError, create_new, not_found, read_nofollow_limit, read_path_limit, write};
-use @vesper-std/toml::put_u64;
 use @vesper-test/anvil::{ConfigError, image_digest_offset};
 use @vesper-test/anvil::lease_policy::reap_candidate;
 use @vesper-test/anvil::oci::verify_manifest;
@@ -222,7 +222,11 @@ pub fn record_native_output(inout logs: ContainerLogs, in service: Str, in outpu
     }
 }
 
-fn log_start_failure(inout logs: ContainerLogs, in service: Str, in captured: Captured) {
+fn log_start_failure(
+    inout logs.{data, enabled}: ContainerLogs,
+    in service: Str,
+    in captured: Captured,
+) {
     if !logs.enabled {
         return;
     }
@@ -237,8 +241,12 @@ fn log_start_failure(inout logs: ContainerLogs, in service: Str, in captured: Ca
     }
 }
 
-fn capture_logs(in runtime: Podman, in id: Str, in service: Str, inout logs: ContainerLogs)
-    eff [Ffi[StdProcess]] {
+fn capture_logs(
+    in runtime: Podman,
+    in id: Str,
+    in service: Str,
+    inout logs.{data, enabled}: ContainerLogs,
+) eff [Ffi[StdProcess]] {
     if !logs.enabled || logs.data.len() >= PROJECT_LOG_LIMIT {
         return;
     }
@@ -537,14 +545,10 @@ fn owner_name() -> Option[String] eff [Ffi[StdFs]] {
 }
 
 fn decimal(value: u64, in before: Str, in after: Str) -> String {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.extend(in before.as_bytes());
-    put_u64(inout bytes, value);
-    bytes.extend(in after.as_bytes());
-    match String::from_utf8(in bytes.as_slice()) {
-        Option::Some(owned) => owned,
-        Option::None => String::new(),
-    }
+    let mut label = text(in before);
+    push_u64(inout label, value);
+    label.push_str(in after);
+    label
 }
 
 fn label_pair(in key: Str, in value: Str) -> String {
@@ -623,39 +627,47 @@ fn remove(in runtime: Podman, in id: Str) -> bool eff [Ffi[StdProcess]] {
 
 fn recovery_candidate(in row: Slice[u8], in scope: Scope, owner_only: bool) -> Option[String]
     eff [Ffi[StdFs]] {
-    let mut separators = ChunkSeq::new[u64]();
+    let mut a = row.len();
+    let mut b = row.len();
+    let mut c = row.len();
+    let mut d = row.len();
     for index in 0..row.len() {
         if row.try_get(index) == Option::Some(Ascii::Tab) {
-            separators.push(index);
+            if a == row.len() {
+                a = index;
+            } else if b == row.len() {
+                b = index;
+            } else if c == row.len() {
+                c = index;
+            } else if d == row.len() {
+                d = index;
+            } else {
+                return Option::None;
+            }
         }
     }
-    if separators.len() != 4 {
+    if d == row.len() {
         return Option::None;
     }
-    let a = separators.try_get(0).unwrap_or(0);
-    let b = separators.try_get(1).unwrap_or(0);
-    let c = separators.try_get(2).unwrap_or(0);
-    let d = separators.try_get(3).unwrap_or(0);
-    let id = match String::from_utf8(in row[0..a]) {
-        Option::Some(id) => id,
-        Option::None => {
-            return Option::None;
+    match String::from_utf8(in row[0..a]) {
+        Option::None => Option::None,
+        Option::Some(id) => {
+            let name_start = a +% 1;
+            let owner_start = b +% 1;
+            let runner_start = c +% 1;
+            let scope_start = d +% 1;
+            let scoped = equal_bytes(in row[scope_start..row.len()], in scope.tag.as_bytes());
+            let identity = container_id(in id.as_str())
+                && equal_bytes(in row[name_start..b], in row[owner_start..c])
+                && owner_valid(in row[owner_start..c]);
+            let same_owner = equal_bytes(in row[runner_start..d], in scope.runner.as_bytes());
+            let gone = stale_runner(in row[runner_start..d]);
+            if !reap_candidate(scoped, identity, owner_only, same_owner, gone) {
+                return Option::None;
+            }
+            Option::Some(id)
         },
-    };
-    let name_start = a +% 1;
-    let owner_start = b +% 1;
-    let runner_start = c +% 1;
-    let scope_start = d +% 1;
-    let scoped = equal_bytes(in row[scope_start..row.len()], in scope.tag.as_bytes());
-    let identity = container_id(in id.as_str())
-        && equal_bytes(in row[name_start..b], in row[owner_start..c])
-        && owner_valid(in row[owner_start..c]);
-    let same_owner = equal_bytes(in row[runner_start..d], in scope.runner.as_bytes());
-    let gone = stale_runner(in row[runner_start..d]);
-    if !reap_candidate(scoped, identity, owner_only, same_owner, gone) {
-        return Option::None;
     }
-    Option::Some(id)
 }
 
 fn equal_bytes(in first: Slice[u8], in second: Slice[u8]) -> bool {

@@ -230,25 +230,29 @@ fn verify_raygen_plan(
 }
 
 fn raygen_triangle() -> ChunkSeq[u8] {
-    let mut positions = ChunkSeq::new[u32]();
-    positions.push(TRIANGLE_NEGATIVE_HALF);
-    positions.push(TRIANGLE_NEGATIVE_HALF);
-    positions.push(TRIANGLE_POSITIVE_HALF);
-    positions.push(TRIANGLE_POSITIVE_HALF);
-    positions.push(TRIANGLE_NEGATIVE_HALF);
-    positions.push(TRIANGLE_POSITIVE_HALF);
-    positions.push(0);
-    positions.push(TRIANGLE_POSITIVE_HALF);
-    positions.push(TRIANGLE_POSITIVE_HALF);
+    let positions: [u32; 9] = [
+        TRIANGLE_NEGATIVE_HALF,
+        TRIANGLE_NEGATIVE_HALF,
+        TRIANGLE_POSITIVE_HALF,
+        TRIANGLE_POSITIVE_HALF,
+        TRIANGLE_NEGATIVE_HALF,
+        TRIANGLE_POSITIVE_HALF,
+        0,
+        TRIANGLE_POSITIVE_HALF,
+        TRIANGLE_POSITIVE_HALF,
+    ];
     let mut vertices = ChunkSeq::new[u8]();
     vertices.resize(positions.len() *% TRIANGLE_COORDINATE_BYTES, 0);
     for i in 0..positions.len() {
-        vertices.try_write_u32_le(
-            i *% TRIANGLE_COORDINATE_BYTES,
-            positions.try_get(i).unwrap_or(0),
-        );
+        vertices.try_write_u32_le(i *% TRIANGLE_COORDINATE_BYTES, positions[i]);
     }
     vertices
+}
+
+// Both dispatches use the same upload and readback buffers across pipeline resets.
+struct RaygenBuffers {
+    constants: ChunkSeq[u32],
+    pixels: ChunkSeq[u64],
 }
 
 fn verify_raytracing_library(
@@ -332,32 +336,34 @@ fn verify_raytracing_library(
         Result::Err(ShaderDeliveryError::DeliveryNative(status)) => return status,
         Result::Err(_) => return RAYTRACING_OPEN_ERROR,
     };
-    let mut constants = ChunkSeq::new[u32]();
-    constants.push(1);
-    constants.push(2);
-    constants.push(3);
-    constants.push(4);
+    let mut buffers = RaygenBuffers {
+        constants: ChunkSeq::new[u32](),
+        pixels: ChunkSeq::new[u64](),
+    };
+    buffers.constants.push(1);
+    buffers.constants.push(2);
+    buffers.constants.push(3);
+    buffers.constants.push(4);
     let triangle = raygen_triangle();
     let built = build_native_raytracing_scene(inout pipeline, in triangle.as_slice());
     let mut result = 0;
     if built != Result::Ok(()) {
         result = RAYTRACING_SCENE_ERROR;
     } else {
-        let mut pixels = ChunkSeq::new[u64]();
         // Change the ray after reset so stale readback cannot pass.
         for iteration in 0..2 {
             let expected = if iteration == 0 {
                 RAYGEN_EXPECTED
             } else {
                 let (red, green, blue, count) = RAYGEN_STANDARD_CONSTANTS;
-                constants.clear();
-                constants.push(red);
-                constants.push(green);
-                constants.push(blue);
-                constants.push(count);
+                buffers.constants.clear();
+                buffers.constants.push(red);
+                buffers.constants.push(green);
+                buffers.constants.push(blue);
+                buffers.constants.push(count);
                 RAYGEN_PLAN_EXPECTED
             };
-            if execute_native_raygen_word(inout pipeline, in constants.as_slice())
+            if execute_native_raygen_word(inout pipeline, in buffers.constants.as_slice())
                 != Result::Ok(expected)
             {
                 result = if iteration == 0 {
@@ -369,19 +375,20 @@ fn verify_raytracing_library(
             }
             if execute_native_raygen_frame(
                 inout pipeline,
-                in constants.as_slice(),
+                in buffers.constants.as_slice(),
                 RAY_FRAME_WIDTH,
                 RAY_FRAME_HEIGHT,
-                inout pixels,
+                inout buffers.pixels,
             )
                 != Result::Ok(())
-                || pixels.len() != (widen_u64(RAY_FRAME_WIDTH) *% widen_u64(RAY_FRAME_HEIGHT))
+                || buffers.pixels.len()
+                    != (widen_u64(RAY_FRAME_WIDTH) *% widen_u64(RAY_FRAME_HEIGHT))
             {
                 result = RAYTRACING_PLAN_ERROR;
                 break;
             }
-            for i in 0..pixels.len() {
-                if pixels.try_get(i) != Option::Some(expected +% i) {
+            for i in 0..buffers.pixels.len() {
+                if buffers.pixels.try_get(i) != Option::Some(expected +% i) {
                     result = RAYTRACING_PLAN_ERROR;
                     break;
                 }
@@ -453,22 +460,24 @@ fn verify_opacity_micromaps(
         Result::Err(ShaderDeliveryError::DeliveryNative(status)) => return status,
         Result::Err(_) => return RAYTRACING_OPEN_ERROR,
     };
-    let mut masks = ChunkSeq::new[u8]();
     let (mask, expected) = match format {
         OpacityMicromapFormat::OpacityTwoState =>
             (OMM_TRANSPARENT_LEVEL_ONE, RAYGEN_TRANSPARENT_PLAN_EXPECTED),
         OpacityMicromapFormat::OpacityFourState =>
             (OMM_UNKNOWN_TRANSPARENT_LEVEL_ONE, RAYGEN_UNKNOWN_PLAN_EXPECTED),
     };
-    masks.push(mask);
     let mut maps = ChunkSeq::new[OpacityMicromap]();
     maps.push(OpacityMicromap { byte_offset: 0, subdivision_level: 1, format });
-    let built = build_native_raytracing_scene_with_opacity(
-        inout pipeline,
-        in triangle,
-        in masks.as_slice(),
-        in maps.as_slice(),
-    );
+    let built = region opacity(cap = 1) {
+        let mut masks = opacity.seq[u8]();
+        masks.push(mask);
+        build_native_raytracing_scene_with_opacity(
+            inout pipeline,
+            in triangle,
+            in masks.as_slice(),
+            in maps.as_slice(),
+        )
+    };
     let result = if built != Result::Ok(()) {
         RAYTRACING_OMM_BUILD_ERROR
     } else if !verify_raygen_plan(inout pipeline, RAYGEN_STANDARD_CONSTANTS, expected) {

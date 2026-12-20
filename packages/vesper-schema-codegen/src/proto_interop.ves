@@ -91,15 +91,19 @@ fn field_end(in bytes: Slice[u8], wire_type: u64, start: u64) -> Option[u64] {
     Option::Some(payload_start +% size)
 }
 
+struct GroupCursor {
+    numbers: ChunkSeq[u64],
+    pos: u64,
+}
+
 // Groups are parsed iteratively so nesting is explicitly bounded. Their
 // contents remain part of the enclosing raw field, including the matching end
 // tag, which allows unknown proto2 groups to round-trip byte for byte.
 fn group_end(in bytes: Slice[u8], start: u64, first_number: u64) -> Option[u64] {
-    let mut stack = ChunkSeq::new[u64]();
-    stack.push(first_number);
-    let mut pos = start;
+    let mut groups = GroupCursor { numbers: ChunkSeq::new[u64](), pos: start };
+    groups.numbers.push(first_number);
     loop {
-        let key = match read_varint(in bytes, pos) {
+        let key = match read_varint(in bytes, groups.pos) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
@@ -109,24 +113,24 @@ fn group_end(in bytes: Slice[u8], start: u64, first_number: u64) -> Option[u64] 
             return Option::None;
         }
         if wire_type == WIRE_START_GROUP {
-            if stack.len() >= MAX_GROUP_DEPTH {
+            if groups.numbers.len() >= MAX_GROUP_DEPTH {
                 return Option::None;
             }
-            stack.push(number);
-            pos = key.next;
+            groups.numbers.push(number);
+            groups.pos = key.next;
         } else if wire_type == WIRE_END_GROUP {
-            match stack.pop() {
+            match groups.numbers.pop() {
                 Option::Some(expected) => if number != expected {
                     return Option::None;
                 },
                 Option::None => return Option::None,
             }
-            pos = key.next;
-            if stack.is_empty() {
-                return Option::Some(pos);
+            groups.pos = key.next;
+            if groups.numbers.is_empty() {
+                return Option::Some(groups.pos);
             }
         } else {
-            pos = match field_end(in bytes, wire_type, key.next) {
+            groups.pos = match field_end(in bytes, wire_type, key.next) {
                 Option::Some(value) => value,
                 Option::None => return Option::None,
             };

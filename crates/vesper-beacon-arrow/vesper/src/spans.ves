@@ -73,18 +73,24 @@ fn metadata(inout fb: Fb, k: u64) -> u64 {
     }
 }
 
+const METADATA_ENTRIES: u64 = 6;
+
 fn schema(inout fb: Fb) {
-    let mut fields: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](COLUMNS);
-    for c in 0..COLUMNS {
-        fields.push(field(inout fb, c));
+    // One u64 offset per column.
+    region schema_offsets(cap = 96) {
+        let mut fields = schema_offsets.seq[u64]();
+        fields.reserve_exact(COLUMNS);
+        for c in 0..COLUMNS {
+            fields.push(field(inout fb, c));
+        }
+        let field_vector = fb.offsets_from_slice(in fields.as_slice());
+        fields.clear();
+        for k in 0..METADATA_ENTRIES {
+            fields.push(metadata(inout fb, k));
+        }
+        let kv_vector = fb.offsets_from_slice(in fields.as_slice());
+        schema_message(inout fb, field_vector, kv_vector);
     }
-    let field_vector = fb.create_offsets(in fields);
-    let mut kv: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](6);
-    for k in 0..6 {
-        kv.push(metadata(inout fb, k));
-    }
-    let kv_vector = fb.create_offsets(in kv);
-    schema_message(inout fb, field_vector, kv_vector);
 }
 
 fn padded(n: u64) -> u64 {
@@ -96,20 +102,26 @@ fn bitmap_bytes(rows: u64) -> u64 {
 }
 
 // The record batch message for `rows` rows; returns the body length.
+const PAIR_WORDS: u64 = 2;
+const BUFFER_WORDS: u64 = 4;
+
 fn batch(inout fb: Fb, rows: u64) -> u64 {
-    let mut nodes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](COLUMNS *% 2);
-    let mut buffers: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](COLUMNS *% 4);
+    let mut nodes = ChunkSeq::new[u64]();
+    let mut buffers = ChunkSeq::new[u64]();
+    nodes.resize(COLUMNS *% PAIR_WORDS, 0);
+    buffers.resize(COLUMNS *% BUFFER_WORDS, 0);
     let bitmap = bitmap_bytes(rows);
     let mut off: u64 = 0;
     for c in 0..COLUMNS {
-        nodes.push(rows);
-        nodes.push(0);
-        buffers.push(off);
-        buffers.push(bitmap);
+        nodes.try_set(c *% PAIR_WORDS, rows);
+        let validity = c *% BUFFER_WORDS;
+        let data = validity +% PAIR_WORDS;
+        buffers.try_set(validity, off);
+        buffers.try_set(validity +% 1, bitmap);
         off = off +% padded(bitmap);
         let values = rows *% width(c);
-        buffers.push(off);
-        buffers.push(values);
+        buffers.try_set(data, off);
+        buffers.try_set(data +% 1, values);
         off = off +% padded(values);
     }
     batch_message(inout fb, rows, in nodes, in buffers, off);

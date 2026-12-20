@@ -35,7 +35,13 @@ use @vesper/ast::{
 };
 use @vesper/ast::lower::lower_source;
 use @vesper/check-data::input::{Ctx, Reader as CtxReader, read_ctx};
-use @vesper/check-data::util::push_u128_decimal;
+use @vesper/check-data::util::{
+    WorkVectors,
+    push_u128_decimal,
+    return_vector,
+    take_vector,
+    work_vectors,
+};
 use self::json::pack;
 use self::lean::{
     CMP_EQ,
@@ -144,6 +150,8 @@ const CT_TUPLE: u8 = 2;
 // and generics of the `impl`, trait impl or model whose method it is, or
 // NONE), text start and body flag.
 struct Wt {
+    name_offsets: ChunkSeq[u64],
+    name_lens: ChunkSeq[u64],
     sym: ChunkSeq[u32],
     node: ChunkSeq[u32],
     owner_ty: ChunkSeq[u32],
@@ -246,6 +254,7 @@ fn sc_reset(inout scope: Sc, mark: u64) {
 // The builder (`Builder`): the model, its node count, the inlining stack,
 // the text start of the function being walked, and the first error.
 struct B {
+    work: WorkVectors,
     terms: Tm,
     nodes: u64,
     stack: ChunkSeq[u32],
@@ -472,6 +481,7 @@ fn charge(inout builder.{err, failed, nodes}: B) -> bool {
 // A new variable; a parameter keeps its sanitized name.
 fn var(
     inout builder.{
+        work.bytes,
         terms.pool,
         terms.var_kind,
         terms.var_name_at,
@@ -485,9 +495,10 @@ fn var(
 ) -> u32 {
     let name_at = builder.terms.pool.len();
     if param {
-        let mut raw = ChunkSeq::new[u8]();
+        let mut raw = take_vector[u8](inout builder.work.bytes);
         put_name(inout raw, in ast, name);
         sanitize(inout builder.terms.pool, in raw);
+        return_vector[u8](inout builder.work.bytes, sink raw);
     }
     builder.terms.var_name_at.push(name_at);
     builder.terms.var_name_len.push(builder.terms.pool.len() -% name_at);
@@ -778,6 +789,35 @@ fn call(
     node: ExprNode,
     want: u8,
 ) -> u32 {
+    let mut text = take_vector[u8](inout builder.work.bytes);
+    let result = call_with_buffers(
+        inout builder,
+        inout scope,
+        in ast,
+        in ctx,
+        in symbols,
+        in fn_table,
+        expr_id,
+        node,
+        want,
+        inout text,
+    );
+    return_vector[u8](inout builder.work.bytes, sink text);
+    result
+}
+
+fn call_with_buffers(
+    inout builder: B,
+    inout scope: Sc,
+    in ast: Ast,
+    in ctx: Ctx,
+    in symbols: Syms,
+    in fn_table: Wt,
+    expr_id: u32,
+    node: ExprNode,
+    want: u8,
+    inout text: ChunkSeq[u8],
+) -> u32 {
     let callee = expr_at(in ast, node.a);
     if callee.kind != E_NAME {
         return unsupported(inout builder, in "a call through a function value");
@@ -793,7 +833,6 @@ fn call(
             return unsupported(inout builder, in "an inout or sink argument");
         }
     }
-    let mut text = ChunkSeq::new[u8]();
     put_name(inout text, in ast, name);
     if starts_with(in text, in "wrapping_") {
         let op = if rest_is(in text, 9, in "add") {
@@ -1315,6 +1354,37 @@ fn inline(
     name: u32,
     args: u32,
 ) -> u32 {
+    let mut values = take_vector[u32](inout builder.work.ids);
+    let mut vars = take_vector[u32](inout builder.work.ids);
+    let result = inline_with_buffers(
+        inout builder,
+        inout scope,
+        in ast,
+        in ctx,
+        in symbols,
+        in fn_table,
+        name,
+        args,
+        inout values,
+        inout vars,
+    );
+    return_vector[u32](inout builder.work.ids, sink values);
+    return_vector[u32](inout builder.work.ids, sink vars);
+    result
+}
+
+fn inline_with_buffers(
+    inout builder: B,
+    inout scope: Sc,
+    in ast: Ast,
+    in ctx: Ctx,
+    in symbols: Syms,
+    in fn_table: Wt,
+    name: u32,
+    args: u32,
+    inout values: ChunkSeq[u32],
+    inout vars: ChunkSeq[u32],
+) -> u32 {
     let fn_index = widen_u64(g32(in fn_table.by_sym.as_slice(), widen_u64(name)));
     let known = fn_index != widen_u64(NONE);
     if known {
@@ -1357,7 +1427,6 @@ fn inline(
     if list_len(in ast, args) != param_count {
         return quoted(inout builder, in ast, in "call to '", name, in "' has the wrong arity");
     }
-    let mut values = ChunkSeq::new[u32]();
     for i in 0..param_count {
         let kind = g8(in sig.kinds.as_slice(), i);
         let arg = arg_at(in ast, list_at(in ast, args, i));
@@ -1388,7 +1457,6 @@ fn inline(
     // The callee sees only its parameters.
     let callee = fn_at(in ast, g32(in fn_table.node.as_slice(), fn_index));
     let mut inner = sc_new();
-    let mut vars = ChunkSeq::new[u32]();
     for i in 0..param_count {
         let param = param_at(in ast, list_at(in ast, callee.params, i));
         let var_id = var(inout builder, in ast, NONE, g8(in sig.kinds.as_slice(), i), false);
@@ -1500,10 +1568,10 @@ fn model(
     keyed.push(0);
     sb(inout keyed, in bitvec_text);
     let digest = blake3(in keyed.as_slice());
-    let mut key = ChunkSeq::new[u8]();
-    digest_bytes(digest, inout key);
-    for i in 0..key.len() {
-        let byte = g8(in key.as_slice(), i);
+    keyed.clear();
+    digest_bytes(digest, inout keyed);
+    for i in 0..keyed.len() {
+        let byte = g8(in keyed.as_slice(), i);
         r#out.push(hex_digit(byte >> 4));
         r#out.push(hex_digit(byte & 15));
     }
@@ -1536,7 +1604,7 @@ fn word(in bytes: Slice[u8], inout reader: Rd) -> u64 {
 // records separated by 0x1e.
 pub fn proof_models(in input: Str) -> ChunkSeq[u64] {
     let answer = proof_models_bytes(in input.as_bytes());
-    pack(in answer.as_slice())
+    pack(sink answer)
 }
 
 // `proof_models` over the input bytes, its answer unpacked.
@@ -1545,11 +1613,12 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let ctx = read_ctx(inout ctx_reader, in bytes);
     let mut reader = Rd { pos: ctx_reader.pos };
     let fn_count = word(in bytes, inout reader);
-    let mut name_offsets = ChunkSeq::new[u64]();
-    let mut name_lens = ChunkSeq::new[u64]();
-    let mut fn_starts = ChunkSeq::new[u64]();
-    let mut fn_ends = ChunkSeq::new[u64]();
+    let mut work = work_vectors();
+    let mut fn_starts = take_vector[u64](inout work.words);
+    let mut fn_ends = take_vector[u64](inout work.words);
     let mut fn_table = Wt {
+        name_offsets: ChunkSeq::new[u64](),
+        name_lens: ChunkSeq::new[u64](),
         sym: ChunkSeq::new[u32](),
         node: ChunkSeq::new[u32](),
         owner_ty: ChunkSeq::new[u32](),
@@ -1559,8 +1628,8 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         by_sym: ChunkSeq::new[u32](),
     };
     for i in 0..fn_count {
-        name_offsets.push(word(in bytes, inout reader));
-        name_lens.push(word(in bytes, inout reader));
+        fn_table.name_offsets.push(word(in bytes, inout reader));
+        fn_table.name_lens.push(word(in bytes, inout reader));
         fn_starts.push(word(in bytes, inout reader));
         fn_ends.push(word(in bytes, inout reader));
         fn_table.delta.push(word(in bytes, inout reader));
@@ -1584,9 +1653,9 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let lowered = lower_source(in text);
     let mut ast = lowered.ast;
     for i in 0..fn_count {
-        let name_at = names_at +% g64(in name_offsets.as_slice(), i);
+        let name_at = names_at +% g64(in fn_table.name_offsets.as_slice(), i);
         let name = match String::from_utf8(
-            in bytes[name_at..(name_at +% g64(in name_lens.as_slice(), i))]
+            in bytes[name_at..(name_at +% g64(in fn_table.name_lens.as_slice(), i))]
         ) {
             Option::Some(x) => x,
             Option::None => String::new(),
@@ -1603,9 +1672,9 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     }
     // Every function tree: top-level functions and the methods of impls,
     // trait impls and models, each with its owner's self type and generics.
-    let mut fn_nodes = ChunkSeq::new[u32]();
-    let mut fn_owner_tys = ChunkSeq::new[u32]();
-    let mut fn_owner_generics = ChunkSeq::new[u32]();
+    let mut fn_nodes = take_vector[u32](inout work.ids);
+    let mut fn_owner_tys = take_vector[u32](inout work.ids);
+    let mut fn_owner_generics = take_vector[u32](inout work.ids);
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, g32(in ast.m_items.as_slice(), i));
         if item.kind == ITEM_FUNCTION {
@@ -1648,7 +1717,13 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         fn_table.owner_generics.push(owner_generics);
     }
     let symbols = syms(in ast);
+    return_vector[u64](inout work.words, sink fn_starts);
+    return_vector[u64](inout work.words, sink fn_ends);
+    return_vector[u32](inout work.ids, sink fn_nodes);
+    return_vector[u32](inout work.ids, sink fn_owner_tys);
+    return_vector[u32](inout work.ids, sink fn_owner_generics);
     let mut builder = B {
+        work,
         terms: tm_new(),
         nodes: 0,
         stack: ChunkSeq::new[u32](),
@@ -1670,8 +1745,6 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
             in fn_table,
             in bytes,
             names_at,
-            in name_offsets,
-            in name_lens,
             fn_count,
         );
     }
@@ -1688,8 +1761,6 @@ fn all(
     in fn_table: Wt,
     in bytes: Slice[u8],
     names_at: u64,
-    in name_offsets: ChunkSeq[u64],
-    in name_lens: ChunkSeq[u64],
     fn_count: u64,
 ) {
     let mut count: u64 = 0;
@@ -1704,8 +1775,8 @@ fn all(
             r#out.push(30);
         }
         count = count +% 1;
-        let name_at = names_at +% g64(in name_offsets.as_slice(), i);
-        r#out.extend(in bytes[name_at..(name_at +% g64(in name_lens.as_slice(), i))]);
+        let name_at = names_at +% g64(in fn_table.name_offsets.as_slice(), i);
+        r#out.extend(in bytes[name_at..(name_at +% g64(in fn_table.name_lens.as_slice(), i))]);
         r#out.push(31);
         model(inout builder, inout r#out, in ast, in ctx, in symbols, in fn_table, i);
     }

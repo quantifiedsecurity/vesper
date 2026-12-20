@@ -1393,14 +1393,14 @@ fn set_prune(inout v.{prune}: V, pc: u64) {
 
 fn check_cfg(inout v: V) eff [Fail[VErr]] {
     let n = v.n;
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    starts.push(0);
+    v.work.clear();
+    v.work.push(0);
     for pc in 0..n {
         if is_start(in v, pc) {
             match insn_at(in v, pc) {
                 Insn::Call(CallTarget::Local(off)) => {
                     let t = target(inout v, pc, widen_i64(off));
-                    starts.push(t);
+                    v.work.push(t);
                 },
                 Insn::LdImm64 { dst, imm } => match imm {
                     Imm64::Pseudo { src, imm_lo, imm_hi } => {
@@ -1425,7 +1425,7 @@ fn check_cfg(inout v: V) eff [Fail[VErr]] {
                             v.cb_entry.try_set(t, true);
                             v.func_refs.push(pc);
                             v.func_refs.push(t);
-                            starts.push(t);
+                            v.work.push(t);
                         }
                     },
                     _ => {},
@@ -1435,16 +1435,15 @@ fn check_cfg(inout v: V) eff [Fail[VErr]] {
         }
     }
     // sort and deduplicate
-    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..starts.len() {
-        let s = sq(in starts.as_slice(), i);
+    for i in 0..v.work.len() {
+        let s = sq(in v.work.as_slice(), i);
         let mut at: u64 = 0;
         let mut dup = false;
         loop {
-            if !(at < sorted.len()) {
+            if !(at < v.sub_start.len()) {
                 break;
             }
-            let x = sq(in sorted.as_slice(), at);
+            let x = sq(in v.sub_start.as_slice(), at);
             if x == s {
                 dup = true;
                 break;
@@ -1455,24 +1454,23 @@ fn check_cfg(inout v: V) eff [Fail[VErr]] {
             at = at +% 1;
         }
         if !dup {
-            sorted.push(0);
-            let mut j = sorted.len() -% 1;
+            v.sub_start.push(0);
+            let mut j = v.sub_start.len() -% 1;
             loop {
                 if !(j > at) {
                     break;
                 }
-                let prev = sq(in sorted.as_slice(), j -% 1);
-                sorted.try_set(j, prev);
+                let prev = sq(in v.sub_start.as_slice(), j -% 1);
+                v.sub_start.try_set(j, prev);
                 j = j -% 1;
             }
-            sorted.try_set(at, s);
+            v.sub_start.try_set(at, s);
         }
     }
-    let ns = sorted.len();
+    let ns = v.sub_start.len();
     for i in 0..ns {
-        v.sub_start.push(sq(in sorted.as_slice(), i));
         if (i +% 1) < ns {
-            v.sub_end.push(sq(in sorted.as_slice(), i +% 1));
+            v.sub_end.push(sq(in v.sub_start.as_slice(), i +% 1));
         } else {
             v.sub_end.push(n);
         }
@@ -1535,16 +1533,16 @@ fn check_cfg(inout v: V) eff [Fail[VErr]] {
     // reachability from every subprogram entry
     let mut seen: ChunkSeq[bool] = ChunkSeq::new[bool]();
     seen.resize(n, false);
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    v.work.clear();
     for i in 0..ns {
-        stack.push(sq(in v.sub_start.as_slice(), i));
+        v.work.push(sq(in v.sub_start.as_slice(), i));
     }
     loop {
-        if stack.is_empty() {
+        if v.work.is_empty() {
             break;
         }
-        let pc = sq(in stack.as_slice(), stack.len() -% 1);
-        stack.truncate(stack.len() -% 1);
+        let pc = sq(in v.work.as_slice(), v.work.len() -% 1);
+        v.work.truncate(v.work.len() -% 1);
         if !sqb(in seen.as_slice(), pc) {
             seen.try_set(pc, true);
             let i = insn_at(in v, pc);
@@ -1553,18 +1551,18 @@ fn check_cfg(inout v: V) eff [Fail[VErr]] {
                 Insn::Exit => {},
                 Insn::Ja { off } => {
                     let t = target(inout v, pc, widen_i64(off));
-                    stack.push(t);
+                    v.work.push(t);
                 },
                 Insn::Jcond { wide, op, dst, src, off } => {
                     let t = target(inout v, pc, widen_i64(off));
-                    stack.push(t);
+                    v.work.push(t);
                     if next < n {
-                        stack.push(next);
+                        v.work.push(next);
                     }
                 },
                 _ => {
                     if next < n {
-                        stack.push(next);
+                        v.work.push(next);
                     }
                 },
             }
@@ -4103,18 +4101,20 @@ fn run(inout v: V) -> u64 eff [Fail[VErr]] {
     let ns = nsub(in v);
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut frames: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ids.resize(ns, 0);
+    frames.resize(ns, 0);
     for i in 0..ns {
-        ids.push(i);
-        frames.push(wrapping_u32(round_stack(sq(in v.depth.as_slice(), i))));
+        ids.try_set(i, i);
+        frames.try_set(i, wrapping_u32(round_stack(sq(in v.depth.as_slice(), i))));
     }
-    let mut calls: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    v.work.clear();
     for p in 0..v.n {
         if is_start(in v, p) {
             match insn_at(in v, p) {
                 Insn::Call(CallTarget::Local(off)) => {
                     let t = bits(signed(p) +% 1 +% widen_i64(off));
-                    calls.push(subprog_of(in v, p));
-                    calls.push(subprog_of(in v, t));
+                    v.work.push(subprog_of(in v, p));
+                    v.work.push(subprog_of(in v, t));
                 },
                 _ => {},
             }
@@ -4125,14 +4125,14 @@ fn run(inout v: V) -> u64 eff [Fail[VErr]] {
     for i in 0..nrefs {
         let at = sq(in v.func_refs.as_slice(), i *% 2);
         let entry = sq(in v.func_refs.as_slice(), i *% 2 +% 1);
-        calls.push(subprog_of(in v, at));
-        calls.push(subprog_of(in v, entry));
+        v.work.push(subprog_of(in v, at));
+        v.work.push(subprog_of(in v, entry));
     }
     let none_indirect: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let res = check_stack(
         in ids.as_slice(),
         in frames.as_slice(),
-        in calls.as_slice(),
+        in v.work.as_slice(),
         in none_indirect.as_slice(),
         0,
         STACK_LIMIT,
@@ -4169,9 +4169,14 @@ fn run(inout v: V) -> u64 eff [Fail[VErr]] {
         raise_at(none());
     }
     // report: worst stack, then the call edges for the Rust call graph
-    v.work.clear();
-    v.work.push(sq(in res.as_slice(), 1));
-    v.work.extend(in calls.as_slice());
+    v.work.push(0);
+    let mut at = v.work.len() -% 1;
+    while at > 0 {
+        let prev = sq(in v.work.as_slice(), at -% 1);
+        v.work.try_set(at, prev);
+        at = at -% 1;
+    }
+    v.work.try_set(0, sq(in res.as_slice(), 1));
     sq(in res.as_slice(), 1)
 }
 

@@ -1,3 +1,4 @@
+use @vesper-std/intern::symbol_from_id;
 // A struct update (`C { a: 1, ..base }`) as a destructuring `let` and a plain
 // construction, in the same traversal: `desugar_struct_updates` is the
 // rewrite the checker checks again once a module's updates typed without a
@@ -52,7 +53,7 @@ use self::{
     list_at,
     list_len,
     none,
-    push_symbol,
+    read_expr,
     symbol_eq,
 };
 use self::lower::push_decimal;
@@ -1403,14 +1404,13 @@ const TAKEN: u8 = 1;
 
 // Whether the symbol `sym` is spelled like a distinct group's index.
 pub fn is_distinct_name(in a: Ast, sym: u32) -> bool {
-    let mut bytes = ChunkSeq::new[u8]();
-    push_symbol(in a, sym, inout bytes);
+    let (start, end) = a.names.span(symbol_from_id(sym));
     let prefix = DISTINCT_PREFIX.as_bytes();
-    if bytes.len() < prefix.len() {
+    if end -% start < prefix.len() {
         return false;
     }
     for i in 0..prefix.len() {
-        if bytes.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(1) {
+        if a.names.text_byte(start +% i).unwrap_or(0) != prefix.try_get(i).unwrap_or(1) {
             return false;
         }
     }
@@ -1470,10 +1470,10 @@ fn element_argument(in r: Rewrite, arg: ArgNode) -> u32 {
 
 // The text of a member name: `$ix`, the pass, `x`, the group count, `_` and
 // the member's position.
-fn group_member(inout r: Rewrite, group: u64, member: u64) -> u32 {
+fn group_member(inout r.{ast.names}: Rewrite, pass: u64, group: u64, member: u64) -> u32 {
     let mut text = String::new();
     text.push_str(in DISTINCT_PREFIX);
-    push_decimal(inout text, r.pass);
+    push_decimal(inout text, pass);
     text.push_str(in GROUP_SEPARATOR);
     push_decimal(inout text, group);
     text.push_str(in MEMBER_SEPARATOR);
@@ -1484,26 +1484,39 @@ fn group_member(inout r: Rewrite, group: u64, member: u64) -> u32 {
 // An expression of `kind` whose span runs from the start of `first` to one
 // byte past the end of `last`: it encloses both, as the checker's loan scan
 // reads a name inside an argument by span.
-fn cover(inout r: Rewrite, kind: u8, first: u32, last: u32, a: u32, b: u32, c: u32) -> u32 {
-    let start = widen_u64(expr_at(in r.ast, first).start);
-    let end = widen_u64(expr_at(in r.ast, last).end) +% 1;
+fn cover(
+    inout r.{ast.exprs, next}: Rewrite,
+    kind: u8,
+    first: u32,
+    last: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+) -> u32 {
+    let start = widen_u64(read_expr(in r.ast.exprs, first).start);
+    let end = widen_u64(read_expr(in r.ast.exprs, last).end) +% 1;
     if r.next < end {
         r.next = end;
     }
     alloc_expr(inout r, kind, start, end, a, b, c)
 }
 
-fn binary_node(inout r: Rewrite, in op: Str, left: u32, right: u32) -> u32 {
+fn binary_node(
+    inout r.{ast.exprs, ast.names, next}: Rewrite,
+    in op: Str,
+    left: u32,
+    right: u32,
+) -> u32 {
     let operator = r.ast.names.intern(in op).id();
     cover(inout r, EX_BINARY, left, right, operator, left, right)
 }
 
-fn index_type_node(inout r: Rewrite) -> u32 {
+fn index_type_node(inout r.{ast.names, ast.types}: Rewrite) -> u32 {
     let u64_name = r.ast.names.intern(in INDEX_TYPE).id();
     alloc_type(inout r, TYPE_NAMED, u64_name, 0)
 }
 
-fn expression_statement(inout r: Rewrite, value: u32) -> u32 {
+fn expression_statement(inout r.{ast.stmts}: Rewrite, value: u32) -> u32 {
     r.ast.stmts
         .alloc(StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value: value, mutable: false })
         .raw()
@@ -1514,9 +1527,52 @@ fn expression_statement(inout r: Rewrite, value: u32) -> u32 {
 // all distinct literals) are bound to a distinct group checked before the call.
 // Whether it rewrote the call.
 fn distinct_groups(inout r: Rewrite, id: u32, node: ExprNode) -> bool {
+    let mut sites = take_vector[u32](inout r.scratch.ids);
+    let mut passes = take_vector[u8](inout r.scratch.bytes);
+    let mut taken = take_vector[u8](inout r.scratch.bytes);
+    let mut lets = take_vector[u32](inout r.scratch.ids);
+    let mut positions = take_vector[u64](inout r.scratch.words);
+    let mut checks = take_vector[u32](inout r.scratch.ids);
+    let mut members = take_vector[u64](inout r.scratch.words);
+    let mut names = take_vector[u32](inout r.scratch.ids);
+    let result = distinct_groups_with_buffers(
+        inout r,
+        id,
+        node,
+        inout sites,
+        inout passes,
+        inout taken,
+        inout lets,
+        inout positions,
+        inout checks,
+        inout members,
+        inout names,
+    );
+    return_vector[u32](inout r.scratch.ids, sink sites);
+    return_vector[u8](inout r.scratch.bytes, sink passes);
+    return_vector[u8](inout r.scratch.bytes, sink taken);
+    return_vector[u32](inout r.scratch.ids, sink lets);
+    return_vector[u64](inout r.scratch.words, sink positions);
+    return_vector[u32](inout r.scratch.ids, sink checks);
+    return_vector[u64](inout r.scratch.words, sink members);
+    return_vector[u32](inout r.scratch.ids, sink names);
+    result
+}
+
+fn distinct_groups_with_buffers(
+    inout r: Rewrite,
+    id: u32,
+    node: ExprNode,
+    inout sites: ChunkSeq[u32],
+    inout passes: ChunkSeq[u8],
+    inout taken: ChunkSeq[u8],
+    inout lets: ChunkSeq[u32],
+    inout positions: ChunkSeq[u64],
+    inout checks: ChunkSeq[u32],
+    inout members: ChunkSeq[u64],
+    inout names: ChunkSeq[u32],
+) -> bool {
     let total = list_len(in r.ast, node.c);
-    let mut sites = ChunkSeq::new[u32]();
-    let mut passes = ChunkSeq::new[u8]();
     for i in 0..total {
         let arg_id = list_at(in r.ast, node.c, i);
         if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
@@ -1530,21 +1586,17 @@ fn distinct_groups(inout r: Rewrite, id: u32, node: ExprNode) -> bool {
     if sites.len() < MIN_GROUP_MEMBERS {
         return false;
     }
-    let mut taken = ChunkSeq::new[u8]();
     for _ in 0..sites.len() {
         taken.push(NOT_TAKEN);
     }
-    let mut lets = ChunkSeq::new[u32]();
     // The argument position of each `let`, to evaluate the indices in
     // argument order whatever their groups.
-    let mut positions = ChunkSeq::new[u64]();
-    let mut checks = ChunkSeq::new[u32]();
     for k in 0..sites.len() {
         if taken.try_get(k).unwrap_or(TAKEN) == TAKEN {
             continue;
         }
         let lead = expr_at(in r.ast, sites.try_get(k).unwrap_or(none()));
-        let mut members = ChunkSeq::new[u64]();
+        members.clear();
         for j in k..sites.len() {
             let other = expr_at(in r.ast, sites.try_get(j).unwrap_or(none()));
             if taken.try_get(j).unwrap_or(TAKEN) == NOT_TAKEN
@@ -1581,12 +1633,13 @@ fn distinct_groups(inout r: Rewrite, id: u32, node: ExprNode) -> bool {
         }
         r.count = r.count +% 1;
         let group = r.count;
-        let mut names = ChunkSeq::new[u32]();
+        names.clear();
         for m in 0..members.len() {
             let at = u64_at(in members, m);
             let site = sites.try_get(at).unwrap_or(none());
             let element = expr_at(in r.ast, site);
-            let name = group_member(inout r, group, m);
+            let pass = r.pass;
+            let name = group_member(inout r, pass, group, m);
             names.push(name);
             let ty = index_type_node(inout r);
             lets.push(element_let(inout r, name, ty, element.b));
@@ -1684,15 +1737,16 @@ fn rewrite_sequence_swap(inout r: Rewrite, id: u32, node: ExprNode) {
     r.count = r.count +% 1;
     let group = r.count;
     let begin = fresh(inout r);
-    let mut lets = ChunkSeq::new[u32]();
-    let mut names = ChunkSeq::new[u32]();
+    let mut lets = take_vector[u32](inout r.scratch.ids);
+    let mut names = take_vector[u32](inout r.scratch.ids);
     for m in 0..SWAP_OPERANDS {
         let arg_id = list_at(in r.ast, node.c, m);
         let value = match r.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
             Option::Some(arg) => arg.expr,
             Option::None => none(),
         };
-        let name = group_member(inout r, group, m);
+        let pass = r.pass;
+        let name = group_member(inout r, pass, group, m);
         names.push(name);
         let ty = index_type_node(inout r);
         lets.push(element_let(inout r, name, ty, value));
@@ -1714,7 +1768,7 @@ fn rewrite_sequence_swap(inout r: Rewrite, id: u32, node: ExprNode) {
     // `swap(inout base[a], inout base[b])`
     let swap_name = r.ast.names.intern(in SWAP_NAME).id();
     let swap_callee = name_use(inout r, swap_name);
-    let mut swap_args = ChunkSeq::new[u32]();
+    let mut swap_args = take_vector[u32](inout r.scratch.ids);
     let mut last = swap_callee;
     for m in 0..SWAP_OPERANDS {
         let element_base = respan_place(inout r, base);
@@ -1734,6 +1788,9 @@ fn rewrite_sequence_swap(inout r: Rewrite, id: u32, node: ExprNode) {
     let block = alloc_expr(inout r, EX_BLOCK, begin, end, statements, branch, none());
     let outer = expr_at(in r.ast, block);
     let installed = r.ast.exprs.set(idx_from_raw[ExprNode](id), outer);
+    return_vector[u32](inout r.scratch.ids, sink swap_args);
+    return_vector[u32](inout r.scratch.ids, sink names);
+    return_vector[u32](inout r.scratch.ids, sink lets);
 }
 
 // The names of the methods of `list` (methods of an impl, trait or

@@ -72,7 +72,7 @@ use @vesper/check-core-typing::exprs::ROW_BOUND_BY_TRAIT;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::names::{RECEIVER_INOUT_MARKER, RECEIVER_IN_MARKER, RECEIVER_SINK_MARKER};
 use @vesper/check-data::types::TyPass;
-use @vesper/check-data::util::{n32, push_decimal, u32_at, u8_at, w};
+use @vesper/check-data::util::{n32, push_decimal, return_vector, take_vector, u32_at, u8_at, w};
 
 // `ItemNode::kind`.
 const ITEM_FN: u8 = 2;
@@ -184,6 +184,7 @@ const PROJECTION_ASSOC: u64 = 2;
 
 // A deep copy of functions inside one `Ast`.
 pub struct AstCloner {
+    effect_buffers: ChunkSeq[ChunkSeq[u32]],
     // The type parameters replaced, and the type nodes that replace them.
     from: ChunkSeq[u32],
     to: ChunkSeq[u32],
@@ -229,6 +230,7 @@ pub struct AstCloner {
 
 pub fn cloner_new() -> AstCloner {
     AstCloner {
+        effect_buffers: ChunkSeq::new[ChunkSeq[u32]](),
         from: ChunkSeq::new[u32](),
         to: ChunkSeq::new[u32](),
         relocate: false,
@@ -568,10 +570,11 @@ fn resolve_projection(inout a: Ast, inout cl: AstCloner, t: u32, n: TypeNode) ->
     }
     let pos_count = trait_ref_pos_count(in a, trait_node.b);
     if pos_count != 0 {
-        let mut cloned_pos = ChunkSeq::with_capacity[u32](pos_count);
+        let mut cloned_pos = ChunkSeq::new[u32]();
+        cloned_pos.resize(pos_count, none());
         for i in 0..pos_count {
             let raw_arg = trait_ref_pos_at(in a, trait_node.b, i);
-            cloned_pos.push(clone_type(inout a, inout cl, raw_arg));
+            let _ = cloned_pos.try_set(i, clone_type(inout a, inout cl, raw_arg));
         }
         let mut full_key = String::new();
         if push_trait_self_key(in a, trait_name, in cloned_pos, self_ty, inout full_key) {
@@ -702,7 +705,7 @@ fn clone_effects(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
     }
     let n = a.effects
         .get_or(idx_from_raw[EffectsNode](e), EffectsNode { instances: 0, tail: none() });
-    let mut spliced = ChunkSeq::new[u32]();
+    let mut spliced = take_vector[u32](inout cl.effect_buffers);
     let mut row_var_sym = none();
     for i in 0..list_len(in a, n.instances) {
         let inst_id = list_at(in a, n.instances, i);
@@ -768,7 +771,7 @@ fn clone_effects(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
         }
     }
     if tail != none() {
-        let mut filtered = ChunkSeq::with_capacity[u32](spliced.len());
+        let mut kept: u64 = 0;
         for i in 0..spliced.len() {
             let item_id = u32_at(in spliced, i);
             let item = a.effect_nodes.get_or(
@@ -776,10 +779,11 @@ fn clone_effects(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
                 EffectNode { label: none(), name: none(), args: 0 },
             );
             if !(symbol_eq(in a, item.name, in ROW_VAR_EFFECT_NAME) && item.label == tail) {
-                filtered.push(item_id);
+                let _ = spliced.try_set(kept, item_id);
+                kept = kept +% 1;
             }
         }
-        spliced = filtered;
+        spliced.truncate(kept);
     } else if !spliced.is_empty() {
         let last_id = u32_at(in spliced, spliced.len() -% 1);
         let last = a.effect_nodes.get_or(
@@ -795,6 +799,7 @@ fn clone_effects(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
         }
     }
     let instances = list_new(inout a, in spliced);
+    return_vector[u32](inout cl.effect_buffers, sink spliced);
     a.effects.alloc(EffectsNode { instances, tail }).raw()
 }
 
@@ -1875,9 +1880,10 @@ fn collect_bindings(
             }
             let self_key_sym = b.names.intern(in self_key.as_str()).id();
             let pos_count = trait_ref_pos_count(in a, r.args);
-            let mut pos_args = ChunkSeq::with_capacity[u32](pos_count);
+            let mut pos_args = ChunkSeq::new[u32]();
+            pos_args.resize(pos_count, none());
             for p in 0..pos_count {
-                pos_args.push(trait_ref_pos_at(in a, r.args, p));
+                let _ = pos_args.try_set(p, trait_ref_pos_at(in a, r.args, p));
             }
             let full_key_sym = if pos_count == 0 {
                 self_key_sym
@@ -2213,15 +2219,15 @@ fn coerce_ast_row_arg(inout b: Ast, in src: Ast, owner_generics: u32, arg_ty: u3
                 return b.types.alloc(TypeNode { kind: TYPE_ROW, a: effs, b: 0, c: 0, d: 0 }).raw();
             }
         }
-        let mut items = ChunkSeq::with_capacity[u32](elem_count);
+        let mark = b.list_mark();
         for i in 0..elem_count {
             let elem = type_at(in src, list_at(in src, n.b, i));
             let eff_node = b.effect_nodes
                 .alloc(EffectNode { label: none(), name: elem.a, args: elem.b })
                 .raw();
-            items.push(eff_node);
+            b.list_word(eff_node);
         }
-        let inst_list = list_new(inout b, in items);
+        let inst_list = b.finish_list(mark);
         let effs = b.effects.alloc(EffectsNode { instances: inst_list, tail: none() }).raw();
         return b.types.alloc(TypeNode { kind: TYPE_ROW, a: effs, b: 0, c: 0, d: 0 }).raw();
     }
@@ -2233,9 +2239,9 @@ fn coerce_ast_row_arg(inout b: Ast, in src: Ast, owner_generics: u32, arg_ty: u3
         let eff_node = b.effect_nodes
             .alloc(EffectNode { label: none(), name: n.a, args: n.b })
             .raw();
-        let mut items = ChunkSeq::new[u32]();
-        items.push(eff_node);
-        let inst_list = list_new(inout b, in items);
+        let mark = b.list_mark();
+        b.list_word(eff_node);
+        let inst_list = b.finish_list(mark);
         let effs = b.effects.alloc(EffectsNode { instances: inst_list, tail: none() }).raw();
         return b.types.alloc(TypeNode { kind: TYPE_ROW, a: effs, b: 0, c: 0, d: 0 }).raw();
     }
@@ -2246,17 +2252,41 @@ fn coerce_ast_row_arg(inout b: Ast, in src: Ast, owner_generics: u32, arg_ty: u3
     arg_ty
 }
 
+fn has_synth(in b: Ast, start: u64, sym: u32) -> bool {
+    for i in start..b.list_mark() {
+        if generic_node_at(in b, u32_at(in b.list_spare, i)).name == sym {
+            return true;
+        }
+    }
+    false
+}
+
+struct OwnerBounds {
+    indices: ChunkSeq[u64],
+    generics: ChunkSeq[u32],
+}
+
+fn record_owner(inout owners.{generics, indices}: OwnerBounds, generics: u32) {
+    for k in 0..owners.indices.len() {
+        let bi = owners.indices.try_get(k).unwrap_or(0);
+        if u32_at(in owners.generics, bi) == none() {
+            let _ = owners.generics.try_set(bi, generics);
+        }
+    }
+}
+
 fn prepare_function_owner_bounds(
+    inout owners.{indices}: OwnerBounds,
     inout b: Ast,
     in src: Ast,
     in traits: ChunkSeq[u32],
     owner_sym: u32,
     leading_generics: u32,
     fn_generics: u32,
-    inout cl: AstCloner,
+    inout cl.{bound_assoc, bound_self, bound_trait, bound_ty}: AstCloner,
 ) -> (bool, u32, u32) {
     let mut has_any_bound = false;
-    let mut bound_indices = ChunkSeq::new[u64]();
+    owners.indices.clear();
     for bi in 0..src.m_bounds.len() {
         let bn = src.bounds.get_or(
             idx_from_raw[BoundNode](u32_at(in src.m_bounds, bi)),
@@ -2264,28 +2294,28 @@ fn prepare_function_owner_bounds(
         );
         if bn.owner == owner_sym && !is_dyn_parameter(in src, bn.param) {
             has_any_bound = true;
-            bound_indices.push(bi);
+            owners.indices.push(bi);
         }
     }
     if !has_any_bound {
-        let mut combined = ChunkSeq::new[u32]();
+        let combined = b.list_mark();
         for i in 0..list_len(in src, leading_generics) {
-            combined.push(list_at(in src, leading_generics, i));
+            b.list_word(list_at(in src, leading_generics, i));
         }
         for i in 0..list_len(in src, fn_generics) {
-            combined.push(list_at(in src, fn_generics, i));
+            b.list_word(list_at(in src, fn_generics, i));
         }
-        let all_list = list_new(inout b, in combined);
+        let all_list = b.finish_list(combined);
         return (false, fn_generics, all_list);
     }
-    let mut new_fn_gens = ChunkSeq::new[u32]();
+    let new_fn_gens = b.list_mark();
     for i in 0..list_len(in src, fn_generics) {
         let gid = list_at(in src, fn_generics, i);
         let g = generic_node_at(in src, gid);
         let mut row_bound = false;
         if g.row {
-            for k in 0..bound_indices.len() {
-                let bi = bound_indices.try_get(k).unwrap_or(0);
+            for k in 0..owners.indices.len() {
+                let bi = owners.indices.try_get(k).unwrap_or(0);
                 let bn = src.bounds.get_or(
                     idx_from_raw[BoundNode](u32_at(in src.m_bounds, bi)),
                     BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
@@ -2303,14 +2333,14 @@ fn prepare_function_owner_bounds(
             let upgraded = b.generics
                 .alloc(GenericNode { name: g.name, bound: ROW_BOUND_BY_TRAIT, row: true })
                 .raw();
-            new_fn_gens.push(upgraded);
+            b.list_word(upgraded);
         } else {
-            new_fn_gens.push(gid);
+            b.list_word(gid);
         }
     }
-    let mut added_synths = ChunkSeq::new[u32]();
-    for k in 0..bound_indices.len() {
-        let bi = bound_indices.try_get(k).unwrap_or(0);
+    let synth_start = b.list_mark();
+    for k in 0..owners.indices.len() {
+        let bi = owners.indices.try_get(k).unwrap_or(0);
         let bn = src.bounds.get_or(
             idx_from_raw[BoundNode](u32_at(in src.m_bounds, bi)),
             BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
@@ -2339,23 +2369,24 @@ fn prepare_function_owner_bounds(
                 })
                     .raw();
                 cl.bind_param_assoc(bn.param, tr.name, adecl.name, synth_ty);
-                if !contains_sym(in added_synths, synth_sym) {
-                    added_synths.push(synth_sym);
+                if !has_synth(in b, synth_start, synth_sym) {
                     let synth_gen = b.generics
                         .alloc(GenericNode { name: synth_sym, bound: adecl.bound, row: false })
                         .raw();
-                    new_fn_gens.push(synth_gen);
+                    b.list_word(synth_gen);
                 }
             }
         }
     }
-    let updated_fn_list = list_new(inout b, in new_fn_gens);
-    let mut combined = ChunkSeq::new[u32]();
+    let updated_fn_list = b.finish_list(new_fn_gens);
+    let combined = b.list_mark();
     for i in 0..list_len(in src, leading_generics) {
-        combined.push(list_at(in src, leading_generics, i));
+        b.list_word(list_at(in src, leading_generics, i));
     }
-    combined.extend(in new_fn_gens.as_slice());
-    let all_list = list_new(inout b, in combined);
+    for i in 0..list_len(in b, updated_fn_list) {
+        b.list_word(list_at(in b, updated_fn_list, i));
+    }
+    let all_list = b.finish_list(combined);
     (true, updated_fn_list, all_list)
 }
 
@@ -2364,12 +2395,12 @@ fn prepare_conf_where_bounds(
     in src: Ast,
     in traits: ChunkSeq[u32],
     c: ConfNode,
-    inout cl: AstCloner,
+    inout cl.{bound_assoc, bound_self, bound_trait, bound_ty}: AstCloner,
 ) -> u32 {
     if list_len(in src, c.generics) == 0 || list_len(in src, c.wheres) == 0 {
         return c.generics;
     }
-    let mut new_gens = ChunkSeq::new[u32]();
+    let new_gens = b.list_mark();
     for i in 0..list_len(in src, c.generics) {
         let gid = list_at(in src, c.generics, i);
         let g = generic_node_at(in src, gid);
@@ -2390,12 +2421,12 @@ fn prepare_conf_where_bounds(
             let upgraded = b.generics
                 .alloc(GenericNode { name: g.name, bound: ROW_BOUND_BY_TRAIT, row: true })
                 .raw();
-            new_gens.push(upgraded);
+            b.list_word(upgraded);
         } else {
-            new_gens.push(gid);
+            b.list_word(gid);
         }
     }
-    let mut added_synths = ChunkSeq::new[u32]();
+    let synth_start = b.list_mark();
     for wi in 0..list_len(in src, c.wheres) {
         let wh = where_at(in src, list_at(in src, c.wheres, wi));
         let wh_ty = type_at(in src, wh.ty);
@@ -2427,17 +2458,16 @@ fn prepare_conf_where_bounds(
                 })
                     .raw();
                 cl.bind_param_assoc(param_sym, tr.name, adecl.name, synth_ty);
-                if !contains_sym(in added_synths, synth_sym) {
-                    added_synths.push(synth_sym);
+                if !has_synth(in b, synth_start, synth_sym) {
                     let synth_gen = b.generics
                         .alloc(GenericNode { name: synth_sym, bound: adecl.bound, row: false })
                         .raw();
-                    new_gens.push(synth_gen);
+                    b.list_word(synth_gen);
                 }
             }
         }
     }
-    list_new(inout b, in new_gens)
+    b.finish_list(new_gens)
 }
 
 fn trait_has_static_method(in a: Ast, tr: TraitNode) -> bool {
@@ -2466,15 +2496,28 @@ fn trait_has_static_method(in a: Ast, tr: TraitNode) -> bool {
 }
 
 fn configure_plain_stub_projections(
-    inout b: Ast,
+    inout b.{generics, list_spare, names, types}: Ast,
     in src: Ast,
     in env: AstCloner,
     tr: TraitNode,
     self_name: u32,
     any_name: u32,
     projection_name: u32,
-    inout stub_generics: ChunkSeq[u32],
-    inout copy: AstCloner,
+    inout copy.{
+        any_sym,
+        decl_assoc,
+        decl_trait,
+        env_assoc,
+        env_key,
+        env_trait,
+        env_ty,
+        own_assoc,
+        own_trait,
+        own_ty,
+        project,
+        projection_sym,
+        self_sym
+    }: AstCloner,
 ) {
     if list_len(in src, tr.assoc) == 0 {
         return;
@@ -2491,7 +2534,7 @@ fn configure_plain_stub_projections(
         let assoc_gen_node = b.generics
             .alloc(GenericNode { name: assoc_gen_sym, bound: adecl.bound, row: false })
             .raw();
-        stub_generics.push(assoc_gen_node);
+        b.list_word(assoc_gen_node);
         let assoc_ty = b.types.alloc(TypeNode {
             kind: TYPE_NAMED,
             a: assoc_gen_sym,
@@ -2723,10 +2766,10 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
         for j in 0..list_len(in src, tr.methods) {
             let m = list_at(in src, tr.methods, j);
             let method = fn_at(in src, m);
-            let mut stub_gens = ChunkSeq::new[u32]();
-            stub_gens.push(stub_self_generic);
+            let stub_gens = b.list_mark();
+            b.list_word(stub_self_generic);
             for k in 0..list_len(in src, tr.generics) {
-                stub_gens.push(list_at(in src, tr.generics, k));
+                b.list_word(list_at(in src, tr.generics, k));
             }
             let name = stub_function_name(in src, tr.name, method.name);
             let symbol = b.names.intern(in name.as_str()).id();
@@ -2739,10 +2782,9 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
                 self_name,
                 any_name,
                 projection_name,
-                inout stub_gens,
                 inout copy,
             );
-            let generics = list_new(inout b, in stub_gens);
+            let generics = b.finish_list(stub_gens);
             copy.substitute(self_name, self_type);
             copy.relocated(method.start, next);
             let f = clone_function(inout b, inout copy, m, symbol, generics, self_type);
@@ -2758,10 +2800,10 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
         for j in 0..list_len(in src, tr.methods) {
             let m = list_at(in src, tr.methods, j);
             let method = fn_at(in src, m);
-            let mut stub_gens = ChunkSeq::new[u32]();
-            stub_gens.push(stub_self_generic);
+            let stub_gens = b.list_mark();
+            b.list_word(stub_self_generic);
             for k in 0..list_len(in src, tr.generics) {
-                stub_gens.push(list_at(in src, tr.generics, k));
+                b.list_word(list_at(in src, tr.generics, k));
             }
             let name = vtable_function_name(in src, tr.name, method.name);
             let symbol = b.names.intern(in name.as_str()).id();
@@ -2774,10 +2816,9 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
                 self_name,
                 any_name,
                 projection_name,
-                inout stub_gens,
                 inout copy,
             );
-            let generics = list_new(inout b, in stub_gens);
+            let generics = b.finish_list(stub_gens);
             copy.substitute(self_name, self_type);
             copy.relocated(method.start, next);
             let f = clone_function(inout b, inout copy, m, symbol, generics, self_type);
@@ -2792,8 +2833,9 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
     // Rewrite module functions and inherent impl methods for bounded projections,
     // synthesized `$assoc$` generics, and `ROW_BOUND_BY_TRAIT` row inference,
     // recording each bounded owner's full generic list for bound-specialized stubs.
-    let mut owner_syms = ChunkSeq::new[u32]();
-    let mut owner_all_generics = ChunkSeq::new[u32]();
+    // Each source bound can reference its owner's full generic list directly.
+    let mut owners = OwnerBounds { indices: ChunkSeq::new[u64](), generics: ChunkSeq::new[u32]() };
+    owners.generics.resize(src.m_bounds.len(), none());
     let mut items = conformances;
     let mut saved_confs = ChunkSeq::with_capacity[u32](items.len());
     saved_confs.extend(in items.as_slice());
@@ -2809,6 +2851,7 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
                 copy.adopt_projections(in env);
             }
             let (has_bounds, fn_gens, all_gens) = prepare_function_owner_bounds(
+                inout owners,
                 inout b,
                 in src,
                 in traits,
@@ -2837,8 +2880,7 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
                 }
             }
             if has_any_bound {
-                owner_syms.push(f.name);
-                owner_all_generics.push(all_gens);
+                record_owner(inout owners, all_gens);
             }
             if assoc_mode || has_bounds {
                 let g = clone_function(inout b, inout copy, item.node, f.name, fn_gens, none());
@@ -2856,7 +2898,7 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
                 items.push(id);
                 continue;
             }
-            let mut method_ids = ChunkSeq::new[u32]();
+            let method_ids = b.list_mark();
             let mut changed_impl = false;
             for j in 0..list_len(in src, imp.methods) {
                 let m = list_at(in src, imp.methods, j);
@@ -2868,6 +2910,7 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
                     copy.adopt_projections(in env);
                 }
                 let (has_bounds, fn_gens, all_gens) = prepare_function_owner_bounds(
+                    inout owners,
                     inout b,
                     in src,
                     in traits,
@@ -2896,22 +2939,21 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
                     }
                 }
                 if has_any_bound {
-                    owner_syms.push(qualified_sym);
-                    owner_all_generics.push(all_gens);
+                    record_owner(inout owners, all_gens);
                 }
                 if assoc_mode || has_bounds {
                     let g = clone_function(inout b, inout copy, m, f.name, fn_gens, none());
                     if copy.refused() {
                         return Option::None;
                     }
-                    method_ids.push(g);
+                    b.list_word(g);
                     changed_impl = true;
                 } else {
-                    method_ids.push(m);
+                    b.list_word(m);
                 }
             }
             if changed_impl {
-                let new_methods = list_new(inout b, in method_ids);
+                let new_methods = b.finish_list(method_ids);
                 let new_imp = b.impls.alloc(ImplNode {
                     ty: imp.ty,
                     generics: imp.generics,
@@ -2921,6 +2963,7 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
                 let new_item = b.items.alloc(ItemNode { kind: ITEM_IMPL, node: new_imp }).raw();
                 items.push(new_item);
             } else {
+                b.list_spare.truncate(method_ids);
                 items.push(id);
             }
         } else if item.kind != ITEM_CONFORMANCE {
@@ -2947,13 +2990,8 @@ pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Optio
         {
             continue;
         }
-        let mut owner_gens = 0;
-        for oi in 0..owner_syms.len() {
-            if u32_at(in owner_syms, oi) == bn.owner {
-                owner_gens = u32_at(in owner_all_generics, oi);
-                break;
-            }
-        }
+        let saved = u32_at(in owners.generics, bi);
+        let owner_gens = if saved == none() { 0 } else { saved };
         let param_ty = b.types.alloc(TypeNode { kind: TYPE_NAMED, a: bn.param, b: 0, c: 0, d: 0 })
             .raw();
         for j in 0..list_len(in src, tr.methods) {

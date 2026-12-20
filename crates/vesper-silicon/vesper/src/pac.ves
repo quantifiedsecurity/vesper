@@ -526,6 +526,15 @@ fn find_periph_word_idx(
     }
 }
 
+struct PeripheralWriter {
+    sel_ptrs: ChunkSeq[u64],
+    top_scope: ChunkSeq[ScopeSpan],
+    top_pool: ChunkSeq[u8],
+    struct_fields: ChunkSeq[ScopeSpan],
+    struct_pool: ChunkSeq[u8],
+    field_classes: ChunkSeq[u64],
+}
+
 pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let dev_off = word_at(in words, 0);
     let dev_len = word_at(in words, 1);
@@ -539,7 +548,14 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
     let num_periphs = word_at(in words, periphs_hdr);
     let periphs_start = periphs_hdr +% 1;
 
-    let mut sel_ptrs: ChunkSeq[u64] = ChunkSeq::new();
+    let mut writer = PeripheralWriter {
+        sel_ptrs: ChunkSeq::new(),
+        top_scope: ChunkSeq::new(),
+        top_pool: ChunkSeq::new(),
+        struct_fields: ChunkSeq::new(),
+        struct_pool: ChunkSeq::new(),
+        field_classes: ChunkSeq::new(),
+    };
     if has_sel != 0 {
         let mut si: u64 = 0;
         loop {
@@ -559,7 +575,7 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
             if widx == NONE_IDX {
                 return err_one_slice(PAC_ERR_UNKNOWN_PERIPH, in bytes, soff, slen);
             }
-            sel_ptrs.push(widx);
+            writer.sel_ptrs.push(widx);
             si = si +% 1;
         }
     } else {
@@ -569,7 +585,7 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
             if pi >= num_periphs {
                 break;
             }
-            sel_ptrs.push(cur);
+            writer.sel_ptrs.push(cur);
             let nregs = word_at(in words, cur +% 3);
             cur = cur +% 4;
             let mut ri: u64 = 0;
@@ -620,15 +636,13 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
         }
     }
 
-    let mut top_scope: ChunkSeq[ScopeSpan] = ChunkSeq::new();
-    let mut top_pool: ChunkSeq[u8] = ChunkSeq::new();
-    let nsel = sel_ptrs.len();
+    let nsel = writer.sel_ptrs.len();
     let mut si: u64 = 0;
     loop {
         if si >= nsel {
             break;
         }
-        let pcur = match sel_ptrs.try_get(si) {
+        let pcur = match writer.sel_ptrs.try_get(si) {
             Option::Some(v) => v,
             Option::None => break,
         };
@@ -644,7 +658,7 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
         if pmod.is_empty() {
             return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, pname_off, pname_len);
         }
-        if !scope_insert(inout top_scope, inout top_pool, in pmod.as_slice()) {
+        if !scope_insert(inout writer.top_scope, inout writer.top_pool, in pmod.as_slice()) {
             return err_collision(in bytes, dev_off, dev_len, in pmod);
         }
         let ty = m_pac_type_name(in pslice);
@@ -670,10 +684,9 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
         scope_seed_lit(inout pscope, inout ppool, in "BASE_ADDRESS".as_bytes());
         scope_seed_lit(inout pscope, inout ppool, in "mmio".as_bytes());
 
-        let mut struct_fields: ChunkSeq[ScopeSpan] = ChunkSeq::new();
-        let mut struct_pool: ChunkSeq[u8] = ChunkSeq::new();
-        let mut field_classes: ChunkSeq[u64] = ChunkSeq::new();
-
+        writer.struct_fields.clear();
+        writer.struct_pool.clear();
+        writer.field_classes.clear();
         let mut rcur = pcur +% 4;
         let mut ri: u64 = 0;
         loop {
@@ -775,10 +788,10 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
                 fi = fi +% 1;
             }
             r#out.extend(in "    }\n".as_bytes());
-            let sf_off = struct_pool.len();
-            struct_pool.extend(in rmod.as_slice());
-            struct_fields.push(ScopeSpan { off: sf_off, len: rmod.len() });
-            field_classes.push(rclass);
+            let sf_off = writer.struct_pool.len();
+            writer.struct_pool.extend(in rmod.as_slice());
+            writer.struct_fields.push(ScopeSpan { off: sf_off, len: rmod.len() });
+            writer.field_classes.push(rclass);
 
             rcur = fcur;
             ri = ri +% 1;
@@ -794,16 +807,16 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
         r#out.extend(in " {\n".as_bytes());
         let mut sfi: u64 = 0;
         loop {
-            if sfi >= struct_fields.len() {
+            if sfi >= writer.struct_fields.len() {
                 break;
             }
-            let sp = match struct_fields.try_get(sfi) {
+            let sp = match writer.struct_fields.try_get(sfi) {
                 Option::Some(v) => v,
                 Option::None => break,
             };
-            let fc = field_classes.try_get(sfi).unwrap_or(0);
+            let fc = writer.field_classes.try_get(sfi).unwrap_or(0);
             r#out.extend(in "        pub ".as_bytes());
-            push_seq_span(inout r#out, in struct_pool, sp.off, sp.len);
+            push_seq_span(inout r#out, in writer.struct_pool, sp.off, sp.len);
             r#out.extend(in ": mmio::Reg<mmio::".as_bytes());
             push_marker(inout r#out, fc);
             r#out.extend(in ">,\n".as_bytes());
@@ -817,17 +830,17 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
         );
         let mut tfi: u64 = 0;
         loop {
-            if tfi >= struct_fields.len() {
+            if tfi >= writer.struct_fields.len() {
                 break;
             }
-            let sp = match struct_fields.try_get(tfi) {
+            let sp = match writer.struct_fields.try_get(tfi) {
                 Option::Some(v) => v,
                 Option::None => break,
             };
             r#out.extend(in "                ".as_bytes());
-            push_seq_span(inout r#out, in struct_pool, sp.off, sp.len);
+            push_seq_span(inout r#out, in writer.struct_pool, sp.off, sp.len);
             r#out.extend(in ": mmio::Reg::bind(bus, ".as_bytes());
-            push_seq_span(inout r#out, in struct_pool, sp.off, sp.len);
+            push_seq_span(inout r#out, in writer.struct_pool, sp.off, sp.len);
             r#out.extend(in "::PATH)?,\n".as_bytes());
             tfi = tfi +% 1;
         }

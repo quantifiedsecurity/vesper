@@ -243,17 +243,18 @@ pub fn declaration_attrs(in attrs: Attrs, start: u64) -> Option[FnAttrs] {
 // Input: the source; the names wrappers must avoid (functions and `use`
 // locals); per function item: index, span start, generic, has a body and
 // its name.
+struct CaseScratch {
+    comments: ChunkSeq[u64],
+    row_list: ChunkSeq[u64],
+    labels: ChunkSeq[u64],
+}
+
 pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
     let (src_start, src_end) = reader.text(in input);
     let src = input[src_start..src_end];
     let name_count = reader.word(in input);
-    let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..name_count {
-        let (name_start, name_end) = reader.text(in input);
-        names.push(name_start);
-        names.push(name_end);
-    }
+    let names = reader.text_ranges(in input, name_count);
     let tokens = toks(in src);
     let attrs = extract_test_attrs(in src, in tokens.kind, in tokens.start, in tokens.end);
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -264,8 +265,11 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut suffix: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut expanded = false;
     let mut next_entry: u64 = 0;
-    let mut comments: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut row_list: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut scratch = CaseScratch {
+        comments: ChunkSeq::new[u64](),
+        row_list: ChunkSeq::new[u64](),
+        labels: ChunkSeq::new[u64](),
+    };
     let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut entry: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let fn_count = reader.word(in input);
@@ -275,32 +279,32 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
         let is_generic = reader.word(in input) != 0;
         let has_body = reader.word(in input) != 0;
         let (fn_name_start, fn_name_end) = reader.text(in input);
-        preceding_comments(in tokens, fn_start, inout comments);
-        row_list.clear();
+        preceding_comments(in tokens, fn_start, inout scratch.comments);
+        scratch.row_list.clear();
         if let Option::Some(row) = declaration_attrs(in attrs, fn_start) {
             for i in 0..row.named_case_count {
                 let k = add(row.named_case_start, sub(sub(row.named_case_count, 1), i));
                 if let Option::Some(attr) = attrs.named_cases.try_get(k) {
-                    row_list.push(attr.invocation_start);
-                    row_list.push(attr.invocation_end);
-                    row_list.push(attr.start);
-                    row_list.push(attr.end);
+                    scratch.row_list.push(attr.invocation_start);
+                    scratch.row_list.push(attr.invocation_end);
+                    scratch.row_list.push(attr.start);
+                    scratch.row_list.push(attr.end);
                 }
             }
         }
-        let comment_count = comments.len() / PAIR_WORDS;
+        let comment_count = scratch.comments.len() / PAIR_WORDS;
         for k in 0..comment_count {
-            let comment_start = u64_at(in comments, k *% PAIR_WORDS);
-            let comment_end = u64_at(in comments, inc(k *% PAIR_WORDS));
+            let comment_start = u64_at(in scratch.comments, k *% PAIR_WORDS);
+            let comment_end = u64_at(in scratch.comments, inc(k *% PAIR_WORDS));
             let (is_row, row_start, row_end) = case_marker(in src, comment_start, comment_end);
             if is_row {
-                row_list.push(row_start);
-                row_list.push(row_end);
-                row_list.push(comment_start);
-                row_list.push(comment_end);
+                scratch.row_list.push(row_start);
+                scratch.row_list.push(row_end);
+                scratch.row_list.push(comment_start);
+                scratch.row_list.push(comment_end);
             }
         }
-        if row_list.is_empty() {
+        if scratch.row_list.is_empty() {
             continue;
         }
         if is_generic || !has_body {
@@ -315,16 +319,16 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
             return put_error(in msg);
         }
         // Labels taken so far for this function: (start, end) in `src`.
-        let mut labels: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let row_count = row_list.len() / CaseRow::Words;
+        scratch.labels.clear();
+        let row_count = scratch.row_list.len() / CaseRow::Words;
         for q in 0..row_count {
             // Source order: the latest case comes first in `row_list`.
             let k = sub(sub(row_count, 1), q);
             let row = k *% CaseRow::Words;
-            let row_start = u64_at(in row_list, add(row, CaseRow::PayloadStart));
-            let row_end = u64_at(in row_list, add(row, CaseRow::PayloadEnd));
-            let span_start = u64_at(in row_list, add(row, CaseRow::SpanStart));
-            let span_end = u64_at(in row_list, add(row, CaseRow::SpanEnd));
+            let row_start = u64_at(in scratch.row_list, add(row, CaseRow::PayloadStart));
+            let row_end = u64_at(in scratch.row_list, add(row, CaseRow::PayloadEnd));
+            let span_start = u64_at(in scratch.row_list, add(row, CaseRow::SpanStart));
+            let span_end = u64_at(in scratch.row_list, add(row, CaseRow::SpanEnd));
             // split_once('(').unwrap_or_default()
             let mut open = row_start;
             let mut found = false;
@@ -364,10 +368,10 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
                 msg.push(APOSTROPHE);
                 return put_error(in msg);
             }
-            let label_count = labels.len() / PAIR_WORDS;
+            let label_count = scratch.labels.len() / PAIR_WORDS;
             for j in 0..label_count {
-                let prev_start = u64_at(in labels, j *% PAIR_WORDS);
-                let prev_end = u64_at(in labels, inc(j *% PAIR_WORDS));
+                let prev_start = u64_at(in scratch.labels, j *% PAIR_WORDS);
+                let prev_end = u64_at(in scratch.labels, inc(j *% PAIR_WORDS));
                 if same(in src, prev_start, prev_end, in src, label_start, label_end) {
                     msg.clear();
                     push_location(inout msg, in src, span_start);
@@ -379,8 +383,8 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
                     return put_error(in msg);
                 }
             }
-            labels.push(label_start);
-            labels.push(label_end);
+            scratch.labels.push(label_start);
+            scratch.labels.push(label_end);
             // The first free `__vesper_test_case_<n>`.
             loop {
                 entry.clear();
@@ -906,6 +910,12 @@ fn put_name_error(in input: Slice[u8], item: Item, in what: Str) -> ChunkSeq[u64
 // params as (name, type) and its effect names); the case rows (entry,
 // name, span, target function index). Result: 0 and the tests in source
 // order, or 1 and the error.
+struct DiscoveryIndex {
+    effects: ChunkSeq[u64],
+    comments: ChunkSeq[u64],
+    order: ChunkSeq[u64],
+}
+
 pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
     let (src_start, src_end) = reader.text(in input);
@@ -913,7 +923,11 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
     let item_count = reader.word(in input);
     let mut items: ChunkSeq[Item] = ChunkSeq::with_capacity[Item](item_count);
     let mut params: ChunkSeq[Param] = ChunkSeq::new[Param]();
-    let mut effects: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut scratch = DiscoveryIndex {
+        effects: ChunkSeq::new[u64](),
+        comments: ChunkSeq::new[u64](),
+        order: ChunkSeq::new[u64](),
+    };
     for i in 0..item_count {
         let is_fn = reader.word(in input) != 0;
         if !is_fn {
@@ -949,12 +963,12 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
                 type_end,
             });
         }
-        let effect_start = effects.len() / PAIR_WORDS;
+        let effect_start = scratch.effects.len() / PAIR_WORDS;
         let effect_count = reader.word(in input);
         for k in 0..effect_count {
             let (eff_name_start, eff_name_end) = reader.text(in input);
-            effects.push(eff_name_start);
-            effects.push(eff_name_end);
+            scratch.effects.push(eff_name_start);
+            scratch.effects.push(eff_name_end);
         }
         items.push(Item {
             is_fn: true,
@@ -982,11 +996,9 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
     }
     let tokens = toks(in src);
     let attrs = extract_test_attrs(in src, in tokens.kind, in tokens.start, in tokens.end);
-    let mut comments: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // Each test's words, and (span start, offset, length) to sort them.
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let fn_attr_count = attrs.fns.len();
     for index in 0..item_count {
         let item = match items.try_get(index) {
@@ -1079,8 +1091,8 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
             if starts_with(in input, item.name_start, item.name_end, in "test_") {
                 legacy = true;
             } else {
-                preceding_comments(in tokens, item.start, inout comments);
-                legacy = has_test_marker(in src, in comments);
+                preceding_comments(in tokens, item.start, inout scratch.comments);
+                legacy = has_test_marker(in src, in scratch.comments);
             }
         }
         if !has_real_attr && !legacy && !is_case {
@@ -1102,7 +1114,7 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
             in src,
             in attrs,
             in params.as_slice(),
-            in effects,
+            in scratch.effects,
             index,
             item,
             has_attrs,
@@ -1111,23 +1123,23 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
             test_case,
         );
         let key = if is_case { test_case.start } else { item.start };
-        order.push(key);
-        order.push(offset);
-        order.push(sub(words.len(), offset));
+        scratch.order.push(key);
+        scratch.order.push(offset);
+        scratch.order.push(sub(words.len(), offset));
     }
     // A stable insertion sort by span start.
-    let test_count = order.len() / ORDER_WORDS;
+    let test_count = scratch.order.len() / ORDER_WORDS;
     let mut sorted: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](test_count);
+    sorted.resize(test_count, 0);
     for k in 0..test_count {
-        let key = u64_at(in order, k *% ORDER_WORDS);
-        let mut j = sorted.len();
-        sorted.push(k);
+        let key = u64_at(in scratch.order, k *% ORDER_WORDS);
+        let mut j = k;
         loop {
             if j == 0 {
                 break;
             }
             let prev = u64_at(in sorted, sub(j, 1));
-            if u64_at(in order, prev *% ORDER_WORDS) <= key {
+            if u64_at(in scratch.order, prev *% ORDER_WORDS) <= key {
                 break;
             }
             let ok = sorted.try_set(j, prev);
@@ -1139,8 +1151,8 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
     r#out.push(test_count);
     for k in 0..test_count {
         let which = u64_at(in sorted, k);
-        let offset = u64_at(in order, inc(which *% ORDER_WORDS));
-        let len = u64_at(in order, add(which *% ORDER_WORDS, ORDER_LEN));
+        let offset = u64_at(in scratch.order, inc(which *% ORDER_WORDS));
+        let len = u64_at(in scratch.order, add(which *% ORDER_WORDS, ORDER_LEN));
         r#out.extend(in words[offset..add(offset, len)]);
     }
     r#out

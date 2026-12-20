@@ -188,10 +188,9 @@ fn put_name(inout a: ChunkSeq[u8], at: u64, in name: Slice[u8]) -> Fault {
         }
     }
     if !ok {
-        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put(inout m, "object name ");
-        put_debug_str(inout m, in name);
-        return invalid(in m.as_slice());
+        let mut failure = invalid(in "object name ".as_bytes());
+        put_debug_str(inout failure.text, in name);
+        return failure;
     }
     for i in 0..name.len() {
         let _ok = a.try_set(at +% i, name.try_get(i).unwrap_or(0));
@@ -246,8 +245,8 @@ fn map_def(in prog: Prog, m: u64) -> MapDef {
     }
 }
 
-// `create_map`: the map's descriptor in `fds`, or the fault.
-fn create_map(in def: MapDef, inout fds: ChunkSeq[i64]) -> Fault eff [Ffi[EbpfSys]] {
+// `create_map`: the map's descriptor, or the fault.
+fn create_map(in def: MapDef) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
     let mut a = attr_new();
     put_u32(inout a, MAP_TYPE_AT, def.kernel_type);
     put_u32(inout a, MAP_KEY_SIZE_AT, def.key_size);
@@ -256,20 +255,19 @@ fn create_map(in def: MapDef, inout fds: ChunkSeq[i64]) -> Fault eff [Ffi[EbpfSy
     put_u32(inout a, MAP_FLAGS_AT, def.flags);
     let named = put_name(inout a, MAP_NAME_AT, in def.name.as_slice());
     if named.kind != FAULT_NONE {
-        return named;
+        return Result::Err(named);
     }
     let r = bpf(BPF_MAP_CREATE, sink a);
     if r >= 0 {
-        fds.push(r);
-        return no_fault();
+        return Result::Ok(r);
     }
     let errno = 0 -% r;
     if unavailable(errno) {
-        return Fault { kind: FAULT_UNAVAILABLE, errno, text: ChunkSeq::new[u8]() };
+        return Result::Err(Fault { kind: FAULT_UNAVAILABLE, errno, text: ChunkSeq::new[u8]() });
     }
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     name.extend(in def.name.as_slice());
-    Fault { kind: FAULT_MAP_CREATE, errno, text: name }
+    Result::Err(Fault { kind: FAULT_MAP_CREATE, errno, text: name })
 }
 
 // What `load_inner` sends: the instructions' bytes, the NUL-ended license
@@ -468,11 +466,9 @@ fn probe() -> Fault eff [Ffi[EbpfSys]] {
         max_entries: PROBE_MAX_ENTRIES,
         flags: 0,
     };
-    let mut fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
-    let made = create_map(in def, inout fds);
-    close_all(in fds.as_slice());
-    if made.kind != FAULT_NONE {
-        return made;
+    match create_map(in def) {
+        Result::Ok(fd) => close_fd(fd),
+        Result::Err(fault) => return fault,
     }
     let mut insns: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
     insns.push(RawInsn { code: MOV64_IMM, dst: 0, src: 0, off: 0, imm: XDP_PASS });
@@ -501,29 +497,26 @@ fn relocate(
         let at = prog.map_reloc_word(r, 0);
         let map = prog.map_reloc_word(r, 1);
         if map >= fds.len() {
-            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            put(inout m, "relocation to missing map ");
-            put_u64(inout m, map);
-            fault = invalid(in m.as_slice());
+            let mut failure = invalid(in "relocation to missing map ".as_bytes());
+            put_u64(inout failure.text, map);
+            fault = failure;
             return insns;
         }
         let fd = fds.try_get(map).unwrap_or(0);
         let slot = match insns.try_get(at) {
             Option::Some(s) => s,
             Option::None => {
-                let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                put(inout m, "relocation at missing slot ");
-                put_u64(inout m, at);
-                fault = invalid(in m.as_slice());
+                let mut failure = invalid(in "relocation at missing slot ".as_bytes());
+                put_u64(inout failure.text, at);
+                fault = failure;
                 return insns;
             },
         };
         if slot.src != PSEUDO_MAP_FD {
-            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            put(inout m, "slot ");
-            put_u64(inout m, at);
-            put(inout m, " is not a map load");
-            fault = invalid(in m.as_slice());
+            let mut failure = invalid(in "slot ".as_bytes());
+            put_u64(inout failure.text, at);
+            put(inout failure.text, " is not a map load");
+            fault = failure;
             return insns;
         }
         let fixed = RawInsn {
@@ -540,16 +533,26 @@ fn relocate(
 
 // `load_inner` with `kernel_ext` false and no shared maps, for a program
 // `prepare` leaves as it is.
-fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[EbpfSys]] {
-    let mut fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
+fn create_maps(in prog: Prog) -> Result[ChunkSeq[i64], Fault] eff [Ffi[EbpfSys]] {
+    let mut fds = ChunkSeq::new[i64]();
     for m in 0..prog.map_count() {
         let def = map_def(in prog, m);
-        let made = create_map(in def, inout fds);
-        if made.kind != FAULT_NONE {
-            close_all(in fds.as_slice());
-            return made;
+        match create_map(in def) {
+            Result::Ok(fd) => fds.push(fd),
+            Result::Err(fault) => {
+                close_all(in fds.as_slice());
+                return Result::Err(fault);
+            },
         }
     }
+    Result::Ok(fds)
+}
+
+fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[EbpfSys]] {
+    let fds = match create_maps(in prog) {
+        Result::Ok(fds) => fds,
+        Result::Err(fault) => return fault,
+    };
     let mut fault = no_fault();
     let insns = relocate(in prog, in prepared, in fds.as_slice(), inout fault);
     if fault.kind != FAULT_NONE {

@@ -6,6 +6,7 @@
 // duplicated or stale value is a typed error, never success, and a task that
 // finishes holding a frame leaks it: the driver then quarantines the chunk and
 // the conservation audit fails.
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/json-doc::json::put_u64;
 use @vesper/sim-session::{parse_ack, parse_short_header};
@@ -41,6 +42,7 @@ use @vesper/warp-umem::{
     xsk_submit,
     xsk_turn_around,
 };
+use self::world::{SimWork, sim_work};
 
 // The largest packet number a lease holds (2^62 - 1).
 pub const MAX_PACKET_NUMBER: u64 = 4611686018427387903;
@@ -100,6 +102,7 @@ const QUOTE: u8 = 34;
 
 // The software NIC and its adapter state.
 pub struct Umem {
+    work: SimWork,
     frames: u64,
     frame_bytes: u64,
     headroom: u64,
@@ -439,6 +442,7 @@ pub fn umem_new(
     let mut mem: ChunkSeq[u8] = ChunkSeq::new[u8]();
     mem.resize(frames *% frame_bytes, 0);
     let mut u = Umem {
+        work: sim_work(),
         frames,
         frame_bytes,
         headroom,
@@ -640,6 +644,29 @@ pub fn umem_harvest(
     inout frame: Frame,
     inout datagram: u64,
 ) -> u64 {
+    let mut message = take_vector[u8](inout u.work.bytes);
+    let result = umem_harvest_with_buffers(
+        inout u,
+        task,
+        inout err,
+        inout found,
+        inout frame,
+        inout datagram,
+        inout message,
+    );
+    return_vector[u8](inout u.work.bytes, sink message);
+    result
+}
+
+fn umem_harvest_with_buffers(
+    inout u: Umem,
+    task: u64,
+    inout err: ChunkSeq[u8],
+    inout found: bool,
+    inout frame: Frame,
+    inout datagram: u64,
+    inout message: ChunkSeq[u8],
+) -> u64 {
     found = false;
     reconcile(inout u);
     match xsk_harvest_rx(inout u.dev) {
@@ -658,7 +685,7 @@ pub fn umem_harvest(
         Result::Ok(Option::Some((raw_chunk, raw_offset, raw_len))) => {
             let chunk = widen(raw_chunk);
             if umem_rx_len(in u) == 0 {
-                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                message.clear();
                 put_text(inout message, in "unexpected RX descriptor for chunk ");
                 put_u64(inout message, chunk);
                 return err_driver(inout err, in message.as_slice());
@@ -666,7 +693,7 @@ pub fn umem_harvest(
             let expected = at(in u.rx.as_slice(), u.rx_head);
             u.rx_head = u.rx_head +% 1;
             if expected != chunk {
-                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                message.clear();
                 put_text(inout message, in "RX ring order: chunk ");
                 put_u64(inout message, chunk);
                 put_text(inout message, in ", expected ");
@@ -1031,6 +1058,19 @@ pub fn umem_park(
 // transmit and complete it, and harvest the completion. Records the
 // timer-path ACK times.
 pub fn umem_launch(inout u: Umem, id: u64, in acks: Slice[u64], inout err: ChunkSeq[u8]) -> u64 {
+    let mut message = take_vector[u8](inout u.work.bytes);
+    let result = umem_launch_with_buffers(inout u, id, in acks, inout err, inout message);
+    return_vector[u8](inout u.work.bytes, sink message);
+    result
+}
+
+fn umem_launch_with_buffers(
+    inout u: Umem,
+    id: u64,
+    in acks: Slice[u64],
+    inout err: ChunkSeq[u8],
+    inout message: ChunkSeq[u8],
+) -> u64 {
     if !lease_live(in u, id) {
         put_text(inout err, in "UnknownLease { lease: ");
         put_u64(inout err, id);
@@ -1038,7 +1078,7 @@ pub fn umem_launch(inout u: Umem, id: u64, in acks: Slice[u64], inout err: Chunk
         return ERR_MISUSE;
     }
     let k = id -% 1;
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.clear();
     if flag(in u.ls_launched.as_slice(), k) {
         put_text(inout message, in "lease ");
         put_u64(inout message, id);
@@ -1100,6 +1140,19 @@ pub fn umem_launch(inout u: Umem, id: u64, in acks: Slice[u64], inout err: Chunk
 // the chunk and it goes back to the fill ring. `done` is false when the lease
 // was already retired or is not parked (a stale timer).
 pub fn umem_retire(inout u: Umem, id: u64, inout err: ChunkSeq[u8], inout done: bool) -> u64 {
+    let mut message = take_vector[u8](inout u.work.bytes);
+    let result = umem_retire_with_buffers(inout u, id, inout err, inout done, inout message);
+    return_vector[u8](inout u.work.bytes, sink message);
+    result
+}
+
+fn umem_retire_with_buffers(
+    inout u: Umem,
+    id: u64,
+    inout err: ChunkSeq[u8],
+    inout done: bool,
+    inout message: ChunkSeq[u8],
+) -> u64 {
     done = false;
     if !lease_live(in u, id) || at(in u.ls_state.as_slice(), id -% 1) != LEASE_PARKED {
         return ERR_NONE;
@@ -1116,7 +1169,7 @@ pub fn umem_retire(inout u: Umem, id: u64, inout err: ChunkSeq[u8], inout done: 
         match xsk_retire(inout u.dev, narrow(chunk)) {
             Result::Ok(RetireOutcome::Freed) => (),
             Result::Ok(RetireOutcome::AwaitingCompletion) => {
-                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                message.clear();
                 put_text(inout message, in "lease ");
                 put_u64(inout message, id);
                 put_text(inout message, in " retired before completion");
@@ -1150,6 +1203,31 @@ pub fn umem_on_ack(
     inout largest: u64,
     inout retired: ChunkSeq[u64],
 ) -> u64 {
+    let mut covered = take_vector[u64](inout u.work.words);
+    let result = umem_on_ack_with_buffers(
+        inout u,
+        task,
+        view,
+        inout err,
+        inout code,
+        inout largest,
+        inout retired,
+        inout covered,
+    );
+    return_vector[u64](inout u.work.words, sink covered);
+    result
+}
+
+fn umem_on_ack_with_buffers(
+    inout u: Umem,
+    task: u64,
+    view: View,
+    inout err: ChunkSeq[u8],
+    inout code: u32,
+    inout largest: u64,
+    inout retired: ChunkSeq[u64],
+    inout covered: ChunkSeq[u64],
+) -> u64 {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let checked = viewed(in u, task, view, inout err, inout bytes);
     if checked != ERR_NONE {
@@ -1163,7 +1241,7 @@ pub fn umem_on_ack(
     }
     let dcid = at(in words.as_slice(), ACK_DCID_AT);
     largest = at(in words.as_slice(), ACK_LARGEST_AT);
-    let mut covered: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    covered.clear();
     for k in 0..u.ls_id.len() {
         if !flag(in u.ls_alive.as_slice(), k)
             || !flag(in u.ls_launched.as_slice(), k)
@@ -1230,7 +1308,13 @@ pub fn umem_held_by(in u: Umem, task: u64, inout chunks: ChunkSeq[u64]) {
 // program that loses a linear value would. The driver's ledger records each
 // drop and the next audit reports them as leaked.
 pub fn umem_leak_task(inout u: Umem, task: u64) {
-    let mut chunks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut chunks = take_vector[u64](inout u.work.words);
+    umem_leak_task_with_buffers(inout u, task, inout chunks);
+    return_vector[u64](inout u.work.words, sink chunks);
+}
+
+fn umem_leak_task_with_buffers(inout u: Umem, task: u64, inout chunks: ChunkSeq[u64]) {
+    chunks.clear();
     umem_held_by(in u, task, inout chunks);
     for c in 0..chunks.len() {
         let chunk = at(in chunks.as_slice(), c);

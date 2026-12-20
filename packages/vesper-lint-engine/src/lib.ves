@@ -45,12 +45,13 @@ use @vesper/check-lower-input::{
 };
 use @vesper/place-ir::{Op, replay_program};
 use @vesper/place-ir-lower::lower::L;
-pub use @vesper/check-lower-input::lint_surface::{lint_structure_ok};
+pub use @vesper/check-lower-input::lint_surface::{lint_engine_structure_ok, lint_structure_ok};
 pub use @vesper/check-lower-input::lint_input::{lint_offset, missing_generic_body};
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/toml::parse;
 use @vesper/check-lower-input::lint_input::{
     CallTable,
+    LINT_DECLINED_FUNCTIONS,
     LINT_DECLINED_TYPE_COMPLEXITY,
     call_table,
     compiler_lint_world,
@@ -171,7 +172,13 @@ pub use self::sugar_import::{
     lint_sugar_world,
 };
 use self::generated::overlaps_generated;
-use self::preflight::{CANDIDATE_LIMIT, TYPE_NESTING_LIMIT, preflight_admits};
+use self::preflight::{
+    CANDIDATE_LIMIT,
+    TYPE_NESTING_LIMIT,
+    VERDICT_ADMITTED,
+    package_verdict,
+    preflight_admits,
+};
 use self::scoped::{Scopes, effective_level, read_scopes};
 use self::sugar_import::{SugarAction, lexical_standard, plan_sugar_import};
 pub use self::errors::{Refusal, invalid_report, lint_preflight_refusal, lint_refusal};
@@ -1181,7 +1188,7 @@ struct ProjectionTypes {
 
 fn projection_field_type(
     in world: LintWorld,
-    inout fields: ProjectionTypes,
+    inout fields.{types, names}: ProjectionTypes,
     ty: u32,
     field: u32,
 ) -> u32 {
@@ -2120,6 +2127,7 @@ pub fn lint_indexed_module(
     in bytes: Slice[u8],
     in sites: Slice[u64],
     in identity: Slice[u8],
+    in compiled: Slice[u8],
     json: bool,
     in config: Str,
     in origin: PolicyOrigin,
@@ -2142,6 +2150,7 @@ pub fn lint_indexed_module(
         in bytes,
         in sites,
         in identity,
+        in compiled,
         in levels.as_slice(),
         in compiler,
         in operators,
@@ -2250,6 +2259,7 @@ fn compiler_module_pass(
     in bytes: Slice[u8],
     in sites: Slice[u64],
     in identity: Slice[u8],
+    in compiled: Slice[u8],
     in levels: Slice[u64],
     in compiler: Slice[CompilerLint],
     in operators: Slice[OperatorIndex],
@@ -2272,15 +2282,22 @@ fn compiler_module_pass(
             if base > joined.len() || (!identity.is_empty() && identity.len() != bytes.len()) {
                 return Option::None;
             }
-            let separate = !identity.is_empty()
+            // Sugar expansion can extend beyond the next module's base too.
+            // Use the complete compiler row for checking every copied range.
+            let row = if identity.is_empty() {
+                compiled
+            } else {
+                identity
+            };
+            let separate = !row.is_empty()
                 && sites.is_empty()
-                && (identity.len() > joined.len() -% base
-                    || !joined[base..(base +% identity.len())].eq(in identity));
+                && (row.len() > joined.len() -% base
+                    || !joined[base..(base +% row.len())].eq(in row));
             let mut local = String::new();
             if separate {
                 let mut view = ChunkSeq::new[u8]();
                 view.resize(base, MODULE_PADDING);
-                view.extend(in identity);
+                view.extend(in row);
                 local = String::from_utf8(in view.as_slice())?;
             }
             let checked = if separate {
@@ -3208,6 +3225,7 @@ pub fn lint_prepare_package_report_with_decline(
                 in bytes,
                 in module.include_sites.as_slice(),
                 in bytes,
+                in bytes,
                 in levels.as_slice(),
                 in compiler,
                 in operators,
@@ -4049,7 +4067,7 @@ fn projected_package_pass(
 ) -> PassResult {
     let checked = module.text.as_bytes();
     let end = module.base +% bytes.len();
-    if !preflight_admits(in bytes)
+    if package_verdict(in bytes) != VERDICT_ADMITTED
         || end < module.base
         || end > checked.len()
         || !checked[module.base..end].eq(in bytes)
@@ -4077,7 +4095,7 @@ fn analyze_package_pass(
     native_regions: bool,
     in include_sites: Slice[u64],
 ) -> PassResult {
-    if !preflight_admits(in bytes) {
+    if package_verdict(in bytes) != VERDICT_ADMITTED {
         return declined_stage(in "module preflight declined", 0);
     }
     let scopes = read_scopes(in bytes, in levels);
@@ -4119,6 +4137,14 @@ fn analyze_package_pass(
         },
     };
     let facts = lint_facts_in_graph(in ast, in world);
+    // The merged graph can lose a distinct lowered row for an authored
+    // function. Retry with the compiler's checked module identities. The
+    // compiler pass still has to account for every authored function.
+    if facts.declined == LINT_DECLINED_FUNCTIONS {
+        let mut pass = declined_stage(in "lint fact extraction declined", facts.declined);
+        pass.typed_lowering_declined = true;
+        return pass;
+    }
     analyze_checked_pass(
         in bytes,
         in levels,

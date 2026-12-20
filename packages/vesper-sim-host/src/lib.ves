@@ -320,10 +320,8 @@ fn is_other_number(in doc: Doc, node: u64) -> bool {
 
 // Whether the key node `a` orders before `b` (`String`'s order).
 fn key_before(in doc: Doc, a: u64, b: u64) -> bool {
-    let mut left: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut right: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_str_of(inout left, in doc, a);
-    put_str_of(inout right, in doc, b);
+    let left = string_of(in doc, a).unwrap_or(ChunkSeq::new[u8]());
+    let right = string_of(in doc, b).unwrap_or(ChunkSeq::new[u8]());
     let shared = if left.len() < right.len() {
         left.len()
     } else {
@@ -408,8 +406,7 @@ fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
         };
     }
     if k == STRING {
-        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_str_of(inout bytes, in doc, node);
+        let bytes = string_of(in doc, node).unwrap_or(ChunkSeq::new[u8]());
         put_string(inout r#out, in bytes.as_slice());
         return true;
     }
@@ -434,8 +431,7 @@ fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
                 r#out.push(COMMA);
             }
             let key = pairs.try_get(i *% PAIR_ITEMS).unwrap_or(NONE);
-            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            put_str_of(inout name, in doc, key);
+            let name = string_of(in doc, key).unwrap_or(ChunkSeq::new[u8]());
             put_string(inout r#out, in name.as_slice());
             r#out.push(COLON);
             let value = pairs.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE);
@@ -601,12 +597,10 @@ fn wire_step(in doc: Doc, wire: Wire) -> SimStep {
         Wire::WireTracked => error_text(MSG_TRACKED),
         Wire::WireUnsupported => SimStep::SimDeclined,
         Wire::WireBad(node) => {
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            put_text(inout message, MSG_MALFORMED_VALUE);
-            if !put_json(inout message, in doc, node) {
-                return SimStep::SimDeclined;
+            match request_error(in doc, node, true) {
+                Option::Some(message) => SimStep::SimReply(error_reply(in message.as_slice())),
+                Option::None => SimStep::SimDeclined,
             }
-            SimStep::SimReply(error_reply(in message.as_slice()))
         },
     }
 }
@@ -665,7 +659,7 @@ fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
 // ---------------------------------------------------------------- requests
 
 // `Host::load`.
-fn load(
+fn load_request(
     inout host.{facts, input_keys, inputs, loaded, source}: SimHost,
     in doc: Doc,
     body: u64,
@@ -782,20 +776,19 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
         return Option::None;
     }
     let named = members(in doc, item(in doc, body, DATA_FIELDS));
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut values: ChunkSeq[Val] = ChunkSeq::new[Val]();
+    let mut fields = DataFields { names: ChunkSeq::new[u32](), values: ChunkSeq::new[Val]() };
     for i in 0..named.len() / PAIR_ITEMS {
         let key = string_of(in doc, named.try_get(i *% PAIR_ITEMS).unwrap_or(NONE))?;
         let sym = name_of(in machine, in key.as_slice());
         if sym == NONE_SYMBOL {
             return Option::None;
         }
-        names.push(sym);
-        values.push(
+        fields.names.push(sym);
+        fields.values.push(
             wire_val(inout machine, in doc, named.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE))?
         );
     }
-    make_data(inout machine, ctor, in names, in values)
+    make_data(inout machine, ctor, in fields.names, in fields.values)
 }
 
 // ---------------------------------------------------------- task machines
@@ -1089,7 +1082,7 @@ fn handle(inout host: SimHost, in doc: Doc) -> SimStep {
     let name = pairs.try_get(0).unwrap_or(NONE);
     let body = pairs.try_get(1).unwrap_or(NONE);
     if str_is(in doc, name, in REQUEST_LOAD.as_bytes()) {
-        return load(inout host, in doc, body);
+        return load_request(inout host, in doc, body);
     }
     if str_is(in doc, name, in REQUEST_BEGIN.as_bytes()) {
         return begin(inout host, in doc, body);
@@ -1109,10 +1102,10 @@ fn handle(inout host: SimHost, in doc: Doc) -> SimStep {
         }
         return SimStep::SimSilent;
     }
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_text(inout message, MSG_UNKNOWN_REQUEST);
-    put_str_of(inout message, in doc, name);
-    SimStep::SimReply(error_reply(in message.as_slice()))
+    match request_error(in doc, name, false) {
+        Option::Some(message) => SimStep::SimReply(error_reply(in message.as_slice())),
+        Option::None => SimStep::SimDeclined,
+    }
 }
 
 // One line of the request stream (`line` has no line terminator): a blank
@@ -1227,4 +1220,23 @@ pub fn sim_host_run(in input: Str) -> ChunkSeq[u64] {
     words.extend(in packed_out.as_slice());
     words.extend(in packed_error.as_slice());
     words
+}
+
+struct DataFields {
+    names: ChunkSeq[u32],
+    values: ChunkSeq[Val],
+}
+
+fn request_error(in doc: Doc, node: u64, malformed: bool) -> Option[ChunkSeq[u8]] {
+    let mut message = ChunkSeq::new[u8]();
+    if malformed {
+        put_text(inout message, MSG_MALFORMED_VALUE);
+        if !put_json(inout message, in doc, node) {
+            return Option::None;
+        }
+    } else {
+        put_text(inout message, MSG_UNKNOWN_REQUEST);
+        put_str_of(inout message, in doc, node);
+    }
+    Option::Some(message)
 }

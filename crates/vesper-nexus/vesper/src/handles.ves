@@ -178,18 +178,27 @@ fn declaration(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u64 ef
     }
 }
 
+struct HandleInterface {
+    types: ChunkSeq[u64],
+    blob: bool,
+    pair: bool,
+    constructor: bool,
+}
+
 fn host_type(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
     let count = index(in b, inout c);
     require(count <= MAX_IMPORTS);
-    let mut types = ChunkSeq::new[u64]();
-    let mut blob = false;
-    let mut pair = false;
-    let mut constructor = false;
+    let mut iface = HandleInterface {
+        types: ChunkSeq::new[u64](),
+        blob: false,
+        pair: false,
+        constructor: false,
+    };
     for i in 0..count {
         let decl = read(in b, inout c);
         if decl == DECL_TYPE {
-            let kind = declaration(in b, inout c, in types.as_slice());
-            types.push(kind);
+            let kind = declaration(in b, inout c, in iface.types.as_slice());
+            iface.types.push(kind);
             continue;
         }
         require(decl == DECL_EXPORT);
@@ -197,26 +206,26 @@ fn host_type(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
         let name = read_name(in b, inout c);
         let kind = read(in b, inout c);
         if kind == FUNCTION_KIND {
-            require(!constructor && named(in b, name, in NEW));
-            require(resolve(in b, inout c, in types.as_slice()) == CONSTRUCTOR);
-            constructor = true;
+            require(!iface.constructor && named(in b, name, in NEW));
+            require(resolve(in b, inout c, in iface.types.as_slice()) == CONSTRUCTOR);
+            iface.constructor = true;
         } else {
             require(kind == TYPE_KIND);
             if named(in b, name, in BLOB_NAME) {
-                require(!blob);
+                require(!iface.blob);
                 expect(in b, inout c, SUB_RESOURCE);
-                types.push(BLOB);
-                blob = true;
+                iface.types.push(BLOB);
+                iface.blob = true;
             } else {
-                require(!pair && named(in b, name, in PAIR_NAME));
+                require(!iface.pair && named(in b, name, in PAIR_NAME));
                 expect(in b, inout c, EQUALITY);
-                require(resolve(in b, inout c, in types.as_slice()) == PAIR);
-                types.push(PAIR);
-                pair = true;
+                require(resolve(in b, inout c, in iface.types.as_slice()) == PAIR);
+                iface.types.push(PAIR);
+                iface.pair = true;
             }
         }
     }
-    require(blob && pair && constructor);
+    require(iface.blob && iface.pair && iface.constructor);
 }
 
 fn alias(
@@ -315,7 +324,27 @@ fn export_fn(in b: Slice[u8], inout c: Cursor, inout g.{funcs, inspect, swap_fn,
     g.funcs.push(f);
 }
 
-fn item(in b: Slice[u8], inout c: Cursor, id: u8, inout g: Graph) eff [Fail[u64]] {
+fn item(
+    in b: Slice[u8],
+    inout c: Cursor,
+    id: u8,
+    inout g.{
+        adapters.arguments,
+        adapters.links,
+        adapters.lists,
+        funcs,
+        imported,
+        inspect,
+        instantiated,
+        lowered,
+        memory,
+        names,
+        swap_fn,
+        types,
+        unpack,
+        module.end
+    }: Graph,
+) eff [Fail[u64]] {
     if id == TYPES {
         if b.try_get(c.pos).unwrap_or(0) == TYPE_INSTANCE {
             expect(in b, inout c, TYPE_INSTANCE);
@@ -462,6 +491,15 @@ fn lift_option(in mem: Slice[u8], visible: u64, ptr: u64) -> Option[u64] eff [Fa
     Option::Some(widen_u64(mem.try_read_u32_le(ptr +% OPTION_PAYLOAD).unwrap_or(0)))
 }
 
+fn handle_arguments(h: u64, unpack: bool, right: u32) -> ChunkSeq[u64] {
+    let mut args = ChunkSeq::new[u64]();
+    args.push(h);
+    if unpack {
+        args.push(widen_u64(right));
+    }
+    args
+}
+
 fn execute(
     inout instance.{
         poisoned,
@@ -477,7 +515,33 @@ fn execute(
     blob: u32,
     right: u32,
     budget: u64,
-    inout pool: Arena,
+    inout pool.{
+        dormant,
+        handlers,
+        host.audit,
+        host.borrowed,
+        host.capture_drops,
+        host.data,
+        host.dropped,
+        host.floors,
+        host.high,
+        host.limit,
+        host.local,
+        host.logs,
+        host.low,
+        host.messages,
+        storage,
+        timer.expired,
+        timer.initializing,
+        timer.paused,
+        timer.phase,
+        timer.quantum,
+        timer.retained,
+        timer.saved.active,
+        timer.saved.callers,
+        timer.saved.vm,
+        timer.token
+    }: Arena,
     inout report.{consumed, present, value}: HandleRun,
 ) eff [Fail[u64]] {
     if instance.poisoned {
@@ -508,11 +572,7 @@ fn execute(
     if inspect {
         pool.host.borrowed = h;
     }
-    let mut args = ChunkSeq::new[u64]();
-    args.push(h);
-    if unpack {
-        args.push(widen_u64(right));
-    }
+    let args = handle_arguments(h, unpack, right);
     instance.poisoned = true;
     pool.timer.phase = CALL_ONLY;
     let raw = resume_guest(

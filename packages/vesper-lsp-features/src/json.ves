@@ -66,32 +66,35 @@ pub fn put_hex(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
 pub fn put_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
     r#out.push(34);
     for i in 0..bytes.len() {
-        let ch = byte(in bytes, i);
-        if ch == 34 || ch == 92 {
-            r#out.push(92);
-            r#out.push(ch);
-        } else if ch < 32 {
-            r#out.push(92);
-            if ch == 8 {
-                r#out.push(98);
-            } else if ch == 12 {
-                r#out.push(102);
-            } else if ch == 10 {
-                r#out.push(110);
-            } else if ch == 13 {
-                r#out.push(114);
-            } else if ch == 9 {
-                r#out.push(116);
-            } else {
-                put(inout r#out, in "u00");
-                r#out.push(hex(ch >> 4));
-                r#out.push(hex(ch & 15));
-            }
-        } else {
-            r#out.push(ch);
-        }
+        put_string_byte(inout r#out, byte(in bytes, i));
     }
     r#out.push(34);
+}
+
+pub fn put_string_byte(inout r#out: ChunkSeq[u8], ch: u8) {
+    if ch == 34 || ch == 92 {
+        r#out.push(92);
+        r#out.push(ch);
+    } else if ch < 32 {
+        r#out.push(92);
+        if ch == 8 {
+            r#out.push(98);
+        } else if ch == 12 {
+            r#out.push(102);
+        } else if ch == 10 {
+            r#out.push(110);
+        } else if ch == 13 {
+            r#out.push(114);
+        } else if ch == 9 {
+            r#out.push(116);
+        } else {
+            put(inout r#out, in "u00");
+            r#out.push(hex(ch >> 4));
+            r#out.push(hex(ch & 15));
+        }
+    } else {
+        r#out.push(ch);
+    }
 }
 
 // `{"character":c,"line":l}`.
@@ -114,22 +117,76 @@ pub fn put_range(inout r#out: ChunkSeq[u8], range: Range) {
 
 // The packing the harness reads (`unpack_text`): the byte length, then the
 // bytes eight per word, little-endian.
-pub fn pack(in bytes: Slice[u8]) -> ChunkSeq[u64] {
-    let n = bytes.len();
-    let mut r#out = ChunkSeq::with_capacity[u64]((n >> 3) +% 2);
-    r#out.push(n);
-    let mut word: u64 = 0;
-    let mut byte_count: u32 = 0;
-    for i in 0..n {
-        word = word | wrapping_shl_u64(widen_u64(byte(in bytes, i)), byte_count *% 8);
-        byte_count = byte_count +% 1;
-        if byte_count == 8 {
-            r#out.push(word);
+const PACKED_WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+
+pub fn pack(sink response: ChunkSeq[u8]) -> ChunkSeq[u64] {
+    let full = response.len() / PACKED_WORD_BYTES;
+    let words = if full *% PACKED_WORD_BYTES < response.len() {
+        full +% 1
+    } else {
+        full
+    };
+    pack_reusing(sink response, sink ChunkSeq::with_capacity[u64](words +% 1))
+}
+
+// Append a trailing byte stream without copying it into the response first.
+pub fn pack_join(sink response: ChunkSeq[u8], sink suffix: ChunkSeq[u8]) -> ChunkSeq[u64] {
+    let n = response.len();
+    let total = n +% suffix.len();
+    let mut words = pack(sink response);
+    words.try_set(0, total);
+    let mut used = n % PACKED_WORD_BYTES;
+    let mut word = if used == 0 {
+        0u64
+    } else {
+        words.pop().unwrap_or(0)
+    };
+    let mut rest = suffix;
+    // Leave the final partial word for a reverse fold, like pack_reusing.
+    let tail = total % PACKED_WORD_BYTES;
+    let split = if tail <= rest.len() {
+        rest.len() -% tail
+    } else {
+        0
+    };
+    for i in 0..split {
+        let b = rest.try_get(i).unwrap_or(0);
+        word = word | wrapping_shl_u64(widen_u64(b), wrapping_u32(used) *% BYTE_BITS);
+        used = used +% 1;
+        if used == PACKED_WORD_BYTES {
+            words.push(word);
+            used = 0;
             word = 0;
-            byte_count = 0;
         }
     }
-    if byte_count != 0 {
+    if tail != 0 {
+        let mut last: u64 = 0;
+        while rest.len() > split {
+            last = wrapping_shl_u64(last, BYTE_BITS) | widen_u64(rest.pop().unwrap_or(0));
+        }
+        words.push(word | wrapping_shl_u64(last, wrapping_u32(used) *% BYTE_BITS));
+    }
+    words
+}
+
+pub fn pack_reusing(sink response: ChunkSeq[u8], sink storage: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut bytes = response;
+    let n = bytes.len();
+    let full = n / PACKED_WORD_BYTES;
+    let tail = full *% PACKED_WORD_BYTES;
+    let mut r#out = storage;
+    r#out.clear();
+    r#out.push(n);
+    for i in 0..full {
+        r#out.push(bytes.as_slice().try_read_u64_le(i *% PACKED_WORD_BYTES).unwrap_or(0));
+    }
+    if tail < n {
+        let mut word: u64 = 0;
+        // Consume the short final word high byte first. No padded read.
+        while bytes.len() > tail {
+            word = wrapping_shl_u64(word, BYTE_BITS) | widen_u64(bytes.pop().unwrap_or(0));
+        }
         r#out.push(word);
     }
     r#out

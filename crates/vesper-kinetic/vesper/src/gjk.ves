@@ -384,6 +384,13 @@ fn closest_on_simplex(
 
 // ----- GJK -------------------------------------------------------------------
 
+struct SimplexWeights {
+    lam: ChunkSeq[f64],
+    best_l: ChunkSeq[f64],
+    g: ChunkSeq[f64],
+    lambdas: ChunkSeq[f64],
+}
+
 // GJK on the cores. `res` gets [distance, v (3), point_a (3), point_b (3)];
 // `simplex` the final simplex. Returns a status.
 fn gjk_cores(
@@ -394,18 +401,20 @@ fn gjk_cores(
     inout simplex: ChunkSeq[Sp],
     inout res: ChunkSeq[f64],
 ) -> u64 {
-    let mut lam: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](4);
-    lam.resize(4, 0.0);
-    let mut best_l: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](4);
-    best_l.resize(4, 0.0);
-    let mut g: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](GRAM_LEN);
-    g.resize(GRAM_LEN, 0.0);
+    let mut weights = SimplexWeights {
+        lam: ChunkSeq::with_capacity[f64](4),
+        best_l: ChunkSeq::with_capacity[f64](4),
+        g: ChunkSeq::with_capacity[f64](GRAM_LEN),
+        lambdas: ChunkSeq::with_capacity[f64](4),
+    };
+    weights.lam.resize(4, 0.0);
+    weights.best_l.resize(4, 0.0);
+    weights.g.resize(GRAM_LEN, 0.0);
     let start = sub(some_point(ka, in da), some_point(kb, in db));
     let first = support_point(ka, in da, kb, in db, scale(start, -1.0));
     simplex.clear();
     simplex.push(first);
-    let mut lambdas: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](4);
-    lambdas.push(1.0);
+    weights.lambdas.push(1.0);
     let mut v = first.w;
     let size = norm(first.w);
     let mut converged = false;
@@ -435,7 +444,13 @@ fn gjk_cores(
             break;
         }
         simplex.push(p);
-        v = closest_on_simplex(inout simplex, inout lambdas, inout lam, inout best_l, inout g);
+        v = closest_on_simplex(
+            inout simplex,
+            inout weights.lambdas,
+            inout weights.lam,
+            inout weights.best_l,
+            inout weights.g,
+        );
     }
     if !converged {
         return no_convergence();
@@ -444,7 +459,7 @@ fn gjk_cores(
     let mut pb = zero3();
     for i in 0..simplex.len() {
         let s = sp_at(in simplex.as_slice(), i);
-        let l = fd_at(in lambdas.as_slice(), i);
+        let l = fd_at(in weights.lambdas.as_slice(), i);
         pa = add(pa, scale(s.a, l));
         pb = add(pb, scale(s.b, l));
     }
@@ -757,6 +772,11 @@ fn toggle_edge(inout horizon: ChunkSeq[Edge], p: u64, q: u64) {
 
 // ----- separation --------------------------------------------------------------
 
+struct SeparationState {
+    simplex: ChunkSeq[Sp],
+    res: ChunkSeq[f64],
+}
+
 // src/gjk.rs separation into `out` ([distance, normal (3), point_a (3),
 // point_b (3)]); a status.
 pub fn separation(
@@ -769,19 +789,21 @@ pub fn separation(
     if !shape_valid(ka, in da) || !shape_valid(kb, in db) {
         return invalid_shape();
     }
-    let mut simplex: ChunkSeq[Sp] = ChunkSeq::with_capacity[Sp](4);
-    let mut res: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](10);
-    let st = gjk_cores(ka, in da, kb, in db, inout simplex, inout res);
+    let mut state = SeparationState {
+        simplex: ChunkSeq::with_capacity[Sp](4),
+        res: ChunkSeq::with_capacity[f64](10),
+    };
+    let st = gjk_cores(ka, in da, kb, in db, inout state.simplex, inout state.res);
     if st != ok() {
         return st;
     }
     let ra = radius(ka, in da);
     let rb = radius(kb, in db);
     let radii = ra + rb;
-    let gd0 = fd_at(in res.as_slice(), 0);
-    let gv = res3(in res, 1);
-    let gpa = res3(in res, 4);
-    let gpb = res3(in res, 7);
+    let gd0 = fd_at(in state.res.as_slice(), 0);
+    let gv = res3(in state.res, 1);
+    let gpa = res3(in state.res, 4);
+    let gpb = res3(in state.res, 7);
     if gd0 > 0.0 {
         let normal = scale(gv, -1.0 / gd0);
         write_sep(
@@ -793,16 +815,16 @@ pub fn separation(
         );
         return ok();
     }
-    let mut er: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](10);
-    let e = epa(ka, in da, kb, in db, in simplex, inout er);
+    state.res.clear();
+    let e = epa(ka, in da, kb, in db, in state.simplex, inout state.res);
     if e == ok() {
-        let n = res3(in er, 1);
+        let n = res3(in state.res, 1);
         write_sep(
             inout r#out,
-            fd_at(in er.as_slice(), 0) - radii,
+            fd_at(in state.res.as_slice(), 0) - radii,
             n,
-            add(res3(in er, 4), scale(n, ra)),
-            sub(res3(in er, 7), scale(n, rb)),
+            add(res3(in state.res, 4), scale(n, ra)),
+            sub(res3(in state.res, 7), scale(n, rb)),
         );
         return ok();
     }
@@ -810,7 +832,7 @@ pub fn separation(
         if is_zero64(radii) {
             return degenerate();
         }
-        let n = res3(in er, 1);
+        let n = res3(in state.res, 1);
         write_sep(inout r#out, -radii, n, add(gpa, scale(n, ra)), sub(gpb, scale(n, rb)));
         return ok();
     }

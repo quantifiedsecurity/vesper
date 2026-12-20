@@ -1,8 +1,8 @@
-use self::{ColoringError};
+use self::ColoringError;
 use self::coloring::color_pairs;
 use self::couple::gf64;
 use self::diff::{detect_contacts, tape_backward};
-use self::util::{F64_EXP_MASK, g32, g64};
+use self::util::{F64_EXP_MASK, g32, g64, is_zero64};
 
 // @vesper/kinetic::particle_diff: the reverse-mode differentiable particle
 // XPBD of `src/diff.rs`. The forward run records every scalar operation on a
@@ -359,18 +359,22 @@ fn detect_items(
 ) {
     let n = s.n;
     let g1 = abs_f(s.gx) + abs_f(s.gy) + abs_f(s.gz);
-    let mut pos_flat: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n *% 3);
-    let mut vel_flat: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n *% 3);
-    let mut masses: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n);
-    let mut radii: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n);
+    let mut pos_flat = ChunkSeq::new[f64]();
+    pos_flat.resize(n *% 3, 0.0);
+    let mut vel_flat = ChunkSeq::new[f64]();
+    vel_flat.resize(n *% 3, 0.0);
+    let mut masses = ChunkSeq::new[f64]();
+    masses.resize(n, 0.0);
+    let mut radii = ChunkSeq::new[f64]();
+    radii.resize(n, 0.0);
     let mut sweep: ChunkSeq[f64] = ChunkSeq::new[f64]();
     for i in 0..n {
         for k in 0..3 {
-            pos_flat.push(tv(in t, gu(in pos.as_slice(), i *% 3 +% k)));
-            vel_flat.push(tv(in t, gu(in vel.as_slice(), i *% 3 +% k)));
+            pos_flat.try_set(i *% 3 +% k, tv(in t, gu(in pos.as_slice(), i *% 3 +% k)));
+            vel_flat.try_set(i *% 3 +% k, tv(in t, gu(in vel.as_slice(), i *% 3 +% k)));
         }
-        masses.push(inv_mass(in sf, s, i));
-        radii.push(radius_at(in sf, s, i));
+        masses.try_set(i, inv_mass(in sf, s, i));
+        radii.try_set(i, radius_at(in sf, s, i));
         sweep.push(0.0);
     }
     let mut cap = n *% (n +% 1) / 2;
@@ -481,7 +485,7 @@ fn project_pair(
     alpha_tilde: u64,
     inequality: bool,
 ) -> u64 {
-    if wa + wb == 0.0 {
+    if is_zero64(wa + wb) {
         return PROJECT_SKIPPED;
     }
     let d0 = sub(inout t, pvar(in pos, a, 0), pvar(in pos, b, 0));
@@ -663,6 +667,24 @@ fn leaf_vars(inout t: Tape, inout vars: ChunkSeq[u64], in sf: Slice[f64], at: u6
     }
 }
 
+struct ItemColumns {
+    kind: ChunkSeq[u64],
+    ia: ChunkSeq[u64],
+    ib: ChunkSeq[u64],
+}
+
+fn item_columns() -> ItemColumns {
+    ItemColumns { kind: ChunkSeq::new[u64](), ia: ChunkSeq::new[u64](), ib: ChunkSeq::new[u64]() }
+}
+
+impl ItemColumns {
+    fn clear(inout self) {
+        self.kind.truncate(0);
+        self.ia.truncate(0);
+        self.ib.truncate(0);
+    }
+}
+
 // Records the whole forward run. The status is left in `st`.
 fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) -> Rec {
     let mut t = tape_new();
@@ -694,7 +716,7 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
             radius,
             contact_alpha,
             pos: ChunkSeq::new[u64](),
-            vel: ChunkSeq::new[u64]()
+            vel: ChunkSeq::new[u64](),
         };
     }
     let mut pos: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](s.n *% 3);
@@ -707,51 +729,52 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
     let inv_h = 1.0 / h;
     let inv_h2 = inv_h * inv_h;
     let mut activations: u64 = 0;
-    let mut kind: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ia: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ib: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut active = item_columns();
+    let mut sorted_items = item_columns();
+    let mut prev = ChunkSeq::new[u64]();
+    prev.resize(pos.len(), 0);
     for tick in 0..s.ticks {
-        kind.truncate(0);
-        ia.truncate(0);
-        ib.truncate(0);
+        active.clear();
         for c in 0..s.m {
-            kind.push(ITEM_JOINT);
-            ia.push(c);
-            ib.push(0);
+            active.kind.push(ITEM_JOINT);
+            active.ia.push(c);
+            active.ib.push(0);
         }
         if s.contacts {
-            detect_items(in sf, s, in t, in pos, in vel, inout kind, inout ia, inout ib);
+            detect_items(
+                in sf,
+                s,
+                in t,
+                in pos,
+                in vel,
+                inout active.kind,
+                inout active.ia,
+                inout active.ib,
+            );
         }
         if s.world_colors {
-            let mut ok_kind: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            let mut ok_a: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            let mut ok_b: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            sorted_items.clear();
             if !color_order(
                 s,
-                in kind,
-                in ia,
-                in ib,
+                in active.kind,
+                in active.ia,
+                in active.ib,
                 in sf,
                 in su,
-                inout ok_kind,
-                inout ok_a,
-                inout ok_b
+                inout sorted_items.kind,
+                inout sorted_items.ia,
+                inout sorted_items.ib,
             ) {
                 put_status(inout st, ST_INVALID_SCENE, WHY_COLOURS, 0);
                 return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
             }
-            kind = ok_kind;
-            ia = ok_a;
-            ib = ok_b;
+            swap(inout active, inout sorted_items);
         }
-        let items = kind.len();
+        let items = active.kind.len();
         for _sub in 0..s.substeps {
-            let mut prev: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](s.n *% 3);
-            for k in 0..(s.n *% 3) {
-                prev.push(gu(in pos.as_slice(), k));
-            }
+            let _ = prev.try_copy_from(0, in pos.as_slice());
             for i in 0..s.n {
-                if inv_mass(in sf, s, i) == 0.0 {
+                if is_zero64(inv_mass(in sf, s, i)) {
                     continue;
                 }
                 for k in 0..3 {
@@ -764,14 +787,14 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
                 }
             }
             for item in 0..items {
-                let which = gu(in kind.as_slice(), item);
+                let which = gu(in active.kind.as_slice(), item);
                 if which == ITEM_JOINT {
-                    let ci = gu(in ia.as_slice(), item);
+                    let ci = gu(in active.ia.as_slice(), item);
                     let a = c_a(in su, s, ci);
                     let b = c_b(in su, s, ci);
                     let wa = inv_mass(in sf, s, a);
                     let wb = inv_mass(in sf, s, b);
-                    if wa + wb == 0.0 {
+                    if is_zero64(wa + wb) {
                         continue;
                     }
                     let at = scale(inout t, gu(in alpha.as_slice(), ci), inv_h2);
@@ -786,7 +809,7 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
                         false,
                         0,
                         at,
-                        false
+                        false,
                     );
                     if r == PROJECT_FULL {
                         put_status(inout st, ST_TAPE_TOO_LARGE, 0, 0);
@@ -797,19 +820,19 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
                         return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
                     }
                 } else if which == ITEM_PAIR {
-                    let a = gu(in ia.as_slice(), item);
-                    let b = gu(in ib.as_slice(), item);
+                    let a = gu(in active.ia.as_slice(), item);
+                    let b = gu(in active.ib.as_slice(), item);
                     let wa = inv_mass(in sf, s, a);
                     let wb = inv_mass(in sf, s, b);
                     let rsum = add(
                         inout t,
                         gu(in radius.as_slice(), a),
-                        gu(in radius.as_slice(), b)
+                        gu(in radius.as_slice(), b),
                     );
                     let asum = add(
                         inout t,
                         gu(in contact_alpha.as_slice(), a),
-                        gu(in contact_alpha.as_slice(), b)
+                        gu(in contact_alpha.as_slice(), b),
                     );
                     let at = scale(inout t, asum, inv_h2);
                     let r = project_pair(
@@ -823,7 +846,7 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
                         true,
                         rsum,
                         at,
-                        true
+                        true,
                     );
                     if r == PROJECT_FULL || t.full {
                         put_status(inout st, ST_TAPE_TOO_LARGE, 0, 0);
@@ -837,7 +860,7 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
                         activations = activations +% 1;
                     }
                 } else {
-                    let a = gu(in ia.as_slice(), item);
+                    let a = gu(in active.ia.as_slice(), item);
                     let wa = inv_mass(in sf, s, a);
                     let below = sub(inout t, pvar(in pos, a, 1), gu(in radius.as_slice(), a));
                     let cval = add_const(inout t, below, -s.ground);
@@ -845,7 +868,7 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
                         put_status(inout st, ST_TAPE_TOO_LARGE, 0, 0);
                         return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
                     }
-                    if !(tv(in t, cval) < 0.0) || wa == 0.0 {
+                    if !(tv(in t, cval) < 0.0) || is_zero64(wa) {
                         continue;
                     }
                     activations = activations +% 1;
@@ -859,7 +882,7 @@ fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) 
                 }
             }
             for i in 0..s.n {
-                if inv_mass(in sf, s, i) == 0.0 {
+                if is_zero64(inv_mass(in sf, s, i)) {
                     continue;
                 }
                 for k in 0..3 {

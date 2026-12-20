@@ -3,6 +3,7 @@
 // texts read as the checker writes types. A facts type is a JSON node; the session
 // reads it into an arena of its own because `substitute` builds types the
 // facts never wrote (an ADT's fields at the arguments of a use).
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper/json-doc::json::{
     ARRAY,
     Doc,
@@ -73,7 +74,24 @@ const DYN_PREFIX: Str = "dyn ";
 // type indexes from `kids[d[i]]` on; a tuple has `c[i]` items from
 // `kids[d[i]]`; a function has `c[i]` (pass, type) pairs from `kids[d[i]]`
 // and its result at `a[i]`; any other type is its text `text[a[i]..b[i]]`.
+// Recursive decoders and simulation callbacks can borrow independent
+// vectors, then recycle their capacity when each invocation returns.
+pub struct SimWork {
+    bytes: ChunkSeq[ChunkSeq[u8]],
+    words: ChunkSeq[ChunkSeq[u64]],
+    flags: ChunkSeq[ChunkSeq[bool]],
+}
+
+pub fn sim_work() -> SimWork {
+    SimWork {
+        bytes: ChunkSeq::new[ChunkSeq[u8]](),
+        words: ChunkSeq::new[ChunkSeq[u64]](),
+        flags: ChunkSeq::new[ChunkSeq[bool]](),
+    }
+}
+
 pub struct Types {
+    work: SimWork,
     kind: ChunkSeq[u64],
     a: ChunkSeq[u64],
     b: ChunkSeq[u64],
@@ -85,6 +103,7 @@ pub struct Types {
 
 pub fn types_new() -> Types {
     Types {
+        work: sim_work(),
         kind: ChunkSeq::new[u64](),
         a: ChunkSeq::new[u64](),
         b: ChunkSeq::new[u64](),
@@ -184,6 +203,19 @@ fn var_of(in t: Types, in vars: ChunkSeq[u64], from: u64, to: u64) -> u64 {
 // A facts type as an arena node, with `vars` substituted (`ast::substitute`:
 // only an argument-free name is replaced).
 pub fn import(inout t: Types, in doc: Doc, node: u64, in vars: ChunkSeq[u64]) -> u64 {
+    let mut imported = take_vector[u64](inout t.work.words);
+    let result = import_with_buffers(inout t, in doc, node, in vars, inout imported);
+    return_vector[u64](inout t.work.words, sink imported);
+    result
+}
+
+fn import_with_buffers(
+    inout t: Types,
+    in doc: Doc,
+    node: u64,
+    in vars: ChunkSeq[u64],
+    inout imported: ChunkSeq[u64],
+) -> u64 {
     let named = field(in doc, node, in MEMBER_NAMED);
     if named != NONE {
         let mut to: u64 = 0;
@@ -196,7 +228,7 @@ pub fn import(inout t: Types, in doc: Doc, node: u64, in vars: ChunkSeq[u64]) ->
                 return bound;
             }
         }
-        let mut imported: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        imported.clear();
         for i in 0..count {
             imported.push(import(inout t, in doc, item(in doc, args, i), in vars));
         }
@@ -209,7 +241,7 @@ pub fn import(inout t: Types, in doc: Doc, node: u64, in vars: ChunkSeq[u64]) ->
     let tuple = field(in doc, node, in MEMBER_TUPLE);
     if tuple != NONE {
         let count = items(in doc, tuple);
-        let mut imported: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        imported.clear();
         for i in 0..count {
             imported.push(import(inout t, in doc, item(in doc, tuple, i), in vars));
         }
@@ -223,7 +255,7 @@ pub fn import(inout t: Types, in doc: Doc, node: u64, in vars: ChunkSeq[u64]) ->
     if function != NONE {
         let params = field(in doc, function, in MEMBER_PARAMS);
         let count = items(in doc, params);
-        let mut imported: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        imported.clear();
         for i in 0..count {
             let pair = item(in doc, params, i);
             imported.push(pass_of(in doc, item(in doc, pair, PARAM_PASS)));

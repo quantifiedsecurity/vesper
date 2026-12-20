@@ -50,6 +50,7 @@ use @vesper-std/fs::{
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 use @vesper-std/toml::parse;
+use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
 use @vesper/cli-commands::{join, parent};
 use @vesper/driver::triple::{
     driver_target_os,
@@ -172,6 +173,7 @@ fn no_target() -> u64 { 5 }
 
 // The state of one read. Every string is a range of `t`.
 struct Ld {
+    work: WorkVectors,
     wasi: bool,
     freestanding: bool,
     standard_profile: bool,
@@ -548,8 +550,8 @@ fn package_name(in l: Ld, p: u64) -> ChunkSeq[u8] {
 
 // A requirement as `semver::VersionReq` displays it. The manifest decode
 // has read the text, so it parses; a version displays as its own text.
-fn requirement_display(in requirement: Slice[u8]) -> ChunkSeq[u8] {
-    let mut scratch: ChunkSeq[u8] = ChunkSeq::new[u8]();
+fn requirement_display(in requirement: Slice[u8], inout scratch: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    scratch.clear();
     let mut comparators: ChunkSeq[SCmp] = ChunkSeq::new[SCmp]();
     if !parse_req(inout scratch, in requirement, 0, requirement.len(), inout comparators) {
         return copy(in requirement, 0, requirement.len());
@@ -1231,8 +1233,38 @@ fn walk(
     inout rels: ChunkSeq[u8],
     inout rel_ends: ChunkSeq[u64],
 ) eff [Ffi[StdFs]] {
+    let mut why = take_vector[u8](inout l.work.bytes);
+    let mut rel = take_vector[u8](inout l.work.bytes);
+    walk_with_buffers(
+        inout l,
+        in dir,
+        in prefix,
+        depth,
+        inout paths,
+        inout path_ends,
+        inout rels,
+        inout rel_ends,
+        inout why,
+        inout rel,
+    );
+    return_vector[u8](inout l.work.bytes, sink rel);
+    return_vector[u8](inout l.work.bytes, sink why);
+}
+
+fn walk_with_buffers(
+    inout l: Ld,
+    in dir: Slice[u8],
+    in prefix: Slice[u8],
+    depth: u64,
+    inout paths: ChunkSeq[u8],
+    inout path_ends: ChunkSeq[u64],
+    inout rels: ChunkSeq[u8],
+    inout rel_ends: ChunkSeq[u64],
+    inout why: ChunkSeq[u8],
+    inout rel: ChunkSeq[u8],
+) eff [Ffi[StdFs]] {
     if depth > max_depth() {
-        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.clear();
         why.extend(in "module tree deeper than ".as_bytes());
         push_decimal(inout why, max_depth());
         fail_at(inout l, in dir, in why.as_slice());
@@ -1259,7 +1291,7 @@ fn walk(
         }
         // The loader shows a name with `to_string_lossy`.
         let shown_name = lossy(in name);
-        let mut rel: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        rel.clear();
         rel.extend(in prefix);
         rel.extend(in shown_name.as_slice());
         rel.push(0);
@@ -1279,7 +1311,7 @@ fn walk(
             }
         } else if kind == kind_file() && ends_with(in name, in ".ves".as_bytes()) {
             if path_ends.len() >= max_files() {
-                let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                why.clear();
                 why.extend(in "more than ".as_bytes());
                 push_decimal(inout why, max_files());
                 why.extend(in " sources".as_bytes());
@@ -1659,6 +1691,37 @@ fn load_standard_imports(
 // dependencies: its index (meaningless when the read failed).
 fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice[u8]) -> u64
     eff [Ffi[StdFs]] {
+    let mut message = take_vector[u8](inout l.work.bytes);
+    let mut path_ends = take_vector[u64](inout l.work.words);
+    let mut rel_ends = take_vector[u64](inout l.work.words);
+    let mut why = take_vector[u8](inout l.work.bytes);
+    let result = package_with_buffers(
+        inout s,
+        inout l,
+        in dir,
+        in shown,
+        inout message,
+        inout path_ends,
+        inout rel_ends,
+        inout why,
+    );
+    return_vector[u8](inout l.work.bytes, sink why);
+    return_vector[u64](inout l.work.words, sink rel_ends);
+    return_vector[u64](inout l.work.words, sink path_ends);
+    return_vector[u8](inout l.work.bytes, sink message);
+    result
+}
+
+fn package_with_buffers(
+    inout s: HostSession,
+    inout l: Ld,
+    in dir: Slice[u8],
+    in shown: Slice[u8],
+    inout message: ChunkSeq[u8],
+    inout path_ends: ChunkSeq[u64],
+    inout rel_ends: ChunkSeq[u64],
+    inout why: ChunkSeq[u8],
+) -> u64 eff [Ffi[StdFs]] {
     if l.lint_source_budget != 0 && l.t.len() > l.lint_graph_budget {
         l.failed = true;
         l.lint_source_too_large = true;
@@ -1679,7 +1742,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
             if w(in l.stack.as_slice(), k) != p {
                 continue;
             }
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.clear();
             message.extend(in "package dependency cycle: ".as_bytes());
             for j in k..l.stack.len() {
                 let q = w(in l.stack.as_slice(), j);
@@ -1695,7 +1758,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
         return p;
     }
     if l.stack.len() >= MAX_ACTIVE_PACKAGES {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.clear();
         message.extend(in "more than ".as_bytes());
         push_decimal(inout message, MAX_ACTIVE_PACKAGES);
         message.extend(in " packages on one dependency path".as_bytes());
@@ -1730,7 +1793,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
                         at +% ERROR_MESSAGE_END,
                     )
                 ];
-                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                message.clear();
                 message.extend(in subject);
                 message.extend(in ": ".as_bytes());
                 message.extend(in text);
@@ -1747,7 +1810,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
             fail_at(inout l, in manifest_path.as_slice(), in UNREADABLE_MANIFEST.as_bytes());
             return 0;
         }
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.clear();
         message.extend(in MANIFEST_FILE_NAME.as_bytes());
         message.extend(in ": ".as_bytes());
         message.extend(in toml_text.as_slice());
@@ -1784,7 +1847,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
             w(in l.pkgs.as_slice(), (p *% PKG) +% PKG_SHOWN_END),
         );
         let here = display(in shown);
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.clear();
         message.extend(in "package ".as_bytes());
         message.extend(in name);
         message.extend(in " is loaded from two directories (".as_bytes());
@@ -1809,9 +1872,9 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
         l.lint_manifest.extend(in manifest_text.as_slice());
     }
     let mut paths: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut path_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    path_ends.clear();
     let mut rels: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut rel_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    rel_ends.clear();
     if is_dir_path(in src.as_slice()) {
         let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
         walk(
@@ -1883,7 +1946,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
                     if !is_module_segment(in seg) {
                         // An invalid module name is a manifest error of
                         // its file, which is not loaded.
-                        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        message.clear();
                         message.extend(in "module name '".as_bytes());
                         message.extend(in seg);
                         message.extend(in "' must be a lower-case identifier".as_bytes());
@@ -1963,7 +2026,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
                 return 0;
             },
         };
-        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.clear();
         match prepare_package_source(in text.as_slice(), in pins, inout why) {
             Preparation::OrdinarySource => {},
             Preparation::CheckedExecutable(erased) => {
@@ -1978,7 +2041,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
                 if why.is_empty() {
                     fail_at(inout l, in path_seq.as_slice(), in VERIFICATION_FAILED.as_bytes());
                 } else {
-                    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    message.clear();
                     message.extend(in path_seq.as_slice());
                     message.extend(in why.as_slice());
                     fail_with(inout l, in message.as_slice());
@@ -2017,7 +2080,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
         l.mods.push((l.segs.len() / RANGE) -% first_seg);
     }
     if roots > 1 {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.clear();
         message.extend(in "a package has one root module, found ".as_bytes());
         message.extend(in root_names.as_slice());
         manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
@@ -2288,7 +2351,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
         let path = path_seq.as_slice();
         // A registry dependency is a manifest error.
         if !has_path {
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.clear();
             message.extend(in "dependency ".as_bytes());
             message.extend(in dep_name);
             message.extend(in REGISTRY_DEPENDENCY.as_bytes());
@@ -2299,7 +2362,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
         let dep_dir = dependency_dir(in dir, in path, l.windows);
         let dep_manifest = join(in dep_dir.as_slice(), in "Loom.toml".as_bytes(), l.windows);
         if !is_file_path(in dep_manifest.as_slice()) {
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.clear();
             message.extend(in "dependency ".as_bytes());
             message.extend(in dep_name);
             message.extend(in ": no Loom.toml in '".as_bytes());
@@ -2320,7 +2383,7 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
         let dn1 = w(in l.pkgs.as_slice(), (d *% PKG) +% PKG_NAME_END);
         if !same_text(in l, dn0, dn1, in dep_name) {
             let found_name = tx(in l, dn0, dn1);
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.clear();
             message.extend(in "dependency ".as_bytes());
             message.extend(in dep_name);
             message.extend(in " at '".as_bytes());
@@ -2341,8 +2404,8 @@ fn package(inout s: HostSession, inout l: Ld, in dir: Slice[u8], in shown: Slice
             // The message shows both as `semver` displays them: the version
             // is its own text, the requirement its comparators (`1.2` is
             // `^1.2`, `1.*` stays, `>=1, <2` joins with `, `).
-            let shown_requirement = requirement_display(in requirement);
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let shown_requirement = requirement_display(in requirement, inout message);
+            message.clear();
             message.extend(in "dependency ".as_bytes());
             message.extend(in dep_name);
             message.extend(in " requires version ".as_bytes());
@@ -2511,6 +2574,21 @@ fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
             ],
         );
     }
+    let rows = foreign_type_rows(in l, np);
+    put(inout o, rows.len() / NAMED);
+    for k in 0..rows.len() / NAMED {
+        let a = k *% NAMED;
+        put(inout o, w(in rows.as_slice(), a));
+        put_str(
+            inout o,
+            in t[w(in rows.as_slice(), a +% NAMED_START)..w(in rows.as_slice(), a +% NAMED_END)],
+        );
+    }
+    o
+}
+
+fn foreign_type_rows(in l: Ld, np: u64) -> ChunkSeq[u64] {
+    let t = l.t.as_slice();
     // The foreign type names: per package, sorted and without repeats (the
     // keys of `Package::foreign_types`).
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -2563,16 +2641,7 @@ fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
             let _ = rows.try_set(i +% NAMED_END, e);
         }
     }
-    put(inout o, rows.len() / NAMED);
-    for k in 0..rows.len() / NAMED {
-        let a = k *% NAMED;
-        put(inout o, w(in rows.as_slice(), a));
-        put_str(
-            inout o,
-            in t[w(in rows.as_slice(), a +% NAMED_START)..w(in rows.as_slice(), a +% NAMED_END)],
-        );
-    }
-    o
+    rows
 }
 
 // The graph's bytes `HostSession::assembled` takes: the input, then the `.vsys` libraries, the
@@ -2727,6 +2796,7 @@ const MACRO: Str = "macro";
 const LF: u8 = 10;
 
 struct Sg {
+    work: WorkVectors,
     sm: ChunkSeq[u64],
     // Per module, its `sm` row or `NO_ROW`.
     row_of: ChunkSeq[u64],
@@ -2819,6 +2889,31 @@ fn insert_name(inout rows: ChunkSeq[u64], in t: Slice[u8], first: u64, row: (u64
 // discover`): their declarations, sorted by name with the last of a name
 // kept, and their `use` items' text, skipping modules without sugar.
 fn discover_sugar(inout l: Ld, inout g.{decls, row_of, sm}: Sg, in failed: Slice[u32]) -> bool {
+    let mut names = take_vector[u64](inout l.work.words);
+    let mut kept = take_vector[u64](inout l.work.words);
+    let mut imports = take_vector[u8](inout l.work.bytes);
+    let result = discover_sugar_with_buffers(
+        inout l,
+        inout g,
+        in failed,
+        inout names,
+        inout kept,
+        inout imports,
+    );
+    return_vector[u8](inout l.work.bytes, sink imports);
+    return_vector[u64](inout l.work.words, sink kept);
+    return_vector[u64](inout l.work.words, sink names);
+    result
+}
+
+fn discover_sugar_with_buffers(
+    inout l: Ld,
+    inout g.{decls, row_of, sm}: Sg,
+    in failed: Slice[u32],
+    inout names: ChunkSeq[u64],
+    inout kept: ChunkSeq[u64],
+    inout imports: ChunkSeq[u8],
+) -> bool {
     for i in 0..failed.len() {
         let m = match failed.try_get(i) {
             Option::Some(v) => widen_u64(v),
@@ -2842,8 +2937,8 @@ fn discover_sugar(inout l: Ld, inout g.{decls, row_of, sm}: Sg, in failed: Slice
             continue;
         }
         let first_decl = g.decls.len() / DECL;
-        let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        names.clear();
+        kept.clear();
         for k in 0..surface.declarations.len() {
             match surface.declarations.try_get(k) {
                 Option::Some(d) => {
@@ -2873,7 +2968,7 @@ fn discover_sugar(inout l: Ld, inout g.{decls, row_of, sm}: Sg, in failed: Slice
             g.decls.push(ts +% de);
             g.decls.push(ds);
         }
-        let mut imports: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        imports.clear();
         let sb = source.as_slice();
         for k in 0..surface.imports.len() {
             match surface.imports.try_get(k) {
@@ -2933,8 +3028,21 @@ fn put_sugar_declarations(inout o: ChunkSeq[u8], in l: Ld, in g: Sg) {
 // The sugars each module imports (`SugarGraph::new`'s `uses`), resolved
 // by @vesper/check-names-packages over the modules' `use` items.
 fn resolve_sugar_uses(inout l: Ld, inout g: Sg) {
+    let mut texts = take_vector[u64](inout l.work.words);
+    let mut tail = take_vector[u64](inout l.work.words);
+    resolve_sugar_uses_with_buffers(inout l, inout g, inout texts, inout tail);
+    return_vector[u64](inout l.work.words, sink tail);
+    return_vector[u64](inout l.work.words, sink texts);
+}
+
+fn resolve_sugar_uses_with_buffers(
+    inout l: Ld,
+    inout g: Sg,
+    inout texts: ChunkSeq[u64],
+    inout tail: ChunkSeq[u64],
+) {
     let nm = l.mods.len() / MODULE;
-    let mut texts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    texts.clear();
     for m in 0..nm {
         let r = w(in g.row_of.as_slice(), m);
         if r == NO_ROW {
@@ -2983,7 +3091,7 @@ fn resolve_sugar_uses(inout l: Ld, inout g: Sg) {
                     }
                     first = first +% NAME;
                 }
-                let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                tail.clear();
                 let mut k = first;
                 loop {
                     if k >= g.uses.len() || w(in g.uses.as_slice(), k) != caller {
@@ -3063,9 +3171,50 @@ fn put_number(inout o: ChunkSeq[u8], inout fits: bool, n: u64) {
 // `sugar_expand_scoped_words`' layout, and each import's declaration.
 // `Plan::expand` binds the scopes of one author once.
 fn expander_input(in l: Ld, inout g: Sg, r: u64) -> (ChunkSeq[u8], ChunkSeq[u64]) {
+    let mut imp = take_vector[u64](inout g.work.words);
+    let mut visible = take_vector[u64](inout g.work.words);
+    let mut scopes = take_vector[u64](inout g.work.words);
+    let mut scoped = take_vector[u64](inout g.work.words);
+    let mut groups = take_vector[u64](inout g.work.words);
+    let mut scope_of = take_vector[u64](inout g.work.words);
+    let mut group_sizes = take_vector[u64](inout g.work.words);
+    let result = expander_input_with_buffers(
+        in l,
+        inout g,
+        r,
+        inout imp,
+        inout visible,
+        inout scopes,
+        inout scoped,
+        inout groups,
+        inout scope_of,
+        inout group_sizes,
+    );
+    return_vector[u64](inout g.work.words, sink group_sizes);
+    return_vector[u64](inout g.work.words, sink scope_of);
+    return_vector[u64](inout g.work.words, sink groups);
+    return_vector[u64](inout g.work.words, sink scoped);
+    return_vector[u64](inout g.work.words, sink scopes);
+    return_vector[u64](inout g.work.words, sink visible);
+    return_vector[u64](inout g.work.words, sink imp);
+    result
+}
+
+fn expander_input_with_buffers(
+    in l: Ld,
+    inout g: Sg,
+    r: u64,
+    inout imp: ChunkSeq[u64],
+    inout visible: ChunkSeq[u64],
+    inout scopes: ChunkSeq[u64],
+    inout scoped: ChunkSeq[u64],
+    inout groups: ChunkSeq[u64],
+    inout scope_of: ChunkSeq[u64],
+    inout group_sizes: ChunkSeq[u64],
+) -> (ChunkSeq[u8], ChunkSeq[u64]) {
     let m = sm_field(in g, r, 0);
-    let mut imp: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut visible: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    imp.clear();
+    visible.clear();
     for k in 0..g.uses.len() / NAME {
         if row_field(in g.uses, NAME, k, 0) == m {
             let i = bind_import(
@@ -3079,8 +3228,8 @@ fn expander_input(in l: Ld, inout g: Sg, r: u64) -> (ChunkSeq[u8], ChunkSeq[u64]
         }
     }
     // The scopes, by author module in the order the plan meets them.
-    let mut scopes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut scoped: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    scopes.clear();
+    scoped.clear();
     let mut next: u64 = 0;
     loop {
         if next >= imp.len() / IMP {
@@ -3118,8 +3267,8 @@ fn expander_input(in l: Ld, inout g: Sg, r: u64) -> (ChunkSeq[u8], ChunkSeq[u64]
     let n_imp = imp.len() / IMP;
     // Each import's scope: its author's, numbered as the imports first
     // meet them.
-    let mut groups: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut scope_of: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    groups.clear();
+    scope_of.clear();
     for i in 0..n_imp {
         let author = decl_field(in g, w(in imp.as_slice(), (i *% IMP) +% IMP_DECL), 0);
         let mut id = groups.len();
@@ -3133,7 +3282,7 @@ fn expander_input(in l: Ld, inout g: Sg, r: u64) -> (ChunkSeq[u8], ChunkSeq[u64]
         }
         scope_of.push(id);
     }
-    let mut group_sizes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    group_sizes.clear();
     let mut names_total: u64 = 0;
     for k in 0..groups.len() {
         let author = w(in groups.as_slice(), k);
@@ -3496,6 +3645,7 @@ fn sugar_origins(in l: Ld, in g: Sg) -> Option[SugarOrigins] {
 
 fn sugar_graph(module_count: u64) -> Sg {
     let mut g = Sg {
+        work: work_vectors(),
         sm: ChunkSeq::new[u64](),
         row_of: ChunkSeq::new[u64](),
         decls: ChunkSeq::new[u64](),
@@ -4418,6 +4568,7 @@ test {
 // An empty read for a build on `os` (`wasi` for a wasm target).
 fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows: bool) -> Ld {
     Ld {
+        work: work_vectors(),
         wasi,
         freestanding: false,
         standard_profile: false,

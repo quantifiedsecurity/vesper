@@ -603,91 +603,95 @@ fn is_ra_store_to_sp(inst: RvInst) -> bool {
 // cross-check rejects the function.
 pub fn measure_riscv64(in code: Slice[u64], at: u64, len: u64) -> Measured {
     let mut measured = Measured { call_push: 0, frame_record: 0, clobber: 0, sp_sub: 0 };
-    let mut known = ChunkSeq::new[u64]();
-    known.resize(RV_REG_COUNT, 0);
-    let mut value = ChunkSeq::new[u64]();
-    value.resize(RV_REG_COUNT, 0);
-    let ok = known.try_set(RV_ZERO, 1);
-    let mut decrements: u64 = 0;
-    let mut i: u64 = 0;
-    loop {
-        let inst = decode_at(in code, at, len, i);
-        if inst.kind == RV_END {
-            break;
+    // The capacity literal holds one u64 for each of the 32 integer registers.
+    region registers(cap = 256) {
+        let mut known = wrapping_shl_u64(1, wrapping_u32(RV_ZERO));
+        let mut value = registers.seq[u64]();
+        value.reserve_exact(RV_REG_COUNT);
+        for i in 0..RV_REG_COUNT {
+            value.push(0);
         }
-        let next = decode_at(in code, at, len, i +% inst.len);
-        let mut has_delta = false;
-        let mut delta: u64 = 0;
-        if inst.kind == RV_ADD_IMM && inst.rd == RV_SP && inst.rs1 == RV_SP && !inst.flag {
-            has_delta = true;
-            delta = inst.imm;
-        } else if inst.kind == RV_ADD_REG && inst.rd == RV_SP && inst.rs1 == RV_SP {
-            if known.try_get(inst.rs2).unwrap_or(0) == 0 {
+        let mut decrements: u64 = 0;
+        let mut i: u64 = 0;
+        loop {
+            let inst = decode_at(in code, at, len, i);
+            if inst.kind == RV_END {
                 break;
             }
-            let v = value.try_get(inst.rs2).unwrap_or(0);
-            has_delta = true;
-            if inst.flag {
-                delta = 0 -% v;
+            let next = decode_at(in code, at, len, i +% inst.len);
+            let mut has_delta = false;
+            let mut delta: u64 = 0;
+            if inst.kind == RV_ADD_IMM && inst.rd == RV_SP && inst.rs1 == RV_SP && !inst.flag {
+                has_delta = true;
+                delta = inst.imm;
+            } else if inst.kind == RV_ADD_REG && inst.rd == RV_SP && inst.rs1 == RV_SP {
+                if (known & wrapping_shl_u64(1, wrapping_u32(inst.rs2))) == 0 {
+                    break;
+                }
+                let v = value.try_get(inst.rs2).unwrap_or(0);
+                has_delta = true;
+                if inst.flag {
+                    delta = 0 -% v;
+                } else {
+                    delta = v;
+                }
+            } else if inst.kind == RV_ADD_IMM
+                && inst.rd == RV_S0
+                && inst.rs1 == RV_SP
+                && inst.imm == 0
+                && !inst.flag
+            {
+                // mv fp, sp
+            } else if inst.kind == RV_ADD_REG
+                && inst.rd == RV_S0
+                && inst.rs1 == RV_ZERO
+                && inst.rs2 == RV_SP
+                && !inst.flag
+            {
+                // mv fp, sp (c.mv)
+            } else if inst.kind == RV_STORE_KIND && inst.rs1 == RV_SP {
+                // a store relative to SP
+            } else if inst.kind == RV_LUI_KIND && inst.rd != RV_SP && inst.rd != RV_ZERO {
+                known = known | wrapping_shl_u64(1, wrapping_u32(inst.rd));
+                let ok = value.try_set(inst.rd, inst.imm);
+            } else if inst.kind == RV_ADD_IMM
+                && inst.rd != RV_SP
+                && inst.rd != RV_ZERO
+                && inst.rd != RV_S0
+            {
+                if (known & wrapping_shl_u64(1, wrapping_u32(inst.rs1))) == 0 {
+                    break;
+                }
+                let sum = (value.try_get(inst.rs1).unwrap_or(0)) +% inst.imm;
+                let mut result = sum;
+                if inst.flag {
+                    result = sext(sum, RV_WORD_BITS);
+                }
+                known = known | wrapping_shl_u64(1, wrapping_u32(inst.rd));
+                let ok = value.try_set(inst.rd, result);
             } else {
-                delta = v;
-            }
-        } else if inst.kind == RV_ADD_IMM
-            && inst.rd == RV_S0
-            && inst.rs1 == RV_SP
-            && inst.imm == 0
-            && !inst.flag
-        {
-            // mv fp, sp
-        } else if inst.kind == RV_ADD_REG
-            && inst.rd == RV_S0
-            && inst.rs1 == RV_ZERO
-            && inst.rs2 == RV_SP
-            && !inst.flag
-        {
-            // mv fp, sp (c.mv)
-        } else if inst.kind == RV_STORE_KIND && inst.rs1 == RV_SP {
-            // a store relative to SP
-        } else if inst.kind == RV_LUI_KIND && inst.rd != RV_SP && inst.rd != RV_ZERO {
-            let ok = known.try_set(inst.rd, 1);
-            let ok = value.try_set(inst.rd, inst.imm);
-        } else if inst.kind == RV_ADD_IMM
-            && inst.rd != RV_SP
-            && inst.rd != RV_ZERO
-            && inst.rd != RV_S0
-        {
-            if known.try_get(inst.rs1).unwrap_or(0) == 0 {
                 break;
             }
-            let sum = (value.try_get(inst.rs1).unwrap_or(0)) +% inst.imm;
-            let mut result = sum;
-            if inst.flag {
-                result = sext(sum, RV_WORD_BITS);
+            if has_delta {
+                // SP increments belong to an epilogue, not a prologue.
+                if (delta & SIGN_BIT_64) == 0 {
+                    break;
+                }
+                let bytes = 0 -% delta;
+                if bytes > U32_MAX {
+                    break;
+                }
+                if decrements == 0 && is_ra_store_to_sp(next) {
+                    measured.frame_record = sat32(measured.frame_record, bytes);
+                } else {
+                    measured.sp_sub = sat32(measured.sp_sub, bytes);
+                }
+                decrements = decrements +% 1;
             }
-            let ok = known.try_set(inst.rd, 1);
-            let ok = value.try_set(inst.rd, result);
-        } else {
-            break;
+            i = i +% inst.len;
         }
-        if has_delta {
-            // SP increments belong to an epilogue, not a prologue.
-            if (delta & SIGN_BIT_64) == 0 {
-                break;
-            }
-            let bytes = 0 -% delta;
-            if bytes > U32_MAX {
-                break;
-            }
-            if decrements == 0 && is_ra_store_to_sp(next) {
-                measured.frame_record = sat32(measured.frame_record, bytes);
-            } else {
-                measured.sp_sub = sat32(measured.sp_sub, bytes);
-            }
-            decrements = decrements +% 1;
-        }
-        i = i +% inst.len;
+        measured
     }
-    measured
 }
 
 test {

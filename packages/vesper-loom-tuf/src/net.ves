@@ -6,6 +6,7 @@
 use self::{HttpDecoder, tuf_http_feed, tuf_http_get};
 use @vesper-std/fs::sys::{os_close, os_error_message};
 use self::errors::{TufError, error_of, error_with, fail};
+use self::fetch::push_u64_dec;
 
 const HTTP_PORT_DEFAULT: u64 = 80;
 const MAX_PORT: u64 = 65535;
@@ -78,6 +79,21 @@ fn starts_with(in data: Slice[u8], in prefix: Str) -> bool {
     true
 }
 
+fn lowercase(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut lowered = ChunkSeq::with_capacity[u8](text.len());
+    for i in 0..text.len() {
+        let b = byte(in text, i);
+        lowered.push(
+            if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
+                b +% CASE_DIFF
+            } else {
+                b
+            }
+        );
+    }
+    lowered
+}
+
 fn eq_ignore_case(in data: Slice[u8], in word: Str) -> bool {
     let want = word.as_bytes();
     if data.len() != want.len() {
@@ -142,8 +158,7 @@ fn hex_digit(n: u8) -> u8 {
 
 // Drop `.` and `..` segments of an absolute path, as the URL standard does.
 fn remove_dots(in path: Slice[u8]) -> ChunkSeq[u8] {
-    let mut segments = ChunkSeq::new[u8]();
-    let mut ends = ChunkSeq::new[u64]();
+    let mut result = ChunkSeq::with_capacity[u8](path.len());
     let mut i: u64 = 1;
     let n = path.len();
     let mut trailing = false;
@@ -154,40 +169,30 @@ fn remove_dots(in path: Slice[u8]) -> ChunkSeq[u8] {
         if seg.len() == 1 && byte(in seg, 0) == BYTE_DOT {
             trailing = end >= n;
         } else if seg.len() == 2 && byte(in seg, 0) == BYTE_DOT && byte(in seg, 1) == BYTE_DOT {
-            // Drop the segment before.
-            let count = ends.len();
-            if count > 0 {
-                let keep = if count == 1 {
-                    0
-                } else {
-                    ends.try_get(count -% 2).unwrap_or(0)
-                };
-                segments.resize(keep, 0);
-                ends.resize(count -% 1, 0);
+            // Remove the previous segment and its leading slash.
+            let mut keep = result.len();
+            while keep > 0 {
+                keep = keep -% 1;
+                if result.try_get(keep).unwrap_or(0) == BYTE_SLASH {
+                    break;
+                }
             }
+            result.truncate(keep);
             trailing = end >= n;
         } else {
-            segments.extend(in seg);
-            ends.push(segments.len());
+            result.push(BYTE_SLASH);
+            result.extend(in seg);
         }
         i = end +% 1;
     }
-    let mut result = ChunkSeq::new[u8]();
-    let mut start: u64 = 0;
-    for k in 0..ends.len() {
-        let e = ends.try_get(k).unwrap_or(0);
-        result.push(BYTE_SLASH);
-        result.extend(in segments[start..e]);
-        start = e;
-    }
-    if ends.len() == 0 || trailing {
+    if result.is_empty() || trailing {
         result.push(BYTE_SLASH);
     }
     result
 }
 
 fn parse_port(in digits: Slice[u8]) -> Option[u64] {
-    if digits.len() == 0 {
+    if digits.is_empty() {
         return Option::Some(HTTP_PORT_DEFAULT);
     }
     let mut value: u64 = 0;
@@ -214,18 +219,8 @@ pub fn parse_base_url(in text: Slice[u8]) -> Result[BaseUrl, TufError] {
         return fail(in "invalid repository URL");
     }
     let scheme = text[0..colon];
-    let mut lowered = ChunkSeq::new[u8]();
-    for i in 0..scheme.len() {
-        let b = byte(in scheme, i);
-        lowered.push(
-            if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
-                b +% CASE_DIFF
-            } else {
-                b
-            }
-        );
-    }
     if !eq_ignore_case(in scheme, in "http") {
+        let lowered = lowercase(in scheme);
         return Result::Err(error_with(
             in "unsupported TUF transport scheme: ",
             in lowered.as_slice(),
@@ -274,24 +269,14 @@ pub fn parse_base_url(in text: Slice[u8]) -> Result[BaseUrl, TufError] {
         i = i +% 1;
     }
     let host_raw = authority[0..host_end];
-    if host_raw.len() == 0 {
+    if host_raw.is_empty() {
         return fail(in "TUF URL missing host");
     }
     let port = match parse_port(in authority[port_start..authority.len()]) {
         Option::Some(p) => p,
         Option::None => return fail(in "invalid repository URL"),
     };
-    let mut host = ChunkSeq::new[u8]();
-    for k in 0..host_raw.len() {
-        let b = byte(in host_raw, k);
-        host.push(
-            if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
-                b +% CASE_DIFF
-            } else {
-                b
-            }
-        );
-    }
+    let host = lowercase(in host_raw);
     // Query and fragment of the base are refused.
     let mut rest_end = text.len();
     let mut p = authority_end;
@@ -303,7 +288,7 @@ pub fn parse_base_url(in text: Slice[u8]) -> Result[BaseUrl, TufError] {
         p = p +% 1;
     }
     let raw_path = text[authority_end..rest_end];
-    let encoded = if raw_path.len() == 0 {
+    let encoded = if raw_path.is_empty() {
         let mut slash = ChunkSeq::new[u8]();
         slash.push(BYTE_SLASH);
         slash
@@ -384,26 +369,8 @@ fn endpoint_text(in host: Slice[u8], port: u64) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
     text.extend(in host);
     text.push(BYTE_COLON);
-    push_decimal(inout text, port);
+    push_u64_dec(inout text, port);
     text
-}
-
-fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
-    if value == 0 {
-        text.push(BYTE_ZERO);
-        return;
-    }
-    let mut digits = ChunkSeq::new[u8]();
-    let mut rest = value;
-    while rest > 0 {
-        digits.push(BYTE_ZERO +% wrapping_u8(rest % DECIMAL));
-        rest = rest / DECIMAL;
-    }
-    let mut k = digits.len();
-    while k > 0 {
-        k = k -% 1;
-        text.push(digits.try_get(k).unwrap_or(0));
-    }
 }
 
 // Resolve `host`: an IPv4 literal, else the system resolver's first answer
@@ -474,7 +441,7 @@ fn io_error(in what: Str, in endpoint: Slice[u8], e: u32) -> TufError eff [Ffi[S
     let detail = os_message(e);
     text.extend(in detail.as_slice());
     text.extend(in " (os error ".as_bytes());
-    push_decimal(inout text, widen_u64(e));
+    push_u64_dec(inout text, widen_u64(e));
     text.push(BYTE_RPAREN);
     TufError { message: text }
 }
@@ -711,7 +678,7 @@ pub fn http_exchange(
         Option::None => return fail(in "invalid HTTP request target"),
     };
     let request = tuf_http_get(in path_text.as_str(), in host_text.as_str(), port);
-    if request.len() == 0 {
+    if request.is_empty() {
         return fail(in "invalid HTTP request target");
     }
     let _ = send_all(fd, in request.as_slice(), io_ms, in endpoint.as_slice())?;
@@ -746,18 +713,21 @@ pub fn http_exchange(
             if result == COMPLETE {
                 return Result::Ok(Option::Some(body));
             }
-        } else if result == MISSING {
+            continue;
+        }
+        if result == MISSING {
             return Result::Ok(Option::None);
-        } else if result == LIMIT {
+        }
+        if result == LIMIT {
             return fail(in "HTTP response exceeds limit");
-        } else if result == BAD_STATUS {
+        }
+        if result == BAD_STATUS {
             let mut text = ChunkSeq::new[u8]();
             text.extend(in "unexpected HTTP status ".as_bytes());
-            push_decimal(inout text, decoder.status);
+            push_u64_dec(inout text, decoder.status);
             return Result::Err(TufError { message: text });
-        } else {
-            return fail(in "malformed or truncated HTTP response");
         }
+        return fail(in "malformed or truncated HTTP response");
     }
 }
 

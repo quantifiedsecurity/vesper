@@ -283,7 +283,7 @@ pub fn layout_insts(in f: Func) -> ChunkSeq[u32] {
 pub fn remove_unreachable(inout f: Func) {
     let mut seen = ChunkSeq::new[u8]();
     seen.resize(f.nblocks(), 0);
-    let mut work = ChunkSeq::new[u32]();
+    let mut work = ChunkSeq::with_capacity[u32](f.nblocks());
     let entry = f.first_block();
     if entry != NONE {
         let ok = seen.try_set(w(entry), 1);
@@ -306,7 +306,7 @@ pub fn remove_unreachable(inout f: Func) {
             }
         }
     }
-    let mut blocks = ChunkSeq::new[u32]();
+    let mut blocks = work;
     let mut b = f.first_block();
     loop {
         if b == NONE {
@@ -752,6 +752,16 @@ fn same_signature(in sigs: Slice[u64], n: u64, a: u64, b: u64) -> bool {
 // `merge_congruent_params`: parameters of one block and type that get
 // congruent values on every edge become one parameter (an optimistic
 // partition, refined to a fixed point).
+struct PartitionScratch {
+    members: ChunkSeq[u64],
+    sigs: ChunkSeq[u64],
+    unique: ChunkSeq[u8],
+    part_of: ChunkSeq[u64],
+    reps: ChunkSeq[u64],
+    part_class: ChunkSeq[u64],
+    merge_keep: ChunkSeq[u32],
+}
+
 fn merge_congruent_params(inout f: Func) {
     if !has_block_params(in f) {
         return;
@@ -793,6 +803,16 @@ fn merge_congruent_params(inout f: Func) {
         }
         blocks.push(block);
     }
+    let mut partition = PartitionScratch {
+        members: ChunkSeq::new[u64](),
+        sigs: ChunkSeq::new[u64](),
+        unique: ChunkSeq::new[u8](),
+        part_of: ChunkSeq::new[u64](),
+        reps: ChunkSeq::new[u64](),
+        part_class: ChunkSeq::new[u64](),
+        merge_keep: ChunkSeq::new[u32](),
+    };
+
     loop {
         let mut changed = false;
         for q in 0..blocks.len() {
@@ -803,7 +823,7 @@ fn merge_congruent_params(inout f: Func) {
             let params = params_of(in f, block);
             for i in 0..params.len() {
                 let c = class.try_get(w(u32_at(in params, i))).unwrap_or(0);
-                let mut members = ChunkSeq::new[u64]();
+                partition.members.clear();
                 let mut first = true;
                 for j in 0..params.len() {
                     if class.try_get(w(u32_at(in params, j))).unwrap_or(0) == c {
@@ -811,16 +831,16 @@ fn merge_congruent_params(inout f: Func) {
                             first = false;
                             break;
                         }
-                        members.push(j);
+                        partition.members.push(j);
                     }
                 }
-                if !first || members.len() < 2 {
+                if !first || partition.members.len() < 2 {
                     continue;
                 }
-                let mut sigs = ChunkSeq::new[u64]();
-                let mut unique = ChunkSeq::new[u8]();
-                for m in 0..members.len() {
-                    let idx = members.try_get(m).unwrap_or(0);
+                partition.sigs.clear();
+                partition.unique.clear();
+                for m in 0..partition.members.len() {
+                    let idx = partition.members.try_get(m).unwrap_or(0);
                     let mut has_none = 0;
                     for x in lo..hi {
                         let inst = u32_at(in e.inst, x);
@@ -829,40 +849,43 @@ fn merge_congruent_params(inout f: Func) {
                         if key == 0 {
                             has_none = 1;
                         }
-                        sigs.push(key);
+                        partition.sigs.push(key);
                     }
-                    unique.push(has_none);
+                    partition.unique.push(has_none);
                 }
-                let mut part_of = ChunkSeq::new[u64]();
-                let mut reps = ChunkSeq::new[u64]();
-                for m in 0..members.len() {
-                    let mut found = reps.len();
-                    if unique.try_get(m).unwrap_or(0) == 0 {
-                        for r in 0..reps.len() {
-                            let rm = reps.try_get(r).unwrap_or(0);
-                            if unique.try_get(rm).unwrap_or(0) == 0
-                                && same_signature(in sigs.as_slice(), n, m, rm)
+                partition.part_of.clear();
+                partition.reps.clear();
+                for m in 0..partition.members.len() {
+                    let mut found = partition.reps.len();
+                    if partition.unique.try_get(m).unwrap_or(0) == 0 {
+                        for r in 0..partition.reps.len() {
+                            let rm = partition.reps.try_get(r).unwrap_or(0);
+                            if partition.unique.try_get(rm).unwrap_or(0) == 0
+                                && same_signature(in partition.sigs.as_slice(), n, m, rm)
                             {
                                 found = r;
                                 break;
                             }
                         }
                     }
-                    if found == reps.len() {
-                        reps.push(m);
+                    if found == partition.reps.len() {
+                        partition.reps.push(m);
                     }
-                    part_of.push(found);
+                    partition.part_of.push(found);
                 }
-                if reps.len() > 1 {
-                    let mut part_class = ChunkSeq::new[u64]();
-                    part_class.push(c);
-                    for r in 1..reps.len() {
+                if partition.reps.len() > 1 {
+                    partition.part_class.clear();
+                    partition.part_class.push(c);
+                    for r in 1..partition.reps.len() {
                         next_class = inc(next_class);
-                        part_class.push(next_class);
+                        partition.part_class.push(next_class);
                     }
-                    for m in 0..members.len() {
-                        let idx = members.try_get(m).unwrap_or(0);
-                        let pc = part_class.try_get(part_of.try_get(m).unwrap_or(0)).unwrap_or(c);
+                    for m in 0..partition.members.len() {
+                        let idx = partition.members.try_get(m).unwrap_or(0);
+                        let pc = partition
+                            .part_class
+                            .try_get(partition.part_of.try_get(m).unwrap_or(0))
+                            .unwrap_or(c);
                         let ok = class.try_set(w(u32_at(in params, idx)), pc);
                     }
                     changed = true;
@@ -878,25 +901,25 @@ fn merge_congruent_params(inout f: Func) {
         let lo = e.at.try_get(w(block)).unwrap_or(0);
         let hi = e.at.try_get(inc(w(block))).unwrap_or(0);
         let params = params_of(in f, block);
-        let mut merge_at = ChunkSeq::new[u64]();
-        let mut merge_keep = ChunkSeq::new[u32]();
+        partition.members.clear();
+        partition.merge_keep.clear();
         for i in 0..params.len() {
             let c = class.try_get(w(u32_at(in params, i))).unwrap_or(0);
             for j in 0..i {
                 if class.try_get(w(u32_at(in params, j))).unwrap_or(0) == c {
-                    merge_at.push(i);
-                    merge_keep.push(u32_at(in params, j));
+                    partition.members.push(i);
+                    partition.merge_keep.push(u32_at(in params, j));
                     break;
                 }
             }
         }
-        let mut m = merge_at.len();
+        let mut m = partition.members.len();
         loop {
             if m == 0 {
                 break;
             }
             m = m -% 1;
-            let i = merge_at.try_get(m).unwrap_or(0);
+            let i = partition.members.try_get(m).unwrap_or(0);
             let p = u32_at(in params, i);
             for x in lo..hi {
                 let inst = u32_at(in e.inst, x);
@@ -904,7 +927,7 @@ fn merge_congruent_params(inout f: Func) {
                 f.remove_dest_arg(inst, k, i);
             }
             f.remove_param(p);
-            f.alias(p, u32_at(in merge_keep, m));
+            f.alias(p, u32_at(in partition.merge_keep, m));
         }
     }
 }
@@ -1194,24 +1217,28 @@ pub fn clif_opt_run_words(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let mut r#out = ChunkSeq::new[u64]();
     let n = bytes.try_read_u64_le(0).unwrap_or(0);
-    let mut steps = ChunkSeq::new[u64]();
+
     for k in 0..n {
         let at = inc(k) *% STEP_BYTES;
         let step = bytes.try_read_u64_le(at).unwrap_or(NOT_PORTED);
         if !is_ported(step) {
+            r#out.clear();
             r#out.push(NOT_PORTED);
             return r#out;
         }
-        steps.push(step);
+        r#out.push(step);
     }
     let start = inc(n) *% STEP_BYTES;
     let end = bytes.len();
     if start > end {
+        r#out.clear();
         r#out.push(NOT_PORTED);
         return r#out;
     }
+
+    let script = run_steps(in bytes[start..end], in r#out.as_slice());
+    r#out.clear();
     r#out.push(PORTED);
-    let script = run_steps(in bytes[start..end], in steps.as_slice());
     r#out.extend(in script.as_slice());
     r#out
 }

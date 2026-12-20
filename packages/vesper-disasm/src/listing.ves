@@ -192,67 +192,77 @@ fn else_spelling(arch: u64) -> Str {
     }
 }
 
-pub fn listing(arch: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
-    // First pass: every instruction's start, and every address a label
-    // names.
-    let mut starts = ChunkSeq::new[u64]();
-    let mut targets = ChunkSeq::new[u64]();
+struct InstructionMap {
+    starts: ChunkSeq[u64],
+    targets: ChunkSeq[u64],
+    constants: ChunkSeq[u64],
+    tables: ChunkSeq[u64],
+    short_tables: ChunkSeq[u64],
+}
+
+// Discover instruction boundaries and labels before formatting branches.
+fn scan(arch: u64, in code: Slice[u8]) -> InstructionMap {
+    let mut layout = InstructionMap {
+        starts: ChunkSeq::new[u64](),
+        targets: ChunkSeq::new[u64](),
+        constants: ChunkSeq::new[u64](),
+        tables: ChunkSeq::new[u64](),
+        short_tables: ChunkSeq::new[u64](),
+    };
     let size = code.len();
-    let body = prologue_end(arch, in code);
     let mut at: u64 = 0;
     if size > 0 {
-        targets.push(body);
+        layout.targets.push(prologue_end(arch, in code));
     }
-    // Constants and jump tables the code reads, which Cranelift's listing
-    // leaves out.
-    let mut constants = ChunkSeq::new[u64]();
-    let mut tables = ChunkSeq::new[u64]();
-    // Tables whose entries are Arm64 short ones (see `skip_table`).
-    let mut short_tables = ChunkSeq::new[u64]();
     while at < size {
-        if contains(in tables.as_slice(), at) {
+        if contains(in layout.tables.as_slice(), at) {
             // An address taken by `lea` or `adr` that holds no table is
             // decoded as code.
-            let short = contains(in short_tables.as_slice(), at);
-            let after = skip_table(in code, at, short, inout targets);
+            let short = contains(in layout.short_tables.as_slice(), at);
+            let after = skip_table(in code, at, short, inout layout.targets);
             if after > at {
                 at = after;
                 continue;
             }
         }
-        if contains(in constants.as_slice(), at) {
-            at = next_after(in targets.as_slice(), at, size);
+        if contains(in layout.constants.as_slice(), at) {
+            at = next_after(in layout.targets.as_slice(), at, size);
             continue;
         }
-        starts.push(at);
+        layout.starts.push(at);
         let d = decode_at(arch, in code, at);
         let next = at +% d.length;
         // A zero displacement points at the next instruction; in an
         // unlinked object that is an operand still waiting for its
         // relocation, not a constant in the function.
         if d.data_kind == DATA_CONSTANT && d.data > next && d.data < size {
-            constants.push(d.data);
+            layout.constants.push(d.data);
         } else if d.data_kind == DATA_TABLE && d.data >= next && d.data < size {
-            tables.push(d.data);
+            layout.tables.push(d.data);
             if arch == ARCH_AARCH64 && loads_short_entries(in code, next) {
-                short_tables.push(d.data);
+                layout.short_tables.push(d.data);
             }
         }
         if d.kind == KIND_JUMP && d.target < size {
-            targets.push(d.target);
+            layout.targets.push(d.target);
         }
         if d.kind == KIND_JUMP || d.kind == KIND_END {
             // Padding before the constants and tables that follow the last
             // block is not code: go straight to the data when no label
             // comes first.
-            let data = first_data_after(in constants.as_slice(), in tables.as_slice(), next, size);
-            if data < size && next_after(in targets.as_slice(), next -% 1, size) >= data {
+            let data = first_data_after(
+                in layout.constants.as_slice(),
+                in layout.tables.as_slice(),
+                next,
+                size,
+            );
+            if data < size && next_after(in layout.targets.as_slice(), next -% 1, size) >= data {
                 at = data;
                 continue;
             }
         } else if d.kind == KIND_BRANCH && !traps(arch, in code, d.target) {
             if d.target < size {
-                targets.push(d.target);
+                layout.targets.push(d.target);
             }
             // A following jump is folded into the branch, so its target is
             // the one the branch falls to.
@@ -264,23 +274,28 @@ pub fn listing(arch: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
                 }
             }
             if otherwise < size {
-                targets.push(otherwise);
+                layout.targets.push(otherwise);
             }
         }
         at = next;
     }
-    let labels = sorted_unique(in targets.as_slice());
+    layout
+}
+
+pub fn listing(arch: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
+    let layout = scan(arch, in code);
+    let labels = sorted_unique(in layout.targets.as_slice());
 
     // Second pass: the text.
     let mut r#out = ChunkSeq::new[u8]();
-    let count = starts.len();
+    let count = layout.starts.len();
     let mut i: u64 = 0;
     // Set after an instruction that never falls through, where a trap with
     // no label is one of Cranelift's trap islands, which its listing folds
     // into the branches that reach them.
     let mut after_end = false;
     while i < count {
-        let start = starts.try_get(i).unwrap_or(0);
+        let start = layout.starts.try_get(i).unwrap_or(0);
         let label = label_of(in labels.as_slice(), start);
         if after_end && label == NO_LABEL && traps(arch, in code, start) {
             i = i +% 1;

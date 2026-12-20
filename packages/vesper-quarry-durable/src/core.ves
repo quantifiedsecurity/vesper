@@ -12,8 +12,6 @@ use self::errors::{
     page_display,
     pool_error,
 };
-use self::seq::{contains, copy_bytes, position, remove_at, set_insert, set_remove, zeroed_bytes};
-use self::types::{DbLimits, FINISH_FRAME, IMAGE_FRAME, PAGE_SIZE, TOMBSTONE};
 use @vesper/quarry-device::{
     Device,
     FileId,
@@ -28,25 +26,25 @@ use @vesper/quarry-pool::{
     ExclusivePin,
     FrameInfo,
     PageError,
-    PoolFailure,
     PoolError,
+    PoolFailure,
     SharedPin,
     SlottedPage,
+    capacity,
     clean_image,
     decode_page,
     evict,
     fix_exclusive,
     fix_shared,
     info,
-    install,
     insert as pool_insert,
+    install,
     new_page,
     page_bytes,
     page_header,
     page_id_of,
     read_record,
     resident_count,
-    capacity,
     unpin_aborted,
     unpin_clean,
     unpin_dirty,
@@ -68,6 +66,8 @@ use @vesper/quarry-wal::{
     page_image,
     update as log_update,
 };
+use self::seq::{contains, copy_bytes, position, remove_at, set_insert, set_remove, zeroed_bytes};
+use self::types::{DbLimits, FINISH_FRAME, IMAGE_FRAME, PAGE_SIZE, TOMBSTONE};
 
 pub const REC_INSERT: u64 = 1;
 pub const REC_UPDATE: u64 = 2;
@@ -128,7 +128,27 @@ pub fn io_len(in db: Db, file: FileId) -> Result[u64, DbError] eff [Ffi[QuarryOs
 }
 
 pub fn io_write(
-    inout db: Db,
+    inout db.{
+        dev.fs,
+        dev.sim.crashed,
+        dev.sim.data.arena,
+        dev.sim.data.kind,
+        dev.sim.data.length,
+        dev.sim.data.offset,
+        dev.sim.data.start,
+        dev.sim.data.visible,
+        dev.sim.limit,
+        dev.sim.limited,
+        dev.sim.stats.ops,
+        dev.sim.stats.writes,
+        dev.sim.wal.arena,
+        dev.sim.wal.kind,
+        dev.sim.wal.length,
+        dev.sim.wal.offset,
+        dev.sim.wal.start,
+        dev.sim.wal.visible,
+        dev.simulated
+    }: Db,
     file: FileId,
     offset: u64,
     in data: Slice[u8],
@@ -140,9 +160,28 @@ pub fn io_write(
 }
 
 pub fn io_set_len(
-    inout db: Db,
+    inout db.{
+        dev.fs,
+        dev.sim.crashed,
+        dev.sim.data.arena,
+        dev.sim.data.kind,
+        dev.sim.data.length,
+        dev.sim.data.offset,
+        dev.sim.data.start,
+        dev.sim.data.visible,
+        dev.sim.limit,
+        dev.sim.limited,
+        dev.sim.stats.ops,
+        dev.sim.wal.arena,
+        dev.sim.wal.kind,
+        dev.sim.wal.length,
+        dev.sim.wal.offset,
+        dev.sim.wal.start,
+        dev.sim.wal.visible,
+        dev.simulated
+    }: Db,
     file: FileId,
-    length: u64
+    length: u64,
 ) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
     match device_set_len(inout db.dev, file, length) {
         Result::Ok(done) => Result::Ok(done),
@@ -150,7 +189,32 @@ pub fn io_set_len(
     }
 }
 
-pub fn io_sync(inout db: Db, file: FileId) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+pub fn io_sync(
+    inout db.{
+        dev.fs,
+        dev.sim.crashed,
+        dev.sim.data.arena,
+        dev.sim.data.durable,
+        dev.sim.data.kind,
+        dev.sim.data.length,
+        dev.sim.data.offset,
+        dev.sim.data.start,
+        dev.sim.data.visible,
+        dev.sim.limit,
+        dev.sim.limited,
+        dev.sim.stats.ops,
+        dev.sim.stats.syncs,
+        dev.sim.wal.arena,
+        dev.sim.wal.durable,
+        dev.sim.wal.kind,
+        dev.sim.wal.length,
+        dev.sim.wal.offset,
+        dev.sim.wal.start,
+        dev.sim.wal.visible,
+        dev.simulated
+    }: Db,
+    file: FileId,
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
     match device_sync(inout db.dev, file) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(e) => Result::Err(from_device(sink e)),
@@ -170,7 +234,7 @@ pub fn read_disk(in db: Db, page: u64) -> Result[SlottedPage, DbError] eff [Ffi[
                     DbErrorKind::DbCorrupt,
                     in "page ",
                     page,
-                    in " is missing"
+                    in " is missing",
                 ));
             }
             return Result::Err(from_device(sink e));
@@ -205,35 +269,39 @@ pub fn pin_info(in db: Db, page: u64) -> Option[FrameInfo] {
     }
 }
 
-pub fn fix_shared_page(inout db: Db, page: u64) -> Result[SharedPin, DbError] {
+pub fn fix_shared_page(inout db.{pool}: Db, page: u64) -> Result[SharedPin, DbError] {
     match fix_shared(inout db.pool, page) {
         Result::Ok(pin) => Result::Ok(pin),
         Result::Err(f) => Result::Err(pool_error(f)),
     }
 }
 
-pub fn fix_exclusive_page(inout db: Db, page: u64) -> Result[ExclusivePin, DbError] {
+pub fn fix_exclusive_page(inout db.{pool}: Db, page: u64) -> Result[ExclusivePin, DbError] {
     match fix_exclusive(inout db.pool, page) {
         Result::Ok(pin) => Result::Ok(pin),
         Result::Err(f) => Result::Err(pool_error(f)),
     }
 }
 
-pub fn unpin_shared(inout db: Db, sink pin: SharedPin) -> Result[bool, DbError] {
+pub fn unpin_shared(inout db.{pool}: Db, sink pin: SharedPin) -> Result[bool, DbError] {
     match unpin_clean(inout db.pool, sink pin) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(release) => Result::Err(pin_release_error(release.error)),
     }
 }
 
-pub fn abort_pin(inout db: Db, sink pin: ExclusivePin) -> Result[bool, DbError] {
+pub fn abort_pin(inout db.{pool}: Db, sink pin: ExclusivePin) -> Result[bool, DbError] {
     match unpin_aborted(inout db.pool, sink pin) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(release) => Result::Err(pin_release_error(release.error)),
     }
 }
 
-pub fn release_dirty(inout db: Db, sink pin: ExclusivePin, lsn: u64) -> Result[bool, DbError] {
+pub fn release_dirty(
+    inout db.{pool}: Db,
+    sink pin: ExclusivePin,
+    lsn: u64,
+) -> Result[bool, DbError] {
     match unpin_dirty(inout db.pool, sink pin, lsn) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(release) => {
@@ -248,10 +316,10 @@ pub fn release_dirty(inout db: Db, sink pin: ExclusivePin, lsn: u64) -> Result[b
 // The error of a failed step on `pin`: the pin is aborted first, and a failed
 // abort wins.
 // (The failure is copied: returning the parameter itself leaves its text freed.)
-fn fail_pin(inout db: Db, sink pin: ExclusivePin, failure: DbError) -> DbError {
+fn fail_pin(inout db.{pool}: Db, sink pin: ExclusivePin, failure: DbError) -> DbError {
     let mut result = DbError {
         kind: failure.kind,
-        message: copy_bytes(in failure.message.as_slice())
+        message: copy_bytes(in failure.message.as_slice()),
     };
     match abort_pin(inout db, sink pin) {
         Result::Ok(_) => {},
@@ -260,7 +328,7 @@ fn fail_pin(inout db: Db, sink pin: ExclusivePin, failure: DbError) -> DbError {
     result
 }
 
-fn lru_touch(inout db: Db, page: u64) {
+fn lru_touch(inout db.{lru}: Db, page: u64) {
     match position(in db.lru, page) {
         Option::Some(at) => remove_at(inout db.lru, at),
         Option::None => {},
@@ -319,7 +387,20 @@ fn make_room(inout db: Db) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
 
 // Evicts `page`, writing it first when dirty or never written. The log is
 // flushed through the page LSN before the page write (the WAL rule).
-pub fn write_back(inout db: Db, page: u64) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+pub fn write_back(
+    inout db.{
+        dev,
+        lru,
+        page_writes,
+        pool,
+        unwritten,
+        wal.buffer,
+        wal.durable_lsn,
+        wal.end_offset,
+        wal.next_lsn
+    }: Db,
+    page: u64,
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
     let image = match evict(inout db.pool, page) {
         Result::Ok(image) => image,
         Result::Err(f) => return Result::Err(pool_error(f)),
@@ -370,7 +451,7 @@ fn build_record(
     in spec: RecSpec,
     slot: u64,
     in before: Slice[u8],
-    in image: Slice[u8]
+    in image: Slice[u8],
 ) -> LogRecord {
     if spec.kind == REC_INSERT {
         return log_insert(spec.txn, spec.prev, spec.page, slot, sink copy_bytes(in image));
@@ -493,7 +574,19 @@ pub fn slot_of(in db: Db, id: u64) -> Option[u64] {
     Option::None
 }
 
-pub fn new_slot(inout db: Db, id: u64) -> u64 {
+pub fn new_slot(
+    inout db.{
+        t_active,
+        t_has_insert,
+        t_id,
+        t_insert_page,
+        t_last,
+        t_reserved,
+        t_undo,
+        t_undo_bytes
+    }: Db,
+    id: u64,
+) -> u64 {
     let mut i: u64 = 0;
     while i < db.t_active.len() {
         if db.t_active.try_get(i).unwrap_or(0) == 0 {
@@ -521,7 +614,7 @@ pub fn new_slot(inout db: Db, id: u64) -> u64 {
 fn clear_undo(
     inout words: ChunkSeq[ChunkSeq[u64]],
     inout arenas: ChunkSeq[ChunkSeq[u8]],
-    slot: u64
+    slot: u64,
 ) {
     match words.try_get_mut(slot) {
         Option::Some(w) => w.clear(),
@@ -534,7 +627,7 @@ fn clear_undo(
 }
 
 // Leaves the transaction map without the transaction of `slot`.
-pub fn free_slot(inout db: Db, slot: u64) {
+pub fn free_slot(inout db.{t_active, t_undo, t_undo_bytes}: Db, slot: u64) {
     db.t_active.try_set(slot, 0);
     clear_undo(inout db.t_undo, inout db.t_undo_bytes, slot);
 }
@@ -594,39 +687,35 @@ pub fn undo_pop(
     inout arenas: ChunkSeq[ChunkSeq[u8]],
     slot: u64,
 ) -> Undo {
-    let mut entry = ChunkSeq::new[u64]();
-    match words.try_get_mut(slot) {
-        Option::Some(w) => {
-            let base = w.len() -% UNDO_WORDS;
-            let mut k: u64 = 0;
-            while k < UNDO_WORDS {
-                entry.push(w.try_get(base +% k).unwrap_or(0));
-                k = k +% 1;
-            }
-            w.truncate(base);
-        },
-        Option::None => {},
+    let mut entry = Undo {
+        prev: 0,
+        page: 0,
+        slot: 0,
+        has_before: false,
+        before: ChunkSeq::new[u8](),
+    };
+    let mut offset: u64 = 0;
+    if let Option::Some(w) = words.try_get_mut(slot) {
+        let base = w.len() -% UNDO_WORDS;
+        entry.prev = w.try_get(base +% UNDO_PREV).unwrap_or(0);
+        entry.page = w.try_get(base +% UNDO_PAGE).unwrap_or(0);
+        entry.slot = w.try_get(base +% UNDO_SLOT).unwrap_or(0);
+        entry.has_before = w.try_get(base +% UNDO_HAS_BEFORE).unwrap_or(0) != 0;
+        offset = w.try_get(base +% UNDO_OFFSET).unwrap_or(0);
+        w.truncate(base);
     }
-    let offset = entry.try_get(UNDO_OFFSET).unwrap_or(0);
-    let mut before = ChunkSeq::new[u8]();
     match arenas.try_get_mut(slot) {
         Option::Some(a) => {
             let mut i = offset;
             while i < a.len() {
-                before.push(a.try_get(i).unwrap_or(0));
+                entry.before.push(a.try_get(i).unwrap_or(0));
                 i = i +% 1;
             }
             a.truncate(offset);
         },
         Option::None => {},
     }
-    Undo {
-        prev: entry.try_get(UNDO_PREV).unwrap_or(0),
-        page: entry.try_get(UNDO_PAGE).unwrap_or(0),
-        slot: entry.try_get(UNDO_SLOT).unwrap_or(0),
-        has_before: entry.try_get(UNDO_HAS_BEFORE).unwrap_or(0) != 0,
-        before,
-    }
+    entry
 }
 
 pub fn slack_get(in db: Db, txn: u64, page: u64) -> u64 {
@@ -641,7 +730,7 @@ pub fn slack_get(in db: Db, txn: u64, page: u64) -> u64 {
 }
 
 // `slack[page] += delta` (a signed word).
-pub fn slack_add(inout db: Db, txn: u64, page: u64, delta: u64) {
+pub fn slack_add(inout db.{s_page, s_txn, s_value}: Db, txn: u64, page: u64, delta: u64) {
     let mut i: u64 = 0;
     while i < db.s_txn.len() {
         if db.s_txn.try_get(i).unwrap_or(0) == txn && db.s_page.try_get(i).unwrap_or(0) == page {
@@ -656,7 +745,7 @@ pub fn slack_add(inout db: Db, txn: u64, page: u64, delta: u64) {
     db.s_value.push(delta);
 }
 
-pub fn slack_drop(inout db: Db, txn: u64) {
+pub fn slack_drop(inout db.{s_page, s_txn, s_value}: Db, txn: u64) {
     let mut txns = ChunkSeq::new[u64]();
     let mut pages = ChunkSeq::new[u64]();
     let mut values = ChunkSeq::new[u64]();
@@ -704,9 +793,7 @@ pub fn lock(inout db: Db, txn: u64, page: u64) -> Result[bool, DbError] {
                     page,
                     in " is locked by transaction ",
                 );
-                let mut digits = ChunkSeq::new[u8]();
-                push_number(inout digits, owner);
-                error.message.extend(in digits.as_slice());
+                push_number(inout error.message, owner);
                 return Result::Err(error);
             }
             Result::Ok(true)
@@ -719,7 +806,7 @@ pub fn lock(inout db: Db, txn: u64, page: u64) -> Result[bool, DbError] {
     }
 }
 
-pub fn locks_release(inout db: Db, txn: u64) {
+pub fn locks_release(inout db.{lock_owners, lock_pages}: Db, txn: u64) {
     let mut pages = ChunkSeq::new[u64]();
     let mut owners = ChunkSeq::new[u64]();
     let mut i: u64 = 0;
@@ -745,7 +832,7 @@ pub fn check_usable(in db: Db) -> Result[bool, DbError] {
 }
 
 // Marks the store poisoned after an I/O, crash or corruption failure.
-pub fn poison_on_io(inout db: Db, in failure: DbError) {
+pub fn poison_on_io(inout db.{poisoned}: Db, in failure: DbError) {
     match failure.kind {
         DbErrorKind::DbIo => db.poisoned = true,
         DbErrorKind::DbCrashed => db.poisoned = true,

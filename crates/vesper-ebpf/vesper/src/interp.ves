@@ -1097,6 +1097,14 @@ fn take_held(inout i.{held}: I, r: u64) -> bool {
     false
 }
 
+const COMM_WORD_BYTES: u64 = 8;
+const COMM_BITS_PER_BYTE: u64 = 8;
+
+fn comm_byte(lo: u64, hi: u64, k: u64) -> u8 {
+    let word = if k < COMM_WORD_BYTES { lo } else { hi };
+    wrapping_u8(shr(word, mul(k & (COMM_WORD_BYTES -% 1), COMM_BITS_PER_BYTE)))
+}
+
 fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
     let a0 = peek(in i, 1);
     let a1 = peek(in i, 2);
@@ -1248,16 +1256,11 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
             bad(pc, 17);
         }
         let at = resolve(in i, pc, a0, 0, size);
-        let mut comm: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](TASK_COMM_LEN);
         let lo = gw(in i.cfg.as_slice(), 8);
         let hi = gw(in i.cfg.as_slice(), 9);
-        for k in w64(0)..w64(TASK_COMM_LEN) {
-            let w = if k < 8 { lo } else { hi };
-            comm.push(wrapping_u8(shr(w, mul(k & 7, 8))));
-        }
         let mut name_len: u64 = TASK_COMM_LEN;
         for k in w64(0)..w64(TASK_COMM_LEN) {
-            if name_len == TASK_COMM_LEN && gbyte(in comm.as_slice(), k) == 0 {
+            if name_len == TASK_COMM_LEN && comm_byte(lo, hi, k) == 0 {
                 name_len = k;
             }
         }
@@ -1273,11 +1276,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
         }
         let m = add(rt(in i, r, 2), at);
         for k in 0..size {
-            let b = if k < keep {
-                gbyte(in comm.as_slice(), k)
-            } else {
-                0
-            };
+            let b = if k < keep { comm_byte(lo, hi, k) } else { 0 };
             i.mem.try_set(add(m, k), wrapping_u8(b));
         }
         mark_init(inout i, m, size);
@@ -1962,9 +1961,7 @@ fn save(inout i: I) {
     } else if i.changed {
         let nold = shr(i.rt.len(), 3);
         let mut ids: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nold);
-        for r in 0..nold {
-            ids.push(none());
-        }
+        ids.resize(nold, none());
         let n = shr(i.ent.len(), 2);
         let mut nrt: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](mul(add(n, 1), 8));
         nrt.push(6);
@@ -2031,6 +2028,13 @@ fn save(inout i: I) {
     }
 }
 
+struct RegionTranslation {
+    ids: ChunkSeq[u64],
+    nrt: ChunkSeq[u64],
+    vb: ChunkSeq[u8],
+    vs: ChunkSeq[u64],
+}
+
 // `save` when entries were only added: the persistent regions keep their
 // numbers and bytes (they are the live entries in entry order, as the full
 // renumbering leaves them), and the new entries' values follow them in
@@ -2039,64 +2043,64 @@ fn save_appended(inout i: I) {
     let n = shr(i.ent.len(), 2);
     let np = i.np;
     let nold = shr(i.rt.len(), 3);
-    let mut ids: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](sub(nold, np));
-    for r in np..nold {
-        ids.push(none());
-    }
-    let mut nrt: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vb: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut vs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut translation = RegionTranslation {
+        ids: ChunkSeq::with_capacity[u64](sub(nold, np)),
+        nrt: ChunkSeq::new[u64](),
+        vb: ChunkSeq::new[u8](),
+        vs: ChunkSeq::new[u64](),
+    };
+    translation.ids.resize(sub(nold, np), none());
     let mut nid = np;
     for e in i.nent0..n {
         let b = mul(e, 4);
         let r = gw(in i.ent.as_slice(), add(b, 3));
         if r != none() && r >= np {
-            ids.try_set(sub(r, np), nid);
+            translation.ids.try_set(sub(r, np), nid);
             let off = rt(in i, r, 2);
             let pl = pad8(rt(in i, r, 3));
-            nrt.push(3);
-            nrt.push(rt(in i, r, 1));
-            nrt.push(add(i.pbytes, vb.len()));
-            nrt.push(rt(in i, r, 3));
-            nrt.push(1);
-            nrt.push(0);
-            nrt.push(0);
-            nrt.push(0);
-            vb.extend(in i.mem[off..add(off, pl)]);
-            vs.extend(in i.spill[shr(off, 3)..shr(add(off, pl), 3)]);
+            translation.nrt.push(3);
+            translation.nrt.push(rt(in i, r, 1));
+            translation.nrt.push(add(i.pbytes, translation.vb.len()));
+            translation.nrt.push(rt(in i, r, 3));
+            translation.nrt.push(1);
+            translation.nrt.push(0);
+            translation.nrt.push(0);
+            translation.nrt.push(0);
+            translation.vb.extend(in i.mem[off..add(off, pl)]);
+            translation.vs.extend(in i.spill[shr(off, 3)..shr(add(off, pl), 3)]);
             i.ent.try_set(add(b, 3), nid);
             nid = add(nid, 1);
         }
     }
-    for k in 0..vs.len() {
-        let w = gw(in vs.as_slice(), k);
+    for k in 0..translation.vs.len() {
+        let w = gw(in translation.vs.as_slice(), k);
         if w > np {
-            let t = gw(in ids.as_slice(), sub(sub(w, 1), np));
-            vs.try_set(k, if t == none() { 1 } else { add(t, 1) });
+            let t = gw(in translation.ids.as_slice(), sub(sub(w, 1), np));
+            translation.vs.try_set(k, if t == none() { 1 } else { add(t, 1) });
         }
     }
     i.rt.truncate(mul(np, 8));
-    i.rt.extend(in nrt.as_slice());
+    i.rt.extend(in translation.nrt.as_slice());
     i.mem.truncate(i.pbytes);
-    i.mem.extend(in vb.as_slice());
+    i.mem.extend(in translation.vb.as_slice());
     i.spill.truncate(shr(i.pbytes, 3));
     // `ptrans` lists a slot once per store, so every new word is computed
     // from the slots as they were before any is rewritten: a slot stored to
     // twice is translated once.
-    let mut moved: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](i.ptrans.len());
+    translation.nrt.clear();
     for k in 0..i.ptrans.len() {
         let w = gw(in i.spill.as_slice(), gw(in i.ptrans.as_slice(), k));
         if w > np {
-            let t = gw(in ids.as_slice(), sub(sub(w, 1), np));
-            moved.push(if t == none() { 1 } else { add(t, 1) });
+            let t = gw(in translation.ids.as_slice(), sub(sub(w, 1), np));
+            translation.nrt.push(if t == none() { 1 } else { add(t, 1) });
         } else {
-            moved.push(w);
+            translation.nrt.push(w);
         }
     }
     for k in 0..i.ptrans.len() {
-        i.spill.try_set(gw(in i.ptrans.as_slice(), k), gw(in moved.as_slice(), k));
+        i.spill.try_set(gw(in i.ptrans.as_slice(), k), gw(in translation.nrt.as_slice(), k));
     }
-    i.spill.extend(in vs.as_slice());
+    i.spill.extend(in translation.vs.as_slice());
     i.np = nid;
 }
 

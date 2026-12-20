@@ -6,6 +6,7 @@
 // value, the depth-0 call made everywhere.
 
 use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{return_vector, take_vector};
 use self::fun::{
     Arg,
     Blk,
@@ -90,6 +91,7 @@ pub copy struct Edge {
 }
 
 pub struct Facts {
+    walks: ChunkSeq[ChunkSeq[u32]],
     cut: ChunkSeq[u8],
     g: Graph,
     // value -> 1 + global instruction index (last definition wins)
@@ -152,6 +154,7 @@ pub fn facts_new(in f: Fun) -> Facts {
     let cut = cut_blocks(in f);
     let g = graph(in f, in cut);
     let mut fa = Facts {
+        walks: ChunkSeq::new[ChunkSeq[u32]](),
         cut,
         g,
         defs: ChunkSeq::new[u64](),
@@ -559,7 +562,7 @@ impl Facts {
     // `unchanged_by`: whether nothing `mode` watches changes between the
     // points `p` and `q`, one of which dominates the other.
     pub fn unchanged_by(
-        in self,
+        inout self,
         in f: Fun,
         pb0: u32,
         pk0: u64,
@@ -586,42 +589,58 @@ impl Facts {
             return !self.block_changes(in f, pb, mode, arg)
                 && !self.any_changes(in f, pb, from, qk, mode, arg);
         }
+        let mut work = take_vector[u32](inout self.walks);
+        let result = self.check_paths(in f, pb, pk, qb, qk, mode, arg, inout work);
+        return_vector[u32](inout self.walks, sink work);
+        result
+    }
+
+    fn check_paths(
+        in self,
+        in f: Fun,
+        pb: u32,
+        pk: u64,
+        qb: u32,
+        qk: u64,
+        mode: u8,
+        arg: u32,
+        inout stack: ChunkSeq[u32],
+    ) -> bool {
         let n = f.nblocks();
         // Forward from p's successors, never through p's block again.
-        let mut forward: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
-        forward.resize(n, 0);
-        let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        // Keep the two reachability sets below the shared traversal stack.
+        let base = add(n, n);
+        stack.resize(base, 0);
         self.succ(in f, pb, inout stack);
-        let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
         loop {
+            if stack.len() == base {
+                break;
+            }
             let b = match stack.pop() {
                 Option::Some(b) => b,
                 Option::None => break,
             };
-            if b != pb && self.g.is_reached(w(b)) && u8_at(in forward, w(b)) == 0 {
-                set_u8(inout forward, w(b), 1);
-                succ.clear();
-                self.succ(in f, b, inout succ);
-                for i in 0..succ.len() {
-                    stack.push(u32_at(in succ, i));
-                }
+            if b != pb && self.g.is_reached(w(b)) && u32_at(in stack, w(b)) == 0 {
+                set_u32(inout stack, w(b), 1);
+                self.succ(in f, b, inout stack);
             }
         }
-        if u8_at(in forward, w(qb)) == 0 {
+        if u32_at(in stack, w(qb)) == 0 {
             return false;
         }
-        let mut back: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
-        back.resize(n, 0);
         for k in 0..self.g.npreds(w(qb)) {
             stack.push(self.g.pred(w(qb), k));
         }
         loop {
+            if stack.len() == base {
+                break;
+            }
             let b = match stack.pop() {
                 Option::Some(b) => b,
                 Option::None => break,
             };
-            if b != pb && u8_at(in back, w(b)) == 0 {
-                set_u8(inout back, w(b), 1);
+            if b != pb && u32_at(in stack, add(n, w(b))) == 0 {
+                set_u32(inout stack, add(n, w(b)), 1);
                 for k in 0..self.g.npreds(w(b)) {
                     stack.push(self.g.pred(w(b), k));
                 }
@@ -633,7 +652,7 @@ impl Facts {
         if self.any_changes(in f, pb, inc(pk), NONE64, mode, arg) {
             return false;
         }
-        let upto = if u8_at(in back, w(qb)) != 0 {
+        let upto = if u32_at(in stack, add(n, w(qb))) != 0 {
             NONE64
         } else {
             qk
@@ -642,8 +661,8 @@ impl Facts {
             return false;
         }
         for b in 0..n {
-            if u8_at(in forward, b) != 0
-                && u8_at(in back, b) != 0
+            if u32_at(in stack, b) != 0
+                && u32_at(in stack, add(n, b)) != 0
                 && n32(b) != qb
                 && (self.block_changes(in f, n32(b), mode, arg)
                     || self.any_changes(in f, n32(b), 0, NONE64, mode, arg))
@@ -654,7 +673,7 @@ impl Facts {
         true
     }
 
-    pub fn unchanged(in self, in f: Fun, root: u32, pb: u32, pk: u64, qb: u32, qk: u64) -> bool {
+    pub fn unchanged(inout self, in f: Fun, root: u32, pb: u32, pk: u64, qb: u32, qk: u64) -> bool {
         self.unchanged_by(in f, pb, pk, qb, qk, 0, root)
     }
 

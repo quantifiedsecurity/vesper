@@ -31,6 +31,16 @@ const TOK_CLOSE_PAREN: u64 = 4;
 const TOK_CLOSE_BRACKET: u64 = 5;
 const TOK_CLOSE_BRACE: u64 = 6;
 
+// Keep the first 32 nesting levels inline and spill full words for deeper inputs.
+struct Delimiters {
+    spill: ChunkSeq[u64],
+    bits: u64,
+    depth: u64,
+}
+
+const DELIMITER_BITS: u64 = 2;
+const DELIMITER_MASK: u64 = 3;
+const DELIMITERS_PER_WORD: u64 = 32;
 const DELIM_PAREN: u64 = 0;
 const DELIM_BRACKET: u64 = 1;
 const DELIM_BRACE: u64 = 2;
@@ -161,7 +171,7 @@ pub fn transport_check_tokens(
     }
     let mut text: u64 = 0;
     let mut scopes: u64 = 0;
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut delimiters = Delimiters { spill: ChunkSeq::new[u64](), bits: 0, depth: 0 };
     for i in 0..count {
         let base = i *% TOKEN_WORDS;
         let kind = word_at(in words, base);
@@ -172,12 +182,21 @@ pub fn transport_check_tokens(
         if slen > max_scopes_per_token {
             return (TV_TOO_MANY_SCOPES, i, slen);
         }
-        if kind == TOK_OPEN_PAREN {
-            stack.push(DELIM_PAREN);
-        } else if kind == TOK_OPEN_BRACKET {
-            stack.push(DELIM_BRACKET);
-        } else if kind == TOK_OPEN_BRACE {
-            stack.push(DELIM_BRACE);
+        if kind == TOK_OPEN_PAREN || kind == TOK_OPEN_BRACKET || kind == TOK_OPEN_BRACE {
+            if delimiters.depth == DELIMITERS_PER_WORD {
+                delimiters.spill.push(delimiters.bits);
+                delimiters.bits = 0;
+                delimiters.depth = 0;
+            }
+            let code = if kind == TOK_OPEN_PAREN {
+                DELIM_PAREN
+            } else if kind == TOK_OPEN_BRACKET {
+                DELIM_BRACKET
+            } else {
+                DELIM_BRACE
+            };
+            delimiters.bits = (delimiters.bits << DELIMITER_BITS) | code;
+            delimiters.depth = delimiters.depth +% 1;
         } else if kind == TOK_CLOSE_PAREN || kind == TOK_CLOSE_BRACKET || kind == TOK_CLOSE_BRACE {
             let expected = if kind == TOK_CLOSE_PAREN {
                 DELIM_PAREN
@@ -186,20 +205,24 @@ pub fn transport_check_tokens(
             } else {
                 DELIM_BRACE
             };
-            match stack.pop() {
-                Option::Some(top) => {
-                    if top != expected {
-                        return (TV_UNBALANCED_DELIMITERS, i, 0);
-                    }
-                }
-                Option::None => return (TV_UNBALANCED_DELIMITERS, i, 0),
+            if delimiters.depth == 0 {
+                delimiters.bits = match delimiters.spill.pop() {
+                    Option::Some(word) => word,
+                    Option::None => return (TV_UNBALANCED_DELIMITERS, i, 0),
+                };
+                delimiters.depth = DELIMITERS_PER_WORD;
             }
+            if (delimiters.bits & DELIMITER_MASK) != expected {
+                return (TV_UNBALANCED_DELIMITERS, i, 0);
+            }
+            delimiters.bits = delimiters.bits >> DELIMITER_BITS;
+            delimiters.depth = delimiters.depth -% 1;
         }
     }
     if scopes > max_total_scopes {
         return (TV_TOO_MANY_SCOPES_TOTAL, scopes, 0);
     }
-    if stack.len() > 0 {
+    if delimiters.depth != 0 || !delimiters.spill.is_empty() {
         return (TV_UNBALANCED_DELIMITERS, count, 0);
     }
     if text > max_text_bytes {

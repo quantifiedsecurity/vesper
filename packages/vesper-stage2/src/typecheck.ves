@@ -216,6 +216,7 @@ use self::traits::{
     infer_bound_trait_generics,
     is_brand_mismatch,
     is_object,
+    is_stub,
     mentions_generic,
     needs_instance,
     normalize_associated,
@@ -1912,7 +1913,7 @@ fn type_region_closure_with_buffers(
         }
     }
     let inherited_detfloat = inferred_detfloat_body(in tc, in a, e, expected);
-    let capability_row = explicit_capabilities(in tc, in a, e, expected);
+    let capability_row = explicit_capabilities(inout tc, in a, e, expected);
     if !branded
         && !inherited_detfloat
         && !capability_row
@@ -2152,6 +2153,15 @@ fn check_region_item(inout tc: Tc, in a: Ast, arg: u64, want: u32, method: u32) 
     }
 }
 
+fn find_constant(in a: Ast, name: u32) -> Option[FnR] {
+    let f = find_fn(in a, name)?;
+    if f.constant {
+        Option::Some(f)
+    } else {
+        Option::None
+    }
+}
+
 // The region prelude's parameter and result types are placeholders.
 fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) -> Option[u32] {
     let mut parts = take_vector[u32](inout tc.types.work.ids);
@@ -2182,7 +2192,12 @@ fn check_region_method_with_buffers(
         Option::None => match effect_with_label(in tc.types, tc.sugar_ambient_row, label) {
             Option::Some(effect) => effect,
             Option::None => {
-                if find_effect_method(in a, tc.world.k.region, method).is_some() {
+                // A constant is a value receiver even though it has no
+                // local binding. For example, a Str constant and a Region
+                // capability can both receive a call named `len`.
+                if find_effect_method(in a, tc.world.k.region, method).is_some()
+                    && find_constant(in a, n32(receiver.a)).is_none()
+                {
                     note_region_form(
                         inout tc,
                         RegionProblem::RegionUnboundReceiver,
@@ -2556,7 +2571,12 @@ fn check_labeled_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
 }
 
 // Each place receives the other operand, so a one-way coercion is insufficient.
-fn check_swap_types(inout tc: Tc, left: u32, right: u32, site: Ex) {
+fn check_swap_types(
+    inout tc.{callable_fault, types, world.k}: Tc,
+    left: u32,
+    right: u32,
+    site: Ex,
+) {
     if !compatible(in tc.types, tc.world.k, left, right)
         || !compatible(in tc.types, tc.world.k, right, left)
     {
@@ -4556,9 +4576,23 @@ fn check_fn_call_with_buffers(
                 vn = vn +% 1;
             }
         }
-        if vn > 0 {
-            tc.calls.push(CallRow { s0: e.s0, s1: e.s1, v0, vn });
-            if tc.tr.active {
+        // A bound method can acquire its effect row from the receiver's
+        // trait application. Keep that substitution in the checked call
+        // without adding a type parameter to the method's instance plan.
+        let mut checked_count = vn;
+        if tc.tr.active && is_stub(in tc.tr, f.name) {
+            if let Option::Some(method) = find_fn(in a, f.name) {
+                let declared = tc.types.row(method.effects);
+                if method.effects != f.effects && declared.n == 0 && declared.tail != 0 {
+                    let row_type = tc.types.row_type(f.effects);
+                    tc.pairs.push(Pair { name: declared.tail -% 1, ty: row_type });
+                    checked_count = checked_count +% 1;
+                }
+            }
+        }
+        if checked_count > 0 {
+            tc.calls.push(CallRow { s0: e.s0, s1: e.s1, v0, vn: checked_count });
+            if tc.tr.active && vn > 0 {
                 let g0 = tc.trait_calls.pairs.len();
                 for k in 0..vn {
                     match tc.pairs.try_get(v0 +% k) {
@@ -6208,15 +6242,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             // back to a variant of that short name in any enum, so an
             // integer-backed enum member such as `Ch::At` would otherwise be
             // typed as whichever enum elsewhere has an `At` variant.
-            let constant = match find_fn(in a, nm) {
-                Option::Some(f) => if f.constant {
-                    Option::Some(f)
-                } else {
-                    Option::None
-                },
-                Option::None => Option::None,
-            };
-            match constant {
+            match find_constant(in a, nm) {
                 Option::Some(f) => if tc.types.kind(f.result) == TyKind::Infer {
                     expected
                 } else {
@@ -6958,7 +6984,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         tc.loop_value_lit = outer_value_lit;
         // Rust's loop type: the join of its `break` values, `Unit` for
         // plain `break`s and `Never` without any.
-        let breaks = loop_breaks(in a, e.a);
+        let mut children = take_vector[u64](inout tc.types.work.words);
+        let breaks = loop_breaks(in a, e.a, inout children);
+        return_vector[u64](inout tc.types.work.words, sink children);
         if breaks == LOOP_NEVER_BREAKS {
             tc.never_ty
         } else if breaks == LOOP_BREAKS {
@@ -6967,7 +6995,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             // `let ordered = loop { .. break true; .. }` is a `bool`; each
             // literal `break` value takes the joined type (`loop_body`).
             let mut values = take_vector[u64](inout tc.types.work.words);
-            loop_break_values(in a, e.a, inout values);
+            let mut children = take_vector[u64](inout tc.types.work.words);
+            loop_break_values(in a, e.a, inout values, inout children);
+            return_vector[u64](inout tc.types.work.words, sink children);
             for i in 0..values.len() {
                 constrain_literals(inout tc, in a, u64_at(in values, i), value);
                 if tc.rust_literals {
@@ -7138,7 +7168,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         && (tc.region_active
             || tc.types.kind(expected) == TyKind::Fn
             || inferred_copy_body(in tc, in a, e)
-            || explicit_capabilities(in tc, in a, e, expected)
+            || explicit_capabilities(inout tc, in a, e, expected)
             || inferred_detfloat_body(in tc, in a, e, expected))
     {
         type_region_closure(inout tc, in a, e, expected)
@@ -7510,13 +7540,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     Option::None
                                 } else {
                                     let (qf, sf) = split_last_colon(inout tc.names, cname);
-                                    // Static sequence and string operations belong to their
+                                    // Static sequence, string and SIMD operations belong to their
                                     // builtin type. A bare helper in the importing module
                                     // cannot supply their parameter modes or return type.
                                     if qf != NONE32
                                         && qf != tc.world.k.chunk_seq
                                         && qf != tc.world.k.string
                                         && qf != tc.world.k.tiled_seq
+                                        && qf != tc.world.k.vec
+                                        && qf != tc.world.k.mask
                                         && find_effect_method(in a, qf, sf).is_none()
                                     {
                                         find_fn(in a, sf)
@@ -9728,7 +9760,12 @@ fn is_known_static_head(inout tc: Tc, in a: Ast, head: u32) -> bool {
         || tc.names.spells(head, in "char".as_bytes())
 }
 
-fn infer_self_from_stub_result(inout tc: Tc, in a: Ast, stub_sym: u32, expected: u32) -> u32 {
+fn infer_self_from_stub_result(
+    inout tc.{names, types, world.k}: Tc,
+    in a: Ast,
+    stub_sym: u32,
+    expected: u32,
+) -> u32 {
     if stub_sym == NONE32 || tc.types.kind(expected) == TyKind::Infer {
         return NONE32;
     }
@@ -9737,10 +9774,11 @@ fn infer_self_from_stub_result(inout tc: Tc, in a: Ast, stub_sym: u32, expected:
         Option::None => return NONE32,
     };
     let self_sym = tc.names.intern(in "Self".as_bytes());
-    let mut gnames = ChunkSeq::new[u32]();
+    let mut gnames = take_vector[u32](inout tc.types.work.ids);
     gnames.push(self_sym);
     let mut iv = vars_new();
     infer(inout tc.types, tc.world.k, stub_fn.result, expected, in gnames, inout iv);
+    return_vector[u32](inout tc.types.work.ids, sink gnames);
     iv.get(self_sym)
 }
 

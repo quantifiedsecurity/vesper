@@ -4,6 +4,7 @@
 // `single_bindings`). A block set is a sorted `ChunkSeq[u32]`.
 
 use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{WorkVectors, return_vector, take_vector};
 use self::fun::{
     Arg,
     Blk,
@@ -17,7 +18,9 @@ use self::fun::{
     is_hoisted,
     keeps_length,
     n32,
+    set_u8,
     u32_at,
+    u8_at,
     w,
 };
 
@@ -171,23 +174,28 @@ pub fn single_binding(in f: Fun, name: u32) -> bool {
     count == 1
 }
 
+const BOUND_ONCE: u8 = 1;
+const SPOILED: u8 = 2;
+
 // `single_bindings`: the names `single_binding` holds for, sorted (none
 // when the function has a closure or handler).
 pub fn single_bindings(in f: Fun) -> ChunkSeq[u32] {
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut twice: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut spoiled: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut state = ChunkSeq::new[u8]();
+    state.resize(f.nlen.len(), 0);
     for x in 0..f.insts.len() {
         let i = f.inst(x);
         if i.op == OP_BIND {
             for j in 0..w(i.nn) {
                 let n = f.at(add(w(i.n0), j));
-                if !insert(inout names, n) {
-                    let new = insert(inout twice, n);
-                }
+                let next = if u8_at(in state, w(n)) == 0 {
+                    BOUND_ONCE
+                } else {
+                    SPOILED
+                };
+                set_u8(inout state, w(n), next);
             }
         } else if i.op == OP_WRITE {
-            let new = insert(inout spoiled, f.write_root(i));
+            set_u8(inout state, w(f.write_root(i)), SPOILED);
         } else if i.op == OP_CALL
             || i.op == OP_INDIRECT
             || i.op == OP_SEQ
@@ -197,7 +205,7 @@ pub fn single_bindings(in f: Fun) -> ChunkSeq[u32] {
             for j in 0..w(i.gn) {
                 let a = f.arg(add(w(i.g0), j));
                 if a.pass != TyPass::In && a.pass != TyPass::Sink && a.place != 0 {
-                    let new = insert(inout spoiled, f.root_of(a.place));
+                    set_u8(inout state, w(f.root_of(a.place)), SPOILED);
                 }
             }
         } else if i.op == OP_CLOSURE || i.op == OP_HANDLE {
@@ -205,10 +213,9 @@ pub fn single_bindings(in f: Fun) -> ChunkSeq[u32] {
         }
     }
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for k in 0..names.len() {
-        let n = u32_at(in names, k);
-        if !has(in twice, n) && !has(in spoiled, n) {
-            r#out.push(n);
+    for k in 0.. state.len() {
+        if u8_at(in state, k) == BOUND_ONCE {
+            r#out.push(n32(k));
         }
     }
     r#out
@@ -235,8 +242,8 @@ pub fn opaque(in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
 
 // Whether a block outside `blocks` uses a value defined in them (an
 // instruction's result or a block parameter).
-pub fn escapes(in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
-    let mut defined: ChunkSeq[u32] = ChunkSeq::new[u32]();
+pub fn escapes(inout work.{ids}: WorkVectors, in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
+    let mut defined = take_vector[u32](inout work.ids);
     for bi in 0..blocks.len() {
         let k = f.block(w(u32_at(in blocks, bi)));
         for j in 0..w(k.ic) {
@@ -255,15 +262,19 @@ pub fn escapes(in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
             let i = f.inst(add(w(k.i0), j));
             for u in 0..w(i.un) {
                 if has(in defined, f.at(add(w(i.u0), u))) {
+                    return_vector[u32](inout work.ids, sink defined);
                     return true;
                 }
             }
         }
         if term_uses(in f, k, in defined) {
+            return_vector[u32](inout work.ids, sink defined);
             return true;
         }
     }
-    false
+    let answer = false;
+    return_vector[u32](inout work.ids, sink defined);
+    answer
 }
 
 // Whether the terminator of `k` uses a value of the sorted `vs`.

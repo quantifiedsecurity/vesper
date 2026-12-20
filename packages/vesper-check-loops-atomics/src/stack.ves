@@ -372,53 +372,151 @@ pub struct Report {
     paths: ChunkSeq[u32],
 }
 
+fn adjacency(n: u64, inout fn_edges: ChunkSeq[u64]) -> (ChunkSeq[u64], ChunkSeq[u32]) {
+    sort_u64(inout fn_edges);
+    // Adjacency: unique callees of each caller, ascending.
+    let mut adj_start: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n +% 1);
+    let mut adj: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](fn_edges.len());
+    let mut edge_at: u64 = 0;
+    for v in 0..n {
+        adj_start.push(adj.len());
+        loop {
+            if edge_at >= fn_edges.len() {
+                break;
+            }
+            let edge = u64_at(in fn_edges.as_slice(), edge_at);
+            if wrapping_shr_u64(edge, 32) != v {
+                break;
+            }
+            let callee = wrapping_u32(edge & 4294967295);
+            let adj_len = adj.len();
+            if adj_len == u64_at(in adj_start.as_slice(), v)
+                || u32_at(in adj.as_slice(), adj_len -% 1) != callee
+            {
+                adj.push(callee);
+            }
+            edge_at = edge_at +% 1;
+        }
+    }
+    adj_start.push(adj.len());
+    (adj_start, adj)
+}
+
+fn bounded_successors(
+    in names: Names,
+    n: u64,
+    inout bounded: ChunkSeq[u64],
+) -> (ChunkSeq[u64], ChunkSeq[u32]) {
+    // Bounded successors of each caller, unique, by symbol text.
+    let mut bounded_start: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n +% 1);
+    let mut bounded_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    sort_u64(inout bounded);
+    let mut edge_at: u64 = 0;
+    for v in 0..n {
+        let sym_start = bounded_syms.len();
+        bounded_start.push(sym_start);
+        loop {
+            if edge_at >= bounded.len() {
+                break;
+            }
+            let edge = u64_at(in bounded.as_slice(), edge_at);
+            if wrapping_shr_u64(edge, 32) != v {
+                break;
+            }
+            let symbol = wrapping_u32(edge & 4294967295);
+            // insert in text order, skipping duplicates
+            let mut at = bounded_syms.len();
+            let mut dup = false;
+            loop {
+                if at == sym_start {
+                    break;
+                }
+                let order = cmp_names(
+                    in names,
+                    u32_at(in bounded_syms.as_slice(), at -% 1),
+                    symbol,
+                );
+                if order == 0 {
+                    dup = true;
+                    break;
+                }
+                if order < 0 {
+                    break;
+                }
+                at = at -% 1;
+            }
+            if !dup {
+                bounded_syms.push(symbol);
+                let mut j = bounded_syms.len() -% 1;
+                loop {
+                    if j <= at {
+                        break;
+                    }
+                    set32(inout bounded_syms, j, u32_at(in bounded_syms.as_slice(), j -% 1));
+                    j = j -% 1;
+                }
+                set32(inout bounded_syms, at, symbol);
+            }
+            edge_at = edge_at +% 1;
+        }
+    }
+    bounded_start.push(bounded_syms.len());
+    (bounded_start, bounded_syms)
+}
+
+// The two DFS passes share storage. Neither needs the original packed edges.
+struct DfsScratch {
+    stack: ChunkSeq[u64],
+    work: ChunkSeq[u64],
+    component: ChunkSeq[u64],
+}
+
 // Tarjan's algorithm, iterative (`tarjan`): the SCCs in reverse
 // topological order, each sorted, as `members[starts[k]..starts[k+1]]`.
 fn tarjan(
     n: u64,
     in adj_start: ChunkSeq[u64],
     in adj: ChunkSeq[u32],
-    inout members: ChunkSeq[u32],
-    inout starts: ChunkSeq[u64],
-) {
+    inout dfs: DfsScratch,
+) -> (ChunkSeq[u32], ChunkSeq[u64]) {
+    let mut members = ChunkSeq::with_capacity[u32](n);
+    let mut starts = ChunkSeq::with_capacity[u64](n +% 1);
     let mut index: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     index.resize(n, NONE64);
     let mut low: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     low.resize(n, 0);
     let mut on_stack: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     on_stack.resize(n, 0);
-    let mut stack: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     let mut next_index: u64 = 0;
     // work items: vertex and child position, two words each
-    let mut work: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n *% 2);
     for start in 0..n {
         if u64_at(in index.as_slice(), start) != NONE64 {
             continue;
         }
-        work.push(start);
-        work.push(0);
+        dfs.work.push(start);
+        dfs.work.push(0);
         loop {
-            let len = work.len();
+            let len = dfs.work.len();
             if len == 0 {
                 break;
             }
-            let v = u64_at(in work.as_slice(), len -% 2);
-            let child = u64_at(in work.as_slice(), len -% 1);
+            let v = u64_at(in dfs.work.as_slice(), len -% 2);
+            let child = u64_at(in dfs.work.as_slice(), len -% 1);
             if child == 0 && u64_at(in index.as_slice(), v) == NONE64 {
                 set64(inout index, v, next_index);
                 set64(inout low, v, next_index);
                 next_index = next_index +% 1;
-                stack.push(v);
+                dfs.stack.push(v);
                 set64(inout on_stack, v, 1);
             }
             let edge_start = u64_at(in adj_start.as_slice(), v);
             let degree = u64_at(in adj_start.as_slice(), v +% 1) -% edge_start;
             if child < degree {
                 let w = widen_u64(u32_at(in adj.as_slice(), edge_start +% child));
-                set64(inout work, len -% 1, child +% 1);
+                set64(inout dfs.work, len -% 1, child +% 1);
                 if u64_at(in index.as_slice(), w) == NONE64 {
-                    work.push(w);
-                    work.push(0);
+                    dfs.work.push(w);
+                    dfs.work.push(0);
                 } else if u64_at(in on_stack.as_slice(), w) != 0 {
                     let w_index = u64_at(in index.as_slice(), w);
                     if w_index < u64_at(in low.as_slice(), v) {
@@ -427,11 +525,11 @@ fn tarjan(
                 }
                 continue;
             }
-            let child_word = work.pop();
-            let vertex_word = work.pop();
-            let len = work.len();
+            let child_word = dfs.work.pop();
+            let vertex_word = dfs.work.pop();
+            let len = dfs.work.len();
             if len > 0 {
-                let parent = u64_at(in work.as_slice(), len -% 2);
+                let parent = u64_at(in dfs.work.as_slice(), len -% 2);
                 if u64_at(in low.as_slice(), v) < u64_at(in low.as_slice(), parent) {
                     set64(inout low, parent, u64_at(in low.as_slice(), v));
                 }
@@ -443,7 +541,7 @@ fn tarjan(
                 let scc_start = members.len();
                 starts.push(scc_start);
                 loop {
-                    let w = match stack.pop() {
+                    let w = match dfs.stack.pop() {
                         Option::Some(w) => w,
                         Option::None => break,
                     };
@@ -472,16 +570,16 @@ fn tarjan(
                         set32(inout members, j, key);
                     }
                 } else {
-                    let mut scc: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](scc_end -% scc_start);
+                    dfs.component.clear();
                     for i in scc_start..scc_end {
-                        scc.push(widen_u64(u32_at(in members.as_slice(), i)));
+                        dfs.component.push(widen_u64(u32_at(in members.as_slice(), i)));
                     }
-                    sort_u64(inout scc);
-                    for i in 0..scc.len() {
+                    sort_u64(inout dfs.component);
+                    for i in 0..dfs.component.len() {
                         set32(
                             inout members,
                             scc_start +% i,
-                            wrapping_u32(u64_at(in scc.as_slice(), i)),
+                            wrapping_u32(u64_at(in dfs.component.as_slice(), i)),
                         );
                     }
                 }
@@ -489,6 +587,7 @@ fn tarjan(
         }
     }
     starts.push(members.len());
+    (members, starts)
 }
 
 // `analyze_stack`, then the eBPF rules: the report lines.
@@ -582,89 +681,12 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
             }
         }
     }
-    sort_u64(inout fn_edges);
-    // Adjacency: unique callees of each caller, ascending.
-    let mut adj_start: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n +% 1);
-    let mut adj: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](fn_edges.len());
-    let mut edge_at: u64 = 0;
-    for v in 0..n {
-        adj_start.push(adj.len());
-        loop {
-            if edge_at >= fn_edges.len() {
-                break;
-            }
-            let edge = u64_at(in fn_edges.as_slice(), edge_at);
-            if wrapping_shr_u64(edge, 32) != v {
-                break;
-            }
-            let callee = wrapping_u32(edge & 4294967295);
-            let adj_len = adj.len();
-            if adj_len == u64_at(in adj_start.as_slice(), v)
-                || u32_at(in adj.as_slice(), adj_len -% 1) != callee
-            {
-                adj.push(callee);
-            }
-            edge_at = edge_at +% 1;
-        }
-    }
-    adj_start.push(adj.len());
-    // Bounded successors of each caller, unique, by symbol text.
-    let mut bounded_start: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n +% 1);
-    let mut bounded_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    sort_u64(inout bounded);
-    let mut edge_at: u64 = 0;
-    for v in 0..n {
-        let sym_start = bounded_syms.len();
-        bounded_start.push(sym_start);
-        loop {
-            if edge_at >= bounded.len() {
-                break;
-            }
-            let edge = u64_at(in bounded.as_slice(), edge_at);
-            if wrapping_shr_u64(edge, 32) != v {
-                break;
-            }
-            let symbol = wrapping_u32(edge & 4294967295);
-            // insert in text order, skipping duplicates
-            let mut at = bounded_syms.len();
-            let mut dup = false;
-            loop {
-                if at == sym_start {
-                    break;
-                }
-                let order = cmp_names(
-                    in names,
-                    u32_at(in bounded_syms.as_slice(), at -% 1),
-                    symbol,
-                );
-                if order == 0 {
-                    dup = true;
-                    break;
-                }
-                if order < 0 {
-                    break;
-                }
-                at = at -% 1;
-            }
-            if !dup {
-                bounded_syms.push(symbol);
-                let mut j = bounded_syms.len() -% 1;
-                loop {
-                    if j <= at {
-                        break;
-                    }
-                    set32(inout bounded_syms, j, u32_at(in bounded_syms.as_slice(), j -% 1));
-                    j = j -% 1;
-                }
-                set32(inout bounded_syms, at, symbol);
-            }
-            edge_at = edge_at +% 1;
-        }
-    }
-    bounded_start.push(bounded_syms.len());
-    let mut members: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-    let mut starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n +% 1);
-    tarjan(n, in adj_start, in adj, inout members, inout starts);
+    let (adj_start, adj) = adjacency(n, inout fn_edges);
+    let (bounded_start, bounded_syms) = bounded_successors(in names, n, inout bounded);
+    fn_edges.clear();
+    bounded.clear();
+    let mut dfs = DfsScratch { stack: fn_edges, work: bounded, component: ChunkSeq::new[u64]() };
+    let (members, starts) = tarjan(n, in adj_start, in adj, inout dfs);
     let sccs = starts.len() -% 1;
     let mut cyclic: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     cyclic.resize(n, 0);
@@ -817,7 +839,16 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
         });
     }
     if graph.ebpf {
-        ebpf_rules(in names, in graph, in adj_start, in adj, inout rep);
+        ebpf_rules(
+            in names,
+            in graph,
+            in adj_start,
+            in adj,
+            inout rep,
+            inout dfs.stack,
+            inout dfs.work,
+            inout dfs.component,
+        );
     }
     rep
 }
@@ -866,6 +897,9 @@ fn ebpf_rules(
     in adj_start: ChunkSeq[u64],
     in adj: ChunkSeq[u32],
     inout rep.{findings, rows, roots}: Report,
+    inout stack: ChunkSeq[u64],
+    inout paths: ChunkSeq[u64],
+    inout path: ChunkSeq[u64],
 ) {
     for i in 0..rep.roots.len() {
         let root = match rep.roots.try_get(i) {
@@ -887,7 +921,7 @@ fn ebpf_rules(
         // 0 ok (bytes), 1 exceeded, 2 too deep, 3 recursion, 4 indirect
         let mut status: u64 = 0;
         let mut bytes: u64 = 0;
-        let mut path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        path.clear();
         if graph.indirect.len() > 0 {
             status = 4;
             bytes = match graph.indirect.try_get(0) {
@@ -897,8 +931,8 @@ fn ebpf_rules(
         } else {
             // explicit-stack DFS over paths: entries are (path start in
             // `paths`, path length, bytes)
-            let mut paths: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            paths.clear();
+            stack.clear();
             let mut worst: u64 = 0;
             paths.push(root_id);
             stack.push(0);

@@ -50,7 +50,7 @@ use @vesper-std/bytes::ascii::{
     UPPER_F,
 };
 use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
-use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/hash::blake3::blake3;
 use @vesper-std/process::{
     ExitStatus,
     ProcCommand,
@@ -740,9 +740,7 @@ fn stop_io(
     in prefix: Str,
     error: IoError,
 ) -> bool {
-    let mut message = ChunkSeq::new[u8]();
-    put(inout message, in prefix);
-    put_io_error(inout message, error);
+    let message = io_message(in prefix, error);
     stop(inout runner, in stage, in message.as_slice())
 }
 
@@ -751,8 +749,7 @@ fn stop_io(
 fn lean_command(in runner: St, in dir: ChunkSeq[u8]) -> ProcCommand {
     let mut command = command_path(in runner.lean_binary.as_slice());
     env_clear(inout command);
-    let mut search = ChunkSeq::new[u8]();
-    put_bytes(inout search, in dir.as_slice());
+    let mut search = copy_bytes(in dir);
     search.push(
         if os() == os_windows() {
             SEMICOLON
@@ -809,10 +806,7 @@ fn ensure_olean(
     put_bytes(inout keyed, in module.as_slice());
     keyed.push(0);
     put_bytes(inout keyed, in text.as_slice());
-    let mut digest = ChunkSeq::new[u8]();
-    digest_bytes(blake3(in keyed.as_slice()), inout digest);
-    let mut key = ChunkSeq::new[u8]();
-    put_hex(inout key, in digest.as_slice());
+    let key = hash_key(in keyed.as_slice());
     let olean_name = with_ext(in module, in ".olean");
     let olean = join_bytes(in runner.stage, in olean_name);
     if runner.has_cache && cache_fetch(in runner, in key, in module, in text, in olean) {
@@ -881,15 +875,15 @@ fn cache_store(
     in olean: ChunkSeq[u8],
 ) eff [Ffi[StdFs]] {
     let dir = join_bytes(in runner.cache, in key);
-    let mut temp_name = ChunkSeq::new[u8]();
-    put(inout temp_name, in ".tmp-");
-    put_bytes(inout temp_name, in key.as_slice());
-    temp_name.push(HYPHEN);
-    put_u64(inout temp_name, runner.pid);
-    temp_name.push(HYPHEN);
-    put_u64(inout temp_name, runner.next_serial);
+
+    let mut temp = join(in runner.cache, in ".tmp-");
+    put_bytes(inout temp, in key.as_slice());
+    temp.push(HYPHEN);
+    put_u64(inout temp, runner.pid);
+    temp.push(HYPHEN);
+    put_u64(inout temp, runner.next_serial);
     runner.next_serial = inc(runner.next_serial);
-    let temp = join_bytes(in runner.cache, in temp_name);
+
     let mut written = match private_dir(in temp) {
         Result::Ok(_) => true,
         Result::Err(_) => false,
@@ -979,10 +973,10 @@ fn cache_record(in runner: St, in key: ChunkSeq[u8], in status: Status) eff [Ffi
             Result::Err(_) => return,
         }
     }
-    let mut temp_name = ChunkSeq::new[u8]();
-    put(inout temp_name, in ".outcome-");
-    put_u64(inout temp_name, runner.pid);
-    let temp = join_bytes(in dir, in temp_name);
+
+    let mut temp = join(in dir, in ".outcome-");
+    put_u64(inout temp, runner.pid);
+
     match f_write(in temp, in record.as_slice()) {
         Result::Ok(_) => {
             let to = join(in dir, in "outcome.json");
@@ -1035,13 +1029,13 @@ fn bitvec_check(
     match f_write(in path, in text.as_slice()) {
         Result::Ok(_) => {},
         Result::Err(e) => {
-            let mut reason_text = ChunkSeq::new[u8]();
-            put_io_error(inout reason_text, e);
+            let reason_text = io_message(in "", e);
             return failed_status(in "io", in reason_text.as_slice());
         }
     }
     if bad_search(in runner, in runner.stage) {
-        let mut reason_text = ChunkSeq::new[u8]();
+        let mut reason_text = path;
+        reason_text.clear();
         put_join_paths_error(inout reason_text);
         return failed_status(in "io", in reason_text.as_slice());
     }
@@ -1061,7 +1055,8 @@ fn bitvec_check(
         if counterexample(in job, model, in output.text.as_slice(), inout cex) {
             return Status { code: REFUTED, detail: cex, reason: ChunkSeq::new[u8]() };
         }
-        let mut reason = ChunkSeq::new[u8]();
+        let mut reason = cex;
+        reason.clear();
         put(inout reason, in "omega: ");
         let omega_error = first_error(in omega.as_slice());
         put_bytes(inout reason, in omega_error.as_slice());
@@ -1316,13 +1311,12 @@ fn make_stage(inout runner.{fail_stage, has_stage, next_serial, reason, stage, p
     eff [Ffi[StdFs], Ffi[StdEnv]] {
     let base = temp_dir();
     for attempt in 0..MAX_STAGE_ATTEMPTS {
-        let mut name = ChunkSeq::new[u8]();
-        put(inout name, in "vesper-lens-proof-");
-        put_u64(inout name, runner.pid);
-        name.push(HYPHEN);
-        put_u64(inout name, runner.next_serial);
+        let mut path = join(in base, in "vesper-lens-proof-");
+        put_u64(inout path, runner.pid);
+        path.push(HYPHEN);
+        put_u64(inout path, runner.next_serial);
         runner.next_serial = inc(runner.next_serial);
-        let path = join_bytes(in base, in name);
+
         match private_dir(in path) {
             Result::Ok(_) => {
                 runner.stage = path;
@@ -1473,8 +1467,7 @@ fn run_stages(inout runner: St, in job: Job) -> bool
     };
 
     if job.has_extraction {
-        let mut name = ChunkSeq::new[u8]();
-        put(inout name, in "VesperLensObligation");
+        let name = text_bytes(in "VesperLensObligation");
         if ensure_olean(inout runner, in name, in job.extraction, timeout) {
             add_name(inout audit, in name.as_slice(), true);
             for i in 0..nfunctions(in job) {
@@ -1494,8 +1487,7 @@ fn run_stages(inout runner: St, in job: Job) -> bool
     for model_index in 0..job.models.len() {
         let model = model_at(in job, model_index);
         let raw = part(in job, model.key, 32);
-        let mut key = ChunkSeq::new[u8]();
-        put_hex(inout key, in raw.as_slice());
+        let key = hex_bytes(in raw.as_slice());
         let mut cached = status1(PROVED, in "");
         if runner.has_cache && cache_outcome(in runner, in key, inout cached) {
             sem_row(inout runner, in job, model, in cached);
@@ -1533,8 +1525,7 @@ fn run_stages(inout runner: St, in job: Job) -> bool
         Result::Ok(_) => {},
         Result::Err(e) => return stop_io(inout runner, in "io", in "", e),
     }
-    let mut run = ChunkSeq::new[u8]();
-    put(inout run, in "VesperLensRun");
+    let run = text_bytes(in "VesperLensRun");
     if !compile(inout runner, in run, timeout) {
         let reason = copy_bytes(in runner.reason);
         return stop(inout runner, in "compile", in reason.as_slice());
@@ -1557,8 +1548,7 @@ fn run_stages(inout runner: St, in job: Job) -> bool
     arg(inout command, in "Classical.choice");
     arg(inout command, in "--json");
     arg(inout command, in "--timeout");
-    let mut timeout_arg = ChunkSeq::new[u8]();
-    put_u64(inout timeout_arg, timeout);
+    let timeout_arg = decimal_bytes(timeout);
     arg_bytes(inout command, in timeout_arg.as_slice());
     arg(inout command, in "--lean");
     arg_bytes(inout command, in runner.lean_binary.as_slice());
@@ -1567,8 +1557,10 @@ fn run_stages(inout runner: St, in job: Job) -> bool
         return stop(inout runner, in "kernel", in output.text.as_slice());
     }
     let doc = parse(in output.text.as_slice());
+    let mut list = timeout_arg;
+    list.clear();
     if failed(in doc) {
-        let mut message = ChunkSeq::new[u8]();
+        let mut message = list;
         put(inout message, in "audit report: ");
         put_error(inout message, in doc, in output.text.as_slice());
         return stop(inout runner, in "kernel", in message.as_slice());
@@ -1581,7 +1573,7 @@ fn run_stages(inout runner: St, in job: Job) -> bool
     if job.has_extraction && audited(in audit, in "VesperLensObligation".as_bytes()) {
         for i in 0..nfunctions(in job) {
             let theorem_name = obligation(i);
-            let mut list = ChunkSeq::new[u8]();
+            list.clear();
             let mut axiom_count: u64 = 0;
             let mut standard = true;
             let found = axioms_of(
@@ -1612,7 +1604,7 @@ fn run_stages(inout runner: St, in job: Job) -> bool
         let module = part(in job, model.module, model.module_len);
         if audited(in audit, in module.as_slice()) {
             let theorem_name = part(in job, model.theorem, model.theorem_len);
-            let mut list = ChunkSeq::new[u8]();
+            list.clear();
             let mut axiom_count: u64 = 0;
             let mut standard = true;
             let found = axioms_of(
@@ -1711,8 +1703,7 @@ fn bench_child(in source: Slice[u8], in name: Slice[u8], in stage: ChunkSeq[u8])
             return ran(END_ERROR, sink reason);
         },
     }
-    let mut epochs = ChunkSeq::new[u8]();
-    put_u64(inout epochs, BENCH_EPOCHS);
+    let epochs = decimal_bytes(BENCH_EPOCHS);
     let mut cmd = command_path(in compiler.as_slice());
     let dir = str_of(in stage.as_slice());
     cwd(inout cmd, in dir);
@@ -1743,10 +1734,7 @@ fn bench_title(
         return false;
     }
     let top = root(in doc);
-    let mut digest = ChunkSeq::new[u8]();
-    digest_bytes(blake3(in source), inout digest);
-    let mut hash = ChunkSeq::new[u8]();
-    put_hex(inout hash, in digest.as_slice());
+    let hash = hash_key(in source);
     let pairs = field(in doc, top, in "pairs");
     if !str_is(in doc, field(in doc, top, in "schema"), in BENCH_SCHEMA.as_bytes())
         || !str_is(in doc, field(in doc, top, in "status"), in BENCH_STATUS.as_bytes())
@@ -1800,8 +1788,7 @@ pub fn run_benchmark(
     inout title: ChunkSeq[u8],
 ) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut runner = new_st(id());
-    let mut reason = ChunkSeq::new[u8]();
-    if make_stage(inout runner) {
+    let reason = if make_stage(inout runner) {
         let output = bench_child(in source, in name, in runner.stage);
         f_remove_all(in runner.stage);
         if output.outcome == END_SUCCESS {
@@ -1809,13 +1796,13 @@ pub fn run_benchmark(
                 result.extend(in output.text.as_slice());
                 return;
             }
-            put(inout reason, in "benchmark report does not match the request");
+            text_bytes(in "benchmark report does not match the request")
         } else {
-            reason = bounded(in output.text.as_slice());
+            bounded(in output.text.as_slice())
         }
     } else {
-        reason = bounded(in runner.reason.as_slice());
-    }
+        bounded(in runner.reason.as_slice())
+    };
     put(inout result, in "{\"reason\":");
     put_string(inout result, in reason.as_slice());
     put(inout result, in ",\"status\":\"unavailable\"}");
@@ -1844,8 +1831,7 @@ fn fail_all(inout runner.{ext_rows, sem_rows, fail_stage, reason}: St, in job: J
 // the job cannot be read, 2 when the rows cannot be written.
 pub fn proof_run(in job_path: Str, in out_path: Str) -> u64
     eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
-    let mut job_file = ChunkSeq::new[u8]();
-    put(inout job_file, in job_path);
+    let job_file = text_bytes(in job_path);
     let data = match f_read(in job_file) {
         Result::Ok(bytes) => bytes,
         Result::Err(_) => return RUN_BAD_JOB,
@@ -1867,8 +1853,7 @@ pub fn proof_run(in job_path: Str, in out_path: Str) -> u64
     r#out.push(TAB);
     put_u64(inout r#out, runner.compiled);
     r#out.push(NEWLINE);
-    let mut out_file = ChunkSeq::new[u8]();
-    put(inout out_file, in out_path);
+    let out_file = text_bytes(in out_path);
     match f_write(in out_file, in r#out.as_slice()) {
         Result::Ok(_) => RUN_DONE,
         Result::Err(_) => RUN_WRITE_FAILED,
@@ -1881,4 +1866,32 @@ pub fn proof_run(in job_path: Str, in out_path: Str) -> u64
 pub fn job_obligations(in job: Slice[u8]) -> u64 {
     let parsed_job = read_job(in job);
     (nfunctions(in parsed_job) +% parsed_job.models.len())
+}
+
+fn text_bytes(in text: Str) -> ChunkSeq[u8] {
+    copy_out(in text.as_bytes(), 0, text.len())
+}
+
+fn decimal_bytes(value: u64) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    put_u64(inout result, value);
+    result
+}
+
+fn hex_bytes(in raw: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    put_hex(inout result, in raw);
+    result
+}
+
+fn hash_key(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut digest = String::new();
+    @vesper-std/hash::blake3::digest_hex(blake3(in data), inout digest);
+    text_bytes(in digest.as_str())
+}
+
+fn io_message(in prefix: Str, error: IoError) -> ChunkSeq[u8] {
+    let mut message = text_bytes(in prefix);
+    put_io_error(inout message, error);
+    message
 }

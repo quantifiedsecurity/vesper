@@ -148,6 +148,7 @@ const BYTE_BITS: u32 = 8;
 const TWO_BYTES: u32 = 16;
 const BYTE_MASK: u64 = 255;
 const NOTE_PREFIX: Str = "note: ";
+const ABSENT_LABEL: f32 = -1.0;
 const LEGEND_ID_LINEAR: u64 = 0;
 const LEGEND_ID_INOUT: u64 = 1;
 const LEGEND_ID_EFFECT: u64 = 2;
@@ -206,6 +207,8 @@ fn palette_for(theme: u64) -> Palette {
 // `alpha` of 255), token class (`NO_CLASS` for none), ligature flag and, for
 // text, the text in `texts[text_at..text_end]`.
 pub struct Scene {
+    // Reused across lines, then for the four footer measurements.
+    measures: ChunkSeq[f32],
     pub faces: Faces,
     pub title: ChunkSeq[u8],
     pub theme: u64,
@@ -239,6 +242,7 @@ pub struct Scene {
 
 pub fn scene_empty() -> Scene {
     Scene {
+        measures: ChunkSeq::new[f32](),
         faces: faces_new(),
         title: ChunkSeq::new[u8](),
         theme: THEME_DUSK,
@@ -602,16 +606,16 @@ pub fn build_code_card_scene(
         }
         let k = FONT_PX / scale_units;
         // Pen x (px) at each glyph and at the end of the line.
-        let mut pen = ChunkSeq::new[f32]();
+        scene.measures.clear();
         let mut units: u64 = 0;
         let mut g: u64 = 0;
         while g < shaped.glyphs.len() {
-            pen.push(nearest_f32(units) * k);
+            scene.measures.push(nearest_f32(units) * k);
             units = units +% at_u64(in shaped.advances, g);
             g = g +% 1;
         }
         let line_w = nearest_f32(units) * k;
-        pen.push(line_w);
+        scene.measures.push(line_w);
         // Groups of glyphs by the span their cluster falls in.
         let glyphs = shaped.glyphs.len();
         let mut i: u64 = 0;
@@ -630,8 +634,8 @@ pub fn build_code_card_scene(
                 line_end
             };
             if sp_class != CLASS_WHITESPACE {
-                let x = code_x + pen_at(in pen, i);
-                let width = pen_at(in pen, j) - pen_at(in pen, i);
+                let x = code_x + pen_at(in scene.measures, i);
+                let width = pen_at(in scene.measures, j) - pen_at(in scene.measures, i);
                 let mut ligature = false;
                 let mut n = i;
                 while n < j {
@@ -683,7 +687,7 @@ pub fn build_code_card_scene(
                         inout code,
                         at_u64(in shaped.glyphs, gi),
                         code_x
-                            + pen_at(in pen, gi)
+                            + pen_at(in scene.measures, gi)
                             + nearest_f32(at_i64(in shaped.xoffs.as_slice(), gi)) * k,
                         baseline - nearest_f32(at_i64(in shaped.yoffs.as_slice(), gi)) * k,
                     );
@@ -735,9 +739,9 @@ pub fn build_code_card_scene(
                 let anchor_start = at_u64(in pins.anchor_starts, r);
                 let anchor_end = at_u64(in pins.anchor_ends, r);
                 let token_x = code_x
-                    + pen_at(in pen, glyph_index(in shaped, anchor_start -% line_start));
+                    + pen_at(in scene.measures, glyph_index(in shaped, anchor_start -% line_start));
                 let token_end = code_x
-                    + pen_at(in pen, glyph_index(in shaped, anchor_end -% line_start));
+                    + pen_at(in scene.measures, glyph_index(in shaped, anchor_end -% line_start));
                 let class = at_u64(in pins.classes, r);
                 let mut accent = p.slate;
                 if class != NO_CLASS {
@@ -797,19 +801,31 @@ pub fn build_code_card_scene(
     let code_bottom = row_top;
 
     // The mode legend of the footer.
-    let mut legend_labels = ChunkSeq::new[u64]();
-    let mut legend_colors = ChunkSeq::new[u64]();
+    scene.measures.clear();
+    let mut legend_w: f32 = 0.0;
     if has_class(in spans, CLASS_MODAL_SPECIFIER, CLASS_PASS_MODE_SINK, CLASS_LINEAR_BINDING) {
-        legend_labels.push(LEGEND_ID_LINEAR);
-        legend_colors.push(p.amber);
+        let label = legend_label(LEGEND_ID_LINEAR);
+        let width = measure(in faces, in font, in label.as_bytes(), LEGEND_PX);
+        scene.measures.push(width);
+        legend_w = legend_w + (width + LEGEND_WIDTH_EXTRA);
+    } else {
+        scene.measures.push(ABSENT_LABEL);
     }
     if has_class(in spans, CLASS_PASS_MODE_INOUT, CLASS_FIELD_LEAF_MUT, CLASS_FIELD_LEAF_MUT) {
-        legend_labels.push(LEGEND_ID_INOUT);
-        legend_colors.push(p.cyan);
+        let label = legend_label(LEGEND_ID_INOUT);
+        let width = measure(in faces, in font, in label.as_bytes(), LEGEND_PX);
+        scene.measures.push(width);
+        legend_w = legend_w + (width + LEGEND_WIDTH_EXTRA);
+    } else {
+        scene.measures.push(ABSENT_LABEL);
     }
     if has_class(in spans, CLASS_EFFECT_LINEAR, CLASS_EFFECT_ABORTABLE, CLASS_EFFECT_ABORTABLE) {
-        legend_labels.push(LEGEND_ID_EFFECT);
-        legend_colors.push(p.iris);
+        let label = legend_label(LEGEND_ID_EFFECT);
+        let width = measure(in faces, in font, in label.as_bytes(), LEGEND_PX);
+        scene.measures.push(width);
+        legend_w = legend_w + (width + LEGEND_WIDTH_EXTRA);
+    } else {
+        scene.measures.push(ABSENT_LABEL);
     }
     if has_class(
         in spans,
@@ -817,18 +833,12 @@ pub fn build_code_card_scene(
         CLASS_DOC_PROOF_ANCHOR,
         CLASS_DOC_PROOF_ANCHOR,
     ) {
-        legend_labels.push(LEGEND_ID_WIRE);
-        legend_colors.push(p.emerald);
-    }
-    let mut legend_widths = ChunkSeq::new[f32]();
-    let mut legend_w: f32 = 0.0;
-    let mut l: u64 = 0;
-    while l < legend_labels.len() {
-        let label = legend_label(in legend_labels, l);
+        let label = legend_label(LEGEND_ID_WIRE);
         let width = measure(in faces, in font, in label.as_bytes(), LEGEND_PX);
-        legend_widths.push(width);
+        scene.measures.push(width);
         legend_w = legend_w + (width + LEGEND_WIDTH_EXTRA);
-        l = l +% 1;
+    } else {
+        scene.measures.push(ABSENT_LABEL);
     }
     let has_title = title.len() > 0;
     let mut title_w: f32 = 0.0;
@@ -840,7 +850,7 @@ pub fn build_code_card_scene(
         legend_w + BOTH_SIDES * PAD_X,
     ));
     let mut footer: f32 = 0.0;
-    if legend_labels.len() > 0 {
+    if legend_w > 0.0 {
         footer = FOOTER;
     }
     let card_h = ceil(code_bottom - card_y + PAD_Y + footer);
@@ -914,15 +924,28 @@ pub fn build_code_card_scene(
     rect(inout scene, card_x, card_y + HEADER - 1.0, card_w, 1.0, 0.0, fg, DIVIDER_ALPHA);
     append(inout scene, in code);
     append(inout scene, in pin_prims);
-    if legend_labels.len() > 0 {
+    if legend_w > 0.0 {
         let top = card_y + card_h - FOOTER + (FOOTER - PILL_H) / HALVES - LEGEND_RAISE;
         let mut x = card_x + card_w - PAD_X - legend_w + LEGEND_SHIFT;
         let base = baseline_offset(in font, LEGEND_PX, PILL_H);
         let mut m: u64 = 0;
-        while m < legend_labels.len() {
-            let label = legend_label(in legend_labels, m);
-            let color = at_u64(in legend_colors, m);
-            let w = at_f32(in legend_widths.as_slice(), m) + PILL_LABEL_EXTRA;
+        while m < scene.measures.len() {
+            let width = pen_at(in scene.measures, m);
+            if width < 0.0 {
+                m = m +% 1;
+                continue;
+            }
+            let label = legend_label(m);
+            let color = if m == LEGEND_ID_LINEAR {
+                p.amber
+            } else if m == LEGEND_ID_INOUT {
+                p.cyan
+            } else if m == LEGEND_ID_EFFECT {
+                p.iris
+            } else {
+                p.emerald
+            };
+            let w = width + PILL_LABEL_EXTRA;
             rect(inout scene, x, top, w, PILL_H, PILL_H / HALVES, color, PILL_ALPHA);
             circle(inout scene, x + PILL_DOT_X, top + PILL_H / HALVES, PILL_DOT_R, color);
             let mut ignored: f32 = 0.0;
@@ -941,6 +964,7 @@ pub fn build_code_card_scene(
             m = m +% 1;
         }
     }
+    scene.measures.clear();
     scene.width_px = saturating_u64(width);
     scene.height_px = saturating_u64(height);
     scene.dpi = dpi_scale;
@@ -953,8 +977,7 @@ pub fn build_code_card_scene(
     true
 }
 
-fn legend_label(in labels: ChunkSeq[u64], i: u64) -> Str {
-    let id = at_u64(in labels, i);
+fn legend_label(id: u64) -> Str {
     if id == LEGEND_ID_LINEAR {
         LEGEND_LINEAR
     } else if id == LEGEND_ID_INOUT {

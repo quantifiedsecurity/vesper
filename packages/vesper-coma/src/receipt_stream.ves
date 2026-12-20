@@ -301,9 +301,20 @@ fn word(inout data: ChunkSeq[u8], value: u64) {
     }
 }
 
+fn budget_config(budget: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    word(inout bytes, budget);
+    bytes
+}
+
+fn digest_token(digest: Digest) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout bytes);
+    bytes
+}
+
 pub fn file_key(in source: Slice[u8], budget: u64) -> Digest {
-    let mut config = ChunkSeq::new[u8]();
-    word(inout config, budget);
+    let config = budget_config(budget);
     key(
         in SOURCE_FORMAT.as_bytes(),
         in source,
@@ -343,14 +354,10 @@ pub fn begin_component(
 }
 
 pub fn component_hint(source: Digest, logic: Digest, trust: Digest, budget: u64) -> Digest {
-    let mut body = ChunkSeq::new[u8]();
-    let mut defs = ChunkSeq::new[u8]();
-    let mut axioms = ChunkSeq::new[u8]();
-    digest_bytes(source, inout body);
-    digest_bytes(logic, inout defs);
-    digest_bytes(trust, inout axioms);
-    let mut config = ChunkSeq::new[u8]();
-    word(inout config, budget);
+    let body = digest_token(source);
+    let defs = digest_token(logic);
+    let axioms = digest_token(trust);
+    let config = budget_config(budget);
     key(
         in COMPONENT_FORMAT.as_bytes(),
         in body.as_slice(),
@@ -507,8 +514,7 @@ fn resolve_boolean(
     if !tape.enabled {
         return discharge(in tags, in a, in b, root, budget).status;
     }
-    let mut config = ChunkSeq::new[u8]();
-    word(inout config, budget);
+    let mut config = budget_config(budget);
     let component = !tape.source.is_empty();
     if component {
         config.extend(in COMPONENT_FORMAT.as_bytes());
@@ -529,8 +535,7 @@ fn resolve_boolean(
         in config.as_slice(),
         in KERNEL_VERSION.as_bytes(),
     );
-    let mut token = ChunkSeq::new[u8]();
-    digest_bytes(digest, inout token);
+    let token = digest_token(digest);
     let start = tape.pos;
     let hit = replay(
         inout tape,
@@ -577,31 +582,36 @@ fn store(
     in offsets: ChunkSeq[u64],
     sink result: Outcome,
 ) -> u64 {
-    let mut data = ChunkSeq::new[u8]();
-    let tag = if result.status == PROVED {
+    let (tag, data) = if result.status == PROVED {
         let proof = match result.proof {
             Option::Some(v) => v,
             Option::None => return INVALID,
         };
-        data = match encode(in literals, in offsets, in proof) {
+        let data = match encode(in literals, in offsets, in proof) {
             Option::Some(v) => v,
             Option::None => {
                 tape.complete = false;
                 return PROVED;
             },
         };
-        REFUTATION
+        (REFUTATION, data)
     } else if result.status == COUNTEREXAMPLE {
+        let mut data = ChunkSeq::new[u8]();
         for v in result.model {
             data.push(wrapping_u8(v));
         }
-        MODEL
+        (MODEL, data)
     } else {
         tape.complete = false;
         return result.status;
     };
     store_record(inout tape, in token, tag, in data.as_slice());
     result.status
+}
+
+struct KeyMaterial {
+    formula: ChunkSeq[u8],
+    config: ChunkSeq[u8],
 }
 
 // The key includes the original AIG. Cached clauses are replayed only on the
@@ -620,27 +630,25 @@ pub fn resolve_word(in g: Builder, root: u64, budget: u64, inout tape: Receipts)
         Option::Some(v) => v,
         Option::None => return UNKNOWN,
     };
-    let mut formula = ChunkSeq::new[u8]();
-    word(inout formula, g.inputs);
-    word(inout formula, root);
-    word(inout formula, g.left.len());
+    let mut material = KeyMaterial { formula: ChunkSeq::new[u8](), config: ChunkSeq::new[u8]() };
+    word(inout material.formula, g.inputs);
+    word(inout material.formula, root);
+    word(inout material.formula, g.left.len());
     for i in 0..g.left.len() {
-        word(inout formula, g.left.try_get(i).unwrap_or(0));
-        word(inout formula, g.right.try_get(i).unwrap_or(0));
+        word(inout material.formula, g.left.try_get(i).unwrap_or(0));
+        word(inout material.formula, g.right.try_get(i).unwrap_or(0));
     }
-    let mut config = ChunkSeq::new[u8]();
-    word(inout config, budget);
-    config.extend(in tape.source.as_slice());
+    word(inout material.config, budget);
+    material.config.extend(in tape.source.as_slice());
     let digest = key(
-        in formula.as_slice(),
+        in material.formula.as_slice(),
         in tape.program.as_slice(),
         in tape.logic.as_slice(),
         in tape.trust.as_slice(),
-        in config.as_slice(),
+        in material.config.as_slice(),
         in WORD_KERNEL_VERSION.as_bytes(),
     );
-    let mut token = ChunkSeq::new[u8]();
-    digest_bytes(digest, inout token);
+    let token = digest_token(digest);
     let hit = replay(
         inout tape,
         in token.as_slice(),
@@ -719,51 +727,50 @@ fn mixed_digest(
     derivation_budget: u64,
     in tape: Receipts,
 ) -> Digest {
-    let mut formula = ChunkSeq::new[u8]();
-    word(inout formula, vc.len());
-    formula.extend(in vc);
-    words(inout formula, in query.literals.as_slice());
-    words(inout formula, in query.offsets.as_slice());
-    words(inout formula, in query.kinds.as_slice());
-    words(inout formula, in query.terms.symbols.as_slice());
-    words(inout formula, in query.terms.offsets.as_slice());
-    words(inout formula, in query.terms.children.as_slice());
-    words(inout formula, in query.terms.atom_left.as_slice());
-    words(inout formula, in query.terms.atom_right.as_slice());
-    word(inout formula, query.atoms.columns);
-    signed_words(inout formula, in query.atoms.coefficients.as_slice());
-    signed_words(inout formula, in query.atoms.bounds.as_slice());
-    word(inout formula, query.term_columns.len());
+    let mut material = KeyMaterial { formula: ChunkSeq::new[u8](), config: ChunkSeq::new[u8]() };
+    word(inout material.formula, vc.len());
+    material.formula.extend(in vc);
+    words(inout material.formula, in query.literals.as_slice());
+    words(inout material.formula, in query.offsets.as_slice());
+    words(inout material.formula, in query.kinds.as_slice());
+    words(inout material.formula, in query.terms.symbols.as_slice());
+    words(inout material.formula, in query.terms.offsets.as_slice());
+    words(inout material.formula, in query.terms.children.as_slice());
+    words(inout material.formula, in query.terms.atom_left.as_slice());
+    words(inout material.formula, in query.terms.atom_right.as_slice());
+    word(inout material.formula, query.atoms.columns);
+    signed_words(inout material.formula, in query.atoms.coefficients.as_slice());
+    signed_words(inout material.formula, in query.atoms.bounds.as_slice());
+    word(inout material.formula, query.term_columns.len());
     for column in query.term_columns {
         match column {
             Option::Some(value) => {
-                formula.push(1);
-                word(inout formula, value);
+                material.formula.push(1);
+                word(inout material.formula, value);
             },
-            Option::None => formula.push(0),
+            Option::None => material.formula.push(0),
         }
     }
-    let mut config = ChunkSeq::new[u8]();
-    word(inout config, limits.links);
-    word(inout config, limits.lemmas);
-    word(inout config, limits.theory);
-    word(inout config, limits.search);
+    word(inout material.config, limits.links);
+    word(inout material.config, limits.lemmas);
+    word(inout material.config, limits.theory);
+    word(inout material.config, limits.search);
     if limits.arrangement_rounds > 0 {
-        word(inout config, limits.arrangement_rounds);
+        word(inout material.config, limits.arrangement_rounds);
     }
     let version = if derivation_budget > 0 {
-        word(inout config, derivation_budget);
+        word(inout material.config, derivation_budget);
         DERIVED_MIXED_VERSION
     } else {
         MIXED_KERNEL_VERSION
     };
-    config.extend(in tape.source.as_slice());
+    material.config.extend(in tape.source.as_slice());
     key(
-        in formula.as_slice(),
+        in material.formula.as_slice(),
         in tape.program.as_slice(),
         in tape.logic.as_slice(),
         in tape.trust.as_slice(),
-        in config.as_slice(),
+        in material.config.as_slice(),
         in version.as_bytes(),
     )
 }
@@ -938,12 +945,12 @@ fn mixed_refutation(
     fallback: bool,
 ) -> u64 {
     let position = tape.pos;
-    let mut token = ChunkSeq::new[u8]();
+    let token = if tape.enabled {
+        digest_token(mixed_digest(in original, in vc, limits, derivation_budget, in tape))
+    } else {
+        ChunkSeq::new[u8]()
+    };
     if tape.enabled {
-        digest_bytes(
-            mixed_digest(in original, in vc, limits, derivation_budget, in tape),
-            inout token,
-        );
         match record(inout tape, in token.as_slice()) {
             Option::Some(entry) => {
                 if mixed_hit(in query, in tape, entry) {
@@ -1029,27 +1036,37 @@ fn integer_token(
     if vc.len() > (MAX_RECEIPT_BYTES -% (WORD_BYTES *% 2)) {
         return Option::None;
     }
-    let mut formula = ChunkSeq::new[u8]();
-    word(inout formula, vc.len());
-    formula.extend(in vc);
-    word(inout formula, columns);
-    if !write_values(inout formula, in coefficients) || !write_values(inout formula, in bounds) {
+    let mut material = KeyMaterial { formula: ChunkSeq::new[u8](), config: ChunkSeq::new[u8]() };
+    word(inout material.formula, vc.len());
+    material.formula.extend(in vc);
+    word(inout material.formula, columns);
+    if !write_values(inout material.formula, in coefficients)
+        || !write_values(inout material.formula, in bounds)
+    {
         return Option::None;
     }
-    let mut config = ChunkSeq::new[u8]();
-    word(inout config, budget);
-    config.extend(in tape.source.as_slice());
+    word(inout material.config, budget);
+    material.config.extend(in tape.source.as_slice());
     let digest = key(
-        in formula.as_slice(),
+        in material.formula.as_slice(),
         in tape.program.as_slice(),
         in tape.logic.as_slice(),
         in tape.trust.as_slice(),
-        in config.as_slice(),
+        in material.config.as_slice(),
         in INTEGER_KERNEL_VERSION.as_bytes(),
     );
-    let mut token = ChunkSeq::new[u8]();
-    digest_bytes(digest, inout token);
+    let token = digest_token(digest);
     Option::Some(token)
+}
+
+fn encode_integer(in weights: ChunkSeq[Int], in divisors: ChunkSeq[Int]) -> Option[ChunkSeq[u8]] {
+    let mut data = ChunkSeq::new[u8]();
+    if !write_values(inout data, in weights)
+        || (!divisors.is_empty() && !write_values(inout data, in divisors))
+    {
+        return Option::None;
+    }
+    Option::Some(data)
 }
 
 fn store_integer(
@@ -1062,13 +1079,13 @@ fn store_integer(
         return;
     }
     let rounded = !divisors.is_empty();
-    let mut data = ChunkSeq::new[u8]();
-    if !write_values(inout data, in weights)
-        || (rounded && !write_values(inout data, in divisors))
-    {
-        tape.complete = false;
-        return;
-    }
+    let data = match encode_integer(in weights, in divisors) {
+        Option::Some(bytes) => bytes,
+        Option::None => {
+            tape.complete = false;
+            return;
+        },
+    };
     let tag = if rounded {
         ROUNDED_INTEGER_REFUTATION
     } else {
@@ -1130,15 +1147,25 @@ fn store_witness(inout tape: Receipts, in token: Slice[u8], tag: u8, in data: Sl
     store_record(inout tape, in token, tag, in data);
 }
 
+fn encode_integer_split(in proof: IntegerSplit) -> Option[ChunkSeq[u8]] {
+    let mut data = ChunkSeq::new[u8]();
+    if !write_split(inout data, in proof) {
+        return Option::None;
+    }
+    Option::Some(data)
+}
+
 fn store_integer_split(inout tape: Receipts, in token: Slice[u8], in proof: IntegerSplit) {
     if !tape.enabled || !tape.complete {
         return;
     }
-    let mut data = ChunkSeq::new[u8]();
-    if !write_split(inout data, in proof) {
-        tape.complete = false;
-        return;
-    }
+    let data = match encode_integer_split(in proof) {
+        Option::Some(bytes) => bytes,
+        Option::None => {
+            tape.complete = false;
+            return;
+        },
+    };
     store_record(inout tape, in token, INTEGER_SPLIT_REFUTATION, in data.as_slice());
 }
 
@@ -1230,36 +1257,34 @@ fn datatype_token(
     limits: DatatypeLimits,
     in tape: Receipts,
 ) -> ChunkSeq[u8] {
-    let mut formula = ChunkSeq::new[u8]();
-    word(inout formula, vc.len());
-    formula.extend(in vc);
-    words(inout formula, in literals.as_slice());
-    words(inout formula, in offsets.as_slice());
-    words(inout formula, in a.terms.symbols.as_slice());
-    words(inout formula, in a.terms.offsets.as_slice());
-    words(inout formula, in a.terms.children.as_slice());
-    words(inout formula, in a.terms.atom_left.as_slice());
-    words(inout formula, in a.terms.atom_right.as_slice());
-    words(inout formula, in a.sorts.as_slice());
-    word(inout formula, a.constructors.len());
+    let mut material = KeyMaterial { formula: ChunkSeq::new[u8](), config: ChunkSeq::new[u8]() };
+    word(inout material.formula, vc.len());
+    material.formula.extend(in vc);
+    words(inout material.formula, in literals.as_slice());
+    words(inout material.formula, in offsets.as_slice());
+    words(inout material.formula, in a.terms.symbols.as_slice());
+    words(inout material.formula, in a.terms.offsets.as_slice());
+    words(inout material.formula, in a.terms.children.as_slice());
+    words(inout material.formula, in a.terms.atom_left.as_slice());
+    words(inout material.formula, in a.terms.atom_right.as_slice());
+    words(inout material.formula, in a.sorts.as_slice());
+    word(inout material.formula, a.constructors.len());
     for flag in a.constructors {
-        formula.push(if flag { 1 } else { 0 });
+        material.formula.push(if flag { 1 } else { 0 });
     }
-    let mut config = ChunkSeq::new[u8]();
-    word(inout config, limits.lemmas);
-    word(inout config, limits.theory);
-    word(inout config, limits.search);
-    config.extend(in tape.source.as_slice());
+    word(inout material.config, limits.lemmas);
+    word(inout material.config, limits.theory);
+    word(inout material.config, limits.search);
+    material.config.extend(in tape.source.as_slice());
     let digest = key(
-        in formula.as_slice(),
+        in material.formula.as_slice(),
         in tape.program.as_slice(),
         in tape.logic.as_slice(),
         in tape.trust.as_slice(),
-        in config.as_slice(),
+        in material.config.as_slice(),
         in DATATYPE_KERNEL_VERSION.as_bytes(),
     );
-    let mut token = ChunkSeq::new[u8]();
-    digest_bytes(digest, inout token);
+    let token = digest_token(digest);
     token
 }
 

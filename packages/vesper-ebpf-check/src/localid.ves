@@ -137,10 +137,15 @@ fn fresh(inout ids.{next}: Ids) -> u64 {
     ids.next
 }
 
+fn local_key(in w: ChunkSeq[u64], at: u64, in strs: Slice[u8]) -> (ChunkSeq[u8], u64) {
+    let mut key = ChunkSeq::new[u8]();
+    let end = key_of(in w, at, in strs, inout key);
+    (key, end)
+}
+
 // `Types::local`: the id of the tree at `at`, and where it ends.
 fn local(inout ids: Ids, in w: ChunkSeq[u64], at: u64, in strs: Slice[u8]) -> (u64, u64) {
-    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let end = key_of(in w, at, in strs, inout key);
+    let (key, end) = local_key(in w, at, in strs);
     for k in 0..ids.key_id.len() {
         if same_key(in ids, k, in key.as_slice()) {
             return (word(in ids.key_id, k), end);
@@ -187,8 +192,8 @@ fn contains(in s: ChunkSeq[u64], v: u64) -> bool {
     false
 }
 
-// `btf::subprog_starts`: how many distinct subprogram entries.
-fn subprog_count(in prog: Prog) -> u64 {
+// `btf::subprog_starts`: distinct subprogram entries.
+fn subprogram_starts(in prog: Prog) -> ChunkSeq[u64] {
     let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     starts.push(0);
     let n = prog.insns.len();
@@ -207,7 +212,7 @@ fn subprog_count(in prog: Prog) -> u64 {
             Option::None => (),
         }
     }
-    starts.len()
+    starts
 }
 
 fn same_pool(in prog: Prog, a: u64, b: u64) -> bool {
@@ -224,27 +229,32 @@ fn same_pool(in prog: Prog, a: u64, b: u64) -> bool {
     true
 }
 
+struct MapFields {
+    values: ChunkSeq[u64],
+    fields: ChunkSeq[u64],
+}
+
 // The types `build` makes before the CO-RE local types.
 fn prefix_types(in prog: Prog) -> u64 {
     // `int`
     let mut count: u64 = 1;
-    let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut maps = MapFields { values: ChunkSeq::new[u64](), fields: ChunkSeq::new[u64]() };
     for m in 0..prog.map_count() {
         let kind = prog.map_word(m, 2);
-        let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        fields.push(kind);
+        maps.fields.clear();
+        maps.fields.push(kind);
         if kind != MAP_TYPE_RINGBUF {
-            fields.push(prog.map_word(m, 3));
-            fields.push(prog.map_word(m, 4));
+            maps.fields.push(prog.map_word(m, 3));
+            maps.fields.push(prog.map_word(m, 4));
         }
-        fields.push(prog.map_word(m, 5));
+        maps.fields.push(prog.map_word(m, 5));
         if prog.map_word(m, 6) != 0 {
-            fields.push(prog.map_word(m, 6));
+            maps.fields.push(prog.map_word(m, 6));
         }
-        for f in 0..fields.len() {
-            let v = word(in fields, f) & LOW32;
-            if !contains(in values, v) {
-                values.push(v);
+        for f in 0..maps.fields.len() {
+            let v = word(in maps.fields, f) & LOW32;
+            if !contains(in maps.values, v) {
+                maps.values.push(v);
                 // the array and its pointer
                 count = count +% 2;
             }
@@ -255,7 +265,7 @@ fn prefix_types(in prog: Prog) -> u64 {
     if prog.map_count() != 0 {
         count = count +% 1;
     }
-    count = count +% FUNC_TYPE_PREFIX +% subprog_count(in prog);
+    count = count +% FUNC_TYPE_PREFIX +% subprogram_starts(in prog).len();
     let nk = prog.kfunc_count();
     if nk != 0 {
         let mut distinct: u64 = 0;

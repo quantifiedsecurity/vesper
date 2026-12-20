@@ -169,18 +169,38 @@ fn input_word(in g: Slice[u64], n: u64, j: u64, w: u64) -> u64 {
     at(in g, ((n *% Words::Node) +% (j *% GRAPH_INPUT_WORDS)) +% w)
 }
 
+struct ScheduleOrder {
+    keys: ChunkSeq[u64],
+    ready: ChunkSeq[u64],
+    order: ChunkSeq[u64],
+    stuck: ChunkSeq[u64],
+}
+
+struct DelayPlan {
+    lines: ChunkSeq[u64],
+    feeds: ChunkSeq[u64],
+    free: ChunkSeq[u64],
+    ops: ChunkSeq[u64],
+    temps: ChunkSeq[u64],
+}
+
 // `compile_schedule`.
 pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     // Ids, and the first duplicate in spec order.
-    let mut keys: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut schedule = ScheduleOrder {
+        keys: ChunkSeq::with_capacity[u64](n),
+        ready: ChunkSeq::new(),
+        order: ChunkSeq::with_capacity[u64](n),
+        stuck: ChunkSeq::new(),
+    };
     for i in 0..n {
-        keys.push((node_id(in g, i) << KEY_SHIFT) | i);
+        schedule.keys.push((node_id(in g, i) << KEY_SHIFT) | i);
     }
-    sort(inout keys);
+    sort(inout schedule.keys);
     let mut dup = NONE;
     for k in 1..n {
-        let a = at(in keys.as_slice(), k -% 1);
-        let b = at(in keys.as_slice(), k);
+        let a = at(in schedule.keys.as_slice(), k -% 1);
+        let b = at(in schedule.keys.as_slice(), k);
         if a >> KEY_SHIFT == b >> KEY_SHIFT {
             let i = b & INDEX_MASK;
             if i < dup {
@@ -209,7 +229,7 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
         let first = node_first(in g, i);
         for j in first..(first +% node_count(in g, i)) {
             let src = input_word(in g, n, j, GraphInput::Source);
-            let s = index_of(in keys, src);
+            let s = index_of(in schedule.keys, src);
             if s == NONE {
                 return fail1(PdcCode::UnknownNode, src);
             }
@@ -245,40 +265,37 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     }
 
     // Kahn's algorithm, lowest spec index first.
-    let mut ready: ChunkSeq[u64] = ChunkSeq::new();
     for i in 0..n {
         if at(in indegree.as_slice(), i) == 0 {
-            heap_push(inout ready, i);
+            heap_push(inout schedule.ready, i);
         }
     }
-    let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     loop {
-        match heap_pop(inout ready) {
+        match heap_pop(inout schedule.ready) {
             Option::None => break,
             Option::Some(i) => {
-                order.push(i);
+                schedule.order.push(i);
                 for k in at(in dep_start.as_slice(), i)..at(in dep_start.as_slice(), i +% 1) {
                     let d = at(in dependents.as_slice(), k);
                     let left = at(in indegree.as_slice(), d) -% 1;
                     set(inout indegree, d, left);
                     if left == 0 {
-                        heap_push(inout ready, d);
+                        heap_push(inout schedule.ready, d);
                     }
                 }
             },
         }
     }
-    if order.len() != n {
-        let mut stuck: ChunkSeq[u64] = ChunkSeq::new();
+    if schedule.order.len() != n {
         for i in 0..n {
             if at(in indegree.as_slice(), i) > 0 {
-                stuck.push(node_id(in g, i));
+                schedule.stuck.push(node_id(in g, i));
             }
         }
-        sort(inout stuck);
-        let mut r#out = fail1(PdcCode::CycleWithoutDelay, stuck.len());
-        for k in 0..stuck.len() {
-            r#out.push(at(in stuck.as_slice(), k));
+        sort(inout schedule.stuck);
+        let mut r#out = fail1(PdcCode::CycleWithoutDelay, schedule.stuck.len());
+        for k in 0..schedule.stuck.len() {
+            r#out.push(at(in schedule.stuck.as_slice(), k));
         }
         return r#out;
     }
@@ -287,7 +304,7 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     let mut out_lat = filled(n, 0);
     let mut arrival = filled(n, 0);
     for p in 0..n {
-        let i = at(in order.as_slice(), p);
+        let i = at(in schedule.order.as_slice(), p);
         let mut a: u64 = 0;
         let first = node_first(in g, i);
         for j in first..(first +% node_count(in g, i)) {
@@ -309,7 +326,7 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     // Position of each node in the order, and its last forward reader.
     let mut pos = filled(n, 0);
     for p in 0..n {
-        set(inout pos, at(in order.as_slice(), p), p);
+        set(inout pos, at(in schedule.order.as_slice(), p), p);
     }
     let mut last_read = filled(n, NONE);
     for i in 0..n {
@@ -353,25 +370,27 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     // Lines and linear-scan buffer coloring. `ops` holds each op's header
     // (node id, spec index, output, arrival, output latency, input count)
     // followed by its inputs; feeds are attached at the end.
-    let mut lines: ChunkSeq[u64] = ChunkSeq::new();
+    let mut plan = DelayPlan {
+        lines: ChunkSeq::new(),
+        feeds: ChunkSeq::new(),
+        free: ChunkSeq::new(),
+        ops: ChunkSeq::new(),
+        temps: ChunkSeq::new(),
+    };
     // (source spec index, line) per feedback line, in line order.
-    let mut feeds: ChunkSeq[u64] = ChunkSeq::new();
-    let mut free: ChunkSeq[u64] = ChunkSeq::new();
     let mut buffer_count: u64 = 0;
     let mut out_buf = filled(n, NONE);
-    let mut ops: ChunkSeq[u64] = ChunkSeq::new();
-    let mut temps: ChunkSeq[u64] = ChunkSeq::new();
     for p in 0..n {
-        let i = at(in order.as_slice(), p);
+        let i = at(in schedule.order.as_slice(), p);
         let count = node_count(in g, i);
-        ops.push(node_id(in g, i));
-        ops.push(i);
-        let output_at = ops.len();
-        ops.push(0);
-        ops.push(at(in arrival.as_slice(), i));
-        ops.push(at(in out_lat.as_slice(), i));
-        ops.push(count);
-        temps.clear();
+        plan.ops.push(node_id(in g, i));
+        plan.ops.push(i);
+        let output_at = plan.ops.len();
+        plan.ops.push(0);
+        plan.ops.push(at(in arrival.as_slice(), i));
+        plan.ops.push(at(in out_lat.as_slice(), i));
+        plan.ops.push(count);
+        plan.temps.clear();
         let first = node_first(in g, i);
         for j in first..(first +% count) {
             let src = input_word(in g, n, j, GraphInput::Source);
@@ -381,51 +400,51 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
                 if comp > U32_MAX {
                     return fail1(PdcCode::LatencyOverflow, node_id(in g, i));
                 }
-                ops.push(InputKind::Forward);
-                ops.push(src);
-                ops.push(comp);
-                ops.push(at(in out_buf.as_slice(), s));
+                plan.ops.push(InputKind::Forward);
+                plan.ops.push(src);
+                plan.ops.push(comp);
+                plan.ops.push(at(in out_buf.as_slice(), s));
                 if comp > 0 {
-                    let scratch = alloc(inout free, inout buffer_count);
-                    temps.push(scratch);
-                    lines.push(src);
-                    lines.push(comp);
-                    lines.push(InputKind::Forward);
-                    ops.push(1);
-                    ops.push((lines.len() / Words::Line) -% 1);
-                    ops.push(scratch);
+                    let scratch = alloc(inout plan.free, inout buffer_count);
+                    plan.temps.push(scratch);
+                    plan.lines.push(src);
+                    plan.lines.push(comp);
+                    plan.lines.push(InputKind::Forward);
+                    plan.ops.push(1);
+                    plan.ops.push((plan.lines.len() / Words::Line) -% 1);
+                    plan.ops.push(scratch);
                 } else {
-                    ops.push(0);
-                    ops.push(0);
-                    ops.push(0);
+                    plan.ops.push(0);
+                    plan.ops.push(0);
+                    plan.ops.push(0);
                 }
             } else {
                 let delay = input_word(in g, n, j, GraphInput::Delay);
-                let scratch = alloc(inout free, inout buffer_count);
-                temps.push(scratch);
-                lines.push(src);
-                lines.push(delay);
-                lines.push(InputKind::Feedback);
-                let line = (lines.len() / Words::Line) -% 1;
-                feeds.push(s);
-                feeds.push(line);
-                ops.push(InputKind::Feedback);
-                ops.push(src);
-                ops.push(delay);
-                ops.push(scratch);
-                ops.push(1);
-                ops.push(line);
-                ops.push(scratch);
+                let scratch = alloc(inout plan.free, inout buffer_count);
+                plan.temps.push(scratch);
+                plan.lines.push(src);
+                plan.lines.push(delay);
+                plan.lines.push(InputKind::Feedback);
+                let line = (plan.lines.len() / Words::Line) -% 1;
+                plan.feeds.push(s);
+                plan.feeds.push(line);
+                plan.ops.push(InputKind::Feedback);
+                plan.ops.push(src);
+                plan.ops.push(delay);
+                plan.ops.push(scratch);
+                plan.ops.push(1);
+                plan.ops.push(line);
+                plan.ops.push(scratch);
             }
         }
-        let output = alloc(inout free, inout buffer_count);
-        set(inout ops, output_at, output);
+        let output = alloc(inout plan.free, inout buffer_count);
+        set(inout plan.ops, output_at, output);
         set(inout out_buf, i, output);
         for k in at(in die_start.as_slice(), p)..at(in die_start.as_slice(), p +% 1) {
-            heap_push(inout free, at(in out_buf.as_slice(), at(in dying.as_slice(), k)));
+            heap_push(inout plan.free, at(in out_buf.as_slice(), at(in dying.as_slice(), k)));
         }
-        for k in 0..temps.len() {
-            heap_push(inout free, at(in temps.as_slice(), k));
+        for k in 0..plan.temps.len() {
+            heap_push(inout plan.free, at(in plan.temps.as_slice(), k));
         }
     }
 
@@ -433,32 +452,32 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     r#out.push(PdcCode::Ok);
     r#out.push(buffer_count);
     r#out.push(n);
-    r#out.push(lines.len() / Words::Line);
+    r#out.push(plan.lines.len() / Words::Line);
     let mut at_op: u64 = 0;
     for p in 0..n {
-        let spec = at(in ops.as_slice(), at_op +% Op::Spec);
-        let count = at(in ops.as_slice(), at_op +% Op::InputCount);
+        let spec = at(in plan.ops.as_slice(), at_op +% Op::Spec);
+        let count = at(in plan.ops.as_slice(), at_op +% Op::InputCount);
         let words = Words::Op +% (count *% Words::Input);
         for k in 0..words {
-            r#out.push(at(in ops.as_slice(), at_op +% k));
+            r#out.push(at(in plan.ops.as_slice(), at_op +% k));
         }
         at_op = at_op +% words;
         let mut nfeeds: u64 = 0;
-        let pairs = feeds.len() / FEED_WORDS;
+        let pairs = plan.feeds.len() / FEED_WORDS;
         for k in 0..pairs {
-            if at(in feeds.as_slice(), k *% FEED_WORDS) == spec {
+            if at(in plan.feeds.as_slice(), k *% FEED_WORDS) == spec {
                 nfeeds = nfeeds +% 1;
             }
         }
         r#out.push(nfeeds);
         for k in 0..pairs {
-            if at(in feeds.as_slice(), k *% FEED_WORDS) == spec {
-                r#out.push(at(in feeds.as_slice(), (k *% FEED_WORDS) +% 1));
+            if at(in plan.feeds.as_slice(), k *% FEED_WORDS) == spec {
+                r#out.push(at(in plan.feeds.as_slice(), (k *% FEED_WORDS) +% 1));
             }
         }
     }
-    for k in 0..lines.len() {
-        r#out.push(at(in lines.as_slice(), k));
+    for k in 0..plan.lines.len() {
+        r#out.push(at(in plan.lines.as_slice(), k));
     }
     r#out
 }

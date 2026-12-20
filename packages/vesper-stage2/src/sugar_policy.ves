@@ -1,9 +1,10 @@
 // File-local policy records carried by the Stage 2 package graph.
 // Validate every length before consuming a record; malformed metadata is
 // not equivalent to an expansion without restrictions.
-use @vesper/ast::{ArgNode, Ast, ExprNode, FnNode, ItemNode, expr_at, list_at, list_len, none};
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
+use @vesper/ast::{ArgNode, Ast, ExprNode, FnNode, ItemNode, expr_at, list_at, list_len, none};
 use @vesper/ast::lower::lower_source;
 use @vesper/check-core-typing::ints::{Lit as IntLit, fits, int_bits, int_unsigned};
 use @vesper/check-data::input::Ctx;
@@ -713,11 +714,13 @@ fn primitive_operand_pass(
 
 pub fn failure_row(inout names: Names, inout types: Types, error_ty: u32) -> u32 {
     let fail = names.intern(in "Fail".as_bytes());
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout types.work.ids);
     args.push(error_ty);
     let mut effects = ChunkSeq::new[EffNode]();
     effects.push(EffNode { label: 0, name: fail, a: 0, n: 1 });
-    types.mk_row(in effects, in args, 0)
+    let resolved = types.mk_row(in effects, in args, 0);
+    return_vector[u32](inout types.work.ids, sink args);
+    resolved
 }
 
 fn runtime_failure_row(inout ctx.{names, types}: Ctx) -> u32 {
@@ -1104,10 +1107,10 @@ fn caller_block_closure(
 // certifies none of its calls. Nothing lowers or emits that body, so the
 // audit below has nothing to verify there. A walk that misses a child
 // leaves it audited, which can only refuse more.
-fn pruned_expressions(in a: IrAst) -> ChunkSeq[bool] {
+fn pruned_expressions(in a: IrAst, inout work: ChunkSeq[u64]) -> ChunkSeq[bool] {
     let mut pruned = ChunkSeq::new[bool]();
     pruned.resize(a.exs.len(), false);
-    let mut work = ChunkSeq::new[u64]();
+
     for fi in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.try_get(fi) {
             if !f.has_body && f.body < a.exs.len() {
@@ -1115,7 +1118,7 @@ fn pruned_expressions(in a: IrAst) -> ChunkSeq[bool] {
             }
         }
     }
-    let mut kids = ChunkSeq::new[u64]();
+
     loop {
         let id = match work.pop() {
             Option::Some(id) => id,
@@ -1125,9 +1128,8 @@ fn pruned_expressions(in a: IrAst) -> ChunkSeq[bool] {
             continue;
         }
         let _ = pruned.try_set(id, true);
-        kids.clear();
-        children(in a, a.ex(id), inout kids);
-        work.extend(in kids.as_slice());
+
+        children(in a, a.ex(id), inout work);
     }
     pruned
 }
@@ -1145,7 +1147,9 @@ pub fn primitive_failure(
     if src.policies.regions.is_empty() {
         return POLICY_OK;
     }
-    let pruned = pruned_expressions(in a);
+    let mut work = take_vector[u64](inout ctx.types.work.words);
+    let pruned = pruned_expressions(in a, inout work);
+    return_vector[u64](inout ctx.types.work.words, sink work);
     for eid in 0..a.exs.len() {
         if pruned.try_get(eid).unwrap_or(false) {
             continue;
@@ -1454,9 +1458,10 @@ fn parse_emitted_signature(in header: Slice[u8]) -> Option[(Ast, u32)] {
 }
 
 fn closed_row(in ast: Ast, effects: u32, inout names: Names, inout types: Types) -> Option[u32] {
-    let mut cache = ChunkSeq::new[u32]();
+    let mut cache = take_vector[u32](inout types.work.ids);
     let mut tmp = String::new();
     let row = lower_effects(in ast, effects, inout names, inout types, inout cache, inout tmp);
+    return_vector[u32](inout types.work.ids, sink cache);
     if types.row(row).tail != 0 {
         Option::None
     } else {

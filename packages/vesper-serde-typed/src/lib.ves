@@ -1088,56 +1088,54 @@ fn invalid_peek(
     in name: Slice[u8],
 ) -> bool {
     let c = at(in t, j.i);
-    let mut u: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    j.msg.clear();
+    put(inout j.msg, "invalid type: ");
     if c == Ch::LowerN {
         eat(inout j);
         if !ident(inout j, in t, "ull") {
             return false;
         }
-        put(inout u, "null");
+        put(inout j.msg, "null");
     } else if c == Ch::LowerT {
         eat(inout j);
         if !ident(inout j, in t, "rue") {
             return false;
         }
-        put(inout u, "boolean `true`");
+        put(inout j.msg, "boolean `true`");
     } else if c == Ch::LowerF {
         eat(inout j);
         if !ident(inout j, in t, "alse") {
             return false;
         }
-        put(inout u, "boolean `false`");
+        put(inout j.msg, "boolean `false`");
     } else if c == Ch::Minus {
         eat(inout j);
         let n = parse_integer(inout j, in t, false);
         if !n.ok {
             return false;
         }
-        put_number(inout u, n);
+        put_number(inout j.msg, n);
     } else if is_digit(c) {
         let n = parse_integer(inout j, in t, true);
         if !n.ok {
             return false;
         }
-        put_number(inout u, n);
+        put_number(inout j.msg, n);
     } else if c == Ch::Quote {
         eat(inout j);
         let (ok, a, b) = parse_str(inout j, in t);
         if !ok {
             return false;
         }
-        put(inout u, "string ");
-        put_debug_str(inout u, in j.st.as_slice(), a, b);
+        put(inout j.msg, "string ");
+        put_debug_str(inout j.msg, in j.st.as_slice(), a, b);
     } else if c == Ch::LBracket {
-        put(inout u, "sequence");
+        put(inout j.msg, "sequence");
     } else if c == Ch::LBrace {
-        put(inout u, "map");
+        put(inout j.msg, "map");
     } else {
         return perr(inout j, in t, E_EXPECTED_VALUE);
     }
-    j.msg.clear();
-    put(inout j.msg, "invalid type: ");
-    j.msg.extend(in u.as_slice());
     put(inout j.msg, ", expected ");
     put(inout j.msg, pre);
     j.msg.extend(in name);
@@ -1431,7 +1429,11 @@ fn str_read(
     (true, a, b)
 }
 
-fn str_value(inout j: J, in t: Slice[u8], name: bool) -> bool {
+fn str_value(
+    inout j.{col_sub, failed, has_pos, i, msg, pos, st, words}: J,
+    in t: Slice[u8],
+    name: bool,
+) -> bool {
     let (ok, a, b) = str_read(inout j, in t, name);
     if !ok {
         return false;
@@ -1441,7 +1443,10 @@ fn str_value(inout j: J, in t: Slice[u8], name: bool) -> bool {
     true
 }
 
-fn bool_value(inout j: J, in t: Slice[u8]) -> bool {
+fn bool_value(
+    inout j.{col_sub, failed, has_pos, i, msg, pos, st, words}: J,
+    in t: Slice[u8],
+) -> bool {
     let c = ws(inout j, in t);
     if c == EOF {
         return perr(inout j, in t, E_EOF_VALUE);
@@ -1467,7 +1472,11 @@ fn bool_value(inout j: J, in t: Slice[u8]) -> bool {
 
 // `deserialize_u32` / `deserialize_u64` (`deserialize_number`) and the
 // primitive visitor; `usize` reads as a `u64`.
-fn num_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
+fn num_value(
+    inout j.{col_sub, failed, has_pos, i, msg, pos, st, words}: J,
+    in t: Slice[u8],
+    ty: u64,
+) -> bool {
     let c = ws(inout j, in t);
     let expected = if ty == TY_U32 {
         EXPECT_U32
@@ -2151,6 +2160,13 @@ fn merge_pass(
     }
 }
 
+struct MapEntries {
+    entries: ChunkSeq[u64],
+    order: ChunkSeq[u64],
+    spare: ChunkSeq[u64],
+    out_words: ChunkSeq[u64],
+}
+
 // A `BTreeMap<String, T>` of values of type `ty`: the count, then each
 // entry's key range and the value's words. Entries are in key order; of
 // equal keys the last one stays (`BTreeMap::insert` replaces the value).
@@ -2161,7 +2177,12 @@ fn map_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64) -> bool {
     let mark = j.words.len();
     // Per entry: key start and end, then where its value words start and
     // end on the tape.
-    let mut entries: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut map = MapEntries {
+        entries: ChunkSeq::new[u64](),
+        order: ChunkSeq::new[u64](),
+        spare: ChunkSeq::new[u64](),
+        out_words: ChunkSeq::new[u64](),
+    };
     let mut count: u64 = 0;
     let mut first = true;
     loop {
@@ -2184,59 +2205,73 @@ fn map_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64) -> bool {
         if !value(inout j, in t, in s, ty, 0) {
             return map_failed(inout j, in t);
         }
-        entries.push(a);
-        entries.push(b);
-        entries.push(start);
-        entries.push(j.words.len());
+        map.entries.push(a);
+        map.entries.push(b);
+        map.entries.push(start);
+        map.entries.push(j.words.len());
         count = count +% 1;
     }
     eat(inout j);
     leave(inout j);
     // A stable bottom-up merge sort of the entry numbers by key: O(n log n)
     // however many entries an unbounded object holds.
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut spare: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for e in 0..count {
-        order.push(e);
+        map.order.push(e);
     }
     let mut width: u64 = 1;
     let mut in_spare = false;
     while width < count {
         if in_spare {
-            merge_pass(in j.st.as_slice(), in entries, in spare, inout order, count, width);
+            merge_pass(
+                in j.st.as_slice(),
+                in map.entries,
+                in map.spare,
+                inout map.order,
+                count,
+                width,
+            );
         } else {
-            merge_pass(in j.st.as_slice(), in entries, in order, inout spare, count, width);
+            merge_pass(
+                in j.st.as_slice(),
+                in map.entries,
+                in map.order,
+                inout map.spare,
+                count,
+                width,
+            );
         }
         in_spare = !in_spare;
         width = width *% MERGE_RUN_FACTOR;
     }
     if in_spare {
-        order.truncate(0);
-        order.extend(in spare.as_slice());
+        map.order.truncate(0);
+        map.order.extend(in map.spare.as_slice());
     }
     let mut kept: u64 = 0;
-    let mut out_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for p in 0..count {
-        let e = qw(in order, p);
+        let e = qw(in map.order, p);
         if (p +% 1) < count {
-            let next = qw(in order, p +% 1);
-            if entries_order(in j.st.as_slice(), in entries, e, next) == KEY_EQUAL {
+            let next = qw(in map.order, p +% 1);
+            if entries_order(in j.st.as_slice(), in map.entries, e, next) == KEY_EQUAL {
                 continue;
             }
         }
         let base = e *% ENTRY_WORDS;
-        out_words.push(qw(in entries, base +% ENTRY_KEY_START));
-        out_words.push(qw(in entries, base +% ENTRY_KEY_END));
-        out_words.extend(
+        map.out_words.push(qw(in map.entries, base +% ENTRY_KEY_START));
+        map.out_words.push(qw(in map.entries, base +% ENTRY_KEY_END));
+        map.out_words.extend(
             in j.words[
-                qw(in entries, base +% ENTRY_VALUE_START)..qw(in entries, base +% ENTRY_VALUE_END)
+                qw(in map.entries, base +% ENTRY_VALUE_START)..qw(
+                    in map.entries,
+                    base +% ENTRY_VALUE_END,
+                )
             ]
         );
         kept = kept +% 1;
     }
     j.words.truncate(mark);
     j.words.push(kept);
-    j.words.extend(in out_words.as_slice());
+    j.words.extend(in map.out_words.as_slice());
     true
 }
 
@@ -2335,16 +2370,21 @@ fn field_index(in j: J, in s: Schema, a: u64, b: u64, k: u64, hint: u64) -> u64 
     n
 }
 
+struct StructFields {
+    spans: ChunkSeq[u64],
+    ordered: ChunkSeq[u64],
+}
+
 // The derived `visit_map`, then `end_map`. The fields reach the tape in
 // declaration order whatever order they came in.
 fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
     let count = kcount(in s, k);
     let mark = j.words.len();
     // Per field: where its words start and end on the tape, or MISSING.
-    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut fields = StructFields { spans: ChunkSeq::new[u64](), ordered: ChunkSeq::new[u64]() };
     for i in 0..count {
-        spans.push(MISSING);
-        spans.push(0);
+        fields.spans.push(MISSING);
+        fields.spans.push(0);
     }
     let mut last = MISSING;
     let mut first = true;
@@ -2371,7 +2411,7 @@ fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
             unknown_field(inout j, in s, a, b, k);
             return map_failed(inout j, in t);
         }
-        if qw(in spans, f *% 2) != MISSING {
+        if qw(in fields.spans, f *% 2) != MISSING {
             j.msg.clear();
             put(inout j.msg, "duplicate field ");
             put_field_name(inout j.msg, in s, k, f);
@@ -2386,12 +2426,12 @@ fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
         if !value(inout j, in t, in s, ktype(in s, k, f), kflags(in s, k, f)) {
             return map_failed(inout j, in t);
         }
-        spans.try_set(f *% 2, start);
-        spans.try_set((f *% 2) +% 1, j.words.len());
+        fields.spans.try_set(f *% 2, start);
+        fields.spans.try_set((f *% 2) +% 1, j.words.len());
     }
     // Required fields, in declaration order.
     for i in 0..count {
-        if qw(in spans, i *% 2) == MISSING && !absent_ok(kflags(in s, k, i)) {
+        if qw(in fields.spans, i *% 2) == MISSING && !absent_ok(kflags(in s, k, i)) {
             j.msg.clear();
             put(inout j.msg, "missing field ");
             put_field_name(inout j.msg, in s, k, i);
@@ -2400,18 +2440,17 @@ fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
         }
     }
     eat(inout j);
-    let mut ordered: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..count {
-        let from = qw(in spans, i *% 2);
-        let to = qw(in spans, (i *% 2) +% 1);
+        let from = qw(in fields.spans, i *% 2);
+        let to = qw(in fields.spans, (i *% 2) +% 1);
         if from == MISSING {
-            push_absent(inout ordered, ktype(in s, k, i), kflags(in s, k, i));
+            push_absent(inout fields.ordered, ktype(in s, k, i), kflags(in s, k, i));
         } else {
-            ordered.extend(in j.words[from..to]);
+            fields.ordered.extend(in j.words[from..to]);
         }
     }
     j.words.truncate(mark);
-    j.words.extend(in ordered.as_slice());
+    j.words.extend(in fields.ordered.as_slice());
     true
 }
 

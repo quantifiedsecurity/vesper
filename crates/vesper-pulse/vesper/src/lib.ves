@@ -543,21 +543,13 @@ pub fn new_seeded_pool(config: PoolConfig) -> Result[SeededPool, PoolError] {
 }
 
 fn pop_front_task(inout q: ChunkSeq[FiberTask]) -> Option[FiberTask] {
-    let mut rev: ChunkSeq[FiberTask] = ChunkSeq::new();
-    loop {
-        match q.pop() {
-            Option::Some(t) => rev.push(t),
-            Option::None => break,
-        }
+    let first = q.try_get(0)?;
+    for i in 1..q.len() {
+        let task = q.try_get(i)?;
+        q.try_set(i -% 1, task);
     }
-    let first = rev.pop();
-    loop {
-        match rev.pop() {
-            Option::Some(t) => q.push(t),
-            Option::None => break,
-        }
-    }
-    first
+    let _ = q.pop();
+    Option::Some(first)
 }
 
 pub fn spawn_fiber(
@@ -684,12 +676,19 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
     } else {
         half
     };
-    let mut stolen_batch: ChunkSeq[FiberTask] = ChunkSeq::new();
-    let mut i: u64 = 0;
-    loop {
-        if i >= take_n {
-            break;
-        }
+    let first = handle Fail[RuntimeError] in {
+        pop_front_task(inout pool.workers[victim].local)
+    } with {
+        return x => x,
+        raise(e, k) => Option::None,
+    };
+    let first = match first {
+        Option::Some(t) => t,
+        Option::None =>
+            return PickedJob { found: false, task: empty_task(), stolen_from: Option::None },
+    };
+    let mut extra: u64 = 0;
+    for i in 1..take_n {
         let popped = handle Fail[RuntimeError] in {
             pop_front_task(inout pool.workers[victim].local)
         } with {
@@ -697,21 +696,6 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
             raise(e, k) => Option::None,
         };
         match popped {
-            Option::Some(t) => stolen_batch.push(t),
-            Option::None => break,
-        }
-        i = i +% 1;
-    }
-    let first_opt = pop_front_task(inout stolen_batch);
-    let first = match first_opt {
-        Option::Some(t) => t,
-        Option::None => {
-            return PickedJob { found: false, task: empty_task(), stolen_from: Option::None };
-        }
-    };
-    let mut extra: u64 = 0;
-    loop {
-        match pop_front_task(inout stolen_batch) {
             Option::Some(t) => {
                 let _ = handle Fail[RuntimeError] in {
                     pool.workers[thief].local.push(t);

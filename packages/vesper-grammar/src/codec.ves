@@ -63,6 +63,7 @@ pub copy struct Cx {
     max_output: u64,
     value_size: u64,
     write_size: u64,
+    emit: bool,
     max_input: u64,
     max_frame: u64,
     max_reps: u64,
@@ -105,6 +106,7 @@ fn new_cx(in glim: Slice[u64], in cl: Slice[u64]) -> Cx eff [Fail[GErr]] {
         max_output: sw(in cl, 2),
         value_size: sw(in cl, 5),
         write_size: sw(in cl, 6),
+        emit: false,
         max_input: sw(in glim, 5),
         max_frame: sw(in glim, 6),
         max_reps: sw(in glim, 11),
@@ -374,7 +376,7 @@ fn node(
 // is 0, of `lits` when it is 1, in word 0's high half: kind 3 or 4).
 
 fn push_write(
-    inout cx.{capacity, max_metadata, metadata, work, writes, write_size}: Cx,
+    inout cx.{capacity, max_metadata, metadata, work, writes, write_size, emit}: Cx,
     inout writes: ChunkSeq[u64],
     kind: u64,
     a: u64,
@@ -391,9 +393,11 @@ fn push_write(
     }
     let index = cx.writes;
     cx.writes = index +% 1;
-    writes.push(kind);
-    writes.push(a);
-    writes.push(b);
+    if cx.emit {
+        writes.push(kind);
+        writes.push(a);
+        writes.push(b);
+    }
     index
 }
 
@@ -413,6 +417,7 @@ fn plan_number(
         metadata,
         work,
         write_size,
+        emit,
         writes
     }: Cx,
     inout writes: ChunkSeq[u64],
@@ -434,6 +439,7 @@ fn plan_bytes(
         metadata,
         work,
         write_size,
+        emit,
         writes
     }: Cx,
     inout writes: ChunkSeq[u64],
@@ -520,8 +526,10 @@ fn plan_node(
         let len = leb_len(payload);
         length(inout cx, len);
         let at = prefix *% WRITE_WORDS;
-        writes.try_set(at +% 1, payload);
-        writes.try_set(at +% 2, len);
+        if cx.emit {
+            writes.try_set(at +% 1, payload);
+            writes.try_set(at +% 2, len);
+        }
     } else if tag == R_U24_FRAME && value == V_FRAME {
         children(inout cx, 1, depth);
         let prefix = push_write(inout cx, inout writes, W_U24, 0, 0);
@@ -542,7 +550,9 @@ fn plan_node(
             fail(2, 0);
         }
         work(inout cx, U24_HEADER_BYTES);
-        writes.try_set((prefix *% WRITE_WORDS) +% 1, payload);
+        if cx.emit {
+            writes.try_set((prefix *% WRITE_WORDS) +% 1, payload);
+        }
     } else if tag == R_SEQUENCE && value == V_SEQUENCE {
         let count = take(in vals, inout cur);
         if count != sw(in rules, off +% 1) {
@@ -618,12 +628,14 @@ fn plan(
     in glim: Slice[u64],
     in cl: Slice[u64],
     in vals: Slice[u64],
-    inout writes: ChunkSeq[u64],
-) -> Cx eff [Fail[GErr]] {
+    emit: bool,
+) -> (Cx, ChunkSeq[u64]) eff [Fail[GErr]] {
     let mut cx = new_cx(in glim, in cl);
+    cx.emit = emit;
+    let mut writes = ChunkSeq::new[u64]();
     let mut cur: u64 = 0;
     plan_node(in rules, in vals, inout cx, inout writes, inout cur, root, 1);
-    cx
+    (cx, writes)
 }
 
 pub fn encoded_len(
@@ -633,8 +645,7 @@ pub fn encoded_len(
     in cl: Slice[u64],
     in vals: Slice[u64],
 ) -> u64 eff [Fail[GErr]] {
-    let mut writes = ChunkSeq::new[u64]();
-    let cx = plan(in rules, root, in glim, in cl, in vals, inout writes);
+    let (cx, _) = plan(in rules, root, in glim, in cl, in vals, false);
     cx.len
 }
 
@@ -648,8 +659,8 @@ pub fn encode_into(
     in arena: Slice[u8],
     inout output: Slice[u8],
 ) -> u64 eff [Fail[GErr]] {
-    let mut writes = ChunkSeq::new[u64]();
-    let mut cx = plan(in rules, root, in glim, in cl, in vals, inout writes);
+    let (planned, writes) = plan(in rules, root, in glim, in cl, in vals, true);
+    let mut cx = planned;
     if output.len() < cx.len {
         fail(4, 0);
     }

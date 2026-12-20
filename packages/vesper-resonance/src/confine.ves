@@ -179,6 +179,11 @@ fn rows(in edges: ChunkSeq[u64], width: u64, count: u64, n: u64) -> (ChunkSeq[u6
     (start, r#out)
 }
 
+struct CallGraph {
+    edges: ChunkSeq[u64],
+    unresolved: ChunkSeq[u64],
+}
+
 pub fn c_verify(
     in fns: Slice[u64],
     in pool: Slice[u64],
@@ -193,8 +198,7 @@ pub fn c_verify(
 ) -> ChunkSeq[u64] {
     let n = fns.len() / FN_WORDS;
     // Edges in the Rust push order, with the checks in the Rust order.
-    let mut edges: ChunkSeq[u64] = ChunkSeq::new();
-    let mut unresolved: ChunkSeq[u64] = ChunkSeq::new();
+    let mut graph = CallGraph { edges: ChunkSeq::new(), unresolved: ChunkSeq::new() };
     let ncalls = calls.len() / PAIR_WORDS;
     for e in 0..ncalls {
         let caller = at(in calls, e *% PAIR_WORDS);
@@ -214,14 +218,14 @@ pub fn c_verify(
                 inst = at(in pool, b +% 1);
             }
         }
-        edges.push(caller);
-        edges.push(callee);
+        graph.edges.push(caller);
+        graph.edges.push(callee);
         if inst == NONE {
-            edges.push(0);
-            edges.push(0);
+            graph.edges.push(0);
+            graph.edges.push(0);
         } else {
-            edges.push(1);
-            edges.push(inst);
+            graph.edges.push(1);
+            graph.edges.push(inst);
         }
     }
     let nind = indirect.len() / PAIR_WORDS;
@@ -237,8 +241,8 @@ pub fn c_verify(
             count = at(in entries, (k *% ENTRY_WORDS) +% Entry::TargetCount);
         }
         if count == 0 {
-            unresolved.push(caller);
-            unresolved.push(site);
+            graph.unresolved.push(caller);
+            graph.unresolved.push(site);
         } else {
             let first = at(in entries, (k *% ENTRY_WORDS) +% Entry::FirstTarget);
             for t in 0..count {
@@ -246,10 +250,10 @@ pub fn c_verify(
                 if target >= n {
                     return fail(Status::UnknownFnId, target, 0);
                 }
-                edges.push(caller);
-                edges.push(target);
-                edges.push(1);
-                edges.push(site);
+                graph.edges.push(caller);
+                graph.edges.push(target);
+                graph.edges.push(1);
+                graph.edges.push(site);
             }
         }
     }
@@ -279,8 +283,13 @@ pub fn c_verify(
             return fail(Status::UnknownFnId, f, 0);
         }
     }
-    let (start, succ) = rows(in edges, EDGE_WORDS, edges.len() / EDGE_WORDS, n);
-    let (ustart, usites) = rows(in unresolved, PAIR_WORDS, unresolved.len() / PAIR_WORDS, n);
+    let (start, succ) = rows(in graph.edges, EDGE_WORDS, graph.edges.len() / EDGE_WORDS, n);
+    let (ustart, usites) = rows(
+        in graph.unresolved,
+        PAIR_WORDS,
+        graph.unresolved.len() / PAIR_WORDS,
+        n,
+    );
     let adj = Adj { start, succ, ustart, usites };
     let mut ok = filled(1, Status::Ok);
     ok.push(0);
@@ -318,8 +327,7 @@ fn push(
 ) {
     // The path, from `v` up to the root, and the instruction of the root's
     // call that starts it.
-    let mut path: ChunkSeq[u64] = ChunkSeq::new();
-    path.push(v);
+    let mut len: u64 = 1;
     let mut cur = v;
     let mut inst = NONE;
     loop {
@@ -327,7 +335,7 @@ fn push(
         if p == NONE {
             break;
         }
-        path.push(p);
+        len = len +% 1;
         if p == root {
             let link = cur *% LINK_WORDS;
             if at(in parent.as_slice(), link +% Link::HasInstruction) == 1 {
@@ -352,10 +360,13 @@ fn push(
     r#out.push(v);
     r#out.push(p1);
     r#out.push(p2);
-    let len = path.len();
     r#out.push(len);
+    let start = r#out.len();
+    r#out.resize(start +% len, 0);
+    cur = v;
     for k in 0..len {
-        r#out.push(at(in path.as_slice(), (len -% 1) -% k));
+        set(inout r#out, start +% ((len -% 1) -% k), cur);
+        cur = at(in parent.as_slice(), cur *% LINK_WORDS);
     }
 }
 
@@ -366,6 +377,11 @@ fn is_allowed(in allowed: Slice[u64], code: u64) -> bool {
         }
     }
     false
+}
+
+struct Traversal {
+    order: ChunkSeq[u64],
+    stack: ChunkSeq[u64],
 }
 
 fn verify_root(
@@ -386,15 +402,15 @@ fn verify_root(
     // parent, whether the call has an instruction, and the instruction.
     let mut parent = filled(n *% LINK_WORDS, NONE);
     let mut seen = filled(n, 0);
-    let mut order: ChunkSeq[u64] = ChunkSeq::new();
+    let mut traversal = Traversal { order: ChunkSeq::new(), stack: ChunkSeq::new() };
     set(inout seen, root, 1);
-    order.push(root);
+    traversal.order.push(root);
     let mut head: u64 = 0;
     loop {
-        if head >= order.len() {
+        if head >= traversal.order.len() {
             break;
         }
-        let u = at(in order.as_slice(), head);
+        let u = at(in traversal.order.as_slice(), head);
         head = head +% 1;
         for k in at(in adj.start.as_slice(), u)..at(in adj.start.as_slice(), u +% 1) {
             let v = at(in adj.succ.as_slice(), k *% LINK_WORDS);
@@ -411,12 +427,12 @@ fn verify_root(
                     (v *% LINK_WORDS) +% Link::Instruction,
                     at(in adj.succ.as_slice(), (k *% LINK_WORDS) +% Link::Instruction),
                 );
-                order.push(v);
+                traversal.order.push(v);
             }
         }
     }
-    for i in 0..order.len() {
-        let v = at(in order.as_slice(), i);
+    for i in 0..traversal.order.len() {
+        let v = at(in traversal.order.as_slice(), i);
         if fw(in fns, v, FnWord::Known) == 0 {
             push(inout r#out, in parent, root, v, Rule::UnknownCallee, 0, 0);
         } else {
@@ -460,27 +476,26 @@ fn verify_root(
     // (`Color`) with checked sums.
     let mut color = filled(n, Color::White);
     let mut depth = filled(n, 0);
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new();
-    stack.push(root);
-    stack.push(0);
+    traversal.stack.push(root);
+    traversal.stack.push(0);
     set(inout color, root, Color::Grey);
     loop {
-        let top = stack.len();
+        let top = traversal.stack.len();
         if top == 0 {
             break;
         }
-        let u = at(in stack.as_slice(), top -% DFS_FRAME_WORDS);
-        let next = at(in stack.as_slice(), top -% 1);
+        let u = at(in traversal.stack.as_slice(), top -% DFS_FRAME_WORDS);
+        let next = at(in traversal.stack.as_slice(), top -% 1);
         let lo = at(in adj.start.as_slice(), u);
         let hi = at(in adj.start.as_slice(), u +% 1);
         if (lo +% next) < hi {
             let v = at(in adj.succ.as_slice(), (lo +% next) *% LINK_WORDS);
-            set(inout stack, top -% 1, next +% 1);
+            set(inout traversal.stack, top -% 1, next +% 1);
             let c = at(in color.as_slice(), v);
             if c == Color::White {
                 set(inout color, v, Color::Grey);
-                stack.push(v);
-                stack.push(0);
+                traversal.stack.push(v);
+                traversal.stack.push(0);
             } else if c == Color::Grey {
                 push(inout r#out, in parent, root, v, Rule::Recursion, 0, 0);
                 return;
@@ -500,7 +515,7 @@ fn verify_root(
             }
             set(inout depth, u, frame +% deepest);
             set(inout color, u, Color::Black);
-            stack.truncate(top -% DFS_FRAME_WORDS);
+            traversal.stack.truncate(top -% DFS_FRAME_WORDS);
         }
     }
     let d = at(in depth.as_slice(), root);

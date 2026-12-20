@@ -27,7 +27,19 @@
 
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, substitute, vars_new};
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    WorkVectors,
+    add,
+    inc,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
+};
 use @vesper/check-data::world::{World, constructor, field_step};
 use @vesper/codegen-calls::data::{Calls, E_CALL, E_NAME, ExprKind};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
@@ -1008,7 +1020,7 @@ fn live_out(in cx: Cx, b: u64, v: u64) -> bool {
 fn live_inputs(inout t: Types, in wd: World, inout dx.{boxed}: Dx, in p: Program, inout cx: Cx) {
     let nb = cx.f.bc;
     // definitions: value -> block + 1
-    let mut def: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut def = take_vector[u64](inout t.work.words);
     for b in 0..nb {
         let bk = p.block(add(cx.f.b0, b));
         let ni = p.op(inc(bk.ha));
@@ -1060,7 +1072,7 @@ fn live_inputs(inout t: Types, in wd: World, inout dx.{boxed}: Dx, in p: Program
             if definition == b || k == NONE64 || live_in(in cx, b, v) {
                 continue;
             }
-            let mut pending: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut pending = take_vector[u64](inout t.work.words);
             pending.push(b);
             loop {
                 let at = match pending.pop() {
@@ -1075,8 +1087,10 @@ fn live_inputs(inout t: Types, in wd: World, inout dx.{boxed}: Dx, in p: Program
                     }
                 }
             }
+            return_vector[u64](inout t.work.words, sink pending);
         }
     }
+    return_vector[u64](inout t.work.words, sink def);
 }
 
 fn grow(inout s: ChunkSeq[u64], i: u64) {
@@ -1174,7 +1188,7 @@ fn remaining_paths(
     in moved: ChunkSeq[PRef],
 ) -> ChunkSeq[PRef] {
     let mut r#out: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut stack = take_vector[u32](inout t.work.ids);
     remaining(
         inout t,
         inout names,
@@ -1186,6 +1200,7 @@ fn remaining_paths(
         inout stack,
         inout r#out,
     );
+    return_vector[u32](inout t.work.ids, sink stack);
     r#out
 }
 
@@ -1456,32 +1471,27 @@ fn seq_get(in p: Program, in names: Names, inst: InstRow) -> bool {
 // A `Write` place's components after its root, as a path; its root.
 fn place_parts(inout names: Names, inout ar: ChunkSeq[u32], place: u32) -> (u32, PRef) {
     let n = names.size(place);
-    let mut cuts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..n {
-        if names.byte(place, i) == PLACE_DOT {
-            cuts.push(i);
-        }
-    }
-    cuts.push(n);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut lo: u64 = 0;
     let mut root: u32 = 0;
     let a = ar.len();
-    for k in 0..cuts.len() {
-        let hi = u64_at(in cuts, k);
+    for hi in 0..inc(n) {
+        if hi < n && names.byte(place, hi) != PLACE_DOT {
+            continue;
+        }
         text.clear();
         for i in lo..hi {
             text.push(names.byte(place, i));
         }
         let sym = names.intern(in text.as_slice());
-        if k == 0 {
+        if lo == 0 {
             root = sym;
         } else {
             ar.push(sym);
         }
         lo = inc(hi);
     }
-    (root, PRef { a, n: cuts.len() -% 1 })
+    (root, PRef { a, n: ar.len() -% a })
 }
 
 // A raising instruction transfers its sink arguments even on failure.
@@ -1881,7 +1891,7 @@ fn elaborate_owned(
     }
     let mut reachable: ChunkSeq[u8] = ChunkSeq::new[u8]();
     reachable.resize(nb, 0);
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut stack = take_vector[u64](inout t.work.words);
     stack.push(0);
     loop {
         let b = match stack.pop() {
@@ -1897,11 +1907,11 @@ fn elaborate_owned(
         }
     }
     // Kahn's order
-    let mut indegree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut indegree = take_vector[u64](inout t.work.words);
     for b in 0..nb {
         indegree.push(pred_count(in cx, b));
     }
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut order = take_vector[u64](inout t.work.words);
     for b in 0..nb {
         if u64_at(in indegree, b) == 0 {
             order.push(b);
@@ -1926,11 +1936,11 @@ fn elaborate_owned(
     let acyclic = order.len() == nb;
     if !acyclic {
         // reverse postorder from the entry block
-        let mut visited: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut visited = take_vector[u8](inout t.work.bytes);
         visited.resize(nb, 0);
-        let mut post: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut sb: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut sn: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut post = take_vector[u64](inout t.work.words);
+        let mut sb = take_vector[u64](inout t.work.words);
+        let mut sn = take_vector[u64](inout t.work.words);
         sb.push(0);
         sn.push(0);
         set_flag(inout visited, 0, true);
@@ -1961,15 +1971,19 @@ fn elaborate_owned(
         for k in 0..n {
             order.push(u64_at(in post, (n -% 1) -% k));
         }
+        return_vector[u64](inout t.work.words, sink sn);
+        return_vector[u64](inout t.work.words, sink sb);
+        return_vector[u64](inout t.work.words, sink post);
+        return_vector[u8](inout t.work.bytes, sink visited);
     }
     live_inputs(inout t, in wd, inout dx, in p, inout cx);
-    let mut have: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut diverged: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut have = take_vector[u8](inout t.work.bytes);
+    let mut diverged = take_vector[u8](inout t.work.bytes);
+    let mut words = take_vector[u64](inout t.work.words);
     // per block: its exit state's words, at ex[xa..xa+xn]
     let mut ex: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut xa: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut xn: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut xa = take_vector[u64](inout t.work.words);
+    let mut xn = take_vector[u64](inout t.work.words);
     for b in 0..nb {
         have.push(0);
         diverged.push(0);
@@ -1984,23 +1998,24 @@ fn elaborate_owned(
             if !flag_at(in reachable, b) {
                 continue;
             }
-            let mut visited: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut visited = take_vector[u64](inout t.work.words);
             for k in 0..pred_count(in cx, b) {
                 let pb = pred_of(in cx, b, k);
                 if flag_at(in reachable, pb) && !flag_at(in diverged, pb) && flag_at(in have, pb) {
                     visited.push(pb);
                 }
             }
-            let mut live_preds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut live_preds = take_vector[u64](inout t.work.words);
             for k in 0..visited.len() {
                 let pb = u64_at(in visited, k);
                 if !never_edge(in t, in dx, in p, in cx, pb, b) {
                     live_preds.push(pb);
                 }
             }
-            let mut active = live_preds;
-            if active.is_empty() {
-                active = visited;
+            if live_preds.is_empty() {
+                for i in 0..visited.len() {
+                    live_preds.push(u64_at(in visited, i));
+                }
             }
             let mut s = entry_slots(
                 inout t,
@@ -2009,23 +2024,23 @@ fn elaborate_owned(
                 inout dx,
                 inout cx,
                 b,
-                in active,
+                in live_preds,
                 in ex,
                 in xa,
                 inout plan,
             );
-            if !active.is_empty() {
-                let first = load_state(in ex, u64_at(in xa, u64_at(in active, 0)), inout cx.ar);
+            if !live_preds.is_empty() {
+                let first = load_state(in ex, u64_at(in xa, u64_at(in live_preds, 0)), inout cx.ar);
                 for i in 0..first.vi.len() {
                     let id = u32_at(in first.vi, i);
                     if !live_in(in cx, b, w(id)) {
                         continue;
                     }
                     let mut all = true;
-                    for k in 1..active.len() {
+                    for k in 1..live_preds.len() {
                         let other = load_state(
                             in ex,
-                            u64_at(in xa, u64_at(in active, k)),
+                            u64_at(in xa, u64_at(in live_preds, k)),
                             inout cx.ar,
                         );
                         if value_at(in other, id) == NONE64 {
@@ -2037,8 +2052,8 @@ fn elaborate_owned(
                     }
                 }
             }
-            for k in 0..active.len() {
-                let pb = u64_at(in active, k);
+            for k in 0..live_preds.len() {
+                let pb = u64_at(in live_preds, k);
                 let other = load_state(in ex, u64_at(in xa, pb), inout cx.ar);
                 for i in 0..other.vi.len() {
                     let id = u32_at(in other.vi, i);
@@ -2079,17 +2094,36 @@ fn elaborate_owned(
             let ok = xa.try_set(b, ex.len());
             let ok2 = xn.try_set(b, words.len());
             ex.extend(in words.as_slice());
+            return_vector[u64](inout t.work.words, sink live_preds);
+            return_vector[u64](inout t.work.words, sink visited);
         }
         if !changed || acyclic {
+            return_vector[u64](inout t.work.words, sink xn);
+            return_vector[u64](inout t.work.words, sink xa);
+            return_vector[u64](inout t.work.words, sink words);
+            return_vector[u8](inout t.work.bytes, sink diverged);
+            return_vector[u8](inout t.work.bytes, sink have);
+            return_vector[u64](inout t.work.words, sink order);
+            return_vector[u64](inout t.work.words, sink indegree);
+            return_vector[u64](inout t.work.words, sink stack);
             return true;
         }
     }
+    return_vector[u64](inout t.work.words, sink xn);
+    return_vector[u64](inout t.work.words, sink xa);
+    return_vector[u64](inout t.work.words, sink words);
+    return_vector[u8](inout t.work.bytes, sink diverged);
+    return_vector[u8](inout t.work.bytes, sink have);
+    return_vector[u64](inout t.work.words, sink order);
+    return_vector[u64](inout t.work.words, sink indegree);
+    return_vector[u64](inout t.work.words, sink stack);
     false
 }
 
 // ----- writing the plan -------------------------------------------------------------------
 
 fn put_drop(
+    inout work.{ids}: WorkVectors,
     inout p.{ops, path_syms, paths, tags}: Program,
     in plan: Plan,
     in ar: ChunkSeq[u32],
@@ -2100,13 +2134,14 @@ fn put_drop(
     if kind == DropKind::Place {
         p.put(u64_at(in plan.val, k), Tag::Name);
         let path = pref_at(in plan.path.as_slice(), k);
-        let mut comps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut comps = take_vector[u32](inout work.ids);
         for i in 0..path.n {
             comps.push(comp(in ar, path, i));
         }
         let id = p.add_path(in comps);
         p.put(id, Tag::Path);
         p.put(w(u32_at(in plan.ty, k)), Tag::Type);
+        return_vector[u32](inout work.ids, sink comps);
     } else {
         p.put(u64_at(in plan.val, k), Tag::Value);
         p.put(w(u32_at(in plan.ty, k)), Tag::Type);
@@ -2119,13 +2154,14 @@ fn put_drop(
 // An instruction table (`before_inst` or `after_inst`): blocks with an
 // entry ascending, each with its (instruction, drop) records in order.
 fn put_inst_table(
+    inout work.{ids, words}: WorkVectors,
     inout p.{ops, path_syms, paths, tags}: Program,
     in plan: Plan,
     in ar: ChunkSeq[u32],
     table: u8,
     nb: u64,
 ) {
-    let mut blocks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut blocks = take_vector[u64](inout work.words);
     for b in 0..nb {
         let mut entry = false;
         if table == Table::BeforeInst && flag_at(in plan.bi, b) {
@@ -2154,19 +2190,21 @@ fn put_inst_table(
         for k in 0..plan.table.len() {
             if u8_at(in plan.table, k) == table && u64_at(in plan.blk, k) == b {
                 p.put(u64_at(in plan.at, k), Tag::Raw);
-                put_drop(inout p, in plan, in ar, k);
+                put_drop(inout work, inout p, in plan, in ar, k);
             }
         }
     }
+    return_vector[u64](inout work.words, sink blocks);
 }
 
 fn put_term_table(
+    inout work.{ids, words}: WorkVectors,
     inout p.{ops, path_syms, paths, tags}: Program,
     in plan: Plan,
     in ar: ChunkSeq[u32],
     nb: u64,
 ) {
-    let mut blocks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut blocks = take_vector[u64](inout work.words);
     for b in 0..nb {
         let mut entry = flag_at(in plan.bt, b);
         for k in 0..plan.table.len() {
@@ -2191,10 +2229,11 @@ fn put_term_table(
         p.put(count, Tag::Raw);
         for k in 0..plan.table.len() {
             if u8_at(in plan.table, k) == Table::BeforeTerm && u64_at(in plan.blk, k) == b {
-                put_drop(inout p, in plan, in ar, k);
+                put_drop(inout work, inout p, in plan, in ar, k);
             }
         }
     }
+    return_vector[u64](inout work.words, sink blocks);
 }
 
 // The trailer words up to the drop tables (call and join slots); whether
@@ -2291,11 +2330,17 @@ fn split_edge(inout p: Program, fi: u64, from: u64, to: u64) -> u64 {
 
 // Rewrites function `fi`'s drop tables from `plan` (an empty plan clears
 // them), placing its edge drops.
-fn write_plan(inout p: Program, fi: u64, inout plan: Plan, in ar: ChunkSeq[u32]) {
+fn write_plan(
+    inout work.{ids, words}: WorkVectors,
+    inout p: Program,
+    fi: u64,
+    inout plan: Plan,
+    in ar: ChunkSeq[u32],
+) {
     // edges, by (source, target), each placed once
     let n = plan.table.len();
-    let mut es: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut et: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut es = take_vector[u64](inout work.words);
+    let mut et = take_vector[u64](inout work.words);
     for k in 0..n {
         if u8_at(in plan.table, k) != Table::Edge {
             continue;
@@ -2354,7 +2399,7 @@ fn write_plan(inout p: Program, fi: u64, inout plan: Plan, in ar: ChunkSeq[u32])
         }
     }
     let f = p.function(fi);
-    let mut joins: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut joins = take_vector[u64](inout work.words);
     let rest = trailer_drops_at(in p, f, inout joins);
     let ta = p.ops.len();
     for x in f.ta..rest {
@@ -2363,13 +2408,16 @@ fn write_plan(inout p: Program, fi: u64, inout plan: Plan, in ar: ChunkSeq[u32])
         p.put(word, tag);
     }
     let nb = f.bc;
-    put_inst_table(inout p, in plan, in ar, Table::BeforeInst, nb);
-    put_inst_table(inout p, in plan, in ar, Table::AfterInst, nb);
-    put_term_table(inout p, in plan, in ar, nb);
+    put_inst_table(inout work, inout p, in plan, in ar, Table::BeforeInst, nb);
+    put_inst_table(inout work, inout p, in plan, in ar, Table::AfterInst, nb);
+    put_term_table(inout work, inout p, in plan, in ar, nb);
     let mut nf = p.function(fi);
     nf.ta = ta;
     nf.tn = p.ops.len() -% ta;
     let ok = p.fns.try_set(fi, nf);
+    return_vector[u64](inout work.words, sink joins);
+    return_vector[u64](inout work.words, sink et);
+    return_vector[u64](inout work.words, sink es);
 }
 
 fn cx_new(fi: u64, f: FnRow) -> Cx {
@@ -2571,7 +2619,7 @@ pub fn fail_exit_drops(
     if lent_risk(inout t, in names, in wd, inout dx, in cx) {
         return false;
     }
-    cx.borrowed = scrutinees(in p, fx, f, true);
+    cx.borrowed = scrutinees(inout t.work, in p, fx, f, true);
     let mut plan = plan_new();
     if !elaborate_owned(inout t, inout names, in wd, inout dx, inout cx, in p, inout plan) {
         return false;
@@ -2640,7 +2688,7 @@ pub fn elaborate_drops(
             },
             Option::None => {},
         }
-        cx.borrowed = scrutinees(in p, fx, f, true);
+        cx.borrowed = scrutinees(inout t.work, in p, fx, f, true);
         let mut plan = plan_new();
         let solved = elaborate_owned(
             inout t,
@@ -2651,7 +2699,7 @@ pub fn elaborate_drops(
             in p,
             inout plan,
         );
-        let mut joins: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut joins = take_vector[u64](inout t.work.words);
         let rest = trailer_drops_at(in p, f, inout joins);
         let mut placeable = true;
         for k in 0..plan.table.len() {
@@ -2666,7 +2714,8 @@ pub fn elaborate_drops(
         if !solved || !placeable {
             plan = plan_new();
         }
-        write_plan(inout p, fi, inout plan, in cx.ar);
+        write_plan(inout t.work, inout p, fi, inout plan, in cx.ar);
+        return_vector[u64](inout t.work.words, sink joins);
     }
     DropStatus::Ok
 }

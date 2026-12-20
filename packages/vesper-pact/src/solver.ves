@@ -29,6 +29,7 @@ use self::fold::{cn_begin, inst, resolve, run};
 use self::infer::{
     clone_cx,
     fresh_args,
+    fresh_context,
     new_var,
     unify_arg,
     unify_args,
@@ -342,31 +343,22 @@ fn norm_goal(inout s: S, inout cx: ChunkSeq[u64], g: u64, inout r#out: ChunkSeq[
 // a list of derivations, or a nested error.
 
 pub fn drive(inout s: S, env: u64, inout cx: ChunkSeq[u64], goals: u64) -> u64 {
-    let mut obl = ChunkSeq::new[u64]();
-    let mut roots = ChunkSeq::new[u64]();
-    let ng = kid_count(in s, goals);
-    for i in 0..ng {
-        let g = kid(in s, goals, i);
-        let start = obl.len();
-        let normalized = norm_goal(inout s, inout cx, g, inout obl);
-        if normalized == 0 {
-            return dup_err(inout s);
-        }
-        roots.push(g);
-        roots.push(start);
-        roots.push(obl.len());
-        obl.push(normalized);
-    }
+    let (obl, roots) = match normalized_goals(inout s, inout cx, goals) {
+        Option::Some(index) => index,
+        Option::None => return dup_err(inout s),
+    };
     let n = obl.len();
     let mut proofs = ChunkSeq::with_capacity[u64](n);
     let mut pending = ChunkSeq::with_capacity[u64](n);
+    proofs.resize(n, 0);
+    pending.resize(n, 0);
     for j in 0..n {
-        proofs.push(0);
-        pending.push(j);
+        set_word(inout pending, j, j);
     }
     loop {
         let mut progress = false;
-        let mut still = ChunkSeq::new[u64]();
+        // Compact the pending indices in place after each pass.
+        let mut kept: u64 = 0;
         let mut first = none();
         let np = pending.len();
         for k in 0..np {
@@ -381,30 +373,31 @@ pub fn drive(inout s: S, env: u64, inout cx: ChunkSeq[u64], goals: u64) -> u64 {
                 if first == none() {
                     first = field_a(in s, r);
                 }
-                still.push(idx);
+                set_word(inout pending, kept, idx);
+                kept = inc(kept);
             } else {
                 return r;
             }
         }
-        if still.is_empty() {
+        if kept == 0 {
             break;
         }
         if !progress {
-            let g0 = word_at(in obl, word_at(in still, 0));
+            let g0 = word_at(in obl, word_at(in pending, 0));
             let g = resolve(inout s, in cx, g0);
             if g == 0 {
                 return dup_err(inout s);
             }
             let amb = if tag_of(in s, first) == am_stalled() {
                 first
-            } else if still.len() == 1 {
+            } else if kept == 1 {
                 first
             } else {
                 intern1(inout s, am_stalled(), g)
             };
             return intern1(inout s, q_ambig(), amb);
         }
-        pending = still;
+        pending.truncate(kept);
     }
     let from = s.tmp.len();
     let nr = roots.len();
@@ -433,6 +426,29 @@ pub fn drive(inout s: S, env: u64, inout cx: ChunkSeq[u64], goals: u64) -> u64 {
         r = add(r, 3);
     }
     intern_with_kids(inout s, k_list(), 0, 0, 0, from)
+}
+
+fn normalized_goals(
+    inout s: S,
+    inout cx: ChunkSeq[u64],
+    goals: u64,
+) -> Option[(ChunkSeq[u64], ChunkSeq[u64])] {
+    let mut obl = ChunkSeq::new[u64]();
+    let mut roots = ChunkSeq::new[u64]();
+    let ng = kid_count(in s, goals);
+    for i in 0..ng {
+        let g = kid(in s, goals, i);
+        let start = obl.len();
+        let normalized = norm_goal(inout s, inout cx, g, inout obl);
+        if normalized == 0 {
+            return Option::None;
+        }
+        roots.push(g);
+        roots.push(start);
+        roots.push(obl.len());
+        obl.push(normalized);
+    }
+    Option::Some((obl, roots))
 }
 
 // Canonicalizes a goal of cx, answers it through the table, and applies
@@ -539,50 +555,25 @@ fn ck_slot(in s: S, env: u64, goal: u64) -> u64 {
 
 fn ck_grow(inout s: S) {
     let cap = inc(s.ck_mask) *% 2;
-    let mut oe = ChunkSeq::with_capacity[u64](s.ck_count);
-    let mut og = ChunkSeq::with_capacity[u64](s.ck_count);
-    let mut ov = ChunkSeq::with_capacity[u64](s.ck_count);
-    let old = inc(s.ck_mask);
-    let mut i: u64 = 0;
-    loop {
-        if i >= old {
-            break;
-        }
-        let g = word_at(in s.ck_goal, i);
-        if g != 0 {
-            oe.push(word_at(in s.ck_env, i));
-            og.push(g);
-            ov.push(word_at(in s.ck_val, i));
-        }
-        i = inc(i);
-    }
-    s.ck_env.clear();
-    s.ck_goal.clear();
-    s.ck_val.clear();
-    i = 0;
-    loop {
-        if i >= cap {
-            break;
-        }
-        s.ck_env.push(0);
-        s.ck_goal.push(0);
-        s.ck_val.push(0);
-        i = inc(i);
-    }
+    let mut env = ChunkSeq::new[u64]();
+    let mut goals = ChunkSeq::new[u64]();
+    let mut values = ChunkSeq::new[u64]();
+    env.resize(cap, 0);
+    goals.resize(cap, 0);
+    values.resize(cap, 0);
+    swap(inout s.ck_env, inout env);
+    swap(inout s.ck_goal, inout goals);
+    swap(inout s.ck_val, inout values);
     s.ck_mask = dec(cap);
-    let n = og.len();
-    i = 0;
-    loop {
-        if i >= n {
-            break;
+    for i in 0..goals.len() {
+        let g = word_at(in goals, i);
+        if g != 0 {
+            let e = word_at(in env, i);
+            let at = ck_slot(in s, e, g);
+            set_word(inout s.ck_env, at, e);
+            set_word(inout s.ck_goal, at, g);
+            set_word(inout s.ck_val, at, word_at(in values, i));
         }
-        let e = word_at(in oe, i);
-        let g = word_at(in og, i);
-        let at = ck_slot(in s, e, g);
-        set_word(inout s.ck_env, at, e);
-        set_word(inout s.ck_goal, at, g);
-        set_word(inout s.ck_val, at, word_at(in ov, i));
-        i = inc(i);
     }
 }
 
@@ -745,8 +736,7 @@ fn evaluate(inout s: S, env: u64, goal: u64, binders: u64) -> u64 {
     if bump(inout s) {
         return overflow(inout s, 1);
     }
-    let mut cx = ChunkSeq::new[u64]();
-    let vars = fresh_args(inout s, inout cx, binders);
+    let (cx, vars) = fresh_context(inout s, binders);
     let t = tag_of(in s, goal);
     let base = s.ph_src.len();
     let st = if t == g_impl() {
@@ -840,6 +830,8 @@ fn brand_mode(inout s: S, env: u64, inout cx: ChunkSeq[u64], tr: u64, brand: u64
         let scope = kid(in s, scopes, si);
         let n = kid_count(in s, scope);
         let mut matching = ChunkSeq::new[u64]();
+        matching.resize(n, 0);
+        let mut nm = 0u64;
         for i in 0..n {
             let m = kid(in s, scope, i);
             let ci = add(s.nimpl, m);
@@ -854,14 +846,14 @@ fn brand_mode(inout s: S, env: u64, inout cx: ChunkSeq[u64], tr: u64, brand: u64
                 }
                 let u = unify_trait_ref(inout s, inout probe, head, tr);
                 if u == 0 || u == 2 {
-                    matching.push(m);
+                    set_word(inout matching, nm, m);
+                    nm = inc(nm);
                 } else if u == 3 {
                     return dup_err(inout s);
                 }
             }
         }
         // sort and dedup
-        let nm = matching.len();
         for a in 1..nm {
             let x = word_at(in matching, a);
             let mut j = a;
@@ -1324,8 +1316,7 @@ fn try_proj_conformance(
     if value == 0 {
         return dup_err(inout s);
     }
-    let mut norms = ChunkSeq::new[u64]();
-    let value = norm_ty(inout s, inout cx, value, inout norms);
+    let (value, norms) = normalized_value(inout s, inout cx, value);
     let u2 = unify_ty(inout s, inout cx, value, ty);
     if u2 == 1 {
         let cv = intern0(inout s, c_value());
@@ -1399,25 +1390,31 @@ fn combine(inout s: S, goal: u64, base: u64) -> u64 {
     let n = s.ph_val.len();
     let mut proven = ChunkSeq::new[u64]();
     let mut amb = ChunkSeq::new[u64]();
+    let count = n -% base;
+    proven.resize(count, 0);
+    amb.resize(count, 0);
+    let mut np = 0u64;
+    let mut na = 0u64;
     let from = s.tmp.len();
     for i in base..n {
         let v = word_at(in s.ph_val, i);
         let source = word_at(in s.ph_src, i);
         let t = tag_of(in s, v);
         if t == q_proven() {
-            proven.push(i);
+            set_word(inout proven, np, i);
+            np = inc(np);
         } else if t == ce_nosol() {
             let cause = field_a(in s, v);
             let cf = intern2(inout s, cf_node(), source, cause);
             s.tmp.push(cf);
         } else if t == q_ambig() {
-            amb.push(i);
+            set_word(inout amb, na, i);
+            na = inc(na);
         } else if t == q_unsup() || t == q_over() {
             s.tmp.truncate(from);
             return v;
         }
     }
-    let np = proven.len();
     let mut distinct: u64 = 0;
     for a in 0..np {
         let pa = word_at(in s.ph_val, word_at(in proven, a));
@@ -1433,24 +1430,24 @@ fn combine(inout s: S, goal: u64, base: u64) -> u64 {
             distinct = inc(distinct);
         }
     }
-    if distinct > 1 || (distinct > 0 && amb.len() > 0) {
+    if distinct > 1 || (distinct > 0 && na > 0) {
         s.tmp.truncate(from);
         let mut srcs = ChunkSeq::new[u64]();
+        srcs.resize(add(np, na), 0);
         let mut x: u64 = 0;
         loop {
             if x >= np {
                 break;
             }
-            srcs.push(word_at(in s.ph_src, word_at(in proven, x)));
+            set_word(inout srcs, x, word_at(in s.ph_src, word_at(in proven, x)));
             x = inc(x);
         }
-        let na = amb.len();
         x = 0;
         loop {
             if x >= na {
                 break;
             }
-            srcs.push(word_at(in s.ph_src, word_at(in amb, x)));
+            set_word(inout srcs, add(np, x), word_at(in s.ph_src, word_at(in amb, x)));
             x = inc(x);
         }
         let ns = srcs.len();
@@ -1487,7 +1484,7 @@ fn combine(inout s: S, goal: u64, base: u64) -> u64 {
         s.tmp.truncate(from);
         return word_at(in s.ph_val, word_at(in proven, 0));
     }
-    if amb.len() > 0 {
+    if na > 0 {
         s.tmp.truncate(from);
         return word_at(in s.ph_val, word_at(in amb, 0));
     }
@@ -1498,4 +1495,10 @@ fn combine(inout s: S, goal: u64, base: u64) -> u64 {
     };
     let f = intern2(inout s, f_node(), goal, reason);
     intern1(inout s, q_nosol(), f)
+}
+
+fn normalized_value(inout s: S, inout cx: ChunkSeq[u64], value: u64) -> (u64, ChunkSeq[u64]) {
+    let mut obligations = ChunkSeq::new[u64]();
+    let normalized = norm_ty(inout s, inout cx, value, inout obligations);
+    (normalized, obligations)
 }

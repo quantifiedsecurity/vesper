@@ -968,6 +968,12 @@ fn append_source(
 
 // Bit vectors are ordered by parameter number with the first parameter
 // most significant. Iterate from the most specific rule down to zero.
+struct MigrationPlan {
+    inserts: ChunkSeq[u64],
+    masks: ChunkSeq[u64],
+    marked: ChunkSeq[u32],
+}
+
 pub fn put_migration(
     inout x: Expanded,
     in w: Slice[u64],
@@ -979,8 +985,11 @@ pub fn put_migration(
 ) {
     let r = rows_of(in w);
     let t = toks_of(in w, in r, src.len());
-    let mut inserts = ChunkSeq::new[u64]();
-    let mut masks = ChunkSeq::new[u64]();
+    let mut scratch = MigrationPlan {
+        inserts: ChunkSeq::new[u64](),
+        masks: ChunkSeq::new[u64](),
+        marked: ChunkSeq::new[u32](),
+    };
     for i in 0..r.invs {
         let row = r.invs_at +% (i *% INV_WORDS);
         let first = word(in w, row +% INV_FIRST_ARG);
@@ -997,11 +1006,11 @@ pub fn put_migration(
                 }
                 if consumed(in x, in t, start, end) {
                     mask = mask | 1;
-                    inserts.push(start);
+                    scratch.inserts.push(start);
                 }
             }
         }
-        masks.push(mask);
+        scratch.masks.push(mask);
     }
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut cursor: u64 = 0;
@@ -1029,7 +1038,7 @@ pub fn put_migration(
         {
             return;
         }
-        append_source(inout text, in original, in inserts.as_slice(), cursor, start);
+        append_source(inout text, in original, in scratch.inserts.as_slice(), cursor, start);
         move_comments(inout text, in t, in src, span_s, quote_s, false);
         text.extend(in SUGAR_HEAD.as_bytes());
         text.extend(in src[name_s..name_e]);
@@ -1040,7 +1049,7 @@ pub fn put_migration(
         loop {
             let mut mask: u64 = 0;
             for i in 0..r.invs {
-                let candidate = field(masks, i);
+                let candidate = field(scratch.masks, i);
                 if field(x.ex_def, i) == di && candidate < limit && candidate > mask {
                     mask = candidate;
                 }
@@ -1077,7 +1086,7 @@ pub fn put_migration(
         move_comments(inout text, in t, in src, quote_e, span_e, true);
         cursor = end;
     }
-    append_source(inout text, in original, in inserts.as_slice(), cursor, original.len());
+    append_source(inout text, in original, in scratch.inserts.as_slice(), cursor, original.len());
     x.migrated = text;
     if names_macros {
         // The policy rejection precedes checking the generated rules.
@@ -1087,9 +1096,8 @@ pub fn put_migration(
     // One migrated rule can introduce several different effects.
     // Repeated calls in the same expansion share one diagnostic per
     // effect, but distinct call sites have distinct blame locations.
-    let mut marked = ChunkSeq::new[u32]();
     for exp in 0..r.invs {
-        marked.clear();
+        scratch.marked.clear();
         for o in 0..x.op_fn.len() {
             if field(x.op_pkg, o) != PACKAGE_SOURCE {
                 continue;
@@ -1103,12 +1111,12 @@ pub fn put_migration(
                     return;
                 }
                 let name = src[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)];
-                if !declared_effects(in ast, in name, inout marked) {
+                if !declared_effects(in ast, in name, inout scratch.marked) {
                     return;
                 }
             }
         }
-        x.mig_diags.extend(in marked.as_slice());
+        x.mig_diags.extend(in scratch.marked.as_slice());
     }
     x.mig_ok = true;
 }

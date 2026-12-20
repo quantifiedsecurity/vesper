@@ -1,14 +1,7 @@
 // `vesper-json check FILE [--json]`: validate a complete JSON document with
 // the bounded parser and report its shape (crates/vesper-tools/src/json.rs).
 use @vesper/serde::{Doc, Error, ErrorKind, Kind, Limits, doc_new, doc_parse};
-use @vesper-std/fs::{
-    IoError,
-    Opened,
-    error_text,
-    kind_file,
-    read_nofollow_limit,
-    symlink_metadata_path,
-};
+use @vesper-std/fs::{IoError, Opened, kind_file, read_nofollow_limit, symlink_metadata_path};
 use @vesper/tool-kit::{
     Arguments,
     EXIT_FAILED,
@@ -17,6 +10,7 @@ use @vesper/tool-kit::{
     argument,
     argument_count,
     arguments,
+    io_message,
     json_member,
     json_string,
     print,
@@ -36,8 +30,6 @@ const OPTION_START: u8 = 45;
 const LINE_FEED: u8 = 10;
 const OBJECT_START: u8 = 123;
 const OBJECT_END: u8 = 125;
-const COLON: u8 = 58;
-const SPACE: u8 = 32;
 const SCHEMA_VERSION: u64 = 1;
 // The CLI's input bound: 1 MiB.
 const MAX_BYTES: u64 = 1048576;
@@ -110,17 +102,6 @@ fn parse_arguments(in args: Arguments) -> Request {
     Request::File(path)
 }
 
-// `<path>: <error>`, the text of an I/O error naming the file.
-fn io_message(in path: Slice[u8], error: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    message.extend(in path);
-    message.push(COLON);
-    message.push(SPACE);
-    let detail = error_text(error);
-    message.extend(in detail.as_slice());
-    message
-}
-
 fn regular_message(in path: Slice[u8]) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in path);
@@ -162,7 +143,8 @@ fn read_input(in path: Slice[u8], inout data: ChunkSeq[u8], inout message: Chunk
     let failure = is_regular(in path, inout regular);
     match failure {
         Option::Some(e) => {
-            message = io_message(in path, e);
+            message.clear();
+            io_message(in path, e, inout message);
             return false;
         },
         Option::None => (),
@@ -175,7 +157,8 @@ fn read_input(in path: Slice[u8], inout data: ChunkSeq[u8], inout message: Chunk
     let opened_failure = open_limited(in path, inout opened);
     match opened_failure {
         Option::Some(e) => {
-            message = io_message(in path, e);
+            message.clear();
+            io_message(in path, e, inout message);
             return false;
         },
         Option::None => (),
@@ -255,7 +238,7 @@ fn limits() -> Limits {
 }
 
 // Parse `bytes` into `doc`; the parse error, if any.
-fn parse_document(in bytes: Slice[u8], inout doc: Doc) -> Option[Error] {
+fn try_parse_document(in bytes: Slice[u8], inout doc: Doc) -> Option[Error] {
     handle Fail[Error] in {
         doc_parse(inout doc, in bytes, limits());
         let none: Option[Error] = Option::None;
@@ -346,7 +329,7 @@ fn check(in path: Slice[u8], json: bool) -> u64 eff [Ffi[StdFs]] {
         return fail(in message.as_slice(), json);
     }
     let mut doc = doc_new();
-    match parse_document(in bytes.as_slice(), inout doc) {
+    match try_parse_document(in bytes.as_slice(), inout doc) {
         Option::Some(e) => {
             let text = error_message(e);
             return fail(in text.as_slice(), json);

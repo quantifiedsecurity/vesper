@@ -3,7 +3,10 @@
 // checkpoints, close and stats. The store is single-threaded; the Rust
 // store's reader/writer locks have no counterpart.
 use @vesper/quarry::{
-    page_structure_route, store_limits_validate, store_pages_format, store_pages_lsn
+    page_structure_route,
+    store_limits_validate,
+    store_pages_format,
+    store_pages_lsn,
 };
 use @vesper/quarry-catalog::{
     FIXED_PAGES,
@@ -20,13 +23,7 @@ use @vesper/quarry-catalog::{
     new_page,
     page_format,
 };
-use @vesper/quarry-device::{
-    Device,
-    FileId,
-    device_len,
-    device_set_len,
-    device_sync,
-};
+use @vesper/quarry-device::{Device, FileId, device_len, device_set_len, device_sync};
 use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt, from_device, limit, store_error};
 use @vesper/quarry-store-log::{
     LOG_HEADER_BYTES,
@@ -210,7 +207,7 @@ pub affine struct Opened {
 
 // ---- sorted sets ----------------------------------------------------------
 
-fn lower_bound(in set: ChunkSeq[u64], value: u64) -> u64 {
+fn lower_bound(in set: Slice[u64], value: u64) -> u64 {
     let mut low: u64 = 0;
     let mut high = set.len();
     while low < high {
@@ -225,13 +222,13 @@ fn lower_bound(in set: ChunkSeq[u64], value: u64) -> u64 {
 }
 
 pub fn set_contains(in set: ChunkSeq[u64], value: u64) -> bool {
-    let at = lower_bound(in set, value);
+    let at = lower_bound(in set.as_slice(), value);
     at < set.len() && set.try_get(at).unwrap_or(0) == value
 }
 
 // Adds `value`; true when it was not there.
 pub fn set_insert(inout set: ChunkSeq[u64], value: u64) -> bool {
-    let at = lower_bound(in set, value);
+    let at = lower_bound(in set.as_slice(), value);
     if at < set.len() && set.try_get(at).unwrap_or(0) == value {
         return false;
     }
@@ -299,7 +296,32 @@ fn io_len(in dev: Device, file: FileId) -> Result[u64, StoreError] eff [Ffi[Quar
     }
 }
 
-fn io_sync(inout dev: Device, file: FileId) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn io_sync(
+    inout dev.{
+        fs,
+        sim.crashed,
+        sim.data.arena,
+        sim.data.durable,
+        sim.data.kind,
+        sim.data.length,
+        sim.data.offset,
+        sim.data.start,
+        sim.data.visible,
+        sim.limit,
+        sim.limited,
+        sim.stats.ops,
+        sim.stats.syncs,
+        sim.wal.arena,
+        sim.wal.durable,
+        sim.wal.kind,
+        sim.wal.length,
+        sim.wal.offset,
+        sim.wal.start,
+        sim.wal.visible,
+        simulated
+    }: Device,
+    file: FileId,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     match device_sync(inout dev, file) {
         Result::Ok(_) => Result::Ok(true),
         Result::Err(e) => Result::Err(from_device(sink e)),
@@ -318,12 +340,7 @@ pub fn store_open(sink dev: Device, limits: StoreLimits, id: u64) -> Opened eff 
     let mut store = assemble(id, sink dev, sink log_closed(), limits, 0);
     let mut report = recovery_empty();
     if !limits_valid(limits) {
-        return Opened {
-            store,
-            ok: false,
-            error: limit(in "store limits out of range"),
-            report,
-        };
+        return Opened { store, ok: false, error: limit(in "store limits out of range"), report };
     }
     match open_inner(inout store, inout report) {
         Result::Ok(_) =>
@@ -333,8 +350,16 @@ pub fn store_open(sink dev: Device, limits: StoreLimits, id: u64) -> Opened eff 
 }
 
 fn open_inner(
-    inout s: Store,
-    inout report: Recovery
+    inout s.{
+        core,
+        free,
+        imaged,
+        meta,
+        txns.visible_ts,
+        limits.log_region_bytes,
+        limits.max_pages
+    }: Store,
+    inout report: Recovery,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let region_bytes = s.limits.log_region_bytes;
     io_sync(inout s.core.dev, FileId::Wal)?;
@@ -391,7 +416,10 @@ fn open_inner(
     if initialized {
         initialized = resident(in s.core, META_PAGE);
         if !initialized {
-            initialized = read_disk(in s.core, META_PAGE)?.is_some();
+            initialized = match read_disk(in s.core, META_PAGE)? {
+                Option::Some(_) => true,
+                Option::None => false,
+            };
         }
     }
     if !initialized {
@@ -426,7 +454,7 @@ fn open_inner(
 }
 
 // Writes the meta and free-space-map pages as the first group.
-fn initialize(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn initialize(inout s.{core, imaged, meta}: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let meta = meta_new();
     let mut m = new_page();
     page_format(inout m, META_PAGE, KIND_META, 0);
@@ -450,10 +478,8 @@ fn initialize(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
 }
 
 // A page from the data file, or `None` when missing or invalid (torn).
-fn lenient_disk(
-    in core: Core,
-    page: u64
-) -> Result[Option[ChunkSeq[u8]], StoreError] eff [Ffi[QuarryOs]] {
+fn lenient_disk(in core: Core, page: u64) -> Result[Option[ChunkSeq[u8]], StoreError]
+    eff [Ffi[QuarryOs]] {
     match read_disk(in core, page) {
         Result::Ok(p) => Result::Ok(p),
         Result::Err(e) => {
@@ -466,9 +492,9 @@ fn lenient_disk(
 }
 
 fn redo(
-    inout s: Store,
+    inout s.{core}: Store,
     sink scan: LogScan,
-    inout report: Recovery
+    inout report.{groups, images_restored, incomplete, redone, skipped}: Recovery,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let LogScan {
         found: _,
@@ -477,7 +503,7 @@ fn redo(
         prev_needed: _,
         hseq: _,
         next_lsn,
-        cur_gen: _
+        cur_gen: _,
     } = scan;
     // Records up to the last commit form complete groups.
     let mut complete: u64 = 0;
@@ -501,8 +527,12 @@ fn redo(
             Option::Some(record) => {
                 match record.kind {
                     RecordKind::Commit => report.groups = report.groups +% 1,
-                    RecordKind::PageImage => redo_image(inout s, in record, lsn, inout report)?,
-                    RecordKind::PageDiff => redo_diff(inout s, in record, lsn, inout report)?,
+                    RecordKind::PageImage => {
+                        redo_image(inout s, in record, lsn, inout report)?;
+                    },
+                    RecordKind::PageDiff => {
+                        redo_diff(inout s, in record, lsn, inout report)?;
+                    },
                 }
             },
             Option::None => {},
@@ -512,10 +542,10 @@ fn redo(
 }
 
 fn redo_image(
-    inout s: Store,
+    inout s.{core}: Store,
     in record: StoreRecord,
     lsn: u64,
-    inout report: Recovery
+    inout report.{images_restored, redone, skipped}: Recovery,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let page = record.first;
     check_structure(in record.bytes.as_slice(), page)?;
@@ -545,10 +575,10 @@ fn redo_image(
 }
 
 fn redo_diff(
-    inout s: Store,
+    inout s.{core}: Store,
     in record: StoreRecord,
     lsn: u64,
-    inout report: Recovery
+    inout report.{redone, skipped}: Recovery,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let page = record.first;
     if !resident(in s.core, page) {
@@ -626,7 +656,10 @@ fn poisons(kind: StoreErrorKind) -> bool {
 }
 
 // Poisons the store when `r` failed with an error that does.
-pub fn poison_on(inout s: Store, sink r: Result[bool, StoreError]) -> Result[bool, StoreError] {
+pub fn poison_on(
+    inout s.{poisoned}: Store,
+    sink r: Result[bool, StoreError],
+) -> Result[bool, StoreError] {
     match r {
         Result::Err(e) => {
             if poisons(e.kind) {
@@ -639,7 +672,7 @@ pub fn poison_on(inout s: Store, sink r: Result[bool, StoreError]) -> Result[boo
 }
 
 // Commits durable now: advance the visible snapshot.
-pub fn refresh_visible(inout s: Store) {
+pub fn refresh_visible(inout s.{txns, core.log.durable_lsn}: Store) {
     let durable = s.core.log.durable_lsn;
     s.txns.refresh_visible(durable);
 }
@@ -656,7 +689,9 @@ pub fn store_flush(inout s: Store) -> Result[u64, StoreError] eff [Ffi[QuarryOs]
     Result::Ok(s.txns.visible_ts)
 }
 
-fn checkpoint_begin_inner(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn checkpoint_begin_inner(
+    inout s.{checkpoints_begun, ckpt, core, has_ckpt, imaged, txns}: Store
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     log_switch(inout s.core.log, inout s.core.dev)?;
     refresh_visible(inout s);
     s.imaged = ChunkSeq::new[u64]();
@@ -666,7 +701,9 @@ fn checkpoint_begin_inner(inout s: Store) -> Result[bool, StoreError] eff [Ffi[Q
     Result::Ok(true)
 }
 
-fn checkpoint_finish_inner(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn checkpoint_finish_inner(
+    inout s.{checkpoints_done, ckpt, core, has_ckpt}: Store
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if !s.has_ckpt {
         return Result::Ok(true);
     }
@@ -684,23 +721,26 @@ fn checkpoint_finish_inner(inout s: Store) -> Result[bool, StoreError] eff [Ffi[
 }
 
 // Writes back up to `n` pages; finishes when none are left.
-fn checkpoint_step_inner(inout s: Store, n: u64) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn take_checkpoint_batch(inout pages: ChunkSeq[u64], n: u64) -> ChunkSeq[u64] {
+    let take = if n > pages.len() { pages.len() } else { n };
+    let mut batch = ChunkSeq::with_capacity[u64](take);
+    batch.extend(in pages[0..take]);
+    set_drop_front(inout pages, take);
+    batch
+}
+
+fn checkpoint_step_inner(
+    inout s.{checkpoints_done, ckpt, core, has_ckpt}: Store,
+    n: u64,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if !s.has_ckpt {
         return Result::Ok(true);
     }
-    let mut take = n;
-    if take > s.ckpt.len() {
-        take = s.ckpt.len();
-    }
-    let mut batch = ChunkSeq::new[u64]();
-    for i in 0..take {
-        batch.push(s.ckpt.try_get(i).unwrap_or(0));
-    }
-    set_drop_front(inout s.ckpt, take);
+    let batch = take_checkpoint_batch(inout s.ckpt, n);
     for i in 0..batch.len() {
         core_write_back(inout s.core, batch.try_get(i).unwrap_or(0))?;
     }
-    if s.ckpt.len() == 0 {
+    if s.ckpt.is_empty() {
         checkpoint_finish_inner(inout s)?;
         return Result::Ok(true);
     }
@@ -720,10 +760,8 @@ pub fn store_checkpoint_begin(inout s: Store) -> Result[bool, StoreError] eff [F
 
 // Writes back up to `pages` pages of the running checkpoint; `true` once it
 // has finished (data file synced, previous log region dropped).
-pub fn store_checkpoint_step(
-    inout s: Store,
-    pages: u64
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+pub fn store_checkpoint_step(inout s: Store, pages: u64) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
     check_usable(in s)?;
     let mut n = pages;
     if n < 1 {
@@ -740,7 +778,9 @@ pub fn store_checkpoint(inout s: Store) -> Result[bool, StoreError] eff [Ffi[Qua
     poison_on(inout s, sink r)
 }
 
-fn checkpoint_whole(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn checkpoint_whole(
+    inout s.{checkpoints_begun, checkpoints_done, ckpt, core, has_ckpt, imaged, txns}: Store
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if !s.has_ckpt {
         checkpoint_begin_inner(inout s)?;
     }
@@ -789,7 +829,7 @@ pub fn store_into_device(sink s: Store) -> Device {
         tick: _,
         slots: _,
         frames: _,
-        vacant: _
+        vacant: _,
     } = core;
     dev
 }

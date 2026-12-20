@@ -336,7 +336,30 @@ pub fn handoff(
 }
 
 fn flight(
-    inout a: Peer,
+    inout a.{
+        address,
+        channel.credit,
+        channel.failure.code,
+        channel.failure.expires_ns,
+        channel.failure.frame_type,
+        channel.failure.pending,
+        channel.failure.phase,
+        channel.failure.repeat_ns,
+        channel.handshake.numbers,
+        channel.initial.numbers,
+        channel.installed,
+        channel.path,
+        channel.peer,
+        channel.progress,
+        channel.secrets,
+        channel.sent_ns,
+        channel.source,
+        channel.token,
+        channel.validated,
+        pending,
+        replay,
+        tls
+    }: Peer,
     inout b: Peer,
     in left: BoundSocket,
     in right: BoundSocket,
@@ -494,7 +517,12 @@ fn drain(
 
 // Stage one reliable STREAM and leave its sealed packet waiting on
 // TX. The next transport operation is an inbound connection close.
-fn block_stream(inout p.{channel, pending, tls}: Peer, inout e: Endpoint, owner: u64, now: u64)
+fn block_stream(
+    inout p.{channel, pending, tls, replay}: Peer,
+    inout e: Endpoint,
+    owner: u64,
+    now: u64,
+)
     eff [
         Ffi[Crypto],
         Fail[CryptoError],
@@ -510,7 +538,7 @@ fn block_stream(inout p.{channel, pending, tls}: Peer, inout e: Endpoint, owner:
         Fail[LinkError]
     ] {
     let id = endpoint_open(inout e, true);
-    verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.len());
+    verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.as_bytes().len());
     let tx = if p.replay {
         let pn = e.io.path.next_pn;
         let packet = prepare_packet_leased(
@@ -529,7 +557,7 @@ fn block_stream(inout p.{channel, pending, tls}: Peer, inout e: Endpoint, owner:
     verified(tx.len > 0 && p.pending.suppressed == 0);
     // Staging a second write proves that the first left the one-frame
     // stream buffer. Neither the sealed packet nor this write may escape.
-    verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.len());
+    verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.as_bytes().len());
 }
 
 fn pump(
@@ -649,7 +677,7 @@ fn detached(sink a: RawPath, sink b: RawPath, rounds: u64, replay: bool) -> bool
         && (sent.lost != 0) == replay
 }
 
-fn idle(sink queue: LaunchQueue) -> bool {
+fn idle(in queue: LaunchQueue) -> bool {
     launch_deadline(in queue) == NO_DEADLINE
 }
 
@@ -672,8 +700,8 @@ copy enum LeaseCase {
 // The single TX descriptor must survive both completion orders. The
 // first request packet is lost and only the PTO copy reaches HTTP/3.
 fn leased_delivery(
-    inout a: Peer,
-    inout b: Peer,
+    inout a.{channel, pending, tls, address}: Peer,
+    inout b.{buffer, channel, pending, tls, address}: Peer,
     inout tx: Socket,
     inout rx: Socket,
     inout c: Endpoint,
@@ -809,15 +837,33 @@ fn leased_delivery(
 
 fn raw_transfer(
     inout queue: LaunchQueue,
-    inout a: Peer,
+    inout a.{address, pending, replay}: Peer,
     inout b: Peer,
     in left: BoundSocket,
     in right: BoundSocket,
     inout tx: Socket,
     inout rx: Socket,
     cached: bool,
-    inout from: Raw,
-    inout to: Raw,
+    inout from.{
+        cache.keys,
+        cache.recv_generation,
+        cache.rx,
+        cache.send_block,
+        cache.send_generation,
+        cache.tx,
+        path,
+        owner
+    }: Raw,
+    inout to.{
+        cache.keys,
+        cache.recv_block,
+        cache.recv_generation,
+        cache.rx,
+        cache.send_generation,
+        cache.tx,
+        path,
+        owner
+    }: Raw,
     in dcid: Slice[u8],
     inout now: u64,
 )
@@ -958,7 +1004,16 @@ fn raw_transfer(
 // Use a separate transmit buffer for the PTO probe so the original
 // completed frame stays parked while the path proves that packet lost.
 fn raw_loss(
-    inout sender: Raw,
+    inout sender.{
+        cache.keys,
+        cache.recv_generation,
+        cache.rx,
+        cache.send_block,
+        cache.send_generation,
+        cache.tx,
+        path,
+        owner
+    }: Raw,
     inout receiver.{cache.keys, path}: Raw,
     inout tx: Socket,
     inout rx: Socket,
@@ -1068,12 +1123,7 @@ fn raw_exchange(
         Fail[CryptoError],
         Fail[WcErr],
         Fail[SpaceError],
-        Fail[FrameErr],
-        Fail[HdrErr],
-        Fail[AckErr],
         Fail[RecoveryError],
-        Fail[DatagramError],
-        Fail[ListenerError],
         Fail[LinkError]
     ] {
     if a.replay {
@@ -1220,8 +1270,28 @@ fn checked_raw_io(
 
 fn raw_io(
     rounds: u64,
-    inout sender: Raw,
-    inout receiver: Raw,
+    inout sender.{
+        cache.keys,
+        cache.recv_block,
+        cache.recv_generation,
+        cache.rx,
+        cache.send_block,
+        cache.send_generation,
+        cache.tx,
+        owner,
+        path
+    }: Raw,
+    inout receiver.{
+        cache.keys,
+        cache.recv_block,
+        cache.recv_generation,
+        cache.rx,
+        cache.send_block,
+        cache.send_generation,
+        cache.tx,
+        owner,
+        path
+    }: Raw,
     inout a: Peer,
     inout b: Peer,
     in client: BoundSocket,
@@ -1247,7 +1317,7 @@ fn raw_io(
         Fail[ListenerError],
         Fail[LinkError]
     ] {
-    let mut queue = launch_new(RAW_ENDPOINTS, CLIENT_ID.len(), LAUNCH_CAPACITY);
+    let mut queue = launch_new(RAW_ENDPOINTS, CLIENT_ID.as_bytes().len(), LAUNCH_CAPACITY);
     let a_slot = launch_register(inout queue, inout sender.path, in CLIENT_ID.as_bytes());
     let b_slot = launch_register(inout queue, inout receiver.path, in SERVER_ID.as_bytes());
     for i in 0..rounds {
@@ -1299,7 +1369,7 @@ fn raw_io(
     verified(queue.released == rounds *% RAW_ENDPOINTS && queue.reserved == queue.released);
     verified(launch_release(inout queue, a_slot, inout sender.path));
     verified(launch_release(inout queue, b_slot, inout receiver.path));
-    verified(idle(sink queue));
+    verified(idle(in queue));
     let sent = sender.path.report;
     let received = receiver.path.report;
     if a.replay {
@@ -1375,7 +1445,7 @@ fn shared_packet(
         Fail[ListenerError],
         Fail[LinkError]
     ] {
-    let mut t = listener_new(SHARED_PEERS, SHARED_PEERS, SERVER_ID.len());
+    let mut t = listener_new(SHARED_PEERS, SHARED_PEERS, SERVER_ID.as_bytes().len());
     let source = listener_register(inout t, in CLIENT_ID.as_bytes(), in "".as_bytes());
     let destination = listener_register(inout t, in SERVER_ID.as_bytes(), in "".as_bytes());
     let mut tx = sender_new(in t, source, MTU);

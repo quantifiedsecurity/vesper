@@ -94,6 +94,11 @@ pub fn read_str(inout reader: Reader, in bytes: Slice[u8], inout names: Names) -
     symbol
 }
 
+struct EffectArguments {
+    nodes: ChunkSeq[EffNode],
+    args: ChunkSeq[u32],
+}
+
 fn read_row(
     inout reader: Reader,
     in bytes: Slice[u8],
@@ -101,8 +106,7 @@ fn read_row(
     inout names: Names,
 ) -> u32 {
     let n = reader.word(in bytes);
-    let mut nodes: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut row = EffectArguments { nodes: ChunkSeq::new[EffNode](), args: ChunkSeq::new[u32]() };
     for i in 0..n {
         let has_label = reader.word(in bytes);
         let label = if has_label != 0 {
@@ -112,16 +116,12 @@ fn read_row(
         };
         let name = read_str(inout reader, in bytes, inout names);
         let arg_count = reader.word(in bytes);
-        let mut node_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let arg_start = n32(row.args.len());
         for j in 0..arg_count {
             let arg_ty = read_ty(inout reader, in bytes, inout types, inout names);
-            node_args.push(arg_ty);
+            row.args.push(arg_ty);
         }
-        let arg_start = n32(args.len());
-        for j in 0..node_args.len() {
-            args.push(u32_at(in node_args, j));
-        }
-        nodes.push(EffNode { label, name, a: arg_start, n: n32(arg_count) });
+        row.nodes.push(EffNode { label, name, a: arg_start, n: n32(arg_count) });
     }
     let has_tail = reader.word(in bytes);
     let tail = if has_tail != 0 {
@@ -129,12 +129,44 @@ fn read_row(
     } else {
         0
     };
-    types.mk_row(in nodes, in args, tail)
+    types.mk_row(in row.nodes, in row.args, tail)
 }
 
 // An inline type tree: 0 literal (neg, magnitude), 1 named (name, n,
 // args), 2 tuple (n, items), 3 function (n, n x (pass, type), result, row,
 // mode), 4 row, 5 infer.
+fn read_arguments(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout types: Types,
+    inout names: Names,
+) -> ChunkSeq[u32] {
+    let n = reader.word(in bytes);
+    let mut args = ChunkSeq::with_capacity[u32](n);
+    for i in 0..n {
+        let arg_ty = read_ty(inout reader, in bytes, inout types, inout names);
+        args.push(arg_ty);
+    }
+    args
+}
+
+fn read_parameters(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout types: Types,
+    inout names: Names,
+) -> (ChunkSeq[u32], ChunkSeq[u8]) {
+    let n = reader.word(in bytes);
+    let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    let mut passes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    for i in 0..n {
+        passes.push(wrapping_u8(reader.word(in bytes)));
+        let arg_ty = read_ty(inout reader, in bytes, inout types, inout names);
+        args.push(arg_ty);
+    }
+    (args, passes)
+}
+
 pub fn read_ty(
     inout reader: Reader,
     in bytes: Slice[u8],
@@ -149,32 +181,15 @@ pub fn read_ty(
     }
     if kind == 1 {
         let name = read_str(inout reader, in bytes, inout names);
-        let n = reader.word(in bytes);
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-        for i in 0..n {
-            let arg_ty = read_ty(inout reader, in bytes, inout types, inout names);
-            args.push(arg_ty);
-        }
+        let args = read_arguments(inout reader, in bytes, inout types, inout names);
         return types.named(name, in args);
     }
     if kind == 2 {
-        let n = reader.word(in bytes);
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-        for i in 0..n {
-            let arg_ty = read_ty(inout reader, in bytes, inout types, inout names);
-            args.push(arg_ty);
-        }
+        let args = read_arguments(inout reader, in bytes, inout types, inout names);
         return types.tuple(in args);
     }
     if kind == 3 {
-        let n = reader.word(in bytes);
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-        let mut passes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
-        for i in 0..n {
-            passes.push(wrapping_u8(reader.word(in bytes)));
-            let arg_ty = read_ty(inout reader, in bytes, inout types, inout names);
-            args.push(arg_ty);
-        }
+        let (args, passes) = read_parameters(inout reader, in bytes, inout types, inout names);
         let result = read_ty(inout reader, in bytes, inout types, inout names);
         let row = read_row(inout reader, in bytes, inout types, inout names);
         let mode = wrapping_u8(reader.word(in bytes));

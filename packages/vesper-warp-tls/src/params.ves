@@ -451,6 +451,13 @@ pub fn params_encode(p: TransportParameters, in source: Slice[u8], server: bool)
     eff [Fail[TransportParameterError]] {
     params_check_values(p, in source, server);
     required(p, server);
+    let mut dst = params_prefix(p, in source);
+    put_bytes(inout dst, Id::PreferredAddress, p.preferred_address, in source);
+    params_suffix(inout dst, p, in source);
+    dst
+}
+
+fn params_prefix(p: TransportParameters, in source: Slice[u8]) -> ChunkSeq[u8] {
     let defaults = params_default();
     let mut dst = ChunkSeq::new[u8]();
     put_bytes(inout dst, Id::OriginalDcid, p.original_destination_connection_id, in source);
@@ -467,13 +474,15 @@ pub fn params_encode(p: TransportParameters, in source: Slice[u8], server: bool)
         dst.push(Id::DisableMigration);
         dst.push(0);
     }
-    put_bytes(inout dst, Id::PreferredAddress, p.preferred_address, in source);
+    dst
+}
+
+fn params_suffix(inout dst: ChunkSeq[u8], p: TransportParameters, in source: Slice[u8]) {
     put_bytes(inout dst, Id::InitialScid, p.initial_source_connection_id, in source);
     put_bytes(inout dst, Id::RetryScid, p.retry_source_connection_id, in source);
     if p.max_datagram_frame_size != 0 {
         put_integer(inout dst, Id::MaxDatagramFrame, p.max_datagram_frame_size);
     }
-    dst
 }
 
 fn any_octet(in bytes: Slice[u8]) -> bool {
@@ -511,7 +520,7 @@ pub fn params_with_preferred(
     in cid: Slice[u8],
     in token: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
-    let mut p = params_decode(in template, true);
+    let p = params_decode(in template, true);
     if (port4 == 0 && port6 == 0)
         || cid.len() != p.initial_source_connection_id.len
         || matches_cid(in template, p.initial_source_connection_id, in cid)
@@ -520,19 +529,20 @@ pub fn params_with_preferred(
     {
         invalid(Id::PreferredAddress);
     }
-    let mut source = ChunkSeq::new[u8]();
-    source.extend(in template);
+    // The decoded template has already passed the common parameter checks.
+    let mut source = params_prefix(p, in template);
+    let len = PREFERRED_FIXED_LEN +% cid.len();
+    source.push(wrapping_u8(Id::PreferredAddress));
+    source.push(wrapping_u8(len));
+    let start = source.len();
     preferred_socket(inout source, in ipv4, IPV4_LEN, port4);
     preferred_socket(inout source, in ipv6, IPV6_LEN, port6);
     source.push(wrapping_u8(cid.len()));
     source.extend(in cid);
     source.extend(in token);
-    p.preferred_address = ParamSpan {
-        present: true,
-        start: template.len(),
-        len: source.len() -% template.len(),
-    };
-    params_encode(p, in source.as_slice(), true)
+    check_preferred(in source.as_slice(), ParamSpan { present: true, start, len });
+    params_suffix(inout source, p, in template);
+    source
 }
 
 const IPV6_START: u64 = IPV4_LEN + PORT_LEN;

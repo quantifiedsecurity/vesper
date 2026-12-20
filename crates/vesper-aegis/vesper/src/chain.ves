@@ -4,13 +4,9 @@
 // Rust crate. A failure raises an `AttestError` whose text code is in
 // `what_policy`.
 use @vesper/crypto::{EcdsaAlg, ecdsa_verify, zeros};
-use self::der_cert::{
-    parse_crl_this_update,
-    parse_raw_cert,
-    parse_spki_ec_key,
-    parse_spki_key_bits,
-};
+use self::der_cert::{parse_crl_this_update, parse_raw_cert, parse_spki_ec_key, parse_spki_key_bits};
 use self::error::{AttestError, ParseError, WHAT_PEM_MALFORMED, WHAT_PEM_NO_CERTIFICATES};
+use self::pem::{decode_pem_certificates, decode_pem_public_key};
 use self::pki_der::{
     E_CERT_EXPIRED,
     E_CERT_NOT_VALID_YET,
@@ -19,9 +15,8 @@ use self::pki_der::{
     E_UNKNOWN_REVOCATION_STATUS,
     byte_at,
     wget,
+    wset,
 };
-use self::time::unix_seconds;
-use self::pem::{decode_pem_certificates, decode_pem_public_key};
 use self::pki_path::{
     KIND_ANCHOR,
     KIND_CRL,
@@ -29,6 +24,14 @@ use self::pki_path::{
     KIND_MISSING_CRL,
     KIND_MISSING_ROOT_CRL,
     KIND_OK,
+    META_SPAN_WORDS,
+    M_CRLS,
+    M_INTERMEDIATES,
+    M_LEAF,
+    M_NOW,
+    M_ROOT,
+    M_SCOPE,
+    M_SPANS,
     SCOPE_EVERY_CERTIFICATE,
     SCOPE_NONE,
     anchor_check,
@@ -37,6 +40,7 @@ use self::pki_path::{
     verify_path as pki_verify_path,
     work_words,
 };
+use self::time::unix_seconds;
 use self::what_policy::{
     PKI_PLAIN_NAMES,
     PKI_TRAILING_DATA,
@@ -68,14 +72,14 @@ use self::what_policy::{
     WP_LEAF_KEY_CURVE,
     WP_LEAF_KEY_NOT_EC,
     WP_LEAF_KEY_SPKI,
-    WP_PKI_BARE,
-    WP_PKI_LEAF,
-    WP_PKI_ROOT,
     WP_PKIX_BITS,
     WP_PKIX_CURVE,
     WP_PKIX_DER,
     WP_PKIX_NOT_EC,
     WP_PKIX_NOT_PEM,
+    WP_PKI_BARE,
+    WP_PKI_LEAF,
+    WP_PKI_ROOT,
 };
 
 // Elliptic curves used by hardware attestation keys.
@@ -298,7 +302,7 @@ pub fn ec_from_raw_xy(curve: Curve, in xy: Slice[u8]) -> EcPublicKey eff [Fail[A
     let mut sec1: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](xy.len() +% SEC1_PREFIX_LEN);
     sec1.push(SEC1_UNCOMPRESSED);
     sec1.extend(in xy);
-    EcPublicKey { curve: curve, sec1: sec1 }
+    EcPublicKey { curve, sec1 }
 }
 
 // Build from an uncompressed SEC1 point (as in CCA realm tokens).
@@ -310,18 +314,14 @@ pub fn ec_from_sec1(curve: Curve, in sec1: Slice[u8]) -> EcPublicKey eff [Fail[A
     }
     let mut copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](sec1.len());
     copy.extend(in sec1);
-    EcPublicKey { curve: curve, sec1: copy }
+    EcPublicKey { curve, sec1: copy }
 }
 
 // Verify a fixed-width `r || s` ECDSA signature (SHA-256 for P-256, SHA-384
 // for P-384). The curve-point check is done by the crypto shim. `what` is the
 // text code of the `BadSignature` error.
-pub fn ec_verify_fixed(
-    in key: EcPublicKey,
-    in message: Slice[u8],
-    in r_s: Slice[u8],
-    what: u64
-) eff [Fail[AttestError], Ffi[Crypto]] {
+pub fn ec_verify_fixed(in key: EcPublicKey, in message: Slice[u8], in r_s: Slice[u8], what: u64)
+    eff [Fail[AttestError], Ffi[Crypto]] {
     if !ecdsa_verify(curve_fixed_alg(key.curve), in key.sec1.as_slice(), in message, in r_s) {
         Fail::raise(AttestError::AeBadSignature(what));
     }
@@ -369,7 +369,7 @@ fn ec_key_from_spki(
     }
     ec_from_sec1(
         parsed,
-        in spki_der[wget(in o, SPKI_EC_OUT_BITS_START)..wget(in o, SPKI_EC_OUT_BITS_END)]
+        in spki_der[wget(in o, SPKI_EC_OUT_BITS_START)..wget(in o, SPKI_EC_OUT_BITS_END)],
     )
 }
 
@@ -386,12 +386,8 @@ pub fn parse_spki_ec(in spki_der: Slice[u8]) -> EcPublicKey eff [Fail[AttestErro
     )
 }
 
-fn leaf_key_from_spki(
-    in leaf: Slice[u8],
-    s: u64,
-    e: u64,
-    curve: Curve
-) -> EcPublicKey eff [Fail[AttestError]] {
+fn leaf_key_from_spki(in leaf: Slice[u8], s: u64, e: u64, curve: Curve) -> EcPublicKey
+    eff [Fail[AttestError]] {
     ec_key_from_spki(
         in leaf[s..e],
         Option::Some(curve),
@@ -470,7 +466,7 @@ fn scope_word(s: RevocationScope) -> u64 {
 }
 
 // Appends the items of `l` to `blob` and their spans to `meta`.
-fn push_list(inout blob: ChunkSeq[u8], inout meta: ChunkSeq[u64], in l: DerList) {
+fn push_list(inout blob: ChunkSeq[u8], inout meta: Slice[u64], base: u64, in l: DerList) {
     let n = der_list_len(in l);
     let mut i: u64 = 0;
     loop {
@@ -482,8 +478,9 @@ fn push_list(inout blob: ChunkSeq[u8], inout meta: ChunkSeq[u64], in l: DerList)
         let e = der_list_end(in l, i);
         let all = l.blob.as_slice();
         blob.extend(in all[s..e]);
-        meta.push(at);
-        meta.push(blob.len());
+        let span = base +% i *% META_SPAN_WORDS;
+        wset(inout meta, span, at);
+        wset(inout meta, span +% 1, blob.len());
         i = i +% 1;
     }
 }
@@ -505,19 +502,20 @@ pub fn verify_path(
     let mut blob: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
         ((leaf.len() +% root.der.len()) +% intermediates.blob.len()) +% crls.blob.len(),
     );
-    let mut meta: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    meta.push(unix_seconds(now_ns));
-    meta.push(scope_word(scope));
-    meta.push(n_inter);
-    meta.push(n_crl);
-    meta.push(0);
+    let crl_base = M_SPANS +% n_inter *% META_SPAN_WORDS;
+    let mut meta = words(crl_base +% n_crl *% META_SPAN_WORDS);
+    wset(inout meta.as_slice_mut(), M_NOW, unix_seconds(now_ns));
+    wset(inout meta.as_slice_mut(), M_SCOPE, scope_word(scope));
+    wset(inout meta.as_slice_mut(), M_INTERMEDIATES, n_inter);
+    wset(inout meta.as_slice_mut(), M_CRLS, n_crl);
+    wset(inout meta.as_slice_mut(), M_LEAF, blob.len());
     blob.extend(in leaf);
-    meta.push(blob.len());
-    meta.push(blob.len());
+    wset(inout meta.as_slice_mut(), M_LEAF +% 1, blob.len());
+    wset(inout meta.as_slice_mut(), M_ROOT, blob.len());
     blob.extend(in root.der.as_slice());
-    meta.push(blob.len());
-    push_list(inout blob, inout meta, in intermediates);
-    push_list(inout blob, inout meta, in crls);
+    wset(inout meta.as_slice_mut(), M_ROOT +% 1, blob.len());
+    push_list(inout blob, inout meta.as_slice_mut(), M_SPANS, in intermediates);
+    push_list(inout blob, inout meta.as_slice_mut(), crl_base, in crls);
     let mut work = words(work_words(n_inter, n_crl));
     let mut res = words(OUT_WORDS);
     let kind = pki_verify_path(
@@ -582,7 +580,7 @@ pub fn verify_chain(
         in root,
         now_ns,
         in none,
-        RevocationScope::RsNone
+        RevocationScope::RsNone,
     );
     leaf_key_from_spki(in leaf, s, e, curve)
 }
@@ -676,10 +674,8 @@ fn raw_cert(in der: Slice[u8]) -> ChunkSeq[u64] eff [Fail[AttestError]] {
 // valid signature by `issuer`'s key, with one of the path algorithms. No
 // validity-period or extension checks: this is for pinned CA certificates,
 // which webpki will not verify as end entities.
-pub fn verify_issued_by(
-    in child: Slice[u8],
-    in issuer: Slice[u8]
-) eff [Fail[AttestError], Ffi[Crypto]] {
+pub fn verify_issued_by(in child: Slice[u8], in issuer: Slice[u8])
+    eff [Fail[AttestError], Ffi[Crypto]] {
     let c = raw_cert(in child);
     let i = raw_cert(in issuer);
     let cw = c.as_slice();
@@ -719,12 +715,12 @@ pub fn verify_issued_by(
     let (ka_s, ka_e) = sequence_contents(
         in issuer,
         wget(in iw, RAW_CERT_SPKI_ALG),
-        wget(in iw, RAW_CERT_SPKI_ALG +% 1)
+        wget(in iw, RAW_CERT_SPKI_ALG +% 1),
     );
     let (sa_s, sa_e) = sequence_contents(
         in child,
         wget(in cw, RAW_CERT_SIG_ALG),
-        wget(in cw, RAW_CERT_SIG_ALG +% 1)
+        wget(in cw, RAW_CERT_SIG_ALG +% 1),
     );
     // `sig_verify` takes every range in one blob: child, then issuer.
     let mut blob: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](child.len() +% issuer.len());
@@ -765,7 +761,7 @@ pub fn pem_certificates(in pem: Slice[u8]) -> DerList eff [Fail[AttestError]] {
         let res = decode_pem_certificates(
             in pem,
             inout der.as_slice_mut(),
-            inout spans.as_slice_mut()
+            inout spans.as_slice_mut(),
         );
         let status = res & PEM_STATUS_MASK;
         if status == PEM_STATUS_OK {

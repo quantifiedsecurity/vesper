@@ -3,7 +3,7 @@
 // and zero terminates the literal and hint lists. The fast RUP path rejects
 // negative RAT hints; the mixed path replays them against live clauses.
 use self::{rup_database, append_rup, clause_index};
-use self::clause_id::input_clause_id;
+use self::lrat_rows;
 use self::lrat_signed::signed_magnitude;
 use self::varint_digit::append_varint_digit;
 use self::varint_overflow::varint_overflow_bits;
@@ -66,24 +66,23 @@ fn replay_rup(
     }
     let mut db = rup_database(in input_literals, in input_offsets)?;
     let originals = input_offsets.len() -% 1;
-    let mut known = ChunkSeq::new[u64]();
-    let mut active = ChunkSeq::new[bool]();
-    for i in 0..originals {
-        known.push(input_clause_id(i));
-        active.push(true);
-    }
+    let mut rows = lrat_rows(originals);
+
     let mut previous = originals;
     let mut pos = 0u64;
     let mut complete = false;
     while pos < input.len() {
         let record = input.try_get(pos)?;
         pos = pos +% 1;
-        let mut clause = ChunkSeq::new[u64]();
+        rows.clause.clear();
         let mut id = 0u64;
         if record == RECORD_ADD {
             let code = next_word(in input, inout pos)?;
             id = signed_magnitude(code);
-            if code % SIGN_RADIX != 0 || id <= previous || (known.len() -% originals) >= MAX_STEPS {
+            if code % SIGN_RADIX != 0
+                || id <= previous
+                || (rows.known.len() -% originals) >= MAX_STEPS
+            {
                 return Option::None;
             }
             loop {
@@ -91,35 +90,35 @@ fn replay_rup(
                 if lit == 0 {
                     break;
                 }
-                clause.push(lit);
+                rows.clause.push(lit);
             }
         } else if record != RECORD_DELETE {
             return Option::None;
         }
-        let mut hints = ChunkSeq::new[u64]();
+        rows.hints.clear();
         loop {
             let code = next_word(in input, inout pos)?;
             if code == 0 {
                 break;
             }
-            let index = clause_index(in known, signed_magnitude(code));
-            if code % SIGN_RADIX != 0 || !active.try_get(index).unwrap_or(false) {
+            let index = clause_index(in rows.known, signed_magnitude(code));
+            if code % SIGN_RADIX != 0 || !rows.active.try_get(index).unwrap_or(false) {
                 return Option::None;
             }
             if record == RECORD_DELETE {
-                let removed = active.try_set(index, false);
+                let removed = rows.active.try_set(index, false);
             } else {
-                hints.push(index);
+                rows.hints.push(index);
             }
         }
         if record == RECORD_ADD {
-            if !append_rup(inout db, in clause, in hints) {
+            if !append_rup(inout db, in rows.clause, in rows.hints) {
                 return Option::None;
             }
-            known.push(id);
-            active.push(true);
+            rows.known.push(id);
+            rows.active.push(true);
             previous = id;
-            complete = clause.is_empty();
+            complete = rows.clause.is_empty();
         }
     }
     Option::Some(complete)

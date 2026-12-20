@@ -274,6 +274,8 @@ pub fn manifest_bytes(
 // tag 1 its digest words. `widths` are the circuit's node widths; k0 and
 // k1 key the table that finds a batch named twice. The errors and their
 // order are `parse_manifest`'s from the node count to the trailing bytes.
+const DIGEST_WORDS: u64 = 4;
+
 pub fn manifest_nodes(
     in body: Slice[u8],
     cursor0: u64,
@@ -287,6 +289,37 @@ pub fn manifest_nodes(
     k1: u64,
     inout budget: u64,
 ) -> ChunkSeq[u64] eff [Fail[CpErr]] {
+    // One width and four 64-bit digest words.
+    region digests(cap = 40) {
+        decode_nodes[digests: Region](
+            in body,
+            cursor0,
+            in widths,
+            ticks,
+            max_rows,
+            max_nodes,
+            max_total_rows,
+            max_total_cells,
+            k0,
+            k1,
+            inout budget,
+        )
+    }
+}
+
+fn decode_nodes[r: Region](
+    in body: Slice[u8],
+    cursor0: u64,
+    in widths: Slice[u64],
+    ticks: u64,
+    max_rows: u64,
+    max_nodes: u64,
+    max_total_rows: u64,
+    max_total_cells: u64,
+    k0: u64,
+    k1: u64,
+    inout budget: u64,
+) -> ChunkSeq[u64] eff [r: Region, Fail[CpErr]] {
     let mut cursor = cursor0;
     let nodes = read_int(in body, inout cursor, 4, inout budget);
     if nodes != widths.len() || nodes > max_nodes {
@@ -297,10 +330,12 @@ pub fn manifest_nodes(
     let mut total_cells: u64 = 0;
     let mut batch_rows: u64 = 0;
     // The batches named so far, as rows of their four digest words.
-    let mut four = ChunkSeq::new[u64]();
-    four.push(4);
+
+    let mut four = r.seq[u64]();
+    four.push(DIGEST_WORDS);
     let mut seen: ZAcc = acc_new(in four.as_slice(), MAX_U64, k0, k1);
-    let mut digest = ChunkSeq::new[i64]();
+    let mut digest = r.seq[i64]();
+    digest.reserve_exact(DIGEST_WORDS);
     for i in 0..nodes {
         let width = read_int(in body, inout cursor, 4, inout budget);
         let rows = read_int(in body, inout cursor, 8, inout budget);
@@ -336,7 +371,7 @@ pub fn manifest_nodes(
                 Fail::raise(CpErr::State);
             }
             digest.clear();
-            for k in 0..4 {
+            for k in 0..DIGEST_WORDS {
                 digest.push(wrapping_i64(le64(in body, d +% k *% WORD_BYTES)));
             }
             let before = word(in seen.counts, 0);
@@ -344,7 +379,7 @@ pub fn manifest_nodes(
             if word(in seen.counts, 0) == before {
                 Fail::raise(CpErr::NamedTwice);
             }
-            for k in 0..4 {
+            for k in 0..DIGEST_WORDS {
                 r#out.push(wrapping_u64(cell(in digest.as_slice(), k)));
             }
             r#out.push(lo);

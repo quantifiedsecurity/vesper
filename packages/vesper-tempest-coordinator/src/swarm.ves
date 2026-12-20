@@ -543,6 +543,8 @@ fn inspect_all(inout s: Swarm) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] 
     let mut arena = ChunkSeq::new[RaftEntry]();
     let mut offsets = ChunkSeq::new[u64]();
     let mut lengths = ChunkSeq::new[u64]();
+    offsets.resize(widen_u64(s.nodes), 0);
+    lengths.resize(widen_u64(s.nodes), 0);
     let mut converged = true;
     for id in 0..s.nodes {
         let snapshot = call_snapshot(node(in s, id), in inspect())?;
@@ -567,8 +569,8 @@ fn inspect_all(inout s: Swarm) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] 
                 cmd: snapshot.log_cmds.try_get(i).unwrap_or(0),
             });
         }
-        offsets.push(first);
-        lengths.push(log_len);
+        let _ = offsets.try_set(widen_u64(id), first);
+        let _ = lengths.try_set(widen_u64(id), log_len);
         let last = arena.len();
         let at = s.now;
         checker_core_committed(
@@ -733,14 +735,24 @@ fn epoch(inout s: Swarm, leader: u32, follower: Option[u32], seed: u64) -> Resul
         },
         Option::None => {},
     }
-    let mut eligible = ChunkSeq::new[u32]();
+    // Draw one index from the same ascending list without storing the candidates.
+    let mut eligible: u64 = 0;
     for id in 0..s.nodes {
         if id != leader && !is_follower(follower, id) {
-            eligible.push(id);
+            eligible = eligible +% 1;
         }
     }
-    let pick = random_range(inout s.rng, 0, eligible.len() -% 1);
-    let replacement = eligible.try_get(pick).unwrap_or(0);
+    let mut pick = random_range(inout s.rng, 0, eligible -% 1);
+    let mut replacement: u32 = 0;
+    for id in 0..s.nodes {
+        if id != leader && !is_follower(follower, id) {
+            if pick == 0 {
+                replacement = id;
+                break;
+            }
+            pick = pick -% 1;
+        }
+    }
 
     // In a directional majority ring grants cannot get back. Probe
     // this again after recovery, without resetting votes or terms.

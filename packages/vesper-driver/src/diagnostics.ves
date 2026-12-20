@@ -255,6 +255,14 @@ pub fn format_raw_diagnostics(in reason: Slice[u8], in stream: Slice[u8]) -> Chu
     r#out
 }
 
+fn read_words(in b: Slice[u8], inout at: u64, count: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    for _ in 0..count {
+        words.push(read_u64(in b, inout at));
+    }
+    words
+}
+
 fn pack_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let n = bytes.len();
@@ -394,14 +402,12 @@ pub fn package_error_lines_words(in input: Str) -> ChunkSeq[u64] {
     let file_r = read_span_slice(in b, inout at);
     let code_r = read_span_slice(in b, inout at);
     let msg_r = read_span_slice(in b, inout at);
-    let m = format_manifest_error(
+    let mut combined = format_manifest_error(
         in b[file_r.start..file_r.end],
         in b[code_r.start..code_r.end],
         in b[msg_r.start..msg_r.end],
     );
     let u = format_unlocated_error(in b[code_r.start..code_r.end], in b[msg_r.start..msg_r.end]);
-    let mut combined: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_bytes(inout combined, in m.as_slice());
     push_bytes(inout combined, in u.as_slice());
     pack_bytes(in combined.as_slice())
 }
@@ -605,10 +611,7 @@ pub fn remap_diagnostics_json_words(in input: Str) -> ChunkSeq[u64] {
     let mut at: u64 = 0;
     let segs = read_u64(in b, inout at);
     let total_words = segs *% MAP_SEG_WORDS;
-    let mut map_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _i in 0..total_words {
-        map_words.push(read_u64(in b, inout at));
-    }
+    let map_words = read_words(in b, inout at, total_words);
     let remapped = remap_diagnostics_stream(in map_words.as_slice(), in b[at..b.len()]);
     let json = diagnostics_json(in remapped.as_slice());
     pack_bytes(in json.as_slice())
@@ -722,10 +725,7 @@ pub fn source_map_helpers_words(in input: Str) -> ChunkSeq[u64] {
     let b = input.as_bytes();
     let mut at: u64 = 0;
     let n_files = read_u64(in b, inout at);
-    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _i in 0..(n_files *% FILE_RANGE_WORDS) {
-        ranges.push(read_u64(in b, inout at));
-    }
+    let ranges = read_words(in b, inout at, (n_files *% FILE_RANGE_WORDS));
     let query_off = read_u64(in b, inout at);
     let text_r = read_span_slice(in b, inout at);
     let line_off = read_u64(in b, inout at);
@@ -759,23 +759,7 @@ pub fn localize_diagnostics_stream(
     in pairs_stream: Slice[u8],
     in diag_stream: Slice[u8],
 ) -> ChunkSeq[u8] {
-    let mut f_at: u64 = 0;
-    let n_files = read_u64(in files_stream, inout f_at);
-    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut disp_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut text_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _i in 0..n_files {
-        let base = read_u64(in files_stream, inout f_at);
-        let disp = read_span_slice(in files_stream, inout f_at);
-        let txt = read_span_slice(in files_stream, inout f_at);
-        ranges.push(base);
-        ranges.push(txt.end -% txt.start);
-        disp_spans.push(disp.start);
-        disp_spans.push(disp.end);
-        text_spans.push(txt.start);
-        text_spans.push(txt.end);
-    }
-
+    let mut files = diagnostic_files(in files_stream);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut d_at: u64 = 0;
     let count = read_u64(in diag_stream, inout d_at);
@@ -803,7 +787,7 @@ pub fn localize_diagnostics_stream(
         let code = diag_stream[code_r.start..code_r.end];
         let demangled_msg = demangle_text(in diag_stream[msg_r.start..msg_r.end], in pairs_stream);
 
-        match source_map_file_at(in ranges.as_slice(), span_start) {
+        match source_map_file_at(in files.ranges.as_slice(), span_start) {
             Option::None => {
                 push_len_bytes(inout r#out, in "Loom.toml".as_bytes());
                 push_len_bytes(inout r#out, in code);
@@ -832,11 +816,11 @@ pub fn localize_diagnostics_stream(
             },
             Option::Some(fidx) => {
                 let pair_idx = fidx *% FILE_RANGE_WORDS;
-                let f_base = at_word(in ranges.as_slice(), pair_idx);
-                let f_len = at_word(in ranges.as_slice(), pair_idx +% 1);
+                let f_base = at_word(in files.ranges.as_slice(), pair_idx);
+                let f_len = at_word(in files.ranges.as_slice(), pair_idx +% 1);
                 let f_end = f_base +% f_len;
-                let d_s = at_word(in disp_spans.as_slice(), pair_idx);
-                let d_e = at_word(in disp_spans.as_slice(), pair_idx +% 1);
+                let d_s = at_word(in files.disp_spans.as_slice(), pair_idx);
+                let d_e = at_word(in files.disp_spans.as_slice(), pair_idx +% 1);
 
                 let local_start = span_start -% f_base;
                 let local_end = if span_start >= f_base && span_end <= f_end {
@@ -877,10 +861,10 @@ pub fn localize_diagnostics_stream(
                     }
                 }
 
-                let mut help_buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                files.help_buf.clear();
                 let mut any_help = has_help != 0;
                 if any_help {
-                    push_bytes(inout help_buf, in diag_stream[help_r.start..help_r.end]);
+                    push_bytes(inout files.help_buf, in diag_stream[help_r.start..help_r.end]);
                 }
                 if is_sugar_rejection_code(in code) {
                     let mut r_at3 = rel_start_at;
@@ -889,14 +873,20 @@ pub fn localize_diagnostics_stream(
                         let re = read_u64(in diag_stream, inout r_at3);
                         let rm = read_span_slice(in diag_stream, inout r_at3);
                         if !(rs >= f_base && re <= f_end) {
-                            match source_map_file_at(in ranges.as_slice(), rs) {
+                            match source_map_file_at(in files.ranges.as_slice(), rs) {
                                 Option::Some(oidx) => {
                                     let opair = oidx *% FILE_RANGE_WORDS;
-                                    let obase = at_word(in ranges.as_slice(), opair);
-                                    let od_s = at_word(in disp_spans.as_slice(), opair);
-                                    let od_e = at_word(in disp_spans.as_slice(), (opair +% 1));
-                                    let ot_s = at_word(in text_spans.as_slice(), opair);
-                                    let ot_e = at_word(in text_spans.as_slice(), (opair +% 1));
+                                    let obase = at_word(in files.ranges.as_slice(), opair);
+                                    let od_s = at_word(in files.disp_spans.as_slice(), opair);
+                                    let od_e = at_word(
+                                        in files.disp_spans.as_slice(),
+                                        (opair +% 1),
+                                    );
+                                    let ot_s = at_word(in files.text_spans.as_slice(), opair);
+                                    let ot_e = at_word(
+                                        in files.text_spans.as_slice(),
+                                        (opair +% 1),
+                                    );
                                     let off = rs -% obase;
                                     let otxt = files_stream[ot_s..ot_e];
                                     let valid_boundary = off <= otxt.len()
@@ -905,17 +895,20 @@ pub fn localize_diagnostics_stream(
                                                 != UTF8_CONT_TAG);
                                     if valid_boundary {
                                         let lc = line_col_at(in otxt, off);
-                                        if help_buf.len() > 0 {
-                                            help_buf.push(CH_LF);
+                                        if files.help_buf.len() > 0 {
+                                            files.help_buf.push(CH_LF);
                                         }
-                                        push_bytes(inout help_buf, in files_stream[od_s..od_e]);
-                                        push_str(inout help_buf, in ":");
-                                        push_u64(inout help_buf, lc.line);
-                                        push_str(inout help_buf, in ":");
-                                        push_u64(inout help_buf, lc.col);
-                                        push_str(inout help_buf, in ": ");
                                         push_bytes(
-                                            inout help_buf,
+                                            inout files.help_buf,
+                                            in files_stream[od_s..od_e],
+                                        );
+                                        push_str(inout files.help_buf, in ":");
+                                        push_u64(inout files.help_buf, lc.line);
+                                        push_str(inout files.help_buf, in ":");
+                                        push_u64(inout files.help_buf, lc.col);
+                                        push_str(inout files.help_buf, in ": ");
+                                        push_bytes(
+                                            inout files.help_buf,
                                             in diag_stream[rm.start..rm.end],
                                         );
                                         any_help = true;
@@ -927,7 +920,7 @@ pub fn localize_diagnostics_stream(
                     }
                 }
                 if any_help {
-                    let d_help = demangle_text(in help_buf.as_slice(), in pairs_stream);
+                    let d_help = demangle_text(in files.help_buf.as_slice(), in pairs_stream);
                     push_u64_le(inout r#out, 1);
                     push_len_bytes(inout r#out, in d_help.as_slice());
                 } else {
@@ -937,6 +930,34 @@ pub fn localize_diagnostics_stream(
         }
     }
     r#out
+}
+
+struct DiagnosticFiles {
+    ranges: ChunkSeq[u64],
+    disp_spans: ChunkSeq[u64],
+    text_spans: ChunkSeq[u64],
+    help_buf: ChunkSeq[u8],
+}
+
+fn diagnostic_files(in files_stream: Slice[u8]) -> DiagnosticFiles {
+    let mut f_at: u64 = 0;
+    let n_files = read_u64(in files_stream, inout f_at);
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut disp_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut text_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _i in 0..n_files {
+        let base = read_u64(in files_stream, inout f_at);
+        let disp = read_span_slice(in files_stream, inout f_at);
+        let txt = read_span_slice(in files_stream, inout f_at);
+        ranges.push(base);
+        ranges.push(txt.end -% txt.start);
+        disp_spans.push(disp.start);
+        disp_spans.push(disp.end);
+        text_spans.push(txt.start);
+        text_spans.push(txt.end);
+    }
+
+    DiagnosticFiles { ranges, disp_spans, text_spans, help_buf: ChunkSeq::new[u8]() }
 }
 
 // JIT test entrypoint: `[files_len, files_stream, pairs_len, pairs_stream, diag_stream...]`

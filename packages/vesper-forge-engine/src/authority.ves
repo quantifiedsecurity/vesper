@@ -50,7 +50,7 @@ pub fn empty_sets() -> EffectSets {
     EffectSets { starts: ChunkSeq::new[u64](), words: ChunkSeq::new[u64]() }
 }
 
-pub fn begin_set(inout sets: EffectSets) {
+pub fn begin_set(inout sets.{starts, words}: EffectSets) {
     sets.starts.push(sets.words.len());
 }
 
@@ -58,7 +58,7 @@ fn bit_mask(index: u64) -> u64 {
     wrapping_shl_u64(1, wrapping_u32(index % WORD_BITS))
 }
 
-pub fn include_effect(inout sets: EffectSets, index: u64) {
+pub fn include_effect(inout sets.{words, starts}: EffectSets, index: u64) {
     let start = field(sets.starts, sets.starts.len() -% 1);
     let word = start +% (index / WORD_BITS);
     if word >= sets.words.len() {
@@ -150,28 +150,18 @@ fn requirement(
 ) -> u64 {
     let start = field(effects.params, owner);
     let stop = field(effects.params, owner +% 1);
-    let mut args = ChunkSeq::new[u8]();
-    let mut display = ChunkSeq::new[u8]();
-    put(inout display, in "[");
-    for i in start..stop {
-        let lo = field(effects.offsets, i);
-        let hi = field(effects.offsets, i +% 1);
-        let sym = symbol(in names, in effects.spellings.as_slice(), lo, hi);
-        let mut key = ChunkSeq::new[u8]();
-        put(inout key, in "[\"vesper.forge.authority-type/1\",");
-        if !qualified(inout key, in types, in names, vars.get(sym), 0) {
-            return NONE;
-        }
-        put(inout key, in "]");
-        if i != start {
-            put(inout args, in ",");
-            put(inout display, in ", ");
-        }
-        put_string(inout display, in key.as_slice());
-        put(inout args, in "{\"Text\":");
-        put_string(inout args, in key.as_slice());
-        put(inout args, in "}");
-    }
+    let (args, display) = match argument_text(
+        in effects.offsets,
+        in effects.spellings,
+        start,
+        stop,
+        in types,
+        in names,
+        in vars,
+    ) {
+        Option::Some(text) => text,
+        Option::None => return NONE,
+    };
     // Graph nodes share a slot whenever the effect and its full argument
     // list match. The digest uses BTreeSet order, independent of call order.
     let slot = effects.owners.len();
@@ -196,7 +186,6 @@ fn requirement(
         pos = i;
         break;
     }
-    put(inout display, in "]");
     effects.display.extend(in display.as_slice());
     effects.display_ends.push(effects.display.len());
     effects.owners.push(owner);
@@ -269,8 +258,12 @@ pub fn derive_graph(
     let bounds = bounds_new();
     let count = x.fn_item.len();
     let mut symbols = ChunkSeq::new[u32]();
+    symbols.resize(count, 0);
     for fi in 0..count {
-        symbols.push(l.ctx.names.lookup(in source[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)]));
+        let _ = symbols.try_set(
+            fi,
+            l.ctx.names.lookup(in source[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)]),
+        );
     }
     for fi in 0..count {
         let sym = symbols.try_get(fi).unwrap_or(0);
@@ -406,6 +399,11 @@ copy struct Violation {
 
 // Breadth-first traversal gives a shortest witness to each required
 // effect. Save even granted requirements for successful audits.
+struct WitnessSearch {
+    paths: ChunkSeq[u64],
+    queue: ChunkSeq[u64],
+}
+
 fn apply_grants(
     inout x.{
         requirements,
@@ -435,11 +433,10 @@ fn apply_grants(
 ) -> bool {
     let req_kinds = BUILTIN_REQUIREMENTS +% x.effects.owners.len();
     let mut violations = ChunkSeq::new[Violation]();
-    let mut paths = ChunkSeq::new[u64]();
+    let mut scratch = WitnessSearch { paths: ChunkSeq::new[u64](), queue: ChunkSeq::new[u64]() };
     let mut first_fn = NONE;
     // Reuse the traversal storage for every operation.
     let mut seen = ChunkSeq::new[u64]();
-    let mut queue = ChunkSeq::new[u64]();
     let mut witness = ChunkSeq::new[u64]();
     for o in 0..x.op_fn.len() {
         begin_set(inout x.requirements);
@@ -455,11 +452,11 @@ fn apply_grants(
         seen.try_set(callee, SEEN_ROOT);
         witness.clear();
         witness.resize(req_kinds, NONE);
-        queue.clear();
-        queue.push(callee);
+        scratch.queue.clear();
+        scratch.queue.push(callee);
         let mut head: u64 = 0;
-        while head < queue.len() {
-            let d = field(queue, head);
+        while head < scratch.queue.len() {
+            let d = field(scratch.queue, head);
             head = head +% 1;
             for bit in 0..req_kinds {
                 if field(witness, bit) == NONE && has_effect(in x.direct, d, bit) {
@@ -471,7 +468,7 @@ fn apply_grants(
                 let next = field(x.calls, first +% e);
                 if next < x.direct.starts.len() && field(seen, next) == SEEN_NONE {
                     seen.try_set(next, d +% SEEN_PARENT_OFFSET);
-                    queue.push(next);
+                    scratch.queue.push(next);
                 }
             }
         }
@@ -503,16 +500,16 @@ fn apply_grants(
                 }
                 if caller < first_fn {
                     violations.clear();
-                    paths.clear();
+                    scratch.paths.clear();
                     first_fn = caller;
                 }
                 if path_first == NONE {
                     // Follow parents only for a denied requirement. The
                     // final report reads this range from root to leaf.
-                    path_first = paths.len();
+                    path_first = scratch.paths.len();
                     let mut cur = end;
                     loop {
-                        paths.push(field(x.fn_item, cur));
+                        scratch.paths.push(field(x.fn_item, cur));
                         let up = field(seen, cur);
                         if up <= SEEN_ROOT {
                             break;
@@ -526,38 +523,39 @@ fn apply_grants(
                     item: field(x.fn_item, callee),
                     requirement: bit +% 1,
                     path_first,
-                    path_count: paths.len() -% path_first,
+                    path_count: scratch.paths.len() -% path_first,
                 });
             }
         }
     }
     // Reuse the queue's index storage for the sorted violation rows.
     // Insert only the first occurrence of each key to retain its witness.
-    let mut order = queue;
-    order.clear();
+    scratch.queue.clear();
     for i in 0..violations.len() {
         let mut lo: u64 = 0;
-        let mut hi = order.len();
+        let mut hi = scratch.queue.len();
         while lo < hi {
             let mid = lo +% ((hi -% lo) / 2);
-            if violation_before(in violations.as_slice(), field(order, mid), i) {
+            if violation_before(in violations.as_slice(), field(scratch.queue, mid), i) {
                 lo = mid +% 1;
             } else {
                 hi = mid;
             }
         }
-        if lo < order.len() && !violation_before(in violations.as_slice(), i, field(order, lo)) {
+        if lo < scratch.queue.len()
+            && !violation_before(in violations.as_slice(), i, field(scratch.queue, lo))
+        {
             continue;
         }
-        let mut j = order.len();
-        order.push(i);
+        let mut j = scratch.queue.len();
+        scratch.queue.push(i);
         while j > lo {
-            order.try_set(j, field(order, j -% 1));
+            scratch.queue.try_set(j, field(scratch.queue, j -% 1));
             j = j -% 1;
         }
-        order.try_set(lo, i);
+        scratch.queue.try_set(lo, i);
     }
-    for i in order {
+    for i in scratch.queue {
         let v = match violations.try_get(i) {
             Option::Some(row) => row,
             Option::None => return false,
@@ -571,7 +569,7 @@ fn apply_grants(
         let mut i = v.path_count;
         while i > 0 {
             i = i -% 1;
-            x.viol_path.push(field(paths, v.path_first +% i));
+            x.viol_path.push(field(scratch.paths, v.path_first +% i));
         }
     }
     true
@@ -602,4 +600,44 @@ fn violation_before(in rows: Slice[Violation], left: u64, right: u64) -> bool {
         return a.item < b.item;
     }
     a.requirement < b.requirement
+}
+
+fn argument_text(
+    in offsets: ChunkSeq[u64],
+    in spellings: ChunkSeq[u8],
+    start: u64,
+    stop: u64,
+    in types: Types,
+    in names: Names,
+    in vars: Vars,
+) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] {
+    let mut args = ChunkSeq::new[u8]();
+    let mut display = ChunkSeq::new[u8]();
+    put(inout display, in "[");
+    for i in start..stop {
+        let lo = field(offsets, i);
+        let hi = field(offsets, i +% 1);
+        let sym = symbol(in names, in spellings.as_slice(), lo, hi);
+        let key = argument_key(in types, in names, vars.get(sym))?;
+        if i != start {
+            put(inout args, in ",");
+            put(inout display, in ", ");
+        }
+        put_string(inout display, in key.as_slice());
+        put(inout args, in "{\"Text\":");
+        put_string(inout args, in key.as_slice());
+        put(inout args, in "}");
+    }
+    put(inout display, in "]");
+    Option::Some((args, display))
+}
+
+fn argument_key(in types: Types, in names: Names, ty: u32) -> Option[ChunkSeq[u8]] {
+    let mut key = ChunkSeq::new[u8]();
+    put(inout key, in "[\"vesper.forge.authority-type/1\",");
+    if !qualified(inout key, in types, in names, ty, 0) {
+        return Option::None;
+    }
+    put(inout key, in "]");
+    Option::Some(key)
 }

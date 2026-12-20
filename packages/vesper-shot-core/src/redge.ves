@@ -48,6 +48,8 @@ const WINDING_UP: i32 = 1;
 // The line edges of one path: per edge the first and last super scanline,
 // the 16.16 x at the first one, the 16.16 step per scanline and the winding.
 pub struct Edges {
+    // Reuse point storage across successive path verbs and clip subdivisions.
+    work: ChunkSeq[ChunkSeq[f32]],
     pub first: ChunkSeq[i32],
     pub last: ChunkSeq[i32],
     pub x: ChunkSeq[i32],
@@ -61,8 +63,22 @@ pub struct Edges {
     pub clip_h: f32,
 }
 
+fn take_points(inout pool: ChunkSeq[ChunkSeq[f32]]) -> ChunkSeq[f32] {
+    match pool.pop() {
+        Option::Some(points) => points,
+        Option::None => ChunkSeq::new[f32](),
+    }
+}
+
+fn return_points(inout pool: ChunkSeq[ChunkSeq[f32]], sink points: ChunkSeq[f32]) {
+    let mut buf = points;
+    buf.clear();
+    pool.push(sink buf);
+}
+
 pub fn edges_new(capacity: u64) -> Edges {
     Edges {
+        work: ChunkSeq::new[ChunkSeq[f32]](),
         first: ChunkSeq::with_capacity[i32](capacity),
         last: ChunkSeq::with_capacity[i32](capacity),
         x: ChunkSeq::with_capacity[i32](capacity),
@@ -77,7 +93,9 @@ pub fn edges_new(capacity: u64) -> Edges {
     }
 }
 
-pub fn edges_clear(inout e: Edges) {
+pub fn edges_clear(
+    inout e.{chain, clip_h, clip_w, cont, dx, first, last, line, succ, wind, x}: Edges
+) {
     e.first.clear();
     e.last.clear();
     e.x.clear();
@@ -182,23 +200,23 @@ fn chop_quad_at_y_extrema(in src: ChunkSeq[f32], inout dst: ChunkSeq[f32]) -> u6
 }
 
 // The roots of `a t^2 + b t + c` strictly inside (0, 1), ascending.
-pub fn find_unit_quad_roots(a: f32, b: f32, c: f32, inout roots: ChunkSeq[f32]) {
+pub fn find_unit_quad_roots(a: f32, b: f32, c: f32) -> (u64, f32, f32) {
     let mut t: f32 = 0.0;
     if is_zero(a) {
         if valid_unit_divide(0.0 - c, b, inout t) {
-            roots.push(t);
+            return (1, t, 0.0);
         }
-        return;
+        return (0, 0.0, 0.0);
     }
     let wb = widen_f64(b);
     let mut dr = wb * wb - 4.0 * widen_f64(a) * widen_f64(c);
     if dr < 0.0 {
-        return;
+        return (0, 0.0, 0.0);
     }
     dr = sqrt(dr);
     let r = nearest_f32(dr);
     if r != r || r > 3.4028235e38 {
-        return;
+        return (0, 0.0, 0.0);
     }
     let mut q = (0.0 - (b + r)) / 2.0;
     if b < 0.0 {
@@ -221,17 +239,13 @@ pub fn find_unit_quad_roots(a: f32, b: f32, c: f32, inout roots: ChunkSeq[f32]) 
     }
     if count == 2 {
         if first > second {
-            roots.push(second);
-            roots.push(first);
-        } else if same_value(first, second) {
-            roots.push(first);
-        } else {
-            roots.push(first);
-            roots.push(second);
+            return (count, second, first);
         }
-    } else if count == 1 {
-        roots.push(first);
+        if same_value(first, second) {
+            return (1, first, 0.0);
+        }
     }
+    (count, first, second)
 }
 
 // One chop of a cubic (`chop_cubic_at2`): the 7 points in `dst` at `at`.
@@ -267,14 +281,16 @@ fn chop_cubic_once(in src: ChunkSeq[f32], from: u64, t: f32, inout dst: ChunkSeq
 
 // Chops a cubic (four points in `src`) at its y extrema into `dst`
 // (4, 7 or 10 points): the number of extra cubics.
-fn chop_cubic_at_y_extrema(in src: ChunkSeq[f32], inout dst: ChunkSeq[f32]) -> u64 {
+fn chop_cubic_at_y_extrema(
+    inout first: ChunkSeq[f32],
+    in src: ChunkSeq[f32],
+    inout dst: ChunkSeq[f32],
+) -> u64 {
     let a = pt_y(in src, 0);
     let b = pt_y(in src, 1);
     let c = pt_y(in src, 2);
     let d = pt_y(in src, 3);
-    let mut roots = ChunkSeq::new[f32]();
-    find_unit_quad_roots(d - a + 3.0 * (b - c), 2.0 * (a - b - b + c), b - a, inout roots);
-    let n = roots.len();
+    let (n, t0, t1) = find_unit_quad_roots(d - a + 3.0 * (b - c), 2.0 * (a - b - b + c), b - a);
     if n == 0 {
         let mut i: u64 = 0;
         while i < 4 {
@@ -284,8 +300,6 @@ fn chop_cubic_at_y_extrema(in src: ChunkSeq[f32], inout dst: ChunkSeq[f32]) -> u
         return 0;
     }
     // chop_cubic_at: the first chop of `src`, then of what remains.
-    let t0 = at_f32(in roots, 0);
-    let mut first = ChunkSeq::new[f32]();
     chop_cubic_once(in src, 0, t0, inout first);
     if n == 1 {
         let mut i: u64 = 0;
@@ -304,16 +318,9 @@ fn chop_cubic_at_y_extrema(in src: ChunkSeq[f32], inout dst: ChunkSeq[f32]) -> u
         push_pt(inout dst, pt_x(in first, i), pt_y(in first, i));
         i = i +% 1;
     }
-    let t1 = at_f32(in roots, 1);
     let mut renorm: f32 = 0.0;
     if valid_unit_divide(t1 - t0, 1.0 - t0, inout renorm) {
-        let mut second = ChunkSeq::new[f32]();
-        chop_cubic_once(in first, 3, renorm, inout second);
-        let mut j: u64 = 0;
-        while j < 7 {
-            push_pt(inout dst, pt_x(in second, j), pt_y(in second, j));
-            j = j +% 1;
-        }
+        chop_cubic_once(in first, 3, renorm, inout dst);
     } else {
         let mut j: u64 = 3;
         while j < 7 {
@@ -748,31 +755,35 @@ fn cubic_edge(
 }
 
 fn push_quad_edges(
-    inout e.{chain, cont, dx, first, last, line, succ, wind, x}: Edges,
+    inout e.{work, chain, cont, dx, first, last, line, succ, wind, x}: Edges,
     in pts: ChunkSeq[f32],
     shift: i32,
 ) {
-    let mut mono = ChunkSeq::new[f32]();
+    let mut mono = take_points(inout e.work);
     let n = chop_quad_at_y_extrema(in pts, inout mono);
     let mut i: u64 = 0;
     while i <= n {
         quad_edge(inout e, in mono, i *% 2, shift);
         i = i +% 1;
     }
+    return_points(inout e.work, sink mono);
 }
 
 fn push_cubic_edges(
-    inout e.{chain, cont, dx, first, last, line, succ, wind, x}: Edges,
+    inout e.{work, chain, cont, dx, first, last, line, succ, wind, x}: Edges,
     in pts: ChunkSeq[f32],
     shift: i32,
 ) {
-    let mut mono = ChunkSeq::new[f32]();
-    let n = chop_cubic_at_y_extrema(in pts, inout mono);
+    let mut mono = take_points(inout e.work);
+    let mut first = take_points(inout e.work);
+    let n = chop_cubic_at_y_extrema(inout first, in pts, inout mono);
+    return_points(inout e.work, sink first);
     let mut i: u64 = 0;
     while i <= n {
         cubic_edge(inout e, in mono, i *% 3, shift);
         i = i +% 1;
     }
+    return_points(inout e.work, sink mono);
 }
 
 // ------------------------------------------------------------ edge clipper
@@ -842,7 +853,7 @@ fn sect_v(x0: f32, y0: f32, x1: f32, y1: f32, x: f32) -> f32 {
 // and below the clip vanish, the parts left and right become vertical lines
 // on the clip's sides.
 fn clip_line(
-    inout e.{cont, dx, first, last, line, succ, wind, x, clip_h, clip_w}: Edges,
+    inout e.{work, cont, dx, first, last, line, succ, wind, x, clip_h, clip_w}: Edges,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -900,8 +911,8 @@ fn clip_line(
     let jy0 = if j0 == 0 { ty0 } else { ty1 };
     let jx1 = if j1 == 0 { tx0 } else { tx1 };
     let jy1 = if j1 == 0 { ty0 } else { ty1 };
-    let mut xs = ChunkSeq::new[f32]();
-    let mut ys = ChunkSeq::new[f32]();
+    let mut xs = take_points(inout e.work);
+    let mut ys = take_points(inout e.work);
     if jx1 <= 0.0 {
         xs.push(0.0);
         ys.push(ty0);
@@ -953,10 +964,12 @@ fn clip_line(
         );
         k = k +% 1;
     }
+    return_points(inout e.work, sink ys);
+    return_points(inout e.work, sink xs);
 }
 
 fn emit_line(
-    inout e.{cont, dx, first, last, line, succ, wind, x, clip_h, clip_w}: Edges,
+    inout e.{work, cont, dx, first, last, line, succ, wind, x, clip_h, clip_w}: Edges,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -992,14 +1005,21 @@ fn chop_quad_at_x_extrema(in src: ChunkSeq[f32], inout dst: ChunkSeq[f32]) -> u6
     if is_not_monotonic(a, b, c) {
         let mut t: f32 = 0.0;
         if valid_unit_divide(a - b, a - b - b + c, inout t) {
-            let mut tmp = ChunkSeq::new[f32]();
-            chop_quad_at(in src, t, inout tmp);
-            let mx = pt_x(in tmp, 2);
-            push_pt(inout dst, pt_x(in tmp, 0), pt_y(in tmp, 0));
-            push_pt(inout dst, mx, pt_y(in tmp, 1));
-            push_pt(inout dst, mx, pt_y(in tmp, 2));
-            push_pt(inout dst, mx, pt_y(in tmp, 3));
-            push_pt(inout dst, pt_x(in tmp, 4), pt_y(in tmp, 4));
+            let split = chop_quad_at(
+                pt_x(in src, 0),
+                pt_y(in src, 0),
+                pt_x(in src, 1),
+                pt_y(in src, 1),
+                pt_x(in src, 2),
+                pt_y(in src, 2),
+                t,
+            );
+            let mx = split.mid_x;
+            push_pt(inout dst, pt_x(in src, 0), pt_y(in src, 0));
+            push_pt(inout dst, mx, split.left_y);
+            push_pt(inout dst, mx, split.mid_y);
+            push_pt(inout dst, mx, split.right_y);
+            push_pt(inout dst, pt_x(in src, 4), pt_y(in src, 4));
             return 1;
         }
         if abs(a - b) < abs(b - c) {
@@ -1015,22 +1035,28 @@ fn chop_quad_at_x_extrema(in src: ChunkSeq[f32], inout dst: ChunkSeq[f32]) -> u6
 }
 
 // `chop_quad_at`: the two quads of `src` split at `t` (five points).
-fn chop_quad_at(in src: ChunkSeq[f32], t: f32, inout dst: ChunkSeq[f32]) {
-    let p0x = pt_x(in src, 0);
-    let p0y = pt_y(in src, 0);
-    let p1x = pt_x(in src, 1);
-    let p1y = pt_y(in src, 1);
-    let p2x = pt_x(in src, 2);
-    let p2y = pt_y(in src, 2);
-    let p01x = interp(p0x, p1x, t);
-    let p01y = interp(p0y, p1y, t);
-    let p12x = interp(p1x, p2x, t);
-    let p12y = interp(p1y, p2y, t);
-    push_pt(inout dst, p0x, p0y);
-    push_pt(inout dst, p01x, p01y);
-    push_pt(inout dst, interp(p01x, p12x, t), interp(p01y, p12y, t));
-    push_pt(inout dst, p12x, p12y);
-    push_pt(inout dst, p2x, p2y);
+struct QuadSplit {
+    left_x: f32,
+    left_y: f32,
+    mid_x: f32,
+    mid_y: f32,
+    right_x: f32,
+    right_y: f32,
+}
+
+fn chop_quad_at(p0x: f32, p0y: f32, p1x: f32, p1y: f32, p2x: f32, p2y: f32, t: f32) -> QuadSplit {
+    let left_x = interp(p0x, p1x, t);
+    let left_y = interp(p0y, p1y, t);
+    let right_x = interp(p1x, p2x, t);
+    let right_y = interp(p1y, p2y, t);
+    QuadSplit {
+        left_x,
+        left_y,
+        right_x,
+        right_y,
+        mid_x: interp(left_x, right_x, t),
+        mid_y: interp(left_y, right_y, t),
+    }
 }
 
 // `chop_mono_quad_at`: the t where the monotonic coordinates reach `target`.
@@ -1038,12 +1064,11 @@ fn chop_mono_quad_at(c0: f32, c1: f32, c2: f32, target: f32, inout t: f32) -> bo
     let a = c0 - c1 - c1 + c2;
     let b = 2.0 * (c1 - c0);
     let c = c0 - target;
-    let mut roots = ChunkSeq::new[f32]();
-    find_unit_quad_roots(a, b, c, inout roots);
-    if roots.is_empty() {
+    let (root_count, root, _) = find_unit_quad_roots(a, b, c);
+    if root_count == 0 {
         return false;
     }
-    t = roots.try_get(0).unwrap_or(0.0);
+    t = root;
     true
 }
 
@@ -1066,7 +1091,7 @@ fn push_vline(
 
 // A quad edge of the clipped points (reversed when `reverse`).
 fn push_clipped_quad(
-    inout e.{chain, cont, dx, first, last, line, succ, wind, x}: Edges,
+    inout e.{work, chain, cont, dx, first, last, line, succ, wind, x}: Edges,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -1076,7 +1101,7 @@ fn push_clipped_quad(
     reverse: bool,
     shift: i32,
 ) {
-    let mut piece = ChunkSeq::new[f32]();
+    let mut piece = take_points(inout e.work);
     if reverse {
         push_pt(inout piece, x2, y2);
         push_pt(inout piece, x1, y1);
@@ -1087,11 +1112,12 @@ fn push_clipped_quad(
         push_pt(inout piece, x2, y2);
     }
     quad_edge(inout e, in piece, 0, shift);
+    return_points(inout e.work, sink piece);
 }
 
 // `EdgeClipper::clip_mono_quad` of a quad monotonic in x and y.
 fn clip_mono_quad(
-    inout e.{chain, cont, dx, first, last, line, succ, wind, x, clip_h, clip_w}: Edges,
+    inout e.{work, chain, cont, dx, first, last, line, succ, wind, x, clip_h, clip_w}: Edges,
     in src: ChunkSeq[f32],
     shift: i32,
 ) {
@@ -1120,16 +1146,11 @@ fn clip_mono_quad(
     // Chop so that the quad is contained in the clip in y.
     if y0 < 0.0 {
         if chop_mono_quad_at(y0, y1, y2, 0.0, inout t) {
-            let mut tmp = ChunkSeq::new[f32]();
-            let mut cur = ChunkSeq::new[f32]();
-            push_pt(inout cur, x0, y0);
-            push_pt(inout cur, x1, y1);
-            push_pt(inout cur, x2, y2);
-            chop_quad_at(in cur, t, inout tmp);
-            x0 = pt_x(in tmp, 2);
+            let split = chop_quad_at(x0, y0, x1, y1, x2, y2, t);
+            x0 = split.mid_x;
             y0 = 0.0;
-            x1 = pt_x(in tmp, 3);
-            y1 = max(pt_y(in tmp, 3), 0.0);
+            x1 = split.right_x;
+            y1 = max(split.right_y, 0.0);
         } else {
             y0 = max(y0, 0.0);
             y1 = max(y1, 0.0);
@@ -1138,15 +1159,10 @@ fn clip_mono_quad(
     }
     if y2 > bottom {
         if chop_mono_quad_at(y0, y1, y2, bottom, inout t) {
-            let mut tmp = ChunkSeq::new[f32]();
-            let mut cur = ChunkSeq::new[f32]();
-            push_pt(inout cur, x0, y0);
-            push_pt(inout cur, x1, y1);
-            push_pt(inout cur, x2, y2);
-            chop_quad_at(in cur, t, inout tmp);
-            x1 = pt_x(in tmp, 1);
-            y1 = min(pt_y(in tmp, 1), bottom);
-            x2 = pt_x(in tmp, 2);
+            let split = chop_quad_at(x0, y0, x1, y1, x2, y2, t);
+            x1 = split.left_x;
+            y1 = min(split.left_y, bottom);
+            x2 = split.mid_x;
             y2 = bottom;
         } else {
             y0 = min(y0, bottom);
@@ -1174,17 +1190,12 @@ fn clip_mono_quad(
     }
     if x0 < 0.0 {
         if chop_mono_quad_at(x0, x1, x2, 0.0, inout t) {
-            let mut tmp = ChunkSeq::new[f32]();
-            let mut cur = ChunkSeq::new[f32]();
-            push_pt(inout cur, x0, y0);
-            push_pt(inout cur, x1, y1);
-            push_pt(inout cur, x2, y2);
-            chop_quad_at(in cur, t, inout tmp);
-            push_vline(inout e, 0.0, pt_y(in tmp, 0), pt_y(in tmp, 2), reverse, shift);
+            let split = chop_quad_at(x0, y0, x1, y1, x2, y2, t);
+            push_vline(inout e, 0.0, y0, split.mid_y, reverse, shift);
             x0 = 0.0;
-            y0 = pt_y(in tmp, 2);
-            x1 = max(pt_x(in tmp, 3), 0.0);
-            y1 = pt_y(in tmp, 3);
+            y0 = split.mid_y;
+            x1 = max(split.right_x, 0.0);
+            y1 = split.right_y;
         } else {
             push_vline(inout e, 0.0, y0, y2, reverse, shift);
             return;
@@ -1192,24 +1203,19 @@ fn clip_mono_quad(
     }
     if x2 > right {
         if chop_mono_quad_at(x0, x1, x2, right, inout t) {
-            let mut tmp = ChunkSeq::new[f32]();
-            let mut cur = ChunkSeq::new[f32]();
-            push_pt(inout cur, x0, y0);
-            push_pt(inout cur, x1, y1);
-            push_pt(inout cur, x2, y2);
-            chop_quad_at(in cur, t, inout tmp);
+            let split = chop_quad_at(x0, y0, x1, y1, x2, y2, t);
             push_clipped_quad(
                 inout e,
-                pt_x(in tmp, 0),
-                pt_y(in tmp, 0),
-                min(pt_x(in tmp, 1), right),
-                pt_y(in tmp, 1),
+                x0,
+                y0,
+                min(split.left_x, right),
+                split.left_y,
                 right,
-                pt_y(in tmp, 2),
+                split.mid_y,
                 reverse,
                 shift,
             );
-            push_vline(inout e, right, pt_y(in tmp, 2), pt_y(in tmp, 4), reverse, shift);
+            push_vline(inout e, right, split.mid_y, y2, reverse, shift);
         } else {
             push_clipped_quad(
                 inout e,
@@ -1239,11 +1245,11 @@ fn push_quad_clipped(inout e: Edges, in pts: ChunkSeq[f32], shift: i32) {
     if top >= e.clip_h || bottom <= 0.0 {
         return;
     }
-    let mut mono_y = ChunkSeq::new[f32]();
+    let mut mono_y = take_points(inout e.work);
     let count_y = chop_quad_at_y_extrema(in pts, inout mono_y);
     let mut yi: u64 = 0;
     while yi <= count_y {
-        let mut y_points = ChunkSeq::new[f32]();
+        let mut y_points = take_points(inout e.work);
         let mut k: u64 = 0;
         while k < 3 {
             push_pt(
@@ -1253,11 +1259,11 @@ fn push_quad_clipped(inout e: Edges, in pts: ChunkSeq[f32], shift: i32) {
             );
             k = k +% 1;
         }
-        let mut mono_x = ChunkSeq::new[f32]();
+        let mut mono_x = take_points(inout e.work);
         let count_x = chop_quad_at_x_extrema(in y_points, inout mono_x);
         let mut xi: u64 = 0;
         while xi <= count_x {
-            let mut x_points = ChunkSeq::new[f32]();
+            let mut x_points = take_points(inout e.work);
             let mut m: u64 = 0;
             while m < 3 {
                 push_pt(
@@ -1269,9 +1275,13 @@ fn push_quad_clipped(inout e: Edges, in pts: ChunkSeq[f32], shift: i32) {
             }
             clip_mono_quad(inout e, in x_points, shift);
             xi = xi +% 1;
+            return_points(inout e.work, sink x_points);
         }
         yi = yi +% 1;
+        return_points(inout e.work, sink mono_x);
+        return_points(inout e.work, sink y_points);
     }
+    return_points(inout e.work, sink mono_y);
 }
 
 fn push_cubic_clipped(inout e: Edges, in pts: ChunkSeq[f32], shift: i32) {
@@ -1367,16 +1377,17 @@ pub fn build_edges(in path: RPath, shift: i32, clip_w: f32, clip_h: f32, inout e
             if clip_w <= 0.0 && by >= min(ay, cy) && by <= max(ay, cy) {
                 monotone_quad(inout e, ax, ay, bx, by, cx, cy, shift);
             } else {
-                let mut pts = ChunkSeq::new[f32]();
+                let mut pts = take_points(inout e.work);
                 push_pt(inout pts, ax, ay);
                 push_pt(inout pts, bx, by);
                 push_pt(inout pts, cx, cy);
                 push_quad_clipped(inout e, in pts, shift);
+                return_points(inout e.work, sink pts);
             }
             at = at +% QUAD_STEP;
         } else if verb == VERB_CUBIC {
             needs_close = true;
-            let mut pts = ChunkSeq::new[f32]();
+            let mut pts = take_points(inout e.work);
             let mut k: u64 = 0;
             while k < 4 {
                 let idx = (at +% k) -% 1;
@@ -1385,6 +1396,7 @@ pub fn build_edges(in path: RPath, shift: i32, clip_w: f32, clip_h: f32, inout e
             }
             push_cubic_clipped(inout e, in pts, shift);
             at = at +% 3;
+            return_points(inout e.work, sink pts);
         }
         v = v +% 1;
     }

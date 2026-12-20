@@ -48,6 +48,14 @@ _COMMAND_LINE_PREFIX = "tests/cli/"
 # the verdict. A mutant is caught when the executable exits non-zero.
 _EXECUTABLE_PREFIX = "tests/executable/"
 _STAGING_PREFIX = ".goldens-"
+# A unit replay whose dependencies declare a static foreign library the replay never calls (the
+# warp keys of `@vesper/warp`) ships a C stub of it. The unit-test engine loads a library by name
+# before the first test, so the task builds the stub into a shared object and puts its directory
+# on the loader path.
+_NATIVE_SOURCE = "/native/warp_keys.c"
+_NATIVE_LIBRARY = "libvesper_warp_keys.so"
+_NATIVE_COMPILER = "cc"
+_LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
 _EXECUTABLE = "/replay"
 # The variable naming the commit a pull request branched from.
 _BASE_VARIABLE = "BASE_SHA"
@@ -115,9 +123,25 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
             selected.append(package)
     return selected
 
-def _spawn_test(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bool, only: str = ""):
+def _spawn_test(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bool, native_dir: str, only: str = ""):
     argv = ["test", package, "--fuel", _TEST_FUEL] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
-    return command(ctx, vesper, argv, root, {_COMPILER_VARIABLE: vesper}).stdout("piped").stderr("piped").spawn()
+    environment = {_COMPILER_VARIABLE: vesper}
+    if native_dir:
+        environment[_LOADER_PATH_VARIABLE] = native_dir
+    return command(ctx, vesper, argv, root, environment).stdout("piped").stderr("piped").spawn()
+
+# The directory holding the stub libraries of the unit replays that ship one, or "" when none does.
+def _build_native_stubs(ctx: TaskContext, root: str, packages: list[str]) -> str:
+    sources = [p for p in packages if ctx.std.fs.exists(root + "/" + p + _NATIVE_SOURCE)]
+    if not sources:
+        return ""
+    directory = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(directory))
+    built = command(ctx, _NATIVE_COMPILER, ["-shared", "-fPIC", root + "/" + sources[0] + _NATIVE_SOURCE, "-o", directory + "/" + _NATIVE_LIBRARY], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not built.status.success:
+        ctx.std.io.stderr.write(built.stderr)
+        ctx.std.process.exit(1, "the native stub of %s did not build" % sources[0])
+    return directory
 
 def _links_crypto(package: str) -> bool:
     return package.startswith(_CRYPTO_LINKED_PREFIX)
@@ -171,7 +195,7 @@ def _mutant_waves(items: list) -> list[list]:
             waves.append([item])
     return waves
 
-def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str) -> list[str]:
+def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, native_dir: str) -> list[str]:
     """Apply a conflict-free wave of mutants, execute all checks in parallel, and restore originals."""
     errors = []
     originals = {}
@@ -223,7 +247,7 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
         ctx,
         unit_jobs,
         workers,
-        lambda _idx, job, _log: _spawn_test(ctx, vesper, root, job[0], True, job[2]),
+        lambda _idx, job, _log: _spawn_test(ctx, vesper, root, job[0], True, native_dir, job[2]),
     )
 
     for source, original in originals.items():
@@ -274,6 +298,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     exe_packages = [p for p in packages if _is_executable(p)]
     unit_packages = [p for p in packages if not _is_executable(p)]
     crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0] if any([p.startswith(_TOOL_REPLAY_PREFIX) or _links_crypto(p) for p in exe_packages]) else ""
+    native_dir = _build_native_stubs(ctx, root, unit_packages)
     passed = {}
 
     exe_stages = []
@@ -317,7 +342,7 @@ def _test_goldens(ctx: TaskContext) -> int:
         ctx,
         unit_packages,
         workers,
-        lambda _idx, package, _log: _spawn_test(ctx, vesper, root, package, False),
+        lambda _idx, package, _log: _spawn_test(ctx, vesper, root, package, False, native_dir),
     )
     for package, res in zip(unit_packages, unit_results):
         ctx.std.io.stdout.write(res.stdout)
@@ -338,7 +363,7 @@ def _test_goldens(ctx: TaskContext) -> int:
             for mutant in mutants:
                 mutant_items.append((package, mutant, closure))
     for wave in _mutant_waves(mutant_items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir))
+        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, native_dir))
 
     ctx.std.io.stdout.write("golden replay: %d package(s), %d error(s) (%d workers)\n" % (len(packages), len(errors), workers))
     for error in errors:

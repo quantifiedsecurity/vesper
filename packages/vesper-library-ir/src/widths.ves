@@ -8,7 +8,7 @@
 
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types};
-use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/check-data::util::{WorkVectors, add, inc, n32, return_vector, take_vector, u32_at, w};
 use @vesper/check-data::world::Known;
 use @vesper/codegen-calls::data::Calls;
 use @vesper/place-ir::{FnRow, InstRow, Program};
@@ -82,10 +82,16 @@ fn inst_range(in p: Program, fi: u64) -> (u64, u64) {
 // declares, with its arity of `in` arguments, becomes the `Unary` or
 // `Binary` operator of its name, and the `in` reads of its operands become
 // `sink` reads (the operator releases no loan).
-pub fn lower_bit_builtin_calls(inout p: Program, in names: Names, k: Known, in calls: Calls) {
+pub fn lower_bit_builtin_calls(
+    inout work.{ids}: WorkVectors,
+    inout p: Program,
+    in names: Names,
+    k: Known,
+    in calls: Calls,
+) {
     for fi in 0..p.fn_count() {
         let (first, end) = inst_range(in p, fi);
-        let mut operands: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut operands = take_vector[u32](inout work.ids);
         for i in first..end {
             let inst = p.inst(i);
             if inst.op != Op::Call {
@@ -135,6 +141,7 @@ pub fn lower_bit_builtin_calls(inout p: Program, in names: Names, k: Known, in c
                 set_op(inout p, add(inst.a, 2), PASS_SINK);
             }
         }
+        return_vector[u32](inout work.ids, sink operands);
     }
 }
 
@@ -177,7 +184,7 @@ fn widen(inout t: Types, k: Known, declared: u32, actual: u32) -> u32 {
         && t.arity(declared) == t.arity(actual)
     {
         let mut any = false;
-        let mut elems: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut elems = take_vector[u32](inout t.work.ids);
         for i in 0..t.arity(declared) {
             let d = t.arg(declared, i);
             let x = widen(inout t, k, d, t.arg(actual, i));
@@ -188,7 +195,9 @@ fn widen(inout t: Types, k: Known, declared: u32, actual: u32) -> u32 {
                 elems.push(d);
             }
         }
-        return if any { t.tuple(in elems) } else { NONE32 };
+        let widened = if any { t.tuple(in elems) } else { NONE32 };
+        return_vector[u32](inout t.work.ids, sink elems);
+        return widened;
     }
     let integer = t.kind(declared) == TyKind::Lit
         || (t.kind(declared) == TyKind::Named && k.is_integer(t.name(declared)));
@@ -450,7 +459,7 @@ fn refine_function(inout p: Program, inout t: Types, k: Known, fi: u64) {
                     continue;
                 }
                 let n = p.op(inst.a);
-                let mut elems: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let mut elems = take_vector[u32](inout t.work.ids);
                 for j in 0..n {
                     let x = value_type(in ty, p.op(add(inc(inst.a), j)));
                     elems.push(if x == NONE32 { t.infer } else { x });
@@ -464,6 +473,7 @@ fn refine_function(inout p: Program, inout t: Types, k: Known, fi: u64) {
                     set_value_type(inout ty, w(inst.dest), x);
                     changed = true;
                 }
+                return_vector[u32](inout t.work.ids, sink elems);
             }
             if b.term == Term::Jump {
                 let target = p.block(add(f.b0, p.op(b.ta)));

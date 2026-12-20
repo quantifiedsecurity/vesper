@@ -36,8 +36,6 @@ use @vesper/cas-fs::{
     cfs_create_dir,
     cfs_create_dir_all,
     cfs_create_new,
-    cfs_dir_close,
-    cfs_dir_next,
     cfs_file_exec,
     cfs_file_len,
     cfs_make_readonly,
@@ -63,7 +61,7 @@ use @vesper/loom-cas-codec::DrvErr;
 use @vesper/loom-cas-codec::drv::drv_scan;
 use @vesper/loom-cas-codec::name::{is_utf8, name_code};
 use self::fold::fold_into;
-use self::tree::{tree_encode_into, tree_scan};
+use self::tree::{TREE_RECORD_BYTES, tree_encode_into, tree_scan};
 
 pub copy enum CasStoreErr {
     CasRaised,
@@ -389,14 +387,13 @@ fn read_word(in s: Slice[u8], at: u64) -> u64 {
 
 // `fsutil::unique_name`: "<prefix><pid:x>-<seq:x>-<nanos:x>".
 fn unique_name(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
-    let mut parts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    cfs_unique_parts(inout parts);
+    let (pid, sequence, nanos) = cfs_unique_parts();
     let mut r#out = copy_of(in prefix);
-    push_hex(inout r#out, word(in parts.as_slice(), 0));
+    push_hex(inout r#out, pid);
     r#out.push(45);
-    push_hex(inout r#out, word(in parts.as_slice(), 1));
+    push_hex(inout r#out, sequence);
     r#out.push(45);
-    push_hex(inout r#out, word(in parts.as_slice(), 2));
+    push_hex(inout r#out, nanos);
     r#out
 }
 
@@ -1759,34 +1756,6 @@ pub fn put_file(
     put_core_file(inout r, in root, durable, domain, sink f);
 }
 
-// The names of the directory `dir` in listing order, each ending at its
-// `ends` word; a listing error after them goes to `err`.
-fn list_dir(
-    inout r: ChunkSeq[u8],
-    in dir: Slice[u8],
-    inout names: ChunkSeq[u8],
-    inout ends: ChunkSeq[u64],
-    in err: u64,
-) eff [Ffi[StdFs], Fail[CasStoreErr]] {
-    let mut oerr: u64 = 0;
-    let mut d = match cfs_read_dir(in dir, inout oerr) {
-        Option::Some(d) => d,
-        Option::None => {
-            fail_io(inout r, OP_READ_DIR, in dir, oerr);
-            raised[StoreDir]()
-        },
-    };
-    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    loop {
-        if !cfs_dir_next(inout d, inout name) {
-            break;
-        }
-        names.extend(in name.as_slice());
-        ends.push(names.len());
-    }
-    cfs_dir_close(sink d);
-}
-
 fn fnv(in s: Slice[u8]) -> u64 {
     let mut h: u64 = 14695981039346656037;
     let mut i: u64 = 0;
@@ -1799,36 +1768,35 @@ fn fnv(in s: Slice[u8]) -> u64 {
     }
 }
 
-// A set of the folded names `folded` (each ending at its `fends` word) for
-// the case-collision check: insert name `k`, or answer the position plus
-// one of the earlier name that folds the same.
-fn fold_insert(
-    in folded: Slice[u8],
-    in fends: Slice[u64],
-    inout slots: ChunkSeq[u64],
-    k: u64,
-) -> u64 {
-    let a = start_of(in fends, k);
-    let b = word(in fends, k);
+// A populated slot records the original position plus one and the
+// corresponding byte range in the folded name buffer.
+struct FoldSlot {
+    position: u64,
+    start: u64,
+    end: u64,
+}
+
+fn fold_insert(in folded: Slice[u8], a: u64, inout slots: ChunkSeq[FoldSlot], k: u64) -> u64 {
+    let b = folded.len();
     let mask = slots.len() -% 1;
     let mut at = fnv(in folded[a..b]) & mask;
     loop {
-        let v = word(in slots.as_slice(), at);
-        if v == 0 {
-            slots.try_set(at, k +% 1);
+        let slot = match slots.try_get(at) {
+            Option::Some(entry) => entry,
+            Option::None => return 0,
+        };
+        if slot.position == 0 {
+            slots.try_set(at, FoldSlot { position: k +% 1, start: a, end: b });
             return 0;
         }
-        let j = v -% 1;
-        let c = start_of(in fends, j);
-        let d = word(in fends, j);
-        if same(in folded[a..b], in folded[c..d]) {
-            return v;
+        if same(in folded[a..b], in folded[slot.start..slot.end]) {
+            return slot.position;
         }
         at = (at +% 1) & mask;
     }
 }
 
-fn slot_table(count: u64) -> ChunkSeq[u64] {
+fn slot_table(count: u64) -> ChunkSeq[FoldSlot] {
     let mut cap: u64 = 8;
     loop {
         if cap >= (count *% 2) {
@@ -1836,8 +1804,10 @@ fn slot_table(count: u64) -> ChunkSeq[u64] {
         }
         cap = cap *% 2;
     }
-    let mut slots: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](cap);
-    slots.resize(cap, 0);
+    let mut slots: ChunkSeq[FoldSlot] = ChunkSeq::with_capacity[FoldSlot](cap);
+    for i in 0..cap {
+        slots.push(FoldSlot { position: 0, start: 0, end: 0 });
+    }
     slots
 }
 
@@ -1957,6 +1927,10 @@ pub fn ingest_dir(
     ingest_at(inout r, in root, durable, domain, in path, 0);
 }
 
+const TREE_DIRECTORY: u8 = 3;
+const TREE_EXECUTABLE: u8 = 2;
+const TREE_FILE: u8 = 1;
+
 fn ingest_at(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
@@ -1968,24 +1942,27 @@ fn ingest_at(
     if depth >= MAX_TREE_DEPTH {
         fail_too_deep(inout r);
     }
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut lerr: u64 = 0;
-    list_dir(inout r, in dir, inout names, inout ends, in lerr);
+    let listing = match cfs_read_dir(in dir, inout lerr) {
+        Option::Some(d) => d,
+        Option::None => {
+            fail_io(inout r, OP_READ_DIR, in dir, lerr);
+            raised[StoreDir]()
+        },
+    };
+    let names = listing.bytes.as_slice();
+    let ends = listing.ends.as_slice();
     let count = ends.len();
     let mut slots = slot_table(count);
     let mut folded: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](names.len());
-    let mut fends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut kinds: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count);
-    let mut digests: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count *% 32);
-    let mut sizes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut records = ChunkSeq::with_capacity[u8](count *% TREE_RECORD_BYTES);
     let mut k: u64 = 0;
     loop {
         if k >= count {
             break;
         }
-        let a = start_of(in ends.as_slice(), k);
-        let b = word(in ends.as_slice(), k);
+        let a = start_of(in ends, k);
+        let b = word(in ends, k);
         let path = join_path(in dir, in names[a..b]);
         let code = name_code(in names[a..b]);
         if code != 0 {
@@ -2001,9 +1978,9 @@ fn ingest_at(
         }
         if m.kind == K_DIR {
             ingest_at(inout r, in root, durable, domain, in path.as_slice(), depth +% 1);
-            kinds.push(3);
-            digests.extend(in r[2..ID_BYTES]);
-            sizes.push(0);
+            records.push(TREE_DIRECTORY);
+            records.extend(in r[2..ID_BYTES]);
+            rep_u64(inout records, 0);
         } else if m.kind == K_FILE {
             let f = open_input(inout r, in path.as_slice());
             let mut xerr: u64 = 0;
@@ -2015,22 +1992,22 @@ fn ingest_at(
                 put_core_file(inout r, in root, durable, domain, sink f);
             }
             if exec != 0 {
-                kinds.push(2);
+                records.push(TREE_EXECUTABLE);
             } else {
-                kinds.push(1);
+                records.push(TREE_FILE);
             }
-            digests.extend(in r[2..ID_BYTES]);
-            sizes.push(read_word(in r.as_slice(), ID_BYTES));
+            records.extend(in r[2..ID_BYTES]);
+            rep_u64(inout records, read_word(in r.as_slice(), ID_BYTES));
         } else {
             fail_unsupported(inout r, in path.as_slice(), kind_code(m.kind));
         }
+        let start = folded.len();
         fold_into(in names[a..b], inout folded);
-        fends.push(folded.len());
-        let prev = fold_insert(in folded.as_slice(), in fends.as_slice(), inout slots, k);
+        let prev = fold_insert(in folded.as_slice(), start, inout slots, k);
         if prev != 0 {
             let j = prev -% 1;
-            let c = start_of(in ends.as_slice(), j);
-            let d = word(in ends.as_slice(), j);
+            let c = start_of(in ends, j);
+            let d = word(in ends, j);
             begin(inout r);
             r.push(T_CASE_COLLISION);
             rep_bytes(inout r, in names[c..d]);
@@ -2042,35 +2019,8 @@ fn ingest_at(
     if lerr != 0 {
         fail_io(inout r, OP_READ_DIR, in dir, lerr);
     }
-    let order = sorted_names(in names.as_slice(), in ends.as_slice(), count);
-    let mut snames: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](names.len());
-    let mut sends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut skinds: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count);
-    let mut sdigests: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](count *% 32);
-    let mut ssizes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut i: u64 = 0;
-    loop {
-        if i >= count {
-            break;
-        }
-        let e = word(in order.as_slice(), i);
-        let a = start_of(in ends.as_slice(), e);
-        let b = word(in ends.as_slice(), e);
-        snames.extend(in names[a..b]);
-        sends.push(snames.len());
-        skinds.push(byte(in kinds.as_slice(), e));
-        let d = e *% 32;
-        sdigests.extend(in digests[d..(d +% 32)]);
-        ssizes.push(word(in sizes.as_slice(), e));
-        i = i +% 1;
-    }
-    let enc = tree_encode_into(
-        in snames.as_slice(),
-        in sends.as_slice(),
-        in skinds.as_slice(),
-        in sdigests.as_slice(),
-        in ssizes.as_slice(),
-    );
+    let order = sorted_names(in names, in ends, count);
+    let enc = tree_encode_into(in names, in ends, in records.as_slice(), in order.as_slice());
     check_children(inout r, in root, domain, in enc.as_slice());
     put_core_bytes(
         inout r,
@@ -2095,7 +2045,6 @@ fn tree_ok(in enc: Slice[u8]) -> bool {
     let entries = (words -% 3) / 5;
     let mut slots = slot_table(entries);
     let mut folded: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut fends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](entries);
     let mut i: u64 = 0;
     loop {
         if i >= entries {
@@ -2107,9 +2056,9 @@ fn tree_ok(in enc: Slice[u8]) -> bool {
         }
         let at = word(in scan.as_slice(), w);
         let nlen = word(in scan.as_slice(), w +% 1);
+        let start = folded.len();
         fold_into(in enc[at..(at +% nlen)], inout folded);
-        fends.push(folded.len());
-        if fold_insert(in folded.as_slice(), in fends.as_slice(), inout slots, i) != 0 {
+        if fold_insert(in folded.as_slice(), start, inout slots, i) != 0 {
             return false;
         }
         i = i +% 1;

@@ -1017,10 +1017,8 @@ fn read_resident_in_graph(
                 Result::Err(_) => false,
             };
             let signaled = signals.len() == 2
-                && signals.try_get(0)
-                    == Option::Some(ObservedQueueSignal { queue: producer, value: terminal })
-                && signals.try_get(1)
-                    == Option::Some(ObservedQueueSignal { queue: consumer, value: terminal });
+                && signal_matches(in signals.as_slice(), 0, producer, terminal)
+                && signal_matches(in signals.as_slice(), 1, consumer, terminal);
             Result::Ok((retained, read_ok && signaled))
         },
         StorageBufferGraphOutcome::StorageBufferGraphQuarantined(_) => Result::Err(()),
@@ -1809,7 +1807,10 @@ fn shared_heap_compute_roundtrip(
         }
     }
     let word = result?;
-    if signals.len() != queues.len() {
+    if !(signals.len() == queues.len()
+        && signal_matches(in signals.as_slice(), 0, compute_queue, terminal)
+        && signal_matches(in signals.as_slice(), 1, readback_queue, terminal))
+    {
         return Result::Err(StorageNativeError::Device(FenceProbeError::UnsupportedCopyPlan));
     }
     Result::Ok(word)
@@ -1895,8 +1896,9 @@ fn texture_graph_roundtrip(
     let mut signals = ChunkSeq::new[ObservedQueueSignal]();
     if !trace_path.is_empty() {
         let mut selected = ChunkSeq::new[u64]();
+        selected.resize(passes.len(), 0);
         for i in 0..passes.len() {
-            selected.push(i);
+            selected.try_set(i, i);
         }
         let (word, timings) = match execute_agility_profiled_transfer_graph(
             AGILITY_SDK_VERSION,
@@ -1914,7 +1916,12 @@ fn texture_graph_roundtrip(
             Result::Ok(profile) => profile,
             Result::Err(_) => return false,
         };
-        if word != expected || signals.len() != 2 || timings.len() != selected.len() {
+        if word != expected
+            || !(signals.len() == 2
+                && signal_matches(in signals.as_slice(), 0, producer, terminal)
+                && signal_matches(in signals.as_slice(), 1, consumer, terminal))
+            || timings.len() != selected.len()
+        {
             return false;
         }
         let encoded = encode_graph_pass_timings(in timings.as_slice());
@@ -1938,7 +1945,11 @@ fn texture_graph_roundtrip(
         readback,
         inout signals,
     ) {
-        Result::Ok(word) => word == expected && signals.len() == 2,
+        Result::Ok(word) =>
+            word == expected
+                && signals.len() == 2
+                && signal_matches(in signals.as_slice(), 0, producer, terminal)
+                && signal_matches(in signals.as_slice(), 1, consumer, terminal),
         Result::Err(_) => false,
     }
 }
@@ -1998,6 +2009,12 @@ fn meshlet_case(
     )
 }
 
+// The same upload and readback storage serves every depth history frame.
+struct MeshFrameBuffers {
+    records: ChunkSeq[u8],
+    pixels: ChunkSeq[u64],
+}
+
 fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]] {
     let width = widen_u64(MESH_TARGET_WIDTH);
     let height = widen_u64(MESH_TARGET_HEIGHT);
@@ -2007,9 +2024,11 @@ fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]
         return false;
     };
     let mut pyramid = history;
-    let mut records = ChunkSeq::new[u8]();
     let mut instances = motion_tiles();
-    let mut pixels = ChunkSeq::new[u64]();
+    let mut buffers = MeshFrameBuffers {
+        records: ChunkSeq::new[u8](),
+        pixels: ChunkSeq::new[u64](),
+    };
     append_motion(inout instances, Motion { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 1.0 });
     // A half-depth occluder hides a far quad. An empty target must
     // invalidate that occlusion and allow the far quad on the next pass.
@@ -2026,9 +2045,9 @@ fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]
         if z != expected {
             return false;
         }
-        records.resize(0, 0);
+        buffers.records.resize(0, 0);
         let appended = append_depth_meshlet(
-            inout records,
+            inout buffers.records,
             in pyramid,
             bounds,
             ClipVertex { x_bits: CLIP_LEFT, y_bits: CLIP_ONE, z_bits: z, w_bits: CLIP_ONE },
@@ -2041,18 +2060,18 @@ fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]
         }
         if let Result::Err(_) = execute_mesh_frame(
             inout graph,
-            in records.as_slice(),
+            in buffers.records.as_slice(),
             1,
             extent,
-            inout pixels,
+            inout buffers.pixels,
         ) {
             return false;
         }
-        if !refresh_mesh_depth(inout pyramid, width, height, in pixels.as_slice()) {
+        if !refresh_mesh_depth(inout pyramid, width, height, in buffers.pixels.as_slice()) {
             return false;
         }
-        for i in 0..pixels.len() {
-            let covered = pixels.try_get(i).unwrap_or(0) != 0;
+        for i in 0..buffers.pixels.len() {
+            let covered = buffers.pixels.try_get(i).unwrap_or(0) != 0;
             if covered != (pass_index != 1) {
                 return false;
             }
@@ -2063,26 +2082,27 @@ fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]
     let tiny = MeshWorkGraphExtent { width: 1, height: 1 };
     if let Result::Err(_) = execute_mesh_frame(
         inout graph,
-        in records.as_slice(),
+        in buffers.records.as_slice(),
         1,
         tiny,
-        inout pixels,
+        inout buffers.pixels,
     ) {
         return false;
     }
-    if pixels.len() != 1 || pixels.try_get(0).unwrap_or(0) == 0 {
+    if buffers.pixels.len() != 1 || buffers.pixels.try_get(0).unwrap_or(0) == 0 {
         return false;
     }
     if let Result::Err(_) = execute_mesh_frame(
         inout graph,
-        in records.as_slice(),
+        in buffers.records.as_slice(),
         1,
         extent,
-        inout pixels,
+        inout buffers.pixels,
     ) {
         return false;
     }
-    pixels.len() == (width *% height) && pixels.try_get(pixels.len() -% 1).unwrap_or(0) != 0
+    buffers.pixels.len() == (width *% height)
+        && buffers.pixels.try_get(buffers.pixels.len() -% 1).unwrap_or(0) != 0
 }
 
 fn meshlet_acceptance(in sdk_path: Str, in root: Slice[u8]) -> i32
@@ -2556,5 +2576,17 @@ pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs
     } with {
         return result => result,
         raise(_error, _resume) => FILE_ERROR,
+    }
+}
+
+fn signal_matches(
+    in signals: Slice[ObservedQueueSignal],
+    index: u64,
+    queue: u32,
+    value: u64,
+) -> bool {
+    match signals.try_get(index) {
+        Option::Some(signal) => signal.queue == queue && signal.value == value,
+        Option::None => false,
     }
 }

@@ -123,6 +123,13 @@ fn returns_status(in f: Func, ret: u32, results: u64, failing: u64) -> bool {
 }
 
 // `forward_error_records`.
+struct RecordScan {
+    copied: ChunkSeq[u64],
+    remove: ChunkSeq[u32],
+    loaded_value: ChunkSeq[u32],
+    loaded_offset: ChunkSeq[u64],
+}
+
 pub fn forward_error_records(inout f: Func) {
     let entry = f.first_block();
     if entry == NONE {
@@ -142,6 +149,13 @@ pub fn forward_error_records(inout f: Func) {
             let ok2 = preds.try_set(to, inc(g64(in preds.as_slice(), to)));
         }
     }
+    let mut scan = RecordScan {
+        copied: ChunkSeq::new[u64](),
+        remove: ChunkSeq::new[u32](),
+        loaded_value: ChunkSeq::new[u32](),
+        loaded_offset: ChunkSeq::new[u64](),
+    };
+
     for q in 0..all.len() {
         let addr = u32_at(in all, q);
         let call_block = g32(in block_of.as_slice(), w(addr));
@@ -224,10 +238,10 @@ pub fn forward_error_records(inout f: Func) {
         let failing = test_row.imm;
         // The loads, their stores and constants, then a return.
         let mut own = NONE;
-        let mut copied = ChunkSeq::new[u64]();
-        let mut remove = ChunkSeq::new[u32]();
-        let mut loaded_value = ChunkSeq::new[u32]();
-        let mut loaded_offset = ChunkSeq::new[u64]();
+        scan.copied.clear();
+        scan.remove.clear();
+        scan.loaded_value.clear();
+        scan.loaded_offset.clear();
         let mut ok = true;
         let mut returns = false;
         let mut i = f.first_inst(error_block);
@@ -237,17 +251,17 @@ pub fn forward_error_records(inout f: Func) {
             }
             let op = f.op(i);
             if op == OP_LOAD && f.resolve(f.arg(i, LOAD_ADDR_ARG)) == record {
-                loaded_value.push(f.result(i, 0));
-                loaded_offset.push(f.inst(w(i)).off);
-                remove.push(i);
+                scan.loaded_value.push(f.result(i, 0));
+                scan.loaded_offset.push(f.inst(w(i)).off);
+                scan.remove.push(i);
             } else if op == OP_STORE {
                 let value = f.resolve(f.arg(i, STORE_VALUE_ARG));
                 let to = f.resolve(f.arg(i, STORE_ADDR_ARG));
                 let offset = f.inst(w(i)).off;
                 let mut matched = false;
-                for k in 0..loaded_value.len() {
-                    if u32_at(in loaded_value, k) == value
-                        && g64(in loaded_offset.as_slice(), k) == offset
+                for k in 0..scan.loaded_value.len() {
+                    if u32_at(in scan.loaded_value, k) == value
+                        && g64(in scan.loaded_offset.as_slice(), k) == offset
                     {
                         matched = true;
                     }
@@ -263,8 +277,8 @@ pub fn forward_error_records(inout f: Func) {
                     break;
                 }
                 own = to;
-                copied.push(offset);
-                remove.push(i);
+                scan.copied.push(offset);
+                scan.remove.push(i);
             } else if op == OP_RETURN {
                 returns = returns_status(in f, i, results, failing);
             } else if op != OP_ICONST {
@@ -278,14 +292,14 @@ pub fn forward_error_records(inout f: Func) {
         }
         // The whole payload, word by word, and nothing else read from it.
         let words = (size -% ERROR_PAYLOAD_OFFSET) / RECORD_WORD_BYTES;
-        if copied.len() != words {
+        if scan.copied.len() != words {
             continue;
         }
         let mut seen = ChunkSeq::new[u8]();
         seen.resize(words, 0);
         let mut whole = true;
-        for k in 0..copied.len() {
-            let off = g64(in copied.as_slice(), k);
+        for k in 0..scan.copied.len() {
+            let off = g64(in scan.copied.as_slice(), k);
             let at = (off -% ERROR_PAYLOAD_OFFSET) / RECORD_WORD_BYTES;
             if off < ERROR_PAYLOAD_OFFSET
                 || (off -% ERROR_PAYLOAD_OFFSET) % RECORD_WORD_BYTES != 0
@@ -297,20 +311,20 @@ pub fn forward_error_records(inout f: Func) {
             }
             let ok2 = seen.try_set(at, 1);
         }
-        if !whole || loads.len() != remove.len() / REMOVED_PER_WORD {
+        if !whole || loads.len() != scan.remove.len() / REMOVED_PER_WORD {
             continue;
         }
         // Only the copied words may be read from the record: every use of
         // a loaded value is one of the removed instructions.
         let mut stray = false;
-        for k in 0..loaded_value.len() {
-            let v = u32_at(in loaded_value, k);
+        for k in 0..scan.loaded_value.len() {
+            let v = u32_at(in scan.loaded_value, k);
             let uses_of_v = users(in uses, v);
             if uses_of_v.is_empty() {
                 stray = true;
             }
             for j in 0..uses_of_v.len() {
-                if !contains(in remove, u32_at(in uses_of_v, j)) {
+                if !contains(in scan.remove, u32_at(in uses_of_v, j)) {
                     stray = true;
                 }
             }
@@ -318,8 +332,8 @@ pub fn forward_error_records(inout f: Func) {
         if stray {
             continue;
         }
-        for k in 0..remove.len() {
-            f.remove_inst(u32_at(in remove, k));
+        for k in 0..scan.remove.len() {
+            f.remove_inst(u32_at(in scan.remove, k));
         }
         f.detach_results(addr);
         f.remove_inst(addr);

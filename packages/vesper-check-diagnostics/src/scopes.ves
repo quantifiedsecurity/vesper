@@ -465,6 +465,8 @@ fn path_member(in source: Slice[u8], at: u64) -> bool {
 
 const CONST_KEYWORD_SPACED: Str = "const ";
 const FN_HEADER: Str = "fn ";
+const TEST_HEADER: Str = "test {";
+const IMPL_HEADER: Str = "impl ";
 const PUB_HEADER: Str = "pub ";
 const EFF_KEYWORD: Str = "eff";
 const ENUM_HEADER: Str = "enum ";
@@ -481,6 +483,7 @@ const CLOSE_BRACE_LINE: u8 = 125;
 // ends it, so the text after one is not a pruned function.
 fn in_pruned_item(in items: Ast, in source: Slice[u8], at: u64) -> bool {
     let mut line = at;
+    let mut nested_fn = source.len();
     for guard in 0..source.len() {
         let mut start = line;
         for k in 0..line {
@@ -491,13 +494,39 @@ fn in_pruned_item(in items: Ast, in source: Slice[u8], at: u64) -> bool {
             start = back;
         }
         let first = byte_at(in source, start);
-        if first != SPACE && first != NEWLINE && first != CLOSE_PAREN_LINE {
+        // Joined text retains indented test functions and methods even
+        // when assembly prunes them. Identify the enclosing item before
+        // deciding whether this header represents a pruned function.
+        if (first == SPACE || first == TAB) && nested_fn == source.len() {
+            let mut token = after_space(in source, start);
+            if same_bytes(in source, token, in PUB_HEADER.as_bytes()) {
+                token = token +% PUB_HEADER.len();
+            }
+            if token <= at && same_bytes(in source, token, in FN_HEADER.as_bytes()) {
+                nested_fn = token;
+            }
+        }
+        if first != SPACE && first != TAB && first != NEWLINE && first != CLOSE_PAREN_LINE {
             if first == CLOSE_BRACE_LINE {
                 return false;
             }
+            if nested_fn < source.len()
+                && (same_bytes(in source, start, in TEST_HEADER.as_bytes())
+                    || same_bytes(in source, start, in IMPL_HEADER.as_bytes()))
+            {
+                // Methods are not top-level items. Keep every occurrence
+                // in a retained function subject to the scope check.
+                for i in 0..items.fns.len() {
+                    let f = fn_at(in items, wrapping_u32(i));
+                    if inside(at, f.start, f.end) || inside(nested_fn, f.start, f.end) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             let mut header = start;
             if same_bytes(in source, header, in PUB_HEADER.as_bytes()) {
-                header = header +% 4;
+                header = header +% PUB_HEADER.len();
             }
             if same_bytes(in source, header, in COPY_HEADER.as_bytes()) {
                 header = header +% COPY_HEADER.len();

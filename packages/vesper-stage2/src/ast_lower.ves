@@ -40,7 +40,16 @@ use @vesper/check-data::names::{
     STRUCT_BASE,
 };
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
-use @vesper/check-data::util::{inc, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    inc,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    w,
+};
 use @vesper/check-data::world::{
     Bounds,
     Generic,
@@ -267,7 +276,7 @@ fn rest_conceals_linear(
 
 // An owned rest may discard Copy or Affine omitted fields, rejecting Linear
 // ones. A borrowed rest leaves all omitted fields with the borrowed value.
-fn expand_pattern_rests(inout lc: LowerCtx) {
+fn expand_pattern_rests(inout lc.{ir, names, types, world}: LowerCtx) {
     let rest_name = lc.names.lookup(in PATTERN_REST.as_bytes());
     let first_rest = first_pattern_rest(in lc.ir, rest_name);
     if first_rest == lc.ir.pts.len() {
@@ -515,8 +524,8 @@ fn lower_profile_type(inout lc: LowerCtx, ty: u32, depth: u64, inout remaining: 
         return ty;
     }
     let next = depth +% 1;
-    let mut args = ChunkSeq::new[u32]();
-    let mut passes = ChunkSeq::new[u8]();
+    let mut args = take_vector[u32](inout lc.types.work.ids);
+    let mut passes = take_vector[u8](inout lc.types.work.bytes);
     let mut changed = false;
     for i in 0..w(node.n) {
         let arg = lc.types.arg(ty, i);
@@ -533,9 +542,23 @@ fn lower_profile_type(inout lc: LowerCtx, ty: u32, depth: u64, inout remaining: 
         node.r
     };
     if !changed && result == node.r {
+        return_vector[u8](inout lc.types.work.bytes, sink passes);
+        return_vector[u32](inout lc.types.work.ids, sink args);
         return ty;
     }
-    lc.types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, node.r2, node.lit)
+    let saved = lc.types.mk_with(
+        node.kind,
+        node.mode,
+        node.name,
+        in args,
+        in passes,
+        result,
+        node.r2,
+        node.lit,
+    );
+    return_vector[u32](inout lc.types.work.ids, sink args);
+    return_vector[u8](inout lc.types.work.bytes, sink passes);
+    saved
 }
 
 fn profile_shape_type(
@@ -850,7 +873,7 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
     }
     if p.kind == 4 {
         let n = list_len(in ast, p.a);
-        let mut sub = ChunkSeq::new[u64]();
+        let mut sub = take_vector[u64](inout lc.types.work.words);
         for i in 0..n {
             sub.push(lower_pat(inout lc, in ast, mod_idx, list_at(in ast, p.a, i)));
         }
@@ -861,6 +884,7 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
                 Option::None => {},
             }
         }
+        return_vector[u64](inout lc.types.work.words, sink sub);
         let idx = lc.ir.pts.len();
         lc.ir.pts.push(Pt { kind: Pat::Tuple, s0, s1, a: 0, b: b0, c: 0, n });
         return idx;
@@ -875,7 +899,7 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
     // Pat::Constructor (kind 5)
     let cname = sym(inout lc, in ast, mod_idx, p.a);
     let n = list_len(in ast, p.b) / 2;
-    let mut pairs = ChunkSeq::new[u64]();
+    let mut pairs = take_vector[u64](inout lc.types.work.words);
     for i in 0..n {
         let field = i *% PATTERN_FIELD_WORDS;
         let fnm = sym(inout lc, in ast, mod_idx, list_at(in ast, p.b, field));
@@ -890,6 +914,7 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
             Option::None => {},
         }
     }
+    return_vector[u64](inout lc.types.work.words, sink pairs);
     let idx = lc.ir.pts.len();
     lc.ir.pts.push(Pt {
         kind: Pat::Constructor,
@@ -1042,7 +1067,7 @@ fn update_symbol(inout lc.{generated_span, names}: LowerCtx) -> (u32, u64) {
 // Expand each field operand to a binding, then destructure the base once.
 // The block carries the original fields for contextual type checking.
 fn lower_struct_update(
-    inout lc.{generated_span, names, update_budget, ir, world}: LowerCtx,
+    inout lc.{generated_span, names, update_budget, ir, world, types.work.words}: LowerCtx,
     name: u32,
     s0: u64,
     s1: u64,
@@ -1063,7 +1088,7 @@ fn lower_struct_update(
     let explicit = (pairs.len() / PATTERN_FIELD_WORDS) -% 1;
     let mut names = ChunkSeq::new[u32]();
     names.resize(w(variant.fc), NONE32);
-    let mut stmts = ChunkSeq::new[u64]();
+    let mut stmts = take_vector[u64](inout lc.types.work.words);
     for i in 0..explicit {
         let index = i *% PATTERN_FIELD_WORDS;
         let field = lc.world.find_field(variant, n32(u64_at(in pairs, index)));
@@ -1085,7 +1110,7 @@ fn lower_struct_update(
 
     lc.update_budget = lc.update_budget -% w(variant.fc);
     let pat_fields = lc.ir.pxs.len();
-    let mut result_fields = ChunkSeq::new[u64]();
+    let mut result_fields = take_vector[u64](inout lc.types.work.words);
     for i in 0..w(variant.fc) {
         let field = lc.world.field(w(variant.fa) +% i).name;
         let explicit_name = u32_at(in names, i);
@@ -1131,6 +1156,7 @@ fn lower_struct_update(
     stmts.push(base);
 
     let result = push_xs(inout lc, in result_fields.as_slice());
+    return_vector[u64](inout lc.types.work.words, sink result_fields);
     let (_, tail_span) = update_symbol(inout lc);
     let tail = lc.ir.exs.len();
     lc.ir.exs.push(Ex {
@@ -1145,6 +1171,7 @@ fn lower_struct_update(
         x: 0,
     });
     let statements = push_xs(inout lc, in stmts.as_slice());
+    return_vector[u64](inout lc.types.work.words, sink stmts);
     let fields = push_xs(inout lc, in pairs.as_slice());
     let block = lc.ir.exs.len();
     lc.ir.exs.push(Ex {
@@ -1183,11 +1210,12 @@ fn lower_clause(
     name: u32,
 ) -> Cl {
     let pn = list_len(in ast, node.pats);
-    let mut pats = ChunkSeq::new[u64]();
+    let mut pats = take_vector[u64](inout lc.types.work.words);
     for pi in 0..pn {
         pats.push(lower_pat(inout lc, in ast, mod_idx, list_at(in ast, node.pats, pi)));
     }
     let pa = push_xs(inout lc, in pats.as_slice());
+    return_vector[u64](inout lc.types.work.words, sink pats);
     let body = lower_expr(inout lc, in ast, mod_idx, node.body);
     Cl { name, pattern_start: pa, pattern_count: pn, body }
 }
@@ -1283,8 +1311,8 @@ fn operation_owner(inout lc: LowerCtx, in effects: ChunkSeq[u32], name: u32) -> 
 
 fn lower_handler(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, e: ExprNode) -> u64 {
     let mut heads = ChunkSeq::new[ExprNode]();
-    let mut effects = ChunkSeq::new[u32]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mut effects = take_vector[u32](inout lc.types.work.ids);
+    let mut labels = take_vector[u32](inout lc.types.work.ids);
     let mut fault: u64 = 0;
     let mut head = e;
     loop {
@@ -1325,6 +1353,8 @@ fn lower_handler(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, e: ExprNode)
         let clause = lower_clause(inout lc, in ast, mod_idx, source, operation);
         clauses.push(HandlerClause { owner: selected, clause });
     }
+    return_vector[u32](inout lc.types.work.ids, sink effects);
+    return_vector[u32](inout lc.types.work.ids, sink labels);
     let mut i = heads.len();
     let inner = i -% 1;
     while i > 0 {
@@ -1384,7 +1414,7 @@ fn lower_handler_head(
     } else {
         sym(inout lc, in ast, mod_idx, eff_node.name)
     };
-    let mut targs = ChunkSeq::new[u64]();
+    let mut targs = take_vector[u64](inout lc.types.work.words);
     let tn = list_len(in ast, eff_node.args);
     for ti in 0..tn {
         let ty = match lc.caches.try_get_mut(mod_idx) {
@@ -1402,6 +1432,7 @@ fn lower_handler_head(
         targs.push(widen_u64(ty));
     }
     let ta = push_xs(inout lc, in targs.as_slice());
+    return_vector[u64](inout lc.types.work.words, sink targs);
     let has_state = e.b != ast_none();
     let spat = if has_state {
         lower_pat(inout lc, in ast, mod_idx, e.b)
@@ -1533,11 +1564,12 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
     }
     if e.kind == 3 {
         let n = list_len(in ast, e.a);
-        let mut elems = ChunkSeq::new[u64]();
+        let mut elems = take_vector[u64](inout lc.types.work.words);
         for i in 0..n {
             elems.push(lower_expr(inout lc, in ast, mod_idx, list_at(in ast, e.a, i)));
         }
         let a0 = push_xs(inout lc, in elems.as_slice());
+        return_vector[u64](inout lc.types.work.words, sink elems);
         let idx = lc.ir.exs.len();
         lc.ir.exs.push(Ex { kind: X_TUPLE, s0, s1, a: a0, b: 0, c: 0, n, m: 0, x: 0 });
         return idx;
@@ -1545,7 +1577,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
     if e.kind == 4 {
         let sname = sym(inout lc, in ast, mod_idx, e.a);
         let n = list_len(in ast, e.b) / 2;
-        let mut pairs = ChunkSeq::new[u64]();
+        let mut pairs = take_vector[u64](inout lc.types.work.words);
         for i in 0..n {
             let fnm = sym(inout lc, in ast, mod_idx, list_at(in ast, e.b, i *% 2));
             let fv = lower_expr(inout lc, in ast, mod_idx, list_at(in ast, e.b, (i *% 2) +% 1));
@@ -1559,10 +1591,12 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             )
         {
             if let Option::Some(result) = lower_struct_update(inout lc, sname, s0, s1, in pairs) {
+                return_vector[u64](inout lc.types.work.words, sink pairs);
                 return result;
             }
         }
         let b0 = push_xs(inout lc, in pairs.as_slice());
+        return_vector[u64](inout lc.types.work.words, sink pairs);
         let idx = lc.ir.exs.len();
         lc.ir.exs
             .push(Ex { kind: X_STRUCT, s0, s1, a: widen_u64(sname), b: b0, c: 0, n, m: 0, x: 0 });
@@ -1570,7 +1604,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
     }
     if e.kind == 5 {
         let n = list_len(in ast, e.a);
-        let mut stmts = ChunkSeq::new[u64]();
+        let mut stmts = take_vector[u64](inout lc.types.work.words);
         for i in 0..n {
             let sid = list_at(in ast, e.a, i);
             match ast.stmts.get(idx_from_raw[StmtNode](sid)) {
@@ -1631,8 +1665,9 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         }
         let tail = lower_expr(inout lc, in ast, mod_idx, e.b);
         let a0 = push_xs(inout lc, in stmts.as_slice());
+        return_vector[u64](inout lc.types.work.words, sink stmts);
         let loan_count = list_len(in ast, e.d);
-        let mut loans = ChunkSeq::new[u64]();
+        let mut loans = take_vector[u64](inout lc.types.work.words);
         for i in 0..loan_count {
             let place = lower_expr(inout lc, in ast, mod_idx, list_at(in ast, e.d, i));
             loans.push(place);
@@ -1642,6 +1677,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         } else {
             push_xs(inout lc, in loans.as_slice())
         };
+        return_vector[u64](inout lc.types.work.words, sink loans);
         let idx = lc.ir.exs.len();
         lc.ir.exs.push(Ex {
             kind: X_BLOCK,
@@ -1669,7 +1705,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         let c0 = if m == 0 {
             0
         } else {
-            let mut targs = ChunkSeq::new[u64]();
+            let mut targs = take_vector[u64](inout lc.types.work.words);
             for i in 0..m {
                 let ty = match lc.caches.try_get_mut(mod_idx) {
                     Option::Some(cache) => lower_ty(
@@ -1685,7 +1721,9 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 let ty = inst_ty(inout lc, ty, mod_idx, e.start);
                 targs.push(widen_u64(ty));
             }
-            push_xs(inout lc, in targs.as_slice())
+            let saved = push_xs(inout lc, in targs.as_slice());
+            return_vector[u64](inout lc.types.work.words, sink targs);
+            saved
         };
         let n = list_len(in ast, e.c);
         match lc.ir.exs.try_get(callee) {
@@ -1739,7 +1777,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         let b0 = if n == 0 {
             0
         } else {
-            let mut args = ChunkSeq::new[u64]();
+            let mut args = take_vector[u64](inout lc.types.work.words);
             for i in 0..n {
                 let aid = list_at(in ast, e.c, i);
                 match ast.args.get(idx_from_raw[ArgNode](aid)) {
@@ -1751,7 +1789,9 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                     Option::None => {},
                 }
             }
-            push_xs(inout lc, in args.as_slice())
+            let saved = push_xs(inout lc, in args.as_slice());
+            return_vector[u64](inout lc.types.work.words, sink args);
+            saved
         };
         let (c0, m) = profile_call(inout lc, callee, c0, m, n);
         let iclass: u64 = match lc.ir.exs.try_get(callee) {
@@ -1850,10 +1890,11 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 ob.push(93);
                 lc.names.write(op, inout ob);
                 op = lc.names.intern(in ob.as_slice());
-                let mut elems = ChunkSeq::new[u64]();
+                let mut elems = take_vector[u64](inout lc.types.work.words);
                 elems.push(lx.b);
                 elems.push(r);
                 let a0 = push_xs(inout lc, in elems.as_slice());
+                return_vector[u64](inout lc.types.work.words, sink elems);
                 let tup = lc.ir.exs.len();
                 lc.ir.exs.push(Ex { kind: X_TUPLE, s0, s1, a: a0, b: 0, c: 0, n: 2, m: 0, x: 0 });
                 l = lx.a;
@@ -2111,7 +2152,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
 // from `off` in Rust's order: the parameters, the arguments, the callee,
 // then the call.
 fn lower_thunk(
-    inout lc.{ir.exs, ir.xs, ir.pms, mono}: LowerCtx,
+    inout lc.{ir.exs, ir.xs, ir.pms, mono, types.work.words}: LowerCtx,
     pa: u64,
     pn: u64,
     thunk: u32,
@@ -2119,7 +2160,7 @@ fn lower_thunk(
 ) -> u64 {
     let th = thunk_at(in lc.mono, widen_u64(thunk) -% 1);
     let mut next = pn;
-    let mut args = ChunkSeq::new[u64]();
+    let mut args = take_vector[u64](inout lc.types.work.words);
     for pi in 0..pn {
         let pm = match lc.ir.pms.try_get(pa +% pi) {
             Option::Some(v) => v,
@@ -2159,6 +2200,7 @@ fn lower_thunk(
     } else {
         push_xs(inout lc, in args.as_slice())
     };
+    return_vector[u64](inout lc.types.work.words, sink args);
     let idx = lc.ir.exs.len();
     lc.ir.exs.push(Ex {
         kind: X_CALL,
@@ -2188,7 +2230,7 @@ fn lower_renamed_call(
         Option::None => ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 },
     };
     let off = span_off(in lc, mod_idx);
-    let mut args = ChunkSeq::new[u64]();
+    let mut args = take_vector[u64](inout lc.types.work.words);
     let mut n = list_len(in ast, e.c);
     if ce.kind == SURF_FIELD {
         let (receiver, _) = field_receiver(inout lc, in ast, mod_idx, ce);
@@ -2219,7 +2261,7 @@ fn lower_renamed_call(
     let c0 = if m == 0 {
         0
     } else {
-        let mut targs = ChunkSeq::new[u64]();
+        let mut targs = take_vector[u64](inout lc.types.work.words);
         for i in 0..m {
             let ty = match lc.caches.try_get_mut(mod_idx) {
                 Option::Some(cache) => lower_ty(
@@ -2235,7 +2277,9 @@ fn lower_renamed_call(
             let ty = inst_ty(inout lc, ty, mod_idx, e.start);
             targs.push(widen_u64(ty));
         }
-        push_xs(inout lc, in targs.as_slice())
+        let saved = push_xs(inout lc, in targs.as_slice());
+        return_vector[u64](inout lc.types.work.words, sink targs);
+        saved
     };
     for i in 0..list_len(in ast, e.c) {
         match ast.args.get(idx_from_raw[ArgNode](list_at(in ast, e.c, i))) {
@@ -2252,6 +2296,7 @@ fn lower_renamed_call(
     } else {
         push_xs(inout lc, in args.as_slice())
     };
+    return_vector[u64](inout lc.types.work.words, sink args);
     let idx = lc.ir.exs.len();
     lc.ir.exs.push(Ex { kind: X_CALL, s0, s1, a: callee, b: b0, c: c0, n, m, x: 0 });
     idx
@@ -2497,7 +2542,7 @@ fn lower_ir_ast_traits(
         symbolic_lanes,
         plain_methods: plain,
     };
-    let mut constant_names = ChunkSeq::new[u32]();
+    let mut constant_names = take_vector[u32](inout lc.types.work.ids);
     for ci in 0..prog_constants.len() {
         let Option::Some(c) = prog_constants.try_get(ci) else {
             continue;
@@ -2559,8 +2604,8 @@ fn lower_ir_ast_traits(
         });
         set_by_symbol(inout lc.ir.eff_by_name, ed.name, n32(eidx +% 1));
     }
-    let mut ex_start = ChunkSeq::new[u64]();
-    let mut ex_end = ChunkSeq::new[u64]();
+    let mut ex_start = take_vector[u64](inout lc.types.work.words);
+    let mut ex_end = take_vector[u64](inout lc.types.work.words);
     for fi in 0..prog_fns.len() {
         if profile && fi % PROFILE_IR_FUNCTION_BATCH == 0 {
             profile_heap_progress(in "lower_ir_function_bodies", fi);
@@ -2754,9 +2799,9 @@ fn lower_ir_ast_traits(
     if entry_name.len() > 0 {
         let entry_sym = lc.names.intern(in entry_name.as_bytes());
         let n_fns = lc.ir.fns.len();
-        let mut head = ChunkSeq::new[u32]();
-        let mut nodes_fidx = ChunkSeq::new[u64]();
-        let mut nodes_next = ChunkSeq::new[u64]();
+        let mut head = take_vector[u32](inout lc.types.work.ids);
+        let mut nodes_fidx = take_vector[u64](inout lc.types.work.words);
+        let mut nodes_next = take_vector[u64](inout lc.types.work.words);
         for fi in 0..n_fns {
             let f = lc.ir.function(fi);
             if f.has_body {
@@ -2778,11 +2823,11 @@ fn lower_ir_ast_traits(
         let stream_next = lc.names.lookup(in STREAM_NEXT.as_bytes());
         let into_stream = lc.names.lookup(in INTO_STREAM.as_bytes());
         let exhaust_stream = lc.names.lookup(in GENERATOR_EXHAUST_METHOD.as_bytes());
-        let mut seen_sym = ChunkSeq::new[u32]();
+        let mut seen_sym = take_vector[u32](inout lc.types.work.ids);
         let mut reachable = ChunkSeq::new[u32]();
         reachable.resize(n_fns, 0);
-        let mut work = ChunkSeq::new[u64]();
-        let mut seed_syms = ChunkSeq::new[u32]();
+        let mut work = take_vector[u64](inout lc.types.work.words);
+        let mut seed_syms = take_vector[u32](inout lc.types.work.ids);
         seed_syms.push(entry_sym);
         // A library module's exports are all roots.
         let listed = entry_symbols(inout lc.names, in entry_name);
@@ -2876,6 +2921,12 @@ fn lower_ir_ast_traits(
                 }
             }
         }
+        return_vector[u32](inout lc.types.work.ids, sink head);
+        return_vector[u64](inout lc.types.work.words, sink nodes_fidx);
+        return_vector[u64](inout lc.types.work.words, sink nodes_next);
+        return_vector[u32](inout lc.types.work.ids, sink seen_sym);
+        return_vector[u64](inout lc.types.work.words, sink work);
+        return_vector[u32](inout lc.types.work.ids, sink seed_syms);
         for fi in 0..n_fns {
             if u32_at(in reachable, fi) == 0 {
                 let mut f = lc.ir.function(fi);
@@ -2886,6 +2937,9 @@ fn lower_ir_ast_traits(
             }
         }
     }
+    return_vector[u32](inout lc.types.work.ids, sink constant_names);
+    return_vector[u64](inout lc.types.work.words, sink ex_start);
+    return_vector[u64](inout lc.types.work.words, sink ex_end);
     expand_pattern_rests(inout lc);
     (lc.ir, lc.names, lc.types, lc.world, lc.traits, lc.alias_error)
 }

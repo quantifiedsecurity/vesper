@@ -627,7 +627,18 @@ const MU_WORDS: usize = 3;
 const MAN_HEADER: usize = 9;
 const POINT_WORDS: usize = 8;
 const MAX_MANIFOLD_POINTS: usize = 4;
-const MOMENTUM_WORDS: usize = 3;
+const MOMENTUM_WORDS: usize = VEC3_WORDS;
+/// Offsets of the manifold record: the normal, the two radii, and in each
+/// point the two anchors; the body words of `mu`.
+const VEC3_WORDS: usize = 3;
+const MAN_NORMAL: usize = 0;
+const MAN_RADIUS_A: usize = 3;
+const MAN_RADIUS_B: usize = 4;
+const POINT_LOCAL_A: usize = 0;
+const POINT_LOCAL_B: usize = 3;
+const MU_BODY_A: usize = 0;
+const MU_BODY_B: usize = 1;
+const MU_COUNT: usize = 2;
 const NO_BODY: u32 = u32::MAX;
 
 /// Compares the public part of every manifold of the last step: bodies,
@@ -639,23 +650,30 @@ fn assert_manifolds(rust: &RigidWorld, vesper: &Vr, why: &str) {
         assert!(port::rigid_world_read_manifold(
             vesper, m as u64, &mut words
         ));
-        assert_eq!(words[0], want.a, "{why}: manifold {m} a");
-        assert_eq!(words[1], want.b.unwrap_or(NO_BODY), "{why}: manifold {m} b");
-        assert_eq!(words[2], want.count as u32, "{why}: manifold {m} count");
+        assert_eq!(words[MU_BODY_A], want.a, "{why}: manifold {m} a");
+        assert_eq!(
+            words[MU_BODY_B],
+            want.b.unwrap_or(NO_BODY),
+            "{why}: manifold {m} b"
+        );
+        assert_eq!(
+            words[MU_COUNT], want.count as u32,
+            "{why}: manifold {m} count"
+        );
         let packed = &words[MU_WORDS..];
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         assert_eq!(
-            packed[..3],
+            packed[MAN_NORMAL..MAN_NORMAL + VEC3_WORDS],
             bits(&want.normal)[..],
             "{why}: manifold {m} normal"
         );
         assert_eq!(
-            packed[3],
+            packed[MAN_RADIUS_A],
             want.radius_a.to_bits(),
             "{why}: manifold {m} radius a"
         );
         assert_eq!(
-            packed[4],
+            packed[MAN_RADIUS_B],
             want.radius_b.to_bits(),
             "{why}: manifold {m} radius b"
         );
@@ -663,12 +681,12 @@ fn assert_manifolds(rust: &RigidWorld, vesper: &Vr, why: &str) {
         for (k, point) in want.points.iter().enumerate().take(want.count) {
             let at = MAN_HEADER + k * POINT_WORDS;
             assert_eq!(
-                packed[at..at + 3],
+                packed[at + POINT_LOCAL_A..at + POINT_LOCAL_A + VEC3_WORDS],
                 bits(&point.local_a)[..],
                 "{why}: manifold {m} point {k} a"
             );
             assert_eq!(
-                packed[at + 3..at + 6],
+                packed[at + POINT_LOCAL_B..at + POINT_LOCAL_B + VEC3_WORDS],
                 bits(&point.local_b)[..],
                 "{why}: manifold {m} point {k} b"
             );

@@ -464,6 +464,7 @@ fn verify(in prog: Prog, inout diagnostic: ChunkSeq[u8]) -> Option[ChunkSeq[u64]
 // `BtfBuilder` (src/btf.rs): types, strings (each added once) and the
 // number of types.
 struct Btf {
+    function_name: ChunkSeq[u8],
     types: ChunkSeq[u8],
     strings: ChunkSeq[u8],
     str_offsets: ChunkSeq[u64],
@@ -473,6 +474,7 @@ struct Btf {
 
 fn btf_new() -> Btf {
     let mut btf = Btf {
+        function_name: ChunkSeq::new[u8](),
         types: ChunkSeq::new[u8](),
         strings: ChunkSeq::new[u8](),
         str_offsets: ChunkSeq::new[u64](),
@@ -522,7 +524,12 @@ fn btf_header(
     btf.count
 }
 
-fn btf_int(inout btf: Btf, in name: Str, size: u32, signed: bool) -> u32 {
+fn btf_int(
+    inout btf.{count, str_lens, str_offsets, strings, types}: Btf,
+    in name: Str,
+    size: u32,
+    signed: bool,
+) -> u32 {
     let name_off = btf_str(inout btf, in name.as_bytes());
     let type_id = btf_header(inout btf, name_off, KIND_INT, 0, size);
     let encoding: u32 = if signed { 16777216 } else { 0 };
@@ -585,16 +592,20 @@ copy struct MapPointer {
     type_id: u32,
 }
 
+struct MapTypes {
+    member_types: ChunkSeq[u32],
+    vars: ChunkSeq[u32],
+}
+
 // Append map types and return the .maps section size.
-fn maps_types(inout btf: Btf, in prog: Prog) -> u64 {
+fn maps_types(inout btf.{count, str_lens, str_offsets, strings, types}: Btf, in prog: Prog) -> u64 {
     let int_ty = btf_int(inout btf, in "int", 4, true);
     let mut pointers = ChunkSeq::new[MapPointer]();
-    let mut member_types = ChunkSeq::new[u32]();
-    let mut vars: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut types = MapTypes { member_types: ChunkSeq::new[u32](), vars: ChunkSeq::new[u32]() };
     let mut at: u64 = 0;
     for k in 0..prog.map_name_start.len() {
         let member_count = field_count(in prog, k);
-        member_types.clear();
+        types.member_types.clear();
         for field in 0..member_count {
             let member_value = field_value(in prog, k, field);
             let mut ptr_ty: u32 = 0;
@@ -618,14 +629,14 @@ fn maps_types(inout btf: Btf, in prog: Prog) -> u64 {
                 ptr_ty = btf_header(inout btf, 0, KIND_PTR, 0, array_ty);
                 pointers.push(MapPointer { value: member_value, type_id: ptr_ty });
             }
-            member_types.push(ptr_ty);
+            types.member_types.push(ptr_ty);
         }
         let size = wrapping_u32(MAP_FIELD_BYTES *% member_count);
         let struct_ty = btf_header(inout btf, 0, KIND_STRUCT, wrapping_u32(member_count), size);
         for field in 0..member_count {
             let member_name = btf_str(inout btf, in field_name(field).as_bytes());
             btf_word(inout btf, member_name);
-            btf_word(inout btf, u32_at(in member_types, field));
+            btf_word(inout btf, u32_at(in types.member_types, field));
             btf_word(inout btf, wrapping_u32(field *% MAP_FIELD_BITS));
         }
         let name_start = seq64(in prog.map_name_start, k);
@@ -633,12 +644,12 @@ fn maps_types(inout btf: Btf, in prog: Prog) -> u64 {
         let var_name = btf_str(inout btf, in prog.pool[name_start..name_end]);
         let var_ty = btf_header(inout btf, var_name, KIND_VAR, 0, struct_ty);
         btf_word(inout btf, VAR_GLOBAL_ALLOCATED);
-        vars.push(var_ty);
-        vars.push(wrapping_u32(at));
-        vars.push(size);
+        types.vars.push(var_ty);
+        types.vars.push(wrapping_u32(at));
+        types.vars.push(size);
         at = at +% w(size);
     }
-    let var_count = vars.len() / 3;
+    let var_count = types.vars.len() / 3;
     if var_count > 0 {
         let sec_name = btf_str(inout btf, in ".maps".as_bytes());
         let datasec = btf_header(
@@ -648,8 +659,8 @@ fn maps_types(inout btf: Btf, in prog: Prog) -> u64 {
             wrapping_u32(var_count),
             wrapping_u32(at),
         );
-        for i in 0..vars.len() {
-            btf_word(inout btf, u32_at(in vars, i));
+        for i in 0..types.vars.len() {
+            btf_word(inout btf, u32_at(in types.vars, i));
         }
     }
     at
@@ -738,28 +749,27 @@ fn func_types(inout btf: Btf, in prog: Prog, in starts: ChunkSeq[u64], inout inf
     btf_word(inout btf, u64_ty);
     btf_word(inout btf, a2_name);
     btf_word(inout btf, void_ptr);
-    let mut name = ChunkSeq::new[u8]();
     for k in 0..starts.len() {
         let start = seq64(in starts, k);
-        name.clear();
+        btf.function_name.clear();
         let mut named = false;
         for fn_index in 0..prog.fn_slot.len() {
             if !named && seq64(in prog.fn_slot, fn_index) == start {
                 let name_start = seq64(in prog.fn_name_start, fn_index);
                 let name_end = seq64(in prog.fn_name_end, fn_index);
-                c_identifier(in prog.pool[name_start..name_end], inout name);
+                c_identifier(in prog.pool[name_start..name_end], inout btf.function_name);
                 named = true;
             }
         }
         if !named {
             if start == 0 {
-                c_identifier(in prog.pool[prog.name_start..prog.name_end], inout name);
+                c_identifier(in prog.pool[prog.name_start..prog.name_end], inout btf.function_name);
             } else {
-                name.extend(in "sub_".as_bytes());
-                push_decimal(inout name, start);
+                btf.function_name.extend(in "sub_".as_bytes());
+                push_decimal(inout btf.function_name, start);
             }
         }
-        let name_off = btf_str(inout btf, in name.as_slice());
+        let name_off = btf_str(inout btf, in btf.function_name.as_slice());
         let (proto, linkage) = if start == 0 {
             (main_proto, FUNC_GLOBAL)
         } else {
@@ -924,9 +934,7 @@ fn before(in table: Strtab, j: u64, k: u64) -> bool {
     }
 }
 
-// `StringTable::write` after a NUL: the table's bytes, and each id's
-// offset in `t.offsets`.
-fn strtab_write(inout table: Strtab) -> ChunkSeq[u8] {
+fn ordered_strings(in table: Strtab) -> ChunkSeq[u64] {
     let n = table.a.len();
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..n {
@@ -949,6 +957,14 @@ fn strtab_write(inout table: Strtab) -> ChunkSeq[u8] {
         }
         let ok = ids.try_set(at, k);
     }
+    ids
+}
+
+// `StringTable::write` after a NUL: the table's bytes, and each id's
+// offset in `t.offsets`.
+fn strtab_write(inout table: Strtab) -> ChunkSeq[u8] {
+    let n = table.a.len();
+    let ids = ordered_strings(in table);
     let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..n {
         offsets.push(0);
@@ -1016,7 +1032,7 @@ const NONE: u64 = 18446744073709551615;
 
 // Finish the bytes appended since the previous section.
 fn finish_section(
-    inout sections: Sections,
+    inout sections.{next_index, next_offset, rows, start, data}: Sections,
     inout shstrtab.{a, b, bytes}: Strtab,
     in name: Slice[u8],
     align: u64,

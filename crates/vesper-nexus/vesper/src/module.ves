@@ -248,31 +248,43 @@ fn immutable(in globals: Slice[Global], slot: u64, kind: u8) -> u64 eff [Fail[u6
 
 // Extended constant expressions support only same-width integer add,
 // subtract and multiply. Every operand must have the requested type.
+// Avoid allocating a stack for the common single-constant expression.
+struct ConstantStack {
+    operands: ChunkSeq[u64],
+    top: u64,
+    occupied: bool,
+}
+
 fn scalar_initializer(
     in bytes: Slice[u8],
     inout c: Cursor,
     kind: u8,
     in globals: Slice[Global],
 ) -> u64 eff [Fail[u64]] {
-    let mut values = ChunkSeq::new[u64]();
+    let mut stack = ConstantStack { operands: ChunkSeq::new[u64](), top: 0, occupied: false };
     while c.pos < c.end {
         let op = read(in bytes, inout c);
         if op == END {
-            require(values.len() == 1);
-            return values.pop().unwrap_or(0);
+            require(stack.occupied && stack.operands.is_empty());
+            return stack.top;
+        }
+        if (op >= ADD32 && op <= MUL32) || (op >= ADD64 && op <= MUL64) {
+            require(stack.operands.len() +% 1 >= BINARY_OPERANDS && binary_type(op) == kind);
+            stack.top = binary(op, stack.operands.pop().unwrap_or(0), stack.top);
+            continue;
         }
         let value = if op == GLOBAL_GET {
             immutable(in globals, index(in bytes, inout c), kind)
-        } else if (op >= ADD32 && op <= MUL32) || (op >= ADD64 && op <= MUL64) {
-            require(values.len() >= BINARY_OPERANDS && binary_type(op) == kind);
-            let rhs = values.pop().unwrap_or(0);
-            binary(op, values.pop().unwrap_or(0), rhs)
         } else {
             require(constant_type(op) == kind);
             constant(in bytes, inout c, op)
         };
-        require(values.len() < MAX_CONSTANT_STACK);
-        values.push(value);
+        if stack.occupied {
+            require(stack.operands.len() +% 1 < MAX_CONSTANT_STACK);
+            stack.operands.push(stack.top);
+        }
+        stack.top = value;
+        stack.occupied = true;
     }
     Fail::raise(INVALID)
 }
@@ -295,6 +307,11 @@ pub fn unpacked(kind: u8) -> u8 {
     }
 }
 
+struct AllocationOperands {
+    args: ChunkSeq[u64],
+    kinds: ChunkSeq[u8],
+}
+
 fn read_allocation(
     in bytes: Slice[u8],
     inout c: Cursor,
@@ -304,15 +321,17 @@ fn read_allocation(
     in values: Slice[u8],
     inout seed: Heap,
 ) -> u64 eff [Fail[u64]] {
-    let mut args = ChunkSeq::new[u64]();
-    let mut kinds = ChunkSeq::new[u8]();
+    let mut operands = AllocationOperands {
+        args: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u8](),
+    };
     let mut op = first;
     let mut sub: u64 = 0;
     loop {
         while op >= CONST32 && op <= F64_CONST {
-            require(args.len() < MAX_LOCALS);
-            kinds.push(constant_type(op));
-            args.push(constant(in bytes, inout c, op));
+            require(operands.args.len() < MAX_LOCALS);
+            operands.kinds.push(constant_type(op));
+            operands.args.push(constant(in bytes, inout c, op));
             op = read(in bytes, inout c);
         }
         require(op == GC_PREFIX);
@@ -320,15 +339,15 @@ fn read_allocation(
         if sub != REF_I31 {
             break;
         }
-        require(kinds.pop().unwrap_or(EMPTY) == I32);
-        let value = args.pop().unwrap_or(0);
+        require(operands.kinds.pop().unwrap_or(EMPTY) == I32);
+        let value = operands.args.pop().unwrap_or(0);
         if bytes.try_get(c.pos).unwrap_or(END) == END {
-            let count = args.len();
+            let count = operands.args.len();
             require(count == 0 && subtype(non_null(I31REF), kind));
             return i31_ref(value);
         }
-        args.push(i31_ref(value));
-        kinds.push(non_null(I31REF));
+        operands.args.push(i31_ref(value));
+        operands.kinds.push(non_null(I31REF));
         op = read(in bytes, inout c);
     }
     if sub == ARRAY_NEW || sub == ARRAY_NEW_DEFAULT || sub == ARRAY_NEW_FIXED {
@@ -339,8 +358,8 @@ fn read_allocation(
         let count = if sub == ARRAY_NEW_FIXED {
             index(in bytes, inout c)
         } else {
-            require(kinds.pop().unwrap_or(EMPTY) == I32);
-            args.pop().unwrap_or(0)
+            require(operands.kinds.pop().unwrap_or(EMPTY) == I32);
+            operands.args.pop().unwrap_or(0)
         };
         let initial = if sub == ARRAY_NEW_FIXED {
             count
@@ -349,18 +368,18 @@ fn read_allocation(
         } else {
             0
         };
-        require(args.len() == initial && count <= MAX_ARRAY_LENGTH);
+        require(operands.args.len() == initial && count <= MAX_ARRAY_LENGTH);
         if sub == ARRAY_NEW_DEFAULT {
             require(!ref_kind(element) || non_null(element) != element);
         }
         for i in 0..initial {
-            require(subtype(kinds.try_get(i).unwrap_or(EMPTY), unpacked(element)));
+            require(subtype(operands.kinds.try_get(i).unwrap_or(EMPTY), unpacked(element)));
         }
         let item = allocate(inout seed, ARRAY_TYPE, indexed_heap(sig), count);
         if sub != ARRAY_NEW_DEFAULT {
             for i in 0..count {
                 let slot = if sub == ARRAY_NEW { 0 } else { i };
-                seed.cells.try_set(item.base +% i, args.try_get(slot).unwrap_or(0));
+                seed.cells.try_set(item.base +% i, operands.args.try_get(slot).unwrap_or(0));
             }
         }
         return item.token;
@@ -369,13 +388,13 @@ fn read_allocation(
     let sig = type_at(in types, index(in bytes, inout c));
     require(sig.result == STRUCT_TYPE && inherits(in types, non_null(indexed_heap(sig)), kind));
     let count = sig.arity / FIELD_PARTS;
-    require(args.len() == (if sub == STRUCT_NEW { count } else { 0 }));
+    require(operands.args.len() == (if sub == STRUCT_NEW { count } else { 0 }));
     let item = allocate(inout seed, STRUCT_TYPE, indexed_heap(sig), count);
     for i in 0..count {
         let t = field_type(sig, i, in values, false);
         if sub == STRUCT_NEW {
-            require(kinds.try_get(i).unwrap_or(EMPTY) == unpacked(t));
-            seed.cells.try_set(item.base +% i, args.try_get(i).unwrap_or(0));
+            require(operands.kinds.try_get(i).unwrap_or(EMPTY) == unpacked(t));
+            seed.cells.try_set(item.base +% i, operands.args.try_get(i).unwrap_or(0));
         } else {
             require(!ref_kind(t) || non_null(t) != t);
         }
@@ -1440,8 +1459,7 @@ pub fn read_scoped(
     let types = ChunkSeq::new[Signature]();
     let elements = ChunkSeq::new[u64]();
     let storage = no_exports();
-    let mut aliases = ChunkSeq::new[u64]();
-    read_linked(
+    let (module, _aliases) = read_linked(
         in bytes,
         range,
         memory_size,
@@ -1456,8 +1474,8 @@ pub fn read_scoped(
         in elements.as_slice(),
         in Option::None,
         false,
-        inout aliases,
-    )
+    );
+    module
 }
 
 pub fn operand_type(in bytes: Slice[u8], inout c: Cursor, in types: Slice[Signature]) -> u8
@@ -1589,8 +1607,8 @@ pub fn read_linked(
     in provider_elements: Slice[u64],
     in secondary: Option[FunctionLibrary],
     checking: bool,
-    inout aliases: ChunkSeq[u64],
-) -> Module eff [Fail[u64]] {
+) -> (Module, ChunkSeq[u64]) eff [Fail[u64]] {
+    let mut aliases = ChunkSeq::new[u64]();
     let mut file = range;
     header(in bytes, inout file, CORE);
     let mut types = ChunkSeq::new[Signature]();
@@ -2282,7 +2300,7 @@ pub fn read_linked(
     if !storage.attaching && !imported_table && storage.tables.len() > 0 {
         return Fail::raise(LINK_ERROR);
     }
-    Module {
+    let module = Module {
         seed,
         types,
         type_base,
@@ -2323,7 +2341,8 @@ pub fn read_linked(
         memory,
         imported_memory,
         shared_memory,
-    }
+    };
+    (module, aliases)
 }
 
 // A component can instantiate a memory-only module before lowering

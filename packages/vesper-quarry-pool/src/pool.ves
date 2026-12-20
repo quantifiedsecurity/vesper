@@ -231,7 +231,7 @@ pub fn pin_count(in pool: BufferPool) -> u64 {
     pool.pins
 }
 
-fn word(in words: ChunkSeq[u64], i: u64) -> u64 {
+fn word(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(0)
 }
 
@@ -260,18 +260,18 @@ fn frame_header(in pool: BufferPool, slot: u64) -> PageHeader {
 }
 
 fn is_resident(in pool: BufferPool, slot: u64) -> bool {
-    word(in pool.resident, slot) != 0
+    word(in pool.resident.as_slice(), slot) != 0
 }
 
-fn store_page(inout pool: BufferPool, slot: u64, in page: SlottedPage) {
+fn store_page(inout frames: Slice[u8], slot: u64, in page: SlottedPage) {
     let start = region_start(slot);
-    let copied = pool.frames.as_slice_mut().try_copy_from(start, in page_bytes(in page));
+    let copied = frames.try_copy_from(start, in page_bytes(in page));
 }
 
 fn shared_len(in pool: BufferPool, slot: u64) -> u64 {
     let mut count: u64 = 0;
     for i in 0..pool.shared_slots.len() {
-        if word(in pool.shared_slots, i) == slot {
+        if word(in pool.shared_slots.as_slice(), i) == slot {
             count = count +% 1;
         }
     }
@@ -280,19 +280,21 @@ fn shared_len(in pool: BufferPool, slot: u64) -> u64 {
 
 fn shared_has(in pool: BufferPool, slot: u64, serial: u64) -> bool {
     for i in 0..pool.shared_slots.len() {
-        if word(in pool.shared_slots, i) == slot && word(in pool.shared_serials, i) == serial {
+        if word(in pool.shared_slots.as_slice(), i) == slot
+            && word(in pool.shared_serials.as_slice(), i) == serial
+        {
             return true;
         }
     }
     false
 }
 
-fn remove_shared(inout pool: BufferPool, slot: u64, serial: u64) {
+fn remove_shared(inout pool.{shared_serials, shared_slots}: BufferPool, slot: u64, serial: u64) {
     let mut slots = ChunkSeq::new[u64]();
     let mut serials = ChunkSeq::new[u64]();
     for i in 0..pool.shared_slots.len() {
-        let s = word(in pool.shared_slots, i);
-        let n = word(in pool.shared_serials, i);
+        let s = word(in pool.shared_slots.as_slice(), i);
+        let n = word(in pool.shared_serials.as_slice(), i);
         if !(s == slot && n == serial) {
             slots.push(s);
             serials.push(n);
@@ -329,7 +331,7 @@ pub fn install(inout pool: BufferPool, in image: PageImage) -> Result[bool, Pool
     }
     let mut slot_gen: u64 = 0;
     if free_found {
-        slot_gen = word(in pool.generations, free_slot);
+        slot_gen = word(in pool.generations.as_slice(), free_slot);
     }
     let mut new_gen = zeroed_words(GENERATION_WORDS);
     let outcome = pool_install_check(duplicate, free_found, slot_gen, inout new_gen.as_slice_mut());
@@ -342,9 +344,9 @@ pub fn install(inout pool: BufferPool, in image: PageImage) -> Result[bool, Pool
     if outcome != KERNEL_OK {
         return Result::Err(failure(PoolError::PoolOverflow));
     }
-    store_page(inout pool, free_slot, in image.page);
+    store_page(inout pool.frames.as_slice_mut(), free_slot, in image.page);
     pool.resident.try_set(free_slot, 1);
-    pool.generations.try_set(free_slot, word(in new_gen, 0));
+    pool.generations.try_set(free_slot, word(in new_gen.as_slice(), 0));
     pool.exclusive.try_set(free_slot, 0);
     pool.dirty.try_set(free_slot, 0);
     if image.has_dirty_lsn {
@@ -357,11 +359,11 @@ pub fn install(inout pool: BufferPool, in image: PageImage) -> Result[bool, Pool
 // evicted. This operation neither writes nor acknowledges persistence.
 pub fn evict(inout pool: BufferPool, page_id: u64) -> Result[PageImage, PoolFailure] {
     let i = find(in pool, page_id)?;
-    if !pool_can_evict(shared_len(in pool, i), word(in pool.exclusive, i) != 0) {
+    if !pool_can_evict(shared_len(in pool, i), word(in pool.exclusive.as_slice(), i) != 0) {
         return Result::Err(failure(PoolError::PoolPinned));
     }
     let page = frame_page(in pool, i);
-    let dirty = word(in pool.dirty, i);
+    let dirty = word(in pool.dirty.as_slice(), i);
     pool.resident.try_set(i, 0);
     pool.dirty.try_set(i, 0);
     pool.exclusive.try_set(i, 0);
@@ -374,12 +376,12 @@ pub fn evict(inout pool: BufferPool, page_id: u64) -> Result[PageImage, PoolFail
 pub fn info(in pool: BufferPool, page_id: u64) -> Result[FrameInfo, PoolFailure] {
     let i = find(in pool, page_id)?;
     let header = frame_header(in pool, i);
-    let dirty = word(in pool.dirty, i);
+    let dirty = word(in pool.dirty.as_slice(), i);
     Result::Ok(FrameInfo {
         page_id,
-        generation: word(in pool.generations, i),
+        generation: word(in pool.generations.as_slice(), i),
         shared_pins: shared_len(in pool, i),
-        exclusive: word(in pool.exclusive, i) != 0,
+        exclusive: word(in pool.exclusive.as_slice(), i) != 0,
         page_lsn: header.page_lsn,
         has_dirty_lsn: dirty != 0,
         dirty_lsn: dirty,
@@ -399,7 +401,7 @@ fn fix_prepare(
     let outcome = pool_fix_check(
         is_exclusive,
         shared_len(in pool, slot),
-        word(in pool.exclusive, slot) != 0,
+        word(in pool.exclusive.as_slice(), slot) != 0,
         pool.pins,
         pool.max_pins,
         pool.next_serial,
@@ -414,13 +416,19 @@ fn fix_prepare(
     if outcome != KERNEL_OK {
         return Result::Err(failure(PoolError::PoolOverflow));
     }
-    serial = word(in next, FIX_SERIAL_WORD);
-    pins = word(in next, FIX_PINS_WORD);
+    serial = word(in next.as_slice(), FIX_SERIAL_WORD);
+    pins = word(in next.as_slice(), FIX_PINS_WORD);
     Result::Ok(true)
 }
 
 fn key_of(in pool: BufferPool, slot: u64, page_id: u64, serial: u64) -> PinKey {
-    PinKey { pool: pool.owner, slot, generation: word(in pool.generations, slot), serial, page_id }
+    PinKey {
+        pool: pool.owner,
+        slot,
+        generation: word(in pool.generations.as_slice(), slot),
+        serial,
+        page_id,
+    }
 }
 
 pub fn fix_shared(inout pool: BufferPool, page_id: u64) -> Result[SharedPin, PoolFailure] {
@@ -457,7 +465,7 @@ fn check_key(in pool: BufferPool, in key: PinKey) -> Result[u64, PoolFailure] {
     let mut present = false;
     let mut frame_page_id: u64 = 0;
     if in_range {
-        slot_gen = word(in pool.generations, key.slot);
+        slot_gen = word(in pool.generations.as_slice(), key.slot);
         present = is_resident(in pool, key.slot);
         if present {
             frame_page_id = frame_header(in pool, key.slot).page_id;
@@ -493,7 +501,7 @@ fn shared_frame(in pool: BufferPool, in pin: SharedPin) -> Result[u64, PoolFailu
 
 fn exclusive_frame(in pool: BufferPool, in pin: ExclusivePin) -> Result[u64, PoolFailure] {
     let slot = check_key(in pool, in pin.key)?;
-    if word(in pool.exclusive, slot) != pin.key.serial {
+    if word(in pool.exclusive.as_slice(), slot) != pin.key.serial {
         return Result::Err(failure(PoolError::PoolStalePin));
     }
     Result::Ok(slot)
@@ -548,12 +556,12 @@ fn release_prepare(
     let slot = check_key(in pool, in key)?;
     let mut has_pin = shared_has(in pool, slot, key.serial);
     if is_exclusive {
-        has_pin = word(in pool.exclusive, slot) == key.serial;
+        has_pin = word(in pool.exclusive.as_slice(), slot) == key.serial;
     }
     let mut remaining = zeroed_words(REMAINING_WORDS);
     let outcome = pool_release_check(has_pin, pool.pins, inout remaining.as_slice_mut());
     if outcome == KERNEL_OK {
-        return Result::Ok(word(in remaining, 0));
+        return Result::Ok(word(in remaining.as_slice(), 0));
     }
     if outcome == RELEASE_STALE {
         return Result::Err(failure(PoolError::PoolStalePin));
@@ -582,7 +590,7 @@ fn unpin_dirty_preflight(
 ) -> Result[bool, PoolFailure] {
     let slot = exclusive_frame(in pool, in pin)?;
     let current = frame_page(in pool, slot);
-    let dirty = word(in pool.dirty, slot);
+    let dirty = word(in pool.dirty.as_slice(), slot);
     let mut first = zeroed_words(FIRST_LSN_WORDS);
     let outcome = pool_unpin_dirty_check(
         wal_lsn,
@@ -603,7 +611,7 @@ fn unpin_dirty_preflight(
         return Result::Err(failure(PoolError::PoolOverflow));
     }
     remaining = pool.pins -% 1;
-    first_lsn = word(in first, 0);
+    first_lsn = word(in first.as_slice(), 0);
     Result::Ok(true)
 }
 
@@ -621,7 +629,7 @@ pub fn unpin_dirty(
         Result::Ok(_) => {
             let mut staged = pin.staged;
             set_page_lsn(inout staged, wal_lsn);
-            store_page(inout pool, pin.key.slot, in staged);
+            store_page(inout pool.frames.as_slice_mut(), pin.key.slot, in staged);
             pool.dirty.try_set(pin.key.slot, first_lsn);
             pool.exclusive.try_set(pin.key.slot, 0);
             pool.pins = remaining;

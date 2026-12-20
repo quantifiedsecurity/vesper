@@ -11,7 +11,7 @@ use self::decode::{decode_solution, decode_tables, new_l};
 use self::lock_json::{name_ok, req_display, solution_from_json};
 use self::lock_words::solution_words;
 use self::manifest_toml::{json_str, put_dec};
-use self::semver_text::{SCmp, parse_req};
+use self::semver_text::{SCmp, requirement_result};
 use self::solve::solve;
 use self::util::{Code, dep, diag, gnode, man, none, req, root, sedge, slen, soff, ssel, sw, ver};
 
@@ -240,51 +240,49 @@ fn semantic(
     if !json {
         return;
     }
-    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(inout o, "{");
-    key(inout o, 1, "error", true);
-    put(inout o, "{");
-    key(inout o, 2, "diagnostics", true);
+    put(inout run.r#out, "{");
+    key(inout run.r#out, 1, "error", true);
+    put(inout run.r#out, "{");
+    key(inout run.r#out, 2, "diagnostics", true);
     if n == 0 {
-        put(inout o, "[]");
+        put(inout run.r#out, "[]");
     } else {
-        put(inout o, "[");
+        put(inout run.r#out, "[");
         for i in 0..n {
             if i > 0 {
-                put(inout o, ",");
+                put(inout run.r#out, ",");
             }
             let d = diag(in l.diags, at +% i);
-            o.push(NEWLINE);
-            indent(inout o, 3);
-            put(inout o, "{");
-            key(inout o, 4, "code", true);
-            json_lit(inout o, code_name(d.code));
-            key(inout o, 4, "message", false);
-            json_str(inout o, in l.pool.as_slice(), d.mo, d.mo +% d.ml);
-            key(inout o, 4, "package", false);
+            run.r#out.push(NEWLINE);
+            indent(inout run.r#out, 3);
+            put(inout run.r#out, "{");
+            key(inout run.r#out, 4, "code", true);
+            json_lit(inout run.r#out, code_name(d.code));
+            key(inout run.r#out, 4, "message", false);
+            json_str(inout run.r#out, in l.pool.as_slice(), d.mo, d.mo +% d.ml);
+            key(inout run.r#out, 4, "package", false);
             if d.pkg == none() {
-                put(inout o, "null");
+                put(inout run.r#out, "null");
             } else {
-                json_id(inout o, in l, d.pkg);
+                json_id(inout run.r#out, in l, d.pkg);
             }
-            key(inout o, 4, "subject", false);
-            json_str(inout o, in l.pool.as_slice(), d.so, d.so +% d.sl);
-            close(inout o, 3, "}");
+            key(inout run.r#out, 4, "subject", false);
+            json_str(inout run.r#out, in l.pool.as_slice(), d.so, d.so +% d.sl);
+            close(inout run.r#out, 3, "}");
         }
-        close(inout o, 2, "]");
+        close(inout run.r#out, 2, "]");
     }
-    key(inout o, 2, "kind", false);
-    json_lit(inout o, kind);
-    key(inout o, 2, "message", false);
-    json_text(inout o, in message);
-    close(inout o, 1, "}");
-    key(inout o, 1, "schema_version", false);
-    put_dec(inout o, REPORT_SCHEMA_VERSION);
-    key(inout o, 1, "status", false);
-    json_lit(inout o, "error");
-    close(inout o, 0, "}");
-    o.push(NEWLINE);
-    run.r#out.extend(in o.as_slice());
+    key(inout run.r#out, 2, "kind", false);
+    json_lit(inout run.r#out, kind);
+    key(inout run.r#out, 2, "message", false);
+    json_text(inout run.r#out, in message);
+    close(inout run.r#out, 1, "}");
+    key(inout run.r#out, 1, "schema_version", false);
+    put_dec(inout run.r#out, REPORT_SCHEMA_VERSION);
+    key(inout run.r#out, 1, "status", false);
+    json_lit(inout run.r#out, "error");
+    close(inout run.r#out, 0, "}");
+    run.r#out.push(NEWLINE);
 }
 
 pub fn snap(in l: L) -> Snap {
@@ -328,6 +326,12 @@ pub fn same_bytes(in l: L, id: u64, in t: Slice[u8]) -> bool {
     true
 }
 
+struct Reachability {
+    from: ChunkSeq[u64],
+    to: ChunkSeq[u64],
+    queue: ChunkSeq[u64],
+}
+
 // `project`'s visible set (by id): every node, or the focus and its
 // dependency (or, inverted, dependent) closure.
 fn visible(in l: L, in s: Snap, in g: G) -> ChunkSeq[bool] {
@@ -338,25 +342,28 @@ fn visible(in l: L, in s: Snap, in g: G) -> ChunkSeq[bool] {
         return vis;
     }
     // The adjacency by id, as counts, starts and a list.
-    let mut from: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut to: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut reach = Reachability {
+        from: ChunkSeq::new[u64](),
+        to: ChunkSeq::new[u64](),
+        queue: ChunkSeq::new[u64](),
+    };
     for i in 0..s.node_n {
         let n = gnode(in l, s.node_at +% i);
         for e in 0..n.e_n {
             let x = dep(in l, sw(in l.ge, n.e_at +% e));
             if g.invert {
-                from.push(x.name);
-                to.push(n.name);
+                reach.from.push(x.name);
+                reach.to.push(n.name);
             } else {
-                from.push(n.name);
-                to.push(x.name);
+                reach.from.push(n.name);
+                reach.to.push(x.name);
             }
         }
     }
     let mut start: ChunkSeq[u64] = ChunkSeq::new[u64]();
     start.resize(k +% 1, 0);
-    for i in 0..from.len() {
-        let f = sw(in from, i) +% 1;
+    for i in 0..reach.from.len() {
+        let f = sw(in reach.from, i) +% 1;
         let _ = start.try_set(f, sw(in start, f) +% 1);
     }
     for i in 0..k {
@@ -366,21 +373,20 @@ fn visible(in l: L, in s: Snap, in g: G) -> ChunkSeq[bool] {
     let mut fill: ChunkSeq[u64] = ChunkSeq::new[u64]();
     fill.extend(in start.as_slice());
     let mut list: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    list.resize(from.len(), 0);
-    for i in 0..from.len() {
-        let f = sw(in from, i);
+    list.resize(reach.from.len(), 0);
+    for i in 0..reach.from.len() {
+        let f = sw(in reach.from, i);
         let at = sw(in fill, f);
-        let _ = list.try_set(at, sw(in to, i));
+        let _ = list.try_set(at, sw(in reach.to, i));
         let _ = fill.try_set(f, at +% 1);
     }
-    let mut queue: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    queue.push(g.focus);
+    reach.queue.push(g.focus);
     let mut head: u64 = 0;
     loop {
-        if head >= queue.len() {
+        if head >= reach.queue.len() {
             break;
         }
-        let x = sw(in queue, head);
+        let x = sw(in reach.queue, head);
         head = head +% 1;
         let seen = match vis.try_get(x) {
             Option::Some(v) => v,
@@ -391,7 +397,7 @@ fn visible(in l: L, in s: Snap, in g: G) -> ChunkSeq[bool] {
         }
         let _ = vis.try_set(x, true);
         for j in sw(in start, x)..sw(in start, x +% 1) {
-            queue.push(sw(in list, j));
+            reach.queue.push(sw(in list, j));
         }
     }
     vis
@@ -801,9 +807,8 @@ pub fn locked_root_selects(
     if lock.len() > max_lock_bytes {
         return false;
     }
-    let mut message = ChunkSeq::new[u8]();
-    let mut comparators = ChunkSeq::new[SCmp]();
-    if !parse_req(inout message, in requirement, 0, requirement.len(), inout comparators) {
+    let (parsed, comparators, _message) = requirement_result(in requirement, 0, requirement.len());
+    if !parsed {
         return false;
     }
     let display = req_display(in requirement, in comparators);

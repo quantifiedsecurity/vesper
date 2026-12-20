@@ -210,6 +210,7 @@ fn wrapping_intrinsic(in ast: Ast, sym: u32) -> bool {
 
 // The scalar walk's stack: each pending expression and its depth.
 struct Walk {
+    functions: ChunkSeq[u8],
     exprs: ChunkSeq[u32],
     depths: ChunkSeq[u64],
 }
@@ -244,7 +245,7 @@ fn mark(inout table: ChunkSeq[u8], sym: u32) {
 }
 
 // Every item a function with a nongeneric, pure, primitive signature.
-fn signature_refusal(in ast: Ast, inout functions: ChunkSeq[u8], inout todo: Walk) -> Option[u64] {
+fn signature_refusal(in ast: Ast, inout todo: Walk) -> Option[u64] {
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(none()));
         if item.kind != ITEM_FUNCTION {
@@ -265,7 +266,7 @@ fn signature_refusal(in ast: Ast, inout functions: ChunkSeq[u8], inout todo: Wal
         {
             return Option::Some(SIGNATURE_UNSUPPORTED);
         }
-        mark(inout functions, f.name);
+        mark(inout todo.functions, f.name);
         todo.exprs.push(f.body);
         todo.depths.push(1);
     }
@@ -273,7 +274,7 @@ fn signature_refusal(in ast: Ast, inout functions: ChunkSeq[u8], inout todo: Wal
 }
 
 // One step of `add`: the volume check against the nodes seen and pending.
-fn add(inout todo: Walk, visited: u64, expr: u32, depth: u64) -> Option[u64] {
+fn add(inout todo.{depths, exprs}: Walk, visited: u64, expr: u32, depth: u64) -> Option[u64] {
     if (visited +% todo.exprs.len()) >= MAX_SCALAR_NODES {
         return Option::Some(VOLUME_LIMIT);
     }
@@ -289,9 +290,12 @@ pub fn scalar_refusal(in ast: Ast) -> Option[u64] {
     if !ast.m_model_uses.is_empty() || !ast.m_bounds.is_empty() {
         return Option::Some(MODELS_UNSUPPORTED);
     }
-    let mut functions = ChunkSeq::new[u8]();
-    let mut todo = Walk { exprs: ChunkSeq::new[u32](), depths: ChunkSeq::new[u64]() };
-    match signature_refusal(in ast, inout functions, inout todo) {
+    let mut todo = Walk {
+        functions: ChunkSeq::new[u8](),
+        exprs: ChunkSeq::new[u32](),
+        depths: ChunkSeq::new[u64](),
+    };
+    match signature_refusal(in ast, inout todo) {
         Option::Some(r) => return Option::Some(r),
         Option::None => {},
     }
@@ -326,7 +330,8 @@ pub fn scalar_refusal(in ast: Ast) -> Option[u64] {
                 Option::None => add(inout todo, visited, e.c, child),
             }
         } else if e.kind == EXPR_CALL {
-            call_refusal(in ast, in functions, inout todo, visited, e.a, e.b, e.c, child)
+            let known = marked(in todo.functions.as_slice(), expr_at(in ast, e.a).a);
+            call_refusal(in ast, inout todo, known, visited, e.a, e.b, e.c, child)
         } else if e.kind == EXPR_BLOCK {
             block_refusal(in ast, inout todo, visited, e.a, e.b, child)
         } else if e.kind == EXPR_IF {
@@ -344,8 +349,8 @@ pub fn scalar_refusal(in ast: Ast) -> Option[u64] {
 
 fn call_refusal(
     in ast: Ast,
-    in functions: ChunkSeq[u8],
-    inout todo: Walk,
+    inout todo.{depths, exprs}: Walk,
+    known: bool,
     visited: u64,
     callee: u32,
     types: u32,
@@ -356,9 +361,7 @@ fn call_refusal(
     if c.kind != EXPR_NAME {
         return Option::Some(INDIRECT_CALL);
     }
-    if list_len(in ast, types) != 0
-        || (!marked(in functions.as_slice(), c.a) && !wrapping_intrinsic(in ast, c.a))
-    {
+    if list_len(in ast, types) != 0 || (!known && !wrapping_intrinsic(in ast, c.a)) {
         return Option::Some(UNKNOWN_CALL);
     }
     match add(inout todo, visited, callee, child) {
@@ -377,7 +380,7 @@ fn call_refusal(
 
 fn block_refusal(
     in ast: Ast,
-    inout todo: Walk,
+    inout todo.{depths, exprs}: Walk,
     visited: u64,
     statements: u32,
     tail: u32,
@@ -404,7 +407,7 @@ fn block_refusal(
 
 fn if_refusal(
     in ast: Ast,
-    inout todo: Walk,
+    inout todo.{depths, exprs}: Walk,
     visited: u64,
     condition: u32,
     then: u32,

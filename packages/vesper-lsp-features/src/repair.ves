@@ -94,6 +94,8 @@ struct Tk {
 // The recovery parse (`RecoverySyntax`): declarations (kind, status, span,
 // name span or NONE64), sites (owner or NONE64, span) and diagnostic spans.
 struct Rs {
+    damaged: ChunkSeq[u64],
+    src: ChunkSeq[u8],
     decl_kind: ChunkSeq[u64],
     decl_status: ChunkSeq[u64],
     decl_start: ChunkSeq[u64],
@@ -613,6 +615,7 @@ fn put_span(inout r#out: ChunkSeq[u8], in src: ChunkSeq[u8], s: u64, e: u64) {
 }
 
 fn unavailable(inout r#out: ChunkSeq[u8], why: u8) {
+    r#out.clear();
     put(inout r#out, in "U\t");
     if why == U_OPAQUE {
         put(inout r#out, in "opaque_declaration");
@@ -671,7 +674,7 @@ fn repair(
         tokens.tok_end.push(token_end(in lexed, i));
     }
     let decl_count = recovery.decl_kind.len();
-    // Sites outside every damaged declaration cannot be repaired by a cut.
+    // Sites outside every recovery.damaged declaration cannot be repaired by a cut.
     for i in 0..recovery.site_owner.len() {
         let owner = g64(in recovery.site_owner.as_slice(), i);
         if owner == NONE64
@@ -681,22 +684,12 @@ fn repair(
             return unavailable(inout r#out, U_CONTEXT);
         }
     }
-    let mut damaged = ChunkSeq::new[u64]();
-    for i in 0..decl_count {
-        if g64(in recovery.decl_status.as_slice(), i) != S_COMPLETE {
-            damaged.push(i);
-        }
-    }
-    if damaged.len() > MAX_DAMAGED {
+    if recovery.damaged.len() > MAX_DAMAGED {
         return unavailable(inout r#out, U_RESOURCE);
     }
-    let mut src = ChunkSeq::with_capacity[u8](source_bytes.len());
-    for i in 0..source_bytes.len() {
-        src.push(source_bytes.try_get(i).unwrap_or(0));
-    }
-    let mut base = copy_bytes(in src);
-    for j in 0..damaged.len() {
-        let i = g64(in damaged.as_slice(), j);
+    let mut base = copy_bytes(in recovery.src);
+    for j in 0..recovery.damaged.len() {
+        let i = g64(in recovery.damaged.as_slice(), j);
         let kind = g64(in recovery.decl_kind.as_slice(), i);
         let function_like = kind == D_FUNCTION || kind == D_IMPL;
         if g64(in recovery.decl_status.as_slice(), i) == S_OPAQUE && !function_like {
@@ -711,12 +704,11 @@ fn repair(
             g64(in recovery.decl_end.as_slice(), i),
         );
     }
-    // The chosen patch of each damaged declaration, and its region.
+    // The chosen patch of each recovery.damaged declaration, and its region.
     let mut chosen = patches_new();
-    let mut regions = ChunkSeq::new[u8]();
     let mut parses_left = MAX_PARSES;
-    for j in 0..damaged.len() {
-        let index = g64(in damaged.as_slice(), j);
+    for j in 0..recovery.damaged.len() {
+        let index = g64(in recovery.damaged.as_slice(), j);
         let kind = g64(in recovery.decl_kind.as_slice(), index);
         let decl_start = g64(in recovery.decl_start.as_slice(), index);
         let decl_end = g64(in recovery.decl_end.as_slice(), index);
@@ -760,14 +752,14 @@ fn repair(
             }
             parses_left = parses_left -% 1;
             // This repair alone: the declaration's original bytes with the
-            // patch, every other damaged declaration blanked.
+            // patch, every other recovery.damaged declaration blanked.
             let mut trial = copy_bytes(in base);
             let mut pos = decl_start;
             loop {
                 if pos >= decl_end || pos >= trial.len() {
                     break;
                 }
-                set8(inout trial, pos, g8(in src.as_slice(), pos));
+                set8(inout trial, pos, g8(in recovery.src.as_slice(), pos));
                 pos = inc(pos);
             }
             if !apply(inout trial, in patches, patch) {
@@ -787,15 +779,15 @@ fn repair(
         }
         let patch = accepted;
         // The region's name: `Owner::method` inside an impl.
-        regions.push(71);
-        regions.push(9);
+        r#out.push(71);
+        r#out.push(9);
         let fn_start = g64(in patches.fn_start.as_slice(), patch);
         if kind == D_IMPL && fn_start != NONE64 {
             let name_start = g64(in recovery.decl_name_start.as_slice(), index);
             if name_start != NONE64 {
                 put_span(
-                    inout regions,
-                    in src,
+                    inout r#out,
+                    in recovery.src,
                     name_start,
                     g64(in recovery.decl_name_end.as_slice(), index),
                 );
@@ -806,8 +798,8 @@ fn repair(
                         && g8(in tokens.kind.as_slice(), q) == k_upper()
                     {
                         put_span(
-                            inout regions,
-                            in src,
+                            inout r#out,
+                            in recovery.src,
                             g64(in tokens.tok_start.as_slice(), q),
                             g64(in tokens.tok_end.as_slice(), q),
                         );
@@ -816,19 +808,19 @@ fn repair(
                     }
                 }
                 if !found {
-                    regions.push(63);
+                    r#out.push(63);
                 }
             }
-            regions.push(58);
-            regions.push(58);
+            r#out.push(58);
+            r#out.push(58);
             let mut found = false;
             for q in 0..tokens.kind.len() {
                 if g64(in tokens.tok_start.as_slice(), q) > fn_start
                     && g8(in tokens.kind.as_slice(), q) == k_lower()
                 {
                     put_span(
-                        inout regions,
-                        in src,
+                        inout r#out,
+                        in recovery.src,
                         g64(in tokens.tok_start.as_slice(), q),
                         g64(in tokens.tok_end.as_slice(), q),
                     );
@@ -837,37 +829,37 @@ fn repair(
                 }
             }
             if !found {
-                regions.push(63);
+                r#out.push(63);
             }
         } else {
             let name_start = g64(in recovery.decl_name_start.as_slice(), index);
             if name_start != NONE64 {
                 put_span(
-                    inout regions,
-                    in src,
+                    inout r#out,
+                    in recovery.src,
                     name_start,
                     g64(in recovery.decl_name_end.as_slice(), index),
                 );
             }
         }
         let patch_kind = g8(in patches.kind.as_slice(), patch);
-        regions.push(9);
+        r#out.push(9);
         if patch_kind == R_BODY {
-            put(inout regions, in "body");
+            put(inout r#out, in "body");
         } else if patch_kind == R_HEADER {
-            put(inout regions, in "header");
+            put(inout r#out, in "header");
         } else {
-            put(inout regions, in "member");
+            put(inout r#out, in "member");
         }
         let cut = g64(in patches.cut.as_slice(), patch);
         // The unfinished code starts at the first non-space after the cut.
         let mut unfinished = cut;
         let mut found = false;
         loop {
-            if unfinished >= src.len() {
+            if unfinished >= recovery.src.len() {
                 break;
             }
-            let white = white_len(in src, unfinished);
+            let white = white_len(in recovery.src, unfinished);
             if white == 0 {
                 found = true;
                 break;
@@ -880,22 +872,22 @@ fn repair(
         if unfinished < damage_end {
             damage_start = unfinished;
         }
-        tab_u(inout regions, decl_start);
-        tab_u(inout regions, decl_end);
-        tab_u(inout regions, g64(in patches.scope_start.as_slice(), patch));
-        tab_u(inout regions, g64(in patches.scope_end.as_slice(), patch));
+        tab_u(inout r#out, decl_start);
+        tab_u(inout r#out, decl_end);
+        tab_u(inout r#out, g64(in patches.scope_start.as_slice(), patch));
+        tab_u(inout r#out, g64(in patches.scope_end.as_slice(), patch));
         tab_u(
-            inout regions,
+            inout r#out,
             if patch_kind == R_HEADER {
                 decl_end
             } else {
                 cut
             },
         );
-        tab_u(inout regions, g64(in patches.depth.as_slice(), patch));
-        tab_u(inout regions, damage_start);
-        tab_u(inout regions, damage_end);
-        regions.push(10);
+        tab_u(inout r#out, g64(in patches.depth.as_slice(), patch));
+        tab_u(inout r#out, damage_start);
+        tab_u(inout r#out, damage_end);
+        r#out.push(10);
         chosen.cut.push(cut);
         chosen.blank_end.push(g64(in patches.blank_end.as_slice(), patch));
         chosen.closer_start.push(chosen.closer_pool.len());
@@ -912,7 +904,7 @@ fn repair(
         chosen.scope_end.push(0);
         chosen.fn_start.push(fn_start);
     }
-    let mut bytes = copy_bytes(in src);
+    let mut bytes = copy_bytes(in recovery.src);
     for patch in 0..chosen.cut.len() {
         if !apply(inout bytes, in chosen, patch) {
             return unavailable(inout r#out, U_UNPARSED);
@@ -920,7 +912,6 @@ fn repair(
     }
     match String::from_utf8(in bytes.as_slice()) {
         Option::Some(text) => {
-            put_bytes(inout r#out, in regions.as_slice());
             put(inout r#out, in "T\n");
             put_bytes(inout r#out, in text.as_bytes());
         },
@@ -946,7 +937,7 @@ fn word(in bytes: Slice[u8], inout reader: Rd) -> u64 {
 // source length, then the source.
 pub fn lens_repair(in input: Str) -> ChunkSeq[u64] {
     let dump = lens_repair_bytes(in input.as_bytes());
-    pack(in dump.as_slice())
+    pack(sink dump)
 }
 
 // `lens_repair` over an input given as bytes, and the dump as bytes: the
@@ -954,6 +945,8 @@ pub fn lens_repair(in input: Str) -> ChunkSeq[u64] {
 pub fn lens_repair_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut reader = Rd { pos: 0 };
     let mut recovery = Rs {
+        damaged: ChunkSeq::new[u64](),
+        src: ChunkSeq::new[u8](),
         decl_kind: ChunkSeq::new[u64](),
         decl_status: ChunkSeq::new[u64](),
         decl_start: ChunkSeq::new[u64](),
@@ -969,7 +962,11 @@ pub fn lens_repair_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let decl_count = word(in bytes, inout reader);
     for i in 0..decl_count {
         recovery.decl_kind.push(word(in bytes, inout reader));
-        recovery.decl_status.push(word(in bytes, inout reader));
+        let status = word(in bytes, inout reader);
+        recovery.decl_status.push(status);
+        if status != S_COMPLETE {
+            recovery.damaged.push(i);
+        }
         recovery.decl_start.push(word(in bytes, inout reader));
         recovery.decl_end.push(word(in bytes, inout reader));
         recovery.decl_name_start.push(word(in bytes, inout reader));
@@ -996,6 +993,7 @@ pub fn lens_repair_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         Option::None => String::new(),
     };
     let mut r#out = ChunkSeq::new[u8]();
+    recovery.src.extend(in source.as_bytes());
     for round in 0..reps {
         r#out.clear();
         repair(inout r#out, in source, in recovery, max_source, max_diag, max_depth);

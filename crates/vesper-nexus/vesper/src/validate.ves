@@ -225,6 +225,11 @@ pub struct Program {
     starts: ChunkSeq[u64],
 }
 
+struct CallbackMap {
+    imported: ChunkSeq[u64],
+    table_slots: ChunkSeq[u64],
+}
+
 // Append validated guest functions to a running instance. Imported
 // functions alias the existing code and locals. Private functions and
 // branch addresses move into the combined program.
@@ -248,16 +253,18 @@ pub fn append_callbacks(
     require(base +% guest.locals.len() <= MAX_MODULE_LOCALS);
     require(offset +% code.code.len() <= MAX_OPS);
     let mut callbacks = ChunkSeq::new[Function]();
-    let mut imported = ChunkSeq::new[u64]();
-    let mut table_slots = ChunkSeq::new[u64]();
+    let mut mapping = CallbackMap {
+        imported: ChunkSeq::new[u64](),
+        table_slots: ChunkSeq::new[u64](),
+    };
     let mut next = owner.tables.len();
     for i in 0..guest.tables.len() {
         let t = table_at(in guest.tables.as_slice(), i);
         if t.owner == NO_START {
-            table_slots.push(next);
+            mapping.table_slots.push(next);
             next = next +% 1;
         } else {
-            table_slots.push(t.owner);
+            mapping.table_slots.push(t.owner);
         }
     }
     let mut mapped = type_map(
@@ -282,7 +289,7 @@ pub fn append_callbacks(
             let slot = aliases.try_get(i).unwrap_or(NO_START);
             let pc = program.starts.try_get(slot).unwrap_or(NO_START);
             require(pc != NO_START);
-            imported.push(pc);
+            mapping.imported.push(pc);
         } else {
             f.base = f.base +% base;
         }
@@ -333,14 +340,14 @@ pub fn append_callbacks(
                 Fail::raise(LINK_ERROR);
             }
             inst.arg = kind;
-            inst.height = table_slots.try_get(inst.height).unwrap_or(NO_START);
+            inst.height = mapping.table_slots.try_get(inst.height).unwrap_or(NO_START);
         } else if op == TABLE_GET
             || op == TABLE_SET
             || (op == MISC_PREFIX && inst.arg >= TABLE_COPY && inst.arg <= TABLE_FILL)
         {
-            inst.height = table_slots.try_get(inst.height).unwrap_or(NO_START);
+            inst.height = mapping.table_slots.try_get(inst.height).unwrap_or(NO_START);
             if op == MISC_PREFIX && inst.arg == TABLE_COPY {
-                inst.end = table_slots.try_get(inst.end).unwrap_or(NO_START);
+                inst.end = mapping.table_slots.try_get(inst.end).unwrap_or(NO_START);
             }
         } else if op == RESUME
             || op == SUSPEND
@@ -365,7 +372,7 @@ pub fn append_callbacks(
     owner.locals.extend(in guest.locals.as_slice());
     owner.types.extend(in additions.as_slice());
     owner.type_values.extend(in values.as_slice());
-    program.starts.extend(in imported.as_slice());
+    program.starts.extend(in mapping.imported.as_slice());
     for i in 0..code.starts.len() {
         program.starts.push(offset +% code.starts.try_get(i).unwrap_or(0));
     }
@@ -900,7 +907,7 @@ fn cast_branch(
     in module: Module,
     scope: Frame,
     in code: Slice[Instruction],
-    inout state: TypeState,
+    inout state.{values, scopes}: TypeState,
     sub: u64,
 ) -> Instruction eff [Fail[u64]] {
     let flags = read(in bytes, inout c);
@@ -947,6 +954,12 @@ fn cast_branch(
     result
 }
 
+struct LocalAssignments {
+    assigned: ChunkSeq[bool],
+    writes: ChunkSeq[u64],
+    slots: ChunkSeq[u64],
+}
+
 fn validate_function(
     in bytes: Slice[u8],
     in module: Module,
@@ -958,15 +971,17 @@ fn validate_function(
     let mut state = type_state();
     // A non-null local is readable after set or tee within this
     // control path. A block exit or an else restores the prior set.
-    let mut assigned = ChunkSeq::new[bool]();
-    let mut writes = ChunkSeq::new[u64]();
-    let mut slots = ChunkSeq::new[u64]();
+    let mut locals = LocalAssignments {
+        assigned: ChunkSeq::new[bool](),
+        writes: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[u64](),
+    };
     for i in 0..f.count {
         let kind = module.locals.try_get(f.base +% i).unwrap_or(UNKNOWN);
         if kind != HIGH_LANE {
-            slots.push(i);
+            locals.slots.push(i);
         }
-        assigned.push(i < f.signature.arity || !ref_kind(kind) || non_null(kind) != kind);
+        locals.assigned.push(i < f.signature.arity || !ref_kind(kind) || non_null(kind) != kind);
     }
     let empty = Cursor { pos: 0, end: 0 };
     let root = code.len();
@@ -1042,7 +1057,7 @@ fn validate_function(
                 opener: pc,
                 alternate: 0,
                 base: state.values.len(),
-                marked: writes.len(),
+                marked: locals.writes.len(),
                 inputs,
                 outputs,
                 catches,
@@ -1052,9 +1067,9 @@ fn validate_function(
             push_group(in bytes, in module, inout state.values, inputs);
         } else if op == ELSE || op == END {
             close(in bytes, in module, inout state.values, scope);
-            while writes.len() > scope.marked {
-                let id = writes.pop().unwrap_or(f.count);
-                assigned.try_set(id, false);
+            while locals.writes.len() > scope.marked {
+                let id = locals.writes.pop().unwrap_or(f.count);
+                locals.assigned.try_set(id, false);
             }
             let _ = state.scopes.pop();
             let mut opening = code.try_get(scope.opener).unwrap_or(instruction(TRAP));
@@ -1171,7 +1186,7 @@ fn validate_function(
             }
             unreachable(inout state.values, inout state.scopes, scope);
         } else if op == GET || op == SET || op == TEE {
-            inst.arg = slots.try_get(index(in bytes, inout c)).unwrap_or(f.count);
+            inst.arg = locals.slots.try_get(index(in bytes, inout c)).unwrap_or(f.count);
             require(inst.arg < f.count);
             let t = module.locals.try_get(f.base +% inst.arg).unwrap_or(UNKNOWN);
             require(t != UNKNOWN);
@@ -1183,12 +1198,12 @@ fn validate_function(
                     let _ = take(inout state.values, scope, HIGH_LANE);
                 }
                 take_as(in module, inout state.values, scope, t);
-                if !assigned.try_get(inst.arg).unwrap_or(false) {
-                    assigned.try_set(inst.arg, true);
-                    writes.push(inst.arg);
+                if !locals.assigned.try_get(inst.arg).unwrap_or(false) {
+                    locals.assigned.try_set(inst.arg, true);
+                    locals.writes.push(inst.arg);
                 }
             } else {
-                require(assigned.try_get(inst.arg).unwrap_or(false));
+                require(locals.assigned.try_get(inst.arg).unwrap_or(false));
             }
             if op != SET {
                 state.values.push(t);

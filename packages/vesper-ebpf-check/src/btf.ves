@@ -430,6 +430,15 @@ fn type_debug(in t: BtfTable, id: u64, inout r#out: ChunkSeq[u8]) {
 
 // ---------------------------------------------------------- parse_maps_btf
 
+struct TypeIndex {
+    kinds: ChunkSeq[u64],
+    names: ChunkSeq[u64],
+    sots: ChunkSeq[u64],
+    vlens: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    extra: ChunkSeq[u64],
+}
+
 // `elf::parse_maps_btf` (an object with `.BTF` and no `.BTF.ext`): the
 // `.maps` map variables of the raw blob, appended to `prog` with their
 // offsets in `.maps`; `err` gets the message on a malformed blob.
@@ -463,17 +472,19 @@ pub fn parse_maps_btf(
         return;
     }
     // type id -> (kind, name, size_or_type, vlen, first extra word in `extra`)
-    let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut sots: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vlens: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut extra: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    kinds.push(0);
-    names.push(0);
-    sots.push(0);
-    vlens.push(0);
-    starts.push(0);
+    let mut index = TypeIndex {
+        kinds: ChunkSeq::new[u64](),
+        names: ChunkSeq::new[u64](),
+        sots: ChunkSeq::new[u64](),
+        vlens: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        extra: ChunkSeq::new[u64](),
+    };
+    index.kinds.push(0);
+    index.names.push(0);
+    index.sots.push(0);
+    index.vlens.push(0);
+    index.starts.push(0);
     let tlen = te -% ts;
     let mut at: u64 = 0;
     loop {
@@ -504,56 +515,56 @@ pub fn parse_maps_btf(
             err = e;
             return;
         };
-        starts.push(extra.len());
+        index.starts.push(index.extra.len());
         for i in 0..words {
             if (at +% 4) > tlen {
                 err = bad("truncated");
                 return;
             }
-            extra.push(rd32(in btf, ts +% at));
+            index.extra.push(rd32(in btf, ts +% at));
             at = at +% 4;
         }
-        kinds.push(kind);
-        names.push(n);
-        sots.push(sot);
-        vlens.push(vlen);
+        index.kinds.push(kind);
+        index.names.push(n);
+        index.sots.push(sot);
+        index.vlens.push(vlen);
     }
     let strs = btf[ss..se];
-    let count = kinds.len();
+    let count = index.kinds.len();
     for id in 0..count {
-        if word(in kinds, id) != KIND_DATASEC {
+        if word(in index.kinds, id) != KIND_DATASEC {
             continue;
         }
-        let (nm_start, nm_end) = raw_name(in strs, word(in names, id), inout err);
+        let (nm_start, nm_end) = raw_name(in strs, word(in index.names, id), inout err);
         if !err.is_empty() {
             return;
         }
         if !same_str(in strs[nm_start..nm_end], ".maps") {
             continue;
         }
-        let ex = word(in starts, id);
-        let nvars = word(in vlens, id);
+        let ex = word(in index.starts, id);
+        let nvars = word(in index.vlens, id);
         for v in 0..nvars {
-            let var_id = word(in extra, ex +% v *% 3);
-            let off = word(in extra, ex +% v *% 3 +% 1);
+            let var_id = word(in index.extra, ex +% v *% 3);
+            let off = word(in index.extra, ex +% v *% 3 +% 1);
             if var_id >= count {
                 err = bad("type id out of range");
                 return;
             }
-            if word(in kinds, var_id) != KIND_VAR {
+            if word(in index.kinds, var_id) != KIND_VAR {
                 err = bad("datasec entry is not a VAR");
                 return;
             }
-            let st = word(in sots, var_id);
+            let st = word(in index.sots, var_id);
             if st >= count {
                 err = bad("type id out of range");
                 return;
             }
-            if word(in kinds, st) != KIND_STRUCT {
+            if word(in index.kinds, st) != KIND_STRUCT {
                 err = bad("map variable is not a struct");
                 return;
             }
-            let (vn_start, vn_end) = raw_name(in strs, word(in names, var_id), inout err);
+            let (vn_start, vn_end) = raw_name(in strs, word(in index.names, var_id), inout err);
             if !err.is_empty() {
                 return;
             }
@@ -563,30 +574,30 @@ pub fn parse_maps_btf(
             let mut value: u64 = 0;
             let mut max: u64 = 0;
             let mut flags: u64 = 0;
-            let sx = word(in starts, st);
+            let sx = word(in index.starts, st);
             // `extra.chunks(3).take(vlen)`
-            let members = word(in vlens, st);
+            let members = word(in index.vlens, st);
             for mi in 0..members {
-                let mname = word(in extra, sx +% mi *% 3);
-                let mty = word(in extra, sx +% mi *% 3 +% 1);
+                let mname = word(in index.extra, sx +% mi *% 3);
+                let mty = word(in index.extra, sx +% mi *% 3 +% 1);
                 if mty >= count {
                     err = bad("type id out of range");
                     return;
                 }
-                if word(in kinds, mty) != KIND_PTR {
+                if word(in index.kinds, mty) != KIND_PTR {
                     err = bad("map member is not __uint()");
                     return;
                 }
-                let arr = word(in sots, mty);
+                let arr = word(in index.sots, mty);
                 if arr >= count {
                     err = bad("type id out of range");
                     return;
                 }
-                if word(in kinds, arr) != KIND_ARRAY {
+                if word(in index.kinds, arr) != KIND_ARRAY {
                     err = bad("map member is not __uint()");
                     return;
                 }
-                let val = word(in extra, word(in starts, arr) +% 2);
+                let val = word(in index.extra, word(in index.starts, arr) +% 2);
                 let (mn_start, mn_end) = raw_name(in strs, mname, inout err);
                 if !err.is_empty() {
                     return;

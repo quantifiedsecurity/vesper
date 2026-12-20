@@ -242,8 +242,8 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     if arch == NO_ARCH {
         return rows;
     }
-    // Each section's header, numbered from 1 in load-command order.
-    let mut headers = ChunkSeq::new[u64]();
+    // Prefix the result with the section offsets, then compact the function
+    // rows once. Only the first 255 sections have one-byte symbol indices.
     let mut symbol_table: u64 = 0;
     let mut symbol_count: u64 = 0;
     let mut strings: u64 = 0;
@@ -255,11 +255,10 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         if kind == MACHO_SEGMENT_64 {
             let count = read(in object, command +% MACHO_SEGMENT_SECTION_COUNT, 4);
             for k in 0..count {
-                if headers.len() < MACHO_MAX_SECTIONS {
-                    headers.push(
-                        (command +% MACHO_SEGMENT_HEADER_BYTES) +% (k *% MACHO_SECTION_BYTES)
-                    );
+                if rows.len() >= MACHO_MAX_SECTIONS {
+                    break;
                 }
+                rows.push((command +% MACHO_SEGMENT_HEADER_BYTES) +% (k *% MACHO_SECTION_BYTES));
             }
         } else if kind == MACHO_SYMTAB {
             symbol_table = read(in object, command +% MACHO_SYMBOL_OFFSET, 4);
@@ -271,6 +270,7 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         }
         command = command +% command_size;
     }
+    let sections = rows.len();
     for k in 0..symbol_count {
         let symbol = symbol_table +% (k *% MACHO_NLIST_BYTES);
         let kind = read(in object, symbol +% MACHO_N_TYPE, 1);
@@ -278,10 +278,10 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
             continue;
         }
         let number = read(in object, symbol +% MACHO_N_SECT, 1);
-        if number == 0 || number > headers.len() {
+        if number == 0 || number > sections {
             continue;
         }
-        let header = headers.try_get(number -% 1).unwrap_or(0);
+        let header = rows.try_get(number -% 1).unwrap_or(0);
         if (read(in object, header +% MACHO_SECTION_FLAGS, 4) & MACHO_CODE_FLAGS) == 0 {
             continue;
         }
@@ -312,6 +312,13 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         }
         push_row(inout rows, arch, name, name_end(in object, name, size), start, end);
     }
+    let end = rows.len();
+    let result_len = end -% sections;
+    for i in 0..result_len {
+        let value = rows.try_get(sections +% i).unwrap_or(0);
+        let _ = rows.try_set(i, value);
+    }
+    rows.truncate(result_len);
     rows
 }
 

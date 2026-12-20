@@ -28,10 +28,12 @@
 use @vesper/bounds-hoist::pass::{hoist_program, hoist_until};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/check-data::util::{
+    return_vector,
     stage2_heap_limit,
     stage2_heap_mark,
     stage2_heap_reset,
     stage2_heap_swap,
+    take_vector,
     u64_at,
 };
 use @vesper/codegen-calls::data::{Calls, put_calls, read_calls};
@@ -112,8 +114,9 @@ pub fn library_ir_words(in b: Slice[u8]) -> ChunkSeq[u64] {
     let mut c = read_ctx(inout r, in b);
     let mut p = read_program(inout r, in b, in c);
     let calls = read_calls(inout r, in b, in c);
-    let mut unused = ChunkSeq::new[u8]();
+    let mut unused = take_vector[u8](inout c.types.work.bytes);
     let status = run(inout c, inout p, in calls, stage, optimize, false, inout unused);
+    return_vector[u8](inout c.types.work.bytes, sink unused);
     if status != Status::Ok {
         return refused(status);
     }
@@ -973,8 +976,7 @@ fn calls_input_bytes_sized(in c: Ctx, in p: Program, in calls: Calls, words: u64
     // buffer into the bytes, so only the largest section's words are live
     // beside the bytes, not the whole input's (#2931).
     let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](words *% WORD_BYTES);
-    let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_names(inout o, in c.names);
+    let mut o = calls_name_words(in c, 0);
     flush_words(inout o, inout r#out);
     put_types(inout o, in c.types);
     flush_words(inout o, inout r#out);
@@ -993,9 +995,14 @@ fn flush_words(inout o: ChunkSeq[u64], inout r#out: ChunkSeq[u8]) {
     o.clear();
 }
 
-fn calls_input_words(in c: Ctx, in p: Program, in calls: Calls, words: u64) -> ChunkSeq[u64] {
+fn calls_name_words(in c: Ctx, words: u64) -> ChunkSeq[u64] {
     let mut o: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](words);
     put_names(inout o, in c.names);
+    o
+}
+
+fn calls_input_words(in c: Ctx, in p: Program, in calls: Calls, words: u64) -> ChunkSeq[u64] {
+    let mut o = calls_name_words(in c, words);
     put_types(inout o, in c.types);
     put_world(in c.world, inout o);
     put_program_section(in p, inout o);
@@ -1183,7 +1190,7 @@ fn run(
     observe: bool,
     inout copies: ChunkSeq[u8],
 ) -> u64 {
-    lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
+    lower_bit_builtin_calls(inout c.types.work, inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
     if stage >= Stage::Optimize {
         let st = optimize_step(inout c, inout p, in calls, optimize, true);
@@ -1228,7 +1235,7 @@ fn run_optimize(
     stage: u64,
     optimize: bool,
 ) -> u64 {
-    lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
+    lower_bit_builtin_calls(inout c.types.work, inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
     if stage >= Stage::Optimize {
         // The caller threads the tokens, with compactions (`thread_budgeted`).
@@ -1277,7 +1284,7 @@ fn optimize_step(
     let cls = type_classes(in c.types, in c.names);
     let facts = reuse_facts(in p, inout c.names, inout c.types, in c.world, in calls);
     let n = p.insts.len();
-    let mut orig: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut orig: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
     for k in 0..n {
         orig.push(k);
     }
@@ -1297,6 +1304,7 @@ fn optimize_step(
         }
     }
     let st = fip_reuse(inout p, inout c.names, in cls, in facts, in orig);
+    return_vector[u64](inout c.types.work.words, sink orig);
     if st != Status::Ok {
         return st;
     }
@@ -1318,7 +1326,7 @@ pub fn library_inline_input_text(in input: Str) -> ChunkSeq[u64] {
     let mut c = read_ctx(inout r, in b);
     let mut p = read_program(inout r, in b, in c);
     let calls = read_calls(inout r, in b, in c);
-    lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
+    lower_bit_builtin_calls(inout c.types.work, inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
     let st = optimize_step(inout c, inout p, in calls, optimize, true);
     if st != Status::Ok {

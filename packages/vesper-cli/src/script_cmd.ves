@@ -276,7 +276,7 @@ fn close_text(inout st.{emitted, text_open}: Split) {
 
 // The word ends: the program for the first, a pushed argument after it.
 // False for a first word without parts (`''`).
-fn finish_word(inout st: Split) -> bool {
+fn finish_word(inout st.{emitted, parts, started, text_open, words, prefix}: Split) -> bool {
     close_text(inout st);
     if st.words == 0 && st.parts == 0 {
         return false;
@@ -620,8 +620,9 @@ pub fn lower_commands(in source: Slice[u8], header_end: u64) -> CmdLowering {
             Option::None => return CmdLowering::CmdDecline,
         };
         let stop = first.last +% 1;
-        let mut replacement = ChunkSeq::new[u8]();
-        push_str(inout replacement, in "({ ");
+        lowered.extend(in source[at..first.start]);
+        let replacement_at = lowered.len();
+        push_str(inout lowered, in "({ ");
         let mut end = first.end;
         // Interpolations can fail. Evaluate all of them left-to-right
         // before creating even the first linear process command.
@@ -632,32 +633,30 @@ pub fn lower_commands(in source: Slice[u8], header_end: u64) -> CmdLowering {
             };
             end = literal.end;
             let index = stage -% i;
-            push_str(inout replacement, in "let (");
-            binding(inout replacement, in prefix.as_slice(), in PROGRAM, index);
-            push_str(inout replacement, in ", ");
-            binding(inout replacement, in prefix.as_slice(), in ARGS, index);
-            push_str(inout replacement, in ") = ");
+            push_str(inout lowered, in "let (");
+            binding(inout lowered, in prefix.as_slice(), in PROGRAM, index);
+            push_str(inout lowered, in ", ");
+            binding(inout lowered, in prefix.as_slice(), in ARGS, index);
+            push_str(inout lowered, in ") = ");
             let problem = prepare(
                 in texts[literal.text_start..literal.text_end],
                 in prefix.as_slice(),
                 inout work,
-                inout replacement,
+                inout lowered,
             );
             if !problem.is_empty() {
                 return invalid(literal.start, end, in problem);
             }
-            push_str(inout replacement, in "; ");
-            if replacement.len() > hard_source_bytes() {
+            push_str(inout lowered, in "; ");
+            if (lowered.len() -% replacement_at) > hard_source_bytes() {
                 return invalid(literal.start, end, in EXPANSION_LIMIT);
             }
         }
-        push_commands(inout replacement, in prefix.as_slice(), stop -% i);
-        push_str(inout replacement, in " })");
-        lowered.extend(in source[at..first.start]);
-        lowered.extend(in replacement.as_slice());
+        push_commands(inout lowered, in prefix.as_slice(), stop -% i);
+        push_str(inout lowered, in " })");
         // Preserve later source lines across a multiline pipeline.
         let before = count_lines(in source[first.start..end]);
-        let after = count_lines(in replacement.as_slice());
+        let after = count_lines(in lowered[replacement_at..lowered.len()]);
         for _k in after..before {
             lowered.push(NEWLINE);
         }
@@ -701,11 +700,7 @@ fn push_commands(inout emitted: ChunkSeq[u8], in prefix: Slice[u8], count: u64) 
                 push_str(inout emitted, in "pipeline, ");
             }
         }
-        let mut program = ChunkSeq::new[u8]();
-        binding(inout program, in prefix, in PROGRAM, index);
-        let mut args = ChunkSeq::new[u8]();
-        binding(inout args, in prefix, in ARGS, index);
-        push_make_bytes(inout emitted, in prefix, in program.as_slice(), in args.as_slice());
+        push_make_bytes(inout emitted, in prefix, index);
         if count > 1 {
             push_str(inout emitted, in "); ");
         }
@@ -716,22 +711,17 @@ fn push_commands(inout emitted: ChunkSeq[u8], in prefix: Slice[u8], count: u64) 
     }
 }
 
-fn push_make_bytes(
-    inout emitted: ChunkSeq[u8],
-    in prefix: Slice[u8],
-    in program: Slice[u8],
-    in args: Slice[u8],
-) {
+fn push_make_bytes(inout emitted: ChunkSeq[u8], in prefix: Slice[u8], index: u64) {
     push_str(inout emitted, in "{ let mut ");
     emitted.extend(in prefix);
     push_str(inout emitted, in "command = ");
     emitted.extend(in prefix);
     push_str(inout emitted, in "make(in ");
-    emitted.extend(in program);
+    binding(inout emitted, in prefix, in PROGRAM, index);
     push_str(inout emitted, in ".as_slice()); for ");
     emitted.extend(in prefix);
     push_str(inout emitted, in "arg in ");
-    emitted.extend(in args);
+    binding(inout emitted, in prefix, in ARGS, index);
     push_str(inout emitted, in " { ");
     emitted.extend(in prefix);
     push_str(inout emitted, in "append(inout ");

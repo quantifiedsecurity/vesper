@@ -603,7 +603,10 @@ const REASON_EARLY_TRY: Str = "early-try";
 // cannot spell).
 const REASON_STRUCT_UPDATE: Str = "struct-update";
 const REASON_CLEAN: Str = "post-checks";
-const REASON_UNKNOWN_TYPE: Str = "type-validity";
+const REASON_UNRESOLVED_TYPES: Str = "type-validity: unknown names unavailable";
+const REASON_INVALID_TYPE: Str = "type-validity: unexplained invalid type";
+const REASON_TYPE_BOUNDS: Str = "type-validity: generic bounds";
+const REASON_UNSCOPED_GENERIC: Str = "type-validity: unscoped generic";
 // A type alias the reference checker rejects (E0221: a cycle, a wrong argument count, a name
 // two declarations share) or that `expand_type_aliases` does not model.
 const REASON_TYPE_ALIAS: Str = "type-alias";
@@ -2973,7 +2976,7 @@ const PARAM_SPAN_END_WORD: u64 = 1;
 pub fn source_params(in ck: Ck, in a: Ast) -> ChunkSeq[u8] {
     // The end (plus one) of the parameter node starting at each offset: a scan
     // of every parameter node per checker parameter is quadratic in a package.
-    // A second node at the same start (a generated span) goes to `extra`.
+    // A second node at the same start (a generated span) follows the index as a start/end pair.
     let mut top: u64 = 0;
     for k in 0..a.params.len() {
         if let Option::Some(param) = a.params.at(k) {
@@ -2984,7 +2987,6 @@ pub fn source_params(in ck: Ck, in a: Ast) -> ChunkSeq[u8] {
     }
     let mut ends: ChunkSeq[u32] = ChunkSeq::new[u32]();
     ends.resize(top, 0);
-    let mut extra: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..a.params.len() {
         if let Option::Some(param) = a.params.at(k) {
             let at = widen_u64(param.start);
@@ -2993,8 +2995,10 @@ pub fn source_params(in ck: Ck, in a: Ast) -> ChunkSeq[u8] {
             if held == 0 || held == end {
                 let ok = ends.try_set(at, end);
             } else {
-                extra.push(at);
-                extra.push(widen_u64(param.end));
+                let index = ends.len();
+                ends.resize(index +% PARAM_SPAN_RECORD_WORDS, 0);
+                let _ = ends.try_set(index, param.start);
+                let _ = ends.try_set(index +% PARAM_SPAN_END_WORD, param.end);
             }
         }
     }
@@ -3005,10 +3009,10 @@ pub fn source_params(in ck: Ck, in a: Ast) -> ChunkSeq[u8] {
         if p.start < top && widen_u64(ends.try_get(p.start).unwrap_or(0)) == p.end +% 1 {
             found = 1;
         }
-        for e in 0..extra.len() / PARAM_SPAN_RECORD_WORDS {
-            let at = e *% PARAM_SPAN_RECORD_WORDS;
-            if extra.try_get(at).unwrap_or(0) == p.start
-                && extra.try_get(at +% PARAM_SPAN_END_WORD).unwrap_or(0) == p.end
+        for e in 0..(ends.len() -% top) / PARAM_SPAN_RECORD_WORDS {
+            let at = top +% e *% PARAM_SPAN_RECORD_WORDS;
+            if widen_u64(ends.try_get(at).unwrap_or(0)) == p.start
+                && widen_u64(ends.try_get(at +% PARAM_SPAN_END_WORD).unwrap_or(0)) == p.end
             {
                 found = 1;
             }
@@ -3200,17 +3204,17 @@ fn report_overlap(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwi
 // The row for two interval views of one sequence that no proof separates
 // (`unwind.name` is the sequence place, `use_start..use_end` the earlier view).
 fn report_slice_overlap(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
-    let mut text = ChunkSeq::new[u8]();
-    text.extend(in SLICE_OVERLAP_START.as_bytes());
-    write_place(in ck, unwind.name, inout text);
-    text.extend(in SLICE_OVERLAP_END.as_bytes());
     let mut row = new_diag(
         inout d,
         in LOAN_CODE.as_bytes(),
-        in text.as_slice(),
+        in "".as_bytes(),
         unwind.start,
         unwind.end,
     );
+    d.text.extend(in SLICE_OVERLAP_START.as_bytes());
+    write_place(in ck, unwind.name, inout d.text);
+    d.text.extend(in SLICE_OVERLAP_END.as_bytes());
+    row.msg_b = d.text.len();
     let (a, b) = add_text(inout d, in SLICE_OVERLAP_EARLIER.as_bytes());
     d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a, b });
     row.rel_n = 1;
@@ -5128,16 +5132,32 @@ pub fn checked_ghost_proof(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]
     checked_ghost_projection(in source, in a, inout detail)
 }
 
+fn package_gate_failure(rejection: GateDiagnostic, inout detail: ChunkSeq[u8]) {
+    detail.extend(in gate_code(rejection.reason).as_bytes());
+    detail.extend(in ": ".as_bytes());
+    detail.extend(in gate_message(rejection.reason).as_bytes());
+    detail.extend(in " at byte ".as_bytes());
+    push_decimal(inout detail, rejection.start);
+}
+
+// Check the renamed package graph before a field's mode wrapper is removed.
+pub fn check_package_modes(in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
+    let mut d = diags_new();
+    let mut gate: Option[GateDiagnostic] = Option::None;
+    let _ = check_modal(in a, inout gate, inout d.proof_ops);
+    if let Option::Some(rejection) = gate {
+        package_gate_failure(rejection, inout detail);
+        return false;
+    }
+    true
+}
+
 fn checked_ghost_projection(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
     let mut d = diags_new();
     let mut gate: Option[GateDiagnostic] = Option::None;
     if check_ghost(in a, inout gate) || check_modal(in a, inout gate, inout d.proof_ops) {
         if let Option::Some(rejection) = gate {
-            detail.extend(in gate_code(rejection.reason).as_bytes());
-            detail.extend(in ": ".as_bytes());
-            detail.extend(in gate_message(rejection.reason).as_bytes());
-            detail.extend(in " at byte ".as_bytes());
-            push_decimal(inout detail, rejection.start);
+            package_gate_failure(rejection, inout detail);
         }
         return false;
     }
@@ -5430,10 +5450,11 @@ fn checked_pass2(
         NONE64,
         inout d,
     );
-    if reason.is_empty() && !d.rows.is_empty() {
-        if !relocate_pass2_diags(in inst, source.len(), inout d) {
-            return reason_text(in REASON_MONOMORPHIZE);
-        }
+    if reason.is_empty()
+        && !d.rows.is_empty()
+        && !relocate_pass2_diags(in inst, source.len(), inout d)
+    {
+        return reason_text(in REASON_MONOMORPHIZE);
     }
     reason
 }
@@ -6835,16 +6856,16 @@ fn checked_typed(
             Option::None => {},
         }
         if !type_rows {
-            return reason_text(in REASON_UNKNOWN_TYPE);
+            return reason_text(in REASON_UNRESOLVED_TYPES);
         }
         // `unknown_names` accounted for every invalid vector spelling.
         let vectors_ok = invalid_vector_types(in a) != 0;
         if maybe_invalid_type(inout ck, input_types, numeric_ok, vectors_ok, in explained) {
-            return reason_text(in REASON_UNKNOWN_TYPE);
+            return reason_text(in REASON_INVALID_TYPE);
         }
     }
     if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
-        return reason_text(in REASON_UNKNOWN_TYPE);
+        return reason_text(in REASON_TYPE_BOUNDS);
     }
     // Pass 1 checked every generic name's scope in the functions the
     // instances copy; the module's type arena still holds the dropped
@@ -6873,7 +6894,7 @@ fn checked_typed(
             }
         }
         if unscoped {
-            return reason_text(in REASON_UNKNOWN_TYPE);
+            return reason_text(in REASON_UNSCOPED_GENERIC);
         }
     }
     let isa_ok = type_rows && invalid_isa_entries(in a) != 0;

@@ -202,43 +202,52 @@ fn record_hi_pair(in f: Func, in ovf: ChunkSeq[u32], other: u32, inout p: Proofs
     }
 }
 
+struct FlagSearch {
+    pending: ChunkSeq[u32],
+    seen: ChunkSeq[u32],
+    overflow: ChunkSeq[u32],
+}
+
 // `collect_ovf_flags`: the `uadd_overflow` flags or-ed into `flag`, and
 // what each proves when one side is `hi - 1`.
-fn collect_ovf_flags(in f: Func, flag: u32, hi: u32, inout p: Proofs) {
-    let mut work = ChunkSeq::new[u32]();
-    work.push(f.resolve(flag));
-    let mut visited = ChunkSeq::new[u32]();
-    let mut ovf = ChunkSeq::new[u32]();
+fn collect_ovf_flags(in f: Func, flag: u32, hi: u32, inout p: Proofs, inout flags: FlagSearch) {
+    flags.pending.clear();
+    flags.pending.push(f.resolve(flag));
+    flags.seen.clear();
+    flags.overflow.clear();
     loop {
-        let cur = match work.pop() {
+        let cur = match flags.pending.pop() {
             Option::Some(x) => x,
             Option::None => break,
         };
-        if has(in visited, cur) {
+        if has(in flags.seen, cur) {
             continue;
         }
-        visited.push(cur);
+        flags.seen.push(cur);
         let d = f.def_inst(cur);
         if d == NONE {
             continue;
         }
         let n = w(f.def_num(cur));
         if n == 0 && f.op(d) == OP_BOR {
-            work.push(f.resolve(f.arg(d, ARG_A)));
-            work.push(f.resolve(f.arg(d, ARG_B)));
-        } else if n == OVERFLOW_RESULT && f.op(d) == OP_UADD_OVERFLOW && !has(in ovf, d) {
-            ovf.push(d);
+            flags.pending.push(f.resolve(f.arg(d, ARG_A)));
+            flags.pending.push(f.resolve(f.arg(d, ARG_B)));
+        } else if n == OVERFLOW_RESULT
+            && f.op(d) == OP_UADD_OVERFLOW
+            && !has(in flags.overflow, d)
+        {
+            flags.overflow.push(d);
         }
     }
-    for q in 0..ovf.len() {
-        let inst = u32_at(in ovf, q);
+    for q in 0..flags.overflow.len() {
+        let inst = u32_at(in flags.overflow, q);
         let a = f.resolve(f.arg(inst, ARG_A));
         let b = f.resolve(f.arg(inst, ARG_B));
         if is_hi_minus_one(in f, a, hi) {
-            record_hi_pair(in f, in ovf, b, inout p);
+            record_hi_pair(in f, in flags.overflow, b, inout p);
         }
         if is_hi_minus_one(in f, b, hi) {
-            record_hi_pair(in f, in ovf, a, inout p);
+            record_hi_pair(in f, in flags.overflow, a, inout p);
         }
         for side in 0..2 {
             let sum_part = if side == 0 { a } else { b };
@@ -247,7 +256,7 @@ fn collect_ovf_flags(in f: Func, flag: u32, hi: u32, inout p: Proofs) {
             if !c.some {
                 continue;
             }
-            let uw = uadd_args(in f, in ovf, sum_part);
+            let uw = uadd_args(in f, in flags.overflow, sum_part);
             if !uw.some {
                 continue;
             }
@@ -349,6 +358,11 @@ fn eq_zero_arg(in f: Func, v: u32) -> u32 {
     f.arg(d, ARG_A)
 }
 
+struct GuardWalk {
+    work: ChunkSeq[u32],
+    visited: ChunkSeq[u32],
+}
+
 pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
     if f.first_block() == NONE {
         return;
@@ -357,7 +371,14 @@ pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
     let dom = dom_of(in f, in cfg);
     let rank = ranks(in f, in dom);
     let l = loops_of(in f, in cfg, in dom, in rank);
+    let mut flags = FlagSearch {
+        pending: ChunkSeq::new[u32](),
+        seen: ChunkSeq::new[u32](),
+        overflow: ChunkSeq::new[u32](),
+    };
     let all = loops_found(in f, in l);
+    let mut walk = GuardWalk { work: ChunkSeq::new[u32](), visited: ChunkSeq::new[u32]() };
+
     for o in 0..all.len() {
         let lp = u32_at(in all, o);
         let header = u32_at(in l.header, w(lp));
@@ -467,29 +488,29 @@ pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
                     continue;
                 }
             }
-            let mut work = ChunkSeq::new[u32]();
-            work.push(conj);
-            let mut visited = ChunkSeq::new[u32]();
+            walk.work.clear();
+            walk.work.push(conj);
+            walk.visited.clear();
             loop {
-                let cur = match work.pop() {
+                let cur = match walk.work.pop() {
                     Option::Some(x) => x,
                     Option::None => break,
                 };
-                if has(in visited, cur) {
+                if has(in walk.visited, cur) {
                     continue;
                 }
-                visited.push(cur);
+                walk.visited.push(cur);
                 let d = def0(in f, cur);
                 if d == NONE {
                     continue;
                 }
                 if f.op(d) == OP_BAND {
-                    work.push(f.resolve(f.arg(d, ARG_A)));
-                    work.push(f.resolve(f.arg(d, ARG_B)));
+                    walk.work.push(f.resolve(f.arg(d, ARG_A)));
+                    walk.work.push(f.resolve(f.arg(d, ARG_B)));
                 } else {
                     let flag = eq_zero_arg(in f, cur);
                     if flag != NONE {
-                        collect_ovf_flags(in f, flag, hi, inout p);
+                        collect_ovf_flags(in f, flag, hi, inout p, inout flags);
                     }
                 }
             }

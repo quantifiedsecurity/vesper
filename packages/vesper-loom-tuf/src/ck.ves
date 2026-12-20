@@ -28,6 +28,7 @@ use self::errors::{TufError, fail};
 
 // `parse_checkpoint_json`'s answer when a fixed buffer was too small.
 const CK_ERR_CAPACITY: u64 = 2;
+const BYTE_BACKSLASH: u8 = 92;
 // Room the decoder starts with, doubled until the document fits.
 const CK_STACK_ROOTS_FLAT: u64 = 8192;
 const CK_STACK_ROOTS_MAX: u64 = 16;
@@ -94,6 +95,19 @@ fn span(in bytes: Slice[u8], start: u64, end: u64) -> ChunkSeq[u8] {
     text
 }
 
+// Keep the masked scanner input aligned with the decoded text, so both
+// buffers use the same role and string offsets.
+fn checkpoint_text(in bytes: Slice[u8]) -> Result[(ChunkSeq[u8], ChunkSeq[u8]), TufError] {
+    let mut input = ChunkSeq::with_capacity[u8](bytes.len());
+    input.extend(in bytes);
+    let mut decoded = ChunkSeq::with_capacity[u8](bytes.len());
+    let mut scan = ChunkSeq::with_capacity[u8](bytes.len());
+    if !tuf_checkpoint_strings(in input, inout decoded, inout scan) {
+        return fail(in "invalid checkpoint: malformed string");
+    }
+    Result::Ok((decoded, scan))
+}
+
 // Decode only the bounded wire structure. Authenticity, identity and floors
 // are the verifier's to check.
 pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, TufError] {
@@ -102,22 +116,16 @@ pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, 
     }
     let mut has_escape = false;
     for i in 0..bytes.len() {
-        if bytes.try_get(i).unwrap_or(0) == 92 {
+        if bytes.try_get(i).unwrap_or(0) == BYTE_BACKSLASH {
             has_escape = true;
         }
     }
-    let mut decoded = ChunkSeq::new[u8]();
-    let mut scan = ChunkSeq::new[u8]();
-    if has_escape {
-        let mut input = ChunkSeq::new[u8]();
-        input.extend(in bytes);
-        if !tuf_checkpoint_strings(in input, inout decoded, inout scan) {
-            return fail(in "invalid checkpoint: malformed string");
-        }
+    let (decoded, scan) = if has_escape {
+        checkpoint_text(in bytes)?
     } else {
-        decoded.extend(in bytes);
-        scan.extend(in bytes);
-    }
+        (ChunkSeq::new[u8](), ChunkSeq::new[u8]())
+    };
+    let scan_bytes = if has_escape { scan.as_slice() } else { bytes };
     let mut header = ChunkSeq::new[u64]();
     header.resize(CK_OUT_LEN, 0);
     let mut roots_cap = CK_STACK_ROOTS_FLAT;
@@ -129,17 +137,15 @@ pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, 
     let mut role_vers = ChunkSeq::new[u64]();
     let mut first = true;
     loop {
-        if !first {
-            if bytes.len() > roots_cap {
-                roots_cap = bytes.len();
-            }
+        if !first && bytes.len() > roots_cap {
+            roots_cap = bytes.len();
         }
         roots_flat.resize(roots_cap, 0);
         root_lens.resize(rcnt_cap, 0);
         role_spans.resize(role_cap *% CK_ROLE_SPAN_WORDS, 0);
         role_vers.resize(role_cap, 0);
         let rc = tuf_parse_checkpoint_json(
-            in scan.as_slice(),
+            in scan_bytes,
             inout header.as_slice_mut(),
             inout roots_flat.as_slice_mut(),
             inout root_lens.as_slice_mut(),
@@ -157,7 +163,11 @@ pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, 
         rcnt_cap = rcnt_cap *% SPILL_GROWTH;
         role_cap = role_cap *% SPILL_GROWTH;
     }
-    let strings = decoded.as_slice();
+    let strings = if has_escape {
+        decoded.as_slice()
+    } else {
+        bytes
+    };
     let root_count = word(in header.as_slice(), CK_OUT_ROOT_COUNT);
     let mut roots = ChunkSeq::new[u8]();
     let mut lens = ChunkSeq::new[u64]();
@@ -170,36 +180,29 @@ pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, 
         pos = pos +% n;
     }
     let role_count = word(in header.as_slice(), CK_OUT_ROLE_COUNT);
-    let mut names = ChunkSeq::new[u8]();
-    let mut name_lens = ChunkSeq::new[u64]();
-    let mut versions = ChunkSeq::new[u64]();
     // Roles are keyed by name, so they are held in name order, as a map keeps
     // them: a stored checkpoint whose object lists them in another order
     // decodes to the same checkpoint, and a repeated name keeps its last version.
     let mut order = ChunkSeq::new[u64]();
-    let mut starts = ChunkSeq::new[u64]();
-    let mut ends = ChunkSeq::new[u64]();
-    let mut ranks = ChunkSeq::new[u64]();
+    order.resize(role_count, 0);
+    let mut unique: u64 = 0;
     for k in 0..role_count {
         let s = word(in role_spans.as_slice(), k *% CK_ROLE_SPAN_WORDS);
         let e = word(in role_spans.as_slice(), k *% CK_ROLE_SPAN_WORDS +% 1);
-        starts.push(s);
-        ends.push(e);
-        ranks.push(word(in role_vers.as_slice(), k));
-        let mut at = order.len();
+        let mut at = unique;
         let mut replaced = false;
         // Insertion sort: walk back past every name that sorts after this one.
         while at > 0 && !replaced {
             let before = word(in order.as_slice(), at -% 1);
             let way = compare_names(
                 in strings,
-                word(in starts.as_slice(), before),
-                word(in ends.as_slice(), before),
+                word(in role_spans.as_slice(), before *% CK_ROLE_SPAN_WORDS),
+                word(in role_spans.as_slice(), before *% CK_ROLE_SPAN_WORDS +% 1),
                 s,
                 e,
             );
             if way == ORDER_EQUAL {
-                let _ = ranks.try_set(before, word(in ranks.as_slice(), k));
+                let _ = order.try_set(at -% 1, k);
                 replaced = true;
             } else if way == ORDER_GREATER {
                 at = at -% 1;
@@ -208,8 +211,8 @@ pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, 
             }
         }
         if !replaced {
-            order.push(k);
-            let mut shift = order.len() -% 1;
+            let mut shift = unique;
+            unique = unique +% 1;
             while shift > at {
                 let _ = order.try_set(shift, word(in order.as_slice(), shift -% 1));
                 shift = shift -% 1;
@@ -220,12 +223,17 @@ pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, 
     let mut names = ChunkSeq::new[u8]();
     let mut name_lens = ChunkSeq::new[u64]();
     let mut versions = ChunkSeq::new[u64]();
-    for i in 0..order.len() {
+    for i in 0..unique {
         let k = word(in order.as_slice(), i);
-        let name = span(in strings, word(in starts.as_slice(), k), word(in ends.as_slice(), k));
+        let offset = k *% CK_ROLE_SPAN_WORDS;
+        let name = span(
+            in strings,
+            word(in role_spans.as_slice(), offset),
+            word(in role_spans.as_slice(), offset +% 1),
+        );
         names.extend(in name.as_slice());
         name_lens.push(name.len());
-        versions.push(word(in ranks.as_slice(), k));
+        versions.push(word(in role_vers.as_slice(), k));
     }
     let out_words = header.as_slice();
     Result::Ok(Columns {

@@ -9,30 +9,7 @@
 // writes) are decoded by `decode`; a value it cannot answer for (a float
 // that needs its shortest printing) stops validation, and the caller
 // declines the scenario, so an error found after that value is not reported.
-use self::world::{
-    PASS_IN,
-    PASS_INOUT,
-    Types,
-    add_name,
-    arg,
-    arity,
-    import,
-    is_named,
-    is_tuple,
-    is_unit,
-    member,
-    name_range,
-    named_is,
-    pass_of,
-    put_param_name,
-    put_type_name,
-    range_extend,
-    range_same,
-    type_name_is,
-    types_new,
-    vars_new,
-    vars_push,
-};
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/json-doc::json::{
     ARRAY,
@@ -59,6 +36,30 @@ use @vesper/json-doc::json::{
 };
 use @vesper/tool-kit::{push_decimal, same};
 use self::decode::{DECLINED, DECODED, decode};
+use self::world::{
+    PASS_IN,
+    PASS_INOUT,
+    Types,
+    add_name,
+    arg,
+    arity,
+    import,
+    is_named,
+    is_tuple,
+    is_unit,
+    member,
+    name_range,
+    named_is,
+    pass_of,
+    put_param_name,
+    put_type_name,
+    range_extend,
+    range_same,
+    type_name_is,
+    types_new,
+    vars_new,
+    vars_push,
+};
 use self::xdp::{Roles, check_roles, fixed_new, put_role, roles_bind, roles_new, warp_signature};
 
 // What `validate` found.
@@ -659,7 +660,30 @@ fn check_supported(
     in signature: Slice[u8],
     inout message: ChunkSeq[u8],
 ) -> bool {
-    let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut seen = take_vector[u64](inout t.work.words);
+    let result = check_supported_with_buffers(
+        in f,
+        adts,
+        inout t,
+        ty,
+        in signature,
+        inout message,
+        inout seen,
+    );
+    return_vector[u64](inout t.work.words, sink seen);
+    result
+}
+
+fn check_supported_with_buffers(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    in signature: Slice[u8],
+    inout message: ChunkSeq[u8],
+    inout seen: ChunkSeq[u64],
+) -> bool {
+    seen.clear();
     let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if supported(in f, adts, inout t, ty, inout seen, inout reason) {
         return true;
@@ -874,6 +898,55 @@ fn check_binding(
     inout roles: Roles,
     inout message: ChunkSeq[u8],
 ) -> bool {
+    let mut passes = take_vector[u64](inout t.work.words);
+    let mut params = take_vector[u64](inout t.work.words);
+    let mut declared_list = take_vector[u8](inout t.work.bytes);
+    let mut action_name = take_vector[u8](inout t.work.bytes);
+    let mut value_text = take_vector[u8](inout t.work.bytes);
+    let result = check_binding_with_buffers(
+        in f,
+        effects,
+        adts,
+        in s,
+        node,
+        model,
+        inout t,
+        inout bound,
+        inout payloads,
+        inout roles,
+        inout message,
+        inout passes,
+        inout params,
+        inout declared_list,
+        inout action_name,
+        inout value_text,
+    );
+    return_vector[u8](inout t.work.bytes, sink value_text);
+    return_vector[u8](inout t.work.bytes, sink action_name);
+    return_vector[u8](inout t.work.bytes, sink declared_list);
+    return_vector[u64](inout t.work.words, sink params);
+    return_vector[u64](inout t.work.words, sink passes);
+    result
+}
+
+fn check_binding_with_buffers(
+    in f: Doc,
+    effects: u64,
+    adts: u64,
+    in s: Doc,
+    node: u64,
+    model: u64,
+    inout t: Types,
+    inout bound: Bindings,
+    inout payloads: Payloads,
+    inout roles: Roles,
+    inout message: ChunkSeq[u8],
+    inout passes: ChunkSeq[u64],
+    inout params: ChunkSeq[u64],
+    inout declared_list: ChunkSeq[u8],
+    inout action_name: ChunkSeq[u8],
+    inout value_text: ChunkSeq[u8],
+) -> bool {
     let effect = text_of(in s, sfield(in s, node, in MEMBER_EFFECT, POS_BINDING_EFFECT));
     let operation = text_of(in s, sfield(in s, node, in MEMBER_OPERATION, POS_BINDING_OPERATION));
     let declaration = member(in f, effects, in effect.as_slice());
@@ -915,8 +988,8 @@ fn check_binding(
     let no_vars = vars_new();
     let facts_params = field(in f, op, in MEMBER_PARAMS);
     let count = items(in f, facts_params);
-    let mut passes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut params: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    passes.clear();
+    params.clear();
     for i in 0..count {
         let p = item(in f, facts_params, i);
         passes.push(pass_of(in f, field(in f, p, in MEMBER_PASS)));
@@ -929,7 +1002,7 @@ fn check_binding(
     put_text(inout signature, in "(");
     let declared_params = sfield(in s, node, in MEMBER_PARAMS, POS_BINDING_PARAMS);
     let mut matches = items(in s, declared_params) == count;
-    let mut declared_list: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    declared_list.clear();
     for i in 0..count {
         let mut one: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_param_name(
@@ -990,7 +1063,7 @@ fn check_binding(
     // The action: a bare name, or `{"name": payload}`.
     let action = sfield(in s, node, in MEMBER_ACTION, POS_BINDING_ACTION);
     let mut value = NONE;
-    let mut action_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    action_name.clear();
     if kind(in s, action) == STRING {
         put_str_of(inout action_name, in s, action);
     } else {
@@ -998,7 +1071,7 @@ fn check_binding(
         value = entry_value(in s, action, 0);
     }
     let id = action_id(in action_name.as_slice());
-    let mut value_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    value_text.clear();
     if is_model_action(id) {
         put_str_of(inout value_text, in s, payload_field(in s, value, in target_field(id)));
     }
@@ -1228,6 +1301,49 @@ fn check_entry(
     inout t: Types,
     inout message: ChunkSeq[u8],
 ) -> u64 {
+    let mut encoded = take_vector[u8](inout t.work.bytes);
+    let mut no_wire = take_vector[u8](inout t.work.bytes);
+    let mut error = take_vector[u8](inout t.work.bytes);
+    let mut written = take_vector[u64](inout t.work.words);
+    let result = check_entry_with_buffers(
+        in f,
+        adts,
+        in s,
+        entry,
+        index,
+        in name,
+        instances,
+        in bound,
+        inout t,
+        inout message,
+        inout encoded,
+        inout no_wire,
+        inout error,
+        inout written,
+    );
+    return_vector[u64](inout t.work.words, sink written);
+    return_vector[u8](inout t.work.bytes, sink error);
+    return_vector[u8](inout t.work.bytes, sink no_wire);
+    return_vector[u8](inout t.work.bytes, sink encoded);
+    result
+}
+
+fn check_entry_with_buffers(
+    in f: Doc,
+    adts: u64,
+    in s: Doc,
+    entry: u64,
+    index: u64,
+    in name: Slice[u8],
+    instances: u64,
+    in bound: Bindings,
+    inout t: Types,
+    inout message: ChunkSeq[u8],
+    inout encoded: ChunkSeq[u8],
+    inout no_wire: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+    inout written: ChunkSeq[u64],
+) -> u64 {
     let effect = text_of(in s, sfield(in s, entry, in MEMBER_EFFECT, POS_ENTRY_EFFECT));
     let operation = text_of(in s, sfield(in s, entry, in MEMBER_OPERATION, POS_ENTRY_OPERATION));
     let at = bindings_find(in bound, in effect.as_slice(), in operation.as_slice());
@@ -1255,11 +1371,11 @@ fn check_entry(
         put_text(inout message, in "argument count differs from the signature");
         return REJECTED;
     }
-    let mut encoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut no_wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    encoded.clear();
+    no_wire.clear();
     for i in 0..count {
         let ty = bound.kids.try_get(((first +% i) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
-        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        error.clear();
         let status = decode(
             in f,
             adts,
@@ -1279,7 +1395,7 @@ fn check_entry(
         }
     }
     let result = col(in bound, at *% BIND_WORDS +% BIND_RESULT);
-    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.clear();
     let status = decode(
         in f,
         adts,
@@ -1298,7 +1414,7 @@ fn check_entry(
         return value_failed(inout message, in name, index, status, in error.as_slice());
     }
     let writes = sfield(in s, entry, in MEMBER_WRITES, POS_ENTRY_WRITES);
-    let mut written: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    written.clear();
     for w in 0..items(in s, writes) {
         let write = item(in s, writes, w);
         let argument = u64_value(in s, sfield(in s, write, in MEMBER_ARGUMENT, POS_WRITE_ARGUMENT))
@@ -1327,7 +1443,7 @@ fn check_entry(
         }
         written.push(argument);
         let ty = bound.kids.try_get(((first +% argument) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
-        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        error.clear();
         let status = decode(
             in f,
             adts,
@@ -1415,6 +1531,53 @@ fn check_task(
     inout names: ChunkSeq[ChunkSeq[u8]],
     inout t: Types,
     inout message: ChunkSeq[u8],
+) -> u64 {
+    let mut encoded = take_vector[u8](inout t.work.bytes);
+    let mut no_wire = take_vector[u8](inout t.work.bytes);
+    let mut seen = take_vector[u64](inout t.work.words);
+    let mut error = take_vector[u8](inout t.work.bytes);
+    let result = check_task_with_buffers(
+        in f,
+        effects,
+        functions,
+        adts,
+        in s,
+        node,
+        in bound,
+        model,
+        process,
+        inout names,
+        inout t,
+        inout message,
+        inout encoded,
+        inout no_wire,
+        inout seen,
+        inout error,
+    );
+    return_vector[u8](inout t.work.bytes, sink error);
+    return_vector[u64](inout t.work.words, sink seen);
+    return_vector[u8](inout t.work.bytes, sink no_wire);
+    return_vector[u8](inout t.work.bytes, sink encoded);
+    result
+}
+
+fn check_task_with_buffers(
+    in f: Doc,
+    effects: u64,
+    functions: u64,
+    adts: u64,
+    in s: Doc,
+    node: u64,
+    in bound: Bindings,
+    model: u64,
+    process: u64,
+    inout names: ChunkSeq[ChunkSeq[u8]],
+    inout t: Types,
+    inout message: ChunkSeq[u8],
+    inout encoded: ChunkSeq[u8],
+    inout no_wire: ChunkSeq[u8],
+    inout seen: ChunkSeq[u64],
+    inout error: ChunkSeq[u8],
 ) -> u64 {
     let name = text_of(in s, sfield(in s, node, in MEMBER_NAME, POS_TASK_NAME));
     if !task_name_ok(in name.as_slice()) || names_has(in names.as_slice(), in name.as_slice()) {
@@ -1517,8 +1680,8 @@ fn check_task(
         put_text(inout message, in " arguments");
         return REJECTED;
     }
-    let mut encoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut no_wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    encoded.clear();
+    no_wire.clear();
     let no_vars = vars_new();
     for i in 0..items(in f, params) {
         let param = item(in f, params, i);
@@ -1528,7 +1691,7 @@ fn check_task(
             return REJECTED;
         }
         let ty = import(inout t, in f, field(in f, param, in MEMBER_TY), in no_vars);
-        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        error.clear();
         let status = decode(
             in f,
             adts,
@@ -1554,7 +1717,7 @@ fn check_task(
         }
     }
     let result = import(inout t, in f, field(in f, function, in MEMBER_RESULT), in no_vars);
-    let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    seen.clear();
     let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !supported(in f, adts, inout t, result, inout seen, inout reason) {
         put_task(inout message, in name.as_slice());

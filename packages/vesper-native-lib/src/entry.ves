@@ -15,10 +15,12 @@ struct Reach {
     rows: ChunkSeq[u32],
     selected: ChunkSeq[u8],
     todo: ChunkSeq[u64],
+    drops: ChunkSeq[u32],
+    graphs: ChunkSeq[u32],
 }
 
 impl Reach {
-    fn visit(inout self, name: u32) {
+    fn visit(inout self.{selected, todo, rows}, name: u32) {
         let row = graph_index(in self.rows, name);
         if row == NO_INSTANCE_PLAN || self.selected.try_get(row).unwrap_or(0) != 0 {
             return;
@@ -29,7 +31,7 @@ impl Reach {
 
     // A table read names a synthetic callee. The body planner reads the
     // aggregate initializer from the graph whose name follows the prefix.
-    fn visit_call(inout self, in names: Names, callee: u32) {
+    fn visit_call(inout self.{rows, selected, todo}, in names: Names, callee: u32) {
         if names.has_prefix(callee, in TABLE_PREFIX.as_bytes()) {
             let mut text = ChunkSeq::new[u8]();
             names.write(callee, inout text);
@@ -53,6 +55,8 @@ pub fn entry_graphs(
         rows: graph_rows_by_name(in p, names.len()),
         selected: ChunkSeq::new[u8](),
         todo: ChunkSeq::new[u64](),
+        drops: ChunkSeq::new[u32](),
+        graphs: ChunkSeq::new[u32](),
     };
     seen.selected.resize(p.fn_count(), 0);
     seen.visit(entry);
@@ -63,8 +67,7 @@ pub fn entry_graphs(
     let declared = seen.todo.len();
     let handlers = nested_rows(in calls, ExprKind::Handle);
     let closures = nested_rows(in calls, ExprKind::Closure);
-    let mut drops = ChunkSeq::new[u32]();
-    let mut graphs = ChunkSeq::new[u32]();
+
     let mut next: u64 = 0;
     loop {
         if next >= seen.todo.len() {
@@ -72,10 +75,11 @@ pub fn entry_graphs(
         }
         let f = p.function(u64_at(in seen.todo, next));
         if next >= declared {
-            drops.clear();
-            drop_callees(in calls, in facts, f.name, inout drops, inout graphs);
-            for i in 0..drops.len() {
-                seen.visit(u32_at(in drops, i));
+            seen.drops.clear();
+            drop_callees(in calls, in facts, f.name, inout seen.drops, inout seen.graphs);
+            for i in 0..seen.drops.len() {
+                let callee = u32_at(in seen.drops, i);
+                seen.visit(callee);
             }
         }
         next = inc(next);

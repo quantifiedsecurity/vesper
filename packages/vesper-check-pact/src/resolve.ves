@@ -17,6 +17,7 @@ use @vesper/check-data::types::{
     substitute,
     vars_new,
 };
+use @vesper/check-data::util::{return_vector, take_vector};
 
 const K_FN: u8 = TyKind::Fn;
 const K_INFER: u8 = TyKind::Infer;
@@ -759,7 +760,7 @@ const STUB_WHERE_PREFIX: Str = "$$w";
 const SYNTH_ASSOC_PREFIX: Str = "$assoc$";
 
 fn bound_stub(
-    in sess: PactSession,
+    inout sess: PactSession,
     tr_idx: u64,
     method: u32,
     fn_name: u32,
@@ -850,7 +851,7 @@ fn bound_stub(
             tagged = true;
         }
         if !dyn_mode && !tagged {
-            let mut scratch_target = ChunkSeq::new[u8]();
+            let mut scratch_target = take_vector[u8](inout sess.ctx.types.work.bytes);
             for ci in 0..sess.decls.confs.len() {
                 let conf = conf_at(in sess.decls, ci);
                 if conf_has_generated_fn(in sess, conf, fn_name, inout scratch_target) {
@@ -869,6 +870,7 @@ fn bound_stub(
                     break;
                 }
             }
+            return_vector[u8](inout sess.ctx.types.work.bytes, sink scratch_target);
         }
     }
     ResolveOutcome { status: ST_OK, text: r#out }
@@ -982,6 +984,7 @@ fn add_gen_bounds(
 }
 
 struct HeaderScratch {
+    call_args: ChunkSeq[u32],
     bounds: ChunkSeq[GenericBound],
     bound_arg_tys: ChunkSeq[u32],
     target: ChunkSeq[u8],
@@ -998,6 +1001,7 @@ pub fn read_cx_header(
     let gen_count = reader.word(in bytes);
     let mut env_params = ChunkSeq::with_capacity[Gen](gen_count);
     let mut scratch = HeaderScratch {
+        call_args: ChunkSeq::new[u32](),
         bounds: ChunkSeq::new[GenericBound](),
         bound_arg_tys: ChunkSeq::new[u32](),
         target: ChunkSeq::new[u8](),
@@ -1105,29 +1109,28 @@ pub fn read_cx_header(
     }
 
     let call_bound_count = reader.word(in bytes);
-    let mut raw_call_args = ChunkSeq::new[u32]();
     for _ in 0..call_bound_count {
         let bound_ty = u32_at(in tmap, reader.word(in bytes));
         let trait_sym = sym(in nmap, reader.word(in bytes));
         let arg_count = reader.word(in bytes);
-        raw_call_args.clear();
+        scratch.call_args.clear();
         for _ in 0..arg_count {
-            raw_call_args.push(u32_at(in tmap, reader.word(in bytes)));
+            scratch.call_args.push(u32_at(in tmap, reader.word(in bytes)));
         }
         let tr_idx = find_trait_idx(in sess.decls, trait_sym);
         if tr_idx != NONE64 {
             let trait_row = trait_at(in sess.decls, tr_idx);
             let mut pos_count: u64 = 0;
-            for ai in 0..raw_call_args.len() {
-                if !is_assoc_eq(in sess.ctx.types, sess.syms, u32_at(in raw_call_args, ai)) {
+            for ai in 0..scratch.call_args.len() {
+                if !is_assoc_eq(in sess.ctx.types, sess.syms, u32_at(in scratch.call_args, ai)) {
                     pos_count = pos_count +% 1;
                 }
             }
             if w(trait_row.gen_count) == pos_count {
                 let arg_start = n32(args.len());
                 let mut pos_idx: u64 = 0;
-                for ai in 0..raw_call_args.len() {
-                    let raw_ty = u32_at(in raw_call_args, ai);
+                for ai in 0..scratch.call_args.len() {
+                    let raw_ty = u32_at(in scratch.call_args, ai);
                     if is_assoc_eq(in sess.ctx.types, sess.syms, raw_ty) {
                         assoc_assumptions.push(QAssocEq {
                             self_ty: bound_ty,
@@ -1402,7 +1405,7 @@ fn resolve_call_one_core(
                 let mut found_self = NONE32;
                 let mut has_model = false;
                 let mut found_model_name: u32 = NONE32;
-                let mut scratch_target = ChunkSeq::new[u8]();
+                let mut scratch_target = take_vector[u8](inout sess.ctx.types.work.bytes);
                 for ci in 0..sess.decls.confs.len() {
                     let conf = conf_at(in sess.decls, ci);
                     if conf_has_generated_fn(in sess, conf, fn_name, inout scratch_target) {
@@ -1412,6 +1415,7 @@ fn resolve_call_one_core(
                         break;
                     }
                 }
+                return_vector[u8](inout sess.ctx.types.work.bytes, sink scratch_target);
                 if found_self == NONE32 {
                     return none_outcome();
                 }
@@ -1511,7 +1515,7 @@ fn resolve_call_one_core(
             let ti = w(u32_at(in keys, ki));
             if trait_at(in sess.decls, ti).name == obj_trait && brand == NONE32 {
                 return bound_stub(
-                    in sess,
+                    inout sess,
                     ti,
                     method,
                     fn_name,
@@ -1586,7 +1590,7 @@ fn resolve_call_one_core(
         let is_dyn = receiver_node.kind == K_NAMED
             && receiver_node.n == 0
             && sym_starts_with(in sess.ctx.names, receiver_node.name, "__dyn__");
-        return bound_stub(in sess, ti, method, fn_name, receiver, span_start, span_end, is_dyn);
+        return bound_stub(inout sess, ti, method, fn_name, receiver, span_start, span_end, is_dyn);
     }
 
     if bounded_traits.len() > 0 {

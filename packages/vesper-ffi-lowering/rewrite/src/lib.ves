@@ -53,6 +53,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::dump::dump_ast;
 use @vesper/ast::lower::lower_source;
+use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-lower-input::{TYPE_ROW_NAMED, TYPE_ROW_TUPLE, TypeRows, expression_type_rows_why};
 use @vesper/ffi-lowering::{
     ConstRow,
@@ -235,6 +236,16 @@ fn r_new(
     for i in 0..lens.len() {
         lens_copy.push(u64_at(in lens.as_slice(), i));
     }
+    r_owned(sink state, sink ast, pass2, sink rows_copy, sink lens_copy)
+}
+
+fn r_owned(
+    sink state: S,
+    sink ast: Ast,
+    pass2: bool,
+    sink rows_copy: ChunkSeq[u64],
+    sink lens_copy: ChunkSeq[u64],
+) -> R {
     R {
         state,
         ast,
@@ -1408,6 +1419,10 @@ fn read_case(in bytes: Slice[u8], inout state: S) -> Case {
         let (desc_start, desc_end) = reader.text(in bytes);
         read_library(in bytes, desc_start, desc_end, handler, inout state);
     }
+    read_lengths(inout reader, in bytes)
+}
+
+fn read_lengths(inout reader.{pos}: Reader, in bytes: Slice[u8]) -> Case {
     let has_pass2 = reader.word(in bytes) == 1;
     let mut len_rows = ChunkSeq::new[u64]();
     let mut lens = ChunkSeq::new[u64]();
@@ -2016,13 +2031,14 @@ fn read_type_tree(inout state: S, in rows: TypeRows, inout at: u64) -> u32 {
     let count = u64_at(in rows.words.as_slice(), at);
     at = at +% 1;
     let mut args = ChunkSeq::new[u32]();
+    args.resize(count, NONE);
     let mut known = true;
     for i in 0..count {
         let arg = read_type_tree(inout state, in rows, inout at);
         if arg == NONE {
             known = false;
         }
-        args.push(arg);
+        let _ = args.try_set(i, arg);
     }
     if !known {
         return NONE;
@@ -2045,7 +2061,7 @@ fn slice_lengths(
     inout len_rows: ChunkSeq[u64],
     inout lens: ChunkSeq[u64],
 ) -> u64 {
-    let mut spans = ChunkSeq::new[u64]();
+    len_rows.clear();
     let mut at: u64 = 0;
     for guard in 0..sites.len() {
         if at >= sites.len() {
@@ -2054,18 +2070,19 @@ fn slice_lengths(
         let count = u64_at(in sites.as_slice(), at +% 2);
         at = at +% 3;
         for i in 0..count {
-            spans.push(u64_at(in sites.as_slice(), at));
-            spans.push(u64_at(in sites.as_slice(), at +% 1));
+            len_rows.push(u64_at(in sites.as_slice(), at));
+            len_rows.push(u64_at(in sites.as_slice(), at +% 1));
             at = at +% SITE_ARG_WORDS;
         }
     }
     let mut why: u64 = 0;
-    let rows = match expression_type_rows_why(in source, in probe, in spans, inout why) {
+    let rows = match expression_type_rows_why(in source, in probe, in len_rows, inout why) {
         Option::Some(r) => r,
         Option::None => {
             return DECLINE_SLICE_TYPES +% (why *% DECLINE_KIND_RANGE);
         },
     };
+    len_rows.clear();
     let mut at_site: u64 = 0;
     let mut at_type: u64 = 0;
     for guard in 0..sites.len() {
@@ -2141,7 +2158,7 @@ pub fn bridge_lower(
     } else {
         state
     };
-    let mut r = r_new(sink ready, sink ast, true, in len_rows, in lens);
+    let mut r = r_owned(sink ready, sink ast, true, sink len_rows, sink lens);
     r.prove_callbacks = unported_check(in r.state) == UNPORTED_CALLBACK;
     module(inout r);
     if r.has_err {
@@ -2208,12 +2225,14 @@ fn read_ty(inout reader: Reader, in bytes: Slice[u8], inout ast: Ast, inout walk
         name = ast.names.intern(in text).id();
     }
     let item_count = reader.word(in bytes);
-    let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
     for i in 0..item_count {
         let item = read_ty(inout reader, in bytes, inout ast, inout walk);
         items.push(item);
     }
-    walk.ty(if kind == 1 { 1 } else { 2 }, name, in items)
+    let resolved = walk.ty(if kind == 1 { 1 } else { 2 }, name, in items);
+    return_vector[u32](inout walk.work.ids, sink items);
+    resolved
 }
 
 // The harness entry of buffers.ves: the case `input` (the rewrite's, then
@@ -2231,36 +2250,23 @@ pub fn ffi_buffer_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
         let (desc_start, desc_end) = reader.text(in bytes);
         read_library(in bytes, desc_start, desc_end, handler, inout state);
     }
-    let has_pass2 = reader.word(in bytes) == 1;
-    let mut len_rows = ChunkSeq::new[u64]();
-    let mut lens = ChunkSeq::new[u64]();
-    if has_pass2 {
-        let call_count = reader.word(in bytes);
-        for i in 0..call_count {
-            len_rows.push(reader.word(in bytes));
-            len_rows.push(reader.word(in bytes));
-            len_rows.push(lens.len());
-            let len_count = reader.word(in bytes);
-            len_rows.push(len_count);
-            for j in 0..len_count {
-                lens.push(reader.word(in bytes));
-            }
-        }
-    }
+    let lengths = read_lengths(inout reader, in bytes);
+
     let gen_error = generate(inout state);
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    state.r#out.clear();
     if gen_error.msg != NONE {
-        r#out.extend(in "generate err\n".as_bytes());
-        return pack(in r#out);
+        state.r#out.extend(in "generate err\n".as_bytes());
+        return pack(in state.r#out);
     }
     let lowered = lower_source(in source);
     let mut ast = lowered.ast;
     append_drops(inout ast, in state);
-    let mut r = r_new(sink state, sink ast, true, in len_rows, in lens);
+    let mut r = r_owned(sink state, sink ast, true, sink lengths.len_rows, sink lengths.lens);
     module(inout r);
+    r.bytes.clear();
     if r.has_err {
-        r#out.extend(in "rewrite err\n".as_bytes());
-        return pack(in r#out);
+        r.bytes.extend(in "rewrite err\n".as_bytes());
+        return pack(in r.bytes);
     }
     let mut walk = w_new(inout r.ast);
     let buffer_count = reader.word(in bytes);
@@ -2286,19 +2292,19 @@ pub fn ffi_buffer_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
         walk.record(start, end, ty);
     }
     if check_buffers(in r.ast, inout walk) {
-        r#out.extend(in "err @".as_bytes());
-        push_dec(inout r#out, widen_u64(walk.err_start));
-        r#out.extend(in "..".as_bytes());
-        push_dec(inout r#out, widen_u64(walk.err_end));
-        r#out.push(32);
+        r.bytes.extend(in "err @".as_bytes());
+        push_dec(inout r.bytes, widen_u64(walk.err_start));
+        r.bytes.extend(in "..".as_bytes());
+        push_dec(inout r.bytes, widen_u64(walk.err_end));
+        r.bytes.push(32);
         for i in 0..walk.msg.len() {
-            r#out.push(u8_at(in walk.msg.as_slice(), i));
+            r.bytes.push(u8_at(in walk.msg.as_slice(), i));
         }
-        r#out.push(10);
+        r.bytes.push(10);
     } else {
-        r#out.extend(in "ok\n".as_bytes());
+        r.bytes.extend(in "ok\n".as_bytes());
     }
-    pack(in r#out)
+    pack(in r.bytes)
 }
 
 fn push_dec(inout r#out: ChunkSeq[u8], value: u64) {

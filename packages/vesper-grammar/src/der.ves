@@ -810,7 +810,7 @@ fn value_size(in vals: Slice[u64], vid: u64) -> u64 {
 // are in `ranges`, by stable insertion (der.rs `build`), through `tmp`.
 fn sort_children(
     inout r#out: Slice[u8],
-    inout ranges: ChunkSeq[u64],
+    inout ranges: Slice[u64],
     inout tmp: ChunkSeq[u8],
     start: u64,
     end: u64,
@@ -823,10 +823,10 @@ fn sort_children(
             if j == 0 {
                 break;
             }
-            let a = rg(in ranges.as_slice(), j *% 2);
-            let al = rg(in ranges.as_slice(), (j *% 2) +% 1);
-            let b = rg(in ranges.as_slice(), (j -% 1) *% 2);
-            let bl = rg(in ranges.as_slice(), ((j -% 1) *% 2) +% 1);
+            let a = rg(in ranges, j *% 2);
+            let al = rg(in ranges, (j *% 2) +% 1);
+            let b = rg(in ranges, (j -% 1) *% 2);
+            let bl = rg(in ranges, ((j -% 1) *% 2) +% 1);
             if !less(in r#out, a, al, b, bl) {
                 break;
             }
@@ -839,8 +839,8 @@ fn sort_children(
     }
     tmp.clear();
     for i in 0..n {
-        let a = rg(in ranges.as_slice(), i *% 2);
-        let al = rg(in ranges.as_slice(), (i *% 2) +% 1);
+        let a = rg(in ranges, i *% 2);
+        let al = rg(in ranges, (i *% 2) +% 1);
         tmp.extend(in r#out[a..(a +% al)]);
     }
     let mut at = start;
@@ -860,11 +860,17 @@ fn rg(in ranges: Slice[u64], i: u64) -> u64 {
 }
 
 // Writes the encoding of value `vid` at `at`; returns its end.
+// Nested SETs share range storage. Each call sorts only its own suffix.
+struct SortSpace {
+    tmp: ChunkSeq[u8],
+    ranges: ChunkSeq[u64],
+}
+
 fn build(
     in vals: Slice[u64],
     in arena: Slice[u8],
     inout r#out: Slice[u8],
-    inout tmp: ChunkSeq[u8],
+    inout space: SortSpace,
     vid: u64,
     at: u64,
 ) -> u64 {
@@ -878,23 +884,25 @@ fn build(
         }
         let start = put_header(inout r#out, at, kind, content);
         let mut pos = start;
-        let mut ranges = ChunkSeq::new[u64]();
+        let mark = space.ranges.len();
         for i in 0..n {
             let next = build(
                 in vals,
                 in arena,
                 inout r#out,
-                inout tmp,
+                inout space,
                 vw(in vals, vid, 2 +% i),
                 pos,
             );
-            ranges.push(pos);
-            ranges.push(next -% pos);
+            space.ranges.push(pos);
+            space.ranges.push(next -% pos);
             pos = next;
         }
         if kind == 10 && n > 1 {
-            sort_children(inout r#out, inout ranges, inout tmp, start, pos);
+            let end = space.ranges.len();
+            sort_children(inout r#out, inout space.ranges[mark..end], inout space.tmp, start, pos);
         }
+        space.ranges.truncate(mark);
         return pos;
     }
     if kind == 0 {
@@ -938,8 +946,8 @@ pub fn encode_into(
     if output.len() < plan.encoded {
         fail(30, 0);
     }
-    let mut tmp = ChunkSeq::new[u8]();
-    build(in vals, in arena, inout output, inout tmp, 0, 0)
+    let mut space = SortSpace { tmp: ChunkSeq::new[u8](), ranges: ChunkSeq::new[u64]() };
+    build(in vals, in arena, inout output, inout space, 0, 0)
 }
 
 // reencode_into over a document's records (six words each) and input.

@@ -3,7 +3,7 @@
 use @vesper/check-data::names::Names;
 use @vesper/check-data::util::{add, inc, n32, push_decimal, w};
 use @vesper/place-ir::{InstRow, Op, Pat};
-use @vesper/place-ir-lower::ast::{Cl, FnR, X_CLOSURE};
+use @vesper/place-ir-lower::ast::{Cl, FnR, Hd, X_CLOSURE};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/run::machine::{
     FLAG_COERCE,
@@ -175,26 +175,7 @@ fn handle_row(
             return Option::None;
         }
         let body = lifted(in low, h.body, in HANDLER_BODY)?;
-        let mut free = ChunkSeq::new[u64]();
-        let mut clauses = ChunkSeq::new[u64]();
-        clauses.push(inc(w(body.name)));
-        let ok = clause_row(
-            in low,
-            low.ast.clause(h.return_clause),
-            true,
-            inout free,
-            inout clauses,
-        )?;
-        clauses.push(h.op_count);
-        for i in 0..h.op_count {
-            let ok = clause_row(
-                in low,
-                low.ast.clause(inc(add(h.return_clause, i))),
-                false,
-                inout free,
-                inout clauses,
-            )?;
-        }
+        let (free, clauses) = handler_clauses(in low, h, body.name)?;
         let mut flags: u64 = if low.ctx.world.expr_type(inst.s0, inst.s1) != MISSING_TYPE {
             FLAG_COERCE
         } else {
@@ -294,7 +275,14 @@ fn site(
 }
 
 pub fn table(in low: L, inout names: Names) -> Option[ChunkSeq[u64]] {
-    let mut rows = ChunkSeq::new[u64]();
+    let mut words = ChunkSeq::new[u64]();
+    // Names must be interned after the rows, in the same order as the evaluator.
+    let overflow = words.len();
+    words.push(0);
+    let runtime = words.len();
+    words.push(0);
+    let count_at = words.len();
+    words.push(0);
     let mut count: u64 = 0;
     let mut index: u64 = 0;
     // Site IDs index the serialized program, in put_program_section order.
@@ -302,7 +290,7 @@ pub fn table(in low: L, inout names: Names) -> Option[ChunkSeq[u64]] {
         for b in f.b0..add(f.b0, f.bc) {
             let block = low.program.block(b);
             for i in block.i0..add(block.i0, block.ic) {
-                let present = site(in low, low.program.inst(i), index, inout names, inout rows)?;
+                let present = site(in low, low.program.inst(i), index, inout names, inout words)?;
                 if present {
                     count = inc(count);
                 }
@@ -310,13 +298,29 @@ pub fn table(in low: L, inout names: Names) -> Option[ChunkSeq[u64]] {
             }
         }
     }
-    let mut words = ChunkSeq::new[u64]();
-    words.push(inc(w(names.intern(in super::OVERFLOW_KEY.as_bytes()))));
-    words.push(inc(w(names.intern(in super::RUNTIME_ERROR_KEY.as_bytes()))));
-    words.push(count);
-    words.extend(in rows.as_slice());
+    let _ = words.try_set(overflow, inc(w(names.intern(in super::OVERFLOW_KEY.as_bytes()))));
+    let _ = words.try_set(runtime, inc(w(names.intern(in super::RUNTIME_ERROR_KEY.as_bytes()))));
+    let _ = words.try_set(count_at, count);
     // Default float mode and empty flush list.
     words.push(0);
     words.push(0);
     Option::Some(words)
+}
+
+fn handler_clauses(in low: L, h: Hd, body_name: u32) -> Option[(ChunkSeq[u64], ChunkSeq[u64])] {
+    let mut free = ChunkSeq::new[u64]();
+    let mut clauses = ChunkSeq::new[u64]();
+    clauses.push(inc(w(body_name)));
+    let ok = clause_row(in low, low.ast.clause(h.return_clause), true, inout free, inout clauses)?;
+    clauses.push(h.op_count);
+    for i in 0..h.op_count {
+        let ok = clause_row(
+            in low,
+            low.ast.clause(inc(add(h.return_clause, i))),
+            false,
+            inout free,
+            inout clauses,
+        )?;
+    }
+    Option::Some((free, clauses))
 }

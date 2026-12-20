@@ -21,7 +21,20 @@ use @vesper/check-data::types::{
     substitute,
     vars_new,
 };
-use @vesper/check-data::util::{add, inc, inc32, n32, push_decimal, u32_at, u8_at, w};
+use @vesper/check-data::util::{
+    WorkVectors,
+    add,
+    inc,
+    inc32,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u8_at,
+    w,
+    work_vectors,
+};
 use @vesper/check-data::world::{World, constructor, field_step};
 use self::ast::{Ast, ExprRow, FnRow, PatRow};
 use self::layout::{Sizes, layout_size, sizes_new};
@@ -122,6 +135,7 @@ fn syms_new(inout names: Names) -> Syms {
 }
 
 pub struct Fip {
+    work: WorkVectors,
     ctx: Ctx,
     ast: Ast,
     syms: Syms,
@@ -149,6 +163,7 @@ pub fn fip_new(sink input_ctx: Ctx, sink ast: Ast) -> Fip {
     let mut unsafe_non_fip: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](fn_count);
     unsafe_non_fip.resize(fn_count, false);
     Fip {
+        work: work_vectors(),
         ctx,
         ast,
         syms,
@@ -724,6 +739,12 @@ impl Fip {
 
     // `check_non_fip`: every `Box::new_in_caller` call, in visit order.
     fn check_non_fip(inout self, expr_id: u32) {
+        let mut kids = take_vector[u32](inout self.work.ids);
+        self.check_non_fip_with_buffers(expr_id, inout kids);
+        return_vector[u32](inout self.work.ids, sink kids);
+    }
+
+    fn check_non_fip_with_buffers(inout self, expr_id: u32, inout kids: ChunkSeq[u32]) {
         let expr = self.ast.expr(expr_id);
         if self.callee_is(expr, self.syms.box_new_in_caller) {
             self.simple(
@@ -733,19 +754,30 @@ impl Fip {
                 "Box::new_in_caller is only permitted inside @fip functions",
             );
         }
-        let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
         self.children(expr_id, inout kids);
         for i in 0..kids.len() {
             self.check_non_fip(u32_at(in kids, i));
         }
     }
 
-    fn mentions_new_in_caller(in self, expr_id: u32) -> bool {
+    fn mentions_new_in_caller(inout self, expr_id: u32) -> bool {
+        let mut kids = take_vector[u32](inout self.work.ids);
+        let result = self.mentions_new_in_caller_with_buffers(expr_id, inout kids);
+        return_vector[u32](inout self.work.ids, sink kids);
+        result
+    }
+
+    fn mentions_new_in_caller_with_buffers(
+        inout self,
+        expr_id: u32,
+        inout kids: ChunkSeq[u32],
+    ) -> bool {
         let expr = self.ast.expr(expr_id);
         if self.callee_is(expr, self.syms.box_new_in_caller) {
             return true;
         }
-        let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
         self.children(expr_id, inout kids);
         for i in 0..kids.len() {
             if self.mentions_new_in_caller(u32_at(in kids, i)) {
@@ -824,6 +856,18 @@ impl Fip {
     // The unsafe test of `unsafe_non_fip_functions` over a body: true when
     // a node makes the function unsafe; the non-@fip callees are pushed.
     fn unsafe_visit(inout self, expr_id: u32, inout callees: ChunkSeq[u32]) -> bool {
+        let mut kids = take_vector[u32](inout self.work.ids);
+        let result = self.unsafe_visit_with_buffers(expr_id, inout callees, inout kids);
+        return_vector[u32](inout self.work.ids, sink kids);
+        result
+    }
+
+    fn unsafe_visit_with_buffers(
+        inout self,
+        expr_id: u32,
+        inout callees: ChunkSeq[u32],
+        inout kids: ChunkSeq[u32],
+    ) -> bool {
         let expr = self.ast.expr(expr_id);
         if expr.kind == E_BLOCK {
             for i in 0..w(expr.b) {
@@ -903,7 +947,7 @@ impl Fip {
                 return true;
             }
         }
-        let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
         self.children(expr_id, inout kids);
         for i in 0..kids.len() {
             if self.unsafe_visit(u32_at(in kids, i), inout callees) {
@@ -916,10 +960,22 @@ impl Fip {
     // `unsafe_non_fip_functions`. The fixpoint over call edges does not
     // depend on the order it visits callers in.
     fn unsafe_non_fip_functions(inout self) {
+        let mut edge_at = take_vector[u32](inout self.work.ids);
+        let mut callees = take_vector[u32](inout self.work.ids);
+        self.unsafe_non_fip_functions_with_buffers(inout edge_at, inout callees);
+        return_vector[u32](inout self.work.ids, sink callees);
+        return_vector[u32](inout self.work.ids, sink edge_at);
+    }
+
+    fn unsafe_non_fip_functions_with_buffers(
+        inout self,
+        inout edge_at: ChunkSeq[u32],
+        inout callees: ChunkSeq[u32],
+    ) {
         let n = self.ast.fns.len();
         // edges: callers' callee runs, edge_at[i]..edge_at[i+1]
         let mut edges: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut edge_at: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](inc(n));
+
         for i in 0..n {
             edge_at.push(n32(edges.len()));
             let func = self.ast.func(n32(i));
@@ -939,7 +995,7 @@ impl Fip {
                 }
             }
             if !bad {
-                let mut callees: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                callees.clear();
                 bad = self.unsafe_visit(func.body, inout callees);
                 if !bad {
                     edges.extend(in callees.as_slice());
@@ -977,21 +1033,25 @@ impl Fip {
     // `Place::from_expr`: the root name, or NONE32; `path` gets the fields.
     fn place_of(in self, expr_id: u32, inout path: ChunkSeq[u32]) -> u32 {
         path.clear();
-        let mut reversed: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut cur = expr_id;
         loop {
             let expr = self.ast.expr(cur);
             if expr.kind == E_FIELD {
-                reversed.push(expr.b);
+                path.push(expr.b);
                 cur = expr.a;
             } else {
                 if expr.kind == E_NAME {
-                    let n = reversed.len();
-                    for i in 0..n {
-                        path.push(u32_at(in reversed, (n -% 1) -% i));
+                    let n = path.len();
+                    for i in 0..n / 2 {
+                        let j = (n -% 1) -% i;
+                        let left = u32_at(in path, i);
+                        let right = u32_at(in path, j);
+                        let _ = path.try_set(i, right);
+                        let _ = path.try_set(j, left);
                     }
                     return expr.a;
                 }
+                path.clear();
                 return NONE32;
             }
         }
@@ -1027,7 +1087,18 @@ impl Fip {
 
     // `!remaining_box_paths(ty, moved).is_empty()`.
     fn has_remaining(inout self, ty: u32, in moved: ChunkSeq[u32]) -> bool {
-        let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut path = take_vector[u32](inout self.work.ids);
+        let result = self.has_remaining_with_buffers(ty, in moved, inout path);
+        return_vector[u32](inout self.work.ids, sink path);
+        result
+    }
+
+    fn has_remaining_with_buffers(
+        inout self,
+        ty: u32,
+        in moved: ChunkSeq[u32],
+        inout path: ChunkSeq[u32],
+    ) -> bool {
         self.remaining(ty, inout path, in moved)
     }
 
@@ -1365,9 +1436,24 @@ impl Fip {
         start: u64,
         end: u64,
     ) -> FipState {
+        let mut flags = take_vector[u8](inout self.work.bytes);
+        let result = self.merge2_with_buffers(func, sink left, sink right, start, end, inout flags);
+        return_vector[u8](inout self.work.bytes, sink flags);
+        result
+    }
+
+    fn merge2_with_buffers(
+        inout self,
+        func: FnRow,
+        sink left: FipState,
+        sink right: FipState,
+        start: u64,
+        end: u64,
+        inout flags: ChunkSeq[u8],
+    ) -> FipState {
         let mut acc = state_new(true);
         let mut have = false;
-        let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+
         self.merge_step(func, inout acc, inout have, sink left, inout flags);
         self.merge_step(func, inout acc, inout have, sink right, inout flags);
         self.merge_report(start, end, in flags);
@@ -1437,6 +1523,31 @@ impl Fip {
         inout fip_state: FipState,
         in_tail: bool,
     ) {
+        let mut args = take_vector[u32](inout self.work.ids);
+        self.check_known_call_with_buffers(
+            func,
+            expr,
+            callee_index,
+            name,
+            receiver,
+            inout fip_state,
+            in_tail,
+            inout args,
+        );
+        return_vector[u32](inout self.work.ids, sink args);
+    }
+
+    fn check_known_call_with_buffers(
+        inout self,
+        func: FnRow,
+        expr: ExprRow,
+        callee_index: u32,
+        name: u32,
+        receiver: u32,
+        inout fip_state: FipState,
+        in_tail: bool,
+        inout args: ChunkSeq[u32],
+    ) {
         let callee = self.ast.func(callee_index);
         let expr_ty = self.expr_type(expr);
         if self.fn_allocs(callee) {
@@ -1449,7 +1560,7 @@ impl Fip {
                 " with 'Alloc' effect",
             );
         }
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
         if receiver != NONE32 {
             args.push(receiver);
         }
@@ -1549,8 +1660,22 @@ impl Fip {
         owned: bool,
         in_tail: bool,
     ) {
+        let mut path = take_vector[u32](inout self.work.ids);
+        self.check_expr_with_buffers(func, expr_id, inout fip_state, owned, in_tail, inout path);
+        return_vector[u32](inout self.work.ids, sink path);
+    }
+
+    fn check_expr_with_buffers(
+        inout self,
+        func: FnRow,
+        expr_id: u32,
+        inout fip_state: FipState,
+        owned: bool,
+        in_tail: bool,
+        inout path: ChunkSeq[u32],
+    ) {
         if owned {
-            let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            path.clear();
             let root = self.place_of(expr_id, inout path);
             if root != NONE32 && fip_state.binds.has(root) {
                 let path_id = self.paths.intern(in path);
@@ -1577,7 +1702,7 @@ impl Fip {
             self.check_expr(func, expr.a, inout fip_state, false, false);
             self.check_expr(func, expr.b, inout fip_state, true, false);
         } else if kind == E_ASSIGN {
-            let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            path.clear();
             let root = self.place_of(expr.a, inout path);
             if root != NONE32 {
                 let at = fip_state.binds.find(root);
@@ -1712,6 +1837,20 @@ impl Fip {
         owned: bool,
         in_tail: bool,
     ) {
+        let mut flags = take_vector[u8](inout self.work.bytes);
+        self.check_match_with_buffers(func, expr, inout fip_state, owned, in_tail, inout flags);
+        return_vector[u8](inout self.work.bytes, sink flags);
+    }
+
+    fn check_match_with_buffers(
+        inout self,
+        func: FnRow,
+        expr: ExprRow,
+        inout fip_state: FipState,
+        owned: bool,
+        in_tail: bool,
+        inout flags: ChunkSeq[u8],
+    ) {
         let scrutinee = self.ast.expr(expr.a);
         let scrutinee_ty = self.expr_type(scrutinee);
         // A match on a borrowed place binds `in` borrows: its boxes are the
@@ -1738,7 +1877,7 @@ impl Fip {
         self.check_expr(func, expr.a, inout fip_state, true, false);
         let mut acc = state_new(true);
         let mut have = false;
-        let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+
         for i in 0..w(expr.c) {
             let at = add(w(expr.b), i *% 2);
             let mut arm = copy_state(in fip_state);
@@ -1863,6 +2002,12 @@ impl Fip {
 
     // `check_fip_fn`.
     fn check_fip_fn(inout self, func: FnRow) {
+        let mut bound_names = take_vector[u32](inout self.work.ids);
+        self.check_fip_fn_with_buffers(func, inout bound_names);
+        return_vector[u32](inout self.work.ids, sink bound_names);
+    }
+
+    fn check_fip_fn_with_buffers(inout self, func: FnRow, inout bound_names: ChunkSeq[u32]) {
         if self.fn_allocs(func) {
             self.simple(
                 "E0801",
@@ -1895,7 +2040,7 @@ impl Fip {
                     "@fip function leaves an unconsumed Box ReuseSlot (would drop/deallocate)",
                 );
             }
-            let mut bound_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            bound_names.clear();
             for i in 0..fip_state.binds.len() {
                 bound_names.push(fip_state.binds.row(i).name);
             }

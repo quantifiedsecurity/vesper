@@ -308,6 +308,14 @@ fn confirmed(need: u64, rank: i64, s: Slot) -> bool {
 // Retain capacity across @fip functions. The per-join flags are reset
 // before each merge, independently of the function's output tables.
 struct ReuseScratch {
+    sstart: ChunkSeq[u64],
+    pstart: ChunkSeq[u64],
+    pfill: ChunkSeq[u64],
+    preds: ChunkSeq[u64],
+    reach: ChunkSeq[u8],
+    order: ChunkSeq[u64],
+    exits: ChunkSeq[Range],
+    exit_caller: ChunkSeq[u8],
     targets: ChunkSeq[u64],
     slab: ChunkSeq[Slot],
     live: ChunkSeq[Slot],
@@ -339,6 +347,15 @@ pub fn reuse_program(
         return;
     }
     let mut work = ReuseScratch {
+        sstart: ChunkSeq::new[u64](),
+        pstart: ChunkSeq::new[u64](),
+        pfill: ChunkSeq::new[u64](),
+        preds: ChunkSeq::new[u64](),
+        reach: ChunkSeq::new[u8](),
+        order: ChunkSeq::new[u64](),
+        exits: ChunkSeq::new[Range](),
+        exit_caller: ChunkSeq::new[u8](),
+
         targets: ChunkSeq::new[u64](),
         slab: ChunkSeq::new[Slot](),
         live: ChunkSeq::new[Slot](),
@@ -392,44 +409,44 @@ fn reuse_function(
     work.targets.clear();
     let mut indeg: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nb);
     indeg.resize(nb, 0);
-    let mut sstart: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](inc(nb));
+    work.sstart.clear();
     for b in 0..nb {
         let first = work.targets.len();
-        sstart.push(first);
+        work.sstart.push(first);
         append_successors(in p, p.block(add(f.b0, b)), inout work.targets);
         for k in first..work.targets.len() {
             let t = u64_of(in work.targets.as_slice(), k);
             indeg.try_set(t, inc(u64_of(in indeg.as_slice(), t)));
         }
     }
-    sstart.push(work.targets.len());
+    work.sstart.push(work.targets.len());
     // preds in edge order
-    let mut pstart: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](inc(nb));
+    work.pstart.clear();
     let mut acc: u64 = 0;
     for b in 0..nb {
-        pstart.push(acc);
+        work.pstart.push(acc);
         acc = add(acc, u64_of(in indeg.as_slice(), b));
     }
-    pstart.push(acc);
-    let mut pfill: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nb);
+    work.pstart.push(acc);
+    work.pfill.clear();
     for b in 0..nb {
-        pfill.push(u64_of(in pstart.as_slice(), b));
+        work.pfill.push(u64_of(in work.pstart.as_slice(), b));
     }
-    let mut preds: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](work.targets.len());
-    preds.resize(work.targets.len(), 0);
+    work.preds.clear();
+    work.preds.resize(work.targets.len(), 0);
     for b in 0..nb {
-        for k in u64_of(in sstart.as_slice(), b)..u64_of(in sstart.as_slice(), inc(b)) {
+        for k in u64_of(in work.sstart.as_slice(), b)..u64_of(in work.sstart.as_slice(), inc(b)) {
             let t = u64_of(in work.targets.as_slice(), k);
-            let at = u64_of(in pfill.as_slice(), t);
-            preds.try_set(at, b);
-            pfill.try_set(t, inc(at));
+            let at = u64_of(in work.pfill.as_slice(), t);
+            work.preds.try_set(at, b);
+            work.pfill.try_set(t, inc(at));
         }
     }
     // reachable from block 0
-    let mut reach: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](nb);
-    reach.resize(nb, 0);
+    work.reach.clear();
+    work.reach.resize(nb, 0);
     // Once all predecessors are written, reuse their cursor storage.
-    let mut stack = pfill;
+    let mut stack = work.pfill;
     stack.clear();
     stack.push(0);
     loop {
@@ -439,50 +456,50 @@ fn reuse_function(
         }
         let b = u64_of(in stack.as_slice(), n -% 1);
         stack.truncate(n -% 1);
-        if b >= nb || u8_of(in reach.as_slice(), b) != 0 {
+        if b >= nb || u8_of(in work.reach.as_slice(), b) != 0 {
             continue;
         }
-        reach.try_set(b, 1);
-        for k in u64_of(in sstart.as_slice(), b)..u64_of(in sstart.as_slice(), inc(b)) {
+        work.reach.try_set(b, 1);
+        for k in u64_of(in work.sstart.as_slice(), b)..u64_of(in work.sstart.as_slice(), inc(b)) {
             stack.push(u64_of(in work.targets.as_slice(), k));
         }
     }
     // Kahn's order
-    let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nb);
+    work.order.clear();
     for b in 0..nb {
         let d = u64_of(in indeg.as_slice(), b);
         if d == 0 {
-            order.push(b);
+            work.order.push(b);
         }
     }
     let mut head: u64 = 0;
     loop {
-        if head >= order.len() {
+        if head >= work.order.len() {
             break;
         }
-        let b = u64_of(in order.as_slice(), head);
+        let b = u64_of(in work.order.as_slice(), head);
         head = inc(head);
-        for k in u64_of(in sstart.as_slice(), b)..u64_of(in sstart.as_slice(), inc(b)) {
+        for k in u64_of(in work.sstart.as_slice(), b)..u64_of(in work.sstart.as_slice(), inc(b)) {
             let s = u64_of(in work.targets.as_slice(), k);
             let d = u64_of(in indeg.as_slice(), s) -% 1;
             indeg.try_set(s, d);
             if d == 0 {
-                order.push(s);
+                work.order.push(s);
             }
         }
     }
-    if order.len() != nb {
+    if work.order.len() != nb {
         return true;
     }
 
     let ret_key = u64_of(in facts.ret.as_slice(), fi);
     let mut next_join: u64 = v.next_value;
     work.slab.clear();
-    let mut exits: ChunkSeq[Range] = ChunkSeq::with_capacity[Range](nb);
-    let mut exit_caller: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](nb);
+    work.exits.clear();
+    work.exit_caller.clear();
     for b in 0..nb {
-        exits.push(Range { start: 0, len: 0 });
-        exit_caller.push(0);
+        work.exits.push(Range { start: 0, len: 0 });
+        work.exit_caller.push(0);
     }
     let mut calls = read_call_slots(in p, f);
     work.joins.clear();
@@ -491,15 +508,15 @@ fn reuse_function(
     work.ranks.resize(inc(facts.keys), 0);
     work.touched.clear();
     for oi in 0..nb {
-        let b = u64_of(in order.as_slice(), oi);
-        if u8_of(in reach.as_slice(), b) == 0 {
+        let b = u64_of(in work.order.as_slice(), oi);
+        if u8_of(in work.reach.as_slice(), b) == 0 {
             continue;
         }
         let bk = p.block(add(f.b0, b));
         work.active.clear();
-        for k in u64_of(in pstart.as_slice(), b)..u64_of(in pstart.as_slice(), inc(b)) {
-            let q = u64_of(in preds.as_slice(), k);
-            if u8_of(in reach.as_slice(), q) != 0
+        for k in u64_of(in work.pstart.as_slice(), b)..u64_of(in work.pstart.as_slice(), inc(b)) {
+            let q = u64_of(in work.preds.as_slice(), k);
+            if u8_of(in work.reach.as_slice(), q) != 0
                 && !never_edge(in p, in cls, in v, p.block(add(f.b0, q)), b)
             {
                 work.active.push(q);
@@ -507,25 +524,28 @@ fn reuse_function(
         }
         if work.active.is_empty() {
             // If all reachable edges carry Never, keep them in source order.
-            for k in u64_of(in pstart.as_slice(), b)..u64_of(in pstart.as_slice(), inc(b)) {
-                let q = u64_of(in preds.as_slice(), k);
-                if u8_of(in reach.as_slice(), q) != 0 {
+            for k in u64_of(in work.pstart.as_slice(), b)..u64_of(
+                in work.pstart.as_slice(),
+                inc(b),
+            ) {
+                let q = u64_of(in work.preds.as_slice(), k);
+                if u8_of(in work.reach.as_slice(), q) != 0 {
                     work.active.push(q);
                 }
             }
         }
         work.live.clear();
         if work.active.len() == 1 {
-            let r = range_at(in exits.as_slice(), u64_of(in work.active.as_slice(), 0));
+            let r = range_at(in work.exits.as_slice(), u64_of(in work.active.as_slice(), 0));
             for k in 0..r.len {
                 work.live.push(slot_at(in work.slab.as_slice(), add(r.start, k)));
             }
         } else if work.active.len() > 1 {
-            join(inout work, in exits, b, inout next_join);
+            join(inout work, in work.exits, b, inout next_join);
         }
         let mut caller_used = false;
         for k in 0..work.active.len() {
-            if u8_of(in exit_caller.as_slice(), u64_of(in work.active.as_slice(), k)) != 0 {
+            if u8_of(in work.exit_caller.as_slice(), u64_of(in work.active.as_slice(), k)) != 0 {
                 caller_used = true;
             }
         }
@@ -624,15 +644,22 @@ fn reuse_function(
             work.ranks.try_set(u64_of(in work.touched.as_slice(), k), 0);
         }
         work.touched.clear();
-        exits.try_set(b, Range { start: work.slab.len(), len: work.live.len() });
+        work.exits.try_set(b, Range { start: work.slab.len(), len: work.live.len() });
         for k in 0..work.live.len() {
             work.slab.push(slot_at(in work.live.as_slice(), k));
         }
         if caller_used {
-            exit_caller.try_set(b, 1);
+            work.exit_caller.try_set(b, 1);
         }
     }
-    write_trailer(inout p, fi, in calls, in work.joins.as_slice(), in work.incoming, inout exits);
+    write_trailer(
+        inout p,
+        fi,
+        in calls,
+        in work.joins.as_slice(),
+        in work.incoming,
+        inout work.exits,
+    );
     true
 }
 

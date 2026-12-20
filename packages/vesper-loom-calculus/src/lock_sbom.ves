@@ -165,8 +165,7 @@ fn package_ref(inout r#out: ChunkSeq[u8], in l: L, name: u64, vi: u64) {
     r#out.push(SLASH);
     put_encoded(inout r#out, in l.pool.as_slice(), slash +% 1, b);
     r#out.push(AT_SIGN);
-    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_ver(inout version, in l, vi);
+    let version = version_bytes(in l, vi);
     put_encoded(inout r#out, in version.as_slice(), 0, version.len());
 }
 
@@ -176,8 +175,7 @@ fn native_ref(inout r#out: ChunkSeq[u8], in l: L, name: u64, vi: u64) {
     put(inout r#out, NATIVE_PURL);
     put_encoded(inout r#out, in l.pool.as_slice(), a, a +% slen(in l, name));
     r#out.push(AT_SIGN);
-    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_ver(inout version, in l, vi);
+    let version = version_bytes(in l, vi);
     put_encoded(inout r#out, in version.as_slice(), 0, version.len());
 }
 
@@ -492,8 +490,7 @@ fn native_component(inout c: ChunkSeq[u8], in l: L, name: u64, vi: u64, in r: Ch
     key(inout c, DEPTH_FIELD, "type", false);
     json_lit(inout c, TYPE_LIBRARY);
     key(inout c, DEPTH_FIELD, "version", false);
-    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_ver(inout version, in l, vi);
+    let version = version_bytes(in l, vi);
     json_str(inout c, in version.as_slice(), 0, version.len());
     close(inout c, DEPTH_ITEM, "}");
 }
@@ -536,6 +533,20 @@ fn put_items(
         r#out.extend(in text[sw(in start, e)..sw(in end, e)]);
     }
     close(inout r#out, DEPTH_MEMBER, "]");
+}
+
+struct SbomItem {
+    reference: ChunkSeq[u8],
+    component: ChunkSeq[u8],
+    dependency: ChunkSeq[u8],
+    targets: ChunkSeq[u64],
+    unique: ChunkSeq[u64],
+}
+
+struct SbomIndex {
+    native_names: ChunkSeq[u64],
+    order: ChunkSeq[u64],
+    unused_native: ChunkSeq[u64],
 }
 
 // `vesper sbom` on the bytes of a Loom.lock, after the option checks and the
@@ -598,48 +609,59 @@ pub fn sbom_run(in lock: Slice[u8]) -> GraphRun {
     package_entry.resize(l.k, none());
     let mut native_entry: ChunkSeq[u64] = ChunkSeq::new[u64]();
     native_entry.resize(l.k, none());
-    let mut native_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut item = SbomItem {
+        reference: ChunkSeq::new[u8](),
+        component: ChunkSeq::new[u8](),
+        dependency: ChunkSeq::new[u8](),
+        targets: ChunkSeq::new[u64](),
+        unique: ChunkSeq::new[u64](),
+    };
+    let mut entries = SbomIndex {
+        native_names: ChunkSeq::new[u64](),
+        order: ChunkSeq::new[u64](),
+        unused_native: ChunkSeq::new[u64](),
+    };
     for i in 0..s.node_n {
         let n = gnode(in l, s.node_at +% i);
-        let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        package_ref(inout r, in l, n.name, man(in l, n.man).ver);
-        let e = add_ref(inout p, in r);
+        item.reference.clear();
+        package_ref(inout item.reference, in l, n.name, man(in l, n.man).ver);
+        let e = add_ref(inout p, in item.reference);
         let _ = package_entry.try_set(n.name, e);
     }
     for i in 0..s.sys_n {
         let name = sw(in l.gl, s.sys_at +% (i *% 2));
-        let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        native_ref(inout r, in l, name, sw(in sysver, name));
-        let e = add_ref(inout p, in r);
+        item.reference.clear();
+        native_ref(inout item.reference, in l, name, sw(in sysver, name));
+        let e = add_ref(inout p, in item.reference);
         let _ = native_entry.try_set(name, e);
-        native_names.push(name);
+        entries.native_names.push(name);
     }
     // The components and dependency items, in the entries' order.
     for i in 0..s.node_n {
         let n = gnode(in l, s.node_at +% i);
-        let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        r.extend(in p.refs[sw(in p.ref_start, i)..sw(in p.ref_end, i)]);
-        let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        item.reference.clear();
+        item.reference.extend(in p.refs[sw(in p.ref_start, i)..sw(in p.ref_end, i)]);
+        item.component.clear();
         package_component(
-            inout c,
+            inout item.component,
             in l,
             n,
             sbool(in is_root, n.name),
-            in r,
+            in item.reference,
             in licenses,
             n.man -% l.sel_at,
         );
         p.comp_start.push(p.comps.len());
-        p.comps.extend(in c.as_slice());
+        p.comps.extend(in item.component.as_slice());
         p.comp_end.push(p.comps.len());
-        let mut targets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        item.targets.clear();
         for e in 0..n.e_n {
             let t = sw(in package_entry, dep(in l, sw(in l.ge, n.e_at +% e)).name);
             if t == none() {
                 fail(inout run, ERROR_NO_PACKAGE_EDGE);
                 return run;
             }
-            targets.push(t);
+            item.targets.push(t);
         }
         for j in 0..n.s_n {
             let t = sw(in native_entry, sedge(in l.gs, n.s_at +% j).name);
@@ -647,69 +669,78 @@ pub fn sbom_run(in lock: Slice[u8]) -> GraphRun {
                 fail(inout run, ERROR_NO_NATIVE_EDGE);
                 return run;
             }
-            targets.push(t);
+            item.targets.push(t);
         }
-        sort_entries(in p, inout targets);
-        let mut unique: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for k in 0..targets.len() {
-            let t = sw(in targets, k);
-            if unique.is_empty() || sw(in unique, unique.len() -% 1) != t {
-                unique.push(t);
+        sort_entries(in p, inout item.targets);
+        item.unique.clear();
+        for k in 0..item.targets.len() {
+            let t = sw(in item.targets, k);
+            if item.unique.is_empty() || sw(in item.unique, item.unique.len() -% 1) != t {
+                item.unique.push(t);
             }
         }
-        let mut d: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        dependency_item(inout d, in p, i, in unique);
+        item.dependency.clear();
+        dependency_item(inout item.dependency, in p, i, in item.unique);
         p.dep_start.push(p.deps.len());
-        p.deps.extend(in d.as_slice());
+        p.deps.extend(in item.dependency.as_slice());
         p.dep_end.push(p.deps.len());
     }
     let no_targets: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..native_names.len() {
-        let name = sw(in native_names, i);
+    for i in 0..entries.native_names.len() {
+        let name = sw(in entries.native_names, i);
         let e = s.node_n +% i;
-        let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        r.extend(in p.refs[sw(in p.ref_start, e)..sw(in p.ref_end, e)]);
-        let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        native_component(inout c, in l, name, sw(in sysver, name), in r);
+        item.reference.clear();
+        item.reference.extend(in p.refs[sw(in p.ref_start, e)..sw(in p.ref_end, e)]);
+        item.component.clear();
+        native_component(inout item.component, in l, name, sw(in sysver, name), in item.reference);
         p.comp_start.push(p.comps.len());
-        p.comps.extend(in c.as_slice());
+        p.comps.extend(in item.component.as_slice());
         p.comp_end.push(p.comps.len());
-        let mut d: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        dependency_item(inout d, in p, e, in no_targets);
+        item.dependency.clear();
+        dependency_item(inout item.dependency, in p, e, in no_targets);
         p.dep_start.push(p.deps.len());
-        p.deps.extend(in d.as_slice());
+        p.deps.extend(in item.dependency.as_slice());
         p.dep_end.push(p.deps.len());
     }
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for e in 0..p.ref_start.len() {
-        order.push(e);
+        entries.order.push(e);
     }
-    sort_entries(in p, inout order);
+    sort_entries(in p, inout entries.order);
     // Native selections that the graph does not use.
-    let mut unused_native: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..l.ss_n {
         let id = ssel(in l, l.ss_at +% i).name;
         if sw(in sysver, id) == none() {
-            unused_native.push(id);
+            entries.unused_native.push(id);
         }
     }
-    sort_dedup(inout unused_native);
-    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(inout o, "{");
-    key(inout o, DEPTH_MEMBER, "$schema", true);
-    json_lit(inout o, BOM_SCHEMA);
-    key(inout o, DEPTH_MEMBER, "bomFormat", false);
-    json_lit(inout o, BOM_FORMAT);
-    key(inout o, DEPTH_MEMBER, "components", false);
-    put_items(inout o, in order, in p.comps.as_slice(), in p.comp_start, in p.comp_end);
-    key(inout o, DEPTH_MEMBER, "dependencies", false);
-    put_items(inout o, in order, in p.deps.as_slice(), in p.dep_start, in p.dep_end);
-    key(inout o, DEPTH_MEMBER, "metadata", false);
-    put(inout o, "{");
-    key(inout o, DEPTH_ITEM, "properties", true);
-    o.push(LEFT_BRACKET);
+    sort_dedup(inout entries.unused_native);
+    put(inout run.r#out, "{");
+    key(inout run.r#out, DEPTH_MEMBER, "$schema", true);
+    json_lit(inout run.r#out, BOM_SCHEMA);
+    key(inout run.r#out, DEPTH_MEMBER, "bomFormat", false);
+    json_lit(inout run.r#out, BOM_FORMAT);
+    key(inout run.r#out, DEPTH_MEMBER, "components", false);
+    put_items(
+        inout run.r#out,
+        in entries.order,
+        in p.comps.as_slice(),
+        in p.comp_start,
+        in p.comp_end,
+    );
+    key(inout run.r#out, DEPTH_MEMBER, "dependencies", false);
+    put_items(
+        inout run.r#out,
+        in entries.order,
+        in p.deps.as_slice(),
+        in p.dep_start,
+        in p.dep_end,
+    );
+    key(inout run.r#out, DEPTH_MEMBER, "metadata", false);
+    put(inout run.r#out, "{");
+    key(inout run.r#out, DEPTH_ITEM, "properties", true);
+    run.r#out.push(LEFT_BRACKET);
     put_text_property(
-        inout o,
+        inout run.r#out,
         DEPTH_METADATA_PROPERTY,
         true,
         in PROP_INVENTORY_BASIS,
@@ -718,7 +749,7 @@ pub fn sbom_run(in lock: Slice[u8]) -> GraphRun {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     compact_ids(inout text, in l, in roots);
     put_property(
-        inout o,
+        inout run.r#out,
         DEPTH_METADATA_PROPERTY,
         false,
         in PROP_SNAPSHOT_ROOTS,
@@ -727,36 +758,41 @@ pub fn sbom_run(in lock: Slice[u8]) -> GraphRun {
     text = ChunkSeq::new[u8]();
     compact_ids(inout text, in l, in sorted(in l.gl, s.unused_at, s.unused_n));
     put_property(
-        inout o,
+        inout run.r#out,
         DEPTH_METADATA_PROPERTY,
         false,
         in PROP_UNUSED_PACKAGES,
         in text.as_slice(),
     );
     text = ChunkSeq::new[u8]();
-    compact_ids(inout text, in l, in unused_native);
+    compact_ids(inout text, in l, in entries.unused_native);
     put_property(
-        inout o,
+        inout run.r#out,
         DEPTH_METADATA_PROPERTY,
         false,
         in PROP_UNUSED_NATIVE,
         in text.as_slice(),
     );
     put_text_property(
-        inout o,
+        inout run.r#out,
         DEPTH_METADATA_PROPERTY,
         false,
         in PROP_VERIFICATION,
         in VERIFICATION_NOT_PERFORMED,
     );
-    close(inout o, DEPTH_ITEM, "]");
-    close(inout o, DEPTH_MEMBER, "}");
-    key(inout o, DEPTH_MEMBER, "specVersion", false);
-    json_lit(inout o, SPEC_VERSION);
-    key(inout o, DEPTH_MEMBER, "version", false);
-    put_dec(inout o, BOM_VERSION);
-    close(inout o, 0, "}");
-    o.push(NEWLINE);
-    run.r#out.extend(in o.as_slice());
+    close(inout run.r#out, DEPTH_ITEM, "]");
+    close(inout run.r#out, DEPTH_MEMBER, "}");
+    key(inout run.r#out, DEPTH_MEMBER, "specVersion", false);
+    json_lit(inout run.r#out, SPEC_VERSION);
+    key(inout run.r#out, DEPTH_MEMBER, "version", false);
+    put_dec(inout run.r#out, BOM_VERSION);
+    close(inout run.r#out, 0, "}");
+    run.r#out.push(NEWLINE);
     run
+}
+
+fn version_bytes(in l: L, vi: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    put_ver(inout bytes, in l, vi);
+    bytes
 }

@@ -36,6 +36,16 @@ pub copy enum ScratchError {
     ScratchCleanup(IoError),
 }
 
+fn reservation_prefix(in project: Slice[u8], in prefix: Str, pid: u64) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in project);
+    path.push(SLASH);
+    path.extend(in prefix.as_bytes());
+    write_u64(inout path, pid);
+    path.push(DASH);
+    path
+}
+
 /// Atomically reserve a private child directory using a fixed leaf prefix.
 pub fn reserve_directory(in project: Slice[u8], in prefix: Str) -> Option[String]
     eff [Ffi[StdFs], Fail[IoError]] {
@@ -43,35 +53,31 @@ pub fn reserve_directory(in project: Slice[u8], in prefix: Str) -> Option[String
         return Option::None;
     }
     let pid = widen_u64(process_id());
+    let mut path = reservation_prefix(in project, in prefix, pid);
+    let start = path.len();
     for index in 0..RESERVE_ATTEMPTS {
-        let mut path = ChunkSeq::new[u8]();
-        path.extend(in project);
-        path.push(SLASH);
-        path.extend(in prefix.as_bytes());
-        write_u64(inout path, pid);
-        path.push(DASH);
+        path.truncate(start);
         write_u64(inout path, index);
-        let name = match String::from_utf8(in path.as_slice()) {
-            Option::Some(value) => value,
-            Option::None => {
-                return Option::None;
-            },
-        };
-        let created = handle Fail[IoError] in {
-            create_dir_mode(in name.as_str(), PRIVATE_MODE);
-            true
-        } with {
-            return ok => ok,
-            raise(error, _) => {
-                if error.kind == already_exists() {
-                    false
-                } else {
-                    Fail::raise(error)
+        match String::from_utf8(in path.as_slice()) {
+            Option::None => return Option::None,
+            Option::Some(name) => {
+                let created = handle Fail[IoError] in {
+                    create_dir_mode(in name.as_str(), PRIVATE_MODE);
+                    true
+                } with {
+                    return ok => ok,
+                    raise(error, _) => {
+                        if error.kind == already_exists() {
+                            false
+                        } else {
+                            Fail::raise(error)
+                        }
+                    },
+                };
+                if created {
+                    return Option::Some(name);
                 }
             },
-        };
-        if created {
-            return Option::Some(name);
         }
     }
     Option::None

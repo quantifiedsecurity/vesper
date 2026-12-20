@@ -31,8 +31,13 @@ pub enum Verdict {
 pub const MAX_STEPS: u64 = 256;
 const MAX_POINTS: u64 = 4096;
 const MAX_DEGREE: u64 = 128;
-fn degree(in formula: Slice[Step], variable: u64, columns: u64) -> Option[u64] {
-    let mut stack = ChunkSeq::new[u64]();
+fn degree(
+    in formula: Slice[Step],
+    variable: u64,
+    columns: u64,
+    inout stack: ChunkSeq[u64],
+) -> Option[u64] {
+    stack.clear();
     for step in formula {
         match step {
             Step::Literal(v) => {
@@ -74,8 +79,12 @@ fn degree(in formula: Slice[Step], variable: u64, columns: u64) -> Option[u64] {
     }
 }
 
-fn evaluate(in formula: Slice[Step], in point: Slice[u64]) -> Option[Int] {
-    let mut stack = ChunkSeq::new[Int]();
+fn evaluate(
+    in formula: Slice[Step],
+    in point: Slice[u64],
+    inout stack: ChunkSeq[Int],
+) -> Option[Int] {
+    stack.clear();
     for step in formula {
         match step {
             Step::Literal(v) => stack.push(copy_int(in v)),
@@ -112,6 +121,12 @@ fn evaluate(in formula: Slice[Step], in point: Slice[u64]) -> Option[Int] {
     }
 }
 
+struct GridWork {
+    degrees: ChunkSeq[u64],
+    values: ChunkSeq[Int],
+    radices: ChunkSeq[u64],
+}
+
 // @verify ensures (columns == 0 || columns > MAX_COLUMNS || formula.len() == 0
 // @verify         || formula.len() > MAX_STEPS || budget < formula.len()) ==> result
 // @verify     =~= Verdict::Inconclusive
@@ -124,15 +139,21 @@ pub fn check_zero(in formula: ChunkSeq[Step], columns: u64, budget: u64) -> Verd
     {
         return Verdict::Inconclusive;
     }
-    let mut radices = ChunkSeq::new[u64]();
+    let mut grid = GridWork {
+        degrees: ChunkSeq::with_capacity[u64](formula.len()),
+        values: ChunkSeq::with_capacity[Int](formula.len()),
+        radices: ChunkSeq::new[u64](),
+    };
+
+    grid.radices.resize(columns, 0);
     let mut points = 1u64;
     for i in 0..columns {
-        let d = match degree(in formula.as_slice(), i, columns) {
+        let d = match degree(in formula.as_slice(), i, columns, inout grid.degrees) {
             Option::Some(v) => v,
             Option::None => return Verdict::Inconclusive,
         };
         let radix = d +% 1;
-        radices.push(radix);
+        let _ = grid.radices.try_set(i, radix);
         if points <= MAX_POINTS {
             points = points *% radix;
         }
@@ -145,7 +166,7 @@ pub fn check_zero(in formula: ChunkSeq[Step], columns: u64, budget: u64) -> Verd
             return Verdict::Inconclusive;
         }
         left = left -% formula.len();
-        match evaluate(in formula.as_slice(), in point.as_slice()) {
+        match evaluate(in formula.as_slice(), in point.as_slice(), inout grid.values) {
             Option::Some(v) => if compare(in v, in zero()) != 0 {
                 return Verdict::Different;
             },
@@ -153,7 +174,7 @@ pub fn check_zero(in formula: ChunkSeq[Step], columns: u64, budget: u64) -> Verd
         }
         for j in 0..columns {
             let next = point.try_get(j).unwrap_or(0) +% 1;
-            if next < radices.try_get(j).unwrap_or(1) {
+            if next < grid.radices.try_get(j).unwrap_or(1) {
                 let set = point.try_set(j, next);
                 break;
             }
@@ -209,6 +230,12 @@ fn compatible(in x: Step, in y: Step, columns: u64) -> Option[Children] {
     }
 }
 
+struct CongruenceTrace {
+    left: ChunkSeq[u64],
+    right: ChunkSeq[u64],
+    stack: ChunkSeq[u64],
+}
+
 // @verify ensures result
 // @verify     ==> !(reps.len() != steps.len() || steps.len() == 0 || steps.len() > MAX_STEPS
 // @verify         || steps.len() > budget || columns == 0 || columns > MAX_COLUMNS)
@@ -227,9 +254,12 @@ pub fn check_congruence(
     {
         return false;
     }
-    let mut left = ChunkSeq::new[u64]();
-    let mut right = ChunkSeq::new[u64]();
-    let mut stack = ChunkSeq::new[u64]();
+    let mut trace = CongruenceTrace {
+        left: ChunkSeq::with_capacity[u64](steps.len()),
+        right: ChunkSeq::with_capacity[u64](steps.len()),
+        stack: ChunkSeq::with_capacity[u64](steps.len()),
+    };
+
     for i in 0..steps.len() {
         let target = reps.try_get(i).unwrap_or(steps.len());
         if target > i || reps.try_get(target) != Option::Some(target) {
@@ -250,11 +280,11 @@ pub fn check_congruence(
         match shape {
             Children::Childless => {},
             _ => {
-                b = match stack.pop() {
+                b = match trace.stack.pop() {
                     Option::Some(x) => x,
                     Option::None => return false,
                 };
-                a = match stack.pop() {
+                a = match trace.stack.pop() {
                     Option::Some(x) => x,
                     Option::None => return false,
                 };
@@ -268,21 +298,22 @@ pub fn check_congruence(
                     b = tmp;
                 }
                 if target != i
-                    && (left.try_get(target) != Option::Some(a)
-                        || right.try_get(target) != Option::Some(b))
+                    && (trace.left.try_get(target) != Option::Some(a)
+                        || trace.right.try_get(target) != Option::Some(b))
                 {
                     return false;
                 }
             }
         }
-        left.push(a);
-        right.push(b);
-        stack.push(target);
+        trace.left.push(a);
+        trace.right.push(b);
+        trace.stack.push(target);
     }
     let root = steps.len() -% 1;
     match steps.try_get(root) {
         Option::Some(v) => match v {
-            Step::Minus => stack.len() == 1 && left.try_get(root) == right.try_get(root),
+            Step::Minus =>
+                trace.stack.len() == 1 && trace.left.try_get(root) == trace.right.try_get(root),
             _ => false,
         },
         Option::None => false,

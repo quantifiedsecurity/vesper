@@ -42,6 +42,7 @@ use self::silu::silu as silu_f32;
 use self::tensor::{
     Activation,
     DType,
+    Op,
     ParamKind,
     Scalar,
     Tensor,
@@ -306,64 +307,82 @@ impl FusedTensor {
     // Length of every `T`/`E` node (and checks the grammar).
     fn lengths(in self) -> Result[ChunkSeq[u64], Error] {
         let mut node_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut kids_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        node_words.resize(self.fusion.term.terms.len() *% NODE_WORDS, 0);
+        let mut cursor: u64 = 0;
+
         for i in 0..self.fusion.term.terms.len() {
             if at64(in self.fusion.term.terms.kind, i) != Kind::App {
-                node_words.push(0);
-                node_words.push(0);
-                node_words.push(0);
-                node_words.push(0);
-                node_words.push(T_NONE);
-                node_words.push(T_NONE);
+                let _ = node_words.try_set(cursor, 0);
+                cursor = cursor +% 1;
+                let _ = node_words.try_set(cursor, 0);
+                cursor = cursor +% 1;
+                let _ = node_words.try_set(cursor, 0);
+                cursor = cursor +% 1;
+                let _ = node_words.try_set(cursor, 0);
+                cursor = cursor +% 1;
+                let _ = node_words.try_set(cursor, T_NONE);
+                cursor = cursor +% 1;
+                let _ = node_words.try_set(cursor, T_NONE);
+                cursor = cursor +% 1;
                 continue;
             }
             let head = head_code(in self.fusion.set.syms, at64(in self.fusion.term.terms.a, i));
             let n = at64(in self.fusion.term.terms.kid_n, i);
-            let start = kids_words.len();
-            for k in 0..n {
-                kids_words.push(self.fusion.term.terms.kid(i, k));
-            }
+            let start = at64(in self.fusion.term.terms.kid_at, i);
+
             let mut decl_a = T_NONE;
             let mut decl_b = T_NONE;
             // The first child names an input or a matrix.
-            let named = if n > 0
-                && at64(in self.fusion.term.terms.kind, self.fusion.term.terms.kid(i, 0))
-                    == Kind::Str
-            {
-                let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                self.fusion.set.syms.append(
-                    at64(in self.fusion.term.terms.a, self.fusion.term.terms.kid(i, 0)),
-                    inout b,
-                );
-                b
-            } else {
-                ChunkSeq::new[u8]()
-            };
             let has_name = n > 0
                 && at64(in self.fusion.term.terms.kind, self.fusion.term.terms.kid(i, 0))
                     == Kind::Str;
-            if has_name && head == Head::In {
-                let at = self.graph.find_input(in named.as_slice());
-                if at < self.graph.kind.len() {
-                    decl_a = at_u64(in self.graph.len, at);
-                }
-            } else if has_name && (head == Head::Mat || head == Head::Deq || head == Head::QView) {
-                let at = self.graph.find_matrix(in named.as_slice());
-                if at < self.graph.m_rows.len() {
-                    decl_a = at_u64(in self.graph.m_rows, at);
-                    decl_b = at_u64(in self.graph.m_cols, at);
+            if has_name {
+                let sym = at64(in self.fusion.term.terms.a, self.fusion.term.terms.kid(i, 0));
+                if head == Head::In {
+                    for at in 0..self.graph.kind.len() {
+                        if at_u64(in self.graph.kind, at) == Op::Input
+                            && self.fusion.set.syms.equals_range(
+                                sym,
+                                in self.graph.pool.as_slice(),
+                                at_u64(in self.graph.a, at),
+                                at_u64(in self.graph.b, at),
+                            )
+                        {
+                            decl_a = at_u64(in self.graph.len, at);
+                            break;
+                        }
+                    }
+                } else if head == Head::Mat || head == Head::Deq || head == Head::QView {
+                    for at in 0..self.graph.m_rows.len() {
+                        if self.fusion.set.syms.equals_range(
+                            sym,
+                            in self.graph.pool.as_slice(),
+                            at_u64(in self.graph.m_start, at),
+                            at_u64(in self.graph.m_len, at),
+                        ) {
+                            decl_a = at_u64(in self.graph.m_rows, at);
+                            decl_b = at_u64(in self.graph.m_cols, at);
+                            break;
+                        }
+                    }
                 }
             }
-            node_words.push(NODE_IS_APP);
-            node_words.push(head);
-            node_words.push(start);
-            node_words.push(n);
-            node_words.push(decl_a);
-            node_words.push(decl_b);
+            let _ = node_words.try_set(cursor, NODE_IS_APP);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, head);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, start);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, n);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, decl_a);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, decl_b);
+            cursor = cursor +% 1;
         }
         let words = fusion_tensor_lengths(
             in node_words.as_slice(),
-            in kids_words.as_slice(),
+            in self.fusion.term.terms.kids.as_slice(),
             self.fusion.term.root,
         );
         let status = match words.try_get(0) {
@@ -568,7 +587,7 @@ impl FusedTensor {
     ) -> Result[Lane, Error] {
         let head = self.head_of(e)?;
         if head == Head::Lane {
-            return lane_of(in values, self.kid(e, 0)?, i);
+            return lane_of(in values.as_slice(), self.kid(e, 0)?, i);
         }
         if head == Head::Dot {
             let slot = self.matrix_slot(in env, self.kid(e, 0)?)?;
@@ -652,7 +671,7 @@ fn lane_i(v: i64) -> Result[Lane, Error] {
 }
 
 // Lane `i` of the value of node `id`.
-fn lane_of(in values: ChunkSeq[Value], id: u64, i: u64) -> Result[Lane, Error] {
+fn lane_of(in values: Slice[Value], id: u64, i: u64) -> Result[Lane, Error] {
     match values.try_get(id) {
         Option::Some(v) => {
             if v.dtype == DType::F32 {

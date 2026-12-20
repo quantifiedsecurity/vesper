@@ -6,7 +6,14 @@ use @vesper/ast::lower::lower_source;
 use @vesper/check-collect::floats::{float_defined_mask, float_source_masks, float_uses_mask};
 use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{
+    WorkVectors,
+    return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    take_vector,
+    work_vectors,
+};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
 use @vesper/preludes::{
     atomics_source,
@@ -56,14 +63,27 @@ fn put_u64(inout o: ChunkSeq[u8], v: u64) {
 
 const CARRIAGE_RETURN: u8 = 13;
 
-// A declaration-only library blanks sugar definitions before the
-// ordinary parser sees them. Accept exactly that rewrite for reports.
+// Match only the declaration rewrites used by the checked graph. Trusted
+// axioms have already passed the manifest pin check in prepare_contracts.
+// Reconstruct their spaces solely to compare offsets for read-only reports.
 pub fn lint_declaration_source(in source: Slice[u8], in compiled: Slice[u8]) -> bool {
     if source.len() != compiled.len() {
         return false;
     }
     let mut text = ChunkSeq::new[u8]();
     text.extend(in source);
+    if contains_word(in source, in MANIFEST_TRUSTED_KEY) {
+        for axiom in @vesper/verify-source::trusted_axiom::scan(in source) {
+            for i in axiom.start..axiom.end {
+                if byte_at(in source, i) != NEWLINE {
+                    let _ = text.try_set(i, SPACE);
+                }
+            }
+        }
+        if text.as_slice().eq(in compiled) {
+            return true;
+        }
+    }
     if let Option::Some(surface) = inspect_module_sugars(in text, false) {
         for row in surface.declarations.as_slice() {
             let start = row.declaration_start;
@@ -164,7 +184,7 @@ const INVALID_TRUSTED_PIN: Str = ": invalid [verify] trusted digest in Loom.toml
 // gains the reason to print after the path, if there is one.
 fn prepare_contracts(
     inout source: ChunkSeq[u8],
-    in pins: ChunkSeq[ChunkSeq[u8]],
+    in pins: Slice[ChunkSeq[u8]],
     inout why: ChunkSeq[u8],
 ) -> bool {
     let mut denied: Option[@vesper/verify-source::trusted::TrustedDeclaration] = Option::None;
@@ -223,7 +243,7 @@ fn prepare_contracts(
     accepted
 }
 
-fn package_pins(in pkgs: ChunkSeq[PkgNode], pkg: u64) -> ChunkSeq[ChunkSeq[u8]] {
+fn package_pins(in pkgs: Slice[PkgNode], pkg: u64) -> ChunkSeq[ChunkSeq[u8]] {
     match pkgs.try_get(pkg) {
         Option::Some(p) => copy_byte_seqs(in p.trusted_pins.as_slice()),
         Option::None => ChunkSeq::new[ChunkSeq[u8]](),
@@ -1008,7 +1028,7 @@ fn generated_path_conflicts(in mods: Slice[ModEntry], in segs: Slice[ChunkSeq[u8
 
 fn add_generated_modules(
     in generated: Slice[GeneratedModule],
-    inout indices: ChunkSeq[u64],
+    inout first_generated: u64,
     inout base: u64,
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
@@ -1020,6 +1040,7 @@ fn add_generated_modules(
         Option::Some(root) if root.pkg == 0 && root.segs.is_empty() => (),
         _ => return false,
     }
+    first_generated = mods.len();
     for module in generated {
         let segs = match generated_segments(in module.path.as_bytes()) {
             Option::Some(value) => value,
@@ -1039,7 +1060,7 @@ fn add_generated_modules(
         let file = files.len();
         files.push(sink FileEntry { display, base });
         base = base +% (source.len() +% 1);
-        indices.push(mods.len());
+
         mods.push(sink module_entry(0, sink segs, file, sink source));
     }
     true
@@ -2570,9 +2591,14 @@ fn scan_mod_intrinsics(in src: Slice[u8], inout need: ChunkSeq[bool], inout skip
 }
 
 // Marks in `need` each intrinsic `src` calls without defining it.
-fn need_unshadowed(in src: Slice[u8], inout need: ChunkSeq[bool]) {
-    let mut used = ChunkSeq::new[bool]();
-    let mut defined = ChunkSeq::new[bool]();
+fn need_unshadowed(
+    in src: Slice[u8],
+    inout need: ChunkSeq[bool],
+    inout used: ChunkSeq[bool],
+    inout defined: ChunkSeq[bool],
+) {
+    used.clear();
+    defined.clear();
     for _i in 0..INTRINSIC_SLOTS {
         used.push(false);
         defined.push(false);
@@ -2585,21 +2611,28 @@ fn need_unshadowed(in src: Slice[u8], inout need: ChunkSeq[bool]) {
     }
 }
 
-fn append_extra_intrinsics(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
-    let mut need = ChunkSeq::new[bool]();
-    let mut skip = ChunkSeq::new[bool]();
+fn append_extra_intrinsics(
+    in mods: Slice[ModEntry],
+    inout r#out: ChunkSeq[u8],
+    inout scratch.{flags}: WorkVectors,
+) {
+    let mut need = take_vector[bool](inout scratch.flags);
+    let mut used = take_vector[bool](inout scratch.flags);
+    let mut defined = take_vector[bool](inout scratch.flags);
     for _i in 0..INTRINSIC_SLOTS {
         need.push(false);
-        skip.push(false);
     }
     // A module that defines an intrinsic's name shadows it only in itself:
     // another module that calls it still gets the prelude's.
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
-            Option::Some(m) => need_unshadowed(in m.text.as_slice(), inout need),
+            Option::Some(m) =>
+                need_unshadowed(in m.text.as_slice(), inout need, inout used, inout defined),
             Option::None => {},
         }
     }
+    return_vector[bool](inout scratch.flags, sink used);
+    return_vector[bool](inout scratch.flags, sink defined);
     // 64-bit `checked_mul_k` (u64=99, usize=100, i64=105, isize=106) calls
     // `mul_wide`.
     let need_mul_u64 = match need.try_get(99) {
@@ -2625,11 +2658,8 @@ fn append_extra_intrinsics(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) 
         Option::Some(v) => v,
         Option::None => false,
     };
-    let skip_mw = match skip.try_get(108) {
-        Option::Some(v) => v,
-        Option::None => false,
-    };
-    if need_mw && !skip_mw {
+
+    if need_mw {
         r#out.extend(
             in "pub fn mul_wide(a: u64, b: u64) -> (u64, u64) { let m: u64 = 4294967295; let a0 = a & m; let a1 = a >> 32; let b0 = b & m; let b1 = b >> 32; let p00 = wrapping_mul(a0, b0); let p01 = wrapping_mul(a0, b1); let p10 = wrapping_mul(a1, b0); let p11 = wrapping_mul(a1, b1); let mid = wrapping_add(wrapping_add(p00 >> 32, p01 & m), p10 & m); let hi = wrapping_add(wrapping_add(wrapping_add(p11, p01 >> 32), p10 >> 32), mid >> 32); (wrapping_mul(a, b), hi) } "
                 .as_bytes()
@@ -2640,11 +2670,8 @@ fn append_extra_intrinsics(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) 
             Option::Some(v) => v,
             Option::None => false,
         };
-        let already = match skip.try_get(slot) {
-            Option::Some(v) => v,
-            Option::None => false,
-        };
-        if want && !already {
+
+        if want {
             let fam = slot / 12;
             let ki = slot % 12;
             if fam < 6 {
@@ -2654,6 +2681,7 @@ fn append_extra_intrinsics(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) 
             }
         }
     }
+    return_vector[bool](inout scratch.flags, sink need);
 }
 
 // Which of the option prelude's methods `tok` names: 0 `is_some`, 1
@@ -3200,8 +3228,12 @@ fn scan_beacon_names(in src: Slice[u8], inout uses: ChunkSeq[bool], inout declar
 // `trace_effects::with_prelude`: the Beacon prelude when a module names a
 // Beacon declaration that no module declares, and the `Telemetrable`
 // prelude with it when one names `Telemetrable`.
-fn append_beacon_prelude(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
-    let mut uses = ChunkSeq::new[bool]();
+fn append_beacon_prelude(
+    in mods: Slice[ModEntry],
+    inout r#out: ChunkSeq[u8],
+    inout scratch.{flags}: WorkVectors,
+) {
+    let mut uses = take_vector[bool](inout scratch.flags);
     uses.resize(BEACON_NAME_COUNT, false);
     let mut declares = false;
     for mi in 0..mods.len() {
@@ -3211,6 +3243,7 @@ fn append_beacon_prelude(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
         }
     }
     if declares {
+        return_vector[bool](inout scratch.flags, sink uses);
         return;
     }
     let mut beacon = false;
@@ -3220,6 +3253,7 @@ fn append_beacon_prelude(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
         }
     }
     let telemetrable = uses.try_get(TELEMETRABLE_SLOT).unwrap_or(false);
+    return_vector[bool](inout scratch.flags, sink uses);
     if !beacon && !telemetrable {
         return;
     }
@@ -3376,9 +3410,13 @@ fn append_streaming_prelude(in mods: Slice[ModEntry], inout dst: ChunkSeq[u8]) -
     true
 }
 
-fn append_option_methods(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
-    let mut used = ChunkSeq::new[bool]();
-    let mut defined = ChunkSeq::new[bool]();
+fn append_option_methods(
+    in mods: Slice[ModEntry],
+    inout r#out: ChunkSeq[u8],
+    inout scratch.{flags}: WorkVectors,
+) {
+    let mut used = take_vector[bool](inout scratch.flags);
+    let mut defined = take_vector[bool](inout scratch.flags);
     for _k in 0..4 {
         used.push(false);
         defined.push(false);
@@ -3401,13 +3439,15 @@ fn append_option_methods(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
         };
         wanted = wanted || (u && !d);
     }
+    return_vector[bool](inout scratch.flags, sink used);
     if !wanted {
+        return_vector[bool](inout scratch.flags, sink defined);
         return;
     }
     // The whole prelude file is parsed and the methods the
     // program defines are dropped; blanking a dropped method keeps the others' spans.
     let text = option_source().as_bytes();
-    let mut blank = ChunkSeq::new[bool]();
+    let mut blank = take_vector[bool](inout scratch.flags);
     blank.resize(text.len(), false);
     for k in 0..OPTION_METHOD_COUNT {
         let d = match defined.try_get(k) {
@@ -3418,6 +3458,7 @@ fn append_option_methods(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
             blank_method(in text, option_method_name(k), inout blank);
         }
     }
+    return_vector[bool](inout scratch.flags, sink defined);
     for i in 0..text.len() {
         let c = match text.try_get(i) {
             Option::Some(c) => c,
@@ -3429,6 +3470,7 @@ fn append_option_methods(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
         };
         r#out.push(if gone && c != NEWLINE { SPACE } else { c });
     }
+    return_vector[bool](inout scratch.flags, sink blank);
 }
 
 const OPTION_METHOD_COUNT: u64 = 4;
@@ -3469,10 +3511,7 @@ fn bytes_at(in text: Slice[u8], at: u64, in part: Slice[u8]) -> bool {
 fn blank_method(in text: Slice[u8], in name: Str, inout blank: ChunkSeq[bool]) {
     let start = METHOD_START.as_bytes();
     let end = METHOD_END.as_bytes();
-    let mut head = ChunkSeq::new[u8]();
-    head.extend(in start);
-    head.extend(in name.as_bytes());
-    head.push(OPEN_PAREN);
+
     let mut line: u64 = 0;
     let mut inside = false;
     loop {
@@ -3486,7 +3525,11 @@ fn blank_method(in text: Slice[u8], in name: Str, inout blank: ChunkSeq[bool]) {
             }
             next = next +% 1;
         }
-        if !inside && bytes_at(in text, line, in head.as_slice()) {
+        if !inside
+            && bytes_at(in text, line, in start)
+            && bytes_at(in text, line +% start.len(), in name.as_bytes())
+            && byte_at(in text, line +% start.len() +% name.len()) == OPEN_PAREN
+        {
             inside = true;
         }
         if inside {
@@ -3887,7 +3930,7 @@ pub fn encode_checked_graph(
     inout detail: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
-    let mut indices = ChunkSeq::new[u64]();
+    let mut first_generated: u64 = 0;
     let mut share = false;
     encode_graph(
         in graph,
@@ -3895,7 +3938,7 @@ pub fn encode_checked_graph(
         in root_extra,
         traits,
         in generated,
-        inout indices,
+        inout first_generated,
         in "".as_bytes(),
         workers,
         inout share,
@@ -3903,7 +3946,7 @@ pub fn encode_checked_graph(
     )
 }
 
-// The checked lowering entry point uses the returned module indices to
+// The checked lowering entry point uses the starting module index to
 // install the effect bounds before type checking the generated modules.
 pub fn encode_discovered_graph_generated(
     in graph: PackageGraph,
@@ -3911,7 +3954,7 @@ pub fn encode_discovered_graph_generated(
     in root_extra: Slice[u8],
     traits: bool,
     in generated: ChunkSeq[GeneratedModule],
-    inout indices: ChunkSeq[u64],
+    inout first_generated: u64,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut share = false;
     let mut detail = ChunkSeq::new[u8]();
@@ -3921,7 +3964,7 @@ pub fn encode_discovered_graph_generated(
         in root_extra,
         traits,
         in generated,
-        inout indices,
+        inout first_generated,
         in "".as_bytes(),
         false,
         inout share,
@@ -3938,7 +3981,7 @@ pub fn encode_library_export_graph(
     inout share: bool,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
-    let mut indices = ChunkSeq::new[u64]();
+    let mut first_generated: u64 = 0;
     // A library's front reads each package's sources for the target's OS, as
     // `vesper build --lib` does (`src-<os>` over `src`).
     let mut detail = ChunkSeq::new[u8]();
@@ -3948,7 +3991,7 @@ pub fn encode_library_export_graph(
         in "".as_bytes(),
         false,
         in generated,
-        inout indices,
+        inout first_generated,
         in native_os,
         false,
         inout share,
@@ -3964,7 +4007,7 @@ fn encode_graph(
     in root_extra: Slice[u8],
     traits: bool,
     in generated: ChunkSeq[GeneratedModule],
-    inout indices: ChunkSeq[u64],
+    inout first_generated: u64,
     in native_os: Slice[u8],
     workers: bool,
     inout share: bool,
@@ -3977,7 +4020,7 @@ fn encode_graph(
         in root_extra,
         traits,
         in generated,
-        inout indices,
+        inout first_generated,
         in native_os,
         workers,
         inout share,
@@ -4002,7 +4045,7 @@ pub fn load_lint_overlay(
     in edits: Slice[ModuleOverlay],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
-    let mut indices = ChunkSeq::new[u64]();
+    let mut first_generated: u64 = 0;
     let mut share = false;
     let mut detail = ChunkSeq::new[u8]();
     match discovered {
@@ -4012,7 +4055,7 @@ pub fn load_lint_overlay(
             in "".as_bytes(),
             true,
             in generated,
-            inout indices,
+            inout first_generated,
             in "".as_bytes(),
             false,
             inout share,
@@ -4079,7 +4122,7 @@ fn encode_graph_with_overlays(
     in root_extra: Slice[u8],
     traits: bool,
     in generated: ChunkSeq[GeneratedModule],
-    inout indices: ChunkSeq[u64],
+    inout first_generated: u64,
     in native_os: Slice[u8],
     workers: bool,
     inout share: bool,
@@ -4097,6 +4140,7 @@ fn encode_graph_with_overlays(
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
     let mut source_dirs = ChunkSeq::new[ChunkSeq[u8]]();
+
     let mut base_off: u64 = 0;
     let mut catalog = StandardRoot { searched: false, path: ChunkSeq::new[u8]() };
     let mut pi: u64 = 0;
@@ -4142,12 +4186,13 @@ fn encode_graph_with_overlays(
                 let mut t = t0;
                 if pi == 0 && !root_extra.is_empty() {
                     // Generated ABI wrappers are outside the user's proof module.
-                    let pins = package_pins(in pkgs, pi);
-                    let mut why = ChunkSeq::new[u8]();
-                    if !prepare_contracts(inout t, in pins, inout why) {
+                    let pins = package_pins(in pkgs.as_slice(), pi);
+                    // Module lookup rebuilds the key, so its buffer can hold any rejection reason.
+                    index.key.clear();
+                    if !prepare_contracts(inout t, in pins.as_slice(), inout index.key) {
                         detail.extend(in CONTRACT_FAILURE.as_bytes());
                         detail.extend(in lib_p.as_slice());
-                        detail.extend(in why.as_slice());
+                        detail.extend(in index.key.as_slice());
                         return Option::None;
                     }
                     t.push(ROOT_EXTRA_BREAK);
@@ -4239,17 +4284,19 @@ fn encode_graph_with_overlays(
             break;
         }
         let pins = match mods.try_get(scan_idx) {
-            Option::Some(m) => package_pins(in pkgs, m.pkg),
+            Option::Some(m) => package_pins(in pkgs.as_slice(), m.pkg),
             Option::None => return Option::None,
         };
-        let mut why = ChunkSeq::new[u8]();
+        index.key.clear();
         match mods.try_get_mut(scan_idx) {
-            Option::Some(m) => if !prepare_contracts(inout m.text, in pins, inout why) {
+            Option::Some(m) =>
+                if !prepare_contracts(inout m.text, in pins.as_slice(), inout index.key)
+            {
                 detail.extend(in CONTRACT_FAILURE.as_bytes());
                 if let Option::Some(file) = files.try_get(m.file) {
                     detail.extend(in file.display.as_slice());
                 }
-                detail.extend(in why.as_slice());
+                detail.extend(in index.key.as_slice());
                 return Option::None;
             },
             Option::None => return Option::None,
@@ -4282,7 +4329,7 @@ fn encode_graph_with_overlays(
     let before_generated = mods.len();
     if !add_generated_modules(
         in generated.as_slice(),
-        inout indices,
+        inout first_generated,
         inout base_off,
         inout files,
         inout mods,
@@ -4322,11 +4369,11 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
     }
     let mut text = ChunkSeq::new[u8]();
     text.extend(in source);
-    let mut why = ChunkSeq::new[u8]();
-    if !prepare_contracts(inout text, in ChunkSeq::new[ChunkSeq[u8]](), inout why) {
+    let mut name = ChunkSeq::new[u8]();
+    if !prepare_contracts(inout text, in ChunkSeq::new[ChunkSeq[u8]]().as_slice(), inout name) {
         return Option::None;
     }
-    let mut name = ChunkSeq::new[u8]();
+    name.clear();
     name.extend(in STANDALONE_PACKAGE.as_bytes());
     let mut pkgs = ChunkSeq::new[PkgNode]();
     pkgs.push(PkgNode {
@@ -4382,20 +4429,21 @@ fn finish_graph(
     share = share && !needs_builtins;
     let with_builtins = traits && needs_builtins;
     if with_builtins {
-        add_derived_conformances(inout files, inout mods, inout base_off);
+        add_derived_conformances(inout files, inout mods, inout base_off, inout sp_src);
     }
     // The checker's order (`World::collect`): the width
     // intrinsics, the float prelude, the string prelude, the atomic prelude, then the option
     // methods.
-    append_extra_intrinsics(in mods.as_slice(), inout sp_src);
+    let mut scratch = work_vectors();
+    append_extra_intrinsics(in mods.as_slice(), inout sp_src, inout scratch);
     append_float_prelude(in mods.as_slice(), inout sp_src);
     append_string_prelude(in mods.as_slice(), inout sp_src);
     append_atomics_prelude(in mods.as_slice(), inout sp_src);
     if workers {
         append_workers_prelude(in mods.as_slice(), inout sp_src);
     }
-    append_option_methods(in mods.as_slice(), inout sp_src);
-    append_beacon_prelude(in mods.as_slice(), inout sp_src);
+    append_option_methods(in mods.as_slice(), inout sp_src, inout scratch);
+    append_beacon_prelude(in mods.as_slice(), inout sp_src, inout scratch);
     let streaming = append_streaming_prelude(in mods.as_slice(), inout sp_src);
     share = share && !streaming;
     if with_builtins {
@@ -4488,17 +4536,19 @@ fn add_derived_conformances(
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
     inout base_off: u64,
+    inout extra: ChunkSeq[u8],
 ) {
     let mut lens = ChunkSeq::new[u64]();
     lens.resize(files.len(), 0);
     for mi in 0..mods.len() {
         match mods.try_get_mut(mi) {
             Option::Some(m) => {
-                let mut extra = ChunkSeq::new[u8]();
+                extra.clear();
                 append_derived(in m.text.as_slice(), inout extra);
                 if extra.len() > 0 {
                     m.text.push(10);
                     m.text.extend(in extra.as_slice());
+                    extra.clear();
                 }
                 let _ = lens.try_set(m.file, m.text.len());
             },
@@ -4519,6 +4569,7 @@ fn add_derived_conformances(
 }
 
 copy struct BootstrapDeclarationRange {
+    public: bool,
     module_index: u64,
     start: u64,
     end: u64,
@@ -5022,24 +5073,27 @@ fn relative_path_start(in display: Slice[u8], in pkg_dir: Slice[u8]) -> u64 {
     (dir_end +% 1)
 }
 
-// Whether file `a` comes before file `b` in span order.
-fn file_sorts_before(
-    in files: Slice[FileEntry],
-    in owners: Slice[u64],
-    in starts: Slice[u64],
-    a: u64,
-    b: u64,
-) -> bool {
-    let start_a = starts.try_get(a).unwrap_or(NO_RELATIVE_PATH);
-    let start_b = starts.try_get(b).unwrap_or(NO_RELATIVE_PATH);
+copy struct FileSortKey {
+    index: u64,
+    owner: u64,
+    start: u64,
+    length: u64,
+}
+
+// Whether the left file precedes the right one in span order.
+fn file_sorts_before(in files: Slice[FileEntry], left: FileSortKey, right: FileSortKey) -> bool {
+    let a = left.index;
+    let b = right.index;
+    let start_a = left.start;
+    let start_b = right.start;
     if start_a == NO_RELATIVE_PATH || start_b == NO_RELATIVE_PATH {
         if start_a == NO_RELATIVE_PATH && start_b == NO_RELATIVE_PATH {
             return a < b;
         }
         return start_b == NO_RELATIVE_PATH;
     }
-    let owner_a = owners.try_get(a).unwrap_or(0);
-    let owner_b = owners.try_get(b).unwrap_or(0);
+    let owner_a = left.owner;
+    let owner_b = right.owner;
     if owner_a != owner_b {
         return owner_a < owner_b;
     }
@@ -5065,66 +5119,68 @@ fn rebase_files_like_rust(
     in mods: Slice[ModEntry],
 ) {
     let count = files.len();
-    let mut owners = ChunkSeq::new[u64]();
-    let mut starts = ChunkSeq::new[u64]();
-    let mut lens = ChunkSeq::new[u64]();
-    for _i in 0..count {
-        owners.push(0);
-        starts.push(NO_RELATIVE_PATH);
-        lens.push(0);
+    let mut order = ChunkSeq::with_capacity[FileSortKey](count);
+
+    for i in 0..count {
+        order.push(FileSortKey { index: i, owner: 0, start: NO_RELATIVE_PATH, length: 0 });
     }
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
-                let _ = owners.try_set(m.file, m.pkg);
-                let _ = lens.try_set(m.file, m.rust_len);
+                let mut key = FileSortKey {
+                    index: m.file,
+                    owner: m.pkg,
+                    start: NO_RELATIVE_PATH,
+                    length: m.rust_len,
+                };
                 match pkgs.try_get(m.pkg) {
                     Option::Some(p) => match files.try_get(m.file) {
                         Option::Some(f) => {
-                            let _ = starts.try_set(
-                                m.file,
-                                relative_path_start(in f.display.as_slice(), in p.dir.as_slice()),
+                            key.start = relative_path_start(
+                                in f.display.as_slice(),
+                                in p.dir.as_slice(),
                             );
                         },
                         Option::None => {},
                     },
                     Option::None => {},
                 }
+                let _ = order.try_set(m.file, key);
             },
             Option::None => {},
         }
     }
-    let mut order = ChunkSeq::new[u64]();
+
     for i in 0..count {
-        let mut j = order.len();
-        order.push(i);
+        let mut j = i;
+        let Option::Some(key) = order.try_get(i) else {
+            continue;
+        };
         loop {
             if j == 0 {
                 break;
             }
-            let before = order.try_get(j -% 1).unwrap_or(0);
-            if !file_sorts_before(
-                in files.as_slice(),
-                in owners.as_slice(),
-                in starts.as_slice(),
-                i,
-                before,
-            ) {
+            let Option::Some(before) = order.try_get(j -% 1) else {
+                break;
+            };
+            if !file_sorts_before(in files.as_slice(), key, before) {
                 break;
             }
             let _ = order.try_set(j, before);
             j = j -% 1;
         }
-        let _ = order.try_set(j, i);
+        let _ = order.try_set(j, key);
     }
     let mut next_base: u64 = 0;
     for k in 0..count {
-        let index = order.try_get(k).unwrap_or(0);
-        match files.try_get_mut(index) {
+        let Option::Some(key) = order.try_get(k) else {
+            continue;
+        };
+        match files.try_get_mut(key.index) {
             Option::Some(file) => file.base = next_base,
             Option::None => {},
         }
-        next_base = next_base +% (lens.try_get(index).unwrap_or(0) +% 1);
+        next_base = next_base +% (key.length +% 1);
     }
 }
 
@@ -5184,8 +5240,12 @@ fn prepare_sugar_graph(
 // it: its surface tree would only use up the scratch heap, which the
 // self-built compiler cannot free piece by piece (@vesper/stage2's
 // own closure beside one package with a sugar would outgrow 4 GiB).
-fn packages_near_sugar(in pkgs: Slice[PkgNode], in mods: Slice[ModEntry]) -> ChunkSeq[bool] {
+fn packages_near_sugar(
+    in pkgs: Slice[PkgNode],
+    in mods: Slice[ModEntry],
+) -> (ChunkSeq[bool], ChunkSeq[u64]) {
     let mut near = ChunkSeq::new[bool]();
+    let mut pending = ChunkSeq::with_capacity[u64](pkgs.len());
     for _ in 0..pkgs.len() {
         near.push(false);
     }
@@ -5202,7 +5262,7 @@ fn packages_near_sugar(in pkgs: Slice[PkgNode], in mods: Slice[ModEntry]) -> Chu
     // Propagate once per edge. A manifest chain with the declaration in
     // the last package would otherwise rescan the graph at every hop.
     let mut dependents = ChunkSeq::with_capacity[ChunkSeq[u64]](pkgs.len());
-    let mut pending = ChunkSeq::with_capacity[u64](pkgs.len());
+
     for p in 0..pkgs.len() {
         dependents.push(sink ChunkSeq::new[u64]());
         if near.try_get(p) == Option::Some(true) {
@@ -5234,7 +5294,8 @@ fn packages_near_sugar(in pkgs: Slice[PkgNode], in mods: Slice[ModEntry]) -> Chu
             }
         }
     }
-    near
+    pending.clear();
+    (near, pending)
 }
 
 // A module's sugar surface flags, its rows left in the caller's buffers.
@@ -5292,6 +5353,16 @@ fn inspect_surface(
     Option::Some(flags)
 }
 
+copy struct SugarUse {
+    surface: bool,
+    imported: bool,
+    shadowed: bool,
+}
+
+fn sugar_use(in sources: Slice[SugarUse], i: u64) -> SugarUse {
+    sources.try_get(i).unwrap_or(SugarUse { surface: false, imported: false, shadowed: false })
+}
+
 fn prepare_sugar_graph_in_scratch(
     in pkgs: ChunkSeq[PkgNode],
     inout files: ChunkSeq[FileEntry],
@@ -5300,18 +5371,21 @@ fn prepare_sugar_graph_in_scratch(
     inout result: ChunkSeq[u8],
 ) -> Option[u64] {
     let mut catalogue = ChunkSeq::new[PackageSugarDefinition]();
-    let mut public = ChunkSeq::new[bool]();
+
     let mut imports = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut surface_modules = ChunkSeq::new[bool]();
-    // Modules calling a sugar they declare: expanded with no imports.
-    let mut local_callers = ChunkSeq::new[bool]();
-    let mut shadowed_modules = ChunkSeq::new[bool]();
+    let mut uses = ChunkSeq::new[SugarUse]();
     let mut declaration_spans = ChunkSeq::new[BootstrapDeclarationRange]();
     let mut source_segments = ChunkSeq::new[BootstrapSourceSegment]();
-    let mut sugar_policy_words = ChunkSeq::new[u64]();
+    // The dependency queue is dead once the reachable packages are known.
+    // Keep its capacity for encoding the policies of the expanded modules.
+    let (near_sugar, storage) = if possible_sugar {
+        packages_near_sugar(in pkgs.as_slice(), in mods.as_slice())
+    } else {
+        (ChunkSeq::new[bool](), ChunkSeq::new[u64]())
+    };
+    let mut sugar_policy_words = storage;
     let mut sugar_scopes = ChunkSeq::new[u8]();
     if possible_sugar {
-        let near_sugar = packages_near_sugar(in pkgs.as_slice(), in mods.as_slice());
         // Rows are disjoint spans of a module, so no module has more rows
         // of a kind than bytes.
         let mut row_room: u64 = 0;
@@ -5362,8 +5436,9 @@ fn prepare_sugar_graph_in_scratch(
                                                     row.declaration_start..row.declaration_end
                                                 ]
                                             );
-                                            public.push(row.public);
+
                                             declaration_spans.push(BootstrapDeclarationRange {
+                                                public: row.public,
                                                 module_index: module,
                                                 start: row.declaration_start,
                                                 end: row.declaration_end,
@@ -5394,9 +5469,11 @@ fn prepare_sugar_graph_in_scratch(
                 Option::None => {},
             }
             imports.push(sink import_text);
-            surface_modules.push(has_surface_sugar);
-            local_callers.push(calls_own_sugar);
-            shadowed_modules.push(shadows_prelude);
+            uses.push(SugarUse {
+                surface: has_surface_sugar,
+                imported: calls_own_sugar,
+                shadowed: shadows_prelude,
+            });
         }
         if !catalogue.is_empty() {
             let mut index = ChunkSeq::new[u8]();
@@ -5408,7 +5485,7 @@ fn prepare_sugar_graph_in_scratch(
                 true,
                 in imports.as_slice(),
                 in catalogue.as_slice(),
-                in public.as_slice(),
+                in declaration_spans.as_slice(),
                 in source_segments.as_slice(),
                 in sugar_policy_words.as_slice(),
                 in sugar_scopes,
@@ -5434,18 +5511,14 @@ fn prepare_sugar_graph_in_scratch(
             for _module in 0..mods.len() {
                 scopes.push(sink ChunkSeq::new[PackageSugarBinding]());
             }
-            let empty = ChunkSeq::new[bool]();
-            let mut imported = empty;
-            for module in 0..mods.len() {
-                imported.push(local_callers.try_get(module) == Option::Some(true));
-            }
+
             for i in 0..resolved.len() {
                 match resolved.try_get(i) {
                     Option::Some(edge) => {
                         let author = widen_u64(edge.definition_module);
                         let caller = widen_u64(edge.caller_module);
-                        if shadowed_modules.try_get(caller) == Option::Some(true)
-                            || shadowed_modules.try_get(author) == Option::Some(true)
+                        if sugar_use(in uses.as_slice(), caller).shadowed
+                            || sugar_use(in uses.as_slice(), author).shadowed
                         {
                             return Option::None;
                         }
@@ -5463,7 +5536,9 @@ fn prepare_sugar_graph_in_scratch(
                                     alias,
                                     definition: definition_index,
                                 });
-                                imported.try_set(caller, true);
+                                if let Option::Some(flags) = uses.try_get_mut(caller) {
+                                    flags.imported = true;
+                                }
                             } else {
                                 return Option::None;
                             }
@@ -5473,9 +5548,8 @@ fn prepare_sugar_graph_in_scratch(
                 }
             }
             for module in 0..mods.len() {
-                if surface_modules.try_get(module) == Option::Some(true)
-                    && imported.try_get(module) == Option::Some(true)
-                {
+                let flags = sugar_use(in uses.as_slice(), module);
+                if flags.surface && flags.imported {
                     let mut extra = ChunkSeq::new[u8]();
                     let expanded = match scopes.try_get(module) {
                         Option::Some(bindings) => expand_graph_module(
@@ -5518,9 +5592,8 @@ fn prepare_sugar_graph_in_scratch(
                     Option::Some(row) => row,
                     Option::None => continue,
                 };
-                if surface_modules.try_get(row.module_index) == Option::Some(true)
-                    && imported.try_get(row.module_index) == Option::Some(true)
-                {
+                let flags = sugar_use(in uses.as_slice(), row.module_index);
+                if flags.surface && flags.imported {
                     continue;
                 }
                 match mods.try_get_mut(row.module_index) {
@@ -5566,12 +5639,19 @@ fn prepare_sugar_graph_in_scratch(
         false,
         in imports.as_slice(),
         in catalogue.as_slice(),
-        in public.as_slice(),
+        in declaration_spans.as_slice(),
         in source_segments.as_slice(),
         in sugar_policy_words.as_slice(),
         in sugar_scopes,
     );
     Option::Some(result.len())
+}
+
+fn declaration_public(in declarations: Slice[BootstrapDeclarationRange], i: u64) -> bool {
+    match declarations.try_get(i) {
+        Option::Some(row) => row.public,
+        Option::None => false,
+    }
 }
 
 fn encode_package_graph(
@@ -5582,7 +5662,7 @@ fn encode_package_graph(
     import_only: bool,
     in import_texts: Slice[ChunkSeq[u8]],
     in catalogue: Slice[PackageSugarDefinition],
-    in public: Slice[bool],
+    in declarations: Slice[BootstrapDeclarationRange],
     in source_segments: Slice[BootstrapSourceSegment],
     in sugar_policy_words: Slice[u64],
     in sugar_scopes: ChunkSeq[u8],
@@ -5679,7 +5759,7 @@ fn encode_package_graph(
                     put_str(inout r#out, in definition.name.as_slice());
                     put_u64(
                         inout r#out,
-                        if public.try_get(i) == Option::Some(true) {
+                        if declaration_public(in declarations, i) {
                             1
                         } else {
                             0
@@ -5841,7 +5921,7 @@ test {
         source.extend(in good.as_bytes());
         let none = ChunkSeq::new[ChunkSeq[u8]]();
         let mut why = ChunkSeq::new[u8]();
-        if !prepare_contracts(inout source, in none, inout why)
+        if !prepare_contracts(inout source, in none.as_slice(), inout why)
             || source.len() != good.len()
             || !source.as_slice()
                 .eq(in "pub fn identity(x:bool)->bool                   {x}".as_bytes())
@@ -5850,7 +5930,7 @@ test {
         }
         source.truncate(0);
         source.extend(in "pub fn bad(x:bool)->bool ensures result!=x {x}".as_bytes());
-        !prepare_contracts(inout source, in none, inout why)
+        !prepare_contracts(inout source, in none.as_slice(), inout why)
     }
 
     fn test_module_contract_preparation_admits_only_pinned_axioms() -> bool {
@@ -5865,7 +5945,7 @@ test {
         source.extend(in axiom.as_bytes());
         let mut why = ChunkSeq::new[u8]();
         if found.len() != 1
-            || prepare_contracts(inout source, in pins, inout why)
+            || prepare_contracts(inout source, in pins.as_slice(), inout why)
             || !contains_word(in why.as_slice(), in pin.as_str())
         {
             return false;
@@ -5874,7 +5954,10 @@ test {
         written.extend(in pin.as_bytes());
         pins.push(sink written);
         why.clear();
-        if !prepare_contracts(inout source, in pins, inout why) || source.len() != axiom.len() {
+        if !prepare_contracts(inout source, in pins.as_slice(), inout why)
+            || source.len() != axiom.len()
+            || !lint_declaration_source(in axiom.as_bytes(), in source.as_slice())
+        {
             return false;
         }
         for i in 0..source.len() {
@@ -5886,7 +5969,8 @@ test {
                 return false;
             }
         }
-        true
+        let _ = source.try_set(0, b'x');
+        !lint_declaration_source(in axiom.as_bytes(), in source.as_slice())
     }
 
     fn normalizes_to(in base: Str, in rel: Str, in want: Str) -> bool {
@@ -5964,7 +6048,8 @@ test {
                 fixture_bytes(in "pub sugar word: expr {}"),
             )
         );
-        let near = packages_near_sugar(in packages.as_slice(), in modules.as_slice());
+
+        let (near, _pending) = packages_near_sugar(in packages.as_slice(), in modules.as_slice());
         near.try_get(0) == Option::Some(true)
             && near.try_get(1) == Option::Some(true)
             && near.try_get(2) == Option::Some(true)
@@ -6288,7 +6373,8 @@ test {
 
     fn intrinsics_of(in texts: ChunkSeq[ModEntry]) -> ChunkSeq[u8] {
         let mut r#out = ChunkSeq::new[u8]();
-        append_extra_intrinsics(in texts.as_slice(), inout r#out);
+        let mut scratch = work_vectors();
+        append_extra_intrinsics(in texts.as_slice(), inout r#out, inout scratch);
         r#out
     }
 

@@ -16,6 +16,7 @@
 use @vesper/cli-commands::tool::{compiler_command, tool};
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, write_path};
+use @vesper/cli-platform::native_effect;
 use @vesper/driver::{
     Args,
     Options,
@@ -110,6 +111,10 @@ use self::script_lock::{
 use self::script_sandbox::{default_budget, has_effect_syntax, run_sandboxed};
 use self::script_std::{StdUse, rows_fit, run_native, std_ceiling_error, std_use};
 use self::single::{package_new_with, package_remove, scratch_directory};
+
+native_effect NativeProcess {
+    Ffi[StdProcess]
+}
 
 const COMMAND_RUN: Str = "run";
 const COMMAND_JIT: Str = "jit";
@@ -367,8 +372,7 @@ pub enum Launched {
 }
 
 // `uses_script_entry` and `execute`: `args` holds the command first.
-pub fn launch(in args: Args) -> Launched
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
+pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], NativeProcess] {
     let n = args_count(in args);
     if n == 0 {
         return Launched::LaunchNone;
@@ -488,9 +492,11 @@ pub fn launch(in args: Args) -> Launched
 // (before any `--`), as the sandbox host takes them: the reads, then the
 // writes, then the environment names, each flag and its value NUL-terminated.
 fn grants_of(in args: Args) -> ChunkSeq[u8] {
-    let mut reads: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut writes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut envs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut grants = Grants {
+        reads: ChunkSeq::new[u8](),
+        writes: ChunkSeq::new[u8](),
+        envs: ChunkSeq::new[u8](),
+    };
     let end = dashdash_at(in args);
     let mut i: u64 = 1;
     loop {
@@ -524,26 +530,25 @@ fn grants_of(in args: Args) -> ChunkSeq[u8] {
             i = i +% 1;
         }
         if is_read {
-            reads.extend(in GRANT_READ.as_bytes());
-            reads.push(0);
-            reads.extend(in value.as_slice());
-            reads.push(0);
+            grants.reads.extend(in GRANT_READ.as_bytes());
+            grants.reads.push(0);
+            grants.reads.extend(in value.as_slice());
+            grants.reads.push(0);
         } else if is_write {
-            writes.extend(in GRANT_WRITE.as_bytes());
-            writes.push(0);
-            writes.extend(in value.as_slice());
-            writes.push(0);
+            grants.writes.extend(in GRANT_WRITE.as_bytes());
+            grants.writes.push(0);
+            grants.writes.extend(in value.as_slice());
+            grants.writes.push(0);
         } else {
-            envs.extend(in GRANT_ENV.as_bytes());
-            envs.push(0);
-            envs.extend(in value.as_slice());
-            envs.push(0);
+            grants.envs.extend(in GRANT_ENV.as_bytes());
+            grants.envs.push(0);
+            grants.envs.extend(in value.as_slice());
+            grants.envs.push(0);
         }
     }
-    let mut all: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    all.extend(in reads.as_slice());
-    all.extend(in writes.as_slice());
-    all.extend(in envs.as_slice());
+    let mut all = grants.reads;
+    all.extend(in grants.writes.as_slice());
+    all.extend(in grants.envs.as_slice());
     all
 }
 
@@ -603,7 +608,7 @@ fn run_script(
     fuel: u64,
     in grants_list: Slice[u8],
     in trailing: Slice[u8],
-) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], NativeProcess] {
     let failure = read_failure(in path);
     if failure != 0 {
         return io_failed(in path, failure);
@@ -764,7 +769,7 @@ fn run_pure(
     in front: Front,
     locked: bool,
     sandbox: bool,
-) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> Launched eff [Ffi[StdFs]] {
     let mut front_args = args_new();
     args_push(inout front_args, in FRONT_COMMAND.as_bytes());
     args_push(inout front_args, in path);
@@ -840,7 +845,7 @@ fn run_in_session(
     in front: Front,
     locked: bool,
     sandbox: bool,
-) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> Launched eff [Ffi[StdFs]] {
     let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
     if load_input(inout s, in o, inout loaded, inout package) != 0 || package {
@@ -905,7 +910,7 @@ fn lock_ends_run(
 
 // The checked session's world, then the evaluator on `main`.
 fn run_checked(inout s: HostSession, in source: Slice[u8], held: bool, sandbox: bool) -> Launched
-    eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    eff [Ffi[StdFs]] {
     if is_failure(world_decls(inout s, in source, held)) {
         return Launched::LaunchDeclined;
     }
@@ -947,7 +952,7 @@ fn run_with_dependencies(
     source: ChunkSeq[u8],
     in front: Front,
     locked: bool,
-) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv]] {
     let records = front.deps.as_slice();
     let base = match script_directory(in path) {
         Option::Some(b) => b,
@@ -988,7 +993,7 @@ fn run_package(
     in source: Slice[u8],
     in front: Front,
     locked: bool,
-) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> Launched eff [Ffi[StdFs]] {
     let mut front_args = args_new();
     args_push(inout front_args, in FRONT_COMMAND.as_bytes());
     args_push(inout front_args, in root);
@@ -1016,7 +1021,7 @@ fn run_package_session(
     in source: Slice[u8],
     in front: Front,
     locked: bool,
-) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> Launched eff [Ffi[StdFs]] {
     let loaded = @vesper/driver-front::load_script_package(inout s, in o, in path);
     if is_failure(loaded) {
         return Launched::LaunchDeclined;
@@ -1130,7 +1135,7 @@ fn exit_status(in answer: Slice[u8]) -> Option[u64] {
 // `vesper resolve --embed PATH`: the script's fence rewritten with the lock
 // of its dependency closure (script_embed.ves). Apply the same effect-row
 // checks as a script launch before rewriting a manifest.
-fn resolve_embed(in path: Slice[u8]) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+fn resolve_embed(in path: Slice[u8]) -> Launched eff [Ffi[StdFs], Ffi[StdEnv]] {
     let failure = read_failure(in path);
     if failure != 0 {
         return io_failed(in path, failure);
@@ -1212,8 +1217,7 @@ fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 // A script with no dependency: its front end parses and checks clean.
-fn embed_inputs_pure(in path: Slice[u8], in source: Slice[u8]) -> bool
-    eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn embed_inputs_pure(in path: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let mut front_args = args_new();
     args_push(inout front_args, in FRONT_COMMAND.as_bytes());
     args_push(inout front_args, in path);
@@ -1238,7 +1242,7 @@ fn embed_session_clean(
     in o: Options,
     in path: Slice[u8],
     in source: Slice[u8],
-) -> bool eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> bool eff [Ffi[StdFs]] {
     let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
     if load_input(inout s, in o, inout loaded, inout package) != 0 || package {
@@ -1266,7 +1270,7 @@ fn embed_inputs_with_dependencies(
     in front: Front,
     inout digests: ChunkSeq[u8],
     inout interfaces: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
     let records = front.deps.as_slice();
     let base = match script_directory(in path) {
         Option::Some(b) => b,
@@ -1290,7 +1294,7 @@ fn embed_package_inputs(
     in root: Slice[u8],
     inout digests: ChunkSeq[u8],
     inout interfaces: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> bool eff [Ffi[StdFs]] {
     let mut front_args = args_new();
     args_push(inout front_args, in FRONT_COMMAND.as_bytes());
     args_push(inout front_args, in root);
@@ -1343,4 +1347,10 @@ fn embed_package_inputs(
     let hashes = interface_digests(in projections.as_slice());
     interfaces.extend(in hashes.as_slice());
     true
+}
+
+struct Grants {
+    reads: ChunkSeq[u8],
+    writes: ChunkSeq[u8],
+    envs: ChunkSeq[u8],
 }

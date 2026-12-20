@@ -29,7 +29,17 @@ use @vesper/check-data::types::{
     fits_type_budget,
     types_new,
 };
-use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at};
+use @vesper/check-data::util::{
+    add,
+    copy_seq,
+    inc,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+};
 use @vesper/check-data::world::{Bounds, SpanRow, find_span, mode_of, set_by_symbol};
 use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types, replay_program};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
@@ -890,17 +900,7 @@ fn calls_input_from_lowered(
 ) -> CallsInput {
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The roots, interned before the names are written.
-    let mut root_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut start: u64 = 0;
-    for i in 0..((roots.len() +% 1)) {
-        let end_here = i == roots.len() || roots.try_get(i).unwrap_or(0) == NEWLINE;
-        if end_here {
-            if i > start {
-                root_syms.push(lw.low.ctx.names.intern(in roots[start..i]));
-            }
-            start = (i +% 1);
-        }
-    }
+    let root_syms = intern_roots(inout lw.low.ctx.names, in roots);
     if root_syms.is_empty() {
         return CallsInput {
             declined: CALLS_NO_ROOT,
@@ -1117,65 +1117,18 @@ fn put_section(
     if emit_effs && !put_effect_decls(in lw, inout o) {
         return false;
     }
-    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    o.push(lw.low.ast.fns.len());
-    for fi in 0..lw.low.ast.fns.len() {
-        let f = match lw.low.ast.fns.try_get(fi) {
-            Option::Some(f) => f,
-            Option::None => return false,
-        };
-        o.push(widen_u64(f.name));
-        // No fip flag. Preserve executable entry locations in the existing
-        // span fields. Library instance discovery also uses these fields
-        // for nested destructor selection, so retain its wire contract.
-        o.push(0);
-        if !library && fi < lw.low.ast.fn_spans.len() {
-            let span = match lw.low.ast.fn_spans.try_get(fi) {
-                Option::Some(span) => span,
-                Option::None => return false,
-            };
-            o.push(span.start);
-            o.push(span.end);
-        } else {
-            o.push(0);
-            o.push(0);
-        }
-        o.push(f.generic_count);
-        for gi in 0..f.generic_count {
-            match lw.low.ast.gens.try_get((f.generic_start +% gi)) {
-                Option::Some(g) => o.push(widen_u64(g.name)),
-                Option::None => return false,
-            }
-        }
-        o.push(f.param_count);
-        for pi in 0..f.param_count {
-            match lw.low.ast.pms.try_get((f.param_start +% pi)) {
-                Option::Some(p) => {
-                    o.push(widen_u64(p.name));
-                    o.push(widen_u64(p.pass));
-                    o.push(widen_u64(p.ty));
-                },
-                Option::None => return false,
-            }
-        }
-        o.push(widen_u64(f.result));
-        o.push(widen_u64(u32_at(in effect_types, fi)));
-        if f.has_body {
-            o.push((rows.len() / ROW_WORDS +% 1));
-            if !put_expr(in lw.low.ast, f.body, inout rows) {
-                return false;
-            }
-        } else {
-            o.push(0);
-        }
-    }
+    let rows = match function_rows(in lw, in effect_types, library, inout o) {
+        Option::Some(rows) => rows,
+        Option::None => return false,
+    };
     o.push(rows.len() / ROW_WORDS);
     o.extend(in rows.as_slice());
     // `world.calls`, by span.
     let n = lw.call_rows.len();
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    order.resize(n, 0);
     for i in 0..n {
-        order.push(i);
+        let _ = order.try_set(i, i);
     }
     sort_calls(in lw, inout order);
     o.push(n);
@@ -1202,20 +1155,16 @@ fn put_section(
     o.push(0);
     // Vtable stubs, by name (Rust's `DynObjects::stubs` is a BTreeMap).
     let mut stubs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    stubs.resize(lw.dyn_out.stubs.len(), 0);
     for i in 0..lw.dyn_out.stubs.len() {
-        stubs.push(u32_at(in lw.dyn_out.stubs, i));
-    }
-    // Each stub keeps its slot through the sort by name.
-    let mut unsorted: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..stubs.len() {
-        unsorted.push(u32_at(in stubs, i));
+        let _ = stubs.try_set(i, u32_at(in lw.dyn_out.stubs, i));
     }
     sort_by_name(in lw, inout stubs);
     o.push(stubs.len());
     for i in 0..stubs.len() {
         let name = u32_at(in stubs, i);
         o.push(widen_u64(name));
-        o.push(stub_slot(in unsorted, in lw.dyn_out.stub_slots, name));
+        o.push(stub_slot(in lw.dyn_out.stubs, in lw.dyn_out.stub_slots, name));
     }
     // Vtables: object type, value type, then each slot function with no
     // type arguments.
@@ -1249,6 +1198,67 @@ fn put_section(
         o.push(base | kind);
     }
     true
+}
+
+fn function_rows(
+    in lw: Lowered,
+    in effect_types: ChunkSeq[u32],
+    library: bool,
+    inout o: ChunkSeq[u64],
+) -> Option[ChunkSeq[u64]] {
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    o.push(lw.low.ast.fns.len());
+    for fi in 0..lw.low.ast.fns.len() {
+        let f = match lw.low.ast.fns.try_get(fi) {
+            Option::Some(f) => f,
+            Option::None => return Option::None,
+        };
+        o.push(widen_u64(f.name));
+        // No fip flag. Preserve executable entry locations in the existing
+        // span fields. Library instance discovery also uses these fields
+        // for nested destructor selection, so retain its wire contract.
+        o.push(0);
+        if !library && fi < lw.low.ast.fn_spans.len() {
+            let span = match lw.low.ast.fn_spans.try_get(fi) {
+                Option::Some(span) => span,
+                Option::None => return Option::None,
+            };
+            o.push(span.start);
+            o.push(span.end);
+        } else {
+            o.push(0);
+            o.push(0);
+        }
+        o.push(f.generic_count);
+        for gi in 0..f.generic_count {
+            match lw.low.ast.gens.try_get((f.generic_start +% gi)) {
+                Option::Some(g) => o.push(widen_u64(g.name)),
+                Option::None => return Option::None,
+            }
+        }
+        o.push(f.param_count);
+        for pi in 0..f.param_count {
+            match lw.low.ast.pms.try_get((f.param_start +% pi)) {
+                Option::Some(p) => {
+                    o.push(widen_u64(p.name));
+                    o.push(widen_u64(p.pass));
+                    o.push(widen_u64(p.ty));
+                },
+                Option::None => return Option::None,
+            }
+        }
+        o.push(widen_u64(f.result));
+        o.push(widen_u64(u32_at(in effect_types, fi)));
+        if f.has_body {
+            o.push((rows.len() / ROW_WORDS +% 1));
+            if !put_expr(in lw.low.ast, f.body, inout rows) {
+                return Option::None;
+            }
+        } else {
+            o.push(0);
+        }
+    }
+    Option::Some(rows)
 }
 
 fn needs_verifiers(in lw: Lowered, det_float: bool) -> bool {
@@ -1379,12 +1389,14 @@ fn native_call_row(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id
     if failure == NO_NAME {
         return lw.low.ctx.types.empty_row;
     }
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout lw.low.ctx.types.work.ids);
     args.push(u32_at(in lw.low.ctx.types.items, widen_u64(failure)));
     let mut kept = ChunkSeq::new[EffNode]();
     let name = lw.low.ctx.names.lookup(in FAIL_NAME.as_bytes());
     kept.push(EffNode { name, label: 0, a: 0, n: 1 });
-    lw.low.ctx.types.mk_row(in kept, in args, 0)
+    let row = lw.low.ctx.types.mk_row(in kept, in args, 0);
+    return_vector[u32](inout lw.low.ctx.types.work.ids, sink args);
+    row
 }
 
 // Stage 2's function rows hold their effects as a row of the type table,
@@ -1396,7 +1408,7 @@ fn effect_types(
     native_entry: bool,
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut by_name: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut by_name = take_vector[u32](inout lw.low.ctx.types.work.ids);
     for fi in 0..lw.low.ast.fns.len() {
         let (name, row) = match lw.low.ast.fns.try_get(fi) {
             Option::Some(f) => (f.name, f.effects),
@@ -1429,6 +1441,7 @@ fn effect_types(
         }
         let ok = lw.low.program.ops.try_set((at +% 1), widen_u64((ty1 -% 1)));
     }
+    return_vector[u32](inout lw.low.ctx.types.work.ids, sink by_name);
     r#out
 }
 
@@ -1440,11 +1453,10 @@ pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[
     let mut lw = checked;
     let views = element_view_sites(in lw);
     let rows = effect_types(inout lw, false);
-    let mut facts = ChunkSeq::new[u64]();
-    put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout facts);
-    if !put_replay_handler_facts(inout lw.low, inout facts) {
-        return ChunkSeq::new[u8]();
-    }
+    let facts = match replay_facts(inout lw, in os) {
+        Option::Some(words) => words,
+        Option::None => return ChunkSeq::new[u8](),
+    };
     let mut proof = replay_program(in lw.low.program, in lw.low.ctx.types, in lw.low.ctx.names);
     if proof.is_empty()
         || !replay_signatures(in lw, in rows, inout proof)
@@ -1476,6 +1488,15 @@ pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[
         }
     }
     proof
+}
+
+fn replay_facts(inout lw.{low, foreign}: Lowered, in os: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    let mut facts = ChunkSeq::new[u64]();
+    put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout facts);
+    if !put_replay_handler_facts(inout lw.low, inout facts) {
+        return Option::None;
+    }
+    Option::Some(facts)
 }
 
 fn proof_number(inout proof: ChunkSeq[u8], number: u64) {
@@ -2083,4 +2104,19 @@ fn span_before(in lw: Lowered, x: u64, y: u64) -> bool {
         (Option::Some(a), Option::Some(b)) => a.s0 < b.s0 || (a.s0 == b.s0 && a.s1 < b.s1),
         _ => false,
     }
+}
+
+fn intern_roots(inout names: Names, in roots: Slice[u8]) -> ChunkSeq[u32] {
+    let mut root_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut start: u64 = 0;
+    for i in 0..((roots.len() +% 1)) {
+        let end_here = i == roots.len() || roots.try_get(i).unwrap_or(0) == NEWLINE;
+        if end_here {
+            if i > start {
+                root_syms.push(names.intern(in roots[start..i]));
+            }
+            start = (i +% 1);
+        }
+    }
+    root_syms
 }

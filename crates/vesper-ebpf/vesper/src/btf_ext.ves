@@ -315,6 +315,12 @@ fn part(in ext: Slice[u8], hdr: u64, i: u64, inout lo: u64, inout hi: u64) -> u6
     0
 }
 
+struct ExtRecords {
+    rs: ChunkSeq[u64],
+    names: ChunkSeq[u64],
+    slots: ChunkSeq[u64],
+}
+
 pub fn parse_ext(
     in tab: Slice[u64],
     in idx: Slice[u64],
@@ -344,7 +350,11 @@ pub fn parse_ext(
     if p0 != 0 {
         return err(p0, 0, 0);
     }
-    let mut rs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut records_buf = ExtRecords {
+        rs: ChunkSeq::new[u64](),
+        names: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[u64](),
+    };
     let c0 = records(
         in ext,
         lo,
@@ -352,18 +362,16 @@ pub fn parse_ext(
         in strs,
         in section,
         FUNC_REC_SIZE,
-        inout rs,
+        inout records_buf.rs,
         inout rec,
         inout bad,
     );
     if c0 != 0 {
         return err(c0, bad, 0);
     }
-    let nf = rs.len();
-    let mut names: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nf);
-    let mut slots: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nf);
+    let nf = records_buf.rs.len();
     for i in 0..nf {
-        let r = match rs.try_get(i) {
+        let r = match records_buf.rs.try_get(i) {
             Option::Some(v) => v,
             Option::None => 0,
         };
@@ -378,40 +386,40 @@ pub fn parse_ext(
         }
         // a stable insertion by slot
         let slot = off >> 3;
-        let mut at = slots.len();
+        let mut at = records_buf.slots.len();
         loop {
-            if at == 0 || wd(in slots.as_slice(), at -% 1) <= slot {
+            if at == 0 || wd(in records_buf.slots.as_slice(), at -% 1) <= slot {
                 break;
             }
             at = at -% 1;
         }
-        names.push(0);
-        slots.push(0);
-        let mut j = slots.len();
+        records_buf.names.push(0);
+        records_buf.slots.push(0);
+        let mut j = records_buf.slots.len();
         loop {
             if j <= (at +% 1) {
                 break;
             }
-            let pn = wd(in names.as_slice(), j -% 2);
-            let ps = wd(in slots.as_slice(), j -% 2);
-            names.try_set(j -% 1, pn);
-            slots.try_set(j -% 1, ps);
+            let pn = wd(in records_buf.names.as_slice(), j -% 2);
+            let ps = wd(in records_buf.slots.as_slice(), j -% 2);
+            records_buf.names.try_set(j -% 1, pn);
+            records_buf.slots.try_set(j -% 1, ps);
             j = j -% 1;
         }
-        names.try_set(at, tf(in tab, in idx, ty, 1));
-        slots.try_set(at, slot);
+        records_buf.names.try_set(at, tf(in tab, in idx, ty, 1));
+        records_buf.slots.try_set(at, slot);
     }
     r#out.push(nf);
     for i in 0..nf {
-        r#out.push(wd(in names.as_slice(), i));
-        r#out.push(wd(in slots.as_slice(), i));
+        r#out.push(wd(in records_buf.names.as_slice(), i));
+        r#out.push(wd(in records_buf.slots.as_slice(), i));
     }
     // line info
     let p1 = part(in ext, hdr, 1, inout lo, inout hi);
     if p1 != 0 {
         return err(p1, 0, 0);
     }
-    rs.clear();
+    records_buf.rs.clear();
     let c1 = records(
         in ext,
         lo,
@@ -419,17 +427,17 @@ pub fn parse_ext(
         in strs,
         in section,
         LINE_REC_SIZE,
-        inout rs,
+        inout records_buf.rs,
         inout rec,
         inout bad,
     );
     if c1 != 0 {
         return err(c1, bad, 0);
     }
-    let nl = rs.len();
+    let nl = records_buf.rs.len();
     r#out.push(nl);
     for i in 0..nl {
-        let r = match rs.try_get(i) {
+        let r = match records_buf.rs.try_get(i) {
             Option::Some(v) => v,
             Option::None => 0,
         };
@@ -450,7 +458,7 @@ pub fn parse_ext(
     if p2 != 0 {
         return err(p2, 0, 0);
     }
-    rs.clear();
+    records_buf.rs.clear();
     let c2 = records(
         in ext,
         lo,
@@ -458,19 +466,20 @@ pub fn parse_ext(
         in strs,
         in section,
         LINE_REC_SIZE,
-        inout rs,
+        inout records_buf.rs,
         inout rec,
         inout bad,
     );
     if c2 != 0 {
         return err(c2, bad, 0);
     }
-    let nr = rs.len();
+    let nr = records_buf.rs.len();
     r#out.push(nr);
-    let mut access: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](MAX_LOCAL_DEPTH);
-    let mut tree: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](MAX_LOCAL_DEPTH);
+    // Line and function indexes are finished. Reuse their storage for relocations.
+    records_buf.names.clear();
+    records_buf.slots.clear();
     for i in 0..nr {
-        let r = match rs.try_get(i) {
+        let r = match records_buf.rs.try_get(i) {
             Option::Some(v) => v,
             Option::None => 0,
         };
@@ -479,8 +488,8 @@ pub fn parse_ext(
             return err(9, kind, 0);
         }
         let (sat, sn) = name_span(in strs, le32(in ext, r +% 8));
-        // the access string's parts
-        access.clear();
+        // the records_buf.names string's parts
+        records_buf.names.clear();
         let mut start = sat;
         let end = sat +% sn;
         let mut j = sat;
@@ -490,7 +499,7 @@ pub fn parse_ext(
                 if !ok {
                     return err(10, start, j -% start);
                 }
-                access.push(v);
+                records_buf.names.push(v);
                 if j == end {
                     break;
                 }
@@ -503,17 +512,24 @@ pub fn parse_ext(
         if s != 0 {
             return err(s, bad, 0);
         }
-        tree.clear();
-        let c = local_depth(in tab, in idx, le32(in ext, r +% 4), 0, inout tree, inout bad);
+        records_buf.slots.clear();
+        let c = local_depth(
+            in tab,
+            in idx,
+            le32(in ext, r +% 4),
+            0,
+            inout records_buf.slots,
+            inout bad,
+        );
         if c != 0 {
             return err(c, bad, 0);
         }
         r#out.push(off >> 3);
         r#out.push(kind);
-        r#out.push(access.len());
-        r#out.extend(in access.as_slice());
-        r#out.push(tree.len());
-        r#out.extend(in tree.as_slice());
+        r#out.push(records_buf.names.len());
+        r#out.extend(in records_buf.names.as_slice());
+        r#out.push(records_buf.slots.len());
+        r#out.extend(in records_buf.slots.as_slice());
     }
     r#out
 }

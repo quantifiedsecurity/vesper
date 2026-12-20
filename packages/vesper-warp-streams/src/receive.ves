@@ -1,0 +1,281 @@
+// Received frames: STREAM, RESET_STREAM, STOP_SENDING, MAX_*, *_BLOCKED and CRYPTO reach the stream layer.
+// A check that fails leaves the stream as far as it got, as the Rust stream layer does, so each helper
+// answers an error code (0 for none) and the caller stores the stream before raising it.
+use self::{
+    CRYPTO_BUFFER_EXCEEDED,
+    FINAL_SIZE_ERROR,
+    FLOW_CONTROL_ERROR,
+    FRAME_ENCODING_ERROR,
+    FRAME_TYPE_CRYPTO,
+    NONE,
+    SPACE_APPLICATION,
+    STREAM_ID_INDEX_SHIFT,
+    STREAM_LIMIT_ERROR,
+    STREAM_STATE_ERROR,
+    Stream,
+    StreamEvent,
+    StreamSet,
+    TransportError,
+    UNI,
+    consume,
+    crypto_on_frame,
+    event,
+    find,
+    flag,
+    is_local,
+    kind_of,
+    max64,
+    new_stream,
+    num,
+    r_highest,
+    r_insert,
+    recv_flags_of,
+    s_reset_now,
+    stream_at,
+    stream_id_of,
+    stream_is_uni,
+    stream_put,
+    stream_recv_state,
+    stream_send_state,
+};
+use @vesper/warp::{FrameW, RecvErr, RecvState, SendState, Sp};
+use @vesper/warp::frame::fr_type;
+use @vesper/warp::{recv_stream_check_data, recv_stream_check_reset};
+
+fn recv_code(e: RecvErr) -> u64 {
+    match e {
+        RecvErr::FrameEncoding => FRAME_ENCODING_ERROR,
+        RecvErr::FinalSize => FINAL_SIZE_ERROR,
+        RecvErr::FlowControl => FLOW_CONTROL_ERROR,
+    }
+}
+
+// The code and end offset of a STREAM frame's checks.
+fn check_data(off: u64, len: u64, fin: bool, s: Stream) -> (u64, u64) {
+    handle Fail[RecvErr] in {
+        (0, recv_stream_check_data(off, len, fin, recv_flags_of(s), r_highest(s), s.r_max))
+    } with {
+        return v => v,
+        raise(e, k) => (recv_code(e), 0),
+    }
+}
+
+fn check_reset(final_size: u64, s: Stream) -> u64 {
+    handle Fail[RecvErr] in {
+        recv_stream_check_reset(final_size, recv_flags_of(s), r_highest(s), s.r_max);
+        0
+    } with {
+        return v => v,
+        raise(e, k) => recv_code(e),
+    }
+}
+
+// The stream a peer frame names, opening peer streams implicitly (RFC 9000 sections 2.1 and 3.2): its index,
+// or NONE for a stream already closed (a late retransmission, ignored). The code is non-zero for a violation.
+fn stream_for_frame(inout set: StreamSet, id: u64, wants_send: bool) -> (u64, u64) {
+    let uni = stream_is_uni(id);
+    let k = kind_of(uni);
+    let index = id >> STREAM_ID_INDEX_SHIFT;
+    if is_local(in set, id) {
+        if index >= num(in set.local_opened, k) || (uni && !wants_send) {
+            return (STREAM_STATE_ERROR, NONE);
+        }
+    } else {
+        if uni && wants_send {
+            return (STREAM_STATE_ERROR, NONE);
+        }
+        if index >= num(in set.local_max_streams, k) {
+            return (STREAM_LIMIT_ERROR, NONE);
+        }
+        while num(in set.remote_opened, k) <= index {
+            let opened = num(in set.remote_opened, k);
+            let created = stream_id_of(!set.server, uni, opened);
+            set.remote_opened.try_set(k, opened +% 1);
+            set.stats.streams_opened_remote = set.stats.streams_opened_remote +% 1;
+            new_stream(inout set, created);
+            event(inout set, StreamEvent::EvOpened { id: created });
+        }
+    }
+    (0, find(in set, id))
+}
+
+fn fail(code: u64, frame_type: u64) -> () eff [Fail[TransportError]] {
+    Fail::raise(TransportError { code, frame_type });
+}
+
+// Applies one received frame; the spans of `f` name bytes of `buf`. Frames this layer does not own are
+// ignored.
+pub fn set_on_frame(
+    inout set: StreamSet,
+    f: FrameW,
+    in buf: Slice[u8]
+) -> () eff [Fail[TransportError]] {
+    let ft = fr_type(f);
+    match f {
+        FrameW::Stream { stream_id, offset, data, fin, has_length } => {
+            let (code, i) = stream_for_frame(inout set, stream_id, false);
+            if code != 0 {
+                fail(code, ft);
+            }
+            if i == NONE {
+                return;
+            }
+            let bytes = buf[data.start..(data.start +% data.len)];
+            let mut s = stream_at(in set, i);
+            // `RecvStream::on_data`
+            let before = r_highest(s);
+            let (ccode, end) = check_data(offset, data.len, fin, s);
+            if ccode != 0 {
+                fail(ccode, ft);
+            }
+            let mut grew: u64 = 0;
+            let mut icode: u64 = 0;
+            if !s.has_rreset {
+                if fin {
+                    s.has_final = true;
+                    s.final_size = end;
+                }
+                if r_insert(inout set, inout s, offset, in bytes) {
+                    grew = r_highest(s) -% before;
+                } else {
+                    icode = FLOW_CONTROL_ERROR;
+                }
+            }
+            stream_put(inout set, i, s);
+            if icode != 0 {
+                fail(icode, ft);
+            }
+            set.stats.stream_bytes_received = set.stats.stream_bytes_received +% data.len;
+            set.rx_highest = set.rx_highest +% grew;
+            if set.rx_highest > set.rx_max_data {
+                fail(FLOW_CONTROL_ERROR, ft);
+            }
+            let mut r = stream_at(in set, i);
+            let ready = r.rst.contig > r.rst.read || match stream_recv_state(r) {
+                RecvState::DataRecvd => true,
+                _ => false,
+            };
+            if ready && !r.readable_signalled && !r.has_rreset {
+                r.readable_signalled = true;
+                stream_put(inout set, i, r);
+                event(inout set, StreamEvent::EvReadable { id: stream_id });
+            }
+        },
+        FrameW::ResetStream { stream_id, error_code, final_size } => {
+            let (code, i) = stream_for_frame(inout set, stream_id, false);
+            if code != 0 {
+                fail(code, ft);
+            }
+            if i == NONE {
+                return;
+            }
+            let mut s = stream_at(in set, i);
+            let was_reset = s.has_rreset;
+            // `RecvStream::on_reset`
+            let before = r_highest(s);
+            let ccode = check_reset(final_size, s);
+            if ccode != 0 {
+                fail(ccode, ft);
+            }
+            let done = match stream_recv_state(s) {
+                RecvState::DataRecvd | RecvState::DataRead => true,
+                _ => false,
+            };
+            let mut grew: u64 = 0;
+            let mut released: u64 = 0;
+            if !(s.has_rreset || done) {
+                s.has_final = true;
+                s.final_size = final_size;
+                s.has_rreset = true;
+                s.rreset_code = error_code;
+                s.rreset_final = final_size;
+                s.r_max_pending = false;
+                s.stop_pending = false;
+                released = final_size -% s.rst.read;
+                grew = final_size -% before;
+            }
+            stream_put(inout set, i, s);
+            set.rx_highest = set.rx_highest +% grew;
+            if set.rx_highest > set.rx_max_data {
+                fail(FLOW_CONTROL_ERROR, ft);
+            }
+            if !was_reset && s.has_rreset {
+                consume(inout set, released);
+                event(inout set, StreamEvent::EvReset { stream_id, error_code });
+            }
+        },
+        FrameW::StopSending { stream_id, error_code } => {
+            let (code, i) = stream_for_frame(inout set, stream_id, true);
+            if code != 0 {
+                fail(code, ft);
+            }
+            if i == NONE {
+                return;
+            }
+            let mut s = stream_at(in set, i);
+            let received = match stream_send_state(s) {
+                SendState::DataRecvd => true,
+                _ => false,
+            };
+            if !s.has_reset && !received {
+                s_reset_now(inout set, inout s, error_code);
+                stream_put(inout set, i, s);
+                event(inout set, StreamEvent::EvStopSending { stream_id, error_code });
+            }
+        },
+        FrameW::MaxStreamData { stream_id, max } => {
+            let (code, i) = stream_for_frame(inout set, stream_id, true);
+            if code != 0 {
+                fail(code, ft);
+            }
+            if i == NONE {
+                return;
+            }
+            let mut s = stream_at(in set, i);
+            if max > s.s_max {
+                s.s_max = max;
+                if s.want_writable && !s.has_reset {
+                    s.want_writable = false;
+                    stream_put(inout set, i, s);
+                    event(inout set, StreamEvent::EvWritable { id: stream_id });
+                } else {
+                    stream_put(inout set, i, s);
+                }
+            }
+        },
+        FrameW::StreamDataBlocked { stream_id, limit } => {
+            // Informational (section 4.1); it still opens and checks the stream.
+            let (code, i) = stream_for_frame(inout set, stream_id, false);
+            if code != 0 {
+                fail(code, ft);
+            }
+        },
+        FrameW::MaxData { max } => {
+            set.tx_max_data = max64(set.tx_max_data, max);
+        },
+        FrameW::MaxStreams { uni, max } => {
+            let k = kind_of(uni);
+            set.peer_max_streams.try_set(k, max64(num(in set.peer_max_streams, k), max));
+        },
+        FrameW::Crypto { offset, data } => {
+            // Only 1-RTT packets are processed here.
+            let bytes = buf[data.start..(data.start +% data.len)];
+            if !crypto_on_frame(inout set, SPACE_APPLICATION, offset, in bytes) {
+                fail(CRYPTO_BUFFER_EXCEEDED, ft);
+            }
+        },
+        _ => {},
+    }
+}
+
+// A CRYPTO frame received in `space` (for the handshake layer).
+pub fn set_on_crypto_frame(
+    inout set: StreamSet,
+    space: u64,
+    offset: u64,
+    in data: Slice[u8]
+) -> () eff [Fail[TransportError]] {
+    if !crypto_on_frame(inout set, space, offset, in data) {
+        fail(CRYPTO_BUFFER_EXCEEDED, FRAME_TYPE_CRYPTO);
+    }
+}

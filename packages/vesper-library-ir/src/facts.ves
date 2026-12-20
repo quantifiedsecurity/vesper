@@ -6,7 +6,17 @@
 
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, TyPass, Types, default_type, substitute};
-use @vesper/check-data::util::{add, inc, n32, u32_at, u8_at, w};
+use @vesper/check-data::util::{
+    WorkVectors,
+    add,
+    inc,
+    n32,
+    return_vector,
+    take_vector,
+    u32_at,
+    u8_at,
+    w,
+};
 use @vesper/check-data::world::{Bounds, Known, World, mode_of, vector_words};
 use @vesper/check-layout::{L_SCALAR, Layouts, layout_of};
 use @vesper/codegen-calls::instances::contains_function;
@@ -121,9 +131,11 @@ fn holds_visit(in t: Types, in wd: World, ty: u32, inout seen: ChunkSeq[u32]) ->
     found
 }
 
-pub fn holds_sequence(in t: Types, in wd: World, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    holds_visit(in t, in wd, ty, inout seen)
+pub fn holds_sequence(inout t: Types, in wd: World, ty: u32) -> bool {
+    let mut seen = take_vector[u32](inout t.work.ids);
+    let answer = holds_visit(in t, in wd, ty, inout seen);
+    return_vector[u32](inout t.work.ids, sink seen);
+    answer
 }
 
 // `fip::type_mentions_box`: `Box` anywhere in the type's own words.
@@ -231,8 +243,10 @@ fn contains_box_visit(inout t: Types, in wd: World, ty: u32, inout seen: ChunkSe
 }
 
 pub fn type_contains_box(inout t: Types, in wd: World, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    contains_box_visit(inout t, in wd, ty, inout seen)
+    let mut seen = take_vector[u32](inout t.work.ids);
+    let answer = contains_box_visit(inout t, in wd, ty, inout seen);
+    return_vector[u32](inout t.work.ids, sink seen);
+    answer
 }
 
 // `fip::drop_visit` with `unknown` set: `may_need_drop`.
@@ -304,8 +318,10 @@ fn drop_visit(
 }
 
 pub fn may_need_drop(inout t: Types, in names: Names, in wd: World, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    drop_visit(inout t, in names, in wd, ty, inout seen)
+    let mut seen = take_vector[u32](inout t.work.ids);
+    let answer = drop_visit(inout t, in names, in wd, ty, inout seen);
+    return_vector[u32](inout t.work.ids, sink seen);
+    answer
 }
 
 // `type_facts` of tests/common/inline_words.rs.
@@ -319,7 +335,7 @@ pub fn type_facts(
     let lid = layout_of(inout ls, inout t, inout names, in wd, ty);
     let laid = lid != NONE32;
     let aggregate = !laid || ls.node(lid).kind != L_SCALAR;
-    let sequence = holds_sequence(in t, in wd, ty);
+    let sequence = holds_sequence(inout t, in wd, ty);
     let boxed = mentions_box(in t, in wd, ty) || type_contains_box(inout t, in wd, ty);
     let function = contains_function(inout t, in wd, ty);
     let mut f: u64 = 0;
@@ -437,15 +453,21 @@ fn is_try_get(in p: Program, fx: FactNames, inst: InstRow) -> bool {
 
 // `fip::borrowed_scrutinees` (`params` set) or `ir_inline::view_scrutinees`
 // (`params` clear) of function `f`: per value id, 1 when it is in the set.
-pub fn scrutinees(in p: Program, fx: FactNames, f: FnRow, params: bool) -> ChunkSeq[u8] {
-    let mut matched: ChunkSeq[u8] = ChunkSeq::new[u8]();
+pub fn scrutinees(
+    inout work.{bytes}: WorkVectors,
+    in p: Program,
+    fx: FactNames,
+    f: FnRow,
+    params: bool,
+) -> ChunkSeq[u8] {
+    let mut matched = take_vector[u8](inout work.bytes);
     for bi in 0..f.bc {
         let b = p.block(add(f.b0, bi));
         if b.term == Term::Match {
             let fresh = set_flag(inout matched, p.op(b.ta));
         }
     }
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut names = take_vector[u8](inout work.bytes);
     if params {
         // header: np, np x (name, pass, k, k paths, type, start, end)
         let np = p.op(f.ha);
@@ -489,12 +511,15 @@ pub fn scrutinees(in p: Program, fx: FactNames, f: FnRow, params: bool) -> Chunk
             break;
         }
     }
+    return_vector[u8](inout work.bytes, sink names);
+    return_vector[u8](inout work.bytes, sink matched);
     r#out
 }
 
 // Whether `f` matches a borrowed non-copy place that is not an element
 // view (`W_BORROWED_MATCH`, `ir_inline::inlinable`'s "borrowed match").
 pub fn borrowed_match(
+    inout work.{bytes}: WorkVectors,
     in t: Types,
     in names: Names,
     in wd: World,
@@ -504,8 +529,8 @@ pub fn borrowed_match(
     in value_types: ChunkSeq[u32],
     in bounds: Bounds,
 ) -> bool {
-    let borrowed = scrutinees(in p, fx, f, true);
-    let views = scrutinees(in p, fx, f, false);
+    let borrowed = scrutinees(inout work, in p, fx, f, true);
+    let views = scrutinees(inout work, in p, fx, f, false);
     for v in 0..borrowed.len() {
         if !flag(in borrowed, v) || flag(in views, v) {
             continue;

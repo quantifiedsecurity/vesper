@@ -131,7 +131,7 @@ fn provider_of(in o: Options) -> Str {
 }
 
 // The `source_blake3` of one arm in a child's report, as a JSON string.
-fn child_source(in report: Slice[u8], in arm: Str, inout w: JsonOut) {
+fn child_source(in report: Slice[u8], in arm: Str, inout w.{bytes}: JsonOut) {
     if let Option::Some(a) = member(in report, in arm) {
         if let Option::Some(s) = member(in report[a.start..a.end], in SOURCE_FIELD) {
             let from = a.start +% s.start;
@@ -170,14 +170,14 @@ fn child_outcome(in o: Options, in batch: Batch, inconclusive: bool, inout outco
     let plan = layout_plan(o.layout_seed, wrapping_u32(run));
     let start = report_start(in batch, run);
     let end = batch.ends.try_get(run).unwrap_or(start);
-    let mut child: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !canonical_json(in batch.reports[start..end], inout child) {
-        child.extend(in batch.reports[start..end]);
-    }
     let mut w = json_out(false);
     begin_object(inout w);
     key(inout w, in "child");
-    w.bytes.extend(in child.as_slice());
+    let start_child = w.bytes.len();
+    if !canonical_json(in batch.reports[start..end], inout w.bytes) {
+        w.bytes.truncate(start_child);
+        w.bytes.extend(in batch.reports[start..end]);
+    }
     key(inout w, in "error");
     string_bytes(inout w, in batch.message.as_slice());
     key(inout w, in "layout_run");
@@ -285,7 +285,29 @@ fn render_complete(
     string(inout w, in provider_of(in o));
     key(inout w, in "schema");
     string(inout w, in SCHEMA);
-    let mut rank_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let median = regression_bp_bounds(survival.analysis.median_upper);
+    outcome.text.extend(in o.path.as_slice());
+    put(inout outcome.text, in " vs ");
+    outcome.text.extend(in o.baseline.as_slice());
+    put(inout outcome.text, in ": ");
+    push_decimal(inout outcome.text, o.layouts);
+    put(
+        inout outcome.text,
+        in " randomized layouts (heap offset, stack padding, environment size), provider ",
+    );
+    put(inout outcome.text, in provider_of(in o));
+    put(inout outcome.text, in " (");
+    put(inout outcome.text, in metric_unit(metric));
+    put(inout outcome.text, in ")\nmedian upper ratio: ");
+    signed(inout outcome.text, median.floor);
+    put(inout outcome.text, in "..");
+    signed(inout outcome.text, median.ceil);
+    put(inout outcome.text, in " basis points; layout verdict: ");
+    put(inout outcome.text, in verdict);
+    if survival.verdict == VERDICT_DOES_NOT_SURVIVE {
+        put(inout outcome.text, in " (the difference may be a layout artifact)");
+    }
+    put(inout outcome.text, in "\nlayouts move data and stack placement only, not machine code\n");
     if o.signed_rank {
         let mut rank_json = json_out(false);
         signed_rank_report(
@@ -293,7 +315,7 @@ fn render_complete(
             metric,
             RankSource::RankLayouts,
             inout rank_json,
-            inout rank_text,
+            inout outcome.text,
         );
         key(inout w, in "signed_rank");
         w.bytes.extend(in rank_json.bytes.as_slice());
@@ -303,33 +325,7 @@ fn render_complete(
     key(inout w, in "unit");
     string(inout w, in metric_unit(metric));
     end_object(inout w);
-    let median = regression_bp_bounds(survival.analysis.median_upper);
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    text.extend(in o.path.as_slice());
-    put(inout text, in " vs ");
-    text.extend(in o.baseline.as_slice());
-    put(inout text, in ": ");
-    push_decimal(inout text, o.layouts);
-    put(
-        inout text,
-        in " randomized layouts (heap offset, stack padding, environment size), provider ",
-    );
-    put(inout text, in provider_of(in o));
-    put(inout text, in " (");
-    put(inout text, in metric_unit(metric));
-    put(inout text, in ")\nmedian upper ratio: ");
-    signed(inout text, median.floor);
-    put(inout text, in "..");
-    signed(inout text, median.ceil);
-    put(inout text, in " basis points; layout verdict: ");
-    put(inout text, in verdict);
-    if survival.verdict == VERDICT_DOES_NOT_SURVIVE {
-        put(inout text, in " (the difference may be a layout artifact)");
-    }
-    put(inout text, in "\nlayouts move data and stack placement only, not machine code\n");
     outcome.data.extend(in w.bytes.as_slice());
-    outcome.text.extend(in text.as_slice());
-    outcome.text.extend(in rank_text.as_slice());
     if o.has_threshold {
         match analysis.decision {
             Decision::Pass => (),
@@ -498,14 +494,18 @@ pub fn measure_laid_out(
     write_plan(inout layout, plan, Option::Some(env_padding_len()));
     // The report with `"layout":{...}` as its last member, re-written sorted.
     if !outcome.data.is_empty() {
-        let mut spliced: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        spliced.extend(in outcome.data.as_slice()[0..((outcome.data.len()) -% 1)]);
-        put(inout spliced, in LAYOUT_KEY);
-        spliced.extend(in layout.bytes.as_slice());
-        spliced.push(CLOSE_BRACE);
+        let last = outcome.data.len() -% 1;
+        let closing = outcome.data.try_get(last).unwrap_or(CLOSE_BRACE);
+        outcome.data.truncate(last);
+        put(inout outcome.data, in LAYOUT_KEY);
+        outcome.data.extend(in layout.bytes.as_slice());
+        outcome.data.push(CLOSE_BRACE);
         let mut sorted: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if canonical_json(in spliced.as_slice(), inout sorted) {
+        if canonical_json(in outcome.data.as_slice(), inout sorted) {
             outcome.data = sorted;
+        } else {
+            outcome.data.truncate(last);
+            outcome.data.push(closing);
         }
     }
     result

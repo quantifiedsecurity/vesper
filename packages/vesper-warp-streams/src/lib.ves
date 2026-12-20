@@ -1,0 +1,1636 @@
+// @vesper/warp-streams: one connection's QUIC stream layer, sans I/O. Stream IDs and MAX_STREAMS limits
+// per direction (RFC 9000 sections 2.1 and 4.6), connection and stream credit (4.1 to 4.5), *_BLOCKED
+// signalling, CRYPTO buffers per packet-number space (19.6), packet building (`set_fill`) and the
+// per-packet frame record that turns RFC 9002 acknowledgement and loss events into section 13.3 repairs.
+// The byte rings, bitmaps, state machines and checks are `@vesper/warp`'s (`send_buf_*`, `recv_buf_*`,
+// `send_stream_*`, `recv_stream_*`); this package holds the stream table, the pools of rings, the control
+// frame queues, the event queue and the frame records.
+//
+// Every ring lives in one arena per kind: slot `k` of the send arena is bytes `[k * send_buffer,
+// (k + 1) * send_buffer)` and words `[k * words, (k + 1) * words)` of the two bitmaps. A closed stream
+// returns its slot to a free stack and a new stream takes the top slot, as the Rust pools did.
+use @vesper/warp::{
+    CfgErr,
+    FrameErr,
+    FrameW,
+    PeerErr,
+    PeerParams,
+    RecvErr,
+    RecvFlags,
+    RecvSt,
+    RecvState,
+    SendFlags,
+    SendSt,
+    SendState,
+    Sp,
+    StreamCfg,
+    frame_encode_crypto_header,
+    frame_encode_stream_header,
+    frame_stream_header_len,
+    recv_buf_insert,
+    recv_buf_new,
+    recv_buf_read,
+    recv_buf_reset_for_reuse,
+    recv_stream_check_data,
+    recv_stream_check_reset,
+    recv_stream_state,
+    send_buf_copy_out,
+    send_buf_discard,
+    send_buf_new,
+    send_buf_next_lost,
+    send_buf_on_ack,
+    send_buf_on_lost,
+    send_buf_reset_for_reuse,
+    send_buf_take_new,
+    send_buf_write,
+    send_stream_credit,
+    send_stream_fin_due,
+    send_stream_state,
+    stream_config_check,
+    stream_peer_limits_check,
+    stream_peer_raise_check,
+    stream_send_credit,
+};
+
+pub use self::receive::{set_on_crypto_frame, set_on_frame};
+pub use self::send::{set_fill, set_has_pending};
+pub use self::loss::{
+    set_commit,
+    set_on_all_packets_lost,
+    set_on_packet_acked,
+    set_on_packet_lost,
+    set_requeue,
+};
+
+pub const NONE: u64 = 18446744073709551615;
+
+// The low two bits of a stream ID (RFC 9000 section 2.1) and the index above them.
+pub const STREAM_ID_INITIATOR_BIT: u64 = 1;
+pub const STREAM_ID_UNI_BIT: u64 = 2;
+pub const STREAM_ID_INDEX_SHIFT: u64 = 2;
+
+pub const BIDI: u64 = 0;
+pub const UNI: u64 = 1;
+pub const KINDS: u64 = 2;
+pub const SPACES: u64 = 3;
+pub const SPACE_APPLICATION: u64 = 2;
+pub const BITS_PER_WORD: u64 = 64;
+
+// Credit is re-advertised once a half of a window was consumed.
+pub const CREDIT_UPDATE_DIVISOR: u64 = 2;
+pub const MIN_STREAM_FRAME_ROOM: u64 = 8;
+pub const REFUSED_BITS: u64 = 64;
+pub const MAX_FRAMES_PER_PACKET: u64 = 16;
+pub const MAX_CID_FRAMES: u64 = 8;
+pub const MAX_NEW_TOKEN_LEN: u64 = 128;
+pub const MAX_CID_LEN: u64 = 20;
+pub const RESET_TOKEN_LEN: u64 = 16;
+pub const MAX_URGENCY: u64 = 7;
+pub const DEFAULT_URGENCY: u64 = 3;
+pub const VARINT_MAX: u64 = 4611686018427387903;
+pub const CRYPTO_HEADER_MAX: u64 = 13;
+pub const FRAME_TYPE_CRYPTO: u64 = 6;
+
+// RFC 9000 section 20.1 transport error codes this layer raises (and the others a caller may need).
+pub const FLOW_CONTROL_ERROR: u64 = 3;
+pub const STREAM_LIMIT_ERROR: u64 = 4;
+pub const STREAM_STATE_ERROR: u64 = 5;
+pub const FINAL_SIZE_ERROR: u64 = 6;
+pub const FRAME_ENCODING_ERROR: u64 = 7;
+pub const CONNECTION_ID_LIMIT_ERROR: u64 = 9;
+pub const PROTOCOL_VIOLATION: u64 = 10;
+pub const CRYPTO_BUFFER_EXCEEDED: u64 = 13;
+
+// A peer protocol violation: the RFC 9000 error code and the type of the frame that triggered it.
+pub copy struct TransportError {
+    code: u64,
+    frame_type: u64,
+}
+
+// Errors of the local stream API.
+pub copy enum StreamError {
+    SeUnknownStream {
+        id: u64
+    },
+    SeNotWritable {
+        id: u64
+    },
+    SeNotReadable {
+        id: u64
+    },
+    SeStreamLimit {
+        uni: bool
+    },
+    SeFinished {
+        id: u64
+    },
+    SeReset {
+        stream_id: u64,
+        error_code: u64
+    },
+    SeBadErrorCode,
+    SeBadPriority {
+        urgency: u64
+    },
+}
+
+// What happened on a stream, for the application.
+pub copy enum StreamEvent {
+    EvOpened {
+        id: u64
+    },
+    EvReadable {
+        id: u64
+    },
+    EvWritable {
+        id: u64
+    },
+    EvReset {
+        stream_id: u64,
+        error_code: u64
+    },
+    EvStopSending {
+        stream_id: u64,
+        error_code: u64
+    },
+    EvFinished {
+        id: u64
+    },
+}
+
+// A retransmittable frame recorded against the packet that carried it (13.3).
+pub copy enum SentFrame {
+    SfStream {
+        stream_id: u64,
+        offset: u64,
+        len: u64,
+        fin: bool
+    },
+    SfCrypto {
+        space: u64,
+        offset: u64,
+        len: u64
+    },
+    SfResetStream {
+        stream_id: u64
+    },
+    SfStopSending {
+        stream_id: u64
+    },
+    SfMaxData,
+    SfMaxStreamData {
+        stream_id: u64
+    },
+    SfMaxStreams {
+        uni: bool
+    },
+    SfDataBlocked {
+        limit: u64
+    },
+    SfStreamDataBlocked {
+        stream_id: u64,
+        limit: u64
+    },
+    SfStreamsBlocked {
+        uni: bool,
+        limit: u64
+    },
+    SfHandshakeDone,
+    SfNewConnectionId {
+        seq: u64
+    },
+    SfRetireConnectionId {
+        seq: u64
+    },
+    SfNewToken,
+}
+
+// The frames of one packet being built.
+pub struct PacketFrames {
+    len: u64,
+    frames: ChunkSeq[SentFrame],
+}
+
+pub fn frames_new() -> PacketFrames {
+    PacketFrames { len: 0, frames: ChunkSeq::new[SentFrame]() }
+}
+
+pub fn frames_len(in r: PacketFrames) -> u64 {
+    r.len
+}
+
+pub fn frames_at(in r: PacketFrames, i: u64) -> SentFrame {
+    match r.frames.try_get(i) {
+        Option::Some(f) => f,
+        Option::None => SentFrame::SfMaxData,
+    }
+}
+
+pub fn frames_clear(inout r.len: PacketFrames) {
+    r.len = 0;
+}
+
+pub fn frames_push(inout r.{len, frames}: PacketFrames, f: SentFrame) {
+    if r.len < r.frames.len() {
+        r.frames.try_set(r.len, f);
+    } else {
+        r.frames.push(f);
+    }
+    r.len = r.len +% 1;
+}
+
+// The result of a read.
+pub copy struct ReadOutcome {
+    len: u64,
+    fin: bool,
+}
+
+// Stream-layer counters.
+pub copy struct StreamStats {
+    streams_opened_local: u64,
+    streams_opened_remote: u64,
+    streams_closed: u64,
+    stream_bytes_sent: u64,
+    stream_bytes_retransmitted: u64,
+    stream_bytes_received: u64,
+    stream_frames_lost: u64,
+    crypto_bytes_sent: u64,
+    control_frames_sent: u64,
+    control_frames_lost: u64,
+    blocked_frames_sent: u64,
+    packets_acked: u64,
+    packets_lost: u64,
+    records_evicted: u64,
+    events_dropped: u64,
+}
+
+pub copy struct SetConfig {
+    max_streams_bidi: u64,
+    max_streams_uni: u64,
+    stream_window: u64,
+    send_buffer: u64,
+    conn_window: u64,
+    crypto_buffer: u64,
+    tracked_frames: u64,
+    event_capacity: u64,
+}
+
+// One stream. The sending part is present unless the stream is a peer's unidirectional one, the receiving
+// part unless it is ours. `fin`, `reset_*`, `final_size`, `rreset_*` and `stop_code` are meaningful only
+// with their `has_*` flag and are 0 otherwise.
+pub copy struct Stream {
+    id: u64,
+    has_send: bool,
+    s_slot: u64,
+    st: SendSt,
+    s_max: u64,
+    has_fin: bool,
+    fin: u64,
+    fin_sent: bool,
+    fin_pending: bool,
+    fin_acked: bool,
+    has_reset: bool,
+    reset_code: u64,
+    reset_final: u64,
+    reset_pending: bool,
+    reset_acked: bool,
+    blocked_at: u64,
+    blocked_pending: bool,
+    want_writable: bool,
+    has_recv: bool,
+    r_slot: u64,
+    rst: RecvSt,
+    r_max: u64,
+    r_max_pending: bool,
+    has_final: bool,
+    final_size: u64,
+    has_rreset: bool,
+    rreset_code: u64,
+    rreset_final: u64,
+    rreset_read: bool,
+    has_stop: bool,
+    stop_code: u64,
+    stop_pending: bool,
+    all_read: bool,
+    readable_signalled: bool,
+    urgency: u64,
+    incremental: bool,
+}
+
+pub copy struct NewCid {
+    used: bool,
+    seq: u64,
+    retire_prior_to: u64,
+    len: u64,
+    pending: bool,
+}
+
+pub copy struct RetireCid {
+    used: bool,
+    seq: u64,
+    pending: bool,
+}
+
+// A frame record: the packet that carried a frame.
+pub copy struct Sent {
+    pn: u64,
+    frame: SentFrame,
+}
+
+pub struct StreamSet {
+    server: bool,
+    cfg: SetConfig,
+    peer: PeerParams,
+    streams: ChunkSeq[Stream],
+    s_data: ChunkSeq[u8],
+    s_acked: ChunkSeq[u64],
+    s_lost: ChunkSeq[u64],
+    s_slots: u64,
+    s_free: ChunkSeq[u64],
+    r_data: ChunkSeq[u8],
+    r_have: ChunkSeq[u64],
+    r_slots: u64,
+    r_free: ChunkSeq[u64],
+    local_opened: ChunkSeq[u64],
+    local_open_now: ChunkSeq[u64],
+    peer_max_streams: ChunkSeq[u64],
+    streams_blocked_pending: ChunkSeq[bool],
+    streams_blocked_at: ChunkSeq[u64],
+    remote_opened: ChunkSeq[u64],
+    local_max_streams: ChunkSeq[u64],
+    max_streams_pending: ChunkSeq[bool],
+    tx_max_data: u64,
+    tx_sent: u64,
+    data_blocked_at: u64,
+    data_blocked_pending: bool,
+    rx_max_data: u64,
+    rx_highest: u64,
+    rx_consumed: u64,
+    max_data_pending: bool,
+    handshake_done_pending: bool,
+    handshake_done_acked: bool,
+    c_s: ChunkSeq[SendSt],
+    c_sdata: ChunkSeq[u8],
+    c_sacked: ChunkSeq[u64],
+    c_slost: ChunkSeq[u64],
+    c_r: ChunkSeq[RecvSt],
+    c_rdata: ChunkSeq[u8],
+    c_rhave: ChunkSeq[u64],
+    sent: ChunkSeq[Sent],
+    events: ChunkSeq[StreamEvent],
+    ev_head: u64,
+    ev_count: u64,
+    rr: u64,
+    stats: StreamStats,
+    new_cids: ChunkSeq[NewCid],
+    cid_bytes: ChunkSeq[u8],
+    cid_tokens: ChunkSeq[u8],
+    retire_cids: ChunkSeq[RetireCid],
+    has_token: bool,
+    token_pending: bool,
+    token_len: u64,
+    token_bytes: ChunkSeq[u8],
+}
+
+pub fn rem(a: u64, b: u64) -> u64 {
+    if b == 0 { 0 } else { a % b }
+}
+
+pub fn min64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn max64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+pub fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a -% b } else { 0 }
+}
+
+pub fn words_of(cap: u64) -> u64 {
+    (cap +% (BITS_PER_WORD -% 1)) / BITS_PER_WORD
+}
+
+pub fn flag(in v: ChunkSeq[bool], k: u64) -> bool {
+    v.try_get(k).unwrap_or(false)
+}
+
+pub fn num(in v: ChunkSeq[u64], k: u64) -> u64 {
+    v.try_get(k).unwrap_or(0)
+}
+
+pub fn pair(a: u64, b: u64) -> ChunkSeq[u64] {
+    let mut v = ChunkSeq::new[u64]();
+    v.push(a);
+    v.push(b);
+    v
+}
+
+pub fn bools(a: bool, b: bool) -> ChunkSeq[bool] {
+    let mut v = ChunkSeq::new[bool]();
+    v.push(a);
+    v.push(b);
+    v
+}
+
+pub fn kind_of(uni: bool) -> u64 {
+    if uni { UNI } else { BIDI }
+}
+
+pub fn stream_is_uni(id: u64) -> bool {
+    (id & STREAM_ID_UNI_BIT) != 0
+}
+
+pub fn stream_id_of(server: bool, uni: bool, index: u64) -> u64 {
+    let init = if server { STREAM_ID_INITIATOR_BIT } else { 0 };
+    let kind = if uni { STREAM_ID_UNI_BIT } else { 0 };
+    ((index << STREAM_ID_INDEX_SHIFT) | kind) | init
+}
+
+pub fn default_config() -> SetConfig {
+    SetConfig {
+        max_streams_bidi: 8,
+        max_streams_uni: 4,
+        stream_window: 65536,
+        send_buffer: 65536,
+        conn_window: 262144,
+        crypto_buffer: 4096,
+        tracked_frames: 1024,
+        event_capacity: 64,
+    }
+}
+
+// A new stream layer; the configuration is validated as `StreamConfig::validate` does.
+pub fn set_new(server: bool, cfg: SetConfig, peer: PeerParams) -> StreamSet eff [Fail[CfgErr]] {
+    stream_config_check(
+        StreamCfg {
+            max_streams_bidi: cfg.max_streams_bidi,
+            max_streams_uni: cfg.max_streams_uni,
+            stream_window: wrapping_u32(cfg.stream_window),
+            send_buffer: wrapping_u32(cfg.send_buffer),
+            conn_window: cfg.conn_window,
+            crypto_buffer: wrapping_u32(cfg.crypto_buffer),
+            tracked_frames: cfg.tracked_frames,
+        },
+        MAX_FRAMES_PER_PACKET,
+    );
+    let cw = words_of(cfg.crypto_buffer);
+    let mut c_s = ChunkSeq::new[SendSt]();
+    let mut c_r = ChunkSeq::new[RecvSt]();
+    for _i in 0..SPACES {
+        c_s.push(send_buf_new(cfg.crypto_buffer));
+        c_r.push(recv_buf_new(cfg.crypto_buffer));
+    }
+    let mut c_sdata = ChunkSeq::new[u8]();
+    c_sdata.resize(SPACES *% cfg.crypto_buffer, 0);
+    let mut c_sacked = ChunkSeq::new[u64]();
+    c_sacked.resize(SPACES *% cw, 0);
+    let mut c_slost = ChunkSeq::new[u64]();
+    c_slost.resize(SPACES *% cw, 0);
+    let mut c_rdata = ChunkSeq::new[u8]();
+    c_rdata.resize(SPACES *% cfg.crypto_buffer, 0);
+    let mut c_rhave = ChunkSeq::new[u64]();
+    c_rhave.resize(SPACES *% cw, 0);
+    let mut new_cids = ChunkSeq::new[NewCid]();
+    let mut retire_cids = ChunkSeq::new[RetireCid]();
+    for _i in 0..MAX_CID_FRAMES {
+        new_cids.push(NewCid { used: false, seq: 0, retire_prior_to: 0, len: 0, pending: false });
+        retire_cids.push(RetireCid { used: false, seq: 0, pending: false });
+    }
+    let mut cid_bytes = ChunkSeq::new[u8]();
+    cid_bytes.resize(MAX_CID_FRAMES *% MAX_CID_LEN, 0);
+    let mut cid_tokens = ChunkSeq::new[u8]();
+    cid_tokens.resize(MAX_CID_FRAMES *% RESET_TOKEN_LEN, 0);
+    let mut token_bytes = ChunkSeq::new[u8]();
+    token_bytes.resize(MAX_NEW_TOKEN_LEN, 0);
+    StreamSet {
+        server,
+        cfg,
+        peer,
+        streams: ChunkSeq::new[Stream](),
+        s_data: ChunkSeq::new[u8](),
+        s_acked: ChunkSeq::new[u64](),
+        s_lost: ChunkSeq::new[u64](),
+        s_slots: 0,
+        s_free: ChunkSeq::new[u64](),
+        r_data: ChunkSeq::new[u8](),
+        r_have: ChunkSeq::new[u64](),
+        r_slots: 0,
+        r_free: ChunkSeq::new[u64](),
+        local_opened: pair(0, 0),
+        local_open_now: pair(0, 0),
+        peer_max_streams: pair(peer.initial_max_streams_bidi, peer.initial_max_streams_uni),
+        streams_blocked_pending: bools(false, false),
+        streams_blocked_at: pair(NONE, NONE),
+        remote_opened: pair(0, 0),
+        local_max_streams: pair(cfg.max_streams_bidi, cfg.max_streams_uni),
+        max_streams_pending: bools(false, false),
+        tx_max_data: peer.initial_max_data,
+        tx_sent: 0,
+        data_blocked_at: NONE,
+        data_blocked_pending: false,
+        rx_max_data: cfg.conn_window,
+        rx_highest: 0,
+        rx_consumed: 0,
+        max_data_pending: false,
+        handshake_done_pending: false,
+        handshake_done_acked: false,
+        c_s,
+        c_sdata,
+        c_sacked,
+        c_slost,
+        c_r,
+        c_rdata,
+        c_rhave,
+        sent: ChunkSeq::new[Sent](),
+        events: ChunkSeq::new[StreamEvent](),
+        ev_head: 0,
+        ev_count: 0,
+        rr: 0,
+        stats: StreamStats {
+            streams_opened_local: 0,
+            streams_opened_remote: 0,
+            streams_closed: 0,
+            stream_bytes_sent: 0,
+            stream_bytes_retransmitted: 0,
+            stream_bytes_received: 0,
+            stream_frames_lost: 0,
+            crypto_bytes_sent: 0,
+            control_frames_sent: 0,
+            control_frames_lost: 0,
+            blocked_frames_sent: 0,
+            packets_acked: 0,
+            packets_lost: 0,
+            records_evicted: 0,
+            events_dropped: 0,
+        },
+        new_cids,
+        cid_bytes,
+        cid_tokens,
+        retire_cids,
+        has_token: false,
+        token_pending: false,
+        token_len: 0,
+        token_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accessors
+
+pub fn set_stats(in s: StreamSet) -> StreamStats {
+    s.stats
+}
+
+// Live streams.
+pub fn set_len(in s: StreamSet) -> u64 {
+    s.streams.len()
+}
+
+// The peer's MAX_DATA and the bytes counted against it.
+pub fn set_send_credit(in s: StreamSet) -> (u64, u64) {
+    (s.tx_max_data, s.tx_sent)
+}
+
+// Our MAX_DATA and the peer's bytes counted against it.
+pub fn set_recv_credit(in s: StreamSet) -> (u64, u64) {
+    (s.rx_max_data, s.rx_highest)
+}
+
+// The peer's MAX_STREAMS and ours, bidirectional then unidirectional.
+pub fn set_stream_limits(in s: StreamSet) -> (u64, u64, u64, u64) {
+    (
+        num(in s.peer_max_streams, BIDI),
+        num(in s.peer_max_streams, UNI),
+        num(in s.local_max_streams, BIDI),
+        num(in s.local_max_streams, UNI),
+    )
+}
+
+pub fn set_tracked_frames(in s: StreamSet) -> u64 {
+    s.sent.len()
+}
+
+pub fn set_handshake_done_acked(in s: StreamSet) -> bool {
+    s.handshake_done_acked
+}
+
+// ---------------------------------------------------------------------------
+// The stream table
+
+pub fn blank_stream(id: u64) -> Stream {
+    Stream {
+        id,
+        has_send: false,
+        s_slot: 0,
+        st: send_buf_new(0),
+        s_max: 0,
+        has_fin: false,
+        fin: 0,
+        fin_sent: false,
+        fin_pending: false,
+        fin_acked: false,
+        has_reset: false,
+        reset_code: 0,
+        reset_final: 0,
+        reset_pending: false,
+        reset_acked: false,
+        blocked_at: NONE,
+        blocked_pending: false,
+        want_writable: false,
+        has_recv: false,
+        r_slot: 0,
+        rst: recv_buf_new(0),
+        r_max: 0,
+        r_max_pending: false,
+        has_final: false,
+        final_size: 0,
+        has_rreset: false,
+        rreset_code: 0,
+        rreset_final: 0,
+        rreset_read: false,
+        has_stop: false,
+        stop_code: 0,
+        stop_pending: false,
+        all_read: false,
+        readable_signalled: false,
+        urgency: DEFAULT_URGENCY,
+        incremental: false,
+    }
+}
+
+pub fn stream_at(in set: StreamSet, i: u64) -> Stream {
+    match set.streams.try_get(i) {
+        Option::Some(s) => s,
+        Option::None => blank_stream(0),
+    }
+}
+
+pub fn stream_put(inout set.streams: StreamSet, i: u64, s: Stream) {
+    set.streams.try_set(i, s);
+}
+
+// The index of the stream with this ID, or NONE.
+pub fn find(in set: StreamSet, id: u64) -> u64 {
+    let n = set.streams.len();
+    let mut i: u64 = 0;
+    while i < n {
+        match set.streams.try_get(i) {
+            Option::Some(s) => {
+                if s.id == id {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+    NONE
+}
+
+pub fn is_local(in set: StreamSet, id: u64) -> bool {
+    let bit = if set.server {
+        STREAM_ID_INITIATOR_BIT
+    } else {
+        0
+    };
+    (id & STREAM_ID_INITIATOR_BIT) == bit
+}
+
+pub fn event(inout set: StreamSet, ev: StreamEvent) {
+    let cap = set.cfg.event_capacity;
+    if set.ev_count < cap {
+        let at = rem(set.ev_head +% set.ev_count, cap);
+        if at == set.events.len() {
+            set.events.push(ev);
+        } else {
+            set.events.try_set(at, ev);
+        }
+        set.ev_count = set.ev_count +% 1;
+    } else {
+        set.stats.events_dropped = set.stats.events_dropped +% 1;
+    }
+}
+
+// The oldest queued event.
+pub fn set_poll_event(inout set: StreamSet) -> Option[StreamEvent] {
+    if set.ev_count == 0 {
+        return Option::None;
+    }
+    let ev = set.events.try_get(set.ev_head);
+    set.ev_head = rem(set.ev_head +% 1, set.cfg.event_capacity);
+    set.ev_count = set.ev_count -% 1;
+    ev
+}
+
+// ---------------------------------------------------------------------------
+// Ring slots
+
+pub fn take_send_slot(inout set: StreamSet) -> u64 {
+    let n = set.s_free.len();
+    if n > 0 {
+        let slot = set.s_free.try_get(n -% 1).unwrap_or(0);
+        set.s_free.truncate(n -% 1);
+        return slot;
+    }
+    let slot = set.s_slots;
+    set.s_slots = slot +% 1;
+    set.s_data.resize(set.s_data.len() +% set.cfg.send_buffer, 0);
+    let w = words_of(set.cfg.send_buffer);
+    set.s_acked.resize(set.s_acked.len() +% w, 0);
+    set.s_lost.resize(set.s_lost.len() +% w, 0);
+    slot
+}
+
+pub fn take_recv_slot(inout set: StreamSet) -> u64 {
+    let n = set.r_free.len();
+    if n > 0 {
+        let slot = set.r_free.try_get(n -% 1).unwrap_or(0);
+        set.r_free.truncate(n -% 1);
+        return slot;
+    }
+    let slot = set.r_slots;
+    set.r_slots = slot +% 1;
+    set.r_data.resize(set.r_data.len() +% set.cfg.stream_window, 0);
+    let w = words_of(set.cfg.stream_window);
+    set.r_have.resize(set.r_have.len() +% w, 0);
+    slot
+}
+
+pub fn send_lo(in set: StreamSet, slot: u64) -> u64 {
+    slot *% set.cfg.send_buffer
+}
+
+pub fn send_wlo(in set: StreamSet, slot: u64) -> u64 {
+    slot *% words_of(set.cfg.send_buffer)
+}
+
+pub fn recv_lo(in set: StreamSet, slot: u64) -> u64 {
+    slot *% set.cfg.stream_window
+}
+
+pub fn recv_wlo(in set: StreamSet, slot: u64) -> u64 {
+    slot *% words_of(set.cfg.stream_window)
+}
+
+// Writes into a stream's send ring: bytes accepted.
+pub fn s_write(inout set: StreamSet, inout s: Stream, in data: Slice[u8]) -> u64 {
+    let lo = send_lo(in set, s.s_slot);
+    let hi = lo +% set.cfg.send_buffer;
+    let mut st = s.st;
+    let n = send_buf_write(inout st, inout set.s_data[lo..hi], in data);
+    s.st = st;
+    n
+}
+
+// A lost range taken for retransmission: `has`, `off`, `len`.
+pub fn s_next_lost(inout set: StreamSet, inout s: Stream, max: u64) -> (bool, u64, u64) {
+    let lo = send_wlo(in set, s.s_slot);
+    let hi = lo +% words_of(set.cfg.send_buffer);
+    let mut st = s.st;
+    let r = send_buf_next_lost(inout st, inout set.s_lost[lo..hi], max);
+    s.st = st;
+    (r.has, r.off, r.len)
+}
+
+pub fn s_copy_out(in set: StreamSet, in s: Stream, off: u64, inout r#out: Slice[u8]) {
+    let lo = send_lo(in set, s.s_slot);
+    let hi = lo +% set.cfg.send_buffer;
+    send_buf_copy_out(in set.s_data[lo..hi], off, inout r#out);
+}
+
+pub fn s_on_ack(inout set: StreamSet, inout s: Stream, off: u64, len: u64) {
+    let lo = send_wlo(in set, s.s_slot);
+    let hi = lo +% words_of(set.cfg.send_buffer);
+    let mut st = s.st;
+    send_buf_on_ack(inout st, inout set.s_acked[lo..hi], inout set.s_lost[lo..hi], off, len);
+    s.st = st;
+}
+
+pub fn s_on_lost(inout set: StreamSet, inout s: Stream, off: u64, len: u64) {
+    let lo = send_wlo(in set, s.s_slot);
+    let hi = lo +% words_of(set.cfg.send_buffer);
+    let mut st = s.st;
+    send_buf_on_lost(inout st, inout set.s_lost[lo..hi], in set.s_acked[lo..hi], off, len);
+    s.st = st;
+}
+
+pub fn s_discard(inout set: StreamSet, inout s: Stream) {
+    let lo = send_wlo(in set, s.s_slot);
+    let hi = lo +% words_of(set.cfg.send_buffer);
+    let mut st = s.st;
+    send_buf_discard(inout st, inout set.s_acked[lo..hi], inout set.s_lost[lo..hi]);
+    s.st = st;
+}
+
+pub fn release_send(inout set: StreamSet, s: Stream) {
+    let lo = send_wlo(in set, s.s_slot);
+    let hi = lo +% words_of(set.cfg.send_buffer);
+    let mut st = s.st;
+    send_buf_reset_for_reuse(inout st, inout set.s_acked[lo..hi], inout set.s_lost[lo..hi]);
+    set.s_free.push(s.s_slot);
+}
+
+pub fn release_recv(inout set: StreamSet, s: Stream) {
+    let lo = recv_wlo(in set, s.r_slot);
+    let hi = lo +% words_of(set.cfg.stream_window);
+    let mut st = s.rst;
+    recv_buf_reset_for_reuse(inout st, inout set.r_have[lo..hi]);
+    set.r_free.push(s.r_slot);
+}
+
+// Stores bytes in a stream's receive ring; false is a window overflow.
+pub fn r_insert(inout set: StreamSet, inout s: Stream, off: u64, in data: Slice[u8]) -> bool {
+    let lo = recv_lo(in set, s.r_slot);
+    let hi = lo +% set.cfg.stream_window;
+    let wlo = recv_wlo(in set, s.r_slot);
+    let whi = wlo +% words_of(set.cfg.stream_window);
+    let mut st = s.rst;
+    let ok = recv_buf_insert(
+        inout st,
+        inout set.r_data[lo..hi],
+        inout set.r_have[wlo..whi],
+        off,
+        in data
+    );
+    s.rst = st;
+    ok
+}
+
+pub fn r_read(inout set: StreamSet, inout s: Stream, inout r#out: Slice[u8]) -> u64 {
+    let lo = recv_lo(in set, s.r_slot);
+    let hi = lo +% set.cfg.stream_window;
+    let wlo = recv_wlo(in set, s.r_slot);
+    let whi = wlo +% words_of(set.cfg.stream_window);
+    let mut st = s.rst;
+    let n = recv_buf_read(inout st, in set.r_data[lo..hi], inout set.r_have[wlo..whi], inout r#out);
+    s.rst = st;
+    n
+}
+
+// ---------------------------------------------------------------------------
+// The two halves of a stream
+
+pub fn send_flags_of(s: Stream) -> SendFlags {
+    SendFlags {
+        has_fin: s.has_fin,
+        fin: s.fin,
+        fin_sent: s.fin_sent,
+        fin_pending: s.fin_pending,
+        fin_acked: s.fin_acked,
+        reset: s.has_reset,
+        reset_acked: s.reset_acked,
+    }
+}
+
+pub fn recv_flags_of(s: Stream) -> RecvFlags {
+    RecvFlags {
+        has_final_size: s.has_final,
+        final_size: s.final_size,
+        reset: s.has_rreset,
+        reset_read: s.rreset_read,
+        all_read: s.all_read,
+    }
+}
+
+pub fn stream_send_state(s: Stream) -> SendState {
+    send_stream_state(send_flags_of(s), in s.st)
+}
+
+pub fn stream_recv_state(s: Stream) -> RecvState {
+    recv_stream_state(recv_flags_of(s), in s.rst)
+}
+
+pub fn send_done(s: Stream) -> bool {
+    !s.has_send || match stream_send_state(s) {
+        SendState::DataRecvd | SendState::ResetRecvd => true,
+        _ => false,
+    }
+}
+
+pub fn recv_done(s: Stream) -> bool {
+    !s.has_recv || match stream_recv_state(s) {
+        RecvState::DataRead | RecvState::ResetRead => true,
+        _ => false,
+    }
+}
+
+// New bytes sendable under the stream credit.
+pub fn s_credit(s: Stream) -> u64 {
+    send_stream_credit(s.s_max, in s.st)
+}
+
+pub fn s_fin_due(s: Stream) -> bool {
+    send_stream_fin_due(send_flags_of(s), in s.st)
+}
+
+pub fn s_has_lost(s: Stream) -> bool {
+    s.st.lost_hint < s.st.next
+}
+
+pub fn s_has_data(s: Stream, conn_credit: u64) -> bool {
+    !s.has_reset && (s_has_lost(s) || s_fin_due(s) || (s_credit(s) > 0 && conn_credit > 0))
+}
+
+// RESET_STREAM of the sending part.
+pub fn s_reset_now(inout set: StreamSet, inout s: Stream, error_code: u64) {
+    if s.has_reset {
+        return;
+    }
+    match stream_send_state(s) {
+        SendState::DataRecvd => return,
+        _ => {},
+    }
+    s.has_reset = true;
+    s.reset_code = error_code;
+    s.reset_final = s.st.next;
+    s.reset_pending = true;
+    s.blocked_pending = false;
+    s.fin_pending = false;
+    s_discard(inout set, inout s);
+}
+
+// Highest offset counted against flow control.
+pub fn r_highest(s: Stream) -> u64 {
+    if s.has_rreset {
+        s.rreset_final
+    } else {
+        s.rst.highest
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Creating, retiring and opening streams
+
+pub fn new_stream(inout set: StreamSet, id: u64) {
+    let local = is_local(in set, id);
+    let uni = stream_is_uni(id);
+    let mut s = blank_stream(id);
+    if !uni || local {
+        let credit = stream_send_credit(set.peer, local, uni);
+        let slot = take_send_slot(inout set);
+        s.has_send = true;
+        s.s_slot = slot;
+        s.st = send_buf_new(set.cfg.send_buffer);
+        s.s_max = credit;
+    }
+    if !uni || !local {
+        let slot = take_recv_slot(inout set);
+        s.has_recv = true;
+        s.r_slot = slot;
+        s.rst = recv_buf_new(set.cfg.stream_window);
+        s.r_max = set.cfg.stream_window;
+    }
+    set.streams.push(s);
+}
+
+// Forgets a stream whose parts are both done (RFC 9000 section 3.3) and returns its rings to the pools; a
+// peer stream's closing raises our MAX_STREAMS.
+pub fn maybe_retire(inout set: StreamSet, i: u64) {
+    let s = stream_at(in set, i);
+    if !(send_done(s) && recv_done(s)) {
+        return;
+    }
+    let n = set.streams.len();
+    let last = stream_at(in set, n -% 1);
+    set.streams.try_set(i, last);
+    set.streams.truncate(n -% 1);
+    if set.rr > i {
+        set.rr = set.rr -% 1;
+    }
+    let k = kind_of(stream_is_uni(s.id));
+    if is_local(in set, s.id) {
+        set.local_open_now.try_set(k, num(in set.local_open_now, k) -% 1);
+    } else {
+        set.local_max_streams.try_set(k, num(in set.local_max_streams, k) +% 1);
+        set.max_streams_pending.try_set(k, true);
+    }
+    if s.has_send {
+        release_send(inout set, s);
+    }
+    if s.has_recv {
+        release_recv(inout set, s);
+    }
+    set.stats.streams_closed = set.stats.streams_closed +% 1;
+}
+
+// Opens a stream of our own (RFC 9000 section 2.1); returns its ID.
+pub fn set_open(inout set: StreamSet, uni: bool) -> u64 eff [Fail[StreamError]] {
+    let k = kind_of(uni);
+    let ours = if uni {
+        set.cfg.max_streams_uni
+    } else {
+        set.cfg.max_streams_bidi
+    };
+    let peer_max = num(in set.peer_max_streams, k);
+    if num(in set.local_opened, k) >= peer_max {
+        if num(in set.streams_blocked_at, k) != peer_max {
+            set.streams_blocked_at.try_set(k, peer_max);
+            set.streams_blocked_pending.try_set(k, true);
+        }
+        Fail::raise(StreamError::SeStreamLimit { uni });
+    }
+    if num(in set.local_open_now, k) >= ours {
+        Fail::raise(StreamError::SeStreamLimit { uni });
+    }
+    let id = stream_id_of(set.server, uni, num(in set.local_opened, k));
+    set.local_opened.try_set(k, num(in set.local_opened, k) +% 1);
+    set.local_open_now.try_set(k, num(in set.local_open_now, k) +% 1);
+    set.stats.streams_opened_local = set.stats.streams_opened_local +% 1;
+    new_stream(inout set, id);
+    id
+}
+
+pub fn lookup_api(in set: StreamSet, id: u64) -> u64 eff [Fail[StreamError]] {
+    let i = find(in set, id);
+    if i == NONE {
+        Fail::raise(StreamError::SeUnknownStream { id });
+    }
+    i
+}
+
+// Sets a stream's RFC 9218 priority (any stream with a send half).
+pub fn set_set_priority(
+    inout set: StreamSet,
+    id: u64,
+    urgency: u64,
+    incremental: bool
+) eff [Fail[StreamError]] {
+    if urgency > MAX_URGENCY {
+        Fail::raise(StreamError::SeBadPriority { urgency });
+    }
+    let i = lookup_api(in set, id);
+    let mut s = stream_at(in set, i);
+    if !s.has_send {
+        Fail::raise(StreamError::SeNotWritable { id });
+    }
+    s.urgency = urgency;
+    s.incremental = incremental;
+    stream_put(inout set, i, s);
+}
+
+// A stream's priority: urgency and incremental flag, if the stream exists.
+pub fn set_priority(in set: StreamSet, id: u64) -> Option[(u64, bool)] {
+    let i = find(in set, id);
+    if i == NONE {
+        return Option::None;
+    }
+    let s = stream_at(in set, i);
+    Option::Some((s.urgency, s.incremental))
+}
+
+pub fn set_send_state(in set: StreamSet, id: u64) -> Option[SendState] {
+    let i = find(in set, id);
+    if i == NONE {
+        return Option::None;
+    }
+    let s = stream_at(in set, i);
+    if !s.has_send {
+        return Option::None;
+    }
+    Option::Some(stream_send_state(s))
+}
+
+pub fn set_recv_state(in set: StreamSet, id: u64) -> Option[RecvState] {
+    let i = find(in set, id);
+    if i == NONE {
+        return Option::None;
+    }
+    let s = stream_at(in set, i);
+    if !s.has_recv {
+        return Option::None;
+    }
+    Option::Some(stream_recv_state(s))
+}
+
+// ---------------------------------------------------------------------------
+// The application's side of a stream
+
+// Writes as much of `data` as the send buffer holds; returns the count. Flow control applies when the data is
+// sent, not here.
+pub fn set_write(inout set: StreamSet, id: u64, in data: Slice[u8]) -> u64 eff [Fail[StreamError]] {
+    let i = lookup_api(in set, id);
+    let mut s = stream_at(in set, i);
+    if !s.has_send {
+        Fail::raise(StreamError::SeNotWritable { id });
+    }
+    if s.has_reset {
+        Fail::raise(StreamError::SeReset { stream_id: id, error_code: s.reset_code });
+    }
+    if s.has_fin {
+        Fail::raise(StreamError::SeFinished { id });
+    }
+    let n = s_write(inout set, inout s, in data);
+    if n < data.len() {
+        s.want_writable = true;
+    }
+    stream_put(inout set, i, s);
+    n
+}
+
+// Bytes `set_write` would accept now.
+pub fn set_write_space(in set: StreamSet, id: u64) -> u64 eff [Fail[StreamError]] {
+    let i = lookup_api(in set, id);
+    let s = stream_at(in set, i);
+    if !s.has_send {
+        Fail::raise(StreamError::SeNotWritable { id });
+    }
+    if s.has_reset || s.has_fin {
+        0
+    } else {
+        s.st.cap -% (s.st.end -% s.st.base)
+    }
+}
+
+// Ends the sending part after the bytes written so far (FIN).
+pub fn set_finish(inout set: StreamSet, id: u64) -> () eff [Fail[StreamError]] {
+    let i = lookup_api(in set, id);
+    let mut s = stream_at(in set, i);
+    if !s.has_send {
+        Fail::raise(StreamError::SeNotWritable { id });
+    }
+    if s.has_reset {
+        Fail::raise(StreamError::SeReset { stream_id: id, error_code: s.reset_code });
+    }
+    if !s.has_fin {
+        s.has_fin = true;
+        s.fin = s.st.end;
+    }
+    stream_put(inout set, i, s);
+}
+
+// Abandons the sending part with RESET_STREAM (section 3.1).
+pub fn set_reset(inout set: StreamSet, id: u64, error_code: u64) -> () eff [Fail[StreamError]] {
+    if error_code > VARINT_MAX {
+        Fail::raise(StreamError::SeBadErrorCode);
+    }
+    let i = lookup_api(in set, id);
+    let mut s = stream_at(in set, i);
+    if !s.has_send {
+        Fail::raise(StreamError::SeNotWritable { id });
+    }
+    s_reset_now(inout set, inout s, error_code);
+    stream_put(inout set, i, s);
+    maybe_retire(inout set, i);
+}
+
+// Asks the peer to stop sending (STOP_SENDING, section 3.5).
+pub fn set_stop_sending(
+    inout set: StreamSet,
+    id: u64,
+    error_code: u64
+) -> () eff [Fail[StreamError]] {
+    if error_code > VARINT_MAX {
+        Fail::raise(StreamError::SeBadErrorCode);
+    }
+    let i = lookup_api(in set, id);
+    let mut s = stream_at(in set, i);
+    if !s.has_recv {
+        Fail::raise(StreamError::SeNotReadable { id });
+    }
+    let live = match stream_recv_state(s) {
+        RecvState::Recv | RecvState::SizeKnown => true,
+        _ => false,
+    };
+    if !s.has_stop && live {
+        s.has_stop = true;
+        s.stop_code = error_code;
+        s.stop_pending = true;
+    }
+    stream_put(inout set, i, s);
+}
+
+// Reads in-order data. A reset stream reports its code once and is then done.
+pub fn set_read(
+    inout set: StreamSet,
+    id: u64,
+    inout r#out: Slice[u8]
+) -> ReadOutcome eff [Fail[StreamError]] {
+    let i = lookup_api(in set, id);
+    let window = set.cfg.stream_window;
+    let mut s = stream_at(in set, i);
+    if !s.has_recv {
+        Fail::raise(StreamError::SeNotReadable { id });
+    }
+    s.readable_signalled = false;
+    if s.has_rreset {
+        s.rreset_read = true;
+        stream_put(inout set, i, s);
+        maybe_retire(inout set, i);
+        Fail::raise(StreamError::SeReset { stream_id: id, error_code: s.rreset_code });
+    }
+    let n = r_read(inout set, inout s, inout r#out);
+    let fin = s.has_final && s.final_size == s.rst.read;
+    if fin {
+        s.all_read = true;
+    }
+    // Stream credit: re-advertise once half the window was consumed.
+    if !s.has_final && (s.rst.read +% window) -% s.r_max >= window / CREDIT_UPDATE_DIVISOR {
+        s.r_max = s.rst.read +% window;
+        s.r_max_pending = true;
+    }
+    stream_put(inout set, i, s);
+    consume(inout set, n);
+    if fin {
+        maybe_retire(inout set, i);
+    }
+    ReadOutcome { len: n, fin }
+}
+
+// Bytes ready to read on a stream.
+pub fn set_readable(in set: StreamSet, id: u64) -> u64 eff [Fail[StreamError]] {
+    let i = lookup_api(in set, id);
+    let s = stream_at(in set, i);
+    if !s.has_recv {
+        Fail::raise(StreamError::SeNotReadable { id });
+    }
+    s.rst.contig -% s.rst.read
+}
+
+// Connection credit: re-advertise once half the window was consumed.
+pub fn consume(inout set: StreamSet, n: u64) {
+    set.rx_consumed = set.rx_consumed +% n;
+    let w = set.cfg.conn_window;
+    if (set.rx_consumed +% w) -% set.rx_max_data >= w / CREDIT_UPDATE_DIVISOR {
+        set.rx_max_data = set.rx_consumed +% w;
+        set.max_data_pending = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection-level control frames
+
+// Queues NEW_CONNECTION_ID (RFC 9000 section 19.15); false when MAX_CID_FRAMES are outstanding or the ID is
+// invalid.
+pub fn set_queue_new_connection_id(
+    inout set: StreamSet,
+    seq: u64,
+    retire_prior_to: u64,
+    in cid: Slice[u8],
+    in reset_token: Slice[u8],
+) -> bool {
+    if cid.len() == 0 || cid.len() > MAX_CID_LEN || retire_prior_to > seq {
+        return false;
+    }
+    let mut slot = NONE;
+    for k in 0..MAX_CID_FRAMES {
+        if slot == NONE && !(set.new_cids.try_get(k).unwrap_or(blank_new_cid()).used) {
+            slot = k;
+        }
+    }
+    if slot == NONE {
+        return false;
+    }
+    for j in 0..MAX_CID_LEN {
+        let b = if j < cid.len() {
+            cid.try_get(j).unwrap_or(0)
+        } else {
+            0
+        };
+        set.cid_bytes.try_set((slot *% MAX_CID_LEN) +% j, b);
+    }
+    for j in 0..RESET_TOKEN_LEN {
+        let b = reset_token.try_get(j).unwrap_or(0);
+        set.cid_tokens.try_set((slot *% RESET_TOKEN_LEN) +% j, b);
+    }
+    set.new_cids.try_set(
+        slot,
+        NewCid { used: true, seq, retire_prior_to, len: cid.len(), pending: true },
+    );
+    true
+}
+
+pub fn blank_new_cid() -> NewCid {
+    NewCid { used: false, seq: 0, retire_prior_to: 0, len: 0, pending: false }
+}
+
+pub fn blank_retire_cid() -> RetireCid {
+    RetireCid { used: false, seq: 0, pending: false }
+}
+
+// Queues RETIRE_CONNECTION_ID (section 19.16); false when full.
+pub fn set_queue_retire_connection_id(inout set: StreamSet, seq: u64) -> bool {
+    let mut slot = NONE;
+    for k in 0..MAX_CID_FRAMES {
+        let f = set.retire_cids.try_get(k).unwrap_or(blank_retire_cid());
+        if f.used && f.seq == seq {
+            return true;
+        }
+        if slot == NONE && !f.used {
+            slot = k;
+        }
+    }
+    if slot == NONE {
+        return false;
+    }
+    set.retire_cids.try_set(slot, RetireCid { used: true, seq, pending: true });
+    true
+}
+
+// Queues NEW_TOKEN (section 19.7), replacing an unacknowledged one; false for an empty or oversized token.
+pub fn set_queue_new_token(inout set: StreamSet, in token: Slice[u8]) -> bool {
+    if token.len() == 0 || token.len() > MAX_NEW_TOKEN_LEN {
+        return false;
+    }
+    for j in 0..MAX_NEW_TOKEN_LEN {
+        let b = if j < token.len() {
+            token.try_get(j).unwrap_or(0)
+        } else {
+            0
+        };
+        set.token_bytes.try_set(j, b);
+    }
+    set.has_token = true;
+    set.token_len = token.len();
+    set.token_pending = true;
+    true
+}
+
+// Whether queued connection-ID or token frames are unacknowledged.
+pub fn set_control_outstanding(in set: StreamSet) -> bool {
+    let mut any = set.has_token;
+    for k in 0..MAX_CID_FRAMES {
+        if set.new_cids.try_get(k).unwrap_or(blank_new_cid()).used
+            || set.retire_cids.try_get(k).unwrap_or(blank_retire_cid()).used
+        {
+            any = true;
+        }
+    }
+    any
+}
+
+// Queues a HANDSHAKE_DONE frame (server, RFC 9001 section 4.1.2); it is resent until acknowledged.
+pub fn set_queue_handshake_done(inout set: StreamSet) {
+    if !set.handshake_done_acked {
+        set.handshake_done_pending = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport parameters (0-RTT)
+
+// Why the peer's transport parameters are refused.
+pub copy enum ParamsError {
+    PeReduced,
+    PeLimitsOutOfRange,
+    PeStreamsOpen,
+}
+
+// 0 is accepted, 1 a reduced parameter, 2 out-of-range stream limits.
+pub fn params_verdict(old: PeerParams, new: PeerParams, raise: bool) -> u64 {
+    handle Fail[PeerErr] in {
+        if raise {
+            stream_peer_raise_check(old, new);
+        } else {
+            stream_peer_limits_check(new);
+        }
+        0
+    } with {
+        return ok => ok,
+        raise(e, k) => match e {
+            PeerErr::Reduced => 1,
+            PeerErr::LimitsOutOfRange => 2,
+        },
+    }
+}
+
+pub fn params_fail(code: u64) -> () eff [Fail[ParamsError]] {
+    if code == 1 {
+        Fail::raise(ParamsError::PeReduced);
+    }
+    if code == 2 {
+        Fail::raise(ParamsError::PeLimitsOutOfRange);
+    }
+}
+
+pub fn grow_peer_limits(inout set: StreamSet, peer: PeerParams) {
+    set.peer = peer;
+    set.peer_max_streams.try_set(
+        BIDI,
+        max64(num(in set.peer_max_streams, BIDI), peer.initial_max_streams_bidi),
+    );
+    set.peer_max_streams.try_set(
+        UNI,
+        max64(num(in set.peer_max_streams, UNI), peer.initial_max_streams_uni),
+    );
+    set.tx_max_data = max64(set.tx_max_data, peer.initial_max_data);
+}
+
+// 0-RTT was rejected (RFC 9000 section 7.4.1): every stream is forgotten and the connection starts its stream
+// state afresh under the server's real transport parameters. CRYPTO buffers and HANDSHAKE_DONE state are
+// kept.
+pub fn set_reset_streams(inout set: StreamSet, peer: PeerParams) -> () eff [Fail[ParamsError]] {
+    params_fail(params_verdict(set.peer, peer, false));
+    let n = set.streams.len();
+    for i in 0..n {
+        let s = stream_at(in set, i);
+        if s.has_send {
+            release_send(inout set, s);
+        }
+        if s.has_recv {
+            release_recv(inout set, s);
+        }
+    }
+    set.streams.truncate(0);
+    // Keep the frame records of CRYPTO data and HANDSHAKE_DONE, in order.
+    let m = set.sent.len();
+    let mut keep: u64 = 0;
+    for i in 0..m {
+        let r = set.sent.try_get(i).unwrap_or(Sent { pn: 0, frame: SentFrame::SfMaxData });
+        let kept = match r.frame {
+            SentFrame::SfCrypto { .. } | SentFrame::SfHandshakeDone => true,
+            _ => false,
+        };
+        if kept {
+            set.sent.try_set(keep, r);
+            keep = keep +% 1;
+        }
+    }
+    set.sent.truncate(keep);
+    set.ev_head = 0;
+    set.ev_count = 0;
+    set.peer = peer;
+    set.local_opened = pair(0, 0);
+    set.local_open_now = pair(0, 0);
+    set.peer_max_streams = pair(peer.initial_max_streams_bidi, peer.initial_max_streams_uni);
+    set.streams_blocked_pending = bools(false, false);
+    set.streams_blocked_at = pair(NONE, NONE);
+    set.remote_opened = pair(0, 0);
+    set.local_max_streams = pair(set.cfg.max_streams_bidi, set.cfg.max_streams_uni);
+    set.max_streams_pending = bools(false, false);
+    set.tx_max_data = peer.initial_max_data;
+    set.tx_sent = 0;
+    set.data_blocked_at = NONE;
+    set.data_blocked_pending = false;
+    set.rx_max_data = set.cfg.conn_window;
+    set.rx_highest = 0;
+    set.rx_consumed = 0;
+    set.max_data_pending = false;
+    set.rr = 0;
+}
+
+// 0-RTT was accepted: the server's real transport parameters replace the remembered ones, which they may not
+// reduce (RFC 9000 section 7.4.1). Credit only grows, for open streams too.
+pub fn set_raise_peer_params(inout set: StreamSet, peer: PeerParams) -> () eff [Fail[ParamsError]] {
+    params_fail(params_verdict(set.peer, peer, true));
+    grow_peer_limits(inout set, peer);
+    let n = set.streams.len();
+    for i in 0..n {
+        let mut s = stream_at(in set, i);
+        if s.has_send {
+            let local = is_local(in set, s.id);
+            let credit = stream_send_credit(peer, local, stream_is_uni(s.id));
+            s.s_max = max64(s.s_max, credit);
+            stream_put(inout set, i, s);
+        }
+    }
+}
+
+// The peer's transport parameters as the handshake negotiated them (RFC 9000 section 7.4), replacing the ones
+// given at construction. Limits only grow, as if MAX_DATA and MAX_STREAMS had arrived; it is refused once a
+// stream exists, since per-stream credit was already taken from the old values.
+pub fn set_set_peer_params(inout set: StreamSet, peer: PeerParams) -> () eff [Fail[ParamsError]] {
+    params_fail(params_verdict(set.peer, peer, false));
+    if set.streams.len() != 0
+        || num(in set.local_opened, BIDI) != 0
+        || num(in set.local_opened, UNI) != 0
+        || num(in set.remote_opened, BIDI) != 0
+        || num(in set.remote_opened, UNI) != 0
+    {
+        Fail::raise(ParamsError::PeStreamsOpen);
+    }
+    grow_peer_limits(inout set, peer);
+}
+
+// ---------------------------------------------------------------------------
+// CRYPTO streams, one per packet-number space
+
+pub fn crypto_send_at(in set: StreamSet, space: u64) -> SendSt {
+    set.c_s.try_get(space).unwrap_or(send_buf_new(0))
+}
+
+pub fn crypto_recv_at(in set: StreamSet, space: u64) -> RecvSt {
+    set.c_r.try_get(space).unwrap_or(recv_buf_new(0))
+}
+
+// Queues handshake bytes; returns how many fit.
+pub fn set_crypto_write(inout set: StreamSet, space: u64, in data: Slice[u8]) -> u64 {
+    let cap = set.cfg.crypto_buffer;
+    let lo = space *% cap;
+    let mut st = crypto_send_at(in set, space);
+    let n = send_buf_write(inout st, inout set.c_sdata[lo..(lo +% cap)], in data);
+    set.c_s.try_set(space, st);
+    n
+}
+
+// Reads in-order handshake bytes.
+pub fn set_crypto_read(inout set: StreamSet, space: u64, inout r#out: Slice[u8]) -> u64 {
+    let cap = set.cfg.crypto_buffer;
+    let lo = space *% cap;
+    let wlo = space *% words_of(cap);
+    let whi = wlo +% words_of(cap);
+    let mut st = crypto_recv_at(in set, space);
+    let n = recv_buf_read(
+        inout st,
+        in set.c_rdata[lo..(lo +% cap)],
+        inout set.c_rhave[wlo..whi],
+        inout r#out
+    );
+    set.c_r.try_set(space, st);
+    n
+}
+
+pub fn set_crypto_readable(in set: StreamSet, space: u64) -> u64 {
+    let st = crypto_recv_at(in set, space);
+    st.contig -% st.read
+}
+
+// A received CRYPTO frame; false is CRYPTO_BUFFER_EXCEEDED.
+pub fn crypto_on_frame(inout set: StreamSet, space: u64, offset: u64, in data: Slice[u8]) -> bool {
+    let cap = set.cfg.crypto_buffer;
+    let lo = space *% cap;
+    let wlo = space *% words_of(cap);
+    let whi = wlo +% words_of(cap);
+    let mut st = crypto_recv_at(in set, space);
+    let ok = recv_buf_insert(
+        inout st,
+        inout set.c_rdata[lo..(lo +% cap)],
+        inout set.c_rhave[wlo..whi],
+        offset,
+        in data
+    );
+    set.c_r.try_set(space, st);
+    ok
+}
+
+pub fn no_frame() -> (bool, u64, u64, u64) {
+    (false, 0, 0, 0)
+}
+
+pub fn set_crypto_has_data(in set: StreamSet, space: u64) -> bool {
+    let st = crypto_send_at(in set, space);
+    st.lost_hint < st.next || st.end > st.next
+}
+
+// One CRYPTO frame (lost bytes first) written into `out`: whether there is one, its length and the range it
+// carries.
+pub fn crypto_write_frame(
+    inout set: StreamSet,
+    space: u64,
+    inout r#out: Slice[u8]
+) -> (bool, u64, u64, u64) {
+    if r#out.len() < CRYPTO_HEADER_MAX {
+        return no_frame();
+    }
+    let room = r#out.len() -% CRYPTO_HEADER_MAX;
+    if room == 0 {
+        return no_frame();
+    }
+    let cap = set.cfg.crypto_buffer;
+    let wlo = space *% words_of(cap);
+    let whi = wlo +% words_of(cap);
+    let mut st = crypto_send_at(in set, space);
+    let lost = send_buf_next_lost(inout st, inout set.c_slost[wlo..whi], room);
+    let mut off = lost.off;
+    let mut len = lost.len;
+    if !lost.has {
+        let r = send_buf_take_new(inout st, room);
+        off = r.off;
+        len = r.len;
+    }
+    set.c_s.try_set(space, st);
+    if !lost.has && len == 0 {
+        return no_frame();
+    }
+    let h = handle Fail[FrameErr] in {
+        frame_encode_crypto_header(inout r#out, off, len)
+    } with {
+        return n => n,
+        raise(e, k) => NONE,
+    };
+    if h == NONE {
+        return no_frame();
+    }
+    let lo = space *% cap;
+    send_buf_copy_out(in set.c_sdata[lo..(lo +% cap)], off, inout r#out[h..(h +% len)]);
+    (true, h +% len, off, len)
+}
+
+pub fn set_crypto_on_ack(inout set: StreamSet, space: u64, off: u64, len: u64) {
+    let cap = set.cfg.crypto_buffer;
+    let wlo = space *% words_of(cap);
+    let whi = wlo +% words_of(cap);
+    let mut st = crypto_send_at(in set, space);
+    send_buf_on_ack(inout st, inout set.c_sacked[wlo..whi], inout set.c_slost[wlo..whi], off, len);
+    set.c_s.try_set(space, st);
+}
+
+pub fn set_crypto_on_lost(inout set: StreamSet, space: u64, off: u64, len: u64) {
+    let cap = set.cfg.crypto_buffer;
+    let wlo = space *% words_of(cap);
+    let whi = wlo +% words_of(cap);
+    let mut st = crypto_send_at(in set, space);
+    send_buf_on_lost(inout st, inout set.c_slost[wlo..whi], in set.c_sacked[wlo..whi], off, len);
+    set.c_s.try_set(space, st);
+}

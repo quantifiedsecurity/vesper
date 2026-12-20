@@ -2897,11 +2897,12 @@ pub fn soft_tetrahedral_box(origin_x: u32, origin_y: u32, origin_z: u32, cell: u
 }
 
 /// Calls `soft_world_hash_into` of the Vesper library `kinetic` (`vesper_kinetic_soft_world_hash_into`).
-pub fn soft_world_hash_into(w: &mut vesper__kinetic__soft_1world__SoftWorld, dst: &mut [u8]) -> bool {
+pub fn soft_world_hash_into(w: &vesper__kinetic__soft_1world__SoftWorld, dst: &mut [u8]) -> bool {
+    let mut arg_w = w.words;
     // SAFETY: `vesper_kinetic_soft_world_hash_into` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_soft_world_hash_into(w.words.as_mut_ptr(), view_dst) });
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_soft_world_hash_into(arg_w.as_mut_ptr(), view_dst) });
     raw != 0
 }
 

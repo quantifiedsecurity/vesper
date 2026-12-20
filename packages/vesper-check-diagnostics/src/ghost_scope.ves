@@ -9,8 +9,9 @@
 // (`pkg__module__item`), and each module's interner keeps the hash of every
 // name it spells. A hash hit is a dependency; a collision only widens the
 // selection, which stays sound.
-use @vesper/ast::{Ast, none, push_symbol, type_name};
+use @vesper/ast::{Ast, none, type_name};
 use @vesper/ast::{list_at, list_len};
+use @vesper/check-collect::name_text;
 use @vesper/check-data::util::{n32, u32_at};
 use self::ghost::erased;
 use self::modes_4axis::{ERASED, bound, has_ghost};
@@ -123,11 +124,10 @@ fn qualified(in a: Ast, sym: u32) -> bool {
     if sym == none() {
         return false;
     }
-    let mut text = ChunkSeq::new[u8]();
-    push_symbol(in a, sym, inout text);
+    let text = name_text(in a, sym);
     let mut run: u64 = 0;
-    for i in 0..text.len() {
-        if text.try_get(i) == Option::Some(QUALIFIER) {
+    for i in 0..text.as_bytes().len() {
+        if text.as_bytes().try_get(i) == Option::Some(QUALIFIER) {
             run = run +% 1;
             if run == QUALIFIER_RUN {
                 return true;
@@ -231,7 +231,10 @@ impl GhostScope {
     // Empty when no module has ghost code.
     pub fn select(in self) -> ChunkSeq[bool] {
         let mut chosen = ChunkSeq::new[bool]();
+        // Each module enters the stack once, when chosen.
         let mut work = ChunkSeq::new[u32]();
+        work.resize(self.modules.len(), none());
+        let mut pending: u64 = 0;
         for i in 0..self.modules.len() {
             let ghost = match self.modules.try_get(i) {
                 Option::Some(m) => m.ghost,
@@ -239,26 +242,30 @@ impl GhostScope {
             };
             chosen.push(ghost);
             if ghost {
-                work.push(n32(i));
+                let _ = work.try_set(pending, n32(i));
+                pending = pending +% 1;
             }
         }
-        if work.is_empty() {
+        if pending == 0 {
             return ChunkSeq::new[bool]();
         }
         // The modules that use a ghost item.
         if self.ghost_items.count != 0 {
             for i in 0..self.modules.len() {
                 if let Option::Some(m) = self.modules.try_get(i) {
-                    if !m.ghost && mentions_any(in m.mentions, in self.ghost_items) {
+                    if !m.ghost && mentions_any(in m.mentions.as_slice(), in self.ghost_items) {
                         let _ = chosen.try_set(i, true);
-                        work.push(n32(i));
+                        let _ = work.try_set(pending, n32(i));
+                        pending = pending +% 1;
                     }
                 }
             }
         }
         loop {
             // Everything a chosen module names.
-            while let Option::Some(module) = work.pop() {
+            while pending != 0 {
+                pending = pending -% 1;
+                let module = u32_at(in work, pending);
                 if let Option::Some(m) = self.modules.try_get(widen_u64(module)) {
                     for j in 0..m.mentions.len() {
                         let owner = owner_of(in self.owners, m.mentions.try_get(j).unwrap_or(0));
@@ -266,7 +273,8 @@ impl GhostScope {
                             && chosen.try_get(widen_u64(owner)) == Option::Some(false)
                         {
                             let _ = chosen.try_set(widen_u64(owner), true);
-                            work.push(owner);
+                            let _ = work.try_set(pending, owner);
+                            pending = pending +% 1;
                         }
                     }
                 }
@@ -283,13 +291,14 @@ impl GhostScope {
                             && chosen.try_get(widen_u64(owner)) == Option::Some(true)
                         {
                             let _ = chosen.try_set(i, true);
-                            work.push(n32(i));
+                            let _ = work.try_set(pending, n32(i));
+                            pending = pending +% 1;
                             break;
                         }
                     }
                 }
             }
-            if work.is_empty() {
+            if pending == 0 {
                 break;
             }
         }
@@ -297,7 +306,7 @@ impl GhostScope {
     }
 }
 
-fn mentions_any(in mentions: ChunkSeq[u64], in table: Owners) -> bool {
+fn mentions_any(in mentions: Slice[u64], in table: Owners) -> bool {
     for j in 0..mentions.len() {
         if owner_of(in table, mentions.try_get(j).unwrap_or(0)) != none() {
             return true;

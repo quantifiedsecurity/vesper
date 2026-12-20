@@ -465,7 +465,8 @@ struct Run {
 
 // The line steps of the op whose steps start at `p`; returns the plan
 // offset after them.
-fn line_steps(inout r: Run, p: u64) -> u64 eff [Fail[RuntimeError]] {
+fn line_steps(inout r.{slab, block, lines, plan, slots}: Run, p: u64) -> u64
+    eff [Fail[RuntimeError]] {
     let block = r.block;
     let n = r.plan[p];
     let mut q = p +% 1;
@@ -494,8 +495,10 @@ fn line_steps(inout r: Run, p: u64) -> u64 eff [Fail[RuntimeError]] {
 }
 
 // One block: `CompiledGraph::process_block`.
-fn run_block(inout r: Run, inout procs: ChunkSeq[u64])
-    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+fn run_block(
+    inout r.{block, lines, r#out, plan, pool, slab, slots, nops, tab}: Run,
+    inout procs: ChunkSeq[u64],
+) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     let block = r.block;
     let mut p: u64 = 0;
     for o in 0..r.nops {
@@ -552,6 +555,11 @@ fn run_blocks(inout r: Run, inout procs: ChunkSeq[u64], blocks: u64)
     }
 }
 
+struct RenderState {
+    delays: ChunkSeq[u32],
+    slots: ChunkSeq[u64],
+}
+
 // Runs `blocks` blocks of the graph and returns the schedule status, then
 // (when it is 0) the output block of node `sink` (the spec index) of the
 // last block, as f32 bits. Feedback edges must be at least one block long,
@@ -572,7 +580,7 @@ pub fn g_render(
     }
     let buffers = at(in sched.as_slice(), Header::BufferCount);
     let nlines = at(in sched.as_slice(), Header::LineCount);
-    let mut delays: ChunkSeq[u32] = ChunkSeq::new();
+    let mut render = RenderState { delays: ChunkSeq::new(), slots: ChunkSeq::new() };
     // Lines follow the ops; find the op of the sink on the way.
     let mut k: u64 = Words::Header;
     let mut sink_buffer: u64 = 0;
@@ -584,20 +592,19 @@ pub fn g_render(
         k = k + 1 + at(in sched.as_slice(), k);
     }
     for l in 0..nlines {
-        delays.push(narrow_u32(at(in sched.as_slice(), k + l * Words::Line + Line::Delay)));
+        render.delays.push(narrow_u32(at(in sched.as_slice(), k + l * Words::Line + Line::Delay)));
     }
-    let layout = s_delays(in delays.as_slice(), block);
-    let mut slots: ChunkSeq[u64] = ChunkSeq::new();
+    let layout = s_delays(in render.delays.as_slice(), block);
     let meta = nlines * SlabWords::Line;
     for w in 0..meta {
-        slots.push(at(in layout.as_slice(), w));
+        render.slots.push(at(in layout.as_slice(), w));
     }
     let mut r = Run {
         plan: plan(in sched, block, nlines),
         nops: at(in sched.as_slice(), Header::OpCount),
         slab: zeros(buffers * block),
         lines: zeros(at(in layout.as_slice(), meta + Totals::Length)),
-        slots,
+        slots: render.slots,
         r#out: zeros(block),
         pool: ChunkSeq::new(),
         tab: source_table(block),

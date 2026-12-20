@@ -6,10 +6,17 @@
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyPass, Types};
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{
+    WorkVectors,
+    return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    take_vector,
+    work_vectors,
+};
 use @vesper/place-ir::{InstRow, Program, put_program, read_program};
 use @vesper/place-ir::codes::{Op, Tag};
-use self::encode::{POOL_GUARD, TypeCache, encode_fun, type_cache};
+use self::encode::{POOL_GUARD, TypeCache, TypeSymbols, encode_fun, type_cache};
 use self::fun::{Fun, add, inc, insert, n32, read_fun, u32_at, u64_at, u8_at, w};
 use self::hoists::{HOIST_NONE, entry_view_rows};
 use self::plans::{
@@ -49,8 +56,15 @@ pub struct Ctx2 {
     infer: u32,
 }
 
-fn fun_of(in p: Program, inout t: Types, in names: Names, inout cx.{tc}: Ctx2, fi: u64) -> Fun {
-    let bytes = encode_fun(in p, inout t, in names, inout cx.tc, fi);
+fn fun_of(
+    in p: Program,
+    inout t: Types,
+    in names: Names,
+    inout cx.{tc.flags}: Ctx2,
+    symbols: TypeSymbols,
+    fi: u64,
+) -> Fun {
+    let bytes = encode_fun(in p, inout t, in names, inout cx.tc, symbols, fi);
     read_fun(in bytes.as_slice())
 }
 
@@ -62,8 +76,36 @@ fn symbol(in f: Fun, inout names: Names, s: u32) -> u32 {
 }
 
 // A `Fun` place as the program's (root symbol, path index).
-fn prog_place(in f: Fun, inout p: Program, inout names: Names, place: u32) -> (u32, u64) {
-    let mut comps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+fn prog_place(
+    inout work.{ids}: WorkVectors,
+    in f: Fun,
+    inout p: Program,
+    inout names: Names,
+    place: u32,
+) -> (u32, u64) {
+    let mut comps = take_vector[u32](inout work.ids);
+    let mut syms = take_vector[u32](inout work.ids);
+    let result = prog_place_with_buffers(
+        in f,
+        inout p,
+        inout names,
+        place,
+        inout comps,
+        inout syms,
+    );
+    return_vector[u32](inout work.ids, sink comps);
+    return_vector[u32](inout work.ids, sink syms);
+    result
+}
+
+fn prog_place_with_buffers(
+    in f: Fun,
+    inout p: Program,
+    inout names: Names,
+    place: u32,
+    inout comps: ChunkSeq[u32],
+    inout syms: ChunkSeq[u32],
+) -> (u32, u64) {
     let mut x = place;
     loop {
         let d = f.depth(x);
@@ -74,7 +116,6 @@ fn prog_place(in f: Fun, inout p: Program, inout names: Names, place: u32) -> (u
         x = u32_at(in f.pparent, w(x));
     }
     let root = symbol(in f, inout names, u32_at(in f.plast, w(x)));
-    let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let n = comps.len();
     for i in 0..n {
         let s = symbol(in f, inout names, u32_at(in comps, (n -% 1) -% i));
@@ -188,6 +229,7 @@ fn out_token(in p: Program, fi: u64, b: u64) -> u64 {
 
 // `clone_loop`: the counted loop `plan` of `f` (function `fi`).
 fn clone_loop(
+    inout work.{words}: WorkVectors,
     inout p: Program,
     in names: Names,
     in cx: Ctx2,
@@ -251,7 +293,7 @@ fn clone_loop(
         }
         // the terms' values, in form order: plus, minus, then (scaled) the
         // scale, outer plus and outer minus
-        let mut tv: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut tv = take_vector[u64](inout work.words);
         let sides: u64 = if form.scale != 0 { 4 } else { 2 };
         for side in 0..sides {
             if side == 2 {
@@ -334,6 +376,7 @@ fn clone_loop(
         token = if last { guard_token } else { fresh.token() };
         guards.push(guard_inst(guard, cx.bool_ty, s0, s1, input, token, a, p.ops.len() -% a));
         previous = guard;
+        return_vector[u64](inout work.words, sink tv);
     }
     for q in 0..guards.len() {
         let gi = match guards.try_get(q) {
@@ -348,6 +391,7 @@ fn clone_loop(
         conv.add(x >> 8, x & 255);
     }
     copy_loop(
+        inout work,
         inout p,
         fi,
         w(h),
@@ -364,6 +408,7 @@ fn clone_loop(
 
 // `guard_and_copy` (facts.rs): the compared loop `lp` of `f`.
 fn guard_and_copy(
+    inout work.{words, ids}: WorkVectors,
     inout p: Program,
     inout names: Names,
     in cx: Ctx2,
@@ -420,7 +465,7 @@ fn guard_and_copy(
         let (root, path) = if rr.op == Op::Read {
             (n32(p.op(rr.a)), p.op(inc(rr.a)))
         } else {
-            prog_place(in f, inout p, inout names, u32_at(in lp.gplace, k))
+            prog_place(inout work, in f, inout p, inout names, u32_at(in lp.gplace, k))
         };
         let e = pool_entry(inout p, POOL_GUARD, 0);
         let a = p.ops.len();
@@ -459,6 +504,7 @@ fn guard_and_copy(
         conv.add(wrapping_shl_u64(x >> 40, 32) | ((x >> 8) & 4294967295), x & 255);
     }
     copy_loop(
+        inout work,
         inout p,
         fi,
         w(lp.h),
@@ -498,18 +544,21 @@ fn hoist_one(
         return (0, false);
     }
     // The function is encoded afresh only after a rewrite changed it.
-    let mut f = fun_of(in p, inout t, in names, inout cx, fi);
+    let symbols = cx.tc.symbols;
+    let mut f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
+    let mut work = work_vectors();
     let compared = compared_list(in f);
     if compared.len() > 0 {
-        let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut at = take_vector[u64](inout work.words);
         for q in 0..compared.len() {
             let x = u64_at(in compared, q);
             at.push(wrapping_shl_u64(x >> 40, 32) | ((x >> 8) & 4294967295));
         }
         make_unchecked(inout p, in names, fi, in at);
-        f = fun_of(in p, inout t, in names, inout cx, fi);
+        f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
+        return_vector[u64](inout work.words, sink at);
     }
-    let ord = order_list(in f);
+    let ord = order_list(inout work, in f);
     let mut versioned: u64 = 0;
     for j in 0..ord.hs.len() {
         f.header = u32_at(in ord.hs, j);
@@ -519,36 +568,38 @@ fn hoist_one(
         for q in 0..u64_at(in ord.en, j) {
             f.enclosing.push(u32_at(in ord.encl, add(e0, q)));
         }
-        let plan = counted_plan(in f);
+        let plan = counted_plan(inout work, in f);
         if plan.ok {
-            clone_loop(inout p, in names, in cx, fi, in f, in plan);
+            clone_loop(inout work, inout p, in names, in cx, fi, in f, in plan);
             versioned = inc(versioned);
-            f = fun_of(in p, inout t, in names, inout cx, fi);
+            f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
         }
     }
     f.header = 0;
     f.has_enclosing = false;
     f.enclosing.clear();
     // Compared loops, one at a time.
-    let mut tried: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut tried = take_vector[u32](inout work.ids);
     loop {
-        let lp = next_loop(in f, inout tried);
+        let lp = next_loop(inout work, in f, inout tried);
         if !lp.ok {
             break;
         }
         let base = p.function(fi).bc;
-        guard_and_copy(inout p, inout names, in cx, fi, in f, in lp);
+        guard_and_copy(inout work, inout p, inout names, in cx, fi, in f, in lp);
         for b in base..p.function(fi).bc {
             let new = insert(inout tried, n32(b));
         }
         versioned = inc(versioned);
-        f = fun_of(in p, inout t, in names, inout cx, fi);
+        f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
     }
-    let dominated = dominated_list(in f);
+    let dominated = dominated_list(inout work, in f);
     if dominated.len() > 0 {
         make_unchecked(inout p, in names, fi, in dominated);
     }
-    (versioned, versioned != 0 || !compared.is_empty() || !dominated.is_empty())
+    let answer = (versioned, versioned != 0 || !compared.is_empty() || !dominated.is_empty());
+    return_vector[u32](inout work.ids, sink tried);
+    answer
 }
 
 // Stage 2 copies records on an inout field write. Move the live records
@@ -557,7 +608,7 @@ fn hoist_one(
 fn retain_visit(
     inout p.{path_syms}: Program,
     inout c.{names.mask, types.work}: Ctx,
-    inout cx.{tc.s_u64}: Ctx2,
+    inout cx.{tc.symbols}: Ctx2,
 ) {
     p.respine();
     c.names.respine();
@@ -653,15 +704,13 @@ pub fn hoist_until(
 // is one, else 0 and then why not (`HOIST_*`).
 pub fn entry_views(in p: Program, inout t: Types, in names: Names, fi: u64) -> ChunkSeq[u64] {
     let mut tc = type_cache(in names, in t);
-    let bytes = encode_fun(in p, inout t, in names, inout tc, fi);
+    let bytes = encode_fun(in p, inout t, in names, inout tc, tc.symbols, fi);
     let f = read_fun(in bytes.as_slice());
-    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let why = entry_view_rows(in f, inout rows);
-    if why == HOIST_NONE {
-        r#out.push(1);
-        r#out.extend(in rows.as_slice());
-    } else {
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(1);
+    let why = entry_view_rows(in f, inout r#out);
+    if why != HOIST_NONE {
+        r#out.clear();
         r#out.push(0);
         r#out.push(why);
     }

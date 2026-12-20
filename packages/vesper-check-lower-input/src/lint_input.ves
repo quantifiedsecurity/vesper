@@ -152,6 +152,11 @@ pub const OPAQUE_CLOSURE: u8 = 7;
 pub const OPAQUE_HANDLER: u8 = 8;
 const OPAQUE_SPECIALIZED: u8 = 9;
 const OPAQUE_FRAME: u8 = 10;
+const OPAQUE_EFFECT_LABEL: u8 = 11;
+const OPAQUE_CALL_ROW: u8 = 12;
+const OPAQUE_CALL_TAIL: u8 = 13;
+const OPAQUE_SUBSTITUTION: u8 = 14;
+const OPAQUE_METHOD: u8 = 15;
 // The `opaque` code of an action that is not `Opaque`.
 const NOT_OPAQUE: u8 = 255;
 
@@ -170,6 +175,16 @@ pub fn lint_opaque_text(code: u8) -> Str {
         "unresolved Result error type for '?'"
     } else if code == OPAQUE_INDIRECT {
         "indirect call"
+    } else if code == OPAQUE_EFFECT_LABEL {
+        "ambiguous effect label at call"
+    } else if code == OPAQUE_CALL_ROW {
+        "unavailable callable effect row"
+    } else if code == OPAQUE_CALL_TAIL {
+        "unresolved callable effect tail"
+    } else if code == OPAQUE_SUBSTITUTION {
+        "unresolved effect substitution"
+    } else if code == OPAQUE_METHOD {
+        "unresolved method receiver or effects"
     } else if code == OPAQUE_FRAME {
         "compiler-generated generator frame method"
     } else if code == OPAQUE_SPECIALIZED {
@@ -316,7 +331,17 @@ fn put_parse_effects(inout o: Out, in a: Ast, row: u32, depth: u64) -> bool {
     for i in 0..list_len(in a, r.instances) {
         let e = lint_effect_node(in a, list_at(in a, r.instances, i));
         put_parse_opt_name(inout o, in a, e.label);
-        put_parse_name(inout o, in a, e.name);
+        let name = name_text(in a, e.name);
+        let prefix = FOREIGN_PREFIX.as_bytes();
+        if list_len(in a, e.args) == 0
+            && name.len() > prefix.len()
+            && name.as_bytes()[0..prefix.len()].eq(in prefix)
+        {
+            put_text(inout o, in FOREIGN_EFFECT.as_bytes());
+            put_foreign_type(inout o, in name.as_bytes());
+            continue;
+        }
+        put_text(inout o, in name.as_bytes());
         o.words.push(list_len(in a, e.args));
         for j in 0..list_len(in a, e.args) {
             if !put_parse_type(inout o, in a, list_at(in a, e.args, j), depth +% 1) {
@@ -460,6 +485,12 @@ fn put_ctx_effects(inout o: Out, in names: Names, in types: Types, row: u32, dep
     for i in 0..widen_u64(r.n) {
         let e = types.effect_at(widen_u64(r.a) +% i);
         put_ctx_opt_name(inout o, in names, e.label);
+        if e.n == 0 && names.has_prefix(e.name, in FOREIGN_PREFIX.as_bytes()) {
+            let name = ctx_text(in names, e.name);
+            put_text(inout o, in FOREIGN_EFFECT.as_bytes());
+            put_foreign_type(inout o, in name.as_slice());
+            continue;
+        }
         put_ctx_name(inout o, in names, e.name);
         o.words.push(widen_u64(e.n));
         for j in 0..widen_u64(e.n) {
@@ -1046,13 +1077,19 @@ fn put_foreign_argument(
     inout f.{actions, acts.blob, acts.words, opaque, path_at, path_count}: Facts,
     in name: Slice[u8],
 ) {
-    f.acts.words.push(1);
-    f.acts.words.push(WIRE_NAMED);
-    let start = FOREIGN_PREFIX.as_bytes().len();
-    let end = name.len();
-    put_text(inout f.acts, in name[start..end]);
-    f.acts.words.push(0);
+    put_foreign_type(inout f.acts, in name);
     count_action(inout f);
+}
+
+// A Bridge-lowered module may already declare Ffi$Library in its row.
+// Encode declarations, callable types and requests with the same library
+// identity as the authored Ffi[Library], including labelled instances.
+fn put_foreign_type(inout wire.{words, blob}: Out, in name: Slice[u8]) {
+    wire.words.push(1);
+    wire.words.push(WIRE_NAMED);
+    let start = FOREIGN_PREFIX.as_bytes().len();
+    put_text(inout wire, in name[start..name.len()]);
+    wire.words.push(0);
 }
 
 // Whether `operation` is one of the built-in `Region` effect's (the region
@@ -1401,15 +1438,12 @@ fn put_checked_effect(inout f: Facts, in l: L, index: u64) -> bool {
     let effect = l.ctx.types.effect_at(index);
     let label = checked_request_label(in f, in l, effect.label, effect.name);
     if label == NONE32 {
-        put_opaque(inout f, OPAQUE_INDIRECT);
+        put_opaque(inout f, OPAQUE_EFFECT_LABEL);
         return true;
     }
     f.acts.words.push(ACTION_PERFORM);
     put_ctx_opt_name(inout f.acts, in l.ctx.names, label);
-    if f.compiler
-        && effect.n == 0
-        && l.ctx.names.has_prefix(effect.name, in FOREIGN_PREFIX.as_bytes())
-    {
+    if effect.n == 0 && l.ctx.names.has_prefix(effect.name, in FOREIGN_PREFIX.as_bytes()) {
         let name = ctx_text(in l.ctx.names, effect.name);
         put_text(inout f.acts, in FOREIGN_EFFECT.as_bytes());
         put_foreign_argument(inout f, in name.as_slice());
@@ -1427,21 +1461,39 @@ fn put_checked_effect(inout f: Facts, in l: L, index: u64) -> bool {
     true
 }
 
+// A union stores its additional row variables as labelled row effects.
+// Match the checker's sig_has_row_var and record use of the exact union
+// member. The final tail has no separate effect slot in the lint facts.
+fn put_forwarded_tail(inout f: Facts, in l: L, effects: u32, tail: u32) -> bool {
+    let caller = l.ctx.types.node(effects);
+    if caller.kind == TyKind::Row {
+        let declared = l.ctx.types.row(caller.r2);
+        if declared.tail == tail {
+            return true;
+        }
+        for i in 0..w(declared.n) {
+            let index = w(declared.a) +% i;
+            let instance = l.ctx.types.effect_at(index);
+            if l.ctx.types.is_row_var_effect(instance.name) && instance.label == tail {
+                return put_checked_effect(inout f, in l, index);
+            }
+        }
+    }
+    put_opaque(inout f, OPAQUE_CALL_TAIL);
+    true
+}
+
 // Calls through values require the callable's checked row. A tail forwarded
 // unchanged is already covered by the caller's preserved tail. Any other
 // unresolved tail could consume an explicit capability, so decline that body.
 fn put_call_effects(inout f: Facts, in l: L, row_id: u32, caller_effects_type: u32) -> bool {
     if w(row_id) >= l.ctx.types.rows.len() {
-        put_opaque(inout f, OPAQUE_INDIRECT);
+        put_opaque(inout f, OPAQUE_CALL_ROW);
         return true;
     }
     let row = l.ctx.types.row(row_id);
-    if row.tail != 0 {
-        let caller = l.ctx.types.node(caller_effects_type);
-        if caller.kind != TyKind::Row || l.ctx.types.row(caller.r2).tail != row.tail {
-            put_opaque(inout f, OPAQUE_INDIRECT);
-            return true;
-        }
+    if row.tail != 0 && !put_forwarded_tail(inout f, in l, caller_effects_type, row.tail) {
+        return false;
     }
     for i in 0..w(row.n) {
         if !put_checked_effect(inout f, in l, w(row.a) +% i) {
@@ -1725,7 +1777,7 @@ fn put_actions(
                                 row.tail,
                             );
                             if bound == NONE32 || l.ctx.types.kind(bound) != TyKind::Row {
-                                put_opaque(inout f, OPAQUE_INDIRECT);
+                                put_opaque(inout f, OPAQUE_SUBSTITUTION);
                             } else if !put_call_effects(
                                 inout f,
                                 in l,
@@ -1825,9 +1877,7 @@ fn put_actions(
                         } else if !in_world {
                             put_opaque(inout f, OPAQUE_QUALIFIED);
                         } else {
-                            if f.compiler
-                                && l.ctx.names.has_prefix(left_sym, in FOREIGN_PREFIX.as_bytes())
-                            {
+                            if l.ctx.names.has_prefix(left_sym, in FOREIGN_PREFIX.as_bytes()) {
                                 put_perform_head(inout f, in l, at, in FOREIGN_EFFECT.as_bytes());
                                 put_foreign_argument(inout f, in left.as_slice());
                                 continue;
@@ -2068,7 +2118,7 @@ fn put_actions(
                         }
                         vector_isa = true;
                     } else if method == MethodEffect::Unresolved {
-                        put_opaque(inout f, OPAQUE_INDIRECT);
+                        put_opaque(inout f, OPAQUE_METHOD);
                     }
                 } else if resume != NONE32 && handler_continuation(in l, row, value, resume) {
                     // Resumption re-enters this same body. Its inferred row

@@ -1,9 +1,9 @@
-//! Optional debug CRT check for the combined Windows frame fixture.
-//! Join with windows_frame.ves and call measure_steady_frames after its
-//! no-capture loop. Add windows_frame_allocations.vsys and Ffi[FrameDebugHeap]
-//! to the acceptance package. Pass /INCLUDE:malloc /INCLUDE:realloc
-//! /INCLUDE:free libucrtd.lib before the release CRT libraries to link.exe.
-//! The counter covers Vesper's static CRT, excluding private driver heaps.
+// Optional debug CRT check for the combined Windows frame fixture.
+// Join with windows_frame.ves and call measure_steady_frames after its
+// no-capture loop. Add windows_frame_allocations.vsys and Ffi[FrameDebugHeap]
+// to the acceptance package. Pass /INCLUDE:malloc /INCLUDE:realloc
+// /INCLUDE:free libucrtd.lib before the release CRT libraries to link.exe.
+// The counter covers Vesper's static CRT, excluding private driver heaps.
 use @vesper/ignis-windows::{CompositionSwapChain};
 use @vesper/ignis-windows::frame::FrameScene;
 
@@ -30,7 +30,17 @@ fn allocation_request_id() -> i32 eff [Ffi[FrameDebugHeap]] {
 // Each debug CRT allocation and reallocation advances its request ID,
 // including blocks already freed by the time the next marker is made.
 // Check both an idle interval and a growing Vesper sequence before use.
-fn allocation_probe_valid() -> bool eff [Ffi[FrameDebugHeap]] {
+struct AllocationProbe {
+    idle: i32,
+    before: i32,
+    initial: i32,
+    after: i32,
+    control: ChunkSeq[u8],
+}
+
+// Retain the heap allocation through validation so that release activity
+// cannot contribute to the measured request ID deltas.
+fn probe_sequence_growth() -> AllocationProbe eff [Ffi[FrameDebugHeap]] {
     let idle = allocation_request_id();
     let before = allocation_request_id();
     let mut control = ChunkSeq::new[u8]();
@@ -38,12 +48,17 @@ fn allocation_probe_valid() -> bool eff [Ffi[FrameDebugHeap]] {
     let initial = allocation_request_id();
     control.resize(CONTROL_BYTES, 0);
     let after = allocation_request_id();
-    idle > BAD_REQUEST_ID
-        && before == (idle +% 1)
-        && initial > (before +% 1)
-        && after > (initial +% 1)
-        && control.try_get(0) == Option::Some(1)
-        && control.len() == CONTROL_BYTES
+    AllocationProbe { idle, before, initial, after, control }
+}
+
+fn allocation_probe_valid() -> bool eff [Ffi[FrameDebugHeap]] {
+    let probe = probe_sequence_growth();
+    probe.idle > BAD_REQUEST_ID
+        && probe.before == (probe.idle +% 1)
+        && probe.initial > (probe.before +% 1)
+        && probe.after > (probe.initial +% 1)
+        && probe.control.try_get(0) == Option::Some(1)
+        && probe.control.len() == CONTROL_BYTES
 }
 
 fn measure_steady_frames(

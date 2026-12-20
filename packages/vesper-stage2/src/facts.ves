@@ -84,7 +84,16 @@ use @vesper/check-core-typing::fact_domain::{
 };
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types};
-use @vesper/check-data::util::{n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    n32,
+    return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    take_vector,
+    u32_at,
+    u64_at,
+    w,
+};
 use @vesper/check-data::world::{Bounds, SpanRow, World, bounds_new, constructor, mode_of};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd, PT_MUTABLE, Pm, Pt};
 use @vesper/place-ir::codes::{Lit, Pat};
@@ -1500,12 +1509,13 @@ fn pattern_names(in a: Ast, pid: u64, inout r#out: ChunkSeq[u32]) {
     }
 }
 
-fn bind_names(inout scope: ChunkSeq[SE], in a: Ast, pid: u64, b: B) {
-    let mut names = ChunkSeq::new[u32]();
+fn bind_names(inout fw.{types.work.ids}: Fw, inout scope: ChunkSeq[SE], in a: Ast, pid: u64, b: B) {
+    let mut names = take_vector[u32](inout fw.types.work.ids);
     pattern_names(in a, pid, inout names);
     for i in 0..names.len() {
         scope_put(inout scope, u32_at(in names, i), b);
     }
+    return_vector[u32](inout fw.types.work.ids, sink names);
 }
 
 // The function row index of the plain name `sym`, or NONE64.
@@ -1573,7 +1583,13 @@ fn is_constructor(in fw: Fw, sym: u32) -> bool {
 
 // `written_names`: names assigned anywhere in a body (closures included)
 // or that a call may write.
-fn summary_written(in fw: Fw, in a: Ast, id: u64, inout r#out: ChunkSeq[u32]) {
+fn summary_written(
+    in fw: Fw,
+    in a: Ast,
+    id: u64,
+    inout r#out: ChunkSeq[u32],
+    inout child: ChunkSeq[u64],
+) {
     let e = ex(in a, id);
     if e.kind == X_ASSIGN {
         note_written(inout r#out, place_root(in a, e.b));
@@ -1613,16 +1629,25 @@ fn summary_written(in fw: Fw, in a: Ast, id: u64, inout r#out: ChunkSeq[u32]) {
             note_written(inout r#out, place_root(in a, callee.a));
         }
     }
-    let mut child = ChunkSeq::new[u64]();
+    let mark = child.len();
     children(in a, e, inout child);
-    for i in 0..child.len() {
-        summary_written(in fw, in a, u64_at(in child, i), inout r#out);
+    let end = child.len();
+    for i in mark..end {
+        let child_id = u64_at(in child, i);
+        summary_written(in fw, in a, child_id, inout r#out, inout child);
     }
+    child.truncate(mark);
 }
 
 // The `return` values of a body (`None` as NONE64) and the names its
 // patterns bind.
-fn summary_returns(in a: Ast, id: u64, inout returns: ChunkSeq[u64], inout bound: ChunkSeq[u32]) {
+fn summary_returns(
+    in a: Ast,
+    id: u64,
+    inout returns: ChunkSeq[u64],
+    inout bound: ChunkSeq[u32],
+    inout child: ChunkSeq[u64],
+) {
     let e = ex(in a, id);
     if e.kind == X_RETURN {
         returns.push(e.a);
@@ -1668,11 +1693,14 @@ fn summary_returns(in a: Ast, id: u64, inout returns: ChunkSeq[u64], inout bound
             Option::None => {},
         }
     }
-    let mut child = ChunkSeq::new[u64]();
+    let mark = child.len();
     children(in a, e, inout child);
-    for i in 0..child.len() {
-        summary_returns(in a, u64_at(in child, i), inout returns, inout bound);
+    let end = child.len();
+    for i in mark..end {
+        let child_id = u64_at(in child, i);
+        summary_returns(in a, child_id, inout returns, inout bound, inout child);
     }
+    child.truncate(mark);
 }
 
 // `Checker::call_range`'s summary for function row `fi`: RANGE_SOME with
@@ -1699,8 +1727,9 @@ fn callee_range(inout fw: Fw, in a: Ast, fi: u64) -> RR {
         return none;
     }
     let _p = fw.ranges.try_set(fi, RR { st: RANGE_PENDING, lo: v_zero(), hi: v_zero() });
-    let mut written = ChunkSeq::new[u32]();
-    summary_written(in fw, in a, f.body, inout written);
+    let mut written = take_vector[u32](inout fw.types.work.ids);
+    let mut children = take_vector[u64](inout fw.types.work.words);
+    summary_written(in fw, in a, f.body, inout written, inout children);
     let mut scope = ChunkSeq::new[SE]();
     for pi in 0..f.param_count {
         match a.pms.try_get(f.param_start +% pi) {
@@ -1711,12 +1740,14 @@ fn callee_range(inout fw: Fw, in a: Ast, fi: u64) -> RR {
     let mut value = summary_value(inout fw, in a, f.body, inout scope, in written);
     // Every `return` contributes its value, taken with only the parameters
     // in scope; names a pattern of the body rebinds lose their bounds.
-    let mut returns = ChunkSeq::new[u64]();
-    let mut bound = ChunkSeq::new[u32]();
-    summary_returns(in a, f.body, inout returns, inout bound);
+    let mut returns = take_vector[u64](inout fw.types.work.words);
+    let mut bound = take_vector[u32](inout fw.types.work.ids);
+    summary_returns(in a, f.body, inout returns, inout bound, inout children);
+    return_vector[u64](inout fw.types.work.words, sink children);
     for i in 0..bound.len() {
         scope_put(inout scope, u32_at(in bound, i), no_bounds());
     }
+    return_vector[u32](inout fw.types.work.ids, sink bound);
     for i in 0..returns.len() {
         let r = u64_at(in returns, i);
         let v = if r == NONE64 {
@@ -1726,6 +1757,8 @@ fn callee_range(inout fw: Fw, in a: Ast, fi: u64) -> RR {
         };
         value = val_join(value, v);
     }
+    return_vector[u32](inout fw.types.work.ids, sink written);
+    return_vector[u64](inout fw.types.work.words, sink returns);
     let clamped = clamp(value, result);
     let r#out = if clamped.st == VAL_RANGE {
         RR { st: RANGE_SOME, lo: clamped.lo, hi: clamped.hi }
@@ -1910,7 +1943,7 @@ fn summary_value(
                 } else {
                     declared
                 };
-                bind_names(inout scope, in a, pat, if simple { b } else { no_bounds() });
+                bind_names(inout fw, inout scope, in a, pat, if simple { b } else { no_bounds() });
             }
         }
         let r#out = if e.b != NONE64 {
@@ -1943,7 +1976,7 @@ fn summary_value(
             }
             let pat = a.match_pattern(e, i);
             let body = a.match_body(e, i);
-            bind_names(inout scope, in a, pat, no_bounds());
+            bind_names(inout fw, inout scope, in a, pat, no_bounds());
             let v = summary_value(inout fw, in a, body, inout scope, in written);
             scope.truncate(saved);
             acc = val_join(acc, v);
@@ -2030,7 +2063,12 @@ fn summary_value(
 // The names a loop body may write (`havoc`'s visit): assignment targets,
 // call receivers, called locals and argument places. Returns whether the
 // body calls anything.
-fn visit_written(in a: Ast, id: u64, inout written: ChunkSeq[u32]) -> bool {
+fn visit_written(
+    in a: Ast,
+    id: u64,
+    inout written: ChunkSeq[u32],
+    inout child: ChunkSeq[u64],
+) -> bool {
     let e = ex(in a, id);
     let mut calls = false;
     if e.kind == X_ASSIGN {
@@ -2048,13 +2086,16 @@ fn visit_written(in a: Ast, id: u64, inout written: ChunkSeq[u32]) -> bool {
             note_written(inout written, place_root(in a, call_arg(in a, e, i)));
         }
     }
-    let mut child = ChunkSeq::new[u64]();
+    let mark = child.len();
     children(in a, e, inout child);
-    for i in 0..child.len() {
-        if visit_written(in a, u64_at(in child, i), inout written) {
+    let end = child.len();
+    for i in mark..end {
+        let child_id = u64_at(in child, i);
+        if visit_written(in a, child_id, inout written, inout child) {
             calls = true;
         }
     }
+    child.truncate(mark);
     calls
 }
 
@@ -2138,7 +2179,7 @@ pub fn children(in a: Ast, e: Ex, inout r#out: ChunkSeq[u64]) {
 
 // What the `break`s of a loop body carry (loops in it, closures and
 // handlers aside): LOOP_NEVER_BREAKS, LOOP_BREAKS or LOOP_BREAKS_VALUE.
-pub fn loop_breaks(in a: Ast, body: u64) -> u8 {
+pub fn loop_breaks(in a: Ast, body: u64, inout child: ChunkSeq[u64]) -> u8 {
     let e = ex(in a, body);
     if e.kind == X_BREAK {
         return if e.a == NONE64 {
@@ -2150,21 +2191,29 @@ pub fn loop_breaks(in a: Ast, body: u64) -> u8 {
     if e.kind == X_LOOP || e.kind == X_FOR || e.kind == X_CLOSURE || e.kind == X_HANDLE {
         return LOOP_NEVER_BREAKS;
     }
-    let mut child = ChunkSeq::new[u64]();
+    let mark = child.len();
     children(in a, e, inout child);
     let mut found = LOOP_NEVER_BREAKS;
-    for i in 0..child.len() {
-        let inner = loop_breaks(in a, u64_at(in child, i));
+    let end = child.len();
+    for i in mark..end {
+        let child_id = u64_at(in child, i);
+        let inner = loop_breaks(in a, child_id, inout child);
         if inner > found {
             found = inner;
         }
     }
+    child.truncate(mark);
     found
 }
 
 // The `break` values of the loop whose body is `body` (not those of
 // nested loops, closures or handlers), in source order.
-pub fn loop_break_values(in a: Ast, body: u64, inout r#out: ChunkSeq[u64]) {
+pub fn loop_break_values(
+    in a: Ast,
+    body: u64,
+    inout r#out: ChunkSeq[u64],
+    inout child: ChunkSeq[u64],
+) {
     let e = ex(in a, body);
     if e.kind == X_BREAK {
         if e.a != NONE64 {
@@ -2175,17 +2224,22 @@ pub fn loop_break_values(in a: Ast, body: u64, inout r#out: ChunkSeq[u64]) {
     if e.kind == X_LOOP || e.kind == X_FOR || e.kind == X_CLOSURE || e.kind == X_HANDLE {
         return;
     }
-    let mut child = ChunkSeq::new[u64]();
+    let mark = child.len();
     children(in a, e, inout child);
-    for i in 0..child.len() {
-        loop_break_values(in a, u64_at(in child, i), inout r#out);
+    let end = child.len();
+    for i in mark..end {
+        let child_id = u64_at(in child, i);
+        loop_break_values(in a, child_id, inout r#out, inout child);
     }
+    child.truncate(mark);
 }
 
 // `havoc`: forget the facts of every binding the body may write.
 fn havoc(inout fw: Fw, in a: Ast, body: u64) {
-    let mut written = ChunkSeq::new[u32]();
-    let calls = visit_written(in a, body, inout written);
+    let mut written = take_vector[u32](inout fw.types.work.ids);
+    let mut children = take_vector[u64](inout fw.types.work.words);
+    let calls = visit_written(in a, body, inout written, inout children);
+    return_vector[u64](inout fw.types.work.words, sink children);
     for i in 0..fw.env.len() {
         match fw.env.try_get(i) {
             Option::Some(b) => {
@@ -2196,6 +2250,7 @@ fn havoc(inout fw: Fw, in a: Ast, body: u64) {
             Option::None => {},
         }
     }
+    return_vector[u32](inout fw.types.work.ids, sink written);
 }
 
 // `loop_body`: a `loop` (`value`) or `for` body. `pat` is the `for`
@@ -2588,7 +2643,7 @@ fn target_fact(in fw: Fw, root: u32, path_empty: bool) -> OptV {
 }
 
 fn ev_nested_array_target(inout fw: Fw, in a: Ast, target_id: u64, outer: Ex) -> u32 {
-    let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut steps: ChunkSeq[u64] = take_vector[u64](inout fw.types.work.words);
     let mut cur = target_id;
     loop {
         let cur_ex = ex(in a, cur);
@@ -2603,6 +2658,7 @@ fn ev_nested_array_target(inout fw: Fw, in a: Ast, target_id: u64, outer: Ex) ->
     }
     let root_ex = ex(in a, cur);
     if root_ex.kind != X_NAME {
+        return_vector[u64](inout fw.types.work.words, sink steps);
         return NONE32;
     }
     let mut si = steps.len();
@@ -2618,6 +2674,7 @@ fn ev_nested_array_target(inout fw: Fw, in a: Ast, target_id: u64, outer: Ex) ->
             }
         }
     }
+    return_vector[u64](inout fw.types.work.words, sink steps);
     n32(root_ex.a)
 }
 

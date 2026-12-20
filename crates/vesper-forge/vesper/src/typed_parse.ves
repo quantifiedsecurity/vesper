@@ -110,7 +110,7 @@ fn fail(inout p.{err}: Parser, status: u64) {
 }
 
 // `TypedBudget::charge_work`: past what is left the budget drops to zero.
-fn charge_work(inout p: Parser, n: u64) {
+fn charge_work(inout p.{err, remaining}: Parser, n: u64) {
     if n > p.remaining {
         p.remaining = 0;
         fail(inout p, Status::Work);
@@ -120,7 +120,7 @@ fn charge_work(inout p: Parser, n: u64) {
 }
 
 // `TypedBudget::metadata`.
-fn metadata(inout p: Parser, n: u64) {
+fn metadata(inout p.{err, remaining, used, max_metadata}: Parser, n: u64) {
     if n > p.max_metadata || p.used > (p.max_metadata -% n) {
         fail(inout p, Status::Metadata);
         return;
@@ -265,22 +265,26 @@ fn inner(in toks: Slice[u64], in text: Slice[u8], inout p: Parser) {
 
 // A path: the row is written once the whole path is read.
 fn path(in toks: Slice[u64], in text: Slice[u8], inout p: Parser) {
-    let mut found = ChunkSeq::new[u64]();
-    found.push(ident(in toks, in text, inout p));
+    let start = p.rows.len();
+    p.rows.push(Row::Ref);
+    p.rows.push(0);
+    let part = ident(in toks, in text, inout p);
+    p.rows.push(part);
     if p.err != 0 {
+        p.rows.truncate(start);
         return;
     }
     while eat(in toks, in text, inout p, in "::") {
-        found.push(ident(in toks, in text, inout p));
+        let part = ident(in toks, in text, inout p);
+        p.rows.push(part);
         if p.err != 0 {
+            p.rows.truncate(start);
             return;
         }
     }
-    p.rows.push(Row::Ref);
-    p.rows.push(found.len());
-    for i in 0..found.len() {
-        p.rows.push(sq(in found.as_slice(), i));
-    }
+    let length_slot = start +% 1;
+    let count = p.rows.len() -% (length_slot +% 1);
+    p.rows.try_set(length_slot, count);
 }
 
 fn block(in toks: Slice[u64], in text: Slice[u8], inout p: Parser) {
@@ -343,7 +347,11 @@ fn block(in toks: Slice[u64], in text: Slice[u8], inout p: Parser) {
 // `Parser::tuple_push`: before a push into a full vector, the parser, shape
 // and lexical copies of the new capacity are reserved from the metadata
 // budget and the work for moving the old values is charged.
-fn tuple_push(inout p: Parser, len: u64, inout capacity: u64) {
+fn tuple_push(
+    inout p.{err, max_metadata, remaining, used, element_bytes, node_bytes}: Parser,
+    len: u64,
+    inout capacity: u64,
+) {
     if len != capacity {
         return;
     }

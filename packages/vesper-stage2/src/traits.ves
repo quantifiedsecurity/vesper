@@ -52,7 +52,17 @@ use @vesper/check-data::types::{
     substitute_row,
     vars_new,
 };
-use @vesper/check-data::util::{copy_seq, n32, push_sort_word, stable_name_order, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    copy_seq,
+    n32,
+    push_sort_word,
+    return_vector,
+    stable_name_order,
+    take_vector,
+    u32_at,
+    u64_at,
+    w,
+};
 use @vesper/check-data::world::{
     Adt,
     Bounds,
@@ -279,7 +289,7 @@ pub fn prepare_row_captures(
     if !needed {
         return;
     }
-    let mut handlers = ChunkSeq::new[u64]();
+    let mut handlers = take_vector[u64](inout types.work.words);
     for fi in 0..a.fns.len() {
         let f = a.function(fi);
         if f.has_body && f.body != NONE64 {
@@ -294,6 +304,7 @@ pub fn prepare_row_captures(
             );
         }
     }
+    return_vector[u64](inout types.work.words, sink handlers);
 }
 
 fn capture_in_expression(
@@ -314,7 +325,7 @@ fn capture_in_expression(
     } else {
         NONE64
     };
-    let mut kids = ChunkSeq::new[u64]();
+    let mut kids = take_vector[u64](inout types.work.words);
     children(in a, e, inout kids);
     for i in 0..kids.len() {
         let child = u64_at(in kids, i);
@@ -325,6 +336,7 @@ fn capture_in_expression(
         capture_in_expression(inout tr, in a, inout names, inout types, f, child, inout handlers);
         handlers.truncate(depth);
     }
+    return_vector[u64](inout types.work.words, sink kids);
 }
 
 fn capture_arguments(
@@ -344,7 +356,7 @@ fn capture_arguments(
         }
         let row = types.row(node.r2);
         let mut effects = ChunkSeq::new[EffNode]();
-        let mut args = ChunkSeq::new[u32]();
+        let mut args = take_vector[u32](inout types.work.ids);
         let mut changed = false;
         for k in 0..w(row.n) {
             let mut effect = types.effect_at(w(row.a) +% k);
@@ -369,6 +381,7 @@ fn capture_arguments(
         }
         if changed {
             let id = types.mk_row(in effects, in args, row.tail);
+            return_vector[u32](inout types.work.ids, sink args);
             let resolved = types.row_type(id);
             tr.scoped_arguments.push(ScopedArgument {
                 owner: f.name,
@@ -1354,8 +1367,8 @@ fn normalize_associated_type(
     if node.n == 0 && node.kind != TyKind::Fn {
         return ty;
     }
-    let mut args = ChunkSeq::new[u32]();
-    let mut passes = ChunkSeq::new[u8]();
+    let mut args = take_vector[u32](inout types.work.ids);
+    let mut passes = take_vector[u8](inout types.work.bytes);
     let mut changed = false;
     for i in 0..w(node.n) {
         let arg = types.arg(ty, i);
@@ -1380,9 +1393,23 @@ fn normalize_associated_type(
         node.r
     };
     if !changed && result == node.r {
+        return_vector[u8](inout types.work.bytes, sink passes);
+        return_vector[u32](inout types.work.ids, sink args);
         return ty;
     }
-    types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, node.r2, node.lit)
+    let resolved = types.mk_with(
+        node.kind,
+        node.mode,
+        node.name,
+        in args,
+        in passes,
+        result,
+        node.r2,
+        node.lit,
+    );
+    return_vector[u32](inout types.work.ids, sink args);
+    return_vector[u8](inout types.work.bytes, sink passes);
+    resolved
 }
 
 fn is_projection_self(in names: Names, in types: Types, ty: u32) -> bool {
@@ -3149,13 +3176,13 @@ fn dyn_vtable(
 // Big-endian unsigned keys have the same ordering as rename_lt. Caller
 // chains visit sites in reverse, making insertion sort quadratic. Preserve
 // the first matching row on ties for find_site_rename.
-fn sort_renames(inout rs: ChunkSeq[Rename]) {
+fn sort_renames(inout rs: ChunkSeq[Rename], inout offsets: ChunkSeq[u64]) {
     let n = rs.len();
     if n < 2 {
         return;
     }
     let mut keys = ChunkSeq::new[u8]();
-    let mut offsets = ChunkSeq::with_capacity[u64](n +% 1);
+    offsets.clear();
     for i in 0..n {
         if let Option::Some(row) = rs.try_get(i) {
             offsets.push(keys.len());
@@ -3331,7 +3358,8 @@ pub fn mono_plan(
         co_next: _co_next,
     } = p;
     let mut result = done;
-    sort_renames(inout result.renames);
+    let mut offsets = _depths;
+    sort_renames(inout result.renames, inout offsets);
     Result::Ok(sink result)
 }
 
@@ -3458,7 +3486,7 @@ pub fn saturate_trait_type(
     } else {
         types.arity(trait_type)
     };
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout types.work.ids);
     let mut vars = vars_new();
     let empty_es = ChunkSeq::new[EffNode]();
     let empty_ea = ChunkSeq::new[u32]();
@@ -3494,11 +3522,13 @@ pub fn saturate_trait_type(
             }
         }
     }
-    if args.is_empty() {
+    let resolved = if args.is_empty() {
         NONE32
     } else {
         types.named(trait_name, in args)
-    }
+    };
+    return_vector[u32](inout types.work.ids, sink args);
+    resolved
 }
 
 pub fn saturate_all_trait_defaults(inout tr: TraitInfo, inout types: Types) {
@@ -3614,7 +3644,7 @@ fn normalize_brand_type_depth(
             let tr_node = types.node(tr_ty);
             if tr_node.kind == TyKind::Named {
                 let brand_sym = prefixed_sym(inout names, in CANONICAL_BRAND_PREFIX, tr_node.name);
-                let mut new_args = ChunkSeq::new[u32]();
+                let mut new_args = take_vector[u32](inout types.work.ids);
                 new_args.push(self_ty);
                 for j in 0..w(tr_node.n) {
                     new_args.push(normalize_brand_type_depth(
@@ -3626,7 +3656,9 @@ fn normalize_brand_type_depth(
                         next,
                     ));
                 }
-                return types.named(brand_sym, in new_args);
+                let resolved = types.named(brand_sym, in new_args);
+                return_vector[u32](inout types.work.ids, sink new_args);
+                return resolved;
             }
             return ty;
         }
@@ -3636,7 +3668,7 @@ fn normalize_brand_type_depth(
         {
             return ty;
         }
-        let mut args = ChunkSeq::new[u32]();
+        let mut args = take_vector[u32](inout types.work.ids);
         let mut changed = false;
         for i in 0..w(node.n) {
             let a0 = types.arg(ty, i);
@@ -3665,13 +3697,18 @@ fn normalize_brand_type_depth(
                 canonical_brand_matches(in names, in types, m_ty, in HASH_TRAIT_NAME, k_ty)
             };
             if is_canon {
-                let mut two = ChunkSeq::new[u32]();
+                let mut two = take_vector[u32](inout types.work.ids);
                 two.push(k_ty);
                 two.push(v_ty);
-                return types.named(node.name, in two);
+                let resolved = types.named(node.name, in two);
+                return_vector[u32](inout types.work.ids, sink args);
+                return_vector[u32](inout types.work.ids, sink two);
+                return resolved;
             }
             let branded = prefixed_sym(inout names, in BRANDED_COLLECTION_PREFIX, node.name);
-            return types.named(branded, in args);
+            let resolved = types.named(branded, in args);
+            return_vector[u32](inout types.work.ids, sink args);
+            return resolved;
         }
         if let Option::Some(def_row) = find_adt_defaults(in tr, node.name) {
             if args.len() < w(def_row.dn) {
@@ -3708,19 +3745,23 @@ fn normalize_brand_type_depth(
                             }
                             args.push(norm);
                         }
-                        return types.named(node.name, in args);
+                        let resolved = types.named(node.name, in args);
+                        return_vector[u32](inout types.work.ids, sink args);
+                        return resolved;
                     }
                 }
             }
         }
-        return if changed {
+        let resolved = if changed {
             types.named(node.name, in args)
         } else {
             ty
         };
+        return_vector[u32](inout types.work.ids, sink args);
+        return resolved;
     }
     if node.kind == TyKind::Tuple {
-        let mut args = ChunkSeq::new[u32]();
+        let mut args = take_vector[u32](inout types.work.ids);
         let mut changed = false;
         for i in 0..w(node.n) {
             let a0 = types.arg(ty, i);
@@ -3735,11 +3776,13 @@ fn normalize_brand_type_depth(
             args.push(a1);
             changed = changed || a1 != a0;
         }
-        return if changed { types.tuple(in args) } else { ty };
+        let resolved = if changed { types.tuple(in args) } else { ty };
+        return_vector[u32](inout types.work.ids, sink args);
+        return resolved;
     }
     if node.kind == TyKind::Fn {
-        let mut args = ChunkSeq::new[u32]();
-        let mut passes = ChunkSeq::new[u8]();
+        let mut args = take_vector[u32](inout types.work.ids);
+        let mut passes = take_vector[u8](inout types.work.bytes);
         let mut changed = false;
         for i in 0..w(node.n) {
             let a0 = types.arg(ty, i);
@@ -3764,7 +3807,7 @@ fn normalize_brand_type_depth(
             next,
         );
         changed = changed || r1 != node.r;
-        return if changed {
+        let resolved = if changed {
             types.mk_with(
                 node.kind,
                 node.mode,
@@ -3778,6 +3821,9 @@ fn normalize_brand_type_depth(
         } else {
             ty
         };
+        return_vector[u32](inout types.work.ids, sink args);
+        return_vector[u8](inout types.work.bytes, sink passes);
+        return resolved;
     }
     ty
 }
@@ -4484,7 +4530,8 @@ test {
                 drop_first_targ: false,
             });
         }
-        sort_renames(inout plan.renames);
+        let mut offsets = ChunkSeq::new[u64]();
+        sort_renames(inout plan.renames, inout offsets);
         let Option::Some(first) = find_rename(in plan, 0, 1, 2) else {
             return false;
         };

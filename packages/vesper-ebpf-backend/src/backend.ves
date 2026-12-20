@@ -376,8 +376,8 @@ fn fail_asm(inout backend.{err, message}: G) {
 }
 
 // The last `::` segment of `symbol` (`rsplit("::").next()`), as bytes.
-fn last_segment(in names: Names, symbol: u32, inout r#out: ChunkSeq[u8]) {
-    r#out.clear();
+fn last_segment(in names: Names, symbol: u32) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
     let n = names.size(symbol);
     let mut start: u64 = 0;
     let mut i: u64 = 0;
@@ -395,11 +395,11 @@ fn last_segment(in names: Names, symbol: u32, inout r#out: ChunkSeq[u8]) {
     for k in start..n {
         r#out.push(names.byte(symbol, k));
     }
+    r#out
 }
 
 fn last_is(in names: Names, symbol: u32, in lit: Str) -> bool {
-    let mut seg: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    last_segment(in names, symbol, inout seg);
+    let seg = last_segment(in names, symbol);
     let want = lit.as_bytes();
     if seg.len() != want.len() {
         return false;
@@ -724,8 +724,7 @@ fn variant_tag(inout ctx: Ctx, ty: u32, name: u32) -> i64 {
         return -1;
     }
     let adt = ctx.world.adt(adt_id);
-    let mut seg: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    last_segment(in ctx.names, name, inout seg);
+    let seg = last_segment(in ctx.names, name);
     let variant_sym = ctx.names.lookup(in seg.as_slice());
     if variant_sym == NONE32 {
         return -1;
@@ -795,6 +794,12 @@ fn op_param(in extra: Extra, op: XOp, k: u64) -> u32 {
     u32_at(in extra.op_params, add(op.param_start, k))
 }
 
+struct CallTraversal {
+    seen: ChunkSeq[u32],
+    stack: ChunkSeq[u32],
+    found: ChunkSeq[u32],
+}
+
 // `Surface::analyze`.
 pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Extra) -> bool {
     for i in 0..program.fn_count() {
@@ -841,21 +846,23 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
         return false;
     }
     // Reachable functions, entry first (depth-first order).
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut found: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    stack.push(entry);
+    let mut traversal = CallTraversal {
+        seen: ChunkSeq::new[u32](),
+        stack: ChunkSeq::new[u32](),
+        found: ChunkSeq::new[u32](),
+    };
+    traversal.stack.push(entry);
     loop {
-        let name = match stack.pop() {
+        let name = match traversal.stack.pop() {
             Option::Some(n) => n,
             Option::None => {
                 break;
             },
         };
-        if u32_at(in seen, w(name)) != 0 {
+        if u32_at(in traversal.seen, w(name)) != 0 {
             continue;
         }
-        set_by_symbol(inout seen, name, 1);
+        set_by_symbol(inout traversal.seen, name, 1);
         let world_index = extra.fn_index(name);
         let func = extra.func(world_index -% 1);
         if func.generic_count != 0 {
@@ -885,7 +892,7 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
             return false;
         }
         let ir_fn = program.function(ir_pos -% 1);
-        found.clear();
+        traversal.found.clear();
         for block_index in 0..ir_fn.bc {
             let block = fn_block(in program, ir_fn, block_index);
             for k in 0..block.ic {
@@ -895,7 +902,7 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
                 }
                 let callee = pos32(in program, inst.a);
                 if ir_index(in backend, callee) != 0 {
-                    found.push(callee);
+                    traversal.found.push(callee);
                     continue;
                 }
                 let eff = effect_prefix(inout ctx.names, callee);
@@ -919,9 +926,9 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
                 }
             }
         }
-        let n = found.len();
+        let n = traversal.found.len();
         for k in 0..n {
-            stack.push(u32_at(in found, (n -% 1) -% k));
+            traversal.stack.push(u32_at(in traversal.found, (n -% 1) -% k));
         }
     }
     true
@@ -1265,6 +1272,11 @@ fn map_err(
     fail(inout backend, R_MAP, function, true, decl.s0, decl.s1);
 }
 
+struct MapAnalysis {
+    map_ops: ChunkSeq[u8],
+    why: ChunkSeq[u8],
+}
+
 fn map_effect(
     inout backend: G,
     inout ctx: Ctx,
@@ -1276,7 +1288,7 @@ fn map_effect(
     let name = decl.name;
     let mut key: u8 = S_NONE;
     let mut value: u8 = S_NONE;
-    let mut map_ops: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut analysis = MapAnalysis { map_ops: ChunkSeq::new[u8](), why: ChunkSeq::new[u8]() };
     for k in 0..decl.op_count {
         let op = extra.op(add(decl.op_start, k));
         let map_op = if op.param_count == 1 && is(in ctx.names, op.name, "lookup") {
@@ -1387,7 +1399,7 @@ fn map_effect(
             );
             return false;
         };
-        map_ops.push(map_op);
+        analysis.map_ops.push(map_op);
     }
     if key == S_NONE || value == S_NONE {
         map_err(inout backend, function, decl);
@@ -1402,10 +1414,17 @@ fn map_effect(
     spec_name.extend(in map_name.as_slice());
     txt(inout spec_name, "_map");
     let spec_sym = ctx.names.intern(in spec_name.as_slice());
-    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut map_kind: u8 = 0;
     let mut max: u32 = 0;
-    if !map_spec(in ctx, in program, in backend, spec_sym, inout map_kind, inout max, inout why) {
+    if !map_spec(
+        in ctx,
+        in program,
+        in backend,
+        spec_sym,
+        inout map_kind,
+        inout max,
+        inout analysis.why,
+    ) {
         map_err(inout backend, function, decl);
         txt(inout backend.message, "map effect `");
         sym(inout backend.message, in ctx.names, name);
@@ -1415,7 +1434,7 @@ fn map_effect(
             inout backend.message,
             "() -> BpfMapSpec { BpfMapSpec { kind: BpfMapKind::..., max_entries: N } }`: ",
         );
-        backend.message.extend(in why.as_slice());
+        backend.message.extend(in analysis.why.as_slice());
         return false;
     }
     let array = map_kind == MK_ARRAY || map_kind == MK_PERCPU_ARRAY;
@@ -1428,8 +1447,8 @@ fn map_effect(
     }
     let mut has_add = false;
     let mut has_delete = false;
-    for k in 0..map_ops.len() {
-        let map_op = u8_at(in map_ops, k);
+    for k in 0..analysis.map_ops.len() {
+        let map_op = u8_at(in analysis.map_ops, k);
         if map_op == MO_ADD {
             has_add = true;
         }
@@ -1485,7 +1504,7 @@ fn map_effect(
                 packet: 0,
                 helper: 0,
                 map: index,
-                map_op: u8_at(in map_ops, k),
+                map_op: u8_at(in analysis.map_ops, k),
                 key,
                 value,
                 map_kind,
@@ -1850,13 +1869,13 @@ fn cycle(in backend: G, k: u64, inout path: ChunkSeq[u64], inout done: ChunkSeq[
     for i in 0..path.len() {
         if u64_at(in path, i) == k {
             // keep path[i..] and close it with k
-            let mut closed: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            for j in i..path.len() {
-                closed.push(u64_at(in path, j));
+            let count = path.len() -% i;
+            for j in 0..count {
+                let node = u64_at(in path, i +% j);
+                path.try_set(j, node);
             }
-            closed.push(k);
-            path.clear();
-            path.extend(in closed.as_slice());
+            path.truncate(count);
+            path.push(k);
             return true;
         }
     }
@@ -1876,25 +1895,23 @@ fn cycle(in backend: G, k: u64, inout path: ChunkSeq[u64], inout done: ChunkSeq[
 }
 
 // `chain`: the worst call-chain bytes from function `k`, and its path.
-fn chain(in backend: G, k: u64, inout path: ChunkSeq[u64]) -> u32 {
+fn chain(in backend: G, k: u64) -> (u32, ChunkSeq[u64]) {
     let frame = u32_at(in backend.frames, k);
     let own = ((frame +% (FRAME_ALIGN -% 1)) / FRAME_ALIGN) *% FRAME_ALIGN;
     let mut best: u32 = 0;
     let mut best_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for j in 0..callee_count(in backend, k) {
         let callee_pos = fn_pos(in backend, callee_at(in backend, k, j)) -% 1;
-        let mut sub_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let callee_bytes = chain(in backend, callee_pos, inout sub_path);
+        let (callee_bytes, sub_path) = chain(in backend, callee_pos);
         if callee_bytes > best {
             best = callee_bytes;
-            best_path.clear();
-            best_path.extend(in sub_path.as_slice());
+            best_path = sub_path;
         }
     }
-    path.clear();
+    let mut path = ChunkSeq::new[u64]();
     path.push(k);
     path.extend(in best_path.as_slice());
-    (own +% best)
+    (own +% best, path)
 }
 
 fn join_names(
@@ -1909,6 +1926,11 @@ fn join_names(
         }
         sym(inout message, in names, u32_at(in functions, u64_at(in path, i)));
     }
+}
+
+struct CycleSearch {
+    path: ChunkSeq[u64],
+    done: ChunkSeq[u8],
 }
 
 // `lower`.
@@ -1949,16 +1971,15 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
             return false;
         }
     }
-    let mut path: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut done: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    done.resize(backend.functions.len(), 0);
-    if cycle(in backend, 0, inout path, inout done) {
-        let first = u32_at(in backend.functions, u64_at(in path, 0));
+    let mut search = CycleSearch { path: ChunkSeq::new[u64](), done: ChunkSeq::new[u8]() };
+    search.done.resize(backend.functions.len(), 0);
+    if cycle(in backend, 0, inout search.path, inout search.done) {
+        let first = u32_at(in backend.functions, u64_at(in search.path, 0));
         let mut has_span = false;
         let world_func = world_fn(in extra, first, inout has_span);
         fail(inout backend, R_RECURSION, first, has_span, world_func.s0, world_func.s1);
         txt(inout backend.message, "recursion is not allowed on the eBPF target: ");
-        join_names(inout backend.message, in ctx.names, in backend.functions, in path);
+        join_names(inout backend.message, in ctx.names, in backend.functions, in search.path);
         return false;
     }
     for k in 0..backend.functions.len() {
@@ -1999,8 +2020,7 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
             return false;
         }
     }
-    let mut worst_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let worst = chain(in backend, 0, inout worst_path);
+    let (worst, worst_path) = chain(in backend, 0);
     if worst > MAX_STACK {
         fail(inout backend, R_STACK, u32_at(in backend.functions, 0), false, 0, 0);
         txt(inout backend.message, "call chain ");
@@ -2433,7 +2453,6 @@ fn allocate(
         backend.val_slot = take_slots(inout next, 1);
     }
     // definition and use blocks
-    let mut uses: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for block_index in 0..func.bc {
         let block = fn_block(in program, func, block_index);
         for k in 0..block_nparams(in program, block) {
@@ -2445,14 +2464,16 @@ fn allocate(
             let inst = block_inst(in program, block, k);
             grow_values(inout backend, inst.dest);
             set64(inout backend.def_block, w(inst.dest), block_index);
-            op_uses(in program, inst, inout uses);
-            for u in 0..uses.len() {
-                note_use(inout backend, u32_at(in uses, u), block_index);
+            op_uses(in program, inst, inout backend.uses);
+            for u in 0..backend.uses.len() {
+                let value = u32_at(in backend.uses, u);
+                note_use(inout backend, value, block_index);
             }
         }
-        term_uses(in program, block, inout uses);
-        for u in 0..uses.len() {
-            note_use(inout backend, u32_at(in uses, u), block_index);
+        term_uses(in program, block, inout backend.uses);
+        for u in 0..backend.uses.len() {
+            let value = u32_at(in backend.uses, u);
+            note_use(inout backend, value, block_index);
         }
     }
     // representations and immediates
@@ -2545,17 +2566,17 @@ fn allocate(
         let stamp = inc(block_index);
         for k in 0..block.ic {
             let inst = block_inst(in program, block, k);
-            op_uses(in program, inst, inout uses);
-            for u in 0..uses.len() {
-                let v = u32_at(in uses, u);
+            op_uses(in program, inst, inout backend.uses);
+            for u in 0..backend.uses.len() {
+                let v = u32_at(in backend.uses, u);
                 grow_values(inout backend, v);
                 set64(inout backend.last_use_inst, w(v), k);
                 set64(inout backend.last_use_block, w(v), stamp);
             }
         }
-        term_uses(in program, block, inout uses);
-        for u in 0..uses.len() {
-            let v = u32_at(in uses, u);
+        term_uses(in program, block, inout backend.uses);
+        for u in 0..backend.uses.len() {
+            let v = u32_at(in backend.uses, u);
             grow_values(inout backend, v);
             set64(inout backend.last_use_inst, w(v), block.ic);
             set64(inout backend.last_use_block, w(v), stamp);
@@ -2590,10 +2611,10 @@ fn allocate(
                     backend.free_size.push(size);
                 }
             }
-            op_uses(in program, inst, inout uses);
-            sort_dedup(inout uses);
-            for u in 0..uses.len() {
-                let v = u32_at(in uses, u);
+            op_uses(in program, inst, inout backend.uses);
+            sort_dedup(inout backend.uses);
+            for u in 0..backend.uses.len() {
+                let v = u32_at(in backend.uses, u);
                 if u64_at(in backend.last_use_block, w(v)) == stamp
                     && u64_at(in backend.last_use_inst, w(v)) == k
                     && u64_at(in backend.def_block, w(v)) == block_index
@@ -3050,14 +3071,7 @@ fn instruction(
             return false;
         }
         // the operator without its trailing `=`
-        let n = ctx.names.size(assign_op);
-        let mut bin_op: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        for part in 0..n {
-            bin_op.push(ctx.names.byte(assign_op, part));
-        }
-        if n > 0 && u8_at(in bin_op, n -% 1) == 61 {
-            bin_op.truncate(n -% 1);
-        }
+        let bin_op = assignment_operator(in ctx.names, assign_op);
         if !arith(inout backend, in ctx, in bin_op, rep -% REP_SCALAR, s0, s1) {
             return false;
         }
@@ -3839,4 +3853,16 @@ fn terminator(
     backend.asm.mov_i(R0, 0);
     backend.asm.exit();
     true
+}
+
+fn assignment_operator(in names: Names, assign_op: u32) -> ChunkSeq[u8] {
+    let n = names.size(assign_op);
+    let mut bin_op: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for part in 0..n {
+        bin_op.push(names.byte(assign_op, part));
+    }
+    if n > 0 && u8_at(in bin_op, n -% 1) == b'=' {
+        bin_op.truncate(n -% 1);
+    }
+    bin_op
 }

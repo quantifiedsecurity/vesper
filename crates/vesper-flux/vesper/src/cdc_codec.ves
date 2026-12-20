@@ -224,14 +224,13 @@ pub fn output_plan(
         Fail::raise(CdcErr::TruncatedRow);
     }
 
-    let mut cursor = ChunkSeq::with_capacity[u64](parts);
-    for p in 0..parts {
-        cursor.push(0);
-    }
-    let mut targets = ChunkSeq::with_capacity[u64](rows);
+    let mut cursor = ChunkSeq::new[u64]();
+    cursor.resize(parts, 0);
+    let mut targets = ChunkSeq::new[u64]();
+    targets.resize(rows, 0);
     for i in 0..rows {
         let (_, p) = output_div_rem(splitmix64_hash(cell(in cells, i *% stride +% key)), parts);
-        targets.push(p);
+        targets.try_set(i, p);
         let count = word(in cursor, p);
         cursor.try_set(p, count +% 1);
     }
@@ -305,6 +304,33 @@ pub fn cluster_schedule_push_steps(
     interval: u64,
     max_workers: u64,
 ) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    // One u64 key and one u8 layout entry for each of the 256 bins.
+    region schedule(cap = 2304) {
+        schedule_moves[schedule: Region](
+            from_workers,
+            in from_owner,
+            has_last,
+            last_barrier,
+            after,
+            m,
+            per_step,
+            interval,
+            max_workers,
+        )
+    }
+}
+
+fn schedule_moves[r: Region](
+    from_workers: u64,
+    in from_owner: Slice[u8],
+    has_last: bool,
+    last_barrier: u64,
+    after: u64,
+    m: u64,
+    per_step: u64,
+    interval: u64,
+    max_workers: u64,
+) -> ChunkSeq[u8] eff [r: Region, Fail[ClErr]] {
     if m == 0 || m > max_workers {
         Fail::raise(ClErr::Workers);
     }
@@ -312,15 +338,18 @@ pub fn cluster_schedule_push_steps(
         Fail::raise(ClErr::RescaleSchedule);
     }
     let target = cluster_layout_uniform_bins(m);
-    let mut keys = ChunkSeq::with_capacity[u64](CLUSTER_BINS);
+
+    let mut keys = r.seq[u64]();
+    keys.reserve_exact(CLUSTER_BINS);
+    let mut moved_len: u64 = 0;
     for b in 0..CLUSTER_BINS {
         let fo = widen_u64(byte_at(in from_owner, b));
         let to = widen_u64(byte_at(in target.as_slice(), b));
         if fo != to {
             keys.push((fo << SHIFT_16) | (to << SHIFT_8) | b);
+            moved_len = moved_len +% 1;
         }
     }
-    let moved_len = keys.len();
     for i in 1..moved_len {
         let key = match keys.try_get(i) {
             Option::Some(v) => v,
@@ -355,7 +384,8 @@ pub fn cluster_schedule_push_steps(
         }
         covered = next_covered;
     }
-    let mut layout = ChunkSeq::with_capacity[u8](CLUSTER_BINS);
+    let mut layout = r.seq[u8]();
+    layout.reserve_exact(CLUSTER_BINS);
     for b in 0..CLUSTER_BINS {
         layout.push(byte_at(in from_owner, b));
     }
@@ -565,13 +595,9 @@ pub fn recover_progress(
         if end < start || end > metadata.len() {
             Fail::raise(CdcErr::OutputProgress);
         }
-        let mut field = ChunkSeq::with_capacity[u8]((end -% start));
-        for j in start..end {
-            field.push(byte_at(in metadata, j));
-        }
-        let (current, at, len) = parse_progress_metadata(in field.as_slice(), want.len());
+        let (current, at, len) = parse_progress_metadata(in metadata[start..end], want.len());
         for j in 0..len {
-            if byte_at(in field.as_slice(), (at +% j)) != byte_at(in want.as_slice(), j) {
+            if byte_at(in metadata, start +% at +% j) != byte_at(in want.as_slice(), j) {
                 Fail::raise(CdcErr::OutputCircuit);
             }
         }

@@ -140,46 +140,62 @@ fn plan_new() -> Plan {
 // Splits the term of `f` into materialized passes (`FusedDsp::plan`).
 fn plan_of(in f: Fusion, in g: DspGraph) -> Result[Plan, Error] {
     let mut node_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut kids_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    node_words.resize(f.term.terms.len() *% PLAN_NODE_WORDS, 0);
+    let mut cursor: u64 = 0;
+
     for i in 0..f.term.terms.len() {
         let kind = at64(in f.term.terms.kind, i);
         if kind == Kind::Int {
-            node_words.push(PLAN_NODE_INT);
-            node_words.push(at64(in f.term.terms.a, i));
-            node_words.push(0);
-            node_words.push(0);
+            let _ = node_words.try_set(cursor, PLAN_NODE_INT);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, at64(in f.term.terms.a, i));
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, 0);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, 0);
+            cursor = cursor +% 1;
         } else if kind == Kind::Str {
-            node_words.push(PLAN_NODE_STR);
-            node_words.push(0);
-            node_words.push(0);
-            node_words.push(0);
+            let _ = node_words.try_set(cursor, PLAN_NODE_STR);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, 0);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, 0);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, 0);
+            cursor = cursor +% 1;
         } else {
-            let start = kids_words.len();
+            let start = at64(in f.term.terms.kid_at, i);
             let n = at64(in f.term.terms.kid_n, i);
-            for k in 0..n {
-                kids_words.push(f.term.terms.kid(i, k));
-            }
-            node_words.push(PLAN_NODE_APP);
-            node_words.push(head_code(in f.set.syms, at64(in f.term.terms.a, i)));
-            node_words.push(start);
-            node_words.push(n);
+
+            let _ = node_words.try_set(cursor, PLAN_NODE_APP);
+            cursor = cursor +% 1;
+            let _ = node_words
+                .try_set(cursor, head_code(in f.set.syms, at64(in f.term.terms.a, i)));
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, start);
+            cursor = cursor +% 1;
+            let _ = node_words.try_set(cursor, n);
+            cursor = cursor +% 1;
         }
     }
     let mut gains: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    gains.resize(g.gains.len(), 0);
     for i in 0..g.gains.len() {
-        gains.push(to_bits_f32(at_f32(in g.gains, i)));
+        let _ = gains.try_set(i, to_bits_f32(at_f32(in g.gains, i)));
     }
     let mut pans: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    pans.resize(g.pans.len(), 0);
     for i in 0..g.pans.len() {
-        pans.push(to_bits_f32(at_f32(in g.pans, i)));
+        let _ = pans.try_set(i, to_bits_f32(at_f32(in g.pans, i)));
     }
     let mut sections: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    sections.resize(g.sections.len(), 0);
     for i in 0..g.sections.len() {
-        sections.push(to_bits_f32(at_f32(in g.sections, i)));
+        let _ = sections.try_set(i, to_bits_f32(at_f32(in g.sections, i)));
     }
     let words = fusion_dsp_plan(
         in node_words.as_slice(),
-        in kids_words.as_slice(),
+        in f.term.terms.kids.as_slice(),
         f.term.root,
         in gains.as_slice(),
         in pans.as_slice(),
@@ -276,13 +292,15 @@ pub fn dsp_fuse(in g: DspGraph, root: Signal) -> Result[FusedDsp, Error] {
     };
     let live = g.reachable(r);
     let mut is_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    is_source.resize(g.kind.len(), 0);
     for i in 0..g.kind.len() {
-        is_source.push(
+        let _ = is_source.try_set(
+            i,
             if at_u64(in g.kind, i) == Op::Source {
                 1
             } else {
                 0
-            }
+            },
         );
     }
     let unfused = fusion_count_live_non_inputs(in live.as_slice(), in is_source.as_slice());
@@ -293,18 +311,27 @@ pub fn dsp_fuse(in g: DspGraph, root: Signal) -> Result[FusedDsp, Error] {
     Result::Ok(FusedDsp { fusion: f, unfused_passes: unfused, plan })
 }
 
+struct Evaluation {
+    stack: ChunkSeq[u64],
+    ready: ChunkSeq[u8],
+    words: ChunkSeq[u64],
+    params: ChunkSeq[u32],
+}
+
 impl FusedDsp {
     // Fusion statistics.
     pub fn report(in self) -> Report {
         let live: ChunkSeq[u8] = filled_u8(self.plan.ids.len(), 1);
         let mut is_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        is_source.resize(self.plan.kind.len(), 0);
         for i in 0..self.plan.kind.len() {
-            is_source.push(
+            let _ = is_source.try_set(
+                i,
                 if at64(in self.plan.kind, i) == PASS_SOURCE {
                     1
                 } else {
                     0
-                }
+                },
             );
         }
         Report {
@@ -335,16 +362,21 @@ impl FusedDsp {
             done.push(stereo_new());
         }
         let root = self.pass_of(self.fusion.term.root);
-        let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut ready: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        stack.push(root);
-        ready.push(0);
+        let mut work = Evaluation {
+            stack: ChunkSeq::new[u64](),
+            ready: ChunkSeq::new[u8](),
+            words: ChunkSeq::new[u64](),
+            params: ChunkSeq::new[u32](),
+        };
+
+        work.stack.push(root);
+        work.ready.push(0);
         loop {
-            let id = match stack.pop() {
+            let id = match work.stack.pop() {
                 Option::Some(v) => v,
                 Option::None => break
             };
-            let is_ready = match ready.pop() {
+            let is_ready = match work.ready.pop() {
                 Option::Some(v) => v,
                 Option::None => 0
             };
@@ -355,29 +387,34 @@ impl FusedDsp {
             let x = self.pass_of(at64(in self.plan.x, id));
             let y = self.pass_of(at64(in self.plan.y, id));
             if is_ready == 0 {
-                stack.push(id);
-                ready.push(1);
+                work.stack.push(id);
+                work.ready.push(1);
                 if kind == PASS_MIX {
                     if at_u8(in have, x) == 0 {
-                        stack.push(x);
-                        ready.push(0);
+                        work.stack.push(x);
+                        work.ready.push(0);
                     }
                     if at_u8(in have, y) == 0 {
-                        stack.push(y);
-                        ready.push(0);
+                        work.stack.push(y);
+                        work.ready.push(0);
                     }
                 } else if kind == PASS_CHAIN && at_u8(in have, x) == 0 {
-                    stack.push(x);
-                    ready.push(0);
+                    work.stack.push(x);
+                    work.ready.push(0);
                 }
                 continue;
             }
             let built = if kind == PASS_SOURCE {
                 source_block_of(in self.fusion.set.syms, at64(in self.plan.x, id), in env)
             } else if kind == PASS_MIX {
-                add(in done_at(in done, x), in done_at(in done, y))
+                add(in done_at(in done.as_slice(), x), in done_at(in done.as_slice(), y))
             } else {
-                self.chain_pass(id, in done_at(in done, x))
+                self.chain_pass(
+                    inout work.words,
+                    inout work.params,
+                    id,
+                    in done_at(in done.as_slice(), x),
+                )
             };
             match built {
                 Result::Err(e) => return Result::Err(e),
@@ -387,13 +424,19 @@ impl FusedDsp {
                 }
             }
         }
-        Result::Ok(done_at(in done, root))
+        Result::Ok(done_at(in done.as_slice(), root))
     }
 
     // The loop of chain pass `id` over `input`.
-    fn chain_pass(in self, id: u64, in input: Stereo) -> Result[Stereo, Error] {
-        let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    fn chain_pass(
+        in self,
+        inout words: ChunkSeq[u64],
+        inout params: ChunkSeq[u32],
+        id: u64,
+        in input: Stereo,
+    ) -> Result[Stereo, Error] {
+        words.clear();
+        params.clear();
         let first = at64(in self.plan.stage_at, id);
         for s in 0..at64(in self.plan.stage_n, id) {
             let st = first +% s;
@@ -423,7 +466,7 @@ fn filled_u8(n: u64, v: u8) -> ChunkSeq[u8] {
     s
 }
 
-fn done_at(in done: ChunkSeq[Stereo], i: u64) -> Stereo {
+fn done_at(in done: Slice[Stereo], i: u64) -> Stereo {
     match done.try_get(i) {
         Option::Some(v) => v.copy_of(),
         Option::None => stereo_new()

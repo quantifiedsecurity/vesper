@@ -3,7 +3,7 @@
 // already been resolved in the caller's scope when substituted there.
 
 use @vesper/check-data::types::{EffNode, TyKind, Types, Vars, vars_new};
-use @vesper/check-data::util::{u32_at, w};
+use @vesper/check-data::util::{return_vector, take_vector, u32_at, w};
 use @vesper/check-data::world::set_by_symbol;
 
 const NONE32: u32 = 4294967295;
@@ -126,14 +126,18 @@ fn expand_type(
     if node.kind == TyKind::Lit || node.kind == TyKind::Infer {
         return Option::Some(ty);
     }
-    let mut args = ChunkSeq::new[u32]();
-    let mut passes = ChunkSeq::new[u8]();
+    let mut args = take_vector[u32](inout types.work.ids);
+    let mut passes = take_vector[u8](inout types.work.bytes);
     let mut changed = false;
     for i in 0..w(node.n) {
         let arg = types.arg(ty, i);
         let expanded = match expand_type(in aliases, inout types, arg, in bound, next, inout work) {
             Option::Some(t) => t,
-            Option::None => return Option::None,
+            Option::None => {
+                return_vector[u32](inout types.work.ids, sink args);
+                return_vector[u8](inout types.work.bytes, sink passes);
+                return Option::None;
+            },
         };
         changed = changed || arg != expanded;
         args.push(expanded);
@@ -144,6 +148,8 @@ fn expand_type(
     match alias {
         Option::Some(alias) => {
             if args.len() != alias.param_count {
+                return_vector[u8](inout types.work.bytes, sink passes);
+                return_vector[u32](inout types.work.ids, sink args);
                 return Option::None;
             }
             let mut bindings = vars_new();
@@ -152,6 +158,8 @@ fn expand_type(
                 let arg = u32_at(in args, i);
                 bindings.set(name, arg);
             }
+            return_vector[u8](inout types.work.bytes, sink passes);
+            return_vector[u32](inout types.work.ids, sink args);
             return expand_type(in aliases, inout types, alias.ty, in bindings, next, inout work);
         },
         Option::None => {},
@@ -159,7 +167,11 @@ fn expand_type(
     let result = if node.kind == TyKind::Fn {
         match expand_type(in aliases, inout types, node.r, in bound, next, inout work) {
             Option::Some(t) => t,
-            Option::None => return Option::None,
+            Option::None => {
+                return_vector[u32](inout types.work.ids, sink args);
+                return_vector[u8](inout types.work.bytes, sink passes);
+                return Option::None;
+            },
         }
     } else {
         node.r
@@ -167,17 +179,26 @@ fn expand_type(
     let row = if node.kind == TyKind::Fn || node.kind == TyKind::Row {
         match expand_row(in aliases, inout types, node.r2, in bound, next, inout work) {
             Option::Some(r) => r,
-            Option::None => return Option::None,
+            Option::None => {
+                return_vector[u32](inout types.work.ids, sink args);
+                return_vector[u8](inout types.work.bytes, sink passes);
+                return Option::None;
+            },
         }
     } else {
         node.r2
     };
     if !changed && result == node.r && row == node.r2 {
+        return_vector[u8](inout types.work.bytes, sink passes);
+        return_vector[u32](inout types.work.ids, sink args);
         return Option::Some(ty);
     }
-    Option::Some(
+    let resolved = Option::Some(
         types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, row, node.lit)
-    )
+    );
+    return_vector[u32](inout types.work.ids, sink args);
+    return_vector[u8](inout types.work.bytes, sink passes);
+    resolved
 }
 
 fn expand_row(
@@ -190,7 +211,7 @@ fn expand_row(
 ) -> Option[u32] {
     let row = types.row(row_id);
     let mut effects = ChunkSeq::new[EffNode]();
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout types.work.ids);
     let mut changed = false;
     for i in 0..w(row.n) {
         let mut effect = types.effect_at(w(row.a) +% i);
@@ -202,17 +223,22 @@ fn expand_row(
                     changed = changed || t != item;
                     args.push(t);
                 },
-                Option::None => return Option::None,
+                Option::None => {
+                    return_vector[u32](inout types.work.ids, sink args);
+                    return Option::None;
+                },
             }
         }
         effect.a = first;
         effects.push(effect);
     }
-    Option::Some(
+    let resolved = Option::Some(
         if changed {
             types.mk_row(in effects, in args, row.tail)
         } else {
             row_id
         }
-    )
+    );
+    return_vector[u32](inout types.work.ids, sink args);
+    resolved
 }

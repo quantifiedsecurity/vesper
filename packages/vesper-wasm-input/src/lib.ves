@@ -20,7 +20,19 @@ use @vesper/ast::Ast;
 use @vesper/ast::lower::lower_source;
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{EffNode, TyKind, Types, types_new};
-use @vesper/check-data::util::{add, inc, inc32, n32, put_text_words, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add,
+    inc,
+    inc32,
+    n32,
+    put_text_words,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
+};
 use @vesper/check-data::world::{
     Adt,
     EffectRow,
@@ -507,8 +519,10 @@ fn put_handler(inout l: L, h: Hd, in by_sym: ChunkSeq[u32], inout r#out: Words) 
 fn put_payloads(inout r#out: Words, inout l: L, in old_of: ChunkSeq[u64]) {
     let pool = l.program.pool.len();
     let old_pool = l.ast.pool_count;
-    let mut closure_of = ChunkSeq::with_capacity[u64](old_pool);
-    let mut handler_of = ChunkSeq::with_capacity[u64](old_pool);
+    let mut closure_of = take_vector[u64](inout l.ctx.types.work.words);
+    closure_of.reserve(old_pool);
+    let mut handler_of = take_vector[u64](inout l.ctx.types.work.words);
+    handler_of.reserve(old_pool);
     for _ in 0..old_pool {
         closure_of.push(NO_ROW);
         handler_of.push(NO_ROW);
@@ -529,7 +543,7 @@ fn put_payloads(inout r#out: Words, inout l: L, in old_of: ChunkSeq[u64]) {
             Option::None => {},
         }
     }
-    let mut by_sym = ChunkSeq::new[u32]();
+    let mut by_sym = take_vector[u32](inout l.ctx.types.work.ids);
     for i in 0..l.program.fns.len() {
         match l.program.fns.try_get(i) {
             Option::Some(row) => set_by_symbol(inout by_sym, row.name, n32(inc(i))),
@@ -568,6 +582,9 @@ fn put_payloads(inout r#out: Words, inout l: L, in old_of: ChunkSeq[u64]) {
             r#out.push(ExprFactKind::None);
         }
     }
+    return_vector[u64](inout l.ctx.types.work.words, sink closure_of);
+    return_vector[u64](inout l.ctx.types.work.words, sink handler_of);
+    return_vector[u32](inout l.ctx.types.work.ids, sink by_sym);
 }
 
 // The pool in canonical numbering: the rows in order of first use
@@ -865,7 +882,7 @@ impl Canon {
     fn row(inout self, in names: Names, in types: Types, row_id: u32) -> u32 {
         let row = types.row(row_id);
         let mut effs = ChunkSeq::new[EffNode]();
-        let mut args = ChunkSeq::new[u32]();
+        let mut args = take_vector[u32](inout self.types.work.ids);
         for k in 0..w(row.n) {
             let effect = types.effect_at(add(w(row.a), k));
             let start = args.len();
@@ -878,7 +895,9 @@ impl Canon {
             effs.push(EffNode { label, name, a: n32(start), n: effect.n });
         }
         let tail = self.opt_name(in names, row.tail);
-        self.types.mk_row(in effs, in args, tail)
+        let resolved = self.types.mk_row(in effs, in args, tail);
+        return_vector[u32](inout self.types.work.ids, sink args);
+        resolved
     }
 
     // A type as `Enc::ty` interns it: its parts first.
@@ -891,8 +910,8 @@ impl Canon {
             return have -% 1;
         }
         let node = types.node(old);
-        let mut args = ChunkSeq::new[u32]();
-        let mut passes = ChunkSeq::new[u8]();
+        let mut args = take_vector[u32](inout self.types.work.ids);
+        let mut passes = take_vector[u8](inout self.types.work.bytes);
         let mut name: u32 = 0;
         let mut result: u32 = 0;
         let mut row: u32 = 0;
@@ -922,6 +941,8 @@ impl Canon {
         }
         let id = self.types
             .mk_with(node.kind, node.mode, name, in args, in passes, result, row, node.lit);
+        return_vector[u32](inout self.types.work.ids, sink args);
+        return_vector[u8](inout self.types.work.bytes, sink passes);
         remember(inout self.type_of, old, id);
         id
     }
@@ -1153,13 +1174,15 @@ pub fn wasm_input(
     let world_words = resolve(in world, inout c, in l.ctx.names, in l.ctx.types);
     let section_words = resolve(in section, inout c, in l.ctx.names, in l.ctx.types);
     canon_program(inout l.program, inout c, in l.ctx.names, in l.ctx.types, true);
-    let mut words = ChunkSeq::new[u64]();
+    let mut words = take_vector[u64](inout l.ctx.types.work.words);
     put_names(inout words, in c.names);
     put_types(inout words, in c.types);
     words.extend(in world_words.as_slice());
     put_program_section_by_name(in l.program, in c.names, inout words);
     words.extend(in section_words.as_slice());
-    le_bytes(in words)
+    let resolved = le_bytes(in words);
+    return_vector[u64](inout l.ctx.types.work.words, sink words);
+    resolved
 }
 
 // ------------------------------------------------------------ table initializers
@@ -1192,7 +1215,7 @@ fn constant_with_name(in l: L, in constants: ChunkSeq[u8], sym: u64) -> u64 {
 // it by name; the calls are renamed and the unreferenced constants dropped.
 fn table_initializers(inout l: L) {
     let n = l.program.fn_count();
-    let mut constants = ChunkSeq::new[u8]();
+    let mut constants = take_vector[u8](inout l.ctx.types.work.bytes);
     let mut any = false;
     for fi in 0..n {
         if is_constant_function(in l, fi) {
@@ -1203,13 +1226,14 @@ fn table_initializers(inout l: L) {
         }
     }
     if !any {
+        return_vector[u8](inout l.ctx.types.work.bytes, sink constants);
         return;
     }
-    let mut needed = ChunkSeq::new[u8]();
+    let mut needed = take_vector[u8](inout l.ctx.types.work.bytes);
     needed.resize(n, 0);
     // The functions to scan, as a work list: every function that is not a
     // constant, then each constant a scanned function calls.
-    let mut todo = ChunkSeq::new[u64]();
+    let mut todo = take_vector[u64](inout l.ctx.types.work.words);
     for fi in 0..n {
         if u8_at(in constants, fi) == 0 {
             todo.push(fi);
@@ -1245,12 +1269,15 @@ fn table_initializers(inout l: L) {
             }
         }
     }
+    return_vector[u64](inout l.ctx.types.work.words, sink todo);
     let mut rows = ChunkSeq::new[FnRow]();
     for fi in 0..n {
         if u8_at(in constants, fi) == 0 || u8_at(in needed, fi) != 0 {
             rows.push(l.program.function(fi));
         }
     }
+    return_vector[u8](inout l.ctx.types.work.bytes, sink constants);
+    return_vector[u8](inout l.ctx.types.work.bytes, sink needed);
     l.program.fns = rows;
 }
 
@@ -1296,19 +1323,24 @@ const FLAG_STACK_SWITCHING_AT: u64 = 1;
 
 pub fn wasm_input_case(in case: Str) -> ChunkSeq[u64] {
     let bytes = case.as_bytes();
-    let mut lines = ChunkSeq::new[u64]();
+    let mut first = bytes.len();
+    let mut second = bytes.len();
     for i in 0..bytes.len() {
         if bytes.try_get(i) == Option::Some(LINE_BREAK) {
-            lines.push(i);
+            if first == bytes.len() {
+                first = i;
+            } else {
+                second = i;
+                break;
+            }
         }
     }
     let mut r#out = ChunkSeq::new[u64]();
-    if lines.len() < 2 {
+    if second == bytes.len() {
         r#out.push(WasmInputStatus::LoweringDeclined);
         return r#out;
     }
-    let first = u64_at(in lines, 0);
-    let second = u64_at(in lines, 1);
+
     let mut o = default_options();
     o.optimize = bytes.try_get(FLAG_OPTIMIZE_AT) == Option::Some(FLAG_SET);
     o.stack_switching = bytes.try_get(FLAG_STACK_SWITCHING_AT) == Option::Some(FLAG_SET);

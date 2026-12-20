@@ -230,6 +230,7 @@ fn preflight(in lim: MacroLimits, n: u64) eff [Fail[MacroError]] {
 // `SourceParser`: the cursor over the significant tokens and what the
 // parse has recorded so far, as rows.
 struct Mp {
+    delimiters: ChunkSeq[u8],
     // Indices of the non-trivia tokens (the Eof included).
     sig: ChunkSeq[u32],
     pos: u64,
@@ -264,6 +265,7 @@ fn mp_new(in t: Tokens, lim: MacroLimits) -> Mp {
         }
     }
     Mp {
+        delimiters: ChunkSeq::new[u8](),
         sig,
         pos: 0,
         defs: ChunkSeq::new[u64](),
@@ -504,24 +506,24 @@ fn closes(open: u8, k: u8) -> bool {
 // at `start`.
 fn matching(inout m: Mp, in t: Tokens, start: u64) -> u64 eff [Fail[MacroError]] {
     metadata(inout m, saturating_mul_u64(m.lim.max_depth, SIZE_KIND));
-    let mut stack = ChunkSeq::new[u8]();
+    m.delimiters.clear();
     for at in start..m.sig.len() {
         work(inout m, 1);
         let k = sk(in m, in t, at);
         if is_open(k) {
-            bound(inc(stack.len()), m.lim.max_depth, R_DEPTH);
-            stack.push(k);
+            bound(inc(m.delimiters.len()), m.lim.max_depth, R_DEPTH);
+            m.delimiters.push(k);
         } else if is_close(k) {
-            if stack.is_empty() {
+            if m.delimiters.is_empty() {
                 fail_here(in m, in t, ME_SYNTAX);
             }
-            let top = stack.len() -% 1;
-            let open = u8_at(in stack, top);
-            stack.truncate(top);
+            let top = m.delimiters.len() -% 1;
+            let open = u8_at(in m.delimiters, top);
+            m.delimiters.truncate(top);
             if !closes(open, k) {
                 fail_here(in m, in t, ME_SYNTAX);
             }
-            if stack.is_empty() {
+            if m.delimiters.is_empty() {
                 return at;
             }
         } else if k == k_eof() {
@@ -1223,22 +1225,14 @@ fn nodes_of(in t: Tokens, in ev: ChunkSeq[u32]) -> Nodes {
     let n = tree.node_kind.len();
     let mut sub_end = ChunkSeq::with_capacity[u64](n);
     sub_end.resize(n, n);
-    // Open ancestors of the current node.
-    let mut open = ChunkSeq::new[u64]();
-    for j in 0..n {
+    // Climb the previous node's parent chain to close exited subtrees.
+    for j in 1..n {
         let parent = w32(in tree.node_parent, j);
-        loop {
-            if open.is_empty() {
-                break;
-            }
-            let top = u64_at(in open, open.len() -% 1);
-            if top == parent {
-                break;
-            }
+        let mut top = j -% 1;
+        while top < n && top != parent {
             sub_end.try_set(top, j);
-            open.truncate(open.len() -% 1);
+            top = w32(in tree.node_parent, top);
         }
-        open.push(j);
     }
     Nodes {
         kind: tree.node_kind,
@@ -1397,6 +1391,17 @@ fn has_sugar_head(inout m: Mp, in src: Slice[u8], in heads: ChunkSeq[u64], s: u6
     false
 }
 
+fn legacy_names(in nodes: Nodes, in m: Mp, in t: Tokens) -> ChunkSeq[u64] {
+    let mut legacy = ChunkSeq::new[u64]();
+    for i in 0..nodes.kind.len() {
+        if u8_at(in nodes.kind, i) == N_SURFACE_MACRO_DECL {
+            let macro = sig_at(in m, in t, w32(in nodes.start, i));
+            legacy.push(inc(macro));
+        }
+    }
+    legacy
+}
+
 // In a validated surface, a call with no local legacy declaration belongs
 // to call sugar. Formatters do not need to resolve the imported definition.
 pub fn has_call_sugar(
@@ -1407,13 +1412,7 @@ pub fn has_call_sugar(
 ) -> bool {
     let nodes = nodes_of(in t, in events);
     let m = mp_new(in t, limits);
-    let mut legacy = ChunkSeq::new[u64]();
-    for i in 0..nodes.kind.len() {
-        if u8_at(in nodes.kind, i) == N_SURFACE_MACRO_DECL {
-            let macro = sig_at(in m, in t, w32(in nodes.start, i));
-            legacy.push(inc(macro));
-        }
-    }
+    let legacy = legacy_names(in nodes, in m, in t);
     for i in 0..nodes.kind.len() {
         if u8_at(in nodes.kind, i) != N_SURFACE_MACRO_CALL {
             continue;

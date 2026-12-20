@@ -315,8 +315,9 @@ fn zlib(in data: Slice[u8], adler: u64) -> ChunkSeq[u8] {
     w.bytes.push(ZLIB_CMF);
     w.bytes.push(ZLIB_FLG);
     put_bits(inout w, BLOCK_FINAL_FIXED, BLOCK_HEADER_BITS);
-    let mut head = ChunkSeq::new[u64]();
-    head.resize(HASH_SIZE, NO_POSITION);
+    // Keep the match heads after the fixed code table in the same allocation.
+    let heads = w.reversed.len();
+    w.reversed.resize(heads +% HASH_SIZE, NO_POSITION);
     let n = data.len();
     let mut at: u64 = 0;
     while at < n {
@@ -335,8 +336,8 @@ fn zlib(in data: Slice[u8], adler: u64) -> ChunkSeq[u8] {
             let h = hash_at(in data, at);
             // Keep just the latest match per hash. Never index inside
             // a match, which can cover up to MAX_MATCH bytes.
-            let cand = head.try_get(h).unwrap_or(NO_POSITION);
-            head.try_set(h, at);
+            let cand = w.reversed.try_get(heads +% h).unwrap_or(NO_POSITION);
+            w.reversed.try_set(heads +% h, at);
             let dist = at -% cand;
             if cand != NO_POSITION && dist <= WINDOW {
                 let limit = if room < MAX_MATCH { room } else { MAX_MATCH };
@@ -449,6 +450,8 @@ fn filter_rows(in pixels: Slice[u8], width: u64, height: u64, inout adler: u64) 
     filtered
 }
 
+const IHDR_BYTES: u64 = 13;
+
 // The PNG file of an RGBA8 image.
 pub fn encode_png(in pixels: Slice[u8], width: u64, height: u64) -> ChunkSeq[u8] {
     let table = crc_table();
@@ -461,15 +464,18 @@ pub fn encode_png(in pixels: Slice[u8], width: u64, height: u64) -> ChunkSeq[u8]
     r#out.push(PNG_SIGNATURE_5);
     r#out.push(PNG_SIGNATURE_6);
     r#out.push(PNG_SIGNATURE_7);
-    let mut header = ChunkSeq::new[u8]();
-    push_u32_be(inout header, width);
-    push_u32_be(inout header, height);
-    header.push(BIT_DEPTH);
-    header.push(COLOR_TYPE_RGBA);
-    header.push(0);
-    header.push(0);
-    header.push(0);
-    push_chunk(inout r#out, in table, in "IHDR", in header.as_slice());
+    push_u32_be(inout r#out, IHDR_BYTES);
+    r#out.extend(in "IHDR".as_bytes());
+    let start = r#out.len();
+    push_u32_be(inout r#out, width);
+    push_u32_be(inout r#out, height);
+    r#out.push(BIT_DEPTH);
+    r#out.push(COLOR_TYPE_RGBA);
+    r#out.push(0);
+    r#out.push(0);
+    r#out.push(0);
+    let crc = crc32(in table.as_slice(), in "IHDR".as_bytes(), in r#out[start..r#out.len()]);
+    push_u32_be(inout r#out, crc);
     let mut adler: u64 = 0;
     let filtered = filter_rows(in pixels, width, height, inout adler);
     let compressed = zlib(in filtered.as_slice(), adler);

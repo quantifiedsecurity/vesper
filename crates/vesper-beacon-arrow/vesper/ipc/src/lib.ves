@@ -249,7 +249,10 @@ fn column(
 fn validate(in s: Stream, ordinal: u64) eff [Fail[Error]] {
     let mut cursor: u64 = 0;
     let mut expected = ChunkSeq::new[u64]();
-    expected.push(s.rows);
+    expected.resize(s.layout.cols.len() +% 1, 0);
+    expected.try_set(0, s.rows);
+    // Zero-filled future depths are not valid parent entries yet.
+    let mut populated: u64 = 1;
     let count = s.nodes.len() / PAIR;
     for i in 0..count {
         let idx = if s.kind == DICTIONARY { ordinal } else { i };
@@ -260,7 +263,7 @@ fn validate(in s: Stream, ordinal: u64) eff [Fail[Error]] {
         let node = range(in s.nodes.as_slice(), i);
         // A nested dictionary has its own top-level value array.
         let depth = if s.kind == DICTIONARY { 1 } else { col.depth };
-        check(expected.try_get(depth -% 1) == Option::Some(node.start));
+        check(depth <= populated && expected.try_get(depth -% 1) == Option::Some(node.start));
         let keys = col.dictionary && s.kind == RECORD;
         let children = column(
             in s.values.as_slice(),
@@ -270,10 +273,9 @@ fn validate(in s: Stream, ordinal: u64) eff [Fail[Error]] {
             node,
             keys,
         );
-        if depth == expected.len() {
-            expected.push(children);
-        } else {
-            expected.try_set(depth, children);
+        expected.try_set(depth, children);
+        if depth == populated {
+            populated = populated +% 1;
         }
     }
     check(cursor *% PAIR == s.ranges.len());
@@ -314,6 +316,7 @@ fn batch(inout s: Stream, in m: Slice[u8], root: u64, in body: Slice[u8], inout 
         s.nodes.push(read(in m, item +% LONG, LONG));
     }
     let mut words = ChunkSeq::new[u64]();
+    words.resize(buffers.len *% PAIR, 0);
     let mut end: u64 = 0;
     let mut budget = if s.payload && s.compressed && s.remaining < MAX_BODY {
         s.remaining
@@ -325,8 +328,8 @@ fn batch(inout s: Stream, in m: Slice[u8], root: u64, in body: Slice[u8], inout 
         let offset = read(in m, item, LONG);
         let length = read(in m, item +% LONG, LONG);
         check(offset >= end && check_buffer_desc(offset, length, body.len()) == 0);
-        words.push(offset);
-        words.push(length);
+        words.try_set(i *% PAIR, offset);
+        words.try_set(i *% PAIR +% 1, length);
         end = offset +% length;
         unpack(inout s, in body[offset..end], inout budget);
     }
@@ -461,6 +464,7 @@ fn encode(inout s: Stream, in nodes: Slice[u64], in ranges: Slice[u64], in value
     s.values.extend(in values);
     let mut body = ChunkSeq::new[u8]();
     let mut words = ChunkSeq::new[u64]();
+    words.resize(ranges.len(), 0);
     let mut end: u64 = 0;
     for i in 0..ranges.len() / PAIR {
         let r = range(in ranges, i);
@@ -472,8 +476,8 @@ fn encode(inout s: Stream, in nodes: Slice[u64], in ranges: Slice[u64], in value
         } else {
             body.extend(in values[r.start..end]);
         }
-        words.push(at);
-        words.push(body.len() -% at);
+        words.try_set(i *% PAIR, at);
+        words.try_set(i *% PAIR +% 1, body.len() -% at);
         let padded = body.len() +% padding(body.len(), ALIGNMENT);
         check(padded <= MAX_BODY);
         body.resize(padded, 0);
@@ -648,7 +652,31 @@ fn attribute_ids(
     check(lengths.len() % ATTR_COLUMNS == 0 && cells.len() <= MAX_BODY);
     let n = lengths.len() / ATTR_COLUMNS;
     check(n <= MAX_ROWS);
-    let mut cursors = ChunkSeq::with_capacity[u64](ATTR_COLUMNS);
+    // One u64 cursor per attribute column.
+    region column_cursors(cap = 72) {
+        attribute_rows[column_cursors: Region](
+            width,
+            plain,
+            encode,
+            in lengths,
+            in cells,
+            inout parents,
+            n,
+        )
+    }
+}
+
+fn attribute_rows[r: Region](
+    width: u64,
+    plain: bool,
+    encode: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    inout parents: ChunkSeq[u32],
+    n: u64,
+) eff [r: Region, Fail[Error]] {
+    let mut cursors = r.seq[u64]();
+    cursors.reserve_exact(ATTR_COLUMNS);
     let mut end: u64 = 0;
     for col in 0..ATTR_COLUMNS {
         cursors.push(end);
@@ -847,8 +875,22 @@ fn write_id(inout cells: ChunkSeq[u8], at: u64, width: u64, id: u64) {
     }
 }
 
-fn plan_rows(inout w: Writer, rows: u64, in sizes: Slice[i64], in raw: Slice[u8])
-    eff [Fail[Error]] {
+fn plan_rows(
+    inout w.{
+        cap,
+        compressed,
+        dictionaries,
+        generation,
+        payload,
+        plain,
+        row_indices,
+        stream,
+        wire
+    }: Writer,
+    rows: u64,
+    in sizes: Slice[i64],
+    in raw: Slice[u8],
+) eff [Fail[Error]] {
     let continuing = begin(inout w, rows, raw.len());
     let mut columns: u64 = 0;
     let mut item = false;
@@ -985,45 +1027,50 @@ const PARENT_OVERFLOW: u64 = 4;
 
 fn parent_order(in ids: Slice[u32]) -> ChunkSeq[u64] {
     let mut order = ChunkSeq::with_capacity[u64](ids.len());
-    let mut scratch = ChunkSeq::with_capacity[u64](ids.len());
-    for i in 0..ids.len() {
-        order.push(i);
-        scratch.push(0);
-    }
-    for pass in 0..ID_BYTES {
-        let mut offsets = ChunkSeq::with_capacity[u64](ID_RADIX);
-        for digit in 0..ID_RADIX {
-            offsets.push(0);
-        }
+    let mut scratch = ChunkSeq::new[u64]();
+    scratch.resize(ids.len(), 0);
+    // One u64 counter per radix bucket.
+    region counts(cap = 2048) {
+        let mut offsets = counts.seq[u64]();
+        offsets.reserve_exact(ID_RADIX);
         for i in 0..ids.len() {
-            let digit = wrapping_shr_u64(
-                widen_u64(ids.try_get(i).unwrap_or(0)),
-                wrapping_u32(pass *% BITS),
-            )
-                % ID_RADIX;
-            offsets.try_set(digit, offsets.try_get(digit).unwrap_or(0) +% 1);
+            order.push(i);
         }
-        let mut cursor: u64 = 0;
-        for digit in 0..ID_RADIX {
-            let count = offsets.try_get(digit).unwrap_or(0);
-            offsets.try_set(digit, cursor);
-            cursor = cursor +% count;
+        for pass in 0..ID_BYTES {
+            offsets.clear();
+            for digit in 0..ID_RADIX {
+                offsets.push(0);
+            }
+            for i in 0..ids.len() {
+                let digit = wrapping_shr_u64(
+                    widen_u64(ids.try_get(i).unwrap_or(0)),
+                    wrapping_u32(pass *% BITS),
+                )
+                    % ID_RADIX;
+                offsets.try_set(digit, offsets.try_get(digit).unwrap_or(0) +% 1);
+            }
+            let mut cursor: u64 = 0;
+            for digit in 0..ID_RADIX {
+                let count = offsets.try_get(digit).unwrap_or(0);
+                offsets.try_set(digit, cursor);
+                cursor = cursor +% count;
+            }
+            for i in 0..ids.len() {
+                let row = order.try_get(i).unwrap_or(0);
+                let digit = wrapping_shr_u64(
+                    widen_u64(ids.try_get(row).unwrap_or(0)),
+                    wrapping_u32(pass *% BITS),
+                )
+                    % ID_RADIX;
+                let dest = offsets.try_get(digit).unwrap_or(0);
+                scratch.try_set(dest, row);
+                offsets.try_set(digit, dest +% 1);
+            }
+            order.clear();
+            order.extend(in scratch.as_slice());
         }
-        for i in 0..ids.len() {
-            let row = order.try_get(i).unwrap_or(0);
-            let digit = wrapping_shr_u64(
-                widen_u64(ids.try_get(row).unwrap_or(0)),
-                wrapping_u32(pass *% BITS),
-            )
-                % ID_RADIX;
-            let dest = offsets.try_get(digit).unwrap_or(0);
-            scratch.try_set(dest, row);
-            offsets.try_set(digit, dest +% 1);
-        }
-        order.clear();
-        order.extend(in scratch.as_slice());
+        order
     }
-    order
 }
 
 // Each claim receives a start and count into the stable child permutation.

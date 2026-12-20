@@ -457,7 +457,12 @@ fn utf8_text(in bytes: Slice[u8]) -> String {
 }
 
 // The input of `template_render_words`: one rule's pattern and invocation, then the template and its mark.
-fn render_input(in pattern: Str, in invocation: Str, in template: Str, in mark: Str) -> String {
+fn render_input(
+    in pattern: Str,
+    in invocation: Str,
+    in template: Str,
+    in mark: Str,
+) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::new[u8]();
     push_base128(inout bytes, pattern.as_bytes().len());
     push_base128(inout bytes, invocation.as_bytes().len());
@@ -468,15 +473,16 @@ fn render_input(in pattern: Str, in invocation: Str, in template: Str, in mark: 
     push_text(inout bytes, in invocation);
     push_text(inout bytes, in template);
     push_text(inout bytes, in mark);
-    utf8_text(in bytes.as_slice())
+    bytes
 }
 
-fn word(in words: ChunkSeq[u64], i: u64) -> u64 {
+fn word(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(0)
 }
 
 fn rendered(in pattern: Str, in invocation: Str, in template: Str) -> ChunkSeq[u64] {
-    let input = render_input(in pattern, in invocation, in template, in "fresh_");
+    let bytes = render_input(in pattern, in invocation, in template, in "fresh_");
+    let input = utf8_text(in bytes.as_slice());
     template_render_words(in input.as_str(), MAX_TEMPLATE_BYTES, WORK)
 }
 
@@ -484,20 +490,20 @@ fn rendered(in pattern: Str, in invocation: Str, in template: Str) -> ChunkSeq[u
 fn word_bytes(in words: ChunkSeq[u64], from: u64, len: u64) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::new[u8]();
     for i in 0..len {
-        bytes.push(wrapping_u8(word(in words, from +% i)));
+        bytes.push(wrapping_u8(word(in words.as_slice(), from +% i)));
     }
     bytes
 }
 
 // The text of a successful rendering, or of a refusal's message.
 fn rendered_text(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
-    word_bytes(in words, TEXT_AT, word(in words, RENDER_TEXT_LEN_AT))
+    word_bytes(in words, TEXT_AT, word(in words.as_slice(), RENDER_TEXT_LEN_AT))
 }
 
 fn renders_to(in pattern: Str, in invocation: Str, in template: Str, in expected: Str) -> bool {
     let words = rendered(in pattern, in invocation, in template);
     let text = rendered_text(in words);
-    word(in words, 0) == STATUS_FOUND && text.as_slice().eq(in expected.as_bytes())
+    word(in words.as_slice(), 0) == STATUS_FOUND && text.as_slice().eq(in expected.as_bytes())
 }
 
 fn contains_bytes(in haystack: ChunkSeq[u8], in needle: Str) -> bool {
@@ -517,18 +523,18 @@ fn contains_bytes(in haystack: ChunkSeq[u8], in needle: Str) -> bool {
 fn refuses_with(in pattern: Str, in invocation: Str, in template: Str, in fragment: Str) -> bool {
     let words = rendered(in pattern, in invocation, in template);
     let message = rendered_text(in words);
-    word(in words, 0) == STATUS_REFUSED && contains_bytes(in message, in fragment)
+    word(in words.as_slice(), 0) == STATUS_REFUSED && contains_bytes(in message, in fragment)
 }
 
 // Where the holes, the origins and the places of a rendering start in its words.
 fn origins_at(in words: ChunkSeq[u64]) -> u64 {
-    let holes_at = TEXT_AT +% word(in words, RENDER_TEXT_LEN_AT);
-    holes_at +% 1 +% (HOLE_WORDS *% word(in words, holes_at))
+    let holes_at = TEXT_AT +% word(in words.as_slice(), RENDER_TEXT_LEN_AT);
+    holes_at +% 1 +% (HOLE_WORDS *% word(in words.as_slice(), holes_at))
 }
 
 fn places_at(in words: ChunkSeq[u64]) -> u64 {
     let at = origins_at(in words);
-    at +% 1 +% (ORIGIN_WORDS *% word(in words, at))
+    at +% 1 +% (ORIGIN_WORDS *% word(in words.as_slice(), at))
 }
 
 fn text_range_is(in text: ChunkSeq[u8], start: u64, end: u64, in expected: Str) -> bool {
@@ -536,20 +542,28 @@ fn text_range_is(in text: ChunkSeq[u8], start: u64, end: u64, in expected: Str) 
 }
 
 // A match of `pattern` against `invocation` (and the optional `tail`) as `match_rule_words` gives it.
-fn matched(in pattern: Str, in invocation: Str, in tail: Str, has_tail: bool, work: u64) -> ChunkSeq[u64] {
+fn matched(
+    in pattern: Str,
+    in invocation: Str,
+    in tail: Str,
+    has_tail: bool,
+    work: u64,
+) -> ChunkSeq[u64] {
     let mut bytes = ChunkSeq::new[u8]();
     push_text(inout bytes, in pattern);
     push_text(inout bytes, in invocation);
     push_text(inout bytes, in tail);
     let text = utf8_text(in bytes.as_slice());
     let tail_flag = if has_tail { TAIL_BIT } else { 0 };
-    let lens = pattern.as_bytes().len() +% (invocation.as_bytes().len() << LENGTH_SHIFT) +% tail_flag;
+    let lens = pattern.as_bytes().len()
+        +% (invocation.as_bytes().len() << LENGTH_SHIFT)
+        +% tail_flag;
     match_rule_words(in text.as_str(), lens, work)
 }
 
 fn match_status(in pattern: Str, in invocation: Str, work: u64) -> u64 {
     let words = matched(in pattern, in invocation, in "", false, work);
-    word(in words, 0)
+    word(in words.as_slice(), 0)
 }
 
 // One capture of a match: where its values and extents start, and how many of each.
@@ -564,28 +578,28 @@ copy struct CapView {
 
 // The words of a value: start, end, from_tail, index count, indices.
 fn value_len(in words: ChunkSeq[u64], at: u64) -> u64 {
-    VALUE_HEADER_WORDS +% word(in words, at +% VALUE_INDEX_COUNT_AT)
+    VALUE_HEADER_WORDS +% word(in words.as_slice(), at +% VALUE_INDEX_COUNT_AT)
 }
 
 fn extent_len(in words: ChunkSeq[u64], at: u64) -> u64 {
-    EXTENT_HEADER_WORDS +% word(in words, at)
+    EXTENT_HEADER_WORDS +% word(in words.as_slice(), at)
 }
 
 fn capture_named(in words: ChunkSeq[u64], in name: Str) -> CapView {
     let mut at = CAPTURE_HEADER_AT;
-    let count = word(in words, CAPTURE_COUNT_AT);
+    let count = word(in words.as_slice(), CAPTURE_COUNT_AT);
     for i in 0..count {
-        let name_len = word(in words, at);
+        let name_len = word(in words.as_slice(), at);
         let sort_at = at +% NAME_LEN_WORDS +% name_len;
-        let sort_len = word(in words, sort_at);
+        let sort_len = word(in words.as_slice(), sort_at);
         let pass_at = sort_at +% SORT_LEN_WORDS +% sort_len;
-        let value_count = word(in words, pass_at +% PASS_TO_VALUE_COUNT);
+        let value_count = word(in words.as_slice(), pass_at +% PASS_TO_VALUE_COUNT);
         let mut cursor = pass_at +% PASS_TO_VALUES;
         let values_at = cursor;
         for v in 0..value_count {
             cursor = cursor +% value_len(in words, cursor);
         }
-        let extent_count = word(in words, cursor);
+        let extent_count = word(in words.as_slice(), cursor);
         let extents_at = cursor +% 1;
         let mut end = extents_at;
         for e in 0..extent_count {
@@ -594,7 +608,7 @@ fn capture_named(in words: ChunkSeq[u64], in name: Str) -> CapView {
         if word_bytes(in words, at +% NAME_LEN_WORDS, name_len).as_slice().eq(in name.as_bytes()) {
             return CapView {
                 found: true,
-                pass: word(in words, pass_at),
+                pass: word(in words.as_slice(), pass_at),
                 values_at,
                 value_count,
                 extents_at,
@@ -615,22 +629,34 @@ fn nth_value_at(in words: ChunkSeq[u64], cap: CapView, n: u64) -> u64 {
 }
 
 // Whether value `n` of the capture reads `expected` from the invocation (or the tail), and whether it has indices `want`.
-fn value_text_is(in words: ChunkSeq[u64], cap: CapView, n: u64, in source: Str, in expected: Str) -> bool {
+fn value_text_is(
+    in words: ChunkSeq[u64],
+    cap: CapView,
+    n: u64,
+    in source: Str,
+    in expected: Str,
+) -> bool {
     let at = nth_value_at(in words, cap, n);
-    let start = word(in words, at +% VALUE_START_AT);
-    let end = word(in words, at +% VALUE_END_AT);
+    let start = word(in words.as_slice(), at +% VALUE_START_AT);
+    let end = word(in words.as_slice(), at +% VALUE_END_AT);
     source.as_bytes()[start..end].eq(in expected.as_bytes())
 }
 
 fn value_from_tail(in words: ChunkSeq[u64], cap: CapView, n: u64) -> bool {
-    word(in words, nth_value_at(in words, cap, n) +% VALUE_TAIL_AT) != 0
+    word(in words.as_slice(), nth_value_at(in words, cap, n) +% VALUE_TAIL_AT) != 0
 }
 
-fn value_has_indices(in words: ChunkSeq[u64], cap: CapView, n: u64, first: u64, second: u64) -> bool {
+fn value_has_indices(
+    in words: ChunkSeq[u64],
+    cap: CapView,
+    n: u64,
+    first: u64,
+    second: u64,
+) -> bool {
     let at = nth_value_at(in words, cap, n);
-    word(in words, at +% VALUE_INDEX_COUNT_AT) == TWO_INDICES
-        && word(in words, at +% VALUE_INDICES_AT) == first
-        && word(in words, at +% VALUE_INDICES_AT +% 1) == second
+    word(in words.as_slice(), at +% VALUE_INDEX_COUNT_AT) == TWO_INDICES
+        && word(in words.as_slice(), at +% VALUE_INDICES_AT) == first
+        && word(in words.as_slice(), at +% VALUE_INDICES_AT +% 1) == second
 }
 
 // The count of the extent of the repetition path `path` (a path of at most one index, `NO_INDEX` for the root).
@@ -639,10 +665,14 @@ const NO_INDEX: u64 = 18446744073709551615;
 fn extent_count_of(in words: ChunkSeq[u64], cap: CapView, path: u64) -> u64 {
     let mut at = cap.extents_at;
     for e in 0..cap.extent_count {
-        let len = word(in words, at);
-        let matches_path = if path == NO_INDEX { len == 0 } else { len == 1 && word(in words, at +% EXTENT_INDICES_AT) == path };
+        let len = word(in words.as_slice(), at);
+        let matches_path = if path == NO_INDEX {
+            len == 0
+        } else {
+            len == 1 && word(in words.as_slice(), at +% EXTENT_INDICES_AT) == path
+        };
         if matches_path {
-            return word(in words, at +% EXTENT_INDICES_AT +% len);
+            return word(in words.as_slice(), at +% EXTENT_INDICES_AT +% len);
         }
         at = at +% extent_len(in words, at);
     }
@@ -667,19 +697,32 @@ test {
             false,
             WORK,
         );
-        word(in first, 0) == STATUS_FOUND
-            && value_text_is(in first, capture_named(in first, in "cond"), 0, in first_source, in "a < n")
-            && word(in second, 0) == STATUS_FOUND
-            && value_text_is(in second, capture_named(in second, in "a"), 0, in second_source, in "a[i]")
+        word(in first.as_slice(), 0) == STATUS_FOUND
+            && value_text_is(
+                in first,
+                capture_named(in first, in "cond"),
+                0,
+                in first_source,
+                in "a < n",
+            )
+            && word(in second.as_slice(), 0) == STATUS_FOUND
+            && value_text_is(
+                in second,
+                capture_named(in second, in "a"),
+                0,
+                in second_source,
+                in "a[i]",
+            )
             && capture_named(in second, in "b").pass == PASS_INOUT
-            && match_status(in "swap inout $x:place ;", in "swap inout get();", 10000) == STATUS_NONE
+            && match_status(in "swap inout $x:place ;", in "swap inout get();", 10000)
+                == STATUS_NONE
     }
 
     fn test_nested_star_repeats_record_empty_rows_and_tree_boundaries() -> bool {
         let source = "rows { []; [f(1,2), 3] }";
         let words = matched(in "rows { $( [ $( $v:expr ),* ] );* }", in source, in "", false, WORK);
         let cap = capture_named(in words, in "v");
-        word(in words, 0) == STATUS_FOUND
+        word(in words.as_slice(), 0) == STATUS_FOUND
             && extent_count_of(in words, cap, NO_INDEX) == 2
             && extent_count_of(in words, cap, 0) == 0
             && value_has_indices(in words, cap, 0, 1, 0)
@@ -697,11 +740,23 @@ test {
             WORK,
         );
         let tail = " next(); value";
-        let second = matched(in "defer $b:block $..rest:scope", in "defer { tidy(); };", in tail, true, 10000);
+        let second = matched(
+            in "defer $b:block $..rest:scope",
+            in "defer { tidy(); };",
+            in tail,
+            true,
+            10000,
+        );
         let rest = capture_named(in second, in "rest");
-        word(in first, 0) == STATUS_FOUND
-            && value_text_is(in first, capture_named(in first, in "args"), 0, in source, in "x, in s")
-            && word(in second, 0) == STATUS_FOUND
+        word(in first.as_slice(), 0) == STATUS_FOUND
+            && value_text_is(
+                in first,
+                capture_named(in first, in "args"),
+                0,
+                in source,
+                in "x, in s",
+            )
+            && word(in second.as_slice(), 0) == STATUS_FOUND
             && value_from_tail(in second, rest, 0)
             && value_text_is(in second, rest, 0, in tail, in " next(); value")
     }
@@ -726,12 +781,13 @@ test {
             in "rows { []; [2, 3] }",
             in "rows($(row($($x),*)),*)",
             in "rows(row(),row((2),(3)))",
-        ) && refuses_with(
-            in "rows { $( [ $( $x:expr ),* ] );* } with $( $y:expr ),*",
-            in "rows { []; [2, 3] } with 7",
-            in "$(row($y,$($x),*)),*",
-            in "length",
         )
+            && refuses_with(
+                in "rows { $( [ $( $x:expr ),* ] );* } with $( $y:expr ),*",
+                in "rows { []; [2, 3] } with 7",
+                in "$(row($y,$($x),*)),*",
+                in "length",
+            )
     }
 
     fn test_nested_sugar_operands_and_generated_functions_keep_lexical_bindings() -> bool {
@@ -740,17 +796,19 @@ test {
             in "with caller()",
             in "{ let t=$x; inner t { t } }",
             in "{ let fresh_local1=(caller()); inner fresh_local1 { fresh_local1 } }",
-        ) && renders_to(
-            in "with $x:expr",
-            in "with caller()",
-            in "fn made(t:i64)->i64{let y=$x; y+t}",
-            in "fn made(fresh_param1:i64)->i64{let fresh_local2=(caller()); fresh_local2+fresh_param1}",
-        ) && renders_to(
-            in "with $x:expr",
-            in "with caller()",
-            in "{ let t=$x; inner t { let t = 7; t } }",
-            in "{ let fresh_local1=(caller()); inner fresh_local1 { let fresh_local2 = 7; fresh_local2 } }",
         )
+            && renders_to(
+                in "with $x:expr",
+                in "with caller()",
+                in "fn made(t:i64)->i64{let y=$x; y+t}",
+                in "fn made(fresh_param1:i64)->i64{let fresh_local2=(caller()); fresh_local2+fresh_param1}",
+            )
+            && renders_to(
+                in "with $x:expr",
+                in "with caller()",
+                in "{ let t=$x; inner t { let t = 7; t } }",
+                in "{ let fresh_local1=(caller()); inner fresh_local1 { let fresh_local2 = 7; fresh_local2 } }",
+            )
     }
 
     fn test_or_pattern_alternatives_and_fields_share_the_correct_local_name() -> bool {
@@ -770,19 +828,24 @@ test {
         let places = places_at(in words);
         let origins = origins_at(in words);
         word(in rendered(in pattern, in invocation, in "write(inout $p)"), 0) == STATUS_REFUSED
-            && refuses_with(in pattern, in invocation, in "{let y=1; inner inout $p {y}}", in "upgrades")
-            && word(in words, 0) == STATUS_FOUND
-            && word(in words, places) == 1
+            && refuses_with(
+                in pattern,
+                in invocation,
+                in "{let y=1; inner inout $p {y}}",
+                in "upgrades",
+            )
+            && word(in words.as_slice(), 0) == STATUS_FOUND
+            && word(in words.as_slice(), places) == 1
             && text_range_is(
                 in text,
-                word(in words, places +% RANGE_START_AT),
-                word(in words, places +% RANGE_END_AT),
+                word(in words.as_slice(), places +% RANGE_START_AT),
+                word(in words.as_slice(), places +% RANGE_END_AT),
                 in "obj.field",
             )
             && text_range_is(
                 in text,
-                word(in words, origins +% RANGE_START_AT),
-                word(in words, origins +% RANGE_END_AT),
+                word(in words.as_slice(), origins +% RANGE_START_AT),
+                word(in words.as_slice(), origins +% RANGE_END_AT),
                 in "((obj.field))",
             )
     }
@@ -792,16 +855,30 @@ test {
         let words = rendered(in "j { $($v:tag_value),* }", in invocation, in "make($($v),*)");
         let text = rendered_text(in words);
         let origins = origins_at(in words);
-        let count = word(in words, origins);
+        let count = word(in words.as_slice(), origins);
         let mut mapped = true;
         for i in 0..count {
             let at = origins +% 1 +% (ORIGIN_WORDS *% i);
-            let output = text.as_slice()[word(in words, at +% ORIGIN_OUTPUT_START_AT)..word(in words, at +% ORIGIN_OUTPUT_END_AT)];
-            let input = invocation.as_bytes()[word(in words, at +% ORIGIN_INPUT_START_AT)..word(in words, at +% ORIGIN_INPUT_END_AT)];
-            mapped = mapped && word(in words, at +% ORIGIN_TAIL_AT) == 0 && output.eq(in input);
+            let output = text.as_slice()[
+                word(in words.as_slice(), at +% ORIGIN_OUTPUT_START_AT)..word(
+                    in words.as_slice(),
+                    at +% ORIGIN_OUTPUT_END_AT,
+                )
+            ];
+            let input = invocation
+                .as_bytes()[
+                    word(in words.as_slice(), at +% ORIGIN_INPUT_START_AT)..word(
+                        in words.as_slice(),
+                        at +% ORIGIN_INPUT_END_AT,
+                    )
+                ];
+            mapped = mapped
+                && word(in words.as_slice(), at +% ORIGIN_TAIL_AT) == 0
+                && output.eq(in input);
         }
-        word(in words, 0) == STATUS_FOUND
-            && text.as_slice().eq(in "make(({ let x: u64 = 3; x }),(j { \"x\": 1 }),(j {[{}]}))".as_bytes())
+        word(in words.as_slice(), 0) == STATUS_FOUND
+            && text.as_slice()
+                .eq(in "make(({ let x: u64 = 3; x }),(j { \"x\": 1 }),(j {[{}]}))".as_bytes())
             && count == 3
             && mapped
     }
@@ -817,7 +894,8 @@ test {
             text.push_str(in defer);
             text.push_str(in source);
             all_refused = all_refused
-                && word(in sugar_expand_words(in text.as_str(), 0, WORK), 0) == STATUS_REFUSED;
+                && word(in sugar_expand_words(in text.as_str(), 0, WORK).as_slice(), 0)
+                    == STATUS_REFUSED;
         }
         all_refused
     }

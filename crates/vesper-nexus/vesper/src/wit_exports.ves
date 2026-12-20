@@ -36,9 +36,14 @@ fn missing(in name: Slice[u8], inout dst: ChunkSeq[u8]) {
     text(inout dst, in ")?;\n");
 }
 
-fn interface(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8]) {
+fn interface_name(in b: Slice[u8], in doc: Document, s: Scope) -> ChunkSeq[u8] {
     let mut name = ChunkSeq::new[u8]();
     qualified(in b, in doc, s, inout name);
+    name
+}
+
+fn interface(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8]) {
+    let name = interface_name(in b, in doc, s);
     text(inout dst, in "        let ");
     rust_ident(in b, s.name, inout dst);
     text(inout dst, in " = instance\n            .get_export_index(&mut store, None, \"");
@@ -47,16 +52,23 @@ fn interface(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8
     missing(in name.as_slice(), inout dst);
 }
 
+struct TupleTypes {
+    args: ChunkSeq[u8],
+    result: ChunkSeq[u8],
+}
+
 fn field_type(in sig: Signature, in field: Slice[u8], inout dst: ChunkSeq[u8]) {
-    let mut args = ChunkSeq::new[u8]();
-    let mut result = ChunkSeq::new[u8]();
-    tuple(in sig.types.as_slice(), sig.lines.len(), inout args);
-    tuple(in sig.result.as_slice(), if sig.result.len() > 0 { 1 } else { 0 }, inout result);
+    let mut tuples = TupleTypes { args: ChunkSeq::new[u8](), result: ChunkSeq::new[u8]() };
+    tuple(in sig.types.as_slice(), sig.lines.len(), inout tuples.args);
+    tuple(in sig.result.as_slice(), if sig.result.len() > 0 { 1 } else { 0 }, inout tuples.result);
     let start = dst.len();
     text(inout dst, in "    pub ");
     dst.extend(in field);
     text(inout dst, in ":");
-    let length = width(in TYPED_FUNC) +% args.len() +% result.len() +% width(in ", >,");
+    let length = width(in TYPED_FUNC)
+        +% tuples.args.len()
+        +% tuples.result.len()
+        +% width(in ", >,");
     let split = width(in BODY) +% length > WIDTH;
     if dst.len() -% start +% 1 +% length > WIDTH && !split {
         text(inout dst, in "\n        ");
@@ -67,9 +79,9 @@ fn field_type(in sig: Signature, in field: Slice[u8], inout dst: ChunkSeq[u8]) {
     if split {
         text(inout dst, in "\n        ");
     }
-    dst.extend(in args.as_slice());
+    dst.extend(in tuples.args.as_slice());
     text(inout dst, in if split { ",\n        " } else { ", " });
-    dst.extend(in result.as_slice());
+    dst.extend(in tuples.result.as_slice());
     text(inout dst, in if split { ",\n    >,\n" } else { ">,\n" });
 }
 
@@ -77,6 +89,11 @@ struct Fields {
     index: ChunkSeq[u8],
     short: ChunkSeq[u8],
     long: ChunkSeq[u8],
+}
+
+struct ExportName {
+    field: ChunkSeq[u8],
+    name: ChunkSeq[u8],
 }
 
 fn export_field(
@@ -88,25 +105,24 @@ fn export_field(
     inout f: Fields,
     inout dst: ChunkSeq[u8],
 ) {
-    let mut field = ChunkSeq::new[u8]();
-    let mut name = ChunkSeq::new[u8]();
+    let mut names = ExportName { field: ChunkSeq::new[u8](), name: ChunkSeq::new[u8]() };
     if s.world {
-        rust_ident(in b, m.name, inout field);
+        rust_ident(in b, m.name, inout names.field);
     } else {
-        qualified(in b, in doc, s, inout name);
-        text(inout name, in "#");
-        rust_ident(in b, s.name, inout field);
-        field.push(UNDERSCORE);
-        snake(in b, m.name, false, inout field);
+        qualified(in b, in doc, s, inout names.name);
+        text(inout names.name, in "#");
+        rust_ident(in b, s.name, inout names.field);
+        names.field.push(UNDERSCORE);
+        snake(in b, m.name, false, inout names.field);
     }
-    raw(in b, m.name, inout name);
+    raw(in b, m.name, inout names.name);
     text(inout dst, in "    /// WIT export `");
-    dst.extend(in name.as_slice());
+    dst.extend(in names.name.as_slice());
     text(inout dst, in "`.\n");
-    field_type(in sig, in field.as_slice(), inout dst);
+    field_type(in sig, in names.field.as_slice(), inout dst);
     if !s.world {
         text(inout f.index, in "        let ");
-        f.index.extend(in field.as_slice());
+        f.index.extend(in names.field.as_slice());
         text(
             inout f.index,
             in "_index = instance\n            .get_export_index(&mut store, Some(&",
@@ -115,35 +131,31 @@ fn export_field(
         text(inout f.index, in "), \"");
         raw(in b, m.name, inout f.index);
         text(inout f.index, in "\")\n");
-        missing(in name.as_slice(), inout f.index);
+        missing(in names.name.as_slice(), inout f.index);
     }
     text(inout f.index, in "        let ");
-    f.index.extend(in field.as_slice());
+    f.index.extend(in names.field.as_slice());
     text(inout f.index, in " = instance.get_typed_func(&mut store, ");
     if s.world {
         text(inout f.index, in "\"");
         raw(in b, m.name, inout f.index);
         text(inout f.index, in "\"");
     } else {
-        f.index.extend(in field.as_slice());
+        f.index.extend(in names.field.as_slice());
         text(inout f.index, in "_index");
     }
     text(inout f.index, in ")?;\n");
     if f.short.len() > 0 {
         text(inout f.short, in ", ");
     }
-    f.short.extend(in field.as_slice());
+    f.short.extend(in names.field.as_slice());
     text(inout f.long, in INNER);
-    f.long.extend(in field.as_slice());
+    f.long.extend(in names.field.as_slice());
     text(inout f.long, in ",\n");
 }
 
-pub fn exports(
-    in b: Slice[u8],
-    in doc: Document,
-    in p: Plan,
-    inout dst: ChunkSeq[u8]
-) eff [Fail[u64]] {
+pub fn exports(in b: Slice[u8], in doc: Document, in p: Plan, inout dst: ChunkSeq[u8])
+    eff [Fail[u64]] {
     let mut f = Fields {
         index: ChunkSeq::new[u8](),
         short: ChunkSeq::new[u8](),

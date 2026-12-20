@@ -357,17 +357,11 @@ fn digest_less(in digests: ChunkSeq[u8], i: u64, j: u64) -> bool {
 fn put_effects(inout buf: ChunkSeq[u8], in ast: Ast, effects: u32, inout scratch: String) {
     let node = effects_at(in ast, effects);
     let count = list_len(in ast, node.instances);
-    let mut digests: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut instance_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for i in 0..count {
-        instance_bytes.clear();
-        put_effect(inout instance_bytes, in ast, list_at(in ast, node.instances, i), inout scratch);
-        digest_bytes(blake3(in instance_bytes.as_slice()), inout digests);
-    }
+    let digests = effect_digests(in ast, node.instances, count, inout scratch);
     // Insertion sort of the order of the digests.
-    let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut order = ChunkSeq::new[u64]();
+    order.resize(count, 0);
     for i in 0..count {
-        order.push(i);
         let mut j = i;
         loop {
             if j == 0 {
@@ -399,6 +393,17 @@ fn put_effects(inout buf: ChunkSeq[u8], in ast: Ast, effects: u32, inout scratch
     } else {
         put_u8(inout buf, HASH_NONE);
     }
+}
+
+fn effect_digests(in ast: Ast, instances: u32, count: u64, inout scratch: String) -> ChunkSeq[u8] {
+    let mut digests: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut instance_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..count {
+        instance_bytes.clear();
+        put_effect(inout instance_bytes, in ast, list_at(in ast, instances, i), inout scratch);
+        digest_bytes(blake3(in instance_bytes.as_slice()), inout digests);
+    }
+    digests
 }
 
 // The 16 little-endian bytes of a 128-bit value `hi:lo`.
@@ -1052,51 +1057,7 @@ pub fn graph(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut lowered = lower_source(in text.as_str());
     let mut scratch = String::new();
     let mut key = String::new();
-    let mut owner = String::new();
-    // The entries: (key symbol, function node) in declaration order.
-    let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut fns: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    // method name symbol, entry index
-    let mut methods: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let items = lowered.ast.m_items.len();
-    for i in 0..items {
-        let item_id = lowered.ast.m_items.try_get(i).unwrap_or(0);
-        let item = lowered.ast
-            .items
-            .get_or(idx_from_raw[ItemNode](item_id), ItemNode { kind: 0, node: 0 });
-        if item.kind == ITEM_FUNCTION {
-            let func = fn_at(in lowered.ast, item.node);
-            keys.push(func.name);
-            fns.push(item.node);
-        } else if item.kind == ITEM_IMPL {
-            let impl_node = lowered.ast.impls.get_or(
-                idx_from_raw[ImplNode](item.node),
-                ImplNode { ty: 0, generics: 0, methods: 0 },
-            );
-            // impl_type_key
-            owner.clear();
-            let owner_ty = type_at(in lowered.ast, impl_node.ty);
-            if owner_ty.kind == TYPE_NAMED {
-                let ok = lowered.ast.names.resolve_into(symbol_from_id(owner_ty.a), inout owner);
-            } else {
-                type_text(in lowered.ast, impl_node.ty, inout owner, inout scratch);
-            }
-            let method_count = list_len(in lowered.ast, impl_node.methods);
-            for q in 0..method_count {
-                let method_fn = list_at(in lowered.ast, impl_node.methods, q);
-                let func = fn_at(in lowered.ast, method_fn);
-                key.clear();
-                key.push_str(in owner.as_str());
-                key.push_str(in "::");
-                let ok = lowered.ast.names.resolve_into(symbol_from_id(func.name), inout key);
-                let key_sym = lowered.ast.names.intern(in key.as_str()).id();
-                methods.push(func.name);
-                methods.push(wrapping_u32(keys.len()));
-                keys.push(key_sym);
-                fns.push(method_fn);
-            }
-        }
-    }
+    let (keys, fns, methods) = graph_entries(inout lowered.ast, inout key, inout scratch);
     let sym_count = lowered.ast.names.len();
     let mut call_graph = Calls {
         known: ChunkSeq::new[u8](),
@@ -1132,7 +1093,7 @@ pub fn graph(in input: Slice[u8]) -> ChunkSeq[u64] {
     // A later function of the same key replaces an earlier one, as in
     // `from_module`'s map: only each key's last entry is a node of the graph.
     let mut last_entry: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    grow_u32(inout last_entry, sym_count);
+    last_entry.resize(sym_count, none());
     for i in 0..entry_count {
         let key_sym = keys.try_get(i).unwrap_or(0);
         let ok = last_entry.try_set(widen_u64(key_sym), wrapping_u32(i));
@@ -1178,4 +1139,55 @@ pub fn graph(in input: Slice[u8]) -> ChunkSeq[u64] {
         }
     }
     res
+}
+
+fn graph_entries(
+    inout ast: Ast,
+    inout key: String,
+    inout scratch: String,
+) -> (ChunkSeq[u32], ChunkSeq[u32], ChunkSeq[u32]) {
+    let mut owner = String::new();
+    // The entries: (key symbol, function node) in declaration order.
+    let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut fns: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    // method name symbol, entry index
+    let mut methods: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let items = ast.m_items.len();
+    for i in 0..items {
+        let item_id = ast.m_items.try_get(i).unwrap_or(0);
+        let item = ast.items.get_or(idx_from_raw[ItemNode](item_id), ItemNode { kind: 0, node: 0 });
+        if item.kind == ITEM_FUNCTION {
+            let func = fn_at(in ast, item.node);
+            keys.push(func.name);
+            fns.push(item.node);
+        } else if item.kind == ITEM_IMPL {
+            let impl_node = ast.impls.get_or(
+                idx_from_raw[ImplNode](item.node),
+                ImplNode { ty: 0, generics: 0, methods: 0 },
+            );
+            // impl_type_key
+            owner.clear();
+            let owner_ty = type_at(in ast, impl_node.ty);
+            if owner_ty.kind == TYPE_NAMED {
+                let ok = ast.names.resolve_into(symbol_from_id(owner_ty.a), inout owner);
+            } else {
+                type_text(in ast, impl_node.ty, inout owner, inout scratch);
+            }
+            let method_count = list_len(in ast, impl_node.methods);
+            for q in 0..method_count {
+                let method_fn = list_at(in ast, impl_node.methods, q);
+                let func = fn_at(in ast, method_fn);
+                key.clear();
+                key.push_str(in owner.as_str());
+                key.push_str(in "::");
+                let ok = ast.names.resolve_into(symbol_from_id(func.name), inout key);
+                let key_sym = ast.names.intern(in key.as_str()).id();
+                methods.push(func.name);
+                methods.push(wrapping_u32(keys.len()));
+                keys.push(key_sym);
+                fns.push(method_fn);
+            }
+        }
+    }
+    (keys, fns, methods)
 }

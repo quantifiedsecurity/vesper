@@ -29,7 +29,9 @@ use @vesper/check-data::util::{
     inc32,
     n32,
     put_text_words,
+    return_vector,
     stage2_heap_mark,
+    take_vector,
     u32_at,
     u64_at,
     u8_at,
@@ -393,7 +395,7 @@ impl Enc {
         let k = self.world.k;
         let mut class = C_OTHER;
         let mut name = NONE32;
-        let mut parts = ChunkSeq::new[u32]();
+        let mut parts = take_vector[u32](inout self.types.work.ids);
         let mut boxed_object = NONE32;
         if node.kind == TyKind::Named {
             let n = node.name;
@@ -446,12 +448,13 @@ impl Enc {
                 parts.push(self.types.arg(t, a));
             }
         }
-        let mut ids = ChunkSeq::new[u64]();
+        let mut ids = take_vector[u64](inout self.types.work.words);
         for p in 0..parts.len() {
             let id = self.ty(u32_at(in parts, p));
             ids.push(id);
         }
-        let mut row = ChunkSeq::new[u64]();
+        return_vector[u32](inout self.types.work.ids, sink parts);
+        let mut row = take_vector[u64](inout self.types.work.words);
         let mut shown = ChunkSeq::new[u8]();
         display(in self.types, in self.names, t, inout shown);
         put_text_words(inout row, in shown.as_slice());
@@ -474,6 +477,7 @@ impl Enc {
         row.push(mode);
         row.push(ids.len());
         row.extend(in ids.as_slice());
+        return_vector[u64](inout self.types.work.words, sink ids);
         let adt_index = if class == C_NAMED {
             self.world.lookup(name)
         } else {
@@ -502,6 +506,7 @@ impl Enc {
         let _ = self.starts.try_set(i, self.words.len());
         let _ = self.lens.try_set(i, row.len());
         self.words.extend(in row.as_slice());
+        return_vector[u64](inout self.types.work.words, sink row);
         i
     }
 
@@ -1714,43 +1719,33 @@ fn add_handle_types(
 ) {
     let handle_field = names.intern(in HANDLE_FIELD.as_bytes());
     let word = types.named0(names.intern(in HANDLE_WORD.as_bytes()));
-    let mut handles = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut modes = ChunkSeq::new[u8]();
-    for k in 0..imports.len() {
-        match imports.try_get(k) {
-            Option::Some(d) => {
-                for h in 0..d.handles.len() {
-                    handles.push(token(in d.handles.as_slice(), h));
-                    modes.push(d.handle_modes.try_get(h).unwrap_or(MODE_COPY));
-                }
-            },
-            Option::None => {},
+    for descriptor in imports {
+        for h in 0..descriptor.handles.len() {
+            let text = token(in descriptor.handles.as_slice(), h);
+            let sym = names.intern(in text.as_slice());
+            if world.lookup(sym) != NO_ADT {
+                continue;
+            }
+            let mode = descriptor.handle_modes.try_get(h).unwrap_or(MODE_COPY);
+            let fa = n32(world.fields.len());
+            world.fields
+                .push(Field { name: handle_field, ty: word, modality: FIELD_INHERITS_MODE });
+            let va = n32(world.variants.len());
+            world.variants.push(Variant { name: sym, fa, fc: 1, named: true });
+            let idx = n32(world.adts.len());
+            world.adts.push(Adt {
+                name: sym,
+                mode,
+                ga: 0,
+                gn: 0,
+                va,
+                vn: 1,
+                is_enum: false,
+                tile: 0,
+                span_zero: true,
+            });
+            set_by_symbol(inout world.by_name, sym, inc32(idx));
         }
-    }
-    for h in 0..handles.len() {
-        let text = token(in handles.as_slice(), h);
-        let sym = names.intern(in text.as_slice());
-        if world.lookup(sym) != NO_ADT {
-            continue;
-        }
-        let mode = modes.try_get(h).unwrap_or(MODE_COPY);
-        let fa = n32(world.fields.len());
-        world.fields.push(Field { name: handle_field, ty: word, modality: FIELD_INHERITS_MODE });
-        let va = n32(world.variants.len());
-        world.variants.push(Variant { name: sym, fa, fc: 1, named: true });
-        let idx = n32(world.adts.len());
-        world.adts.push(Adt {
-            name: sym,
-            mode,
-            ga: 0,
-            gn: 0,
-            va,
-            vn: 1,
-            is_enum: false,
-            tile: 0,
-            span_zero: true,
-        });
-        set_by_symbol(inout world.by_name, sym, inc32(idx));
     }
 }
 
@@ -2249,16 +2244,14 @@ fn link_plan(
 ) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let packages = discovered_native_packages(in graph);
     // The libraries to link: (link name, static), kept sorted by name.
-    let mut link_names = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut link_static = ChunkSeq::new[bool]();
+    let mut links = LinkTable {
+        names: ChunkSeq::new[ChunkSeq[u8]](),
+        statics: ChunkSeq::new[bool](),
+    };
     let mut used = ChunkSeq::new[bool]();
     let mut matched = ChunkSeq::new[bool]();
-    for pi in 0..packages.len() {
-        used.push(false);
-    }
-    for ci in 0..called.len() {
-        matched.push(false);
-    }
+    used.resize(packages.len(), false);
+    matched.resize(called.len(), false);
     for pi in 0..packages.len() {
         match packages.try_get(pi) {
             Option::Some(package) => {
@@ -2290,9 +2283,9 @@ fn link_plan(
                         continue;
                     }
                     let mut seen = false;
-                    for k in 0..link_names.len() {
-                        let same = same_seq(in token_of(in link_names, k), in link.name)
-                            && link_static.try_get(k).unwrap_or(false) == link.statically;
+                    for k in 0..links.names.len() {
+                        let same = same_seq(in token_of(in links.names, k), in link.name)
+                            && links.statics.try_get(k).unwrap_or(false) == link.statically;
                         if same {
                             seen = true;
                         }
@@ -2302,25 +2295,25 @@ fn link_plan(
                     }
                     let mut link_copy = ChunkSeq::new[u8]();
                     link_copy.extend(in link.name.as_slice());
-                    link_names.push(sink link_copy);
-                    link_static.push(link.statically);
+                    links.names.push(sink link_copy);
+                    links.statics.push(link.statically);
                     // Moved down past each later name.
-                    let mut j = link_names.len() -% 1;
+                    let mut j = links.names.len() -% 1;
                     loop {
                         if j == 0 {
                             break;
                         }
-                        let here = token_of(in link_names, j);
-                        let before = token_of(in link_names, j -% 1);
+                        let here = token_of(in links.names, j);
+                        let before = token_of(in links.names, j -% 1);
                         if !name_less(in here, in before) {
                             break;
                         }
-                        let here_static = link_static.try_get(j).unwrap_or(false);
-                        let before_static = link_static.try_get(j -% 1).unwrap_or(false);
-                        let a = link_names.try_set(j, sink before);
-                        let b = link_names.try_set(j -% 1, sink here);
-                        let c = link_static.try_set(j, before_static);
-                        let e = link_static.try_set(j -% 1, here_static);
+                        let here_static = links.statics.try_get(j).unwrap_or(false);
+                        let before_static = links.statics.try_get(j -% 1).unwrap_or(false);
+                        let a = links.names.try_set(j, sink before);
+                        let b = links.names.try_set(j -% 1, sink here);
+                        let c = links.statics.try_set(j, before_static);
+                        let e = links.statics.try_set(j -% 1, here_static);
                         j = j -% 1;
                     }
                 }
@@ -2329,12 +2322,12 @@ fn link_plan(
         }
     }
     let mut plan = ChunkSeq::new[u8]();
-    for k in 0..link_names.len() {
+    for k in 0..links.names.len() {
         plan.extend(in PLAN_LIB.as_bytes());
-        let lib_name = token_of(in link_names, k);
+        let lib_name = token_of(in links.names, k);
         plan.extend(in lib_name.as_slice());
         plan.push(PLAN_SPACE);
-        if link_static.try_get(k).unwrap_or(false) {
+        if links.statics.try_get(k).unwrap_or(false) {
             plan.push(PLAN_STATIC);
         } else {
             plan.push(PLAN_DYNAMIC);
@@ -2487,7 +2480,7 @@ fn export_plan_input_discovered(
     in library: Slice[u8],
     in triple: Slice[u8],
     in discovery: Option[PackageGraph],
-    inout reuse: ExportReuse,
+    inout reuse.{front, retained, scratch, enabled, instances, tensor_source}: ExportReuse,
 ) -> PlanInput eff [Ffi[StdFs]] {
     let target = match object_target(in triple) {
         Option::Some(t) => t,
@@ -2651,7 +2644,7 @@ fn export_plan_input_discovered(
     add_handle_types(inout cp.world, inout cp.names, inout cp.types, in imports.as_slice());
     // The root module's public names (not qualified), as collected symbols.
     let names = assembly_public_names(in front.assembly);
-    let mut public = ChunkSeq::new[bool]();
+    let mut public = take_vector[bool](inout cp.types.work.flags);
     for i in 0..names.len() {
         let sym = match names.try_get(i) {
             Option::Some(text) => cp.names.lookup(in text.as_bytes()),
@@ -2668,7 +2661,7 @@ fn export_plan_input_discovered(
         }
         let _ = public.try_set(w(sym), true);
     }
-    let mut exported = ChunkSeq::new[u64]();
+    let mut exported = take_vector[u64](inout cp.types.work.words);
     for fi in 0..cp.fns.len() {
         let f = match cp.fns.try_get(fi) {
             Option::Some(f) => f,
@@ -2716,7 +2709,7 @@ fn export_plan_input_discovered(
         }
         insert_by_name(inout exported, in cp.fns.as_slice(), in cp.names, fi);
     }
-    let mut exported_consts = ChunkSeq::new[u64]();
+    let mut exported_consts = take_vector[u64](inout cp.types.work.words);
     for ci in 0..cp.constants.len() {
         let c = match cp.constants.try_get(ci) {
             Option::Some(c) => c,
@@ -2779,6 +2772,7 @@ fn export_plan_input_discovered(
             return declined(DECLINE_DIRECTIVES);
         }
     }
+    return_vector[bool](inout cp.types.work.flags, sink public);
     let fns = cp.fns;
     let constants = cp.constants;
     let params = cp.params;
@@ -2807,7 +2801,7 @@ fn export_plan_input_discovered(
         lens: ChunkSeq::new[u64](),
         declined: DECLINE_NONE,
     };
-    let mut head = ChunkSeq::new[u64]();
+    let mut head = take_vector[u64](inout e.types.work.words);
     put_text_words(inout head, in library);
     put_text_words(inout head, in EFFECT_PREFIX.as_bytes());
     head.push(plain.abi);
@@ -2836,7 +2830,7 @@ fn export_plan_input_discovered(
             Option::None => {},
         }
     }
-    let mut funcs = ChunkSeq::new[u64]();
+    let mut funcs = take_vector[u64](inout e.types.work.words);
     funcs.push(exported.len());
     for x in 0..exported.len() {
         let f = match fns.try_get(u64_at(in exported, x)) {
@@ -2905,6 +2899,8 @@ fn export_plan_input_discovered(
             funcs.push(id);
         }
     }
+    return_vector[u64](inout e.types.work.words, sink exported_consts);
+    return_vector[u64](inout e.types.work.words, sink exported);
     if e.declined != DECLINE_NONE {
         return declined(e.declined);
     }
@@ -2917,6 +2913,7 @@ fn export_plan_input_discovered(
         }
     }
     r#out.extend(in funcs.as_slice());
+    return_vector[u64](inout e.types.work.words, sink funcs);
     let mut bytes = ChunkSeq::with_capacity[u8](r#out.len() *% WORD_BYTES);
     for i in 0..r#out.len() {
         let word = u64_at(in r#out, i);
@@ -2924,6 +2921,7 @@ fn export_plan_input_discovered(
             bytes.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(b *% BYTE_BITS))));
         }
     }
+    return_vector[u64](inout e.types.work.words, sink r#out);
     if share {
         reuse.scratch = keep;
         reuse.front = Option::Some(sink front);
@@ -3212,4 +3210,9 @@ test {
                 "jit: library Alias is provided by the objects of @app/runtime (`[package] objects`), which only `vesper build` links; build an executable instead",
             )
     }
+}
+
+struct LinkTable {
+    names: ChunkSeq[ChunkSeq[u8]],
+    statics: ChunkSeq[bool],
 }

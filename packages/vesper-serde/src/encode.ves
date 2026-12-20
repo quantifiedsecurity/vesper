@@ -309,6 +309,11 @@ fn same_bytes(in pool: Slice[u8], a: u64, b: u64, n: u64) -> bool {
 }
 
 // `Check::value`: the encoded size of the value at the cursor.
+struct ObjectKeys {
+    small: SmallKeys,
+    extra: ChunkSeq[u64],
+}
+
 copy struct SmallKeys {
     o0: u64,
     l0: u64,
@@ -497,11 +502,13 @@ fn value(
         let count = next(inout c, in w);
         let mut size: u64 = DELIMITERS_LEN;
         // Keys seen so far: first MAX_STACK_KEYS on the stack, overflow in `extra`.
-        let mut small = empty_small_keys();
-        let mut extra: ChunkSeq[u64] = if count > MAX_STACK_KEYS {
-            ChunkSeq::with_capacity((count -% MAX_STACK_KEYS) *% KEY_WORDS)
-        } else {
-            ChunkSeq::new()
+        let mut keys = ObjectKeys {
+            small: empty_small_keys(),
+            extra: if count > MAX_STACK_KEYS {
+                ChunkSeq::with_capacity[u64]((count -% MAX_STACK_KEYS) *% KEY_WORDS)
+            } else {
+                ChunkSeq::new[u64]()
+            },
         };
         for i in 0..count {
             let off = next(inout c, in w);
@@ -514,8 +521,8 @@ fn value(
                 MAX_STACK_KEYS
             };
             for j in 0..stack_limit {
-                let p_off = small_key_off(in small, j);
-                let p_len = small_key_len(in small, j);
+                let p_off = small_key_off(in keys.small, j);
+                let p_len = small_key_len(in keys.small, j);
                 let shorter = if p_len < len { p_len } else { len };
                 charge(inout c, add(1, shorter));
                 if p_len == len && same_bytes(in pool, p_off, off, len) {
@@ -526,11 +533,11 @@ fn value(
                 let extra_count = i -% MAX_STACK_KEYS;
                 for j in 0..extra_count {
                     let base = j *% KEY_WORDS;
-                    let p_off = match extra.try_get(base) {
+                    let p_off = match keys.extra.try_get(base) {
                         Option::Some(v) => v,
                         Option::None => 0,
                     };
-                    let p_len = match extra.try_get(base +% 1) {
+                    let p_len = match keys.extra.try_get(base +% 1) {
                         Option::Some(v) => v,
                         Option::None => 0,
                     };
@@ -542,10 +549,10 @@ fn value(
                 }
             }
             if i < MAX_STACK_KEYS {
-                set_small_key(inout small, i, off, len);
+                set_small_key(inout keys.small, i, off, len);
             } else {
-                extra.push(off);
-                extra.push(len);
+                keys.extra.push(off);
+                keys.extra.push(len);
             }
             if i != 0 {
                 size = add(size, 1);
@@ -563,8 +570,8 @@ fn encode_size_with_floats(
     in w: Slice[u64],
     in pool: Slice[u8],
     lim: EncodeLimits,
-    inout floats: ChunkSeq[Shortest],
-) -> u64 eff [Fail[Error]] {
+) -> (u64, ChunkSeq[Shortest]) eff [Fail[Error]] {
+    let mut floats = ChunkSeq::new[Shortest]();
     let mut c = Check { lim, work: 0, tokens: 0, strings: 0, at: 0 };
     let size = value(inout c, in w, in pool, 0, inout floats);
     // One additional unit per byte covers the write pass.
@@ -572,14 +579,14 @@ fn encode_size_with_floats(
     if size > lim.max_output_bytes {
         fail(ErrorKind::OutputLimit);
     }
-    size
+    (size, floats)
 }
 
 // `encoded_size`.
 pub fn encode_size(in w: Slice[u64], in pool: Slice[u8], lim: EncodeLimits) -> u64
     eff [Fail[Error]] {
-    let mut floats: ChunkSeq[Shortest] = ChunkSeq::new();
-    encode_size_with_floats(in w, in pool, lim, inout floats)
+    let (size, _floats) = encode_size_with_floats(in w, in pool, lim);
+    size
 }
 
 // -------------------------------------------------------------------
@@ -816,8 +823,7 @@ pub fn encode_write(
     inout r#out: Slice[u8],
     lim: EncodeLimits,
 ) -> u64 eff [Fail[Error]] {
-    let mut floats: ChunkSeq[Shortest] = ChunkSeq::new();
-    let size = encode_size_with_floats(in w, in pool, lim, inout floats);
+    let (size, floats) = encode_size_with_floats(in w, in pool, lim);
     if r#out.len() < size {
         fail(ErrorKind::OutputTooSmall);
     }

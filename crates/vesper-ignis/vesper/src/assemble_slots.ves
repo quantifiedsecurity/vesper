@@ -13,15 +13,18 @@ impl Ord for SlotItem {}
 
 impl Eq for SlotItem {}
 
-fn find_flat(in members: ChunkSeq[u32], flat: u32) -> u64 {
+fn find_flat(in coords: Slice[SubPos], flat: u32) -> u64 {
     let mut lo: u64 = 0;
-    let mut hi = members.len();
+    let mut hi = coords.len();
     loop {
         if lo >= hi {
             break;
         }
         let mid = lo +% ((hi -% lo) / 2);
-        let v = get32(in members.as_slice(), mid);
+        let v = match coords.try_get(mid) {
+            Option::Some(c) => c.flat,
+            Option::None => return max_u64(),
+        };
         if v == flat {
             return mid;
         }
@@ -35,7 +38,7 @@ fn find_flat(in members: ChunkSeq[u32], flat: u32) -> u64 {
 }
 
 fn box_has(
-    in members: ChunkSeq[u32],
+    in coords: Slice[SubPos],
     in removed: ChunkSeq[bool],
     r: Resource,
     mip: u32,
@@ -45,29 +48,25 @@ fn box_has(
     if mip >= r.mips || slice >= r.slices || plane >= r.planes {
         return false;
     }
-    let at = find_flat(in members, flat_index(r, mip, slice, plane));
+    let at = find_flat(in coords, flat_index(r, mip, slice, plane));
     at != max_u64() && !getb(in removed.as_slice(), at)
 }
 
 // Greedy deterministic cover of a subresource set by boxes: extend along
 // mips, then slices, then planes, from the lowest uncovered index (`boxes`).
-fn boxes(
-    r: Resource,
-    in members: ChunkSeq[u32],
-    in coords: Slice[SubPos],
-) -> ChunkSeq[SubresourceRange] {
+fn boxes(r: Resource, in coords: Slice[SubPos]) -> ChunkSeq[SubresourceRange] {
     let mut r#out: ChunkSeq[SubresourceRange] = ChunkSeq::new[SubresourceRange]();
     let mut removed: ChunkSeq[bool] = ChunkSeq::new[bool]();
-    removed.resize(members.len(), false);
+    removed.resize(coords.len(), false);
     let mut cursor: u64 = 0;
     loop {
         loop {
-            if cursor >= members.len() || !getb(in removed.as_slice(), cursor) {
+            if cursor >= coords.len() || !getb(in removed.as_slice(), cursor) {
                 break;
             }
             cursor = cursor +% 1;
         }
-        if cursor >= members.len() {
+        if cursor >= coords.len() {
             break;
         }
         let c = match coords.try_get(cursor) {
@@ -79,7 +78,7 @@ fn boxes(
         let p0 = c.plane;
         let mut mips: u32 = 1;
         loop {
-            if !box_has(in members, in removed, r, m0 +% mips, s0, p0) {
+            if !box_has(in coords, in removed, r, m0 +% mips, s0, p0) {
                 break;
             }
             mips = mips +% 1;
@@ -88,7 +87,7 @@ fn boxes(
         loop {
             let mut all = true;
             for m in m0..(m0 +% mips) {
-                if !box_has(in members, in removed, r, m, s0 +% slices, p0) {
+                if !box_has(in coords, in removed, r, m, s0 +% slices, p0) {
                     all = false;
                 }
             }
@@ -102,7 +101,7 @@ fn boxes(
             let mut all = true;
             for s in s0..(s0 +% slices) {
                 for m in m0..(m0 +% mips) {
-                    if !box_has(in members, in removed, r, m, s, p0 +% planes) {
+                    if !box_has(in coords, in removed, r, m, s, p0 +% planes) {
                         all = false;
                     }
                 }
@@ -115,7 +114,7 @@ fn boxes(
         for p in p0..(p0 +% planes) {
             for s in s0..(s0 +% slices) {
                 for m in m0..(m0 +% mips) {
-                    let at = find_flat(in members, flat_index(r, m, s, p));
+                    let at = find_flat(in coords, flat_index(r, m, s, p));
                     if at != max_u64() {
                         removed.try_set(at, true);
                     }
@@ -226,7 +225,11 @@ struct Clocks {
 
 // Fence waits with vector-clock elision: queue `q` skips a wait when it
 // already knows the producer finished (`needed_waits`).
-fn needed_waits(inout ck: Clocks, q: u32, in producers: ChunkSeq[u32]) -> ChunkSeq[Pair] {
+fn needed_waits(
+    inout ck.{knowledge, signaled, by_q, clock, nq, pass_queue, q_start, qpos}: Clocks,
+    q: u32,
+    in producers: ChunkSeq[u32],
+) -> ChunkSeq[Pair] {
     let nq = ck.nq;
     let mut latest: ChunkSeq[u32] = ChunkSeq::new[u32]();
     latest.resize(nq, 0);

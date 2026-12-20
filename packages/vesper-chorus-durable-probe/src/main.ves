@@ -51,11 +51,13 @@ const BAR: u8 = 124;
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
 const HEX_DIGITS: Str = "0123456789abcdef";
-const NIBBLE_BITS: u64 = 4;
+const NIBBLE_BITS: u32 = 4;
 const NIBBLE_MASK: u64 = 15;
 const GARBAGE_BYTE: u8 = 171;
 const BYTE_MASK: u64 = 255;
-const FILE_NAMES: [Str; 3] = ["meta", "snapshot", "log"];
+const META_FILE: Str = "meta";
+const SNAPSHOT_FILE: Str = "snapshot";
+const LOG_FILE: Str = "log";
 // The commands of a script.
 const CMD_OPEN: Str = "open";
 const CMD_CORRUPT: Str = "corrupt";
@@ -163,25 +165,33 @@ fn push_state(inout text: ChunkSeq[u8], in log: DurableLog) {
 // ---------------------------------------------------------------- words
 
 fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
-    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut word = ChunkSeq::new[u8]();
-    for b in line {
-        if b == SPACE {
-            if word.len() > 0 {
-                words.push(sink word);
-                word = ChunkSeq::new[u8]();
-            }
-        } else {
-            word.push(b);
-        }
-    }
-    if word.len() > 0 {
-        words.push(sink word);
-    }
-    words
+    split(in line, SPACE, false)
 }
 
-fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+fn split(in bytes: Slice[u8], separator: u8, keep_empty: bool) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut parts = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut start: u64 = 0;
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) == Option::Some(separator) {
+            if keep_empty || i > start {
+                parts.push(copy_part(in bytes[start..i]));
+            }
+            start = i +% 1;
+        }
+    }
+    if start < bytes.len() {
+        parts.push(copy_part(in bytes[start..bytes.len()]));
+    }
+    parts
+}
+
+fn copy_part(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut part = ChunkSeq::with_capacity[u8](bytes.len());
+    part.extend(in bytes);
+    part
+}
+
+fn word_is(in words: Slice[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
     match words.try_get(i) {
         Option::Some(w) => {
             if w.len() != text.len() {
@@ -199,7 +209,7 @@ fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
     }
 }
 
-fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> Option[u64] {
+fn word_number(in words: Slice[ChunkSeq[u8]], i: u64) -> Option[u64] {
     match words.try_get(i) {
         Option::Some(w) => {
             let mut value: u64 = 0;
@@ -213,7 +223,7 @@ fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> Option[u64] {
 }
 
 // `-` is no vote; a number is the vote.
-fn word_vote(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> Option[Option[u32]] {
+fn word_vote(in words: Slice[ChunkSeq[u8]], i: u64) -> Option[Option[u32]] {
     if word_is(in words, i, in NO_VOTE_TEXT) {
         return Option::Some(Option::None);
     }
@@ -225,7 +235,7 @@ fn word_vote(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> Option[Option[u32]] {
 
 // The entries `T:C` from word `from` up to a `|` word or the end; `next` is the
 // index after the separator.
-fn word_entries(in words: ChunkSeq[ChunkSeq[u8]], from: u64, inout next: u64) -> ChunkSeq[Entry] {
+fn word_entries(in words: Slice[ChunkSeq[u8]], from: u64, inout next: u64) -> ChunkSeq[Entry] {
     let mut entries = ChunkSeq::new[Entry]();
     let mut i = from;
     while i < words.len() {
@@ -257,7 +267,7 @@ fn word_entries(in words: ChunkSeq[ChunkSeq[u8]], from: u64, inout next: u64) ->
 
 // ---------------------------------------------------------------- the files
 
-fn file_name(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+fn file_name(in words: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
     let mut path = ChunkSeq::new[u8]();
     match words.try_get(i) {
         Option::Some(w) => path.extend(in w.as_slice()),
@@ -266,7 +276,7 @@ fn file_name(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
     path
 }
 
-fn file_path(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+fn file_path(in dir: Slice[u8], in words: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
     let mut path = ChunkSeq::new[u8]();
     path.extend(in dir);
     path.push(PATH_SEPARATOR);
@@ -304,7 +314,7 @@ fn append_bytes(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]]
     }
 }
 
-fn raw_corrupt(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
+fn raw_corrupt(in dir: Slice[u8], in words: Slice[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
     let path = file_path(in dir, in words, FILE_AT);
     let at = word_number(in words, DAMAGE_AT).unwrap_or(0);
     let xor = word_number(in words, XOR_AT).unwrap_or(0);
@@ -325,7 +335,7 @@ fn raw_corrupt(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff 
     }
 }
 
-fn raw_tear(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
+fn raw_tear(in dir: Slice[u8], in words: Slice[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
     let path = file_path(in dir, in words, FILE_AT);
     let keep = word_number(in words, DAMAGE_AT).unwrap_or(0);
     match read_bytes(in path.as_slice()) {
@@ -342,7 +352,7 @@ fn raw_tear(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff [Ff
     }
 }
 
-fn raw_garbage(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
+fn raw_garbage(in dir: Slice[u8], in words: Slice[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
     let path = file_path(in dir, in words, FILE_AT);
     let count = word_number(in words, DAMAGE_AT).unwrap_or(0);
     let mut junk = ChunkSeq::new[u8]();
@@ -352,18 +362,20 @@ fn raw_garbage(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff 
 
 // Copies a file to `FILE.stash` (`stash`) or back (`restore`): what a crash
 // between two writes of an operation leaves.
-fn raw_copy(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]], restore: bool) -> bool
+fn raw_copy(in dir: Slice[u8], in words: Slice[ChunkSeq[u8]], restore: bool) -> bool
     eff [Ffi[StdFs]] {
     let path = file_path(in dir, in words, FILE_AT);
     let mut stash = ChunkSeq::new[u8]();
     stash.extend(in path.as_slice());
     stash.extend(in STASH_SUFFIX.as_bytes());
-    let mut from = path.as_slice();
-    let mut to = stash.as_slice();
     if restore {
-        from = stash.as_slice();
-        to = path.as_slice();
+        copy_file(in stash.as_slice(), in path.as_slice())
+    } else {
+        copy_file(in path.as_slice(), in stash.as_slice())
     }
+}
+
+fn copy_file(in from: Slice[u8], in to: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     match read_bytes(in from) {
         Option::Some(bytes) => write_bytes(in to, in bytes.as_slice()),
         Option::None => false,
@@ -402,7 +414,7 @@ fn command(
     inout log: DurableLog,
     inout text: ChunkSeq[u8],
     in dir: Slice[u8],
-    in words: ChunkSeq[ChunkSeq[u8]],
+    in words: Slice[ChunkSeq[u8]],
 ) eff [Ffi[DurableOs], Ffi[StdFs]] {
     if word_is(in words, VERB_AT, in CMD_OPEN) {
         text.extend(in CMD_OPEN.as_bytes());
@@ -520,43 +532,35 @@ fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
 }
 
 fn push_files(inout text: ChunkSeq[u8], in dir: Slice[u8]) eff [Ffi[StdFs]] {
-    for name in FILE_NAMES {
-        let mut path = ChunkSeq::new[u8]();
-        path.extend(in dir);
-        path.push(PATH_SEPARATOR);
-        path.extend(in name.as_bytes());
-        text.extend(in "file ".as_bytes());
-        text.extend(in name.as_bytes());
-        match read_bytes(in path.as_slice()) {
-            Option::Some(bytes) => {
-                text.push(SPACE);
-                push_number(inout text, bytes.len());
-                text.push(SPACE);
-                for b in bytes.as_slice() {
-                    push_hex(inout text, b);
-                }
-            },
-            Option::None => text.extend(in " missing".as_bytes()),
-        }
-        text.push(LINE_FEED);
+    push_file(inout text, in dir, in META_FILE);
+    push_file(inout text, in dir, in SNAPSHOT_FILE);
+    push_file(inout text, in dir, in LOG_FILE);
+}
+
+fn push_file(inout text: ChunkSeq[u8], in dir: Slice[u8], in name: Str) eff [Ffi[StdFs]] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.push(PATH_SEPARATOR);
+    path.extend(in name.as_bytes());
+    text.extend(in "file ".as_bytes());
+    text.extend(in name.as_bytes());
+    match read_bytes(in path.as_slice()) {
+        Option::Some(bytes) => {
+            text.push(SPACE);
+            push_number(inout text, bytes.len());
+            text.push(SPACE);
+            for b in bytes.as_slice() {
+                push_hex(inout text, b);
+            }
+        },
+        Option::None => text.extend(in " missing".as_bytes()),
     }
+    text.push(LINE_FEED);
 }
 
 fn run_script(in dir: Slice[u8], in script: Slice[u8]) -> bool eff [Ffi[DurableOs], Ffi[StdFs]] {
     let mut text = ChunkSeq::new[u8]();
-    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut line = ChunkSeq::new[u8]();
-    for b in script {
-        if b == LINE_FEED {
-            lines.push(sink line);
-            line = ChunkSeq::new[u8]();
-        } else {
-            line.push(b);
-        }
-    }
-    if line.len() > 0 {
-        lines.push(sink line);
-    }
+    let lines = split(in script, LINE_FEED, true);
     let first = match open(in dir) {
         Result::Ok(opened) => opened,
         Result::Err(e) => {
@@ -577,7 +581,7 @@ fn run_script(in dir: Slice[u8], in script: Slice[u8]) -> bool eff [Ffi[DurableO
                 let words = split_words(in l.as_slice());
                 push_number(inout text, i);
                 text.push(SPACE);
-                command(inout log, inout text, in dir, in words);
+                command(inout log, inout text, in dir, in words.as_slice());
                 push_state(inout text, in log);
             },
             Option::None => {},

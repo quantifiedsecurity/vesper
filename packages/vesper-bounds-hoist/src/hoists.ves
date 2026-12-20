@@ -7,6 +7,7 @@
 // `Hoists.reads`, printed sorted and each once.
 
 use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
 use self::fun::{
     Arg,
     Blk,
@@ -87,7 +88,7 @@ pub struct Users {
     rows: ChunkSeq[u64],
 }
 
-fn users_of(in f: Fun) -> Users {
+fn users_of(inout work.{ids, words}: WorkVectors, in f: Fun) -> Users {
     // the largest value used
     let mut maxv: u64 = 0;
     for x in 0..f.pool.len() {
@@ -106,8 +107,8 @@ fn users_of(in f: Fun) -> Users {
     let mut count: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
     count.resize(n, 0);
     // pairs (value, row) in program order
-    let mut pv: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut pr: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pv = take_vector[u32](inout work.ids);
+    let mut pr = take_vector[u64](inout work.words);
     for b in 0..f.nblocks() {
         let k = f.block(b);
         for j in 0..w(k.ic) {
@@ -149,7 +150,11 @@ fn users_of(in f: Fun) -> Users {
         let ok = rows.try_set(at, u64_at(in pr, q));
         let ok2 = fill.try_set(v, u32_at(in fill, v) +% 1);
     }
-    Users { u0, un: count, rows }
+    let users = Users { u0, un: count, rows };
+    let answer = users;
+    return_vector[u64](inout work.words, sink pr);
+    return_vector[u32](inout work.ids, sink pv);
+    answer
 }
 
 // `only_access_receivers`: whether every use of `read` is the receiver,
@@ -260,7 +265,12 @@ fn seq_like(flags: u64) -> bool {
 }
 
 // `stable_views`.
-fn stable_views(in f: Fun, in us: Users, inout r#out: Hoists) {
+fn stable_views(
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in us: Users,
+    inout r#out: Hoists,
+) {
     if f.nblocks() == 0 {
         return;
     }
@@ -315,11 +325,11 @@ fn stable_views(in f: Fun, in us: Users, inout r#out: Hoists) {
     }
     // Sequence fields of `in` parameters, by [root, path..] key.
     let mut keys = keys_new();
-    let mut kplace: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut kty: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut kplace = take_vector[u32](inout work.ids);
+    let mut kty = take_vector[u32](inout work.ids);
     // (key << 32 | value)
-    let mut kreads: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut kreads = take_vector[u64](inout work.words);
+    let mut buf = take_vector[u8](inout work.bytes);
     for p in 0..f.params.len() {
         let q = f.param(p);
         if q.pass != TyPass::In || handles {
@@ -392,6 +402,10 @@ fn stable_views(in f: Fun, in us: Users, inout r#out: Hoists) {
             }
         }
     }
+    return_vector[u8](inout work.bytes, sink buf);
+    return_vector[u64](inout work.words, sink kreads);
+    return_vector[u32](inout work.ids, sink kty);
+    return_vector[u32](inout work.ids, sink kplace);
 }
 
 // A key that orders like `Vec<String>` of the root and fields: each name,
@@ -427,7 +441,12 @@ fn copy_places(in f: Fun) -> Roots {
 }
 
 // `header_hoists`.
-fn header_hoists(in f: Fun, in us: Users, inout r#out: Hoists) {
+fn header_hoists(
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in us: Users,
+    inout r#out: Hoists,
+) {
     if f.cslots.len() > 0 {
         return;
     }
@@ -437,15 +456,15 @@ fn header_hoists(in f: Fun, in us: Users, inout r#out: Hoists) {
         }
     }
     let g = graph(in f, in no_cut());
-    stable_views(in f, in us, inout r#out);
+    stable_views(inout work, in f, in us, inout r#out);
     let nviews = r#out.rows.len();
     // Found hoists: rows with their loop size, reads as (row << 32 | value).
     let mut found = hoists_new();
-    let mut flen: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut flen = take_vector[u64](inout work.words);
+    let mut buf = take_vector[u8](inout work.bytes);
     for j in 0..g.order.len() {
         let h = u32_at(in g.order, j);
-        let blocks = natural_loop(in g, h);
+        let blocks = natural_loop(inout work, in g, h);
         let mut back = false;
         for k in 0..g.npreds(w(h)) {
             if has(in blocks, g.pred(w(h), k)) {
@@ -480,7 +499,7 @@ fn header_hoists(in f: Fun, in us: Users, inout r#out: Hoists) {
         let pk = f.block(w(pre));
         if pk.term == T_BRANCH && (pk.yes == h || pk.no == h) {
             let other = if pk.yes == h { pk.no } else { pk.yes };
-            let twin = natural_loop(in g, other);
+            let twin = natural_loop(inout work, in g, other);
             let mut disjoint = true;
             for q in 0..twin.len() {
                 if has(in blocks, u32_at(in twin, q)) {
@@ -516,9 +535,9 @@ fn header_hoists(in f: Fun, in us: Users, inout r#out: Hoists) {
             continue;
         }
         let mut keys = keys_new();
-        let mut kplace: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut kty: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut kreads: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut kplace = take_vector[u32](inout work.ids);
+        let mut kty = take_vector[u32](inout work.ids);
+        let mut kreads = take_vector[u64](inout work.words);
         for bi in 0..blocks.len() {
             let k = f.block(w(u32_at(in blocks, bi)));
             for jj in 0..w(k.ic) {
@@ -564,6 +583,9 @@ fn header_hoists(in f: Fun, in us: Users, inout r#out: Hoists) {
             }
         }
         if calls && keys.count() > 1 {
+            return_vector[u64](inout work.words, sink kreads);
+            return_vector[u32](inout work.ids, sink kty);
+            return_vector[u32](inout work.ids, sink kplace);
             continue;
         }
         let order = keys.sorted();
@@ -584,18 +606,21 @@ fn header_hoists(in f: Fun, in us: Users, inout r#out: Hoists) {
                 }
             }
         }
+        return_vector[u64](inout work.words, sink kreads);
+        return_vector[u32](inout work.ids, sink kty);
+        return_vector[u32](inout work.ids, sink kplace);
     }
     // Outermost loop first (a stable sort by size, descending); a read an
     // enclosing loop claimed is skipped.
-    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut sorted = take_vector[u64](inout work.words);
     for r in 0..found.rows.len() {
         // descending size, then the found order
         let inv = 4294967295 -% u64_at(in flen, r);
         sorted.push(wrapping_shl_u64(inv, 32) | r);
     }
     sort_u64(inout sorted);
-    let mut claimed: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut mine: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut claimed = take_vector[u32](inout work.ids);
+    let mut mine = take_vector[u32](inout work.ids);
     for z in 0..sorted.len() {
         let r = u64_at(in sorted, z) & 4294967295;
         let hoist = row(in found, r);
@@ -627,11 +652,16 @@ fn header_hoists(in f: Fun, in us: Users, inout r#out: Hoists) {
             r#out.reads.push(wrapping_shl_u64(target, 32) | w(u32_at(in mine, q)));
         }
     }
+    return_vector[u32](inout work.ids, sink mine);
+    return_vector[u32](inout work.ids, sink claimed);
+    return_vector[u64](inout work.words, sink sorted);
+    return_vector[u8](inout work.bytes, sink buf);
+    return_vector[u64](inout work.words, sink flen);
 }
 
 // One line per hoist: `pre=P place=X ty=T reads=a,b entry=0|1`.
-fn put_hoists(in f: Fun, in h: Hoists, inout o: ChunkSeq[u8]) {
-    let mut reads: ChunkSeq[u32] = ChunkSeq::new[u32]();
+fn put_hoists(inout work.{ids}: WorkVectors, in f: Fun, in h: Hoists, inout o: ChunkSeq[u8]) {
+    let mut reads = take_vector[u32](inout work.ids);
     for k in 0..h.rows.len() {
         let x = row(in h, k);
         put(inout o, "pre=");
@@ -662,20 +692,23 @@ fn put_hoists(in f: Fun, in h: Hoists, inout o: ChunkSeq[u8]) {
         }
         o.push(10);
     }
+    return_vector[u32](inout work.ids, sink reads);
 }
 
 pub fn stable_views_text(in f: Fun, inout o: ChunkSeq[u8]) {
-    let us = users_of(in f);
+    let mut work = work_vectors();
+    let us = users_of(inout work, in f);
     let mut h = hoists_new();
-    stable_views(in f, in us, inout h);
-    put_hoists(in f, in h, inout o);
+    stable_views(inout work, in f, in us, inout h);
+    put_hoists(inout work, in f, in h, inout o);
 }
 
 pub fn header_hoists_text(in f: Fun, inout o: ChunkSeq[u8]) {
-    let us = users_of(in f);
+    let mut work = work_vectors();
+    let us = users_of(inout work, in f);
     let mut h = hoists_new();
-    header_hoists(in f, in us, inout h);
-    put_hoists(in f, in h, inout o);
+    header_hoists(inout work, in f, in us, inout h);
+    put_hoists(inout work, in f, in h, inout o);
 }
 
 // The words a view row has after its parameter word, read count and
@@ -701,12 +734,13 @@ pub fn view_tail_words(word: u64) -> u64 {
 // its fields' names, then its preheader block. `HOIST_NONE`, or why a
 // hoist is any other (`HOIST_*`), which the body hook leaves to the walk.
 pub fn entry_view_rows(in f: Fun, inout r#out: ChunkSeq[u64]) -> u64 {
-    let us = users_of(in f);
+    let mut work = work_vectors();
+    let us = users_of(inout work, in f);
     let mut h = hoists_new();
-    header_hoists(in f, in us, inout h);
-    let mut reads: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    header_hoists(inout work, in f, in us, inout h);
+    let mut reads = take_vector[u32](inout work.ids);
+    let mut path = take_vector[u32](inout work.ids);
+    let mut name = take_vector[u8](inout work.bytes);
     for k in 0..h.rows.len() {
         let x = row(in h, k);
         let root = f.root_of(x.place);
@@ -779,7 +813,11 @@ pub fn entry_view_rows(in f: Fun, inout r#out: ChunkSeq[u64]) -> u64 {
             r#out.push(w(x.pre));
         }
     }
-    HOIST_NONE
+    let answer = HOIST_NONE;
+    return_vector[u8](inout work.bytes, sink name);
+    return_vector[u32](inout work.ids, sink path);
+    return_vector[u32](inout work.ids, sink reads);
+    answer
 }
 
 // Name `s` of `f` as a view row's words: its byte count, then its bytes.

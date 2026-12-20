@@ -181,6 +181,9 @@ fn refused(code: u64, name: u32, ty: u32) -> Plan {
 // The functions reached: for each, its Program index, own cost and calls
 // (indexes into `calls`), with a slot by name symbol for each.
 struct Walk {
+    pending: ChunkSeq[u32],
+    blocks: ChunkSeq[u64],
+    degrees: ChunkSeq[u64],
     slots: ChunkSeq[u64],
     function: ChunkSeq[u64],
     own: ChunkSeq[u64],
@@ -238,26 +241,30 @@ fn header_refusal(in l: L, row: FnRow, entry: bool) -> Plan {
         return refused(ENTRY_ARGUMENTS, row.name, 0);
     }
     // Parameters: name, pass, k paths, type, two spans.
-    let mut passes = ChunkSeq::new[u64]();
-    let mut params = ChunkSeq::new[u32]();
+    let parameter_start = c.at;
     for i in 0..np {
-        skip(inout c, 1);
-        passes.push(next(in l.program, inout c));
-        let k = next(in l.program, inout c);
-        skip(inout c, k);
-        params.push(narrow(next(in l.program, inout c)));
         skip(inout c, 2);
+        let paths = next(in l.program, inout c);
+        skip(inout c, paths);
+        skip(inout c, 3);
     }
     let result = narrow(next(in l.program, inout c));
     if result_kind(in l.ctx.types, in l.ctx.names, result).class == RESULT_UNSUPPORTED {
         return refused(UNSUPPORTED_SCALAR, row.name, result);
     }
+    // Revisit the borrowed header only after checking the result first.
+    c.at = parameter_start;
     for i in 0..np {
-        let ty = params.try_get(i).unwrap_or(0);
+        skip(inout c, 1);
+        let pass = next(in l.program, inout c);
+        let paths = next(in l.program, inout c);
+        skip(inout c, paths);
+        let ty = narrow(next(in l.program, inout c));
+        skip(inout c, 2);
         if result_kind(in l.ctx.types, in l.ctx.names, ty).class == RESULT_UNSUPPORTED {
             return refused(UNSUPPORTED_SCALAR, row.name, ty);
         }
-        if passes.try_get(i).unwrap_or(0) == TyPass::Inout {
+        if pass == TyPass::Inout {
             return refused(INOUT_PARAMETER, row.name, 0);
         }
     }
@@ -386,8 +393,13 @@ fn instruction_refusal(
 }
 
 // `acyclic`: Kahn's walk over the blocks' successor edges.
-fn acyclic(in p: Program, row: FnRow) -> bool {
-    let mut indegree = ChunkSeq::new[u64]();
+fn acyclic(
+    in p: Program,
+    row: FnRow,
+    inout indegree: ChunkSeq[u64],
+    inout todo: ChunkSeq[u64],
+) -> bool {
+    indegree.clear();
     indegree.resize(row.bc, 0);
     for b in 0..row.bc {
         let block = p.block(row.b0 +% b);
@@ -405,7 +417,7 @@ fn acyclic(in p: Program, row: FnRow) -> bool {
             }
         }
     }
-    let mut todo = ChunkSeq::new[u64]();
+    todo.clear();
     for b in 0..row.bc {
         if indegree.try_get(b).unwrap_or(1) == 0 {
             todo.push(b);
@@ -438,6 +450,9 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
     let by_name = functions_by_name(in l.program);
     let entry_sym = l.ctx.names.lookup(in entry);
     let mut walk = Walk {
+        pending: ChunkSeq::new[u32](),
+        blocks: ChunkSeq::new[u64](),
+        degrees: ChunkSeq::new[u64](),
         slots: ChunkSeq::new[u64](),
         function: ChunkSeq::new[u64](),
         own: ChunkSeq::new[u64](),
@@ -445,12 +460,11 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         calls_len: ChunkSeq::new[u64](),
         calls: ChunkSeq::new[u32](),
     };
-    let mut todo = ChunkSeq::new[u32]();
-    todo.push(entry_sym);
+    walk.pending.push(entry_sym);
     let mut instructions: u64 = 0;
     let mut blocks: u64 = 0;
     loop {
-        let name = match todo.pop() {
+        let name = match walk.pending.pop() {
             Option::Some(n) => n,
             Option::None => break,
         };
@@ -495,7 +509,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
                     in l.program,
                     in by_name,
                     inst,
-                    inout todo,
+                    inout walk.pending,
                     inout walk.calls,
                 );
                 if r.refusal != PLANNED {
@@ -503,7 +517,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
                 }
             }
         }
-        if !acyclic(in l.program, row) {
+        if !acyclic(in l.program, row, inout walk.degrees, inout walk.blocks) {
             return refused(CYCLIC_CFG, 0, 0);
         }
         walk.function.push(index);
@@ -512,21 +526,18 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         walk.calls_at.push(calls_at);
         walk.calls_len.push(walk.calls.len() -% calls_at);
     }
-    expanded(in walk, entry_sym, in l)
+    expanded(sink walk, entry_sym, in l)
 }
 
 // The fixpoint over the call graph: each function's cost with its callees'
 // costs added at every call, and its call depth.
-fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
+fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
+    let mut walk = graph;
     let n = walk.function.len();
-    let mut cost = ChunkSeq::new[u64]();
-    let mut depth = ChunkSeq::new[u64]();
-    let mut done = ChunkSeq::new[bool]();
-    for i in 0..n {
-        cost.push(0);
-        depth.push(0);
-        done.push(false);
-    }
+    // Reuse the block stack for depths. Zero means unfinished. Once a
+    // function is ready its total can replace its own cost in place.
+    walk.blocks.clear();
+    walk.blocks.resize(n, 0);
     let mut finished: u64 = 0;
     loop {
         if finished == n {
@@ -534,7 +545,7 @@ fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
         }
         let before = finished;
         for f in 0..n {
-            if done.try_get(f).unwrap_or(true) {
+            if walk.blocks.try_get(f).unwrap_or(0) != 0 {
                 continue;
             }
             let at = walk.calls_at.try_get(f).unwrap_or(0);
@@ -543,7 +554,7 @@ fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
             for k in at..(at +% len) {
                 let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
                     -% 1;
-                ready = ready && done.try_get(callee).unwrap_or(false);
+                ready = ready && walk.blocks.try_get(callee).unwrap_or(0) != 0;
             }
             if !ready {
                 continue;
@@ -553,8 +564,8 @@ fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
             for k in at..(at +% len) {
                 let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
                     -% 1;
-                total = total +% cost.try_get(callee).unwrap_or(0);
-                let d = depth.try_get(callee).unwrap_or(0) +% 1;
+                total = total +% walk.own.try_get(callee).unwrap_or(0);
+                let d = walk.blocks.try_get(callee).unwrap_or(0) +% 1;
                 if d > deepest {
                     deepest = d;
                 }
@@ -562,9 +573,8 @@ fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
             if total > MAX_EXECUTION_WORK || deepest > MAX_CALL_DEPTH {
                 return refused(WORK_LIMIT, 0, 0);
             }
-            let _ = cost.try_set(f, total);
-            let _ = depth.try_set(f, deepest);
-            let _ = done.try_set(f, true);
+            let _ = walk.own.try_set(f, total);
+            let _ = walk.blocks.try_set(f, deepest);
             finished = finished +% 1;
         }
         if finished == before {
@@ -578,7 +588,7 @@ fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
         refusal_name: 0,
         refusal_type: 0,
         defined_functions: n,
-        max_entry_work: cost.try_get(entry).unwrap_or(0),
+        max_entry_work: walk.own.try_get(entry).unwrap_or(0),
         result: entry_result(in l, row),
     }
 }

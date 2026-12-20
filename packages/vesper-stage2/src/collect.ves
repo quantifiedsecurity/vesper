@@ -51,8 +51,10 @@ use @vesper/check-data::types::{
 use @vesper/check-data::util::{
     inc32,
     n32,
+    return_vector,
     stage2_heap_mark,
     stage2_heap_reset,
+    take_vector,
     u32_at,
     u64_at,
     u8_at,
@@ -469,7 +471,7 @@ pub fn lower_effects(
     };
     let n = list_len(in ast, en.instances);
     let mut es = ChunkSeq::new[EffNode]();
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout types.work.ids);
     for i in 0..n {
         let eid = list_at(in ast, en.instances, i);
         match ast.effect_nodes.get(idx_from_raw[EffectNode](eid)) {
@@ -520,7 +522,9 @@ pub fn lower_effects(
     } else {
         inc32(translate_sym(in ast, en.tail, inout names, inout cache, inout tmp))
     };
-    types.mk_row(in es, in args, tail)
+    let resolved = types.mk_row(in es, in args, tail);
+    return_vector[u32](inout types.work.ids, sink args);
+    resolved
 }
 
 pub fn lower_ty(
@@ -546,7 +550,7 @@ pub fn lower_ty(
         if n == 0 {
             return types.named0(nm);
         }
-        let mut args = ChunkSeq::new[u32]();
+        let mut args = take_vector[u32](inout types.work.ids);
         for i in 0..n {
             args.push(lower_ty(
                 in ast,
@@ -557,11 +561,13 @@ pub fn lower_ty(
                 inout tmp,
             ));
         }
-        return types.named(nm, in args);
+        let resolved = types.named(nm, in args);
+        return_vector[u32](inout types.work.ids, sink args);
+        return resolved;
     }
     if node.kind == 2 {
         let n = list_len(in ast, node.a);
-        let mut args = ChunkSeq::new[u32]();
+        let mut args = take_vector[u32](inout types.work.ids);
         for i in 0..n {
             args.push(lower_ty(
                 in ast,
@@ -572,12 +578,14 @@ pub fn lower_ty(
                 inout tmp,
             ));
         }
-        return types.tuple(in args);
+        let resolved = types.tuple(in args);
+        return_vector[u32](inout types.work.ids, sink args);
+        return resolved;
     }
     if node.kind == 3 {
         let n = list_len(in ast, node.a) / 2;
-        let mut args = ChunkSeq::new[u32]();
-        let mut passes = ChunkSeq::new[u8]();
+        let mut args = take_vector[u32](inout types.work.ids);
+        let mut passes = take_vector[u8](inout types.work.bytes);
         for i in 0..n {
             let p = wrapping_u8(list_at(in ast, node.a, i *% 2));
             let pt = lower_ty(
@@ -593,7 +601,19 @@ pub fn lower_ty(
         }
         let res = lower_ty(in ast, node.b, inout names, inout types, inout cache, inout tmp);
         let row = lower_effects(in ast, node.c, inout names, inout types, inout cache, inout tmp);
-        return types.mk_with(TyKind::Fn, wrapping_u8(node.d), 0, in args, in passes, res, row, 0);
+        let resolved = types.mk_with(
+            TyKind::Fn,
+            wrapping_u8(node.d),
+            0,
+            in args,
+            in passes,
+            res,
+            row,
+            0,
+        );
+        return_vector[u32](inout types.work.ids, sink args);
+        return_vector[u8](inout types.work.bytes, sink passes);
+        return resolved;
     }
     if node.kind == 4 {
         let row = lower_effects(in ast, node.a, inout names, inout types, inout cache, inout tmp);
@@ -640,18 +660,22 @@ fn sub_self_ty(inout types: Types, self_name: u32, self_ty: u32, ty: u32) -> u32
         return ty;
     }
     if k == TyKind::Named {
-        let mut args = ChunkSeq::new[u32]();
+        let mut args = take_vector[u32](inout types.work.ids);
         for i in 0..n {
             args.push(sub_self_ty(inout types, self_name, self_ty, types.arg(ty, i)));
         }
-        return types.named(types.name(ty), in args);
+        let resolved = types.named(types.name(ty), in args);
+        return_vector[u32](inout types.work.ids, sink args);
+        return resolved;
     }
     if k == TyKind::Tuple {
-        let mut args = ChunkSeq::new[u32]();
+        let mut args = take_vector[u32](inout types.work.ids);
         for i in 0..n {
             args.push(sub_self_ty(inout types, self_name, self_ty, types.arg(ty, i)));
         }
-        return types.tuple(in args);
+        let resolved = types.tuple(in args);
+        return_vector[u32](inout types.work.ids, sink args);
+        return resolved;
     }
     ty
 }
@@ -2131,7 +2155,9 @@ fn collect_program_with(
     program
 }
 
-fn normalize_program_brands(inout program: CollectedProgram) {
+fn normalize_program_brands(
+    inout program.{constants, fns, names, params, tr, types, world}: CollectedProgram
+) {
     for fi in 0..program.fns.len() {
         if let Option::Some(f0) = program.fns.try_get(fi) {
             let mut f = f0;
@@ -2274,7 +2300,7 @@ fn collect_aliases(
     for i in 0..mods.len() {
         match mods.try_get(i) {
             Option::Some(m) => {
-                let mut cache = ChunkSeq::new[u32]();
+                let mut cache = take_vector[u32](inout types.work.ids);
                 for ai in 0..m.ast.type_aliases.len() {
                     let id = idx_from_raw[TypeAliasNode](n32(ai));
                     match m.ast.type_aliases.get(id) {
@@ -2299,7 +2325,7 @@ fn collect_aliases(
                                 inout cache,
                                 inout tmp,
                             );
-                            let mut params = ChunkSeq::new[u32]();
+                            let mut params = take_vector[u32](inout types.work.ids);
                             for pi in 0..list_len(in m.ast, alias.params) {
                                 let param = list_at(in m.ast, alias.params, pi);
                                 params.push(translate_sym(
@@ -2311,10 +2337,12 @@ fn collect_aliases(
                                 ));
                             }
                             add_alias(inout aliases, name, ty, in params);
+                            return_vector[u32](inout types.work.ids, sink params);
                         },
                         Option::None => {},
                     }
                 }
+                return_vector[u32](inout types.work.ids, sink cache);
             },
             Option::None => {},
         }
@@ -2732,9 +2760,10 @@ fn lower_bracket_row_arg(
     let node = type_at(in ast, arg_id);
     let count = list_len(in ast, node.b);
     let mut es = ChunkSeq::new[EffNode]();
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout types.work.ids);
     if count == 0 {
         let row = types.mk_row(in es, in args, 0);
+        return_vector[u32](inout types.work.ids, sink args);
         return types.row_type(row);
     }
     if count == 1 {
@@ -2749,6 +2778,7 @@ fn lower_bracket_row_arg(
             if first >= 97 && first <= 122 {
                 let tsym = translate_sym(in ast, elem0.a, inout names, inout cache, inout tmp);
                 let row = types.mk_row(in es, in args, inc32(tsym));
+                return_vector[u32](inout types.work.ids, sink args);
                 return types.row_type(row);
             }
         }
@@ -2771,6 +2801,7 @@ fn lower_bracket_row_arg(
         es.push(EffNode { label: 0, name: nm, a: a0, n: n32(ac) });
     }
     let row = types.mk_row(in es, in args, 0);
+    return_vector[u32](inout types.work.ids, sink args);
     types.row_type(row)
 }
 
@@ -2787,7 +2818,7 @@ fn lower_trait_application(
     if n == 0 {
         return NONE32;
     }
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout types.work.ids);
     for i in 0..n {
         let arg_id = list_at(in ast, tref.args, i);
         if is_assoc_eq_type(in ast, arg_id) {
@@ -2807,9 +2838,12 @@ fn lower_trait_application(
         }
     }
     if args.is_empty() {
+        return_vector[u32](inout types.work.ids, sink args);
         return NONE32;
     }
-    types.named(base, in args)
+    let resolved = types.named(base, in args);
+    return_vector[u32](inout types.work.ids, sink args);
+    resolved
 }
 
 fn collect_trait_assoc_eqs(
@@ -2846,7 +2880,7 @@ fn collect_conformance(
     mod_idx: u32,
     inout names: Names,
     inout types: Types,
-    inout world: World,
+    inout world.{adts, by_name, variants, fields, generics}: World,
     inout cache: ChunkSeq[u32],
     inout tmp: String,
     inout fn_generics: ChunkSeq[Generic],
@@ -3180,7 +3214,7 @@ fn add_instances(
     inout params: ChunkSeq[ParamInfo],
     inout fns: ChunkSeq[FnInfo],
 ) {
-    let mut by_name = ChunkSeq::new[u32]();
+    let mut by_name = take_vector[u32](inout types.work.ids);
     for fi in 0..fns.len() {
         match fns.try_get(fi) {
             Option::Some(f) => set_by_symbol(inout by_name, f.name, n32(fi +% 1)),
@@ -3243,6 +3277,7 @@ fn add_instances(
             thunk: 0,
         });
     }
+    return_vector[u32](inout types.work.ids, sink by_name);
     fns = kept;
 }
 

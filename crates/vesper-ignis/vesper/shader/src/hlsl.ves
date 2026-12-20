@@ -146,9 +146,18 @@ fn comment_end(in source: Slice[u8], start: u64, line: bool) -> Option[u64] {
     }
 }
 
+struct HlslTree {
+    bytes: ChunkSeq[u8],
+    closing: ChunkSeq[u8],
+}
+
+fn open_group(inout tree: HlslTree, tag: u8, delimiter: u8) {
+    tree.bytes.push(tag);
+    tree.closing.push(delimiter);
+}
+
 fn tree_digest(in source: Slice[u8]) -> Option[Digest] {
-    let mut tree = ChunkSeq::new[u8]();
-    let mut closing = ChunkSeq::new[u8]();
+    let mut tree = HlslTree { bytes: ChunkSeq::new[u8](), closing: ChunkSeq::new[u8]() };
     let mut pos: u64 = 0;
     while pos < source.len() {
         let start = pos;
@@ -170,30 +179,27 @@ fn tree_digest(in source: Slice[u8]) -> Option[Digest] {
         } else if c == SLASH && (next == STAR || next == SLASH) {
             pos = comment_end(in source, start, next == SLASH)?;
         } else if c == LEFT_BRACE {
-            closing.push(RIGHT_BRACE);
-            tree.push(BLOCK_NODE);
+            open_group(inout tree, BLOCK_NODE, RIGHT_BRACE);
         } else if c == LEFT_PAREN {
-            closing.push(RIGHT_PAREN);
-            tree.push(GROUP_NODE);
+            open_group(inout tree, GROUP_NODE, RIGHT_PAREN);
         } else if c == LEFT_BRACKET {
-            closing.push(RIGHT_BRACKET);
-            tree.push(INDEX_NODE);
+            open_group(inout tree, INDEX_NODE, RIGHT_BRACKET);
         } else if c == RIGHT_BRACE || c == RIGHT_BRACKET || c == RIGHT_PAREN {
-            if closing.pop() != Option::Some(c) {
+            if tree.closing.pop() != Option::Some(c) {
                 return Option::None;
             }
-            tree.push(END_GROUP);
+            tree.bytes.push(END_GROUP);
         } else if c == SEMICOLON {
-            tree.push(STATEMENT_END);
+            tree.bytes.push(STATEMENT_END);
         } else if c == COMMA {
-            tree.push(ARGUMENT_END);
+            tree.bytes.push(ARGUMENT_END);
         } else {
             if c == SINGLE_QUOTE || c == DOUBLE_QUOTE {
                 pos = quoted_end(in source, start, c)?;
-                tree.push(QUOTED_NODE);
+                tree.bytes.push(QUOTED_NODE);
             } else if (c >= ZERO && c <= NINE) || (c == DOT && next >= ZERO && next <= NINE) {
                 pos = number_end(in source, start);
-                tree.push(NUMBER_NODE);
+                tree.bytes.push(NUMBER_NODE);
             } else if word(c) {
                 while word(source.try_get(pos).unwrap_or(NUL)) {
                     pos = pos +% 1;
@@ -203,21 +209,21 @@ fn tree_digest(in source: Slice[u8]) -> Option[Digest] {
                     // Literal prefixes must stay attached to their quotes.
                     return Option::None;
                 }
-                tree.push(WORD_NODE);
+                tree.bytes.push(WORD_NODE);
             } else {
                 while punctuation(source.try_get(pos).unwrap_or(NUL)) {
                     pos = pos +% 1;
                 }
-                tree.push(OPERATOR_NODE);
+                tree.bytes.push(OPERATOR_NODE);
             }
-            tree.extend(in source[start..pos]);
-            tree.push(TREE_END);
+            tree.bytes.extend(in source[start..pos]);
+            tree.bytes.push(TREE_END);
         }
     }
-    if !closing.is_empty() {
+    if !tree.closing.is_empty() {
         return Option::None;
     }
-    Option::Some(blake3_derive_key(in TREE_DOMAIN, in tree.as_slice()))
+    Option::Some(blake3_derive_key(in TREE_DOMAIN, in tree.bytes.as_slice()))
 }
 
 /// Preserve the complete spelling for preprocessing or incomplete syntax.

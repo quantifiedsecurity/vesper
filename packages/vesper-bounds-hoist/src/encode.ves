@@ -42,7 +42,10 @@ const KNOWN: u64 = 9223372036854775808;
 // its `Debug` text.
 pub struct TypeCache {
     flags: ChunkSeq[u64],
-    // the symbols of the names the flags test
+    pub symbols: TypeSymbols,
+}
+
+pub copy struct TypeSymbols {
     s_usize: u32,
     s_seq: u32,
     s_slice: u32,
@@ -59,13 +62,15 @@ fn sym(in names: Names, in s: Str) -> u32 {
 pub fn type_cache(in names: Names, in t: Types) -> TypeCache {
     TypeCache {
         flags: ChunkSeq::new[u64](),
-        s_usize: sym(in names, "usize"),
-        s_seq: sym(in names, "ChunkSeq"),
-        s_slice: sym(in names, "Slice"),
-        s_string: sym(in names, "String"),
-        s_str: sym(in names, "Str"),
-        s_never: sym(in names, "Never"),
-        s_u64: t.s_u64,
+        symbols: TypeSymbols {
+            s_usize: sym(in names, "usize"),
+            s_seq: sym(in names, "ChunkSeq"),
+            s_slice: sym(in names, "Slice"),
+            s_string: sym(in names, "String"),
+            s_str: sym(in names, "Str"),
+            s_never: sym(in names, "Never"),
+            s_u64: t.s_u64,
+        },
     }
 }
 
@@ -85,35 +90,35 @@ impl TypeCache {
         self.flags.len()
     }
 
-    pub fn respine(inout self.{s_u64}) {
-        self.s_u64 = self.s_u64;
+    pub fn respine(inout self.{symbols}) {
+        self.symbols = self.symbols;
     }
 
     // `type_flags`: of the default type for the integer, sequence, slice and
     // text queries, of the type itself for `Never`.
-    pub fn flags_of(inout self, inout t: Types, ty: u32) -> u64 {
+    fn flags_of(inout self.{flags}, symbols: TypeSymbols, inout t: Types, ty: u32) -> u64 {
         let cached = u64_at(in self.flags, w(ty));
         if (cached & KNOWN) != 0 {
             return cached ^ KNOWN;
         }
         let d = default_type(inout t, ty);
         let mut x: u64 = 0;
-        if named_is(in t, d, self.s_u64, 0) {
+        if named_is(in t, d, symbols.s_u64, 0) {
             x = x | TY_U64;
         }
-        if named_is(in t, d, self.s_usize, 0) {
+        if named_is(in t, d, symbols.s_usize, 0) {
             x = x | TY_USIZE;
         }
-        if named_is(in t, d, self.s_seq, 1) {
+        if named_is(in t, d, symbols.s_seq, 1) {
             x = x | TY_SEQ;
         }
-        if named_is(in t, d, self.s_slice, 1) {
+        if named_is(in t, d, symbols.s_slice, 1) {
             x = x | TY_SLICE;
         }
-        if named_is(in t, d, self.s_string, 0) || named_is(in t, d, self.s_str, 0) {
+        if named_is(in t, d, symbols.s_string, 0) || named_is(in t, d, symbols.s_str, 0) {
             x = x | TY_TEXT;
         }
-        if named_is(in t, ty, self.s_never, 0) {
+        if named_is(in t, ty, symbols.s_never, 0) {
             x = x | TY_NEVER;
         }
         if w(ty) >= self.flags.len() {
@@ -126,6 +131,7 @@ impl TypeCache {
 
 // The encoder: words after the names, and the local name table.
 struct Enc {
+    pattern: ChunkSeq[u32],
     r#out: ChunkSeq[u64],
     loc: Names,
     buf: ChunkSeq[u8],
@@ -154,7 +160,7 @@ impl Enc {
         }
     }
 
-    fn type_name(inout self, inout t: Types, in names: Names, ty: u32) {
+    fn type_name(inout self.{buf, loc, r#out}, inout t: Types, in names: Names, ty: u32) {
         let d = default_type(inout t, ty);
         self.buf.clear();
         debug_type(in t, in names, d, inout self.buf);
@@ -360,7 +366,7 @@ fn wide_code(in names: Names, s: u32) -> u64 {
 
 impl Enc {
     // The operands of instruction `op` from `a`, as words.rs `op`.
-    fn op(inout self.{loc, r#out}, in p: Program, in names: Names, op: u8, a: u64) {
+    fn op(inout self.{loc, r#out, pattern}, in p: Program, in names: Names, op: u8, a: u64) {
         if op == Op::Const {
             if p.op(a) == Lit::Int {
                 let lo = p.op(inc(a));
@@ -402,11 +408,12 @@ impl Enc {
             } else {
                 self.put(0);
             }
-            let mut all: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let end = pattern_names(in p, pat, inout all, 0);
-            self.put(all.len());
-            for i in 0..all.len() {
-                self.name(in names, u32_at(in all, i));
+            self.pattern.clear();
+            let end = pattern_names(in p, pat, inout self.pattern, 0);
+            self.put(self.pattern.len());
+            for i in 0..self.pattern.len() {
+                let symbol = u32_at(in self.pattern, i);
+                self.name(in names, symbol);
             }
         } else if op == Op::Write {
             // place (dotted), op, value
@@ -519,12 +526,22 @@ fn u8_at(in s: Slice[u8], i: u64) -> u8 {
 }
 
 // Skips a fip drop from `x`; pushes (block, root, path) for a place drop.
-fn skip_drop(in p: Program, x: u64, b: u64, inout drops: ChunkSeq[u64]) -> u64 {
+const CALL_SLOT_WORDS: u64 = 5;
+
+fn skip_drop(
+    in p: Program,
+    x: u64,
+    b: u64,
+    inout e.{loc, r#out}: Enc,
+    in names: Names,
+    inout nd: u64,
+) -> u64 {
     let kind = p.op(x);
     if kind == 1 {
-        drops.push(b);
-        drops.push(p.op(inc(x)));
-        drops.push(p.op(add(x, 2)));
+        e.put(b);
+        e.name(in names, n32(p.op(inc(x))));
+        e.path(in p, in names, p.op(add(x, 2)));
+        nd = inc(nd);
         return add(x, 4);
     }
     if kind == 2 {
@@ -533,7 +550,13 @@ fn skip_drop(in p: Program, x: u64, b: u64, inout drops: ChunkSeq[u64]) -> u64 {
     add(x, 3)
 }
 
-fn inst_drops(in p: Program, at: u64, inout drops: ChunkSeq[u64]) -> u64 {
+fn inst_drops(
+    in p: Program,
+    at: u64,
+    inout e.{loc, r#out}: Enc,
+    in names: Names,
+    inout nd: u64,
+) -> u64 {
     let n = p.op(at);
     let mut x = inc(at);
     for i in 0..n {
@@ -541,7 +564,7 @@ fn inst_drops(in p: Program, at: u64, inout drops: ChunkSeq[u64]) -> u64 {
         let k = p.op(inc(x));
         x = add(x, 2);
         for j in 0..k {
-            x = skip_drop(in p, inc(x), b, inout drops);
+            x = skip_drop(in p, inc(x), b, inout e, in names, inout nd);
         }
     }
     x
@@ -552,10 +575,12 @@ pub fn encode_fun(
     in p: Program,
     inout t: Types,
     in names: Names,
-    inout tc: TypeCache,
+    inout tc.{flags}: TypeCache,
+    symbols: TypeSymbols,
     fi: u64,
 ) -> ChunkSeq[u8] {
     let mut e = Enc {
+        pattern: ChunkSeq::new[u32](),
         r#out: ChunkSeq::new[u64](),
         loc: names_sized(LOCAL_NAME_SLOTS),
         buf: ChunkSeq::new[u8](),
@@ -580,7 +605,7 @@ pub fn encode_fun(
         x = add(x, 3);
         e.name(in names, name);
         e.put(pass);
-        let fl = tc.flags_of(inout t, ty);
+        let fl = tc.flags_of(symbols, inout t, ty);
         e.put(fl);
         e.type_name(inout t, in names, ty);
     }
@@ -596,19 +621,15 @@ pub fn encode_fun(
     e.put(nv);
     for i in 0..nv {
         e.put(p.op(x));
-        let fl = tc.flags_of(inout t, n32(p.op(inc(x))));
+        let fl = tc.flags_of(symbols, inout t, n32(p.op(inc(x))));
         e.put(fl);
         x = add(x, 2);
     }
     // The trailer: call slots, join slots, box drops.
     let mut y = f.ta;
     let ns = p.op(y);
-    let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    y = inc(y);
-    for i in 0..ns {
-        slots.push(p.op(y));
-        y = add(y, 5);
-    }
+    let slots_start = inc(y);
+    y = add(slots_start, ns *% CALL_SLOT_WORDS);
     let nj = p.op(y);
     y = inc(y);
     e.put(nj);
@@ -621,13 +642,15 @@ pub fn encode_fun(
             y = add(add(y, 3), m *% 3);
         }
     }
-    e.put(slots.len());
-    for i in 0..slots.len() {
-        e.put(u64_at(in slots, i));
+    e.put(ns);
+    for i in 0..ns {
+        e.put(p.op(add(slots_start, i *% CALL_SLOT_WORDS)));
     }
-    let mut drops: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    y = inst_drops(in p, y, inout drops);
-    y = inst_drops(in p, y, inout drops);
+    let drop_count_at = e.r#out.len();
+    e.put(0);
+    let mut nd: u64 = 0;
+    y = inst_drops(in p, y, inout e, in names, inout nd);
+    y = inst_drops(in p, y, inout e, in names, inout nd);
     let nt = p.op(y);
     y = inc(y);
     for i in 0..nt {
@@ -635,17 +658,10 @@ pub fn encode_fun(
         let k = p.op(inc(y));
         y = add(y, 2);
         for j in 0..k {
-            y = skip_drop(in p, y, b, inout drops);
+            y = skip_drop(in p, y, b, inout e, in names, inout nd);
         }
     }
-    let nd = drops.len() / 3;
-    e.put(nd);
-    for i in 0..nd {
-        let at = i *% 3;
-        e.put(u64_at(in drops, at));
-        e.name(in names, n32(u64_at(in drops, inc(at))));
-        e.path(in p, in names, u64_at(in drops, add(at, 2)));
-    }
+    let _ = e.r#out.try_set(drop_count_at, nd);
     // Blocks.
     e.put(f.bc);
     for bi in 0..f.bc {
@@ -658,7 +674,7 @@ pub fn encode_fun(
         for k in 0..bk.ic {
             let i = p.inst(add(bk.i0, k));
             e.put(w(i.dest));
-            let fl = tc.flags_of(inout t, i.ty);
+            let fl = tc.flags_of(symbols, inout t, i.ty);
             e.put(fl);
             e.type_name(inout t, in names, i.ty);
             e.put(i.fallible);
@@ -679,9 +695,9 @@ pub fn encode_fun(
             let n = p.op(inc(bk.ta));
             e.put(n);
             let mut z = add(bk.ta, 2);
-            let mut scratch: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            e.pattern.clear();
             for j in 0..n {
-                z = pattern_names(in p, z, inout scratch, 0);
+                z = pattern_names(in p, z, inout e.pattern, 0);
                 e.put(p.op(z));
                 z = inc(z);
             }

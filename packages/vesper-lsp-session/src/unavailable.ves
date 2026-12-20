@@ -7,7 +7,7 @@
 // diagnostics as `vesper_core::ast::Diagnostic` serializes them (`code`,
 // `help` and `related` only when present, `message`, `span`).
 use @vesper/lsp-features::json::{put, put_i64, put_string, put_u64};
-use self::answer::analysis_unavailable;
+use self::answer::{begin_unavailable, end_unavailable};
 use self::publish::source_digest_hex;
 
 // `Session::snapshot`'s message, and `AnalysisFailure::Semantic`'s display
@@ -71,18 +71,12 @@ fn put_diagnostics(inout o: ChunkSeq[u8], in fields: Slice[u8]) {
         let start = next(in fields, inout r);
         let end = next(in fields, inout r);
         let related = next(in fields, inout r);
-        let mut labels = ChunkSeq::new[u8]();
-        for k in 0..related {
-            if k > 0 {
-                labels.push(COMMA);
-            }
-            let label_start = next(in fields, inout r);
-            let label_end = next(in fields, inout r);
-            put(inout labels, in "{\"message\":");
-            put_text(inout labels, in fields, inout r);
-            put(inout labels, in ",\"span\":");
-            put_span(inout labels, label_start, label_end);
-            labels.push(CLOSE_BRACE);
+        let labels_at = r.pos;
+        for _ in 0..related {
+            let _ = next(in fields, inout r);
+            let _ = next(in fields, inout r);
+            let len = next(in fields, inout r);
+            r.pos = r.pos +% len;
         }
         let has_help = next(in fields, inout r) == HELP_PRESENT;
         let help_at = r.pos;
@@ -103,7 +97,19 @@ fn put_diagnostics(inout o: ChunkSeq[u8], in fields: Slice[u8]) {
         put_text(inout o, in fields, inout mr);
         if related > 0 {
             put(inout o, in ",\"related\":[");
-            o.extend(in labels.as_slice());
+            let mut label = Reader { pos: labels_at };
+            for k in 0..related {
+                if k > 0 {
+                    o.push(COMMA);
+                }
+                let label_start = next(in fields, inout label);
+                let label_end = next(in fields, inout label);
+                put(inout o, in "{\"message\":");
+                put_text(inout o, in fields, inout label);
+                put(inout o, in ",\"span\":");
+                put_span(inout o, label_start, label_end);
+                o.push(CLOSE_BRACE);
+            }
             o.push(CLOSE_BRACKET);
         }
         put(inout o, in ",\"span\":");
@@ -135,19 +141,19 @@ pub fn diagnostic_unavailable(
     count: u64,
     in fields: Slice[u8],
 ) -> u64 {
-    let mut data = ChunkSeq::new[u8]();
-    put(inout data, in "{\"diagnostics\":");
-    put_diagnostics(inout data, in fields);
+    begin_unavailable(inout result, in MESSAGE_UNAVAILABLE.as_bytes());
+    put(inout result, in "{\"diagnostics\":");
+    put_diagnostics(inout result, in fields);
     if syntax {
-        put(inout data, in ",\"kind\":\"parse\",\"reason\":\"parse failed (");
+        put(inout result, in ",\"kind\":\"parse\",\"reason\":\"parse failed (");
     } else {
-        put(inout data, in ",\"kind\":\"semantic\",\"reason\":\"");
-        put(inout data, in REASON_HEAD);
+        put(inout result, in ",\"kind\":\"semantic\",\"reason\":\"");
+        put(inout result, in REASON_HEAD);
     }
-    put_u64(inout data, count);
-    put(inout data, in REASON_TAIL);
-    put(inout data, in "\"");
-    finish_unavailable(inout result, in uri, version, in text, inout data)
+    put_u64(inout result, count);
+    put(inout result, in REASON_TAIL);
+    put(inout result, in "\"");
+    finish_unavailable(inout result, in uri, version, in text)
 }
 
 pub fn guard_unavailable(
@@ -158,14 +164,14 @@ pub fn guard_unavailable(
     unsupported: bool,
     in reason: Str,
 ) -> u64 {
-    let mut data = ChunkSeq::new[u8]();
+    begin_unavailable(inout result, in MESSAGE_UNAVAILABLE.as_bytes());
     if unsupported {
-        put(inout data, in "{\"diagnostics\":[],\"kind\":\"unsupported\",\"reason\":");
+        put(inout result, in "{\"diagnostics\":[],\"kind\":\"unsupported\",\"reason\":");
     } else {
-        put(inout data, in "{\"diagnostics\":[],\"kind\":\"resource\",\"reason\":");
+        put(inout result, in "{\"diagnostics\":[],\"kind\":\"resource\",\"reason\":");
     }
-    put_string(inout data, in reason.as_bytes());
-    finish_unavailable(inout result, in uri, version, in text, inout data)
+    put_string(inout result, in reason.as_bytes());
+    finish_unavailable(inout result, in uri, version, in text)
 }
 
 fn finish_unavailable(
@@ -173,15 +179,14 @@ fn finish_unavailable(
     in uri: Slice[u8],
     version: i64,
     in text: Slice[u8],
-    inout data: ChunkSeq[u8],
 ) -> u64 {
     let hex = source_digest_hex(in text);
-    put(inout data, in ",\"source_blake3\":\"");
-    data.extend(in hex.as_bytes());
-    put(inout data, in "\",\"status\":\"analysis_unavailable\",\"uri\":");
-    put_string(inout data, in uri);
-    put(inout data, in ",\"version\":");
-    put_i64(inout data, version);
-    data.push(CLOSE_BRACE);
-    analysis_unavailable(inout result, in MESSAGE_UNAVAILABLE.as_bytes(), in data.as_slice())
+    put(inout result, in ",\"source_blake3\":\"");
+    result.extend(in hex.as_bytes());
+    put(inout result, in "\",\"status\":\"analysis_unavailable\",\"uri\":");
+    put_string(inout result, in uri);
+    put(inout result, in ",\"version\":");
+    put_i64(inout result, version);
+    result.push(CLOSE_BRACE);
+    end_unavailable(inout result)
 }

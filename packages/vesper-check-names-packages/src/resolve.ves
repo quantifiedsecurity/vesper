@@ -12,6 +12,7 @@ use @vesper/check-data::names::{
     GENERATOR_TRAIT_INTERNAL_PREFIX,
     GENERATOR_TRAIT_SOURCE_PREFIX,
 };
+use @vesper/check-data::util::{return_vector, take_vector};
 use self::state::{
     St,
     at32,
@@ -343,9 +344,28 @@ fn root_of(
 // `Resolver::use_module`: the module use row `use_row` of `cur_module`
 // names, or `none()`; writes its display name to `shown`.
 pub fn use_module(inout loader: St, cur_module: u32, use_row: u32, inout shown: String) -> u32 {
+    let mut path = take_vector[u32](inout loader.work.ids);
+    let result = use_module_with_buffers(
+        inout loader,
+        cur_module,
+        use_row,
+        inout shown,
+        inout path,
+    );
+    return_vector[u32](inout loader.work.ids, sink path);
+    result
+}
+
+fn use_module_with_buffers(
+    inout loader: St,
+    cur_module: u32,
+    use_row: u32,
+    inout shown: String,
+    inout path: ChunkSeq[u32],
+) -> u32 {
     let start = at32(in loader.use_start, w(use_row));
     let end = at32(in loader.use_end, w(use_row));
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     let pkg = root_of(
         inout loader,
         cur_module,
@@ -394,8 +414,11 @@ pub fn imported_module(in loader: St, parent: u32, use_row: u64, name_row: u64) 
         return none();
     }
     let mut path = ChunkSeq::new[u32]();
-    mod_path_into(in loader, parent, inout path);
-    path.push(at32(in loader.import_name, name_row));
+    let depth = mod_path_len(in loader, parent);
+    path.resize(inc(depth), at32(in loader.import_name, name_row));
+    for i in 0..depth {
+        let _ = path.try_set(i, mod_seg(in loader, parent, i));
+    }
     let package = at32(in loader.mod_pkg, w(parent));
     find_module(in loader, package, in path)
 }
@@ -760,12 +783,18 @@ pub fn reexports(inout loader: St) {
 // `m::f` as `g`). Visits the re-exported names in byte order, as Rust's
 // `BTreeMap` does.
 pub fn overrides(inout loader: St) {
+    let mut order = take_vector[u32](inout loader.work.ids);
+    overrides_with_buffers(inout loader, inout order);
+    return_vector[u32](inout loader.work.ids, sink order);
+}
+
+fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
     let root = loader.root_mod;
     if root == none() {
         return;
     }
     // Insertion sort by text: a root module re-exports few names.
-    let mut order: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     for i in 0..loader.root_reexports.len() {
         let name = at32(in loader.root_reexports, i);
         order.push(name);
@@ -869,8 +898,39 @@ fn qualified_name(
     end: u32,
     definition_path: bool,
 ) -> u32 {
+    let mut segs = take_vector[u32](inout loader.work.ids);
+    let mut base = take_vector[u32](inout loader.work.ids);
+    let mut probe = take_vector[u32](inout loader.work.ids);
+    let result = qualified_name_with_buffers(
+        inout loader,
+        cur_module,
+        path,
+        start,
+        end,
+        definition_path,
+        inout segs,
+        inout base,
+        inout probe,
+    );
+    return_vector[u32](inout loader.work.ids, sink probe);
+    return_vector[u32](inout loader.work.ids, sink base);
+    return_vector[u32](inout loader.work.ids, sink segs);
+    result
+}
+
+fn qualified_name_with_buffers(
+    inout loader: St,
+    cur_module: u32,
+    path: u32,
+    start: u32,
+    end: u32,
+    definition_path: bool,
+    inout segs: ChunkSeq[u32],
+    inout base: ChunkSeq[u32],
+    inout probe: ChunkSeq[u32],
+) -> u32 {
     // `path.split("::")`.
-    let mut segs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     let len = sym_len(in loader, path);
     let mut seg_start: u64 = 0;
     loop {
@@ -910,7 +970,7 @@ fn qualified_name(
         supers = n32(super_count);
         first = super_count;
     }
-    let mut base: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     let mut shown = String::new();
     let pkg = match loader.module_aliases.get(pair(cur_module, head)) {
         Option::Some(alias) => {
@@ -942,7 +1002,7 @@ fn qualified_name(
     // The longest prefix of `rest` that is a module, leaving an item.
     let mut module_len = rest;
     let mut module = none();
-    let mut probe: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     loop {
         if module_len == 0 {
             break;

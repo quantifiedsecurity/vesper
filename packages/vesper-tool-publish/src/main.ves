@@ -26,7 +26,7 @@ use @vesper/audit-core::{
 };
 use @vesper/cas-store::{is_ok, store_open, store_put_blob};
 use @vesper/cas-store::report::{error_text_of, name_reason, push_debug, push_id};
-use @vesper/cas-store::tree::tree_encode_into;
+use @vesper/cas-store::tree::{TREE_RECORD_BYTES, tree_encode_into};
 use @vesper/loom-admission::write_verification_sorted;
 use @vesper/loom-admission::trust_json::{parse_bundle, parse_identity, parse_policy};
 use @vesper/loom-calculus::lock_publish::{
@@ -355,7 +355,35 @@ fn byte_of(in text: Slice[u8], i: u64) -> u8 {
 }
 
 // The `u64` of a flag whose text is checked as `1..=300` or any count.
-fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u8]) -> Parsed {
+fn parse_options(
+    in args: Arguments,
+    inout o.{
+        advisories,
+        allowed_axioms,
+        artifact,
+        at,
+        audit_policy,
+        baseline,
+        bundle,
+        expected,
+        initial,
+        json,
+        lean,
+        manifest,
+        old_version,
+        olean_module,
+        olean_root,
+        output,
+        policy,
+        solution,
+        source.set,
+        source.text,
+        store,
+        theorems,
+        timeout
+    }: Options,
+    inout message: ChunkSeq[u8],
+) -> Parsed {
     let count = argument_count(in args);
     let mut i: u64 = 0;
     while i < count {
@@ -994,11 +1022,10 @@ fn audit_gate(
     inout code: u64,
 ) -> bool eff [Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let snapshot = match audit_snapshot(in lock, inout text) {
+    let snapshot = match audit_snapshot(in lock, inout message) {
         Option::Some(s) => s,
         Option::None => {
-            let m = labelled(in o.solution.text.as_slice(), in text.as_slice());
+            let m = labelled(in o.solution.text.as_slice(), in message.as_slice());
             code = error_exit(in m.as_slice());
             return false;
         },
@@ -1014,10 +1041,10 @@ fn audit_gate(
         code = error_exit(in message.as_slice());
         return false;
     }
-    let catalog = match audit_catalog(in catalog_bytes.as_slice(), inout text) {
+    let catalog = match audit_catalog(in catalog_bytes.as_slice(), inout message) {
         Option::Some(c) => c,
         Option::None => {
-            let m = labelled(in o.advisories.text.as_slice(), in text.as_slice());
+            let m = labelled(in o.advisories.text.as_slice(), in message.as_slice());
             code = error_exit(in m.as_slice());
             return false;
         },
@@ -1033,10 +1060,10 @@ fn audit_gate(
         code = error_exit(in message.as_slice());
         return false;
     }
-    let policy = match audit_policy(in policy_bytes.as_slice(), inout text) {
+    let policy = match audit_policy(in policy_bytes.as_slice(), inout message) {
         Option::Some(p) => p,
         Option::None => {
-            let m = labelled(in o.audit_policy.text.as_slice(), in text.as_slice());
+            let m = labelled(in o.audit_policy.text.as_slice(), in message.as_slice());
             code = error_exit(in m.as_slice());
             return false;
         },
@@ -1049,14 +1076,15 @@ fn audit_gate(
     }
     report = compact(in pretty.as_slice());
     if outcome != OUTCOME_CLEAN {
-        let mut text = message_of(in "reachable OSV dependency audit rejected publication (");
+        message.clear();
+        put(inout message, in "reachable OSV dependency audit rejected publication (");
         if outcome == OUTCOME_FINDINGS {
-            put(inout text, in OUTCOME_DEBUG_FINDINGS);
+            put(inout message, in OUTCOME_DEBUG_FINDINGS);
         } else {
-            put(inout text, in OUTCOME_DEBUG_UNKNOWN);
+            put(inout message, in OUTCOME_DEBUG_UNKNOWN);
         }
-        text.push(CLOSE_PAREN);
-        code = reject(o.json, in "audit_rejected", in text.as_slice(), in report.as_slice());
+        message.push(CLOSE_PAREN);
+        code = reject(o.json, in "audit_rejected", in message.as_slice(), in report.as_slice());
         return false;
     }
     true
@@ -1484,16 +1512,20 @@ fn source_tree_id(
     } else {
         TREE_KIND_FILE
     };
-    let kinds: [u8; 1] = [kind];
-    let sizes: [u64; 1] = [size];
-
+    let order: [u64; 1] = [0];
+    let start = id.len();
+    id.push(kind);
+    id.extend(in source_digest);
+    let size_at = id.len();
+    id.resize(start +% TREE_RECORD_BYTES, 0);
+    id.try_write_u64_le(size_at, size);
     let encoded = tree_encode_into(
         in name.as_slice(),
         in ends[0..1],
-        in kinds[0..1],
-        in source_digest,
-        in sizes[0..1],
+        in id[start..id.len()],
+        in order[0..1],
     );
+    id.truncate(start);
     let hex = blob_hex(SOURCE_TREE_CONTEXT, in encoded.as_slice());
     put(inout id, in SOURCE_TREE_PREFIX);
     id.extend(in hex.as_slice());

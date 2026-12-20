@@ -141,6 +141,12 @@ pub fn check_add(
     true
 }
 
+struct ProductRow {
+    old_suffix: ChunkSeq[u64],
+    partial: ChunkSeq[u64],
+    sum: ChunkSeq[u64],
+}
+
 // A multiplication row adds the multiplicand shifted by its multiplier
 // bit index. Lower bits stay unchanged and the high carry is discarded.
 // The trace contains one full-width accumulator per multiplier bit.
@@ -170,23 +176,28 @@ pub fn check_wrapping_product(
     let mut prior = ChunkSeq::new[u64]();
     prior.resize(width, zero);
     let mut started = false;
+    let mut row_work = ProductRow {
+        old_suffix: ChunkSeq::with_capacity[u64](width),
+        partial: ChunkSeq::with_capacity[u64](width),
+        sum: ChunkSeq::with_capacity[u64](width),
+    };
+
     for row in 0..width {
         let offset = row *% width;
         let selector = at(in b, row);
-        let mut next = ChunkSeq::new[u64]();
+
         for i in 0..width {
             let bit = at(in trace, offset +% i);
             if (i < row || selector == zero) && bit != at(in prior, i) {
                 return false;
             }
-            next.push(bit);
         }
         if selector == zero {
             continue;
         }
-        let mut old_suffix = ChunkSeq::new[u64]();
-        let mut partial = ChunkSeq::new[u64]();
-        let mut sum = ChunkSeq::new[u64]();
+        row_work.old_suffix.clear();
+        row_work.partial.clear();
+        row_work.sum.clear();
         for i in row..width {
             let x = at(in a, i -% row);
             let bit = if x == zero || selector == one {
@@ -196,17 +207,28 @@ pub fn check_wrapping_product(
             } else {
                 and_gate(inputs, in left, in right, x, selector)
             };
-            if bit == 0 || (!started && at(in next, i) != bit) {
+            if bit == 0 || (!started && at(in trace, offset +% i) != bit) {
                 return false;
             }
-            old_suffix.push(at(in prior, i));
-            partial.push(bit);
-            sum.push(at(in next, i));
+            row_work.old_suffix.push(at(in prior, i));
+            row_work.partial.push(bit);
+            row_work.sum.push(at(in trace, offset +% i));
         }
-        if started && !check_add(inputs, in left, in right, in old_suffix, in partial, in sum) {
+        if started
+            && !check_add(
+                inputs,
+                in left,
+                in right,
+                in row_work.old_suffix,
+                in row_work.partial,
+                in row_work.sum,
+            )
+        {
             return false;
         }
-        prior = next;
+        for i in row..width {
+            let _ = prior.try_set(i, at(in trace, offset +% i));
+        }
         started = true;
     }
     for i in 0..width {
@@ -705,9 +727,10 @@ pub fn fixed_word_implies(
 struct TableSupport {
     gates: ChunkSeq[bool],
     inputs: ChunkSeq[u64],
+    values: ChunkSeq[u64],
 }
 
-fn table_dependency(inout support: TableSupport, inputs: u64, wire: u64) -> bool {
+fn table_dependency(inout support.{gates, inputs}: TableSupport, inputs: u64, wire: u64) -> bool {
     let var = wire / self::quantified::LITERAL_RADIX;
     if var > inputs {
         return support.gates.try_set((var -% inputs) -% 1, true);
@@ -730,7 +753,11 @@ fn table_support(
     in right: ChunkSeq[u64],
     root: u64,
 ) -> Option[TableSupport] {
-    let mut support = TableSupport { gates: ChunkSeq::new[bool](), inputs: ChunkSeq::new[u64]() };
+    let mut support = TableSupport {
+        values: ChunkSeq::new[u64](),
+        gates: ChunkSeq::new[bool](),
+        inputs: ChunkSeq::new[u64](),
+    };
     support.gates.resize(left.len(), false);
     if !table_dependency(inout support, inputs, root) {
         return Option::None;
@@ -789,12 +816,12 @@ fn table_block(
     inputs: u64,
     in left: ChunkSeq[u64],
     in right: ChunkSeq[u64],
-    in support: TableSupport,
+    inout support.{values, gates, inputs}: TableSupport,
     root: u64,
     block: u64,
 ) -> Option[u64] {
-    let mut values = ChunkSeq::new[u64]();
-    values.resize(inputs +% 1, 0);
+    support.values.clear();
+    support.values.resize(inputs +% 1, 0);
     for input in 0..support.inputs.len() {
         let mut bits: u64 = 0;
         for lane in 0..TABLE_LANES {
@@ -802,7 +829,7 @@ fn table_block(
             let value = wrapping_shr_u64(assignment, wrapping_u32(input)) & 1;
             bits = bits | wrapping_shl_u64(value, wrapping_u32(lane));
         }
-        if !values.try_set(support.inputs.try_get(input)?, bits) {
+        if !support.values.try_set(support.inputs.try_get(input)?, bits) {
             return Option::None;
         }
     }
@@ -810,13 +837,14 @@ fn table_block(
         let a = at(in left, i);
         let b = at(in right, i);
         let value = if support.gates.try_get(i) == Option::Some(true) && a != negate(b) {
-            table_wire(in values.as_slice(), a)? & table_wire(in values.as_slice(), b)?
+            table_wire(in support.values.as_slice(), a)?
+                & table_wire(in support.values.as_slice(), b)?
         } else {
             0
         };
-        values.push(value);
+        support.values.push(value);
     }
-    table_wire(in values.as_slice(), root)
+    table_wire(in support.values.as_slice(), root)
 }
 
 // Prove a constant-root rewrite by evaluating every possible assignment.
@@ -833,11 +861,12 @@ pub fn small_constant(
     budget: u64,
 ) -> Option[u64] {
     let zero = false_wire(inputs, in left, in right)?;
-    let (support, blocks) = checked_table(inputs, in left, in right, root, budget)?;
+    let (initial, blocks) = checked_table(inputs, in left, in right, root, budget)?;
     let mut ever: u64 = 0;
     let mut always = ALL_LANES;
+    let mut support = initial;
     for block in 0..blocks {
-        let output = table_block(inputs, in left, in right, in support, root, block)?;
+        let output = table_block(inputs, in left, in right, inout support, root, block)?;
         ever = ever | output;
         always = always & output;
         if ever != 0 && always != ALL_LANES {
@@ -858,9 +887,10 @@ pub fn small_input_model(
     root: u64,
     budget: u64,
 ) -> Option[ChunkSeq[u64]] {
-    let (support, blocks) = checked_table(inputs, in left, in right, root, budget)?;
+    let (initial, blocks) = checked_table(inputs, in left, in right, root, budget)?;
+    let mut support = initial;
     for block in 0..blocks {
-        let mut output = table_block(inputs, in left, in right, in support, root, block)?;
+        let mut output = table_block(inputs, in left, in right, inout support, root, block)?;
         if output == 0 {
             continue;
         }
@@ -955,6 +985,15 @@ pub fn without_leading_zeroes(in word: ChunkSeq[u64], zero: u64) -> u64 {
     width
 }
 
+struct DivisionRow {
+    denominator: ChunkSeq[u64],
+    shifted: ChunkSeq[u64],
+    flipped: ChunkSeq[u64],
+    difference: ChunkSeq[u64],
+    flipped_difference: ChunkSeq[u64],
+    remainder: ChunkSeq[u64],
+}
+
 // Replay restoring division from the highest numerator bit down. A previous
 // remainder is below a nonzero divisor, so the carry bit accommodates twice that
 // remainder plus the next input bit. The guarded subtraction restores the
@@ -991,46 +1030,64 @@ pub fn check_division(
             return false;
         }
     }
-    let mut denominator = ChunkSeq::new[u64]();
-    let mut shifted = ChunkSeq::new[u64]();
-    let mut flipped = ChunkSeq::new[u64]();
-    let mut difference = ChunkSeq::new[u64]();
-    let mut flipped_difference = ChunkSeq::new[u64]();
-    let mut remainder = ChunkSeq::new[u64]();
+    let mut state = DivisionRow {
+        denominator: ChunkSeq::with_capacity[u64](width),
+        shifted: ChunkSeq::with_capacity[u64](width),
+        flipped: ChunkSeq::with_capacity[u64](width),
+        difference: ChunkSeq::with_capacity[u64](width),
+        flipped_difference: ChunkSeq::with_capacity[u64](width),
+        remainder: ChunkSeq::with_capacity[u64](width),
+    };
+
     for i in 0..width {
-        denominator.push(divisor.try_get(i).unwrap_or(zero));
+        state.denominator.push(divisor.try_get(i).unwrap_or(zero));
     }
-    remainder.resize(width, zero);
+    state.remainder.resize(width, zero);
     for row in 0..rows {
         let index = (rows -% 1) -% row;
-        shifted.clear();
-        shifted.push(at(in numerator, index));
-        flipped.clear();
-        difference.clear();
-        flipped_difference.clear();
+        state.shifted.clear();
+        state.shifted.push(at(in numerator, index));
+        state.flipped.clear();
+        state.difference.clear();
+        state.flipped_difference.clear();
         for j in 1..width {
-            shifted.push(at(in remainder, j -% 1));
+            state.shifted.push(at(in state.remainder, j -% 1));
         }
-        remainder.clear();
+        state.remainder.clear();
         for j in 0..width {
             let at_row = (row *% width) +% j;
             let d = at(in differences, at_row);
-            flipped.push(negate(at(in shifted, j)));
-            difference.push(d);
-            flipped_difference.push(negate(d));
-            remainder.push(at(in remainders, at_row));
+            state.flipped.push(negate(at(in state.shifted, j)));
+            state.difference.push(d);
+            state.flipped_difference.push(negate(d));
+            state.remainder.push(at(in remainders, at_row));
         }
         let q = at(in quotient, index);
-        if !check_unsigned_less(inputs, in left, in right, in shifted, in denominator, negate(q))
+        if !check_unsigned_less(
+            inputs,
+            in left,
+            in right,
+            in state.shifted,
+            in state.denominator,
+            negate(q),
+        )
             || !check_add(
                 inputs,
                 in left,
                 in right,
-                in flipped,
-                in denominator,
-                in flipped_difference,
+                in state.flipped,
+                in state.denominator,
+                in state.flipped_difference,
             )
-            || !check_select(inputs, in left, in right, q, in difference, in shifted, in remainder)
+            || !check_select(
+                inputs,
+                in left,
+                in right,
+                q,
+                in state.difference,
+                in state.shifted,
+                in state.remainder,
+            )
         {
             return false;
         }
@@ -1167,8 +1224,8 @@ pub fn order_boundary(
         return Option::Some(BoundaryTest { choose_left: false, endpoint: zero, inverted: true });
     }
     let mut unit = ChunkSeq::new[u64]();
-    unit.push(one);
     unit.resize(a.len(), zero);
+    let _ = unit.try_set(0, one);
     if check_add(inputs, in left, in right, in b, in unit, in a) {
         return Option::Some(BoundaryTest { choose_left: false, endpoint: one, inverted: false });
     }
@@ -1458,8 +1515,13 @@ pub fn check_wrapping_shift(
     let mut bit = 0u64;
     while step < width {
         let control = at(in count, bit);
-        let mut next = ChunkSeq::new[u64]();
-        for position in 0..width {
+        // Read a source bit before the shift overwrites it.
+        for index in 0..width {
+            let position = if leftward {
+                (width -% 1) -% index
+            } else {
+                index
+            };
             let from = if leftward {
                 position -% step
             } else {
@@ -1482,9 +1544,9 @@ pub fn check_wrapping_shift(
             if wire == 0 {
                 return false;
             }
-            next.push(wire);
+            let _ = stage.try_set(position, wire);
         }
-        stage = next;
+
         step = step +% step;
         bit = bit +% 1;
     }

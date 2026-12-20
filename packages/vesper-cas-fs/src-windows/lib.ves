@@ -112,7 +112,7 @@ pub copy struct StoreMeta {
 pub struct StoreDir {
     pub bytes: ChunkSeq[u8],
     pub ends: ChunkSeq[u64],
-    pub next: u64,
+    pub kinds: ChunkSeq[u32],
 }
 
 // The `IoError` an error word names (the kind in the low 8 bits, the OS
@@ -142,9 +142,8 @@ fn word_of(e: IoError) -> u64 {
 // The words of `fsutil::unique_name`: the process id, a sequence number
 // (always 0: names are made exclusively and retried) and the nanoseconds
 // since the Unix epoch.
-pub fn cfs_unique_parts(inout parts: ChunkSeq[u64]) eff [Ffi[StdFs], Ffi[CasSys]] {
-    parts.push(widen_u64(StdFs::GetCurrentProcessId()));
-    parts.push(0);
+pub fn cfs_unique_parts() -> (u64, u64, u64) eff [Ffi[StdFs], Ffi[CasSys]] {
+    let pid = widen_u64(StdFs::GetCurrentProcessId());
     let mut ft = FileTime { low: 0, high: 0 };
     let _ = CasSys::GetSystemTimePreciseAsFileTime(inout ft);
     let ticks = wrapping_shl_u64(widen_u64(ft.high), 32) +% widen_u64(ft.low);
@@ -152,7 +151,7 @@ pub fn cfs_unique_parts(inout parts: ChunkSeq[u64]) eff [Ffi[StdFs], Ffi[CasSys]
     if ticks >= FILETIME_UNIX_EPOCH_TICKS {
         nanos = (ticks -% FILETIME_UNIX_EPOCH_TICKS) *% NANOS_PER_TICK;
     }
-    parts.push(nanos);
+    (pid, 0, nanos)
 }
 
 // The wide form of `path`, or the error word of a path `std` refuses.
@@ -681,11 +680,13 @@ pub fn cfs_canonicalize(in path: Slice[u8], inout err: u64) -> ChunkSeq[u8] eff 
 pub fn cfs_read_dir(in path: Slice[u8], inout err: u64) -> Option[StoreDir] eff [Ffi[StdFs]] {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut kinds = ChunkSeq::new[u32]();
     let r = handle Fail[IoError] in {
         let entries = list_dir_path(in path);
         for i in 0..entry_count(in entries) {
             bytes.extend(in entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)]);
             ends.push(bytes.len());
+            kinds.push(entries.kinds.try_get(i).unwrap_or(0));
         }
         let none: Option[IoError] = Option::None;
         none
@@ -697,28 +698,5 @@ pub fn cfs_read_dir(in path: Slice[u8], inout err: u64) -> Option[StoreDir] eff 
         let none: Option[StoreDir] = Option::None;
         return none;
     }
-    Option::Some(StoreDir { bytes, ends, next: 0 })
-}
-
-// The next name of the listing into `name`: false at the end.
-pub fn cfs_dir_next(inout d: StoreDir, inout name: ChunkSeq[u8]) -> bool {
-    if d.next >= d.ends.len() {
-        return false;
-    }
-    let mut start: u64 = 0;
-    if d.next != 0 {
-        start = d.ends.try_get(d.next -% 1).unwrap_or(0);
-    }
-    let end = match d.ends.try_get(d.next) {
-        Option::Some(e) => e,
-        Option::None => start,
-    };
-    name.truncate(0);
-    name.extend(in d.bytes[start..end]);
-    d.next = d.next +% 1;
-    true
-}
-
-pub fn cfs_dir_close(sink d: StoreDir) {
-    let _ = d;
+    Option::Some(StoreDir { bytes, ends, kinds })
 }

@@ -113,8 +113,8 @@ fn no_header() -> Header {
     }
 }
 
-fn header_encode(header: Header) -> ChunkSeq[u8] {
-    let mut fields = ChunkSeq::new[u64]();
+fn header_fields(header: Header) -> ChunkSeq[u64] {
+    let mut fields = ChunkSeq::with_capacity[u64](LOG_HDR_FIELD_LEN);
     fields.push(header.hseq);
     fields.push(header.cur_gen);
     fields.push(header.cur_base);
@@ -123,6 +123,11 @@ fn header_encode(header: Header) -> ChunkSeq[u8] {
     fields.push(header.prev_end);
     fields.push(header.cur_region);
     fields.push(header.region_kib);
+    fields
+}
+
+fn header_encode(header: Header) -> ChunkSeq[u8] {
+    let fields = header_fields(header);
     let mut slot = ChunkSeq::new[u8]();
     slot.resize(LOG_HDR_SLOT_LEN, 0);
     store_log_header_encode(in fields.as_slice(), inout slot.as_slice_mut());
@@ -245,11 +250,8 @@ fn region_offset(region: u64, region_bytes: u64) -> u64 {
 }
 
 // `read_at` of the log file with the device error as a store error.
-fn read_wal(
-    in device: Device,
-    offset: u64,
-    inout buf: ChunkSeq[u8]
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn read_wal(in device: Device, offset: u64, inout buf: ChunkSeq[u8]) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
     match device_read_at(in device, FileId::Wal, offset, inout buf) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(e) => Result::Err(from_device(sink e)),
@@ -292,9 +294,8 @@ fn take_records(sink frames: Frames) -> ChunkSeq[StoreRecord] {
     records
 }
 
-// Moves every record of `src` to the end of `dst`, in order.
-fn append_all(inout dst: ChunkSeq[StoreRecord], sink src: ChunkSeq[StoreRecord]) {
-    let mut reversed = ChunkSeq::new[StoreRecord]();
+fn reverse_records(sink src: ChunkSeq[StoreRecord]) -> ChunkSeq[StoreRecord] {
+    let mut reversed = ChunkSeq::with_capacity[StoreRecord](src.len());
     let mut rest = src;
     while rest.len() > 0 {
         match rest.pop() {
@@ -304,6 +305,12 @@ fn append_all(inout dst: ChunkSeq[StoreRecord], sink src: ChunkSeq[StoreRecord])
             Option::None => {},
         }
     }
+    reversed
+}
+
+// Moves every record of `src` to the end of `dst`, in order.
+fn append_all(inout dst: ChunkSeq[StoreRecord], sink src: ChunkSeq[StoreRecord]) {
+    let mut reversed = reverse_records(sink src);
     while reversed.len() > 0 {
         match reversed.pop() {
             Option::Some(record) => {
@@ -317,7 +324,7 @@ fn append_all(inout dst: ChunkSeq[StoreRecord], sink src: ChunkSeq[StoreRecord])
 fn all_zero_from(in bytes: Slice[u8], from: u64) -> bool {
     let mut at = from;
     while at < bytes.len() {
-        if bytes[at] != 0 {
+        if bytes.try_get(at).unwrap_or(0) != 0 {
             return false;
         }
         at = at +% 1;
@@ -368,7 +375,7 @@ pub fn log_scan(in device: Device) -> Result[LogScan, StoreError] eff [Ffi[Quarr
             file_len,
             1 -% h.cur_region,
             region_bytes,
-            h.prev_end
+            h.prev_end,
         ) {
             Result::Ok(b) => b,
             Result::Err(e) => return Result::Err(e),
@@ -404,24 +411,18 @@ pub fn log_scan(in device: Device) -> Result[LogScan, StoreError] eff [Ffi[Quarr
     // Bytes past the last frame that are all zero (or the file end) are free
     // space, not a defect.
     let torn = match frame_tail {
-        LogTail::TornHeader => true,
-        LogTail::BadChecksum => true,
-        LogTail::Oversize => true,
+        LogTail::TornHeader | LogTail::BadChecksum | LogTail::Oversize => true,
         _ => false,
     };
-    if torn {
-        if all_zero_from(in bytes.as_slice(), frame_end) {
-            tail = LogTail::None;
-        }
+    if torn && all_zero_from(in bytes.as_slice(), frame_end) {
+        tail = LogTail::None;
     }
     let at_end = match frame_tail {
         LogTail::RegionEnd => true,
         _ => false,
     };
-    if at_end {
-        if bytes.len() < region_bytes {
-            tail = LogTail::None;
-        }
+    if at_end && bytes.len() < region_bytes {
+        tail = LogTail::None;
     }
     append_all(inout records, take_records(sink frames));
     let mut scan = no_scan();
@@ -457,7 +458,18 @@ pub affine struct StoreLog {
 // Starts a fresh log in region 0 whose first frame gets `next_lsn`. Earlier
 // frames become invalid (older generations).
 pub fn log_reset(
-    inout device: Device,
+    inout device.{
+        fs,
+        sim.crashed,
+        sim.data,
+        sim.limit,
+        sim.limited,
+        sim.stats.ops,
+        sim.stats.syncs,
+        sim.stats.writes,
+        sim.wal,
+        simulated
+    }: Device,
     region_bytes: u64,
     hseq: u64,
     next_lsn: u64,
@@ -531,8 +543,29 @@ pub fn log_recovering(in scan: LogScan, region_bytes: u64) -> StoreLog {
 }
 
 fn write_header(
-    inout log: StoreLog,
-    inout device: Device
+    inout log.{
+        hseq,
+        cur_base,
+        cur_gen,
+        cur_region,
+        has_prev,
+        prev_base,
+        prev_end,
+        prev_gen,
+        region_bytes
+    }: StoreLog,
+    inout device.{
+        fs,
+        sim.crashed,
+        sim.data,
+        sim.limit,
+        sim.limited,
+        sim.stats.ops,
+        sim.stats.syncs,
+        sim.stats.writes,
+        sim.wal,
+        simulated
+    }: Device,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if log.hseq == U64_MAX {
         return Result::Err(overflow(in "log header sequence"));
@@ -559,7 +592,7 @@ fn write_header(
         inout device,
         FileId::Wal,
         sl_header_slot_offset(hseq),
-        in slot.as_slice()
+        in slot.as_slice(),
     ) {
         Result::Ok(_) => {},
         Result::Err(e) => return Result::Err(from_device(sink e)),
@@ -577,19 +610,26 @@ pub fn log_region_used(in log: StoreLog) -> u64 {
     sl_region_used(log.cur_end, log.buffer.len())
 }
 
+fn encode_group(in records: Slice[StoreRecord]) -> (ChunkSeq[ChunkSeq[u8]], ChunkSeq[u64]) {
+    let mut payloads = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut lens = ChunkSeq::new[u64]();
+    for i in 0..records.len() {
+        if let Option::Some(record) = records.try_get(i) {
+            let payload = record_encode(in record);
+            lens.push(payload.len());
+            payloads.push(sink payload);
+        }
+    }
+    (payloads, lens)
+}
+
 // Buffers a group of records atomically (all or none fit the region) and
 // returns the LSN of each.
 pub fn log_append_group(
     inout log: StoreLog,
     in records: ChunkSeq[StoreRecord],
 ) -> Result[ChunkSeq[u64], StoreError] {
-    let mut payloads = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut lens = ChunkSeq::new[u64]();
-    for i in 0..records.len() {
-        let payload = record_encode(in records[i]);
-        lens.push(payload.len());
-        payloads.push(sink payload);
-    }
+    let (payloads, lens) = encode_group(in records.as_slice());
     let verdict = sl_check_append_group(
         in lens.as_slice(),
         log_region_used(in log),
@@ -610,24 +650,37 @@ pub fn log_append_group(
     }
     let mut lsns = ChunkSeq::new[u64]();
     for i in 0..payloads.len() {
-        let lsn = log.next_lsn;
-        let mut header = ChunkSeq::new[u8]();
-        header.resize(FRAME_HEADER, 0);
-        wal_frame_header(log.cur_gen, lsn, in payloads[i].as_slice(), inout header.as_slice_mut());
-        log.buffer.extend(in header.as_slice());
-        log.buffer.extend(in payloads[i].as_slice());
-        log.next_lsn = lsn +% 1;
-        lsns.push(lsn);
+        if let Option::Some(payload) = payloads.try_get(i) {
+            let lsn = log.next_lsn;
+            let mut header = ChunkSeq::new[u8]();
+            header.resize(FRAME_HEADER, 0);
+            wal_frame_header(log.cur_gen, lsn, in payload.as_slice(), inout header.as_slice_mut());
+            log.buffer.extend(in header.as_slice());
+            log.buffer.extend(in payload.as_slice());
+            log.next_lsn = lsn +% 1;
+            lsns.push(lsn);
+        }
     }
     Result::Ok(lsns)
 }
 
 // Writes the whole buffer in one write and syncs the log file.
 pub fn log_flush(
-    inout log: StoreLog,
-    inout device: Device
+    inout log.{buffer, cur_end, durable_lsn, flushes, cur_region, next_lsn, region_bytes}: StoreLog,
+    inout device.{
+        fs,
+        sim.crashed,
+        sim.data,
+        sim.limit,
+        sim.limited,
+        sim.stats.ops,
+        sim.stats.syncs,
+        sim.stats.writes,
+        sim.wal,
+        simulated
+    }: Device,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
-    if log.buffer.len() == 0 {
+    if log.buffer.is_empty() {
         return Result::Ok(true);
     }
     let at = region_offset(log.cur_region, log.region_bytes) +% log.cur_end;
@@ -648,9 +701,20 @@ pub fn log_flush(
 
 // The WAL rule: a page with `page_lsn` may be written only after this.
 pub fn log_flush_to(
-    inout log: StoreLog,
-    inout device: Device,
-    lsn: u64
+    inout log.{buffer, cur_end, cur_region, durable_lsn, flushes, next_lsn, region_bytes}: StoreLog,
+    inout device.{
+        fs,
+        sim.crashed,
+        sim.data,
+        sim.limit,
+        sim.limited,
+        sim.stats.ops,
+        sim.stats.syncs,
+        sim.stats.writes,
+        sim.wal,
+        simulated
+    }: Device,
+    lsn: u64,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if lsn > log.durable_lsn {
         return log_flush(inout log, inout device);
@@ -663,12 +727,23 @@ pub fn log_flush_to(
 // generation. Requires that no previous region is still needed.
 pub fn log_switch(
     inout log: StoreLog,
-    inout device: Device
+    inout device.{
+        fs,
+        sim.crashed,
+        sim.data,
+        sim.limit,
+        sim.limited,
+        sim.stats.ops,
+        sim.stats.syncs,
+        sim.stats.writes,
+        sim.wal,
+        simulated
+    }: Device,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if log.has_prev {
         return Result::Err(store_error(
             StoreErrorKind::State,
-            in "previous log region still needed"
+            in "previous log region still needed",
         ));
     }
     match log_flush(inout log, inout device) {
@@ -694,8 +769,29 @@ pub fn log_switch(
 // Checkpoint end: every page changed by the previous region is durable in the
 // data file, so recovery no longer needs it.
 pub fn log_drop_prev(
-    inout log: StoreLog,
-    inout device: Device
+    inout log.{
+        cur_base,
+        cur_gen,
+        cur_region,
+        has_prev,
+        hseq,
+        prev_base,
+        prev_end,
+        prev_gen,
+        region_bytes
+    }: StoreLog,
+    inout device.{
+        fs,
+        sim.crashed,
+        sim.data,
+        sim.limit,
+        sim.limited,
+        sim.stats.ops,
+        sim.stats.syncs,
+        sim.stats.writes,
+        sim.wal,
+        simulated
+    }: Device,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if !log.has_prev {
         return Result::Ok(true);

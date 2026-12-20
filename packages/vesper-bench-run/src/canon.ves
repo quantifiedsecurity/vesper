@@ -216,7 +216,14 @@ fn member_key(in keys: Slice[u8], in spans: Slice[u64], m: u64) -> Slice[u8] {
 
 // The value at `pos` written canonically onto `o`; the position after it, or
 // FAILED.
-fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> u64 {
+fn canon_value(
+    in t: Slice[u8],
+    pos: u64,
+    depth: u64,
+    inout o: ChunkSeq[u8],
+    inout text: ChunkSeq[u8],
+    inout spans: ChunkSeq[u64],
+) -> u64 {
     if depth > DEPTH_LIMIT {
         return FAILED;
     }
@@ -226,13 +233,14 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
         return FAILED;
     }
     if b == QUOTE {
-        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let start = text.len();
         let next = decode_string(in t, p, inout text);
         if next == FAILED {
             return FAILED;
         }
         let mut w = json_out(false);
-        string_bytes(inout w, in text.as_slice());
+        string_bytes(inout w, in text.as_slice()[start..text.len()]);
+        text.truncate(start);
         o.extend(in w.bytes.as_slice());
         return next;
     }
@@ -249,7 +257,7 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
                 o.push(COMMA);
             }
             first = false;
-            q = canon_value(in t, q, depth +% 1, inout o);
+            q = canon_value(in t, q, depth +% 1, inout o, inout text, inout spans);
             if q == FAILED {
                 return FAILED;
             }
@@ -267,9 +275,9 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
     }
     if b == OPEN_BRACE {
         // Every member as its decoded key and canonical value, then sorted.
-        let mut keys: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let key_frame = text.len();
         let mut values: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let frame = spans.len();
         let mut q = skip_space(in t, p +% 1);
         if byte_at(in t, q) == CLOSE_BRACE {
             o.push(OPEN_BRACE);
@@ -281,8 +289,8 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
             if byte_at(in t, q) != QUOTE {
                 return FAILED;
             }
-            let key_start = keys.len();
-            q = decode_string(in t, q, inout keys);
+            let key_start = text.len();
+            q = decode_string(in t, q, inout text);
             if q == FAILED {
                 return FAILED;
             }
@@ -290,13 +298,14 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
             if byte_at(in t, q) != COLON {
                 return FAILED;
             }
+            let key_end = text.len();
             let value_start = values.len();
-            q = canon_value(in t, q +% 1, depth +% 1, inout values);
+            q = canon_value(in t, q +% 1, depth +% 1, inout values, inout text, inout spans);
             if q == FAILED {
                 return FAILED;
             }
             spans.push(key_start);
-            spans.push(keys.len());
+            spans.push(key_end);
             spans.push(value_start);
             spans.push(values.len());
             q = skip_space(in t, q);
@@ -309,7 +318,7 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
                 return FAILED;
             }
         }
-        let count = spans.len() / SPAN_STRIDE;
+        let count = (spans.len() -% frame) / SPAN_STRIDE;
         // Member `m` is written `rank` th: the members with a smaller key (or
         // an equal one that came first) go before it.
         o.push(OPEN_BRACE);
@@ -317,12 +326,20 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
             let mut chosen = 0;
             for m in 0..count {
                 let mut before: u64 = 0;
-                let m_key = member_key(in keys.as_slice(), in spans.as_slice(), m);
+                let m_key = member_key(
+                    in text.as_slice(),
+                    in spans.as_slice()[frame..spans.len()],
+                    m,
+                );
                 for other in 0..count {
                     if other == m {
                         continue;
                     }
-                    let o_key = member_key(in keys.as_slice(), in spans.as_slice(), other);
+                    let o_key = member_key(
+                        in text.as_slice(),
+                        in spans.as_slice()[frame..spans.len()],
+                        other,
+                    );
                     if key_less(in o_key, in m_key)
                         || (!key_less(in m_key, in o_key) && other < m)
                     {
@@ -336,8 +353,12 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
             if rank != 0 {
                 o.push(COMMA);
             }
-            let base = chosen *% SPAN_STRIDE;
-            let key = member_key(in keys.as_slice(), in spans.as_slice(), chosen);
+            let base = frame +% (chosen *% SPAN_STRIDE);
+            let key = member_key(
+                in text.as_slice(),
+                in spans.as_slice()[frame..spans.len()],
+                chosen,
+            );
             let value = values.as_slice()[
                 spans.try_get(base +% VALUE_START_OFFSET)
                     .unwrap_or(0)..spans
@@ -351,6 +372,8 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
             o.extend(in value);
         }
         o.push(CLOSE_BRACE);
+        text.truncate(key_frame);
+        spans.truncate(frame);
         return q;
     }
     // A number, `true`, `false` or `null`: copied as written.
@@ -370,7 +393,10 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
 
 // The canonical text of the document `t`, or false when it is not JSON.
 pub fn canonical_json(in t: Slice[u8], inout o: ChunkSeq[u8]) -> bool {
-    let end = canon_value(in t, 0, 0, inout o);
+    // All recursive calls share the decoder and a stack of member offsets.
+    let mut text = ChunkSeq::new[u8]();
+    let mut spans = ChunkSeq::new[u64]();
+    let end = canon_value(in t, 0, 0, inout o, inout text, inout spans);
     if end == FAILED {
         return false;
     }

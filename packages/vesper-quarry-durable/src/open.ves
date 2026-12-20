@@ -17,18 +17,6 @@ use self::core::{
     release_dirty,
     abort_pin,
 };
-use self::errors::{number_error, pool_display, pool_error};
-use self::ops::checkpoint_inner;
-use self::seq::{contains, map_set, remove_at, set_insert};
-use self::types::{
-    DbLimits,
-    PAGE_SIZE,
-    POOL_PINS,
-    RecoveryReport,
-    TOMBSTONE,
-    empty_report,
-};
-use @vesper/quarry::limits::db_limits_validate;
 use @vesper/quarry-device::{
     Device,
     FileId,
@@ -71,6 +59,11 @@ use @vesper/quarry-wal::{
     scan,
     unopened,
 };
+use @vesper/quarry::limits::db_limits_validate;
+use self::errors::{number_error, pool_display, pool_error};
+use self::ops::checkpoint_inner;
+use self::seq::{contains, map_set, remove_at, set_insert};
+use self::types::{DbLimits, PAGE_SIZE, POOL_PINS, RecoveryReport, TOMBSTONE, empty_report};
 
 // The result of `db_open`. The device stays with `db` when the open failed,
 // so the caller can take it back with `db_into_device`.
@@ -172,10 +165,8 @@ pub fn db_open(sink dev: Device, limits: DbLimits, store_id: u64) -> Opening eff
     }
 }
 
-fn open_inner(
-    inout db: Db,
-    inout report: RecoveryReport
-) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+fn open_inner(inout db: Db, inout report: RecoveryReport) -> Result[bool, DbError]
+    eff [Ffi[QuarryOs]] {
     let data_len = io_len(in db, FileId::Data)?;
     let found = scan(in db.dev, db.limits.max_wal_bytes)?;
     match found {
@@ -210,7 +201,7 @@ fn take_records(sink scanned: Scan) -> ChunkSeq[LogRecord] {
         valid_end: _,
         file_len: _,
         has_tail: _,
-        tail: _
+        tail: _,
     } = scanned;
     records
 }
@@ -219,7 +210,18 @@ fn open_found(
     inout db: Db,
     sink scanned: Scan,
     data_len: u64,
-    inout report: RecoveryReport
+    inout report.{
+        base_lsn,
+        committed,
+        compensations,
+        has_tail,
+        images_restored,
+        records,
+        redone,
+        rolled_back,
+        skipped,
+        tail
+    }: RecoveryReport,
 ) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
     if scanned.valid_end < scanned.file_len {
         io_set_len(inout db, FileId::Wal, scanned.valid_end)?;
@@ -263,7 +265,7 @@ fn open_found(
     }
     db.wal = wal;
     db.page_count = page_count;
-    recover(inout db, in records, base, inout report)
+    recover(inout db, in records.as_slice(), base, inout report)
 }
 
 // ---- recovery -------------------------------------------------------------------
@@ -290,17 +292,38 @@ fn page_failure(page: PageError) -> PoolFailure {
     PoolFailure { kind: PoolError::PoolPage, page }
 }
 
+affine struct RecoveryProgress {
+    last_txn: ChunkSeq[u64],
+    last_lsn: ChunkSeq[u64],
+    finished: ChunkSeq[u64],
+    next_txn: ChunkSeq[u64],
+    next_undo: ChunkSeq[u64],
+    next_last: ChunkSeq[u64],
+}
+
 // Analysis and redo in one forward pass (repeating history), then undo of
 // the losers, newest change first across all of them, then a checkpoint.
 fn recover(
     inout db: Db,
-    in records: ChunkSeq[LogRecord],
+    in records: Slice[LogRecord],
     base: u64,
-    inout report: RecoveryReport
+    inout report.{
+        committed,
+        compensations,
+        images_restored,
+        redone,
+        rolled_back,
+        skipped
+    }: RecoveryReport,
 ) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
-    let mut last_txn = ChunkSeq::new[u64]();
-    let mut last_lsn = ChunkSeq::new[u64]();
-    let mut finished = ChunkSeq::new[u64]();
+    let mut progress = RecoveryProgress {
+        last_txn: ChunkSeq::new[u64](),
+        last_lsn: ChunkSeq::new[u64](),
+        finished: ChunkSeq::new[u64](),
+        next_txn: ChunkSeq::new[u64](),
+        next_undo: ChunkSeq::new[u64](),
+        next_last: ChunkSeq::new[u64](),
+    };
     let mut i: u64 = 0;
     while i < records.len() {
         let lsn = base +% i;
@@ -308,7 +331,7 @@ fn recover(
             Option::Some(r) => {
                 match record_txn(in r) {
                     Option::Some(txn) => {
-                        map_set(inout last_txn, inout last_lsn, txn, lsn);
+                        map_set(inout progress.last_txn, inout progress.last_lsn, txn, lsn);
                         let following = txn +% 1;
                         if following > db.next_txn {
                             db.next_txn = following;
@@ -324,11 +347,11 @@ fn recover(
                     redo_record(inout db, in r, lsn, inout report)?;
                 }
                 if code == KIND_COMMIT {
-                    set_insert(inout finished, r.txn);
+                    set_insert(inout progress.finished, r.txn);
                     report.committed.push(r.txn);
                 }
                 if code == KIND_END {
-                    set_insert(inout finished, r.txn);
+                    set_insert(inout progress.finished, r.txn);
                 }
             },
             Option::None => {},
@@ -336,14 +359,11 @@ fn recover(
         i = i +% 1;
     }
     // Undo losers, newest change first across all of them.
-    let mut next_txn = ChunkSeq::new[u64]();
-    let mut next_undo = ChunkSeq::new[u64]();
-    let mut next_last = ChunkSeq::new[u64]();
     let mut k: u64 = 0;
-    while k < last_txn.len() {
-        let txn = last_txn.try_get(k).unwrap_or(0);
-        let lsn = last_lsn.try_get(k).unwrap_or(0);
-        if !contains(in finished, txn) {
+    while k < progress.last_txn.len() {
+        let txn = progress.last_txn.try_get(k).unwrap_or(0);
+        let lsn = progress.last_lsn.try_get(k).unwrap_or(0);
+        if !contains(in progress.finished, txn) {
             report.rolled_back.push(txn);
             let mut next = lsn;
             match records.try_get(lsn -% base) {
@@ -354,35 +374,37 @@ fn recover(
                 },
                 Option::None => {},
             }
-            next_txn.push(txn);
-            next_undo.push(next);
-            next_last.push(lsn);
+            progress.next_txn.push(txn);
+            progress.next_undo.push(next);
+            progress.next_last.push(lsn);
         }
         k = k +% 1;
     }
-    while next_txn.len() > 0 {
+    while progress.next_txn.len() > 0 {
         // `max_by_key` keeps the last of equal keys.
         let mut best: u64 = 0;
         let mut j: u64 = 1;
-        while j < next_txn.len() {
-            if next_undo.try_get(j).unwrap_or(0) >= next_undo.try_get(best).unwrap_or(0) {
+        while j < progress.next_txn.len() {
+            if progress.next_undo.try_get(j).unwrap_or(0)
+                >= progress.next_undo.try_get(best).unwrap_or(0)
+            {
                 best = j;
             }
             j = j +% 1;
         }
-        let txn = next_txn.try_get(best).unwrap_or(0);
-        let next = next_undo.try_get(best).unwrap_or(0);
-        let prev = next_last.try_get(best).unwrap_or(0);
+        let txn = progress.next_txn.try_get(best).unwrap_or(0);
+        let next = progress.next_undo.try_get(best).unwrap_or(0);
+        let prev = progress.next_last.try_get(best).unwrap_or(0);
         if next == 0 {
             append(inout db.wal, in end(txn, prev))?;
-            remove_at(inout next_txn, best);
-            remove_at(inout next_undo, best);
-            remove_at(inout next_last, best);
+            remove_at(inout progress.next_txn, best);
+            remove_at(inout progress.next_undo, best);
+            remove_at(inout progress.next_last, best);
         } else {
             if next < base || (next -% base) >= records.len() {
                 return Result::Err(db_error(
                     DbErrorKind::DbCorrupt,
-                    in "undo chain leaves the log"
+                    in "undo chain leaves the log",
                 ));
             }
             let at = next -% base;
@@ -398,15 +420,15 @@ fn recover(
                 ));
             }
             if plan.code == PLAN_COMPENSATION {
-                next_undo.try_set(best, plan.undo_next);
-                next_last.try_set(best, prev);
+                progress.next_undo.try_set(best, plan.undo_next);
+                progress.next_last.try_set(best, prev);
             } else {
                 let spec = RecSpec {
                     kind: REC_CLR,
                     txn,
                     prev,
                     page: plan.page,
-                    undo_next: plan.undo_next
+                    undo_next: plan.undo_next,
                 };
                 let applied = log_and_apply(
                     inout db,
@@ -417,8 +439,8 @@ fn recover(
                     in spec,
                 )?;
                 report.compensations = report.compensations +% 1;
-                next_undo.try_set(best, plan.undo_next);
-                next_last.try_set(best, applied.lsn);
+                progress.next_undo.try_set(best, plan.undo_next);
+                progress.next_last.try_set(best, applied.lsn);
             }
         }
     }
@@ -476,7 +498,7 @@ fn plan_undo(in r: LogRecord, txn: u64) -> UndoPlan {
 fn restore_image(
     inout db: Db,
     in r: LogRecord,
-    inout report: RecoveryReport
+    inout report.{images_restored}: RecoveryReport,
 ) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
     let page = r.page;
     match pin_info(in db, page) {
@@ -518,7 +540,7 @@ fn redo_record(
     inout db: Db,
     in r: LogRecord,
     lsn: u64,
-    inout report: RecoveryReport
+    inout report.{redone, skipped}: RecoveryReport,
 ) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
     let page = r.page;
     ensure_resident(inout db, page)?;
@@ -613,6 +635,9 @@ pub fn db_sim_pending(in db: Db, file: FileId) -> u64 {
     sim_pending(in db.dev.sim, file)
 }
 
-pub fn db_sim_crash_after(inout db: Db, ops: u64) {
+pub fn db_sim_crash_after(
+    inout db.{dev.sim.limit, dev.sim.limited, dev.sim.stats.ops}: Db,
+    ops: u64,
+) {
     sim_crash_after(inout db.dev.sim, ops);
 }

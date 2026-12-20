@@ -41,7 +41,9 @@ use self::util::{
     fold,
     inc,
     n32,
+    recycle_ids,
     sat_add,
+    take_ids,
     w,
 };
 
@@ -162,6 +164,8 @@ const MAX_NODES: u64 = 2097152;
 const MAX_STEPS: u64 = 262144;
 
 pub struct Eng {
+    free: ChunkSeq[ChunkSeq[u32]],
+    fresh: ChunkSeq[u8],
     // The program text, then the keywords and the root name.
     text: ChunkSeq[u8],
     prog_len: u64,
@@ -270,6 +274,8 @@ pub fn eng_new(in program: Str) -> Eng {
     text.extend(in program.as_bytes());
     let prog_len = text.len();
     Eng {
+        free: ChunkSeq::new[ChunkSeq[u32]](),
+        fresh: ChunkSeq::new[u8](),
         text,
         prog_len,
         err: 0,
@@ -520,6 +526,7 @@ impl Eng {
     // The program's s-expressions under list 0.
     fn parse_sx(
         inout self.{
+            free,
             err,
             err_at,
             sx_count,
@@ -534,7 +541,7 @@ impl Eng {
         }
     ) {
         let root = self.sx_new(SX_LIST, 0, 0);
-        let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut stack: ChunkSeq[u32] = take_ids(inout self.free);
         stack.push(root);
         let n = self.prog_len;
         let mut i: u64 = 0;
@@ -607,6 +614,7 @@ impl Eng {
         if self.err == 0 && stack.len() != 1 {
             self.fail(Code::Syntax, n);
         }
+        recycle_ids(inout self.free, sink stack);
     }
 
     fn kid(in self, sx: u32, k: u64) -> u32 {
@@ -828,18 +836,20 @@ impl Eng {
             if self.err != 0 {
                 return NONE;
             }
-            let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
             let mut a = at32(in self.sx_next, w(at32(in self.sx_first, w(sx))));
             let na = w(at32(in self.c_arg_len, w(c)));
             for i in 0..na {
                 let x = self.expr(a, self.ctor_arg(c, i));
                 if self.err != 0 {
+                    recycle_ids(inout self.free, sink kids);
                     return NONE;
                 }
                 kids.push(x);
                 a = at32(in self.sx_next, w(a));
             }
             n = self.add(OP_CTOR +% c, 0, in kids);
+            recycle_ids(inout self.free, sink kids);
         }
         if self.err != 0 {
             return NONE;
@@ -935,11 +945,12 @@ impl Eng {
             return (NONE, NONE);
         }
         let na = w(at32(in self.c_arg_len, w(c)));
-        let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
         let mut a = at32(in self.sx_next, w(at32(in self.sx_first, w(sx))));
         for i in 0..na {
             let (p, _s) = self.pat(a, self.ctor_arg(c, i), fresh);
             if self.err != 0 {
+                recycle_ids(inout self.free, sink kids);
                 return (NONE, NONE);
             }
             kids.push(p);
@@ -951,6 +962,7 @@ impl Eng {
         for i in 0..na {
             self.p_kids.push(at32(in kids, i));
         }
+        recycle_ids(inout self.free, sink kids);
         (id, r#out)
     }
 
@@ -1338,7 +1350,7 @@ impl Eng {
 
     // Every extension of the substitutions `inp` (rows of `nv` class ids,
     // NONE unbound) under which pattern `p` matches class `c`.
-    fn match_pat(in self, p: u32, c: u32, nv: u64, in inp: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    fn match_pat(inout self, p: u32, c: u32, nv: u64, in inp: ChunkSeq[u32]) -> ChunkSeq[u32] {
         let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let kind = at8(in self.p_kind, w(p));
         let val = ati(in self.p_val, w(p));
@@ -1385,7 +1397,7 @@ impl Eng {
             for j in 0..cl {
                 let m = at32(in self.cl_nodes, cs +% j);
                 if at32(in self.n_op, w(m)) == op && self.klen(m) == pl {
-                    let mut cur: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                    let mut cur: ChunkSeq[u32] = take_ids(inout self.free);
                     for v in 0..nv {
                         cur.push(at32(in inp, i +% v));
                     }
@@ -1395,11 +1407,14 @@ impl Eng {
                         }
                         let kp = at32(in self.p_kids, pk +% k);
                         let kc = self.find(self.kid_of(m, k));
-                        cur = self.match_pat(kp, kc, nv, in cur);
+                        let mut next = self.match_pat(kp, kc, nv, in cur);
+                        swap(inout cur, inout next);
+                        recycle_ids(inout self.free, sink next);
                     }
                     for x in 0..cur.len() {
                         r#out.push(at32(in cur, x));
                     }
+                    recycle_ids(inout self.free, sink cur);
                 }
             }
             i = i +% nv;
@@ -1415,7 +1430,7 @@ impl Eng {
         if kind == P_VAR {
             return self.find(at32(in sub, at +% wrapping_u64(val)));
         }
-        let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
         let mut op = OP_INT;
         let mut data = val;
         if kind == P_STR {
@@ -1427,12 +1442,14 @@ impl Eng {
             for k in 0..w(at32(in self.p_klen, w(p))) {
                 let c = self.lookup_inst(at32(in self.p_kids, pk +% k), in sub, at);
                 if c == NONE {
+                    recycle_ids(inout self.free, sink kids);
                     return NONE;
                 }
                 kids.push(c);
             }
         }
         let id = self.push_node(op, data, in kids);
+        recycle_ids(inout self.free, sink kids);
         let (_i, e) = self.probe(id, true);
         self.pop_node(id);
         if e == NONE { NONE } else { self.find(e) }
@@ -1446,19 +1463,25 @@ impl Eng {
         if kind == P_VAR {
             return at32(in sub, at +% wrapping_u64(val));
         }
-        let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
         if kind == P_INT {
-            return self.add(OP_INT, val, in kids);
+            let result = self.add(OP_INT, val, in kids);
+            recycle_ids(inout self.free, sink kids);
+            return result;
         }
         if kind == P_STR {
-            return self.add(OP_STR, val, in kids);
+            let result = self.add(OP_STR, val, in kids);
+            recycle_ids(inout self.free, sink kids);
+            return result;
         }
         let pk = w(at32(in self.p_kstart, w(p)));
         for k in 0..w(at32(in self.p_klen, w(p))) {
             let c = self.inst(at32(in self.p_kids, pk +% k), in sub, at);
             kids.push(c);
         }
-        self.add(wrapping_u32(val), 0, in kids)
+        let result = self.add(wrapping_u32(val), 0, in kids);
+        recycle_ids(inout self.free, sink kids);
+        result
     }
 
     // One iteration of egglog's `(run n)`: every rule searched on the
@@ -1466,7 +1489,7 @@ impl Eng {
     // number of unions the rules made.
     fn step(inout self) -> u64 {
         // Matches: rule, class, then the rule's substitution row.
-        let mut found: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut found: ChunkSeq[u32] = take_ids(inout self.free);
         for r in 0..self.r_lhs.len() {
             let nv = w(at32(in self.r_nv, r));
             let width = if nv == 0 { 1 } else { nv };
@@ -1493,7 +1516,7 @@ impl Eng {
         // Matches whose right side is already in the matched class are
         // skipped. Every lookup runs before this iteration's first union,
         // while the canonical table is exact.
-        let mut fresh: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.fresh.clear();
         let mut i: u64 = 0;
         loop {
             if i >= found.len() {
@@ -1505,9 +1528,9 @@ impl Eng {
             i = at +% w(at32(in self.r_nv, w(r)));
             let rhs = at32(in self.r_rhs, w(r));
             if self.lookup_inst(rhs, in found, at) == c {
-                fresh.push(0);
+                self.fresh.push(0);
             } else {
-                fresh.push(1);
+                self.fresh.push(1);
             }
         }
         let mut unions: u64 = 0;
@@ -1521,7 +1544,7 @@ impl Eng {
             let at = i +% Found::Subst;
             let nv = w(at32(in self.r_nv, w(r)));
             i = at +% nv;
-            let todo = at8(in fresh, k);
+            let todo = at8(in self.fresh, k);
             k = inc(k);
             if todo == 0 {
                 continue;
@@ -1544,6 +1567,7 @@ impl Eng {
                 unions = inc(unions);
             }
         }
+        recycle_ids(inout self.free, sink found);
         self.rebuild();
         unions
     }
@@ -1603,11 +1627,11 @@ impl Eng {
     // The constructors egglog's extractor visits, in its order: a
     // breadth-first walk of the sorts from the root's sort, each sort's
     // constructors in declaration order (`compute_costs_from_rootsorts`).
-    fn extraction_order(in self, root_sort: u32) -> ChunkSeq[u32] {
+    fn extraction_order(inout self, root_sort: u32) -> ChunkSeq[u32] {
         let nc = self.c_sym.len();
         let mut seen = filled32(w(self.nsorts), 0);
         let mut taken = filled32(nc, 0);
-        let mut queue: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut queue: ChunkSeq[u32] = take_ids(inout self.free);
         let mut funcs: ChunkSeq[u32] = ChunkSeq::new[u32]();
         queue.push(root_sort);
         seen.try_set(w(root_sort), 1);
@@ -1636,6 +1660,7 @@ impl Eng {
                 funcs.push(n32(k));
             }
         }
+        recycle_ids(inout self.free, sink queue);
         funcs
     }
 
@@ -1777,7 +1802,7 @@ impl Eng {
         if self.x_slot.is_empty() {
             self.x_slot = filled32(self.n_op.len(), NONE);
         }
-        let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut stack: ChunkSeq[u32] = take_ids(inout self.free);
         stack.push(c);
         loop {
             if stack.is_empty() {
@@ -1805,17 +1830,19 @@ impl Eng {
             if !ready {
                 continue;
             }
-            let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
             for j in 0..self.klen(m) {
                 let kc = self.find(self.kid_of(m, j));
                 kids.push(at32(in self.x_slot, w(kc)));
             }
             self.write_node(true, at32(in self.n_op, w(m)), ati(in self.n_data, w(m)), in kids);
+            recycle_ids(inout self.free, sink kids);
             let slot = n32(self.x_count);
             self.x_count = inc(self.x_count);
             self.x_slot.try_set(w(top), slot);
             stack.truncate(stack.len() -% 1);
         }
+        recycle_ids(inout self.free, sink stack);
         at32(in self.x_slot, w(c))
     }
 
@@ -1840,7 +1867,7 @@ impl Eng {
         if self.t_slot.len() < self.n_op.len() {
             self.t_slot.resize(self.n_op.len(), NONE);
         }
-        let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut stack: ChunkSeq[u32] = take_ids(inout self.free);
         stack.push(n);
         loop {
             if stack.is_empty() {
@@ -1867,7 +1894,7 @@ impl Eng {
             if !ready {
                 continue;
             }
-            let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
             for j in 0..self.klen(top) {
                 kids.push(at32(in self.t_slot, w(self.kid_of(top, j))));
             }
@@ -1877,11 +1904,13 @@ impl Eng {
                 ati(in self.n_data, w(top)),
                 in kids,
             );
+            recycle_ids(inout self.free, sink kids);
             let slot = n32(self.t_count);
             self.t_count = inc(self.t_count);
             self.t_slot.try_set(w(top), slot);
             stack.truncate(stack.len() -% 1);
         }
+        recycle_ids(inout self.free, sink stack);
         at32(in self.t_slot, w(n))
     }
 
@@ -1896,7 +1925,7 @@ impl Eng {
         let nv = w(at32(in self.r_nv, w(r)));
         let vs = w(at32(in self.r_vstart, w(r)));
         let ss = w(at32(in self.a_sstart, w(app)));
-        let mut slots: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut slots: ChunkSeq[u32] = take_ids(inout self.free);
         for v in 0..nv {
             let s = self.term_slot(at32(in self.a_sub, ss +% v));
             slots.push(s);
@@ -1914,6 +1943,7 @@ impl Eng {
             self.st_words.push(l);
             self.st_words.push(w(at32(in slots, v)));
         }
+        recycle_ids(inout self.free, sink slots);
         self.st_count = inc(self.st_count);
     }
 
@@ -1958,7 +1988,7 @@ impl Eng {
             }
             x = p;
         }
-        let mut down: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut down: ChunkSeq[u32] = take_ids(inout self.free);
         let mut y = b;
         loop {
             if at64(in self.stamp, w(y)) == t {
@@ -1985,6 +2015,7 @@ impl Eng {
             k = k -% 1;
             self.cross(at32(in down, k), false);
         }
+        recycle_ids(inout self.free, sink down);
     }
 
     // Steps from term(n) to the extracted term of n's class.

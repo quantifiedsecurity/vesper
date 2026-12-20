@@ -51,11 +51,14 @@ use @vesper/check-data::util::{
     inc,
     n32,
     push_decimal,
+    return_vector,
     stage2_heap_mark,
     stage2_heap_reset,
+    take_vector,
     u32_at,
     u64_at,
     w,
+    work_vectors,
 };
 use @vesper/check-data::world::{
     Bounds,
@@ -312,6 +315,10 @@ copy struct CutOrder {
 }
 
 struct Lc {
+    seen_items: ChunkSeq[u32],
+    loan_flags: ChunkSeq[bool],
+    pending: ChunkSeq[u64],
+    visited: ChunkSeq[bool],
     fip: bool,
     env: ChunkSeq[Lb],
     resume: u64,
@@ -374,17 +381,21 @@ fn is_linear(in c.{types, names, world}: Ctx, in lc: Lc, ty: u32) -> bool {
         && mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
 }
 
-fn strict_linear_item(in c: Ctx, in lc: Lc, ty: u32) -> bool {
+fn strict_linear_item(
+    in c: Ctx,
+    inout lc.{seen_items, bounds, linear_items, never_ty}: Lc,
+    ty: u32,
+) -> bool {
     if lc.linear_items.is_empty() || ty == NONE32 || ty == lc.never_ty {
         return false;
     }
-    let mut seen = ChunkSeq::new[u32]();
-    contains_linear_item(in c, in lc.linear_items, ty, inout seen, 0)
+    lc.seen_items.clear();
+    contains_linear_item(in c, in lc.linear_items, ty, inout lc.seen_items, 0)
         && mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
 }
 
-fn strict_linear_resource(in c: Ctx, in lc: Lc, ty: u32) -> bool {
-    generator_resource(in c, in lc, ty) || strict_linear_item(in c, in lc, ty)
+fn strict_linear_resource(in c: Ctx, inout lc: Lc, ty: u32) -> bool {
+    generator_resource(in c, in lc, ty) || strict_linear_item(in c, inout lc, ty)
 }
 
 fn contains_linear_item(
@@ -706,7 +717,7 @@ fn pop_to(inout lc: Lc, mark: u64) {
 
 fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u64) {
     let region = lc.region_active && ty != NONE32 && has_region(in c.types, c.world.k, ty);
-    let strict_linear = strict_linear_resource(in c, in lc, ty);
+    let strict_linear = strict_linear_resource(in c, inout lc, ty);
     let named_record = owned
         && ty != NONE32
         && c.types.kind(ty) == TyKind::Named
@@ -824,9 +835,9 @@ fn preserves_generator_pattern(in names: Names, in a: Ast, pid: u64) -> bool {
 }
 
 // `ty` supplies the types of wildcards and fields the pattern omits.
-fn consumes_linear_item_pattern(inout c: Ctx, in lc: Lc, in a: Ast, pid: u64, ty: u32) -> bool {
+fn consumes_linear_item_pattern(inout c: Ctx, inout lc: Lc, in a: Ast, pid: u64, ty: u32) -> bool {
     if ty == lc.never_ty
-        || (!strict_linear_resource(in c, in lc, ty) && !is_linear(in c, in lc, ty))
+        || (!strict_linear_resource(in c, inout lc, ty) && !is_linear(in c, in lc, ty))
     {
         return true;
     }
@@ -848,7 +859,7 @@ fn consumes_linear_item_pattern(inout c: Ctx, in lc: Lc, in a: Ast, pid: u64, ty
     if p.kind == Pat::Tuple && c.types.kind(ty) == TyKind::Tuple {
         for i in 0..p.n {
             let part = c.types.arg(ty, i);
-            if !consumes_linear_item_pattern(inout c, in lc, in a, a.px(add(p.b, i)), part) {
+            if !consumes_linear_item_pattern(inout c, inout lc, in a, a.px(add(p.b, i)), part) {
                 return false;
             }
         }
@@ -877,7 +888,7 @@ fn consumes_linear_item_pattern(inout c: Ctx, in lc: Lc, in a: Ast, pid: u64, ty
                 break;
             }
         }
-        if !consumes_linear_item_pattern(inout c, in lc, in a, part, field_ty) {
+        if !consumes_linear_item_pattern(inout c, inout lc, in a, part, field_ty) {
             return false;
         }
     }
@@ -1047,7 +1058,7 @@ fn place_root(in a: Ast, id: u64) -> u32 {
 // Even a shared scalar parameter can be assigned locally. Reject stale
 // comparisons across calls, loops, and writes between argument evaluations.
 // A write through a shadow is conservatively counted against either binding.
-fn cut_writes(in a: Ast, id: u64, inout written: ChunkSeq[u32]) {
+fn cut_writes(in a: Ast, id: u64, inout written: ChunkSeq[u32], inout kids: ChunkSeq[u64]) {
     let e = a.ex(id);
     if e.kind == X_ASSIGN {
         note_written(inout written, place_root(in a, e.b));
@@ -1081,20 +1092,23 @@ fn cut_writes(in a: Ast, id: u64, inout written: ChunkSeq[u32]) {
             }
         }
     }
-    let mut kids = ChunkSeq::new[u64]();
+    let base = kids.len();
     children(in a, e, inout kids);
-    for child in kids {
-        cut_writes(in a, child, inout written);
+    let end = kids.len();
+    for i in base..end {
+        let child = u64_at(in kids, i);
+        cut_writes(in a, child, inout written, inout kids);
     }
+    kids.truncate(base);
 }
 
-fn scan_cut_writes(inout lc: Lc, in a: Ast) {
+fn scan_cut_writes(inout lc.{cut_writes, cuts_scanned, func, pending}: Lc, in a: Ast) {
     if lc.cuts_scanned {
         return;
     }
     let func = a.fn_index(lc.func);
     if func != NONE64 && a.function(func).body != NONE64 {
-        cut_writes(in a, a.function(func).body, inout lc.cut_writes);
+        cut_writes(in a, a.function(func).body, inout lc.cut_writes, inout lc.pending);
         lc.cuts_scanned = true;
     }
 }
@@ -1203,7 +1217,14 @@ fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write
     }
 }
 
-fn ordered_cuts(in graph: ChunkSeq[CutOrder], slots: u64, lower: u64, upper: u64) -> bool {
+fn ordered_cuts(
+    in graph: Slice[CutOrder],
+    slots: u64,
+    lower: u64,
+    upper: u64,
+    inout seen: ChunkSeq[bool],
+    inout pending: ChunkSeq[u64],
+) -> bool {
     if lower == upper {
         return true;
     }
@@ -1214,9 +1235,9 @@ fn ordered_cuts(in graph: ChunkSeq[CutOrder], slots: u64, lower: u64, upper: u64
         // Edges are indexed by stable parameter bindings. Walk only
         // the current branch's facts, in either declaration order. A
         // visited set handles equality cycles and bounds the queue.
-        let mut seen = ChunkSeq::new[bool]();
+        seen.clear();
         seen.resize(slots, false);
-        let mut pending = ChunkSeq::new[u64]();
+        pending.clear();
         pending.push(lower);
         seen.try_set(lower, true);
         let mut head: u64 = 0;
@@ -1244,7 +1265,7 @@ fn ordered_cuts(in graph: ChunkSeq[CutOrder], slots: u64, lower: u64, upper: u64
 // Each nonempty common path starts and ends on some edges in yes.
 // Retain a generating set, omitting pairs already implied by it.
 fn join_cuts(
-    inout lc: Lc,
+    inout lc.{cut_order, env, visited, pending}: Lc,
     mark: u64,
     in yes: ChunkSeq[CutOrder],
     yes_returns: bool,
@@ -1273,9 +1294,18 @@ fn join_cuts(
         for last in yes {
             let x = first.lower;
             let y = last.upper;
-            let prior = ordered_cuts(in lc.cut_order, slots, x, y);
-            let left = !prior && ordered_cuts(in yes, slots, x, y);
-            let right = left && ordered_cuts(in no, slots, x, y);
+            let prior = ordered_cuts(
+                in lc.cut_order.as_slice(),
+                slots,
+                x,
+                y,
+                inout lc.visited,
+                inout lc.pending,
+            );
+            let left = !prior
+                && ordered_cuts(in yes.as_slice(), slots, x, y, inout lc.visited, inout lc.pending);
+            let right = left
+                && ordered_cuts(in no.as_slice(), slots, x, y, inout lc.visited, inout lc.pending);
             if new_order(prior, left, right) {
                 lc.cut_order.push(CutOrder { lower: x, upper: y });
             }
@@ -1394,7 +1424,11 @@ fn direct_return(in a: Ast, id: u64) -> bool {
     branch.n != 0 && a.ex(a.x(end -% 1)).kind == X_RETURN
 }
 
-fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]) -> bool {
+fn loan_paths_overlap(
+    inout lc.{pending, visited, cut_order, env, loan_steps}: Lc,
+    loan: ArgumentLoan,
+    in path: ChunkSeq[LoanStep],
+) -> bool {
     let mut orders = ChunkSeq::with_capacity[LoanOrder](path.len());
     let slots = lc.env.len();
     for i in 0..path.len() {
@@ -1403,16 +1437,20 @@ fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]
         if let Some(left) = path.try_get(i) {
             if let Some(right) = lc.loan_steps.try_get(slot) {
                 order.forward = ordered_cuts(
-                    in lc.cut_order,
+                    in lc.cut_order.as_slice(),
                     slots,
                     left.end_name,
                     right.start_name,
+                    inout lc.visited,
+                    inout lc.pending,
                 );
                 order.backward = ordered_cuts(
-                    in lc.cut_order,
+                    in lc.cut_order.as_slice(),
                     slots,
                     right.end_name,
                     left.start_name,
+                    inout lc.visited,
+                    inout lc.pending,
                 );
             }
         }
@@ -1442,16 +1480,16 @@ fn check_argument_path_from(
     if first >= lc.loans.len() {
         return;
     }
-    let mut hits = ChunkSeq::with_capacity[bool](lc.loans.len());
+    lc.loan_flags.clear();
     for i in 0..lc.loans.len() {
         let mut hit = false;
         if let Some(loan) = lc.loans.try_get(i) {
-            let overlaps = loan.binding == index && loan_paths_overlap(in lc, loan, in path);
+            let overlaps = loan.binding == index && loan_paths_overlap(inout lc, loan, in path);
             hit = loan_conflict(in lc.loans, overlaps, index, exclusive, lc.sequence_probe, i);
         }
-        hits.push(hit);
+        lc.loan_flags.push(hit);
     }
-    let conflict = first_conflict(in lc.loans, in hits, first);
+    let conflict = first_conflict(in lc.loans, in lc.loan_flags, first);
     if let Some(loan) = conflict {
         let mut entry = binding(in lc, index);
         entry.s0 = expr.s0;
@@ -1494,7 +1532,7 @@ fn add_argument_loan(
 // A match on try_get_mut holds its receiver exclusively throughout all
 // guards and bodies, even for copy elements. A shared try_get borrows
 // only non-copy elements. The index has already been evaluated.
-fn reserve_match_view(inout c: Ctx, inout lc: Lc, in a: Ast, value: Ex) {
+fn reserve_match_view(in c: Ctx, inout lc: Lc, in a: Ast, value: Ex) {
     if lc.sequence_probe || value.kind != X_CALL || value.n != 1 {
         return;
     }
@@ -1532,16 +1570,16 @@ fn check_match_read(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], e: Ex
     if index == NONE64 || lc.fault.code != LinearCode::None {
         return;
     }
-    let mut hits = ChunkSeq::with_capacity[bool](lc.loans.len());
+    lc.loan_flags.clear();
     for i in 0..lc.loans.len() {
         let mut conflict = false;
         if let Some(loan) = lc.loans.try_get(i) {
-            let overlaps = loan.binding == index && loan_paths_overlap(in lc, loan, in path);
+            let overlaps = loan.binding == index && loan_paths_overlap(inout lc, loan, in path);
             conflict = match_read_conflict(in lc.loans, overlaps, index, i);
         }
-        hits.push(conflict);
+        lc.loan_flags.push(conflict);
     }
-    let hit = first_conflict(in lc.loans, in hits, 0);
+    let hit = first_conflict(in lc.loans, in lc.loan_flags, 0);
     if hit.is_some() {
         let mut entry = binding(in lc, index);
         entry.s0 = e.s0;
@@ -1588,7 +1626,7 @@ fn check_scoped_path(inout lc: Lc, root: u32, in path: ChunkSeq[LoanStep], e: Ex
             if loan.kind != LoanKind::Argument
                 && loan.binding == index
                 && (loan.kind == LoanKind::PushGenerator
-                    || loan_paths_overlap(in lc, loan, in path))
+                    || loan_paths_overlap(inout lc, loan, in path))
             {
                 let mut entry = binding(in lc, index);
                 entry.s0 = e.s0;
@@ -1762,7 +1800,7 @@ fn forget(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
     let e = a.ex(id);
     let k = e.kind;
     let ty = c.world.expr_type(e.s0, e.s1);
-    if strict_linear_resource(in c, in lc, ty) {
+    if strict_linear_resource(in c, inout lc, ty) {
         report_stream_control(inout lc, LinearCode::StreamExit, e);
     }
     if k == X_NAME {
@@ -2035,7 +2073,7 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
         if callee.kind != X_NAME || n32(callee.a) != scope {
             continue;
         }
-        let mut blocks = ChunkSeq::new[u64]();
+        let start = a.xs.len();
         for j in 0..e.n {
             let argument = a.x(inc(add(e.b, j *% PAIR_WORDS)));
             let literal = a.ex(argument);
@@ -2060,22 +2098,24 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
                 break;
             }
             if tail == NONE64 {
-                blocks.push(literal.c);
+                a.xs.push(literal.c);
             } else {
                 if child.b == NONE64 {
                     child.n = child.n -% 1;
                 }
                 child.b = a.ex(tail).a;
-                blocks.push(a.exs.len());
+                a.xs.push(a.exs.len());
                 a.exs.push(child);
             }
         }
-        if blocks.len() == PULSE_ARMS {
+        if a.xs.len() -% start == PULSE_ARMS {
             e.kind = X_TUPLE;
-            e.a = a.xs.len();
+            e.a = start;
             e.b = SCOPED_PAIR;
-            a.xs.extend(in blocks.as_slice());
+
             a.exs.try_set(i, e);
+        } else {
+            a.xs.truncate(start);
         }
     }
 }
@@ -2123,20 +2163,22 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
         && mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
     {
         let second = right;
-        let mut checked = ChunkSeq::new[u32]();
+        let mut checked = take_vector[u32](inout c.types.work.ids);
         if !resumptive_expression(inout c, in a, second, inout checked, 0, NONE32, NONE32, NONE32) {
             report_stream_control(inout lc, LinearCode::ScopeAbort, a.ex(second));
+            return_vector[u32](inout c.types.work.ids, sink checked);
             return;
         }
+        return_vector[u32](inout c.types.work.ids, sink checked);
     }
     let loan_mark = lc.loans.len();
     let step_mark = lc.loan_steps.len();
     for arm in 0..PULSE_ARMS {
         let child = if arm == 0 { a.ex(left) } else { a.ex(right) };
-        let mut bases = ChunkSeq::new[u64]();
-        let mut changed = ChunkSeq::new[u64]();
-        let mut places = ChunkSeq::new[u64]();
-        let mut methods = ChunkSeq::new[u64]();
+        let mut bases = take_vector[u64](inout c.types.work.words);
+        let mut changed = take_vector[u64](inout c.types.work.words);
+        let mut places = take_vector[u64](inout c.types.work.words);
+        let mut methods = take_vector[u64](inout c.types.work.words);
         for i in 0..a.exs.len() {
             let n = a.ex(i);
             if n.s0 < child.s0 || n.s1 > child.s1 {
@@ -2198,9 +2240,9 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
                 }
             }
         }
-        for id in places {
+        for id in places.as_slice() {
             let mut base = false;
-            for at in bases {
+            for at in bases.as_slice() {
                 if at == id {
                     base = true;
                     break;
@@ -2211,7 +2253,7 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
             }
             let mut path = ChunkSeq::new[LoanStep]();
             let root = argument_place(in c.names, inout lc, in a, id, inout path);
-            for method in methods {
+            for method in methods.as_slice() {
                 if id == method && !path.is_empty() {
                     path.truncate(path.len() -% 1);
                     break;
@@ -2222,7 +2264,7 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
                 continue;
             }
             let mut write = false;
-            for at in changed {
+            for at in changed.as_slice() {
                 if at == id {
                     write = true;
                     break;
@@ -2235,6 +2277,10 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
                 check_argument_path(inout lc, index, in path, a.ex(id), write);
             }
         }
+        return_vector[u64](inout c.types.work.words, sink bases);
+        return_vector[u64](inout c.types.work.words, sink changed);
+        return_vector[u64](inout c.types.work.words, sink places);
+        return_vector[u64](inout c.types.work.words, sink methods);
     }
     lc.loans.truncate(loan_mark);
     lc.loan_steps.truncate(step_mark);
@@ -2281,7 +2327,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         && k != X_NAME
         && k != X_FIELD
         && k != X_INDEX
-        && strict_linear_resource(in c, in lc, c.world.expr_type(e.s0, e.s1))
+        && strict_linear_resource(in c, inout lc, c.world.expr_type(e.s0, e.s1))
     {
         report_stream_control(inout lc, LinearCode::StreamExit, e);
     }
@@ -2338,7 +2384,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         walk_place_base(inout c, inout lc, in a, e.a);
         if moving
             && root != NONE32
-            && (strict_linear_resource(in c, in lc, ty)
+            && (strict_linear_resource(in c, inout lc, ty)
                 || take
                 || moves_affine_spill_field(in c, in lc, root, ty))
         {
@@ -2348,7 +2394,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
     } else if k == X_INDEX || k == X_RANGE {
         if k == X_INDEX
             && moving
-            && strict_linear_item(in c, in lc, c.world.expr_type(e.s0, e.s1))
+            && strict_linear_item(in c, inout lc, c.world.expr_type(e.s0, e.s1))
         {
             report_stream_control(inout lc, LinearCode::StreamExit, e);
         }
@@ -2406,7 +2452,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             }
         } else {
             let ty = c.world.expr_type(target.s0, target.s1);
-            if strict_linear_item(in c, in lc, ty) {
+            if strict_linear_item(in c, inout lc, ty) {
                 report_stream_control(inout lc, LinearCode::StreamExit, target);
             } else if ty != lc.never_ty && is_linear(in c, in lc, ty) {
                 report_stream_control(inout lc, LinearCode::Discarded, target);
@@ -2432,9 +2478,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                 let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
                 let owned = owned_value(in lc, in a, value);
                 if (owned || generator_resource(in c, in lc, ty))
-                    && !consumes_linear_item_pattern(inout c, in lc, in a, pat, ty)
+                    && !consumes_linear_item_pattern(inout c, inout lc, in a, pat, ty)
                 {
-                    let code = if strict_linear_resource(in c, in lc, ty) {
+                    let code = if strict_linear_resource(in c, inout lc, ty) {
                         LinearCode::StreamExit
                     } else {
                         LinearCode::Discarded
@@ -2446,7 +2492,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             } else {
                 let value_expr = a.ex(value);
                 let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
-                if strict_linear_resource(in c, in lc, ty) {
+                if strict_linear_resource(in c, inout lc, ty) {
                     report_stream_control(inout lc, LinearCode::StreamExit, value_expr);
                 } else if ty != lc.never_ty
                     && owned_value(in lc, in a, value)
@@ -2513,7 +2559,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         let value = a.ex(e.a);
         let value_ty = c.world.expr_type(value.s0, value.s1);
         let linear = generator_resource(in c, in lc, value_ty);
-        let consumes_item = owned && strict_linear_item(in c, in lc, value_ty);
+        let consumes_item = owned && strict_linear_item(in c, inout lc, value_ty);
         let owned_linear = owned && is_linear(in c, in lc, value_ty);
         let mut binding_arms = false;
         for i in 0..e.n {
@@ -2528,7 +2574,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             for i in 0..e.n {
                 if a.first_match_row(e, i) {
                     let pat = a.match_pattern(e, i);
-                    if !consumes_linear_item_pattern(inout c, in lc, in a, pat, value_ty) {
+                    if !consumes_linear_item_pattern(inout c, inout lc, in a, pat, value_ty) {
                         let code = if linear || consumes_item {
                             LinearCode::StreamExit
                         } else {
@@ -2563,7 +2609,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         let loan_mark = lc.loans.len();
         let step_mark = lc.loan_steps.len();
         let outer_match = lc.exclusive_match;
-        reserve_match_view(inout c, inout lc, in a, value);
+        reserve_match_view(in c, inout lc, in a, value);
         for i in 0..e.n {
             if !a.first_match_row(e, i) {
                 continue;
@@ -2617,7 +2663,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             }
             move_source = info.move_source;
             must_exhaust = info.must_exhaust;
-            if !consumes_linear_item_pattern(inout c, in lc, in a, e.a, info.item) {
+            if !consumes_linear_item_pattern(inout c, inout lc, in a, e.a, info.item) {
                 report_stream_control(inout lc, LinearCode::StreamExit, e);
             }
             if (must_exhaust && !lc.pure) || (info.effectful && generator_resource_live(in lc)) {
@@ -2715,7 +2761,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         } else if !lc.catches.is_empty()
             || (!lc.handles.is_empty()
                 && handler.eff_name == c.names.lookup(in FAIL_NAME.as_bytes()))
-            || (lc.track_propagation_exits && has_propagation_exit(in a, handler.body))
+            || (lc.track_propagation_exits && has_propagation_exit(inout c, in a, handler.body))
         {
             // A propagation exit in the handled body returns to the same
             // lexical function or closure and can leave owned places live.
@@ -2725,7 +2771,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             if !lc.dead {
                 walk_handled_body(inout c, inout lc, in a, handler, e);
             }
-        } else if !lc.stream_sites.is_empty() && has_named_stream_move(in lc, in a, handler.body) {
+        } else if !lc.stream_sites.is_empty()
+            && has_named_stream_move(inout lc, in a, handler.body)
+        {
             walk_opaque_handler(inout c, inout lc, in a, handler);
         } else {
             forget(inout c, inout lc, in a, id);
@@ -2873,7 +2921,7 @@ fn checked_generator_poll_handler(
         return Option::None;
     }
     if resumptive_generator_row(in c, method.effects) {
-        let mut covered = ChunkSeq::new[u32]();
+        let mut covered = take_vector[u32](inout c.types.work.ids);
         for h in handlers {
             if h.arg_ty_count != 0
                 || has_name(in covered.as_slice(), h.eff_name)
@@ -2881,10 +2929,12 @@ fn checked_generator_poll_handler(
                 || !tail_resuming_handler(inout c, in a, h)
                 || !copy_handler_captures(in c, inout lc, in a, h)
             {
+                return_vector[u32](inout c.types.work.ids, sink covered);
                 return Option::None;
             }
             covered.push(h.eff_name);
         }
+        return_vector[u32](inout c.types.work.ids, sink covered);
         if verified_generator_step(inout c, in a, next, NONE32, method.effects) {
             return Option::Some(call);
         }
@@ -3009,7 +3059,7 @@ fn transparent_resumption_handler(
     if handler.has_state || !tail_resuming_handler(inout c, in a, handler) {
         return false;
     }
-    let mut checked = ChunkSeq::new[u32]();
+    let mut checked = take_vector[u32](inout c.types.work.ids);
     if !resumptive_expression(
         inout c,
         in a,
@@ -3020,8 +3070,10 @@ fn transparent_resumption_handler(
         NONE32,
         NONE32,
     ) {
+        return_vector[u32](inout c.types.work.ids, sink checked);
         return false;
     }
+    return_vector[u32](inout c.types.work.ids, sink checked);
     let (captures, known) = expression_free_names(in a, in c.names, inout lc.free_names, id);
     if !known {
         return false;
@@ -3068,21 +3120,23 @@ fn tail_resuming_body(inout c: Ctx, in a: Ast, clause: Cl, body: u64, resume: u6
     if callee.kind != X_NAME || callee.a != resume {
         return false;
     }
-    let mut checked = ChunkSeq::new[u32]();
+    let mut checked = take_vector[u32](inout c.types.work.ids);
     for i in 0..call.n {
         let arg = a.x(inc(add(call.b, i *% PAIR_WORDS)));
-        if !stays_in_resume_argument(in a, arg, resume)
+        if !stays_in_resume_argument(inout c, in a, arg, resume)
             || !resumptive_expression(inout c, in a, arg, inout checked, 0, NONE32, NONE32, NONE32)
         {
+            return_vector[u32](inout c.types.work.ids, sink checked);
             return false;
         }
     }
+    return_vector[u32](inout c.types.work.ids, sink checked);
     true
 }
 
 // A total callee alone cannot certify the evaluation of k's argument.
 // The argument must reach k without transferring control or retaining k.
-fn stays_in_resume_argument(in a: Ast, id: u64, resume: u64) -> bool {
+fn stays_in_resume_argument(inout c: Ctx, in a: Ast, id: u64, resume: u64) -> bool {
     let e = a.ex(id);
     if e.kind == X_RETURN
         || e.kind == X_BREAK
@@ -3091,17 +3145,19 @@ fn stays_in_resume_argument(in a: Ast, id: u64, resume: u64) -> bool {
     {
         return false;
     }
-    let mut kids = ChunkSeq::new[u64]();
+    let mut kids = take_vector[u64](inout c.types.work.words);
     children(in a, e, inout kids);
-    for child in kids {
-        if !stays_in_resume_argument(in a, child, resume) {
+    for child in kids.as_slice() {
+        if !stays_in_resume_argument(inout c, in a, child, resume) {
+            return_vector[u64](inout c.types.work.words, sink kids);
             return false;
         }
     }
+    return_vector[u64](inout c.types.work.words, sink kids);
     true
 }
 
-fn has_named_stream_move(in lc: Lc, in a: Ast, id: u64) -> bool {
+fn has_named_stream_move(inout lc: Lc, in a: Ast, id: u64) -> bool {
     let e = a.ex(id);
     if e.kind == X_FOR {
         if let Option::Some(site) = stream_site(in lc, id) {
@@ -3113,15 +3169,18 @@ fn has_named_stream_move(in lc: Lc, in a: Ast, id: u64) -> bool {
     if e.kind == X_CLOSURE {
         return false;
     }
-    let mut kids = ChunkSeq::new[u64]();
-    children(in a, e, inout kids);
-    for i in 0..kids.len() {
-        if let Option::Some(child) = kids.try_get(i) {
-            if has_named_stream_move(in lc, in a, child) {
+    let base = lc.pending.len();
+    children(in a, e, inout lc.pending);
+    let end = lc.pending.len();
+    for i in base..end {
+        if let Option::Some(child) = lc.pending.try_get(i) {
+            if has_named_stream_move(inout lc, in a, child) {
+                lc.pending.truncate(base);
                 return true;
             }
         }
     }
+    lc.pending.truncate(base);
     false
 }
 
@@ -3651,11 +3710,11 @@ fn reserve_element_path(in names: Names, inout lc: Lc, in a: Ast, id: u64, first
     if index == NONE64 {
         return;
     }
-    let mut indexed = ChunkSeq::with_capacity[bool](path.len());
+    lc.loan_flags.clear();
     for i in 0..path.len() {
-        indexed.push(indexed_step(in path, i));
+        lc.loan_flags.push(indexed_step(in path, i));
     }
-    let prefix = sequence_prefix(in path, in indexed);
+    let prefix = sequence_prefix(in path, in lc.loan_flags);
     if prefix < path.len() {
         path.truncate(prefix);
         check_argument_path_from(inout lc, first, index, in path, expr, true);
@@ -3884,8 +3943,17 @@ fn generator_body_resumption(inout c: Ctx, in a: Ast, function: u32, operation: 
         }
         let helper = a.fn_index(operation);
         if helper != NONE64 {
-            let mut checked = ChunkSeq::new[u32]();
-            return resumptive_function(inout c, in a, a.function(helper), inout checked, 0, row);
+            let mut checked = take_vector[u32](inout c.types.work.ids);
+            let resolved = resumptive_function(
+                inout c,
+                in a,
+                a.function(helper),
+                inout checked,
+                0,
+                row,
+            );
+            return_vector[u32](inout c.types.work.ids, sink checked);
+            return resolved;
         }
         return direct_generator_resumption(inout c, in a, operation, row);
     }
@@ -3974,7 +4042,7 @@ fn forwarded_call(in a: Ast, in types: Types, site: Ex, resume: u64) -> Option[E
     Option::Some(tail)
 }
 
-pub fn expose_tail_resumptions(inout a: Ast, in types: Types) {
+pub fn expose_tail_resumptions(inout a: Ast, inout types: Types) {
     for i in 0..a.hds.len() {
         let h = a.handler(i);
         for j in 0..h.op_count {
@@ -3987,7 +4055,7 @@ pub fn expose_tail_resumptions(inout a: Ast, in types: Types) {
             if k.kind != Pat::Bind {
                 continue;
             }
-            let mut pending = ChunkSeq::new[u64]();
+            let mut pending = take_vector[u64](inout types.work.words);
             pending.push(clause.body);
             let mut cursor: u64 = 0;
             while cursor < pending.len() {
@@ -4005,6 +4073,7 @@ pub fn expose_tail_resumptions(inout a: Ast, in types: Types) {
                     a.exs.try_set(id, call);
                 }
             }
+            return_vector[u64](inout types.work.words, sink pending);
         }
     }
 }
@@ -4031,14 +4100,18 @@ fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, owner: u64) {
 // cannot perform an abortive operation. A caller holding a linear obligation
 // needs a non-abortive signature and a check of the resolved transitive body.
 pub fn verified_resumptive_function(inout c: Ctx, in a: Ast, decl: FnR) -> bool {
-    let mut checked = ChunkSeq::new[u32]();
-    resumptive_function(inout c, in a, decl, inout checked, 0, NONE32)
+    let mut checked = take_vector[u32](inout c.types.work.ids);
+    let resolved = resumptive_function(inout c, in a, decl, inout checked, 0, NONE32);
+    return_vector[u32](inout c.types.work.ids, sink checked);
+    resolved
 }
 
 fn verified_generator_step(inout c: Ctx, in a: Ast, decl: FnR, failure: u32, row: u32) -> bool {
-    let mut checked = ChunkSeq::new[u32]();
-    decl.body != NONE64
-        && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row, NONE32)
+    let mut checked = take_vector[u32](inout c.types.work.ids);
+    let resolved = decl.body != NONE64
+        && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row, NONE32);
+    return_vector[u32](inout c.types.work.ids, sink checked);
+    resolved
 }
 
 fn resumptive_function(
@@ -4050,7 +4123,7 @@ fn resumptive_function(
     handled_row: u32,
 ) -> bool {
     if decl.body == NONE64
-        || (!resumptive_signature(in c, in a, decl)
+        || (!resumptive_signature(inout c, in a, decl)
             && !generator_effect_subset(in c, decl.effects, handled_row))
         || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
     {
@@ -4084,7 +4157,13 @@ fn linear_import(in names: Names, decl: Ef) -> bool {
 // A helper may perform synchronous imports in its declared row. Resolve
 // the operation too, so that a user effect or an opaque call cannot get
 // this classification by sharing an operation name.
-fn resumptive_import(inout c: Ctx, in a: Ast, row: u32, name: u32, arity: u64) -> bool {
+fn resumptive_import(
+    inout c.{names, types}: Ctx,
+    in a: Ast,
+    row: u32,
+    name: u32,
+    arity: u64,
+) -> bool {
     if row == NONE32 || row == c.types.empty_row {
         return false;
     }
@@ -4107,7 +4186,11 @@ fn resumptive_import(inout c: Ctx, in a: Ast, row: u32, name: u32, arity: u64) -
 
 // Marker capabilities constrain code generation and have no operations
 // to perform. The body and every named callee still need verification.
-fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
+fn resumptive_signature(
+    inout c.{names, types, world.k.region}: Ctx,
+    in a: Ast,
+    owner: FnR,
+) -> bool {
     let row = owner.effects;
     if row == c.types.empty_row {
         return true;
@@ -4119,7 +4202,7 @@ fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
     if effects.tail != 0 {
         return false;
     }
-    let mut text = ChunkSeq::new[u8]();
+    let mut text = take_vector[u8](inout c.types.work.bytes);
     for i in 0..w(effects.n) {
         let effect = c.types.effect_at(add(w(effects.a), i));
         let decl = a.effect_index(effect.name);
@@ -4131,6 +4214,7 @@ fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
                 || !builtin_region(in a, in c.names, c.world.k.region)
                 || shadows_capability(in a, owner, effect.label -% 1)
             {
+                return_vector[u8](inout c.types.work.bytes, sink text);
                 return false;
             }
             continue;
@@ -4145,12 +4229,15 @@ fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
             {
                 continue;
             }
+            return_vector[u8](inout c.types.work.bytes, sink text);
             return false;
         }
         if !is_capability_effect(in c.names, effect.name, inout text) {
+            return_vector[u8](inout c.types.work.bytes, sink text);
             return false;
         }
     }
+    return_vector[u8](inout c.types.work.bytes, sink text);
     true
 }
 
@@ -4301,7 +4388,7 @@ fn resumptive_expression(
             }
         }
     }
-    let mut kids = ChunkSeq::new[u64]();
+    let mut kids = take_vector[u64](inout c.types.work.words);
     children(in a, e, inout kids);
     for i in 0..kids.len() {
         if let Option::Some(child) = kids.try_get(i) {
@@ -4315,10 +4402,12 @@ fn resumptive_expression(
                 handled_row,
                 ambient_row,
             ) {
+                return_vector[u64](inout c.types.work.words, sink kids);
                 return false;
             }
         }
     }
+    return_vector[u64](inout c.types.work.words, sink kids);
     true
 }
 
@@ -4467,13 +4556,14 @@ fn resumptive_callback(
     }
     // Verify edges instead of merely counting calls. A name may also
     // occur as an argument, assignment target, returned value or alias.
-    let mut kids = ChunkSeq::new[u64]();
+    let mut kids = take_vector[u64](inout c.types.work.words);
     for i in 0..a.exs.len() {
         let e = a.ex(i);
         let inside = e.s0 >= body.s0 && e.s1 <= body.s1;
         if inside && e.kind == X_CLOSURE {
             for j in 0..e.n {
                 if a.param(add(e.b, j)).name == symbol {
+                    return_vector[u64](inout c.types.work.words, sink kids);
                     return false;
                 }
             }
@@ -4483,6 +4573,7 @@ fn resumptive_callback(
             && (method == NONE32 || n32(a.ex(e.a).b) == method)
             && inherent_function_name(in c, in a, a.ex(e.a)) == owner_name
         {
+            return_vector[u64](inout c.types.work.words, sink kids);
             return false;
         }
         kids.truncate(0);
@@ -4495,6 +4586,7 @@ fn resumptive_callback(
                     && (n32(name.a) == owner_name || (inside && n32(name.a) == symbol))
                 {
                     if e.kind != X_CALL || j != 0 {
+                        return_vector[u64](inout c.types.work.words, sink kids);
                         return false;
                     }
                     invokes = n32(name.a) == owner_name;
@@ -4505,11 +4597,12 @@ fn resumptive_callback(
             continue;
         }
         if e.n != owner.param_count {
+            return_vector[u64](inout c.types.work.words, sink kids);
             return false;
         }
         let argument = a.ex(a.x(inc(add(e.b, parameter *% PAIR_WORDS))));
         if argument.kind == X_CLOSURE {
-            let mut checked = ChunkSeq::new[u32]();
+            let mut checked = take_vector[u32](inout c.types.work.ids);
             if !resumptive_expression(
                 inout c,
                 in a,
@@ -4520,11 +4613,15 @@ fn resumptive_callback(
                 NONE32,
                 NONE32,
             ) {
+                return_vector[u32](inout c.types.work.ids, sink checked);
+                return_vector[u64](inout c.types.work.words, sink kids);
                 return false;
             }
+            return_vector[u32](inout c.types.work.ids, sink checked);
             continue;
         }
         if argument.kind != X_NAME || names_local_value(in a, n32(argument.a)) {
+            return_vector[u64](inout c.types.work.words, sink kids);
             return false;
         }
         let target = a.fn_index(n32(argument.a));
@@ -4532,9 +4629,11 @@ fn resumptive_callback(
             || a.function(target).effects != c.types.empty_row
             || !verified_resumptive_function(inout c, in a, a.function(target))
         {
+            return_vector[u64](inout c.types.work.words, sink kids);
             return false;
         }
     }
+    return_vector[u64](inout c.types.work.words, sink kids);
     true
 }
 
@@ -4672,7 +4771,7 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
         return false;
     }
     let written = lent_written_names(inout c, in lc, in a, closure);
-    let places = lent_places(in a, closure);
+    let places = lent_places(inout c, in a, closure);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
         let index = find(in lc, name);
@@ -4685,7 +4784,7 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
             // closures over disjoint fields can run side by side. Check
             // them all before adding any: they never conflict with each
             // other.
-            let mut used = ChunkSeq::new[u64]();
+            let mut used = take_vector[u64](inout c.types.work.words);
             if !rebinds(in a, closure, name) {
                 for k in 0..places.len() {
                     let id = places.try_get(k).unwrap_or(NONE64);
@@ -4698,6 +4797,7 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
                 let root = ChunkSeq::new[LoanStep]();
                 check_argument_path(inout lc, index, in root, closure, exclusive);
                 add_argument_loan(inout lc, index, in root, exclusive);
+                return_vector[u64](inout c.types.work.words, sink used);
                 continue;
             }
             for k in 0..used.len() {
@@ -4712,6 +4812,7 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
                 let _ = argument_place(in c.names, inout lc, in a, id, inout path);
                 add_argument_loan(inout lc, index, in path, exclusive);
             }
+            return_vector[u64](inout c.types.work.words, sink used);
         }
     }
     true
@@ -4720,10 +4821,10 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
 // The maximal places a closure body spells: names and field or index
 // projections that are not the base of a longer one. A method's receiver
 // is the place, not the method selector.
-fn lent_places(in a: Ast, closure: Ex) -> ChunkSeq[u64] {
-    let mut bases = ChunkSeq::new[u64]();
-    let mut selectors = ChunkSeq::new[u64]();
-    let mut candidates = ChunkSeq::new[u64]();
+fn lent_places(inout c.{types.work.words}: Ctx, in a: Ast, closure: Ex) -> ChunkSeq[u64] {
+    let mut bases = take_vector[u64](inout c.types.work.words);
+    let mut selectors = take_vector[u64](inout c.types.work.words);
+    let mut candidates = take_vector[u64](inout c.types.work.words);
     for k in 0..a.exs.len() {
         let e = a.ex(k);
         if e.s0 < closure.s0 || e.s1 > closure.s1 {
@@ -4743,17 +4844,21 @@ fn lent_places(in a: Ast, closure: Ex) -> ChunkSeq[u64] {
     let mut places = ChunkSeq::new[u64]();
     for k in 0..candidates.len() {
         let id = candidates.try_get(k).unwrap_or(NONE64);
-        let is_receiver = a.ex(id).kind != X_FIELD || !id_in(in selectors, id);
-        let maximal = !id_in(in bases, id) || is_method_receiver(in a, in selectors, id);
-        if is_receiver && maximal && !id_in(in places, id) {
+        let is_receiver = a.ex(id).kind != X_FIELD || !id_in(in selectors.as_slice(), id);
+        let maximal = !id_in(in bases.as_slice(), id)
+            || is_method_receiver(in a, in selectors.as_slice(), id);
+        if is_receiver && maximal && !id_in(in places.as_slice(), id) {
             places.push(id);
         }
     }
+    return_vector[u64](inout c.types.work.words, sink bases);
+    return_vector[u64](inout c.types.work.words, sink selectors);
+    return_vector[u64](inout c.types.work.words, sink candidates);
     places
 }
 
 // Whether `id` is the receiver of a method call in `selectors`.
-fn is_method_receiver(in a: Ast, in selectors: ChunkSeq[u64], id: u64) -> bool {
+fn is_method_receiver(in a: Ast, in selectors: Slice[u64], id: u64) -> bool {
     for k in 0..selectors.len() {
         if a.ex(selectors.try_get(k).unwrap_or(NONE64)).a == id {
             return true;
@@ -4762,7 +4867,7 @@ fn is_method_receiver(in a: Ast, in selectors: ChunkSeq[u64], id: u64) -> bool {
     false
 }
 
-fn id_in(in ids: ChunkSeq[u64], id: u64) -> bool {
+fn id_in(in ids: Slice[u64], id: u64) -> bool {
     for k in 0..ids.len() {
         if ids.try_get(k) == Option::Some(id) {
             return true;
@@ -5108,7 +5213,7 @@ fn check_failure_edge(in c: Ctx, inout lc: Lc, in a: Ast, error: u32) {
     }
 }
 
-fn has_propagation_exit(in a: Ast, id: u64) -> bool {
+fn has_propagation_exit(inout c: Ctx, in a: Ast, id: u64) -> bool {
     let expr = a.ex(id);
     if expr.kind == X_TRY {
         return true;
@@ -5116,15 +5221,17 @@ fn has_propagation_exit(in a: Ast, id: u64) -> bool {
     if expr.kind == X_CLOSURE {
         return false;
     }
-    let mut kids = ChunkSeq::new[u64]();
+    let mut kids = take_vector[u64](inout c.types.work.words);
     children(in a, expr, inout kids);
     for i in 0..kids.len() {
         if let Option::Some(child) = kids.try_get(i) {
-            if has_propagation_exit(in a, child) {
+            if has_propagation_exit(inout c, in a, child) {
+                return_vector[u64](inout c.types.work.words, sink kids);
                 return true;
             }
         }
     }
+    return_vector[u64](inout c.types.work.words, sink kids);
     false
 }
 
@@ -5175,6 +5282,10 @@ fn ownership_context(
     let never_ty = c.types.named0(c.world.k.never);
     let affine_spills = affine_generator_spills(in c, func.name, in bounds);
     let mut lc = Lc {
+        seen_items: ChunkSeq::new[u32](),
+        loan_flags: ChunkSeq::new[bool](),
+        pending: ChunkSeq::new[u64](),
+        visited: ChunkSeq::new[bool](),
         fip: func.fip,
         env: ChunkSeq::new[Lb](),
         resume: NONE64,
@@ -5308,13 +5419,14 @@ fn walk_owned_closure(inout c: Ctx, inout lc: Lc, in a: Ast, expr: Ex) -> bool {
         linear_items: copy_u32s(in lc.linear_items),
         sites: copy_seq(in lc.stream_sites),
     };
+    let exits = has_propagation_exit(inout c, in a, expr.c);
     let mut child = ownership_context(
         inout c,
         in a,
         a.function(a.fn_index(lc.func)),
         in lc.handles,
         lc.region_active,
-        has_propagation_exit(in a, expr.c),
+        exits,
         in moves,
     );
     child.env = captured;
@@ -5336,7 +5448,7 @@ fn check_propagating_closures(
     in moves: StreamMoves,
 ) -> LinearFault {
     let expr = a.ex(id);
-    if expr.kind == X_CLOSURE && has_propagation_exit(in a, expr.c) {
+    if expr.kind == X_CLOSURE && has_propagation_exit(inout c, in a, expr.c) {
         let empty = ChunkSeq::new[u32]();
         let mut lc = ownership_context(inout c, in a, owner, in empty, false, true, in moves);
         let ty = c.world.expr_type(expr.s0, expr.s1);
@@ -5354,16 +5466,18 @@ fn check_propagating_closures(
             return fault;
         }
     }
-    let mut kids = ChunkSeq::new[u64]();
+    let mut kids = take_vector[u64](inout c.types.work.words);
     children(in a, expr, inout kids);
     for i in 0..kids.len() {
         if let Option::Some(child) = kids.try_get(i) {
             let fault = check_propagating_closures(in a, inout c, owner, child, in moves);
             if fault.code != LinearCode::None {
+                return_vector[u64](inout c.types.work.words, sink kids);
                 return fault;
             }
         }
     }
+    return_vector[u64](inout c.types.work.words, sink kids);
     no_fault()
 }
 
@@ -5467,16 +5581,18 @@ fn check_linear_handlers(
             return fault;
         }
     }
-    let mut kids = ChunkSeq::new[u64]();
+    let mut kids = take_vector[u64](inout c.types.work.words);
     children(in a, expr, inout kids);
     for i in 0..kids.len() {
         if let Option::Some(child) = kids.try_get(i) {
             let fault = check_linear_handlers(in a, inout c, owner, in moves, child);
             if fault.code != LinearCode::None {
+                return_vector[u64](inout c.types.work.words, sink kids);
                 return fault;
             }
         }
     }
+    return_vector[u64](inout c.types.work.words, sink kids);
     no_fault()
 }
 
@@ -5521,7 +5637,7 @@ fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
 
 // The first linear-ownership fault of the program's function bodies.
 pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
-    let mut handles = ChunkSeq::new[u32]();
+    let mut handles = take_vector[u32](inout c.types.work.ids);
     // Source-declared linear types have the same exactly-once obligation
     // as imported handles, even in a function without an optional exit.
     // Track each new binding independently after a protocol transition.
@@ -5533,7 +5649,9 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     }
     include_linear_containers(in c, inout handles);
     let region_active = builtin_region(in a, in c.names, c.world.k.region);
-    check_functions(in a, inout c, in handles, region_active)
+    let resolved = check_functions(in a, inout c, in handles, region_active);
+    return_vector[u32](inout c.types.work.ids, sink handles);
+    resolved
 }
 
 // The probe types deferred generators before their dispatch loops replace
@@ -5596,8 +5714,9 @@ pub fn check_region_linear(in a: Ast, inout c: Ctx) -> LinearFault {
 }
 
 fn remember_linear_item(inout c: Ctx, in bounds: Bounds, inout items: ChunkSeq[u32], ty: u32) {
-    let mut seen = ChunkSeq::new[u32]();
+    let mut seen = take_vector[u32](inout c.types.work.ids);
     remember_linear_components(inout c, in bounds, inout items, inout seen, ty);
+    return_vector[u32](inout c.types.work.ids, sink seen);
 }
 
 fn remember_linear_components(
@@ -5785,7 +5904,8 @@ fn check_functions(
         if func.body == NONE64 {
             continue;
         }
-        let track_propagation_exits = propagation_exits && has_propagation_exit(in a, func.body);
+        let track_propagation_exits = propagation_exits
+            && has_propagation_exit(inout c, in a, func.body);
         // The walk only reads the checked tables, so what it allocates is
         // garbage once it reports no fault. Free it per function unless a
         // table grew or interned a name (a grown table, or the records of a
@@ -5824,6 +5944,9 @@ fn check_functions(
             && type_effs == c.types.effs_len()
         {
             stage2_heap_reset(heap_mark);
+            // Any cached vector may have grown inside this function's
+            // discarded heap. Start a fresh cache on the surviving heap.
+            c.types.work = work_vectors();
         }
     }
     no_fault()

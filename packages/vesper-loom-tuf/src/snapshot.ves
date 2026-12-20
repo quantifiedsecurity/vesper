@@ -55,7 +55,7 @@ pub fn io_error(word: u64) -> TufError eff [Ffi[StdFs]] {
 pub fn join(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     let mut path = ChunkSeq::new[u8]();
     path.extend(in dir);
-    if dir.len() == 0 || dir.try_get(dir.len() -% 1).unwrap_or(0) != BYTE_SLASH {
+    if dir.is_empty() || dir.try_get(dir.len() -% 1).unwrap_or(0) != BYTE_SLASH {
         path.push(BYTE_SLASH);
     }
     path.extend(in name);
@@ -63,7 +63,7 @@ pub fn join(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 // The effective uid of the owner of `path`, without following a link.
-fn owner_of(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs], Ffi[TufSys]] {
+fn owner_of(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
     let mut st = Stat {
         w0: 0,
         w1: 0,
@@ -126,9 +126,9 @@ fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
 // directory that is not group- or world-writable. This admits operating
 // system links such as macOS's `/var`, `/tmp` and `/etc` and still rejects
 // links planted in caller-writable directories.
-fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs]] {
     let parent = parent_of(in link);
-    if parent.len() == 0 {
+    if parent.is_empty() {
         return Result::Ok(false);
     }
     let mut err: u64 = 0;
@@ -178,27 +178,26 @@ pub fn absolute_path(in path: Slice[u8]) -> Result[ChunkSeq[u8], TufError] eff [
             end = end +% 1;
         }
         let seg = full[start..end];
-        if seg.len() == 0 || (seg.len() == 1 && seg.try_get(0).unwrap_or(0) == BYTE_DOT) {
-            // nothing
-        } else if seg.len() == 2
+        if seg.len() == 2
             && seg.try_get(0).unwrap_or(0) == BYTE_DOT
             && seg.try_get(1).unwrap_or(0) == BYTE_DOT
         {
             return fail(in "repository directory contains parent traversal");
-        } else {
+        }
+        if !seg.is_empty() && !(seg.len() == 1 && seg.try_get(0).unwrap_or(0) == BYTE_DOT) {
             normal.push(BYTE_SLASH);
             normal.extend(in seg);
         }
         start = end +% 1;
     }
-    if normal.len() == 0 {
+    if normal.is_empty() {
         normal.push(BYTE_SLASH);
     }
     Result::Ok(normal)
 }
 
 // Refuse a link on the way to `source` or as `source`.
-fn check_ancestors(in source: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+fn check_ancestors(in source: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs]] {
     let mut current = ChunkSeq::new[u8]();
     current.extend(in source);
     let mut index: u64 = 0;
@@ -296,6 +295,27 @@ pub struct SnapshotLimits {
     pub total_bytes: u64,
 }
 
+// Keep the name offsets and entry kinds paired with the exact directory snapshot.
+pub fn list_entries(
+    in dir: Slice[u8],
+    room: u64,
+    inout err: u64,
+) -> (u32, ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[u32]) eff [Ffi[StdFs]] {
+    let mut names = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut kinds = ChunkSeq::new[u32]();
+    let listed = os_list_limited(
+        in dir,
+        in "".as_bytes(),
+        room,
+        inout names,
+        inout ends,
+        inout kinds,
+        inout err,
+    );
+    (listed, names, ends, kinds)
+}
+
 // Copy `dir`'s entries, then its subdirectories' (target trees only), into
 // the counters and, for metadata, the tree.
 fn walk_directory(
@@ -306,7 +326,7 @@ fn walk_directory(
     inout total: u64,
     inout tree: Tree,
     depth: u64,
-) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+) -> Result[bool, TufError] eff [Ffi[StdFs]] {
     if depth > limits.directory_depth {
         return fail(in "directory depth exceeds limit");
     }
@@ -318,9 +338,6 @@ fn walk_directory(
     if info.kind != kind_dir() {
         return fail(in "snapshot source must be a real directory");
     }
-    let mut names = ChunkSeq::new[u8]();
-    let mut ends = ChunkSeq::new[u64]();
-    let mut kinds = ChunkSeq::new[u32]();
     // Enumeration stops once the entry budget is spent, so an oversized
     // directory is never listed whole.
     let room = if files < limits.files {
@@ -328,15 +345,7 @@ fn walk_directory(
     } else {
         0
     };
-    let listed = os_list_limited(
-        in dir,
-        in "".as_bytes(),
-        room,
-        inout names,
-        inout ends,
-        inout kinds,
-        inout err,
-    );
+    let (listed, names, ends, kinds) = list_entries(in dir, room, inout err);
     if listed == LIST_TOO_MANY {
         return fail(in "repository entry count exceeds limit");
     }
@@ -414,7 +423,7 @@ pub fn snapshot_tree(
     metadata: bool,
     inout files: u64,
     inout tree: Tree,
-) -> Result[ChunkSeq[u8], TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+) -> Result[ChunkSeq[u8], TufError] eff [Ffi[StdFs]] {
     let absolute = absolute_path(in source)?;
     check_ancestors(in absolute.as_slice())?;
     let mut total: u64 = 0;

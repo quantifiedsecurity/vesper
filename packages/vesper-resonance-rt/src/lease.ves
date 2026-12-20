@@ -88,10 +88,12 @@ pub fn audit(in port: OutputPort) -> Audit {
 }
 
 // Lease the next free period, if the driver has returned one.
-pub fn lease(inout port: OutputPort) -> Option[BufferLease] {
+pub fn lease(
+    inout port.{audit.issued, free, channels, frames, id}: OutputPort
+) -> Option[BufferLease] {
     match port.free.pop() {
         Option::Some(data) => {
-            port.audit.issued = wrapping_add(port.audit.issued, 1);
+            port.audit.issued = port.audit.issued +% 1;
             Option::Some[BufferLease](BufferLease {
                 data,
                 port: port.id,
@@ -168,7 +170,7 @@ pub fn abandon(inout port: OutputPort, sink l: BufferLease) -> Result[Unit, Buff
         return Result::Err[Unit, BufferLease](l);
     }
     let BufferLease { data: _data, port: _issuer, channels: _c, frames: _f, written: _w } = l;
-    port.audit.leaked = wrapping_add(port.audit.leaked, 1);
+    port.audit.leaked = port.audit.leaked +% 1;
     Result::Ok[Unit, BufferLease](())
 }
 
@@ -191,7 +193,7 @@ pub fn commit(inout port: OutputPort, sink l: BufferLease) -> Result[Unit, Buffe
         return Result::Err[Unit, BufferLease](l);
     }
     let BufferLease { data, port: _issuer, channels: _c, frames: _f, written: _w } = l;
-    port.audit.committed = wrapping_add(port.audit.committed, 1);
+    port.audit.committed = port.audit.committed +% 1;
     port.arrived.push(Committed { data, kind: CommitKind::Rendered });
     Result::Ok[Unit, BufferLease](())
 }
@@ -213,14 +215,14 @@ pub fn emergency_silence_and_commit(
     }
     let BufferLease { data, port: _issuer, channels, frames: _f, written } = l;
     let mut data = data;
-    zero_from(inout data, wrapping_mul(written, channels));
-    port.audit.silenced = wrapping_add(port.audit.silenced, 1);
+    zero_from(inout data, ((written) *% (channels)));
+    port.audit.silenced = port.audit.silenced +% 1;
     port.arrived.push(Committed { data, kind: CommitKind::Silenced(written) });
     Result::Ok[Unit, BufferLease](())
 }
 
-fn refill(inout port: OutputPort) {
-    if port.ready.len() != 0 {
+fn refill(inout port.{arrived, ready}: OutputPort) {
+    if !port.ready.is_empty() {
         return;
     }
     loop {
@@ -237,8 +239,10 @@ fn refill(inout port: OutputPort) {
 
 // Driver side: copy the oldest committed period into `dst` (interleaved, `channels * frames`
 // samples) and recycle its buffer.
-pub fn complete(inout port: OutputPort, inout dst: Slice[u32]) -> Option[CommitKind]
-    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+pub fn complete(
+    inout port.{arrived, free, ready, channels, frames}: OutputPort,
+    inout dst: Slice[u32],
+) -> Option[CommitKind] eff [Fail[RuntimeError]] {
     refill(inout port);
     let waiting = port.ready.len();
     if !lease_takes(waiting, dst.len(), port.channels, port.frames) {

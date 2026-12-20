@@ -153,7 +153,11 @@ fn op_len(in file: SimFile, i: u64) -> u64 {
     file.length.try_get(i).unwrap_or(0)
 }
 
-fn push_write(inout file: SimFile, offset: u64, in data: Slice[u8]) {
+fn push_write(
+    inout file.{arena, kind, length, offset, start}: SimFile,
+    offset: u64,
+    in data: Slice[u8],
+) {
     file.kind.push(OP_WRITE);
     file.offset.push(offset);
     file.start.push(file.arena.len());
@@ -161,7 +165,7 @@ fn push_write(inout file: SimFile, offset: u64, in data: Slice[u8]) {
     file.arena.extend(in data);
 }
 
-fn push_set_len(inout file: SimFile, length: u64) {
+fn push_set_len(inout file.{kind, length, offset, start, arena}: SimFile, length: u64) {
     file.kind.push(OP_SET_LEN);
     file.offset.push(length);
     file.start.push(file.arena.len());
@@ -241,14 +245,7 @@ pub fn sim_crash(in device: SimDevice, choice: CrashChoice, seed: u64) -> SimDev
     }
     let data = crash_file(in device.data, choice, inout rng);
     let wal = crash_file(in device.wal, choice, inout rng);
-    SimDevice {
-        data,
-        wal,
-        stats: no_stats(),
-        limited: false,
-        limit: 0,
-        crashed: false,
-    }
+    SimDevice { data, wal, stats: no_stats(), limited: false, limit: 0, crashed: false }
 }
 
 fn tearing_file(in file: SimFile, torn: bool, keep: u64) -> SimFile {
@@ -285,19 +282,12 @@ pub fn sim_crash_tearing(in device: SimDevice, file: FileId, keep: u64) -> SimDe
     };
     let data = tearing_file(in device.data, torn_data, keep);
     let wal = tearing_file(in device.wal, !torn_data, keep);
-    SimDevice {
-        data,
-        wal,
-        stats: no_stats(),
-        limited: false,
-        limit: 0,
-        crashed: false,
-    }
+    SimDevice { data, wal, stats: no_stats(), limited: false, limit: 0, crashed: false }
 }
 
 // The device accepts `ops` more mutating operations; the next one fails with
 // `Crashed` without taking effect, and so does everything after it.
-pub fn sim_crash_after(inout device: SimDevice, ops: u64) {
+pub fn sim_crash_after(inout device.{limit, limited, stats.ops}: SimDevice, ops: u64) {
     device.limited = true;
     let seen = device.stats.ops;
     device.limit = saturating_add(seen, ops);
@@ -362,7 +352,7 @@ pub fn sim_last_pending_write_bytes(in device: SimDevice, file: FileId) -> Chunk
     }
 }
 
-fn corrupt_file(inout file: SimFile, offset: u64, xor: u8) {
+fn corrupt_file(inout file.{durable, visible}: SimFile, offset: u64, xor: u8) {
     match file.durable.try_get(offset) {
         Option::Some(b) => {
             let _ = file.durable.try_set(offset, b ^ xor);
@@ -378,14 +368,21 @@ fn corrupt_file(inout file: SimFile, offset: u64, xor: u8) {
 }
 
 // Test hook: flips bits of durable and visible bytes in place (bit rot).
-pub fn sim_corrupt(inout device: SimDevice, file: FileId, offset: u64, xor: u8) {
+pub fn sim_corrupt(
+    inout device.{data.durable, data.visible, wal.durable, wal.visible}: SimDevice,
+    file: FileId,
+    offset: u64,
+    xor: u8,
+) {
     match file {
         FileId::Data => corrupt_file(inout device.data, offset, xor),
         FileId::Wal => corrupt_file(inout device.wal, offset, xor),
     }
 }
 
-fn mutate(inout device: SimDevice) -> Result[bool, DeviceError] {
+fn mutate(
+    inout device.{crashed, stats.ops, limit, limited}: SimDevice
+) -> Result[bool, DeviceError] {
     if device.crashed || (device.limited && device.stats.ops >= device.limit) {
         device.crashed = true;
         return Result::Err(crashed());
@@ -432,13 +429,35 @@ pub fn sim_read_at(
     }
 }
 
-fn write_to(inout file: SimFile, offset: u64, in data: Slice[u8]) {
+fn write_to(
+    inout file.{arena, kind, length, offset, start, visible}: SimFile,
+    offset: u64,
+    in data: Slice[u8],
+) {
     apply_write(inout file.visible, offset, in data);
     push_write(inout file, offset, in data);
 }
 
 pub fn sim_write_at(
-    inout device: SimDevice,
+    inout device.{
+        crashed,
+        data.arena,
+        data.kind,
+        data.length,
+        data.offset,
+        data.start,
+        data.visible,
+        limit,
+        limited,
+        stats.ops,
+        stats.writes,
+        wal.arena,
+        wal.kind,
+        wal.length,
+        wal.offset,
+        wal.start,
+        wal.visible
+    }: SimDevice,
     file: FileId,
     offset: u64,
     in data: Slice[u8],
@@ -456,15 +475,32 @@ pub fn sim_write_at(
     Result::Ok(true)
 }
 
-fn set_len_of(inout file: SimFile, length: u64) {
+fn set_len_of(inout file.{arena, kind, length, offset, start, visible}: SimFile, length: u64) {
     file.visible.resize(length, 0);
     push_set_len(inout file, length);
 }
 
 pub fn sim_set_len(
-    inout device: SimDevice,
+    inout device.{
+        crashed,
+        data.arena,
+        data.kind,
+        data.length,
+        data.offset,
+        data.start,
+        data.visible,
+        limit,
+        limited,
+        stats.ops,
+        wal.arena,
+        wal.kind,
+        wal.length,
+        wal.offset,
+        wal.start,
+        wal.visible
+    }: SimDevice,
     file: FileId,
-    length: u64
+    length: u64,
 ) -> Result[bool, DeviceError] {
     if length > MAX_SIM_FILE {
         return Result::Err(io_text(in FILE_LIMIT_TEXT));
@@ -477,7 +513,7 @@ pub fn sim_set_len(
     Result::Ok(true)
 }
 
-fn sync_of(inout file: SimFile) {
+fn sync_of(inout file.{arena, durable, kind, length, offset, start, visible}: SimFile) {
     file.durable.clear();
     file.durable.extend(in file.visible.as_slice());
     file.kind.clear();
@@ -488,7 +524,30 @@ fn sync_of(inout file: SimFile) {
 }
 
 // Makes every earlier write and length change of `file` durable.
-pub fn sim_sync(inout device: SimDevice, file: FileId) -> Result[bool, DeviceError] {
+pub fn sim_sync(
+    inout device.{
+        crashed,
+        data.arena,
+        data.durable,
+        data.kind,
+        data.length,
+        data.offset,
+        data.start,
+        data.visible,
+        limit,
+        limited,
+        stats.ops,
+        stats.syncs,
+        wal.arena,
+        wal.durable,
+        wal.kind,
+        wal.length,
+        wal.offset,
+        wal.start,
+        wal.visible
+    }: SimDevice,
+    file: FileId,
+) -> Result[bool, DeviceError] {
     mutate(inout device)?;
     device.stats.syncs = device.stats.syncs +% 1;
     match file {

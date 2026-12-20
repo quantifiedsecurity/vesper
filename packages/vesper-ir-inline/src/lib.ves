@@ -699,43 +699,57 @@ fn read_pattern(
     inout patterns: ChunkSeq[u64],
 ) -> u64 {
     let kind = reader.word(in bytes);
-    let mut body: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let start = patterns.len();
+    patterns.push(kind);
+    patterns.push(0);
+    patterns.push(0);
     if kind == PK_BIND {
-        body.push(w(sym(in symbols, reader.word(in bytes))));
+        patterns.push(w(sym(in symbols, reader.word(in bytes))));
     } else if kind == PK_TUPLE {
         let n = reader.word(in bytes);
-        body.push(n);
+        patterns.push(n);
+        let slots = patterns.len();
         for i in 0..n {
+            patterns.push(0);
+        }
+        for i in 0..n {
+            let slot = add(slots, i);
             let child = read_pattern(inout reader, in bytes, in symbols, inout patterns);
-            body.push(child);
+            patterns.try_set(slot, child);
         }
     } else if kind == PK_CTOR {
-        body.push(w(sym(in symbols, reader.word(in bytes))));
-        body.push(reader.word(in bytes));
+        patterns.push(w(sym(in symbols, reader.word(in bytes))));
+        patterns.push(reader.word(in bytes));
         let n = reader.word(in bytes);
-        body.push(n);
+        patterns.push(n);
+        let slots = patterns.len();
         for i in 0..n {
-            body.push(w(sym(in symbols, reader.word(in bytes))));
+            patterns.push(0);
+            patterns.push(0);
+        }
+        for i in 0..n {
+            let slot = add(slots, i *% 2);
+            patterns.try_set(slot, w(sym(in symbols, reader.word(in bytes))));
             let child = read_pattern(inout reader, in bytes, in symbols, inout patterns);
-            body.push(child);
+            patterns.try_set(inc(slot), child);
         }
     } else if kind == PK_RANGE {
+        let slots = patterns.len();
+        patterns.push(0);
+        patterns.push(0);
         let first = read_pattern(inout reader, in bytes, in symbols, inout patterns);
         let last = read_pattern(inout reader, in bytes, in symbols, inout patterns);
-        body.push(first);
-        body.push(last);
+        patterns.try_set(slots, first);
+        patterns.try_set(inc(slots), last);
     } else if kind == PK_LIT {
-        read_literal(inout reader, in bytes, inout body);
-        body.push(reader.word(in bytes));
+        read_literal(inout reader, in bytes, inout patterns);
+        patterns.push(reader.word(in bytes));
     }
     let span_start = reader.word(in bytes);
     let span_end = reader.word(in bytes);
-    let at = patterns.len();
-    patterns.push(kind);
-    patterns.push(span_start);
-    patterns.push(span_end);
-    patterns.extend(in body.as_slice());
-    at
+    patterns.try_set(inc(start), span_start);
+    patterns.try_set(add(start, 2), span_end);
+    start
 }
 
 fn read_args(
@@ -934,7 +948,8 @@ fn read_function(
             prog.ids.push(n32(reader.word(in bytes)));
         }
         let inst_count = reader.word(in bytes);
-        let mut inst_ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let inst_start = n32(prog.ids.len());
+        prog.ids.resize(add(w(inst_start), inst_count), 0);
         for inst_index in 0..inst_count {
             let dest = n32(reader.word(in bytes));
             let ty = n32(reader.word(in bytes));
@@ -945,7 +960,7 @@ fn read_function(
             let op = n8(reader.word(in bytes));
             let ops_at = n32(prog.ops.len());
             read_op(inout reader, in bytes, in symbols, inout prog, op);
-            inst_ids.push(n32(prog.insts.len()));
+            set_u32(inout prog.ids, add(w(inst_start), inst_index), n32(prog.insts.len()));
             prog.insts.push(Inst {
                 dest,
                 ty,
@@ -957,8 +972,7 @@ fn read_function(
                 ops_at,
             });
         }
-        let inst_start = n32(prog.ids.len());
-        prog.ids.extend(in inst_ids.as_slice());
+
         let term = n8(reader.word(in bytes));
         let term_at = n32(prog.ops.len());
         read_terminator(inout reader, in bytes, in symbols, inout prog, term);
@@ -1127,6 +1141,8 @@ pub fn read_input(in bytes: Slice[u8]) -> Prog {
             row,
         });
     }
+    symbols.clear();
+    prog.instance_head = symbols;
     index_instances(inout prog);
     prog
 }
@@ -1224,9 +1240,24 @@ fn pattern_binds(in prog: Prog, at: u64, inout r#out: ChunkSeq[u32]) {
 }
 
 fn pattern_binds_any(in prog: Prog, at: u64) -> bool {
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    pattern_binds(in prog, at, inout names);
-    names.len() > 0
+    let kind = prog.pat(at);
+    if kind == PK_BIND {
+        return true;
+    }
+    if kind == PK_TUPLE {
+        for i in 0..prog.pat(add(at, 3)) {
+            if pattern_binds_any(in prog, prog.pat(add(add(at, 4), i))) {
+                return true;
+            }
+        }
+    } else if kind == PK_CTOR {
+        for i in 0..prog.pat(add(at, 5)) {
+            if pattern_binds_any(in prog, prog.pat(add(add(at, 7), i *% 2))) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ----- names --------------------------------------------------------------------
@@ -1587,21 +1618,80 @@ fn own_handles(in prog: Prog, fun_index: u32) -> u64 {
 // `handles` (count = true) or the handler graphs' part of
 // `cost_with_handlers` (count = false): over every graph `fun_index` holds,
 // transitively, each once.
-fn handler_sum(in prog: Prog, fun_index: u32, count: bool) -> u64 {
+struct InlineScratch {
+    graphs: ChunkSeq[u32],
+    nested_keys: ChunkSeq[u32],
+    nested_units: ChunkSeq[u64],
+    members: ChunkSeq[u32],
+    pending: ChunkSeq[u32],
+    succ: ChunkSeq[u32],
+    work: ChunkSeq[u32],
+    generics: ChunkSeq[u32],
+    replaced: ChunkSeq[u32],
+    bound: ChunkSeq[u32],
+    prefix: ChunkSeq[u32],
+    rest: ChunkSeq[u32],
+    own_params: ChunkSeq[u32],
+    cont_params: ChunkSeq[u32],
+    inst_ids: ChunkSeq[u32],
+    block_params: ChunkSeq[u32],
+    words: ChunkSeq[u64],
+    stable: ChunkSeq[u32],
+    distinct: ChunkSeq[u32],
+    counts: ChunkSeq[u32],
+    pred_from: ChunkSeq[u32],
+    pred_to: ChunkSeq[u32],
+    targets: ChunkSeq[u32],
+}
+
+fn inline_scratch() -> InlineScratch {
+    InlineScratch {
+        graphs: ChunkSeq::new[u32](),
+        nested_keys: ChunkSeq::new[u32](),
+        nested_units: ChunkSeq::new[u64](),
+        members: ChunkSeq::new[u32](),
+        pending: ChunkSeq::new[u32](),
+        succ: ChunkSeq::new[u32](),
+        work: ChunkSeq::new[u32](),
+        generics: ChunkSeq::new[u32](),
+        replaced: ChunkSeq::new[u32](),
+        bound: ChunkSeq::new[u32](),
+        prefix: ChunkSeq::new[u32](),
+        rest: ChunkSeq::new[u32](),
+        own_params: ChunkSeq::new[u32](),
+        cont_params: ChunkSeq::new[u32](),
+        inst_ids: ChunkSeq::new[u32](),
+        block_params: ChunkSeq::new[u32](),
+        words: ChunkSeq::new[u64](),
+        stable: ChunkSeq::new[u32](),
+        distinct: ChunkSeq::new[u32](),
+        counts: ChunkSeq::new[u32](),
+        pred_from: ChunkSeq::new[u32](),
+        pred_to: ChunkSeq::new[u32](),
+        targets: ChunkSeq::new[u32](),
+    }
+}
+
+fn handler_sum(
+    inout scratch.{pending}: InlineScratch,
+    in prog: Prog,
+    fun_index: u32,
+    count: bool,
+) -> u64 {
     let mut total: u64 = 0;
     if count {
         total = own_handles(in prog, fun_index);
     }
-    let mut pending: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    handler_graphs(in prog, fun_index, inout pending);
+    scratch.pending.clear();
+    handler_graphs(in prog, fun_index, inout scratch.pending);
     let mut seen = map_new(16);
     loop {
-        let n = pending.len();
+        let n = scratch.pending.len();
         if n == 0 {
             break;
         }
-        let name = u32_at(in pending, sub(n, 1));
-        pending.truncate(sub(n, 1));
+        let name = u32_at(in scratch.pending, sub(n, 1));
+        scratch.pending.truncate(sub(n, 1));
         if seen.get(w(name)) != NONE32 {
             continue;
         }
@@ -1615,7 +1705,7 @@ fn handler_sum(in prog: Prog, fun_index: u32, count: bool) -> u64 {
         } else {
             total = add(total, cost(in prog, Tgt { fun_index: graph_fun, instance: NONE32 }));
         }
-        handler_graphs(in prog, graph_fun, inout pending);
+        handler_graphs(in prog, graph_fun, inout scratch.pending);
     }
     total
 }
@@ -2078,6 +2168,7 @@ fn raises_untyped(in prog: Prog, fun_index: u32) -> bool {
 
 // `site_bindings`: the bindings for a call, or why it stays a call.
 fn site_bindings(
+    inout scratch.{bound, generics, replaced}: InlineScratch,
     in prog: Prog,
     caller_index: u32,
     target: Tgt,
@@ -2098,21 +2189,25 @@ fn site_bindings(
         return R_SITE_ROW;
     }
     if caller.bound_count != 0 {
-        let mut generics: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        scratch.generics.clear();
         for k in 0..w(caller.bound_count) {
-            generics.push(prog.id(add(w(caller.bound_start), k)));
+            scratch.generics.push(prog.id(add(w(caller.bound_start), k)));
         }
         for v in 0..w(func.value_count) {
             let callee_ty = prog.value_ty(func, v);
             if callee_ty != NONE32
-                && mentions_names(in prog, prog.map(target.instance, callee_ty), in generics)
+                && mentions_names(
+                    in prog,
+                    prog.map(target.instance, callee_ty),
+                    in scratch.generics,
+                )
             {
                 return R_SITE_GENERICS;
             }
         }
         for k in 0..w(func.local_count) {
             let callee_ty = u32_at(in prog.local_types, add(w(func.local_start), k));
-            if mentions_names(in prog, prog.map(target.instance, callee_ty), in generics) {
+            if mentions_names(in prog, prog.map(target.instance, callee_ty), in scratch.generics) {
                 return R_SITE_GENERICS;
             }
         }
@@ -2159,34 +2254,38 @@ fn site_bindings(
     }
     // A borrowed parameter is replaced by the caller's place, so the callee
     // must never re-bind its name.
-    let mut replaced: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.replaced.clear();
     for k in 0..arg_count {
         if r#out.is_place(k) {
-            replaced.push(prog.param(func, k).name);
+            scratch.replaced.push(prog.param(func, k).name);
         }
     }
-    if replaced.len() > 0 {
-        let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if scratch.replaced.len() > 0 {
+        scratch.bound.clear();
         for block in 0..w(func.block_count) {
             let block_row = prog.block(func, block);
             for k in 0..w(block_row.inst_count) {
                 let inst = prog.inst_of(block_row, k);
                 if inst.op == O_BIND {
-                    pattern_binds(in prog, prog.op(inc(w(inst.ops_at))), inout bound);
+                    pattern_binds(in prog, prog.op(inc(w(inst.ops_at))), inout scratch.bound);
                 }
             }
             if block_row.term == T_MATCH {
                 let term_at = w(block_row.term_at);
                 let arms = prog.op(inc(term_at));
                 for j in 0..arms {
-                    pattern_binds(in prog, prog.op(add(add(term_at, 2), j *% 2)), inout bound);
+                    pattern_binds(
+                        in prog,
+                        prog.op(add(add(term_at, 2), j *% 2)),
+                        inout scratch.bound,
+                    );
                 }
             }
         }
-        for j in 0..bound.len() {
-            let bound_name = u32_at(in bound, j);
-            for k in 0..replaced.len() {
-                if u32_at(in replaced, k) == bound_name {
+        for j in 0..scratch.bound.len() {
+            let bound_name = u32_at(in scratch.bound, j);
+            for k in 0..scratch.replaced.len() {
+                if u32_at(in scratch.replaced, k) == bound_name {
                     return R_SITE_REBIND;
                 }
             }
@@ -2385,14 +2484,18 @@ impl Assoc {
 
 // `stable_locals`: names bound once (or a parameter never re-bound), never
 // written or lent `inout`; empty when the callee has a handle or closure.
-fn stable_locals(in prog: Prog, func: Fun, inout r#out: ChunkSeq[u32]) {
+fn stable_locals(
+    inout scratch.{bound, counts, distinct, stable}: InlineScratch,
+    in prog: Prog,
+    func: Fun,
+) {
     let mut slot_of = map_new(64);
-    let mut distinct: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut counts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.distinct.clear();
+    scratch.counts.clear();
     let mut unstable = map_new(16);
-    let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.bound.clear();
     for k in 0..w(func.param_count) {
-        bound.push(prog.param(func, k).name);
+        scratch.bound.push(prog.param(func, k).name);
     }
     for block in 0..w(func.block_count) {
         let block_row = prog.block(func, block);
@@ -2400,7 +2503,7 @@ fn stable_locals(in prog: Prog, func: Fun, inout r#out: ChunkSeq[u32]) {
             let inst = prog.inst_of(block_row, k);
             let ops_at = w(inst.ops_at);
             if inst.op == O_BIND {
-                pattern_binds(in prog, prog.op(inc(ops_at)), inout bound);
+                pattern_binds(in prog, prog.op(inc(ops_at)), inout scratch.bound);
             } else if inst.op == O_WRITE {
                 unstable.set(prog.op(inc(ops_at)), 1);
             } else if has_args(inst.op) {
@@ -2414,7 +2517,7 @@ fn stable_locals(in prog: Prog, func: Fun, inout r#out: ChunkSeq[u32]) {
                     at = arg_end(in prog, at);
                 }
             } else if inst.op == O_HANDLE || inst.op == O_CLOSURE {
-                r#out.clear();
+                scratch.stable.clear();
                 return;
             }
         }
@@ -2422,27 +2525,27 @@ fn stable_locals(in prog: Prog, func: Fun, inout r#out: ChunkSeq[u32]) {
             let term_at = w(block_row.term_at);
             let arms = prog.op(inc(term_at));
             for j in 0..arms {
-                pattern_binds(in prog, prog.op(add(add(term_at, 2), j *% 2)), inout bound);
+                pattern_binds(in prog, prog.op(add(add(term_at, 2), j *% 2)), inout scratch.bound);
             }
         }
     }
     // Count binds per name, sorted (parameters once each).
-    for j in 0..bound.len() {
-        let name = u32_at(in bound, j);
+    for j in 0..scratch.bound.len() {
+        let name = u32_at(in scratch.bound, j);
         let slot = slot_of.get(w(name));
         if slot == NONE32 {
-            slot_of.set(w(name), n32(distinct.len()));
-            distinct.push(name);
-            counts.push(1);
+            slot_of.set(w(name), n32(scratch.distinct.len()));
+            scratch.distinct.push(name);
+            scratch.counts.push(1);
         } else {
-            set_u32(inout counts, w(slot), inc32(u32_at(in counts, w(slot))));
+            set_u32(inout scratch.counts, w(slot), inc32(u32_at(in scratch.counts, w(slot))));
         }
     }
-    r#out.clear();
-    for j in 0..distinct.len() {
-        let name = u32_at(in distinct, j);
-        if u32_at(in counts, j) == 1 && unstable.get(w(name)) == NONE32 {
-            r#out.push(name);
+    scratch.stable.clear();
+    for j in 0..scratch.distinct.len() {
+        let name = u32_at(in scratch.distinct, j);
+        if u32_at(in scratch.counts, j) == 1 && unstable.get(w(name)) == NONE32 {
+            scratch.stable.push(name);
         }
     }
 }
@@ -2679,10 +2782,10 @@ fn eval_terminator(
 
 // Visits the live blocks once each, in discovery order.
 fn fold_round(
+    inout scratch.{succ, work, stable}: InlineScratch,
     inout prog: Prog,
     target: Tgt,
     in kept: Assoc,
-    in stable: ChunkSeq[u32],
     in params: ChunkSeq[Kn],
 ) -> Round {
     let block_count = w(prog.fun(target.fun_index).block_count);
@@ -2702,17 +2805,17 @@ fn fold_round(
     }
     round.values.extend(in params.as_slice());
     set_u8(inout round.live, 0, 1);
-    let mut work: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    work.push(0);
+    scratch.work.clear();
+    scratch.work.push(0);
     let mut seen = zeros8(block_count);
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.succ.clear();
     loop {
-        let pending = work.len();
+        let pending = scratch.work.len();
         if pending == 0 {
             break;
         }
-        let block = w(u32_at(in work, sub(pending, 1)));
-        work.truncate(sub(pending, 1));
+        let block = w(u32_at(in scratch.work, sub(pending, 1)));
+        scratch.work.truncate(sub(pending, 1));
         if u8_at(in seen, block) != 0 {
             continue;
         }
@@ -2727,7 +2830,7 @@ fn fold_round(
         }
         for k in 0..w(block_row.inst_count) {
             let inst = prog.inst_of(block_row, k);
-            let known = eval_inst(inout prog, target, inst, inout round, in stable);
+            let known = eval_inst(inout prog, target, inst, inout round, in scratch.stable);
             if known.kind != 0 {
                 set_kn(inout round.values, w(inst.dest), known);
             }
@@ -2735,14 +2838,14 @@ fn fold_round(
                 break;
             }
         }
-        succ.clear();
+        scratch.succ.clear();
         if !ends {
-            eval_terminator(inout prog, block_row, block, inout round, inout succ);
+            eval_terminator(inout prog, block_row, block, inout round, inout scratch.succ);
         }
-        for j in 0..succ.len() {
-            let successor = u32_at(in succ, j);
+        for j in 0..scratch.succ.len() {
+            let successor = u32_at(in scratch.succ, j);
             set_u8(inout round.live, w(successor), 1);
-            work.push(successor);
+            scratch.work.push(successor);
         }
     }
     round
@@ -2813,6 +2916,7 @@ fn same_round(in left: Round, in right: Round, block_count: u64, value_count: u6
 // `site::fold`. `settled` is false when there is nothing to fold or the
 // propagation did not settle (the result is then `folded_none`).
 fn fold(
+    inout scratch.{bound, counts, distinct, stable, succ, work}: InlineScratch,
     inout prog: Prog,
     caller_index: u32,
     target: Tgt,
@@ -2831,19 +2935,19 @@ fn fold(
     if !wanted {
         return folded_none(block_count);
     }
-    let mut stable: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    stable_locals(in prog, func, inout stable);
-    let kept = fold_seeds(inout prog, caller_index, target, in bindings, in stable);
+    scratch.stable.clear();
+    stable_locals(inout scratch, in prog, func);
+    let kept = fold_seeds(inout prog, caller_index, target, in bindings, in scratch.stable);
     if kept.keys.is_empty() {
         return folded_none(block_count);
     }
     let value_count = value_bound(in prog, func);
     let mut params: ChunkSeq[Kn] = ChunkSeq::new[Kn]();
     params.resize(value_count, unknown());
-    let mut prev = fold_round(inout prog, target, in kept, in stable, in params);
+    let mut prev = fold_round(inout scratch, inout prog, target, in kept, in params);
     params = round_params(in prog, func, in prev, value_count);
     for round in 1..FOLD_ROUNDS {
-        let current = fold_round(inout prog, target, in kept, in stable, in params);
+        let current = fold_round(inout scratch, inout prog, target, in kept, in params);
         let next = round_params(in prog, func, in current, value_count);
         if same_round(in current, in prev, block_count, value_count)
             && same_kns(in next, in params, value_count)
@@ -2930,6 +3034,7 @@ fn pure(in prog: Prog, target: Tgt, func: Fun, inst: Inst) -> bool {
 // `site::reach`: blocks reachable from `from` under `folded`, without the edge
 // cut_block -> cut_successor (cut_block NONE32: no cut).
 fn reach(
+    inout scratch.{succ, work}: InlineScratch,
     in prog: Prog,
     func: Fun,
     in folded: Folded,
@@ -2939,25 +3044,25 @@ fn reach(
 ) -> ChunkSeq[u8] {
     let n = w(func.block_count);
     let mut seen = zeros8(n);
-    let mut work: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    work.push(from);
+    scratch.work.clear();
+    scratch.succ.clear();
+    scratch.work.push(from);
     loop {
-        let pending = work.len();
+        let pending = scratch.work.len();
         if pending == 0 {
             break;
         }
-        let block = u32_at(in work, sub(pending, 1));
-        work.truncate(sub(pending, 1));
+        let block = u32_at(in scratch.work, sub(pending, 1));
+        scratch.work.truncate(sub(pending, 1));
         if u8_at(in seen, w(block)) != 0 || u8_at(in folded.live, w(block)) == 0 {
             continue;
         }
         set_u8(inout seen, w(block), 1);
-        folded_successors(in prog, func, in folded, w(block), inout succ);
-        for k in 0..succ.len() {
-            let next = u32_at(in succ, k);
+        folded_successors(in prog, func, in folded, w(block), inout scratch.succ);
+        for k in 0..scratch.succ.len() {
+            let next = u32_at(in scratch.succ, k);
             if !(cut_block == block && cut_successor == next) {
-                work.push(next);
+                scratch.work.push(next);
             }
         }
     }
@@ -3003,6 +3108,7 @@ fn pure_blocks(in prog: Prog, target: Tgt, func: Fun) -> ChunkSeq[u8] {
 // Marks the pure head of `func`: the live entry block when it is pure, then
 // every live, pure block whose predecessors are all in the head.
 fn pure_head(
+    inout scratch.{pred_from, pred_to, succ}: InlineScratch,
     in prog: Prog,
     func: Fun,
     in folded: Folded,
@@ -3010,17 +3116,17 @@ fn pure_head(
 ) -> ChunkSeq[u8] {
     let n = w(func.block_count);
     // Each folded edge, as parallel `pred_from -> pred_to` lists.
-    let mut pred_from: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut pred_to: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.pred_from.clear();
+    scratch.pred_to.clear();
+    scratch.succ.clear();
     for block in 0..n {
         if u8_at(in folded.live, block) == 0 {
             continue;
         }
-        folded_successors(in prog, func, in folded, block, inout succ);
-        for k in 0..succ.len() {
-            pred_from.push(n32(block));
-            pred_to.push(u32_at(in succ, k));
+        folded_successors(in prog, func, in folded, block, inout scratch.succ);
+        for k in 0..scratch.succ.len() {
+            scratch.pred_from.push(n32(block));
+            scratch.pred_to.push(u32_at(in scratch.succ, k));
         }
     }
     let mut head = zeros8(n);
@@ -3042,10 +3148,10 @@ fn pure_head(
             }
             let mut any = false;
             let mut all = true;
-            for edge in 0..pred_to.len() {
-                if w(u32_at(in pred_to, edge)) == block {
+            for edge in 0..scratch.pred_to.len() {
+                if w(u32_at(in scratch.pred_to, edge)) == block {
                     any = true;
-                    if u8_at(in head, w(u32_at(in pred_from, edge))) == 0 {
+                    if u8_at(in head, w(u32_at(in scratch.pred_from, edge))) == 0 {
                         all = false;
                     }
                 }
@@ -3111,34 +3217,40 @@ fn split_targets(in prog: Prog, block_row: Blk, inout targets: ChunkSeq[u32]) ->
 }
 
 // `site::split`: the best partial inlining whose copy costs at most `budget`.
-fn split(in prog: Prog, target: Tgt, in folded: Folded, budget: u64) -> Split {
+fn split(
+    inout scratch.{pred_from, pred_to, succ, targets, work}: InlineScratch,
+    in prog: Prog,
+    target: Tgt,
+    in folded: Folded,
+    budget: u64,
+) -> Split {
     let func = prog.fun(target.fun_index);
     if own_handles(in prog, target.fun_index) > 0 {
         return no_split();
     }
     let pure_block = pure_blocks(in prog, target, func);
-    let head = pure_head(in prog, func, in folded, in pure_block);
+    let head = pure_head(inout scratch, in prog, func, in folded, in pure_block);
     let n = w(func.block_count);
     let mut best = no_split();
     let mut best_heavy = false;
-    let mut targets: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.targets.clear();
     for block in 0..n {
         if u8_at(in head, block) == 0 || folded.jump(block) != NONE32 {
             continue;
         }
-        if !split_targets(in prog, prog.block(func, block), inout targets) {
+        if !split_targets(in prog, prog.block(func, block), inout scratch.targets) {
             continue;
         }
-        for k in 0..targets.len() {
-            let cold = u32_at(in targets, k);
+        for k in 0..scratch.targets.len() {
+            let cold = u32_at(in scratch.targets, k);
             if prog.block(func, w(cold)).param_count != 0 {
                 continue;
             }
-            let hot = reach(in prog, func, in folded, 0, n32(block), cold);
+            let hot = reach(inout scratch, in prog, func, in folded, 0, n32(block), cold);
             if u8_at(in hot, w(cold)) != 0 {
                 continue;
             }
-            let from_cold = reach(in prog, func, in folded, cold, NONE32, NONE32);
+            let from_cold = reach(inout scratch, in prog, func, in folded, cold, NONE32, NONE32);
             let mut cold_blocks = zeros8(n);
             for j in 0..n {
                 if u8_at(in from_cold, j) != 0 && u8_at(in hot, j) == 0 {
@@ -3225,11 +3337,14 @@ fn renamed_root(in prog: Prog, in renaming: Rename, root: u64) -> u64 {
 // A renamed copy of the pattern at `at` (`Rename::pattern`).
 fn copy_pattern(inout prog: Prog, in renaming: Rename, at: u64) -> u64 {
     let kind = prog.pat(at);
-    let mut body: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let start = prog.patterns.len();
+    prog.patterns.push(kind);
+    prog.patterns.push(prog.pat(inc(at)));
+    prog.patterns.push(prog.pat(add(at, 2)));
     if kind == PK_BIND {
         let name = prog.pat(add(at, 3));
         let new_name = renaming.names.get(name);
-        body.push(
+        prog.patterns.push(
             if new_name != NONE32 {
                 w(new_name)
             } else {
@@ -3238,37 +3353,46 @@ fn copy_pattern(inout prog: Prog, in renaming: Rename, at: u64) -> u64 {
         );
     } else if kind == PK_TUPLE {
         let n = prog.pat(add(at, 3));
-        body.push(n);
+        prog.patterns.push(n);
+        let slots = prog.patterns.len();
         for i in 0..n {
+            prog.patterns.push(0);
+        }
+        for i in 0..n {
+            let slot = add(slots, i);
             let child = copy_pattern(inout prog, in renaming, prog.pat(add(add(at, 4), i)));
-            body.push(child);
+            prog.patterns.try_set(slot, child);
         }
     } else if kind == PK_CTOR {
-        body.push(prog.pat(add(at, 3)));
-        body.push(prog.pat(add(at, 4)));
+        prog.patterns.push(prog.pat(add(at, 3)));
+        prog.patterns.push(prog.pat(add(at, 4)));
         let n = prog.pat(add(at, 5));
-        body.push(n);
+        prog.patterns.push(n);
+        let slots = prog.patterns.len();
         for i in 0..n {
-            body.push(prog.pat(add(add(at, 6), i *% 2)));
+            prog.patterns.push(0);
+            prog.patterns.push(0);
+        }
+        for i in 0..n {
+            let slot = add(slots, i *% 2);
+            prog.patterns.try_set(slot, prog.pat(add(add(at, 6), i *% 2)));
             let child = copy_pattern(inout prog, in renaming, prog.pat(add(add(at, 7), i *% 2)));
-            body.push(child);
+            prog.patterns.try_set(inc(slot), child);
         }
     } else if kind == PK_RANGE {
+        let slots = prog.patterns.len();
+        prog.patterns.push(0);
+        prog.patterns.push(0);
         let first = copy_pattern(inout prog, in renaming, prog.pat(add(at, RANGE_FIRST)));
         let last = copy_pattern(inout prog, in renaming, prog.pat(add(at, RANGE_LAST)));
-        body.push(first);
-        body.push(last);
+        prog.patterns.try_set(slots, first);
+        prog.patterns.try_set(inc(slots), last);
     } else if kind == PK_LIT {
         for i in 0..4 {
-            body.push(prog.pat(add(add(at, 3), i)));
+            prog.patterns.push(prog.pat(add(add(at, 3), i)));
         }
     }
-    let r#out = prog.patterns.len();
-    prog.patterns.push(kind);
-    prog.patterns.push(prog.pat(inc(at)));
-    prog.patterns.push(prog.pat(add(at, 2)));
-    prog.patterns.extend(in body.as_slice());
-    r#out
+    start
 }
 
 fn put_args(inout prog: Prog, in renaming: Rename, start: u64) {
@@ -3417,6 +3541,15 @@ fn new_inst(inout prog.{insts}: Prog, inst: Inst) -> u32 {
 // Replace the call at instruction `call_index` of caller block `block` with the
 // target's body (`splice`). Returns the first block copied.
 fn splice(
+    inout scratch.{
+        block_params,
+        cont_params,
+        inst_ids,
+        own_params,
+        prefix,
+        rest,
+        words
+    }: InlineScratch,
     inout prog: Prog,
     caller_index: u32,
     block: u64,
@@ -3474,13 +3607,13 @@ fn splice(
     let block_row = prog.block(prog.fun(caller_index), block);
     let call_id = prog.id(add(w(block_row.inst_start), call_index));
     let call = prog.inst(call_id);
-    let mut prefix: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.prefix.clear();
     for k in 0..call_index {
-        prefix.push(prog.id(add(w(block_row.inst_start), k)));
+        scratch.prefix.push(prog.id(add(w(block_row.inst_start), k)));
     }
-    let mut rest: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.rest.clear();
     for k in inc(call_index)..w(block_row.inst_count) {
-        rest.push(prog.id(add(w(block_row.inst_start), k)));
+        scratch.rest.push(prog.id(add(w(block_row.inst_start), k)));
     }
     for k in 0..w(callee.param_count) {
         if bindings.is_place(k) {
@@ -3511,37 +3644,44 @@ fn splice(
                 ops_at,
             },
         );
-        prefix.push(id);
+        scratch.prefix.push(id);
     }
     let jump_term_at = n32(prog.ops.len());
     prog.ops.push(first);
     prog.ops.push(0);
     let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
     // The caller's block keeps its parameters.
-    let mut own_params: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.own_params.clear();
     for k in 0..w(block_row.param_count) {
-        own_params.push(prog.id(add(w(block_row.param_start), k)));
+        scratch.own_params.push(prog.id(add(w(block_row.param_start), k)));
     }
-    let prefix_block = new_block(inout prog, in own_params, in prefix, T_JUMP, jump_term_at);
+    let prefix_block = new_block(
+        inout prog,
+        in scratch.own_params,
+        in scratch.prefix,
+        T_JUMP,
+        jump_term_at,
+    );
     set_block(inout prog, caller_index, block, prefix_block);
-    let mut cont_params: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    cont_params.push(call.dest);
+    scratch.cont_params.clear();
+    scratch.cont_params.push(call.dest);
     let cont_block = new_block(
         inout prog,
-        in cont_params,
-        in rest,
+        in scratch.cont_params,
+        in scratch.rest,
         block_row.term,
         block_row.term_at,
     );
     push_block(inout prog, caller_index, cont_block);
     let cold_block = add(first, w(callee.block_count));
-    let mut inst_ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut block_params: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.inst_ids.clear();
+    scratch.block_params.clear();
     for k in 0..w(callee.block_count) {
         let source = prog.block(callee, k);
-        block_params.clear();
+        scratch.block_params.clear();
         for j in 0..w(source.param_count) {
-            block_params.push(n32(add(w(prog.id(add(w(source.param_start), j))), next_value)));
+            scratch.block_params
+                .push(n32(add(w(prog.id(add(w(source.param_start), j))), next_value)));
         }
         let keep = if split_plan.found {
             u8_at(in split_plan.hot_blocks, k) != 0
@@ -3549,11 +3689,11 @@ fn splice(
             u8_at(in folded.live, k) != 0
         };
         if !keep {
-            let id = new_block(inout prog, in block_params, in empty, T_UNREACHABLE, 0);
+            let id = new_block(inout prog, in scratch.block_params, in empty, T_UNREACHABLE, 0);
             push_block(inout prog, caller_index, id);
             continue;
         }
-        inst_ids.clear();
+        scratch.inst_ids.clear();
         let mut exit_term_at = NONE32;
         for j in 0..w(source.inst_count) {
             let source_inst = prog.inst_of(source, j);
@@ -3577,7 +3717,7 @@ fn splice(
                     ops_at,
                 },
             );
-            inst_ids.push(id);
+            scratch.inst_ids.push(id);
         }
         let mut term = T_JUMP;
         let mut term_at = exit_term_at;
@@ -3626,17 +3766,17 @@ fn splice(
                 } else if source.term == T_MATCH {
                     term = T_MATCH;
                     let arms = prog.op(inc(source_term_at));
-                    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                    words.push(add(prog.op(source_term_at), next_value));
-                    words.push(arms);
+                    scratch.words.clear();
+                    scratch.words.push(add(prog.op(source_term_at), next_value));
+                    scratch.words.push(arms);
                     for j in 0..arms {
                         let pattern_at = copy_pattern(
                             inout prog,
                             in renaming,
                             prog.op(add(add(source_term_at, 2), j *% 2)),
                         );
-                        words.push(pattern_at);
-                        words.push(target(
+                        scratch.words.push(pattern_at);
+                        scratch.words.push(target(
                             in split_plan,
                             k,
                             prog.op(add(add(source_term_at, 3), j *% 2)),
@@ -3645,13 +3785,13 @@ fn splice(
                         ));
                     }
                     term_at = n32(prog.ops.len());
-                    prog.ops.extend(in words.as_slice());
+                    prog.ops.extend(in scratch.words.as_slice());
                 } else {
                     term = T_UNREACHABLE;
                 }
             }
         }
-        let id = new_block(inout prog, in block_params, in inst_ids, term, term_at);
+        let id = new_block(inout prog, in scratch.block_params, in scratch.inst_ids, term, term_at);
         push_block(inout prog, caller_index, id);
     }
     if split_plan.found {
@@ -3675,10 +3815,10 @@ fn splice(
                 ops_at: call.ops_at,
             },
         );
-        inst_ids.clear();
-        inst_ids.push(again);
+        scratch.inst_ids.clear();
+        scratch.inst_ids.push(again);
         let term_at = put_back(inout prog, continuation, dest);
-        let id = new_block(inout prog, in empty, in inst_ids, T_JUMP, term_at);
+        let id = new_block(inout prog, in empty, in scratch.inst_ids, T_JUMP, term_at);
         push_block(inout prog, caller_index, id);
     }
     first
@@ -3855,22 +3995,27 @@ fn owns_sequence(in prog: Prog, target: Tgt) -> bool {
 
 // `cold_block`: block `candidate` of function `fun_index` is on no cycle, and some path
 // from the entry leaves the function without passing it.
-fn cold_block(in prog: Prog, fun_index: u32, candidate: u64) -> bool {
+fn cold_block(
+    inout scratch.{succ, work}: InlineScratch,
+    in prog: Prog,
+    fun_index: u32,
+    candidate: u64,
+) -> bool {
     if candidate == 0 {
         return false;
     }
     let func = prog.fun(fun_index);
     let block_count = w(func.block_count);
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.succ.clear();
     // On a cycle: `candidate` is reachable from its own successors.
     let mut seen = zeros8(block_count);
-    let mut work: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    successors(in prog, prog.block(func, candidate), inout succ);
-    for k in 0..succ.len() {
-        work.push(u32_at(in succ, k));
+    scratch.work.clear();
+    successors(in prog, prog.block(func, candidate), inout scratch.succ);
+    for k in 0..scratch.succ.len() {
+        scratch.work.push(u32_at(in scratch.succ, k));
     }
     loop {
-        let block = match work.pop() {
+        let block = match scratch.work.pop() {
             Option::Some(popped) => w(popped),
             Option::None => break,
         };
@@ -3881,16 +4026,16 @@ fn cold_block(in prog: Prog, fun_index: u32, candidate: u64) -> bool {
             return false;
         }
         set_u8(inout seen, block, 1);
-        successors(in prog, prog.block(func, block), inout succ);
-        for j in 0..succ.len() {
-            work.push(u32_at(in succ, j));
+        successors(in prog, prog.block(func, block), inout scratch.succ);
+        for j in 0..scratch.succ.len() {
+            scratch.work.push(u32_at(in scratch.succ, j));
         }
     }
     // A path from the entry that avoids `candidate` and leaves the function.
     let mut seen_from_entry = zeros8(block_count);
-    work.push(0);
+    scratch.work.push(0);
     loop {
-        let block = match work.pop() {
+        let block = match scratch.work.pop() {
             Option::Some(popped) => w(popped),
             Option::None => break,
         };
@@ -3908,9 +4053,9 @@ fn cold_block(in prog: Prog, fun_index: u32, candidate: u64) -> bool {
                 return true;
             }
         }
-        successors(in prog, block_row, inout succ);
-        for j in 0..succ.len() {
-            work.push(u32_at(in succ, j));
+        successors(in prog, block_row, inout scratch.succ);
+        for j in 0..scratch.succ.len() {
+            scratch.work.push(u32_at(in scratch.succ, j));
         }
     }
     false
@@ -3918,6 +4063,30 @@ fn cold_block(in prog: Prog, fun_index: u32, candidate: u64) -> bool {
 
 // `inline_into`: inline the eligible calls of caller `caller_index`.
 fn inline_into(
+    inout scratch.{
+        block_params,
+        bound,
+        cont_params,
+        counts,
+        distinct,
+        generics,
+        inst_ids,
+        members,
+        nested_keys,
+        nested_units,
+        own_params,
+        pending,
+        pred_from,
+        pred_to,
+        prefix,
+        replaced,
+        rest,
+        stable,
+        succ,
+        targets,
+        words,
+        work
+    }: InlineScratch,
     inout prog: Prog,
     caller_index: u32,
     in callee_why: ChunkSeq[u32],
@@ -4000,6 +4169,7 @@ fn inline_into(
             }
             if why == R_OK {
                 why = site_bindings(
+                    inout scratch,
                     in prog,
                     caller_index,
                     target,
@@ -4010,14 +4180,21 @@ fn inline_into(
             }
             if why == R_OK
                 && owns_sequence(in prog, target)
-                && cold_block(in prog, caller_index, block)
+                && cold_block(inout scratch, in prog, caller_index, block)
             {
                 why = R_SITE_COLD;
             }
             if why == R_OK {
-                let handlers = handler_sum(in prog, callee, false);
+                let handlers = handler_sum(inout scratch, in prog, callee, false);
                 let mut folded_ok = false;
-                folded = fold(inout prog, caller_index, target, in bindings, inout folded_ok);
+                folded = fold(
+                    inout scratch,
+                    inout prog,
+                    caller_index,
+                    target,
+                    in bindings,
+                    inout folded_ok,
+                );
                 let at_site = add(folded_cost(in prog, target, in folded), handlers);
                 let single = u64_at(in sites, w(callee)) == 1;
                 let fits = at_site <= prog.small_callee
@@ -4026,7 +4203,13 @@ fn inline_into(
                     cost_here = at_site;
                 } else {
                     if handlers == 0 && partial_ok(in prog, target, in bindings) {
-                        split_plan = split(in prog, target, in folded, prog.small_callee);
+                        split_plan = split(
+                            inout scratch,
+                            in prog,
+                            target,
+                            in folded,
+                            prog.small_callee,
+                        );
                     }
                     if split_plan.found {
                         cost_here = split_plan.hot_cost;
@@ -4059,7 +4242,8 @@ fn inline_into(
                 if add(added, cost_here) > prog.caller_growth
                     || add(report.added, cost_here) > prog.program_growth
                     || over_cap
-                    || add(handles_added, handler_sum(in prog, callee, true)) > prog.caller_handles
+                    || add(handles_added, handler_sum(inout scratch, in prog, callee, true))
+                        > prog.caller_handles
                 {
                     why = R_GROWTH;
                 }
@@ -4071,6 +4255,7 @@ fn inline_into(
             }
             serial = inc(serial);
             let first = splice(
+                inout scratch,
                 inout prog,
                 caller_index,
                 block,
@@ -4092,28 +4277,32 @@ fn inline_into(
                 set_u8(inout spliced, k, 1);
             }
             added = add(added, cost_here);
-            handles_added = add(handles_added, handler_sum(in prog, callee, true));
+            handles_added = add(handles_added, handler_sum(inout scratch, in prog, callee, true));
             report.added = add(report.added, cost_here);
             report.sites = inc(report.sites);
             // nested = contents[target], taken before the caller's update
-            let mut nested_keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let mut nested_units: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            scratch.nested_keys.clear();
+            scratch.nested_units.clear();
             let mut entry = u32_at(in report.contents_head, w(callee));
             loop {
                 if entry == NONE32 {
                     break;
                 }
-                nested_keys.push(u32_at(in report.contents_callee, w(entry)));
-                nested_units.push(u64_at(in report.contents_units, w(entry)));
+                scratch.nested_keys.push(u32_at(in report.contents_callee, w(entry)));
+                scratch.nested_units.push(u64_at(in report.contents_units, w(entry)));
                 entry = u32_at(in report.contents_next, w(entry));
             }
             report.hold(caller_index, callee, cost_here);
-            for k in 0..nested_keys.len() {
-                report.hold(caller_index, u32_at(in nested_keys, k), u64_at(in nested_units, k));
+            for k in 0..scratch.nested_keys.len() {
+                report.hold(
+                    caller_index,
+                    u32_at(in scratch.nested_keys, k),
+                    u64_at(in scratch.nested_units, k),
+                );
             }
             report.grow(callee, cost_here);
-            for k in 0..nested_keys.len() {
-                report.grow(u32_at(in nested_keys, k), u64_at(in nested_units, k));
+            for k in 0..scratch.nested_keys.len() {
+                report.grow(u32_at(in scratch.nested_keys, k), u64_at(in scratch.nested_units, k));
             }
             set_u64(inout report.callees, w(callee), inc(u64_at(in report.callees, w(callee))));
             if split_plan.found {
@@ -4122,18 +4311,18 @@ fn inline_into(
             if folded.decides() {
                 report.folded = inc(report.folded);
             }
-            let mut members: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            scratch.members.clear();
             let mut member_entry = u32_at(in report.into_head, w(callee));
             loop {
                 if member_entry == NONE32 {
                     break;
                 }
-                members.push(u32_at(in report.into_member, w(member_entry)));
+                scratch.members.push(u32_at(in report.into_member, w(member_entry)));
                 member_entry = u32_at(in report.into_next, w(member_entry));
             }
             report.into(caller_index, callee);
-            for k in 0..members.len() {
-                report.into(caller_index, u32_at(in members, k));
+            for k in 0..scratch.members.len() {
+                report.into(caller_index, u32_at(in scratch.members, k));
             }
             // The rest of this block moved to the continuation block, which
             // the outer loop reaches later.
@@ -4158,7 +4347,7 @@ pub fn inline(sink prog0: Prog, base: u64) -> (Prog, Report) {
     report.constants = fold_literal_constants(inout prog);
     let mut call_graph = graph_new(fun_count);
     let mut sites = zeros64(fun_count);
-    let mut graphs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut scratch = inline_scratch();
     for fun_index in 0..fun_count {
         let fun_id = n32(fun_index);
         let _ = call_graph.node(fun_id);
@@ -4177,10 +4366,10 @@ pub fn inline(sink prog0: Prog, base: u64) -> (Prog, Report) {
                 }
             }
         }
-        graphs.clear();
-        handler_graphs(in prog, fun_id, inout graphs);
-        for k in 0..graphs.len() {
-            let nested = prog.fun_index(u32_at(in graphs, k));
+        scratch.graphs.clear();
+        handler_graphs(in prog, fun_id, inout scratch.graphs);
+        for k in 0..scratch.graphs.len() {
+            let nested = prog.fun_index(u32_at(in scratch.graphs, k));
             if nested != NONE32 {
                 call_graph.edge(fun_id, nested);
             }
@@ -4243,6 +4432,7 @@ pub fn inline(sink prog0: Prog, base: u64) -> (Prog, Report) {
         let caller_index = u32_at(in order, k);
         if caller_eligible(in prog, caller_index) {
             inline_into(
+                inout scratch,
                 inout prog,
                 caller_index,
                 in callee_why,
@@ -4265,6 +4455,7 @@ pub fn inline(sink prog0: Prog, base: u64) -> (Prog, Report) {
                 callee_why = kc;
                 sites = ks;
                 kept = kk;
+                scratch = inline_scratch();
             }
         } else {
             let func = prog.fun(caller_index);
@@ -4586,19 +4777,20 @@ fn put_report(in prog: Prog, in report: Report, inout r#out: ChunkSeq[u64]) {
     r#out.push(report.folded);
     r#out.push(report.constants);
     let fun_count = prog.funs.len();
-    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut count_at = r#out.len();
+    r#out.push(0);
     let mut count: u64 = 0;
     for fun_index in 0..fun_count {
         let n = u64_at(in report.callees, fun_index);
         if n > 0 {
-            rows.push(prog.input_name(prog.fun(n32(fun_index)).name));
-            rows.push(n);
+            r#out.push(prog.input_name(prog.fun(n32(fun_index)).name));
+            r#out.push(n);
             count = inc(count);
         }
     }
-    r#out.push(count);
-    r#out.extend(in rows.as_slice());
-    rows.clear();
+    r#out.try_set(count_at, count);
+    count_at = r#out.len();
+    r#out.push(0);
     count = 0;
     for fun_index in 0..fun_count {
         let head = u32_at(in report.into_head, fun_index);
@@ -4606,59 +4798,59 @@ fn put_report(in prog: Prog, in report: Report, inout r#out: ChunkSeq[u64]) {
             continue;
         }
         count = inc(count);
-        rows.push(prog.input_name(prog.fun(n32(fun_index)).name));
-        let mut members: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        r#out.push(prog.input_name(prog.fun(n32(fun_index)).name));
+        let member_at = r#out.len();
+        r#out.push(0);
         let mut entry = head;
         loop {
             if entry == NONE32 {
                 break;
             }
-            members.push(prog.input_name(prog.fun(u32_at(in report.into_member, w(entry))).name));
+            r#out.push(prog.input_name(prog.fun(u32_at(in report.into_member, w(entry))).name));
             entry = u32_at(in report.into_next, w(entry));
         }
-        rows.push(members.len());
-        rows.extend(in members.as_slice());
+        let members = sub(r#out.len(), inc(member_at));
+        r#out.try_set(member_at, members);
     }
-    r#out.push(count);
-    r#out.extend(in rows.as_slice());
-    rows.clear();
+    r#out.try_set(count_at, count);
+    count_at = r#out.len();
+    r#out.push(0);
     count = 0;
     for fun_index in 0..fun_count {
         for reason in 0..REASONS {
             let n = u64_at(in report.refused, add(fun_index *% REASONS, reason));
             if n > 0 {
-                rows.push(prog.input_name(prog.fun(n32(fun_index)).name));
-                rows.push(reason);
-                rows.push(n);
+                r#out.push(prog.input_name(prog.fun(n32(fun_index)).name));
+                r#out.push(reason);
+                r#out.push(n);
                 count = inc(count);
             }
         }
     }
-    r#out.push(count);
-    r#out.extend(in rows.as_slice());
-    rows.clear();
+    r#out.try_set(count_at, count);
+    count_at = r#out.len();
+    r#out.push(0);
     count = 0;
     for fun_index in 0..fun_count {
         let n = u64_at(in report.partial, fun_index);
         if n > 0 {
-            rows.push(prog.input_name(prog.fun(n32(fun_index)).name));
-            rows.push(n);
+            r#out.push(prog.input_name(prog.fun(n32(fun_index)).name));
+            r#out.push(n);
             count = inc(count);
         }
     }
-    r#out.push(count);
-    r#out.extend(in rows.as_slice());
-    rows.clear();
+    r#out.try_set(count_at, count);
+    count_at = r#out.len();
+    r#out.push(0);
     count = 0;
     for fun_index in 0..fun_count {
         if u8_at(in report.grown, fun_index) != 0 {
-            rows.push(prog.input_name(prog.fun(n32(fun_index)).name));
-            rows.push(u64_at(in report.growth, fun_index));
+            r#out.push(prog.input_name(prog.fun(n32(fun_index)).name));
+            r#out.push(u64_at(in report.growth, fun_index));
             count = inc(count);
         }
     }
-    r#out.push(count);
-    r#out.extend(in rows.as_slice());
+    r#out.try_set(count_at, count);
     r#out.push(fun_count);
     for fun_index in 0..fun_count {
         let fun_id = n32(fun_index);
@@ -4863,55 +5055,73 @@ fn put_term(in prog: Prog, inout r#out: ChunkSeq[u8], block_row: Blk) {
 
 // The program as `dump` writes it; locals in pool order (the harness sorts
 // them by name).
-fn put_dump(in prog: Prog, inout r#out: ChunkSeq[u8]) {
+fn dump_words(in prog: Prog) -> ChunkSeq[u64] {
+    let mut dump = Dump {
+        words: ChunkSeq::new[u64](),
+        text: ChunkSeq::new[u8](),
+        length: 0,
+        word: 0,
+        shift: 0,
+    };
+    dump.words.push(0);
     for fun_index in 0..prog.funs.len() {
         let func = prog.fun(n32(fun_index));
-        put(inout r#out, "fn ");
-        put_name(in prog, inout r#out, w(func.name));
-        put(inout r#out, " ->");
-        put_space_num(inout r#out, w(func.result_ty));
-        r#out.push(10);
+        put(inout dump.text, "fn ");
+        put_name(in prog, inout dump.text, w(func.name));
+        put(inout dump.text, " ->");
+        put_space_num(inout dump.text, w(func.result_ty));
+        dump.text.push(10);
         for k in 0..w(func.param_count) {
             let param = prog.param(func, k);
-            put(inout r#out, "param ");
-            put_name(in prog, inout r#out, w(param.name));
-            put_space_num(inout r#out, param.pass);
-            put_space_num(inout r#out, w(param.ty));
-            r#out.push(10);
+            put(inout dump.text, "param ");
+            put_name(in prog, inout dump.text, w(param.name));
+            put_space_num(inout dump.text, param.pass);
+            put_space_num(inout dump.text, w(param.ty));
+            dump.text.push(10);
         }
         for k in 0..w(func.local_count) {
-            put(inout r#out, "local ");
+            put(inout dump.text, "local ");
             put_name(
                 in prog,
-                inout r#out,
+                inout dump.text,
                 w(u32_at(in prog.local_names, add(w(func.local_start), k))),
             );
-            put_space_num(inout r#out, w(u32_at(in prog.local_types, add(w(func.local_start), k))));
-            r#out.push(10);
+            put_space_num(
+                inout dump.text,
+                w(u32_at(in prog.local_types, add(w(func.local_start), k))),
+            );
+            dump.text.push(10);
         }
         for v in 0..w(func.value_count) {
             let ty = prog.value_ty(func, v);
             if ty != NONE32 {
-                put(inout r#out, "value");
-                put_space_num(inout r#out, v);
-                put_space_num(inout r#out, w(ty));
-                r#out.push(10);
+                put(inout dump.text, "value");
+                put_space_num(inout dump.text, v);
+                put_space_num(inout dump.text, w(ty));
+                dump.text.push(10);
             }
         }
         for block in 0..w(func.block_count) {
             let block_row = prog.block(func, block);
-            put(inout r#out, "block");
-            put_space_num(inout r#out, block);
+            put(inout dump.text, "block");
+            put_space_num(inout dump.text, block);
             for k in 0..w(block_row.param_count) {
-                put_space_num(inout r#out, w(prog.id(add(w(block_row.param_start), k))));
+                put_space_num(inout dump.text, w(prog.id(add(w(block_row.param_start), k))));
             }
-            r#out.push(10);
+            dump.text.push(10);
             for k in 0..w(block_row.inst_count) {
-                put_inst(in prog, inout r#out, prog.inst_of(block_row, k));
+                put_inst(in prog, inout dump.text, prog.inst_of(block_row, k));
             }
-            put_term(in prog, inout r#out, block_row);
+            put_term(in prog, inout dump.text, block_row);
+            flush_dump(inout dump);
         }
     }
+    flush_dump(inout dump);
+    if dump.shift > 0 {
+        dump.words.push(dump.word);
+    }
+    dump.words.try_set(0, dump.length);
+    dump.words
 }
 
 // ----- program words ------------------------------------------------------------------
@@ -5116,14 +5326,31 @@ fn put_program_words(in prog: Prog, inout r#out: ChunkSeq[u64]) {
 
 // ----- entries --------------------------------------------------------------------------
 
-// The text packed as words: a byte length, then the bytes eight per word.
-fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    pack_into(in text, inout words);
-    words
+// Preserve partial words across block boundaries.
+struct Dump {
+    words: ChunkSeq[u64],
+    text: ChunkSeq[u8],
+    length: u64,
+    word: u64,
+    shift: u64,
 }
 
-// `pack`, appended to `words`.
+fn flush_dump(inout dump: Dump) {
+    dump.length = add(dump.length, dump.text.len());
+    for i in 0..dump.text.len() {
+        dump.word = dump.word
+            | wrapping_shl_u64(widen_u64(u8_at(in dump.text, i)), n32(dump.shift));
+        dump.shift = add(dump.shift, 8);
+        if dump.shift == 64 {
+            dump.words.push(dump.word);
+            dump.word = 0;
+            dump.shift = 0;
+        }
+    }
+    dump.text.clear();
+}
+
+// Append a length-prefixed string.
 fn pack_into(in text: ChunkSeq[u8], inout words: ChunkSeq[u64]) {
     words.push(text.len());
     let mut word: u64 = 0;
@@ -5148,11 +5375,11 @@ pub fn inline_program_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     let base = stage2_heap_mark();
     let prog0 = read_input(in bytes);
     let (prog, report) = inline(sink prog0, base);
-    let mut report_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_report(in prog, in report, inout report_words);
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    words.push(report_words.len());
-    words.extend(in report_words.as_slice());
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    put_report(in prog, in report, inout words);
+    let report_size = sub(words.len(), 1);
+    words.try_set(0, report_size);
     put_program_words(in prog, inout words);
     words
 }
@@ -5176,11 +5403,11 @@ pub fn inline_for_program_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         prog0.program_growth = scaled;
     }
     let (prog, report) = inline(sink prog0, base);
-    let mut report_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_report(in prog, in report, inout report_words);
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    words.push(report_words.len());
-    words.extend(in report_words.as_slice());
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    put_report(in prog, in report, inout words);
+    let report_size = sub(words.len(), 1);
+    words.try_set(0, report_size);
     put_program_words(in prog, inout words);
     words
 }
@@ -5206,15 +5433,11 @@ pub fn inline_entry(in input: Str) -> ChunkSeq[u64] {
     }
     let prog0 = read_input(in bytes[8..bytes.len()]);
     if mode == MODE_INPUT {
-        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_dump(in prog0, inout r#out);
-        return pack(in r#out);
+        return dump_words(in prog0);
     }
     let (prog, report) = inline(sink prog0, NO_HEAP_MARK);
     if mode == MODE_DUMP {
-        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_dump(in prog, inout r#out);
-        return pack(in r#out);
+        return dump_words(in prog);
     }
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_report(in prog, in report, inout r#out);

@@ -162,40 +162,56 @@ fn local_type(
     bind(in b, name, inout types.names);
 }
 
+struct InterfaceEncoding {
+    entries: ChunkSeq[u8],
+    ty: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+}
+
 fn interface(in b: Slice[u8], inout c: Cursor, in outer: Slice[Cursor], inout dst: ChunkSeq[u8])
     eff [Fail[u64]] {
-    let mut entries = ChunkSeq::new[u8]();
+    let mut encoding = InterfaceEncoding {
+        entries: ChunkSeq::new[u8](),
+        ty: ChunkSeq::new[u8](),
+        entry: ChunkSeq::new[u8](),
+    };
     let mut local = scope(true);
     while at(in b, c.pos) == LPAREN {
         if head(in b, inout c, in WAT_TYPE) {
             let name = identifier(in b, inout c);
-            let _ = definition(in b, inout c, inout local, inout entries, name, 0);
+            let _ = definition(in b, inout c, inout local, inout encoding.entries, name, 0);
         } else {
             require(head(in b, inout c, in WAT_EXPORT));
-            let mut entry = ChunkSeq::new[u8]();
-            entry.push(DECL_EXPORT);
-            entry.push(IMPORT_NAME);
-            string(in b, inout c, inout entry);
+            encoding.entry.clear();
+            encoding.entry.push(DECL_EXPORT);
+            encoding.entry.push(IMPORT_NAME);
+            string(in b, inout c, inout encoding.entry);
             if head(in b, inout c, in WAT_TYPE) {
-                local_type(in b, inout c, in outer, inout local, inout entries, inout entry);
+                local_type(
+                    in b,
+                    inout c,
+                    in outer,
+                    inout local,
+                    inout encoding.entries,
+                    inout encoding.entry,
+                );
             } else {
                 require(head(in b, inout c, in WAT_FUNC));
-                let id = signature(in b, inout c, inout local, inout entries);
-                entry.push(FUNCTION_KIND);
-                leb(inout entry, id, false);
+                let id = signature(in b, inout c, inout local, inout encoding.entries);
+                encoding.entry.push(FUNCTION_KIND);
+                leb(inout encoding.entry, id, false);
             }
             close(in b, inout c);
-            entries.extend(in entry.as_slice());
+            encoding.entries.extend(in encoding.entry.as_slice());
             local.count = local.count +% 1;
         }
         close(in b, inout c);
         require(local.count <= MAX_IMPORTS);
     }
-    let mut ty = ChunkSeq::new[u8]();
-    ty.push(TYPE_INSTANCE);
-    leb(inout ty, local.count, false);
-    ty.extend(in entries.as_slice());
-    section(inout dst, TYPES, 1, in ty.as_slice());
+    encoding.ty.push(TYPE_INSTANCE);
+    leb(inout encoding.ty, local.count, false);
+    encoding.ty.extend(in encoding.entries.as_slice());
+    section(inout dst, TYPES, 1, in encoding.ty.as_slice());
 }
 
 fn import_item(
@@ -203,8 +219,8 @@ fn import_item(
     inout c: Cursor,
     inout s.{functions, interfaces, types}: Space,
     inout dst: ChunkSeq[u8],
+    inout entry: ChunkSeq[u8],
 ) eff [Fail[u64]] {
-    let mut entry = ChunkSeq::new[u8]();
     entry.push(IMPORT_NAME);
     string(in b, inout c, inout entry);
     if head(in b, inout c, in INSTANCE) {
@@ -251,10 +267,14 @@ fn item_ref(in b: Slice[u8], inout c: Cursor, in s: Space, inout entry: ChunkSeq
     kind
 }
 
-fn export_item(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSeq[u8])
-    eff [Fail[u64]] {
+fn export_item(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8],
+    inout entry: ChunkSeq[u8],
+) eff [Fail[u64]] {
     let name = identifier(in b, inout c);
-    let mut entry = ChunkSeq::new[u8]();
     entry.push(IMPORT_NAME);
     string(in b, inout c, inout entry);
     let kind = item_ref(in b, inout c, in s, inout entry);
@@ -277,37 +297,39 @@ fn export_item(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: Chun
     section(inout dst, EXPORTS, 1, in entry.as_slice());
 }
 
-fn instantiate(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSeq[u8])
-    eff [Fail[u64]] {
+fn instantiate(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8],
+    inout buffers: SectionBuffers,
+) eff [Fail[u64]] {
     let name = identifier(in b, inout c);
     require(head(in b, inout c, in MAKE));
     let component = reference(in b, inout c, in s.nested.as_slice());
     let mut count: u64 = 0;
-    let mut fields = ChunkSeq::new[u8]();
     while head(in b, inout c, in WITH) {
         require(count < MAX_IMPORTS);
-        string(in b, inout c, inout fields);
-        let _ = item_ref(in b, inout c, in s, inout fields);
+        string(in b, inout c, inout buffers.fields);
+        let _ = item_ref(in b, inout c, in s, inout buffers.fields);
         close(in b, inout c);
         count = count +% 1;
     }
     close(in b, inout c);
-    let mut entry = ChunkSeq::new[u8]();
-    entry.push(INSTANTIATE);
-    leb(inout entry, component, false);
-    leb(inout entry, count, false);
-    entry.extend(in fields.as_slice());
-    section(inout dst, INSTANCES, 1, in entry.as_slice());
+    buffers.entry.push(INSTANTIATE);
+    leb(inout buffers.entry, component, false);
+    leb(inout buffers.entry, count, false);
+    buffers.entry.extend(in buffers.fields.as_slice());
+    section(inout dst, INSTANCES, 1, in buffers.entry.as_slice());
     bind(in b, name, inout s.interfaces);
 }
 
-fn alias(
+fn alias_entry(
     in b: Slice[u8],
     inout c: Cursor,
     inout s.{core, instances, interfaces}: Space,
-    inout dst: ChunkSeq[u8],
     kind: u8,
-) eff [Fail[u64]] {
+) -> ChunkSeq[u8] eff [Fail[u64]] {
     let mut entry = ChunkSeq::new[u8]();
     if kind == CORE_KIND || kind == MEMORY_KIND {
         entry.push(CORE_KIND);
@@ -323,14 +345,29 @@ fn alias(
         leb(inout entry, reference(in b, inout c, in s.interfaces.as_slice()), false);
     }
     string(in b, inout c, inout entry);
+    entry
+}
+
+fn alias(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s.{core, instances, interfaces}: Space,
+    inout dst: ChunkSeq[u8],
+    kind: u8,
+) eff [Fail[u64]] {
+    let entry = alias_entry(in b, inout c, inout s, kind);
     section(inout dst, ALIASES, 1, in entry.as_slice());
 }
 
-fn lower(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSeq[u8])
-    eff [Fail[u64]] {
+fn lower(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s.{core, functions, instances, interfaces, memories, types.names}: Space,
+    inout dst: ChunkSeq[u8],
+    inout entry: ChunkSeq[u8],
+) eff [Fail[u64]] {
     let name = identifier(in b, inout c);
     require(head(in b, inout c, in CANONICAL));
-    let mut entry = ChunkSeq::new[u8]();
     if eat(in b, inout c, in DROP) {
         entry.push(RESOURCE_DROP);
         leb(inout entry, reference(in b, inout c, in s.types.names.as_slice()), false);
@@ -358,6 +395,11 @@ fn lower(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSeq[u
     section(inout dst, CANON, 1, in entry.as_slice());
 }
 
+struct AdapterEncoding {
+    fields: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+}
+
 fn adapter(
     in b: Slice[u8],
     inout c: Cursor,
@@ -365,43 +407,46 @@ fn adapter(
     inout dst: ChunkSeq[u8],
     name: Cursor,
 ) eff [Fail[u64]] {
-    let mut fields = ChunkSeq::new[u8]();
+    let mut encoded = AdapterEncoding { fields: ChunkSeq::new[u8](), entry: ChunkSeq::new[u8]() };
     let mut count: u64 = 0;
     while head(in b, inout c, in WAT_EXPORT) {
         require(count < MAX_IMPORTS);
-        string(in b, inout c, inout fields);
+        string(in b, inout c, inout encoded.fields);
         if head(in b, inout c, in WAT_MEMORY) {
-            fields.push(MEMORY_KIND);
-            leb(inout fields, reference(in b, inout c, in s.memories.as_slice()), false);
+            encoded.fields.push(MEMORY_KIND);
+            leb(inout encoded.fields, reference(in b, inout c, in s.memories.as_slice()), false);
         } else {
             require(head(in b, inout c, in WAT_FUNC));
-            fields.push(CORE_KIND);
-            leb(inout fields, reference(in b, inout c, in s.core.as_slice()), false);
+            encoded.fields.push(CORE_KIND);
+            leb(inout encoded.fields, reference(in b, inout c, in s.core.as_slice()), false);
         }
         close(in b, inout c);
         close(in b, inout c);
         count = count +% 1;
     }
-    let mut entry = ChunkSeq::new[u8]();
-    entry.push(FROM_EXPORTS);
-    leb(inout entry, count, false);
-    entry.extend(in fields.as_slice());
-    section(inout dst, CORE_INSTANCES, 1, in entry.as_slice());
+    encoded.entry.push(FROM_EXPORTS);
+    leb(inout encoded.entry, count, false);
+    encoded.entry.extend(in encoded.fields.as_slice());
+    section(inout dst, CORE_INSTANCES, 1, in encoded.entry.as_slice());
     bind(in b, name, inout s.instances);
 }
 
-fn instance(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSeq[u8])
-    eff [Fail[u64]] {
+fn instance(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s.{core, instances, memories, modules}: Space,
+    inout dst: ChunkSeq[u8],
+    inout buffers: SectionBuffers,
+) eff [Fail[u64]] {
     let name = identifier(in b, inout c);
     if !head(in b, inout c, in MAKE) {
         return adapter(in b, inout c, inout s, inout dst, name);
     }
     let module = reference(in b, inout c, in s.modules.as_slice());
     let mut count: u64 = 0;
-    let mut fields = ChunkSeq::new[u8]();
     while head(in b, inout c, in WITH) {
         require(count < MAX_IMPORTS);
-        string(in b, inout c, inout fields);
+        string(in b, inout c, inout buffers.fields);
         require(head(in b, inout c, in INSTANCE));
         let id = if at(in b, c.pos) == LPAREN {
             adapter(in b, inout c, inout s, inout dst, anonymous());
@@ -409,37 +454,40 @@ fn instance(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSe
         } else {
             reference(in b, inout c, in s.instances.as_slice())
         };
-        fields.push(CORE_INSTANCE);
-        leb(inout fields, id, false);
+        buffers.fields.push(CORE_INSTANCE);
+        leb(inout buffers.fields, id, false);
         close(in b, inout c);
         close(in b, inout c);
         count = count +% 1;
     }
     close(in b, inout c);
-    let mut entry = ChunkSeq::new[u8]();
-    entry.push(INSTANTIATE);
-    leb(inout entry, module, false);
-    leb(inout entry, count, false);
-    entry.extend(in fields.as_slice());
-    section(inout dst, CORE_INSTANCES, 1, in entry.as_slice());
+    buffers.entry.push(INSTANTIATE);
+    leb(inout buffers.entry, module, false);
+    leb(inout buffers.entry, count, false);
+    buffers.entry.extend(in buffers.fields.as_slice());
+    section(inout dst, CORE_INSTANCES, 1, in buffers.entry.as_slice());
     bind(in b, name, inout s.instances);
+}
+
+struct CanonicalOptions {
+    payload: ChunkSeq[u8],
+    count: u64,
 }
 
 fn options(
     in b: Slice[u8],
     inout c: Cursor,
-    inout s: Space,
+    inout s.{core, instances, interfaces, memories}: Space,
     inout dst: ChunkSeq[u8],
     inout entry: ChunkSeq[u8],
     lifting: bool,
 ) eff [Fail[u64]] {
-    let mut payload = ChunkSeq::new[u8]();
-    let mut count: u64 = 0;
+    let mut parsed = CanonicalOptions { payload: ChunkSeq::new[u8](), count: 0 };
     while at(in b, c.pos) != RPAREN {
-        require(count < MAX_OPTIONS);
+        require(parsed.count < MAX_OPTIONS);
         if head(in b, inout c, in WAT_MEMORY) {
-            payload.push(MEMORY_OPTION);
-            leb(inout payload, reference(in b, inout c, in s.memories.as_slice()), false);
+            parsed.payload.push(MEMORY_OPTION);
+            leb(inout parsed.payload, reference(in b, inout c, in s.memories.as_slice()), false);
             close(in b, inout c);
         } else if lifting && head(in b, inout c, in POST_RETURN) {
             require(head(in b, inout c, in CORE));
@@ -448,30 +496,40 @@ fn options(
             alias(in b, inout c, inout s, inout dst, CORE_KIND);
             close(in b, inout c);
             close(in b, inout c);
-            payload.push(POST_RETURN_OPTION);
-            leb(inout payload, cleanup, false);
+            parsed.payload.push(POST_RETURN_OPTION);
+            leb(inout parsed.payload, cleanup, false);
         } else if eat(in b, inout c, in TEXT_UTF8) {
-            payload.push(UTF8);
+            parsed.payload.push(UTF8);
         } else if eat(in b, inout c, in TEXT_UTF16) {
-            payload.push(UTF16);
+            parsed.payload.push(UTF16);
         } else if eat(in b, inout c, in TEXT_COMPACT) {
-            payload.push(COMPACT);
+            parsed.payload.push(COMPACT);
         } else {
             Fail::raise(UNSUPPORTED_WAT);
         }
-        count = count +% 1;
+        parsed.count = parsed.count +% 1;
     }
-    leb(inout entry, count, false);
-    entry.extend(in payload.as_slice());
+    leb(inout entry, parsed.count, false);
+    entry.extend(in parsed.payload.as_slice());
 }
 
-fn lift(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+struct LiftEncoding {
+    external: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+}
+
+fn lift(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s.{core, functions, instances, interfaces, memories, types}: Space,
+    inout dst: ChunkSeq[u8],
+) eff [Fail[u64]] {
     let name = identifier(in b, inout c);
-    let mut external = ChunkSeq::new[u8]();
+    let mut encoding = LiftEncoding { external: ChunkSeq::new[u8](), entry: ChunkSeq::new[u8]() };
     let exported = head(in b, inout c, in WAT_EXPORT);
     if exported {
-        external.push(IMPORT_NAME);
-        string(in b, inout c, inout external);
+        encoding.external.push(IMPORT_NAME);
+        string(in b, inout c, inout encoding.external);
         close(in b, inout c);
     }
     let ty = signature(in b, inout c, inout s.types, inout dst);
@@ -482,21 +540,20 @@ fn lift(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSeq[u8
     let index = s.core.len();
     alias(in b, inout c, inout s, inout dst, CORE_KIND);
     close(in b, inout c);
-    let mut entry = ChunkSeq::new[u8]();
-    entry.push(LIFT);
-    entry.push(SYNC);
-    leb(inout entry, index, false);
-    options(in b, inout c, inout s, inout dst, inout entry, true);
+    encoding.entry.push(LIFT);
+    encoding.entry.push(SYNC);
+    leb(inout encoding.entry, index, false);
+    options(in b, inout c, inout s, inout dst, inout encoding.entry, true);
     close(in b, inout c);
-    leb(inout entry, ty, false);
-    section(inout dst, CANON, 1, in entry.as_slice());
+    leb(inout encoding.entry, ty, false);
+    section(inout dst, CANON, 1, in encoding.entry.as_slice());
     let id = s.functions.len();
     bind(in b, name, inout s.functions);
     if exported {
-        external.push(FUNCTION_KIND);
-        leb(inout external, id, false);
-        external.push(INFERRED_TYPE);
-        section(inout dst, EXPORTS, 1, in external.as_slice());
+        encoding.external.push(FUNCTION_KIND);
+        leb(inout encoding.external, id, false);
+        encoding.external.push(INFERRED_TYPE);
+        section(inout dst, EXPORTS, 1, in encoding.external.as_slice());
         s.functions.push(anonymous());
     }
 }
@@ -522,6 +579,11 @@ pub fn encode(in b: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u64]] {
     encoded
 }
 
+struct SectionBuffers {
+    entry: ChunkSeq[u8],
+    fields: ChunkSeq[u8],
+}
+
 fn body(in b: Slice[u8], inout c: Cursor, nested: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
     let mut s = Space {
         modules: ChunkSeq::new[Cursor](),
@@ -536,18 +598,21 @@ fn body(in b: Slice[u8], inout c: Cursor, nested: bool) -> ChunkSeq[u8] eff [Fai
     let mut dst = ChunkSeq::new[u8]();
     fixed(inout dst, MAGIC, MAGIC_BYTES);
     fixed(inout dst, COMPONENT, MAGIC_BYTES);
+    let mut buffers = SectionBuffers { entry: ChunkSeq::new[u8](), fields: ChunkSeq::new[u8]() };
     loop {
+        buffers.entry.clear();
+        buffers.fields.clear();
         if eat(in b, inout c, in WAT_CLOSE) {
             break;
         }
         expect(in b, inout c, in WAT_OPEN);
         if eat(in b, inout c, in WAT_IMPORT) {
-            import_item(in b, inout c, inout s, inout dst);
+            import_item(in b, inout c, inout s, inout dst, inout buffers.entry);
         } else if eat(in b, inout c, in WAT_TYPE) {
             let name = identifier(in b, inout c);
             let _ = definition(in b, inout c, inout s.types, inout dst, name, 0);
         } else if eat(in b, inout c, in WAT_EXPORT) {
-            export_item(in b, inout c, inout s, inout dst);
+            export_item(in b, inout c, inout s, inout dst, inout buffers.entry);
         } else if !nested && eat(in b, inout c, in COMPONENT_TEXT) {
             bind(in b, identifier(in b, inout c), inout s.nested);
             let child = body(in b, inout c, true);
@@ -556,7 +621,7 @@ fn body(in b: Slice[u8], inout c: Cursor, nested: bool) -> ChunkSeq[u8] eff [Fai
             require(dst.len() <= MAX_BINARY);
             continue;
         } else if eat(in b, inout c, in INSTANCE) {
-            instantiate(in b, inout c, inout s, inout dst);
+            instantiate(in b, inout c, inout s, inout dst, inout buffers);
         } else if eat(in b, inout c, in ALIAS) {
             let core = eat(in b, inout c, in CORE);
             expect(in b, inout c, in WAT_EXPORT);
@@ -581,9 +646,9 @@ fn body(in b: Slice[u8], inout c: Cursor, nested: bool) -> ChunkSeq[u8] eff [Fai
                 continue;
             }
             if eat(in b, inout c, in WAT_FUNC) {
-                lower(in b, inout c, inout s, inout dst);
+                lower(in b, inout c, inout s, inout dst, inout buffers.entry);
             } else if eat(in b, inout c, in INSTANCE) {
-                instance(in b, inout c, inout s, inout dst);
+                instance(in b, inout c, inout s, inout dst, inout buffers);
             } else {
                 return Fail::raise(UNSUPPORTED_WAT);
             }

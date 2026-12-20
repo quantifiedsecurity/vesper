@@ -112,6 +112,24 @@ const REGION_MEMBER: u64 = 2;
 pub const CODE_WIDTH: u64 = 4;
 pub const LETTER_E: u8 = 69;
 
+pub fn put_diagnostic_code(inout o: ChunkSeq[u8], number: u64) {
+    put_word(inout o, CODE_WIDTH +% 1);
+    o.push(LETTER_E);
+    let mut digits: u64 = 1;
+    let mut n = number;
+    loop {
+        if n < DECIMAL {
+            break;
+        }
+        n = n / DECIMAL;
+        digits = digits +% 1;
+    }
+    for _ in digits..CODE_WIDTH {
+        o.push(ZERO_DIGIT);
+    }
+    put_u64(inout o, number);
+}
+
 // The editor's recovery parse `rows` of a source as the checker's diagnostic fields
 // (their count, then each diagnostic's code, message, span, no related labels
 // and no help), which is what `Session::diagnostics` publishes for a parse
@@ -131,14 +149,7 @@ pub fn recovery_syntax(in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] {
     let mut fields = ChunkSeq::new[u8]();
     put_word(inout fields, count);
     for _ in 0..count {
-        let mut digits = ChunkSeq::new[u8]();
-        put_u64(inout digits, diagnostic_number(wrapping_u8(word_at(in rows, at))));
-        put_word(inout fields, CODE_WIDTH +% 1);
-        fields.push(LETTER_E);
-        for _ in digits.len()..CODE_WIDTH {
-            fields.push(ZERO_DIGIT);
-        }
-        fields.extend(in digits.as_slice());
+        put_diagnostic_code(inout fields, diagnostic_number(wrapping_u8(word_at(in rows, at))));
         let length = word_at(in rows, at +% DIAGNOSTIC_TEXT_LEN);
         put_word(inout fields, length);
         for k in 0..length {
@@ -208,10 +219,8 @@ fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] 
     let mut input = ChunkSeq::new[u8]();
     // The diagnostics' spans come first in the tables, the declarations after.
     let mut at = HEADER_WORDS +% ((leaves *% LEAF_WORDS) +% (nodes *% NODE_WORDS));
-    let mut spans = ChunkSeq::new[u64]();
+    let diagnostics_at = at;
     for _ in 0..diagnostics {
-        spans.push(word_at(in rows.as_slice(), at +% DIAGNOSTIC_START));
-        spans.push(word_at(in rows.as_slice(), at +% DIAGNOSTIC_END));
         at = at
             +% (DIAGNOSTIC_HEAD_WORDS +% word_at(in rows.as_slice(), at +% DIAGNOSTIC_TEXT_LEN));
     }
@@ -240,9 +249,12 @@ fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] 
         }
     }
     put_word(inout input, diagnostics);
-    for i in 0..diagnostics {
-        put_word(inout input, word_at(in spans.as_slice(), i *% SPAN_WORDS));
-        put_word(inout input, word_at(in spans.as_slice(), (i *% SPAN_WORDS) +% 1));
+    at = diagnostics_at;
+    for _ in 0..diagnostics {
+        put_word(inout input, word_at(in rows.as_slice(), at +% DIAGNOSTIC_START));
+        put_word(inout input, word_at(in rows.as_slice(), at +% DIAGNOSTIC_END));
+        at = at
+            +% (DIAGNOSTIC_HEAD_WORDS +% word_at(in rows.as_slice(), at +% DIAGNOSTIC_TEXT_LEN));
     }
     put_word(inout input, LENS_MAX_SOURCE_BYTES);
     put_word(inout input, LENS_MAX_DIAGNOSTICS);
@@ -291,18 +303,7 @@ fn region_row(
     inout extras: ChunkSeq[u64],
     inout names: ChunkSeq[u8],
 ) -> bool {
-    let mut starts = ChunkSeq::new[u64]();
-    let mut ends = ChunkSeq::new[u64]();
-    let mut field_start = from;
-    for i in from..to {
-        if dump.try_get(i) == Option::Some(TAB) {
-            starts.push(field_start);
-            ends.push(i);
-            field_start = i +% 1;
-        }
-    }
-    starts.push(field_start);
-    ends.push(to);
+    let (starts, ends) = region_fields(in dump, from, to);
     if starts.len() != REGION_FIELDS {
         return false;
     }
@@ -403,4 +404,20 @@ pub fn repaired_view(in source: Str, inout reason: ChunkSeq[u8]) -> Option[Repai
         }
         at = stop +% 1;
     }
+}
+
+fn region_fields(in dump: Slice[u8], from: u64, to: u64) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut field_start = from;
+    for i in from..to {
+        if dump.try_get(i) == Option::Some(TAB) {
+            starts.push(field_start);
+            ends.push(i);
+            field_start = i +% 1;
+        }
+    }
+    starts.push(field_start);
+    ends.push(to);
+    (starts, ends)
 }

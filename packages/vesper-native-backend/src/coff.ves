@@ -11,7 +11,7 @@ use self::elf::{
     TextObject,
     UNDEFINED,
 };
-use self::object_bytes::{fits, pad_to, valid_name};
+use self::object_bytes::{fits, object_request, object_symbols, pad_to, valid_name};
 use self::scalar::{align_up, word_at};
 
 // Header: (section count, symbol count, relocation count, characteristics).
@@ -170,8 +170,8 @@ impl CoffUnwind {
 
     pub fn write(in self, in object: TextObject) -> ChunkSeq[u8] {
         let has_unwind = !self.targets.is_empty();
-        let mut words = ChunkSeq::new[u64]();
-        let mut bytes = ChunkSeq::new[u8]();
+        let mut request = object_request(object.text.len());
+
         let text_relocs = object.relocations.len() / TEXT_RELOC_WORDS;
         let unwind_symbol = object.symbols.len();
         let last_section = if has_unwind {
@@ -181,25 +181,25 @@ impl CoffUnwind {
         };
         let has_readonly = !object.readonly.is_empty();
         let readonly_number = last_section +% 1;
-        words.push(
+        request.words.push(
             if has_readonly {
                 readonly_number
             } else {
                 last_section
             }
         );
-        words.push(
+        request.words.push(
             if has_unwind {
                 unwind_symbol +% 1
             } else {
                 unwind_symbol
             }
         );
-        words.push(text_relocs +% (self.targets.len() *% RUNTIME_FUNCTION_FIELDS));
-        words.push(0);
+        request.words.push(text_relocs +% (self.targets.len() *% RUNTIME_FUNCTION_FIELDS));
+        request.words.push(0);
         request_section(
-            inout words,
-            inout bytes,
+            inout request.words,
+            inout request.bytes,
             in CODE,
             in object.text.as_slice(),
             SCN_CODE | SCN_ALIGN_4 | SCN_READ | SCN_EXECUTE,
@@ -207,15 +207,15 @@ impl CoffUnwind {
         if has_unwind {
             let flags = SCN_INITIALIZED_DATA | SCN_ALIGN_4 | SCN_READ;
             request_section(
-                inout words,
-                inout bytes,
+                inout request.words,
+                inout request.bytes,
                 in FUNCTION_TABLE,
                 in self.table.as_slice(),
                 flags,
             );
             request_section(
-                inout words,
-                inout bytes,
+                inout request.words,
+                inout request.bytes,
                 in UNWIND_DATA,
                 in self.info.as_slice(),
                 flags,
@@ -228,22 +228,22 @@ impl CoffUnwind {
                 SCN_ALIGN_SHIFT,
             );
             request_section(
-                inout words,
-                inout bytes,
+                inout request.words,
+                inout request.bytes,
                 in READONLY_DATA,
                 in object.readonly.as_slice(),
                 SCN_INITIALIZED_DATA | SCN_READ | alignment,
             );
         }
-        let names = bytes.len();
-        bytes.extend(in object.names.as_slice());
+        let names = request.bytes.len();
+        request.bytes.extend(in object.names.as_slice());
         for id in 0..object.symbols.len() {
             let symbol = match object.symbols.try_get(id) {
                 Option::Some(s) => s,
                 Option::None => return ChunkSeq::new[u8](),
             };
             request_symbol(
-                inout words,
+                inout request.words,
                 names +% symbol.name,
                 symbol.name_length,
                 symbol.offset,
@@ -267,10 +267,10 @@ impl CoffUnwind {
             );
         }
         if has_unwind {
-            let name = bytes.len();
-            bytes.extend(in UNWIND_DATA.as_bytes());
+            let name = request.bytes.len();
+            request.bytes.extend(in UNWIND_DATA.as_bytes());
             request_symbol(
-                inout words,
+                inout request.words,
                 name,
                 UNWIND_DATA.len(),
                 0,
@@ -287,7 +287,7 @@ impl CoffUnwind {
                 return ChunkSeq::new[u8]();
             }
             request_relocation(
-                inout words,
+                inout request.words,
                 CODE_NUMBER,
                 field(in relocations, at, TEXT_RELOC_OFFSET),
                 field(in relocations, at, TEXT_RELOC_SYMBOL),
@@ -304,7 +304,7 @@ impl CoffUnwind {
                     symbol
                 };
                 request_relocation(
-                    inout words,
+                    inout request.words,
                     FUNCTION_TABLE_NUMBER,
                     cell *% U32_BYTES,
                     target,
@@ -312,7 +312,7 @@ impl CoffUnwind {
                 );
             }
         }
-        write_coff(in words.as_slice(), in bytes.as_slice())
+        write_coff(in request.words.as_slice(), in request.bytes.as_slice())
     }
 }
 
@@ -393,10 +393,9 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     if (relocs_at +% (reloc_count *% RELOC_WORDS)) != words.len() {
         return empty;
     }
-    let mut strings = ChunkSeq::new[u8]();
-    let _ = grow(inout strings, STRING_HEADER_BYTES);
-    let mut symbols = ChunkSeq::new[u8]();
-    let mut indices = ChunkSeq::with_capacity[u64](symbol_count);
+    let mut table = object_symbols(symbol_count, SYMBOL_BYTES);
+    let _ = grow(inout table.strings, STRING_HEADER_BYTES);
+
     let mut record_index: u64 = 0;
     for index in 0..symbol_count {
         let record = symbols_at +% (index *% SYMBOL_WORDS);
@@ -421,29 +420,29 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         let count_with_aux = aux_count +% 1;
         let raw_bytes = count_with_aux *% SYMBOL_BYTES;
         if !fits(aux_offset, aux_bytes, bytes.len())
-            || !fits(symbols.len(), raw_bytes, MAX_OFFSET)
+            || !fits(table.records.len(), raw_bytes, MAX_OFFSET)
         {
             return empty;
         }
         let name = bytes[name_offset..(name_offset +% name_len)];
         if name_len <= INLINE_NAME_BYTES {
-            append_inline(inout symbols, in name);
+            append_inline(inout table.records, in name);
         } else {
-            if !fits(strings.len(), name_len +% 1, MAX_OFFSET) {
+            if !fits(table.strings.len(), name_len +% 1, MAX_OFFSET) {
                 return empty;
             }
-            let offset = append_string(inout strings, in name);
-            push32(inout symbols, 0);
-            push32(inout symbols, wrapping_u32(offset));
+            let offset = append_string(inout table.strings, in name);
+            push32(inout table.records, 0);
+            push32(inout table.records, wrapping_u32(offset));
         }
-        push32(inout symbols, wrapping_u32(value));
-        push16(inout symbols, wrapping_u16(section));
-        push16(inout symbols, wrapping_u16(ty));
-        symbols.push(wrapping_u8(storage));
-        symbols.push(wrapping_u8(aux_count));
+        push32(inout table.records, wrapping_u32(value));
+        push16(inout table.records, wrapping_u16(section));
+        push16(inout table.records, wrapping_u16(ty));
+        table.records.push(wrapping_u8(storage));
+        table.records.push(wrapping_u8(aux_count));
         let aux = bytes[aux_offset..(aux_offset +% aux_bytes)];
-        symbols.extend(in aux);
-        indices.push(record_index);
+        table.records.extend(in aux);
+        table.indices.push(record_index);
         record_index = record_index +% count_with_aux;
     }
 
@@ -469,7 +468,7 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             return empty;
         }
         let name = bytes[name_offset..(name_offset +% name_len)];
-        if !section_name(inout headers, inout strings, in name) {
+        if !section_name(inout headers, inout table.strings, in name) {
             return empty;
         }
         let mut file_offset: u64 = 0;
@@ -520,7 +519,7 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             {
                 return empty;
             }
-            let symbol = match indices.try_get(target) {
+            let symbol = match table.indices.try_get(target) {
                 Option::Some(symbol) => symbol,
                 Option::None => return empty,
             };
@@ -560,12 +559,12 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         return empty;
     }
     let symtab_start = payload_start +% payload.len();
-    let strings_start = symtab_start +% symbols.len();
-    if !fits(strings_start, strings.len(), MAX_OFFSET) {
+    let strings_start = symtab_start +% table.records.len();
+    if !fits(strings_start, table.strings.len(), MAX_OFFSET) {
         return empty;
     }
-    let string_bytes = wrapping_u32(strings.len());
-    put32(inout strings, 0, string_bytes);
+    let string_bytes = wrapping_u32(table.strings.len());
+    put32(inout table.strings, 0, string_bytes);
 
     let mut r#out = ChunkSeq::new[u8]();
     push16(inout r#out, AMD64);
@@ -577,7 +576,7 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     push16(inout r#out, wrapping_u16(file_flags));
     r#out.extend(in headers.as_slice());
     r#out.extend(in payload.as_slice());
-    r#out.extend(in symbols.as_slice());
-    r#out.extend(in strings.as_slice());
+    table.append(inout r#out);
+
     r#out
 }

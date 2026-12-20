@@ -317,24 +317,31 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
         );
         return false;
     }
-    let source = o.source.as_slice();
     let mut st = new_st(in "".as_bytes(), false);
+    let attempted = handle Fail[u8] in {
+        migrate_source(in o, in abi.as_slice(), inout st, inout error)
+    } with {
+        return ok => Option::Some(ok),
+        raise(_, _) => Option::None,
+    };
+    match attempted {
+        Option::Some(ok) => ok,
+        Option::None => {
+            analysis_error(in st, in o.source.as_slice(), inout error);
+            false
+        },
+    }
+}
+
+fn migrate_source(in o: Options, in abi: Slice[u8], inout st: St, inout error: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Fail[u8]] {
+    let source = o.source.as_slice();
     let mut stem: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_header = false;
     if is_dir_path(in source) {
         let limits = default_limits();
-        let analyzed = handle Fail[u8] in {
-            analyze_rust_dir(inout st, in source, limits);
-            true
-        } with {
-            return v => v,
-            raise(_, _) => false,
-        };
-        if !analyzed {
-            analysis_error(in st, in source, inout error);
-            return false;
-        }
+        analyze_rust_dir(inout st, in source, limits);
         stem.extend(in st.arena[st.origin_name.a..st.origin_name.b]);
     } else {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -358,33 +365,13 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
         let ext = file[dot..file.len()];
         if same(in ext, in ".h".as_bytes()) {
             let limits = default_limits();
-            let analyzed = handle Fail[u8] in {
-                analyze_header(inout st, in file, in text.as_slice(), limits);
-                true
-            } with {
-                return v => v,
-                raise(_, _) => false,
-            };
-            if !analyzed {
-                analysis_error(in st, in source, inout error);
-                return false;
-            }
+            analyze_header(inout st, in file, in text.as_slice(), limits);
             header.extend(in file);
             has_header = true;
         } else if same(in ext, in ".rs".as_bytes()) {
             st = new_st(in text.as_slice(), true);
             let limits = default_limits();
-            let analyzed = handle Fail[u8] in {
-                analyze_rust_source(inout st, in stem.as_slice(), limits);
-                true
-            } with {
-                return v => v,
-                raise(_, _) => false,
-            };
-            if !analyzed {
-                analysis_error(in st, in source, inout error);
-                return false;
-            }
+            analyze_rust_source(inout st, in stem.as_slice(), limits);
         } else {
             error.extend(in source);
             put(
@@ -394,6 +381,27 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
             return false;
         }
     }
+    write_migration(
+        in o,
+        inout error,
+        inout st,
+        in stem.as_slice(),
+        in header.as_slice(),
+        has_header,
+        in abi,
+    )
+}
+
+fn write_migration(
+    in o: Options,
+    inout error: ChunkSeq[u8],
+    inout st: St,
+    in stem: Slice[u8],
+    in header: Slice[u8],
+    has_header: bool,
+    in abi: Slice[u8],
+) -> bool eff [Ffi[StdFs], Fail[u8]] {
+    let source = o.source.as_slice();
     let made = match mkdir_attempt(in o.outb.as_slice()) {
         Some(e) => {
             io_message(in o.outb.as_slice(), e, inout error);
@@ -405,7 +413,7 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
         return false;
     }
     let mut ves_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    ves_name.extend(in stem.as_slice());
+    ves_name.extend(in stem);
     ves_name.extend(in ".ves".as_bytes());
     let decl_path = join(in o.outb.as_slice(), in ves_name.as_slice());
     let decls = vesper_declarations(inout st);
@@ -414,7 +422,7 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
     }
     let report_text = report(inout st);
     let mut report_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    report_name.extend(in stem.as_slice());
+    report_name.extend(in stem);
     report_name.extend(in ".migrate.txt".as_bytes());
     let report_path = join(in o.outb.as_slice(), in report_name.as_slice());
     if !write_file(in report_path.as_slice(), in report_text.as_slice(), inout error) {
@@ -464,48 +472,35 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
     }
     let mut hasher = blake3_new();
     hasher.update(in bytes.as_slice());
-    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    hasher.finalize_xof(DIGEST_BYTES, inout digest);
+    bytes.clear();
+    hasher.finalize_xof(DIGEST_BYTES, inout bytes);
     let mut library: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if o.has_library {
         library.extend(in o.library.as_slice());
     } else {
-        library.extend(in camel(in stem.as_slice()).as_slice());
+        library.extend(in camel(in stem).as_slice());
         library.extend(in "Abi".as_bytes());
     }
-    let link_name: Slice[u8] = if o.has_link_name {
-        o.link_name.as_slice()
-    } else {
-        stem.as_slice()
-    };
     let options = SpecOptions {
         library: intern(inout st, in library.as_slice()),
         triple: intern(inout st, in o.triple.as_slice()),
-        abi: intern(inout st, in abi.as_slice()),
+        abi: intern(inout st, in abi),
         is_static: o.is_static,
-        link_name: intern(inout st, in link_name),
+        link_name: if o.has_link_name {
+            intern(inout st, in o.link_name.as_slice())
+        } else {
+            intern(inout st, in stem)
+        },
         has_header,
-        header: intern(inout st, in header.as_slice()),
+        header: intern(inout st, in header),
         has_pkg: o.has_pkg,
         pkg_config: intern(inout st, in o.pkg_config.as_slice()),
     };
-    let mut spec_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut omitted: u64 = 0;
-    let spec_ok = handle Fail[u8] in {
-        let spec = sys_spec(inout st, in options, in digest.as_slice());
-        spec_text = spec.text;
-        omitted = spec.omitted;
-        true
-    } with {
-        return v => v,
-        raise(_, _) => false,
-    };
-    if !spec_ok {
-        analysis_error(in st, in source, inout error);
-        return false;
-    }
+    let spec = sys_spec(inout st, in options, in bytes.as_slice());
+    let spec_text = spec.text;
+    let omitted = spec.omitted;
     let mut vsys_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    vsys_name.extend(in stem.as_slice());
+    vsys_name.extend(in stem);
     vsys_name.extend(in ".vsys".as_bytes());
     let vsys_path = join(in o.outb.as_slice(), in vsys_name.as_slice());
     if !write_file(in vsys_path.as_slice(), in spec_text.as_slice(), inout error) {

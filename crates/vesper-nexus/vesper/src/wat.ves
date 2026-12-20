@@ -188,7 +188,7 @@ fn is_space(x: u8) -> bool {
     x == SPACE || x == LF || x == CR || x == TAB
 }
 
-pub fn skip(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
+pub fn skip(in b: Slice[u8], inout c.{pos, end}: Cursor) eff [Fail[u64]] {
     while c.pos < c.end {
         let x = at(in b, c.pos);
         let y = at(in b, c.pos +% 1);
@@ -375,13 +375,21 @@ pub fn sized(inout dst: ChunkSeq[u8], in bytes: Slice[u8]) {
     dst.extend(in bytes);
 }
 
+fn unsigned_width(value: u64) -> u64 {
+    let mut n: u64 = 1;
+    let mut rest = value;
+    while rest > widen_u64(LEB_MASK) {
+        rest = wrapping_shr_u64(rest, wrapping_u32(LEB_BITS));
+        n = n +% 1;
+    }
+    n
+}
+
 pub fn section(inout dst: ChunkSeq[u8], id: u8, count: u64, in payload: Slice[u8]) {
     if count > 0 {
         dst.push(id);
-        let mut prefix = ChunkSeq::new[u8]();
-        leb(inout prefix, count, false);
-        leb(inout dst, prefix.len() +% payload.len(), false);
-        dst.extend(in prefix.as_slice());
+        leb(inout dst, unsigned_width(count) +% payload.len(), false);
+        leb(inout dst, count, false);
         dst.extend(in payload);
     }
 }
@@ -646,18 +654,19 @@ fn values(inout dst: ChunkSeq[u8], in items: Slice[Val]) {
 // Explicit types keep their declaration indices. Reuse the first
 // identical function type for implicit signatures and block results.
 struct TypePool {
+    encoding: ChunkSeq[u8],
     bytes: ChunkSeq[u8],
     ranges: ChunkSeq[Cursor],
 }
 
-fn intern(inout p: TypePool, in encoding: Slice[u8], explicit: bool) -> u64 eff [Fail[u64]] {
+fn intern(inout p.{bytes, ranges, encoding}: TypePool, explicit: bool) -> u64 eff [Fail[u64]] {
     if !explicit {
         for i in 0..p.ranges.len() {
             if let Option::Some(range) = p.ranges.try_get(i) {
-                if range.end -% range.pos == encoding.len() {
+                if range.end -% range.pos == p.encoding.len() {
                     let mut equal = true;
-                    for j in 0..encoding.len() {
-                        if p.bytes.try_get(range.pos +% j) != encoding.try_get(j) {
+                    for j in 0..p.encoding.len() {
+                        if p.bytes.try_get(range.pos +% j) != p.encoding.try_get(j) {
                             equal = false;
                             break;
                         }
@@ -672,7 +681,7 @@ fn intern(inout p: TypePool, in encoding: Slice[u8], explicit: bool) -> u64 eff 
     let index = p.ranges.len();
     require(index < MAX_TYPES);
     let pos = p.bytes.len();
-    p.bytes.extend(in encoding);
+    p.bytes.extend(in p.encoding.as_slice());
     p.ranges.push(Cursor { pos, end: p.bytes.len() });
     index
 }
@@ -687,11 +696,11 @@ fn signature(
 ) -> u64 eff [Fail[u64]] {
     let params = bindings(in b, inout c, in WAT_PARAM, in s, inout names);
     let results = result_types(in b, inout c, in s);
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.push(FUNCTION);
-    values(inout bytes, in params.as_slice());
-    values(inout bytes, in results.as_slice());
-    intern(inout p, in bytes.as_slice(), explicit)
+    p.encoding.clear();
+    p.encoding.push(FUNCTION);
+    values(inout p.encoding, in params.as_slice());
+    values(inout p.encoding, in results.as_slice());
+    intern(inout p, explicit)
 }
 
 fn result_types(in b: Slice[u8], inout c: Cursor, in s: Symbols) -> ChunkSeq[Val] eff [Fail[u64]] {
@@ -716,12 +725,22 @@ fn block_type(in results: Slice[Val], inout p: TypePool, inout dst: ChunkSeq[u8]
             put_value(inout dst, v);
         }
     } else {
-        let mut bytes = ChunkSeq::new[u8]();
-        bytes.push(FUNCTION);
-        bytes.push(0);
-        values(inout bytes, in results);
-        leb(inout dst, intern(inout p, in bytes.as_slice(), false), true);
+        p.encoding.clear();
+        p.encoding.push(FUNCTION);
+        p.encoding.push(0);
+        values(inout p.encoding, in results);
+        leb(inout dst, intern(inout p, false), true);
     }
+}
+
+struct EncodedVector {
+    count: u64,
+    payload: ChunkSeq[u8],
+}
+
+fn write_vector(inout dst: ChunkSeq[u8], in vector: EncodedVector) {
+    leb(inout dst, vector.count, false);
+    dst.extend(in vector.payload.as_slice());
 }
 
 fn typed_instruction(
@@ -780,17 +799,19 @@ fn typed_instruction(
     dst.push(if resume_op { RESUME } else { CONT_NEW });
     leb(inout dst, resolve(in b, take(in b, inout c), in s.types.as_slice(), false), false);
     if resume_op {
-        let mut arms = ChunkSeq::new[u8]();
-        let mut count: u64 = 0;
+        let mut vector = EncodedVector { count: 0, payload: ChunkSeq::new[u8]() };
         while head(in b, inout c, in WAT_ON) {
-            arms.push(ON_LABEL);
-            leb(inout arms, resolve(in b, take(in b, inout c), in s.tags.as_slice(), false), false);
-            leb(inout arms, resolve(in b, take(in b, inout c), in labels, true), false);
+            vector.payload.push(ON_LABEL);
+            leb(
+                inout vector.payload,
+                resolve(in b, take(in b, inout c), in s.tags.as_slice(), false),
+                false,
+            );
+            leb(inout vector.payload, resolve(in b, take(in b, inout c), in labels, true), false);
             expect(in b, inout c, in WAT_CLOSE);
-            count = count +% 1;
+            vector.count = vector.count +% 1;
         }
-        leb(inout dst, count, false);
-        dst.extend(in arms.as_slice());
+        write_vector(inout dst, in vector);
     }
     true
 }
@@ -873,6 +894,19 @@ fn value_type(in b: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
         return I64;
     }
     Fail::raise(UNSUPPORTED_WAT)
+}
+
+fn encoded_operation(
+    in b: Slice[u8],
+    inout c: Cursor,
+    op: Cursor,
+    in locals: Slice[Cursor],
+    in space: Symbols,
+    in labels: Slice[Cursor],
+) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let mut operation = ChunkSeq::new[u8]();
+    immediate(in b, inout c, op, in locals, in space, in labels, inout operation);
+    operation
 }
 
 fn instruction(
@@ -964,8 +998,7 @@ fn instruction(
         dst.push(END);
         return;
     }
-    let mut operation = ChunkSeq::new[u8]();
-    immediate(in b, inout c, op, in locals, in space, in labels.as_slice(), inout operation);
+    let operation = encoded_operation(in b, inout c, op, in locals, in space, in labels.as_slice());
     if folded {
         while at(in b, c.pos) == LPAREN {
             instruction(
@@ -1013,11 +1046,11 @@ fn type_decl(in b: Slice[u8], inout c: Cursor, in space: Symbols, inout p: TypeP
         let mut params = ChunkSeq::new[Cursor]();
         let _ = signature(in b, inout c, in space, inout params, inout p, true);
     } else if head(in b, inout c, in WAT_CONT) {
-        let mut encoding = ChunkSeq::new[u8]();
-        encoding.push(CONTINUATION);
+        p.encoding.clear();
+        p.encoding.push(CONTINUATION);
         let t = resolve(in b, take(in b, inout c), in space.types.as_slice(), false);
-        leb(inout encoding, t, true);
-        let _ = intern(inout p, in encoding.as_slice(), true);
+        leb(inout p.encoding, t, true);
+        let _ = intern(inout p, true);
     } else {
         Fail::raise(UNSUPPORTED_WAT);
     }
@@ -1036,18 +1069,16 @@ fn declarations_segment(
     expect(in b, inout c, in WAT_FUNC);
     leb(inout dst, DECLARATIVE, false);
     dst.push(FUNCTION_ELEMENT);
-    let mut count: u64 = 0;
-    let mut refs = ChunkSeq::new[u8]();
+    let mut vector = EncodedVector { count: 0, payload: ChunkSeq::new[u8]() };
     while at(in b, c.pos) != RPAREN {
         let t = resolve(in b, take(in b, inout c), in space.functions.as_slice(), false);
-        leb(inout refs, t, false);
-        count = count +% 1;
+        leb(inout vector.payload, t, false);
+        vector.count = vector.count +% 1;
     }
-    leb(inout dst, count, false);
-    dst.extend(in refs.as_slice());
+    write_vector(inout dst, in vector);
 }
 
-pub fn string(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+fn decode_string(in b: Slice[u8], inout c: Cursor) -> ChunkSeq[u8] eff [Fail[u64]] {
     require(at(in b, c.pos) == QUOTE);
     let value = take(in b, inout c);
     let mut pos = value.pos +% 1;
@@ -1056,6 +1087,11 @@ pub fn string(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fa
     while pos < end {
         decoded.push(quoted_byte(in b, inout pos));
     }
+    decoded
+}
+
+pub fn string(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+    let decoded = decode_string(in b, inout c);
     sized(inout dst, in decoded.as_slice());
 }
 
@@ -1186,8 +1222,7 @@ fn bindings(
 }
 
 fn declarations(in types: Slice[Val], inout dst: ChunkSeq[u8]) {
-    let mut groups = ChunkSeq::new[u8]();
-    let mut count: u64 = 0;
+    let mut vector = EncodedVector { count: 0, payload: ChunkSeq::new[u8]() };
     let mut pos: u64 = 0;
     while pos < types.len() {
         if let Option::Some(ty) = types.try_get(pos) {
@@ -1201,13 +1236,17 @@ fn declarations(in types: Slice[Val], inout dst: ChunkSeq[u8]) {
                 }
                 pos = pos +% 1;
             }
-            leb(inout groups, pos -% begin, false);
-            put_value(inout groups, ty);
-            count = count +% 1;
+            leb(inout vector.payload, pos -% begin, false);
+            put_value(inout vector.payload, ty);
+            vector.count = vector.count +% 1;
         }
     }
-    leb(inout dst, count, false);
-    dst.extend(in groups.as_slice());
+    write_vector(inout dst, in vector);
+}
+
+struct FunctionBody {
+    code: ChunkSeq[u8],
+    labels: ChunkSeq[Cursor],
 }
 
 fn function(
@@ -1231,9 +1270,8 @@ fn function(
     let sig = signature(in b, inout c, in space, inout names, inout s.types, false);
     leb(inout s.function_types, sig, false);
     let locals = bindings(in b, inout c, in WAT_LOCAL, in space, inout names);
-    let mut code = ChunkSeq::new[u8]();
-    declarations(in locals.as_slice(), inout code);
-    let mut labels = ChunkSeq::new[Cursor]();
+    let mut body = FunctionBody { code: ChunkSeq::new[u8](), labels: ChunkSeq::new[Cursor]() };
+    declarations(in locals.as_slice(), inout body.code);
     while at(in b, c.pos) != RPAREN {
         instruction(
             in b,
@@ -1241,13 +1279,13 @@ fn function(
             in names.as_slice(),
             in space,
             inout s.types,
-            inout labels,
-            inout code,
+            inout body.labels,
+            inout body.code,
             0,
         );
     }
-    code.push(END);
-    sized(inout s.code, in code.as_slice());
+    body.code.push(END);
+    sized(inout s.code, in body.code.as_slice());
 }
 
 pub fn compile(in b: Slice[u8], ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
@@ -1282,7 +1320,11 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
         tags: ChunkSeq::new[u8](),
         entries: ChunkSeq::new[u8](),
         segments: 0,
-        types: TypePool { bytes: ChunkSeq::new[u8](), ranges: ChunkSeq::new[Cursor]() },
+        types: TypePool {
+            encoding: ChunkSeq::new[u8](),
+            bytes: ChunkSeq::new[u8](),
+            ranges: ChunkSeq::new[Cursor](),
+        },
         exports: ChunkSeq::new[u8](),
         exported: 0,
         code: ChunkSeq::new[u8](),
@@ -1361,10 +1403,10 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
     section(inout dst, GLOBALS, space.globals.len(), in s.init.as_slice());
     section(inout dst, EXPORTS, s.exported, in s.exports.as_slice());
     if start.pos < start.end {
-        let mut entry = ChunkSeq::new[u8]();
-        leb(inout entry, resolve(in b, start, in space.functions.as_slice(), false), false);
+        let index = resolve(in b, start, in space.functions.as_slice(), false);
         dst.push(START);
-        sized(inout dst, in entry.as_slice());
+        leb(inout dst, unsigned_width(index), false);
+        leb(inout dst, index, false);
     }
     section(inout dst, ELEMENTS, s.segments, in s.entries.as_slice());
     section(inout dst, CODE, s.functions, in s.code.as_slice());

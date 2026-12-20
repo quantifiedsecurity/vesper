@@ -10,10 +10,11 @@
 // compliance.
 
 use @vesper-std/sort::unstable::sort;
+use self::{ColoringError, SoftFailure};
 use self::coloring::color_sets;
 use self::hash::{HASHES_BYTES, HEADER_COUNT_OFFSET, HEADER_TICK_OFFSET, Hashers, hashers_new};
 use self::soft::substeps as soft_substeps;
-use self::{ColoringError, SoftFailure};
+use self::util::is_zero32;
 
 // Bytes of the hash header (tick, particle count) and of one hashed word.
 const HASH_HEADER_BYTES: u64 = 16;
@@ -166,11 +167,8 @@ fn abs32(x: f32) -> f32 {
 // `SoftWorld::new`: validates the configuration, the particles (`pw`,
 // SOFT_PARTICLE_WORDS words each) and the constraints (`cw`), colours the
 // constraint graph once and packs the constraints for the kernel.
-pub fn new(
-    in cfg: Slice[u32],
-    in pw: Slice[u32],
-    in cw: Slice[u32]
-) -> SoftWorld eff [Fail[SoftFailure]] {
+pub fn new(in cfg: Slice[u32], in pw: Slice[u32], in cw: Slice[u32]) -> SoftWorld
+    eff [Fail[SoftFailure]] {
     if cfg.len() != SOFT_CONFIG_WORDS
         || word(in cfg, SOFT_CFG_HAS_GROUND) > 1
         || pw.len() % SOFT_PARTICLE_WORDS != 0
@@ -217,7 +215,7 @@ pub fn new(
         }
         for k in 0..SOFT_PARTICLE_WORDS {
             // A pinned particle starts at rest.
-            let keep = k < 3 || k == 6 || f(inv_mass) != 0.0;
+            let keep = k < 3 || k == 6 || !is_zero32(f(inv_mass));
             particles.push(if keep { word(in pw, base +% k) } else { 0 });
         }
     }
@@ -279,7 +277,7 @@ pub fn new(
                     reason: SOFT_CONSTRAINT_TET,
                 });
             }
-            if !(finite_bits(value) && f(value) != 0.0) {
+            if !(finite_bits(value) && !is_zero32(f(value))) {
                 raise_soft(SoftFailure::InvalidConstraint {
                     constraint: wrapping_usize(c),
                     reason: SOFT_CONSTRAINT_VOLUME,
@@ -452,7 +450,7 @@ impl SoftWorld {
 
     // SHA-256 then BLAKE3 of the tick, the particle count and every
     // particle's position, velocity and inverse mass bits (`u32le`).
-    pub fn hash_into(inout self, inout dst: Slice[u8]) -> bool {
+    pub fn hash_into(in self, inout dst: Slice[u8]) -> bool {
         if dst.len() != HASHES_BYTES {
             return false;
         }
@@ -572,7 +570,7 @@ fn split_corner(odd: bool, slot: u64) -> u64 {
 }
 
 fn to_f32(n: u64) -> f32 {
-    nearest_f32(widen_f64(n))
+    nearest_f32(nearest_f64(n))
 }
 
 // Squared-length sum in the deterministic order `det::dot` uses.
@@ -626,9 +624,9 @@ pub fn tetrahedral_box(
         }
     }
     // The tetrahedra of every cell, in cell order.
-    let mut tets: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](
-        ((px -% 1) *% (py -% 1) *% (pz -% 1)) *% BOX_TETS_PER_CELL *% TET_CORNERS,
-    );
+    let mut tets = ChunkSeq::new[u32]();
+    tets.resize(((px -% 1) *% (py -% 1) *% (pz -% 1)) *% BOX_TETS_PER_CELL *% TET_CORNERS, 0);
+    let mut corner: u64 = 0;
     for k in 0..(pz -% 1) {
         for j in 0..(py -% 1) {
             for i in 0..(px -% 1) {
@@ -639,7 +637,8 @@ pub fn tetrahedral_box(
                         let ci = i +% (b & 1);
                         let cj = j +% ((b >> 1) & 1);
                         let ck = k +% ((b >> 2) & 1);
-                        tets.push(wrapping_u32((((ck *% py) +% cj) *% px) +% ci));
+                        tets.try_set(corner, wrapping_u32((((ck *% py) +% cj) *% px) +% ci));
+                        corner = corner +% 1;
                     }
                 }
             }

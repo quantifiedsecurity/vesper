@@ -4,25 +4,7 @@
 // timer that fires, each answering with the events the Rust session records
 // in its model trace (as the compact JSON serde writes them) and the timers
 // the session spawns.
-use self::mstate::{
-    Out,
-    RESULT_SUCCESS,
-    STEP_BUDGET,
-    STEP_CONSERVATION,
-    STEP_IMMEDIATE,
-    STEP_MODEL,
-    STEP_PARK,
-    TIMER_AT,
-    TIMER_KIND,
-    TIMER_WORDS,
-    deliver,
-    out_new,
-    ev_key,
-    ev_num,
-    ev_nums,
-    ev_str,
-    push_timer,
-};
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/json-doc::json::{
@@ -57,6 +39,25 @@ use @vesper/sim-session::{
     warp_peer_delay_due,
     warp_peer_new,
     warp_peer_on_recv,
+};
+use self::mstate::{
+    Out,
+    RESULT_SUCCESS,
+    STEP_BUDGET,
+    STEP_CONSERVATION,
+    STEP_IMMEDIATE,
+    STEP_MODEL,
+    STEP_PARK,
+    TIMER_AT,
+    TIMER_KIND,
+    TIMER_WORDS,
+    deliver,
+    ev_key,
+    ev_num,
+    ev_nums,
+    ev_str,
+    out_new,
+    push_timer,
 };
 use self::umem::{
     ARRIVE_DELIVERED,
@@ -112,6 +113,7 @@ use self::validate::{
     ACT_XDP_VIEW,
     ACT_XDP_WAIT_RX,
 };
+use self::world::{SimWork, sim_work};
 
 // The timer kinds of the Warp model, beside the model's own.
 pub const TIMER_WARP_BURST: u64 = 4;
@@ -219,6 +221,7 @@ const U32_MAX: u64 = 4294967295;
 // The state of the Warp model: a scenario without a Warp section has none
 // of it.
 pub struct Warp {
+    work: SimWork,
     pub has_warp: bool,
     seed: u64,
     max_in_flight: u64,
@@ -339,6 +342,7 @@ fn text_of(in s: Doc, node: u64) -> ChunkSeq[u8] {
 // A scenario without a Warp section: no NICs, links or flows.
 pub fn warp_none() -> Warp {
     Warp {
+        work: sim_work(),
         has_warp: false,
         seed: 0,
         max_in_flight: 0,
@@ -870,7 +874,47 @@ fn admit(
     in head: Slice[u8],
     flow: u64,
     in sent: Slice[u64],
+    inout o.{code, message, timers, work.bytes}: Out,
+) -> bool {
+    let mut text = take_vector[u8](inout o.work.bytes);
+    let result = admit_with_buffers(
+        inout w,
+        nic,
+        addr,
+        port,
+        len,
+        in head,
+        flow,
+        in sent,
+        inout o,
+        inout text,
+    );
+    return_vector[u8](inout o.work.bytes, sink text);
+    result
+}
+
+fn admit_with_buffers(
+    inout w.{
+        egress_in_flight,
+        in_flight,
+        max_in_flight,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port
+    }: Warp,
+    nic: u64,
+    addr: u64,
+    port: u64,
+    len: u64,
+    in head: Slice[u8],
+    flow: u64,
+    in sent: Slice[u64],
     inout o.{code, message, timers}: Out,
+    inout text: ChunkSeq[u8],
 ) -> bool {
     for k in 0..(sent.len() / SENT_WORDS) {
         let base = k *% SENT_WORDS;
@@ -880,7 +924,7 @@ fn admit(
             continue;
         }
         if !sim_warp_admit_allows(w.in_flight, w.egress_in_flight, w.max_in_flight) {
-            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.clear();
             put_budget_in_flight(inout text, w.max_in_flight);
             fail(inout o, STEP_BUDGET, in "".as_bytes(), in text.as_slice());
             return false;
@@ -938,7 +982,42 @@ fn send_ack(
     }: Warp,
     flow: u64,
     now: u64,
-    inout o.{code, events, message, timers}: Out,
+    inout o.{code, events, message, timers, work.bytes, work.words}: Out,
+) -> bool {
+    let mut sent = take_vector[u64](inout o.work.words);
+    let result = send_ack_with_buffers(inout w, flow, now, inout o, inout sent);
+    return_vector[u64](inout o.work.words, sink sent);
+    result
+}
+
+fn send_ack_with_buffers(
+    inout w.{
+        egress_in_flight,
+        flow_addr,
+        flow_cid,
+        flow_names,
+        flow_nic,
+        flow_pn,
+        flow_port,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ack_link,
+        peers,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port
+    }: Warp,
+    flow: u64,
+    now: u64,
+    inout o.{code, events, message, timers, work.bytes}: Out,
+    inout sent: ChunkSeq[u64],
 ) -> bool {
     let nic = at(in w.flow_nic.as_slice(), flow);
     let link = at(in w.nic_ack_link.as_slice(), nic);
@@ -992,7 +1071,7 @@ fn send_ack(
     ev_num(inout t, in "at_ns", now);
     wclose(inout t);
     o.events.push(sink t);
-    let mut sent: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sent.clear();
     if !send_on_link(inout w, link, packet, now, now, len, inout sent, inout o) {
         return false;
     }
@@ -1002,13 +1081,23 @@ fn send_ack(
 // ------------------------------------------------------------- conservation
 
 // Every NIC's frames are accounted for, in name order.
-fn conserve(inout w.{nic_names, nic_order, nics}: Warp, inout o.{code, message}: Out) {
+fn conserve(inout w.{nic_names, nic_order, nics}: Warp, inout o.{code, message, work.bytes}: Out) {
+    let mut err = take_vector[u8](inout o.work.bytes);
+    conserve_with_buffers(inout w, inout o, inout err);
+    return_vector[u8](inout o.work.bytes, sink err);
+}
+
+fn conserve_with_buffers(
+    inout w.{nic_names, nic_order, nics}: Warp,
+    inout o.{code, message}: Out,
+    inout err: ChunkSeq[u8],
+) {
     for n in 0..w.nic_order.len() {
         let k = at(in w.nic_order.as_slice(), n);
         match w.nics.remove(k) {
             Option::Some(taken) => {
                 let mut u = taken;
-                let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                err.clear();
                 let status = umem_check_conservation(inout u, inout err);
                 let _ = w.nics.insert(k, sink u);
                 if status != ERR_NONE {
@@ -1133,7 +1222,49 @@ fn fire_burst(
     flow: u64,
     burst: u64,
     now: u64,
-    inout o.{code, events, message, timers}: Out,
+    inout o.{code, events, message, timers, work.bytes, work.words}: Out,
+) {
+    let mut sent = take_vector[u64](inout o.work.words);
+    fire_burst_with_buffers(inout w, flow, burst, now, inout o, inout sent);
+    return_vector[u64](inout o.work.words, sink sent);
+}
+
+fn fire_burst_with_buffers(
+    inout w.{
+        egress_in_flight,
+        flow_addr,
+        flow_bursts,
+        flow_cid,
+        flow_interval,
+        flow_malformed,
+        flow_names,
+        flow_nic,
+        flow_packets,
+        flow_payload,
+        flow_pn,
+        flow_port,
+        flow_rng,
+        flow_start,
+        flow_unknown,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ingress,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port
+    }: Warp,
+    flow: u64,
+    burst: u64,
+    now: u64,
+    inout o.{code, events, message, timers, work.bytes}: Out,
+    inout sent: ChunkSeq[u64],
 ) {
     let nic = at(in w.flow_nic.as_slice(), flow);
     let ingress = at(in w.nic_ingress.as_slice(), nic);
@@ -1168,7 +1299,7 @@ fn fire_burst(
         ev_num(inout t, in "at_ns", now);
         wclose(inout t);
         o.events.push(sink t);
-        let mut sent: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        sent.clear();
         if !send_on_link(inout w, ingress, packet, now, now, len, inout sent, inout o) {
             return;
         }
@@ -1216,8 +1347,42 @@ fn fire_arrive(
         delivery_responses,
         delivery_values,
         events,
-        message
+        message,
+        work.bytes
     }: Out,
+) {
+    let mut err = take_vector[u8](inout o.work.bytes);
+    fire_arrive_with_buffers(inout w, id, now, inout o, inout err);
+    return_vector[u8](inout o.work.bytes, sink err);
+}
+
+fn fire_arrive_with_buffers(
+    inout w.{
+        in_flight,
+        nic_names,
+        nics,
+        pk_addr,
+        pk_flow,
+        pk_head,
+        pk_len,
+        pk_live,
+        pk_nic,
+        pk_port,
+        waiters
+    }: Warp,
+    id: u64,
+    now: u64,
+    inout o.{
+        code,
+        delivery_kinds,
+        delivery_requests,
+        delivery_responses,
+        delivery_values,
+        events,
+        message,
+        work.bytes
+    }: Out,
+    inout err: ChunkSeq[u8],
 ) {
     let i = id -% 1;
     if !w.pk_live.try_get(i).unwrap_or(false) {
@@ -1236,7 +1401,7 @@ fn fire_arrive(
     match w.nics.remove(nic) {
         Option::Some(taken) => {
             let mut u = taken;
-            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            err.clear();
             let mut chunk: u64 = 0;
             let status = umem_arrive(
                 inout u,
@@ -1291,7 +1456,14 @@ fn wake_first(
     nic: u64,
     rx_len: u64,
     now: u64,
-    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+    inout o.{
+        delivery_kinds,
+        delivery_requests,
+        delivery_responses,
+        delivery_values,
+        events,
+        work.bytes
+    }: Out,
 ) {
     let list = copy_words(in w.waiters.as_slice(), nic);
     if list.is_empty() {
@@ -1329,11 +1501,28 @@ fn ev_woken(inout o.{events}: Out, in nic: Slice[u8], request: u64, rx_len: u64,
 
 // A `wait_rx` completes with the RX occupancy.
 fn deliver_rx(
-    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values}: Out,
+    inout o.{
+        delivery_kinds,
+        delivery_requests,
+        delivery_responses,
+        delivery_values,
+        work.bytes
+    }: Out,
     request: u64,
     rx_len: u64,
 ) {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut text = take_vector[u8](inout o.work.bytes);
+    deliver_rx_with_buffers(inout o, request, rx_len, inout text);
+    return_vector[u8](inout o.work.bytes, sink text);
+}
+
+fn deliver_rx_with_buffers(
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values}: Out,
+    request: u64,
+    rx_len: u64,
+    inout text: ChunkSeq[u8],
+) {
+    text.clear();
     put_u(inout text, rx_len);
     deliver(inout o, request, RESULT_SUCCESS, rx_len, in text.as_slice());
 }
@@ -1389,7 +1578,55 @@ fn fire_launch(
     nic: u64,
     lease: u64,
     now: u64,
+    inout o.{code, events, message, timers, work.bytes, work.words}: Out,
+) {
+    let mut sent = take_vector[u64](inout o.work.words);
+    let mut arrivals = take_vector[u64](inout o.work.words);
+    let mut text = take_vector[u8](inout o.work.bytes);
+    let mut acks = take_vector[u64](inout o.work.words);
+    let mut err = take_vector[u8](inout o.work.bytes);
+    fire_launch_with_buffers(
+        inout w,
+        nic,
+        lease,
+        now,
+        inout o,
+        inout sent,
+        inout arrivals,
+        inout text,
+        inout acks,
+        inout err,
+    );
+    return_vector[u8](inout o.work.bytes, sink err);
+    return_vector[u64](inout o.work.words, sink acks);
+    return_vector[u8](inout o.work.bytes, sink text);
+    return_vector[u64](inout o.work.words, sink arrivals);
+    return_vector[u64](inout o.work.words, sink sent);
+}
+
+fn fire_launch_with_buffers(
+    inout w.{
+        egress_in_flight,
+        in_flight,
+        link_names,
+        links,
+        max_in_flight,
+        next_packet,
+        nic_ack_link,
+        nic_egress,
+        nic_names,
+        nic_return,
+        nics
+    }: Warp,
+    nic: u64,
+    lease: u64,
+    now: u64,
     inout o.{code, events, message, timers}: Out,
+    inout sent: ChunkSeq[u64],
+    inout arrivals: ChunkSeq[u64],
+    inout text: ChunkSeq[u8],
+    inout acks: ChunkSeq[u64],
+    inout err: ChunkSeq[u8],
 ) {
     let name = name_of(in w.nic_names.as_slice(), nic);
     let egress = at(in w.nic_egress.as_slice(), nic);
@@ -1411,11 +1648,11 @@ fn fire_launch(
         },
         Option::None => (),
     }
-    let mut sent: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sent.clear();
     if !send_on_link(inout w, egress, packet, now, now, tx_len, inout sent, inout o) {
         return;
     }
-    let mut arrivals: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    arrivals.clear();
     for k in 0..(sent.len() / SENT_WORDS) {
         let base = k *% SENT_WORDS;
         if at(in sent.as_slice(), base +% SENT_DELIVERED) != 0 {
@@ -1424,13 +1661,13 @@ fn fire_launch(
     }
     let outstanding = w.in_flight +% w.egress_in_flight;
     if outstanding +% arrivals.len() > w.max_in_flight {
-        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        text.clear();
         put_budget_in_flight(inout text, w.max_in_flight);
         fail(inout o, STEP_BUDGET, in "".as_bytes(), in text.as_slice());
         return;
     }
     w.egress_in_flight = w.egress_in_flight +% arrivals.len();
-    let mut acks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    acks.clear();
     let mut peers: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if datagram_acks {
         for k in 0..arrivals.len() {
@@ -1442,7 +1679,7 @@ fn fire_launch(
         for k in 0..arrivals.len() {
             let mut ack: u64 = 0;
             if !checked_add(at(in arrivals.as_slice(), k), ack_return, inout ack) {
-                let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                text.clear();
                 put_text(inout text, in "ACK time overflows");
                 fail(inout o, STEP_BUDGET, in name.as_slice(), in text.as_slice());
                 return;
@@ -1467,7 +1704,7 @@ fn fire_launch(
     match w.nics.remove(nic) {
         Option::Some(taken) => {
             let mut u = taken;
-            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            err.clear();
             let status = umem_launch(inout u, lease, in acks.as_slice(), inout err);
             let _ = w.nics.insert(nic, sink u);
             if status != ERR_NONE {
@@ -1521,7 +1758,7 @@ fn fire_peer(
     flow: u64,
     pkt_num: u64,
     now: u64,
-    inout o.{code, events, message, timers}: Out,
+    inout o.{code, events, message, timers, work.bytes, work.words}: Out,
 ) {
     w.egress_in_flight = w.egress_in_flight -% 1;
     let nic = at(in w.flow_nic.as_slice(), flow);
@@ -1595,7 +1832,7 @@ fn fire_ack_delay(
     flow: u64,
     generation: u64,
     now: u64,
-    inout o.{code, events, message, timers}: Out,
+    inout o.{code, events, message, timers, work.bytes, work.words}: Out,
 ) {
     let mut due = false;
     match w.peers.remove(flow) {
@@ -1617,7 +1854,21 @@ fn fire_lease(
     lease: u64,
     timer: u64,
     now: u64,
+    inout o.{code, events, message, work.bytes}: Out,
+) {
+    let mut err = take_vector[u8](inout o.work.bytes);
+    fire_lease_with_buffers(inout w, nic, lease, timer, now, inout o, inout err);
+    return_vector[u8](inout o.work.bytes, sink err);
+}
+
+fn fire_lease_with_buffers(
+    inout w.{egress_in_flight, nic_names, nics}: Warp,
+    nic: u64,
+    lease: u64,
+    timer: u64,
+    now: u64,
     inout o.{code, events, message}: Out,
+    inout err: ChunkSeq[u8],
 ) {
     if timer == LEASE_TIMER_ACK {
         w.egress_in_flight = w.egress_in_flight -% 1;
@@ -1626,7 +1877,7 @@ fn fire_lease(
     match w.nics.remove(nic) {
         Option::Some(taken) => {
             let mut u = taken;
-            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            err.clear();
             let mut done = false;
             let status = umem_retire(inout u, lease, inout err, inout done);
             let chunk = lease_chunk(in u, lease);
@@ -1656,7 +1907,14 @@ fn fire_wait(
     nic: u64,
     request: u64,
     now: u64,
-    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+    inout o.{
+        delivery_kinds,
+        delivery_requests,
+        delivery_responses,
+        delivery_values,
+        events,
+        work.bytes
+    }: Out,
 ) {
     let name = name_of(in w.nic_names.as_slice(), nic);
     let list = copy_words(in w.waiters.as_slice(), nic);
@@ -1729,6 +1987,8 @@ pub fn warp_fire(
     k: u64,
     now: u64,
     inout o.{
+        work.bytes,
+        work.words,
         code,
         delivery_kinds,
         delivery_requests,
@@ -1843,11 +2103,39 @@ fn run_op(
     in args: Slice[ChunkSeq[u8]],
     now: u64,
     request: u64,
-    inout o.{code, events, message, response, timers, uses_request}: Out,
+    inout o.{code, events, message, response, timers, uses_request, work.bytes, work.words}: Out,
+) {
+    let mut err = take_vector[u8](inout o.work.bytes);
+    run_op_with_buffers(
+        inout w,
+        nic,
+        inout u,
+        action,
+        in task,
+        in args,
+        now,
+        request,
+        inout o,
+        inout err,
+    );
+    return_vector[u8](inout o.work.bytes, sink err);
+}
+
+fn run_op_with_buffers(
+    inout w: Warp,
+    nic: u64,
+    inout u: Umem,
+    action: u64,
+    in task: Slice[u8],
+    in args: Slice[ChunkSeq[u8]],
+    now: u64,
+    request: u64,
+    inout o.{code, events, message, response, timers, uses_request, work.bytes, work.words}: Out,
+    inout err: ChunkSeq[u8],
 ) {
     let name = name_of(in w.nic_names.as_slice(), nic);
     let tid = umem_task(inout u, in task);
-    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    err.clear();
     let d = arg_doc(in args, 0);
     let first = root(in d);
     if action == ACT_XDP_HARVEST {
@@ -2002,7 +2290,23 @@ fn run_submit(
     in task: Slice[u8],
     in args: Slice[ChunkSeq[u8]],
     now: u64,
+    inout o.{code, events, message, response, timers, work.bytes}: Out,
+) {
+    let mut err = take_vector[u8](inout o.work.bytes);
+    run_submit_with_buffers(in w, nic, inout u, tid, in task, in args, now, inout o, inout err);
+    return_vector[u8](inout o.work.bytes, sink err);
+}
+
+fn run_submit_with_buffers(
+    in w: Warp,
+    nic: u64,
+    inout u: Umem,
+    tid: u64,
+    in task: Slice[u8],
+    in args: Slice[ChunkSeq[u8]],
+    now: u64,
     inout o.{code, events, message, response, timers}: Out,
+    inout err: ChunkSeq[u8],
 ) {
     let name = name_of(in w.nic_names.as_slice(), nic);
     let d0 = arg_doc(in args, 0);
@@ -2011,7 +2315,7 @@ fn run_submit(
     let pkt = number(in d1, root(in d1));
     let d2 = arg_doc(in args, 2);
     let edt = number(in d2, root(in d2));
-    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    err.clear();
     let mut tx_len: u64 = 0;
     let checked = umem_check_submit(in u, tid, frame, pkt, inout err, inout tx_len);
     if checked != ERR_NONE {
@@ -2062,7 +2366,23 @@ fn run_park(
     in task: Slice[u8],
     in d: Doc,
     now: u64,
+    inout o.{code, events, message, response, timers, work.bytes}: Out,
+) {
+    let mut err = take_vector[u8](inout o.work.bytes);
+    run_park_with_buffers(in w, nic, inout u, tid, in task, in d, now, inout o, inout err);
+    return_vector[u8](inout o.work.bytes, sink err);
+}
+
+fn run_park_with_buffers(
+    in w: Warp,
+    nic: u64,
+    inout u: Umem,
+    tid: u64,
+    in task: Slice[u8],
+    in d: Doc,
+    now: u64,
     inout o.{code, events, message, response, timers}: Out,
+    inout err: ChunkSeq[u8],
 ) {
     let name = name_of(in w.nic_names.as_slice(), nic);
     let top = root(in d);
@@ -2071,7 +2391,7 @@ fn run_park(
         edt: num_of(in d, top, in "edt_departure_ns"),
         frame: frame_at(in d, field(in d, top, in "held_frame")),
     };
-    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    err.clear();
     let mut lease: u64 = 0;
     let mut retired: u64 = NO_VALUE;
     let status = umem_park(inout u, tid, desc, inout err, inout lease, inout retired);
@@ -2120,13 +2440,41 @@ fn run_on_ack(
     in task: Slice[u8],
     in d: Doc,
     now: u64,
+    inout o.{code, events, message, response, work.bytes, work.words}: Out,
+) {
+    let mut err = take_vector[u8](inout o.work.bytes);
+    let mut retired = take_vector[u64](inout o.work.words);
+    run_on_ack_with_buffers(
+        inout u,
+        tid,
+        in name,
+        in task,
+        in d,
+        now,
+        inout o,
+        inout err,
+        inout retired,
+    );
+    return_vector[u64](inout o.work.words, sink retired);
+    return_vector[u8](inout o.work.bytes, sink err);
+}
+
+fn run_on_ack_with_buffers(
+    inout u: Umem,
+    tid: u64,
+    in name: Slice[u8],
+    in task: Slice[u8],
+    in d: Doc,
+    now: u64,
     inout o.{code, events, message, response}: Out,
+    inout err: ChunkSeq[u8],
+    inout retired: ChunkSeq[u64],
 ) {
     let view = view_at(in d, root(in d));
-    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    err.clear();
     let mut code: u32 = 0;
     let mut largest: u64 = 0;
-    let mut retired: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    retired.clear();
     let status = umem_on_ack(
         inout u,
         tid,
@@ -2190,7 +2538,7 @@ pub fn warp_op(
     in args: Slice[ChunkSeq[u8]],
     now: u64,
     request: u64,
-    inout o.{code, events, message, response, timers, uses_request}: Out,
+    inout o.{code, events, message, response, timers, uses_request, work.bytes, work.words}: Out,
 ) {
     match w.nics.remove(nic) {
         Option::Some(taken) => {
@@ -2210,9 +2558,21 @@ pub fn warp_op(
 // The `Debug` text of the frames `task` still holds, `[("nic", chunk), ..]`
 // in name order; empty when it holds none.
 pub fn warp_held(
+    inout w.{nic_names, nic_order, nics, work.words}: Warp,
+    in task: Slice[u8],
+    inout text: ChunkSeq[u8],
+) -> bool {
+    let mut chunks = take_vector[u64](inout w.work.words);
+    let result = warp_held_with_buffers(inout w, in task, inout text, inout chunks);
+    return_vector[u64](inout w.work.words, sink chunks);
+    result
+}
+
+fn warp_held_with_buffers(
     inout w.{nic_names, nic_order, nics}: Warp,
     in task: Slice[u8],
     inout text: ChunkSeq[u8],
+    inout chunks: ChunkSeq[u64],
 ) -> bool {
     let mut any = false;
     for n in 0..w.nic_order.len() {
@@ -2221,7 +2581,7 @@ pub fn warp_held(
             Option::Some(taken) => {
                 let mut u = taken;
                 let tid = umem_task(inout u, in task);
-                let mut chunks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                chunks.clear();
                 umem_held_by(in u, tid, inout chunks);
                 let _ = w.nics.insert(k, sink u);
                 let name = name_of(in w.nic_names.as_slice(), k);

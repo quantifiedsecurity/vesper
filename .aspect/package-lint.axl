@@ -136,6 +136,77 @@ pub fn read_key[K: ClockSource](in source: K, inout extra: u64) -> u64 eff [Ffi[
     if error.get("status") != "invalid" or not any([reason in error.get("error", "") for reason in ["E0301", "type check declined or reported errors"]]):
         fail("unchecked continuation in a foreign helper: %s" % error)
 
+def _pruned_generic_scope(ctx, cli, work, package):
+    # The dependency's test block remains in the joined text after its
+    # functions leave the AST. Its generic parameter is local to helper.
+    fs = ctx.std.fs
+    folder = work + "/generic-scope"
+    fs.create_dir_all(folder + "/src")
+    fs.create_dir_all(folder + "/dep/src")
+    fs.write(folder + "/Loom.toml", package + '[dependencies]\n"@fixture/dep" = { version = "^0.1", path = "dep" }\n')
+    fs.write(folder + "/dep/Loom.toml", package.replace("@test/lint", "@fixture/dep"))
+    fs.write(folder + "/dep/src/lib.ves", """pub fn value() -> u64 { 7 }
+pub fn identity[T: mod copy](x: T) -> T { x }
+test {
+    fn helper[T: mod copy](x: T) -> T { x }
+}
+""")
+    caller = "use @fixture/dep::{identity, value};\npub fn run() -> u64 { identity(value()) }\n"
+    fs.write(folder + "/src/lib.ves", caller)
+    args = cli[1:] + ["check", "generic-scope"]
+    result = command(ctx, cli[0], args, work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if exit_code(result.status) != 0:
+        fail("generic dependency test invalidated the package: %s%s" % (result.stdout, result.stderr))
+    report = _run(ctx, cli, work, ["generic-scope", "--json"], 0)
+    if report["status"] != "passed" or report["files"][0]["report"]["skipped"]:
+        fail("generic caller lost typed analysis: %s" % report)
+    fs.write(folder + "/src/lib.ves", caller + "pub fn escaped(in x: T) -> u64 { 0 }\n")
+    result = command(ctx, cli[0], args, work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if exit_code(result.status) != 1 or "E0101" not in result.stdout + result.stderr:
+        fail("unscoped generic in a live function escaped checking: %s%s" % (result.stdout, result.stderr))
+
+def _native_effects(ctx, cli, work, package):
+    fs = ctx.std.fs
+    packages = ctx.std.env.aspect_root_dir() + "/packages/"
+    folder = work + "/native-effects"
+    terminal = "vesper-std/terminal"
+    for dep in ["vesper-cli-platform", terminal]:
+        for root in ["src", "src-wasip2"]:
+            fs.create_dir_all(folder + "/" + dep + "/" + root)
+            path = dep + "/" + root + "/lib.ves"
+            fs.copy(packages + path, folder + "/" + path)
+        fs.copy(packages + dep + "/Loom.toml", folder + "/" + dep + "/Loom.toml")
+    fs.create_dir_all(folder + "/" + terminal + "/c")
+    for os in ["linux", "macos", "windows"]:
+        path = terminal + "/c/terminal-" + os + ".c"
+        fs.copy(packages + path, folder + "/" + path)
+    for os in ["linux", "macos", "windows", "wasip2"]:
+        path = terminal + "/terminal-" + os + ".vsys"
+        fs.copy(packages + path, folder + "/" + path)
+    fs.create_dir_all(folder + "/src")
+    fs.write(folder + "/Loom.toml", package + """
+capability_ceiling = ["Ffi[StdTerminal]"]
+[dependencies]
+"@vesper-std/terminal" = { version = "^0.1", path = "vesper-std/terminal" }
+"@vesper/cli-platform" = { version = "^0.1", path = "vesper-cli-platform" }
+""")
+    fs.write(folder + "/src/main.ves", """use @vesper-std/terminal::stderr_columns;
+use @vesper/cli-platform::native_effect;
+native_effect NativeTerminal { Ffi[StdTerminal] }
+fn conditional() -> u64 eff [NativeTerminal] { 1 }
+fn unconditional() -> u64 eff [Ffi[StdTerminal]] { 1 }
+pub fn main() -> u64 eff [NativeTerminal] { stderr_columns() }
+""")
+    for args, expected in [([], ["conditional", "unconditional"]), (["--target", "wasm32-wasip2"], ["unconditional"])]:
+        report = _run(ctx, cli, work, ["native-effects", "--json"] + args, 0)
+        source = report["files"][0]["report"]
+        findings = source["diagnostics"]
+        if source["status"] != "checked" or source["skipped"] or len(findings) != len(expected):
+            fail("incomplete platform effect analysis: %s %s %s" % (args, source["skipped"], findings))
+        for name in expected:
+            if not any([d["code"] == "L0102" and d["function"] == name for d in findings]):
+                fail("missing unused effect for %s: %s" % (name, report))
+
 def _wasi_module(ctx, cli, work, package):
     fs = ctx.std.fs
     folder = work + "/component"
@@ -144,10 +215,21 @@ def _wasi_module(ctx, cli, work, package):
     fs.write(folder + "/src/lib.ves", _BROKEN)
     fs.copy(ctx.std.env.aspect_root_dir() + "/packages/vesper-run-host/run-host-wasip2-wasm32.vsys", folder + "/run-host-wasip2-wasm32.vsys")
     fs.write(folder + "/Loom.toml", package + 'capability_ceiling = ["Ffi[RunHost]"]\nvsys = ["run-host-@OS@-@ARCH@.vsys"]\n')
-    fs.write(folder + "/src-wasip2/lib.ves", "pub fn value() -> u64 eff [Ffi[RunHost]] { RunHost::RTLD_DEFAULT }\n")
+    fs.write(folder + "/src-wasip2/lib.ves", """
+pub fn value() -> u64 eff [Ffi[RunHost]] { RunHost::RTLD_DEFAULT }
+fn exchange_frame(in request: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
+    let length = RunHost::exchange(in request);
+    if length == 0 { 0 } else { RunHost::next() }
+}
+pub fn submit(in request: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
+    exchange_frame(in request)
+}
+""")
     report = _run(ctx, cli, work, ["component", "--target", "wasm32-wasip2", "--json"], 0)
     if report["status"] != "passed" or len(report["files"]) != 1 or not report["files"][0]["path"].endswith("/src-wasip2/lib.ves") or report["files"][0]["report"]["skipped"]:
         fail("WASI module or descriptor was not resolved: %s" % report)
+    if any([d["code"] == "L0102" and d["function"] in ["exchange_frame", "submit"] for d in report["files"][0]["report"]["diagnostics"]]):
+        fail("WASI foreign call lost its RunHost capability: %s" % report)
 
 def _retained_callbacks(ctx, cli, work, package):
     fs = ctx.std.fs
@@ -161,6 +243,10 @@ def _retained_callbacks(ctx, cli, work, package):
     report = _run(ctx, cli, work, ["callbacks", "--json"], 0)
     if report["status"] != "passed" or report["files"][0]["report"]["skipped"]:
         fail("retained scalar callback lost typed coverage")
+    fs.write(path, "fn handler(sig: i32) { let value = Option::Some(sig); match value { Option::Some(n) => (), Option::None => (), } }\n" + entry)
+    report = _run(ctx, cli, work, ["callbacks", "--json"], 0)
+    if report["status"] != "passed" or report["files"][0]["report"]["skipped"]:
+        fail("storage-free callback lost typed coverage")
     # Even a call one edge away may access thread-affine state.
     helper = "fn helper(sig: i32) { let b = Box::new(sig); }\n"
     fs.write(path, helper + "fn handler(sig: i32) { helper(sig); }\n" + entry)
@@ -190,6 +276,31 @@ fn load(in data: Slice[f32]) eff [Isa[Avx2], Fail[RuntimeError]] {
     let _twice = Vec::mul_add(v, v, v);
 }
 fn first(in s: Slice[u64]) -> u64 { s.try_get(0).unwrap_or(0) }
+"""),
+        # The receiver's trait row and the callback's row must both be
+        # traced through the caller's union, even before specialization.
+        ("forwarded_rows", "", "", """
+pub trait Source[r: eff = []] {
+    type Item: mod linear;
+
+    fn next(inout self) -> Option[Self::Item] eff [r];
+}
+
+pub fn fold_source[S, T, Acc, r1: eff, r2: eff](
+    inout src: S,
+    sink init: Acc,
+    f: fn(sink Acc, sink T) -> Acc eff [r2],
+) -> Acc eff [r1 | r2] where S: Source[r1, Item = T], {
+    let mut acc = init;
+    loop {
+        match src.next() {
+            Option::Some(item) => {
+                acc = f(sink acc, sink item);
+            },
+            Option::None => break acc,
+        }
+    }
+}
 """),
         ("workers", "Host", "tests/ffi/callbacks/sys/host.vsys", """
 fn worker(in data: u64, index: u64) eff [Ffi[Host]] {
@@ -379,6 +490,8 @@ impl [K: mod copy + Eq] Holder[K] {
     _effect_spans(ctx, cli, work, package)
     _foreign_continuation(ctx, cli, work, package)
     _wasi_module(ctx, cli, work, package)
+    _native_effects(ctx, cli, work, package)
+    _pruned_generic_scope(ctx, cli, work, package)
     _retained_callbacks(ctx, cli, work, package)
     _checked_calls(ctx, cli, work, package)
     return 0

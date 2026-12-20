@@ -23,7 +23,7 @@ use self::report::{
     Evidence,
     PROVENANCE_SCHEMA,
     SOURCE_SCHEMA,
-    put_canonical_digest,
+    canonical_record,
     put_hash,
     put_span,
 };
@@ -85,9 +85,14 @@ fn put_header(
 
 // A digest as a JSON array of its 32 bytes.
 fn put_digest_array(inout out_: ChunkSeq[u8], in data: Slice[u8]) {
-    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    digest_bytes(blake3(in data), inout raw);
+    let raw = hash_bytes(in data);
     put_byte_array(inout out_, in raw.as_slice());
+}
+
+fn hash_bytes(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut raw = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in data), inout raw);
+    raw
 }
 
 pub fn put_byte_array(inout out_: ChunkSeq[u8], in bytes: Slice[u8]) {
@@ -165,13 +170,7 @@ fn functions_by_name(in x: Expanded) -> ChunkSeq[u64] {
 
 fn put_fail(inout out_: ChunkSeq[u8], in name: Str) {
     put(inout out_, in "{\"effect\":{\"package\":0,\"name\":\"Fail\"},\"args\":[{\"Text\":");
-    let mut ty = ChunkSeq::new[u8]();
-    put(
-        inout ty,
-        in "[\"vesper.forge.authority-type/1\",{\"kind\":\"named\",\"package\":0,\"name\":",
-    );
-    put_string(inout ty, in name.as_bytes());
-    put(inout ty, in ",\"args\":[]}]");
+    let ty = failure_type(in name);
     put_string(inout out_, in ty.as_slice());
     put(inout out_, in "}]}");
 }
@@ -220,21 +219,21 @@ fn put_node(inout out_: ChunkSeq[u8], in x: Expanded, package: u64, item: u64, d
 
 // `graph_version` of the graph of the expanded file.
 fn graph_version(
-    inout out_: ChunkSeq[u8],
     in package: Slice[u8],
     in x: Expanded,
     in source: Slice[u8],
     in expanded: Slice[u8],
     in identity: Slice[u8],
     in order: Slice[u64],
-) {
+) -> ChunkSeq[u8] {
+    let mut out_ = ChunkSeq::new[u8]();
     let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout json, in "[");
     put_string(inout json, in AUTHORITY_DOMAIN.as_bytes());
     put(inout json, in ",");
     put_string(inout json, in package);
     put(inout json, in ",");
-    put_byte_array(inout json, in identity);
+    put_digest_array(inout json, in identity);
     put(inout json, in ",");
     put_digest_array(inout json, in expanded);
     put(inout json, in ",[");
@@ -273,6 +272,7 @@ fn graph_version(
     put(inout out_, in AUTHORITY_DOMAIN);
     put(inout out_, in ":");
     put_hex_digest(inout out_, in json.as_slice());
+    out_
 }
 
 fn field_of(in col: Slice[u64], i: u64) -> u64 {
@@ -281,17 +281,14 @@ fn field_of(in col: Slice[u64], i: u64) -> u64 {
 
 // The bindings identity of the original source.
 fn identity_of(
-    inout out_: ChunkSeq[u8],
     in package: Slice[u8],
     in x: Expanded,
     in source: Slice[u8],
     in adts: Slice[u8],
     in headers: Slice[u8],
-    in h_s: Slice[u64],
-    in h_e: Slice[u64],
+    in boundaries: Slice[u64],
     in order: Slice[u64],
-    digest: bool,
-) -> u64 {
+) -> ChunkSeq[u8] {
     let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout json, in "[");
     put_string(inout json, in AUTHORITY_DOMAIN.as_bytes());
@@ -379,8 +376,8 @@ fn identity_of(
         }
         put_string(inout json, in source[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)]);
         put(inout json, in ":");
-        let hs = field_of(h_s, fi);
-        let he = field_of(h_e, fi);
+        let hs = field_of(boundaries, fi);
+        let he = field_of(boundaries, fi +% 1);
         put_byte_array(inout json, in headers[hs..he]);
     }
     put(inout json, in "},{");
@@ -388,10 +385,7 @@ fn identity_of(
     put(inout json, in "},{");
     json.extend(in x.effects.headers.as_slice());
     put(inout json, in "}]");
-    if digest {
-        digest_bytes(blake3(in json.as_slice()), inout out_);
-    }
-    json.len()
+    json
 }
 
 // The source inventory, support declarations and checked function map
@@ -412,15 +406,14 @@ pub fn binding_metadata(
     let r = rows_of(in w);
     let t = toks_of(in w, r, source.len());
     let mut headers = ChunkSeq::new[u8]();
-    let mut starts = ChunkSeq::new[u64]();
-    let mut ends = ChunkSeq::new[u64]();
+    let mut boundaries = ChunkSeq::new[u64]();
+    boundaries.resize(r.funs +% 1, 0);
     let mut plain = identity_map();
     for fi in 0..r.funs {
-        starts.push(headers.len());
         if !put_header(inout headers, in a, in ids.as_slice(), in w, in source, in r, fi) {
             return Option::None;
         }
-        ends.push(headers.len());
+        let _ = boundaries.try_set(fi +% 1, headers.len());
         if !x.ok {
             let row = r.funs_at +% (fi *% FUN_WORDS);
             let mut ns = 0u64;
@@ -440,37 +433,33 @@ pub fn binding_metadata(
             plain.fn_item.push(fi);
         }
     }
-    let mut unused = ChunkSeq::new[u8]();
     let mut order = ChunkSeq::new[u64]();
+    order.resize(r.funs, 0);
     for i in 0..r.funs {
-        order.push(i);
+        let _ = order.try_set(i, i);
     }
     let size = if x.ok {
         identity_of(
-            inout unused,
             in package,
             in x,
             in source,
             in adts,
             in headers.as_slice(),
-            in starts.as_slice(),
-            in ends.as_slice(),
+            in boundaries.as_slice(),
             in order.as_slice(),
-            false,
         )
+            .len()
     } else {
         identity_of(
-            inout unused,
             in package,
             in plain,
             in source,
             in adts,
             in headers.as_slice(),
-            in starts.as_slice(),
-            in ends.as_slice(),
+            in boundaries.as_slice(),
             in order.as_slice(),
-            false,
         )
+            .len()
     };
     let storage = headers.len() +% (params *% PARAMETER_HEADER_BYTES);
     Option::Some(size +% (HEADER_WALKS *% storage))
@@ -605,7 +594,7 @@ fn put_function_digest(
     in expanded_hash: Slice[u8],
     fi: u64,
 ) {
-    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut json = canonical_record();
     put(inout json, in "{\"source_blake3\":\"");
     json.extend(in source_hash);
     put(inout json, in "\",\"expanded_blake3\":\"");
@@ -628,7 +617,7 @@ fn put_function_digest(
         }
     }
     put(inout json, in "]}");
-    put_canonical_digest(inout out_, in json.as_slice());
+    put_hash(inout out_, in json.as_slice());
 }
 
 fn put_table(
@@ -751,32 +740,25 @@ pub fn put_macro_success(
     let expanded = x.text.as_slice();
     // The headers of the original source's functions.
     let mut headers: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut h_s: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut h_e: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut boundaries = ChunkSeq::new[u64]();
+    boundaries.resize(r.funs +% 1, 0);
     for fi in 0..r.funs {
-        h_s.push(headers.len());
         if !put_header(inout headers, in a, in ids.as_slice(), in w, in source, in r, fi) {
             return false;
         }
-        h_e.push(headers.len());
+        let _ = boundaries.try_set(fi +% 1, headers.len());
     }
     let order = functions_by_name(in x);
-    let mut identity: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let _ = identity_of(
-        inout identity,
+    let identity = identity_of(
         in package,
         in x,
         in source,
         in adts,
         in headers.as_slice(),
-        in h_s.as_slice(),
-        in h_e.as_slice(),
+        in boundaries.as_slice(),
         in order.as_slice(),
-        true,
     );
-    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    graph_version(
-        inout version,
+    let version = graph_version(
         in package,
         in x,
         in source,
@@ -788,7 +770,7 @@ pub fn put_macro_success(
     put_hash(inout source_hash, in original);
     let mut expanded_hash: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_hash(inout expanded_hash, in expanded);
-    let mut unsigned: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut unsigned = canonical_record();
     put_table(
         inout unsigned,
         in package,
@@ -801,7 +783,7 @@ pub fn put_macro_success(
         in expanded_hash.as_slice(),
         inout evidence,
     );
-    put_canonical_digest(inout evidence.markers.module_digest, in unsigned.as_slice());
+    put_hash(inout evidence.markers.module_digest, in unsigned.as_slice());
     put(inout out_, in "{\"schema\":");
     put_string(inout out_, in SOURCE_SCHEMA.as_bytes());
     put(inout out_, in ",\"status\":\"expanded_checked\",\"scope\":\"tier1_source\",\"package\":");
@@ -823,12 +805,13 @@ pub fn put_macro_success(
     put(inout out_, in ",\"source_map\":[");
     put_map(inout out_, in x, in source);
     put(inout out_, in "],\"audits\":[");
+    let mut audit = unsigned;
     let mut n: u64 = 0;
     for fi in 0..r.funs {
         if !hosts_any(in x, fi) {
             continue;
         }
-        let mut audit: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        audit.clear();
         put_audit(inout audit, in x, fi, in version.as_slice());
         for e in 0..x.ex_fn.len() {
             if field(x.ex_fn, e) != fi {
@@ -870,4 +853,15 @@ pub fn put_macro_success(
     evidence.table = signed_table;
     put(inout out_, in "}\n");
     true
+}
+
+fn failure_type(in name: Str) -> ChunkSeq[u8] {
+    let mut ty = ChunkSeq::new[u8]();
+    put(
+        inout ty,
+        in "[\"vesper.forge.authority-type/1\",{\"kind\":\"named\",\"package\":0,\"name\":",
+    );
+    put_string(inout ty, in name.as_bytes());
+    put(inout ty, in ",\"args\":[]}]");
+    ty
 }

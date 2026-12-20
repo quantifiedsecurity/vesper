@@ -588,6 +588,12 @@ fn number(in d: Doc, in b: Slice[u8], i: u64, in key: Str) -> Option[u64] {
     Some(parse_u64(in b, t))
 }
 
+fn diagram_result(in d: Doc, in b: Slice[u8], i: u64, syms: u64) -> (bool, ChunkSeq[u8]) {
+    let mut svg = ChunkSeq::new[u8]();
+    let ok = render_diagram(inout svg, in d, in b, i, syms);
+    (ok, svg)
+}
+
 pub fn layout_section(inout o: ChunkSeq[u8], in b: Slice[u8]) -> Option[bool] {
     let mut d = doc_new();
     if !parse_doc(inout d, in b) {
@@ -617,8 +623,8 @@ pub fn layout_section(inout o: ChunkSeq[u8], in b: Slice[u8]) -> Option[bool] {
         let alignment = number(in d, in b, i, in "alignment")?;
         put_u64(inout o, alignment);
         put(inout o, in ")</h3>");
-        let mut svg = ChunkSeq::new[u8]();
-        if render_diagram(inout svg, in d, in b, i, syms) {
+        let (ok, svg) = diagram_result(in d, in b, i, syms);
+        if ok {
             o.extend(in svg.as_slice());
         } else {
             put(inout o, in "<p>Diagram omitted: ");
@@ -758,33 +764,16 @@ fn put_state_box_close(inout r#out: ChunkSeq[u8]) {
 
 // Render `vesper_doc::visual::typestate_svg` from compact JSON of `Visuals`.
 // Returns `true` with SVG bytes in `out`, or `false` with error message bytes in `out`.
-pub fn render_typestate_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) -> bool {
-    let mut doc = doc_new();
-    if !parse_doc(inout doc, in json) || doc.tokens.is_empty() {
-        put(inout r#out, ERR_INVALID_VISUALS_JSON);
-        return false;
-    }
-    let root = tok(in doc.tokens, 0);
-    if root.kind != Kind::Object {
-        put(inout r#out, ERR_INVALID_VISUALS_JSON);
-        return false;
-    }
-    let symbols_idx = match field(in doc, in json, 0, "symbols") {
-        Some(i) => i,
-        None => {
-            put(inout r#out, ERR_INVALID_VISUALS_JSON);
-            return false;
-        },
-    };
-    let symbol_tokens = collect_symbol_tokens(in doc, in json, symbols_idx);
-
+fn typestate_rows(
+    in doc: Doc,
+    in json: Slice[u8],
+) -> Option[(ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64])] {
     let mut typestates: ChunkSeq[u64] = ChunkSeq::new[u64]();
     match field(in doc, in json, 0, "typestates") {
         Some(ts_idx) => {
             let ts_arr = tok(in doc.tokens, ts_idx);
             if ts_arr.kind != Kind::Array {
-                put(inout r#out, ERR_INVALID_VISUALS_JSON);
-                return false;
+                return None;
             }
             let mut cur = ts_idx +% 1;
             loop {
@@ -804,8 +793,7 @@ pub fn render_typestate_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) 
         Some(lbl_idx) => {
             let lbl_arr = tok(in doc.tokens, lbl_idx);
             if lbl_arr.kind != Kind::Array {
-                put(inout r#out, ERR_INVALID_VISUALS_JSON);
-                return false;
+                return None;
             }
             let mut cur = lbl_idx +% 1;
             loop {
@@ -823,14 +811,12 @@ pub fn render_typestate_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) 
     let edges_idx = match field(in doc, in json, 0, "typestate_edges") {
         Some(i) => i,
         None => {
-            put(inout r#out, ERR_INVALID_VISUALS_JSON);
-            return false;
+            return None;
         },
     };
     let edges_arr = tok(in doc.tokens, edges_idx);
     if edges_arr.kind != Kind::Array {
-        put(inout r#out, ERR_INVALID_VISUALS_JSON);
-        return false;
+        return None;
     }
 
     let mut edge_indices: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -842,8 +828,7 @@ pub fn render_typestate_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) 
         }
         let et = tok(in doc.tokens, ecur);
         if et.kind != Kind::Object {
-            put(inout r#out, ERR_INVALID_VISUALS_JSON);
-            return false;
+            return None;
         }
         let from_sym = match field(in doc, in json, ecur, "from_typestate_sym") {
             Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
@@ -866,6 +851,40 @@ pub fn render_typestate_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) 
         }
         si = si +% 1;
     }
+
+    Some((typestates, label_tokens, edge_indices, edge_froms, dead))
+}
+
+pub fn render_typestate_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    if !parse_doc(inout doc, in json) || doc.tokens.is_empty() {
+        put(inout r#out, ERR_INVALID_VISUALS_JSON);
+        return false;
+    }
+    let root = tok(in doc.tokens, 0);
+    if root.kind != Kind::Object {
+        put(inout r#out, ERR_INVALID_VISUALS_JSON);
+        return false;
+    }
+    let symbols_idx = match field(in doc, in json, 0, "symbols") {
+        Some(i) => i,
+        None => {
+            put(inout r#out, ERR_INVALID_VISUALS_JSON);
+            return false;
+        },
+    };
+    let symbol_tokens = collect_symbol_tokens(in doc, in json, symbols_idx);
+
+    let (typestates, label_tokens, edge_indices, edge_froms, dead) = match typestate_rows(
+        in doc,
+        in json,
+    ) {
+        Some(rows) => rows,
+        None => {
+            put(inout r#out, ERR_INVALID_VISUALS_JSON);
+            return false;
+        },
+    };
 
     let rows = edge_indices.len() +% dead.len();
     if rows > U32_MAX {

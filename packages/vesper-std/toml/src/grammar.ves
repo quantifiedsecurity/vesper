@@ -222,7 +222,8 @@ fn put_expected(inout r#out: ChunkSeq[u8], c: u64) {
 }
 
 // `ContextError`'s Display.
-fn put_context_error(inout r#out: ChunkSeq[u8], in p: P) {
+fn context_error(in p: P) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
     let mut newline = false;
     for i in 0..p.ctx.len() {
         let c = p.ctx.try_get(i).unwrap_or(0);
@@ -256,6 +257,7 @@ fn put_context_error(inout r#out: ChunkSeq[u8], in p: P) {
         }
         r#out.extend(in p.cause.as_slice());
     }
+    r#out
 }
 
 // ---------------------------------------------------------- bytes
@@ -1279,7 +1281,11 @@ fn float(in s: Slice[u8], inout p: P) -> (bool, u64) {
 fn overflows_to_inf(in s: Slice[u8], a: u64, b: u64) -> bool {
     // Significant digits (leading zeros dropped) and the decimal exponent
     // of the first of them.
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let t = inf_threshold();
+    let tb = t.as_bytes();
+    let tn = tb.len();
+    let mut significant: u64 = 0;
+    let mut comparison: i64 = 0;
     let mut point: i64 = 0;
     let mut seen_point = false;
     let mut e: i64 = 0;
@@ -1298,45 +1304,37 @@ fn overflows_to_inf(in s: Slice[u8], a: u64, b: u64) -> bool {
         } else if c == DOT {
             seen_point = true;
         } else if is_digit(c) {
-            if digits.is_empty() && c == 48 {
+            if significant == 0 && c == 48 {
                 if seen_point {
                     point = point -% 1;
                 }
             } else {
-                digits.push(wrapping_u8(c));
+                if comparison == 0 && significant < tn {
+                    let want = byte_at(in tb, significant);
+                    comparison = wrapping_i64(c) -% wrapping_i64(want);
+                }
+                significant = significant +% 1;
                 if !seen_point {
                     point = point +% 1;
                 }
             }
         }
     }
-    if digits.is_empty() {
+    if significant == 0 {
         return false;
     }
     let exp10 = if e_neg { point -% e } else { point +% e };
     // The threshold has 309 digits before the point.
-    let t = inf_threshold();
-    let tn = t.as_bytes().len();
     if exp10 != wrapping_i64(tn) {
         return exp10 > wrapping_i64(tn);
     }
-    let n = digits.len();
-    let tb = t.as_bytes();
-    for i in 0..tn {
-        let d = if i < n {
-            match digits.try_get(i) {
-                Option::Some(x) => widen_u64(x),
-                Option::None => 48,
-            }
-        } else {
-            48
-        };
-        let want = match tb.try_get(i) {
-            Option::Some(x) => widen_u64(x),
-            Option::None => 48,
-        };
-        if d != want {
-            return d > want;
+    if comparison != 0 {
+        return comparison > 0;
+    }
+    // Missing low digits are decimal zeroes.
+    for i in significant..tn {
+        if byte_at(in tb, i) != 48 {
+            return false;
         }
     }
     true
@@ -1938,28 +1936,28 @@ fn put_path(inout r#out: ChunkSeq[u8], in p: P, in path: ChunkSeq[Part], from: u
 
 // `CustomError::DuplicateKey { key, table: None }`.
 fn dup_key_err(inout p: P, k: Part) -> bool {
-    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    fresh(inout p);
+    let mut m = replace(inout p.cause, ChunkSeq::new[u8]());
     m.extend(in "duplicate key `".as_bytes());
     put_key(inout m, p, k);
     m.extend(in "`".as_bytes());
-    fresh(inout p);
     p.has_cause = true;
-    p.cause.extend(in m.as_slice());
+    p.cause = m;
     false
 }
 
 // `CustomError::extend_wrong_type(path, i, actual)`; `path` parts are
 // `path[from..]`.
 fn extend_wrong_type_err(inout p: P, from: u64, i: u64, kind: u8) -> bool {
-    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    fresh(inout p);
+    let mut m = replace(inout p.cause, ChunkSeq::new[u8]());
     m.extend(in "dotted key `".as_bytes());
     put_path(inout m, p, in p.path, from, (from +% i) +% 1);
     m.extend(in "` attempted to extend non-table type (".as_bytes());
     put_type_name(inout m, kind);
     m.extend(in ")".as_bytes());
-    fresh(inout p);
     p.has_cause = true;
-    p.cause.extend(in m.as_slice());
+    p.cause = m;
     false
 }
 
@@ -2033,7 +2031,8 @@ fn table_from_pairs(inout p: P, root: u32, pair_base: u64) -> bool {
 // in `path` (`path[from..]`): the key's raw text and the table path.
 fn duplicate_key_err(inout p: P, in s: Slice[u8], in path: ChunkSeq[Part], i: u64) -> bool {
     let k = part_at(in path.as_slice(), i);
-    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    fresh(inout p);
+    let mut m = replace(inout p.cause, ChunkSeq::new[u8]());
     m.extend(in "duplicate key `".as_bytes());
     put_key_repr(inout m, p, k);
     if i == 0 {
@@ -2043,9 +2042,8 @@ fn duplicate_key_err(inout p: P, in s: Slice[u8], in path: ChunkSeq[Part], i: u6
         put_path(inout m, p, in path, 0, i);
         m.extend(in "`".as_bytes());
     }
-    fresh(inout p);
     p.has_cause = true;
-    p.cause.extend(in m.as_slice());
+    p.cause = m;
     false
 }
 
@@ -2082,15 +2080,15 @@ fn descend(
                 t = c;
             } else {
                 // extend_wrong_type over `path[from..]`
-                let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                fresh(inout p);
+                let mut m = replace(inout p.cause, ChunkSeq::new[u8]());
                 m.extend(in "dotted key `".as_bytes());
                 put_path(inout m, p, in path, from, i +% 1);
                 m.extend(in "` attempted to extend non-table type (".as_bytes());
                 put_type_name(inout m, cn.kind);
                 m.extend(in ")".as_bytes());
-                fresh(inout p);
                 p.has_cause = true;
-                p.cause.extend(in m.as_slice());
+                p.cause = m;
                 return NONE;
             }
         }
@@ -2133,7 +2131,8 @@ fn on_keyval(inout p: P, base: u64, v: u32) -> bool {
     let e = lookup(in p.nodes, in p.ents, in p.text, t, leaf);
     if e != NONE {
         let x = ent(in p.ents, e);
-        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        fresh(inout p);
+        let mut m = replace(inout p.cause, ChunkSeq::new[u8]());
         m.extend(in "duplicate key `".as_bytes());
         put_key(inout m, p, Part { koff: x.koff, klen: x.klen, hash: x.hash, ks: x.ks, ke: x.ke });
         if p.current_path.is_empty() {
@@ -2143,9 +2142,8 @@ fn on_keyval(inout p: P, base: u64, v: u32) -> bool {
             put_path(inout m, p, in p.current_path, 0, p.current_path.len());
             m.extend(in "`".as_bytes());
         }
-        fresh(inout p);
         p.has_cause = true;
-        p.cause.extend(in m.as_slice());
+        p.cause = m;
         return false;
     }
     add_entry(inout p, t, true, leaf, v);
@@ -2410,14 +2408,12 @@ pub fn parse_document(in s: Slice[u8]) -> Doc {
     let empty_keys: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut ok = document(in s, inout p);
     if !ok {
-        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_context_error(inout m, p);
+        let m = context_error(in p);
         let (a, b) = char_span(in s, p.pos);
         render_error(inout message, in s, true, a, b, in m, in empty_keys);
     } else if !finalize_table(inout p, in s) {
         ok = false;
-        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_context_error(inout m, p);
+        let m = context_error(in p);
         render_error(inout message, in s, false, 0, 0, in m, in empty_keys);
     }
     Doc { ok, message, nodes: p.nodes, ents: p.ents, text: p.text, root: p.root }

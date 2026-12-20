@@ -368,11 +368,15 @@ fn flag(symbol: u64) -> u64 {
 
 // Each instance type carries its own export set. A later alias cannot
 // use a method just because another store type declared that name.
+struct StoreInterface {
+    types: ChunkSeq[u64],
+    exports: u64,
+}
+
 fn store_type(in b: Slice[u8], inout c: Cursor, in outer: Slice[u64]) -> u64 eff [Fail[u64]] {
     let count = index(in b, inout c);
     require(count <= MAX_IMPORTS);
-    let mut types = ChunkSeq::new[u64]();
-    let mut exports = STORE_TYPE;
+    let mut iface = StoreInterface { types: ChunkSeq::new[u64](), exports: STORE_TYPE };
     for i in 0..count {
         let decl = read(in b, inout c);
         if decl == DECL_ALIAS {
@@ -381,10 +385,10 @@ fn store_type(in b: Slice[u8], inout c: Cursor, in outer: Slice[u64]) -> u64 eff
             require(index(in b, inout c) == 1);
             let id = resolve(in b, inout c, in outer);
             require(id == LEVEL || id == FAULT);
-            types.push(if id == LEVEL { LEVEL_DEF } else { FAULT_DEF });
+            iface.types.push(if id == LEVEL { LEVEL_DEF } else { FAULT_DEF });
         } else if decl == DECL_TYPE {
-            let id = store_declaration(in b, inout c, in types.as_slice());
-            types.push(id);
+            let id = store_declaration(in b, inout c, in iface.types.as_slice());
+            iface.types.push(id);
         } else {
             require(decl == DECL_EXPORT);
             expect(in b, inout c, IMPORT_NAME);
@@ -392,11 +396,11 @@ fn store_type(in b: Slice[u8], inout c: Cursor, in outer: Slice[u64]) -> u64 eff
             let kind = read(in b, inout c);
             let id = if kind == TYPE_KIND && named(in b, name, in CURSOR_NAME) {
                 expect(in b, inout c, SUB_RESOURCE);
-                types.push(CURSOR);
+                iface.types.push(CURSOR);
                 CURSOR
             } else if kind == TYPE_KIND {
                 expect(in b, inout c, EQUALITY);
-                let def = resolve(in b, inout c, in types.as_slice());
+                let def = resolve(in b, inout c, in iface.types.as_slice());
                 let symbol = if def == LEVEL_DEF {
                     require(named(in b, name, in LEVEL_NAME));
                     LEVEL
@@ -407,20 +411,21 @@ fn store_type(in b: Slice[u8], inout c: Cursor, in outer: Slice[u64]) -> u64 eff
                     require(def == ENTRY_DEF && named(in b, name, in "entry"));
                     ENTRY
                 };
-                types.push(symbol);
+                iface.types.push(symbol);
                 symbol
             } else {
                 let symbol = store_method(in b, name);
                 require(
-                    kind == FUNCTION_KIND && resolve(in b, inout c, in types.as_slice()) == symbol
+                    kind == FUNCTION_KIND
+                        && resolve(in b, inout c, in iface.types.as_slice()) == symbol
                 );
                 symbol
             };
-            require((exports & flag(id)) == 0);
-            exports = exports | flag(id);
+            require((iface.exports & flag(id)) == 0);
+            iface.exports = iface.exports | flag(id);
         }
     }
-    exports
+    iface.exports
 }
 
 fn declaration(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u64 eff [Fail[u64]] {
@@ -775,11 +780,16 @@ copy struct Functions {
     post_tuning: u64,
 }
 
-fn targets(in b: Slice[u8], in m: Module, in g: Graph) -> Functions eff [Fail[u64]] {
+fn target_aliases(in b: Slice[u8], in m: Module, in g: Graph) -> ChunkSeq[u64] eff [Fail[u64]] {
     let mut aliases = ChunkSeq::new[u64]();
     for name in g.names.as_slice() {
         aliases.push(target(in b, in m, name));
     }
+    aliases
+}
+
+fn targets(in b: Slice[u8], in m: Module, in g: Graph) -> Functions eff [Fail[u64]] {
+    let aliases = target_aliases(in b, in m, in g);
     let mut functions = Functions {
         run: NO_START,
         tuning: NO_START,
@@ -926,6 +936,12 @@ fn prepare(in b: Slice[u8], sink module: Module, functions: Functions) -> KvInst
     }
 }
 
+fn post_return_arguments(raw: u64) -> ChunkSeq[u64] {
+    let mut inputs = ChunkSeq::new[u64]();
+    inputs.push(raw);
+    inputs
+}
+
 pub fn call(
     inout guest.{
         poisoned,
@@ -942,7 +958,33 @@ pub fn call(
     in export: Str,
     in args: Slice[u64],
     budget: u64,
-    inout pool: Arena,
+    inout pool.{
+        dormant,
+        handlers,
+        host.audit,
+        host.borrowed,
+        host.capture_drops,
+        host.data,
+        host.dropped,
+        host.floors,
+        host.high,
+        host.limit,
+        host.local,
+        host.logs,
+        host.low,
+        host.messages,
+        storage,
+        timer.expired,
+        timer.initializing,
+        timer.paused,
+        timer.phase,
+        timer.quantum,
+        timer.retained,
+        timer.saved.active,
+        timer.saved.callers,
+        timer.saved.vm,
+        timer.token
+    }: Arena,
     inout result.{consumed, failed, fault, value}: KvRun,
 ) eff [Fail[u64]] {
     if guest.poisoned {
@@ -1009,8 +1051,7 @@ pub fn call(
         // fuel counter and leave the guest poisoned if cleanup traps.
         guest.module.entry = post;
         pool.timer.phase = POST_RETURN;
-        let mut inputs = ChunkSeq::new[u64]();
-        inputs.push(raw);
+        let inputs = post_return_arguments(raw);
         let _ = resume_guest(
             in guest.module,
             in guest.program,

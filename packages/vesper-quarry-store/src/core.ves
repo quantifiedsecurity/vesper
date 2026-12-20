@@ -111,7 +111,7 @@ pub fn pin_error(in message: Str) -> StoreError {
 // ---- slot table -----------------------------------------------------------
 
 // The position of the first slot at or after `page`.
-fn lower_bound(in slots: ChunkSeq[Slot], page: u64) -> u64 {
+fn lower_bound(in slots: Slice[Slot], page: u64) -> u64 {
     let mut low: u64 = 0;
     let mut high = slots.len();
     while low < high {
@@ -130,7 +130,7 @@ fn lower_bound(in slots: ChunkSeq[Slot], page: u64) -> u64 {
 }
 
 fn slot_pos(in core: Core, page: u64) -> u64 {
-    let at = lower_bound(in core.slots, page);
+    let at = lower_bound(in core.slots.as_slice(), page);
     match core.slots.try_get(at) {
         Option::Some(s) => {
             if s.page == page { at } else { NOT_FOUND }
@@ -162,7 +162,7 @@ pub fn dirty_pages(in core: Core) -> ChunkSeq[u64] {
     pages
 }
 
-fn touch(inout core: Core, at: u64) {
+fn touch(inout core.{slots, tick}: Core, at: u64) {
     core.tick = core.tick +% 1;
     match core.slots.try_get(at) {
         Option::Some(s) => {
@@ -175,7 +175,12 @@ fn touch(inout core: Core, at: u64) {
 }
 
 // Adds a frame holding `bytes` for `page` (not resident).
-fn insert_frame(inout core: Core, page: u64, sink bytes: ChunkSeq[u8], dirty: bool) {
+fn insert_frame(
+    inout core.{frames, slots, tick, vacant}: Core,
+    page: u64,
+    sink bytes: ChunkSeq[u8],
+    dirty: bool,
+) {
     core.tick = core.tick +% 1;
     let frame = match core.vacant.pop() {
         Option::Some(f) => {
@@ -187,7 +192,7 @@ fn insert_frame(inout core: Core, page: u64, sink bytes: ChunkSeq[u8], dirty: bo
             core.frames.len() -% 1
         },
     };
-    let at = lower_bound(in core.slots, page);
+    let at = lower_bound(in core.slots.as_slice(), page);
     core.slots.push(Slot { page, frame, dirty, used: core.tick });
     let mut i = core.slots.len() -% 1;
     while i > at {
@@ -201,7 +206,7 @@ fn insert_frame(inout core: Core, page: u64, sink bytes: ChunkSeq[u8], dirty: bo
     let _ = core.slots.try_set(at, Slot { page, frame, dirty, used: core.tick });
 }
 
-fn remove_slot(inout core: Core, at: u64) {
+fn remove_slot(inout core.{frames, slots, vacant}: Core, at: u64) {
     let gone = match core.slots.try_get(at) {
         Option::Some(s) => s,
         Option::None => return,
@@ -243,10 +248,8 @@ fn is_short_read(in failure: DeviceError) -> bool {
 
 // Page `id` from the data file. `Ok(None)`: missing (past the end of the
 // file). An invalid page is `Corrupt`.
-pub fn read_disk(
-    in core: Core,
-    id: u64
-) -> Result[Option[ChunkSeq[u8]], StoreError] eff [Ffi[QuarryOs]] {
+pub fn read_disk(in core: Core, id: u64) -> Result[Option[ChunkSeq[u8]], StoreError]
+    eff [Ffi[QuarryOs]] {
     let mut b = ChunkSeq::new[u8]();
     b.resize(PAGE_SIZE, 0);
     match device_read_at(in core.dev, FileId::Data, id *% PAGE_SIZE, inout b) {
@@ -264,9 +267,28 @@ pub fn read_disk(
 
 // Writes page bytes after flushing the log through their LSN (the WAL rule).
 fn write_page(
-    inout core: Core,
+    inout core.{
+        dev.fs,
+        dev.sim.crashed,
+        dev.sim.data,
+        dev.sim.limit,
+        dev.sim.limited,
+        dev.sim.stats.ops,
+        dev.sim.stats.syncs,
+        dev.sim.stats.writes,
+        dev.sim.wal,
+        dev.simulated,
+        log.buffer,
+        log.cur_end,
+        log.cur_region,
+        log.durable_lsn,
+        log.flushes,
+        log.next_lsn,
+        log.region_bytes,
+        page_writes
+    }: Core,
     page: u64,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let mut copy = ChunkSeq::new[u8]();
     copy.extend(in bytes);
@@ -317,10 +339,8 @@ fn make_room(inout core: Core) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
 // ---- pages ----------------------------------------------------------------
 
 // A copy of a resident or loadable page.
-pub fn core_copy(
-    inout core: Core,
-    page: u64
-) -> Result[ChunkSeq[u8], StoreError] eff [Ffi[QuarryOs]] {
+pub fn core_copy(inout core: Core, page: u64) -> Result[ChunkSeq[u8], StoreError]
+    eff [Ffi[QuarryOs]] {
     let at = slot_pos(in core, page);
     if at != NOT_FOUND {
         touch(inout core, at);
@@ -331,7 +351,7 @@ pub fn core_copy(
             StoreErrorKind::Corrupt,
             in "page ",
             page,
-            in " is beyond the store"
+            in " is beyond the store",
         ));
     }
     let bytes = match read_disk(in core, page)? {
@@ -356,7 +376,7 @@ pub fn core_copy(
 pub fn core_insert_clean(
     inout core: Core,
     page: u64,
-    sink bytes: ChunkSeq[u8]
+    sink bytes: ChunkSeq[u8],
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if resident(in core, page) {
         return Result::Err(pin_error(in "page already resident"));
@@ -372,7 +392,7 @@ pub fn core_install(
     inout core: Core,
     page: u64,
     in bytes: Slice[u8],
-    lsn: u64
+    lsn: u64,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let at = slot_pos(in core, page);
     let mut fresh = false;
@@ -408,10 +428,8 @@ pub fn core_install(
 }
 
 // Writes a resident dirty page (the WAL rule first) and marks it clean.
-pub fn core_write_back(
-    inout core: Core,
-    page: u64
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+pub fn core_write_back(inout core: Core, page: u64) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
     let at = slot_pos(in core, page);
     if at == NOT_FOUND {
         return Result::Ok(true);
@@ -487,7 +505,7 @@ fn dispatch_route(in b: Slice[u8], id: u64, route: u64, detail: u64) -> Result[b
             StoreErrorKind::Corrupt,
             in "page ",
             id,
-            in " failed its checksum"
+            in " failed its checksum",
         ));
     }
     let mut message = ChunkSeq::new[u8]();

@@ -101,8 +101,8 @@ fn sent_start(in e: Endpoint, id: u64) -> Option[u64] eff [Fail[FrameErr]] {
 
 fn stage(
     inout mesh: Mesh,
-    inout audit: Auditor,
-    inout s: BoundSession,
+    inout audit.{faulted}: Auditor,
+    inout s.{channel, monitor, sent, state}: BoundSession,
     inout p.{writer}: Pipe,
     in peer: Str,
     in label: Str,
@@ -120,8 +120,8 @@ fn stage(
 
 fn consume(
     inout mesh: Mesh,
-    inout audit: Auditor,
-    inout s: BoundSession,
+    inout audit.{duplicates_discarded, faulted}: Auditor,
+    inout s.{buffered, channel, delivered, monitor, state}: BoundSession,
     inout p.{queue, reader, writer.local, writer.remote, writer.wire.id}: Pipe,
     in peer: Str,
     in bytes: Slice[u8],
@@ -204,8 +204,13 @@ struct Replica {
     ack: ChunkSeq[u8],
 }
 
-fn replica(inout mesh: Mesh, inout audit: Auditor, slot: u64, host: u32, in name: Str) -> Replica
-    eff [Fail[NetworkError], Fail[MailError], Fail[TransportError], Fail[ConfigError]] {
+fn replica(
+    inout mesh: Mesh,
+    inout audit.{opened}: Auditor,
+    slot: u64,
+    host: u32,
+    in name: Str,
+) -> Replica eff [Fail[NetworkError], Fail[MailError], Fail[TransportError], Fail[ConfigError]] {
     let request = pipe(inout mesh, slot, 0, host);
     let response = pipe(inout mesh, slot, host, 0);
     let mut c = parse(in SLOT_PROTOCOL);
@@ -218,7 +223,7 @@ fn replica(inout mesh: Mesh, inout audit: Auditor, slot: u64, host: u32, in name
 
 fn persist(
     inout mesh: Mesh,
-    inout audit: Auditor,
+    inout audit.{closed, duplicates_discarded, faulted}: Auditor,
     inout r.{
         ack,
         endpoint,
@@ -278,9 +283,31 @@ fn persist(
 
 fn gather(
     inout mesh: Mesh,
-    inout audit: Auditor,
-    inout leader: BoundSession,
-    inout r: Replica,
+    inout audit.{duplicates_discarded, faulted}: Auditor,
+    inout leader.{buffered, channel, delivered, monitor, state}: BoundSession,
+    inout r.{
+        request.queue,
+        request.reader,
+        request.writer.local,
+        request.writer.remote,
+        request.writer.wire.at,
+        request.writer.wire.closing,
+        request.writer.wire.finished,
+        request.writer.wire.id,
+        request.writer.wire.pending,
+        request.writer.wire.staged,
+        response.queue,
+        response.reader,
+        response.writer.local,
+        response.writer.remote,
+        response.writer.wire.at,
+        response.writer.wire.closing,
+        response.writer.wire.finished,
+        response.writer.wire.id,
+        response.writer.wire.pending,
+        response.writer.wire.staged,
+        ack
+    }: Replica,
     in peer: Str,
     inout totals: Totals,
 ) -> bool
@@ -319,7 +346,12 @@ fn gather(
         && retire(inout mesh, inout r.response, inout scratch.as_slice_mut())
 }
 
-fn replicate(inout mesh: Mesh, inout audit: Auditor, slot: u64, inout totals: Totals) -> bool
+fn replicate(
+    inout mesh: Mesh,
+    inout audit.{closed, duplicates_discarded, faulted, opened}: Auditor,
+    slot: u64,
+    inout totals: Totals,
+) -> bool
     eff [
         Ffi[Crypto],
         Fail[CryptoError],
@@ -391,7 +423,15 @@ fn replicate(inout mesh: Mesh, inout audit: Auditor, slot: u64, inout totals: To
         && close(inout leader, inout audit)
 }
 
-fn count_streams(inout e: Endpoint) -> u64 {
+fn count_streams(
+    inout e.{
+        confirmed,
+        streams.event_count,
+        streams.event_head,
+        streams.events,
+        streams.local_uni
+    }: Endpoint
+) -> u64 {
     loop {
         if endpoint_stream_event(inout e) == Option::None {
             break;

@@ -2,37 +2,39 @@
 // closed subset of bodies free of thread-local runtime values. Unknown
 // expressions and callees decline. Normal type and effect checks still
 // apply to every admitted body and to nocapture calls.
+use @vesper/check-collect::boxes::needs_box;
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
-    Ast,
     ArgNode,
-    FnNode,
-    ItemNode,
-    ParamNode,
-    StmtNode,
-    none,
-    list_at,
-    list_len,
-    type_at,
-    expr_at,
-    TYPE_NAMED,
-    TYPE_TUPLE,
-    lit_at,
-    LIT_INT,
-    LIT_BOOL,
-    LIT_WIDE_INT,
-    EX_LITERAL,
-    EX_NAME,
-    EX_TUPLE,
+    Ast,
+    EX_BINARY,
     EX_BLOCK,
     EX_CALL,
     EX_FIELD,
-    EX_UNARY,
-    EX_BINARY,
     EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    EX_UNARY,
+    EffectNode,
+    FnNode,
     ITEM_CONSTANT,
+    ItemNode,
+    LIT_BOOL,
+    LIT_INT,
+    LIT_WIDE_INT,
+    ParamNode,
+    StmtNode,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    type_at,
 };
-use @vesper-std/arena::idx_from_raw;
-use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::generators::{
     EX_ASSIGN,
     EX_BREAK,
@@ -48,6 +50,7 @@ use @vesper/ast::generators::{
     STMT_LET,
 };
 use @vesper/ast::lower::LIT_FLOAT;
+use @vesper/check-collect::regions::needs_region;
 use @vesper/ffi-lowering::{P_POINTER, P_VALUE, S, VT_BOOL, VT_FLOAT, VT_SCALAR, VT_UNIT};
 
 fn named(in ast: Ast, sym: u32, in name: Str) -> bool {
@@ -208,7 +211,12 @@ fn enqueue(in ast: Ast, inout walk.{bodies, visited, definitions}: Walk, name: u
     true
 }
 
-fn visit(in ast: Ast, in state: S, inout walk: Walk, id: u32) -> bool {
+fn visit(
+    in ast: Ast,
+    in state: S,
+    inout walk.{bodies, constants, definitions, visited, direct}: Walk,
+    id: u32,
+) -> bool {
     let x = expr_at(in ast, id);
     if x.kind == EX_LITERAL {
         let kind = lit_at(in ast, x.a).kind;
@@ -294,6 +302,31 @@ fn visit(in ast: Ast, in state: S, inout walk: Walk, id: u32) -> bool {
     true
 }
 
+// The rewritten module includes the dependency closure. Even indirect calls
+// cannot reach thread-local storage when the collector cannot install either
+// runtime prelude and no signature, constructor or handler introduces it.
+// Check effect nodes separately because lowering interns Region unconditionally.
+fn no_thread_storage(in ast: Ast) -> bool {
+    if ast.names.lookup(in "Box") != Option::None
+        || ast.names.lookup(in "TiledSeq") != Option::None
+        || ast.names.lookup(in "RegionSeq") != Option::None
+        || ast.names.lookup(in "RegionBox") != Option::None
+        || ast.names.lookup(in "Watermark") != Option::None
+    {
+        return false;
+    }
+    for i in 0..ast.effect_nodes.len() {
+        let effect = match ast.effect_nodes.get(idx_from_raw[EffectNode](wrapping_u32(i))) {
+            Option::Some(effect) => effect,
+            Option::None => return false,
+        };
+        if named(in ast, effect.name, in "Region") {
+            return false;
+        }
+    }
+    !needs_box(in ast) && !needs_region(in ast)
+}
+
 pub fn callbacks_supported(
     in ast: Ast,
     in state: S,
@@ -340,6 +373,10 @@ pub fn callbacks_supported(
         if !enqueue(in ast, inout walk, name) {
             return false;
         }
+    }
+    // Root ABI and declaration checks above apply to both proofs.
+    if no_thread_storage(in ast) {
+        return true;
     }
     let mut index: u64 = 0;
     while index < walk.bodies.len() {

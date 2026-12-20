@@ -1,7 +1,7 @@
 // `ProvenanceTable::verify` (src/forge_frontend/provenance.rs, with no
 // sources) and `macro_provenance_gate` (src/proof_commands.rs): the macro
 // provenance admission rule of `vesper proof-audit --macro-provenance`.
-use @vesper-std/hash::blake3::{Digest, digest_bytes};
+use @vesper-std/hash::blake3::{Digest, digest_hex};
 use @vesper-std/bytes::ascii::{DIGIT_NINE, DIGIT_ZERO, DOLLAR, DOT, UNDERSCORE};
 use @vesper-std/hash-sys::hash;
 use self::json::{
@@ -18,20 +18,7 @@ use self::json::{
     string,
 };
 use self::reader::Table;
-use self::strs::{
-    HEX_LETTER_BASE,
-    Strs,
-    byte,
-    count,
-    end,
-    push,
-    put_str,
-    same,
-    same_str,
-    set_of,
-    start,
-    strs_new,
-};
+use self::strs::{Strs, byte, count, end, push, put_str, same, same_str, set_of, start, strs_new};
 
 pub const SCHEMA: Str = "vesper.forge.provenance/1";
 pub const MARKER_SUFFIX: Str = "$macro_provenance";
@@ -47,23 +34,11 @@ fn cut_start(in cut: Slice[u64], i: u64) -> u64 {
 
 // The 64 lowercase hex digits of `d`.
 pub fn hex(d: Digest) -> ChunkSeq[u8] {
-    let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    digest_bytes(d, inout b);
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for i in 0..b.len() {
-        let x = byte(in b.as_slice(), i);
-        r#out.push(digit(x >> 4));
-        r#out.push(digit(x & 15));
-    }
-    r#out
-}
-
-fn digit(n: u8) -> u8 {
-    if n < 10 {
-        n +% DIGIT_ZERO
-    } else {
-        n +% HEX_LETTER_BASE
-    }
+    let mut text = String::new();
+    digest_hex(d, inout text);
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in text.as_bytes());
+    result
 }
 
 pub fn blake3_hex(in data: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
@@ -288,21 +263,22 @@ pub fn verify(in t: Table) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
     }
     for f in 0..nf {
         // The hosted ordinals, in table order, against the listed ones.
-        let mut hosted: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for e in 0..count(in t.ex_hosts) {
-            if host_is(in t, e, f) {
-                hosted.push(at(in t.ex_ordinals.as_slice(), e));
-            }
-        }
         let a = cut_start(in t.fn_cut.as_slice(), f);
         let b = at(in t.fn_cut.as_slice(), f);
-        let mut agree = (b -% a) == hosted.len() && (!hosted.is_empty()) == expanded(in t, f);
-        for k in 0..hosted.len() {
-            if agree && at(in hosted.as_slice(), k) != at(in t.fn_exps.as_slice(), a +% k) {
-                agree = false;
+        let mut next = a;
+        let mut agree = (a != b) == expanded(in t, f);
+        for e in 0..count(in t.ex_hosts) {
+            if host_is(in t, e, f) {
+                if next >= b
+                    || at(in t.ex_ordinals.as_slice(), e) != at(in t.fn_exps.as_slice(), next)
+                {
+                    agree = false;
+                    break;
+                }
+                next = next +% 1;
             }
         }
-        if !agree {
+        if !agree || next != b {
             function_named(
                 inout err,
                 in "macro provenance incomplete: ",
@@ -488,7 +464,8 @@ pub fn gate(
     let mut g = gate_new();
     // Module markers: (namespace, value) by marker index; function
     // markers: their stems, by marker index.
-    let mut module_markers: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut module_markers: u64 = 0;
+    let mut marker = 0u64;
     let mut stems = strs_new();
     let mut stem_values = strs_new();
     let suffix = MARKER_SUFFIX.as_bytes();
@@ -503,7 +480,8 @@ pub fn gate(
             false
         };
         if same_str(in name[last..name.len()], in MODULE_MARKER) {
-            module_markers.push(m);
+            module_markers = module_markers +% 1;
+            marker = m;
         } else if is_stem {
             push(inout stems, in name[0..(name.len() -% suffix.len())]);
             push(
@@ -519,16 +497,16 @@ pub fn gate(
     if count(in marker_names) == 0 && !has_manifest {
         return g;
     }
-    if module_markers.len() > 1 || (count(in stems) != 0 && module_markers.is_empty()) {
+    if module_markers > 1 || (count(in stems) != 0 && module_markers == 0) {
         refuse(inout g, in "macro provenance markers need exactly one module marker");
         return g;
     }
     // The module marker's namespace and value.
     let mut namespace: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut module_value: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let has_namespace = module_markers.len() == 1;
+    let has_namespace = module_markers == 1;
     if has_namespace {
-        let m = at(in module_markers.as_slice(), 0);
+        let m = marker;
         let name = marker_names.bytes[start(in marker_names, m)..end(in marker_names, m)];
         let (ns, _l) = split_last(in name);
         namespace.extend(in name[0..ns]);
@@ -573,11 +551,11 @@ pub fn gate(
         g.source_blake3.extend(in t.source_blake3[0..t.source_blake3.len()]);
         g.expanded_blake3.extend(in t.expanded_blake3[0..t.expanded_blake3.len()]);
     }
+    let mut found = ChunkSeq::new[ExpandedDependency]();
     for i in 0..count(in th.names) {
         let name = th.names.bytes[start(in th.names, i)..end(in th.names, i)];
         // The expanded dependencies: (dependency index, stem index).
-        let mut found_deps: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut found_stems: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        found.clear();
         for d in cut_start(in th.dep_ends.as_slice(), i)..at(in th.dep_ends.as_slice(), i) {
             let dep = th.deps.bytes[start(in th.deps, d)..end(in th.deps, d)];
             if ends_with(in dep, in MARKER_SUFFIX) {
@@ -592,8 +570,7 @@ pub fn gate(
                 }
             }
             if stem != count(in stems) {
-                found_deps.push(d);
-                found_stems.push(stem);
+                found.push(ExpandedDependency { dependency: d, stem });
             } else if has_manifest && has_namespace {
                 let (sp, last) = split_last(in dep);
                 if same(in dep[0..sp], in namespace[0..namespace.len()]) {
@@ -612,28 +589,30 @@ pub fn gate(
                 }
             }
         }
-        if found_deps.is_empty() {
+        if found.is_empty() {
             continue;
         }
         if !has_manifest {
             refuse(inout g, in "theorem ");
             g.err.extend(in name);
             put_str(inout g.err, in " depends on macro-expanded definitions (");
-            for k in 0..found_deps.len() {
-                if k > 0 {
+            let mut first = true;
+            for pair in found.as_slice() {
+                if !first {
                     put_str(inout g.err, in ", ");
                 }
-                let d = at(in found_deps.as_slice(), k);
+                first = false;
+                let d = pair.dependency;
                 g.err.extend(in th.deps.bytes[start(in th.deps, d)..end(in th.deps, d)]);
             }
             put_str(inout g.err, in ") but no --macro-provenance manifest was supplied");
             return g;
         }
         push(inout g.theorems, in name);
-        for k in 0..found_deps.len() {
-            let d = at(in found_deps.as_slice(), k);
+        for pair in found.as_slice() {
+            let d = pair.dependency;
             let constant = th.deps.bytes[start(in th.deps, d)..end(in th.deps, d)];
-            let s = at(in found_stems.as_slice(), k);
+            let s = pair.stem;
             let f = expanded_with(
                 in t,
                 in stem_values.bytes[start(in stem_values, s)..end(in stem_values, s)],
@@ -731,4 +710,9 @@ pub fn gate_json(inout j: Json, in g: Gate) {
     }
     end_array(inout j);
     end_object(inout j);
+}
+
+copy struct ExpandedDependency {
+    dependency: u64,
+    stem: u64,
 }

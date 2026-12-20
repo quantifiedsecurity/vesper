@@ -43,6 +43,7 @@ use @vesper/backend-checks::coverage::{
 };
 use @vesper/check-collect::{Collected, name_text};
 use @vesper/check-data::util::push_signed;
+use @vesper/cli-platform::native_effect;
 use @vesper/driver::eq;
 use @vesper/exe-builder::coverage_input::{BatchFormat, Wrapper, wrap_target};
 use @vesper/json-doc::json::{
@@ -60,9 +61,14 @@ use @vesper/json-doc::json::{
     u64_value,
 };
 use @vesper/run::machine::display_float;
-use self::fuzz_batch::batch_error;
+use self::embedded::draw_source;
+use self::fuzz_batch::{BatchGraph, batch_error, batch_graph};
 use self::fuzz_emit::{Object, emit};
 use self::single::{package_new_lib, package_remove, scratch_directory};
+
+native_effect NativeProcess {
+    Ffi[StdProcess]
+}
 
 const WORD: u64 = 8;
 const PRIVATE: u32 = 448; // 0700
@@ -99,6 +105,22 @@ copy struct Image {
     comparisons: u64,
     begin: u64,
     end: u64,
+}
+
+// Temporary buffers belong to a single request. Campaign state can outlive
+// the heap checkpoint that owns these allocations.
+pub struct RequestBuffers {
+    pub graph: BatchGraph,
+    pub scratch: ChunkSeq[u8],
+    pub call: ChunkSeq[u8],
+}
+
+pub fn request_buffers() -> RequestBuffers {
+    RequestBuffers {
+        graph: batch_graph(),
+        scratch: ChunkSeq::new[u8](),
+        call: ChunkSeq::new[u8](),
+    }
 }
 
 pub struct Native {
@@ -176,7 +198,7 @@ fn prepare(inout state: Native) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
     created
 }
 
-fn execute(sink cmd: ProcCommand, timeout: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdProcess]] {
+fn execute(sink cmd: ProcCommand, timeout: u64) -> Option[ChunkSeq[u8]] eff [NativeProcess] {
     let mut c = cmd;
     stdio(inout c, stdin_stream(), null());
     stdio(inout c, stdout_stream(), capture());
@@ -201,8 +223,8 @@ fn execute(sink cmd: ProcCommand, timeout: u64) -> Option[ChunkSeq[u8]] eff [Ffi
     }
 }
 
-fn define(inout cmd: ProcCommand, in name: Str, value: u64) {
-    let mut flag = ChunkSeq::new[u8]();
+fn define(inout flag: ChunkSeq[u8], inout cmd.{args, nul}: ProcCommand, in name: Str, value: u64) {
+    flag.clear();
     put(inout flag, in "-D");
     put(inout flag, in name);
     put(inout flag, in "=");
@@ -210,12 +232,13 @@ fn define(inout cmd: ProcCommand, in name: Str, value: u64) {
     arg_bytes(inout cmd, in flag.as_slice());
 }
 
-fn link(in state: Native, in bytes: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+fn link(in state: Native, inout argument: ChunkSeq[u8], in bytes: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
     let src = path(in state, in DRIVER);
     let obj = path(in state, in INPUT);
     let exe = executable(in state, state.images.len());
     let written = handle Fail[IoError] in {
-        write_path(in src.as_slice(), in include_str("data/draw.c").as_bytes());
+        write_path(in src.as_slice(), in draw_source().as_bytes());
         write_path(in obj.as_slice(), in bytes);
         true
     } with {
@@ -231,11 +254,11 @@ fn link(in state: Native, in bytes: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[StdP
         LINKER
     };
     let mut cmd = command(in driver);
-    define(inout cmd, in "BUFFER_WORDS", BUFFER_WORDS);
-    define(inout cmd, in "MAX_ARGS", MAX_ARGS);
-    define(inout cmd, in "ARGS", ARGS);
-    define(inout cmd, in "FUEL", FUEL);
-    define(inout cmd, in "STACK_LIMIT", STACK_LIMIT);
+    define(inout argument, inout cmd, in "BUFFER_WORDS", BUFFER_WORDS);
+    define(inout argument, inout cmd, in "MAX_ARGS", MAX_ARGS);
+    define(inout argument, inout cmd, in "ARGS", ARGS);
+    define(inout argument, inout cmd, in "FUEL", FUEL);
+    define(inout argument, inout cmd, in "STACK_LIMIT", STACK_LIMIT);
     arg_bytes(inout cmd, in src.as_slice());
     arg_bytes(inout cmd, in obj.as_slice());
     arg(inout cmd, in "-o");
@@ -339,6 +362,7 @@ fn problem(in key: Str, in text: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 fn build_image(
+    inout work.{graph, scratch}: RequestBuffers,
     inout state: Native,
     in world: Collected,
     in source: Str,
@@ -370,7 +394,7 @@ fn build_image(
         ));
     }
     if !coverage {
-        let error = batch_error(in source, in name);
+        let error = batch_error(inout work.graph, in source, in name);
         if !error.is_empty() {
             return Result::Err(message(in error));
         }
@@ -392,7 +416,7 @@ fn build_image(
         Option::Some(data) => data,
         Option::None => return Result::Err(message(in "invalid native target metadata")),
     };
-    if !link(in state, in obj.bytes.as_slice()) {
+    if !link(in state, inout work.scratch, in obj.bytes.as_slice()) {
         return Result::Err(message(in LINK_ERROR));
     }
     let index = state.images.len();
@@ -411,18 +435,22 @@ fn build_image(
     Result::Ok(index)
 }
 
-fn number_arg(inout cmd: ProcCommand, value: u64) {
-    let mut text = ChunkSeq::new[u8]();
+fn number_arg(inout text: ChunkSeq[u8], inout cmd.{args, nul}: ProcCommand, value: u64) {
+    text.clear();
     put_u64(inout text, value);
     arg_bytes(inout cmd, in text.as_slice());
 }
 
-fn draw(inout run.{buffer, status, args}: CoverageRun, in exe: Slice[u8], fuel: u64) -> bool
-    eff [Ffi[StdProcess]] {
+fn draw(
+    inout argument: ChunkSeq[u8],
+    inout run.{buffer, status, args}: CoverageRun,
+    in exe: Slice[u8],
+    fuel: u64,
+) -> bool eff [NativeProcess] {
     let mut cmd = command_path(in exe);
-    number_arg(inout cmd, fuel);
+    number_arg(inout argument, inout cmd, fuel);
     for i in 0..run.args.len() {
-        number_arg(inout cmd, run.args.try_get(i).unwrap_or(0));
+        number_arg(inout argument, inout cmd, run.args.try_get(i).unwrap_or(0));
     }
     let bytes = match execute(sink cmd, DRAW_MS) {
         Option::Some(bytes) => bytes,
@@ -507,6 +535,7 @@ fn stats(inout state.{coverage}: Native, index: u64, image: Image) -> ChunkSeq[u
 }
 
 pub fn native_request(
+    inout work.{graph, scratch}: RequestBuffers,
     inout state: Native,
     in world: Collected,
     in source: Str,
@@ -545,7 +574,7 @@ pub fn native_request(
             },
         }
     } else {
-        match build_image(inout state, in world, in source, in name, !batch) {
+        match build_image(inout work, inout state, in world, in source, in name, !batch) {
             Result::Ok(index) => index,
             Result::Err(reason) => {
                 let key = if batch { COMPILE_ERROR } else { MESSAGE };
@@ -579,7 +608,7 @@ pub fn native_request(
         return Option::Some(error);
     }
     let exe = executable(in state, index);
-    if !draw(inout run, in exe.as_slice(), fuel) {
+    if !draw(inout work.scratch, inout run, in exe.as_slice(), fuel) {
         let key = if batch { CALL_ERROR } else { RUN_ERROR };
         return Option::Some(problem(in key, in DRAW_ERROR.as_bytes()));
     }

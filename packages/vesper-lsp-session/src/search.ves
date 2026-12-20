@@ -18,7 +18,7 @@ use @vesper/lsp::{NO_TOKEN, decoded};
 use @vesper/lsp-features::json::{byte, put, put_string, put_u64};
 use @vesper/lsp::commands::{get, kind_is, method_is, token};
 use @vesper/serde::{Doc, Kind};
-use self::answer::{Answer, analysis_unavailable, find_document, invalid_params};
+use self::answer::{Answer, begin_unavailable, end_unavailable, find_document, invalid_params};
 use self::publish::source_digest_hex;
 use self::query::{MAX_PARAMETERS, earlier, exceeds, second, validate_query};
 use self::snapshot::check_snapshot;
@@ -381,12 +381,17 @@ fn wrong_kind(
 }
 
 fn unknown_variant(inout answer: ChunkSeq[u8], in name: Slice[u8], in variants: Str) -> u64 {
+    let message = unknown_variant_message(in name, in variants);
+    invalid_params(inout answer, in message.as_slice())
+}
+
+fn unknown_variant_message(in name: Slice[u8], in variants: Str) -> ChunkSeq[u8] {
     let mut message = ChunkSeq::new[u8]();
     put(inout message, in "unknown variant `");
     message.extend(in name);
     put(inout message, in "`, expected ");
     put(inout message, in variants);
-    invalid_params(inout answer, in message.as_slice())
+    message
 }
 
 const STRING_EXPECTED: Str = "a string";
@@ -495,19 +500,29 @@ fn extra_elements(in doc: Doc, at: u64, inout answer: ChunkSeq[u8]) -> u64 {
         count = count +% 1;
         i = token(in doc, i).next;
     }
+    let reason = extra_elements_message(count);
+    invalid_params(inout answer, in reason.as_slice())
+}
+
+fn extra_elements_message(count: u64) -> ChunkSeq[u8] {
     let mut reason = ChunkSeq::new[u8]();
     put(inout reason, in "invalid length ");
     put_u64(inout reason, count);
     put(inout reason, in ", expected fewer elements in array");
-    invalid_params(inout answer, in reason.as_slice())
+    reason
 }
 
 fn invalid_key(inout answer: ChunkSeq[u8], in key: Slice[u8]) -> u64 {
+    let reason = invalid_key_message(in key);
+    invalid_params(inout answer, in reason.as_slice())
+}
+
+fn invalid_key_message(in key: Slice[u8]) -> ChunkSeq[u8] {
     let mut reason = ChunkSeq::new[u8]();
     put(inout reason, in "invalid value: string ");
     debug_string(inout reason, in key);
     put(inout reason, in ", expected \"kind\" or \"paths\"");
-    invalid_params(inout answer, in reason.as_slice())
+    reason
 }
 
 fn selector_status(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkSeq[u8]) -> u64 {
@@ -1100,25 +1115,26 @@ fn read_query(
 }
 
 fn search_unavailable(inout result: ChunkSeq[u8], in reason: Str, in uri: Slice[u8]) -> u64 {
-    let mut data = ChunkSeq::new[u8]();
-    put(inout data, in "{\"kind\":\"search\",\"reason\":");
-    put_string(inout data, in reason.as_bytes());
-    put(inout data, in ",\"status\":\"analysis_unavailable\",\"uri\":");
+    begin_unavailable(inout result, in "Signature search is unavailable".as_bytes());
+    put(inout result, in "{\"kind\":\"search\",\"reason\":");
+    put_string(inout result, in reason.as_bytes());
+    put(inout result, in ",\"status\":\"analysis_unavailable\",\"uri\":");
     if uri.is_empty() {
-        put(inout data, in "null");
+        put(inout result, in "null");
     } else {
-        put_string(inout data, in uri);
+        put_string(inout result, in uri);
     }
-    data.push(JSON_CLOSE);
-    analysis_unavailable(
-        inout result,
-        in "Signature search is unavailable".as_bytes(),
-        in data.as_slice(),
-    )
+    result.push(JSON_CLOSE);
+    end_unavailable(inout result)
 }
 
 fn unavailable(inout result: ChunkSeq[u8], in reason: Str) -> u64 {
     search_unavailable(inout result, in reason, in "".as_bytes())
+}
+
+struct SearchBudget {
+    remaining: u64,
+    encoded: ChunkSeq[u8],
 }
 
 fn append_document(
@@ -1127,7 +1143,7 @@ fn append_document(
     in uri: Slice[u8],
     in source: Slice[u8],
     total: u64,
-    inout remaining: u64,
+    inout budget: SearchBudget,
 ) -> u64 {
     let base = result.len();
     if uri.len() > MAX_URI_BYTES {
@@ -1161,19 +1177,25 @@ fn append_document(
     put(inout result, in ",\"uri\":");
     put_string(inout result, in uri);
     result.push(JSON_CLOSE);
-    let mut encoded = ChunkSeq::new[u8]();
-    let status = pretty(in result.as_slice(), base, result.len(), remaining, inout encoded);
+    budget.encoded.clear();
+    let status = pretty(
+        in result.as_slice(),
+        base,
+        result.len(),
+        budget.remaining,
+        inout budget.encoded,
+    );
     if status == PRETTY_TEXT_OVER {
         return search_unavailable(inout result, in TEXT_OVER, in uri);
     }
     if status != PRETTY_OK {
         return search_unavailable(inout result, in NEWLINE_OVER, in uri);
     }
-    let cost = encoded.len() +% RESULT_OVERHEAD_BYTES;
-    if cost > remaining {
+    let cost = budget.encoded.len() +% RESULT_OVERHEAD_BYTES;
+    if cost > budget.remaining {
         return unavailable(inout result, in "signature search output limit exceeded");
     }
-    remaining = remaining -% cost;
+    budget.remaining = budget.remaining -% cost;
     Answer::AnsResult
 }
 
@@ -1186,7 +1208,10 @@ fn search_open(
     inout result: ChunkSeq[u8],
 ) -> u64 {
     let selected = get(in doc, in body, params, in "uri");
-    let mut remaining = MAX_OUTPUT_BYTES -% ENVELOPE_RESERVE_BYTES;
+    let mut budget = SearchBudget {
+        remaining: MAX_OUTPUT_BYTES -% ENVELOPE_RESERVE_BYTES,
+        encoded: ChunkSeq::new[u8](),
+    };
     put(inout result, in "{\"documents\":[");
     if selected != NO_TOKEN {
         if !kind_is(in doc, selected, Kind::String) {
@@ -1213,7 +1238,7 @@ fn search_open(
             in uri.as_slice(),
             in docs[found.text_at..end],
             found.text_len,
-            inout remaining,
+            inout budget,
         );
         if answer != Answer::AnsResult {
             return answer;
@@ -1257,7 +1282,7 @@ fn search_open(
                     in docs[uri_at..version_at],
                     in docs[start..at],
                     total,
-                    inout remaining,
+                    inout budget,
                 );
                 if answer != Answer::AnsResult {
                     return answer;
@@ -1273,8 +1298,14 @@ fn search_open(
         }
     }
     put(inout result, in "],\"proof_status\":\"unverified\",\"scope\":\"open checked buffers\"}");
-    let mut encoded = ChunkSeq::new[u8]();
-    let status = pretty(in result.as_slice(), 0, result.len(), MAX_OUTPUT_BYTES, inout encoded);
+    budget.encoded.clear();
+    let status = pretty(
+        in result.as_slice(),
+        0,
+        result.len(),
+        MAX_OUTPUT_BYTES,
+        inout budget.encoded,
+    );
     if status == PRETTY_TEXT_OVER {
         return unavailable(inout result, in TEXT_OVER);
     }

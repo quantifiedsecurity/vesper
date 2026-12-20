@@ -95,6 +95,7 @@ fn u8_at(in s: Slice[u8], i: u64) -> u8 {
 const DECIMAL_RADIX: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
 const PATH_PREFIX_THRESHOLD: u64 = 240;
+pub const FIND_DATA_BYTES: u64 = 592;
 const PATH_SEPARATOR: u16 = 92;
 const ALTERNATE_PATH_SEPARATOR: u16 = 47;
 const PATH_DOT: u16 = 46;
@@ -356,7 +357,7 @@ fn extended_path(in path: Slice[u16]) -> Option[ChunkSeq[u16]] {
         return Option::None;
     }
     r#out.push(PATH_SEPARATOR);
-    let mut starts = ChunkSeq::new[u64]();
+    let root_end = r#out.len();
     loop {
         at = skip_path_separators(in path, at);
         if at >= path.len() {
@@ -366,14 +367,16 @@ fn extended_path(in path: Slice[u16]) -> Option[ChunkSeq[u16]] {
         let length = end -% at;
         let dot = path_unit(in path, at) == PATH_DOT;
         if dot && length == 2 && path_unit(in path, at +% 1) == PATH_DOT {
-            if starts.len() > 0 {
-                let last = starts.len() -% 1;
-                r#out.truncate(starts.try_get(last).unwrap_or(r#out.len()));
-                starts.truncate(last);
+            let mut cut = r#out.len();
+            while cut > root_end {
+                cut = cut -% 1;
+                if path_unit(in r#out.as_slice(), cut) == PATH_SEPARATOR {
+                    break;
+                }
             }
+            r#out.truncate(cut);
         } else if !(dot && length == 1) {
-            starts.push(r#out.len());
-            if starts.len() > 1 {
+            if r#out.len() > root_end {
                 r#out.push(PATH_SEPARATOR);
             }
             r#out.extend(in path[at..end]);
@@ -381,7 +384,7 @@ fn extended_path(in path: Slice[u16]) -> Option[ChunkSeq[u16]] {
         at = end;
     }
     let last = path.len() -% 1;
-    if starts.len() > 0 && is_path_separator(path_unit(in path, last)) {
+    if r#out.len() > root_end && is_path_separator(path_unit(in path, last)) {
         r#out.push(PATH_SEPARATOR);
     }
     Option::Some(r#out)
@@ -584,7 +587,7 @@ pub fn open_reader(in path: Slice[u8]) -> Reader eff [Ffi[StdFs], Fail[IoError]]
 // The next `max` bytes of the file, fewer only at its end, in `buf` (which
 // is resized to what was read and reused): how many, 0 at the end. A read
 // error closes the file and is raised.
-pub fn read_chunk(inout reader: Reader, inout buf: ChunkSeq[u8], max: u64) -> u64
+pub fn read_chunk(inout reader.{open, handle}: Reader, inout buf: ChunkSeq[u8], max: u64) -> u64
     eff [Ffi[StdFs], Fail[IoError]] {
     buf.resize(max, 0);
     let mut total: u64 = 0;
@@ -836,6 +839,15 @@ fn rename_compiler_output(in old: Slice[u16], in new: Slice[u16]) eff [Ffi[StdFs
     }
 }
 
+const TEMP_PREFIX: Str = ".vst-";
+const TEMP_SUFFIX: Str = ".tmp";
+const TEMP_PID_SHIFT: u32 = 32;
+
+struct TemporaryPath {
+    temp: ChunkSeq[u8],
+    wtemp: ChunkSeq[u16],
+}
+
 fn replace_default_output(in path: Slice[u8], in data: Slice[u8], inout staged: bool)
     eff [Ffi[StdFs], Fail[IoError]] {
     staged = false;
@@ -843,25 +855,17 @@ fn replace_default_output(in path: Slice[u8], in data: Slice[u8], inout staged: 
     let cut = parent_len(in path);
     let pid = widen_u64(StdFs::GetCurrentProcessId());
     let mut attempt: u64 = 0;
-    let mut temp: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut wtemp: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let mut scratch = TemporaryPath { temp: ChunkSeq::new[u8](), wtemp: ChunkSeq::new[u16]() };
     let mut h: u64 = StdFs::INVALID_HANDLE_VALUE;
     loop {
-        temp.clear();
-        temp.extend(in path[0..cut]);
-        temp.push(46);
-        temp.push(118);
-        temp.push(115);
-        temp.push(116);
-        temp.push(45);
-        push_hex(inout temp, wrapping_shl_u64(pid, 32) | attempt);
-        temp.push(46);
-        temp.push(116);
-        temp.push(109);
-        temp.push(112);
-        wtemp = utf8_to_utf16(in temp.as_slice());
+        scratch.temp.clear();
+        scratch.temp.extend(in path[0..cut]);
+        scratch.temp.extend(in TEMP_PREFIX.as_bytes());
+        push_hex(inout scratch.temp, wrapping_shl_u64(pid, TEMP_PID_SHIFT) | attempt);
+        scratch.temp.extend(in TEMP_SUFFIX.as_bytes());
+        scratch.wtemp = utf8_to_utf16(in scratch.temp.as_slice());
         match StdFs::CreateFileW(
-            in wtemp.as_slice(),
+            in scratch.wtemp.as_slice(),
             StdFs::GENERIC_WRITE,
             StdFs::FILE_SHARE_ALL,
             0,
@@ -887,7 +891,7 @@ fn replace_default_output(in path: Slice[u8], in data: Slice[u8], inout staged: 
     let mut err = write_and_close_staged(h, in data);
     if err == 0 {
         match StdFs::MoveFileExW(
-            in wtemp.as_slice(),
+            in scratch.wtemp.as_slice(),
             in wpath.as_slice(),
             StdFs::MOVEFILE_REPLACE_EXISTING,
         ) {
@@ -897,13 +901,13 @@ fn replace_default_output(in path: Slice[u8], in data: Slice[u8], inout staged: 
                 }
             }
             Result::Err(_) => {
-                let _ = StdFs::DeleteFileW(in wtemp.as_slice());
+                let _ = StdFs::DeleteFileW(in scratch.wtemp.as_slice());
                 return raise_kind(invalid_input());
             }
         }
     }
     if err != 0 {
-        let _ = StdFs::DeleteFileW(in wtemp.as_slice());
+        let _ = StdFs::DeleteFileW(in scratch.wtemp.as_slice());
         return raise_io(widen_u64(err));
     }
 }
@@ -1182,13 +1186,18 @@ fn is_dot_u16(in name: Slice[u16]) -> bool {
     (n == 1 && c0 == 46) || (n == 2 && c0 == 46 && c1 == 46)
 }
 
+struct ChildPath {
+    cname: ChunkSeq[u16],
+    child: ChunkSeq[u16],
+}
+
 fn remove_dir_all_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut pattern: ChunkSeq[u16] = ChunkSeq::with_capacity[u16](wpath.len() +% 2);
     pattern.extend(in wpath);
     pattern.push(92);
     pattern.push(42);
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    data.resize(592, 0);
+    data.resize(FIND_DATA_BYTES, 0);
     let fh = match StdFs::FindFirstFileW(in pattern.as_slice(), inout data.as_slice_mut()) {
         Result::Ok((h, err)) => {
             if h == StdFs::INVALID_HANDLE_VALUE {
@@ -1202,23 +1211,22 @@ fn remove_dir_all_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
         }
         Result::Err(_) => return raise_kind(invalid_input()),
     };
-    let mut cname: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    let mut child: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let mut entry = ChildPath { cname: ChunkSeq::new[u16](), child: ChunkSeq::new[u16]() };
     let mut walk_err: u32 = 0;
     loop {
-        find_data_name(in data.as_slice(), inout cname);
-        if !is_dot_u16(in cname.as_slice()) {
+        find_data_name(in data.as_slice(), inout entry.cname);
+        if !is_dot_u16(in entry.cname.as_slice()) {
             let attrs = find_data_u32(in data.as_slice(), 0);
-            child.clear();
-            child.extend(in wpath);
-            child.push(92);
-            child.extend(in cname.as_slice());
+            entry.child.clear();
+            entry.child.extend(in wpath);
+            entry.child.push(PATH_SEPARATOR);
+            entry.child.extend(in entry.cname.as_slice());
             if (attrs & StdFs::FILE_ATTRIBUTE_DIRECTORY) != 0
                 && (attrs & StdFs::FILE_ATTRIBUTE_REPARSE_POINT) == 0
             {
-                remove_dir_all_w(in child.as_slice());
+                remove_dir_all_w(in entry.child.as_slice());
             } else if (attrs & StdFs::FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                let (rok, rerr) = match StdFs::RemoveDirectoryW(in child.as_slice()) {
+                let (rok, rerr) = match StdFs::RemoveDirectoryW(in entry.child.as_slice()) {
                     Result::Ok(x) => x,
                     Result::Err(_) => (0, 87),
                 };
@@ -1227,7 +1235,7 @@ fn remove_dir_all_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
                     break;
                 }
             } else {
-                let (dok, derr) = match StdFs::DeleteFileW(in child.as_slice()) {
+                let (dok, derr) = match StdFs::DeleteFileW(in entry.child.as_slice()) {
                     Result::Ok(x) => x,
                     Result::Err(_) => (0, 87),
                 };
@@ -1750,6 +1758,13 @@ fn ascii_space(b: u8) -> bool {
     b == 32 || b == 9 || b == 10 || b == 12 || b == 13
 }
 
+fn format_error_reason(err: u32) -> ChunkSeq[u8] {
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    why.extend(in "returned error ".as_bytes());
+    write_os_number(inout why, err);
+    why
+}
+
 // `std`'s message for the Win32 (or NT, through `NTDLL.DLL`) error `e`:
 // `FormatMessageW`'s text with its trailing whitespace trimmed.
 fn os_error_message(inout r#out: ChunkSeq[u8], e: u32) eff [Ffi[StdFs]] {
@@ -1794,9 +1809,7 @@ fn os_error_message(inout r#out: ChunkSeq[u8], e: u32) eff [Ffi[StdFs]] {
         } else {
             ERROR_INSUFFICIENT_BUFFER
         };
-        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        why.extend(in "returned error ".as_bytes());
-        write_os_number(inout why, err);
+        let why = format_error_reason(err);
         format_failed(inout r#out, errnum, in why.as_slice());
         return;
     }

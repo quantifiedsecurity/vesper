@@ -176,8 +176,7 @@ fn render(
     count: u64,
     in fields: Slice[u8],
 ) -> ChunkSeq[u8] {
-    let mut text = ChunkSeq::new[u8]();
-    let mut json = ChunkSeq::new[u8]();
+    let mut rows_out = Diagnostics { text: ChunkSeq::new[u8](), json: ChunkSeq::new[u8]() };
     let mut c = Cursor { pos: 0 };
     // The count word comes first.
     read_word(in fields, inout c);
@@ -189,55 +188,49 @@ fn render(
         let (start, end) = remapped(in remap, raw_start, raw_end);
         let related = read_word(in fields, inout c);
         let (line, column) = location(in source, start);
-        put_decimal(inout text, line);
-        text.push(COLON);
-        put_decimal(inout text, column);
-        text.extend(in "  ".as_bytes());
-        put_range(inout text, in fields, ca, cz);
-        text.extend(in "  ".as_bytes());
-        put_range(inout text, in fields, ma, mz);
-        text.push(NEWLINE);
+        put_decimal(inout rows_out.text, line);
+        rows_out.text.push(COLON);
+        put_decimal(inout rows_out.text, column);
+        rows_out.text.extend(in "  ".as_bytes());
+        put_range(inout rows_out.text, in fields, ca, cz);
+        rows_out.text.extend(in "  ".as_bytes());
+        put_range(inout rows_out.text, in fields, ma, mz);
+        rows_out.text.push(NEWLINE);
         if d != 0 {
-            json.push(COMMA);
+            rows_out.json.push(COMMA);
         }
-        json.extend(in "{\"code\":".as_bytes());
-        put_string(inout json, in fields[ca..cz]);
-        json.extend(in ",\"message\":".as_bytes());
-        put_string(inout json, in fields[ma..mz]);
-        put_field_decimal(inout json, in ",\"start\":", utf16_offset(in source, start));
-        put_field_decimal(inout json, in ",\"end\":", utf16_offset(in source, end));
+        rows_out.json.extend(in "{\"code\":".as_bytes());
+        put_string(inout rows_out.json, in fields[ca..cz]);
+        rows_out.json.extend(in ",\"message\":".as_bytes());
+        put_string(inout rows_out.json, in fields[ma..mz]);
+        put_field_decimal(inout rows_out.json, in ",\"start\":", utf16_offset(in source, start));
+        put_field_decimal(inout rows_out.json, in ",\"end\":", utf16_offset(in source, end));
         if related != 0 {
-            json.extend(in ",\"related\":[".as_bytes());
+            rows_out.json.extend(in ",\"related\":[".as_bytes());
         }
         for j in 0..related {
             let rs = read_word(in fields, inout c);
             let re = read_word(in fields, inout c);
             let (la, lz) = read_range(in fields, inout c);
             if j != 0 {
-                json.push(COMMA);
+                rows_out.json.push(COMMA);
             }
-            json.extend(in "{\"message\":".as_bytes());
-            put_string(inout json, in fields[la..lz]);
-            put_field_decimal(inout json, in ",\"start\":", utf16_offset(in source, rs));
-            put_field_decimal(inout json, in ",\"end\":", utf16_offset(in source, re));
-            json.push(CLOSE_BRACE);
+            rows_out.json.extend(in "{\"message\":".as_bytes());
+            put_string(inout rows_out.json, in fields[la..lz]);
+            put_field_decimal(inout rows_out.json, in ",\"start\":", utf16_offset(in source, rs));
+            put_field_decimal(inout rows_out.json, in ",\"end\":", utf16_offset(in source, re));
+            rows_out.json.push(CLOSE_BRACE);
         }
         if related != 0 {
-            json.push(CLOSE_BRACKET);
+            rows_out.json.push(CLOSE_BRACKET);
         }
-        json.push(CLOSE_BRACE);
+        rows_out.json.push(CLOSE_BRACE);
         let help = read_word(in fields, inout c);
         if help == HELP_PRESENT {
             read_range(in fields, inout c);
         }
     }
-    let mut r#out = ChunkSeq::new[u8]();
-    r#out.extend(in "{\"ok\":false,\"output\":".as_bytes());
-    put_string(inout r#out, in text.as_slice());
-    r#out.extend(in ",\"diagnostics\":[".as_bytes());
-    r#out.extend(in json.as_slice());
-    r#out.extend(in "]}".as_bytes());
-    r#out
+    diagnostic_response(in rows_out)
 }
 
 // What the Vesper checker finds in a source.
@@ -344,48 +337,41 @@ pub fn syntax_failure(in source: Str) -> Option[ChunkSeq[u8]] {
     let bytes = source.as_bytes();
     let mut at = TABLE_HEADER_WORDS
         +% (TABLE_ROW_WORDS *% (word_at(in t, LEAF_COUNT_AT) +% word_at(in t, NODE_COUNT_AT)));
-    let mut text = ChunkSeq::new[u8]();
-    let mut json = ChunkSeq::new[u8]();
+    let mut rows_out = Diagnostics { text: ChunkSeq::new[u8](), json: ChunkSeq::new[u8]() };
     for d in 0..rows {
         let code = word_at(in t, at);
         let start = word_at(in t, at +% DIAG_START_AT);
         let end = word_at(in t, at +% DIAG_END_AT);
         let length = word_at(in t, at +% DIAG_LENGTH_AT);
-        let mut message = ChunkSeq::new[u8]();
+        let (line, column) = location(in bytes, start);
+        put_decimal(inout rows_out.text, line);
+        rows_out.text.push(COLON);
+        put_decimal(inout rows_out.text, column);
+        rows_out.text.extend(in "  ".as_bytes());
+        let name = rows_out.text.len();
+        rows_out.text.extend(in "E000".as_bytes());
+        rows_out.text.push(wrapping_u8(CODE_DIGIT_BASE +% code));
+        let name_end = rows_out.text.len();
+        rows_out.text.extend(in "  ".as_bytes());
+        let message = rows_out.text.len();
         for j in 0..length {
-            message.push(wrapping_u8(word_at(in t, (at +% DIAG_MESSAGE_AT) +% j)));
+            rows_out.text.push(wrapping_u8(word_at(in t, (at +% DIAG_MESSAGE_AT) +% j)));
         }
         at = (at +% DIAG_MESSAGE_AT) +% length;
-        let mut name = ChunkSeq::new[u8]();
-        name.extend(in "E000".as_bytes());
-        name.push(wrapping_u8(CODE_DIGIT_BASE +% code));
-        let (line, column) = location(in bytes, start);
-        put_decimal(inout text, line);
-        text.push(COLON);
-        put_decimal(inout text, column);
-        text.extend(in "  ".as_bytes());
-        text.extend(in name.as_slice());
-        text.extend(in "  ".as_bytes());
-        text.extend(in message.as_slice());
-        text.push(NEWLINE);
+        let message_end = rows_out.text.len();
+        rows_out.text.push(NEWLINE);
         if d != 0 {
-            json.push(COMMA);
+            rows_out.json.push(COMMA);
         }
-        json.extend(in "{\"code\":".as_bytes());
-        put_string(inout json, in name.as_slice());
-        json.extend(in ",\"message\":".as_bytes());
-        put_string(inout json, in message.as_slice());
-        put_field_decimal(inout json, in ",\"start\":", utf16_offset(in bytes, start));
-        put_field_decimal(inout json, in ",\"end\":", utf16_offset(in bytes, end));
-        json.push(CLOSE_BRACE);
+        rows_out.json.extend(in "{\"code\":".as_bytes());
+        put_string(inout rows_out.json, in rows_out.text[name..name_end]);
+        rows_out.json.extend(in ",\"message\":".as_bytes());
+        put_string(inout rows_out.json, in rows_out.text[message..message_end]);
+        put_field_decimal(inout rows_out.json, in ",\"start\":", utf16_offset(in bytes, start));
+        put_field_decimal(inout rows_out.json, in ",\"end\":", utf16_offset(in bytes, end));
+        rows_out.json.push(CLOSE_BRACE);
     }
-    let mut r#out = ChunkSeq::new[u8]();
-    r#out.extend(in "{\"ok\":false,\"output\":".as_bytes());
-    put_string(inout r#out, in text.as_slice());
-    r#out.extend(in ",\"diagnostics\":[".as_bytes());
-    r#out.extend(in json.as_slice());
-    r#out.extend(in "]}".as_bytes());
-    Option::Some(r#out)
+    Option::Some(diagnostic_response(in rows_out))
 }
 
 // What `check` answers for `source`: `Some(response)`, or `None` when the
@@ -407,4 +393,19 @@ pub fn has_diagnostics(in source: Str, parses: bool, settled: bool) -> Option[bo
         Check::Passed => Option::Some(false),
         Check::Failed(_r) => Option::Some(true),
     }
+}
+
+struct Diagnostics {
+    text: ChunkSeq[u8],
+    json: ChunkSeq[u8],
+}
+
+fn diagnostic_response(in rows: Diagnostics) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "{\"ok\":false,\"output\":".as_bytes());
+    put_string(inout r#out, in rows.text.as_slice());
+    r#out.extend(in ",\"diagnostics\":[".as_bytes());
+    r#out.extend(in rows.json.as_slice());
+    r#out.extend(in "]}".as_bytes());
+    r#out
 }

@@ -691,6 +691,11 @@ fn flatten_document(
     write_schema(in merged, budget.max_input_bytes)
 }
 
+struct CompositionTraversal {
+    pending: ChunkSeq[CompositionWork],
+    visits: ChunkSeq[CompositionVisit],
+}
+
 fn visit_composition(
     inout merged: Properties,
     in doc: Doc,
@@ -700,48 +705,49 @@ fn visit_composition(
     max_fields: u64,
     reference_limits: Option[AllOfReferenceLimits],
 ) -> bool {
-    let mut pending = ChunkSeq::new[CompositionWork]();
-    let mut visits = ChunkSeq::new[CompositionVisit]();
-    visits.resize(doc.tokens.len(), CompositionVisit::UnvisitedNode);
+    let mut traversal = CompositionTraversal {
+        pending: ChunkSeq::new[CompositionWork](),
+        visits: ChunkSeq::new[CompositionVisit](),
+    };
+    traversal.visits.resize(doc.tokens.len(), CompositionVisit::UnvisitedNode);
     let mut active_depth: u64 = 0;
-    pending.push(CompositionWork::EnterNode(root));
+    traversal.pending.push(CompositionWork::EnterNode(root));
     loop {
-        let work = match pending.pop() {
+        let work = match traversal.pending.pop() {
             Option::Some(value) => value,
             Option::None => return true,
         };
         match work {
             CompositionWork::VisitSiblings(next, end) => {
                 if next < end {
-                    pending.push(CompositionWork::VisitSiblings(
-                        tok(in doc.tokens, next).next,
-                        end,
-                    ));
-                    pending.push(CompositionWork::EnterNode(next));
+                    traversal
+                        .pending
+                        .push(CompositionWork::VisitSiblings(tok(in doc.tokens, next).next, end));
+                    traversal.pending.push(CompositionWork::EnterNode(next));
                 }
             },
             CompositionWork::LeaveNode(node) => {
-                if !visits.try_set(node, CompositionVisit::FinishedNode) {
+                if !traversal.visits.try_set(node, CompositionVisit::FinishedNode) {
                     return false;
                 }
                 active_depth = active_depth -% 1;
             },
             CompositionWork::EnterNode(node) => {
-                match visits.try_get(node) {
+                match traversal.visits.try_get(node) {
                     Option::Some(CompositionVisit::FinishedNode) => continue,
                     Option::Some(CompositionVisit::UnvisitedNode) => (),
                     _ => return false,
                 }
                 if active_depth == budget.max_depth
-                    || !visits.try_set(node, CompositionVisit::ActiveNode)
+                    || !traversal.visits.try_set(node, CompositionVisit::ActiveNode)
                 {
                     return false;
                 }
                 active_depth = active_depth +% 1;
-                pending.push(CompositionWork::LeaveNode(node));
+                traversal.pending.push(CompositionWork::LeaveNode(node));
                 if !visit_branch(
                     inout merged,
-                    inout pending,
+                    inout traversal.pending,
                     in doc,
                     in source,
                     node,

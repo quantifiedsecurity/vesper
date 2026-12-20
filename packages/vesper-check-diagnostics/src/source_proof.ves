@@ -359,6 +359,7 @@ copy struct OwnedLocal {
 }
 
 struct Prover {
+    loan_path: ChunkSeq[u64],
     arithmetic: ChunkSeq[ArithmeticProof],
     calls: ChunkSeq[Application],
     call_args: ChunkSeq[Val],
@@ -1200,7 +1201,7 @@ fn enum_is(in a: Ast, inout p: Prover, scrutinee: Val, count: u64, v: u64) -> Op
 fn enum_bind(
     in a: Ast,
     inout p: Prover,
-    inout fr: Frame,
+    inout fr.{locals}: Frame,
     info: EnumInfo,
     adt: AdtNode,
     scrutinee: Val,
@@ -1353,6 +1354,7 @@ fn enum_match(
     let mut reaches = p.ctx.falsity;
     let mut values = ChunkSeq::new[Val]();
     let mut wires = ChunkSeq::new[u64]();
+    wires.resize(arms.len(), 0);
     let mut places = ChunkSeq::new[Local]();
     for i in 0..arms.len() {
         let arm = arms.try_get(i)
@@ -1391,7 +1393,7 @@ fn enum_match(
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
-        wires.push(is);
+        let _ = wires.try_set(i, is);
         taken = match lit_or(inout p.ctx, taken, is) {
             Option::Some(v) => v,
             Option::None => return unknown(),
@@ -1487,7 +1489,12 @@ fn result_type(in a: Ast, ty: u32) -> bool {
     result_arg(in a, ty, RESULT_OK_ARG) != none()
 }
 
-fn result_pack(inout p: Prover, tag: Val, ok: Val, err: Val) -> Val {
+fn result_pack(
+    inout p.{kids, labels, pending_kids, pending_labels}: Prover,
+    tag: Val,
+    ok: Val,
+    err: Val,
+) -> Val {
     let mark = p.pending_kids.len();
     p.pending_kids.push(tag);
     p.pending_kids.push(ok);
@@ -1521,7 +1528,11 @@ fn refined_update(in a: Ast, ty: u32) -> bool {
         || refined_option(in a, after(in a, ty))
 }
 
-fn option_pack(inout p: Prover, tag: Val, item: Val) -> Val {
+fn option_pack(
+    inout p.{kids, labels, pending_kids, pending_labels}: Prover,
+    tag: Val,
+    item: Val,
+) -> Val {
     let mark = p.pending_kids.len();
     p.pending_kids.push(tag);
     p.pending_kids.push(item);
@@ -1867,7 +1878,11 @@ fn evaluate(
 
 // `None`: no value, with a placeholder payload that settles to the type's width. A unit
 // variant of a modelled enum is the same kind of value.
-fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
+fn absent_value(
+    in a: Ast,
+    inout p.{ctx, kids, labels, pending_kids, pending_labels, wires}: Prover,
+    e: ExprNode,
+) -> Val {
     if !is_none_name(in a, e.a) {
         return match enum_constructor(in a, e.a) {
             Option::Some(c) => enum_value(in a, inout p, e, c),
@@ -1883,7 +1898,12 @@ fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
 
 // A modelled enum's value built on variant `c.variant` with the field values `items`; every
 // other variant keeps a placeholder.
-fn enum_pack(in a: Ast, inout p: Prover, c: Ctor, in items: ChunkSeq[Val]) -> Val {
+fn enum_pack(
+    in a: Ast,
+    inout p.{ctx, kids, labels, pending_kids, pending_labels, wires}: Prover,
+    c: Ctor,
+    in items: Slice[Val],
+) -> Val {
     let adt = match enum_adt(in a, c.info) {
         Option::Some(v) => v,
         Option::None => return unknown(),
@@ -1918,12 +1938,17 @@ fn enum_pack(in a: Ast, inout p: Prover, c: Ctor, in items: ChunkSeq[Val]) -> Va
 }
 
 // A unit variant of a modelled enum.
-fn enum_value(in a: Ast, inout p: Prover, e: ExprNode, c: Ctor) -> Val {
+fn enum_value(
+    in a: Ast,
+    inout p.{ctx, kids, labels, pending_kids, pending_labels, wires}: Prover,
+    e: ExprNode,
+    c: Ctor,
+) -> Val {
     let items = ChunkSeq::new[Val]();
     if e.kind == EX_CALL {
         return unknown();
     }
-    enum_pack(in a, inout p, c, in items)
+    enum_pack(in a, inout p, c, in items.as_slice())
 }
 
 // A field value as the field's type: a scalar takes its width, a product has its elements.
@@ -2029,7 +2054,7 @@ fn enum_call(
         }
         items.push(item);
     }
-    enum_pack(in a, inout p, c, in items)
+    enum_pack(in a, inout p, c, in items.as_slice())
 }
 
 // `Variant { name: e, .. }` of a modelled enum.
@@ -2096,7 +2121,7 @@ fn enum_struct(
         }
         let _ = items.try_set(slot, item);
     }
-    enum_pack(in a, inout p, c, in items)
+    enum_pack(in a, inout p, c, in items.as_slice())
 }
 
 // `Some(e)`: a value, whose type the context settles.
@@ -2150,7 +2175,7 @@ fn local_at(in fr: Frame, name: u32) -> u64 {
 }
 
 // How the box a name holds is unpacked: a parameter's box is borrowed, a `let` local's is owned.
-fn unpack_site(in p: Prover, in fr: Frame, in entry: ChunkSeq[Local], name: u32) -> u64 {
+fn unpack_site(in p: Prover, in fr: Frame, in entry: Slice[Local], name: u32) -> u64 {
     let at = local_at(in fr, name);
     if at < entry.len() {
         return UNPACK_BORROWED;
@@ -2162,7 +2187,7 @@ fn unpack_site(in p: Prover, in fr: Frame, in entry: ChunkSeq[Local], name: u32)
 }
 
 // The name no longer stands for a `let` local: a pattern binds it now.
-fn disown(inout p: Prover, name: u32) {
+fn disown(inout p.{owned}: Prover, name: u32) {
     let mut kept = 0u64;
     for i in 0..p.owned.len() {
         if let Option::Some(o) = p.owned.try_get(i) {
@@ -2187,9 +2212,14 @@ fn is_unpacking(in p: Prover, root: u32) -> bool {
 
 // Whether the place `id` is rooted at a box whose borrowed arm is running.
 fn reaches_unpacking(in a: Ast, in p: Prover, id: u32) -> bool {
-    let mut steps = ChunkSeq::new[Step]();
-    let root = place_root(in a, id, inout steps);
-    root != none() && is_unpacking(in p, root)
+    let mut e = expr_at(in a, id);
+    while e.kind != EX_NAME {
+        if let Option::None = place_step(in a, e) {
+            return false;
+        }
+        e = expr_at(in a, e.a);
+    }
+    e.a != none() && is_unpacking(in p, e.a)
 }
 
 // Whether the local at `index` is one a `let` introduced.
@@ -2253,7 +2283,7 @@ fn box_match(
                 return unknown();
             }
         } else {
-            let site = unpack_site(in p, in fr, in entry, root);
+            let site = unpack_site(in p, in fr, in entry.as_slice(), root);
             if site == UNPACK_BORROWED {
                 // The place is shared with the running arm, whose name holds the payload: a
                 // second unpack of it would read the payload as the first one left it.
@@ -3183,7 +3213,7 @@ fn assign_value(
             return unknown();
         }
     }
-    if !keeps_field_invariant(in a, inout p, fr.reach, in steps, value, e) {
+    if !keeps_field_invariant(in a, inout p, fr.reach, in steps.as_slice(), value, e) {
         return unknown();
     }
     let renewed = update(inout p, local.val, in steps, 0, value);
@@ -3242,7 +3272,7 @@ fn keeps_field_invariant(
     in a: Ast,
     inout p: Prover,
     reach: u64,
-    in steps: ChunkSeq[Step],
+    in steps: Slice[Step],
     value: Val,
     e: ExprNode,
 ) -> bool {
@@ -3302,7 +3332,7 @@ fn add_bounds(inout qs: ChunkSeq[Qualifier], slot: u64, peer: u64, bound: Val) {
 
 fn candidates(
     in a: Ast,
-    inout p: Prover,
+    inout p.{ctx, declined, fuel, wires}: Prover,
     in fr: Frame,
     guard: ExprNode,
 ) -> Option[ChunkSeq[Qualifier]] {
@@ -3355,7 +3385,11 @@ fn qualify(inout p: Prover, in fr: Frame, q: Qualifier) -> Option[Term] {
     binary(inout p.ctx, q.op, in x, in y)
 }
 
-fn prove_qualifier(inout p: Prover, reach: u64, in goal: Term) -> Option[bool] {
+fn prove_qualifier(
+    inout p.{ctx, declined, fuel, proofs}: Prover,
+    reach: u64,
+    in goal: Term,
+) -> Option[bool] {
     if p.proofs >= MAX_PROOFS || !spend(inout p) {
         return Option::None;
     }
@@ -3372,7 +3406,13 @@ fn prove_qualifier(inout p: Prover, reach: u64, in goal: Term) -> Option[bool] {
 
 // When proving preservation of an order bound, partition by the first
 // unequal bit of the header words. Include the all-equal case as well.
-fn prove_order(inout p: Prover, left: Val, right: Val, reach: u64, in goal: Term) -> Option[bool] {
+fn prove_order(
+    inout p.{ctx, declined, fuel, proofs, wires}: Prover,
+    left: Val,
+    right: Val,
+    reach: u64,
+    in goal: Term,
+) -> Option[bool] {
     let mut equal = reach;
     let mut k = left.width;
     while k != 0 {
@@ -3396,8 +3436,8 @@ fn prove_order(inout p: Prover, left: Val, right: Val, reach: u64, in goal: Term
 fn retain_proved(
     inout p: Prover,
     in fr: Frame,
-    in qs: ChunkSeq[Qualifier],
-    in header: ChunkSeq[Local],
+    in qs: Slice[Qualifier],
+    in header: Slice[Local],
 ) -> Option[ChunkSeq[Qualifier]] {
     let mut kept = ChunkSeq::new[Qualifier]();
     for i in 0..qs.len() {
@@ -3439,7 +3479,7 @@ fn while_value(
         return Option::None;
     }
     let qs = candidates(in a, inout p, in fr, expr_at(in a, guard.a))?;
-    let mut current = retain_proved(inout p, in fr, in qs, in fr.locals)?;
+    let mut current = retain_proved(inout p, in fr, in qs.as_slice(), in fr.locals.as_slice())?;
     let mut header = ChunkSeq::new[Local]();
     for i in 0..fr.locals.len() {
         let old = fr.locals.try_get(i)?;
@@ -3502,7 +3542,12 @@ fn while_value(
         {
             return Option::None;
         }
-        let kept = retain_proved(inout p, in iter, in current, in before_guard)?;
+        let kept = retain_proved(
+            inout p,
+            in iter,
+            in current.as_slice(),
+            in before_guard.as_slice(),
+        )?;
         if kept.len() == current.len() {
             fr.locals = after_guard;
             fr.reach = done;
@@ -3711,7 +3756,11 @@ fn exclusive_cell(in p: Prover, v: Val) -> bool {
     is_cell(in p, v) && p.labels.try_get(v.at) == Option::Some(CELL_LABEL)
 }
 
-fn cell_of(inout p: Prover, content: Val, label: u32) -> Val {
+fn cell_of(
+    inout p.{kids, labels, pending_kids, pending_labels}: Prover,
+    content: Val,
+    label: u32,
+) -> Val {
     let mark = p.pending_kids.len();
     p.pending_kids.push(content);
     p.pending_labels.push(label);
@@ -3822,7 +3871,7 @@ fn contend(inout p: Prover, v: Val, depth: u64) -> Val {
 }
 
 // Every local that holds a cell may be shared by workers from here on.
-fn contend_frame(inout p: Prover, inout fr: Frame) {
+fn contend_frame(inout p: Prover, inout fr.{locals}: Frame) {
     for i in 0..fr.locals.len() {
         if let Option::Some(l) = fr.locals.try_get(i) {
             if !has_cell(in p, l.val, 0) {
@@ -3901,25 +3950,28 @@ fn place_root(in a: Ast, id: u32, inout steps: ChunkSeq[Step]) -> u32 {
     if e.kind == EX_NAME {
         return e.a;
     }
-    if e.kind == EX_FIELD {
+    if let Option::Some(step) = place_step(in a, e) {
         let root = place_root(in a, e.a, inout steps);
-        steps.push(Step { label: e.b, index: 0 });
-        return root;
-    }
-    if e.kind == EX_INDEX {
-        let position = expr_at(in a, e.b);
-        if position.kind != EX_LITERAL {
-            return none();
-        }
-        let lit = lit_at(in a, position.a);
-        if lit.kind != LIT_INT || lit.neg || lit.hi != 0 || lit.bits >= MAX_KIDS {
-            return none();
-        }
-        let root = place_root(in a, e.a, inout steps);
-        steps.push(Step { label: none(), index: lit.bits });
+        steps.push(step);
         return root;
     }
     none()
+}
+
+fn place_step(in a: Ast, e: ExprNode) -> Option[Step] {
+    if e.kind == EX_FIELD {
+        return Option::Some(Step { label: e.b, index: 0 });
+    }
+    if e.kind == EX_INDEX {
+        let position = expr_at(in a, e.b);
+        if position.kind == EX_LITERAL {
+            let lit = lit_at(in a, position.a);
+            if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 && lit.bits < MAX_KIDS {
+                return Option::Some(Step { label: none(), index: lit.bits });
+            }
+        }
+    }
+    Option::None
 }
 
 // A product or one of its leaves picks the arm of a branch value by value.
@@ -5029,7 +5081,7 @@ fn assume_fact(inout p: Prover, reach: u64, v: Val) -> bool {
 // the range bounds, then the locals' values at entry.
 fn loop_state(
     in p: Prover,
-    in ws: ChunkSeq[Val],
+    in ws: Slice[Val],
     k: Val,
     in site: LoopSite,
 ) -> Option[@vesper/sundance::refine::TermList] {
@@ -5128,7 +5180,11 @@ fn loop_candidates(
 }
 
 // A fresh value for each local the loop writes, in the frame.
-fn havoc_written(inout p: Prover, inout fr: Frame, in site: LoopSite) -> ChunkSeq[Val] {
+fn havoc_written(
+    inout p.{ctx, declined, wires}: Prover,
+    inout fr.{locals}: Frame,
+    in site: LoopSite,
+) -> ChunkSeq[Val] {
     let mut ws = ChunkSeq::new[Val]();
     for i in 0..site.slots.len() {
         let slot = site.slots.try_get(i).unwrap_or(0);
@@ -5159,12 +5215,12 @@ fn written_now(in fr: Frame, in site: LoopSite) -> ChunkSeq[Val] {
 // a local equals the index is the alive state of its equality candidate.
 fn bind_index_equalities(
     in p: Prover,
-    inout fr: Frame,
+    inout fr.{locals}: Frame,
     in site: LoopSite,
     in inf: @vesper/sundance::refine::Inference,
     in cands: @vesper/sundance::refine::Candidates,
     index: Val,
-    in ws: ChunkSeq[Val],
+    in ws: Slice[Val],
 ) -> ChunkSeq[Val] {
     let mut bound = ChunkSeq::new[Val]();
     for i in 0..site.slots.len() {
@@ -5194,7 +5250,7 @@ fn bind_index_equalities(
 // index inside the bounds, and the alive invariant. The answer is the index.
 fn start_iteration(
     inout p: Prover,
-    inout fr: Frame,
+    inout fr.{locals}: Frame,
     in site: LoopSite,
     inout inf: @vesper/sundance::refine::Inference,
     in cands: @vesper/sundance::refine::Candidates,
@@ -5205,7 +5261,15 @@ fn start_iteration(
         p.declined = true;
         return unknown();
     }
-    let ws = bind_index_equalities(in p, inout fr, in site, in inf, in cands, k, in havoc);
+    let ws = bind_index_equalities(
+        in p,
+        inout fr,
+        in site,
+        in inf,
+        in cands,
+        k,
+        in havoc.as_slice(),
+    );
     let above = apply(inout p, Op::TermLe, site.lo, k, site.outer, none());
     let below = apply(inout p, Op::TermLt, k, site.hi, site.outer, none());
     if p.declined
@@ -5215,7 +5279,7 @@ fn start_iteration(
         p.declined = true;
         return unknown();
     }
-    let pre = match loop_state(in p, in ws, k, in site) {
+    let pre = match loop_state(in p, in ws.as_slice(), k, in site) {
         Option::Some(v) => v,
         Option::None => {
             p.declined = true;
@@ -5286,7 +5350,7 @@ fn inference_round(
     };
     let next = apply(inout p, Op::TermAdd, k, one, site.outer, none());
     let ws = written_now(in fr, in site);
-    let post = match loop_state(in p, in ws, next, in site) {
+    let post = match loop_state(in p, in ws.as_slice(), next, in site) {
         Option::Some(v) => v,
         Option::None => {
             p.declined = true;
@@ -5409,7 +5473,7 @@ fn for_value(
     let mut inf = @vesper/sundance::refine::inference(in cands, in limits);
     // The invariant has to hold when the loop is entered, at index `lo`.
     let none_functions = @vesper/sundance::refine::functions();
-    let start = match loop_state(in p, in site.entry_vals, lo, in site) {
+    let start = match loop_state(in p, in site.entry_vals.as_slice(), lo, in site) {
         Option::Some(v) => v,
         Option::None => {
             p.quiet = was_quiet;
@@ -5491,9 +5555,9 @@ fn for_value(
         in inf,
         in cands,
         exit_index,
-        in havoc,
+        in havoc.as_slice(),
     );
-    let end = match loop_state(in p, in exits, exit_index, in site) {
+    let end = match loop_state(in p, in exits.as_slice(), exit_index, in site) {
         Option::Some(v) => v,
         Option::None => {
             p.declined = true;
@@ -5574,7 +5638,7 @@ fn equal_wire(inout p: Prover, left: Val, right: Val) -> Option[u64] {
 fn constrain_call(
     inout p: Prover,
     name: u32,
-    in args: ChunkSeq[Local],
+    in args: Slice[Local],
     result: Val,
     reach: u64,
 ) -> Option[bool] {
@@ -5617,7 +5681,7 @@ copy struct ContractLoan {
     writes: bool,
 }
 
-fn separate_loans(in path: ChunkSeq[u64], prior: ContractLoan, next: ContractLoan) -> bool {
+fn separate_loans(in path: Slice[u64], prior: ContractLoan, next: ContractLoan) -> bool {
     let mut overlap = update_competes(prior.slot, next.slot, prior.writes, next.writes);
     for i in 0..prior.count {
         if !overlap || i == next.count {
@@ -5645,11 +5709,11 @@ fn call_places(
     inout p: Prover,
     in fr: Frame,
     args: u32,
-    in old: ChunkSeq[Local],
-    in moved: ChunkSeq[bool],
+    in old: Slice[Local],
+    in moved: Slice[bool],
 ) -> bool {
     let mut loans = ChunkSeq::new[ContractLoan]();
-    let mut path = ChunkSeq::new[u64]();
+    p.loan_path.clear();
     for i in 0..old.len() {
         let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, args, i))) {
             Option::Some(v) => v,
@@ -5666,7 +5730,7 @@ fn call_places(
             Option::Some(l) => l.val,
             Option::None => return false,
         };
-        let first = path.len();
+        let first = p.loan_path.len();
         for j in 0..steps.len() {
             let step = match steps.try_get(j) {
                 Option::Some(v) => v,
@@ -5677,7 +5741,7 @@ fn call_places(
             if value.kind == V_UNKNOWN {
                 return false;
             }
-            path.push(index);
+            p.loan_path.push(index);
         }
         if writes {
             let saved = match old.try_get(i) {
@@ -5701,7 +5765,7 @@ fn call_places(
                 Option::Some(l) => l,
                 Option::None => return false,
             };
-            if !spend(inout p) || !separate_loans(in path, prior, next) {
+            if !spend(inout p) || !separate_loans(in p.loan_path.as_slice(), prior, next) {
                 return false;
             }
         }
@@ -5818,6 +5882,7 @@ fn call_modelled(
     }
     let mut old = ChunkSeq::new[Local]();
     let mut moved = ChunkSeq::new[bool]();
+    moved.resize(count, false);
     let mut writes = false;
     for i in 0..count {
         let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
@@ -5841,7 +5906,6 @@ fn call_modelled(
                 return unknown();
             }
             old.push(Local { name: pm.name, val: unit() });
-            moved.push(false);
             continue;
         }
         let s = type_shape(in a, before(in a, pm.ty));
@@ -5858,7 +5922,7 @@ fn call_modelled(
                 return unknown();
             }
             old.push(Local { name: pm.name, val: unknown() });
-            moved.push(true);
+            let _ = moved.try_set(i, true);
             continue;
         }
         let mut value = unknown();
@@ -5876,7 +5940,7 @@ fn call_modelled(
             return unknown();
         }
         old.push(Local { name: pm.name, val: value });
-        moved.push(pm.pass == TyPass::Inout);
+        let _ = moved.try_set(i, pm.pass == TyPass::Inout);
     }
     // A later argument may have written a cell that an earlier one lends, so
     // each lent place is read again once every argument has run.
@@ -5897,7 +5961,7 @@ fn call_modelled(
             }
         }
     }
-    if writes && !call_places(in a, inout p, in fr, e.c, in old, in moved) {
+    if writes && !call_places(in a, inout p, in fr, e.c, in old.as_slice(), in moved.as_slice()) {
         return unknown();
     }
     // Every precondition sees the same snapshot of the arguments.
@@ -5962,7 +6026,7 @@ fn call_modelled(
         }
         // A field handed out as `inout` or `out` must come back satisfying
         // its own predicate, whatever the callee's type promises.
-        if !keeps_field_invariant(in a, inout p, fr.reach, in steps, renewed, e) {
+        if !keeps_field_invariant(in a, inout p, fr.reach, in steps.as_slice(), renewed, e) {
             return unknown();
         }
         let holder = match fr.locals.try_get(index) {
@@ -6030,7 +6094,7 @@ fn call_modelled(
     }
     if deterministic
         && scalar_body(in a, inout p, in old, f.body, 0)
-        && !constrain_call(inout p, f.name, in old, result, fr.reach).unwrap_or(false)
+        && !constrain_call(inout p, f.name, in old.as_slice(), result, fr.reach).unwrap_or(false)
     {
         p.declined = true;
         return unknown();
@@ -6298,7 +6362,12 @@ fn cell_method(
 // The `Result` of a `compare_exchange`: `Ok` with the content it replaced when the
 // exchange hit, `Err` with the content it found otherwise. Both sides hold what
 // the cell held before the call.
-fn exchange_result(inout p: Prover, discard: bool, hit: Val, seen: Val) -> Val {
+fn exchange_result(
+    inout p.{kids, labels, pending_kids, pending_labels}: Prover,
+    discard: bool,
+    hit: Val,
+    seen: Val,
+) -> Val {
     if discard {
         return unit();
     }
@@ -6383,7 +6452,6 @@ fn scope_call(
     if list_len(in a, e.c) != SCOPE_ARGS {
         return unknown();
     }
-    let mut closures = ChunkSeq::new[u32]();
     for i in 0..SCOPE_ARGS {
         let arg = match arg_at(in a, e, i) {
             Option::Some(v) => v,
@@ -6392,7 +6460,6 @@ fn scope_call(
         if arg.pass != TyPass::In || !plain_closure(in a, arg.expr) {
             return unknown();
         }
-        closures.push(arg.expr);
     }
     let mut results = ChunkSeq::new[Val]();
     let pending = shape(V_LITERAL, 0);
@@ -6402,7 +6469,10 @@ fn scope_call(
             return unknown();
         }
         let saved = fr.locals.len();
-        let body = expr_at(in a, closures.try_get(i).unwrap_or(none())).e;
+        let body = match arg_at(in a, e, i) {
+            Option::Some(arg) => expr_at(in a, arg.expr).e,
+            Option::None => return unknown(),
+        };
         let value = evaluate(in a, inout p, inout fr, in entry, body, pending, depth);
         fr.locals.truncate(saved);
         if p.declined {
@@ -6903,6 +6973,7 @@ fn verify_function(
         return unsupported;
     }
     let mut p = Prover {
+        loan_path: ChunkSeq::new[u64](),
         arithmetic: ChunkSeq::new[ArithmeticProof](),
         calls: ChunkSeq::new[Application](),
         call_args: ChunkSeq::new[Val](),
@@ -7062,7 +7133,7 @@ pub fn prove_and_project(
     in a: Ast,
     builtin_from: u64,
     user_end: u64,
-    inout erased: Ast,
+    inout erased.{exprs, names}: Ast,
 ) -> Decision {
     let mut proofs = ChunkSeq::new[ArithmeticProof]();
     match prove_with_arithmetic(in a, builtin_from, user_end, inout proofs) {
@@ -7073,9 +7144,7 @@ pub fn prove_and_project(
         return Decision::ContractVerified;
     }
     let mut total = ChunkSeq::new[bool]();
-    for i in 0..a.exprs.len() {
-        total.push(true);
-    }
+    total.resize(a.exprs.len(), true);
     for i in 0..proofs.len() {
         if let Option::Some(proof) = proofs.try_get(i) {
             if !proof.total {
@@ -7145,9 +7214,7 @@ fn mark_read(in a: Ast, inout placed: ChunkSeq[bool], node: u32) {
 // a generic argument, an enum payload) would pass unchecked.
 pub fn refinements_placed(in a: Ast) -> bool {
     let mut placed = ChunkSeq::new[bool]();
-    for _ in 0..a.types.len() {
-        placed.push(false);
-    }
+    placed.resize(a.types.len(), false);
     for i in 0..a.type_aliases.len() {
         if let Option::Some(alias) = a.type_aliases.at(i) {
             // A generic parameter that spells an alias would be expanded as

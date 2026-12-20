@@ -2,14 +2,7 @@
 // x86_64, POR_EL0 on AArch64), the keys, the tagged mappings and the clock. Only Linux on x86_64
 // and AArch64 has an implementation (the package's `.vsys` files); `Isolation::ARCH` picks the
 // register code, so the other architecture's instructions are never reached.
-use self::types::{
-    DomainError,
-    Mechanism,
-    OsOperation,
-    Revoke,
-    Rights,
-    UnavailableReason,
-};
+use self::types::{DomainError, Mechanism, OsOperation, Revoke, Rights, UnavailableReason};
 
 const ARCH_X86_64: u32 = 1;
 // CPUID leaf 0 reports the highest basic leaf; leaf 7 subleaf 0 has the extended feature flags.
@@ -60,16 +53,16 @@ pub fn feature() -> Result[Unit, UnavailableReason] eff [Ffi[Isolation]] {
         }
         Isolation::cpuid(CPUID_EXTENDED_FEATURES, 0, inout regs);
         let ecx = regs.ecx;
-        if bit_shr(ecx, CPUID_ECX_PKU_BIT) & 1 == 0 {
+        if (bit_shr(ecx, CPUID_ECX_PKU_BIT) & 1) == 0 {
             return Result::Err[Unit, UnavailableReason](UnavailableReason::CpuLacksFeature);
         }
-        if bit_shr(ecx, CPUID_ECX_OSPKE_BIT) & 1 == 0 {
+        if (bit_shr(ecx, CPUID_ECX_OSPKE_BIT) & 1) == 0 {
             return Result::Err[Unit, UnavailableReason](UnavailableReason::KernelLacksSupport);
         }
         return Result::Ok[Unit, UnavailableReason](());
     }
     let caps = Isolation::getauxval(Isolation::AT_HWCAP2);
-    if caps & HWCAP2_POE == 0 {
+    if (caps & HWCAP2_POE) == 0 {
         return Result::Err[Unit, UnavailableReason](UnavailableReason::CpuLacksFeature);
     }
     Result::Ok[Unit, UnavailableReason](())
@@ -122,14 +115,14 @@ pub fn all_granted() -> u64 {
 pub fn revoked(saved: u64, key: i32, revoke: Revoke) -> u64 {
     let k = widen_u64(wrapping_u32(key));
     if is_x86() {
-        let shift = wrapping_mul(PKRU_BITS_PER_KEY, k);
+        let shift = PKRU_BITS_PER_KEY *% k;
         let bits = match revoke {
             Revoke::RevokeWrite => PKRU_WRITE_DISABLE,
             Revoke::RevokeAccess => PKRU_ACCESS_DISABLE | PKRU_WRITE_DISABLE,
         };
         return saved | bit_shl(bits, shift);
     }
-    let shift = wrapping_mul(POR_BITS_PER_KEY, k);
+    let shift = POR_BITS_PER_KEY *% k;
     let bits = match revoke {
         Revoke::RevokeWrite => POE_WRITE,
         Revoke::RevokeAccess => POE_WRITE | POE_READ,
@@ -141,11 +134,11 @@ pub fn revoked(saved: u64, key: i32, revoke: Revoke) -> u64 {
 pub fn rights(value: u64, key: i32) -> Rights {
     let k = widen_u64(wrapping_u32(key));
     if is_x86() {
-        let bits = bit_shr(value, wrapping_mul(PKRU_BITS_PER_KEY, k)) & PKRU_KEY_MASK;
-        return Rights { read: bits & PKRU_ACCESS_DISABLE == 0, write: bits == 0 };
+        let bits = bit_shr(value, PKRU_BITS_PER_KEY *% k) & PKRU_KEY_MASK;
+        return Rights { read: (bits & PKRU_ACCESS_DISABLE) == 0, write: bits == 0 };
     }
-    let bits = bit_shr(value, wrapping_mul(POR_BITS_PER_KEY, k)) & POE_KEY_MASK;
-    Rights { read: bits & POE_READ != 0, write: bits & POE_WRITE != 0 }
+    let bits = bit_shr(value, POR_BITS_PER_KEY *% k) & POE_KEY_MASK;
+    Rights { read: (bits & POE_READ) != 0, write: (bits & POE_WRITE) != 0 }
 }
 
 fn page_bytes() -> u64 eff [Ffi[Isolation]] {
@@ -168,8 +161,8 @@ pub fn map_tagged(len: u64, key: i32) -> Result[Mapped, DomainError] eff [Ffi[Is
         return Result::Err[Mapped, DomainError](DomainError::UnknownRegion);
     }
     // `len` is at most `MAX_REGION_BYTES`, so rounding up cannot wrap.
-    let pages = wrapping_add(len, wrapping_sub(page, 1)) / page;
-    let mapped = wrapping_mul(pages, page);
+    let pages = (len +% (page -% 1)) / page;
+    let mapped = pages *% page;
     let (base, e) = Isolation::mmap(
         0,
         mapped,
@@ -190,7 +183,7 @@ pub fn map_tagged(len: u64, key: i32) -> Result[Mapped, DomainError] eff [Ffi[Is
             DomainError::OsFailure(OsOperation::PkeyMprotect, e2),
         );
     }
-    Result::Ok[Mapped, DomainError](Mapped { base: base, mapped: mapped })
+    Result::Ok[Mapped, DomainError](Mapped { base, mapped })
 }
 
 pub fn unmap(base: u64, mapped: u64) eff [Ffi[Isolation]] {
@@ -205,15 +198,15 @@ pub fn copy_in(at: u64, in data: Slice[u8]) eff [Ffi[Isolation]] {
         if done >= len {
             break;
         }
-        let left = wrapping_sub(len, done);
+        let left = len -% done;
         let n = if left < WORD_BYTES { left } else { WORD_BYTES };
         let mut word: u64 = 0;
         for k in 0..n {
-            let byte = widen_u64(data.try_get(wrapping_add(done, k)).unwrap_or(0));
-            word = word | bit_shl(byte, wrapping_mul(k, BYTE_BITS));
+            let byte = widen_u64(data.try_get(done +% k).unwrap_or(0));
+            word = word | bit_shl(byte, k *% BYTE_BITS);
         }
-        let _ = Isolation::poke(wrapping_add(at, done), in word, n);
-        done = wrapping_add(done, n);
+        let _ = Isolation::poke(at +% done, in word, n);
+        done = done +% n;
     }
 }
 
@@ -225,15 +218,15 @@ pub fn copy_out(at: u64, inout dst: Slice[u8]) eff [Ffi[Isolation]] {
         if done >= len {
             break;
         }
-        let left = wrapping_sub(len, done);
+        let left = len -% done;
         let n = if left < WORD_BYTES { left } else { WORD_BYTES };
         let mut word: u64 = 0;
-        let _ = Isolation::peek(inout word, wrapping_add(at, done), n);
+        let _ = Isolation::peek(inout word, at +% done, n);
         for k in 0..n {
-            let byte = wrapping_u8(bit_shr(word, wrapping_mul(k, BYTE_BITS)));
-            let _ = dst.try_set(wrapping_add(done, k), byte);
+            let byte = wrapping_u8(bit_shr(word, k *% BYTE_BITS));
+            let _ = dst.try_set(done +% k, byte);
         }
-        done = wrapping_add(done, n);
+        done = done +% n;
     }
 }
 
@@ -244,7 +237,7 @@ pub fn monotonic_nanos() -> u64 eff [Ffi[Isolation]] {
     let mut secs: u64 = 0;
     let mut nanos: u64 = 0;
     let _ = Isolation::peek(inout secs, ts, WORD_BYTES);
-    let _ = Isolation::peek(inout nanos, wrapping_add(ts, TIMESPEC_NANOS_AT), WORD_BYTES);
+    let _ = Isolation::peek(inout nanos, ts +% TIMESPEC_NANOS_AT, WORD_BYTES);
     let _ = Isolation::free(ts);
-    wrapping_add(wrapping_mul(secs, NANOS_PER_SECOND), nanos)
+    (secs *% NANOS_PER_SECOND) +% nanos
 }

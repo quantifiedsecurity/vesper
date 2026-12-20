@@ -239,15 +239,25 @@ fn contains(in values: ChunkSeq[u64], value: u64) -> bool {
     false
 }
 
+struct ReplayWork {
+    assigned: ChunkSeq[u64],
+    offsets: ChunkSeq[u64],
+}
+
 // Validate the nonconflicting part of an LRAT hint chain under the
 // negation of the candidate. All hint IDs must refer to live clauses.
-fn unit_prefix(in replay: Replay, in candidate: ChunkSeq[u64], in hints: ChunkSeq[u64]) -> bool {
+fn unit_prefix(
+    in replay: Replay,
+    inout assigned: ChunkSeq[u64],
+    in candidate: ChunkSeq[u64],
+    in hints: ChunkSeq[u64],
+) -> bool {
     let db = database(in replay);
     let refs = match indices(in db.ids, in hints) {
         Option::Some(value) => value,
         Option::None => return false,
     };
-    let mut assigned = ChunkSeq::new[u64]();
+    assigned.clear();
     for i in 0..candidate.len() {
         let lit = at(in candidate.as_slice(), i);
         if lit < FIRST_LITERAL || contains(in assigned, lit) {
@@ -406,7 +416,24 @@ pub fn delete_record(
 }
 
 // @verify ensures result ==> records.kinds.len() == wrapping_add(old(records.kinds.len()), 1)
-pub fn add_record(inout records: Records, in hints: HintAssembly, id: u64, start: u64) -> bool {
+pub fn add_record(
+    inout records.{
+        clause_offsets,
+        clauses,
+        ids,
+        kinds,
+        pivots,
+        rat_offsets,
+        rup_hints,
+        rup_offsets,
+        target_offsets,
+        targets,
+        rat_hints
+    }: Records,
+    in hints: HintAssembly,
+    id: u64,
+    start: u64,
+) -> bool {
     let empty = start == records.clauses.len();
     let pivot = records.clauses.try_get(start).unwrap_or(0);
     if hints.has_targets {
@@ -455,6 +482,7 @@ pub fn check(
     {
         return false;
     }
+    let mut work = ReplayWork { assigned: ChunkSeq::new[u64](), offsets: ChunkSeq::new[u64]() };
     let mut replay = match start(in input, in input_offsets) {
         Option::Some(value) => value,
         Option::None => return false,
@@ -499,14 +527,22 @@ pub fn check(
             }
             let hints = slice(in records.rup_hints, rup_start, rup_end);
             if !add_rup(inout replay, id, in clause, in hints) {
-                if !unit_prefix(in replay, in clause, in hints) {
+                if !unit_prefix(in replay, inout work.assigned, in clause, in hints) {
                     return false;
                 }
                 let targets = ChunkSeq::new[u64]();
-                let mut offsets = ChunkSeq::new[u64]();
-                offsets.push(0);
+                work.offsets.clear();
+                work.offsets.push(0);
                 let empty = ChunkSeq::new[u64]();
-                if !add_rat(inout replay, id, in clause, pivot, in targets, in offsets, in empty) {
+                if !add_rat(
+                    inout replay,
+                    id,
+                    in clause,
+                    pivot,
+                    in targets,
+                    in work.offsets,
+                    in empty,
+                ) {
                     return false;
                 }
             }
@@ -518,11 +554,11 @@ pub fn check(
             let hint_start = at(in records.rat_offsets.as_slice(), target_start);
             let hint_end = at(in records.rat_offsets.as_slice(), target_end);
             let hints = slice(in records.rat_hints, hint_start, hint_end);
-            let mut offsets = ChunkSeq::new[u64]();
+            work.offsets.clear();
             for j in target_start..(target_end +% 1) {
-                offsets.push(at(in records.rat_offsets.as_slice(), j) -% hint_start);
+                work.offsets.push(at(in records.rat_offsets.as_slice(), j) -% hint_start);
             }
-            if !add_rat(inout replay, id, in clause, pivot, in targets, in offsets, in hints) {
+            if !add_rat(inout replay, id, in clause, pivot, in targets, in work.offsets, in hints) {
                 return false;
             }
         } else {

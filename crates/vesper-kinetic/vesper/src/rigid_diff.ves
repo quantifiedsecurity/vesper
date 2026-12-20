@@ -1,6 +1,6 @@
 use self::bignum::rem64;
 use self::fastmath::atan2 as f_atan2;
-use self::util::{dec, inc, u};
+use self::util::{dec, inc, is_zero64, same_value64, u};
 
 // @vesper/kinetic::rigid_diff: contact gradients for rigid boxes, capsules,
 // spheres and convex hulls (`src/rigid_diff.rs`). The model runs on a dual
@@ -234,9 +234,9 @@ pub fn dadd(a: D, b: D) -> D {
                 a.d[4] + b.d[4],
                 a.d[5] + b.d[5],
                 a.d[6] + b.d[6],
-                a.d[7] + b.d[7]
+                a.d[7] + b.d[7],
             ],
-            live: true
+            live: true,
         }
     } else {
         D { v: a.v + b.v, d: [0.0; 8], live: false }
@@ -255,9 +255,9 @@ pub fn dsub(a: D, b: D) -> D {
                 a.d[4] - b.d[4],
                 a.d[5] - b.d[5],
                 a.d[6] - b.d[6],
-                a.d[7] - b.d[7]
+                a.d[7] - b.d[7],
             ],
-            live: true
+            live: true,
         }
     } else {
         D { v: a.v - b.v, d: [0.0; 8], live: false }
@@ -276,9 +276,9 @@ pub fn dmul(a: D, b: D) -> D {
                 a.d[4] * b.v + a.v * b.d[4],
                 a.d[5] * b.v + a.v * b.d[5],
                 a.d[6] * b.v + a.v * b.d[6],
-                a.d[7] * b.v + a.v * b.d[7]
+                a.d[7] * b.v + a.v * b.d[7],
             ],
-            live: true
+            live: true,
         }
     } else {
         D { v: a.v * b.v, d: [0.0; 8], live: false }
@@ -298,9 +298,9 @@ pub fn ddiv(a: D, b: D) -> D {
                 (a.d[4] - v * b.d[4]) / b.v,
                 (a.d[5] - v * b.d[5]) / b.v,
                 (a.d[6] - v * b.d[6]) / b.v,
-                (a.d[7] - v * b.d[7]) / b.v
+                (a.d[7] - v * b.d[7]) / b.v,
             ],
-            live: true
+            live: true,
         }
     } else {
         D { v, d: [0.0; 8], live: false }
@@ -312,7 +312,7 @@ pub fn dneg(a: D) -> D {
         D {
             v: -a.v,
             d: [-a.d[0], -a.d[1], -a.d[2], -a.d[3], -a.d[4], -a.d[5], -a.d[6], -a.d[7]],
-            live: true
+            live: true,
         }
     } else {
         D { v: -a.v, d: [0.0; 8], live: false }
@@ -333,9 +333,9 @@ pub fn dsqrt(a: D) -> D {
                 a.d[4] * k,
                 a.d[5] * k,
                 a.d[6] * k,
-                a.d[7] * k
+                a.d[7] * k,
             ],
-            live: true
+            live: true,
         }
     } else {
         D { v: s, d: [0.0; 8], live: false }
@@ -663,6 +663,10 @@ pub fn face_polygons(
     }
 }
 
+fn same_point(a: [f64; 3], b: [f64; 3]) -> bool {
+    same_value64(a[0], b[0]) && same_value64(a[1], b[1]) && same_value64(a[2], b[2])
+}
+
 // Every edge of the face polygons once, in first-seen order (six numbers).
 pub fn polygon_edges(in fp: Slice[f64], in fs: Slice[u64], in fl: Slice[u64]) -> ChunkSeq[f64] {
     let mut r#out: ChunkSeq[f64] = ChunkSeq::new[f64]();
@@ -677,18 +681,8 @@ pub fn polygon_edges(in fp: Slice[f64], in fs: Slice[u64], in fl: Slice[u64]) ->
             for k in 0..have {
                 let a = get3(in r#out.as_slice(), k *% 6);
                 let b = get3(in r#out.as_slice(), k *% 6 +% 3);
-                if (a[0] == p[0]
-                    && a[1] == p[1]
-                    && a[2] == p[2]
-                    && b[0] == q[0]
-                    && b[1] == q[1]
-                    && b[2] == q[2])
-                    || (a[0] == q[0]
-                        && a[1] == q[1]
-                        && a[2] == q[2]
-                        && b[0] == p[0]
-                        && b[1] == p[1]
-                        && b[2] == p[2])
+                if (same_point(a, p) && same_point(b, q))
+                    || (same_point(a, q) && same_point(b, p))
                 {
                     seen = true;
                 }
@@ -709,81 +703,78 @@ pub fn polygon_edges(in fp: Slice[f64], in fs: Slice[u64], in fl: Slice[u64]) ->
 // Appends shape `kind`'s geometry from its numbers at `sf[at..]` (`count`
 // vertices for a hull); returns the number of planes appended.
 pub fn add_shape(inout g: Geo, in sf: Slice[f64], kind: u64, at: u64, count: u64) -> u64 {
-    let mut pv: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    let points_from = g.pts.len();
     let mut radius = 0.0;
     let mut round: u64 = 0;
-    let mut planes: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    let planes_from = g.planes.len();
     let mut have_planes = false;
     if kind == KIND_SPHERE {
-        pv.push(0.0);
-        pv.push(0.0);
-        pv.push(0.0);
+        g.pts.push(0.0);
+        g.pts.push(0.0);
+        g.pts.push(0.0);
         radius = gf(in sf, at);
         round = 1;
     } else if kind == KIND_CAPSULE {
         for k in 0..6 {
-            pv.push(gf(in sf, at +% k));
+            g.pts.push(gf(in sf, at +% k));
         }
         radius = gf(in sf, at +% 6);
         round = 1;
     } else if kind == KIND_BOX {
         let h = get3(in sf, at);
         for i in 0..BOX_CORNERS {
-            pv.push(if (i & 1) == 0 { -h[0] } else { h[0] });
-            pv.push(if (i & 2) == 0 { -h[1] } else { h[1] });
-            pv.push(if (i & 4) == 0 { -h[2] } else { h[2] });
+            g.pts.push(if (i & 1) == 0 { -h[0] } else { h[0] });
+            g.pts.push(if (i & 2) == 0 { -h[1] } else { h[1] });
+            g.pts.push(if (i & 4) == 0 { -h[2] } else { h[2] });
         }
         for k in 0..3 {
             let mut n = [0.0, 0.0, 0.0];
             n[k] = 1.0;
-            planes.push(n[0]);
-            planes.push(n[1]);
-            planes.push(n[2]);
-            planes.push(h[k]);
+            g.planes.push(n[0]);
+            g.planes.push(n[1]);
+            g.planes.push(n[2]);
+            g.planes.push(h[k]);
             n[k] = -1.0;
-            planes.push(n[0]);
-            planes.push(n[1]);
-            planes.push(n[2]);
-            planes.push(h[k]);
+            g.planes.push(n[0]);
+            g.planes.push(n[1]);
+            g.planes.push(n[2]);
+            g.planes.push(h[k]);
         }
         have_planes = true;
     } else {
         for k in 0..(count *% 3) {
-            pv.push(gf(in sf, at +% k));
+            g.pts.push(gf(in sf, at +% k));
         }
-        planes = hull_planes(in pv.as_slice());
+        let hull = hull_planes(in g.pts[points_from..g.pts.len()]);
+        g.planes.extend(in hull.as_slice());
         have_planes = true;
     }
-    let mut fp: ChunkSeq[f64] = ChunkSeq::new[f64]();
-    let mut fs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fl: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ed: ChunkSeq[f64] = ChunkSeq::new[f64]();
     if have_planes {
-        face_polygons(in pv.as_slice(), in planes.as_slice(), inout fp, inout fs, inout fl);
-        ed = polygon_edges(in fp.as_slice(), in fs.as_slice(), in fl.as_slice());
+        let face_from = g.face_start.len();
+        face_polygons(
+            in g.pts[points_from..g.pts.len()],
+            in g.planes[planes_from..g.planes.len()],
+            inout g.face_pts,
+            inout g.face_start,
+            inout g.face_len,
+        );
+        let edges = polygon_edges(
+            in g.face_pts.as_slice(),
+            in g.face_start[face_from..g.face_start.len()],
+            in g.face_len[face_from..g.face_len.len()],
+        );
+        g.edges.extend(in edges.as_slice());
     }
-    // Face starts are relative to this shape's polygon points.
-    let base = g.face_pts.len() / 3;
-    for f in 0..fs.len() {
-        g.face_start.push(base +% gw(in fs.as_slice(), f));
-        g.face_len.push(gw(in fl.as_slice(), f));
-    }
-    g.face_pts.extend(in fp.as_slice());
-    g.pts.extend(in pv.as_slice());
-    g.planes.extend(in planes.as_slice());
-    g.edges.extend(in ed.as_slice());
     g.radius.push(radius);
     g.round.push(round);
-    let nplane = planes.len() / 4;
+    let nplane = (g.planes.len() -% planes_from) / 4;
     g.pt_off.push(g.pts.len() / 3);
     g.plane_off.push(gw(in g.plane_off.as_slice(), g.plane_off.len() -% 1) +% nplane);
     g.edge_off.push(g.edges.len() / 6);
     nplane
 }
 
-pub fn inf() -> f64 {
-    from_bits_f64(F64_EXP)
-}
+pub fn inf() -> f64 { from_bits_f64(F64_EXP) }
 
 // ----- the scene ----------------------------------------------------------------------
 
@@ -1397,7 +1388,7 @@ pub fn detect_pair(
             if dot64(mm, sub64(p, centre)) < 0.0 {
                 mm = [-mm[0], -mm[1], -mm[2]];
             }
-            if clipped.len() != 0 {
+            if !clipped.is_empty() {
                 clipped = clip(in clipped.as_slice(), mm, dot64(mm, p));
             }
         }
@@ -1465,20 +1456,20 @@ pub fn detect(in m: Model, in bodies: Slice[Body], inout r#out: ChunkSeq[Feat]) 
             let bi = b64_get(in b64.as_slice(), i);
             for p in 0..npoints(in m.g, s) {
                 let w = wp64(in m, bi, s, p);
-                if w[1] - radius_of(in m.g, s) - m.sc.ground < m.sc.margin {
-                    if push_feat(inout r#out, feat(FEAT_GROUND, i, p, 0, 0, 0.0, zero3d())) {
-                        return true;
-                    }
+                if (w[1] - radius_of(in m.g, s) - m.sc.ground < m.sc.margin)
+                    && push_feat(inout r#out, feat(FEAT_GROUND, i, p, 0, 0, 0.0, zero3d()))
+                {
+                    return true;
                 }
             }
         }
     }
     for i in 0..n {
         for j in (i +% 1)..n {
-            if dynamic(in m, i) || dynamic(in m, j) {
-                if detect_pair(in m, in bodies, in b64.as_slice(), i, j, inout r#out) {
-                    return true;
-                }
+            if (dynamic(in m, i) || dynamic(in m, j))
+                && detect_pair(in m, in bodies, in b64.as_slice(), i, j, inout r#out)
+            {
+                return true;
             }
         }
     }
@@ -1769,7 +1760,7 @@ pub fn velocity_pass(
         let bounce = dneg(dmul(dc(rest), vn_prev));
         let want = if bounce.v > 0.0 { bounce } else { dc(0.0) };
         let dvn = dsub(want, vn);
-        if dvn.v != 0.0 {
+        if !is_zero64(dvn.v) {
             impulse_pair(in m, inout bodies, e, vscale(e.n, ddiv(dvn, w)));
         }
     }

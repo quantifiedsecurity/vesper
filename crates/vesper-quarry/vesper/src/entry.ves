@@ -52,17 +52,17 @@ pub fn execute_q(in prog: Slice[u64], in text: Slice[u8]) -> Q {
 // validation. Only `prog[0 .. data_at]` is
 // copied into `ex` (the data is read in place), all of it for none.
 // Returns the plan root; the position of each projection expression in
-// `ex` is appended to `projs`.
+// `ex` is returned alongside the root.
 pub fn load_query(
     inout q: Q,
     inout ds: D,
     in prog: Slice[u64],
     in text: Slice[u8],
-    inout projs: ChunkSeq[u64],
     tick_rows: bool,
     validate: bool,
     data_at: u64,
-) -> u64 {
+) -> (u64, ChunkSeq[u64]) {
+    let mut projs = ChunkSeq::new[u64]();
     q.pool.extend(in text);
     if data_at == none() {
         q.ex.extend(in prog);
@@ -114,7 +114,7 @@ pub fn load_query(
     load_data_in(inout ds, in prog, p);
     if nbinds != ndecl {
         fail(inout q, 8, "parameter set differs from declarations");
-        return root;
+        return (root, projs);
     }
     let mut parameter_bytes: u64 = 0;
     for k in 0..ndecl {
@@ -131,17 +131,17 @@ pub fn load_query(
         }
         if found == none() {
             fail_name(inout q, 8, "missing parameter :", d.noff, d.nlen);
-            return root;
+            return (root, projs);
         }
         let v = vat(in ds, in q, param(in q, found).ty);
         if !valid(v, d.ty, d.nullable) {
             fail_name(inout q, 5, "parameter :", d.noff, d.nlen);
-            return root;
+            return (root, projs);
         }
         parameter_bytes = (parameter_bytes +% size_value(in q)) +% vbytes(v);
     }
     if !bound(inout q, parameter_bytes, 8, "parameter byte limit") {
-        return root;
+        return (root, projs);
     }
     let mut count: u64 = 0;
     let mut bytes = parameter_bytes;
@@ -150,10 +150,10 @@ pub fn load_query(
         count = count +% t.n;
         bytes = bytes +% table_bytes_in(in q, in prog, t);
         if !bound(inout q, count, 7, "input row limit") {
-            return root;
+            return (root, projs);
         }
         if !bound(inout q, bytes, 8, "input byte limit") {
-            return root;
+            return (root, projs);
         }
         if validate {
             validate_rows_in(inout q, in prog, t);
@@ -162,27 +162,26 @@ pub fn load_query(
         let nticks = if tick_rows { t.n } else { 0 };
         for r in 0..nticks {
             if q.err != 0 {
-                return root;
+                return (root, projs);
             }
             let nvals = sw(in prog, at);
             tick(inout q, 1 +% nvals);
             at = (at +% 1) +% (nvals *% 3);
         }
         if q.err != 0 {
-            return root;
+            return (root, projs);
         }
     }
     // Missing input must fail even if an optimizer could eliminate its rows.
     check_inputs(in ds, inout q, root);
     if q.err != 0 {
-        return root;
+        return (root, projs);
     }
-    root
+    (root, projs)
 }
 
 pub fn execute_run(inout q: Q, inout ds: D, in prog: Slice[u64], in text: Slice[u8]) {
-    let mut projs = ChunkSeq::new[u64]();
-    let root = load_query(inout q, inout ds, in prog, in text, inout projs, true, true, none());
+    let (root, projs) = load_query(inout q, inout ds, in prog, in text, true, true, none());
     if q.err != 0 {
         return;
     }

@@ -367,7 +367,7 @@ pub fn tensor_graph_new(owner: u64) -> TensorGraph {
     }
 }
 
-fn range_is(in pool: ChunkSeq[u8], start: u64, len: u64, in name: Slice[u8]) -> bool {
+fn range_is(in pool: Slice[u8], start: u64, len: u64, in name: Slice[u8]) -> bool {
     if len != name.len() {
         return false;
     }
@@ -380,7 +380,7 @@ fn range_is(in pool: ChunkSeq[u8], start: u64, len: u64, in name: Slice[u8]) -> 
 }
 
 // A pool range as owned bytes.
-fn range_bytes(in pool: ChunkSeq[u8], start: u64, len: u64) -> ChunkSeq[u8] {
+fn range_bytes(in pool: Slice[u8], start: u64, len: u64) -> ChunkSeq[u8] {
     let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](len);
     for j in 0..len {
         match pool.try_get(start +% j) {
@@ -474,7 +474,12 @@ impl TensorGraph {
     pub fn find_input(in self, in name: Slice[u8]) -> u64 {
         for i in 0..self.kind.len() {
             if at_u64(in self.kind, i) == Op::Input
-                && range_is(in self.pool, at_u64(in self.a, i), at_u64(in self.b, i), in name)
+                && range_is(
+                    in self.pool.as_slice(),
+                    at_u64(in self.a, i),
+                    at_u64(in self.b, i),
+                    in name,
+                )
             {
                 return i;
             }
@@ -486,7 +491,7 @@ impl TensorGraph {
     pub fn find_matrix(in self, in name: Slice[u8]) -> u64 {
         for i in 0..self.m_rows.len() {
             if range_is(
-                in self.pool,
+                in self.pool.as_slice(),
                 at_u64(in self.m_start, i),
                 at_u64(in self.m_len, i),
                 in name,
@@ -664,17 +669,19 @@ impl TensorGraph {
         let n = self.kind.len();
         let mut c0: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut c1: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        c0.resize(n, NO_CHILD);
+        c1.resize(n, NO_CHILD);
         for i in 0..n {
             let k = at_u64(in self.kind, i);
             if k == Op::Input {
-                c0.push(NO_CHILD);
-                c1.push(NO_CHILD);
+                let _ = c0.try_set(i, NO_CHILD);
+                let _ = c1.try_set(i, NO_CHILD);
             } else if k == Op::MatVec || k == Op::Act || k == Op::Scale {
-                c0.push(at_u64(in self.b, i));
-                c1.push(NO_CHILD);
+                let _ = c0.try_set(i, at_u64(in self.b, i));
+                let _ = c1.try_set(i, NO_CHILD);
             } else {
-                c0.push(at_u64(in self.a, i));
-                c1.push(at_u64(in self.b, i));
+                let _ = c0.try_set(i, at_u64(in self.a, i));
+                let _ = c1.try_set(i, at_u64(in self.b, i));
             }
         }
         let mut seen: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
@@ -699,7 +706,7 @@ impl TensorGraph {
             text.push_str(in " ");
             if k == Op::Input {
                 text.push_str(in "(In \"");
-                push_name(inout text, in self.pool, a, b);
+                push_name(inout text, in self.pool.as_slice(), a, b);
                 text.push_str(in "\")");
             } else if k == Op::MatVec {
                 let quantized = at_u64(in self.m_format, a) != Format::F32;
@@ -712,7 +719,7 @@ impl TensorGraph {
                 );
                 push_name(
                     inout text,
-                    in self.pool,
+                    in self.pool.as_slice(),
                     at_u64(in self.m_start, a),
                     at_u64(in self.m_len, a),
                 );
@@ -757,13 +764,15 @@ impl TensorGraph {
         let r = self.index(root)?;
         let live = self.reachable(r);
         let mut is_input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        is_input.resize(self.kind.len(), 0);
         for i in 0..self.kind.len() {
-            is_input.push(
+            let _ = is_input.try_set(
+                i,
                 if at_u64(in self.kind, i) == Op::Input {
                     1
                 } else {
                     0
-                }
+                },
             );
         }
         Result::Ok(fusion_count_live_non_inputs(in live.as_slice(), in is_input.as_slice()))
@@ -791,11 +800,11 @@ impl TensorGraph {
                 let a = at_u64(in self.a, i);
                 let b = at_u64(in self.b, i);
                 v = if k == Op::Input {
-                    let name = range_bytes(in self.pool, a, b);
+                    let name = range_bytes(in self.pool.as_slice(), a, b);
                     input_value(in self, in env, in name.as_slice())?
                 } else if k == Op::MatVec {
                     let name = range_bytes(
-                        in self.pool,
+                        in self.pool.as_slice(),
                         at_u64(in self.m_start, a),
                         at_u64(in self.m_len, a),
                     );
@@ -821,7 +830,7 @@ impl TensorGraph {
     }
 }
 
-fn push_name(inout text: String, in pool: ChunkSeq[u8], start: u64, len: u64) {
+fn push_name(inout text: String, in pool: Slice[u8], start: u64, len: u64) {
     for j in 0..len {
         let c = match pool.try_get(start +% j) {
             Option::Some(c) => c,

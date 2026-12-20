@@ -67,7 +67,9 @@ fn push_number(inout text: ChunkSeq[u8], value: u64) {
 fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
     let digits = HEX_DIGITS.as_bytes();
     let wide = widen_u64(byte);
-    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(
+        digits.try_get(wrapping_shr_u64(wide, wrapping_u32(NIBBLE_BITS)) & NIBBLE_MASK).unwrap_or(0)
+    );
     text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
 }
 
@@ -90,7 +92,7 @@ fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
     words
 }
 
-fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+fn word_is(in words: Slice[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
     match words.try_get(i) {
         Option::Some(w) => {
             if w.len() != text.len() {
@@ -108,7 +110,7 @@ fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
     }
 }
 
-fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+fn word_number(in words: Slice[ChunkSeq[u8]], i: u64) -> u64 {
     match words.try_get(i) {
         Option::Some(w) => {
             let mut value: u64 = 0;
@@ -119,7 +121,7 @@ fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
     }
 }
 
-fn word_file(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> FileId {
+fn word_file(in words: Slice[ChunkSeq[u8]], i: u64) -> FileId {
     if word_is(in words, i, in "wal") {
         return FileId::Wal;
     }
@@ -185,7 +187,7 @@ fn push_file(inout text: ChunkSeq[u8], in device: SimDevice, file: FileId, in na
     text.push(LINE_FEED);
 }
 
-fn choice_of(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> CrashChoice {
+fn choice_of(in words: Slice[ChunkSeq[u8]], i: u64) -> CrashChoice {
     if word_is(in words, i, in "keep") {
         return CrashChoice::KeepUnsynced;
     }
@@ -195,7 +197,15 @@ fn choice_of(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> CrashChoice {
     CrashChoice::LoseUnsynced
 }
 
-fn command(inout device: SimDevice, inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+fn pattern(count: u64, seed: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    for i in 0..count {
+        bytes.push(wrapping_u8((seed +% (PATTERN_STRIDE *% i)) & BYTE_MASK));
+    }
+    bytes
+}
+
+fn command(inout device: SimDevice, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]]) {
     let file = word_file(in words, 1);
     if word_is(in words, 0, in "crash_after") {
         text.extend(in "crash_after ok\n".as_bytes());
@@ -259,10 +269,7 @@ fn command(inout device: SimDevice, inout text: ChunkSeq[u8], in words: ChunkSeq
         text.extend(in "write".as_bytes());
         let count = word_number(in words, 3);
         let seed = word_number(in words, 4);
-        let mut bytes = ChunkSeq::new[u8]();
-        for i in 0..count {
-            bytes.push(wrapping_u8((seed +% PATTERN_STRIDE *% i) & BYTE_MASK));
-        }
+        let bytes = pattern(count, seed);
         match sim_write_at(inout device, file, word_number(in words, 2), in bytes.as_slice()) {
             Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
             Result::Err(e) => push_failure(inout text, in e.text.as_slice()),
@@ -285,7 +292,7 @@ fn command(inout device: SimDevice, inout text: ChunkSeq[u8], in words: ChunkSeq
     }
 }
 
-fn run_script(in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
+fn run_script(in script: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let mut text = ChunkSeq::new[u8]();
     let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
     let mut line = ChunkSeq::new[u8]();
@@ -306,7 +313,8 @@ fn run_script(in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
     for i in 0..lines.len() {
         match lines.try_get(i) {
             Option::Some(l) => {
-                let words = split_words(in l.as_slice());
+                let split = split_words(in l.as_slice());
+                let words = split.as_slice();
                 push_number(inout text, i +% 1);
                 text.push(SPACE);
                 command(inout device, inout text, in words);
@@ -329,7 +337,7 @@ fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     }
 }
 
-pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv]] {
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     let args = arguments();
     if argument_count(in args) != ARGUMENTS {
         let _ = print(in USAGE.as_bytes());

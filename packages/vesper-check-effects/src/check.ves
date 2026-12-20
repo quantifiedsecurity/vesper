@@ -5,7 +5,19 @@
 use @vesper-std/bytes::ascii::SPACE;
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::types::{TyKind, display};
-use @vesper/check-data::util::{add, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add,
+    inc,
+    inc32,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
+};
 use @vesper/check-data::world::set_by_symbol;
 use self::codes::{CODE_LEN, E_RTBUS_NOT_LINEAR, E_RT_RECURSION, E_SECRET_RESULT};
 use self::keys::{Keys, Sums, keys_new, pair, sums_new};
@@ -186,7 +198,23 @@ pub fn check_world(inout ctx: Ctx, in prog: Prog, inout walk: Walk) -> ChunkSeq[
             }
         }
     }
-    realtime_recursion(in ctx, inout walk, in indirect);
+    let mut nodes = take_vector[u32](inout ctx.types.work.ids);
+    let mut index = take_vector[u32](inout ctx.types.work.ids);
+    let mut edge_fill = take_vector[u64](inout ctx.types.work.words);
+    let mut stack = take_vector[u32](inout ctx.types.work.ids);
+    realtime_recursion(
+        in ctx,
+        inout walk,
+        in indirect,
+        inout nodes,
+        inout index,
+        inout edge_fill,
+        inout stack,
+    );
+    return_vector[u32](inout ctx.types.work.ids, sink nodes);
+    return_vector[u32](inout ctx.types.work.ids, sink index);
+    return_vector[u64](inout ctx.types.work.words, sink edge_fill);
+    return_vector[u32](inout ctx.types.work.ids, sink stack);
     sorted_rows(in walk)
 }
 
@@ -248,10 +276,17 @@ fn sort_names(in ctx: Ctx, inout names: ChunkSeq[u32]) {
 }
 
 // `realtime_recursion`: call cycles among realtime functions (E0722).
-fn realtime_recursion(in ctx: Ctx, inout walk: Walk, in indirect: Keys) {
+fn realtime_recursion(
+    in ctx: Ctx,
+    inout walk: Walk,
+    in indirect: Keys,
+    inout nodes: ChunkSeq[u32],
+    inout index: ChunkSeq[u32],
+    inout edge_fill: ChunkSeq[u64],
+    inout stack: ChunkSeq[u32],
+) {
     let indirect_sym = walk.syms.indirect;
     // The graph's nodes in name order, with the synthetic INDIRECT node.
-    let mut nodes: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..walk.nodes.len() {
         nodes.push(u32_at(in walk.nodes, i));
     }
@@ -267,7 +302,6 @@ fn realtime_recursion(in ctx: Ctx, inout walk: Walk, in indirect: Keys) {
     sort_names(in ctx, inout nodes);
     let node_count = nodes.len();
     // symbol -> node index + 1
-    let mut index: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..node_count {
         set_by_symbol(inout index, u32_at(in nodes, i), inc32(n32(i)));
     }
@@ -300,7 +334,6 @@ fn realtime_recursion(in ctx: Ctx, inout walk: Walk, in indirect: Keys) {
         let ok = edge_starts
             .try_set(inc(i), add(u64_at(in edge_starts, inc(i)), u64_at(in edge_starts, i)));
     }
-    let mut edge_fill: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..node_count {
         edge_fill.push(u64_at(in edge_starts, i));
     }
@@ -333,7 +366,6 @@ fn realtime_recursion(in ctx: Ctx, inout walk: Walk, in indirect: Keys) {
     let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
     seen.resize(node_count, 0);
     let mut generation: u64 = 0;
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for root_index in 0..node_count {
         let root = u32_at(in nodes, root_index);
         if root == indirect_sym {
@@ -517,21 +549,22 @@ fn sorted_rows(in walk: Walk) -> ChunkSeq[u64] {
             }
             lo = hi;
         }
-        for i in 0..n {
-            let ok = order.try_set(i, u64_at(in merged, i));
-        }
+        let previous = order;
+        order = merged;
+        merged = previous;
         width = width *% 2;
     }
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut kept: u64 = 0;
     for i in 0..n {
         let index = u64_at(in order, i);
-        let kept = r#out.len();
-        if kept > 0 && cmp_rows(in walk, u64_at(in r#out, kept -% 1), index) == 0 {
+        if kept > 0 && cmp_rows(in walk, u64_at(in order, kept -% 1), index) == 0 {
             continue;
         }
-        r#out.push(index);
+        let _ = order.try_set(kept, index);
+        kept = inc(kept);
     }
-    r#out
+    order.truncate(kept);
+    order
 }
 
 fn min_u64(a: u64, b: u64) -> u64 {

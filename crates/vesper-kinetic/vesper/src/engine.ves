@@ -7,9 +7,22 @@
 // the one the kernels read (world.ves, cells.ves). The step scratch is
 // reserved at construction (`World::new`), so a step allocates nothing.
 
+use self::{
+    ColoringError,
+    ContactSearchError,
+    EngineError,
+    RollbackError,
+    world_apply_velocity_change,
+    world_body_check,
+    world_config_check,
+    world_contact_material_check,
+    world_joint_check,
+    world_scratch_bytes,
+};
 use self::cells::detect as search_contacts;
 use self::coloring::color_pairs;
 use self::hash::{HEADER_COUNT_OFFSET, HEADER_TICK_OFFSET, hash_world};
+use self::rollback::{RewindOutcome, RollbackTicket, SnapshotRing, ring_new};
 use self::tile::{
     FIELD_COLLIDER,
     FIELD_COMPLIANCE,
@@ -24,20 +37,7 @@ use self::tile::{
     TiledBodies,
     from_records,
 };
-use self::rollback::{RewindOutcome, RollbackTicket, SnapshotRing, ring_new};
 use self::world::substeps as run_substeps;
-use self::{
-    ColoringError,
-    RollbackError,
-    ContactSearchError,
-    EngineError,
-    world_apply_velocity_change,
-    world_body_check,
-    world_config_check,
-    world_contact_material_check,
-    world_joint_check,
-    world_scratch_bytes,
-};
 
 const U64_MAX: u64 = 0xffffffffffffffff;
 // The empty sum of f64 in Rust (`Iterator::sum`) is -0.0.
@@ -252,16 +252,10 @@ pub fn new(
         let collider = records.try_get(base +% FIELD_COLLIDER).unwrap_or(0);
         let c = world_body_check(in pv.as_slice(), inv_mass, compliance, collider, collider_count);
         if c == 4 {
-            raise_engine(EngineError::UnknownCollider {
-                body: wrapping_usize(i),
-                collider,
-            });
+            raise_engine(EngineError::UnknownCollider { body: wrapping_usize(i), collider });
         }
         if c != 0 {
-            raise_engine(EngineError::InvalidBody {
-                body: wrapping_usize(i),
-                field: c,
-            });
+            raise_engine(EngineError::InvalidBody { body: wrapping_usize(i), field: c });
         }
     }
     let joint_count = joint_words.len() / JOINT_WORDS;
@@ -275,10 +269,7 @@ pub fn new(
             body_count,
         );
         if c != 0 {
-            raise_engine(EngineError::InvalidJoint {
-                joint: wrapping_usize(j),
-                reason: c,
-            });
+            raise_engine(EngineError::InvalidJoint { joint: wrapping_usize(j), reason: c });
         }
     }
     let constraint_capacity = joint_count +% max_contacts;
@@ -380,10 +371,10 @@ impl World {
 
     // Friction and restitution for every contact (`set_contact_material`).
     pub fn set_contact_material(
-        inout self,
+        inout self.{dynamic_friction, restitution, static_friction},
         static_f: u32,
         dynamic_f: u32,
-        restitution: u32
+        restitution: u32,
     ) eff [Fail[EngineError]] {
         let c = world_contact_material_check(static_f, dynamic_f, restitution);
         if c != 0 {
@@ -395,13 +386,8 @@ impl World {
     }
 
     // Adds `dv` to the velocity of a dynamic body (`apply_velocity_change`).
-    pub fn apply_velocity_change(
-        inout self,
-        body: u64,
-        dvx: u32,
-        dvy: u32,
-        dvz: u32
-    ) eff [Fail[EngineError]] {
+    pub fn apply_velocity_change(inout self.{bodies}, body: u64, dvx: u32, dvy: u32, dvz: u32)
+        eff [Fail[EngineError]] {
         let n = self.bodies.len();
         if body >= n {
             raise_engine(EngineError::InvalidBody {
@@ -533,11 +519,8 @@ impl World {
     }
 
     // A ring of `capacity` snapshots of this world (`SnapshotRing::new`).
-    pub fn new_ring(
-        in self,
-        ring_id: u64,
-        capacity: u64
-    ) -> SnapshotRing eff [Fail[RollbackError]] {
+    pub fn new_ring(in self, ring_id: u64, capacity: u64) -> SnapshotRing
+        eff [Fail[RollbackError]] {
         ring_new(ring_id, self.id, in self.bodies, capacity)
     }
 
@@ -549,9 +532,9 @@ impl World {
     // Restores the world to the checkpoint and frees its slot
     // (`SnapshotRing::rewind`).
     pub fn rewind(
-        inout self,
+        inout self.{bodies, tick, id},
         inout ring: SnapshotRing,
-        sink ticket: RollbackTicket
+        sink ticket: RollbackTicket,
     ) -> RewindOutcome {
         ring.rewind(sink ticket, self.id, inout self.bodies, inout self.tick)
     }
@@ -568,7 +551,7 @@ impl World {
         for i in 0..HASH_BYTES {
             dst.try_set(
                 BLAKE3_OFFSET +% i,
-                self.scratch_hash.try_get(HASH_BYTES +% i).unwrap_or(0)
+                self.scratch_hash.try_get(HASH_BYTES +% i).unwrap_or(0),
             );
         }
         true
@@ -589,16 +572,16 @@ impl World {
                 .unwrap_or(0);
             self.search.push(lanes(
                 fld(in self.bodies, i, FIELD_POS_X),
-                fld(in self.bodies, i, FIELD_POS_Y)
+                fld(in self.bodies, i, FIELD_POS_Y),
             ));
             self.search.push(lanes(
                 fld(in self.bodies, i, FIELD_POS_Z),
-                fld(in self.bodies, i, FIELD_INV_MASS)
+                fld(in self.bodies, i, FIELD_INV_MASS),
             ));
             self.search.push(lanes(radius, fld(in self.bodies, i, FIELD_LAYER_MASK)));
             self.search.push(lanes(
                 fld(in self.bodies, i, FIELD_VEL_X),
-                fld(in self.bodies, i, FIELD_VEL_Y)
+                fld(in self.bodies, i, FIELD_VEL_Y),
             ));
             self.search.push(lanes(fld(in self.bodies, i, FIELD_VEL_Z), 0));
         }
@@ -672,7 +655,7 @@ impl World {
                 in self.cb.as_slice(),
                 capacity,
                 inout self.masks.as_slice_mut(),
-                inout self.keys.as_slice_mut()[0..(SORT_KEY_WORDS *% constraints)],
+                inout self.keys[0..(SORT_KEY_WORDS *% constraints)],
                 inout self.order.as_slice_mut(),
                 inout self.colors.as_slice_mut(),
                 inout self.offsets.as_slice_mut(),
@@ -697,16 +680,16 @@ impl World {
                 .unwrap_or(0);
             self.packed.push(lanes(
                 fld(in self.bodies, i, FIELD_POS_X),
-                fld(in self.bodies, i, FIELD_POS_Y)
+                fld(in self.bodies, i, FIELD_POS_Y),
             ));
             self.packed.push(lanes(
                 fld(in self.bodies, i, FIELD_POS_Z),
-                fld(in self.bodies, i, FIELD_INV_MASS)
+                fld(in self.bodies, i, FIELD_INV_MASS),
             ));
             self.packed.push(lanes(radius, fld(in self.bodies, i, FIELD_COMPLIANCE)));
             self.packed.push(lanes(
                 fld(in self.bodies, i, FIELD_VEL_X),
-                fld(in self.bodies, i, FIELD_VEL_Y)
+                fld(in self.bodies, i, FIELD_VEL_Y),
             ));
             self.packed.push(lanes(fld(in self.bodies, i, FIELD_VEL_Z), 0));
         }
@@ -717,11 +700,11 @@ impl World {
             let base = j *% JOINT_WORDS;
             self.ju.push(lanes(
                 self.joints.try_get(base).unwrap_or(0),
-                self.joints.try_get(base +% 1).unwrap_or(0)
+                self.joints.try_get(base +% 1).unwrap_or(0),
             ));
             self.jf.push(lanes(
                 self.joints.try_get(base +% 2).unwrap_or(0),
-                self.joints.try_get(base +% 3).unwrap_or(0)
+                self.joints.try_get(base +% 3).unwrap_or(0),
             ));
         }
         self.substep_params.clear();
@@ -739,11 +722,11 @@ impl World {
             inout self.packed.as_slice_mut(),
             in self.jf.as_slice(),
             in self.ju.as_slice(),
-            in self.contacts.as_slice()[0..count],
+            in self.contacts[0..count],
             in self.offsets.as_slice(),
             in self.sorted.as_slice(),
             in self.substep_params.as_slice(),
-            inout self.state.as_slice_mut()[0..(CONTACT_STATE_WORDS *% count)],
+            inout self.state [0..(CONTACT_STATE_WORDS *% count)],
             inout self.prev.as_slice_mut(),
         );
         for i in 0..n {

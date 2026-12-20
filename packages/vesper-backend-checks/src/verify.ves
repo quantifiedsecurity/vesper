@@ -4,7 +4,7 @@
 // `derive_policy` (`policy_from_capabilities`), and the verification half
 // of `verify_native_with_capabilities`.
 
-use @vesper/check-data::util::n32;
+use @vesper/check-data::util::{n32, return_vector, take_vector};
 use self::verifier_name;
 use self::consttime::verify_constant_time;
 use self::detfloat::{DetPolicy, audit};
@@ -363,8 +363,8 @@ fn run_const_time(inout ctx: Cx) {
             ctx.failed = true;
             return;
         }
-        let mut secret: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut pointers: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut secret = take_vector[u64](inout ctx.work.words);
+        let mut pointers = take_vector[u64](inout ctx.work.words);
         let secret_at = g(in ctx.policy.const_time, base +% CT_SECRET);
         let secret_count = g(in ctx.policy.const_time, base +% (CT_SECRET +% 1));
         let param_at = fw(in ctx, func, F_PARAMS);
@@ -384,6 +384,8 @@ fn run_const_time(inout ctx: Cx) {
                 puts(inout ctx.error_text, in ctx.names, want);
                 put(inout ctx.error_text, "'");
                 ctx.failed = true;
+                return_vector[u64](inout ctx.work.words, sink pointers);
+                return_vector[u64](inout ctx.work.words, sink secret);
                 return;
             }
             let param_row = param_at +% (index *% PARAM_WORDS);
@@ -391,6 +393,8 @@ fn run_const_time(inout ctx: Cx) {
             if code == LAYOUT_ERROR {
                 puts(inout ctx.error_text, in ctx.names, pw(in ctx, param_row +% PARAM_MSG));
                 ctx.failed = true;
+                return_vector[u64](inout ctx.work.words, sink pointers);
+                return_vector[u64](inout ctx.work.words, sink secret);
                 return;
             }
             if code == LAYOUT_AGGREGATE {
@@ -436,17 +440,28 @@ fn run_const_time(inout ctx: Cx) {
                 note(inout ctx, message_at);
             }
         }
-        let mut declassify: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut declassify = take_vector[u64](inout ctx.work.words);
         declassify.push(intern_str(inout ctx.names, "%vesper_ct_declassify"));
         if !resolve(inout ctx, declassify_at, declassify_count, "declassify", inout declassify) {
+            return_vector[u64](inout ctx.work.words, sink declassify);
+            return_vector[u64](inout ctx.work.words, sink pointers);
+            return_vector[u64](inout ctx.work.words, sink secret);
             return;
         }
-        let mut trusted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut trusted = take_vector[u64](inout ctx.work.words);
         if !resolve(inout ctx, trusted_at, trusted_count, "constant_time_callees", inout trusted) {
+            return_vector[u64](inout ctx.work.words, sink trusted);
+            return_vector[u64](inout ctx.work.words, sink declassify);
+            return_vector[u64](inout ctx.work.words, sink pointers);
+            return_vector[u64](inout ctx.work.words, sink secret);
             return;
         }
         verify_constant_time(inout ctx, func, in secret, in pointers, in declassify, in trusted);
         push_raw(inout ctx, V_CT, NONE);
+        return_vector[u64](inout ctx.work.words, sink trusted);
+        return_vector[u64](inout ctx.work.words, sink declassify);
+        return_vector[u64](inout ctx.work.words, sink pointers);
+        return_vector[u64](inout ctx.work.words, sink secret);
     }
 }
 
@@ -482,7 +497,7 @@ fn run_stack(inout ctx: Cx) {
     let mut stack_policy = pol_new();
     stack_policy.roots.extend(in ctx.policy.stack_roots.as_slice());
     stack_policy.external_bounds.extend(in ctx.policy.stack_ext_bounds.as_slice());
-    analyze_stack(in ctx.names, in graph, in stack_policy, inout ctx.report);
+    analyze_stack(inout ctx.work, in ctx.names, in graph, in stack_policy, inout ctx.report);
     for k in 0..ctx.report.sf.len() / RW {
         let b = k *% RW;
         push(
@@ -538,7 +553,7 @@ fn run_detfloat(inout ctx: Cx) {
             return;
         }
     }
-    let mut selected: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut selected = take_vector[u64](inout ctx.work.words);
     if ctx.policy.df_has_functions {
         for k in 0..ctx.policy.df_functions.len() {
             let name = g(in ctx.policy.df_functions, k);
@@ -550,6 +565,7 @@ fn run_detfloat(inout ctx: Cx) {
                     name,
                     "', which was not emitted",
                 );
+                return_vector[u64](inout ctx.work.words, sink selected);
                 return;
             }
             selected.push(func);
@@ -578,11 +594,13 @@ fn run_detfloat(inout ctx: Cx) {
         if fw(in ctx, func, F_VERIFY_ERR) == 1 {
             err_sym(inout ctx, "detfloat verifier on '", key, "': invalid Cranelift IR: ");
             puts(inout ctx.error_text, in ctx.names, fw(in ctx, func, F_VERIFY_MSG));
+            return_vector[u64](inout ctx.work.words, sink selected);
             return;
         }
         audit(inout ctx, func, in det_policy, in by_id, key);
         push_raw(inout ctx, V_DF, key);
     }
+    return_vector[u64](inout ctx.work.words, sink selected);
 }
 
 // `verify_emitted` with the verifiers in `mask` under `ctx.policy`.
@@ -712,33 +730,36 @@ fn insert_sorted(
 // `realtime.effects.entry(key).or_insert(["Realtime"])`.
 fn realtime_root(inout ctx: Cx, key: u64, has_budget: u64, budget: u64, realtime_sym: u64) {
     if !has_key(in ctx, in ctx.policy.rt_roots, RT_ROOT_WORDS, key) {
-        let mut row: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut row = take_vector[u64](inout ctx.work.words);
         row.push(key);
         row.push(has_budget);
         row.push(budget);
         insert_sorted(inout ctx, SORTED_RT_ROOTS, in row);
+        return_vector[u64](inout ctx.work.words, sink row);
     }
     if !has_key(in ctx, in ctx.policy.rt_effects, RT_EFFECT_WORDS, key) {
         let at = ctx.policy.list_pool.len();
         ctx.policy.list_pool.push(realtime_sym);
-        let mut row: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut row = take_vector[u64](inout ctx.work.words);
         row.push(key);
         row.push(at);
         row.push(1);
         insert_sorted(inout ctx, SORTED_RT_EFFECTS, in row);
+        return_vector[u64](inout ctx.work.words, sink row);
     }
 }
 
 // `derive_policy(world, functions, base, explicit_det_float_all)` into `ctx.policy`.
 pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
     let explicit = explicit_all && !ctx.policy.df_has_functions;
-    let mut emitted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut emitted = take_vector[u64](inout ctx.work.words);
     for e in 0..ctx.cap_const_time.len() / CT_ROW_WORDS {
         let base = e *% CT_ROW_WORDS;
         let function = g(in ctx.cap_const_time, base +% ROW_KEY);
         let world_row = world_fn(in ctx, function);
         if world_row == NONE {
             err_sym(inout ctx, "capability policy names unknown function '", function, "'");
+            return_vector[u64](inout ctx.work.words, sink emitted);
             return;
         }
         instances(in ctx, function, inout emitted);
@@ -749,7 +770,7 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             dnote(inout ctx, message_at);
             continue;
         }
-        let mut secret: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut secret = take_vector[u64](inout ctx.work.words);
         let cap_secret_at = g(in ctx.cap_const_time, base +% CT_SECRET);
         let cap_secret_count = g(in ctx.cap_const_time, base +% (CT_SECRET +% 1));
         let world_param_at = wfw(in ctx, world_row, WF_PARAMS);
@@ -762,6 +783,8 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
                 put(inout ctx.error_text, "' has no parameter ");
                 putn(inout ctx.error_text, param_index);
                 ctx.failed = true;
+                return_vector[u64](inout ctx.work.words, sink secret);
+                return_vector[u64](inout ctx.work.words, sink emitted);
                 return;
             }
             secret.push(pw(in ctx, world_param_at +% param_index));
@@ -775,8 +798,8 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             {
                 continue;
             }
-            let mut declassify: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            let mut trusted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut declassify = take_vector[u64](inout ctx.work.words);
+            let mut trusted = take_vector[u64](inout ctx.work.words);
             let cap_declassify_at = g(in ctx.cap_const_time, base +% CT_DECLASSIFY);
             for k in 0..g(in ctx.cap_const_time, base +% (CT_DECLASSIFY +% 1)) {
                 declassify.push(pw(in ctx, cap_declassify_at +% k));
@@ -801,7 +824,7 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             ctx.policy.list_pool.extend(in secret.as_slice());
             let (declassify_at, declassify_count) = keep_emitted(inout ctx, in declassify);
             let (trusted_at, trusted_count) = keep_emitted(inout ctx, in trusted);
-            let mut row: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut row = take_vector[u64](inout ctx.work.words);
             row.push(key);
             row.push(secret_at);
             row.push(secret.len());
@@ -810,7 +833,11 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             row.push(trusted_at);
             row.push(trusted_count);
             insert_sorted(inout ctx, SORTED_CONST_TIME, in row);
+            return_vector[u64](inout ctx.work.words, sink row);
+            return_vector[u64](inout ctx.work.words, sink trusted);
+            return_vector[u64](inout ctx.work.words, sink declassify);
         }
+        return_vector[u64](inout ctx.work.words, sink secret);
     }
     let realtime_sym = intern_str(inout ctx.names, "Realtime");
     for e in 0..ctx.cap_realtime.len() / RT_ROOT_WORDS {
@@ -838,7 +865,7 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
     if ctx.cap_reject_unbounded {
         ctx.policy.rt_reject_unbounded = true;
     }
-    let mut det_functions: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut det_functions = take_vector[u64](inout ctx.work.words);
     for e in 0..ctx.cap_det_float.len() / DF_CAP_WORDS {
         let base = e *% DF_CAP_WORDS;
         let function = g(in ctx.cap_det_float, base +% ROW_KEY);
@@ -853,7 +880,7 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
         for q in 0..emitted.len() {
             det_functions.push(fw(in ctx, g(in emitted, q), F_KEY));
         }
-        let mut allowed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut allowed = take_vector[u64](inout ctx.work.words);
         let cap_allowed_at = g(in ctx.cap_det_float, base +% DF_CAP_ALLOWED);
         for k in 0..g(in ctx.cap_det_float, base +% (DF_CAP_ALLOWED +% 1)) {
             allowed.push(pw(in ctx, cap_allowed_at +% k));
@@ -868,6 +895,7 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
         if g(in ctx.cap_det_float, base +% DF_CAP_FMA) == 1 {
             ctx.policy.df_allow_fma = true;
         }
+        return_vector[u64](inout ctx.work.words, sink allowed);
     }
     // Capability closures.
     for world_index in 0..ctx.world_fns.len() / WFW {
@@ -944,6 +972,8 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             }
         }
     }
+    return_vector[u64](inout ctx.work.words, sink det_functions);
+    return_vector[u64](inout ctx.work.words, sink emitted);
 }
 
 // The run the input asks for (mode 0 or 1). The report is in `ctx.report`, or

@@ -56,7 +56,7 @@ use @vesper-std/toml::debug::put_debug_str;
 use @vesper/serde::dragon::{Shortest, shortest};
 use @vesper/serde::lemire::decode_bits;
 use @vesper/serde::pow5::pow5_table;
-use self::semver_text::{SCmp, parse_req, parse_version};
+use self::semver_text::{SCmp, requirement_result, version_result};
 
 // The solution's structs, after manifest_toml's eight.
 pub const S_SOLUTION: u64 = 8;
@@ -1290,56 +1290,54 @@ fn invalid_peek(
     in name: Str,
 ) -> bool {
     let c = at(in t, j.i);
-    let mut u: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    j.msg.clear();
+    put(inout j.msg, "invalid type: ");
     if c == Ch::LowerN {
         eat(inout j);
         if !ident(inout j, in t, "ull") {
             return false;
         }
-        put(inout u, "null");
+        put(inout j.msg, "null");
     } else if c == Ch::LowerT {
         eat(inout j);
         if !ident(inout j, in t, "rue") {
             return false;
         }
-        put(inout u, "boolean `true`");
+        put(inout j.msg, "boolean `true`");
     } else if c == Ch::LowerF {
         eat(inout j);
         if !ident(inout j, in t, "alse") {
             return false;
         }
-        put(inout u, "boolean `false`");
+        put(inout j.msg, "boolean `false`");
     } else if c == Ch::Minus {
         eat(inout j);
         let n = parse_integer(inout j, in t, false);
         if !n.ok {
             return false;
         }
-        put_number(inout u, n);
+        put_number(inout j.msg, n);
     } else if is_digit(c) {
         let n = parse_integer(inout j, in t, true);
         if !n.ok {
             return false;
         }
-        put_number(inout u, n);
+        put_number(inout j.msg, n);
     } else if c == Ch::Quote {
         eat(inout j);
         let (ok, a, b) = parse_str(inout j, in t);
         if !ok {
             return false;
         }
-        put(inout u, "string ");
-        put_debug_str(inout u, in j.st.as_slice(), a, b);
+        put(inout j.msg, "string ");
+        put_debug_str(inout j.msg, in j.st.as_slice(), a, b);
     } else if c == Ch::LBracket {
-        put(inout u, "sequence");
+        put(inout j.msg, "sequence");
     } else if c == Ch::LBrace {
-        put(inout u, "map");
+        put(inout j.msg, "map");
     } else {
         return perr(inout j, in t, E_EXPECTED_VALUE);
     }
-    j.msg.clear();
-    put(inout j.msg, "invalid type: ");
-    j.msg.extend(in u.as_slice());
     put(inout j.msg, ", expected ");
     put(inout j.msg, pre);
     put(inout j.msg, name);
@@ -1406,9 +1404,8 @@ fn semver_value(
     b: u64,
     req: bool,
 ) -> bool {
-    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !req {
-        let (ok, _) = parse_version(inout m, in j.st.as_slice(), a, b);
+        let (ok, _, m) = version_result(in j.st.as_slice(), a, b);
         if !ok {
             j.msg.clear();
             j.msg.extend(in m.as_slice());
@@ -1419,8 +1416,8 @@ fn semver_value(
         json_str(inout j.r#out, in j.st.as_slice(), a, b);
         return true;
     }
-    let mut cs: ChunkSeq[SCmp] = ChunkSeq::new[SCmp]();
-    if !parse_req(inout m, in j.st.as_slice(), a, b, inout cs) {
+    let (parsed, cs, m) = requirement_result(in j.st.as_slice(), a, b);
+    if !parsed {
         j.msg.clear();
         j.msg.extend(in m.as_slice());
         custom(inout j);
@@ -1737,6 +1734,11 @@ fn open(
 
 // Vec<String> and the BTreeSets of strings and package names; a set is
 // sorted and deduplicated.
+struct SequenceItems {
+    quads: ChunkSeq[u64],
+    first: bool,
+}
+
 fn strings_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
     if !open(inout j, in t, Ch::LBracket, "a sequence") {
         return false;
@@ -1746,10 +1748,9 @@ fn strings_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
     } else {
         StrKind::Plain
     };
-    let mut q: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut first = true;
+    let mut items = SequenceItems { quads: ChunkSeq::new[u64](), first: true };
     loop {
-        let r = next_element(inout j, in t, inout first);
+        let r = next_element(inout j, in t, inout items.first);
         if r == Next::Failed {
             return seq_failed(inout j, in t);
         }
@@ -1760,16 +1761,16 @@ fn strings_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
         if !ok {
             return seq_failed(inout j, in t);
         }
-        q.push(a);
-        q.push(b -% a);
-        q.push(0);
-        q.push(0);
+        items.quads.push(a);
+        items.quads.push(b -% a);
+        items.quads.push(0);
+        items.quads.push(0);
     }
     eat(inout j);
     if ty != T_STRING_VEC {
-        sort_quads(inout q, in j.st.as_slice());
+        sort_quads(inout items.quads, in j.st.as_slice());
     }
-    put_strings(inout j, in q, ty != T_STRING_VEC);
+    put_strings(inout j, in items.quads, ty != T_STRING_VEC);
     true
 }
 
@@ -1825,6 +1826,11 @@ fn struct_seq_value(inout j: J, in t: Slice[u8], k: u64) -> bool {
     true
 }
 
+struct MapEntries {
+    q: ChunkSeq[u64],
+    scratch: ChunkSeq[u8],
+}
+
 // BTreeMap<String, Feature> and BTreeMap<PackageName, Dependency>: sorted
 // by key, a repeated key keeping its last value.
 fn map_value(inout j: J, in t: Slice[u8], deps: bool) -> bool {
@@ -1834,8 +1840,7 @@ fn map_value(inout j: J, in t: Slice[u8], deps: bool) -> bool {
     let k = if deps { S_DEPENDENCY } else { S_FEATURE };
     // Entries: key offset and length (in j.st), JSON start and end (in
     // `scratch`).
-    let mut q: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut scratch: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut entries = MapEntries { q: ChunkSeq::new[u64](), scratch: ChunkSeq::new[u8]() };
     let mut first = true;
     loop {
         let r = next_key(inout j, in t, inout first);
@@ -1861,26 +1866,32 @@ fn map_value(inout j: J, in t: Slice[u8], deps: bool) -> bool {
         if !struct_value(inout j, in t, k) {
             return map_failed(inout j, in t);
         }
-        let s = scratch.len();
-        scratch.extend(in j.r#out[mark..j.r#out.len()]);
+        let s = entries.scratch.len();
+        entries.scratch.extend(in j.r#out[mark..j.r#out.len()]);
         j.r#out.truncate(mark);
-        q.push(a);
-        q.push(b -% a);
-        q.push(s);
-        q.push(scratch.len());
+        entries.q.push(a);
+        entries.q.push(b -% a);
+        entries.q.push(s);
+        entries.q.push(entries.scratch.len());
     }
     eat(inout j);
-    sort_quads(inout q, in j.st.as_slice());
+    sort_quads(inout entries.q, in j.st.as_slice());
     j.r#out.push(wrapping_u8(Ch::LBrace));
-    let count = wrapping_shr_u64(q.len(), 2);
+    let count = wrapping_shr_u64(entries.q.len(), 2);
     let mut written: u64 = 0;
     for i in 0..count {
         let base = i *% 4;
-        let a = qw(in q, base);
-        let len = qw(in q, base +% 1);
+        let a = qw(in entries.q, base);
+        let len = qw(in entries.q, base +% 1);
         let next = base +% 4;
         if (i +% 1) < count
-            && same_text(in j.st.as_slice(), a, len, qw(in q, next), qw(in q, next +% 1))
+            && same_text(
+                in j.st.as_slice(),
+                a,
+                len,
+                qw(in entries.q, next),
+                qw(in entries.q, next +% 1),
+            )
         {
             continue;
         }
@@ -1889,7 +1900,9 @@ fn map_value(inout j: J, in t: Slice[u8], deps: bool) -> bool {
         }
         json_str(inout j.r#out, in j.st.as_slice(), a, a +% len);
         j.r#out.push(wrapping_u8(Ch::Colon));
-        j.r#out.extend(in scratch[qw(in q, base +% 2)..qw(in q, base +% 3)]);
+        j.r#out.extend(
+            in entries.scratch[qw(in entries.q, base +% 2)..qw(in entries.q, base +% 3)]
+        );
         written = written +% 1;
     }
     j.r#out.push(wrapping_u8(Ch::RBrace));
@@ -1975,14 +1988,19 @@ fn field_index(in j: J, a: u64, b: u64, k: u64, hint: u64) -> u64 {
     n
 }
 
+struct StructFields {
+    spans: ChunkSeq[u64],
+    json: ChunkSeq[u8],
+}
+
 // The derived `visit_map`, then `end_map`.
 fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
     let count = kcount(k);
     // Per field: JSON start and end in `j.out`, or MISSING.
-    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut fields = StructFields { spans: ChunkSeq::new[u64](), json: ChunkSeq::new[u8]() };
     for i in 0..count {
-        spans.push(MISSING);
-        spans.push(0);
+        fields.spans.push(MISSING);
+        fields.spans.push(0);
     }
     // Each field goes out as `"name":value` as it is read, after a `{`, so
     // fields that come in declaration order with nothing to add or drop
@@ -2016,7 +2034,7 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
             unknown_field(inout j, a, b, k);
             return map_failed(inout j, in t);
         }
-        if qw(in spans, f *% 2) != MISSING {
+        if qw(in fields.spans, f *% 2) != MISSING {
             j.msg.clear();
             put(inout j.msg, "duplicate field `");
             put(inout j.msg, kfield(k, f));
@@ -2043,12 +2061,12 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
         if !value(inout j, in t, ktype(k, f)) {
             return map_failed(inout j, in t);
         }
-        spans.try_set(f *% 2, start);
-        spans.try_set((f *% 2) +% 1, j.r#out.len());
+        fields.spans.try_set(f *% 2, start);
+        fields.spans.try_set((f *% 2) +% 1, j.r#out.len());
     }
     // Required fields, in declaration order.
     for i in 0..count {
-        if qw(in spans, i *% 2) == MISSING && !absent_ok(k, i) {
+        if qw(in fields.spans, i *% 2) == MISSING && !absent_ok(k, i) {
             j.msg.clear();
             put(inout j.msg, "missing field `");
             put(inout j.msg, kfield(k, i));
@@ -2060,8 +2078,8 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
     eat(inout j);
     let mut fast = in_order;
     for i in 0..count {
-        let s = qw(in spans, i *% 2);
-        let e = qw(in spans, (i *% 2) +% 1);
+        let s = qw(in fields.spans, i *% 2);
+        let e = qw(in fields.spans, (i *% 2) +% 1);
         if s == MISSING {
             fast = fast && kskippable(k, i);
         } else {
@@ -2072,38 +2090,42 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
         j.r#out.push(wrapping_u8(Ch::RBrace));
         return true;
     }
-    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    json.push(wrapping_u8(Ch::LBrace));
+    fields.json.push(wrapping_u8(Ch::LBrace));
     let mut written = false;
     for i in 0..count {
-        let s = qw(in spans, i *% 2);
-        let e = qw(in spans, (i *% 2) +% 1);
+        let s = qw(in fields.spans, i *% 2);
+        let e = qw(in fields.spans, (i *% 2) +% 1);
         let absent = s == MISSING;
         if (absent && kskippable(k, i)) || (!absent && kskipped(k, i, in j.r#out[s..e])) {
             continue;
         }
         if written {
-            json.push(wrapping_u8(Ch::Comma));
+            fields.json.push(wrapping_u8(Ch::Comma));
         }
         written = true;
         let name = kfield(k, i).as_bytes();
-        json_str(inout json, in name, 0, name.len());
-        json.push(wrapping_u8(Ch::Colon));
+        json_str(inout fields.json, in name, 0, name.len());
+        fields.json.push(wrapping_u8(Ch::Colon));
         if absent {
             let ty = ktype(k, i);
             if is_option(ty) {
-                put(inout json, "null");
+                put(inout fields.json, "null");
             } else {
-                put_kdefault(inout json, ty);
+                put_kdefault(inout fields.json, ty);
             }
         } else {
-            json.extend(in j.r#out[s..e]);
+            fields.json.extend(in j.r#out[s..e]);
         }
     }
-    json.push(wrapping_u8(Ch::RBrace));
+    fields.json.push(wrapping_u8(Ch::RBrace));
     j.r#out.truncate(mark);
-    j.r#out.extend(in json.as_slice());
+    j.r#out.extend(in fields.json.as_slice());
     true
+}
+
+struct SequenceFields {
+    json: ChunkSeq[u8],
+    field: ChunkSeq[u8],
 }
 
 // The derived `visit_seq`: fields in declaration order from the elements,
@@ -2111,8 +2133,8 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
 // `end_seq`.
 fn struct_from_seq(inout j: J, in t: Slice[u8], k: u64) -> bool {
     let count = kcount(k);
-    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    json.push(wrapping_u8(Ch::LBrace));
+    let mut fields = SequenceFields { json: ChunkSeq::new[u8](), field: ChunkSeq::new[u8]() };
+    fields.json.push(wrapping_u8(Ch::LBrace));
     let mut written = false;
     let mut first = true;
     for i in 0..count {
@@ -2144,26 +2166,26 @@ fn struct_from_seq(inout j: J, in t: Slice[u8], k: u64) -> bool {
             custom(inout j);
             return seq_failed(inout j, in t);
         }
-        let mut field: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        field.extend(in j.r#out[mark..j.r#out.len()]);
+        fields.field.clear();
+        fields.field.extend(in j.r#out[mark..j.r#out.len()]);
         j.r#out.truncate(mark);
-        if kskipped(k, i, in field.as_slice()) {
+        if kskipped(k, i, in fields.field.as_slice()) {
             continue;
         }
         if written {
-            json.push(wrapping_u8(Ch::Comma));
+            fields.json.push(wrapping_u8(Ch::Comma));
         }
         written = true;
         let name = kfield(k, i).as_bytes();
-        json_str(inout json, in name, 0, name.len());
-        json.push(wrapping_u8(Ch::Colon));
-        json.extend(in field.as_slice());
+        json_str(inout fields.json, in name, 0, name.len());
+        fields.json.push(wrapping_u8(Ch::Colon));
+        fields.json.extend(in fields.field.as_slice());
     }
     if !end_seq(inout j, in t) {
         return false;
     }
-    json.push(wrapping_u8(Ch::RBrace));
-    j.r#out.extend(in json.as_slice());
+    fields.json.push(wrapping_u8(Ch::RBrace));
+    j.r#out.extend(in fields.json.as_slice());
     true
 }
 

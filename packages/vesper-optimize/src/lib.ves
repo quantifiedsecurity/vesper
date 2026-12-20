@@ -289,11 +289,26 @@ fn names_of(
     }
 }
 
+// Reuse the input tables across cases. Only the accumulated output
+// survives the transition to the next case.
+struct Cases {
+    output: ChunkSeq[u8],
+    map: ChunkSeq[u32],
+    types: ChunkSeq[TypeRow],
+}
+
+fn cases_new() -> Cases {
+    Cases {
+        output: ChunkSeq::new[u8](),
+        map: ChunkSeq::new[u32](),
+        types: ChunkSeq::new[TypeRow](),
+    }
+}
+
 fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
-    let mut output = ChunkSeq::new[u8]();
-    let mut map = ChunkSeq::new[u32]();
-    let mut types = ChunkSeq::new[TypeRow]();
+    let mut batch = cases_new();
+
     let mut cert = cert_new();
     let mut scratch = scratch_new();
     let cases = reader.word(in bytes);
@@ -302,10 +317,10 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
         let mut budget = read_budget(inout reader, in bytes);
         let mut tree = tree_new();
         names_of(inout reader, in bytes, in text, split, inout text_offset, inout tree);
-        read_types(inout reader, in bytes, inout types);
-        read_exprs(inout reader, in bytes, inout tree, inout map);
-        let source = mapped(in map, reader.word(in bytes));
-        let candidate = mapped(in map, reader.word(in bytes));
+        read_types(inout reader, in bytes, inout batch.types);
+        read_exprs(inout reader, in bytes, inout tree, inout batch.map);
+        let source = mapped(in batch.map, reader.word(in bytes));
+        let candidate = mapped(in batch.map, reader.word(in bytes));
         read_cert(inout reader, in bytes, inout cert);
         let build = reader.word(in bytes) != 0;
         let ops = ops_new(inout tree);
@@ -319,7 +334,7 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
             code = verify(
                 in tree,
                 in ops,
-                in types,
+                in batch.types,
                 source,
                 candidate,
                 in cert,
@@ -327,15 +342,15 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
                 inout scratch,
             );
         }
-        put(inout output, "R ");
-        put_u64(inout output, widen_u64(code));
-        output.push(32);
-        put_u64(inout output, budget.work);
-        output.push(32);
-        put_u64(inout output, budget.metadata);
-        output.push(32);
-        put_u64(inout output, budget.names);
-        output.push(10);
+        put(inout batch.output, "R ");
+        put_u64(inout batch.output, widen_u64(code));
+        batch.output.push(32);
+        put_u64(inout batch.output, budget.work);
+        batch.output.push(32);
+        put_u64(inout batch.output, budget.metadata);
+        batch.output.push(32);
+        put_u64(inout batch.output, budget.names);
+        batch.output.push(10);
         if build && check {
             let mut build_budget = fresh;
             build_budget.work = 0;
@@ -345,7 +360,7 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
             let mut code = bind_source(
                 in tree,
                 in ops,
-                in types,
+                in batch.types,
                 source,
                 inout build_budget,
                 inout bound,
@@ -362,16 +377,16 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
                     inout built,
                 );
             }
-            put(inout output, "B ");
-            put_u64(inout output, widen_u64(code));
+            put(inout batch.output, "B ");
+            put_u64(inout batch.output, widen_u64(code));
             if code == 0 {
-                output.push(32);
-                dump_expr(inout output, in tree, built);
+                batch.output.push(32);
+                dump_expr(inout batch.output, in tree, built);
             }
-            output.push(10);
+            batch.output.push(10);
         }
     }
-    pack_text(in output)
+    pack_text(in batch.output)
 }
 
 // The `size_of` values the checker charges with (the input is unused).
@@ -468,20 +483,19 @@ pub fn optimize_propose_decode(in input: Str) -> ChunkSeq[u64] {
 // writes `P`.
 fn propose_cases(in bytes: Slice[u8], in text: Str, split: bool, mode: u8) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
-    let mut output = ChunkSeq::new[u8]();
-    let mut map = ChunkSeq::new[u32]();
-    let mut types = ChunkSeq::new[TypeRow]();
+    let mut batch = cases_new();
+
     let cases = reader.word(in bytes);
     let mut text_offset: u64 = 0;
     for k in 0..cases {
         let mut budget = read_budget(inout reader, in bytes);
         let mut tree = tree_new();
         names_of(inout reader, in bytes, in text, split, inout text_offset, inout tree);
-        read_types(inout reader, in bytes, inout types);
-        read_exprs(inout reader, in bytes, inout tree, inout map);
-        let source = mapped(in map, reader.word(in bytes));
+        read_types(inout reader, in bytes, inout batch.types);
+        read_exprs(inout reader, in bytes, inout tree, inout batch.map);
+        let source = mapped(in batch.map, reader.word(in bytes));
         if mode == 2 {
-            put(inout output, "P\n");
+            put(inout batch.output, "P\n");
             continue;
         }
         let ops = ops_new(inout tree);
@@ -491,7 +505,7 @@ fn propose_cases(in bytes: Slice[u8], in text: Str, split: bool, mode: u8) -> Ch
         let code = propose(
             inout tree,
             in ops,
-            in types,
+            in batch.types,
             in rules,
             source,
             inout budget,
@@ -499,59 +513,59 @@ fn propose_cases(in bytes: Slice[u8], in text: Str, split: bool, mode: u8) -> Ch
             inout proposal,
         );
         if mode == 1 {
-            put(inout output, "P\n");
+            put(inout batch.output, "P\n");
             continue;
         }
-        put(inout output, "P ");
+        put(inout batch.output, "P ");
         if code != 0 {
-            put(inout output, "E ");
-            put_u64(inout output, widen_u64(code));
-            output.push(10);
+            put(inout batch.output, "E ");
+            put_u64(inout batch.output, widen_u64(code));
+            batch.output.push(10);
             continue;
         }
         if proposal.outcome == 1 {
-            put(inout output, "B\n");
+            put(inout batch.output, "B\n");
             continue;
         }
         if proposal.outcome == 2 {
-            put(inout output, "U\n");
+            put(inout batch.output, "U\n");
             continue;
         }
-        put(inout output, "C ");
-        put_u64(inout output, budget.work);
-        output.push(32);
-        put_u64(inout output, budget.metadata);
-        output.push(32);
-        put_u64(inout output, budget.names);
-        output.push(32);
-        put_u64(inout output, builder.terms_cap);
-        output.push(32);
-        put_u64(inout output, builder.proofs_cap);
-        output.push(32);
-        put_u64(inout output, widen_u64(proposal.input));
-        output.push(32);
-        put_u64(inout output, widen_u64(proposal.output));
-        output.push(32);
-        put_u64(inout output, widen_u64(proposal.conclusion));
-        put(inout output, "\nC ");
-        dump_expr(inout output, in tree, proposal.candidate);
-        put(inout output, "\nT");
+        put(inout batch.output, "C ");
+        put_u64(inout batch.output, budget.work);
+        batch.output.push(32);
+        put_u64(inout batch.output, budget.metadata);
+        batch.output.push(32);
+        put_u64(inout batch.output, budget.names);
+        batch.output.push(32);
+        put_u64(inout batch.output, builder.terms_cap);
+        batch.output.push(32);
+        put_u64(inout batch.output, builder.proofs_cap);
+        batch.output.push(32);
+        put_u64(inout batch.output, widen_u64(proposal.input));
+        batch.output.push(32);
+        put_u64(inout batch.output, widen_u64(proposal.output));
+        batch.output.push(32);
+        put_u64(inout batch.output, widen_u64(proposal.conclusion));
+        put(inout batch.output, "\nC ");
+        dump_expr(inout batch.output, in tree, proposal.candidate);
+        put(inout batch.output, "\nT");
         for i in 0..builder.terms.len() {
             match builder.terms.try_get(i) {
-                Option::Some(row) => put_term(inout output, row),
+                Option::Some(row) => put_term(inout batch.output, row),
                 Option::None => {}
             }
         }
-        put(inout output, "\nQ");
+        put(inout batch.output, "\nQ");
         for i in 0..builder.proofs.len() {
             match builder.proofs.try_get(i) {
-                Option::Some(row) => put_proof(inout output, row),
+                Option::Some(row) => put_proof(inout batch.output, row),
                 Option::None => {}
             }
         }
-        output.push(10);
+        batch.output.push(10);
     }
-    pack_text(in output)
+    pack_text(in batch.output)
 }
 
 // ------------------------------------------------------------ checked modules

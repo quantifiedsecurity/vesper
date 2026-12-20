@@ -230,6 +230,13 @@ pub fn search_rule(
 
 // Searches every rule; false when one reached `limit` matches.
 fn search_all(in graph: EGraph, in rules: Rules, limit: u64, inout r#out: Matches) -> bool {
+    // Retain the buffers between rounds, never the previous matches.
+    r#out.rule_start.clear();
+    r#out.matched_class.clear();
+    r#out.var_classes.clear();
+    r#out.var_start.clear();
+    r#out.data_values.clear();
+    r#out.data_start.clear();
     let mut ok = true;
     for rule in 0..rules.count() {
         r#out.rule_start.push(r#out.matched_class.len());
@@ -330,6 +337,15 @@ fn root_has_leaf(in graph: EGraph, root: u32, config: Config) -> bool {
     false
 }
 
+struct RoundWork {
+    matches: Matches,
+    ids: ChunkSeq[u32],
+}
+
+fn round_work() -> RoundWork {
+    RoundWork { matches: matches_new(), ids: ChunkSeq::new[u32]() }
+}
+
 // One iteration of egg's `Runner::run_one`; 0 to go on, else a STOP_*.
 fn run_one(
     inout graph: EGraph,
@@ -338,6 +354,7 @@ fn run_one(
     root: u32,
     iterations_done: u64,
     inout records: Records,
+    inout work: RoundWork,
 ) -> u8 {
     if graph.memo_len() > config.node_limit {
         return STOP_NODES;
@@ -350,16 +367,14 @@ fn run_one(
     if config.hook && root_has_leaf(in graph, root, config) {
         return STOP_HOOK;
     }
-    let mut matches = matches_new();
-    if !search_all(in graph, in rules, config.match_limit, inout matches) {
+    if !search_all(in graph, in rules, config.match_limit, inout work.matches) {
         return STOP_FAILED;
     }
     let mut applied: u64 = 0;
     let mut stop: u8 = 0;
-    let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for rule in 0..rules.count() {
-        let first_match = u64_at(in matches.rule_start, rule);
-        let end_match = u64_at(in matches.rule_start, rule +% 1);
+        let first_match = u64_at(in work.matches.rule_start, rule);
+        let end_match = u64_at(in work.matches.rule_start, rule +% 1);
         for match_index in first_match..end_match {
             // The RecordingApplier's caps come before the rule's condition.
             if (graph.raw_len() +% config.reserve) > config.raw_cap
@@ -367,17 +382,24 @@ fn run_one(
             {
                 return STOP_FAILED;
             }
-            if !guard_holds(in graph, in rules, rule, in matches, match_index) {
+            if !guard_holds(in graph, in rules, rule, in work.matches, match_index) {
                 continue;
             }
-            if apply_one(inout graph, in rules, rule, in matches, match_index, inout ids) {
+            if apply_one(
+                inout graph,
+                in rules,
+                rule,
+                in work.matches,
+                match_index,
+                inout work.ids,
+            ) {
                 applied = applied +% 1;
                 records.words.push(wrapping_u32(rule));
                 let var_count = rules.nvars_of(rule);
                 records.words.push(wrapping_u32(var_count));
-                let var_start = u64_at(in matches.var_start, match_index);
+                let var_start = u64_at(in work.matches.var_start, match_index);
                 for var in 0..var_count {
-                    records.words.push(u32_at(in matches.var_classes, var_start +% var));
+                    records.words.push(u32_at(in work.matches.var_classes, var_start +% var));
                 }
                 records.count = records.count +% 1;
             }
@@ -408,8 +430,17 @@ pub fn run_egg(
 ) -> (u8, u64) {
     graph.rebuild();
     let mut iterations: u64 = 0;
+    let mut work = round_work();
     loop {
-        let stop = run_one(inout graph, in rules, config, root, iterations, inout records);
+        let stop = run_one(
+            inout graph,
+            in rules,
+            config,
+            root,
+            iterations,
+            inout records,
+            inout work,
+        );
         iterations = iterations +% 1;
         if stop != 0 {
             return (stop, iterations);
@@ -427,21 +458,27 @@ pub fn run_egg(
 // rebuild. Returns the number of rounds that changed the graph.
 pub fn run_rounds(inout graph: EGraph, in rules: Rules, rounds: u64) -> u64 {
     graph.rebuild();
-    let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut work = round_work();
     let mut changed: u64 = 0;
     for round in 0..rounds {
         let nodes_before = graph.raw_len();
-        let mut matches = matches_new();
-        search_all(in graph, in rules, 18446744073709551615, inout matches);
+        search_all(in graph, in rules, 18446744073709551615, inout work.matches);
         let mut unions: u64 = 0;
         for rule in 0..rules.count() {
-            let first_match = u64_at(in matches.rule_start, rule);
-            let end_match = u64_at(in matches.rule_start, rule +% 1);
+            let first_match = u64_at(in work.matches.rule_start, rule);
+            let end_match = u64_at(in work.matches.rule_start, rule +% 1);
             for match_index in first_match..end_match {
-                if !guard_holds(in graph, in rules, rule, in matches, match_index) {
+                if !guard_holds(in graph, in rules, rule, in work.matches, match_index) {
                     continue;
                 }
-                if apply_one(inout graph, in rules, rule, in matches, match_index, inout ids) {
+                if apply_one(
+                    inout graph,
+                    in rules,
+                    rule,
+                    in work.matches,
+                    match_index,
+                    inout work.ids,
+                ) {
                     unions = unions +% 1;
                 }
             }

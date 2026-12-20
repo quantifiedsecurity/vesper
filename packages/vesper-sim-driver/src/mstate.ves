@@ -5,7 +5,7 @@
 // SimPulse. The WAL, the network, the process table and the failure table are
 // @vesper/sim-session's state machines; this file keeps what they do not hold
 // (the payloads of the records and messages) and the names.
-use self::decode::{DECODED, decode};
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/json-doc::json::{
@@ -76,6 +76,8 @@ use @vesper/sim-session::{
 };
 use @vesper/sim-session::failure::FailureTable;
 use @vesper/sim-session::process::ProcessTable;
+use self::decode::{DECODED, decode};
+use self::world::{SimWork, sim_work};
 
 // The members of the model section and their positions in the sequence form.
 const MEMBER_PROCESSES: Str = "processes";
@@ -255,6 +257,7 @@ pub struct NetBox {
 }
 
 pub struct Model {
+    work: SimWork,
     pub procs: ChunkSeq[ChunkSeq[u8]],
     table: ProcessTable,
     pub log_names: ChunkSeq[ChunkSeq[u8]],
@@ -276,6 +279,7 @@ pub struct Model {
 
 // What an operation or a fire answers.
 pub struct Out {
+    work: SimWork,
     pub code: u64,
     // The message of an error, behind its `task: ` words.
     pub message: ChunkSeq[u8],
@@ -301,6 +305,7 @@ pub struct Out {
 
 pub fn out_new() -> Out {
     Out {
+        work: sim_work(),
         code: STEP_IMMEDIATE,
         message: ChunkSeq::new[u8](),
         response: ChunkSeq::new[u8](),
@@ -758,10 +763,11 @@ pub fn model_new(in s: Doc, node: u64) -> Model {
             }
         }
         let mut endpoints: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        endpoints.resize(pairs.len() / OWNER_PAIR_WORDS, 0);
         for i in 0..(pairs.len() / OWNER_PAIR_WORDS) {
             let base = i *% OWNER_PAIR_WORDS;
             let endpoint = word(in pairs.as_slice(), base +% OWNER_PAIR_ENDPOINT);
-            endpoints.push(endpoint);
+            let _ = endpoints.try_set(i, endpoint);
             owners.push(n);
             owners.push(endpoint);
             owners.push(word(in pairs.as_slice(), base +% OWNER_PAIR_PROCESS));
@@ -807,6 +813,34 @@ pub fn model_new(in s: Doc, node: u64) -> Model {
         net_names.push(sink name);
     }
     // The failure rules, as the port's table takes them.
+    let rules = failure_rules(in s, node, in net_names, in log_names);
+    Model {
+        work: sim_work(),
+        procs,
+        table,
+        log_names,
+        log_process,
+        log_delay,
+        logs,
+        net_names,
+        net_timeout,
+        net_unreachable,
+        net_limits,
+        nets,
+        owners,
+        failures: sim_failure_table_new(in rules.as_slice()),
+        max_events,
+        max_epochs,
+        max_instances,
+    }
+}
+
+fn failure_rules(
+    in s: Doc,
+    node: u64,
+    in net_names: ChunkSeq[ChunkSeq[u8]],
+    in log_names: ChunkSeq[ChunkSeq[u8]],
+) -> ChunkSeq[u64] {
     let rule_list = sfield(in s, node, in MEMBER_FAILURES, POS_MODEL_FAILURES);
     let mut rules: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for r in 0..items(in s, rule_list) {
@@ -847,24 +881,7 @@ pub fn model_new(in s: Doc, node: u64) -> Model {
             rules.push(code);
         }
     }
-    Model {
-        procs,
-        table,
-        log_names,
-        log_process,
-        log_delay,
-        logs,
-        net_names,
-        net_timeout,
-        net_unreachable,
-        net_limits,
-        nets,
-        owners,
-        failures: sim_failure_table_new(in rules.as_slice()),
-        max_events,
-        max_epochs,
-        max_instances,
-    }
+    rules
 }
 
 fn take_log(inout m.{logs}: Model, i: u64) -> LogBox {
@@ -1086,12 +1103,26 @@ pub fn op_wal_append(
     in record: Slice[u8],
     inout o.{code, events, message, response}: Out,
 ) {
+    let mut message = take_vector[u8](inout m.work.bytes);
+    op_wal_append_with_buffers(inout m, log, in task, now, in record, inout o, inout message);
+    return_vector[u8](inout m.work.bytes, sink message);
+}
+
+fn op_wal_append_with_buffers(
+    inout m: Model,
+    log: u64,
+    in task: Slice[u8],
+    now: u64,
+    in record: Slice[u8],
+    inout o.{code, events, message, response}: Out,
+    inout message: ChunkSeq[u8],
+) {
     let name = log_name(in m, log);
     let mut b = take_log(inout m, log);
     let checked = wal_state_check_append(in b.wal, record.len());
     if !wal_ok(checked) {
         put_log(inout m, log, sink b);
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.clear();
         let bound = put_wal_error(inout message, checked);
         begin_error(inout o, in name.as_slice(), if bound { STEP_BUDGET } else { STEP_MODEL });
         o.message.extend(in message.as_slice());
@@ -1117,7 +1148,7 @@ pub fn op_wal_append(
         let appended = wal_state_append_bytes(inout b.wal, in record);
         if !wal_ok(appended) {
             put_log(inout m, log, sink b);
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.clear();
             let _ = put_wal_error(inout message, appended);
             begin_error(inout o, in name.as_slice(), STEP_MODEL);
             o.message.extend(in message.as_slice());
@@ -1532,6 +1563,19 @@ pub fn fire_deliver(
     now: u64,
     inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
 ) {
+    let mut response = take_vector[u8](inout m.work.bytes);
+    fire_deliver_with_buffers(inout m, net, message, now, inout o, inout response);
+    return_vector[u8](inout m.work.bytes, sink response);
+}
+
+fn fire_deliver_with_buffers(
+    inout m: Model,
+    net: u64,
+    message: u64,
+    now: u64,
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+    inout response: ChunkSeq[u8],
+) {
     let name = net_name(in m, net);
     let mut b = take_net(inout m, net);
     let to = message_to(in b, message);
@@ -1549,7 +1593,7 @@ pub fn fire_deliver(
             ev_num(inout t, in "at_ns", now);
             ev_close(inout t);
             o.events.push(sink t);
-            let mut response: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            response.clear();
             put_text(inout response, in "{\"Ok\":");
             response.extend(in text.as_slice());
             response.push(CLOSE_BRACE);
@@ -1608,6 +1652,32 @@ pub fn fire_flush(
     now: u64,
     inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
 ) {
+    let mut response = take_vector[u8](inout m.work.bytes);
+    fire_flush_with_buffers(
+        inout m,
+        log,
+        request,
+        generation,
+        epoch,
+        fails,
+        now,
+        inout o,
+        inout response,
+    );
+    return_vector[u8](inout m.work.bytes, sink response);
+}
+
+fn fire_flush_with_buffers(
+    inout m: Model,
+    log: u64,
+    request: u64,
+    generation: u64,
+    epoch: u64,
+    fails: u64,
+    now: u64,
+    inout o.{delivery_kinds, delivery_requests, delivery_responses, delivery_values, events}: Out,
+    inout response: ChunkSeq[u8],
+) {
     let name = log_name(in m, log);
     let mut b = take_log(inout m, log);
     if wal_state_generation(in b.wal) != generation {
@@ -1649,7 +1719,7 @@ pub fn fire_flush(
     ev_num(inout t, in "at_ns", now);
     ev_close(inout t);
     o.events.push(sink t);
-    let mut response: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    response.clear();
     put_text(inout response, in "{\"Ok\":");
     put_decimal(inout response, durable_lsn);
     response.push(CLOSE_BRACE);
@@ -1661,9 +1731,7 @@ pub fn fire_flush(
 fn name_order(in names: Slice[ChunkSeq[u8]]) -> ChunkSeq[u64] {
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut used: ChunkSeq[bool] = ChunkSeq::new[bool]();
-    for _ in 0..names.len() {
-        used.push(false);
-    }
+    used.resize(names.len(), false);
     for _ in 0..names.len() {
         let mut best = NONE;
         for i in 0..names.len() {

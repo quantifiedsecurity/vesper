@@ -8,7 +8,9 @@ use self::dwarf::{
     EVENT_LEAVE,
     EVENT_RESUME,
     EVENT_SAVE,
+    FrameEvents,
     cfi_event,
+    frame_events,
     system_v_program,
 };
 use self::scalar::{
@@ -3141,7 +3143,7 @@ fn frame_registers(
     load: bool,
     offset_register: u32,
 ) {
-    let mut ignored = ChunkSeq::new[u64]();
+    let mut ignored = frame_events(false);
     frame_registers_with_events(inout r#out, in saved, load, false, inout ignored, offset_register);
 }
 
@@ -3150,7 +3152,7 @@ fn frame_registers_with_events(
     in saved: SavedRegisters,
     load: bool,
     record: bool,
-    inout events: ChunkSeq[u64],
+    inout events.{enabled, words}: FrameEvents,
     offset_register: u32,
 ) {
     let mut remaining = saved.mask;
@@ -3205,10 +3207,12 @@ fn emit_tail_arguments(
     in record: Record,
     index: u64,
     frame_bytes: u64,
+    inout sources: ChunkSeq[u32],
 ) -> bool {
     let start = index -% record.right;
     let gp = record.right -% record.extra;
-    let mut sources = ChunkSeq::with_capacity[u32](gp);
+    sources.clear();
+    sources.reserve(gp);
     for target in 0..gp {
         let arg = read_record(in words, start +% target).left;
         let source = location(in locations.as_slice(), arg);
@@ -3521,9 +3525,30 @@ fn patch_table_entry(
     true
 }
 
-pub fn encode_leaf(in words: Slice[u64]) -> ChunkSeq[u8] {
+// Own the three outputs together while encoding a block. Only the requested
+// relocation and unwind streams allocate backing storage.
+pub fn encoded_block(
+    in words: Slice[u64],
+    allow_relocations: bool,
+    darwin: bool,
+    unwind: bool,
+) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u64]) {
     let mut relocations = ChunkSeq::new[u64]();
-    encode(in words, false, inout relocations)
+    let mut program = ChunkSeq::new[u8]();
+    let code = encode_target_program(
+        in words,
+        allow_relocations,
+        darwin,
+        inout relocations,
+        unwind,
+        inout program,
+    );
+    (code, program, relocations)
+}
+
+pub fn encode_leaf(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let (code, _program, _relocations) = encoded_block(in words, false, false, false);
+    code
 }
 
 pub fn encode(
@@ -3570,6 +3595,18 @@ pub fn encode_darwin_function(
     encode_target_program(in words, true, true, inout relocations, true, inout program)
 }
 
+// Retry passes discard the previous layout but reuse its buffers.
+struct EncodingWork {
+    home_aliases: ChunkSeq[u64],
+    call_sites: ChunkSeq[u64],
+    spills: ChunkSeq[u64],
+    restores: ChunkSeq[u64],
+    incoming_bases: ChunkSeq[u64],
+    locations: ChunkSeq[u32],
+    sources: ChunkSeq[u32],
+    events: FrameEvents,
+}
+
 fn encode_target_program(
     in words: Slice[u64],
     allow_relocations: bool,
@@ -3582,10 +3619,21 @@ fn encode_target_program(
     let mut long_tables = false;
     let mut use_callee_registers = true;
     let mut probe_slots: u64 = 0;
+    let mut work = EncodingWork {
+        home_aliases: ChunkSeq::new[u64](),
+        call_sites: ChunkSeq::new[u64](),
+        spills: ChunkSeq::new[u64](),
+        restores: ChunkSeq::new[u64](),
+        incoming_bases: ChunkSeq::new[u64](),
+        locations: ChunkSeq::new[u32](),
+        sources: ChunkSeq::new[u32](),
+        events: frame_events(record),
+    };
+    let relocation_start = relocations.len();
     for attempt in 0..ENCODING_ATTEMPTS {
         let mut retry: Option[Retry] = Option::None;
-        let mut references = ChunkSeq::new[u64]();
-        let mut events = ChunkSeq::new[u64]();
+        relocations.truncate(relocation_start);
+        work.events.words.clear();
         let code = encode_pass(
             in words,
             allocation,
@@ -3595,9 +3643,9 @@ fn encode_target_program(
             allow_relocations,
             darwin,
             inout retry,
-            inout references,
+            inout relocations,
             record,
-            inout events,
+            inout work,
         );
         match retry {
             Option::Some(Retry::Allocate(next)) => allocation = next,
@@ -3606,16 +3654,18 @@ fn encode_target_program(
             Option::Some(Retry::ProbeSlots(pages)) => probe_slots = pages,
             Option::None => {
                 if !code.is_empty() {
-                    relocations.extend(in references.as_slice());
                     if record {
-                        let instructions = system_v_program(in events.as_slice(), code.len(), true);
+                        let instructions = system_v_program(inout work.events, code.len(), true);
                         program.extend(in instructions.as_slice());
                     }
+                } else {
+                    relocations.truncate(relocation_start);
                 }
                 return code;
             },
         };
     }
+    relocations.truncate(relocation_start);
     ChunkSeq::new[u8]()
 }
 
@@ -3630,7 +3680,17 @@ fn encode_pass(
     inout retry: Option[Retry],
     inout relocations: ChunkSeq[u64],
     record: bool,
-    inout events: ChunkSeq[u64],
+    inout work.{
+        call_sites,
+        events.enabled,
+        events.words,
+        home_aliases,
+        incoming_bases,
+        locations,
+        restores,
+        sources,
+        spills
+    }: EncodingWork,
 ) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     if words.len() < HEADER_WORDS {
@@ -3728,7 +3788,7 @@ fn encode_pass(
     let mut home_candidates: u32 = 0;
     let mut unpromotable_homes: u32 = 0;
     let mut home_cells = ChunkSeq::new[HomeCell]();
-    let mut home_aliases = ChunkSeq::new[u64]();
+    work.home_aliases.clear();
     let mut normal_returns: u64 = 0;
     if register_home {
         for index in 0..HOME_REGISTERS {
@@ -3778,7 +3838,7 @@ fn encode_pass(
         }
         arguments_end = index +% 1;
     }
-    let mut call_sites = ChunkSeq::new[u64]();
+    work.call_sites.clear();
     let mut max_live_across_calls: u64 = 0;
     for reverse in 0..count {
         let index = (count -% 1) -% reverse;
@@ -3890,7 +3950,7 @@ fn encode_pass(
             live_values = live_values -% 1;
         }
         if calls {
-            call_sites.push(value);
+            work.call_sites.push(value);
             if live_values > max_live_across_calls {
                 max_live_across_calls = live_values;
             }
@@ -3946,7 +4006,7 @@ fn encode_pass(
                             }
                             if !store && last <= next_store {
                                 // Until the next store, the home itself holds this SSA value.
-                                home_aliases.push(index);
+                                work.home_aliases.push(index);
                             }
                         },
                         Option::None => frame_used = true,
@@ -4045,14 +4105,14 @@ fn encode_pass(
         return r#out;
     }
 
-    let has_calls = !call_sites.is_empty();
+    let has_calls = !work.call_sites.is_empty();
     // With just one call, moving an incoming argument out of its ABI
     // register costs an extra instruction. Keep those arguments in the
     // caller-save area. Computed values can be produced directly in a
     // nonvolatile register, making them recoverable at a suspended call.
-    let preserve_arguments = call_sites.len() >= CALLS_FOR_SAVED_ARGUMENTS;
+    let preserve_arguments = work.call_sites.len() >= CALLS_FOR_SAVED_ARGUMENTS;
     if has_calls && !preserve_arguments {
-        let call = call_sites.try_get(0).unwrap_or(values);
+        let call = work.call_sites.try_get(0).unwrap_or(values);
         for arg in 0..args {
             if last_read(in ends.as_slice(), arg) > call {
                 max_live_across_calls = max_live_across_calls -% 1;
@@ -4143,7 +4203,7 @@ fn encode_pass(
     if spill_mode || adjustment != 0 {
         push32(inout r#out, stack_adjust(SUB_IMM, adjustment));
         if record {
-            cfi_event(inout events, EVENT_ENTER, r#out.len(), frame_size, 0);
+            cfi_event(inout work.events, EVENT_ENTER, r#out.len(), frame_size, 0);
         }
         // The frame is already allocated, so these pages lie within it.
         if spill_mode {
@@ -4161,14 +4221,20 @@ fn encode_pass(
     if has_calls {
         memory(inout r#out, false, QWORD_BITS, SP, LINK_REGISTER, link_slot);
         if record {
-            cfi_event(inout events, EVENT_SAVE, r#out.len(), widen_u64(LINK_REGISTER), link_slot);
+            cfi_event(
+                inout work.events,
+                EVENT_SAVE,
+                r#out.len(),
+                widen_u64(LINK_REGISTER),
+                link_slot,
+            );
         }
     }
     if frame_record != NO_VALUE {
         memory(inout r#out, false, QWORD_BITS, SP, FRAME_POINTER, frame_record);
         if record {
             cfi_event(
-                inout events,
+                inout work.events,
                 EVENT_SAVE,
                 r#out.len(),
                 widen_u64(FRAME_POINTER),
@@ -4177,16 +4243,17 @@ fn encode_pass(
         }
         stack_offset_address(inout r#out, FRAME_POINTER, frame_record);
     }
-    frame_registers_with_events(inout r#out, in callee, false, record, inout events, SCRATCH);
+    frame_registers_with_events(inout r#out, in callee, false, record, inout work.events, SCRATCH);
     let register_mask = if spill_mode {
         SPILL_REGISTER_MASK
     } else {
         CALLER_REGISTER_MASK
     };
-    let mut spills = ChunkSeq::new[u64]();
-    let mut restores = ChunkSeq::new[u64]();
-    let mut incoming_bases = ChunkSeq::new[u64]();
-    let mut locations = ChunkSeq::with_capacity[u32](values);
+    work.spills.clear();
+    work.restores.clear();
+    work.incoming_bases.clear();
+    work.locations.clear();
+    work.locations.reserve(values);
     let mut used: u32 = 0;
     let mut vector_used: u32 = 0;
     let mut flags_for_next: Option[u32] = Option::None;
@@ -4194,13 +4261,13 @@ fn encode_pass(
     let mut labels = ChunkSeq::new[Label]();
     let mut fixups = ChunkSeq::new[LabelBranch]();
     let mut table_fixups = ChunkSeq::new[TableFixup]();
-    let mut remaining_aliases = home_aliases.len();
-    let mut next_alias = home_aliases.try_get(remaining_aliases -% 1).unwrap_or(count);
+    let mut remaining_aliases = work.home_aliases.len();
+    let mut next_alias = work.home_aliases.try_get(remaining_aliases -% 1).unwrap_or(count);
     let mut remaining_folds = address_folds.len();
     let no_fold = AddressFold { consumer: count, base: NO_VALUE, index: NO_VALUE, displacement: 0 };
     let mut next_fold = address_folds.try_get(remaining_folds -% 1).unwrap_or(no_fold);
-    let mut remaining_calls = call_sites.len();
-    let mut next_call = call_sites.try_get(remaining_calls -% 1).unwrap_or(values);
+    let mut remaining_calls = work.call_sites.len();
+    let mut next_call = work.call_sites.try_get(remaining_calls -% 1).unwrap_or(values);
     if labeled {
         for index in 0..count {
             labels.push(Label { address: NO_VALUE, block: false });
@@ -4221,7 +4288,7 @@ fn encode_pass(
             }
             used = used | sh(1, assigned);
         }
-        locations.push(assigned);
+        work.locations.push(assigned);
     }
     for index in 0..count {
         let value = args +% index;
@@ -4250,21 +4317,29 @@ fn encode_pass(
                 && !overflow_live
                 && r.op != VECTOR_LOAD)
         {
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if r.op == FENCE {
             push32(inout r#out, DMB_ISH);
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if r.op == SPECTRE_BARRIER {
             push32(inout r#out, CSDB);
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if r.op == TAIL_CALL {
-            if !emit_tail_arguments(inout r#out, in words, in locations, in r, index, frame_bytes) {
+            if !emit_tail_arguments(
+                inout r#out,
+                in words,
+                in work.locations,
+                in r,
+                index,
+                frame_bytes,
+                inout work.sources,
+            ) {
                 return ChunkSeq::new[u8]();
             }
             emit_epilogue(
@@ -4273,18 +4348,18 @@ fn encode_pass(
                 spill_mode,
                 link_slot,
                 in callee,
-                inout restores,
+                inout work.restores,
             );
             relocations.push(r#out.len());
             relocations.push(ARM64_CALL);
             relocations.push(r.left);
             push32(inout r#out, JUMP);
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         let call_result = if calls {
             remaining_calls = remaining_calls -% 1;
-            next_call = call_sites.try_get(remaining_calls -% 1).unwrap_or(values);
+            next_call = work.call_sites.try_get(remaining_calls -% 1).unwrap_or(values);
             let start = index -% r.right;
             for arg in 0..r.right {
                 let source = read_record(in words, start +% arg).left;
@@ -4293,7 +4368,7 @@ fn encode_pass(
                     in ends,
                     source,
                     value,
-                    location(in locations.as_slice(), source),
+                    location(in work.locations.as_slice(), source),
                 );
             }
             if indirect_call(r.extra) {
@@ -4302,13 +4377,13 @@ fn encode_pass(
                     in ends,
                     r.left,
                     value,
-                    location(in locations.as_slice(), r.left),
+                    location(in work.locations.as_slice(), r.left),
                 );
             }
             let reg = match emit_call(
                 inout r#out,
                 in words,
-                in locations,
+                in work.locations,
                 in r,
                 index,
                 used & CALLER_REGISTER_MASK,
@@ -4321,7 +4396,7 @@ fn encode_pass(
                 Option::None => return ChunkSeq::new[u8](),
             };
             if !live {
-                locations.push(UNASSIGNED);
+                work.locations.push(UNASSIGNED);
                 continue;
             }
             reg
@@ -4339,7 +4414,7 @@ fn encode_pass(
                 r.left,
                 Label { address: r#out.len(), block: r.op == BLOCK_LABEL },
             );
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if r.op == JUMP_LABEL {
@@ -4353,7 +4428,7 @@ fn encode_pass(
                 fixups.push(LabelBranch { branch, target: r.left, block: true });
                 push32(inout r#out, JUMP);
             }
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         let mut index_location = UNASSIGNED;
@@ -4366,7 +4441,7 @@ fn encode_pass(
                     r.extra = next_fold.displacement;
                 }
             } else {
-                index_location = location(in locations.as_slice(), next_fold.index);
+                index_location = location(in work.locations.as_slice(), next_fold.index);
                 used = expire(used, in ends, next_fold.index, value, index_location);
             }
             remaining_folds = remaining_folds -% 1;
@@ -4378,17 +4453,17 @@ fn encode_pass(
             operands(in r, returns).unwrap_or(0)
         };
         let left = if n >= 1 {
-            location(in locations.as_slice(), r.left)
+            location(in work.locations.as_slice(), r.left)
         } else {
             UNASSIGNED
         };
         let right = if n >= 2 {
-            location(in locations.as_slice(), r.right)
+            location(in work.locations.as_slice(), r.right)
         } else {
             UNASSIGNED
         };
         let extra = if n == 3 {
-            location(in locations.as_slice(), r.extra)
+            location(in work.locations.as_slice(), r.extra)
         } else {
             UNASSIGNED
         };
@@ -4423,7 +4498,7 @@ fn encode_pass(
             };
             if r.op == VECTOR_STORE {
                 memory(inout r#out, false, VECTOR_BITS, lhs, rhs, r.extra);
-                locations.push(UNASSIGNED);
+                work.locations.push(UNASSIGNED);
                 continue;
             }
             let available = VECTOR_REGISTER_MASK & ~vector_used;
@@ -4448,7 +4523,7 @@ fn encode_pass(
                     retry = Option::Some(Retry::Allocate(Allocation::Spills));
                     return ChunkSeq::new[u8]();
                 }
-                match allocate_vector_spill(inout spills, frame_bytes, value, last) {
+                match allocate_vector_spill(inout work.spills, frame_bytes, value, last) {
                     Option::Some(spill) => spill,
                     Option::None => {
                         if callee_mask != 0 {
@@ -4543,7 +4618,7 @@ fn encode_pass(
                     spill_offset(frame_bytes, assigned),
                 );
             }
-            locations.push(assigned);
+            work.locations.push(assigned);
             continue;
         }
         if stored != 0 || r.op == ATOMIC_STORE {
@@ -4575,7 +4650,7 @@ fn encode_pass(
                     memory(inout r#out, false, stored, address, source, r.extra);
                 }
             }
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         let mut lhs = if vector_left {
@@ -4597,17 +4672,17 @@ fn encode_pass(
             };
             push32(inout r#out, skip | sh(SKIP_TRAP_DISPLACEMENT, BRANCH_IMM19_SHIFT) | lhs);
             push32(inout r#out, TRAP_INSTRUCTION);
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if checked && !live {
             emit_checked(inout r#out, in r, ZERO, lhs, rhs, overflow_live);
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if atomic && !live {
             emit_atomic(inout r#out, in r, SCRATCH, lhs, rhs, third);
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if division {
@@ -4623,7 +4698,7 @@ fn encode_pass(
             }
             division_checks(inout r#out, in r, lhs, rhs);
             if !live {
-                locations.push(UNASSIGNED);
+                work.locations.push(UNASSIGNED);
                 continue;
             }
         }
@@ -4647,7 +4722,7 @@ fn encode_pass(
             if !long_tables && r.right % SHORT_ENTRIES_PER_INSTRUCTION != 0 {
                 push16(inout r#out, 0);
             }
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if conditional_branch(r.op) {
@@ -4668,7 +4743,7 @@ fn encode_pass(
                 depth = depth +% 1;
             }
             push32(inout r#out, instruction);
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         if r.op == EARLY_RETURN || r.op == BLOCK_RETURN {
@@ -4684,7 +4759,7 @@ fn encode_pass(
                     spill_mode,
                     link_slot,
                     in callee,
-                    inout restores,
+                    inout work.restores,
                 );
             }
             if r.op == EARLY_RETURN {
@@ -4697,7 +4772,7 @@ fn encode_pass(
                     Option::None => return ChunkSeq::new[u8](),
                 };
             }
-            locations.push(UNASSIGNED);
+            work.locations.push(UNASSIGNED);
             continue;
         }
         let overflow_cc = if r.op == OVERFLOW_FLAG {
@@ -4716,7 +4791,7 @@ fn encode_pass(
                 && next.right != value
             {
                 // The high operation reads carry directly from NZCV.
-                locations.push(UNASSIGNED);
+                work.locations.push(UNASSIGNED);
                 continue;
             }
             if next.left == value
@@ -4734,7 +4809,7 @@ fn encode_pass(
                         Option::Some(condition(r.extra))
                     },
                 };
-                locations.push(UNASSIGNED);
+                work.locations.push(UNASSIGNED);
                 continue;
             }
         }
@@ -4745,9 +4820,9 @@ fn encode_pass(
         };
         if index == next_alias {
             remaining_aliases = remaining_aliases -% 1;
-            next_alias = home_aliases.try_get(remaining_aliases -% 1).unwrap_or(count);
+            next_alias = work.home_aliases.try_get(remaining_aliases -% 1).unwrap_or(count);
             if home != UNASSIGNED {
-                locations.push(home);
+                work.locations.push(home);
                 continue;
             }
         }
@@ -4775,12 +4850,12 @@ fn encode_pass(
         } else if spill_mode {
             match rematerialized_constant(in r) {
                 Option::Some(instruction) => {
-                    locations.push(instruction);
+                    work.locations.push(instruction);
                     continue;
                 },
                 Option::None => (),
             };
-            match allocate_spill(inout spills, frame_bytes, value, last) {
+            match allocate_spill(inout work.spills, frame_bytes, value, last) {
                 Option::Some(spill) => spill,
                 Option::None => {
                     if callee_mask != 0 {
@@ -4794,7 +4869,7 @@ fn encode_pass(
                 && home_mask != 0
                 && worth_spilling_with_homes(
                     in words,
-                    in home_aliases.as_slice(),
+                    in work.home_aliases.as_slice(),
                     homes,
                     normal_returns,
                 )
@@ -4808,7 +4883,7 @@ fn encode_pass(
             retry = Option::Some(Retry::Allocate(next));
             return ChunkSeq::new[u8]();
         };
-        locations.push(assigned);
+        work.locations.push(assigned);
         let dest = if assigned >= SPILL_BASE {
             SPILL_RESULT
         } else {
@@ -4853,7 +4928,7 @@ fn encode_pass(
             if spill_mode {
                 // The spill count is known after allocation. Patch this base
                 // to the caller's SP together with the prologue and epilogues.
-                incoming_bases.push(r#out.len());
+                work.incoming_bases.push(r#out.len());
                 push32(inout r#out, ADD_IMM | sh(SP, RN_SHIFT) | SECOND_SCRATCH);
                 memory(inout r#out, true, r.extra, SECOND_SCRATCH, dest, r.left);
             } else {
@@ -4930,13 +5005,13 @@ fn encode_pass(
     } else if !terminal_call {
         let low = materialize(
             inout r#out,
-            location(in locations.as_slice(), result),
+            location(in work.locations.as_slice(), result),
             SPILL_LEFT,
             frame_bytes,
         );
         let high = materialize(
             inout r#out,
-            location(in locations.as_slice(), second),
+            location(in work.locations.as_slice(), second),
             SPILL_RIGHT,
             frame_bytes,
         );
@@ -4949,12 +5024,12 @@ fn encode_pass(
             spill_mode,
             link_slot,
             in callee,
-            inout restores,
+            inout work.restores,
         );
     }
     if spill_mode {
         let size = allocation_size(align_up(
-            frame_bytes +% (spills.len() *% HOME_WORD_BYTES),
+            frame_bytes +% (work.spills.len() *% HOME_WORD_BYTES),
             STACK_ALIGNMENT,
         ));
         let pages = size / FRAME_PAGE_BYTES;
@@ -4979,18 +5054,18 @@ fn encode_pass(
         if record {
             // The prologue event is first. Its allocation must include
             // precisely the spill slots the final allocation pass used.
-            let _ = events.try_set(EVENT_FIRST, size);
+            let _ = work.events.words.try_set(EVENT_FIRST, size);
         }
-        for index in 0..incoming_bases.len() {
-            let offset = incoming_bases.try_get(index).unwrap_or(0);
+        for index in 0..work.incoming_bases.len() {
+            let offset = work.incoming_bases.try_get(index).unwrap_or(0);
             write_instruction(
                 inout r#out,
                 offset,
                 ADD_IMM | adjusted | sh(SP, RN_SHIFT) | SECOND_SCRATCH,
             );
         }
-        for index in 0..restores.len() {
-            match restores.try_get(index) {
+        for index in 0..work.restores.len() {
+            match work.restores.try_get(index) {
                 Option::Some(offset) =>
                     write_instruction(inout r#out, offset, stack_adjust(ADD_IMM, adjusted)),
                 Option::None => return ChunkSeq::new[u8](),
@@ -5000,10 +5075,10 @@ fn encode_pass(
     if record {
         // Each ADD SP is followed by one RET or tail branch. The body
         // resumes after that instruction if another block follows it.
-        for offset in restores.as_slice() {
+        for offset in work.restores.as_slice() {
             let leave = offset +% INSTRUCTION_BYTES;
-            cfi_event(inout events, EVENT_LEAVE, leave, 0, 0);
-            cfi_event(inout events, EVENT_RESUME, leave +% INSTRUCTION_BYTES, 0, 0);
+            cfi_event(inout work.events, EVENT_LEAVE, leave, 0, 0);
+            cfi_event(inout work.events, EVENT_RESUME, leave +% INSTRUCTION_BYTES, 0, 0);
         }
     }
     r#out

@@ -8,7 +8,7 @@
 // `SemanticHeaders`: struct fields in declaration order, map entries in key
 // order, enums externally tagged. When the caller hashes the bytes itself
 // (through hash-sys), the digest is left out: `C ` alone.
-use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/hash::blake3::{blake3, digest_byte};
 use self::json::{byte, put_string, put_u64};
 
 const SIGNATURE_SCHEMA: Str = "vesper.editor.checked-signature/2";
@@ -214,7 +214,15 @@ fn push_effect_args(
 
 // `unresolved_type`: an `Infer` anywhere, or more nodes than its budget,
 // visited in its stack order.
-fn unresolved(in b: Slice[u8], root: u64) -> bool {
+// Use the suffix after the saved signature keys for the traversal stack.
+fn unresolved(inout stack: ChunkSeq[u64], in b: Slice[u8], root: u64) -> bool {
+    let base = stack.len();
+    let result = unresolved_from(inout stack, base, in b, root);
+    stack.truncate(base);
+    result
+}
+
+fn unresolved_from(inout stack: ChunkSeq[u64], base: u64, in b: Slice[u8], root: u64) -> bool {
     // A leaf answers without a stack: `Infer` is unresolved, a literal or
     // a name or tuple with no arguments is not.
     let root_tag = at(in b, root);
@@ -233,12 +241,11 @@ fn unresolved(in b: Slice[u8], root: u64) -> bool {
             return false;
         }
     }
-    let mut stack = ChunkSeq::new[u64]();
     stack.push(root);
     let mut remaining = TYPE_NODE_BUDGET;
     loop {
         let n = stack.len();
-        if n == 0 {
+        if n == base {
             break;
         }
         let pos = stack.try_get(n -% 1).unwrap_or(0);
@@ -281,7 +288,7 @@ fn unresolved(in b: Slice[u8], root: u64) -> bool {
         } else if tag == TYPE_ROW && !push_effect_args(in b, inout p, inout stack, remaining) {
             return true;
         }
-        if stack.len() > remaining {
+        if (stack.len() -% base) > remaining {
             return true;
         }
     }
@@ -290,7 +297,7 @@ fn unresolved(in b: Slice[u8], root: u64) -> bool {
 
 // `unresolved_effects`: any instance argument unresolved. `pos` is left
 // after the effects.
-fn unresolved_effects(in b: Slice[u8], inout pos: u64) -> bool {
+fn unresolved_effects(inout keys: ChunkSeq[u64], in b: Slice[u8], inout pos: u64) -> bool {
     let instances = next(in b, inout pos);
     let mut found = false;
     for i in 0..instances {
@@ -299,7 +306,7 @@ fn unresolved_effects(in b: Slice[u8], inout pos: u64) -> bool {
         text(in b, inout pos);
         let args = next(in b, inout pos);
         for k in 0..args {
-            if !found && unresolved(in b, pos) {
+            if !found && unresolved(inout keys, in b, pos) {
                 found = true;
             }
             pos = type_end(in b, pos);
@@ -330,7 +337,7 @@ copy struct Header {
 }
 
 // Reads the function record at `pos` for the checks; `pos` is left after it.
-fn header(in b: Slice[u8], inout pos: u64) -> Header {
+fn header(inout keys: ChunkSeq[u64], in b: Slice[u8], inout pos: u64) -> Header {
     let k = text(in b, inout pos);
     text(in b, inout pos);
     next(in b, inout pos);
@@ -350,14 +357,14 @@ fn header(in b: Slice[u8], inout pos: u64) -> Header {
         for j in 0..projections {
             next(in b, inout pos);
         }
-        if !params_unresolved && unresolved(in b, pos) {
+        if !params_unresolved && unresolved(inout keys, in b, pos) {
             params_unresolved = true;
         }
         pos = type_end(in b, pos);
     }
     let result = pos;
     pos = type_end(in b, pos);
-    let effects_unresolved = unresolved_effects(in b, inout pos);
+    let effects_unresolved = unresolved_effects(inout keys, in b, inout pos);
     let has_body = next(in b, inout pos) == 1;
     Header { key: k, params_unresolved, result, effects_unresolved, has_body }
 }
@@ -370,7 +377,7 @@ fn put_u128(inout o: ChunkSeq[u8], hi: u64, lo: u64) {
         put_u64(inout o, lo);
         return;
     }
-    let mut digits = ChunkSeq::new[u8]();
+    let start = o.len();
     let mut h = hi;
     let mut l = lo;
     loop {
@@ -393,11 +400,17 @@ fn put_u128(inout o: ChunkSeq[u8], hi: u64, lo: u64) {
         r = cur % DECIMAL;
         h = wrapping_shl_u64(q3, HALF_WORD_BITS) | q2;
         l = wrapping_shl_u64(q1, HALF_WORD_BITS) | q0;
-        digits.push(ZERO_DIGIT +% wrapping_u8(r));
+        o.push(ZERO_DIGIT +% wrapping_u8(r));
     }
-    let n = digits.len();
-    for i in 0..n {
-        o.push(digits.try_get((n -% 1) -% i).unwrap_or(0));
+    let mut left = start;
+    let mut right = o.len() -% 1;
+    while left < right {
+        let a = o.try_get(left).unwrap_or(0);
+        let b = o.try_get(right).unwrap_or(0);
+        o.try_set(left, b);
+        o.try_set(right, a);
+        left = left +% 1;
+        right = right -% 1;
     }
 }
 
@@ -850,7 +863,7 @@ pub fn signature(
     let mut p = fn_at;
     let mut r = result_at;
     for i in 0..functions {
-        let f = header(in b, inout p);
+        let f = header(inout keys, in b, inout p);
         if f.has_body {
             let mut found = false;
             let mut result_type: u64 = 0;
@@ -871,7 +884,7 @@ pub fn signature(
                     break;
                 }
             }
-            if !found || unresolved(in b, result_type) {
+            if !found || unresolved(inout keys, in b, result_type) {
                 refuse(inout o, in "actual function result is unresolved or unavailable");
                 return;
             }
@@ -897,7 +910,7 @@ pub fn signature(
             let fields = next(in b, inout p);
             for j in 0..fields {
                 text(in b, inout p);
-                if unresolved(in b, p) {
+                if unresolved(inout keys, in b, p) {
                     refuse(inout o, in "ADT field type is unresolved");
                     return;
                 }
@@ -922,9 +935,9 @@ pub fn signature(
         skip_generics(in b, inout p);
         let ops = next(in b, inout p);
         for j in 0..ops {
-            let op = header(in b, inout p);
+            let op = header(inout keys, in b, inout p);
             if op.has_body
-                || unresolved(in b, op.result)
+                || unresolved(inout keys, in b, op.result)
                 || op.params_unresolved
                 || op.effects_unresolved
             {
@@ -975,10 +988,9 @@ pub fn signature(
     }
     lit(inout o, in "C ");
     if port_digest {
-        let mut digest = ChunkSeq::new[u8]();
-        digest_bytes(blake3(in h.as_slice()), inout digest);
+        let digest = blake3(in h.as_slice());
         for i in 0..DIGEST_BYTES {
-            let d = digest.try_get(i).unwrap_or(0);
+            let d = digest_byte(digest, i).unwrap_or(0);
             o.push(hex(d >> NIBBLE_BITS));
             o.push(hex(d & NIBBLE));
         }

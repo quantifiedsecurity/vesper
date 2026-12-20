@@ -2,6 +2,7 @@
 // and exact authored bytes; the host checks the same graph before linting.
 use @vesper/stage2::{
     ForeignSource,
+    LibraryFront,
     discover_graph_compact,
     load_lint_graph_compact,
     ModuleOverlay,
@@ -32,8 +33,10 @@ use @vesper/driver-front::host::{
     dh_lint_graph_check,
     dh_lint_has_sugar,
     dh_lint_module_base,
+    dh_lint_needs_width_prelude,
     dh_lint_package_clean,
     dh_lint_root_declarations,
+    dh_lint_root_expansion,
     dh_lint_root_paths,
     dh_lint_standalone_graph,
     dh_prepare_lint_graph,
@@ -81,6 +84,7 @@ use @vesper/lint-engine::{
     exceeds_projection_limit,
     lens_candidate,
     lint_compiler_plan_with_origin,
+    lint_engine_structure_ok,
     lint_indexed_module,
     lint_offset,
     lint_prepare_checked_graph_with_origin,
@@ -771,10 +775,7 @@ pub fn package_retry(
         in texts,
         false,
     )?;
-    let mut bases = ChunkSeq::with_capacity[u64](front.modules.len());
-    for module in front.modules.as_slice() {
-        bases.push(module.base);
-    }
+    let bases = module_bases(in front);
     let mut modules = empty_lint_modules();
     let (result, why) = stage2_lower_lint_front(sink front, inout modules);
     let lowered = match result {
@@ -895,10 +896,13 @@ pub fn lint_package_paths(
                 let override_dir = lint_override_dir(in root);
                 let with_overrides = checked == LintGraphCheck::LintGraphClean
                     && @vesper-std/fs::is_dir_path(in override_dir.as_slice());
-                let bridge_fix = !report
-                    && checked == LintGraphCheck::LintGraphClean
-                    && dh_has_vsys(in session);
-                if checked == LintGraphCheck::LintGraphDeclined || with_overrides || bridge_fix {
+                // For an expanded foreign module keep the checked Bridge
+                // session and use the compiler's expansion map for reports.
+                // Imported sugar alone leaves the caller's catalog intact.
+                let bridge_replay = checked == LintGraphCheck::LintGraphClean
+                    && dh_has_vsys(in session)
+                    && (!report || dh_lint_root_expansion(in session));
+                if checked == LintGraphCheck::LintGraphDeclined || with_overrides || bridge_replay {
                     let declined = checked == LintGraphCheck::LintGraphDeclined;
                     if dh_has_vsys(in session) {
                         buffers.checked_sessions.push(sink session);
@@ -935,13 +939,30 @@ pub fn lint_package_paths(
                     paths.extend(in path.as_slice());
                 }
                 if let Option::Some(ast) = dh_session_ast(in session, in "") {
-                    if !dh_has_vsys(in session)
-                        && (exceeds_projection_limit(in ast)
-                            || (report
-                                && ((count > 1 && !lint_structure_ok(in ast))
-                                    || dh_lint_root_declarations(in session))))
+                    // Merged Bridge graphs may include declarations which
+                    // the merged fact encoder cannot represent. Reuse the
+                    // checked descriptors and index the original modules.
+                    if report && dh_has_vsys(in session) && !lint_engine_structure_ok(in ast) {
+                        buffers.checked_sessions.push(sink session);
+                        buffers.ordinary_result = Option::Some(LintGraphCheck::LintGraphClean);
+                        return PackagePaths::LintPathsCompiler;
+                    }
+                    // The ordinary graph does not carry generated integer
+                    // intrinsics. The compiler loader supplies them even
+                    // when Bridge dependencies require a checked session.
+                    let bridge = dh_has_vsys(in session);
+                    if dh_lint_needs_width_prelude(in ast)
+                        || (!bridge
+                            && (exceeds_projection_limit(in ast)
+                                || (report
+                                    && ((count > 1 && !lint_structure_ok(in ast))
+                                        || dh_lint_root_declarations(in session)))))
                     {
-                        stage2_heap_reset(scratch);
+                        if bridge {
+                            buffers.checked_sessions.push(sink session);
+                        } else {
+                            stage2_heap_reset(scratch);
+                        }
                         buffers.ordinary_result = Option::Some(LintGraphCheck::LintGraphClean);
                         return PackagePaths::LintPathsCompiler;
                     }
@@ -1157,10 +1178,7 @@ pub fn compiler_paths(
     let mut kept = operator_storage();
     let scratch = stage2_heap_mark();
     let front = assemble_lint_library_front(in encoded.as_slice(), in sources, in texts, fix)?;
-    let mut bases = ChunkSeq::with_capacity[u64](front.modules.len());
-    for module in front.modules.as_slice() {
-        bases.push(module.base);
-    }
+    let bases = module_bases(in front);
     let mut modules = empty_lint_modules();
     let (result, why) = if fix {
         stage2_lower_library_front(sink front, false)
@@ -1274,10 +1292,7 @@ pub fn standalone_compiler_report(
         in ChunkSeq::new[ChunkSeq[u8]](),
         false,
     )?;
-    let mut bases = ChunkSeq::with_capacity[u64](front.modules.len());
-    for module in front.modules.as_slice() {
-        bases.push(module.base);
-    }
+    let bases = module_bases(in front);
     let mut modules = empty_lint_modules();
     let (result, _why) = stage2_lower_lint_front(sink front, inout modules);
     let lowered = result?;
@@ -1381,6 +1396,7 @@ pub fn compiler_report(
             in source,
             in sites.as_slice(),
             in original,
+            in compiled,
             json,
             in config,
             in origin,
@@ -2913,4 +2929,12 @@ fn checked_graph_equivalence(
     let new_ast = dh_session_ast(in candidate, in new_text.as_str())?;
     let new = lint_sugar_world(in new_text.as_str(), in new_ast, native_regions)?;
     Option::Some(checked_sugar_equivalent(in old, in new))
+}
+
+fn module_bases(in front: LibraryFront) -> ChunkSeq[u64] {
+    let mut bases = ChunkSeq::with_capacity[u64](front.modules.len());
+    for module in front.modules.as_slice() {
+        bases.push(module.base);
+    }
+    bases
 }

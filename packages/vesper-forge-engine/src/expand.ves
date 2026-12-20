@@ -321,6 +321,8 @@ pub struct Tree {
     pub c: ChunkSeq[u64],
     pub d: ChunkSeq[u64],
     pub e: ChunkSeq[u64],
+    // Children awaiting the closing delimiter of each nested expression.
+    pending: ChunkSeq[u64],
     pub kids: ChunkSeq[u64],
 }
 
@@ -332,6 +334,7 @@ pub fn tree_new() -> Tree {
         c: ChunkSeq::new[u64](),
         d: ChunkSeq::new[u64](),
         e: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[u64](),
         kids: ChunkSeq::new[u64](),
     }
 }
@@ -496,14 +499,14 @@ fn parse_inner(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
         }
         let open = p.pos;
         p.pos = p.pos +% 1;
-        let mut args: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mark = t.pending.len();
         if !(p.pos < f.class.len() && class_at(in f, p.pos) == F_CLOSE_PAREN) {
             loop {
                 let a = parse_expr(inout p, in f, in src, inout t);
                 if p.failed {
                     return NONE;
                 }
-                args.push(a);
+                t.pending.push(a);
                 if !eat(inout p, in f, F_COMMA) {
                     break;
                 }
@@ -514,8 +517,10 @@ fn parse_inner(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
             return NONE;
         }
         let first_arg = t.kids.len();
-        t.kids.extend(in args.as_slice());
-        n = node(inout t, N_CALL, n, open, close, first_arg, args.len());
+        let count = t.pending.len() -% mark;
+        t.kids.extend(in t.pending[mark..t.pending.len()]);
+        t.pending.truncate(mark);
+        n = node(inout t, N_CALL, n, open, close, first_arg, count);
     }
     n
 }
@@ -537,8 +542,8 @@ fn parse_paren(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
         }
         return first;
     }
-    let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    values.push(first);
+    let mark = t.pending.len();
+    t.pending.push(first);
     loop {
         if p.pos < f.class.len() && class_at(in f, p.pos) == F_CLOSE_PAREN {
             break;
@@ -550,7 +555,7 @@ fn parse_paren(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
         if p.failed {
             return NONE;
         }
-        values.push(v);
+        t.pending.push(v);
         if !eat(inout p, in f, F_COMMA) {
             break;
         }
@@ -560,13 +565,15 @@ fn parse_paren(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
         return NONE;
     }
     let first_value = t.kids.len();
-    t.kids.extend(in values.as_slice());
-    node(inout t, N_TUPLE, open, close, first_value, values.len(), 0)
+    let count = t.pending.len() -% mark;
+    t.kids.extend(in t.pending[mark..t.pending.len()]);
+    t.pending.truncate(mark);
+    node(inout t, N_TUPLE, open, close, first_value, count, 0)
 }
 
 fn parse_block(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
     let open = expect(inout p, in f, F_OPEN_BRACE);
-    let mut stmts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mark = t.pending.len();
     let mut tail = NONE;
     loop {
         if p.pos >= f.class.len() {
@@ -592,14 +599,16 @@ fn parse_block(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
             if p.failed {
                 return NONE;
             }
-            stmts.push(node(inout t, N_LET, binder, value, NONE, 0, 0));
+            let statement = node(inout t, N_LET, binder, value, NONE, 0, 0);
+            t.pending.push(statement);
         } else {
             let e = parse_expr(inout p, in f, in src, inout t);
             if p.failed {
                 return NONE;
             }
             if eat(inout p, in f, F_SEMI) {
-                stmts.push(node(inout t, N_STMT, e, 0, 0, 0, 0));
+                let statement = node(inout t, N_STMT, e, 0, 0, 0, 0);
+                t.pending.push(statement);
             } else {
                 tail = e;
                 break;
@@ -611,8 +620,10 @@ fn parse_block(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
         return NONE;
     }
     let first_stmt = t.kids.len();
-    t.kids.extend(in stmts.as_slice());
-    node(inout t, N_BLOCK, open, close, first_stmt, stmts.len(), tail)
+    let count = t.pending.len() -% mark;
+    t.kids.extend(in t.pending[mark..t.pending.len()]);
+    t.pending.truncate(mark);
+    node(inout t, N_BLOCK, open, close, first_stmt, count, tail)
 }
 
 // The whole fragment parses as one expression.

@@ -29,7 +29,9 @@ use self::answer::{
     Answer,
     Found,
     analysis_unavailable,
+    begin_unavailable,
     document_uri,
+    end_unavailable,
     find_document,
     invalid_params,
 };
@@ -194,7 +196,7 @@ fn request_input(
     in uri: Slice[u8],
     in text: Slice[u8],
     kind: u64,
-    in positions: ChunkSeq[u64],
+    in positions: Slice[u64],
     in diagnostics: ChunkSeq[u64],
 ) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
@@ -222,19 +224,19 @@ fn request_input(
     // The completion positions, the hover positions, the inlay ranges.
     if kind == KIND_COMPLETION {
         put_word(inout o, 1);
-        put_words(inout o, in positions.as_slice());
+        put_words(inout o, in positions);
     } else {
         put_word(inout o, 0);
     }
     if kind == KIND_HOVER {
         put_word(inout o, 1);
-        put_words(inout o, in positions.as_slice());
+        put_words(inout o, in positions);
     } else {
         put_word(inout o, 0);
     }
     if kind == KIND_INLAY {
         put_word(inout o, 1);
-        put_words(inout o, in positions.as_slice());
+        put_words(inout o, in positions);
     } else {
         put_word(inout o, 0);
     }
@@ -337,7 +339,7 @@ fn lens_answer(
     in docs: Slice[u8],
     found: Found,
     kind: u64,
-    in positions: ChunkSeq[u64],
+    in positions: Slice[u64],
     inout result: ChunkSeq[u8],
 ) -> u64 {
     let text_end = found.text_at +% found.text_len;
@@ -399,17 +401,13 @@ fn lens_answer(
                     }
                     return answer;
                 }
-                let mut data = ChunkSeq::new[u8]();
-                data.extend(in "{\"kind\":\"lens\",\"reason\":".as_bytes());
-                put_string(inout data, in reason.as_slice());
-                data.extend(in ",\"status\":\"analysis_unavailable\",\"uri\":".as_bytes());
-                put_string(inout data, in uri);
-                data.extend(in "}".as_bytes());
-                return analysis_unavailable(
-                    inout result,
-                    in UNAVAILABLE_MESSAGE.as_bytes(),
-                    in data.as_slice(),
-                );
+                begin_unavailable(inout result, in UNAVAILABLE_MESSAGE.as_bytes());
+                result.extend(in "{\"kind\":\"lens\",\"reason\":".as_bytes());
+                put_string(inout result, in reason.as_slice());
+                result.extend(in ",\"status\":\"analysis_unavailable\",\"uri\":".as_bytes());
+                put_string(inout result, in uri);
+                result.extend(in "}".as_bytes());
+                return end_unavailable(inout result);
             },
         };
         let mut again_count: u64 = 0;
@@ -483,10 +481,15 @@ pub fn completion_result(
     if !found.ok {
         return invalid_params(inout result, in "document URI is not open".as_bytes());
     }
-    let mut positions = ChunkSeq::new[u64]();
-    positions.push(line);
-    positions.push(character);
-    lens_answer(in uri.as_slice(), in docs, found, KIND_COMPLETION, in positions, inout result)
+    let positions: [u64; 2] = [line, character];
+    lens_answer(
+        in uri.as_slice(),
+        in docs,
+        found,
+        KIND_COMPLETION,
+        in positions[0..2],
+        inout result,
+    )
 }
 
 // `range(field(params, "range")?)`: the start and end positions (line and
@@ -496,7 +499,7 @@ pub fn read_range(
     in doc: Doc,
     in body: Slice[u8],
     params: u64,
-    inout positions: ChunkSeq[u64],
+    inout positions: Slice[u64],
     inout result: ChunkSeq[u8],
 ) -> bool {
     let r = get(in doc, in body, params, in "range");
@@ -518,8 +521,8 @@ pub fn read_range(
     if !read_position(in doc, in body, s, inout line, inout character, inout result) {
         return false;
     }
-    positions.push(line);
-    positions.push(character);
+    positions.try_set(0, line);
+    positions.try_set(1, character);
     let e = get(in doc, in body, r, in "end");
     if e == NO_TOKEN {
         invalid_params(inout result, in "missing end".as_bytes());
@@ -528,8 +531,8 @@ pub fn read_range(
     if !read_position(in doc, in body, e, inout line, inout character, inout result) {
         return false;
     }
-    positions.push(line);
-    positions.push(character);
+    positions.try_set(2, line);
+    positions.try_set(3, character);
     true
 }
 
@@ -545,15 +548,15 @@ pub fn inlay_result(
     if !document_uri(in doc, in body, params, inout uri, inout result) {
         return Answer::AnsError;
     }
-    let mut positions = ChunkSeq::new[u64]();
-    if !read_range(in doc, in body, params, inout positions, inout result) {
+    let mut positions: [u64; 4] = [0, 0, 0, 0];
+    if !read_range(in doc, in body, params, inout positions[0..4], inout result) {
         return Answer::AnsError;
     }
     let found = find_document(in docs, in uri.as_slice());
     if !found.ok {
         return invalid_params(inout result, in "document URI is not open".as_bytes());
     }
-    lens_answer(in uri.as_slice(), in docs, found, KIND_INLAY, in positions, inout result)
+    lens_answer(in uri.as_slice(), in docs, found, KIND_INLAY, in positions[0..4], inout result)
 }
 
 // The poison notices and the Lens metadata of a parse-damaged document
@@ -660,9 +663,7 @@ fn poison_rows(
 ) -> Option[Poison] {
     // The layer answers the poison row whatever the query, which is one
     // hover (the request input holds the count of one).
-    let mut positions = ChunkSeq::new[u64]();
-    positions.push(0);
-    positions.push(0);
+    let positions: [u64; 2] = [0, 0];
     let input = request_input(
         in lens,
         status,
@@ -673,7 +674,7 @@ fn poison_rows(
         in uri,
         in text,
         KIND_HOVER,
-        in positions,
+        in positions[0..2],
         in diagnostics,
     );
     let rows = lens_requests_bytes(in input.as_slice());
@@ -759,9 +760,7 @@ pub fn obligation_text_view(
     character: u64,
     inout text: ChunkSeq[u8],
 ) -> u64 {
-    let mut positions = ChunkSeq::new[u64]();
-    positions.push(line);
-    positions.push(character);
+    let positions: [u64; 2] = [line, character];
     let input = request_input(
         in lens,
         status,
@@ -772,7 +771,7 @@ pub fn obligation_text_view(
         in uri,
         in bytes,
         KIND_HOVER,
-        in positions,
+        in positions[0..2],
         in ChunkSeq::new[u64](),
     );
     let rows = lens_requests_bytes(in input.as_slice());

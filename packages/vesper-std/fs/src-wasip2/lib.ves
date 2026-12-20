@@ -171,7 +171,7 @@ pub fn open_reader(in path: Slice[u8]) -> Reader eff [Ffi[StdFs], Fail[IoError]]
 
 // The next `max` bytes of the file, fewer only at its end, in `buf` (which
 // is resized to what was read and reused): how many, 0 at the end.
-pub fn read_chunk(inout reader: Reader, inout buf: ChunkSeq[u8], max: u64) -> u64 {
+pub fn read_chunk(inout reader.{at, data}: Reader, inout buf: ChunkSeq[u8], max: u64) -> u64 {
     let left = reader.data.len() -% reader.at;
     let n = if left < max { left } else { max };
     buf.resize(0, 0);
@@ -492,15 +492,23 @@ pub fn remove_dir_all(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
     remove_dir_all_path(in path.as_bytes());
 }
 
+struct DirectoryContents {
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    kinds: ChunkSeq[u32],
+}
+
 pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
     let mut d = match StdFs::vstd_fs_read_dir(in path, inout err) {
         Option::Some(d) => d,
         Option::None => return raise_io(err),
     };
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut kinds: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut entries = DirectoryContents {
+        names: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u32](),
+    };
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     buf.resize(DIR_NAME_INITIAL_CAP, 0);
     loop {
@@ -513,9 +521,9 @@ pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
         if len > buf.len() {
             buf.resize(len, 0);
         } else {
-            names.extend(in buf[0..len]);
-            ends.push(names.len());
-            kinds.push(kind);
+            entries.names.extend(in buf[0..len]);
+            entries.ends.push(entries.names.len());
+            entries.kinds.push(kind);
         }
     }
     StdFs::vstd_fs_dir_close(sink d);
@@ -529,12 +537,12 @@ pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
         }
     };
     let mut start: u64 = 0;
-    for i in 0..ends.len() {
-        let end = match ends.try_get(i) {
+    for i in 0..entries.ends.len() {
+        let end = match entries.ends.try_get(i) {
             Option::Some(v) => v,
             Option::None => start,
         };
-        let kind = match kinds.try_get(i) {
+        let kind = match entries.kinds.try_get(i) {
             Option::Some(v) => v,
             Option::None => kind_other(),
         };
@@ -543,7 +551,7 @@ pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
         if needs_slash {
             child.push(SLASH_BYTE);
         }
-        child.extend(in names[start..end]);
+        child.extend(in entries.names[start..end]);
         if kind == kind_dir() {
             remove_dir_all_path(in child.as_slice());
         } else {
@@ -675,7 +683,7 @@ fn path_byte(in path: Slice[u8], i: u64) -> u8 {
     path.try_get(i).unwrap_or(0)
 }
 
-pub fn canonicalize_path(in path: Slice[u8]) -> ChunkSeq[u8] {
+fn normalized_ranges(in path: Slice[u8]) -> ChunkSeq[u64] {
     let n = path.len();
     // The kept components, as start and end offsets into `path`.
     let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -706,6 +714,11 @@ pub fn canonicalize_path(in path: Slice[u8]) -> ChunkSeq[u8] {
         }
         start = i +% 1;
     }
+    kept
+}
+
+pub fn canonicalize_path(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let kept = normalized_ranges(in path);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut k: u64 = 0;
     for _ in 0..kept.len() / 2 {

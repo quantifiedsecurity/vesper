@@ -660,6 +660,7 @@ struct Writes {
     // The indices of the array argument a call with a selector initializes.
     // Empty for an ordinary destination.
     selection: ChunkSeq[u64],
+    segments: ChunkSeq[u64],
 }
 
 fn initialize(in a: Ast, in tree: Layout, expr: u32, inout writes: Writes) -> Option[u64] {
@@ -779,7 +780,12 @@ fn element_count(in tree: Layout, parent: u64) -> u64 {
 
 // Initialize the leaves of `node`, which must all be unwritten. Returns how
 // many it initialized.
-fn claim_leaves(in tree: Layout, node: u64, inout writes: Writes, expr: u32) -> Option[u64] {
+fn claim_leaves(
+    in tree: Layout,
+    node: u64,
+    inout writes.{duplicate, initialized}: Writes,
+    expr: u32,
+) -> Option[u64] {
     let start = tree.first.try_get(node)?;
     let end = tree.limit.try_get(node)?;
     for i in start..end {
@@ -800,7 +806,7 @@ fn claim_leaves(in tree: Layout, node: u64, inout writes: Writes, expr: u32) -> 
 // An index or bound that is no literal and no unrolled counter cannot prove
 // which leaves a write touches. While some leaf is still unwritten, a write
 // through it is rejected; otherwise the form stays unsupported.
-fn unproven(inout writes: Writes, write: bool, expr: u32) -> Option[u64] {
+fn unproven(inout writes.{invalid, initialized}: Writes, write: bool, expr: u32) -> Option[u64] {
     if write {
         for i in 0..writes.initialized.len() {
             if leaf_at(in writes.initialized.as_slice(), i) == 0 {
@@ -838,21 +844,21 @@ fn access_leaves(
     }
     let mut root = expr;
     // Innermost projection first, SEGMENT_WORDS entries each.
-    let mut segments = ChunkSeq::new[u64]();
+    writes.segments.clear();
     loop {
         let e = expr_at(in a, root);
         if e.kind == EX_FIELD {
-            if segments.len() >= DEPTH_LIMIT *% SEGMENT_WORDS {
+            if writes.segments.len() >= DEPTH_LIMIT *% SEGMENT_WORDS {
                 return Option::Some(0);
             }
-            segments.push(SEGMENT_FIELD);
-            segments.push(widen_u64(e.b));
-            segments.push(0);
+            writes.segments.push(SEGMENT_FIELD);
+            writes.segments.push(widen_u64(e.b));
+            writes.segments.push(0);
             root = e.a;
             continue;
         }
         if e.kind == INDEX && !tree.slice {
-            if segments.len() >= DEPTH_LIMIT *% SEGMENT_WORDS {
+            if writes.segments.len() >= DEPTH_LIMIT *% SEGMENT_WORDS {
                 return Option::Some(0);
             }
             let range = expr_at(in a, e.b);
@@ -865,17 +871,17 @@ fn access_leaves(
                     Option::Some(value) => value,
                     Option::None => return unproven(inout writes, write, expr),
                 };
-                segments.push(SEGMENT_VIEW);
-                segments.push(low);
-                segments.push(high);
+                writes.segments.push(SEGMENT_VIEW);
+                writes.segments.push(low);
+                writes.segments.push(high);
             } else {
                 let at = match proven_index(in a, in writes, e.b) {
                     Option::Some(value) => value,
                     Option::None => return unproven(inout writes, write, expr),
                 };
-                segments.push(SEGMENT_INDEX);
-                segments.push(at);
-                segments.push(0);
+                writes.segments.push(SEGMENT_INDEX);
+                writes.segments.push(at);
+                writes.segments.push(0);
             }
             root = e.a;
             continue;
@@ -890,13 +896,13 @@ fn access_leaves(
     let mut windowed = false;
     let mut low: u64 = 0;
     let mut high: u64 = 0;
-    let mut left = segments.len() / SEGMENT_WORDS;
+    let mut left = writes.segments.len() / SEGMENT_WORDS;
     while left != 0 {
         left = left -% 1;
         let at = left *% SEGMENT_WORDS;
-        let kind = segments.try_get(at)?;
-        let x = segments.try_get(at +% 1)?;
-        let y = segments.try_get(at +% 2)?;
+        let kind = writes.segments.try_get(at)?;
+        let x = writes.segments.try_get(at +% 1)?;
+        let y = writes.segments.try_get(at +% 2)?;
         if kind == SEGMENT_FIELD {
             if windowed {
                 return Option::Some(0);
@@ -935,15 +941,13 @@ fn access_leaves(
     }
     if !write {
         // A read approves the root only once everything it reads is written.
-        let mut nodes = ChunkSeq::new[u64]();
-        if windowed {
-            for position in low..high {
-                nodes.push(find_child(in tree, node, ELEMENT_BASE +% n32(position))?);
-            }
-        } else {
-            nodes.push(node);
-        }
-        for member in nodes {
+        let count = if windowed { high -% low } else { 1 };
+        for offset in 0..count {
+            let member = if windowed {
+                find_child(in tree, node, ELEMENT_BASE +% n32(low +% offset))?
+            } else {
+                node
+            };
             for i in tree.first.try_get(member)?..tree.limit.try_get(member)? {
                 if writes.initialized.try_get(i)? != 1 {
                     writes.denied.push(root);
@@ -955,7 +959,7 @@ fn access_leaves(
         return Option::Some(0);
     }
     let mut written: u64 = 0;
-    if writes.selection.len() != 0 {
+    if !writes.selection.is_empty() {
         // Only the selected elements of the array, counted from the window.
         let floor = if windowed { low } else { 0 };
         let width = if windowed {
@@ -1782,6 +1786,7 @@ fn writes_new(full: u64) -> Writes {
         break_bits: ChunkSeq::new[u8](),
         steps: 0,
         selection: ChunkSeq::new[u64](),
+        segments: ChunkSeq::new[u64](),
     }
 }
 
@@ -2280,7 +2285,11 @@ pub fn destination_conflict(in a: Ast) -> Option[u32] {
 
 // Marks every element outside `picked` as complete and off limits, and
 // returns how many leaves that is.
-fn foreign_leaves(in tree: Layout, in picked: Slice[u64], inout writes: Writes) -> u64 {
+fn foreign_leaves(
+    in tree: Layout,
+    in picked: Slice[u64],
+    inout writes.{initialized}: Writes,
+) -> u64 {
     let mut foreign: u64 = 0;
     for k in 0..element_count(in tree, 0) {
         let mut chosen = false;
@@ -2373,12 +2382,8 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                         return Destinations::OutUnsupported;
                     }
                     let mut tree = empty_layout();
-                    let mut picked = ChunkSeq::new[u64]();
                     let selects = selector_type(in a, p.ty);
                     let spelled = if selects {
-                        if !select_indices(in a, p.ty, inout picked) {
-                            return Destinations::OutUnsupported;
-                        }
                         list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX)
                     } else {
                         p.ty
@@ -2390,7 +2395,15 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                     let mut writes = writes_new(full);
                     let mut entry = Flow { pending: none(), upper: none(), written: 0, live: true };
                     if selects {
-                        entry.written = foreign_leaves(in tree, in picked.as_slice(), inout writes);
+                        if !select_indices(in a, p.ty, inout writes.selection) {
+                            return Destinations::OutUnsupported;
+                        }
+                        entry.written = foreign_leaves(
+                            in tree,
+                            in writes.selection.as_slice(),
+                            inout writes,
+                        );
+                        writes.selection.clear();
                     }
                     let body = expr_at(in a, f.body);
                     tree.params = f.params;

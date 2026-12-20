@@ -371,6 +371,12 @@ fn no_fields() -> Fields {
 }
 
 // The loop half: header loads of clean loops move to the preheader.
+struct HoistScratch {
+    members: ChunkSeq[u32],
+    safe: ChunkSeq[u32],
+    above: ChunkSeq[u32],
+}
+
 fn hoist_out_of_loops(
     inout f: Func,
     in handles: ChunkSeq[u32],
@@ -384,6 +390,12 @@ fn hoist_out_of_loops(
     for k in 0..np {
         rpo.push(u32_at(in dom.post, (np -% 1) -% k));
     }
+    let mut scratch = HoistScratch {
+        members: ChunkSeq::new[u32](),
+        safe: ChunkSeq::new[u32](),
+        above: ChunkSeq::new[u32](),
+    };
+
     for lp0 in 0..l.header.len() {
         let lp = n32(lp0);
         let header = u32_at(in l.header, lp0);
@@ -408,16 +420,16 @@ fn hoist_out_of_loops(
         }
         // The loop's blocks in reverse post order, found once: the clobber
         // scan and every hoisting round walk exactly these.
-        let mut members = ChunkSeq::new[u32]();
+        scratch.members.clear();
         for q in 0..rpo.len() {
             let b = u32_at(in rpo, q);
             if in_loop_reachable(in l, in rank, b, lp) {
-                members.push(b);
+                scratch.members.push(b);
             }
         }
         let mut clobber = false;
         let mut written = no_fields();
-        let clobber_view = members.as_slice();
+        let clobber_view = scratch.members.as_slice();
         for b in clobber_view {
             let mut i = f.first_inst(b);
             loop {
@@ -445,21 +457,21 @@ fn hoist_out_of_loops(
         if clobber {
             continue;
         }
-        let mut safe = ChunkSeq::new[u32]();
+        scratch.safe.clear();
         // The blocks that dominate the preheader are its chain of immediate
         // dominators (the entry's is itself); `safe` only answers `has`, so
         // the order they are walked in does not matter.
-        let mut above = ChunkSeq::new[u32]();
+        scratch.above.clear();
         let mut x = preheader;
         loop {
-            above.push(x);
+            scratch.above.push(x);
             let up = u32_at(in dom.idom, w(x));
             if up == x || up == NONE {
                 break;
             }
             x = up;
         }
-        let above_view = above.as_slice();
+        let above_view = scratch.above.as_slice();
         for b in above_view {
             let mut i = f.first_inst(b);
             loop {
@@ -468,8 +480,8 @@ fn hoist_out_of_loops(
                 }
                 if f.op(i) == OP_LOAD {
                     let r = resolve_base_offset(in f, f.arg(i, ARG_A), f.inst(w(i)).off);
-                    if !has(in safe, r.base) {
-                        safe.push(r.base);
+                    if !has(in scratch.safe, r.base) {
+                        scratch.safe.push(r.base);
                     }
                 }
                 i = f.next_inst(i);
@@ -479,7 +491,7 @@ fn hoist_out_of_loops(
             let mut hi_inst = ChunkSeq::new[u32]();
             let mut hi_base = ChunkSeq::new[u32]();
             let mut hi_off = ChunkSeq::new[u64]();
-            let round_view = members.as_slice();
+            let round_view = scratch.members.as_slice();
             for b in round_view {
                 let mut i = f.first_inst(b);
                 loop {
@@ -490,7 +502,7 @@ fn hoist_out_of_loops(
                     if res != NONE {
                         let row = f.inst(w(i));
                         let r = resolve_base_offset(in f, f.arg(i, ARG_A), row.off);
-                        let ok = ((row.mem & M_NOTRAP) != 0 || has(in safe, r.base))
+                        let ok = ((row.mem & M_NOTRAP) != 0 || has(in scratch.safe, r.base))
                             && fits_i32(r.off)
                             && outside_loop(in f, in l, in rank, r.base, lp);
                         if ok {
@@ -631,7 +643,21 @@ struct Frames {
     pool: Avail,
 }
 
-fn push_frame(inout s: Frames, b: u32, in a: Avail) {
+fn push_frame(
+    inout s.{
+        at,
+        block,
+        lat,
+        pool.base,
+        pool.lbase,
+        pool.linst,
+        pool.lmem,
+        pool.off,
+        pool.val
+    }: Frames,
+    b: u32,
+    in a: Avail,
+) {
     s.block.push(b);
     s.at.push(s.pool.base.len());
     s.lat.push(s.pool.lbase.len());
@@ -644,7 +670,20 @@ fn push_frame(inout s: Frames, b: u32, in a: Avail) {
 }
 
 // Pops the newest frame into `a`: its block, or NONE when none is left.
-fn pop_frame(inout s: Frames, inout a: Avail) -> u32 {
+fn pop_frame(
+    inout s.{
+        at,
+        block,
+        lat,
+        pool.base,
+        pool.lbase,
+        pool.linst,
+        pool.lmem,
+        pool.off,
+        pool.val
+    }: Frames,
+    inout a: Avail,
+) -> u32 {
     let b = match s.block.pop() {
         Option::Some(x) => x,
         Option::None => return NONE,

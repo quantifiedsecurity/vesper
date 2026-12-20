@@ -491,17 +491,19 @@ impl DspGraph {
         let n = self.kind.len();
         let mut c0: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut c1: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        c0.resize(n, NO_CHILD);
+        c1.resize(n, NO_CHILD);
         for i in 0..n {
             let k = at_u64(in self.kind, i);
             if k == Op::Source {
-                c0.push(NO_CHILD);
-                c1.push(NO_CHILD);
+                let _ = c0.try_set(i, NO_CHILD);
+                let _ = c1.try_set(i, NO_CHILD);
             } else if k == Op::Mix {
-                c0.push(at_u64(in self.a, i));
-                c1.push(at_u64(in self.b, i));
+                let _ = c0.try_set(i, at_u64(in self.a, i));
+                let _ = c1.try_set(i, at_u64(in self.b, i));
             } else {
-                c0.push(at_u64(in self.b, i));
-                c1.push(NO_CHILD);
+                let _ = c0.try_set(i, at_u64(in self.b, i));
+                let _ = c1.try_set(i, NO_CHILD);
             }
         }
         let mut seen: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
@@ -568,6 +570,13 @@ impl DspGraph {
         };
         let live = self.reachable(r);
         let n = self.kind.len();
+        let mut section = Cascade {
+            params: ChunkSeq::with_capacity[u32](SECTION_WORDS),
+            words: ChunkSeq::with_capacity[u64](STAGE_HEADER_WORDS),
+        };
+        section.words.push(STAGE_CASCADE);
+        section.words.push(1);
+        section.words.push(0);
         let mut values: ChunkSeq[Stereo] = ChunkSeq::with_capacity[Stereo](n);
         for i in 0..n {
             let mut v = stereo_new();
@@ -584,7 +593,7 @@ impl DspGraph {
                     let p = pan_gains(at_f32(in self.pans, a));
                     scale(in values_at(in values, b), p.left, p.right)
                 } else if k == Op::Biquad {
-                    cascade(in values_at(in values, b), in self.sections, a)
+                    cascade(inout section, in values_at(in values, b), in self.sections, a)
                 } else {
                     add(in values_at(in values, a), in values_at(in values, b))
                 };
@@ -683,17 +692,24 @@ pub fn add(in a: Stereo, in b: Stereo) -> Result[Stereo, Error] {
     finite(sink o)
 }
 
+const STAGE_HEADER_WORDS: u64 = 3;
 // One biquad section per channel, through the kernel's chain runner.
-fn cascade(in s: Stereo, in sections: ChunkSeq[f32], section: u64) -> Result[Stereo, Error] {
-    let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
+struct Cascade {
+    params: ChunkSeq[u32],
+    words: ChunkSeq[u64],
+}
+
+fn cascade(
+    inout stage.{params, words}: Cascade,
+    in s: Stereo,
+    in sections: ChunkSeq[f32],
+    section: u64,
+) -> Result[Stereo, Error] {
+    stage.params.clear();
     for i in 0..SECTION_WORDS {
-        params.push(to_bits_f32(at_f32(in sections, (section *% SECTION_WORDS) +% i)));
+        stage.params.push(to_bits_f32(at_f32(in sections, (section *% SECTION_WORDS) +% i)));
     }
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    words.push(STAGE_CASCADE);
-    words.push(1);
-    words.push(0);
-    run_chain(in s, in words, in params)
+    run_chain(in s, in stage.words, in stage.params)
 }
 
 // One loop over the block; each sample passes through every stage before

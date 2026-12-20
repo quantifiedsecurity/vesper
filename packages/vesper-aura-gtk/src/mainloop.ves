@@ -154,12 +154,12 @@ pub fn co_new[T: CoTask](config: CoSchedule) -> Result[Co[T], CoFault] {
     })
 }
 
-pub fn co_spawn[T: CoTask](inout co: Co[T], sink task: T) -> () {
+pub fn co_spawn[T: CoTask](inout co.{ready}: Co[T], sink task: T) -> () {
     co.ready.push(Slot { task, event: CoEvent::Start, fd: NO_FD });
 }
 
 pub fn co_is_idle[T: CoTask](in co: Co[T]) -> bool {
-    co.ready.len() == 0 && co.next.len() == 0 && co.waiting.len() == 0
+    co.ready.is_empty() && co.next.is_empty() && co.waiting.is_empty()
 }
 
 pub fn co_stats[T: CoTask](in co: Co[T]) -> CoStats {
@@ -167,12 +167,12 @@ pub fn co_stats[T: CoTask](in co: Co[T]) -> CoStats {
 }
 
 // The oldest unreported result, most recent first among equals.
-pub fn co_take_output[T: CoTask](inout co: Co[T]) -> Option[CoOutput] {
+pub fn co_take_output[T: CoTask](inout co.{outputs}: Co[T]) -> Option[CoOutput] {
     co.outputs.pop()
 }
 
 // Stop every task, running or waiting. Their results are not reported.
-pub fn co_cancel_all[T: CoTask](inout co: Co[T]) -> () {
+pub fn co_cancel_all[T: CoTask](inout co.{next, ready, waiting}: Co[T]) -> () {
     co.ready.clear();
     co.next.clear();
     co.waiting.clear();
@@ -191,8 +191,19 @@ fn fd_readable(fd: i32) -> bool eff [Ffi[AuraLibc]] {
 }
 
 // Move the waiting tasks whose descriptor can be read to the ready queue.
-fn wake_waiting[T: CoTask](inout co: Co[T]) eff [Ffi[AuraLibc]] {
-    let mut still: ChunkSeq[Slot[T]] = ChunkSeq::new[Slot[T]]();
+fn wake_waiting[T: CoTask](inout co.{ready, waiting}: Co[T]) eff [Ffi[AuraLibc]] {
+    let mut still = take_waiting(inout co);
+    loop {
+        match still.pop() {
+            Option::Some(slot) => co.waiting.push(sink slot),
+            Option::None => break,
+        }
+    }
+}
+
+fn take_waiting[T: CoTask](inout co.{ready, waiting}: Co[T]) -> ChunkSeq[Slot[T]]
+    eff [Ffi[AuraLibc]] {
+    let mut still = ChunkSeq::with_capacity[Slot[T]](co.waiting.len());
     loop {
         match co.waiting.pop() {
             Option::Some(slot) => {
@@ -208,16 +219,11 @@ fn wake_waiting[T: CoTask](inout co: Co[T]) eff [Ffi[AuraLibc]] {
             Option::None => break,
         }
     }
-    loop {
-        match still.pop() {
-            Option::Some(slot) => co.waiting.push(sink slot),
-            Option::None => break,
-        }
-    }
+    still
 }
 
-fn refill[T: CoTask](inout co: Co[T]) -> bool {
-    if co.ready.len() != 0 {
+fn refill[T: CoTask](inout co.{next, ready}: Co[T]) -> bool {
+    if !co.ready.is_empty() {
         return true;
     }
     loop {
@@ -226,12 +232,23 @@ fn refill[T: CoTask](inout co: Co[T]) -> bool {
             Option::None => break,
         }
     }
-    co.ready.len() != 0
+    !co.ready.is_empty()
 }
 
 // Resume at most `slice` tasks; returns how many were resumed. Waiting tasks
 // whose descriptor became readable run first.
-pub fn co_dispatch[T: CoTask](inout co: Co[T]) -> u64 eff [Ffi[AuraLibc]] {
+pub fn co_dispatch[T: CoTask](
+    inout co.{
+        config.slice,
+        next,
+        outputs,
+        ready,
+        stats.dispatches,
+        stats.max_slice,
+        stats.resumed,
+        waiting
+    }: Co[T]
+) -> u64 eff [Ffi[AuraLibc]] {
     co.stats.dispatches = co.stats.dispatches +% 1;
     wake_waiting(inout co);
     let mut resumed: u64 = 0;

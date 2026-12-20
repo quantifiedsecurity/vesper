@@ -9,29 +9,10 @@
 // Every mutation runs inside one commit group's private page staging, so
 // this code never sees a concurrent change. Paths are flat words: the page id
 // and the child index taken, for each internal node from the root down.
-use self::page_format::{
-    BYTE_MASK,
-    KEY_WORDS,
-    KIND_INTERNAL,
-    KIND_LEAF,
-    MAX_DEPTH,
-};
-use self::steps::{
-    ST_INDEX,
-    ST_INV_TS,
-    ST_NEXT,
-    ST_ROWID,
-};
+use self::page_format::{BYTE_MASK, KEY_WORDS, KIND_INTERNAL, KIND_LEAF, MAX_DEPTH};
 use self::{Fault, Key, Pager, TreeCfg, TreeError, TreeShape};
-use self::entries::{
-    Entries,
-    entries_len,
-    entries_new,
-    key_at,
-    push_entry,
-    var_bytes_at,
-    word,
-};
+use self::entries::{Entries, entries_len, entries_new, key_at, push_entry, var_bytes_at, word};
+use self::leaf::split_candidates;
 use self::pages::{
     Parts,
     corrupt,
@@ -68,6 +49,10 @@ use self::steps::{
     STEP_DOWN,
     STEP_LEAF,
     STEP_TOO_DEEP,
+    ST_INDEX,
+    ST_INV_TS,
+    ST_NEXT,
+    ST_ROWID,
     can_collapse_root,
     descend_step,
     internal_sufficient_fill,
@@ -77,7 +62,6 @@ use self::steps::{
     sibling_pair,
     tree_depth_exceeded,
 };
-use self::leaf::split_candidates;
 
 const PATH_PAIR: u64 = 2;
 const ANCHOR_WORDS: u64 = 2;
@@ -346,10 +330,7 @@ pub fn insert[P: Pager](
 // bytes as possible.
 fn split_leaf(in tags: Slice[u8], in all: Entries, leaf_max: u64) -> Result[u64, TreeError] {
     let n = entries_len(in all);
-    let mut sizes = ChunkSeq::new[u64]();
-    for i in 0..n {
-        sizes.push(entry_bytes(in tags, var_bytes_at(in all, i)));
-    }
+    let sizes = leaf_entry_sizes(in tags, in all);
     let ks = split_candidates(in sizes.as_slice(), leaf_max);
     let mut scratch = new_page();
     for j in 0..ks.len() {
@@ -363,13 +344,30 @@ fn split_leaf(in tags: Slice[u8], in all: Entries, leaf_max: u64) -> Result[u64,
     Result::Err(TreeError { fault: Fault::TreeLimit, what: TOO_LARGE_TO_SPLIT })
 }
 
-// `src` with the words of `vals` inserted before index `at`.
-fn with_words(in src: Slice[u64], at: u64, in vals: Slice[u64]) -> ChunkSeq[u64] {
-    let mut res = ChunkSeq::new[u64]();
-    res.extend(in src[0..at]);
-    res.extend(in vals);
-    res.extend(in src[at..src.len()]);
-    res
+fn leaf_entry_sizes(in tags: Slice[u8], in all: Entries) -> ChunkSeq[u64] {
+    let n = entries_len(in all);
+    let mut sizes = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        sizes.push(entry_bytes(in tags, var_bytes_at(in all, i)));
+    }
+    sizes
+}
+
+// A separator has two key words and one right child. Splice directly into
+// each output so a split never needs temporary one-element sequences.
+fn insert_separator(in parts: Parts, i: u64, sep: Key, right: u64) -> Parts {
+    let at = i *% KEY_WORDS;
+    let mut keys = ChunkSeq::with_capacity[u64](parts.keys.len() +% KEY_WORDS);
+    keys.extend(in parts.keys[0..at]);
+    keys.push(sep.rowid);
+    keys.push(sep.inv_ts);
+    keys.extend(in parts.keys[at..parts.keys.len()]);
+    let child = i +% 1;
+    let mut children = ChunkSeq::with_capacity[u64](parts.children.len() +% 1);
+    children.extend(in parts.children[0..child]);
+    children.push(right);
+    children.extend(in parts.children[child..parts.children.len()]);
+    Parts { children, keys }
 }
 
 fn propagate[P: Pager](
@@ -402,14 +400,19 @@ fn propagate[P: Pager](
         return Result::Err(tree_corrupt(TOO_DEEP));
     }
     let new_root = p.alloc()?;
-    let mut children = ChunkSeq::new[u64]();
-    children.push(root);
-    children.push(right);
-    let mut keys = ChunkSeq::new[u64]();
-    keys.push(sep.rowid);
-    keys.push(sep.inv_ts);
+    let mut parts = Parts { children: ChunkSeq::new[u64](), keys: ChunkSeq::new[u64]() };
+    parts.children.push(root);
+    parts.children.push(right);
+    parts.keys.push(sep.rowid);
+    parts.keys.push(sep.inv_ts);
     let mut b = p.page_mut(new_root)?;
-    internal_build(inout b, new_root, lvl +% 1, in children.as_slice(), in keys.as_slice());
+    internal_build(
+        inout b,
+        new_root,
+        lvl +% 1,
+        in parts.children.as_slice(),
+        in parts.keys.as_slice(),
+    );
     Result::Ok(new_root)
 }
 
@@ -448,17 +451,11 @@ fn split_internal[P: Pager](
     pid: u64,
     i: u64,
     sep: Key,
-    right: u64
+    right: u64,
 ) -> Result[Split, TreeError] {
     let lvl = level_of(in p, pid)?;
     let parts = parts_of(in p, pid)?;
-    let mut sep_words = ChunkSeq::new[u64]();
-    sep_words.push(sep.rowid);
-    sep_words.push(sep.inv_ts);
-    let keys = with_words(in parts.keys.as_slice(), i *% KEY_WORDS, in sep_words.as_slice());
-    let mut right_word = ChunkSeq::new[u64]();
-    right_word.push(right);
-    let children = with_words(in parts.children.as_slice(), i +% 1, in right_word.as_slice());
+    let Parts { children, keys } = insert_separator(in parts, i, sep, right);
     let nkeys = keys.len() / KEY_WORDS;
     let mid = nkeys / 2;
     let rid = p.alloc()?;
@@ -470,7 +467,7 @@ fn split_internal[P: Pager](
         in children.as_slice(),
         in keys.as_slice(),
         mid +% 1,
-        nkeys
+        nkeys,
     )?;
     Result::Ok(Split { sep: key_word(in keys.as_slice(), mid), right: rid })
 }
@@ -513,7 +510,7 @@ fn take_from_leaf[P: Pager](
     inout p: P,
     in tags: Slice[u8],
     leaf: u64,
-    key: Key
+    key: Key,
 ) -> Result[Taken, TreeError] {
     let mut b = p.page_mut(leaf)?;
     let lay = layout_of(in b)?;
@@ -563,7 +560,7 @@ pub fn remove[P: Pager](
         root,
         in d.path.as_slice(),
         leaf,
-        taken.left
+        taken.left,
     )?;
     let top = collapse(inout p, fixed)?;
     Result::Ok(Removed { root: top, existed: true })
@@ -744,7 +741,7 @@ fn fix_internal[P: Pager](
                 in children.as_slice(),
                 in keys.as_slice(),
                 0,
-                nkeys
+                nkeys,
             )?;
             p.free(b)?;
             remove_child_of(inout p, g, ri)?;
@@ -760,7 +757,7 @@ fn fix_internal[P: Pager](
             in children.as_slice(),
             in keys.as_slice(),
             mid +% 1,
-            nkeys
+            nkeys,
         )?;
         set_key_of(inout p, g, li, key_word(in keys.as_slice(), mid))?;
         return Result::Ok(root);
@@ -843,7 +840,7 @@ fn load_node[P: Pager](
     lo: Key,
     hi: Key,
     expect: u64,
-    ncols: u64
+    ncols: u64,
 ) -> Result[Node, TreeError] {
     let b = p.page(id)?;
     if expect != NO_LEVEL && (expect -% 1) != level(in b) {
@@ -925,21 +922,29 @@ fn visit_at[P: Pager, V: Visitor](
 
 // ---- pages -----------------------------------------------------------------
 
+copy struct PageVisit {
+    id: u64,
+    depth: u64,
+}
+
+fn page_stack(root: u64) -> ChunkSeq[PageVisit] {
+    let mut stack = ChunkSeq::new[PageVisit]();
+    stack.push(PageVisit { id: root, depth: 0 });
+    stack
+}
+
 // Every page of the tree (for dropping a table), appended to `ids`.
 pub fn tree_pages[P: Pager](
     in p: P,
     root: u64,
-    inout ids: ChunkSeq[u64]
+    inout ids: ChunkSeq[u64],
 ) -> Result[bool, TreeError] {
-    let mut stack = ChunkSeq::new[u64]();
-    stack.push(root);
-    stack.push(0);
+    let mut stack = page_stack(root);
     loop {
-        let depth = match stack.pop() {
+        let PageVisit { id, depth } = match stack.pop() {
             Option::Some(d) => d,
             Option::None => break,
         };
-        let id = stack.pop().unwrap_or(0);
         if tree_depth_exceeded(depth) || pages_limit_exceeded(ids.len()) {
             return Result::Err(tree_corrupt(TOO_DEEP));
         }
@@ -947,8 +952,7 @@ pub fn tree_pages[P: Pager](
         let b = p.page(id)?;
         if kind(in b) == KIND_INTERNAL {
             for i in 0..(count(in b) +% 1) {
-                stack.push(internal_child(in b, i));
-                stack.push(depth +% 1);
+                stack.push(PageVisit { id: internal_child(in b, i), depth: depth +% 1 });
             }
         }
     }
@@ -989,7 +993,7 @@ fn mark_seen(inout seen: ChunkSeq[u64], id: u64) -> bool {
 pub fn tree_check[P: Pager](
     in p: P,
     root: u64,
-    in tags: Slice[u8]
+    in tags: Slice[u8],
 ) -> Result[TreeShape, TreeError] {
     let mut st = CheckState {
         internal: 0,
@@ -1018,7 +1022,7 @@ pub fn tree_check[P: Pager](
         height,
         leaves: st.leaves,
         internal: st.internal,
-        versions: st.versions
+        versions: st.versions,
     })
 }
 

@@ -141,7 +141,7 @@ fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
     words
 }
 
-fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+fn word_is(in words: Slice[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
     match words.try_get(i) {
         Option::Some(w) => {
             if w.len() != text.len() {
@@ -159,7 +159,7 @@ fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
     }
 }
 
-fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+fn word_number(in words: Slice[ChunkSeq[u8]], i: u64) -> u64 {
     match words.try_get(i) {
         Option::Some(w) => {
             let mut value: u64 = 0;
@@ -196,7 +196,10 @@ fn fold_word(hash: u64, value: u64) -> u64 {
     let mut h = hash;
     let mut i: u64 = 0;
     while i < BYTES_PER_WORD {
-        h = fold_byte(h, wrapping_u8(wrapping_shr_u64(value, i *% BYTE_BITS) & BYTE_MASK));
+        h = fold_byte(
+            h,
+            wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% BYTE_BITS)) & BYTE_MASK),
+        );
         i = i +% 1;
     }
     h
@@ -208,8 +211,8 @@ fn push_failure(inout text: ChunkSeq[u8], in error: DbError) {
     text.push(LINE_FEED);
 }
 
-fn push_list(inout text: ChunkSeq[u8], in values: ChunkSeq[u64]) {
-    if values.len() == 0 {
+fn push_list(inout text: ChunkSeq[u8], in values: Slice[u64]) {
+    if values.is_empty() {
         text.push(DASH);
         return;
     }
@@ -246,21 +249,21 @@ fn push_report(inout text: ChunkSeq[u8], in report: RecoveryReport) {
     push_field(inout text, in "redone", report.redone);
     push_field(inout text, in "skipped", report.skipped);
     push_text(inout text, in " committed=");
-    push_list(inout text, in report.committed);
+    push_list(inout text, in report.committed.as_slice());
     push_text(inout text, in " rolled=");
-    push_list(inout text, in report.rolled_back);
+    push_list(inout text, in report.rolled_back.as_slice());
     push_field(inout text, in "compensations", report.compensations);
     text.push(LINE_FEED);
 }
 
-fn file_of(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> FileId {
+fn file_of(in words: Slice[ChunkSeq[u8]], i: u64) -> FileId {
     if word_is(in words, i, in "data") {
         return FileId::Data;
     }
     FileId::Wal
 }
 
-fn choice_of(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> CrashChoice {
+fn choice_of(in words: Slice[ChunkSeq[u8]], i: u64) -> CrashChoice {
     if word_is(in words, i, in "keep") {
         return CrashChoice::KeepUnsynced;
     }
@@ -281,7 +284,7 @@ affine struct Probe {
 }
 
 // Moves the device out of a closed probe.
-fn take_device(inout st: Probe) -> Device {
+fn take_device(inout st.{dev}: Probe) -> Device {
     replace(inout st.dev, device_of_sim(sink sim_new()))
 }
 
@@ -291,13 +294,7 @@ fn take_txn(inout txns: ChunkSeq[Txn], at: u64) -> Option[Txn] {
     if at >= txns.len() {
         return Option::None;
     }
-    let mut later = ChunkSeq::new[Txn]();
-    while txns.len() > (at +% 1) {
-        match txns.pop() {
-            Option::Some(t) => later.push(sink t),
-            Option::None => {},
-        }
-    }
+    let mut later = pop_later(inout txns, at);
     let taken = txns.pop();
     while later.len() > 0 {
         match later.pop() {
@@ -306,6 +303,17 @@ fn take_txn(inout txns: ChunkSeq[Txn], at: u64) -> Option[Txn] {
         }
     }
     taken
+}
+
+fn pop_later(inout txns: ChunkSeq[Txn], at: u64) -> ChunkSeq[Txn] {
+    let mut later = ChunkSeq::with_capacity[Txn](txns.len() -% (at +% 1));
+    while txns.len() > (at +% 1) {
+        match txns.pop() {
+            Option::Some(t) => later.push(sink t),
+            Option::None => {},
+        }
+    }
+    later
 }
 
 fn push_stats(inout text: ChunkSeq[u8], s: DbStats) {
@@ -336,7 +344,7 @@ fn push_device_counters(
     stats: SimStats,
     crashed: bool,
     data: u64,
-    wal: u64
+    wal: u64,
 ) {
     push_field(inout text, in "ops", stats.ops);
     push_field(inout text, in "writes", stats.writes);
@@ -386,9 +394,9 @@ fn push_state(inout text: ChunkSeq[u8], in st: Probe) eff [Ffi[QuarryOs]] {
 }
 
 fn do_open(
-    inout st: Probe,
+    inout st.{db, dev, open, stores}: Probe,
     inout text: ChunkSeq[u8],
-    in words: ChunkSeq[ChunkSeq[u8]]
+    in words: Slice[ChunkSeq[u8]],
 ) eff [Ffi[QuarryOs]] {
     push_text(inout text, in "open");
     if st.open {
@@ -415,7 +423,7 @@ fn do_open(
     }
 }
 
-fn do_close(inout st: Probe, inout text: ChunkSeq[u8]) eff [Ffi[QuarryOs]] {
+fn do_close(inout st.{db, dev, open, txns}: Probe, inout text: ChunkSeq[u8]) eff [Ffi[QuarryOs]] {
     push_text(inout text, in "close");
     match db_checkpoint(inout st.db) {
         Result::Ok(_) => push_text(inout text, in " ok\n"),
@@ -425,7 +433,7 @@ fn do_close(inout st: Probe, inout text: ChunkSeq[u8]) eff [Ffi[QuarryOs]] {
 }
 
 // The store goes away without writing anything; its device stays.
-fn drop_store(inout st: Probe) {
+fn drop_store(inout st.{db, dev, open, txns}: Probe) {
     let db = replace(inout st.db, db_unopened());
     st.dev = db_into_device(sink db);
     st.open = false;
@@ -441,7 +449,7 @@ fn push_done(inout text: ChunkSeq[u8], result: Result[bool, DbError]) {
 
 fn do_insert(
     inout db: Db,
-    in txns: ChunkSeq[Txn],
+    in txns: Slice[Txn],
     inout text: ChunkSeq[u8],
     t: u64,
     length: u64,
@@ -455,12 +463,8 @@ fn do_insert(
     }
 }
 
-fn insert_with(
-    inout db: Db,
-    in txn: Txn,
-    inout text: ChunkSeq[u8],
-    in value: Slice[u8]
-) eff [Ffi[QuarryOs]] {
+fn insert_with(inout db: Db, in txn: Txn, inout text: ChunkSeq[u8], in value: Slice[u8])
+    eff [Ffi[QuarryOs]] {
     match db_insert(inout db, in txn, in value) {
         Result::Ok(id) => {
             push_text(inout text, in " ok");
@@ -474,7 +478,7 @@ fn insert_with(
 
 fn do_update(
     inout db: Db,
-    in txns: ChunkSeq[Txn],
+    in txns: Slice[Txn],
     inout text: ChunkSeq[u8],
     t: u64,
     id: RecordId,
@@ -490,13 +494,8 @@ fn do_update(
     }
 }
 
-fn do_delete(
-    inout db: Db,
-    in txns: ChunkSeq[Txn],
-    inout text: ChunkSeq[u8],
-    t: u64,
-    id: RecordId,
-) eff [Ffi[QuarryOs]] {
+fn do_delete(inout db: Db, in txns: Slice[Txn], inout text: ChunkSeq[u8], t: u64, id: RecordId)
+    eff [Ffi[QuarryOs]] {
     push_text(inout text, in "delete");
     match txns.try_get(t) {
         Option::Some(txn) => push_done(inout text, db_delete(inout db, in txn, id)),
@@ -521,7 +520,7 @@ fn push_value(inout text: ChunkSeq[u8], found: Result[Option[ChunkSeq[u8]], DbEr
 
 fn do_get(
     inout db: Db,
-    in txns: ChunkSeq[Txn],
+    in txns: Slice[Txn],
     inout text: ChunkSeq[u8],
     use_txn: bool,
     t: u64,
@@ -565,7 +564,8 @@ fn push_rows(inout text: ChunkSeq[u8], rows: Result[Rows, DbError]) {
 }
 
 // Finishes the live transaction `t`: 0 commits, 1 aborts, 2 leaks.
-fn finish(inout st: Probe, inout text: ChunkSeq[u8], t: u64, how: u64) eff [Ffi[QuarryOs]] {
+fn finish(inout st.{db, txns}: Probe, inout text: ChunkSeq[u8], t: u64, how: u64)
+    eff [Ffi[QuarryOs]] {
     match take_txn(inout st.txns, t) {
         Option::Some(txn) => {
             if how == 0 {
@@ -591,11 +591,8 @@ fn finish(inout st: Probe, inout text: ChunkSeq[u8], t: u64, how: u64) eff [Ffi[
     }
 }
 
-fn command(
-    inout st: Probe,
-    inout text: ChunkSeq[u8],
-    in words: ChunkSeq[ChunkSeq[u8]]
-) eff [Ffi[QuarryOs]] {
+fn command(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]])
+    eff [Ffi[QuarryOs]] {
     if word_is(in words, 0, in "open") {
         do_open(inout st, inout text, in words);
         return;
@@ -619,7 +616,7 @@ fn command(
             let medium = sim_crash_tearing(
                 in st.dev.sim,
                 file_of(in words, 1),
-                word_number(in words, 2)
+                word_number(in words, 2),
             );
             st.dev.sim = medium;
         } else {
@@ -664,7 +661,7 @@ fn command(
     } else if word_is(in words, 0, in "insert") {
         do_insert(
             inout st.db,
-            in st.txns,
+            in st.txns.as_slice(),
             inout text,
             word_number(in words, 1),
             word_number(in words, 2),
@@ -674,7 +671,7 @@ fn command(
         let id = RecordId { page: word_number(in words, 2), slot: word_number(in words, 3) };
         do_update(
             inout st.db,
-            in st.txns,
+            in st.txns.as_slice(),
             inout text,
             word_number(in words, 1),
             id,
@@ -683,12 +680,12 @@ fn command(
         );
     } else if word_is(in words, 0, in "delete") {
         let id = RecordId { page: word_number(in words, 2), slot: word_number(in words, 3) };
-        do_delete(inout st.db, in st.txns, inout text, word_number(in words, 1), id);
+        do_delete(inout st.db, in st.txns.as_slice(), inout text, word_number(in words, 1), id);
     } else if word_is(in words, 0, in "get") {
         let id = RecordId { page: word_number(in words, 2), slot: word_number(in words, 3) };
         do_get(
             inout st.db,
-            in st.txns,
+            in st.txns.as_slice(),
             inout text,
             !word_is(in words, 1, in "n"),
             word_number(in words, 1),
@@ -713,12 +710,8 @@ fn command(
     }
 }
 
-fn push_file(
-    inout text: ChunkSeq[u8],
-    in device: Device,
-    in name: Str,
-    file: FileId
-) eff [Ffi[QuarryOs]] {
+fn push_file(inout text: ChunkSeq[u8], in device: Device, in name: Str, file: FileId)
+    eff [Ffi[QuarryOs]] {
     push_text(inout text, in "file ");
     push_text(inout text, in name);
     text.push(SPACE);
@@ -767,7 +760,8 @@ fn run_script(in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
     for i in 0..lines.len() {
         match lines.try_get(i) {
             Option::Some(l) => {
-                let words = split_words(in l.as_slice());
+                let split = split_words(in l.as_slice());
+                let words = split.as_slice();
                 push_number(inout text, i +% 1);
                 text.push(SPACE);
                 command(inout st, inout text, in words);

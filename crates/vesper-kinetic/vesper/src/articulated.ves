@@ -11,7 +11,9 @@
 //   friction and the drive (IN_DRIVE: present, target position, target
 //   velocity, stiffness, damping, max effort).
 
+use self::ArticulationFailure;
 use self::articulation::{
+    LF,
     L_AXIS,
     L_DAMPING,
     L_DRIVE,
@@ -19,7 +21,6 @@ use self::articulation::{
     L_INERTIA,
     L_OFFSET,
     L_S,
-    LF,
     NON_FINITE,
     SC,
     aba as kernel_aba,
@@ -27,9 +28,9 @@ use self::articulation::{
     finite,
     gd,
     get3,
+    get36,
     get6,
     get9,
-    get36,
     mm3,
     motion,
     mv3,
@@ -44,8 +45,7 @@ use self::articulation::{
 };
 use self::hash::HASH_BYTES;
 use self::sha256::sha256_new;
-use self::util::is_zero64;
-use self::ArticulationFailure;
+use self::util::{is_zero64, same_value64};
 
 pub const MAX_LINKS: u64 = 4096;
 const MAX_SUBSTEPS: u32 = 64;
@@ -160,14 +160,7 @@ fn lane(in s: Slice[f64], i: u64) -> f64 {
 // A drive is valid when its targets are finite, its gains are >= 0 and its
 // max effort is positive (it may be infinite).
 fn valid_drive(tp: f64, tv: f64, k: f64, c: f64, max: f64) -> bool {
-    finite(tp)
-        && finite(tv)
-        && finite(k)
-        && k >= 0.0
-        && finite(c)
-        && c >= 0.0
-        && max == max
-        && max > 0.0
+    finite(tp) && finite(tv) && finite(k) && k >= 0.0 && finite(c) && c >= 0.0 && max > 0.0
 }
 
 // `spatial_inertia`: the spatial inertia about the link origin.
@@ -199,30 +192,9 @@ fn spatial_inertia(mass: f64, com: [f64; 3], ic: [[f64; 3]; 3]) -> [[f64; 6]; 6]
         mass * cx[2][1],
         mass * cx[2][2],
     ];
-    let r3: [f64; 6] = [
-        mass * cxt[0][0],
-        mass * cxt[0][1],
-        mass * cxt[0][2],
-        mass,
-        0.0,
-        0.0,
-    ];
-    let r4: [f64; 6] = [
-        mass * cxt[1][0],
-        mass * cxt[1][1],
-        mass * cxt[1][2],
-        0.0,
-        mass,
-        0.0,
-    ];
-    let r5: [f64; 6] = [
-        mass * cxt[2][0],
-        mass * cxt[2][1],
-        mass * cxt[2][2],
-        0.0,
-        0.0,
-        mass,
-    ];
+    let r3: [f64; 6] = [mass * cxt[0][0], mass * cxt[0][1], mass * cxt[0][2], mass, 0.0, 0.0];
+    let r4: [f64; 6] = [mass * cxt[1][0], mass * cxt[1][1], mass * cxt[1][2], 0.0, mass, 0.0];
+    let r5: [f64; 6] = [mass * cxt[2][0], mass * cxt[2][1], mass * cxt[2][2], 0.0, 0.0, mass];
     [r0, r1, r2, r3, r4, r5]
 }
 
@@ -242,7 +214,7 @@ pub fn new(
     gy: f64,
     gz: f64,
     in lu_in: Slice[u64],
-    in lf_in: Slice[f64]
+    in lf_in: Slice[f64],
 ) -> Articulation eff [Fail[ArticulationFailure]] {
     if !(finite(dt) && dt > 0.0) {
         raise_art(ArticulationFailure::InvalidConfig(ART_CONFIG_DT));
@@ -312,7 +284,7 @@ pub fn new(
         }
         for r in 0..3 {
             for k in 0..3 {
-                if ic[r][k] != ic[k][r] {
+                if !same_value64(ic[r][k], ic[k][r]) {
                     bad_link(i, ART_LINK_INERTIA_SYMMETRIC);
                 }
             }
@@ -360,7 +332,7 @@ pub fn new(
                 sd(
                     inout lf.as_slice_mut(),
                     (lb +% L_INERTIA) +% ((r *% INERTIA_ROWS) +% k),
-                    inertia[r][k]
+                    inertia[r][k],
                 );
             }
         }
@@ -454,7 +426,7 @@ impl Articulation {
         tv: f64,
         k: f64,
         c: f64,
-        max: f64
+        max: f64,
     ) eff [Fail[ArticulationFailure]] {
         if link >= self.len() {
             raise_art(ArticulationFailure::UnknownLink { link: wrapping_usize(link) });

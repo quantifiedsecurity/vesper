@@ -537,12 +537,8 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
     let nu = g.uses.len();
     let mut use_pass: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](nu);
     let mut start: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nr +% 1);
-    for u in 0..nu {
-        use_pass.push(0);
-    }
-    for r in 0..(nr +% 1) {
-        start.push(0);
-    }
+    use_pass.resize(nu, 0);
+    start.resize(nr +% 1, 0);
     for p in 0..n {
         let pp = get_pass(in g, p);
         for x in 0..pp.use_count {
@@ -563,14 +559,12 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
     let mut fill: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nr);
     let mut list: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nu);
     let mut slot: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nu);
+    fill.resize(nr, 0);
     for r in 0..nr {
-        let c = get64(in start.as_slice(), r);
-        fill.push(c);
+        fill.try_set(r, get64(in start.as_slice(), r));
     }
-    for u in 0..nu {
-        list.push(0);
-        slot.push(0);
-    }
+    list.resize(nu, 0);
+    slot.resize(nu, 0);
     for p in 0..n {
         let pp = get_pass(in g, p);
         for x in 0..pp.use_count {
@@ -612,9 +606,9 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
     for i in 0..n {
         let pi = get_pass(in g, i);
         let mine = wrapping_u32(i);
-        cur.clear();
-        end.clear();
-        jump.clear();
+        cur.resize(pi.use_count, 0);
+        end.resize(pi.use_count, 0);
+        jump.resize(pi.use_count, false);
         for x in 0..pi.use_count {
             let u = pi.first_use +% x;
             let a = get_use(in g.uses.as_slice(), u);
@@ -631,9 +625,9 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
             if skip_reads && k < stop {
                 k = get64(in next_write.as_slice(), k);
             }
-            cur.push(k);
-            end.push(stop);
-            jump.push(skip_reads);
+            cur.try_set(x, k);
+            end.try_set(x, stop);
+            jump.try_set(x, skip_reads);
         }
         loop {
             let mut j = none32();
@@ -746,9 +740,7 @@ fn pairs_by(in edges: Slice[Edge], by_after: bool, n: u64) -> ChunkSeq[Edge2] {
     let mut r#out: ChunkSeq[Edge2] = ChunkSeq::with_capacity[Edge2](m);
     if by_after {
         let mut at: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n +% 1);
-        for v in 0..(n +% 1) {
-            at.push(0);
-        }
+        at.resize(n +% 1, 0);
         for i in 0..m {
             match edges.try_get(i) {
                 Option::Some(e) => {
@@ -858,9 +850,13 @@ fn topological_order(
     let pred_at = offsets(in pred.as_slice(), n);
     let mut indegree: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    indegree.resize(n, 0);
+    done.resize(n, false);
     for p in 0..n {
-        indegree.push(get64(in pred_at.as_slice(), (p +% 1)) -% get64(in pred_at.as_slice(), p));
-        done.push(false);
+        indegree.try_set(
+            p,
+            get64(in pred_at.as_slice(), (p +% 1)) -% get64(in pred_at.as_slice(), p),
+        );
     }
     loop {
         let mut pick = n;
@@ -897,7 +893,9 @@ fn topological_order(
         }
     }
     let mut walk: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    walk.push(start);
+    // A walk contains at most n distinct passes.
+    walk.resize(n, start);
+    let mut visited: u64 = 1;
     let mut cur = start;
     loop {
         let mut next = n;
@@ -912,39 +910,32 @@ fn topological_order(
                 Option::None => (),
             }
         }
-        let mut pos = walk.len();
-        for w in 0..walk.len() {
-            if pos == walk.len() && get64(in walk.as_slice(), w) == next {
+        let mut pos = visited;
+        for w in 0..visited {
+            if pos == visited && get64(in walk.as_slice(), w) == next {
                 pos = w;
             }
         }
-        if pos < walk.len() || next == n {
+        if pos < visited || next == n {
             // walk[pos..] reversed, rotated to start at its smallest pass.
-            let mut rev: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            let mut i = walk.len();
-            loop {
-                if i <= pos {
-                    break;
-                }
-                i = i -% 1;
-                rev.push(get64(in walk.as_slice(), i));
-            }
-            let mut min_at: u64 = 0;
-            for x in 0..rev.len() {
-                if get64(in rev.as_slice(), x) < get64(in rev.as_slice(), min_at) {
+            let mut min_at = pos;
+            for x in pos..visited {
+                if get64(in walk.as_slice(), x) < get64(in walk.as_slice(), min_at) {
                     min_at = x;
                 }
             }
-            for x in 0..rev.len() {
-                let mut at = min_at +% x;
-                if at >= rev.len() {
-                    at = at -% rev.len();
+            let mut at = min_at;
+            for x in pos..visited {
+                cycle.push(wrapping_u32(get64(in walk.as_slice(), at)));
+                if at == pos {
+                    at = visited;
                 }
-                cycle.push(wrapping_u32(get64(in rev.as_slice(), at)));
+                at = at -% 1;
             }
             return OrderOutcome::Cyclic;
         }
-        walk.push(next);
+        walk.try_set(visited, next);
+        visited = visited +% 1;
         cur = next;
     }
     OrderOutcome::Cyclic

@@ -7,6 +7,12 @@ use self::page::{escape_char, escape_string_token, field, put, string_field};
 use self::tokens::{parse_json, put_joined_strings, str_token_eq};
 
 const DIGEST_PREFIX_CHARS: u64 = 16;
+const UTF8_TWO_BYTE_MIN: u64 = 0x80;
+const UTF8_THREE_BYTE_MIN: u64 = 0x800;
+const UTF8_FOUR_BYTE_MIN: u64 = 0x10000;
+const UTF8_TWO_BYTES: u64 = 2;
+const UTF8_THREE_BYTES: u64 = 3;
+const UTF8_FOUR_BYTES: u64 = 4;
 const NO_CHAR: u64 = 0x110000;
 
 const COLOR_PROVED: Str = "#2d7a3e";
@@ -20,82 +26,38 @@ const LABEL_UNVERIFIED: Str = "unverified";
 fn escape_prefix16(inout o: ChunkSeq[u8], in json: Slice[u8], t: Token) {
     let start = t.start +% 1;
     let end = t.end -% 1;
-    if !t.escaped {
-        if (end -% start) < DIGEST_PREFIX_CHARS {
-            return;
-        }
-        let mut p = start;
-        let mut bytes: u64 = 0;
-        loop {
-            if bytes == DIGEST_PREFIX_CHARS {
-                break;
-            }
-            let (c, next) = next_decoded(in json, p, end);
-            if c == NO_CHAR {
-                return;
-            }
-            let step = next -% p;
-            if (bytes +% step) > DIGEST_PREFIX_CHARS {
-                return;
-            }
-            bytes = bytes +% step;
-            p = next;
-        }
-        let mut cur = start;
-        loop {
-            if cur >= p {
-                break;
-            }
-            let (c, next) = next_decoded(in json, cur, end);
-            if c == NO_CHAR {
-                break;
-            }
-            escape_char(inout o, c);
-            cur = next;
-        }
-        return;
-    }
-
-    let mut decoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // First locate an exact byte boundary, then escape the original token.
+    // The source length alone is insufficient for JSON escape sequences.
     let mut p = start;
-    loop {
+    let mut bytes: u64 = 0;
+    while bytes < DIGEST_PREFIX_CHARS {
         let (c, next) = next_decoded(in json, p, end);
         if c == NO_CHAR {
-            break;
-        }
-        if c < 0x80 {
-            decoded.push(wrapping_u8(c));
-        } else if c < 0x800 {
-            decoded.push(wrapping_u8(0xc0 | (c >> 6)));
-            decoded.push(wrapping_u8(0x80 | (c & 0x3f)));
-        } else if c < 0x10000 {
-            decoded.push(wrapping_u8(0xe0 | (c >> 12)));
-            decoded.push(wrapping_u8(0x80 | ((c >> 6) & 0x3f)));
-            decoded.push(wrapping_u8(0x80 | (c & 0x3f)));
-        } else {
-            decoded.push(wrapping_u8(0xf0 | (c >> 18)));
-            decoded.push(wrapping_u8(0x80 | ((c >> 12) & 0x3f)));
-            decoded.push(wrapping_u8(0x80 | ((c >> 6) & 0x3f)));
-            decoded.push(wrapping_u8(0x80 | (c & 0x3f)));
-        }
-        if decoded.len() == DIGEST_PREFIX_CHARS {
-            let mut q: u64 = 0;
-            loop {
-                if q >= decoded.len() {
-                    return;
-                }
-                let (dc, dnext) = next_decoded(in decoded.as_slice(), q, decoded.len());
-                if dc == NO_CHAR {
-                    return;
-                }
-                escape_char(inout o, dc);
-                q = dnext;
-            }
-        }
-        if decoded.len() > DIGEST_PREFIX_CHARS {
             return;
         }
+        let width: u64 = if c < UTF8_TWO_BYTE_MIN {
+            1
+        } else if c < UTF8_THREE_BYTE_MIN {
+            UTF8_TWO_BYTES
+        } else if c < UTF8_FOUR_BYTE_MIN {
+            UTF8_THREE_BYTES
+        } else {
+            UTF8_FOUR_BYTES
+        };
+        bytes = bytes +% width;
         p = next;
+    }
+    if bytes != DIGEST_PREFIX_CHARS {
+        return;
+    }
+    let mut cur = start;
+    while cur < p {
+        let (c, next) = next_decoded(in json, cur, end);
+        if c == NO_CHAR {
+            return;
+        }
+        escape_char(inout o, c);
+        cur = next;
     }
 }
 

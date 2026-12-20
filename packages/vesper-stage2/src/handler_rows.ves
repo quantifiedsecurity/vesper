@@ -22,7 +22,7 @@ use @vesper/check-data::types::{
     substitute,
     vars_new,
 };
-use @vesper/check-data::util::{n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{n32, return_vector, take_vector, u32_at, u64_at, w};
 use @vesper/check-data::world::World;
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ef, Eop, Ex, FnR, Hd, hd_lit_tys};
 use @vesper/place-ir-lower::ops::owned_stream;
@@ -50,6 +50,7 @@ const X_HANDLE: u8 = 22;
 // A call's argument list: (pass, expression) per argument.
 const CALL_ARG_STRIDE: u64 = 2;
 
+const LABEL_SEPARATOR: u8 = 58;
 const CAP_PREFIX: Str = "$cap";
 const FNCAP_PREFIX: Str = "$fncap:";
 const MINUS: Str = "-";
@@ -115,6 +116,7 @@ struct Hw {
     arith_overflow: u32,
     result: u32,
     option: u32,
+    pending: ChunkSeq[u64],
     text_a: ChunkSeq[u8],
     text_b: ChunkSeq[u8],
 }
@@ -319,19 +321,16 @@ fn require(inout hw: Hw, req: Inst) {
     observe_inst(inout hw, seen);
 }
 
-fn new_inst(inout hw.{args}: Hw, label: u32, name: u32, in tys: ChunkSeq[u32]) -> Inst {
-    let a = hw.args.len();
-    for i in 0..tys.len() {
-        hw.args.push(u32_at(in tys, i));
-    }
-    Inst { label, name, a, n: tys.len() }
+// Arguments occupy the tail of the shared instance table. The caller
+// records its starting offset before writing the current effect's types.
+fn new_inst(in hw.{args}: Hw, label: u32, name: u32, start: u64) -> Inst {
+    Inst { label, name, a: start, n: hw.args.len() -% start }
 }
 
 fn fail_of(inout hw.{args, fail}: Hw, ty: u32) -> Inst {
-    let mut tys = ChunkSeq::new[u32]();
-    tys.push(ty);
-    let fail = hw.fail;
-    new_inst(inout hw, 0, fail, in tys)
+    let start = hw.args.len();
+    hw.args.push(ty);
+    new_inst(in hw, 0, hw.fail, start)
 }
 
 // The call vars recorded for the call at (s0, s1).
@@ -375,12 +374,12 @@ fn require_row(inout hw: Hw, row_id: u32, in vars: Vars) {
     let row = hw.types.row(row_id);
     for i in 0..w(row.n) {
         let eff = hw.types.effect_at(w(row.a) +% i);
-        let mut tys = ChunkSeq::new[u32]();
+        let args_at = hw.args.len();
         for j in 0..w(eff.n) {
             let t = u32_at(in hw.types.items, w(eff.a) +% j);
-            tys.push(substitute(inout hw.types, t, in vars));
+            hw.args.push(substitute(inout hw.types, t, in vars));
         }
-        let inst = new_inst(inout hw, eff.label, eff.name, in tys);
+        let inst = new_inst(in hw, eff.label, eff.name, args_at);
         require(inout hw, inst);
     }
 }
@@ -448,8 +447,8 @@ fn walk(
         hw.enclosing_result = result_before;
         return;
     }
-    let mut kids = ChunkSeq::new[u64]();
-    children(in a, e, inout kids);
+    let mark = hw.pending.len();
+    children(in a, e, inout hw.pending);
     // A labeled capability's operation (`label.op(..)`) reads no receiver.
     let mut cap_op = NONE64;
     if e.kind == X_CALL {
@@ -469,13 +468,15 @@ fn walk(
             Option::None => {},
         }
     }
-    for i in 0..kids.len() {
-        let k = u64_at(in kids, i);
-        if i == 0 && e.kind == X_CALL && cap_op != NONE64 {
+    let end = hw.pending.len();
+    for i in mark..end {
+        let k = u64_at(in hw.pending, i);
+        if i == mark && e.kind == X_CALL && cap_op != NONE64 {
             continue;
         }
         walk(inout hw, in a, in world, in rows, in pairs, k);
     }
+    hw.pending.truncate(mark);
     if e.kind == X_TRY {
         try_effect(inout hw, in a, in world, eid, e);
     }
@@ -561,7 +562,7 @@ fn call_effects(
 // the explicit type arguments, else those its arguments' types bind (a
 // parameter typed by the generic itself), else none.
 fn op_effect(inout hw: Hw, in a: Ast, in world: World, ef: Ef, op: Eop, e: Ex) {
-    let mut tys = ChunkSeq::new[u32]();
+    let args_at = hw.args.len();
     let mut open = false;
     for i in 0..ef.generic_count {
         let mut ty = NONE32;
@@ -594,19 +595,19 @@ fn op_effect(inout hw: Hw, in a: Ast, in world: World, ef: Ef, op: Eop, e: Ex) {
         if ty == NONE32 {
             open = true;
         }
-        tys.push(ty);
+        hw.args.push(ty);
     }
-    let req = new_inst(inout hw, 0, ef.name, in tys);
+    let req = new_inst(in hw, 0, ef.name, args_at);
     if open && active_cap(in hw, req) == NONE64 {
         return;
     }
     require(inout hw, req);
 }
 
-fn label_of(inout hw.{names, text_b}: Hw, in prefix: Str, in key: ChunkSeq[u8], index: u64) -> u32 {
+fn label_of(inout hw.{names, text_a, text_b}: Hw, in prefix: Str, index: u64) -> u32 {
     hw.text_b.clear();
     hw.text_b.extend(in prefix.as_bytes());
-    hw.text_b.extend(in key.as_slice());
+    hw.text_b.extend(in hw.text_a.as_slice());
     if index != NONE64 {
         push_wide_decimal(inout hw.text_b, 0, index);
     }
@@ -628,15 +629,15 @@ fn handler(
     if h.has_state {
         walk(inout hw, in a, in world, in rows, in pairs, h.state_expr);
     }
-    let mut key = ChunkSeq::new[u8]();
-    push_wide_decimal(inout key, 0, e.s0);
-    let cap_sym = label_of(inout hw, in CAP_PREFIX, in key, NONE64);
+    hw.text_a.clear();
+    push_wide_decimal(inout hw.text_a, 0, e.s0);
+    let cap_sym = label_of(inout hw, in CAP_PREFIX, NONE64);
     let cap_label = cap_sym +% 1;
-    let mut tys = ChunkSeq::new[u32]();
+    let args_at = hw.args.len();
     for i in 0..h.arg_ty_count {
-        tys.push(n32(u64_at(in a.xs, h.arg_ty_start +% i)));
+        hw.args.push(n32(u64_at(in a.xs, h.arg_ty_start +% i)));
     }
-    let cap = new_inst(inout hw, cap_label, h.eff_name, in tys);
+    let cap = new_inst(in hw, cap_label, h.eff_name, args_at);
     let saved_aliases = hw.aliases.len();
     if h.label != 0 {
         hw.aliases.push(Alias { user: h.label, cap: cap_label });
@@ -697,7 +698,7 @@ fn handler(
     }
     sort_insts(inout hw, inout r#out);
     let mut effs = ChunkSeq::new[EffNode]();
-    let mut eargs = ChunkSeq::new[u32]();
+    let mut eargs = take_vector[u32](inout hw.types.work.ids);
     for i in 0..r#out.len() {
         match r#out.try_get(i) {
             Option::Some(o) => {
@@ -712,6 +713,7 @@ fn handler(
     }
     // `Hd.outgoing` is the row's type, as the lowering reads it.
     let row = hw.types.mk_row(in effs, in eargs, 0);
+    return_vector[u32](inout hw.types.work.ids, sink eargs);
     let row_ty = hw.types.row_type(row);
     let body_ty = literal_type(inout hw, in a, in world, h.body);
     let mut out_ty = return_literal_type(inout hw, in a, in world, h, body_ty);
@@ -785,7 +787,7 @@ fn literal_type(inout hw: Hw, in a: Ast, in world: World, eid: u64) -> u32 {
         };
     }
     if e.kind == X_TUPLE {
-        let mut items = ChunkSeq::new[u32]();
+        let mut items = take_vector[u32](inout hw.types.work.ids);
         let mut any = false;
         for i in 0..e.n {
             let item = u64_at(in a.xs, e.a +% i);
@@ -799,14 +801,19 @@ fn literal_type(inout hw: Hw, in a: Ast, in world: World, eid: u64) -> u32 {
                     Option::None => NONE32,
                 };
                 if at == NONE32 {
+                    return_vector[u32](inout hw.types.work.ids, sink items);
                     return NONE32;
                 }
                 items.push(at);
             }
         }
-        if any {
-            return hw.types.tuple(in items);
-        }
+        let result = if any {
+            hw.types.tuple(in items)
+        } else {
+            NONE32
+        };
+        return_vector[u32](inout hw.types.work.ids, sink items);
+        return result;
     }
     NONE32
 }
@@ -979,29 +986,28 @@ fn push_closure_capabilities(inout hw.{args, caps, types}: Hw, row_id: u32) {
     let row = hw.types.row(row_id);
     for i in 0..w(row.n) {
         let effect = hw.types.effect_at(w(row.a) +% i);
-        let mut args = ChunkSeq::new[u32]();
+        let args_at = hw.args.len();
         for j in 0..w(effect.n) {
-            args.push(u32_at(in hw.types.items, w(effect.a) +% j));
+            hw.args.push(u32_at(in hw.types.items, w(effect.a) +% j));
         }
-        let cap = new_inst(inout hw, effect.label, effect.name, in args);
+        let cap = new_inst(in hw, effect.label, effect.name, args_at);
         hw.caps.push(cap);
     }
 }
 
-fn has_handler_or_try(in a: Ast, eid: u64) -> bool {
-    let e = match ex(in a, eid) {
-        Option::Some(e) => e,
-        Option::None => return false,
-    };
-    if e.kind == X_HANDLE || e.kind == X_TRY {
-        return true;
-    }
-    let mut kids = ChunkSeq::new[u64]();
-    children(in a, e, inout kids);
-    for i in 0..kids.len() {
-        if has_handler_or_try(in a, u64_at(in kids, i)) {
+fn has_handler_or_try(in a: Ast, eid: u64, inout pending: ChunkSeq[u64]) -> bool {
+    pending.clear();
+    pending.push(eid);
+    while let Option::Some(id) = pending.pop() {
+        let e = match ex(in a, id) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        if e.kind == X_HANDLE || e.kind == X_TRY {
+            pending.clear();
             return true;
         }
+        children(in a, e, inout pending);
     }
     false
 }
@@ -1038,16 +1044,16 @@ pub fn infer_handler_rows(
         arith_overflow,
         result,
         option,
+        pending: ChunkSeq::new[u64](),
         text_a: ChunkSeq::new[u8](),
         text_b: ChunkSeq::new[u8](),
     };
-    let mut key = ChunkSeq::new[u8]();
     for fi in 0..a.fns.len() {
         let f = match a.fns.try_get(fi) {
             Option::Some(f) => f,
             Option::None => continue,
         };
-        if !f.has_body || f.body == NONE64 || !has_handler_or_try(in a, f.body) {
+        if !f.has_body || f.body == NONE64 || !has_handler_or_try(in a, f.body, inout hw.pending) {
             continue;
         }
         hw.caps.clear();
@@ -1058,18 +1064,18 @@ pub fn infer_handler_rows(
         hw.depth = 0;
         hw.enclosing_result = f.result;
         // The function's own capabilities (`$fncap:<name>:<i>`).
-        key.clear();
-        hw.names.write(f.name, inout key);
-        key.push(58);
+        hw.text_a.clear();
+        hw.names.write(f.name, inout hw.text_a);
+        hw.text_a.push(LABEL_SEPARATOR);
         let row = hw.types.row(f.effects);
         for i in 0..w(row.n) {
             let eff = hw.types.effect_at(w(row.a) +% i);
-            let label = label_of(inout hw, in FNCAP_PREFIX, in key, i) +% 1;
-            let mut tys = ChunkSeq::new[u32]();
+            let label = label_of(inout hw, in FNCAP_PREFIX, i) +% 1;
+            let args_at = hw.args.len();
             for j in 0..w(eff.n) {
-                tys.push(u32_at(in hw.types.items, w(eff.a) +% j));
+                hw.args.push(u32_at(in hw.types.items, w(eff.a) +% j));
             }
-            let cap = new_inst(inout hw, label, eff.name, in tys);
+            let cap = new_inst(in hw, label, eff.name, args_at);
             hw.caps.push(cap);
             if eff.label != 0 {
                 hw.aliases.push(Alias { user: eff.label, cap: label });
@@ -1127,6 +1133,7 @@ pub fn infer_handler_rows(
         arith_overflow: _arith_overflow,
         result: _result,
         option: _option,
+        pending: _pending,
         text_a: _text_a,
         text_b: _text_b,
     } = hw;

@@ -22,9 +22,9 @@
 use self::diag::{diag_push, diags_new, limit_message_observed, oversize_diag};
 use self::lex::{
     lex,
+    lex_preflight,
     lex_raw,
     lex_sugar_with_limits,
-    lex_preflight,
     lex_with_limits,
     max_diagnostics,
     max_source_bytes,
@@ -102,8 +102,20 @@ pub struct Tree {
     leaf_parent: ChunkSeq[u32],
 }
 
+pub copy struct IfFrame {
+    start: u64,
+    kind: u8,
+    height: u32,
+}
+
 // Parser state (crates/vesper-syntax/src/parser.rs `Parser`, batch mode).
 pub struct P {
+    // Nested expressions save a stack height and release only their own frames.
+    if_frames: ChunkSeq[IfFrame],
+    handler_records: ChunkSeq[u64],
+    handler_marks: ChunkSeq[u64],
+    recovery_closers: ChunkSeq[u8],
+    group_stack: ChunkSeq[u64],
     t: Tokens,
     d: Diags,
     // Source bytes (the `}` check of block-like statements).
@@ -289,6 +301,17 @@ pub fn parse_tables_with_packed_limits(
     parse_tables_with_limits(in source, max_source_bytes, counts & 4294967295, counts >> 32)
 }
 
+// Preserve lexical configuration errors ahead of the depth check.
+fn parse_limit_error(max_source_bytes: u64, counts: u64, max_depth: u64) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    if lex_preflight(inout message, 0, max_source_bytes, counts & 4294967295, counts >> 32) == 0
+        && (max_depth == 0 || max_depth > hard_depth())
+    {
+        limit_message_observed(inout message, 4, hard_depth(), max_depth, 0);
+    }
+    message
+}
+
 // `parse_tables_with_packed_limits` with the parse depth `max_depth` of
 // `ParseLimits`, which is one of 1 ..= `hard_depth()`; any other depth is
 // the Configuration limit that Rust returns, as one E0003 at 0..0.
@@ -301,18 +324,10 @@ pub fn parse_tables_with_depth(
     let b = source.as_bytes();
     let max_diagnostics = counts >> 32;
     let mut d = diags_new();
-    // Rust validates the lexical limits, then the depth, and only then lexes.
-    let mut config = ChunkSeq::new[u8]();
-    if lex_preflight(inout config, 0, max_source_bytes, counts & 4294967295, max_diagnostics) != 0 {
+    let config = parse_limit_error(max_source_bytes, counts, max_depth);
+    if !config.is_empty() {
         diag_push(inout d, 3, 0, 0, in config.as_slice());
         return report_rejected(in d);
-    }
-    if max_depth == 0 || max_depth > hard_depth() {
-        let mut m = ChunkSeq::new[u8]();
-        limit_message_observed(inout m, 4, hard_depth(), max_depth, 0);
-        let mut rejected = diags_new();
-        diag_push(inout rejected, 3, 0, 0, in m.as_slice());
-        return report_rejected(in rejected);
     }
     let t = lex_with_limits(in b, inout d, max_source_bytes, counts & 4294967295, max_diagnostics);
     if t.rejected {

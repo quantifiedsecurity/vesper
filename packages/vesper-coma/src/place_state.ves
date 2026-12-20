@@ -53,6 +53,11 @@ fn set_register(inout ids: ChunkSeq[u64], inout regs: ChunkSeq[Value], id: u64, 
     }
 }
 
+struct StateIndex {
+    slots: ChunkSeq[u64],
+    ids: ChunkSeq[u64],
+}
+
 pub fn execute(
     in p: Program,
     function: u64,
@@ -76,11 +81,10 @@ pub fn execute(
     {
         return Option::None;
     }
-    let mut slots = ChunkSeq::new[u64]();
-    slots.extend(in roots.as_slice());
+    let mut index = StateIndex { slots: ChunkSeq::new[u64](), ids: ChunkSeq::new[u64]() };
+    index.slots.extend(in roots.as_slice());
     let mut values = ChunkSeq::new[u64]();
     values.extend(in initial.as_slice());
-    let mut ids = ChunkSeq::new[u64]();
     let mut regs = ChunkSeq::new[Value]();
     let unit = Value { bits: 0, unit: true };
     let domain = TRUE_BIT;
@@ -122,7 +126,7 @@ pub fn execute(
                 return Option::None;
             }
             match args.try_get(i) {
-                Option::Some(v) => set_register(inout ids, inout regs, p.op(pos), v),
+                Option::Some(v) => set_register(inout index.ids, inout regs, p.op(pos), v),
                 Option::None => return Option::None,
             }
         }
@@ -160,7 +164,7 @@ pub fn execute(
                 && (k +% 1) == b.ic
                 && b.term == Term::Unreachable
             {
-                let result = match regs.try_get(slot(in ids.as_slice(), p.op(a))) {
+                let result = match regs.try_get(slot(in index.ids.as_slice(), p.op(a))) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
@@ -185,7 +189,7 @@ pub fn execute(
                 && p.op((a +% READ_WORDS) -% 1) == 0
                 && (p.op(third) == TyPass::In || p.op(third) == TyPass::Sink)
             {
-                let i = slot(in slots.as_slice(), p.op(a));
+                let i = slot(in index.slots.as_slice(), p.op(a));
                 match values.try_get(i) {
                     Option::Some(v) => Value { bits: v, unit: false },
                     Option::None => return Option::None,
@@ -196,11 +200,11 @@ pub fn execute(
                 && p.tag(a) == Tag::Value
             {
                 let name = p.op(a +% BIND_NAME);
-                let existing = slot(in slots.as_slice(), name);
+                let existing = slot(in index.slots.as_slice(), name);
                 if existing < roots.len() {
                     return Option::None;
                 }
-                let v = match regs.try_get(slot(in ids.as_slice(), p.op(a))) {
+                let v = match regs.try_get(slot(in index.ids.as_slice(), p.op(a))) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
@@ -208,7 +212,7 @@ pub fn execute(
                     return Option::None;
                 }
                 if existing == NO_SLOT {
-                    slots.push(name);
+                    index.slots.push(name);
                     values.push(v.bits);
                 } else {
                     let ok = values.try_set(existing, v.bits);
@@ -221,13 +225,13 @@ pub fn execute(
                 && p.tag(third) == Tag::Value
                 && names.spells(wrapping_u32(p.op(second)), in "=".as_bytes())
             {
-                let i = slot(in slots.as_slice(), p.op(a));
+                let i = slot(in index.slots.as_slice(), p.op(a));
                 if i == NO_SLOT
                     || (i < roots.len() && (wrapping_shr_u64(writable, wrapping_u32(i)) & 1) == 0)
                 {
                     return Option::None;
                 }
-                let v = match regs.try_get(slot(in ids.as_slice(), p.op(third))) {
+                let v = match regs.try_get(slot(in index.ids.as_slice(), p.op(third))) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
@@ -236,7 +240,7 @@ pub fn execute(
                 }
                 unit
             } else if inst.op == Op::Unary || inst.op == Op::Binary {
-                let lhs = match regs.try_get(slot(in ids.as_slice(), p.op(second))) {
+                let lhs = match regs.try_get(slot(in index.ids.as_slice(), p.op(second))) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
@@ -253,7 +257,7 @@ pub fn execute(
                     && inst.n == BINARY_WORDS
                     && p.tag(third) == Tag::Value
                 {
-                    let rhs = match regs.try_get(slot(in ids.as_slice(), p.op(third))) {
+                    let rhs = match regs.try_get(slot(in index.ids.as_slice(), p.op(third))) {
                         Option::Some(v) => v,
                         Option::None => return Option::None,
                     };
@@ -278,10 +282,10 @@ pub fn execute(
             } else {
                 return Option::None;
             };
-            set_register(inout ids, inout regs, widen_u64(inst.dest), result);
+            set_register(inout index.ids, inout regs, widen_u64(inst.dest), result);
         }
         if b.term == Term::Return && b.tn == 1 && p.tag(b.ta) == Tag::Value {
-            let result = match regs.try_get(slot(in ids.as_slice(), p.op(b.ta))) {
+            let result = match regs.try_get(slot(in index.ids.as_slice(), p.op(b.ta))) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
@@ -298,14 +302,14 @@ pub fn execute(
                 if p.tag(pos) != Tag::Value {
                     return Option::None;
                 }
-                match regs.try_get(slot(in ids.as_slice(), p.op(pos))) {
+                match regs.try_get(slot(in index.ids.as_slice(), p.op(pos))) {
                     Option::Some(v) => args.push(v),
                     Option::None => return Option::None,
                 }
             }
             pc = p.op(b.ta);
         } else if b.term == Term::Branch && b.tn == BRANCH_WORDS && p.tag(b.ta) == Tag::Value {
-            let cond = match regs.try_get(slot(in ids.as_slice(), p.op(b.ta))) {
+            let cond = match regs.try_get(slot(in index.ids.as_slice(), p.op(b.ta))) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };

@@ -475,11 +475,13 @@ pub fn source_effects(in a: Ast, functions: u64) -> Option[Effects] {
     let d = declarations(in a);
     let mut result = empty_effects();
     let mut order = ChunkSeq::new[u32]();
+    order.resize(d.effects.len(), none());
+    let mut filled: u64 = 0;
     for id in d.effects {
         let e = effect_decl_node(in a, id);
         let name = name_text(in a, e.name);
-        let mut at = order.len();
-        order.push(id);
+        let mut at = filled;
+        filled = filled +% 1;
         loop {
             if at == 0 {
                 break;
@@ -498,6 +500,7 @@ pub fn source_effects(in a: Ast, functions: u64) -> Option[Effects] {
     result.boundaries.push(0);
     result.display_ends.push(0);
     result.offsets.push(0);
+    // Use the still-empty argument table for each header while collecting declarations.
     for id in order {
         let e = effect_decl_node(in a, id);
         let name = name_text(in a, e.name);
@@ -517,28 +520,27 @@ pub fn source_effects(in a: Ast, functions: u64) -> Option[Effects] {
         }
         put_string(inout result.headers, in name.as_bytes());
         put(inout result.headers, in ":");
-        let mut header = ChunkSeq::new[u8]();
-        put(inout header, in "{\"name\":");
-        put_string(inout header, in name.as_bytes());
+        put(inout result.arguments, in "{\"name\":");
+        put_string(inout result.arguments, in name.as_bytes());
         result.owners.push(index);
         result.boundaries.push(0);
         result.display_ends.push(0);
         result.sorted.push(index);
-        put(inout header, in ",\"generics\":[");
+        put(inout result.arguments, in ",\"generics\":[");
         for i in 0..count_of(in a, e.generics) {
             let g = generic_node(in a, list_at(in a, e.generics, i));
             if i != 0 {
-                put(inout header, in ",");
+                put(inout result.arguments, in ",");
             }
             let param = name_text(in a, g.name);
             result.spellings.extend(in param.as_bytes());
             result.offsets.push(result.spellings.len());
-            put(inout header, in "{\"name\":");
-            put_string(inout header, in param.as_bytes());
-            put(inout header, in ",\"bound\":");
-            put_mode(inout header, g.bound);
+            put(inout result.arguments, in "{\"name\":");
+            put_string(inout result.arguments, in param.as_bytes());
+            put(inout result.arguments, in ",\"bound\":");
+            put_mode(inout result.arguments, g.bound);
             put(
-                inout header,
+                inout result.arguments,
                 in if g.row {
                     ",\"row\":true}"
                 } else {
@@ -547,15 +549,15 @@ pub fn source_effects(in a: Ast, functions: u64) -> Option[Effects] {
             );
         }
         result.params.push(result.offsets.len() -% 1);
-        put(inout header, in "],\"linear\":");
-        put(inout header, in if e.linear { "true" } else { "false" });
-        put(inout header, in ",\"ops\":[");
+        put(inout result.arguments, in "],\"linear\":");
+        put(inout result.arguments, in if e.linear { "true" } else { "false" });
+        put(inout result.arguments, in ",\"ops\":[");
         for i in 0..count_of(in a, e.ops) {
             let op = fn_node(in a, list_at(in a, e.ops, i));
             if i != 0 {
-                put(inout header, in ",");
+                put(inout result.arguments, in ",");
             }
-            if !operation_header(in a, op, inout header) {
+            if !operation_header(in a, op, inout result.arguments) {
                 return Option::None;
             }
             let mut path = name_text(in a, e.name);
@@ -584,8 +586,9 @@ pub fn source_effects(in a: Ast, functions: u64) -> Option[Effects] {
             }
             result.by_rank.try_set(pos, member);
         }
-        put(inout header, in "]}");
-        put_byte_array(inout result.headers, in header.as_slice());
+        put(inout result.arguments, in "]}");
+        put_byte_array(inout result.headers, in result.arguments.as_slice());
+        result.arguments.clear();
     }
     Option::Some(result)
 }
@@ -629,10 +632,12 @@ pub fn declared_effects(in a: Ast, in name: Slice[u8], inout marked: ChunkSeq[u3
 pub fn support_types(in a: Ast) -> Option[ChunkSeq[u8]] {
     let d = declarations(in a);
     let mut order = ChunkSeq::new[u32]();
+    order.resize(d.adts.len(), none());
+    let mut filled: u64 = 0;
     for id in d.adts {
         let name = name_text(in a, adt_node(in a, id).name);
-        let mut at = order.len();
-        order.push(id);
+        let mut at = filled;
+        filled = filled +% 1;
         loop {
             if at == 0 {
                 break;
@@ -663,6 +668,11 @@ pub fn support_types(in a: Ast) -> Option[ChunkSeq[u8]] {
 }
 
 // `bind_source`: the first refusal of the registration, in Rust's order.
+struct DefinitionNames {
+    defs: ChunkSeq[u32],
+    adts: ChunkSeq[u32],
+}
+
 pub fn bind_verdict(in a: Ast) -> u64 {
     if !a.m_model_uses.is_empty() || !a.m_bounds.is_empty() {
         return V_SOURCE_MODEL;
@@ -681,39 +691,38 @@ pub fn bind_verdict(in a: Ast) -> u64 {
         return V_DEFINITION_LIMIT;
     }
     // Functions first: reserved names and duplicates.
-    let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut scratch = DefinitionNames { defs: ChunkSeq::new[u32](), adts: ChunkSeq::new[u32]() };
     for i in 0..d.fns.len() {
         let f = fn_node(in a, d.fns.try_get(i).unwrap_or(none()));
         if reserved(in a, f.name) {
             return V_RESERVED_DEFINITION;
         }
-        if has_sym(in defs.as_slice(), f.name) {
+        if has_sym(in scratch.defs.as_slice(), f.name) {
             return V_DUPLICATE_DEFINITION;
         }
-        defs.push(f.name);
+        scratch.defs.push(f.name);
     }
     // Then the support items in source order.
-    let mut adts: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if item.kind == ITEM_ADT {
             let adt = adt_node(in a, item.node);
             if reserved(in a, adt.name)
-                || has_sym(in defs.as_slice(), adt.name)
-                || has_sym(in adts.as_slice(), adt.name)
+                || has_sym(in scratch.defs.as_slice(), adt.name)
+                || has_sym(in scratch.adts.as_slice(), adt.name)
             {
                 return V_DUPLICATE_OR_RESERVED_TYPE;
             }
-            adts.push(adt.name);
+            scratch.adts.push(adt.name);
         } else if item.kind == ITEM_EFFECT {
             let e = effect_decl_node(in a, item.node);
-            if reserved(in a, e.name) || has_sym(in adts.as_slice(), e.name) {
+            if reserved(in a, e.name) || has_sym(in scratch.adts.as_slice(), e.name) {
                 return V_RESERVED_EFFECT;
             }
-            if has_sym(in defs.as_slice(), e.name) {
+            if has_sym(in scratch.defs.as_slice(), e.name) {
                 return V_DUPLICATE_DEFINITION;
             }
-            defs.push(e.name);
+            scratch.defs.push(e.name);
             // The operations are `Effect::op` definitions: duplicates only
             // among themselves, since no other definition has a `::`.
             let ops = count_of(in a, e.ops);
@@ -728,7 +737,7 @@ pub fn bind_verdict(in a: Ast) -> u64 {
             }
         }
     }
-    if (defs.len() +% BUILTIN_DEFINITIONS) > MAX_DEFINITIONS {
+    if (scratch.defs.len() +% BUILTIN_DEFINITIONS) > MAX_DEFINITIONS {
         return V_DEFINITION_LIMIT;
     }
     V_PASS
@@ -744,6 +753,7 @@ struct Walk {
     longest_name: u64,
     too_deep: bool,
     callees: ChunkSeq[u32],
+    stack: ChunkSeq[u64],
 }
 
 fn note_name(in a: Ast, inout w.{longest_name}: Walk, sym: u32) {
@@ -907,15 +917,15 @@ fn walk_function(in a: Ast, f: FnNode, inout w: Walk) -> u64 {
         return code;
     }
     // The stack holds an expression and its depth, last in first out.
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    stack.push(widen_u64(f.body));
-    stack.push(0);
+    w.stack.clear();
+    w.stack.push(widen_u64(f.body));
+    w.stack.push(0);
     loop {
-        let depth = match stack.pop() {
+        let depth = match w.stack.pop() {
             Option::Some(v) => v,
             Option::None => break,
         };
-        let index = wrapping_u32(match stack.pop() {
+        let index = wrapping_u32(match w.stack.pop() {
             Option::Some(v) => v,
             Option::None => break,
         });
@@ -933,7 +943,7 @@ fn walk_function(in a: Ast, f: FnNode, inout w: Walk) -> u64 {
             note_name(in a, inout w, e.a);
         } else if e.kind == X_TUPLE {
             for i in 0..count_of(in a, e.a) {
-                push_frame(inout stack, list_at(in a, e.a, i), next);
+                push_frame(inout w.stack, list_at(in a, e.a, i), next);
             }
         } else if e.kind == X_STRUCT {
             let words = count_of(in a, e.b);
@@ -942,7 +952,7 @@ fn walk_function(in a: Ast, f: FnNode, inout w: Walk) -> u64 {
                 if k >= words {
                     break;
                 }
-                push_frame(inout stack, list_at(in a, e.b, k +% PAIR_SECOND), next);
+                push_frame(inout w.stack, list_at(in a, e.b, k +% PAIR_SECOND), next);
                 k = k +% PAIR_WORDS;
             }
         } else if e.kind == X_BLOCK {
@@ -951,9 +961,9 @@ fn walk_function(in a: Ast, f: FnNode, inout w: Walk) -> u64 {
                 if s.kind == S_LET {
                     pattern_walk(in a, s.pat, inout w, next);
                 }
-                push_frame(inout stack, s.value, next);
+                push_frame(inout w.stack, s.value, next);
             }
-            push_frame(inout stack, e.b, next);
+            push_frame(inout w.stack, e.b, next);
         } else if e.kind == X_CALL {
             let callee = expr_at(in a, e.a);
             if callee.kind != X_NAME {
@@ -961,7 +971,7 @@ fn walk_function(in a: Ast, f: FnNode, inout w: Walk) -> u64 {
             }
             w.callees.push(e.a);
             note_name(in a, inout w, callee.a);
-            push_frame(inout stack, e.a, next);
+            push_frame(inout w.stack, e.a, next);
             for i in 0..count_of(in a, e.b) {
                 let code = type_closed(in a, list_at(in a, e.b, i), inout w, next);
                 if code != 0 {
@@ -969,28 +979,28 @@ fn walk_function(in a: Ast, f: FnNode, inout w: Walk) -> u64 {
                 }
             }
             for i in 0..count_of(in a, e.c) {
-                push_frame(inout stack, arg_node(in a, list_at(in a, e.c, i)).expr, next);
+                push_frame(inout w.stack, arg_node(in a, list_at(in a, e.c, i)).expr, next);
             }
         } else if e.kind == X_FIELD {
-            push_frame(inout stack, e.a, next);
+            push_frame(inout w.stack, e.a, next);
         } else if e.kind == X_UNARY {
-            push_frame(inout stack, e.b, next);
+            push_frame(inout w.stack, e.b, next);
         } else if e.kind == X_TRY {
             return V_TRY;
         } else if e.kind == X_INDEX {
-            push_frame(inout stack, e.a, next);
-            push_frame(inout stack, e.b, next);
+            push_frame(inout w.stack, e.a, next);
+            push_frame(inout w.stack, e.b, next);
         } else if e.kind == X_BINARY || e.kind == X_ASSIGN {
-            push_frame(inout stack, e.b, next);
-            push_frame(inout stack, e.c, next);
+            push_frame(inout w.stack, e.b, next);
+            push_frame(inout w.stack, e.c, next);
         } else if e.kind == X_IF {
             w.branches = w.branches +% 1;
-            push_frame(inout stack, e.a, next);
-            push_frame(inout stack, e.b, next);
-            push_frame(inout stack, e.c, next);
+            push_frame(inout w.stack, e.a, next);
+            push_frame(inout w.stack, e.b, next);
+            push_frame(inout w.stack, e.c, next);
         } else if e.kind == X_MATCH {
             w.branches = w.branches +% (count_of(in a, e.b) / PAIR_WORDS);
-            push_frame(inout stack, e.a, next);
+            push_frame(inout w.stack, e.a, next);
             let words = count_of(in a, e.b);
             let mut k: u64 = 0;
             loop {
@@ -998,22 +1008,22 @@ fn walk_function(in a: Ast, f: FnNode, inout w: Walk) -> u64 {
                     break;
                 }
                 pattern_walk(in a, list_at(in a, e.b, k), inout w, next);
-                push_frame(inout stack, list_at(in a, e.b, k +% PAIR_SECOND), next);
+                push_frame(inout w.stack, list_at(in a, e.b, k +% PAIR_SECOND), next);
                 k = k +% PAIR_WORDS;
             }
         } else if e.kind == X_LOOP {
             w.branches = w.branches +% 1;
-            push_frame(inout stack, e.a, next);
+            push_frame(inout w.stack, e.a, next);
         } else if e.kind == X_FOR {
             pattern_walk(in a, e.a, inout w, next);
             w.branches = w.branches +% 1;
-            push_frame(inout stack, e.b, next);
-            push_frame(inout stack, e.c, next);
+            push_frame(inout w.stack, e.b, next);
+            push_frame(inout w.stack, e.c, next);
         } else if e.kind == X_RANGE {
-            push_frame(inout stack, e.a, next);
-            push_frame(inout stack, e.b, next);
+            push_frame(inout w.stack, e.a, next);
+            push_frame(inout w.stack, e.b, next);
         } else if e.kind == X_BREAK || e.kind == X_RETURN {
-            push_frame(inout stack, e.a, next);
+            push_frame(inout w.stack, e.a, next);
         } else if e.kind == X_CLOSURE {
             return V_CLOSURE;
         } else if e.kind == X_HANDLE {
@@ -1267,21 +1277,22 @@ pub fn derive_verdict(
         }
     }
     // The types: every collected type but the four builtins is the source's.
-    let world_adts = table_keys(in w.c.adts);
-    let mut world_user_adts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut world_adts = table_keys(in w.c.adts);
+    let mut kept: u64 = 0;
     for i in 0..world_adts.len() {
         let id = world_adts.try_get(i).unwrap_or(none());
         let text = key_text(in w.c.adts, id);
         if !builtin_adt(in text.as_bytes()) {
-            world_user_adts.push(id);
+            let _ = world_adts.try_set(kept, id);
+            kept = kept +% 1;
         }
     }
-    if world_user_adts.len() != d.adts.len() {
+    if kept != d.adts.len() {
         return V_TYPE_MAPPING;
     }
     // In name order, the first generic type refuses.
-    for i in 0..world_user_adts.len() {
-        let id = world_user_adts.try_get(i).unwrap_or(none());
+    for i in 0..kept {
+        let id = world_adts.try_get(i).unwrap_or(none());
         let text = key_text(in w.c.adts, id);
         for j in 0..d.adts.len() {
             let adt = adt_node(in a, d.adts.try_get(j).unwrap_or(none()));
@@ -1320,6 +1331,7 @@ pub fn derive_verdict(
         longest_name: 0,
         too_deep: false,
         callees: ChunkSeq::new[u32](),
+        stack: ChunkSeq::new[u64](),
     };
     for i in 0..order.len() {
         let f = fn_node(in a, d.fns.try_get(order.try_get(i).unwrap_or(0)).unwrap_or(none()));

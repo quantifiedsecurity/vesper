@@ -35,6 +35,7 @@ use @vesper/ast::{
 use @vesper/ast::lower::lower_source;
 use @vesper/check-data::input::{Ctx, Reader as CtxReader, read_ctx};
 use @vesper/check-data::types::{EffNode, Vars, display as type_display, substitute, vars_new};
+use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
 use @vesper/check-data::world::{
     Adt,
     Bounds,
@@ -64,6 +65,7 @@ use self::nav::{
     impl_at,
     item_at,
     param_at,
+    put_ast_string as put_json_name,
     put_name,
     put_span_error,
     stmt_at,
@@ -370,7 +372,7 @@ fn tid(inout walker: Ow, inout ctx: Ctx, in ast: Ast, ast_ty: u32) -> u32 {
             node.a
         };
         let len = list_len(in ast, list);
-        let mut args = ChunkSeq::with_capacity[u32](len);
+        let mut args = take_vector[u32](inout ctx.types.work.ids);
         for j in 0..len {
             let arg_id = tid(inout walker, inout ctx, in ast, list_at(in ast, list, j));
             args.push(arg_id);
@@ -381,10 +383,11 @@ fn tid(inout walker: Ow, inout ctx: Ctx, in ast: Ast, ast_ty: u32) -> u32 {
         } else {
             id = ctx.types.tuple(in args);
         }
+        return_vector[u32](inout ctx.types.work.ids, sink args);
     } else if node.kind == AT_FUNCTION {
         let len = list_len(in ast, node.a) / 2;
-        let mut items = ChunkSeq::with_capacity[u32](len);
-        let mut passes = ChunkSeq::with_capacity[u8](len);
+        let mut items = take_vector[u32](inout ctx.types.work.ids);
+        let mut passes = take_vector[u8](inout ctx.types.work.bytes);
         for j in 0..len {
             let pass = list_at(in ast, node.a, j *% 2);
             let arg_ty = list_at(in ast, node.a, inc(j *% 2));
@@ -396,6 +399,8 @@ fn tid(inout walker: Ow, inout ctx: Ctx, in ast: Ast, ast_ty: u32) -> u32 {
         let row = rid(inout walker, inout ctx, in ast, node.c);
         id = ctx.types
             .mk_with(CT_FN, wrapping_u8(node.d), 0, in items, in passes, result_id, row, 0);
+        return_vector[u8](inout ctx.types.work.bytes, sink passes);
+        return_vector[u32](inout ctx.types.work.ids, sink items);
     } else if node.kind == AT_ROW {
         let row = rid(inout walker, inout ctx, in ast, node.a);
         id = ctx.types.row_type(row);
@@ -411,7 +416,7 @@ fn rid(inout walker: Ow, inout ctx: Ctx, in ast: Ast, effects_id: u32) -> u32 {
     let effects = effects_at(in ast, effects_id);
     let instance_count = list_len(in ast, effects.instances);
     let mut entries = ChunkSeq::new[EffNode]();
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout ctx.types.work.ids);
     for j in 0..instance_count {
         let instance = effect_at(in ast, list_at(in ast, effects.instances, j));
         let arg_start = wrapping_u32(args.len());
@@ -438,7 +443,9 @@ fn rid(inout walker: Ow, inout ctx: Ctx, in ast: Ast, effects_id: u32) -> u32 {
     } else {
         nsym(inout walker, inout ctx, in ast, effects.tail) +% 1
     };
-    ctx.types.mk_row(in entries, in args, tail)
+    let answer = ctx.types.mk_row(in entries, in args, tail);
+    return_vector[u32](inout ctx.types.work.ids, sink args);
+    answer
 }
 
 // `mentions`: whether `ty` names `name` (a Named type, or inside Named,
@@ -723,7 +730,7 @@ fn constructor_fields(
     }
     let adt = ctx.world.adt(wrapping_u32(wrapping_shr_u64(found, 32)));
     let variant = ctx.world.variant(found & 4294967295);
-    let mut params = ChunkSeq::new[u32]();
+    let mut params = take_vector[u32](inout ctx.types.work.ids);
     for i in 0..w(adt.gn) {
         let generic = ctx.world.generic(w(adt.ga) +% i);
         if !generic.row {
@@ -754,6 +761,7 @@ fn constructor_fields(
         names.push(field.name);
         types.push(field_ty);
     }
+    return_vector[u32](inout ctx.types.work.ids, sink params);
 }
 
 // `field.parse::<usize>()` of name `sym`, or NONE64.
@@ -840,8 +848,8 @@ fn pattern(
         return true;
     }
     if node.kind == P_CONSTRUCTOR {
-        let mut fnames = ChunkSeq::new[u32]();
-        let mut ftypes = ChunkSeq::new[u32]();
+        let mut fnames = take_vector[u32](inout ctx.types.work.ids);
+        let mut ftypes = take_vector[u32](inout ctx.types.work.ids);
         constructor_fields(inout walker, inout ctx, in ast, node.a, ty, inout fnames, inout ftypes);
         let named = node.c != 0;
         let count = list_len(in ast, node.b) / 2;
@@ -877,9 +885,13 @@ fn pattern(
                 g32(in ftypes.as_slice(), at)
             };
             if !pattern(inout walker, inout ctx, in ast, sub, sub_ty, scope_start, scope_end) {
+                return_vector[u32](inout ctx.types.work.ids, sink ftypes);
+                return_vector[u32](inout ctx.types.work.ids, sink fnames);
                 return false;
             }
         }
+        return_vector[u32](inout ctx.types.work.ids, sink ftypes);
+        return_vector[u32](inout ctx.types.work.ids, sink fnames);
         return true;
     }
     true
@@ -1610,12 +1622,12 @@ fn function_at(in walker: Ow, at: u64) -> u64 {
 
 // `View::outstanding` (without repaired regions): the function containing
 // `at`, then its live linear bindings.
-fn outstanding(inout r#out: ChunkSeq[u8], in walker: Ow, at: u64) {
+fn outstanding(inout work.{words}: WorkVectors, inout r#out: ChunkSeq[u8], in walker: Ow, at: u64) {
     let fn_index = function_at(in walker, at);
     if fn_index == NONE64 {
         return;
     }
-    let mut res = ChunkSeq::new[u64]();
+    let mut res = take_vector[u64](inout work.words);
     live(inout res, in walker, fn_index, at);
     for j in 0..res.len() {
         r#out.push(9);
@@ -1624,6 +1636,7 @@ fn outstanding(inout r#out: ChunkSeq[u8], in walker: Ow, at: u64) {
             g64(in walker.binding_origin_start.as_slice(), g64(in res.as_slice(), j)),
         );
     }
+    return_vector[u64](inout work.words, sink res);
 }
 
 // `live`: the owned linear bindings of function `fn_index` visible and not yet
@@ -1664,21 +1677,25 @@ pub fn tab_u(inout r#out: ChunkSeq[u8], n: u64) {
 // `lens::facts_dump`: the facts, then the live linear bindings at each
 // cursor.
 fn dump(
+    inout work.{words}: WorkVectors,
     inout r#out: ChunkSeq[u8],
     in walker: Ow,
     in ctx: Ctx,
     in ast: Ast,
-    in cursors: ChunkSeq[u64],
+    in bytes: Slice[u8],
+    cursors_at: u64,
+    cursor_count: u64,
 ) {
     if dump_err(inout r#out, in walker) {
         return;
     }
     dump_facts(inout r#out, in walker, in ctx, in ast);
-    for i in 0..cursors.len() {
-        let at = g64(in cursors.as_slice(), i);
+    let mut cursor = Rd { pos: cursors_at };
+    for i in 0..cursor_count {
+        let at = word(in bytes, inout cursor);
         r#out.push(79);
         tab_u(inout r#out, at);
-        outstanding(inout r#out, in walker, at);
+        outstanding(inout work, inout r#out, in walker, at);
         r#out.push(10);
     }
 }
@@ -1752,9 +1769,11 @@ copy struct Rd {
     pos: u64,
 }
 
+const WORD_BYTES: u64 = 8;
+
 fn word(in bytes: Slice[u8], inout reader: Rd) -> u64 {
     let x = bytes.try_read_u64_le(reader.pos).unwrap_or(0);
-    reader.pos = reader.pos +% 8;
+    reader.pos = reader.pos +% WORD_BYTES;
     x
 }
 
@@ -1850,7 +1869,6 @@ fn link_callees(
 ) {
     let fn_count = fn_name.len() / 2;
     let effect_count = ef_name.len() / 2;
-    let mut fsym = ChunkSeq::with_capacity[u32](fn_count);
     for i in 0..fn_count {
         let sym = blob_sym(
             inout ast,
@@ -1859,9 +1877,8 @@ fn link_callees(
             g64(in fn_name.as_slice(), i *% 2),
             g64(in fn_name.as_slice(), inc(i *% 2)),
         );
-        fsym.push(sym);
+        table_set(inout callees.fn_by_sym, sym, wrapping_u32(inc(i)));
     }
-    let mut esym = ChunkSeq::with_capacity[u32](effect_count);
     for i in 0..effect_count {
         let sym = blob_sym(
             inout ast,
@@ -1870,7 +1887,7 @@ fn link_callees(
             g64(in ef_name.as_slice(), i *% 2),
             g64(in ef_name.as_slice(), inc(i *% 2)),
         );
-        esym.push(sym);
+        table_set(inout callees.effect_by_sym, sym, wrapping_u32(inc(i)));
     }
     for i in 0..op_name.len() / 2 {
         let sym = blob_sym(
@@ -1881,12 +1898,6 @@ fn link_callees(
             g64(in op_name.as_slice(), inc(i *% 2)),
         );
         callees.op_sym.push(sym);
-    }
-    for i in 0..fn_count {
-        table_set(inout callees.fn_by_sym, g32(in fsym.as_slice(), i), wrapping_u32(inc(i)));
-    }
-    for i in 0..effect_count {
-        table_set(inout callees.effect_by_sym, g32(in esym.as_slice(), i), wrapping_u32(inc(i)));
     }
 }
 
@@ -1901,10 +1912,10 @@ pub fn lens_facts(in input: Str) -> ChunkSeq[u64] {
     let mut ctx_reader = CtxReader { pos: 0 };
     let mut ctx = read_ctx(inout ctx_reader, in bytes);
     let mut reader = Rd { pos: ctx_reader.pos };
-    let mut fn_name = ChunkSeq::new[u64]();
+    let mut fn_name = take_vector[u64](inout ctx.types.work.words);
     let mut callees = callees_new();
-    let mut ef_name = ChunkSeq::new[u64]();
-    let mut op_name = ChunkSeq::new[u64]();
+    let mut ef_name = take_vector[u64](inout ctx.types.work.words);
+    let mut op_name = take_vector[u64](inout ctx.types.work.words);
     read_callees(
         in bytes,
         inout reader,
@@ -1914,10 +1925,8 @@ pub fn lens_facts(in input: Str) -> ChunkSeq[u64] {
         inout op_name,
     );
     let cursor_count = word(in bytes, inout reader);
-    let mut cursors = ChunkSeq::with_capacity[u64](cursor_count);
-    for i in 0..cursor_count {
-        cursors.push(word(in bytes, inout reader));
-    }
+    let cursors_at = reader.pos;
+    reader.pos = reader.pos +% (cursor_count *% WORD_BYTES);
     let text_len = word(in bytes, inout reader);
     let names_len = word(in bytes, inout reader);
     let reps = word(in bytes, inout reader);
@@ -1927,12 +1936,16 @@ pub fn lens_facts(in input: Str) -> ChunkSeq[u64] {
     };
     let names_at = reader.pos +% text_len;
     let mut r#out = ChunkSeq::new[u8]();
+    let mut work = work_vectors();
     let mut walker = ow_new();
     // The server keeps one parse per snapshot: `reps` rounds of the facts
     // and queries on one parse (the answer is the last round's).
     let lowered = lower_source(in text);
     let mut ast = lowered.ast;
     link_callees(inout ast, in bytes, names_at, inout callees, in fn_name, in ef_name, in op_name);
+    return_vector[u64](inout ctx.types.work.words, sink fn_name);
+    return_vector[u64](inout ctx.types.work.words, sink ef_name);
+    return_vector[u64](inout ctx.types.work.words, sink op_name);
     let self_sym = match ast.names.lookup(in "self") {
         Option::Some(x) => x.id(),
         Option::None => NONE,
@@ -1944,9 +1957,18 @@ pub fn lens_facts(in input: Str) -> ChunkSeq[u64] {
         if ok {
             index_facts(inout walker);
         }
-        dump(inout r#out, in walker, in ctx, in ast, in cursors);
+        dump(
+            inout work,
+            inout r#out,
+            in walker,
+            in ctx,
+            in ast,
+            in bytes,
+            cursors_at,
+            cursor_count,
+        );
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // ------------------------------------------------------------ views
@@ -2108,6 +2130,7 @@ fn render_effect(
 
 // `signature`: `fn name(params) -> Result eff [E, F]`.
 fn signature(
+    inout work.{bytes}: WorkVectors,
     inout r#out: ChunkSeq[u8],
     in ctx: Ctx,
     in callees: Callees,
@@ -2168,7 +2191,7 @@ fn signature(
         }
     }
     r#out.push(41);
-    let mut result_text = ChunkSeq::new[u8]();
+    let mut result_text = take_vector[u8](inout work.bytes);
     type_display(
         in ctx.types,
         in ctx.names,
@@ -2206,6 +2229,7 @@ fn signature(
         }
         r#out.push(93);
     }
+    return_vector[u8](inout work.bytes, sink result_text);
 }
 
 fn put_pool(inout r#out: ChunkSeq[u8], in pool: ChunkSeq[u8], at: u64, len: u64) {
@@ -2233,12 +2257,13 @@ fn same_bytes(in expected: Slice[u8], in bytes: Slice[u8], at: u64, len: u64) ->
 // `ceiling_grants`: by the effect's name, or by its exact rendering
 // (compared without white space).
 fn grants(
+    inout work.{bytes}: WorkVectors,
     in ceil: ChunkSeq[u64],
     in bytes: Slice[u8],
     names_at: u64,
     in rendered: Slice[u8],
 ) -> bool {
-    let mut canonical = ChunkSeq::new[u8]();
+    let mut canonical = take_vector[u8](inout work.bytes);
     let mut bracket = NONE64;
     for i in 0..rendered.len() {
         let ch = byte(in rendered, i);
@@ -2254,12 +2279,15 @@ fn grants(
         let at = names_at +% g64(in ceil.as_slice(), j *% 2);
         let len = g64(in ceil.as_slice(), inc(j *% 2));
         if same_bytes(in canonical.as_slice(), in bytes, at, len) {
+            return_vector[u8](inout work.bytes, sink canonical);
             return true;
         }
         if bracket != NONE64 && same_bytes(in rendered[0..bracket], in bytes, at, len) {
+            return_vector[u8](inout work.bytes, sink canonical);
             return true;
         }
     }
+    return_vector[u8](inout work.bytes, sink canonical);
     false
 }
 
@@ -2328,6 +2356,7 @@ fn put_tier(inout r#out: ChunkSeq[u8], tier: u8) {
 }
 
 fn rank_members(
+    inout work.{bytes, words}: WorkVectors,
     inout ranked: Ranked,
     in walker: Ow,
     in view: View,
@@ -2348,20 +2377,21 @@ fn rank_members(
     if binding == NONE64 {
         return;
     }
-    let mut prefix = ChunkSeq::new[u8]();
+    let mut prefix = take_vector[u8](inout work.bytes);
     let ty = g32(in walker.binding_ty.as_slice(), binding);
     ctx.names.write(ctx.types.name(ty), inout prefix);
     if prefix.is_empty() {
+        return_vector[u8](inout work.bytes, sink prefix);
         return;
     }
     prefix.push(58);
     prefix.push(58);
     let prefix_len = prefix.len();
     // The frame: `outstanding` at the offset the binding was read at.
-    let mut live_bindings = ChunkSeq::new[u64]();
+    let mut live_bindings = take_vector[u64](inout work.words);
     view_live(inout live_bindings, in walker, in view, at);
     let mut receiver_live = false;
-    let mut others = ChunkSeq::new[u64]();
+    let mut others = take_vector[u64](inout work.words);
     for j in 0..live_bindings.len() {
         let live_binding = g64(in live_bindings.as_slice(), j);
         if same_origin(in walker, live_binding, binding) {
@@ -2386,19 +2416,28 @@ fn rank_members(
         )
             == PASS_SINK;
         let start = ranked.pool.len();
-        signature(inout ranked.pool, in ctx, in callees, in sigs, in bytes, names_at, fn_index);
+        signature(
+            inout work,
+            inout ranked.pool,
+            in ctx,
+            in callees,
+            in sigs,
+            in bytes,
+            names_at,
+            fn_index,
+        );
         let detail_len = ranked.pool.len() -% start;
         let inst_start = w(g32(in sigs.inst_start.as_slice(), fn_index));
         let inst_count = w(g32(in sigs.inst_count.as_slice(), fn_index));
         let mut tier: u8 = 1;
         let mut badged = false;
         if has_ceiling {
-            let mut outside = ChunkSeq::new[u8]();
+            let mut outside = take_vector[u8](inout work.bytes);
             let mut any = false;
             for j in 0..inst_count {
                 let mut rendered = ChunkSeq::new[u8]();
                 render_effect(inout rendered, in ctx, in sigs, in bytes, names_at, inst_start +% j);
-                if !grants(in ceil, in bytes, names_at, in rendered.as_slice()) {
+                if !grants(inout work, in ceil, in bytes, names_at, in rendered.as_slice()) {
                     if any {
                         outside.push(44);
                         outside.push(32);
@@ -2413,6 +2452,7 @@ fn rank_members(
                 put(inout ranked.pool, in "exceeds Loom.toml capability ceiling: ");
                 put_bytes(inout ranked.pool, in outside.as_slice());
             }
+            return_vector[u8](inout work.bytes, sink outside);
         }
         if !badged {
             // The first abortable (non-linear) effect.
@@ -2510,10 +2550,14 @@ fn rank_members(
         }
         let ok = ranked.order.try_set(j, i);
     }
+    return_vector[u64](inout work.words, sink others);
+    return_vector[u64](inout work.words, sink live_bindings);
+    return_vector[u8](inout work.bytes, sink prefix);
 }
 
 // The `C` row of a `complete_member` query and its `M` rows.
 fn complete_member(
+    inout work.{bytes, words}: WorkVectors,
     inout r#out: ChunkSeq[u8],
     in walker: Ow,
     in view: View,
@@ -2533,6 +2577,7 @@ fn complete_member(
     tab_u(inout r#out, query_at);
     let mut ranked = ranked_new();
     rank_members(
+        inout work,
         inout ranked,
         in walker,
         in view,
@@ -2582,6 +2627,7 @@ fn complete_member(
 
 // `lens::view_dump`.
 fn view_dump(
+    inout work.{bytes, words}: WorkVectors,
     inout r#out: ChunkSeq[u8],
     in walker: Ow,
     in view: View,
@@ -2634,7 +2680,7 @@ fn view_dump(
     tab_u(inout r#out, absorbed);
     r#out.push(10);
     dump_facts(inout r#out, in walker, in ctx, in ast);
-    let mut res = ChunkSeq::new[u64]();
+    let mut res = take_vector[u64](inout work.words);
     for i in 0..queries.cursors.len() {
         let at = g64(in queries.cursors.as_slice(), i);
         r#out.push(79);
@@ -2689,6 +2735,7 @@ fn view_dump(
     }
     for i in 0..queries.member_sym.len() {
         complete_member(
+            inout work,
             inout r#out,
             in walker,
             in view,
@@ -2704,6 +2751,7 @@ fn view_dump(
             g64(in queries.member_at.as_slice(), i),
         );
     }
+    return_vector[u64](inout work.words, sink res);
 }
 
 // The queries of a view: cursors, `binding` and `complete_member`
@@ -2752,10 +2800,10 @@ fn view_setup(in bytes: Slice[u8]) -> Setup {
     let mut ctx_reader = CtxReader { pos: 0 };
     let mut ctx = read_ctx(inout ctx_reader, in bytes);
     let mut reader = Rd { pos: ctx_reader.pos };
-    let mut fn_name = ChunkSeq::new[u64]();
+    let mut fn_name = take_vector[u64](inout ctx.types.work.words);
     let mut callees = callees_new();
-    let mut ef_name = ChunkSeq::new[u64]();
-    let mut op_name = ChunkSeq::new[u64]();
+    let mut ef_name = take_vector[u64](inout ctx.types.work.words);
+    let mut op_name = take_vector[u64](inout ctx.types.work.words);
     read_callees(
         in bytes,
         inout reader,
@@ -2844,13 +2892,13 @@ fn view_setup(in bytes: Slice[u8]) -> Setup {
     for i in 0..cursor_count {
         queries.cursors.push(word(in bytes, inout reader));
     }
-    let mut b_name = ChunkSeq::new[u64]();
+    let mut b_name = take_vector[u64](inout ctx.types.work.words);
     let binding_count = word(in bytes, inout reader);
     for i in 0..binding_count {
         names_pair(in bytes, inout reader, inout b_name);
         queries.binding_at.push(word(in bytes, inout reader));
     }
-    let mut m_name = ChunkSeq::new[u64]();
+    let mut m_name = take_vector[u64](inout ctx.types.work.words);
     let member_count = word(in bytes, inout reader);
     for i in 0..member_count {
         names_pair(in bytes, inout reader, inout m_name);
@@ -2872,6 +2920,9 @@ fn view_setup(in bytes: Slice[u8]) -> Setup {
     let lowered = lower_source(in text);
     let mut ast = lowered.ast;
     link_callees(inout ast, in bytes, names_at, inout callees, in fn_name, in ef_name, in op_name);
+    return_vector[u64](inout ctx.types.work.words, sink fn_name);
+    return_vector[u64](inout ctx.types.work.words, sink ef_name);
+    return_vector[u64](inout ctx.types.work.words, sink op_name);
     for i in 0..sigs.inst_name_at.len() {
         let sym = blob_sym(
             inout ast,
@@ -2906,6 +2957,8 @@ fn view_setup(in bytes: Slice[u8]) -> Setup {
         Option::Some(x) => x.id(),
         Option::None => NONE,
     };
+    return_vector[u64](inout ctx.types.work.words, sink b_name);
+    return_vector[u64](inout ctx.types.work.words, sink m_name);
     Setup {
         ctx,
         callees,
@@ -2950,11 +3003,13 @@ pub fn lens_view(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let mut setup = view_setup(in bytes);
     let mut r#out = ChunkSeq::new[u8]();
+    let mut work = work_vectors();
     let mut walker = ow_new();
     for round in 0..setup.reps {
         r#out.clear();
         setup_facts(inout walker, inout setup);
         view_dump(
+            inout work,
             inout r#out,
             in walker,
             in setup.view,
@@ -2967,7 +3022,7 @@ pub fn lens_view(in input: Str) -> ChunkSeq[u64] {
             in setup.queries,
         );
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // ------------------------------------------------------------ requests
@@ -3074,16 +3129,11 @@ fn line_of(in doc: Doc, at: u64) -> u64 {
     }
 }
 
-fn put_json_name(inout r#out: ChunkSeq[u8], in ast: Ast, name: u32) {
-    let mut text = ChunkSeq::new[u8]();
-    put_name(inout text, in ast, name);
-    put_string(inout r#out, in text.as_slice());
-}
-
-fn put_json_type(inout r#out: ChunkSeq[u8], in ctx: Ctx, ty: u32) {
-    let mut text = ChunkSeq::new[u8]();
+fn put_json_type(inout work.{bytes}: WorkVectors, inout r#out: ChunkSeq[u8], in ctx: Ctx, ty: u32) {
+    let mut text = take_vector[u8](inout work.bytes);
     type_display(in ctx.types, in ctx.names, ty, inout text);
     put_string(inout r#out, in text.as_slice());
+    return_vector[u8](inout work.bytes, sink text);
 }
 
 fn put_byte_range(inout r#out: ChunkSeq[u8], start: u64, end: u64) {
@@ -3170,6 +3220,7 @@ fn absorbed(in view: View) -> u64 {
 
 // `poison_of` (the `D` row): the notices, a tab, then the metadata.
 fn poison(
+    inout work.{bytes, words}: WorkVectors,
     inout r#out: ChunkSeq[u8],
     in walker: Ow,
     in view: View,
@@ -3185,11 +3236,11 @@ fn poison(
         put(inout r#out, in "\",\"status\":\"unavailable\"}\n");
         return;
     }
-    let mut meta = ChunkSeq::new[u8]();
+    let mut meta = take_vector[u8](inout work.bytes);
     let mut n_diag: u64 = 0;
     let mut n_meta: u64 = 0;
     r#out.push(91);
-    let mut res = ChunkSeq::new[u64]();
+    let mut res = take_vector[u64](inout work.words);
     for i in 0..view.region_kind.len() {
         if g8(in view.region_kind.as_slice(), i) != BODY {
             continue;
@@ -3232,9 +3283,14 @@ fn poison(
             put(inout r#out, in ",\"function\":");
             put_string(inout r#out, in fname);
             put(inout r#out, in ",\"status\":\"poisoned_recovery\",\"type\":");
-            put_json_type(inout r#out, in ctx, g32(in walker.binding_ty.as_slice(), binding));
+            put_json_type(
+                inout work,
+                inout r#out,
+                in ctx,
+                g32(in walker.binding_ty.as_slice(), binding),
+            );
             put(inout r#out, in "},\"message\":");
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout work.bytes);
             put(inout message, in "linear binding '");
             put_name(inout message, in ast, g32(in walker.binding_name.as_slice(), binding));
             put(inout message, in "' is poisoned by unfinished code on line ");
@@ -3268,6 +3324,7 @@ fn poison(
             put(inout meta, in ",\"region\":");
             put_byte_range(inout meta, damage_start, g64(in doc.region_damage_end.as_slice(), i));
             meta.push(125);
+            return_vector[u8](inout work.bytes, sink message);
         }
     }
     put(inout r#out, in "]\t{\"absorbed_scope_exit_diagnostics\":");
@@ -3317,6 +3374,8 @@ fn poison(
     put(inout r#out, in "],\"scope\":\"");
     put_scope(inout r#out, in view);
     put(inout r#out, in "\",\"status\":\"available\"}\n");
+    return_vector[u64](inout work.words, sink res);
+    return_vector[u8](inout work.bytes, sink meta);
 }
 
 fn ident(ch: u8) -> bool {
@@ -3381,6 +3440,7 @@ fn put_ceiling(inout r#out: ChunkSeq[u8], in queries: Queries, in bytes: Slice[u
 
 // `completion_of` (a `C` row).
 fn completion(
+    inout work.{bytes, words}: WorkVectors,
     inout r#out: ChunkSeq[u8],
     in setup: Setup,
     in walker: Ow,
@@ -3424,6 +3484,7 @@ fn completion(
     }
     let mut ranked = ranked_new();
     rank_members(
+        inout work,
         inout ranked,
         in walker,
         in setup.view,
@@ -3442,7 +3503,7 @@ fn completion(
         put(inout r#out, in empty);
         return;
     }
-    let mut live_bindings = ChunkSeq::new[u64]();
+    let mut live_bindings = take_vector[u64](inout work.words);
     view_live(inout live_bindings, in walker, in setup.view, recv_start);
     let mut live_recv = false;
     for j in 0..live_bindings.len() {
@@ -3471,6 +3532,7 @@ fn completion(
         }
         put(inout r#out, in ",\"receiver_type\":");
         put_json_type(
+            inout work,
             inout r#out,
             in setup.ctx,
             g32(in walker.binding_ty.as_slice(), ranked.binding),
@@ -3482,7 +3544,7 @@ fn completion(
         put(inout r#out, in "\"}},\"detail\":");
         let detail_at = g64(in ranked.detail_at.as_slice(), i);
         let detail_len = g64(in ranked.detail_len.as_slice(), i);
-        let mut detail = ChunkSeq::new[u8]();
+        let mut detail = take_vector[u8](inout work.bytes);
         put_pool(inout detail, in ranked.pool, detail_at, detail_len);
         put_string(inout r#out, in detail.as_slice());
         put(inout r#out, in ",\"kind\":2,\"label\":");
@@ -3494,10 +3556,11 @@ fn completion(
         let badge_len = g64(in ranked.badge_len.as_slice(), i);
         if badge_len != NONE64 {
             put(inout r#out, in ",\"labelDetails\":{\"description\":");
-            let mut badge = ChunkSeq::new[u8]();
+            let mut badge = take_vector[u8](inout work.bytes);
             put_pool(inout badge, in ranked.pool, detail_at +% detail_len, badge_len);
             put_string(inout r#out, in badge.as_slice());
             r#out.push(125);
+            return_vector[u8](inout work.bytes, sink badge);
         }
         put(inout r#out, in ",\"sortText\":\"");
         r#out.push(48 +% tier);
@@ -3511,8 +3574,10 @@ fn completion(
             put(inout r#out, in ",\"tags\":[1]");
         }
         r#out.push(125);
+        return_vector[u8](inout work.bytes, sink detail);
     }
     put(inout r#out, in "]}\n");
+    return_vector[u64](inout work.words, sink live_bindings);
 }
 
 fn same_name_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
@@ -3614,6 +3679,7 @@ fn consumers(
 
 // `obligation_text_of` (an `H` row): the text as a JSON string, or null.
 fn hover(
+    inout work.{bytes, words}: WorkVectors,
     inout r#out: ChunkSeq[u8],
     in setup: Setup,
     in walker: Ow,
@@ -3633,13 +3699,14 @@ fn hover(
             return;
         }
     };
-    let mut live_bindings = ChunkSeq::new[u64]();
+    let mut live_bindings = take_vector[u64](inout work.words);
     view_live(inout live_bindings, in walker, in setup.view, at);
     if live_bindings.is_empty() {
         put(inout r#out, in "null\n");
+        return_vector[u64](inout work.words, sink live_bindings);
         return;
     }
-    let mut text = ChunkSeq::new[u8]();
+    let mut text = take_vector[u8](inout work.bytes);
     put(inout text, in "outstanding linear obligations here (");
     put_scope(inout text, in setup.view);
     put(inout text, in "):");
@@ -3660,15 +3727,18 @@ fn hover(
             line_of(in doc, g64(in walker.binding_origin_start.as_slice(), binding)),
         );
         text.push(41);
-        let mut consumer_text = ChunkSeq::new[u8]();
+        let mut consumer_text = take_vector[u8](inout work.bytes);
         consumers(inout consumer_text, in walker, in setup, in bytes, binding);
         if consumer_text.len() > 0 {
             put(inout text, in "; discharge with ");
             put_bytes(inout text, in consumer_text.as_slice());
         }
+        return_vector[u8](inout work.bytes, sink consumer_text);
     }
     put_string(inout r#out, in text.as_slice());
     r#out.push(10);
+    return_vector[u8](inout work.bytes, sink text);
+    return_vector[u64](inout work.words, sink live_bindings);
 }
 
 // `Binding::first_consumption_after`: the start of the first event of `binding`
@@ -3692,6 +3762,7 @@ fn first_consumption_after(in walker: Ow, binding: u64, at: u64) -> u64 {
 
 // `inlay_hints_of` (an `I` row).
 fn inlays(
+    inout work.{bytes, words}: WorkVectors,
     inout r#out: ChunkSeq[u8],
     in setup: Setup,
     in walker: Ow,
@@ -3719,8 +3790,8 @@ fn inlays(
         return;
     }
     // The poisoned origins.
-    let mut poisoned_origins = ChunkSeq::new[u64]();
-    let mut res = ChunkSeq::new[u64]();
+    let mut poisoned_origins = take_vector[u64](inout work.words);
+    let mut res = take_vector[u64](inout work.words);
     for i in 0..setup.view.region_kind.len() {
         if g8(in setup.view.region_kind.as_slice(), i) != BODY {
             continue;
@@ -3735,7 +3806,7 @@ fn inlays(
             poisoned_origins.push(g64(in res.as_slice(), j));
         }
     }
-    let mut hints = ChunkSeq::new[u8]();
+    let mut hints = take_vector[u8](inout work.bytes);
     let mut hint_count: u64 = 0;
     for fn_index in 0..walker.fn_start.len() {
         let first = w(g32(in walker.fn_binding_start.as_slice(), fn_index));
@@ -3769,6 +3840,9 @@ fn inlays(
                         inout r#out,
                         in "{\"error\":{\"code\":-32603,\"data\":null,\"message\":\"binding span is invalid\"}}\n",
                     );
+                    return_vector[u8](inout work.bytes, sink hints);
+                    return_vector[u64](inout work.words, sink res);
+                    return_vector[u64](inout work.words, sink poisoned_origins);
                     return;
                 }
             };
@@ -3785,7 +3859,12 @@ fn inlays(
             put(inout hints, in ",\"scope\":\"");
             put_scope(inout hints, in setup.view);
             put(inout hints, in "\",\"type\":");
-            put_json_type(inout hints, in setup.ctx, g32(in walker.binding_ty.as_slice(), binding));
+            put_json_type(
+                inout work,
+                inout hints,
+                in setup.ctx,
+                g32(in walker.binding_ty.as_slice(), binding),
+            );
             put(inout hints, in "}},\"label\":\"linear: ");
             if poisoned {
                 put(inout hints, in "poisoned by unfinished code");
@@ -3812,6 +3891,9 @@ fn inlays(
     r#out.push(91);
     put_bytes(inout r#out, in hints.as_slice());
     put(inout r#out, in "]\n");
+    return_vector[u8](inout work.bytes, sink hints);
+    return_vector[u64](inout work.words, sink res);
+    return_vector[u64](inout work.words, sink poisoned_origins);
 }
 
 // The harness input of the request layer: a view's input as for
@@ -3824,7 +3906,7 @@ fn inlays(
 // built `reps` times on one view.
 pub fn lens_requests(in input: Str) -> ChunkSeq[u64] {
     let r#out = lens_requests_bytes(in input.as_bytes());
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // `lens_requests`' dump over an input given as bytes (the input holds words,
@@ -3859,17 +3941,17 @@ pub fn lens_requests_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         region_damage_start.push(word(in bytes, inout reader));
         region_damage_end.push(word(in bytes, inout reader));
     }
-    let mut completions = ChunkSeq::new[u64]();
+    let mut completions = take_vector[u64](inout setup.ctx.types.work.words);
     let completion_count = word(in bytes, inout reader);
     for i in 0..(completion_count *% 2) {
         completions.push(word(in bytes, inout reader));
     }
-    let mut hovers = ChunkSeq::new[u64]();
+    let mut hovers = take_vector[u64](inout setup.ctx.types.work.words);
     let hover_count = word(in bytes, inout reader);
     for i in 0..(hover_count *% 2) {
         hovers.push(word(in bytes, inout reader));
     }
-    let mut inlay_ranges = ChunkSeq::new[u64]();
+    let mut inlay_ranges = take_vector[u64](inout setup.ctx.types.work.words);
     let inlay_count = word(in bytes, inout reader);
     for i in 0..(inlay_count *% 4) {
         inlay_ranges.push(word(in bytes, inout reader));
@@ -3909,24 +3991,34 @@ pub fn lens_requests_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         region_damage_start,
         region_damage_end,
     };
+    let mut work = work_vectors();
     let mut walker = ow_new();
     setup_facts(inout walker, inout setup);
     for round in 0..setup.reps {
         r#out.clear();
-        poison(inout r#out, in walker, in setup.view, in setup.ctx, in setup.ast, in bytes, in doc);
+        poison(
+            inout work,
+            inout r#out,
+            in walker,
+            in setup.view,
+            in setup.ctx,
+            in setup.ast,
+            in bytes,
+            in doc,
+        );
         for i in 0..completion_count {
             let pos = Position {
                 line: wrapping_u32(g64(in completions.as_slice(), i *% 2)),
                 character: wrapping_u32(g64(in completions.as_slice(), inc(i *% 2))),
             };
-            completion(inout r#out, in setup, in walker, in bytes, in doc, pos);
+            completion(inout work, inout r#out, in setup, in walker, in bytes, in doc, pos);
         }
         for i in 0..hover_count {
             let pos = Position {
                 line: wrapping_u32(g64(in hovers.as_slice(), i *% 2)),
                 character: wrapping_u32(g64(in hovers.as_slice(), inc(i *% 2))),
             };
-            hover(inout r#out, in setup, in walker, in bytes, in doc, pos);
+            hover(inout work, inout r#out, in setup, in walker, in bytes, in doc, pos);
         }
         for i in 0..inlay_count {
             let word_at = i *% 4;
@@ -3938,8 +4030,21 @@ pub fn lens_requests_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
                 line: wrapping_u32(g64(in inlay_ranges.as_slice(), word_at +% 2)),
                 character: wrapping_u32(g64(in inlay_ranges.as_slice(), word_at +% 3)),
             };
-            inlays(inout r#out, in setup, in walker, in bytes, in doc, range_start, range_end);
+            inlays(
+                inout work,
+                inout r#out,
+                in setup,
+                in walker,
+                in bytes,
+                in doc,
+                range_start,
+                range_end,
+            );
         }
     }
-    r#out
+    let answer = r#out;
+    return_vector[u64](inout setup.ctx.types.work.words, sink inlay_ranges);
+    return_vector[u64](inout setup.ctx.types.work.words, sink hovers);
+    return_vector[u64](inout setup.ctx.types.work.words, sink completions);
+    answer
 }

@@ -1,0 +1,484 @@
+// `vesper-chorus-replica-probe SCRIPT`: runs the operations of SCRIPT, one per
+// line, on three replicas (R is 0, 1 or 2; nodes of a cluster of three) and
+// prints what each one did, then the state of every replica. The probe holds
+// the last RequestVote frame (V), AppendEntries frame (B, with the last index
+// it sends) and AppendEntries reply (A).
+//
+//   campaign R TERM          R starts a term; V is its RequestVote frame
+//   vote R                   R handles frame V
+//   elect R VOTES NOW        R counts VOTES grants and may become leader
+//   propose R CMD            R appends CMD to its log
+//   prepare R PEER           B is R's batch for PEER
+//   append R                 R handles frame B; A is its reply
+//   ack R PEER NOW           R handles frame A as PEER's reply to B
+//   cut V|B|A LEN            keep the first LEN bytes of the frame
+//   flip V|B|A AT XOR        xor byte AT of the frame with XOR
+//   recover R APPLIED NODES ID SNAP   rebuild R from its own persistent
+//                            state (SNAP is a snapshot index to claim)
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/chorus::replica::{
+    Replica,
+    ReplicaConfigErr,
+    replica_acknowledge,
+    replica_append,
+    replica_campaign,
+    replica_committed,
+    replica_elect,
+    replica_error_first,
+    replica_error_kind,
+    replica_error_second,
+    replica_last_flag,
+    replica_last_index,
+    replica_last_term,
+    replica_log_entry,
+    replica_log_len,
+    replica_prepare,
+    replica_propose,
+    replica_recover,
+    replica_term,
+    replica_vote,
+    replica_vote_on,
+};
+use @vesper/chorus::wire::RaftEntry;
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const DASH: u8 = 45;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const NODES: u64 = 3;
+const NO_VOTE: u64 = 18446744073709551615;
+const VERB_AT: u64 = 0;
+const FIRST_ARG: u64 = 1;
+const SECOND_ARG: u64 = 2;
+const THIRD_ARG: u64 = 3;
+const FOURTH_ARG: u64 = 4;
+const FIFTH_ARG: u64 = 5;
+const CMD_CAMPAIGN: Str = "campaign";
+const CMD_VOTE: Str = "vote";
+const CMD_ELECT: Str = "elect";
+const CMD_PROPOSE: Str = "propose";
+const CMD_PREPARE: Str = "prepare";
+const CMD_APPEND: Str = "append";
+const CMD_ACK: Str = "ack";
+const CMD_CUT: Str = "cut";
+const CMD_FLIP: Str = "flip";
+const CMD_RECOVER: Str = "recover";
+const FRAME_VOTE: Str = "V";
+const FRAME_BATCH: Str = "B";
+const FRAME_REPLY: Str = "A";
+const TEXT_OK: Str = " ok";
+const TEXT_NONE: Str = " none";
+const TEXT_ERR: Str = " err ";
+const TEXT_MEMBERSHIP: Str = " err membership";
+const TEXT_COMPACTED: Str = " err compacted";
+const TEXT_TERM: Str = " term=";
+const TEXT_VOTE: Str = " vote=";
+const TEXT_COMMIT: Str = " commit=";
+const TEXT_LOG: Str = " log=";
+const TEXT_NODE: Str = "r";
+
+// The frames the script holds between operations.
+affine struct Frames {
+    vote: ChunkSeq[u8],
+    batch: ChunkSeq[u8],
+    batch_last: u64,
+    reply: ChunkSeq[u8],
+}
+
+affine struct Probe {
+    r0: Replica,
+    r1: Replica,
+    r2: Replica,
+    frames: Frames,
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    let wide = widen_u64(byte);
+    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
+}
+
+fn push_hex_frame(inout text: ChunkSeq[u8], in frame: ChunkSeq[u8]) {
+    text.push(SPACE);
+    for b in frame.as_slice() {
+        push_hex(inout text, b);
+    }
+}
+
+fn push_text(inout text: ChunkSeq[u8], in s: Str) {
+    text.extend(in s.as_bytes());
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn num(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            let _ = parse_decimal(in w.as_slice(), inout value);
+            value
+        },
+        Option::None => 0,
+    }
+}
+
+fn push_vote(inout text: ChunkSeq[u8], vote: u64) {
+    if vote == NO_VOTE {
+        text.push(DASH);
+    } else {
+        push_number(inout text, vote);
+    }
+}
+
+fn push_wire_error(inout text: ChunkSeq[u8], kind: u64, first: u64, second: u64) {
+    push_text(inout text, TEXT_ERR);
+    push_number(inout text, kind);
+    text.push(SPACE);
+    push_number(inout text, first);
+    text.push(SPACE);
+    push_number(inout text, second);
+}
+
+// `r<k> term=.. vote=.. commit=.. log=term:cmd,..`
+fn push_replica(inout text: ChunkSeq[u8], k: u64, in r: Replica) {
+    push_text(inout text, TEXT_NODE);
+    push_number(inout text, k);
+    push_text(inout text, TEXT_TERM);
+    push_number(inout text, replica_term(in r));
+    push_text(inout text, TEXT_VOTE);
+    push_vote(inout text, replica_vote(in r));
+    push_text(inout text, TEXT_COMMIT);
+    push_number(inout text, replica_committed(in r));
+    push_text(inout text, TEXT_LOG);
+    let len = replica_log_len(in r);
+    for i in 0..len {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        let e = replica_log_entry(in r, i);
+        push_number(inout text, e.term);
+        text.push(COLON);
+        push_number(inout text, e.cmd);
+    }
+    text.push(LINE_FEED);
+}
+
+// The frame a name selects, for `cut` and `flip`.
+fn flip_byte(inout frame: ChunkSeq[u8], at: u64, xor: u64) {
+    match frame.try_get(at) {
+        Option::Some(b) => {
+            let flipped = wrapping_u8(widen_u64(b) ^ xor);
+            let _ = frame.try_set(at, flipped);
+        },
+        Option::None => {},
+    }
+}
+
+fn cut_frame(inout frame: ChunkSeq[u8], len: u64) {
+    if len < frame.len() {
+        frame.resize(len, 0);
+    }
+}
+
+fn frame_command(inout f: Frames, inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+    let cutting = word_is(in words, VERB_AT, in CMD_CUT);
+    let a = num(in words, SECOND_ARG);
+    let b = num(in words, THIRD_ARG);
+    if word_is(in words, FIRST_ARG, in FRAME_VOTE) {
+        if cutting {
+            cut_frame(inout f.vote, a);
+        } else {
+            flip_byte(inout f.vote, a, b);
+        }
+    } else if word_is(in words, FIRST_ARG, in FRAME_BATCH) {
+        if cutting {
+            cut_frame(inout f.batch, a);
+        } else {
+            flip_byte(inout f.batch, a, b);
+        }
+    } else if cutting {
+        cut_frame(inout f.reply, a);
+    } else {
+        flip_byte(inout f.reply, a, b);
+    }
+    push_text(inout text, TEXT_OK);
+    text.push(LINE_FEED);
+}
+
+fn push_flag(inout text: ChunkSeq[u8], flag: bool) {
+    text.push(SPACE);
+    push_number(inout text, if flag { 1 } else { 0 });
+}
+
+fn push_replica_error(inout text: ChunkSeq[u8], in r: Replica) {
+    push_wire_error(
+        inout text,
+        replica_error_kind(in r),
+        replica_error_first(in r),
+        replica_error_second(in r),
+    );
+}
+
+fn replica_command(
+    inout r: Replica,
+    inout f: Frames,
+    inout text: ChunkSeq[u8],
+    in words: ChunkSeq[ChunkSeq[u8]],
+) {
+    if word_is(in words, VERB_AT, in CMD_CAMPAIGN) {
+        let mut frame = ChunkSeq::new[u8]();
+        if replica_campaign(inout r, num(in words, SECOND_ARG), inout frame) {
+            push_text(inout text, TEXT_OK);
+            push_hex_frame(inout text, in frame);
+            f.vote = frame;
+        } else {
+            push_text(inout text, TEXT_NONE);
+        }
+    } else if word_is(in words, VERB_AT, in CMD_VOTE) {
+        if replica_vote_on(inout r, in f.vote.as_slice()) {
+            push_text(inout text, TEXT_OK);
+            text.push(SPACE);
+            push_number(inout text, replica_last_term(in r));
+            push_flag(inout text, replica_last_flag(in r));
+        } else {
+            push_replica_error(inout text, in r);
+        }
+    } else if word_is(in words, VERB_AT, in CMD_ELECT) {
+        let won = replica_elect(inout r, num(in words, SECOND_ARG), num(in words, THIRD_ARG));
+        push_text(inout text, TEXT_OK);
+        push_flag(inout text, won);
+    } else if word_is(in words, VERB_AT, in CMD_PROPOSE) {
+        replica_propose(inout r, num(in words, SECOND_ARG));
+        push_text(inout text, TEXT_OK);
+    } else if word_is(in words, VERB_AT, in CMD_PREPARE) {
+        let mut frame = ChunkSeq::new[u8]();
+        if replica_prepare(inout r, num(in words, SECOND_ARG), inout frame) {
+            push_text(inout text, TEXT_OK);
+            text.push(SPACE);
+            push_number(inout text, replica_last_index(in r));
+            push_hex_frame(inout text, in frame);
+            f.batch_last = replica_last_index(in r);
+            f.batch = frame;
+        } else {
+            push_text(inout text, TEXT_NONE);
+        }
+    } else if word_is(in words, VERB_AT, in CMD_APPEND) {
+        let mut reply = ChunkSeq::new[u8]();
+        if replica_append(inout r, in f.batch.as_slice(), inout reply) {
+            push_text(inout text, TEXT_OK);
+            push_hex_frame(inout text, in reply);
+            f.reply = reply;
+        } else {
+            push_replica_error(inout text, in r);
+        }
+    } else if word_is(in words, VERB_AT, in CMD_ACK) {
+        if replica_acknowledge(
+            inout r,
+            num(in words, SECOND_ARG),
+            f.batch_last,
+            num(in words, THIRD_ARG),
+            in f.reply.as_slice(),
+        ) {
+            push_text(inout text, TEXT_OK);
+            push_flag(inout text, replica_last_flag(in r));
+        } else {
+            push_replica_error(inout text, in r);
+        }
+    } else {
+        recover_command(inout r, inout text, in words);
+    }
+    text.push(LINE_FEED);
+}
+
+fn recover_command(inout r: Replica, inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+    let mut log = ChunkSeq::new[RaftEntry]();
+    let len = replica_log_len(in r);
+    for i in 0..len {
+        log.push(replica_log_entry(in r, i));
+    }
+    let made = replica_recover(
+        num(in words, THIRD_ARG),
+        num(in words, FOURTH_ARG),
+        num(in words, SECOND_ARG),
+        replica_term(in r),
+        replica_vote(in r),
+        num(in words, FIFTH_ARG),
+        0,
+        0,
+        in log.as_slice(),
+    );
+    match made {
+        Result::Ok(fresh) => {
+            push_text(inout text, TEXT_OK);
+            r = fresh;
+        },
+        Result::Err(e) => match e {
+            ReplicaConfigErr::ReplicaCfgMembership => push_text(inout text, TEXT_MEMBERSHIP),
+            ReplicaConfigErr::ReplicaCfgCompacted => push_text(inout text, TEXT_COMPACTED),
+        },
+    }
+}
+
+fn command(inout st: Probe, inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+    if word_is(in words, VERB_AT, in CMD_CUT) || word_is(in words, VERB_AT, in CMD_FLIP) {
+        frame_command(inout st.frames, inout text, in words);
+    } else {
+        let which = num(in words, FIRST_ARG);
+        if which == 0 {
+            replica_command(inout st.r0, inout st.frames, inout text, in words);
+        } else if which == 1 {
+            replica_command(inout st.r1, inout st.frames, inout text, in words);
+        } else {
+            replica_command(inout st.r2, inout st.frames, inout text, in words);
+        }
+    }
+    push_replica(inout text, 0, in st.r0);
+    push_replica(inout text, 1, in st.r1);
+    push_replica(inout text, 2, in st.r2);
+}
+
+fn push_word(inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]], i: u64) {
+    match words.try_get(i) {
+        Option::Some(w) => text.extend(in w.as_slice()),
+        Option::None => {},
+    }
+}
+
+fn fresh(id: u64) -> Replica {
+    let log = ChunkSeq::new[RaftEntry]();
+    match replica_recover(NODES, id, 0, 0, NO_VOTE, 0, 0, 0, in log.as_slice()) {
+        Result::Ok(r) => r,
+        Result::Err(_) => fresh_placeholder(),
+    }
+}
+
+// A cluster of three always builds; this stands in for the impossible failure.
+fn fresh_placeholder() -> Replica {
+    let log = ChunkSeq::new[RaftEntry]();
+    match replica_recover(NODES, 0, 0, 0, NO_VOTE, 0, 0, 0, in log.as_slice()) {
+        Result::Ok(r) => r,
+        Result::Err(_) => fresh_placeholder(),
+    }
+}
+
+fn run_script(in script: Slice[u8]) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let mut st = Probe {
+        r0: fresh(0),
+        r1: fresh(1),
+        r2: fresh(2),
+        frames: Frames {
+            vote: ChunkSeq::new[u8](),
+            batch: ChunkSeq::new[u8](),
+            batch_last: 0,
+            reply: ChunkSeq::new[u8](),
+        },
+    };
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_number(inout text, i +% 1);
+                text.push(SPACE);
+                push_word(inout text, in words, VERB_AT);
+                command(inout st, inout text, in words);
+            },
+            Option::None => {},
+        }
+    }
+    print(in text.as_slice())
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

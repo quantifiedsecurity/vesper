@@ -1277,6 +1277,11 @@ copy struct Walk {
     block: u32,
 }
 
+struct PostorderWalk {
+    seen: ChunkSeq[u8],
+    work: ChunkSeq[Walk],
+}
+
 pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
     let nb = f.nblocks();
     let mut d = Dom { post: ChunkSeq::new[u32](), idom: ChunkSeq::new[u32]() };
@@ -1285,12 +1290,15 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
     if entry == NONE {
         return d;
     }
-    let mut seen = ChunkSeq::new[u8]();
-    seen.resize(nb, 0);
-    let mut work = ChunkSeq::new[Walk]();
-    work.push(Walk { enter: true, block: entry });
+    let mut dfs = PostorderWalk {
+        seen: ChunkSeq::new[u8](),
+        work: ChunkSeq::with_capacity[Walk](nb),
+    };
+    dfs.seen.resize(nb, 0);
+
+    dfs.work.push(Walk { enter: true, block: entry });
     loop {
-        let item = match work.pop() {
+        let item = match dfs.work.pop() {
             Option::Some(x) => x,
             Option::None => break,
         };
@@ -1298,11 +1306,11 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
             d.post.push(item.block);
             continue;
         }
-        if seen.try_get(w(item.block)).unwrap_or(1) != 0 {
+        if dfs.seen.try_get(w(item.block)).unwrap_or(1) != 0 {
             continue;
         }
-        let ok = seen.try_set(w(item.block), 1);
-        work.push(Walk { enter: false, block: item.block });
+        let ok = dfs.seen.try_set(w(item.block), 1);
+        dfs.work.push(Walk { enter: false, block: item.block });
         let last = f.last_inst(item.block);
         if last != NONE {
             let mut k = f.ndests(last);
@@ -1312,8 +1320,8 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
                 }
                 k = k -% 1;
                 let s = f.dest_block(last, k);
-                if seen.try_get(w(s)).unwrap_or(1) == 0 {
-                    work.push(Walk { enter: true, block: s });
+                if dfs.seen.try_get(w(s)).unwrap_or(1) == 0 {
+                    dfs.work.push(Walk { enter: true, block: s });
                 }
             }
         }
@@ -1431,6 +1439,7 @@ struct Known {
     has: ChunkSeq[u8],
     val: ChunkSeq[u64],
     log: ChunkSeq[Undo],
+    work: ChunkSeq[Visit],
 }
 
 fn set_flag(inout k.{flag, log}: Known, v: u32, b: bool) {
@@ -1455,7 +1464,7 @@ fn known_const(in k: Known, v: u32) -> Konst {
     }
 }
 
-fn undo_to(inout k: Known, mark: u64) {
+fn undo_to(inout k.{flag, has, log, val}: Known, mark: u64) {
     loop {
         if k.log.len() <= mark {
             break;
@@ -1524,15 +1533,16 @@ pub fn propagate_branch_conditions(inout f: Func) {
         has: ChunkSeq::new[u8](),
         val: ChunkSeq::new[u64](),
         log: ChunkSeq::new[Undo](),
+        work: ChunkSeq::with_capacity[Visit](dom.post.len()),
     };
     known.flag.resize(nv, FLAG_UNKNOWN);
     known.has.resize(nv, 0);
     known.val.resize(nv, 0);
     let mut facts = ChunkSeq::new[EdgeFact]();
-    let mut work = ChunkSeq::new[Visit]();
-    work.push(Visit { visit: true, block: entry, lo: 0, hi: 0, mark: 0 });
+
+    known.work.push(Visit { visit: true, block: entry, lo: 0, hi: 0, mark: 0 });
     loop {
-        let item = match work.pop() {
+        let item = match known.work.pop() {
             Option::Some(x) => x,
             Option::None => break,
         };
@@ -1541,7 +1551,7 @@ pub fn propagate_branch_conditions(inout f: Func) {
             continue;
         }
         let block = item.block;
-        work.push(Visit { visit: false, block, lo: 0, hi: 0, mark: known.log.len() });
+        known.work.push(Visit { visit: false, block, lo: 0, hi: 0, mark: known.log.len() });
         for x in item.lo..item.hi {
             let fact = match facts.try_get(x) {
                 Option::Some(y) => y,
@@ -1714,7 +1724,7 @@ pub fn propagate_branch_conditions(inout f: Func) {
             if c == NONE {
                 break;
             }
-            work.push(Visit { visit: true, block: c, lo, hi, mark: 0 });
+            known.work.push(Visit { visit: true, block: c, lo, hi, mark: 0 });
             c = u32_at(in kids.next, w(c));
         }
     }

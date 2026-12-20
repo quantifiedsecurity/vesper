@@ -167,13 +167,6 @@ enum Ascii: _ {
     LowerU = 0x75,
 }
 
-// `note`'s `linear`: false, true, or leave a known name unchanged.
-enum Linear: _ {
-    No = 0,
-    Yes = 1,
-    Keep = 2,
-}
-
 // The start offsets that stand for the two built-in effect names.
 const NAME_FAIL: u32 = 4294967295;
 const NAME_CANCEL: u32 = 4294967294;
@@ -557,18 +550,18 @@ fn effect_find(in fx: Effects, in src: Slice[u8], s: u64, e: u64, sym: u32) -> u
     n
 }
 
-// `note`: `linear` is a `Linear`.
-fn note(inout fx: Effects, in src: Slice[u8], s: u64, e: u64, sym: u32, linear: u8) {
+// A linear declaration wins even if other declarations and uses follow.
+fn note(inout fx: Effects, in src: Slice[u8], s: u64, e: u64, sym: u32, linear: bool) {
     let i = effect_find(in fx, in src, s, e, sym);
     if i < fx.start.len() {
-        if linear != Linear::Keep {
-            fx.linear.try_set(i, linear == Linear::Yes);
+        if linear {
+            fx.linear.try_set(i, true);
         }
     } else if fx.start.len() < MAX_EFFECT_NAMES {
         fx.start.push(wrapping_u32(s));
         fx.sym.push(sym);
         fx.end.push(wrapping_u32(e));
-        fx.linear.push(linear == Linear::Yes);
+        fx.linear.push(linear);
     }
 }
 
@@ -578,27 +571,29 @@ fn note(inout fx: Effects, in src: Slice[u8], s: u64, e: u64, sym: u32, linear: 
 fn classify(
     in src: Slice[u8],
     in t: Tokens,
-    in in_type: Slice[bool],
-    in generator_flag: Slice[bool],
     token_mode: bool,
+    sink context: TokenContext,
 ) -> ChunkSeq[u64] {
     // The last token is the Eof sentinel.
     let n = t.kind.len() -% 1;
-    let mut sig = ChunkSeq::with_capacity[u32](wrapping_shr_u64(n, 1) +% 1);
-    let mut sig_pos = ChunkSeq::with_capacity[u32](n);
+    // Reuse the parser's open-node stack for significant token indices.
+    let in_type = context.in_type.as_slice();
+    let generator_flag = context.generator_flag.as_slice();
+    let mut sig = context.open;
+    sig.clear();
+    let mut sig_pos = ChunkSeq::new[u32]();
+    sig_pos.resize(n, SigPos::Trivia);
     for i in 0..n {
-        if trivia(kind_at(in t, i)) {
-            sig_pos.push(SigPos::Trivia);
-        } else {
-            sig_pos.push(wrapping_u32(sig.len()));
+        if !trivia(kind_at(in t, i)) {
+            sig_pos.try_set(i, wrapping_u32(sig.len()));
             sig.push(wrapping_u32(i));
         }
     }
     let ns = sig.len();
-    // The kind, start and end of significant token `p`.
-    let mut sk = ChunkSeq::with_capacity[u8](ns);
+    let mut sk = ChunkSeq::new[u8]();
+    sk.resize(ns, K_EOF);
     for p in 0..ns {
-        sk.push(kind_at(in t, w32(in sig.as_slice(), p)));
+        sk.try_set(p, kind_at(in t, w32(in sig.as_slice(), p)));
     }
 
     // Pre-pass: effect names (declared, in `eff [...]` rows, or handled).
@@ -616,8 +611,8 @@ fn classify(
     fx.sym.push(0);
     fx.end.push(0);
     fx.linear.push(false);
-    let mut declared = ChunkSeq::new[u32]();
-    let mut rows = ChunkSeq::new[bool]();
+    // Until classification starts, use the output storage for the bracket stack.
+    let mut r#out = ChunkSeq::with_capacity[u64](n);
     for p in 0..ns {
         let k = match sk.try_get(p) {
             Option::Some(k) => k,
@@ -641,17 +636,7 @@ fn classify(
                 let j = w32(in sig.as_slice(), p +% 1);
                 let s = w32(in t.start.as_slice(), j);
                 let e = token_end(in t, j);
-                if linear {
-                    declared.push(wrapping_u32(j));
-                }
-                note(
-                    inout fx,
-                    in src,
-                    s,
-                    e,
-                    sym_at(in t, j),
-                    if linear { Linear::Yes } else { Linear::No },
-                );
+                note(inout fx, in src, s, e, sym_at(in t, j), linear);
             }
         } else if k == K_HANDLE {
             if after == K_UPPER {
@@ -662,17 +647,17 @@ fn classify(
                     w32(in t.start.as_slice(), j),
                     token_end(in t, j),
                     sym_at(in t, j),
-                    Linear::Keep,
+                    false,
                 );
             }
         } else if k == K_L_BRACKET {
-            rows.push(p > 0 && before == K_EFF);
+            r#out.push(widen_u64(before));
         } else if k == K_R_BRACKET {
-            if !rows.is_empty() {
-                rows.truncate(rows.len() -% 1);
+            if !r#out.is_empty() {
+                r#out.truncate(r#out.len() -% 1);
             }
         } else if k == K_UPPER {
-            let open = row_open(in rows.as_slice());
+            let open = r#out.try_get(r#out.len() -% 1) == Option::Some(widen_u64(K_EFF));
             if open && (before == K_L_BRACKET || before == K_COMMA || before == K_COLON) {
                 let i = w32(in sig.as_slice(), p);
                 note(
@@ -681,24 +666,12 @@ fn classify(
                     w32(in t.start.as_slice(), i),
                     token_end(in t, i),
                     sym_at(in t, i),
-                    Linear::Keep,
+                    false,
                 );
             }
         }
     }
-    for d in 0..declared.len() {
-        let j = w32(in declared.as_slice(), d);
-        note(
-            inout fx,
-            in src,
-            w32(in t.start.as_slice(), j),
-            token_end(in t, j),
-            sym_at(in t, j),
-            Linear::Yes,
-        );
-    }
-
-    let mut r#out = ChunkSeq::with_capacity[u64](n);
+    r#out.clear();
     // Inside the projection list of `inout name.{a, b.c}`: its brace depth.
     let mut projection = false;
     let mut depth: u64 = 0;
@@ -920,14 +893,6 @@ fn next_is(
     }
     let j = w32(in sig.as_slice(), q);
     is(in src, w32(in t.start.as_slice(), j), token_end(in t, j), in word)
-}
-
-// Whether the innermost open bracket is an effect row.
-fn row_open(in rows: Slice[bool]) -> bool {
-    if rows.is_empty() {
-        return false;
-    }
-    rows.try_get(rows.len() -% 1).unwrap_or(false)
 }
 
 fn modal_start(k: u8) -> bool {
@@ -1452,8 +1417,22 @@ pub fn tier0_tokens(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
     let src = source.as_bytes();
     let mut d = diags_new();
     let t = lex_or_refuse(in src, inout d, hard_diagnostics());
-    let none = ChunkSeq::new[bool]();
-    classify(in src, in t, in none.as_slice(), in none.as_slice(), true)
+    classify(
+        in src,
+        in t,
+        true,
+        sink TokenContext {
+            open: ChunkSeq::new[u32](),
+            in_type: ChunkSeq::new[bool](),
+            generator_flag: ChunkSeq::new[bool](),
+        },
+    )
+}
+
+struct TokenContext {
+    open: ChunkSeq[u32],
+    in_type: ChunkSeq[bool],
+    generator_flag: ChunkSeq[bool],
 }
 
 // `highlight_tier0`: the classes of the parser's CST leaves, whose order is
@@ -1465,42 +1444,41 @@ pub fn tier0(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
     let p = parse_tokens(in src, sink t, sink d, max_diagnostics(), hard_depth());
     // Walk the builder events: a token event is a leaf in text order.
     let n = p.t.kind.len();
-    let mut in_type = ChunkSeq::with_capacity[bool](n);
-    in_type.resize(n, false);
-    let mut generator_flag = ChunkSeq::with_capacity[bool](n);
-    generator_flag.resize(n, false);
-    let mut open = ChunkSeq::with_capacity[bool](64);
-    let mut open_generator = ChunkSeq::with_capacity[bool](64);
+    let mut context = TokenContext {
+        open: ChunkSeq::with_capacity[u32](n),
+        in_type: ChunkSeq::with_capacity[bool](n),
+        generator_flag: ChunkSeq::with_capacity[bool](n),
+    };
+    context.in_type.resize(n, false);
+    context.generator_flag.resize(n, false);
     let mut types: u64 = 0;
     for i in 0..p.ev.len() {
         let ev = p.ev.try_get(i).unwrap_or(0);
         if ev == EV_FINISH {
-            let last = open.len() -% 1;
-            let was_type = open.try_get(last).unwrap_or(false);
+            let last = context.open.len() -% 1;
+            let was_type = context.open.try_get(last) == Option::Some(EV_TYPE);
             if was_type {
                 types = types -% 1;
             }
-            open.truncate(last);
-            open_generator.truncate(last);
+            context.open.truncate(last);
         } else if ev >= EV_START {
             let is_type = ev == EV_TYPE;
             if is_type {
                 types = types +% 1;
             }
-            open.push(is_type);
-            open_generator.push(ev == EV_GENERATOR_KEYWORD);
+            context.open.push(ev);
         } else {
             if types > 0 {
-                in_type.try_set(widen_u64(ev), true);
+                context.in_type.try_set(widen_u64(ev), true);
             }
-            let parent = open_generator.len() -% 1;
-            let in_generator = open_generator.try_get(parent).unwrap_or(false);
+            let parent = context.open.len() -% 1;
+            let in_generator = context.open.try_get(parent) == Option::Some(EV_GENERATOR_KEYWORD);
             if in_generator {
-                generator_flag.try_set(widen_u64(ev), true);
+                context.generator_flag.try_set(widen_u64(ev), true);
             }
         }
     }
-    classify(in src, in p.t, in in_type.as_slice(), in generator_flag.as_slice(), false)
+    classify(in src, in p.t, false, sink context)
 }
 
 // ---------------------------------------------------------------------------

@@ -458,18 +458,19 @@ fn read_pattern(
     }
     if kind == 2 {
         let n = reader.word(in bytes);
-        let mut children: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for i in 0..n {
-            let child = read_pattern(inout reader, in bytes, in name_map, inout patterns);
-            children.push(child);
-        }
         let start = patterns.len();
         patterns.push(kind);
         patterns.push(s0);
         patterns.push(s1);
         patterns.push(n);
+        let slots = patterns.len();
         for i in 0..n {
-            patterns.push(u64_at(in children, i));
+            patterns.push(0);
+        }
+        for i in 0..n {
+            let slot = add(slots, i);
+            let child = read_pattern(inout reader, in bytes, in name_map, inout patterns);
+            patterns.try_set(slot, child);
         }
         return start;
     }
@@ -485,13 +486,6 @@ fn read_pattern(
         };
         let short = sym(in name_map, reader.word(in bytes));
         let n = reader.word(in bytes);
-        let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut children: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for i in 0..n {
-            fields.push(w(sym(in name_map, reader.word(in bytes))));
-            let child = read_pattern(inout reader, in bytes, in name_map, inout patterns);
-            children.push(child);
-        }
         let start = patterns.len();
         patterns.push(kind);
         patterns.push(s0);
@@ -499,9 +493,16 @@ fn read_pattern(
         patterns.push(w(qualifier));
         patterns.push(w(short));
         patterns.push(n);
+        let slots = patterns.len();
         for i in 0..n {
-            patterns.push(u64_at(in fields, i));
-            patterns.push(u64_at(in children, i));
+            patterns.push(0);
+            patterns.push(0);
+        }
+        for i in 0..n {
+            let slot = add(slots, i *% 2);
+            patterns.try_set(slot, w(sym(in name_map, reader.word(in bytes))));
+            let child = read_pattern(inout reader, in bytes, in name_map, inout patterns);
+            patterns.try_set(inc(slot), child);
         }
         return start;
     }
@@ -954,14 +955,30 @@ fn define_token(inout sparse: ChunkSeq[u32], inout prefix: u64, token: u32) -> b
     }
 }
 
+struct EvidenceScratch {
+    successors: ChunkSeq[u32],
+    defs: ChunkSeq[u32],
+    matched: ChunkSeq[u64],
+    outgoing: ChunkSeq[u32],
+    edges: ChunkSeq[u64],
+    edge_blocks: ChunkSeq[u32],
+    actual: ChunkSeq[u64],
+}
+
 pub fn evidence(in program: Program, inout diags: Diags) {
     if program.invalid_projection {
         e0411(inout diags, "invalid projected loan permissions", 0, 0);
     }
-    let mut successors: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut matched: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut outgoing: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
+    let mut scratch = EvidenceScratch {
+        successors: ChunkSeq::new[u32](),
+        defs: ChunkSeq::new[u32](),
+        matched: ChunkSeq::new[u64](),
+        outgoing: ChunkSeq::new[u32](),
+        edges: ChunkSeq::new[u64](),
+        edge_blocks: ChunkSeq::new[u32](),
+        actual: ChunkSeq::new[u64](),
+    };
     for fi in 0..program.fns.len() {
         let func = match program.fns.try_get(fi) {
             Option::Some(func) => func,
@@ -978,14 +995,14 @@ pub fn evidence(in program: Program, inout diags: Diags) {
                 block_count: 0,
             },
         };
-        defs.clear();
+        scratch.defs.clear();
         let mut prefix: u64 = 0;
-        outgoing.clear();
-        matched.clear();
-        matched.resize(w(func.block_count), 0);
+        scratch.outgoing.clear();
+        scratch.matched.clear();
+        scratch.matched.resize(w(func.block_count), 0);
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
-            if !define_token(inout defs, inout prefix, block.entry) {
+            if !define_token(inout scratch.defs, inout prefix, block.entry) {
                 e0411(inout diags, "duplicate state-token parameter", 0, 0);
             }
         }
@@ -1010,7 +1027,9 @@ pub fn evidence(in program: Program, inout diags: Diags) {
                                 inst.s1,
                             );
                         }
-                        if is_action && !define_token(inout defs, inout prefix, inst.tok_out) {
+                        if is_action
+                            && !define_token(inout scratch.defs, inout prefix, inst.tok_out)
+                        {
                             e0411(inout diags, "state token is defined twice", inst.s0, inst.s1);
                         }
                         current = inst.tok_out;
@@ -1029,12 +1048,12 @@ pub fn evidence(in program: Program, inout diags: Diags) {
             if current != block.out_tok {
                 e0411(inout diags, "block returns stale state evidence", 0, 0);
             }
-            outgoing.push(current);
-            targets(in program, block, inout successors);
-            for k in 0..successors.len() {
-                let target = w(u32_at(in successors, k));
+            scratch.outgoing.push(current);
+            targets(in program, block, inout scratch.successors);
+            for k in 0..scratch.successors.len() {
+                let target = w(u32_at(in scratch.successors, k));
                 if target < w(func.block_count) {
-                    let cursor = u64_at(in matched, target);
+                    let cursor = u64_at(in scratch.matched, target);
                     let successor = program.block(add(w(func.block_start), target));
                     let next = if cursor < w(successor.in_count)
                         && phi_at(in program, successor, cursor) == phi_edge(bi, w(current))
@@ -1043,7 +1062,7 @@ pub fn evidence(in program: Program, inout diags: Diags) {
                     } else {
                         PHI_UNMATCHED
                     };
-                    let ok = matched.try_set(target, next);
+                    let ok = scratch.matched.try_set(target, next);
                 } else {
                     e0411(inout diags, "control-flow edge targets a missing block", 0, 0);
                 }
@@ -1051,15 +1070,8 @@ pub fn evidence(in program: Program, inout diags: Diags) {
         }
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
-            if u64_at(in matched, bi) != w(block.in_count) {
-                check_unordered_phis(
-                    in program,
-                    func,
-                    in matched,
-                    in outgoing,
-                    inout successors,
-                    inout diags,
-                );
+            if u64_at(in scratch.matched, bi) != w(block.in_count) {
+                check_unordered_phis(in program, func, inout scratch, inout diags);
                 break;
             }
         }
@@ -1071,45 +1083,45 @@ pub fn evidence(in program: Program, inout diags: Diags) {
 fn check_unordered_phis(
     in program: Program,
     func: FnRow,
-    in matched: ChunkSeq[u64],
-    in outgoing: ChunkSeq[u32],
-    inout successors: ChunkSeq[u32],
+    inout scratch.{actual, edge_blocks, edges, successors, matched, outgoing}: EvidenceScratch,
     inout diags: Diags,
 ) {
-    let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut edge_blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.edges.clear();
+    scratch.edge_blocks.clear();
     for source in 0..w(func.block_count) {
         let block = program.block(add(w(func.block_start), source));
-        let edge = phi_edge(source, w(u32_at(in outgoing, source)));
-        targets(in program, block, inout successors);
-        for k in 0..successors.len() {
-            edge_blocks.push(u32_at(in successors, k));
-            edges.push(edge);
+        let edge = phi_edge(source, w(u32_at(in scratch.outgoing, source)));
+        targets(in program, block, inout scratch.successors);
+        for k in 0..scratch.successors.len() {
+            scratch.edge_blocks.push(u32_at(in scratch.successors, k));
+            scratch.edges.push(edge);
         }
     }
-    let mut actual: ChunkSeq[u64] = ChunkSeq::new[u64]();
+
     for bi in 0..w(func.block_count) {
         let block = program.block(add(w(func.block_start), bi));
-        if u64_at(in matched, bi) == w(block.in_count) {
+        if u64_at(in scratch.matched, bi) == w(block.in_count) {
             continue;
         }
-        actual.clear();
+        scratch.actual.clear();
         for k in 0..w(block.in_count) {
-            sorted_insert(inout actual, phi_at(in program, block, k));
+            sorted_insert(inout scratch.actual, phi_at(in program, block, k));
         }
         let mut seen: u64 = 0;
         let mut same = true;
-        // `edges` is already sorted by source and each source has one token.
-        for k in 0..edges.len() {
-            if w(u32_at(in edge_blocks, k)) == bi {
-                if seen >= actual.len() || u64_at(in actual, seen) != u64_at(in edges, k) {
+        // `scratch.edges` is already sorted by source and each source has one token.
+        for k in 0..scratch.edges.len() {
+            if w(u32_at(in scratch.edge_blocks, k)) == bi {
+                if seen >= scratch.actual.len()
+                    || u64_at(in scratch.actual, seen) != u64_at(in scratch.edges, k)
+                {
                     same = false;
                     break;
                 }
                 seen = inc(seen);
             }
         }
-        if !same || seen != actual.len() {
+        if !same || seen != scratch.actual.len() {
             e0411(inout diags, "state-token phi does not match predecessor evidence", 0, 0);
         }
     }
@@ -1616,6 +1628,10 @@ impl Origins {
 // ----- Flow -------------------------------------------------------------------
 
 pub struct Flow {
+    pending: ChunkSeq[u64],
+    queue: ChunkSeq[u32],
+    queued: ChunkSeq[u8],
+    successors: ChunkSeq[u32],
     // Reused at CFG joins. Each predecessor's values are sorted by id.
     merged_values: ChunkSeq[ValS],
     bounds: Bounds,
@@ -1649,6 +1665,10 @@ pub struct Flow {
 
 pub fn flow_new() -> Flow {
     Flow {
+        pending: ChunkSeq::new[u64](),
+        queue: ChunkSeq::new[u32](),
+        queued: ChunkSeq::new[u8](),
+        successors: ChunkSeq::new[u32](),
         merged_values: ChunkSeq::new[ValS](),
         bounds: bounds_new(),
         external: ChunkSeq::new[u32](),
@@ -3096,7 +3116,7 @@ impl Flow {
     }
 
     fn origins_build(
-        inout self.{origins, pulse_left, pulse_right},
+        inout self.{pending, origins, pulse_left, pulse_right},
         in names: Names,
         in program: Program,
         func: FnRow,
@@ -3123,7 +3143,7 @@ impl Flow {
             }
             self.origins.slot(program.rank_of(param_row.name), param_row.s0, param_row.s1, true);
         }
-        let mut pending: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        self.pending.clear();
         for bi in 0..w(func.block_count) {
             if !ok || !charge(inout work) {
                 ok = false;
@@ -3151,18 +3171,18 @@ impl Flow {
                     self.pulse_right = Option::Some((inst.s0, inst.s1));
                 }
                 if inst.op == OP_BIND {
-                    pending.clear();
-                    pending.push(program.op(inc(w(inst.operand_start))));
+                    self.pending.clear();
+                    self.pending.push(program.op(inc(w(inst.operand_start))));
                     loop {
-                        if pending.is_empty() || !ok {
+                        if self.pending.is_empty() || !ok {
                             break;
                         }
                         if !charge(inout work) {
                             ok = false;
                             break;
                         }
-                        let pat_pos = u64_at(in pending, pending.len() -% 1);
-                        pending.truncate(pending.len() -% 1);
+                        let pat_pos = u64_at(in self.pending, self.pending.len() -% 1);
+                        self.pending.truncate(self.pending.len() -% 1);
                         let kind = program.pat(pat_pos);
                         if kind == 1 {
                             let name = n32(program.pat(add(pat_pos, 3)));
@@ -3183,7 +3203,7 @@ impl Flow {
                                     ok = false;
                                     break;
                                 }
-                                pending.push(program.pat(add(add(pat_pos, 4), child_index)));
+                                self.pending.push(program.pat(add(add(pat_pos, 4), child_index)));
                             }
                         } else if kind == 4 || kind == 3 {
                             let n = program.pat(add(pat_pos, 5));
@@ -3192,7 +3212,8 @@ impl Flow {
                                     ok = false;
                                     break;
                                 }
-                                pending.push(program.pat(add(add(pat_pos, 7), child_index *% 2)));
+                                self.pending
+                                    .push(program.pat(add(add(pat_pos, 7), child_index *% 2)));
                             }
                         }
                     }
@@ -3305,26 +3326,26 @@ impl Flow {
         if !terminal_entry {
             pool.store(0, in state);
         }
-        let mut queue: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut queued: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        queued.resize(w(func.block_count), 0);
+        self.queue.clear();
+        self.queued.clear();
+        self.queued.resize(w(func.block_count), 0);
         let mut head: u64 = 0;
-        queue.push(0);
-        let ok0 = queued.try_set(0, 1);
+        self.queue.push(0);
+        let ok0 = self.queued.try_set(0, 1);
         let mut visits: u64 = 0;
         let limit = if (w(func.block_count) *% DATAFLOW_VISITS_PER_BLOCK) > MIN_DATAFLOW_VISITS {
             w(func.block_count) *% DATAFLOW_VISITS_PER_BLOCK
         } else {
             MIN_DATAFLOW_VISITS
         };
-        let mut successors: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        self.successors.clear();
         loop {
-            if head >= queue.len() {
+            if head >= self.queue.len() {
                 break;
             }
-            let block_id = u32_at(in queue, head);
+            let block_id = u32_at(in self.queue, head);
             head = inc(head);
-            let okq = queued.try_set(w(block_id), 0);
+            let okq = self.queued.try_set(w(block_id), 0);
             visits = inc(visits);
             if visits > limit {
                 self.say("IR ownership dataflow did not converge");
@@ -3365,9 +3386,9 @@ impl Flow {
                 );
                 self.frame(in state, in types, in names, in world, s0, s1, true);
             }
-            targets(in program, block, inout successors);
-            for e in 0..successors.len() {
-                let target = u32_at(in successors, e);
+            targets(in program, block, inout self.successors);
+            for e in 0..self.successors.len() {
+                let target = u32_at(in self.successors, e);
                 let target_block = program.block(add(w(func.block_start), w(target)));
                 edge.copy_from(in state);
                 if block.term == TERM_JUMP {
@@ -3395,16 +3416,16 @@ impl Flow {
                     pool.load(w(target), inout next);
                     if self.merge(inout next, in edge, in types, in names, in world, s0, s1) {
                         pool.store(w(target), in next);
-                        if u8_at(in queued, w(target)) == 0 {
-                            queue.push(target);
-                            let okq2 = queued.try_set(w(target), 1);
+                        if u8_at(in self.queued, w(target)) == 0 {
+                            self.queue.push(target);
+                            let okq2 = self.queued.try_set(w(target), 1);
                         }
                     }
                 } else {
                     pool.store(w(target), in edge);
-                    if u8_at(in queued, w(target)) == 0 {
-                        queue.push(target);
-                        let okq3 = queued.try_set(w(target), 1);
+                    if u8_at(in self.queued, w(target)) == 0 {
+                        self.queue.push(target);
+                        let okq3 = self.queued.try_set(w(target), 1);
                     }
                 }
             }
@@ -3709,7 +3730,11 @@ pub fn ir_check_words(in input: Slice[u8]) -> ChunkSeq[u64] {
 
 // The program part of `ir_check_words` over a context already read, `reader` at
 // the name ranks (an input encoded once and checked in parts).
-pub fn ir_check_task(inout reader: Reader, in input: Slice[u8], inout ctx: Ctx) -> ChunkSeq[u64] {
+pub fn ir_check_task(
+    inout reader: Reader,
+    in input: Slice[u8],
+    inout ctx.{names, types, nmap, tmap, world}: Ctx,
+) -> ChunkSeq[u64] {
     let program = read_program(inout reader, in input, in ctx.names, in ctx.nmap, in ctx.tmap);
     let mut flow = flow_new();
     let mut pool = pool_new();

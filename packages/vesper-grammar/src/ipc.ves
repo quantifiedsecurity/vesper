@@ -690,6 +690,7 @@ fn column(in body: Slice[u8], r: ArReq, body_at: u64) -> ArCol eff [Fail[GErr]] 
 
 // batch(): appends the batch words to `out`; returns its rows.
 fn batch(
+    inout ranges: ChunkSeq[u64],
     in input: Slice[u8],
     f: Fb,
     inout b.{allocation, remaining}: Bud,
@@ -762,7 +763,7 @@ fn batch(
     reserve(inout b, in lim, buffers.b, sw(in lim, 15));
     let body_address = add_or(sw(in lim, 17), body_at, 9, sw(in lim, 17));
     let profile = sw(in lim, 18);
-    let mut ranges = ChunkSeq::new[u64]();
+    ranges.clear();
     for i in 0..buffers.b {
         let at = buffers.a +% (i *% BUFFER_BYTES);
         let offset_bytes = fi64(in input, f, inout b, at);
@@ -864,6 +865,13 @@ fn read_u32(in input: Slice[u8], at: u64, inout b.{remaining}: Bud) -> u64 eff [
 }
 
 // parse_prefix_with_alignment (the profile is `lim[18]`).
+// Reuse the schema and metadata scratch space across record batches.
+struct BatchReader {
+    fields: ChunkSeq[u64],
+    regs: ChunkSeq[u64],
+    ranges: ChunkSeq[u64],
+}
+
 pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] eff [Fail[GErr]] {
     validate_limits(in lim);
     let n = input.len();
@@ -874,9 +882,13 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
     work(inout b, n);
     let mut pos: u64 = 0;
     let mut have_schema = false;
-    let mut schema_version: u64 = 0;
-    let mut fields = ChunkSeq::new[u64]();
-    let mut batches = ChunkSeq::new[u64]();
+    let mut reader = BatchReader {
+        fields: ChunkSeq::new[u64](),
+        regs: ChunkSeq::new[u64](),
+        ranges: ChunkSeq::new[u64](),
+    };
+    let mut result = ChunkSeq::new[u64]();
+    let mut count_at: u64 = 0;
     let mut count: u64 = 0;
     let mut total_rows: u64 = 0;
     let mut framing: u64 = FRAMING_UNSET;
@@ -906,20 +918,11 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
                 fail(17, pos);
             }
             let consumed = add_or(pos, prefix, 9, pos);
-            let mut r#out = ChunkSeq::new[u64]();
-            r#out.push(schema_version);
-            r#out.push(fields.len() / FIELD_WORDS);
-            for i in 0..fields.len() {
-                r#out.push(cw(in fields.as_slice(), i));
-            }
-            r#out.push(count);
-            for i in 0..batches.len() {
-                r#out.push(cw(in batches.as_slice(), i));
-            }
-            r#out.push(sw(in lim, 10) -% b.remaining);
-            r#out.push(b.allocation);
-            r#out.push(consumed);
-            return r#out;
+            let _ = result.try_set(count_at, count);
+            result.push(sw(in lim, 10) -% b.remaining);
+            result.push(b.allocation);
+            result.push(consumed);
+            return result;
         }
         if length > MAX_METADATA_LENGTH {
             fail(11, pos);
@@ -942,15 +945,15 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
         let cap = min(sw(in lim, 8), (length / UOFFSET_BYTES) +% 1);
         reserve(inout b, in lim, cap, sw(in lim, 12));
         let f = Fb { base: metadata_at, len: length, cap };
-        let mut regs = ChunkSeq::new[u64]();
-        claim(f, inout b, inout regs, in lim, 0, UOFFSET_BYTES, ROLE_ROOT);
+        reader.regs.clear();
+        claim(f, inout b, inout reader.regs, in lim, 0, UOFFSET_BYTES, ROLE_ROOT);
         let root_at = offset(in input, f, inout b, 0);
-        let message = table(in input, f, inout b, inout regs, in lim, root_at, T_MESSAGE, 1);
+        let message = table(in input, f, inout b, inout reader.regs, in lim, root_at, T_MESSAGE, 1);
         let version = scalar16(in input, f, inout b, message, 0, 0);
         if version != METADATA_V4 && version != METADATA_V5 {
             ffail(f, 18, message.pos);
         }
-        empty_metadata(in input, f, inout b, inout regs, in lim, message, 4);
+        empty_metadata(in input, f, inout b, inout reader.regs, in lim, message, 4);
         let body_len = nonnegative(
             scalar64(in input, f, inout b, message, 3, 0),
             metadata_at +% message.pos,
@@ -967,9 +970,13 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
             if have_schema || body_len != 0 {
                 fail(16, pos);
             }
-            schema(in input, f, inout b, inout regs, in lim, message, inout fields);
+            schema(in input, f, inout b, inout reader.regs, in lim, message, inout reader.fields);
             have_schema = true;
-            schema_version = version;
+            result.push(version);
+            result.push(reader.fields.len() / FIELD_WORDS);
+            result.extend(in reader.fields.as_slice());
+            count_at = result.len();
+            result.push(0);
             reserve(inout b, in lim, min(sw(in lim, 4), (n / 8) +% 1), sw(in lim, 16));
             framing = frame;
         } else if h == HEADER_RECORD_BATCH {
@@ -981,18 +988,19 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
             }
             let remaining = sw(in lim, 6) -% total_rows;
             let rows = batch(
+                inout reader.ranges,
                 in input,
                 f,
                 inout b,
-                inout regs,
+                inout reader.regs,
                 in lim,
                 message,
                 body_at,
                 body_len,
-                in fields,
+                in reader.fields,
                 version,
                 remaining,
-                inout batches,
+                inout result,
             );
             total_rows = add_or(total_rows, rows, 9, total_rows);
             if total_rows > sw(in lim, 6) {

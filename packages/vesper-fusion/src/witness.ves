@@ -224,7 +224,8 @@ fn parse_sexps(in src: Slice[u8]) -> SxTree {
     let mut kids = ChunkSeq::new[u32]();
     let mut list_buf = ChunkSeq::new[u32]();
     let mut frame_starts = ChunkSeq::new[u64]();
-    frame_starts.push(0);
+    frame_starts.resize(MAX_DEPTH +% 1, 0);
+    let mut depth: u64 = 1;
 
     let n = src.len();
     let mut i: u64 = 0;
@@ -242,20 +243,21 @@ fn parse_sexps(in src: Slice[u8]) -> SxTree {
                 i = inc(i);
             }
         } else if ch == Ascii::OpenParen {
-            if frame_starts.len() > MAX_DEPTH {
+            if depth > MAX_DEPTH {
                 status = ParseStatus::TooDeep;
                 break;
             }
-            frame_starts.push(list_buf.len());
+            let _ = frame_starts.try_set(depth, list_buf.len());
+            depth = inc(depth);
             i = inc(i);
         } else if ch == Ascii::CloseParen {
-            if frame_starts.len() <= 1 {
+            if depth <= 1 {
                 status = ParseStatus::Unbalanced;
                 break;
             }
-            let top_idx = frame_starts.len() -% 1;
+            let top_idx = depth -% 1;
             let start = at64(in frame_starts, top_idx);
-            frame_starts.resize(top_idx, 0);
+            depth = top_idx;
             let k_off = kids.len();
             let k_len = list_buf.len() -% start;
             for j in 0..k_len {
@@ -318,7 +320,7 @@ fn parse_sexps(in src: Slice[u8]) -> SxTree {
         }
     }
 
-    if status == ParseStatus::Ok && frame_starts.len() != 1 {
+    if status == ParseStatus::Ok && depth != 1 {
         status = ParseStatus::Unbalanced;
     }
     SxTree { status, kind, a, b, kids, roots: list_buf }
@@ -327,6 +329,7 @@ fn parse_sexps(in src: Slice[u8]) -> SxTree {
 // Emits `root_sx` in preorder into `out` and appends `(start, len)` of every
 // pattern variable into `vars`. Returns a `ParseStatus` code.
 fn emit_pattern(
+    inout stack: ChunkSeq[u32],
     in tree: SxTree,
     in src: Slice[u8],
     root_sx: u32,
@@ -334,7 +337,7 @@ fn emit_pattern(
     inout var_starts: ChunkSeq[u64],
     inout var_lens: ChunkSeq[u64],
 ) -> u64 {
-    let mut stack = ChunkSeq::new[u32]();
+    stack.clear();
     stack.push(root_sx);
     loop {
         if stack.is_empty() {
@@ -421,6 +424,15 @@ fn vars_subset(
     true
 }
 
+struct RewriteWork {
+    body: ChunkSeq[u64],
+    stack: ChunkSeq[u32],
+    lhs_vs: ChunkSeq[u64],
+    lhs_vl: ChunkSeq[u64],
+    rhs_vs: ChunkSeq[u64],
+    rhs_vl: ChunkSeq[u64],
+}
+
 pub fn witness_parse_rewrites(in text: Str, mode: u64) -> ChunkSeq[u64] {
     let src = text.as_bytes();
     let tree = parse_sexps(in src);
@@ -431,7 +443,14 @@ pub fn witness_parse_rewrites(in text: Str, mode: u64) -> ChunkSeq[u64] {
         return r#out;
     }
 
-    let mut body = ChunkSeq::new[u64]();
+    let mut work = RewriteWork {
+        body: ChunkSeq::new[u64](),
+        stack: ChunkSeq::new[u32](),
+        lhs_vs: ChunkSeq::new[u64](),
+        lhs_vl: ChunkSeq::new[u64](),
+        rhs_vs: ChunkSeq::new[u64](),
+        rhs_vl: ChunkSeq::new[u64](),
+    };
     let mut rewrite_count: u64 = 0;
     for r in 0..tree.roots.len() {
         let cmd_id = at32(in tree.roots, r);
@@ -469,18 +488,34 @@ pub fn witness_parse_rewrites(in text: Str, mode: u64) -> ChunkSeq[u64] {
         }
         let lhs_id = at32(in tree.kids, k_off +% RewriteArityConst::LhsIdx);
         let rhs_id = at32(in tree.kids, k_off +% RewriteArityConst::RhsIdx);
-        let mut lhs_vs = ChunkSeq::new[u64]();
-        let mut lhs_vl = ChunkSeq::new[u64]();
-        let mut rhs_vs = ChunkSeq::new[u64]();
-        let mut rhs_vl = ChunkSeq::new[u64]();
+        work.lhs_vs.clear();
+        work.lhs_vl.clear();
+        work.rhs_vs.clear();
+        work.rhs_vl.clear();
 
-        let lhs_st = emit_pattern(in tree, in src, lhs_id, inout body, inout lhs_vs, inout lhs_vl);
+        let lhs_st = emit_pattern(
+            inout work.stack,
+            in tree,
+            in src,
+            lhs_id,
+            inout work.body,
+            inout work.lhs_vs,
+            inout work.lhs_vl,
+        );
         if lhs_st != ParseStatus::Ok {
             r#out.push(lhs_st);
             r#out.push(rewrite_count);
             return r#out;
         }
-        let rhs_st = emit_pattern(in tree, in src, rhs_id, inout body, inout rhs_vs, inout rhs_vl);
+        let rhs_st = emit_pattern(
+            inout work.stack,
+            in tree,
+            in src,
+            rhs_id,
+            inout work.body,
+            inout work.rhs_vs,
+            inout work.rhs_vl,
+        );
         if rhs_st != ParseStatus::Ok {
             r#out.push(rhs_st);
             r#out.push(rewrite_count);
@@ -499,7 +534,15 @@ pub fn witness_parse_rewrites(in text: Str, mode: u64) -> ChunkSeq[u64] {
             } else {
                 false
             };
-            if lhs_is_var || !vars_subset(in src, in rhs_vs, in rhs_vl, in lhs_vs, in lhs_vl) {
+            if lhs_is_var
+                || !vars_subset(
+                    in src,
+                    in work.rhs_vs,
+                    in work.rhs_vl,
+                    in work.lhs_vs,
+                    in work.lhs_vl,
+                )
+            {
                 r#out.push(ParseStatus::NotConstructorRewrite);
                 r#out.push(rewrite_count);
                 return r#out;
@@ -511,8 +554,8 @@ pub fn witness_parse_rewrites(in text: Str, mode: u64) -> ChunkSeq[u64] {
     r#out.push(ParseStatus::Ok);
     r#out.push(0);
     r#out.push(rewrite_count);
-    for i in 0..body.len() {
-        r#out.push(at64(in body, i));
+    for i in 0..work.body.len() {
+        r#out.push(at64(in work.body, i));
     }
     r#out
 }
@@ -657,6 +700,15 @@ fn env_lookup(
     Option::None
 }
 
+struct TermWork {
+    env_s: ChunkSeq[u64],
+    env_l: ChunkSeq[u64],
+    env_id: ChunkSeq[u32],
+    frames: ChunkSeq[u32],
+    visits: ChunkSeq[u8],
+    val_stack: ChunkSeq[u32],
+}
+
 pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
     let src = bindings.as_bytes();
     let tree = parse_sexps(in src);
@@ -669,9 +721,15 @@ pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
     }
 
     let mut arena = span_arena_new();
-    let mut env_s = ChunkSeq::new[u64]();
-    let mut env_l = ChunkSeq::new[u64]();
-    let mut env_id = ChunkSeq::new[u32]();
+    let mut work = TermWork {
+        env_s: ChunkSeq::new[u64](),
+        env_l: ChunkSeq::new[u64](),
+        env_id: ChunkSeq::new[u32](),
+        frames: ChunkSeq::new[u32](),
+        visits: ChunkSeq::new[u8](),
+        val_stack: ChunkSeq::new[u32](),
+    };
+
     let empty_kids = ChunkSeq::new[u32]();
 
     for r in 0..tree.roots.len() {
@@ -708,7 +766,7 @@ pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
             r#out.push(nm_l);
             return r#out;
         }
-        match env_lookup(in src, in env_s, in env_l, in env_id, nm_s, nm_l) {
+        match env_lookup(in src, in work.env_s, in work.env_l, in work.env_id, nm_s, nm_l) {
             Option::Some(_) => {
                 r#out.push(SourceStatus::BadBinding);
                 r#out.push(nm_s);
@@ -719,20 +777,21 @@ pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
         }
 
         // Iterative postorder evaluation of `body_sx`.
-        let mut work_sx = ChunkSeq::new[u32]();
-        let mut work_vis = ChunkSeq::new[u8]();
-        let mut val_stack = ChunkSeq::new[u32]();
-        work_sx.push(body_sx);
-        work_vis.push(0);
+        work.frames.clear();
+        work.visits.clear();
+        work.val_stack.clear();
+
+        work.frames.push(body_sx);
+        work.visits.push(0);
         loop {
-            if work_sx.is_empty() {
+            if work.frames.is_empty() {
                 break;
             }
-            let top = work_sx.len() -% 1;
-            let cur_sx = at32(in work_sx, top);
-            let vis = at8(in work_vis, top);
-            work_sx.resize(top, 0);
-            work_vis.resize(top, 0);
+            let top = work.frames.len() -% 1;
+            let cur_sx = at32(in work.frames, top);
+            let vis = at8(in work.visits, top);
+            work.frames.resize(top, 0);
+            work.visits.resize(top, 0);
 
             let sx_idx = w(cur_sx);
             let sk = at8(in tree.kind, sx_idx);
@@ -755,7 +814,7 @@ pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
                     r#out.push(0);
                     return r#out;
                 }
-                val_stack.push(nid);
+                work.val_stack.push(nid);
             } else if sk == SxKind::Atom {
                 let (is_num, raw) = parse_int_span(in src, sa, sb);
                 if is_num {
@@ -775,10 +834,10 @@ pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
                         r#out.push(0);
                         return r#out;
                     }
-                    val_stack.push(nid);
+                    work.val_stack.push(nid);
                 } else {
-                    match env_lookup(in src, in env_s, in env_l, in env_id, sa, sb) {
-                        Option::Some(bound_id) => val_stack.push(bound_id),
+                    match env_lookup(in src, in work.env_s, in work.env_l, in work.env_id, sa, sb) {
+                        Option::Some(bound_id) => work.val_stack.push(bound_id),
                         Option::None => {
                             r#out.push(SourceStatus::UnboundBinding);
                             r#out.push(sa);
@@ -801,16 +860,16 @@ pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
                     r#out.push(0);
                     return r#out;
                 }
-                work_sx.push(cur_sx);
-                work_vis.push(1);
+                work.frames.push(cur_sx);
+                work.visits.push(1);
                 let arg_cnt = sb -% 1;
                 let mut j = arg_cnt;
                 loop {
                     if j == 0 {
                         break;
                     }
-                    work_sx.push(at32(in tree.kids, sa +% j));
-                    work_vis.push(0);
+                    work.frames.push(at32(in tree.kids, sa +% j));
+                    work.visits.push(0);
                     j = j -% 1;
                 }
             } else {
@@ -818,14 +877,14 @@ pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
                 let hs = at64(in tree.a, head_idx);
                 let hl = at64(in tree.b, head_idx);
                 let arg_cnt = sb -% 1;
-                let c_start = val_stack.len() -% arg_cnt;
+                let c_start = work.val_stack.len() -% arg_cnt;
                 let (ok, nid) = span_arena_intern(
                     inout arena,
                     in src,
                     NodeTag::App,
                     hs,
                     hl,
-                    in val_stack,
+                    in work.val_stack,
                     c_start,
                     arg_cnt,
                 );
@@ -835,21 +894,21 @@ pub fn witness_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
                     r#out.push(0);
                     return r#out;
                 }
-                val_stack.resize(c_start, 0);
-                val_stack.push(nid);
+                work.val_stack.resize(c_start, 0);
+                work.val_stack.push(nid);
             }
         }
 
-        let bound = at32(in val_stack, 0);
-        env_s.push(nm_s);
-        env_l.push(nm_l);
-        env_id.push(bound);
+        let bound = at32(in work.val_stack, 0);
+        work.env_s.push(nm_s);
+        work.env_l.push(nm_l);
+        work.env_id.push(bound);
     }
 
     let mut root_id: u32 = EMPTY_SLOT;
-    for i in 0..env_s.len() {
-        if span_eq_lit(in src, at64(in env_s, i), at64(in env_l, i), in root) {
-            root_id = at32(in env_id, i);
+    for i in 0..work.env_s.len() {
+        if span_eq_lit(in src, at64(in work.env_s, i), at64(in work.env_l, i), in root) {
+            root_id = at32(in work.env_id, i);
             break;
         }
     }
@@ -995,6 +1054,7 @@ fn sym_arena_intern(
 // Imports `count` nodes starting at `*cursor` in `words` into `ar`, appending
 // the mapped IDs into `map_out` (`[map_base .. map_base + count)`).
 fn sym_arena_import(
+    inout mapped_kids: ChunkSeq[u32],
     inout ar: SymArena,
     in words: Slice[u64],
     inout cursor: u64,
@@ -1008,7 +1068,6 @@ fn sym_arena_import(
     cursor = inc(cursor);
     let map_base = map_out.len();
     let empty_kids = ChunkSeq::new[u32]();
-    let mut mapped_kids = ChunkSeq::new[u32]();
 
     for i in 0..count {
         if (cursor +% 2) > wlen {
@@ -1120,6 +1179,8 @@ fn scan_postorder_pat(
 }
 
 fn instantiate_postorder_pat(
+    inout slots: ChunkSeq[u32],
+    inout app_kids: ChunkSeq[u32],
     inout ar: SymArena,
     in words: Slice[u64],
     pat_start: u64,
@@ -1127,9 +1188,9 @@ fn instantiate_postorder_pat(
     in subst_vars: ChunkSeq[u64],
     in subst_ids: ChunkSeq[u32],
 ) -> (u64, u32) {
-    let mut slots = ChunkSeq::with_capacity[u32](pat_nodes);
+    slots.clear();
     let empty_kids = ChunkSeq::new[u32]();
-    let mut app_kids = ChunkSeq::new[u32]();
+
     let mut p = pat_start;
 
     for _i in 0..pat_nodes {
@@ -1188,6 +1249,24 @@ fn fail_out(code: u64, detail: u64) -> ChunkSeq[u64] {
     o
 }
 
+struct ProofWork {
+    lhs_start: ChunkSeq[u64],
+    lhs_nodes: ChunkSeq[u64],
+    rhs_start: ChunkSeq[u64],
+    rhs_nodes: ChunkSeq[u64],
+    var_off: ChunkSeq[u64],
+    var_len: ChunkSeq[u64],
+    all_vars: ChunkSeq[u64],
+    rvars: ChunkSeq[u64],
+    smap: ChunkSeq[u32],
+    slots: ChunkSeq[u32],
+    subst_vars: ChunkSeq[u64],
+    subst_ids: ChunkSeq[u32],
+    trail_parent: ChunkSeq[u32],
+    trail_k: ChunkSeq[u64],
+    replace_kids: ChunkSeq[u32],
+}
+
 pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
     let wlen = words.len();
     if wlen == 0 {
@@ -1197,38 +1276,54 @@ pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
     let rule_count = slice_u64_at(in words, cursor);
     cursor = inc(cursor);
 
-    let mut lhs_start = ChunkSeq::with_capacity[u64](rule_count);
-    let mut lhs_nodes = ChunkSeq::with_capacity[u64](rule_count);
-    let mut rhs_start = ChunkSeq::with_capacity[u64](rule_count);
-    let mut rhs_nodes = ChunkSeq::with_capacity[u64](rule_count);
-    let mut var_off = ChunkSeq::with_capacity[u64](rule_count);
-    let mut var_len = ChunkSeq::with_capacity[u64](rule_count);
-    let mut all_vars = ChunkSeq::new[u64]();
+    let mut work = ProofWork {
+        lhs_start: ChunkSeq::with_capacity[u64](rule_count),
+        lhs_nodes: ChunkSeq::with_capacity[u64](rule_count),
+        rhs_start: ChunkSeq::with_capacity[u64](rule_count),
+        rhs_nodes: ChunkSeq::with_capacity[u64](rule_count),
+        var_off: ChunkSeq::with_capacity[u64](rule_count),
+        var_len: ChunkSeq::with_capacity[u64](rule_count),
+        all_vars: ChunkSeq::new[u64](),
+        rvars: ChunkSeq::new[u64](),
+        smap: ChunkSeq::new[u32](),
+        slots: ChunkSeq::new[u32](),
+        subst_vars: ChunkSeq::new[u64](),
+        subst_ids: ChunkSeq::new[u32](),
+        trail_parent: ChunkSeq::new[u32](),
+        trail_k: ChunkSeq::new[u64](),
+        replace_kids: ChunkSeq::new[u32](),
+    };
 
     for _r in 0..rule_count {
-        let mut rvars = ChunkSeq::new[u64]();
-        let (ok_l, ls, ln) = scan_postorder_pat(in words, inout cursor, inout rvars);
+        work.rvars.clear();
+        let (ok_l, ls, ln) = scan_postorder_pat(in words, inout cursor, inout work.rvars);
         if !ok_l {
             return fail_out(CheckStatus::BadInput, 0);
         }
-        let (ok_r, rs, rn) = scan_postorder_pat(in words, inout cursor, inout rvars);
+        let (ok_r, rs, rn) = scan_postorder_pat(in words, inout cursor, inout work.rvars);
         if !ok_r {
             return fail_out(CheckStatus::BadInput, 0);
         }
-        lhs_start.push(ls);
-        lhs_nodes.push(ln);
-        rhs_start.push(rs);
-        rhs_nodes.push(rn);
-        var_off.push(all_vars.len());
-        var_len.push(rvars.len());
-        for v in 0..rvars.len() {
-            all_vars.push(at64(in rvars, v));
+        work.lhs_start.push(ls);
+        work.lhs_nodes.push(ln);
+        work.rhs_start.push(rs);
+        work.rhs_nodes.push(rn);
+        work.var_off.push(work.all_vars.len());
+        work.var_len.push(work.rvars.len());
+        for v in 0..work.rvars.len() {
+            work.all_vars.push(at64(in work.rvars, v));
         }
     }
 
     let mut arena = sym_arena_new();
-    let mut smap = ChunkSeq::new[u32]();
-    let st_src = sym_arena_import(inout arena, in words, inout cursor, inout smap);
+
+    let st_src = sym_arena_import(
+        inout work.replace_kids,
+        inout arena,
+        in words,
+        inout cursor,
+        inout work.smap,
+    );
     if st_src != CheckStatus::Ok {
         return fail_out(st_src, 0);
     }
@@ -1237,13 +1332,19 @@ pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
     }
     let src_root = slice_u64_at(in words, cursor);
     cursor = inc(cursor);
-    if src_root >= smap.len() {
+    if src_root >= work.smap.len() {
         return fail_out(CheckStatus::RootOutOfRange, 0);
     }
-    let mut cur = at32(in smap, src_root);
+    let mut cur = at32(in work.smap, src_root);
 
-    let mut tmap = ChunkSeq::new[u32]();
-    let st_tgt = sym_arena_import(inout arena, in words, inout cursor, inout tmap);
+    work.smap.clear();
+    let st_tgt = sym_arena_import(
+        inout work.replace_kids,
+        inout arena,
+        in words,
+        inout cursor,
+        inout work.smap,
+    );
     if st_tgt != CheckStatus::Ok {
         return fail_out(st_tgt, 0);
     }
@@ -1252,13 +1353,19 @@ pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
     }
     let tgt_root = slice_u64_at(in words, cursor);
     cursor = inc(cursor);
-    if tgt_root >= tmap.len() {
+    if tgt_root >= work.smap.len() {
         return fail_out(CheckStatus::RootOutOfRange, 0);
     }
-    let goal = at32(in tmap, tgt_root);
+    let goal = at32(in work.smap, tgt_root);
 
-    let mut wmap = ChunkSeq::new[u32]();
-    let st_wit = sym_arena_import(inout arena, in words, inout cursor, inout wmap);
+    work.smap.clear();
+    let st_wit = sym_arena_import(
+        inout work.replace_kids,
+        inout arena,
+        in words,
+        inout cursor,
+        inout work.smap,
+    );
     if st_wit != CheckStatus::Ok {
         return fail_out(st_wit, 0);
     }
@@ -1274,11 +1381,6 @@ pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
     let mut uses = filled64(rule_count, 0);
     let mut forward: u64 = 0;
     let mut backward: u64 = 0;
-    let mut subst_vars = ChunkSeq::new[u64]();
-    let mut subst_ids = ChunkSeq::new[u32]();
-    let mut trail_parent = ChunkSeq::new[u32]();
-    let mut trail_k = ChunkSeq::new[u64]();
-    let mut replace_kids = ChunkSeq::new[u32]();
 
     for step_idx in 0..step_count {
         if (cursor +% 4) > wlen {
@@ -1312,34 +1414,34 @@ pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
             return fail_out(CheckStatus::BadInput, step_idx);
         }
 
-        subst_vars.resize(0, 0);
-        subst_ids.resize(0, 0);
+        work.subst_vars.resize(0, 0);
+        work.subst_ids.resize(0, 0);
         for s in 0..subst_len {
             let base = subst_start +% (s *% 2);
             let sv = slice_u64_at(in words, base);
             let sterm = slice_u64_at(in words, inc(base));
-            if sterm >= wmap.len() {
+            if sterm >= work.smap.len() {
                 return fail_out(CheckStatus::TermOutOfRange, step_idx);
             }
-            for prev in 0..subst_vars.len() {
-                if at64(in subst_vars, prev) == sv {
+            for prev in 0..work.subst_vars.len() {
+                if at64(in work.subst_vars, prev) == sv {
                     return fail_out(CheckStatus::VarBoundTwice, step_idx);
                 }
             }
-            subst_vars.push(sv);
-            subst_ids.push(at32(in wmap, sterm));
+            work.subst_vars.push(sv);
+            work.subst_ids.push(at32(in work.smap, sterm));
         }
 
-        let rv_off = at64(in var_off, rule_idx);
-        let rv_len = at64(in var_len, rule_idx);
-        if subst_vars.len() != rv_len {
+        let rv_off = at64(in work.var_off, rule_idx);
+        let rv_len = at64(in work.var_len, rule_idx);
+        if work.subst_vars.len() != rv_len {
             return fail_out(CheckStatus::SubstMismatch, step_idx);
         }
         for v in 0..rv_len {
-            let want_v = at64(in all_vars, rv_off +% v);
+            let want_v = at64(in work.all_vars, rv_off +% v);
             let mut present = false;
-            for s in 0..subst_vars.len() {
-                if at64(in subst_vars, s) == want_v {
+            for s in 0..work.subst_vars.len() {
+                if at64(in work.subst_vars, s) == want_v {
                     present = true;
                     break;
                 }
@@ -1352,8 +1454,8 @@ pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
         if path_len > MAX_DEPTH {
             return fail_out(CheckStatus::LimitDepth, step_idx);
         }
-        trail_parent.resize(0, 0);
-        trail_k.resize(0, 0);
+        work.trail_parent.resize(0, 0);
+        work.trail_k.resize(0, 0);
         let mut at = cur;
         for p in 0..path_len {
             let child_idx = slice_u64_at(in words, path_start +% p);
@@ -1366,34 +1468,36 @@ pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
                 return fail_out(CheckStatus::PosOutOfRange, step_idx);
             }
             let ko = at64(in arena.kid_off, at_idx);
-            trail_parent.push(at);
-            trail_k.push(child_idx);
+            work.trail_parent.push(at);
+            work.trail_k.push(child_idx);
             at = at32(in arena.kids, ko +% child_idx);
         }
 
         let (from_s, from_n, to_s, to_n) = if dir == StepDir::Forward {
             (
-                at64(in lhs_start, rule_idx),
-                at64(in lhs_nodes, rule_idx),
-                at64(in rhs_start, rule_idx),
-                at64(in rhs_nodes, rule_idx),
+                at64(in work.lhs_start, rule_idx),
+                at64(in work.lhs_nodes, rule_idx),
+                at64(in work.rhs_start, rule_idx),
+                at64(in work.rhs_nodes, rule_idx),
             )
         } else {
             (
-                at64(in rhs_start, rule_idx),
-                at64(in rhs_nodes, rule_idx),
-                at64(in lhs_start, rule_idx),
-                at64(in lhs_nodes, rule_idx),
+                at64(in work.rhs_start, rule_idx),
+                at64(in work.rhs_nodes, rule_idx),
+                at64(in work.lhs_start, rule_idx),
+                at64(in work.lhs_nodes, rule_idx),
             )
         };
 
         let (m_st, matched) = instantiate_postorder_pat(
+            inout work.slots,
+            inout work.replace_kids,
             inout arena,
             in words,
             from_s,
             from_n,
-            in subst_vars,
-            in subst_ids,
+            in work.subst_vars,
+            in work.subst_ids,
         );
         if m_st != CheckStatus::Ok {
             return fail_out(m_st, step_idx);
@@ -1403,42 +1507,44 @@ pub fn witness_check(in words: Slice[u64]) -> ChunkSeq[u64] {
         }
 
         let (r_st, replacement) = instantiate_postorder_pat(
+            inout work.slots,
+            inout work.replace_kids,
             inout arena,
             in words,
             to_s,
             to_n,
-            in subst_vars,
-            in subst_ids,
+            in work.subst_vars,
+            in work.subst_ids,
         );
         if r_st != CheckStatus::Ok {
             return fail_out(r_st, step_idx);
         }
 
         let mut rebuilt = replacement;
-        let mut d = trail_parent.len();
+        let mut d = work.trail_parent.len();
         loop {
             if d == 0 {
                 break;
             }
             d = d -% 1;
-            let par = at32(in trail_parent, d);
+            let par = at32(in work.trail_parent, d);
             let par_idx = w(par);
-            let ck = at64(in trail_k, d);
+            let ck = at64(in work.trail_k, d);
             let ko = at64(in arena.kid_off, par_idx);
             let kl = at64(in arena.kid_len, par_idx);
-            replace_kids.resize(0, 0);
+            work.replace_kids.resize(0, 0);
             for k in 0..kl {
                 if k == ck {
-                    replace_kids.push(rebuilt);
+                    work.replace_kids.push(rebuilt);
                 } else {
-                    replace_kids.push(at32(in arena.kids, ko +% k));
+                    work.replace_kids.push(at32(in arena.kids, ko +% k));
                 }
             }
             let (ok_rep, new_par) = sym_arena_intern(
                 inout arena,
                 NodeTag::App,
                 at64(in arena.val, par_idx),
-                in replace_kids,
+                in work.replace_kids,
                 0,
                 kl,
             );

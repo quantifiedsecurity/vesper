@@ -16,17 +16,21 @@
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types, Vars, substitute, substitute_row, vars_new};
 use @vesper/check-data::util::{
+    WorkVectors,
     add,
     fold,
     inc,
     le_word_at,
     n32,
     push_decimal,
+    return_vector,
     stage2_heap_mark,
+    take_vector,
     u32_at,
     u64_at,
     u8_at,
     w,
+    work_vectors,
 };
 use @vesper/check-data::world::{Bounds, World, bounds_new};
 use @vesper/check-layout::{Layouts, layouts_new};
@@ -164,6 +168,7 @@ fn set64(inout seq: ChunkSeq[u64], i: u64, value: u64) {
 // `Tables` of inline_words.rs: everything interned so far and the words
 // being written.
 struct Enc {
+    work: WorkVectors,
     // Apply repeats the interning traversal without writing its input.
     emit_wire: bool,
     r#out: ChunkSeq[u64],
@@ -201,6 +206,7 @@ struct Enc {
 
 fn enc_new(emit_wire: bool) -> Enc {
     Enc {
+        work: work_vectors(),
         emit_wire,
         r#out: ChunkSeq::new[u64](),
         name_of: ChunkSeq::new[u32](),
@@ -264,9 +270,9 @@ impl Enc {
             return w(stored) -% 1;
         }
         let node = t.node(ty);
-        let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut words = take_vector[u64](inout self.work.words);
         if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
-            let mut args: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut args = take_vector[u64](inout self.work.words);
             for i in 0..w(node.n) {
                 let a = self.ty_index(in t, t.arg(ty, i));
                 args.push(a);
@@ -281,6 +287,7 @@ impl Enc {
             }
             words.push(args.len());
             words.extend(in args.as_slice());
+            return_vector[u64](inout self.work.words, sink args);
         } else {
             words.push(
                 if node.kind == TyKind::Fn {
@@ -297,7 +304,9 @@ impl Enc {
         self.type_at.push(self.type_words.len());
         self.type_words.extend(in words.as_slice());
         grow32(inout self.type_of, w(ty), n32(inc(i)));
-        i
+        let answer = i;
+        return_vector[u64](inout self.work.words, sink words);
+        answer
     }
 
     fn ty(inout self, in t: Types, ty: u32) {
@@ -356,23 +365,21 @@ impl Enc {
             return w(stored) -% 1;
         }
         let row = t.row(row_id);
-        let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        words.push(w(row.n));
+        self.row_words.push(w(row.n));
         for e in 0..w(row.n) {
             let eff = t.effect_at(add(w(row.a), e));
             let label = self.opt_name_index(eff.label);
-            words.push(label);
+            self.row_words.push(label);
             let name = self.name_index(eff.name);
-            words.push(name);
-            words.push(w(eff.n));
+            self.row_words.push(name);
+            self.row_words.push(w(eff.n));
             let instance = self.instance_index(in t, eff.label, eff.name, eff.a, eff.n);
-            words.push(instance);
+            self.row_words.push(instance);
         }
         let tail = self.opt_name_index(row.tail);
-        words.push(tail);
+        self.row_words.push(tail);
         let i = self.row_count;
         self.row_count = inc(i);
-        self.row_words.extend(in words.as_slice());
         grow32(inout self.row_of, w(row_id), n32(inc(i)));
         i
     }
@@ -1001,7 +1008,7 @@ fn function(
         let at = add(h.bounds, k *% 2);
         bounds.set(n32(p.op(at)), wrapping_u8(p.op(inc(at))));
     }
-    let mut value_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut value_types = take_vector[u32](inout e.work.ids);
     for k in 0..h.nv {
         let at = add(inc(h.values), k *% 2);
         let v = p.op(at);
@@ -1013,7 +1020,7 @@ fn function(
         }
         let ok = value_types.try_set(v, n32(p.op(inc(at))));
     }
-    if borrowed_match(in t, in names, in wd, in p, fx, f, in value_types, in bounds) {
+    if borrowed_match(inout e.work, in t, in names, in wd, in p, fx, f, in value_types, in bounds) {
         flags = flags | W_BORROWED_MATCH;
     }
     e.put(flags);
@@ -1056,6 +1063,7 @@ fn function(
         }
         terminator(inout e, in p, b);
     }
+    return_vector[u32](inout e.work.ids, sink value_types);
 }
 
 // `mentions_any`: a type naming one of the substitution's variables.
@@ -1250,7 +1258,7 @@ fn sites_section(
             continue;
         }
         e.put(1);
-        let mut pairs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut pairs = take_vector[u64](inout t.work.words);
         let known = e.type_ids.len();
         for ti in 0..known {
             let ty = u32_at(in e.type_ids, ti);
@@ -1273,6 +1281,7 @@ fn sites_section(
         let substituted = substitute_row(inout t, effects, in vars);
         let r = e.row_index(in t, substituted);
         e.put(r);
+        return_vector[u64](inout t.work.words, sink pairs);
     }
 }
 
@@ -1321,7 +1330,7 @@ fn encode(
     let mut ls = layouts_new();
     // Facts may intern names (layout's tuple field names), which the name
     // table never holds. Apply still needs those interning side effects.
-    let mut facts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut facts = take_vector[u64](inout t.work.words);
     for k in 0..e.type_ids.len() {
         let fact = type_facts(inout t, inout names, in wd, inout ls, u32_at(in e.type_ids, k));
         if e.emit_wire {
@@ -1369,29 +1378,31 @@ fn encode(
     for k in 0..e.r#out.len() {
         push_word(inout bytes, u64_at(in e.r#out, k));
     }
+    return_vector[u64](inout t.work.words, sink facts);
     bytes
 }
 
 // ----- reading the inlined program back ------------------------------------------------
 
 struct Rd {
+    work: WorkVectors,
     at: u64,
 }
 
 impl Rd {
-    fn next(inout self, in words: Slice[u8]) -> u64 {
+    fn next(inout self.{at}, in words: Slice[u8]) -> u64 {
         let x = le_word_at(in words, self.at *% WORD_BYTES);
         self.at = inc(self.at);
         x
     }
 
-    fn skip(inout self, n: u64) {
+    fn skip(inout self.{at}, n: u64) {
         self.at = add(self.at, n);
     }
 }
 
 // The output's name table, as symbols.
-fn read_names(inout rd: Rd, in words: Slice[u8], inout names: Names) -> ChunkSeq[u32] {
+fn read_names(inout rd.{at}: Rd, in words: Slice[u8], inout names: Names) -> ChunkSeq[u32] {
     let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let count = rd.next(in words);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1428,16 +1439,23 @@ impl Back {
 // A path of names from the output (n, names), as a new path row; the
 // empty path stays path 0, as the program section keeps it (ir_words,
 // which `scalar_enums` reads as "no projection").
-fn read_path(inout p: Program, inout rd: Rd, in words: Slice[u8], in back: Back) -> u64 {
+fn read_path(
+    inout p: Program,
+    inout rd.{at, work.ids}: Rd,
+    in words: Slice[u8],
+    in back: Back,
+) -> u64 {
     let n = rd.next(in words);
     if n == 0 && p.path_count() != 0 && p.path(EMPTY_PATH).n == 0 {
         return EMPTY_PATH;
     }
-    let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut parts = take_vector[u32](inout rd.work.ids);
     for k in 0..n {
         parts.push(back.sym(rd.next(in words)));
     }
-    p.add_path(in parts)
+    let answer = p.add_path(in parts);
+    return_vector[u32](inout rd.work.ids, sink parts);
+    answer
 }
 
 // The literal of `lit` opaque `o`, as place-ir literal words.
@@ -1502,7 +1520,7 @@ fn read_pattern(inout p: Program, inout rd: Rd, in words: Slice[u8], in back: Ba
 
 // Output arguments (n, (value, pass, has place, root, path)) as place-ir
 // arguments (n, (pass, value, root + 1, path)).
-fn read_args(inout p: Program, inout rd: Rd, in words: Slice[u8], in back: Back) {
+fn read_args(inout p: Program, inout rd.{at, work.ids}: Rd, in words: Slice[u8], in back: Back) {
     let n = rd.next(in words);
     p.put(n, Tag::Raw);
     for k in 0..n {
@@ -1521,7 +1539,7 @@ fn read_args(inout p: Program, inout rd: Rd, in words: Slice[u8], in back: Back)
     }
 }
 
-fn read_values(inout p.{ops, tags}: Program, inout rd: Rd, in words: Slice[u8]) {
+fn read_values(inout p.{ops, tags}: Program, inout rd.{at}: Rd, in words: Slice[u8]) {
     let n = rd.next(in words);
     p.put(n, Tag::Raw);
     for k in 0..n {
@@ -1795,8 +1813,8 @@ fn read_function(
 ) {
     let f = p.function(fi);
     let h = header(in p, f);
-    let mut local_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut local_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut local_names = take_vector[u32](inout rd.work.ids);
+    let mut local_types = take_vector[u32](inout rd.work.ids);
     let nl = rd.next(in words);
     for k in 0..nl {
         local_names.push(back.sym(rd.next(in words)));
@@ -1815,7 +1833,7 @@ fn read_function(
         order.push(k);
     }
     sort_by_name(in names, in local_names, inout order);
-    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut kept = take_vector[u64](inout rd.work.words);
     for k in 0..nl {
         let here = u64_at(in order, k);
         if inc(k) < nl
@@ -1851,6 +1869,9 @@ fn read_function(
         p.blocks.push(BlockRow { ha: bha, hn: bhn, i0, ic: ni, term, ta, tn: p.ops.len() -% ta });
     }
     let ok = p.fns.try_set(fi, FnRow { name: f.name, ha, hn, b0, bc: nb, ta: f.ta, tn: f.tn });
+    return_vector[u64](inout rd.work.words, sink kept);
+    return_vector[u32](inout rd.work.ids, sink local_types);
+    return_vector[u32](inout rd.work.ids, sink local_names);
 }
 
 // Report names index the original encoder's input table, not the fresh
@@ -1933,8 +1954,18 @@ pub fn inline_program(
     in wd: World,
     in calls: Calls,
 ) -> bool {
-    let mut unused = ChunkSeq::new[u8]();
-    inline_program_observed(inout p, inout names, inout t, in wd, in calls, false, inout unused)
+    let mut unused = take_vector[u8](inout t.work.bytes);
+    let answer = inline_program_observed(
+        inout p,
+        inout names,
+        inout t,
+        in wd,
+        in calls,
+        false,
+        inout unused,
+    );
+    return_vector[u8](inout t.work.bytes, sink unused);
+    answer
 }
 
 pub fn inline_program_observed(
@@ -2161,7 +2192,7 @@ pub enum ApplyState: _ {
 }
 
 pub fn apply_start(in p: Program, inout names: Names, in words: Slice[u8]) -> ApplyAt {
-    let mut rd = Rd { at: 0 };
+    let mut rd = Rd { work: work_vectors(), at: 0 };
     let report_len = rd.next(in words);
     // The report follows its length word.
     let sites = le_word_at(in words, inc(REPORT_SITES) *% WORD_BYTES);
@@ -2199,7 +2230,7 @@ pub fn apply_some(
     limit: u64,
 ) -> ApplyAt {
     let back = Back { syms: dup_u32(in a.syms) };
-    let mut rd = Rd { at: a.at };
+    let mut rd = Rd { work: work_vectors(), at: a.at };
     let mut fi = a.next_fn;
     let mut state = ApplyState::Running;
     loop {
@@ -2233,7 +2264,7 @@ pub fn apply_at_kept(in a: ApplyAt) -> ApplyAt {
 
 // The inliner's report and functions in `words` applied to `p`.
 fn inline_apply(inout p: Program, inout names: Names, in e: Enc, in words: Slice[u8]) -> bool {
-    let mut rd = Rd { at: 0 };
+    let mut rd = Rd { work: work_vectors(), at: 0 };
     let report_len = rd.next(in words);
     // The report follows its length word.
     let sites = le_word_at(in words, inc(REPORT_SITES) *% WORD_BYTES);

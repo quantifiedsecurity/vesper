@@ -49,10 +49,15 @@ copy struct Value {
     integer: Option[u64],
 }
 
+copy struct TypeRow {
+    record: u64,
+    width: u64,
+}
+
 pub struct IntegerConstants {
     values: ChunkSeq[Value],
     types: BlockContents,
-    type_rows: ChunkSeq[u64],
+    type_rows: ChunkSeq[TypeRow],
 }
 
 pub copy struct ScalarShape {
@@ -85,8 +90,7 @@ fn one_operand(in block: BlockContents, record: BitcodeRecord) -> u64 eff [Fail[
     operand(in block, record, 0)
 }
 
-fn index_types(in block: BlockContents, inout rows: ChunkSeq[u64], inout widths: ChunkSeq[u64])
-    eff [Fail[ConstantError]] {
+fn index_types(in block: BlockContents, inout rows: ChunkSeq[TypeRow]) eff [Fail[ConstantError]] {
     let count = record_at(in block, 0);
     if count.code != TYPE_NUM_ENTRIES {
         return Fail::raise(ConstantError::InvalidTable);
@@ -95,29 +99,27 @@ fn index_types(in block: BlockContents, inout rows: ChunkSeq[u64], inout widths:
     for i in 1..block.records.len() {
         let record = record_at(in block, i);
         if record.code == TYPE_INTEGER {
-            rows.push(i);
-            widths.push(one_operand(in block, record));
+            rows.push(TypeRow { record: i, width: one_operand(in block, record) });
         } else if record.code != TYPE_STRUCT_NAME {
             if record.code <= TYPE_NUM_ENTRIES || record.code > LAST_DXIL_TYPE_CODE {
                 return Fail::raise(ConstantError::InvalidTable);
             }
-            rows.push(i);
-            widths.push(0);
+            rows.push(TypeRow { record: i, width: 0 });
         }
     }
-    if widths.len() != count {
+    if rows.len() != count {
         return Fail::raise(ConstantError::InvalidTable);
     }
 }
 
-fn append_constants(in block: BlockContents, in widths: Slice[u64], inout values: ChunkSeq[Value])
+fn append_constants(in block: BlockContents, in rows: Slice[TypeRow], inout values: ChunkSeq[Value])
     eff [Fail[ConstantError]] {
     let mut current_type: Option[u64] = Option::None;
     for i in 0..block.records.len() {
         let record = record_at(in block, i);
         if record.code == CONST_SET_TYPE {
             let id = one_operand(in block, record);
-            if id >= widths.len() {
+            if id >= rows.len() {
                 return Fail::raise(ConstantError::InvalidType);
             }
             current_type = Option::Some(id);
@@ -129,7 +131,10 @@ fn append_constants(in block: BlockContents, in widths: Slice[u64], inout values
             if record.code < CONST_NULL || record.code > LAST_DXIL_CONSTANT_CODE {
                 return Fail::raise(ConstantError::InvalidTable);
             }
-            let width = widths.try_get(id).unwrap_or(0);
+            let width = match rows.try_get(id) {
+                Option::Some(row) => row.width,
+                Option::None => return Fail::raise(ConstantError::InvalidTable),
+            };
             let mut integer: Option[u64] = Option::None;
             if width != 0 && width <= MAX_INTEGER_BITS {
                 if record.code == CONST_NULL && record.operand_count == 0 {
@@ -155,9 +160,8 @@ pub fn read_integer_constants(in bytes: Slice[u8], module_block: BitcodeBlock) -
     eff [Fail[BitstreamError], Fail[ConstantError]] {
     let module = read_local_block(in bytes, module_block);
     let mut info = empty_block_info();
-    let mut widths = ChunkSeq::new[u64]();
     let mut types = empty_contents();
-    let mut type_rows = ChunkSeq::new[u64]();
+    let mut type_rows = ChunkSeq::new[TypeRow]();
     let mut have_types = false;
     let mut values = ChunkSeq::new[Value]();
     let mut scanned = 0;
@@ -186,11 +190,11 @@ pub fn read_integer_constants(in bytes: Slice[u8], module_block: BitcodeBlock) -
                 return Fail::raise(ConstantError::InvalidTable);
             }
             types = read_block_with_info(in bytes, child.block, in info, child.id);
-            index_types(in types, inout type_rows, inout widths);
+            index_types(in types, inout type_rows);
             have_types = true;
         } else if child.id == CONSTANTS_BLOCK_ID {
             let block = read_block_with_info(in bytes, child.block, in info, child.id);
-            append_constants(in block, in widths.as_slice(), inout values);
+            append_constants(in block, in type_rows.as_slice(), inout values);
         }
     }
     IntegerConstants { values, types, type_rows }
@@ -198,7 +202,7 @@ pub fn read_integer_constants(in bytes: Slice[u8], module_block: BitcodeBlock) -
 
 fn type_at(in constants: IntegerConstants, id: u64) -> BitcodeRecord eff [Fail[ConstantError]] {
     match constants.type_rows.try_get(id) {
-        Option::Some(row) => record_at(in constants.types, row),
+        Option::Some(row) => record_at(in constants.types, row.record),
         Option::None => Fail::raise(ConstantError::InvalidType),
     }
 }

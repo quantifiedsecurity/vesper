@@ -6,7 +6,7 @@
 // one (it hosts the evaluator itself), so its digest stands for both the
 // session adapter and the compiler; where the host has no path to its
 // executable (WASI), the file `VESPER_SIM_EXECUTABLE` names stands in for it.
-use self::decode::range_before;
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper-std/env::{current_exe_bytes, var_bytes};
 use @vesper-std/fs::IoError;
 use @vesper/check-pact::sha256::sha256_hex;
@@ -33,6 +33,7 @@ use @vesper/json-doc::json::{
     u64_value,
 };
 use @vesper/tool-kit::{push_decimal, read_limited, same};
+use self::decode::range_before;
 use self::jsonval::put_display;
 use self::mstate::{put_durable_json, put_durable_report};
 use self::session::{
@@ -260,8 +261,10 @@ fn newline(inout text: ChunkSeq[u8], depth: u64) {
 
 // SHA-256 over the SHA-256 of each piece of `bytes`, in order
 // (`file_digest`), as hex.
-fn file_digest(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
-    let mut joined: ChunkSeq[u8] = ChunkSeq::new[u8]();
+fn file_digest(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut whole = ChunkSeq::new[u8]();
+    push_decimal(inout whole, bytes.len());
+    whole.push(COLON);
     let mut from: u64 = 0;
     let mut first = true;
     loop {
@@ -272,19 +275,13 @@ fn file_digest(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
         if to > bytes.len() {
             to = bytes.len();
         }
-        let mut piece: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        range_extend(inout piece, in bytes, from, to);
         if !first {
-            joined.push(COMMA);
+            whole.push(COMMA);
         }
         first = false;
-        joined.extend(in sha256_hex(in piece.as_slice()).as_slice());
+        whole.extend(in sha256_hex(in bytes[from..to]).as_slice());
         from = to;
     }
-    let mut whole: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_decimal(inout whole, bytes.len());
-    whole.push(COLON);
-    whole.extend(in joined.as_slice());
     whole.push(LINE_FEED);
     sha256_hex(in whole.as_slice())
 }
@@ -337,7 +334,7 @@ fn executable_sha256(inout hex: ChunkSeq[u8], inout error: ChunkSeq[u8]) -> bool
         },
         Option::None => {},
     }
-    let digest = file_digest(in bytes);
+    let digest = file_digest(in bytes.as_slice());
     let mut both: ChunkSeq[u8] = ChunkSeq::new[u8]();
     both.extend(in digest.as_slice());
     both.push(LINE_FEED);
@@ -354,8 +351,7 @@ fn put_raw(inout text: ChunkSeq[u8], in s: Doc, node: u64) -> bool {
 
 // The text of the node as a JSON string.
 fn put_str(inout text: ChunkSeq[u8], in s: Doc, node: u64) {
-    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_str_of(inout raw, in s, node);
+    let raw = text_of(in s, node);
     put_string(inout text, in raw.as_slice());
 }
 
@@ -1036,9 +1032,9 @@ fn put_map(inout text: ChunkSeq[u8], in s: Doc, map: u64, values: u64) {
     let count = entries(in s, map);
     let mut keys: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    done.resize(count, false);
     for i in 0..count {
         keys.push(text_of(in s, entry_key(in s, map, i)));
-        done.push(false);
     }
     // An entry shadowed by a later one with the same key is dropped.
     for i in 0..count {
@@ -1322,9 +1318,7 @@ fn put_task(inout text: ChunkSeq[u8], in s: Doc, node: u64) -> bool {
 fn bindings_json(in z: Sess, in s: Doc, inout text: ChunkSeq[u8]) {
     let count = z.bound.cols.len() / BIND_WORDS;
     let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
-    for _ in 0..count {
-        done.push(false);
-    }
+    done.resize(count, false);
     text.push(OPEN_BRACKET);
     for emitted in 0..count {
         let mut best = count;
@@ -1619,7 +1613,18 @@ fn put_list(inout text: ChunkSeq[u8], in events: Slice[ChunkSeq[u8]]) {
 
 // `Recording::to_json`: the recording of a completed version 1 session.
 pub fn recording_text(inout z: Sess, in identity: Slice[u8], inout text: ChunkSeq[u8]) {
-    let mut compact: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut compact = take_vector[u8](inout z.work.bytes);
+    recording_text_with_buffers(inout z, in identity, inout text, inout compact);
+    return_vector[u8](inout z.work.bytes, sink compact);
+}
+
+fn recording_text_with_buffers(
+    inout z: Sess,
+    in identity: Slice[u8],
+    inout text: ChunkSeq[u8],
+    inout compact: ChunkSeq[u8],
+) {
+    compact.clear();
     compact.push(OPEN_BRACE);
     put_member(inout compact, in "format");
     put_string(inout compact, in RECORDING_FORMAT.as_bytes());
@@ -1674,8 +1679,9 @@ fn put_outputs(inout text: ChunkSeq[u8], in z: Sess) {
     let outputs = sess_outputs(in z);
     let count = names.len();
     let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    done.resize(count, false);
     for i in 0..count {
-        done.push(!sess_has_output(in z, i));
+        let _ = done.try_set(i, !sess_has_output(in z, i));
     }
     text.push(OPEN_BRACE);
     let mut emitted: u64 = 0;

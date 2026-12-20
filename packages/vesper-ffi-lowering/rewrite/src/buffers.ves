@@ -50,6 +50,7 @@ use @vesper/ast::{
     pat_at,
     type_at,
 };
+use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -100,6 +101,7 @@ const PASS_IN: u8 = 0;
 
 // The walk's state.
 pub struct W {
+    work: WorkVectors,
     // types: kind, name symbol, items ti[ta..ta+tn]
     ty_kinds: ChunkSeq[u8],
     tname: ChunkSeq[u32],
@@ -207,6 +209,7 @@ pub fn w_new(inout ast.{names}: Ast) -> W {
     keeps.push(sym(inout ast, in "make_ascii_lowercase"));
     keeps.push(sym(inout ast, in "try_make_ascii_lowercase"));
     let mut walk = W {
+        work: work_vectors(),
         ty_kinds: ChunkSeq::new[u8](),
         tname: ChunkSeq::new[u32](),
         ta: ChunkSeq::new[u64](),
@@ -527,19 +530,24 @@ fn from_ast(in ast: Ast, inout walk: W, ast_ty: u32) -> u32 {
         return OTHER;
     }
     let node = type_at(in ast, ast_ty);
-    let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
     if node.kind == T_NAMED {
         for i in 0..list_len(in ast, node.b) {
             items.push(from_ast(in ast, inout walk, list_at(in ast, node.b, i)));
         }
-        return walk.ty(TK_NAMED, node.a, in items);
+        let resolved = walk.ty(TK_NAMED, node.a, in items);
+        return_vector[u32](inout walk.work.ids, sink items);
+        return resolved;
     }
     if node.kind == T_TUPLE {
         for i in 0..list_len(in ast, node.a) {
             items.push(from_ast(in ast, inout walk, list_at(in ast, node.a, i)));
         }
-        return walk.ty(TK_TUPLE, NONE, in items);
+        let resolved = walk.ty(TK_TUPLE, NONE, in items);
+        return_vector[u32](inout walk.work.ids, sink items);
+        return resolved;
     }
+    return_vector[u32](inout walk.work.ids, sink items);
     OTHER
 }
 
@@ -557,20 +565,24 @@ fn subst(inout walk: W, ty: u32, in names: ChunkSeq[u32], in vals: ChunkSeq[u32]
             }
             return ty;
         }
-        let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
         for i in 0..count {
             let item = walk.item(ty, i);
             items.push(subst(inout walk, item, in names, in vals));
         }
-        return walk.ty(TK_NAMED, name, in items);
+        let resolved = walk.ty(TK_NAMED, name, in items);
+        return_vector[u32](inout walk.work.ids, sink items);
+        return resolved;
     }
     if kind == TK_TUPLE {
-        let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
         for i in 0..walk.count(ty) {
             let item = walk.item(ty, i);
             items.push(subst(inout walk, item, in names, in vals));
         }
-        return walk.ty(TK_TUPLE, NONE, in items);
+        let resolved = walk.ty(TK_TUPLE, NONE, in items);
+        return_vector[u32](inout walk.work.ids, sink items);
+        return resolved;
     }
     ty
 }
@@ -615,11 +627,14 @@ fn field_type(in ast: Ast, inout walk: W, ty: u32, field: u32) -> u32 {
     for i in 0..list_len(in ast, variant.fields) {
         let field_def = field_at(in ast, list_at(in ast, variant.fields, i));
         if field_def.name == field {
-            let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let mut vals: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut names: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
+            let mut vals: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
             zip_vars(in ast, in walk, adt.generics, ty, inout names, inout vals);
             let field_ty = from_ast(in ast, inout walk, field_def.ty);
-            return subst(inout walk, field_ty, in names, in vals);
+            let resolved = subst(inout walk, field_ty, in names, in vals);
+            return_vector[u32](inout walk.work.ids, sink names);
+            return_vector[u32](inout walk.work.ids, sink vals);
+            return resolved;
         }
     }
     NO_TY
@@ -673,11 +688,14 @@ fn payload(in ast: Ast, inout walk: W, ty: u32, cname: u32, field: u32, i: u64) 
         }
         field_ast_ty = field_at(in ast, list_at(in ast, variant.fields, i)).ty;
     }
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut vals: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut names: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
+    let mut vals: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
     zip_vars(in ast, in walk, adt.generics, ty, inout names, inout vals);
     let field_ty = from_ast(in ast, inout walk, field_ast_ty);
-    subst(inout walk, field_ty, in names, in vals)
+    let resolved = subst(inout walk, field_ty, in names, in vals);
+    return_vector[u32](inout walk.work.ids, sink names);
+    return_vector[u32](inout walk.work.ids, sink vals);
+    resolved
 }
 
 // `Walk::type_of`: the type of the place or value `expr_id`.
@@ -882,7 +900,7 @@ fn children(in ast: Ast, expr_id: u32, inout r#out: ChunkSeq[u32]) {
 }
 
 // `Walk::may_call_foreign`: whether evaluating `expr_id` may call into C.
-fn may_call_foreign(in ast: Ast, in walk: W, expr_id: u32) -> bool {
+fn may_call_foreign(in ast: Ast, inout walk: W, expr_id: u32) -> bool {
     if expr_id == NONE {
         return false;
     }
@@ -890,13 +908,15 @@ fn may_call_foreign(in ast: Ast, in walk: W, expr_id: u32) -> bool {
     if node.kind == E_CALL && calls_foreign(in ast, in walk, node.a) {
         return true;
     }
-    let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut kids: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
     children(in ast, expr_id, inout kids);
     for i in 0..kids.len() {
-        if may_call_foreign(in ast, in walk, u32_at(in kids.as_slice(), i)) {
+        if may_call_foreign(in ast, inout walk, u32_at(in kids.as_slice(), i)) {
+            return_vector[u32](inout walk.work.ids, sink kids);
             return true;
         }
     }
+    return_vector[u32](inout walk.work.ids, sink kids);
     false
 }
 
@@ -978,14 +998,14 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
                     let mut found = NONE;
                     for j in (i +% 1)..stmt_count {
                         let later = stmt_at(in ast, list_at(in ast, node.a, j)).value;
-                        if may_call_foreign(in ast, in walk, later) {
+                        if may_call_foreign(in ast, inout walk, later) {
                             found = later;
                             break;
                         }
                     }
                     if found == NONE
                         && node.b != NONE
-                        && may_call_foreign(in ast, in walk, node.b)
+                        && may_call_foreign(in ast, inout walk, node.b)
                     {
                         found = node.b;
                     }
@@ -1111,10 +1131,12 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
     let body_ty = type_of(in ast, inout walk, node.d);
     let ret_ty = if has_state {
         if body_ty != NO_TY && state_ty != NO_TY {
-            let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
             items.push(body_ty);
             items.push(state_ty);
-            walk.ty(TK_TUPLE, NONE, in items)
+            let resolved = walk.ty(TK_TUPLE, NONE, in items);
+            return_vector[u32](inout walk.work.ids, sink items);
+            resolved
         } else {
             NO_TY
         }
@@ -1134,8 +1156,8 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
     }
     let eff = effect_node(in ast, node.a);
     let decl_index = walk.find_effect(eff.name);
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut vals: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut names: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
+    let mut vals: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
     if decl_index != NONE {
         let decl = effect_decl(in ast, decl_index);
         let generic_count = list_len(in ast, decl.generics);
@@ -1154,7 +1176,7 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
     for ci in 1..clause_count {
         let clause = clause_at(in ast, list_at(in ast, node.e, ci));
         // The operation's parameter types, then the state's.
-        let mut tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut tys: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
         if decl_index != NONE {
             let decl = effect_decl(in ast, decl_index);
             for j in 0..list_len(in ast, decl.ops) {
@@ -1177,9 +1199,12 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
             let ty = u32_at(in tys.as_slice(), i);
             bind(in ast, inout walk, list_at(in ast, clause.pats, i), ty);
         }
+        return_vector[u32](inout walk.work.ids, sink tys);
         expr(in ast, inout walk, clause.body, false);
         walk.close();
     }
+    return_vector[u32](inout walk.work.ids, sink names);
+    return_vector[u32](inout walk.work.ids, sink vals);
 }
 
 // `may_perform_foreign`: whether a function with row `row_id` may call into C:

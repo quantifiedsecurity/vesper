@@ -70,7 +70,7 @@ pub fn scope(local: bool) -> Scope {
 
 fn emit(
     in b: Slice[u8],
-    inout s: Scope,
+    inout s.{count, names, local}: Scope,
     inout dst: ChunkSeq[u8],
     name: Cursor,
     in entry: Slice[u8],
@@ -131,6 +131,11 @@ fn value(
     scalar(in b, inout c)
 }
 
+struct DefinitionEncoding {
+    entry: ChunkSeq[u8],
+    fields: ChunkSeq[u8],
+}
+
 pub fn definition(
     in b: Slice[u8],
     inout c: Cursor,
@@ -142,29 +147,32 @@ pub fn definition(
     require(depth < MAX_DEPTH);
     expect(in b, inout c, in WAT_OPEN);
     let word = take(in b, inout c);
-    let mut entry = ChunkSeq::new[u8]();
+    let mut encoding = DefinitionEncoding {
+        entry: ChunkSeq::new[u8](),
+        fields: ChunkSeq::new[u8](),
+    };
     let own = named(in b, word, in OWNED);
     if own || named(in b, word, in BORROWED) {
-        entry.push(if own { OWN } else { BORROW });
-        leb(inout entry, reference(in b, inout c, in s.names.as_slice()), false);
+        encoding.entry.push(if own { OWN } else { BORROW });
+        leb(inout encoding.entry, reference(in b, inout c, in s.names.as_slice()), false);
     } else if named(in b, word, in TEXT_OPTION) {
-        entry.push(OPTION);
-        entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+        encoding.entry.push(OPTION);
+        encoding.entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
     } else if named(in b, word, in WAT_RESULT) {
-        entry.push(RESULT);
+        encoding.entry.push(RESULT);
         let mut probe = c;
         if at(in b, c.pos) == RPAREN || head(in b, inout probe, in TEXT_ERROR) {
-            entry.push(ABSENT);
+            encoding.entry.push(ABSENT);
         } else {
-            entry.push(PRESENT);
-            entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+            encoding.entry.push(PRESENT);
+            encoding.entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
         }
         if head(in b, inout c, in TEXT_ERROR) {
-            entry.push(PRESENT);
-            entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+            encoding.entry.push(PRESENT);
+            encoding.entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
             close(in b, inout c);
         } else {
-            entry.push(ABSENT);
+            encoding.entry.push(ABSENT);
         }
     } else {
         let kind = if named(in b, word, in TEXT_ENUM) {
@@ -179,7 +187,6 @@ pub fn definition(
             return Fail::raise(UNSUPPORTED_WAT);
         };
         let mut count: u64 = 0;
-        let mut fields = ChunkSeq::new[u8]();
         while at(in b, c.pos) != RPAREN {
             require(count < MAX_IMPORTS);
             if kind == RECORD {
@@ -188,54 +195,61 @@ pub fn definition(
                 require(head(in b, inout c, in TEXT_CASE));
             }
             if kind != TUPLE {
-                string(in b, inout c, inout fields);
+                string(in b, inout c, inout encoding.fields);
             }
             if kind == VARIANT {
                 if at(in b, c.pos) == RPAREN {
-                    fields.push(ABSENT);
+                    encoding.fields.push(ABSENT);
                 } else {
-                    fields.push(PRESENT);
-                    fields.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+                    encoding.fields.push(PRESENT);
+                    encoding.fields.push(value(in b, inout c, inout s, inout dst, depth +% 1));
                 }
-                fields.push(NO_REFINEMENT);
+                encoding.fields.push(NO_REFINEMENT);
             } else if kind != ENUM {
-                fields.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+                encoding.fields.push(value(in b, inout c, inout s, inout dst, depth +% 1));
             }
             if kind == VARIANT || kind == RECORD {
                 close(in b, inout c);
             }
             count = count +% 1;
         }
-        entry.push(kind);
-        leb(inout entry, count, false);
-        entry.extend(in fields.as_slice());
+        encoding.entry.push(kind);
+        leb(inout encoding.entry, count, false);
+        encoding.entry.extend(in encoding.fields.as_slice());
     }
     close(in b, inout c);
-    emit(in b, inout s, inout dst, name, in entry.as_slice())
+    emit(in b, inout s, inout dst, name, in encoding.entry.as_slice())
+}
+
+struct SignatureEncoding {
+    params: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
 }
 
 pub fn signature(in b: Slice[u8], inout c: Cursor, inout s: Scope, inout dst: ChunkSeq[u8]) -> u64
     eff [Fail[u64]] {
-    let mut params = ChunkSeq::new[u8]();
+    let mut encoding = SignatureEncoding {
+        params: ChunkSeq::new[u8](),
+        entry: ChunkSeq::new[u8](),
+    };
     let mut count: u64 = 0;
     while head(in b, inout c, in WAT_PARAM) {
         require(count < FLAT_PARAM_LIMIT);
-        string(in b, inout c, inout params);
-        params.push(value(in b, inout c, inout s, inout dst, 0));
+        string(in b, inout c, inout encoding.params);
+        encoding.params.push(value(in b, inout c, inout s, inout dst, 0));
         close(in b, inout c);
         count = count +% 1;
     }
-    let mut entry = ChunkSeq::new[u8]();
-    entry.push(TYPE_FUNC);
-    leb(inout entry, count, false);
-    entry.extend(in params.as_slice());
+    encoding.entry.push(TYPE_FUNC);
+    leb(inout encoding.entry, count, false);
+    encoding.entry.extend(in encoding.params.as_slice());
     if head(in b, inout c, in WAT_RESULT) {
-        entry.push(SINGLE_RESULT);
-        entry.push(value(in b, inout c, inout s, inout dst, 0));
+        encoding.entry.push(SINGLE_RESULT);
+        encoding.entry.push(value(in b, inout c, inout s, inout dst, 0));
         close(in b, inout c);
     } else {
-        entry.push(RESULTS_LIST);
-        leb(inout entry, 0, false);
+        encoding.entry.push(RESULTS_LIST);
+        leb(inout encoding.entry, 0, false);
     }
-    emit(in b, inout s, inout dst, anonymous(), in entry.as_slice())
+    emit(in b, inout s, inout dst, anonymous(), in encoding.entry.as_slice())
 }

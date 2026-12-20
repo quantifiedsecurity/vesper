@@ -444,7 +444,8 @@ pub fn execute(inout a: Au, sink c: ProcCommand, seconds: u64) -> Ran eff [Ffi[S
         },
     };
     let mut ended = false;
-    match ch.wait_timeout(seconds *% MILLIS_PER_SECOND) {
+    let millis: u64 = seconds *% MILLIS_PER_SECOND;
+    match ch.wait_timeout(millis) {
         Result::Ok(Option::Some(s)) => {
             ran.status = s;
             ended = true;
@@ -491,9 +492,10 @@ fn utf8_or_fail(inout a: Au, in b: Slice[u8]) -> bool {
     if utf8_valid(in b) {
         return true;
     }
-    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_utf8_error(inout why, in b);
-    refuse_bytes(inout a, in why.as_slice());
+    if !a.failed {
+        a.failed = true;
+        put_utf8_error(inout a.err, in b);
+    }
     false
 }
 
@@ -658,23 +660,24 @@ fn snapshot_artifacts(
 ) -> Files eff [Ffi[StdFs], Ffi[Blake3]] {
     let mut files = files_new();
     // The pending directories, a stack: paths and depths.
-    let mut pending = strs_new();
-    let mut depths: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    push(inout pending, in root);
-    depths.push(0);
+    let mut pending = DirectoryStack { paths: strs_new(), depths: ChunkSeq::new[u64]() };
+    push(inout pending.paths, in root);
+    pending.depths.push(0);
     let mut total: u64 = 0;
     let mut entries: u64 = 0;
     loop {
-        let n = count(in pending);
+        let n = count(in pending.paths);
         if n == 0 {
             break;
         }
         let last = n -% 1;
-        let dir = seq(in pending.bytes[start(in pending, last)..end(in pending, last)]);
-        let depth = at64(in depths.as_slice(), last);
-        pending.bytes.truncate(start(in pending, last));
-        pending.ends.truncate(last);
-        depths.truncate(last);
+        let dir = seq(
+            in pending.paths.bytes[start(in pending.paths, last)..end(in pending.paths, last)]
+        );
+        let depth = at64(in pending.depths.as_slice(), last);
+        pending.paths.bytes.truncate(start(in pending.paths, last));
+        pending.paths.ends.truncate(last);
+        pending.depths.truncate(last);
         if depth > MAX_ARTIFACT_DEPTH {
             refuse(inout a, in "artifact directory exceeds the depth limit");
             return files;
@@ -698,8 +701,8 @@ fn snapshot_artifacts(
                 return files;
             }
             if kind == kind_dir() {
-                push(inout pending, in path.as_slice());
-                depths.push(depth +% 1);
+                push(inout pending.paths, in path.as_slice());
+                pending.depths.push(depth +% 1);
             } else if kind == kind_file() && artifact_file(in name) {
                 if count(in files.paths) == MAX_FILES {
                     refuse(inout a, in "too many artifact files");
@@ -1164,7 +1167,10 @@ fn audit_in(
     let mut import_files = files_new();
     let mut import_cut: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut total: u64 = 0;
-    for k in 0..count(in raw.mod_names) {
+    let import_count = count(in raw.mod_names);
+    import_artifact.resize(import_count, 0);
+    import_cut.resize(import_count, 0);
+    for k in 0..import_count {
         let name = raw.mod_names.bytes[start(in raw.mod_names, k)..end(in raw.mod_names, k)];
         for prior in 0..count(in import_names) {
             if same(
@@ -1188,7 +1194,7 @@ fn audit_in(
             refuse(inout a, in "imported module escaped the artifact/toolchain roots");
             return;
         }
-        import_artifact.push(if in_snapshot { 1 } else { 0 });
+        let _ = import_artifact.try_set(k, if in_snapshot { 1 } else { 0 });
         if in_snapshot {
             file_parts(
                 inout a,
@@ -1209,7 +1215,7 @@ fn audit_in(
         if a.failed {
             return;
         }
-        import_cut.push(count(in import_files.paths));
+        let _ = import_cut.try_set(k, count(in import_files.paths));
     }
     let mut manifest_rd = rd_parse(in "{}".as_bytes());
     manifest_rd.failed = true;
@@ -1407,4 +1413,9 @@ fn windows_key(k: u64) -> Str {
 
 fn scope_name(artifact: bool) -> Str {
     if artifact { "artifact" } else { "toolchain" }
+}
+
+struct DirectoryStack {
+    paths: Strs,
+    depths: ChunkSeq[u64],
 }

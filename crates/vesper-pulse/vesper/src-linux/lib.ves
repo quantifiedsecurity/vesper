@@ -146,7 +146,18 @@ fn resolve_range(in stack: FrameStack, address: Address, length: u64) -> u64
     ((seg_base +% frame.start) +% offset)
 }
 
-pub fn frame_stack_push(inout stack: FrameStack, length: u32) -> FrameId eff [Fail[FrameError]] {
+pub fn frame_stack_push(
+    inout stack.{
+        frames,
+        next_id,
+        seg_bases,
+        seg_bytes,
+        seg_caps,
+        seg_used,
+        segment_size
+    }: FrameStack,
+    length: u32,
+) -> FrameId eff [Fail[FrameError]] {
     let id_bits = stack.next_id;
     let max_u64: u64 = 0 -% 1;
     if id_bits == max_u64 {
@@ -1166,21 +1177,13 @@ pub fn new_seeded_pool(config: PoolConfig) -> Result[SeededPool, PoolError] {
 }
 
 fn pop_front_task(inout q: ChunkSeq[FiberTask]) -> Option[FiberTask] {
-    let mut rev: ChunkSeq[FiberTask] = ChunkSeq::new();
-    loop {
-        match q.pop() {
-            Option::Some(t) => rev.push(t),
-            Option::None => break,
-        }
+    let first = q.try_get(0)?;
+    for i in 1..q.len() {
+        let task = q.try_get(i)?;
+        q.try_set(i -% 1, task);
     }
-    let first = rev.pop();
-    loop {
-        match rev.pop() {
-            Option::Some(t) => q.push(t),
-            Option::None => break,
-        }
-    }
-    first
+    let _ = q.pop();
+    Option::Some(first)
 }
 
 pub fn spawn_fiber(
@@ -1307,12 +1310,19 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
     } else {
         half
     };
-    let mut stolen_batch: ChunkSeq[FiberTask] = ChunkSeq::new();
-    let mut i: u64 = 0;
-    loop {
-        if i >= take_n {
-            break;
-        }
+    let first = handle Fail[RuntimeError] in {
+        pop_front_task(inout pool.workers[victim].local)
+    } with {
+        return x => x,
+        raise(e, k) => Option::None,
+    };
+    let first = match first {
+        Option::Some(t) => t,
+        Option::None =>
+            return PickedJob { found: false, task: empty_task(), stolen_from: Option::None },
+    };
+    let mut extra: u64 = 0;
+    for i in 1..take_n {
         let popped = handle Fail[RuntimeError] in {
             pop_front_task(inout pool.workers[victim].local)
         } with {
@@ -1320,21 +1330,6 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
             raise(e, k) => Option::None,
         };
         match popped {
-            Option::Some(t) => stolen_batch.push(t),
-            Option::None => break,
-        }
-        i = i +% 1;
-    }
-    let first_opt = pop_front_task(inout stolen_batch);
-    let first = match first_opt {
-        Option::Some(t) => t,
-        Option::None => {
-            return PickedJob { found: false, task: empty_task(), stolen_from: Option::None };
-        }
-    };
-    let mut extra: u64 = 0;
-    loop {
-        match pop_front_task(inout stolen_batch) {
             Option::Some(t) => {
                 let _ = handle Fail[RuntimeError] in {
                     pool.workers[thief].local.push(t);
@@ -1350,7 +1345,9 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
     }
     let total_stolen = 1 +% extra;
     let _ = handle Fail[RuntimeError] in {
-        pool.workers[thief].stats.stolen = pool.workers[thief].stats.stolen +% total_stolen;
+        pool.workers[thief]
+            .stats
+            .stolen = wrapping_add(pool.workers[thief].stats.stolen, total_stolen);
         0
     } with {
         return x => x,
@@ -1848,7 +1845,8 @@ fn io_finish(r: IoRequest, ok: bool, n: u64, errno: u32) -> IoCompletion {
 }
 
 // `pread`/`pwrite` of `r` at its offset, retrying `EINTR`: `(ok, n, errno)`.
-fn io_positional(inout d: EpollDriver, r: IoRequest) -> (bool, u64, u32) eff [Ffi[PulseSys]] {
+fn io_positional(inout d.{arena}: EpollDriver, r: IoRequest) -> (bool, u64, u32)
+    eff [Ffi[PulseSys]] {
     let end = r.start +% r.len;
     loop {
         let (n, e) = if is_read(r.op) {
@@ -1866,7 +1864,7 @@ fn io_positional(inout d: EpollDriver, r: IoRequest) -> (bool, u64, u32) eff [Ff
 }
 
 // `read`/`write` of `r` on its non-blocking stream, retrying `EINTR`.
-fn io_streamed(inout d: EpollDriver, r: IoRequest) -> (bool, u64, u32) eff [Ffi[PulseSys]] {
+fn io_streamed(inout d.{arena}: EpollDriver, r: IoRequest) -> (bool, u64, u32) eff [Ffi[PulseSys]] {
     let end = r.start +% r.len;
     loop {
         let (n, e) = if is_read(r.op) {
@@ -2013,8 +2011,9 @@ pub fn epoll_driver_cancel(inout d: EpollDriver, id: RequestId) -> Result[bool, 
 // the first error.
 pub fn epoll_driver_cancel_all(inout d: EpollDriver) -> u32 eff [Ffi[PulseSys]] {
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    ids.resize(d.waiting.len(), 0);
     for i in 0..d.waiting.len() {
-        ids.push(io_request_at(in d.waiting.as_slice(), i).id.bits);
+        ids.try_set(i, io_request_at(in d.waiting.as_slice(), i).id.bits);
     }
     let mut first: u32 = 0;
     for i in 0..ids.len() {
@@ -2037,7 +2036,8 @@ const EPOLL_BATCH_LIMIT: u64 = 64;
 
 // Append the tokens of fired registrations to `fired`; when
 // `block`, wait until one fires. `EINTR` is retried. 0 or the errno.
-fn io_wait(in d: EpollDriver, block: bool, inout fired: ChunkSeq[u64]) -> u32 eff [Ffi[PulseSys]] {
+fn io_wait[r: Region](in d: EpollDriver, block: bool, inout fired: RegionSeq[r, u64]) -> u32
+    eff [r: Region, Ffi[PulseSys]] {
     let mut timeout: i32 = if block { -1 } else { 0 };
     loop {
         // Each registration is one-shot and rearmed only after this loop.
@@ -2093,16 +2093,20 @@ pub fn epoll_driver_poll(inout d: EpollDriver, wait: bool) -> EpollPoll eff [Ffi
     let mut error: u32 = 0;
     if d.waiting.len() > 0 {
         let block = wait && !epoll_driver_has_ready(in d);
-        let mut fired: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let we = io_wait(in d, block, inout fired);
-        if we != 0 {
-            error = we;
-        }
-        for k in 0..fired.len() {
-            let token = fired.try_get(k).unwrap_or(0);
-            let se = io_service(inout d, token);
-            if se != 0 && error == 0 {
-                error = se;
+        // EPOLL_BATCH_LIMIT tokens, one u64 each.
+        region batch(cap = 512) {
+            let mut fired = batch.seq[u64]();
+            fired.reserve_exact(EPOLL_BATCH_LIMIT);
+            let we = io_wait[batch: Region](in d, block, inout fired);
+            if we != 0 {
+                error = we;
+            }
+            for k in 0..fired.len() {
+                let token = fired.try_get(k).unwrap_or(0);
+                let se = io_service(inout d, token);
+                if se != 0 && error == 0 {
+                    error = se;
+                }
             }
         }
     }
@@ -2730,8 +2734,9 @@ pub fn uring_driver_cancel(inout d: UringDriver, id: RequestId) -> Result[bool, 
 // or that error.
 pub fn uring_driver_cancel_all(inout d: UringDriver) -> u32 eff [Ffi[PulseSys]] {
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    ids.resize(d.requests.len(), 0);
     for i in 0..d.requests.len() {
-        ids.push(uring_request_at(in d.requests.as_slice(), i).id.bits);
+        ids.try_set(i, uring_request_at(in d.requests.as_slice(), i).id.bits);
     }
     for i in 0..ids.len() {
         let rid = RequestId { bits: u64_at(in ids.as_slice(), i) };
@@ -2981,12 +2986,7 @@ pub fn uring_driver_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 fn nanos_to_seconds(ns: u64) -> u64 {
-    handle Fail[RuntimeError] in {
-        ns / NANOS_PER_SECOND
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    }
+    ns / NANOS_PER_SECOND
 }
 
 // Sleep while the word still holds `expected`, for at most `timeout_ns`.

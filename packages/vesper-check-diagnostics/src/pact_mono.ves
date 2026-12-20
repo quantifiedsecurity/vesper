@@ -718,9 +718,17 @@ fn plan_spans(in ck: Ck, in a: Ast) -> PlanSpans {
     PlanSpans { answers, calls, typed, callees }
 }
 
+// Reused across calls while resolving the receivers of one plan.
+struct ReceiverScratch {
+    path: ChunkSeq[u32],
+    candidates: ChunkSeq[u32],
+    starts: ChunkSeq[u64],
+}
+
 // The function a call row names: the Pact answer for a trait call, else the
 // name of a plain callee. NONE64 when it is no function of the module.
 fn callee_of(
+    inout scratch: ReceiverScratch,
     in ck: Ck,
     in a: Ast,
     in fns: PlanFunctions,
@@ -756,6 +764,7 @@ fn callee_of(
         let callee = expr_at(in a, n.a);
         if callee.kind == EX_FIELD {
             return method_callee(
+                inout scratch,
                 in ck,
                 in a,
                 in fns,
@@ -801,6 +810,7 @@ fn typed_head(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> ChunkSeq[u
 // a field path (`self.map`, `m.ast`) is the declared type of the field in the
 // ADT the path so far names. An empty text when a step names no ADT of the module.
 fn declared_head(
+    inout scratch: ReceiverScratch,
     in ck: Ck,
     in a: Ast,
     in fns: PlanFunctions,
@@ -810,13 +820,13 @@ fn declared_head(
     fn_start: u64,
     receiver: ExprNode,
 ) -> ChunkSeq[u8] {
-    let mut path = ChunkSeq::new[u32]();
+    scratch.path.clear();
     let mut base = receiver;
     for step in 0..FIELD_PATH_LIMIT {
         if base.kind != EX_FIELD {
             break;
         }
-        path.push(base.b);
+        scratch.path.push(base.b);
         base = expr_at(in a, base.a);
         if base.kind == EX_UNARY {
             base = expr_at(in a, base.b);
@@ -828,7 +838,7 @@ fn declared_head(
     if base.kind != EX_NAME {
         return head;
     }
-    if !path.is_empty() {
+    if !scratch.path.is_empty() {
         head = typed_head(in ck, in typed, w(base.start), w(base.end));
     }
     if head.is_empty() {
@@ -847,15 +857,15 @@ fn declared_head(
                 }
             }
             if head.is_empty() {
-                head = local_head(in a, in fns, name, fn_start, w(base.start));
+                head = local_head(inout scratch, in a, in fns, name, fn_start, w(base.start));
             }
         }
     }
-    for j in 0..path.len() {
+    for j in 0..scratch.path.len() {
         if head.is_empty() {
             break;
         }
-        let field = path.try_get(path.len() -% 1 -% j).unwrap_or(none());
+        let field = scratch.path.try_get(scratch.path.len() -% 1 -% j).unwrap_or(none());
         let step = field_step(in a, in head.as_slice(), field);
         head = ChunkSeq::new[u8]();
         if step.ty == none() {
@@ -894,11 +904,18 @@ copy struct FieldStep {
 // `before`: its annotation, else the struct literal or the module constructor
 // (`Type::new(..)`, a function's declared result) that initializes it. Empty
 // when the initializer names no type.
-fn local_head(in a: Ast, in fns: PlanFunctions, name: Str, from: u64, before: u64) -> ChunkSeq[u8] {
+fn local_head(
+    inout scratch.{candidates, starts}: ReceiverScratch,
+    in a: Ast,
+    in fns: PlanFunctions,
+    name: Str,
+    from: u64,
+    before: u64,
+) -> ChunkSeq[u8] {
     let mut head = ChunkSeq::new[u8]();
     // The bindings of `name` before the use, in the function.
-    let mut candidates = ChunkSeq::new[u32]();
-    let mut starts = ChunkSeq::new[u64]();
+    scratch.candidates.clear();
+    scratch.starts.clear();
     for i in 0..a.stmts.len() {
         let stmt = stmt_at(in a, n32(i));
         if stmt.kind != STMT_LET {
@@ -912,17 +929,17 @@ fn local_head(in a: Ast, in fns: PlanFunctions, name: Str, from: u64, before: u6
         {
             continue;
         }
-        candidates.push(n32(i));
-        starts.push(w(pat.start));
+        scratch.candidates.push(n32(i));
+        scratch.starts.push(w(pat.start));
     }
-    // The latest one whose block still holds the use: a binding of a block that
-    // has ended is not the receiver.
+    // Pick the latest binding whose block still holds the use.
     let mut found = NONE32;
     for round in 0..SHADOW_LIMIT {
         let mut best = NONE64;
-        for k in 0..starts.len() {
-            if u64_at(in starts, k) != NONE64
-                && (best == NONE64 || u64_at(in starts, k) >= u64_at(in starts, best))
+        for k in 0..scratch.starts.len() {
+            if u64_at(in scratch.starts, k) != NONE64
+                && (best == NONE64
+                    || u64_at(in scratch.starts, k) >= u64_at(in scratch.starts, best))
             {
                 best = k;
             }
@@ -930,11 +947,11 @@ fn local_head(in a: Ast, in fns: PlanFunctions, name: Str, from: u64, before: u6
         if best == NONE64 {
             break;
         }
-        if block_holds(in a, u64_at(in starts, best), before) {
-            found = u32_at(in candidates, best);
+        if block_holds(in a, u64_at(in scratch.starts, best), before) {
+            found = u32_at(in scratch.candidates, best);
             break;
         }
-        let _ = starts.try_set(best, NONE64);
+        let _ = scratch.starts.try_set(best, NONE64);
     }
     if found == NONE32 {
         return head;
@@ -1039,6 +1056,7 @@ fn field_step(in a: Ast, in adt: Slice[u8], field: u32) -> FieldStep {
 // no function of the module; `UNRESOLVED_CALL` when the receiver's type is not
 // known here and a method of that name exists.
 fn method_callee(
+    inout scratch: ReceiverScratch,
     in ck: Ck,
     in a: Ast,
     in fns: PlanFunctions,
@@ -1055,7 +1073,17 @@ fn method_callee(
     let method = name_text(in a, callee.b);
     let mut key = typed_head(in ck, in typed, w(receiver.start), w(receiver.end));
     if key.is_empty() {
-        key = declared_head(in ck, in a, in fns, in typed, owner, params, fn_start, receiver);
+        key = declared_head(
+            inout scratch,
+            in ck,
+            in a,
+            in fns,
+            in typed,
+            owner,
+            params,
+            fn_start,
+            receiver,
+        );
     }
     if key.is_empty() {
         for i in 0..fns.order.len() {
@@ -1460,6 +1488,11 @@ fn plan_input(
         Option::Some(fns) => fns,
         Option::None => return Option::None,
     };
+    let mut scratch = ReceiverScratch {
+        path: ChunkSeq::new[u32](),
+        candidates: ChunkSeq::new[u32](),
+        starts: ChunkSeq::new[u64](),
+    };
     let mut e = enc_new(ck.ctx.types.nodes.len());
     // The sort offsets are dead before encoding the plan body.
     let (calls, offsets) = sorted_calls(in ck.calls);
@@ -1625,6 +1658,7 @@ fn plan_input(
                 continue;
             }
             let callee = callee_of(
+                inout scratch,
                 in ck,
                 in a,
                 in fns,
@@ -1816,20 +1850,24 @@ fn row_label_into(inout b.{names}: Ast, in names: Names, sym: u32) -> u32 {
         }
     }
     if is_latent {
-        let mut source = ChunkSeq::new[u8]();
+        let mut start = bytes.len();
+        let mut end = bytes.len();
         let mut colons: u64 = 0;
         for i in 0..bytes.len() {
-            let c = u8_at(in bytes, i);
-            if c == COLON_BYTE {
+            if u8_at(in bytes, i) == COLON_BYTE {
                 colons = colons +% 1;
-            } else if colons == LATENT_SOURCE_COLON_INDEX {
-                source.push(c);
+                if colons == LATENT_SOURCE_COLON_INDEX {
+                    start = i +% 1;
+                } else if colons > LATENT_SOURCE_COLON_INDEX {
+                    end = i;
+                    break;
+                }
             }
         }
-        if source.is_empty() {
+        if start >= end {
             return none();
         }
-        return match String::from_utf8(in source.as_slice()) {
+        return match String::from_utf8(in bytes[start..end]) {
             Option::Some(text) => b.names.intern(in text.as_str()).id(),
             Option::None => none(),
         };

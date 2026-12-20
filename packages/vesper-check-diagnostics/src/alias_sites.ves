@@ -139,22 +139,45 @@ fn add(
     s.scope_len.push(s.cur_len);
 }
 
-fn add_type(inout s: Sites, t: u32, start: u32, end: u32) {
+fn add_type(
+    inout s.{cur_first, cur_len, end, kind, root, scope_first, scope_len, start}: Sites,
+    t: u32,
+    start: u32,
+    end: u32,
+) {
     add(inout s, t, SITE_TYPE, start, end);
 }
 
-fn add_types(inout s: Sites, in a: Ast, list: u32, start: u32, end: u32) {
+fn add_types(
+    inout s.{cur_first, cur_len, end, kind, root, scope_first, scope_len, start}: Sites,
+    in a: Ast,
+    list: u32,
+    start: u32,
+    end: u32,
+) {
     for i in 0..list_len(in a, list) {
         add_type(inout s, list_at(in a, list, i), start, end);
     }
 }
 
-fn add_effects(inout s: Sites, in a: Ast, effects: u32, start: u32, end: u32) {
+fn add_effects(
+    inout s.{cur_first, cur_len, end, kind, root, scope_first, scope_len, start}: Sites,
+    in a: Ast,
+    effects: u32,
+    start: u32,
+    end: u32,
+) {
     add(inout s, effects, SITE_EFFECTS, start, end);
 }
 
 // The arguments of an effect instance, each a type site.
-fn add_effect_args(inout s: Sites, in a: Ast, effect: u32, start: u32, end: u32) {
+fn add_effect_args(
+    inout s.{cur_first, cur_len, end, kind, root, scope_first, scope_len, start}: Sites,
+    in a: Ast,
+    effect: u32,
+    start: u32,
+    end: u32,
+) {
     if effect != none() {
         add_types(inout s, in a, effect_node_at(in a, effect).args, start, end);
     }
@@ -253,14 +276,12 @@ fn walk_expr(inout s: Sites, in a: Ast, e: u32, depth: u64) {
 // Rust's `walk_function_spans`: each parameter at its own span, then the
 // result and the effect row at the function's, then the body. The scope is
 // `inherited` plus the function's generics.
-fn walk_function(inout s: Sites, in a: Ast, id: u32, in inherited: ChunkSeq[u32]) {
+fn walk_function(inout s: Sites, in a: Ast, id: u32, inherited: u32) {
     let f = fn_node_at(in a, id);
-    let mut names = ChunkSeq::new[u32]();
-    for i in 0..inherited.len() {
-        names.push(u32_at(in inherited, i));
-    }
-    push_generics(in a, f.generics, inout names);
-    open_scope(inout s, in names);
+    s.cur_first = n32(s.pool.len());
+    push_generics(in a, inherited, inout s.pool);
+    push_generics(in a, f.generics, inout s.pool);
+    s.cur_len = n32(s.pool.len()) -% s.cur_first;
     for i in 0..list_len(in a, f.params) {
         let p = param_at(in a, list_at(in a, f.params, i));
         add_type(inout s, p.ty, p.start, p.end);
@@ -270,26 +291,29 @@ fn walk_function(inout s: Sites, in a: Ast, id: u32, in inherited: ChunkSeq[u32]
     walk_expr(inout s, in a, f.body, 0);
 }
 
-fn walk_functions(inout s: Sites, in a: Ast, list: u32, in inherited: ChunkSeq[u32]) {
+fn walk_functions(inout s: Sites, in a: Ast, list: u32, inherited: u32) {
     for i in 0..list_len(in a, list) {
-        walk_function(inout s, in a, list_at(in a, list, i), in inherited);
+        walk_function(inout s, in a, list_at(in a, list, i), inherited);
     }
 }
 
 // The trait reference `id`'s arguments, at its own span.
-fn walk_trait_ref(inout s: Sites, in a: Ast, id: u32) {
+fn walk_trait_ref(
+    inout s.{cur_first, cur_len, end, kind, root, scope_first, scope_len, start}: Sites,
+    in a: Ast,
+    id: u32,
+) {
     if let Option::Some(r) = a.trait_refs.at(widen_u64(id)) {
         add_types(inout s, in a, r.args, r.start, r.end);
     }
 }
 
 fn walk_item(inout s: Sites, in a: Ast, kind: u8, node: u32) {
-    let none_names = ChunkSeq::new[u32]();
     if kind == ITEM_ADT {
         let adt = adt_at(in a, node);
-        let mut names = ChunkSeq::new[u32]();
-        push_generics(in a, adt.generics, inout names);
-        open_scope(inout s, in names);
+        s.cur_first = n32(s.pool.len());
+        push_generics(in a, adt.generics, inout s.pool);
+        s.cur_len = n32(s.pool.len()) -% s.cur_first;
         for v in 0..list_len(in a, adt.variants) {
             let variant = variant_at(in a, list_at(in a, adt.variants, v));
             for f in 0..list_len(in a, variant.fields) {
@@ -302,18 +326,16 @@ fn walk_item(inout s: Sites, in a: Ast, kind: u8, node: u32) {
             }
         }
     } else if kind == ITEM_FUNCTION {
-        walk_function(inout s, in a, node, in none_names);
+        walk_function(inout s, in a, node, none());
     } else if kind == ITEM_EFFECT {
         if let Option::Some(decl) = a.effect_decls.at(widen_u64(node)) {
-            let mut names = ChunkSeq::new[u32]();
-            push_generics(in a, decl.generics, inout names);
-            walk_functions(inout s, in a, decl.ops, in names);
+            walk_functions(inout s, in a, decl.ops, decl.generics);
         }
     } else if kind == ITEM_IMPL {
         if let Option::Some(block) = a.impls.at(widen_u64(node)) {
-            let mut names = ChunkSeq::new[u32]();
-            push_generics(in a, block.generics, inout names);
-            open_scope(inout s, in names);
+            s.cur_first = n32(s.pool.len());
+            push_generics(in a, block.generics, inout s.pool);
+            s.cur_len = n32(s.pool.len()) -% s.cur_first;
             // The impl's type is written at its first method's span.
             let first = if list_len(in a, block.methods) == 0 {
                 fn_node_at(in a, none())
@@ -321,19 +343,17 @@ fn walk_item(inout s: Sites, in a: Ast, kind: u8, node: u32) {
                 fn_node_at(in a, list_at(in a, block.methods, 0))
             };
             add_type(inout s, block.ty, first.start, first.end);
-            walk_functions(inout s, in a, block.methods, in names);
+            walk_functions(inout s, in a, block.methods, block.generics);
         }
     } else if kind == ITEM_TRAIT {
         if let Option::Some(decl) = a.traits.at(widen_u64(node)) {
-            let mut names = ChunkSeq::new[u32]();
-            push_generics(in a, decl.generics, inout names);
-            walk_functions(inout s, in a, decl.methods, in names);
+            walk_functions(inout s, in a, decl.methods, decl.generics);
         }
     } else if kind == ITEM_CONFORMANCE {
         if let Option::Some(conf) = a.confs.at(widen_u64(node)) {
-            let mut names = ChunkSeq::new[u32]();
-            push_generics(in a, conf.generics, inout names);
-            open_scope(inout s, in names);
+            s.cur_first = n32(s.pool.len());
+            push_generics(in a, conf.generics, inout s.pool);
+            s.cur_len = n32(s.pool.len()) -% s.cur_first;
             add_type(inout s, conf.self_ty, conf.start, conf.end);
             walk_trait_ref(inout s, in a, conf.trait_ref);
             for i in 0..list_len(in a, conf.wheres) {
@@ -353,7 +373,7 @@ fn walk_item(inout s: Sites, in a: Ast, kind: u8, node: u32) {
                     add_type(inout s, bind.ty, bind.start, bind.end);
                 }
             }
-            walk_functions(inout s, in a, conf.methods, in names);
+            walk_functions(inout s, in a, conf.methods, conf.generics);
         }
     }
 }

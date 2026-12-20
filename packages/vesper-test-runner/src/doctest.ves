@@ -239,9 +239,9 @@ pub fn preflight(in input: Slice[u8]) -> ChunkSeq[u64] {
             top_item = false;
         }
     }
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    r#out.push(STATUS_OK);
-    r#out
+    stack.clear();
+    stack.push(STATUS_OK);
+    stack
 }
 
 // ---------------------------------------------------------------- sim specs
@@ -320,7 +320,6 @@ fn parse_sim(in src: Slice[u8], start: u64, end: u64, inout msg: ChunkSeq[u8]) -
     let mut has_seed = false;
     let mut seed: u64 = 0;
     let mut devices: u64 = 0;
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut part_start = start;
     loop {
         // The next part: up to the next comma.
@@ -339,13 +338,17 @@ fn parse_sim(in src: Slice[u8], start: u64, end: u64, inout msg: ChunkSeq[u8]) -
                 sim_error(inout msg, in "duplicate seed");
                 return (false, 0, 0);
             }
-            digits.clear();
+            let mut digits = ChunkSeq::new[u8]();
+            digits.resize(text_end -% value_start, 0);
+            let mut kept: u64 = 0;
             for i in value_start..text_end {
                 let cur_byte = byte(in src, i);
                 if cur_byte != UNDERSCORE {
-                    digits.push(cur_byte);
+                    let _ = digits.try_set(kept, cur_byte);
+                    kept = inc(kept);
                 }
             }
+            digits.truncate(kept);
             let hex = digits.len() >= HEX_PREFIX_BYTES
                 && u8_at(in digits, 0) == DIGIT_ZERO
                 && u8_at(in digits, 1) == LOWER_X;
@@ -666,8 +669,7 @@ fn put_example(
     in src: Slice[u8],
     offset: u64,
     in attrs: Attrs,
-    in lines: ChunkSeq[u64],
-) {
+) -> u64 {
     r#out.push(offset);
     r#out.push(bit(attrs.has_expected));
     put_text(inout r#out, in src, attrs.expected_start, attrs.expected_end);
@@ -676,11 +678,9 @@ fn put_example(
     r#out.push(bit(attrs.has_sim));
     r#out.push(attrs.seed);
     r#out.push(attrs.devices);
-    let line_count = lines.len() / PAIR_WORDS;
-    r#out.push(line_count);
-    for i in 0..(line_count *% PAIR_WORDS) {
-        r#out.push(u64_at(in lines, i));
-    }
+    let count_at = r#out.len();
+    r#out.push(0);
+    count_at
 }
 
 // `rust_extract`: input words are the source, `max_snippet_bytes` and
@@ -708,9 +708,7 @@ pub fn extract(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut open_kind: u8 = 0;
     let mut open_width: u64 = 0;
     let mut has_example = false;
-    let mut offset: u64 = 0;
-    let mut attrs = attrs_none();
-    let mut lines: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut count_at: u64 = 0;
     let mut code_bytes: u64 = 0;
     for i in 0..n {
         if u8_at(in lexed.kind, i) != k_comment() {
@@ -747,7 +745,8 @@ pub fn extract(in input: Slice[u8]) -> ChunkSeq[u64] {
                 && info_start >= info_end
             {
                 if has_example {
-                    put_example(inout r#out, in src, offset, in attrs, in lines);
+                    let count = sub(r#out.len(), inc(count_at)) / PAIR_WORDS;
+                    let _ = r#out.try_set(count_at, count);
                     examples = inc(examples);
                     if examples > max_examples {
                         return error_of(in "doctest example limit");
@@ -761,8 +760,8 @@ pub fn extract(in input: Slice[u8]) -> ChunkSeq[u64] {
                 if code_bytes > max_snippet {
                     return error_of(in "doctest snippet byte limit");
                 }
-                lines.push(line_start);
-                lines.push(comment_end);
+                r#out.push(line_start);
+                r#out.push(comment_end);
             }
         } else if is_fence {
             // The language: the info up to its first comma, trimmed.
@@ -786,12 +785,11 @@ pub fn extract(in input: Slice[u8]) -> ChunkSeq[u64] {
             }
             has_example = vesper;
             if vesper {
-                attrs = attrs_none();
+                let mut attrs = attrs_none();
                 if !attributes(in src, info_start, info_end, inout attrs, inout msg) {
                     return put_error(in msg);
                 }
-                offset = line_start;
-                lines.clear();
+                count_at = put_example(inout r#out, in src, line_start, in attrs);
             }
             code_bytes = 0;
             active = true;

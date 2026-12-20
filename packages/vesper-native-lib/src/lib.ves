@@ -362,7 +362,7 @@ fn define_one(
     inout batch_big: u64,
     inout log: ClifLog,
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats,
+    inout stats.{emitted_functions, probes, reporting}: BuildStats,
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let optimize = if d.optimize { SET } else { 0 };
@@ -657,7 +657,7 @@ fn define_deferred(
     in d: Declared,
     inout log: ClifLog,
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats,
+    inout stats.{emitted_functions, outlined_helpers, probes, reporting}: BuildStats,
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut b = b;
@@ -716,7 +716,7 @@ fn define_pending(
     in d: Declared,
     inout log: ClifLog,
     inout fs_log: FreestandingLog,
-    inout stats: BuildStats,
+    inout stats.{emitted_functions, outlined_helpers, probes, reporting}: BuildStats,
 ) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     // Popped once into `order`, the builders come off it first to last.
     let mut rest = pending;
@@ -792,7 +792,7 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
         if k >= steps.len() {
             break;
         }
-        let mut segment: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let segment_start = k;
         loop {
             if k >= steps.len() {
                 break;
@@ -801,13 +801,13 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
             if !is_ported(step) {
                 return OPTIMIZE_STEP_NOT_PORTED;
             }
-            if step == STEP_MERGE_TAILS && !segment.is_empty() {
+            if step == STEP_MERGE_TAILS && k > segment_start {
                 break;
             }
-            segment.push(step);
+
             k = (k +% 1);
         }
-        let flags = if at64(in segment, 0) == STEP_MERGE_TAILS {
+        let flags = if at64(in steps, segment_start) == STEP_MERGE_TAILS {
             words_shapes()
         } else {
             0
@@ -823,7 +823,7 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
         if !function_ready(inout b) {
             return OPTIMIZE_PASS_FAILED;
         }
-        let edits = run_steps_on(inout tables, in segment.as_slice(), pass_from);
+        let edits = run_steps_on(inout tables, in steps[segment_start..k], pass_from);
         let script = keep_pass_edits(sink edits, pass_from);
         let applied = apply_edits(inout b, in script.as_slice());
 
@@ -1010,7 +1010,14 @@ fn flush_batch(
     in d: Declared,
     inout errors: ChunkSeq[u8],
     inout origin: ChunkSeq[u8],
-    inout stats: BuildStats,
+    inout stats.{
+        emitted_functions,
+        optimized_functions,
+        outlined_helpers,
+        probes,
+        reporting,
+        vectorized_loops
+    }: BuildStats,
 ) -> u64 eff [Ffi[CodegenProgress]] {
     let mut pending = ChunkSeq::new[Builder]();
     let mut pending_at = take_vector[u64](inout m.raw.work.words);
@@ -1245,6 +1252,11 @@ fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallW
 
 // The body plans of the walk's `program`, with the foreign-call facts
 // `foreign` (empty for none).
+copy struct PlanOffsets {
+    plan: u64,
+    home: u64,
+}
+
 fn plans_of(
     in program: Slice[u8],
     in foreign: Slice[u8],
@@ -1311,7 +1323,12 @@ fn plans_of(
         words.len()
     };
     // per program function: the start of its plan words
-    let mut by_row: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut r = IrReader { pos: 0 };
+    let mut c = read_ctx(inout r, in program);
+    let p = read_program_sized(inout r, in program, in c);
+    let rows_by_name = graph_rows_by_name(in p, c.names.len());
+    let mut by_row = ChunkSeq::new[PlanOffsets]();
+    by_row.resize(p.fn_count(), PlanOffsets { plan: NO_PLAN, home: 0 });
     let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The optimize path's result homes of the program's graphs.
     let mut main_homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1354,31 +1371,28 @@ fn plans_of(
             k = end;
             continue;
         }
-        loop {
-            if by_row.len() > row {
-                break;
-            }
-            by_row.push(NO_PLAN);
-        }
         let at = if use_main_file {
             start | PARKED_PLAN
         } else {
             start
         };
-        let ok = by_row.try_set(row, at);
+        let ok = by_row.try_set(row, PlanOffsets { plan: at, home: 0 });
         k = end;
     }
     // The nested calls of the functions planned from a program of their own
     // (generic.ves).
     nested.extend(in instance_nested.as_slice());
-    let mut r = IrReader { pos: 0 };
-    let mut c = read_ctx(inout r, in program);
-    let p = read_program_sized(inout r, in program, in c);
-    let rows_by_name = graph_rows_by_name(in p, c.names.len());
-    let mut homes_by_row = ChunkSeq::with_capacity[u64](p.fn_count());
+
     let mut home_pos: u64 = 0;
-    for _ in 0..p.fn_count() {
-        homes_by_row.push(home_pos);
+    for row in 0..p.fn_count() {
+        let value = PlanOffsets {
+            plan: match by_row.try_get(row) {
+                Option::Some(v) => v.plan,
+                Option::None => NO_PLAN
+            },
+            home: home_pos,
+        };
+        let _ = by_row.try_set(row, value);
         home_pos = ((home_pos +% HOME_HEADER_WORDS) +% (at64(in main_homes, home_pos +% 1)));
     }
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1409,16 +1423,17 @@ fn plans_of(
         let j = graph_index(in rows_by_name, sym);
         if j != NO_INSTANCE_PLAN {
             reason = at64(in row_whys, j);
-            plan = match by_row.try_get(j) {
-                Option::Some(v) => v,
-                Option::None => NO_PLAN,
-            };
+            if let Option::Some(offsets) = by_row.try_get(j) {
+                plan = offsets.plan;
+                home = offsets.home;
+            }
+
             plain = if graph_plain(in p, j) || (plan != NO_PLAN && has_box_schedule(in p, j)) {
                 SET
             } else {
                 0
             };
-            home = at64(in homes_by_row, j);
+
             // The slice parameters the optimize path reads once at
             // entry (`entry_views`); any other header hoist leaves the
             // graph to the walk.
@@ -2796,7 +2811,7 @@ pub fn compile_entry(
     let callees = call_words_of(in walk.as_slice(), in plans.nested.as_slice(), d.ids.len());
     let runtime = runtime_words(in triple);
     let mut batch = ChunkSeq::new[Builder]();
-    let mut positions = ChunkSeq::new[u64]();
+    let mut positions = take_vector[u64](inout m.raw.work.words);
     let mut big = 0u64;
     let mut log = clif_log_new(false);
     let mut fs_log = freestanding_log_new(false);
@@ -2829,13 +2844,15 @@ pub fn compile_entry(
         if !err.is_empty() {
             failure.extend(in err.as_slice());
             drained(sink batch);
+            return_vector(inout m.raw.work.words, sink positions);
             return Option::None;
         }
-        let measured = match observe_body(in m, inout batch) {
+        let measured = match observe_body(inout m, inout batch) {
             Option::Some(v) => v,
             Option::None => {
                 failure.extend(in "cannot verify emitted call graph".as_bytes());
                 drained(sink batch);
+                return_vector(inout m.raw.work.words, sink positions);
                 return Option::None;
             },
         };
@@ -2857,6 +2874,7 @@ pub fn compile_entry(
             frame: measured.frame,
         });
     }
+    return_vector(inout m.raw.work.words, sink positions);
     drained(sink batch);
     Option::Some(observed)
 }
@@ -2931,7 +2949,9 @@ pub fn define_into(
     let mut pending: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
     let mut pending_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut batch: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
-    let mut batch_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut batch_at = take_vector[u64](inout m.raw.work.words);
+    // One position per definition at most. Keep its backing store below the group checkpoint.
+    batch_at.reserve(OWNED_GROUP);
     let mut batch_big: u64 = 0;
     let arch = isa_triple_arch(in m);
     let mut log = clif_log_new(keep);
@@ -3063,10 +3083,11 @@ pub fn define_into(
             stats = counters;
             log = clif_log_new(false);
             batch = ChunkSeq::new[Builder]();
-            batch_at = ChunkSeq::new[u64]();
+            batch_at.clear();
         }
     }
     drained(sink batch);
+    return_vector(inout m.raw.work.words, sink batch_at);
     if refused != 0 {
         drained(sink pending);
         errors.push(NEWLINE);

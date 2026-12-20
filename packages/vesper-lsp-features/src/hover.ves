@@ -11,6 +11,7 @@
 // `print_type` prints both from one `ast::Type`.
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
     Ast,
     EffectNode,
@@ -26,6 +27,7 @@ use @vesper/ast::{
     lit_at,
 };
 use @vesper/check-data::input::Ctx;
+use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
 use @vesper/front::lex::token_end;
 use @vesper/front::parse::{
@@ -219,9 +221,12 @@ fn t(inout r#out.{err, text}: Out, in s: Str) -> bool {
 }
 
 fn ast_name(inout r#out.{err, text}: Out, in ast: Ast, sym: u32) -> bool {
-    let mut name = ChunkSeq::new[u8]();
-    put_name(inout name, in ast, sym);
-    text(inout r#out, in name.as_slice())
+    let (start, end) = ast.names.span(symbol_from_id(sym));
+    if (end -% start) > (MAX_OUTPUT_BYTES -% r#out.text.len()) {
+        return stop(inout r#out, ERR_OUTPUT_BYTES);
+    }
+    put_name(inout r#out.text, in ast, sym);
+    true
 }
 
 fn check_name(inout r#out.{err, text}: Out, in facts: Facts, sym: u32) -> bool {
@@ -289,7 +294,13 @@ fn is_ghost_decl(in ast: Ast, owner: u32) -> bool {
     false
 }
 
-fn write_axis(inout r#out: Out, mask: u64, bit: u64, in label: Str, inout wrote: bool) -> bool {
+fn write_axis(
+    inout r#out.{err, text}: Out,
+    mask: u64,
+    bit: u64,
+    in label: Str,
+    inout wrote: bool,
+) -> bool {
     if (mask & bit) == 0 {
         return true;
     }
@@ -303,7 +314,7 @@ fn write_axis(inout r#out: Out, mask: u64, bit: u64, in label: Str, inout wrote:
     true
 }
 
-fn write_mode_axes(inout r#out: Out, mask: u64, already_wrote: bool) -> bool {
+fn write_mode_axes(inout r#out.{err, text}: Out, mask: u64, already_wrote: bool) -> bool {
     let mut wrote = already_wrote;
     if !write_axis(inout r#out, mask, MODE_COPY_BIT, in "copy", inout wrote)
         || !write_axis(inout r#out, mask, MODE_AFFINE_BIT, in "affine", inout wrote)
@@ -319,7 +330,7 @@ fn write_mode_axes(inout r#out: Out, mask: u64, already_wrote: bool) -> bool {
         && write_axis(inout r#out, mask, MODE_LIFO_BIT, in "lifo", inout wrote)
 }
 
-fn write_non_usage_axes(inout r#out: Out, mask: u64) -> bool {
+fn write_non_usage_axes(inout r#out.{err, text}: Out, mask: u64) -> bool {
     write_mode_axes(inout r#out, mask & NON_USAGE_MODE_MASK, true)
 }
 
@@ -353,12 +364,17 @@ fn check_type(inout r#out: Out, in facts: Facts, ty: u32, depth: u64) -> bool {
         if !t(inout r#out, in "integer literal ") {
             return false;
         }
-        let mut digits = ChunkSeq::new[u8]();
+        let start = r#out.text.len();
         if node.mode != 0 {
-            digits.push(45);
+            r#out.text.push(45);
         }
-        put_decimal(inout digits, wrapping_u64(node.lit));
-        text(inout r#out, in digits.as_slice())
+        put_decimal(inout r#out.text, wrapping_u64(node.lit));
+        if r#out.text.len() > MAX_OUTPUT_BYTES {
+            r#out.text.truncate(start);
+            stop(inout r#out, ERR_OUTPUT_BYTES)
+        } else {
+            true
+        }
     } else if node.kind == CT_NAMED {
         if !check_name(inout r#out, in facts, node.name) {
             return false;
@@ -673,6 +689,29 @@ fn mode_work(
     inout seen: ChunkSeq[u32],
     depth: u64,
 ) -> u8 {
+    let mut modes = take_vector[u8](inout facts.ctx.types.work.bytes);
+    let result = mode_work_with_buffers(
+        inout r#out,
+        inout facts,
+        ty,
+        in bounds,
+        inout seen,
+        depth,
+        inout modes,
+    );
+    return_vector[u8](inout facts.ctx.types.work.bytes, sink modes);
+    result
+}
+
+fn mode_work_with_buffers(
+    inout r#out: Out,
+    inout facts: Facts,
+    ty: u32,
+    in bounds: Bounds,
+    inout seen: ChunkSeq[u32],
+    depth: u64,
+    inout modes: ChunkSeq[u8],
+) -> u8 {
     if !charge(inout r#out, depth) {
         return 255;
     }
@@ -718,7 +757,6 @@ fn mode_work(
         return 2;
     }
     let adt = facts.ctx.world.adt(adt_index);
-    let mut modes = ChunkSeq::new[u8]();
     for i in 0..w(node.n) {
         let arg_mode = mode_work(
             inout r#out,
@@ -827,8 +865,10 @@ fn checked_mode(inout r#out: Out, inout facts: Facts, in index: Ix, ty: u32, fno
             bounds.set(check_sym, generic.bound);
         }
     }
-    let mut seen = ChunkSeq::new[u32]();
-    if mode_work(inout r#out, inout facts, ty, in bounds, inout seen, 0) == 255 {
+    let mut seen = take_vector[u32](inout facts.ctx.types.work.ids);
+    let mode = mode_work(inout r#out, inout facts, ty, in bounds, inout seen, 0);
+    return_vector[u32](inout facts.ctx.types.work.ids, sink seen);
+    if mode == 255 {
         return 255;
     }
     mode_of(in facts.ctx.types, in facts.ctx.names, in facts.ctx.world, ty, in bounds)
@@ -970,10 +1010,15 @@ fn signature(inout r#out: Out, in facts: Facts, in index: Ix, fnode: u32) -> boo
 
 // `docs`: the `///` lines attached before byte `start`, each after a
 // newline, in plain text.
-fn docs(inout r#out.{err, text}: Out, in index: Ix, start: u64) -> bool {
+fn docs(
+    inout facts.{ctx.types.work.words}: Facts,
+    inout r#out.{err, text}: Out,
+    in index: Ix,
+    start: u64,
+) -> bool {
     let bytes = index.src.as_bytes();
     // Pending lines as (start, end) words.
-    let mut pending = ChunkSeq::new[u64]();
+    let mut pending = take_vector[u64](inout facts.ctx.types.work.words);
     for i in 0..index.tokens.kind.len() {
         let tok_start = token_start(in index, i);
         if tok_start >= start {
@@ -1012,10 +1057,13 @@ fn docs(inout r#out.{err, text}: Out, in index: Ix, start: u64) -> bool {
         if !t(inout r#out, in "\n")
             || !text(inout r#out, in bytes[wrapping_shr_u64(packed, 32)..(packed & 4294967295)])
         {
+            return_vector[u64](inout facts.ctx.types.work.words, sink pending);
             return false;
         }
     }
-    true
+    let answer = true;
+    return_vector[u64](inout facts.ctx.types.work.words, sink pending);
+    answer
 }
 
 // ------------------------------------------------- hover
@@ -1167,7 +1215,12 @@ fn hover_at(
                     {
                         return hover.err;
                     }
-                    if !docs(inout hover, in index, w(u32_at(in index.decl_start, decl))) {
+                    if !docs(
+                        inout facts,
+                        inout hover,
+                        in index,
+                        w(u32_at(in index.decl_start, decl)),
+                    ) {
                         return hover.err;
                     }
                 }
@@ -1220,25 +1273,28 @@ fn hover_at(
                 }
             }
         }
-        if !docs(inout hover, in index, w(u32_at(in index.decl_start, found))) {
+        if !docs(inout facts, inout hover, in index, w(u32_at(in index.decl_start, found))) {
             return hover.err;
         }
         sel_start = w(u32_at(in index.decl_sel_start, found));
         sel_end = w(u32_at(in index.decl_sel_end, found));
     }
-    let mut result_json = ChunkSeq::new[u8]();
-    put(inout result_json, in "{\"contents\":{\"kind\":\"plaintext\",\"value\":");
-    put_string(inout result_json, in hover.text.as_slice());
-    put(inout result_json, in "},\"range\":");
-    if !put_source_range(inout result_json, inout index, sel_start, sel_end) {
+    let before = r#out.len();
+    r#out.push(82);
+    let start = r#out.len();
+    put(inout r#out, in "{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+    put_string(inout r#out, in hover.text.as_slice());
+    put(inout r#out, in "},\"range\":");
+    if !put_source_range(inout r#out, inout index, sel_start, sel_end) {
+        r#out.truncate(before);
         return index.err;
     }
-    result_json.push(125);
-    if result_json.len() > MAX_OUTPUT_BYTES {
+    r#out.push(125);
+    if (r#out.len() -% start) > MAX_OUTPUT_BYTES {
+        r#out.truncate(before);
         return ERR_OUTPUT_BYTES;
     }
-    r#out.push(82);
-    put_bytes(inout r#out, in result_json.as_slice());
+
     ERR_NONE
 }
 

@@ -1642,8 +1642,10 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_ASSIGN {
         let target = l.ast.ex(ex.b);
         if target.kind == X_INDEX && array_type(in l, l.ast.ex(target.a)) != NONE32 {
-            let mut check_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            if place(inout l, target.a, inout check_syms, false) != NONE32 {
+            let mut check_syms = take_vector[u32](inout l.ctx.types.work.ids);
+            let root = place(inout l, target.a, inout check_syms, false);
+            return_vector[u32](inout l.ctx.types.work.ids, sink check_syms);
+            if root != NONE32 {
                 return array_index_assign(inout l, ex, target);
             }
             if is_nested_array_target(in l, ex.b) {
@@ -2264,7 +2266,7 @@ fn emit_array_write_raw(
     put(inout l, w(val), Tag::Value);
     let idx_ty = val_ty(in l, idx_val);
     let v_ty = val_ty(in l, val);
-    let mut pair_items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut pair_items = take_vector[u32](inout l.ctx.types.work.ids);
     pair_items.push(
         if idx_ty == NONE32 {
             l.ctx.types.infer
@@ -2280,6 +2282,7 @@ fn emit_array_write_raw(
         }
     );
     let pair_ty = l.ctx.types.tuple(in pair_items);
+    return_vector[u32](inout l.ctx.types.work.ids, sink pair_items);
     let pair = emit_at(inout l, Op::Tuple, pair_start, pair_s0, pair_s1, pair_ty);
     let display = format_place_display(inout l, root, in syms);
     let ops_start = l.operands.len();
@@ -2334,7 +2337,7 @@ fn rmw_nested_array(
     set_local(inout l, tmp_name, elem_ty);
     bind_slot(inout l, tmp_name, elem_val, step_ex.s0, step_ex.s1, l.ctx.types.unit);
     let mut next_idx = step_idx -% 1;
-    let mut next_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut next_syms = take_vector[u32](inout l.ctx.types.work.ids);
     let mut leaf_is_field = false;
     loop {
         let next_ex = l.ast.ex(steps.try_get(next_idx).unwrap_or(NONE64));
@@ -2369,6 +2372,7 @@ fn rmw_nested_array(
             ex,
         );
     }
+    return_vector[u32](inout l.ctx.types.work.ids, sink next_syms);
     let empty_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let empty_path = l.program.add_path(in empty_syms);
     let updated = read(inout l, tmp_name, empty_path, TyPass::In, 0, 0, step_ex.s0, step_ex.s1);
@@ -2390,7 +2394,7 @@ fn rmw_nested_array(
 }
 
 fn nested_array_assign(inout l: L, ex: Ex) -> u32 {
-    let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut steps = take_vector[u64](inout l.ctx.types.work.words);
     let mut cur_id = ex.b;
     let mut first_index_step = NONE64;
     loop {
@@ -2407,7 +2411,7 @@ fn nested_array_assign(inout l: L, ex: Ex) -> u32 {
         }
     }
     let first_index_ex = l.ast.ex(steps.try_get(first_index_step).unwrap_or(NONE64));
-    let mut base_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut base_syms = take_vector[u32](inout l.ctx.types.work.ids);
     let base_name = place(inout l, first_index_ex.a, inout base_syms, false);
     let mut eval_indices: ChunkSeq[u32] = ChunkSeq::new[u32]();
     eval_indices.resize(steps.len(), NONE32);
@@ -2421,7 +2425,7 @@ fn nested_array_assign(inout l: L, ex: Ex) -> u32 {
         }
     }
     let rhs_val = expr(inout l, ex.c);
-    rmw_nested_array(
+    let result = rmw_nested_array(
         inout l,
         base_name,
         in base_syms,
@@ -2431,7 +2435,10 @@ fn nested_array_assign(inout l: L, ex: Ex) -> u32 {
         n32(ex.a),
         rhs_val,
         ex,
-    )
+    );
+    return_vector[u32](inout l.ctx.types.work.ids, sink base_syms);
+    return_vector[u64](inout l.ctx.types.work.words, sink steps);
+    result
 }
 
 // `[]+=`). The `(i, v)` pair spans `a[i]`; the index is evaluated first.
@@ -5284,9 +5291,10 @@ fn closure_written_names(inout l: L, ex: Ex) -> ChunkSeq[u32] {
         Option::Some(found) => found,
         Option::None => return written,
     };
+    let mut roots = take_vector[u32](inout l.ctx.types.work.ids);
     for i in 0..nodes.len() {
         let node = l.ast.ex(u64_at(in nodes, i));
-        let mut roots: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        roots.clear();
         if node.kind == X_ASSIGN {
             push_written(inout roots, written_root(in l, node.b));
         } else if node.kind == X_CALL {
@@ -5299,6 +5307,7 @@ fn closure_written_names(inout l: L, ex: Ex) -> ChunkSeq[u32] {
             }
         }
     }
+    return_vector[u32](inout l.ctx.types.work.ids, sink roots);
     written
 }
 
@@ -6023,7 +6032,7 @@ fn emit_handler_terms(
     resume: ActiveResume,
 ) -> u32 {
     let mut values = take_vector[u32](inout l.ctx.types.work.ids);
-    let no_payload = ChunkSeq::new[u32]();
+    let mut payload = take_vector[u32](inout l.ctx.types.work.ids);
     for i in 0..terms.len() {
         if let Option::Some(t) = terms.try_get(i) {
             let at = l.ast.ex(t.source);
@@ -6034,13 +6043,11 @@ fn emit_handler_terms(
             } else if t.kind == X_NAME {
                 expr(inout l, t.source)
             } else if t.kind == X_FIELD {
+                payload.clear();
                 if t.right == 1 {
-                    let mut one_payload = ChunkSeq::new[u32]();
-                    one_payload.push(u32_at(in values, t.left));
-                    lower_resumption(inout l, at, resume, in one_payload)
-                } else {
-                    lower_resumption(inout l, at, resume, in no_payload)
+                    payload.push(u32_at(in values, t.left));
                 }
+                lower_resumption(inout l, at, resume, in payload)
             } else {
                 let ops = l.operands.len();
                 put(inout l, w(t.symbol), Tag::Name);
@@ -6052,6 +6059,7 @@ fn emit_handler_terms(
         }
     }
     let checked_result = u32_at(in values, result);
+    return_vector[u32](inout l.ctx.types.work.ids, sink payload);
     return_vector[u32](inout l.ctx.types.work.ids, sink values);
     checked_result
 }
@@ -6667,7 +6675,6 @@ fn scalar_return_state(
     if state_name.kind != Pat::Bind {
         return Option::None;
     }
-    let mut bindings = ChunkSeq::with_capacity[u32](binder.n);
     let body_sym = if unit_result {
         if (body_name.kind != Pat::Wild && body_name.kind != Pat::Bind)
             || (body_name.kind == Pat::Bind && body_name.a == state_name.a)
@@ -6680,10 +6687,14 @@ fn scalar_return_state(
             return Option::None;
         }
         let sym = n32(body_name.a);
-        bindings.push(sym);
         sym
     };
-    bindings.push(n32(state_name.a));
+    let mut bindings = ChunkSeq::new[u32]();
+    let count = if unit_result { 1 } else { binder.n };
+    bindings.resize(count, n32(state_name.a));
+    if !unit_result {
+        let _ = bindings.try_set(0, body_sym);
+    }
     if !scalar_clause_term(in l, ret.body, in bindings.as_slice(), 0, native) {
         return Option::None;
     }

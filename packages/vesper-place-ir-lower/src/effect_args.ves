@@ -7,7 +7,7 @@
 
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types, default_type};
-use @vesper/check-data::util::{n32, w};
+use @vesper/check-data::util::{n32, return_vector, take_vector, w};
 use self::ast::{Ast, Ef, Ex, Hd, X_CALL, X_NAME};
 
 const NONE32: u32 = 4294967295;
@@ -22,14 +22,14 @@ const CALL_ROW_VAR_COUNT: u64 = 2;
 // A variable's words: its name, then its type.
 const CALL_VAR_WORDS: u64 = 2;
 
-fn word(in words: ChunkSeq[u64], i: u64) -> u64 {
+fn word(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(0)
 }
 
 // The first word of each row of `calls` (`calls_words`: the row count,
 // then per call its start, end, variable count and (name, type) pairs,
 // sorted by span).
-fn call_row_starts(in calls: ChunkSeq[u64]) -> ChunkSeq[u64] {
+fn call_row_starts(in calls: Slice[u64]) -> ChunkSeq[u64] {
     let mut starts = ChunkSeq::new[u64]();
     let count = word(in calls, 0);
     let mut at: u64 = 1;
@@ -42,7 +42,7 @@ fn call_row_starts(in calls: ChunkSeq[u64]) -> ChunkSeq[u64] {
 }
 
 // The first word of the row of the call at (s0, s1), or NONE64.
-fn find_call_row(in calls: ChunkSeq[u64], in starts: ChunkSeq[u64], s0: u64, s1: u64) -> u64 {
+fn find_call_row(in calls: Slice[u64], in starts: Slice[u64], s0: u64, s1: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = starts.len();
     loop {
@@ -71,7 +71,7 @@ fn find_call_row(in calls: ChunkSeq[u64], in starts: ChunkSeq[u64], s0: u64, s1:
 }
 
 // The type the call row at `row` gives the variable `name`, or NONE32.
-fn row_var(in calls: ChunkSeq[u64], row: u64, name: u32) -> u32 {
+fn row_var(in calls: Slice[u64], row: u64, name: u32) -> u32 {
     let count = word(in calls, row +% CALL_ROW_VAR_COUNT);
     for k in 0..count {
         let at = row +% CALL_ROW_HEAD +% k *% CALL_VAR_WORDS;
@@ -181,7 +181,7 @@ fn enclosing_handler(in a: Ast, ef: Ef, s0: u64, s1: u64) -> Option[Hd] {
 }
 
 // Whether `h` handles the instance with type arguments `tys`.
-fn handles_instance(in a: Ast, h: Hd, in tys: ChunkSeq[u32]) -> bool {
+fn handles_instance(in a: Ast, h: Hd, in tys: Slice[u32]) -> bool {
     if h.arg_ty_count != tys.len() {
         return false;
     }
@@ -197,7 +197,7 @@ fn handles_instance(in a: Ast, h: Hd, in tys: ChunkSeq[u32]) -> bool {
 // reaches the handler of the instance `tys`: the innermost handler whose
 // body encloses the call handles it, or, outside every handler of the
 // effect, every handler of the effect does.
-fn routes_by_name(in a: Ast, ef: Ef, e: Ex, in tys: ChunkSeq[u32]) -> bool {
+fn routes_by_name(in a: Ast, ef: Ef, e: Ex, in tys: Slice[u32]) -> bool {
     if let Option::Some(h) = enclosing_handler(in a, ef, e.s0, e.s1) {
         return handles_instance(in a, h, in tys);
     }
@@ -220,7 +220,7 @@ pub fn record_effect_arguments(
     inout types: Types,
     in calls: ChunkSeq[u64],
 ) {
-    record_arguments(inout a, in names, inout types, in calls, false);
+    record_arguments(inout a, in names, inout types, in calls.as_slice(), false);
 }
 
 // `record_effect_arguments` for the native backend, which routes an
@@ -234,18 +234,19 @@ pub fn record_native_effect_arguments(
     inout types: Types,
     in calls: ChunkSeq[u64],
 ) {
-    record_arguments(inout a, in names, inout types, in calls, true);
+    record_arguments(inout a, in names, inout types, in calls.as_slice(), true);
 }
 
 fn record_arguments(
     inout a: Ast,
     in names: Names,
     inout types: Types,
-    in calls: ChunkSeq[u64],
+    in calls: Slice[u64],
     native: bool,
 ) {
     let starts = call_row_starts(in calls);
-    let mut generics = ChunkSeq::new[u32]();
+    let mut generics = take_vector[u32](inout types.work.ids);
+    let mut tys = take_vector[u32](inout types.work.ids);
     for i in 0..a.gens.len() {
         match a.gens.try_get(i) {
             Option::Some(g) => generics.push(g.name),
@@ -274,11 +275,11 @@ fn record_arguments(
         if ef.generic_count == 0 {
             continue;
         }
-        let row = find_call_row(in calls, in starts, e.s0, e.s1);
+        let row = find_call_row(in calls, in starts.as_slice(), e.s0, e.s1);
         if row == NONE64 {
             continue;
         }
-        let mut tys = ChunkSeq::new[u32]();
+        tys.clear();
         for i in 0..ef.generic_count {
             let ty = row_var(in calls, row, a.egen(ef.generic_start +% i));
             if ty == NONE32 {
@@ -290,7 +291,9 @@ fn record_arguments(
             }
             tys.push(resolved);
         }
-        if tys.len() != ef.generic_count || (native && routes_by_name(in a, ef, e, in tys)) {
+        if tys.len() != ef.generic_count
+            || (native && routes_by_name(in a, ef, e, in tys.as_slice()))
+        {
             continue;
         }
         let start = a.xs.len();
@@ -302,4 +305,6 @@ fn record_arguments(
         annotated.m = tys.len();
         let _ = a.exs.try_set(id, annotated);
     }
+    return_vector[u32](inout types.work.ids, sink tys);
+    return_vector[u32](inout types.work.ids, sink generics);
 }

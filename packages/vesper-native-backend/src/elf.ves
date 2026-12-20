@@ -211,7 +211,7 @@ impl TextObject {
             return false;
         }
         let base = self.text.len();
-        let mut relocations = ChunkSeq::new[u64]();
+        let mark = self.relocations.len();
         for i in 0..(calls.len() / CALL_RELOCATION_WORDS) {
             let at = i *% CALL_RELOCATION_WORDS;
             let offset = word(in calls, at);
@@ -221,7 +221,10 @@ impl TextObject {
                     ARM64_CALL => R_AARCH64_CALL26,
                     ARM64_FUNCTION_GOT_PAGE | ARM64_GOT_PAGE => R_AARCH64_ADR_GOT_PAGE,
                     ARM64_FUNCTION_GOT_LOAD | ARM64_GOT_LOAD => R_AARCH64_LD64_GOT_LO12_NC,
-                    _ => return false,
+                    _ => {
+                        self.relocations.truncate(mark);
+                        return false;
+                    },
                 };
                 (kind, AARCH64_INSTRUCTION_BYTES, 0)
             } else {
@@ -229,18 +232,22 @@ impl TextObject {
                     PLT_CALL | WIN64_CALL | WIN64_FUNCTION_ADDRESS => PLT32,
                     RELATIVE_DATA => PC32,
                     X86_FUNCTION_GOT | GOT_DATA => GOTPCREL,
-                    _ => return false,
+                    _ => {
+                        self.relocations.truncate(mark);
+                        return false;
+                    },
                 };
                 (kind, PC32_FIELD_BYTES, 0 -% PC32_FIELD_BYTES)
             };
             if !fits(offset, width, code.len()) {
+                self.relocations.truncate(mark);
                 return false;
             }
-            relocations.push(TEXT);
-            relocations.push(base +% offset);
-            relocations.push(word(in calls, at +% CALL_RELOCATION_SYMBOL));
-            relocations.push(kind);
-            relocations.push(addend);
+            self.relocations.push(TEXT);
+            self.relocations.push(base +% offset);
+            self.relocations.push(word(in calls, at +% CALL_RELOCATION_SYMBOL));
+            self.relocations.push(kind);
+            self.relocations.push(addend);
         }
         self.symbols.push(TextSymbol {
             name: self.names.len(),
@@ -252,7 +259,7 @@ impl TextObject {
         });
         self.text.extend(in code);
         self.names.extend(in name);
-        self.relocations.extend(in relocations.as_slice());
+
         true
     }
 
@@ -833,8 +840,7 @@ fn write_object(
         +% (OUT_SLACK_BYTES +% (section_count *% SECTION_HEADER_BYTES));
     let mut r#out = ChunkSeq::with_capacity[u8](estimate);
     header(inout r#out, machine, elf_flags);
-    let mut names = ChunkSeq::new[u8]();
-    names.push(0);
+
     let mut sections = ChunkSeq::with_capacity[Layout](section_count);
     let mut next_index: u64 = 1;
     let mut payload: u64 = 0;
@@ -867,7 +873,7 @@ fn write_object(
             }
             layout.index = next_index;
             next_index = next_index +% 1;
-            layout.name = append_name(inout names, in section_name(ordinal).as_bytes());
+
             if ordinal == BSS {
                 layout.offset = align_up(r#out.len(), alignment);
             } else {
@@ -895,7 +901,7 @@ fn write_object(
         Option::None => return ChunkSeq::new[u8](),
     };
     let frame_index = next_index;
-    let mut frame_name = 0;
+
     let mut frame_offset = 0;
     let mut frame_size = 0;
     let mut frame_relocs = ChunkSeq::new[u64]();
@@ -903,11 +909,12 @@ fn write_object(
         if extended && subsections.is_empty() && functions.len() != (extra *% FUNCTION_WORDS) {
             return ChunkSeq::new[u8]();
         }
-        let frame = frame_section(in functions, in programs, aarch64, true, inout frame_relocs);
+        let (frame, offsets) = frame_section(in functions, in programs, aarch64, true);
+        frame_relocs = offsets;
         if frame.is_empty() {
             return ChunkSeq::new[u8]();
         }
-        frame_name = append_name(inout names, in ".eh_frame".as_bytes());
+
         frame_offset = pad(inout r#out, ELF_WORD_ALIGNMENT);
         frame_size = frame.len();
         r#out.extend(in frame.as_slice());
@@ -1003,7 +1010,7 @@ fn write_object(
         if r#out.len() != start {
             layout.rela_offset = start;
             layout.rela_size = r#out.len() -% start;
-            layout.rela_name = append_name(inout names, in relocation_name(ordinal).as_bytes());
+
             let _ = sections.try_set(ordinal, layout);
             next_index = next_index +% 1;
         }
@@ -1011,11 +1018,10 @@ fn write_object(
     if extended && cursor != words.len() {
         return ChunkSeq::new[u8]();
     }
-    let mut frame_rela_name = 0;
+
     let mut frame_rela_offset = 0;
     let mut frame_rela_size = 0;
     if unwind {
-        frame_rela_name = append_name(inout names, in ".rela.eh_frame".as_bytes());
         frame_rela_offset = pad(inout r#out, ELF_WORD_ALIGNMENT);
         let kind = if aarch64 {
             R_AARCH64_PREL32
@@ -1060,11 +1066,39 @@ fn write_object(
     let strings = r#out.len();
     r#out.extend(in symbols.names.as_slice());
     let section_names = r#out.len();
-    let symtab_name = append_name(inout names, in ".symtab".as_bytes());
-    let strings_name = append_name(inout names, in ".strtab".as_bytes());
-    let stack_name = append_name(inout names, in ".note.GNU-stack".as_bytes());
-    let section_names_name = append_name(inout names, in ".shstrtab".as_bytes());
-    r#out.extend(in names.as_slice());
+    // Write the section-name table directly in header order.
+    r#out.push(0);
+    for ordinal in 0..section_count {
+        if let Option::Some(layout) = sections.try_get_mut(ordinal) {
+            if layout.index != 0 {
+                layout.name = append_name(inout r#out, in section_name(ordinal).as_bytes())
+                    -% section_names;
+            }
+        }
+    }
+    let frame_name = if unwind {
+        append_name(inout r#out, in ".eh_frame".as_bytes()) -% section_names
+    } else {
+        0
+    };
+    for ordinal in 0..section_count {
+        if let Option::Some(layout) = sections.try_get_mut(ordinal) {
+            if layout.rela_size != 0 {
+                layout.rela_name = append_name(inout r#out, in relocation_name(ordinal).as_bytes())
+                    -% section_names;
+            }
+        }
+    }
+    let frame_rela_name = if unwind {
+        append_name(inout r#out, in ".rela.eh_frame".as_bytes()) -% section_names
+    } else {
+        0
+    };
+    let symtab_name = append_name(inout r#out, in ".symtab".as_bytes()) -% section_names;
+    let strings_name = append_name(inout r#out, in ".strtab".as_bytes()) -% section_names;
+    let stack_name = append_name(inout r#out, in ".note.GNU-stack".as_bytes()) -% section_names;
+    let section_names_name = append_name(inout r#out, in ".shstrtab".as_bytes()) -% section_names;
+    let names_len = r#out.len() -% section_names;
 
     let total_sections = names_section +% 1;
     if total_sections >= Shn::Loreserve {
@@ -1189,7 +1223,7 @@ fn write_object(
         Sht::Strtab,
         0,
         section_names,
-        names.len(),
+        names_len,
         0,
         0,
         1,

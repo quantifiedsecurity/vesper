@@ -31,6 +31,10 @@ const BARRIER: u32 = 4294967294;
 
 // What the screen keeps between blocks: place texts and per-symbol marks.
 pub struct Screen {
+    seen: ChunkSeq[u32],
+    places: ChunkSeq[u32],
+    isym: ChunkSeq[u32],
+    states: ChunkSeq[u64],
     pn: Names,
     buf: ChunkSeq[u8],
     // name symbol -> 1 for the function's locals
@@ -55,6 +59,11 @@ pub fn screen_new(names_len: u64) -> Screen {
     let mut lmark: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](names_len);
     lmark.resize(names_len, 0);
     Screen {
+        seen: ChunkSeq::new[u32](),
+        places: ChunkSeq::new[u32](),
+        isym: ChunkSeq::new[u32](),
+        states: ChunkSeq::new[u64](),
+
         pn: names_new(),
         buf: ChunkSeq::new[u8](),
         lmark,
@@ -105,7 +114,7 @@ fn grow32(inout s: ChunkSeq[u32], n: u64) {
 
 // `block_may_improve`. Uses `pidx` as the seen set and clears it.
 fn may_improve(in p: Program, in names: Names, inout sc: Screen, bk: BlockRow) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    sc.seen.clear();
     let mut found = false;
     for k in 0..bk.ic {
         let i = p.inst(add(bk.i0, k));
@@ -121,11 +130,11 @@ fn may_improve(in p: Program, in names: Names, inout sc: Screen, bk: BlockRow) -
         }
         if !was {
             sc.pidx.try_set(w(s), 0);
-            seen.push(s);
+            sc.seen.push(s);
         }
     }
-    for k in 0..seen.len() {
-        sc.pidx.try_set(w(at32(in seen, k)), NONE);
+    for k in 0..sc.seen.len() {
+        sc.pidx.try_set(w(at32(in sc.seen, k)), NONE);
     }
     found
 }
@@ -176,21 +185,13 @@ fn step_from(in sc: Screen, t: u64) -> u64 {
 
 // The walk of one scalar sink read of place `pi` from state `input`:
 // 1 when the block can improve, 0 to go on (the walk's states reached).
-fn walk(
-    in sc: Screen,
-    input: u64,
-    pi: u32,
-    entry: u64,
-    in places: ChunkSeq[u32],
-    limit: u64,
-    inout states: ChunkSeq[u64],
-) -> bool {
+fn walk(inout sc: Screen, input: u64, pi: u32, entry: u64, limit: u64) -> bool {
     let mut s = input;
     loop {
         if reached(in sc, s, pi) {
             return true;
         }
-        states.push(s);
+        sc.states.push(s);
         let k = step_kind(in sc, s);
         if k == NONE {
             if s == entry {
@@ -204,11 +205,11 @@ fn walk(
         if k == pi {
             return true;
         }
-        if overlaps(in sc.pn, at32(in places, w(k)), at32(in places, w(pi))) {
+        if overlaps(in sc.pn, at32(in sc.places, w(k)), at32(in sc.places, w(pi))) {
             return false;
         }
         s = step_from(in sc, s);
-        if states.len() > limit {
+        if sc.states.len() > limit {
             // A cycle of states; let the pass decide.
             return true;
         }
@@ -216,7 +217,7 @@ fn walk(
     false
 }
 
-fn reset(inout sc.{head, kind, pidx, rn, rp, touched, used}: Screen, in places: ChunkSeq[u32]) {
+fn reset(inout sc.{head, kind, pidx, rn, rp, touched, used, places}: Screen) {
     for k in 0..sc.touched.len() {
         let t = sc.touched.try_get(k).unwrap_or(0);
         sc.kind.try_set(t, NONE);
@@ -226,8 +227,8 @@ fn reset(inout sc.{head, kind, pidx, rn, rp, touched, used}: Screen, in places: 
     sc.touched.clear();
     sc.rp.clear();
     sc.rn.clear();
-    for k in 0..places.len() {
-        sc.pidx.try_set(w(at32(in places, k)), NONE);
+    for k in 0..sc.places.len() {
+        sc.pidx.try_set(w(at32(in sc.places, k)), NONE);
     }
 }
 
@@ -241,31 +242,31 @@ fn can_improve(
     bk: BlockRow,
 ) -> bool {
     // The block's place table: place symbol -> index by first appearance.
-    let mut places: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut isym: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](bk.ic);
+    sc.places.clear();
+    sc.isym.clear();
     for k in 0..bk.ic {
         let i = p.inst(add(bk.i0, k));
         let mut s = place_of(in p, in names, inout sc, i);
         if s != NONE {
             grow32(inout sc.pidx, sc.pn.len());
             if at32(in sc.pidx, w(s)) == NONE {
-                sc.pidx.try_set(w(s), n32(places.len()));
-                places.push(s);
+                sc.pidx.try_set(w(s), n32(sc.places.len()));
+                sc.places.push(s);
             }
         } else if is_sink_read(in p, i) && is_scalar(in cls, i.ty) {
             // A sink read of a non-local looks its place up.
             s = place_text(in p, in names, inout sc.pn, inout sc.buf, i);
             grow32(inout sc.pidx, sc.pn.len());
         }
-        isym.push(s);
+        sc.isym.push(s);
     }
     let entry = block_entry(in p, bk);
     let limit = inc(bk.ic);
-    let mut states: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sc.states.clear();
     let mut keep = false;
     for k in 0..bk.ic {
         let i = p.inst(add(bk.i0, k));
-        let s = at32(in isym, k);
+        let s = at32(in sc.isym, k);
         if is_sink_read(in p, i) && is_scalar(in cls, i.ty) && s != NONE {
             let pi = at32(in sc.pidx, w(s));
             if pi != NONE {
@@ -273,13 +274,13 @@ fn can_improve(
                     keep = true;
                     break;
                 }
-                states.clear();
-                if walk(in sc, i.tin, pi, entry, in places, limit, inout states) {
+                sc.states.clear();
+                if walk(inout sc, i.tin, pi, entry, limit) {
                     keep = true;
                     break;
                 }
-                for j in 0..states.len() {
-                    let t = states.try_get(j).unwrap_or(0);
+                for j in 0..sc.states.len() {
+                    let t = sc.states.try_get(j).unwrap_or(0);
                     reach(inout sc, t, pi);
                 }
             }
@@ -318,7 +319,7 @@ fn can_improve(
             sc.kind.try_set(i.tout, step);
         }
     }
-    reset(inout sc, in places);
+    reset(inout sc);
     keep
 }
 

@@ -41,7 +41,7 @@ use @vesper/tool-kit::{
     io_message,
     parse_decimal,
     push_decimal,
-    read_bounded,
+    read_limited,
     report_error,
     same,
     starts_with_byte,
@@ -61,6 +61,7 @@ use @vesper-std/fs::{
     remove_file,
     rename_path,
     write_path,
+    write_stderr,
 };
 use @vesper-std/process::{
     ExitStatus,
@@ -69,6 +70,7 @@ use @vesper-std/process::{
     arg_bytes,
     command_path,
     cwd,
+    discard,
     release,
     spawn,
     success,
@@ -302,10 +304,8 @@ fn joined(in base: Slice[u8], in rest: Str) -> ChunkSeq[u8] {
     join(in base, in rest.as_bytes())
 }
 
-// What follows `prefix` at the start of `text`.
-fn after_prefix(in text: Slice[u8], in prefix: Str) -> Slice[u8] {
-    let skip = prefix.as_bytes().len();
-    text[skip..text.len()]
+fn prefix_len(in prefix: Str) -> u64 {
+    prefix.as_bytes().len()
 }
 
 // `base` then `suffix`, with no separator.
@@ -332,34 +332,34 @@ fn ends_with(in text: Slice[u8], in suffix: Str) -> bool {
     same(in text[text.len() -% tail.len()..text.len()], in tail)
 }
 
-// Everything before the last `/`, or all of `path` when it has none.
-fn parent_of(in path: Slice[u8]) -> Slice[u8] {
+// Offset of the final slash, or path length for a bare name.
+fn parent_end(in path: Slice[u8]) -> u64 {
     let mut at = path.len();
     for i in 0..path.len() {
         if byte_at(in path, i) == SLASH {
             at = i;
         }
     }
-    path[0..at]
+    at
 }
 
-// Everything after the last `/`.
-fn name_of(in path: Slice[u8]) -> Slice[u8] {
+// Offset of the name following the final slash.
+fn name_start(in path: Slice[u8]) -> u64 {
     let mut at: u64 = 0;
     for i in 0..path.len() {
         if byte_at(in path, i) == SLASH {
             at = i +% 1;
         }
     }
-    path[at..path.len()]
+    at
 }
 
 fn is_space(byte: u8) -> bool {
     byte == SPACE || byte == LINE_FEED || byte == CARRIAGE_RETURN || byte == TAB
 }
 
-// `text` without the white space at either end.
-pub fn trimmed(in text: Slice[u8]) -> Slice[u8] {
+// Bounds of the text without whitespace at either end.
+pub fn trim_bounds(in text: Slice[u8]) -> (u64, u64) {
     let mut start: u64 = 0;
     let mut end = text.len();
     while start < end && is_space(byte_at(in text, start)) {
@@ -368,7 +368,12 @@ pub fn trimmed(in text: Slice[u8]) -> Slice[u8] {
     while end > start && is_space(byte_at(in text, end -% 1)) {
         end = end -% 1;
     }
-    text[start..end]
+    (start, end)
+}
+
+fn trimmed_is(in text: Slice[u8], in expected: Slice[u8]) -> bool {
+    let (start, end) = trim_bounds(in text);
+    same(in text[start..end], in expected)
 }
 
 fn is_digits(in text: Slice[u8]) -> bool {
@@ -421,11 +426,30 @@ fn fail(in message: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     false
 }
 
+// Assemble the diagnostic and its prefix in the same buffer for one write.
+fn report_line() -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "vesper: ".as_bytes());
+    line
+}
+
+fn finish_error(sink line: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut message = line;
+    message.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stderr(in message.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    false
+}
+
 fn fail_with(in what: Str, in detail: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut message: ChunkSeq[u8] = report_line();
     message.extend(in what.as_bytes());
     message.extend(in detail);
-    fail(in message.as_slice())
+    finish_error(sink message)
 }
 
 fn fail_text(in what: Str) -> bool eff [Ffi[StdFs]] {
@@ -433,25 +457,26 @@ fn fail_text(in what: Str) -> bool eff [Ffi[StdFs]] {
 }
 
 fn io_failed(in path: Slice[u8], error: IoError) -> bool eff [Ffi[StdFs]] {
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut message: ChunkSeq[u8] = report_line();
     io_message(in path, error, inout message);
-    fail(in message.as_slice())
+    finish_error(sink message)
 }
 
 // ---- Files -------------------------------------------------------------------
 
 fn read_file(in path: Slice[u8], inout data: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if read_bounded(in path, READ_LIMIT, inout data, inout message) {
-        return true;
+    match read_limited(in path, READ_LIMIT, inout data) {
+        Option::Some(error) => io_failed(in path, error),
+        Option::None => true,
     }
-    fail(in message.as_slice())
 }
 
 // The file's bytes, or false (without a report) when it cannot be read.
 fn read_quiet(in path: Slice[u8], inout data: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    read_bounded(in path, READ_LIMIT, inout data, inout message)
+    match read_limited(in path, READ_LIMIT, inout data) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
 }
 
 fn try_make_directory(in path: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
@@ -562,7 +587,7 @@ fn file_size(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
 }
 
 // The current directory, or the error that stopped it.
-fn try_current_dir(inout here: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs], Ffi[StdEnv]] {
+fn try_current_dir(inout here: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdEnv]] {
     handle Fail[IoError] in {
         here = current_dir_bytes();
         let none: Option[IoError] = Option::None;
@@ -634,7 +659,7 @@ fn copy_entry(in line: Slice[u8], in stage: Slice[u8]) -> bool eff [Ffi[StdFs]] 
         return fail_with("invalid Stage 2 source path ", in relative);
     }
     let destination = join(in stage, in relative);
-    if !make_directory(in parent_of(in destination.as_slice())) {
+    if !make_directory(in destination[0..parent_end(in destination.as_slice())]) {
         return false;
     }
     copy_file(in source, in destination.as_slice())
@@ -739,13 +764,13 @@ fn reservation(bytes: u64) -> ChunkSeq[u8] {
 
 fn sh7_backend() -> bool eff [Ffi[StdEnv]] {
     match var_bytes(in BACKEND_ENV) {
-        Option::Some(name) => same(in trimmed(in name.as_slice()), in BACKEND_SH7.as_bytes()),
+        Option::Some(name) => trimmed_is(in name.as_slice(), in BACKEND_SH7.as_bytes()),
         Option::None => false,
     }
 }
 
 // Run `c` in directory `dir`.
-fn enter(inout c: ProcCommand, in dir: Slice[u8]) {
+fn enter(inout c.{dir, has_dir, nul}: ProcCommand, in dir: Slice[u8]) {
     match String::from_utf8(in dir) {
         Option::Some(text) => cwd(inout c, in text.as_str()),
         Option::None => (),
@@ -809,7 +834,7 @@ fn run_build(in job: BuildJob, in stage: Slice[u8]) -> bool
     if !make_directory(in staged.as_slice()) {
         return false;
     }
-    let file = name_of(in job.output.as_slice());
+    let file = job.output[name_start(in job.output.as_slice())..job.output.len()];
     let mut c = command_path(in job.wasmtime.as_slice());
     arg(inout c, in WASMTIME_RUN);
     // Bazel's sandbox cannot write to Wasmtime's per-user cache.
@@ -872,7 +897,7 @@ fn run_build(in job: BuildJob, in stage: Slice[u8]) -> bool
         }
     }
     if !succeeded {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut message: ChunkSeq[u8] = report_line();
         message.extend(in "Stage 2 did not produce ".as_bytes());
         message.extend(in job.output.as_slice());
         message.extend(in " (".as_bytes());
@@ -882,7 +907,7 @@ fn run_build(in job: BuildJob, in stage: Slice[u8]) -> bool
             message.push(LINE_FEED);
             message.extend(in diagnostic.as_slice());
         }
-        return fail(in message.as_slice());
+        return finish_error(sink message);
     }
     rename_file(in produced.as_slice(), in job.output.as_slice())
 }
@@ -902,7 +927,7 @@ fn stage2_build(in args: Arguments, precompiled: bool) -> bool
     if !build_job(in args, precompiled, inout job) {
         return false;
     }
-    if name_of(in job.output.as_slice()).is_empty() {
+    if name_start(in job.output.as_slice()) == job.output.len() {
         return fail_text("Stage 2 output must have a file name");
     }
     let stage = suffixed(in job.output.as_slice(), SCRATCH_SUFFIX);
@@ -966,7 +991,7 @@ fn object_path(in job: ExeJob) -> ChunkSeq[u8] {
 
 // One run of the exe builder: `phase` over the tree and the files earlier runs parked.
 fn run_phase(in job: ExeJob, in phase: Str, inout outcome: Outcome) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
     let status_path = joined(in job.scratch.as_slice(), STATUS_NAME);
     remove_file_quiet(in status_path.as_slice());
     let object = object_path(in job);
@@ -1062,8 +1087,7 @@ fn consumed_suffix(in phase: Str) -> Str {
 }
 
 // The `generics` phase until the last batch is merged, then the object.
-fn run_generics(in job: ExeJob, inout outcome: Outcome) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+fn run_generics(in job: ExeJob, inout outcome: Outcome) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let object = object_path(in job);
     // A cursor left by an earlier build would resume the middle of this one.
     let cursor = suffixed(in object.as_slice(), CURSOR_SUFFIX);
@@ -1077,19 +1101,18 @@ fn run_generics(in job: ExeJob, inout outcome: Outcome) -> bool
         if outcome.reason != OBJECT_PARKED {
             return true;
         }
-        let answer = trimmed(in outcome.error.as_slice());
-        if same(in answer, in BATCHES_DONE.as_bytes()) {
+        let (start, end) = trim_bounds(in outcome.error.as_slice());
+        if same(in outcome.error[start..end], in BATCHES_DONE.as_bytes()) {
             return run_phase(in job, PHASE_OBJECT_BATCHED, inout outcome);
         }
-        if !same(in answer, in BATCHES_MORE.as_bytes()) {
-            return fail_with("the generics phase answered ", in answer);
+        if !same(in outcome.error[start..end], in BATCHES_MORE.as_bytes()) {
+            return fail_with("the generics phase answered ", in outcome.error[start..end]);
         }
     }
     fail_text("the generics phase did not finish")
 }
 
-fn run_phases(in job: ExeJob, inout outcome: Outcome) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+fn run_phases(in job: ExeJob, inout outcome: Outcome) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     if !run_phase(in job, PHASE_REQUEST, inout outcome) {
         return false;
     }
@@ -1115,7 +1138,7 @@ fn run_phases(in job: ExeJob, inout outcome: Outcome) -> bool
             remove_file_quiet(in spent.as_slice());
         }
         if same(in phase.as_bytes(), in PHASE_MAIN.as_bytes()) {
-            batches = same(in trimmed(in outcome.error.as_slice()), in BATCH_PROTOCOL.as_bytes());
+            batches = trimmed_is(in outcome.error.as_slice(), in BATCH_PROTOCOL.as_bytes());
         }
     }
     fail_text("the last phase parked its result")
@@ -1127,7 +1150,7 @@ fn run_phases(in job: ExeJob, inout outcome: Outcome) -> bool
 // module would compile all of it again. A failed compile keeps the raw module,
 // which runs the same, only slower.
 fn precompile_builder(in job: ExeJob, inout result: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
     let target = joined(in job.scratch.as_slice(), PRECOMPILED_NAME);
     remove_file_quiet(in target.as_slice());
     let mut c = command_path(in job.runtime.as_slice());
@@ -1174,7 +1197,7 @@ fn parse_plan(in text: Slice[u8], in root: Slice[u8], inout plan: Plan) -> bool 
             return fail_with("SH7 link plan depends on Cranelift: ", in line);
         }
         if starts_with(in line, PLAN_LIBRARY) {
-            let rest = after_prefix(in line, PLAN_LIBRARY);
+            let rest = line[prefix_len(in PLAN_LIBRARY)..line.len()];
             // `<name> <mode>`: the mode follows the last space.
             let mut space = rest.len();
             for i in 0..rest.len() {
@@ -1196,11 +1219,11 @@ fn parse_plan(in text: Slice[u8], in root: Slice[u8], inout plan: Plan) -> bool 
             plan.name_ends.push(plan.names.len());
             plan.statics.push(byte_at(in mode, 0) == PLAN_STATIC);
         } else if starts_with(in line, PLAN_OBJECT) {
-            let path = after_prefix(in line, PLAN_OBJECT);
+            let path = line[prefix_len(in PLAN_OBJECT)..line.len()];
             if !starts_with(in path, GUEST_ROOT_PREFIX) {
                 return fail_with("link plan object is not under /w: ", in path);
             }
-            let relative = after_prefix(in path, GUEST_ROOT_PREFIX);
+            let relative = path[prefix_len(in GUEST_ROOT_PREFIX)..path.len()];
             if !valid_plan_path(in relative) {
                 return fail_with("link plan object escapes the tree: ", in path);
             }
@@ -1232,7 +1255,7 @@ fn valid_plan_path(in path: Slice[u8]) -> bool {
     true
 }
 
-fn segment_start(in ends: ChunkSeq[u64], i: u64) -> u64 {
+fn segment_start(in ends: Slice[u64], i: u64) -> u64 {
     if i == 0 {
         0
     } else {
@@ -1267,7 +1290,8 @@ fn search_directories(inout dirs: ChunkSeq[u8], inout ends: ChunkSeq[u64]) eff [
 // `cc`, as `vesper build` does (`vsys_commands::link_executable`).
 fn link_executable(
     in object: Slice[u8],
-    in plan: Plan,
+    sink plan: Plan,
+    inout filename: ChunkSeq[u8],
     in scratch: Slice[u8],
     in exe: Slice[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
@@ -1275,23 +1299,22 @@ fn link_executable(
         return false;
     }
     let macos = os() == os_macos();
-    let mut compiled: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut compiled_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut linker = command_path(in LINKER.as_bytes());
+    arg_bytes(inout linker, in object);
     for i in 0..plan.object_ends.len() {
-        let from = segment_start(in plan.object_ends, i);
+        let from = segment_start(in plan.object_ends.as_slice(), i);
         let to = plan.object_ends.try_get(i).unwrap_or(from);
         let object_bytes = plan.objects.as_slice();
         let source = object_bytes[from..to];
         if ends_with(in source, PREBUILT_OBJECT_SUFFIX) {
-            compiled.extend(in source);
-            compiled_ends.push(compiled.len());
+            arg_bytes(inout linker, in source);
             continue;
         }
-        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        name.extend(in COMPILED_PREFIX.as_bytes());
-        push_decimal(inout name, i);
-        name.extend(in PREBUILT_OBJECT_SUFFIX.as_bytes());
-        let target = join(in scratch, in name.as_slice());
+        filename.clear();
+        filename.extend(in COMPILED_PREFIX.as_bytes());
+        push_decimal(inout filename, i);
+        filename.extend(in PREBUILT_OBJECT_SUFFIX.as_bytes());
+        let target = join(in scratch, in filename.as_slice());
         let mut c = command_path(in LINKER.as_bytes());
         if ends_with(in source, C_SOURCE_SUFFIX) {
             // Included C files (notably BLAKE3) use __FILE__ in assertions:
@@ -1299,11 +1322,11 @@ fn link_executable(
             // embedded in the executable.
             arg(inout c, in LINK_OPTIMIZE);
             arg(inout c, in LINK_COMPILE);
-            let mut local: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            local.extend(in "./".as_bytes());
-            local.extend(in name_of(in source));
-            arg_bytes(inout c, in local.as_slice());
-            enter(inout c, in parent_of(in source));
+            filename.clear();
+            filename.extend(in "./".as_bytes());
+            filename.extend(in source[name_start(in source)..source.len()]);
+            arg_bytes(inout c, in filename.as_slice());
+            enter(inout c, in source[0..parent_end(in source)]);
         } else {
             arg(inout c, in LINK_COMPILE);
             arg_bytes(inout c, in source);
@@ -1312,36 +1335,33 @@ fn link_executable(
         arg_bytes(inout c, in target.as_slice());
         let ran = run_command(sink c);
         if !ran.ok {
+            discard(sink linker);
             return fail_with("cc failed on ", in source);
         }
-        compiled.extend(in target.as_slice());
-        compiled_ends.push(compiled.len());
+        arg_bytes(inout linker, in target.as_slice());
     }
-    let mut dirs: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut dir_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // All object arguments are copied into the command. Reuse the packed
+    // path storage and offsets for the library search directories.
+    let mut dirs = plan.objects;
+    let mut dir_ends = plan.object_ends;
+    dirs.clear();
+    dir_ends.clear();
     search_directories(inout dirs, inout dir_ends);
-    let mut c = command_path(in LINKER.as_bytes());
-    arg_bytes(inout c, in object);
-    for i in 0..compiled_ends.len() {
-        let from = segment_start(in compiled_ends, i);
-        let to = compiled_ends.try_get(i).unwrap_or(from);
-        let compiled_bytes = compiled.as_slice();
-        arg_bytes(inout c, in compiled_bytes[from..to]);
-    }
+    let mut c = linker;
     arg(inout c, in LINK_OUTPUT);
     arg_bytes(inout c, in exe);
     if macos && arch() == arch_aarch64() {
         arg(inout c, in LINK_ADHOC_CODESIGN);
     }
     for i in 0..dir_ends.len() {
-        let from = segment_start(in dir_ends, i);
+        let from = segment_start(in dir_ends.as_slice(), i);
         let to = dir_ends.try_get(i).unwrap_or(from);
         arg(inout c, in LINK_SEARCH);
         let dir_bytes = dirs.as_slice();
         arg_bytes(inout c, in dir_bytes[from..to]);
     }
     for i in 0..plan.name_ends.len() {
-        let from = segment_start(in plan.name_ends, i);
+        let from = segment_start(in plan.name_ends.as_slice(), i);
         let to = plan.name_ends.try_get(i).unwrap_or(from);
         let name_bytes = plan.names.as_slice();
         let name = name_bytes[from..to];
@@ -1352,7 +1372,7 @@ fn link_executable(
                 if !archive.is_empty() {
                     break;
                 }
-                let dir_from = segment_start(in dir_ends, k);
+                let dir_from = segment_start(in dir_ends.as_slice(), k);
                 let dir_to = dir_ends.try_get(k).unwrap_or(dir_from);
                 let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 let dir_bytes = dirs.as_slice();
@@ -1370,16 +1390,16 @@ fn link_executable(
             arg_bytes(inout c, in archive.as_slice());
         } else if statically && !macos {
             arg(inout c, in LINK_STATIC_BEGIN);
-            let mut flag: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            flag.extend(in LINK_LIBRARY.as_bytes());
-            flag.extend(in name);
-            arg_bytes(inout c, in flag.as_slice());
+            filename.clear();
+            filename.extend(in LINK_LIBRARY.as_bytes());
+            filename.extend(in name);
+            arg_bytes(inout c, in filename.as_slice());
             arg(inout c, in LINK_STATIC_END);
         } else {
-            let mut flag: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            flag.extend(in LINK_LIBRARY.as_bytes());
-            flag.extend(in name);
-            arg_bytes(inout c, in flag.as_slice());
+            filename.clear();
+            filename.extend(in LINK_LIBRARY.as_bytes());
+            filename.extend(in name);
+            arg_bytes(inout c, in filename.as_slice());
         }
     }
     if !plan.name_ends.is_empty() && !macos {
@@ -1426,14 +1446,14 @@ fn run_exe(
         return false;
     }
     if outcome.reason != OBJECT_BUILT {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut message: ChunkSeq[u8] = report_line();
         message.extend(in "the exe builder declined ".as_bytes());
         message.extend(in job.package.as_slice());
         message.extend(in " (object reason ".as_bytes());
         push_decimal(inout message, outcome.reason);
         message.extend(in "): ".as_bytes());
         message.extend(in outcome.error.as_slice());
-        return fail(in message.as_slice());
+        return finish_error(sink message);
     }
     let object = object_path(in job);
     if file_size(in object.as_slice()) == 0 {
@@ -1464,11 +1484,15 @@ fn run_exe(
     if !make_directory(in linked_directory.as_slice()) {
         return false;
     }
-    let linked = join(in linked_directory.as_slice(), in name_of(in output));
+    let linked = join(
+        in linked_directory.as_slice(),
+        in output[name_start(in output)..output.len()],
+    );
     let link_scratch = joined(in stage, LINK_SCRATCH_DIRECTORY);
     if !link_executable(
         in object.as_slice(),
-        in plan,
+        sink plan,
+        inout plan_text,
         in link_scratch.as_slice(),
         in linked.as_slice(),
     ) {
@@ -1490,7 +1514,7 @@ fn stage2_exe(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[
     if !absolute(in output_argument.as_slice(), inout output) {
         return false;
     }
-    if name_of(in output.as_slice()).is_empty() {
+    if name_start(in output.as_slice()) == output.len() {
         return fail_text("shipping needs an output file name");
     }
     let mut target: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1523,8 +1547,7 @@ fn stage2_exe(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[
         job.precompiled = true;
     } else {
         let disabled = match var_bytes(in PRECOMPILE_ENV) {
-            Option::Some(value) =>
-                same(in trimmed(in value.as_slice()), in PRECOMPILE_OFF.as_bytes()),
+            Option::Some(value) => trimmed_is(in value.as_slice(), in PRECOMPILE_OFF.as_bytes()),
             Option::None => false,
         };
         let mut compiled: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1747,7 +1770,7 @@ fn run_port_builder(
     flag: Str,
     inout status: PortStatus,
     inout note: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let root = joined(in stage, ROOT_DIRECTORY);
     let products = joined(in stage, BUILD_OUTPUT_DIRECTORY);
     let status_path = joined(in products.as_slice(), PORT_STATUS_FILE);
@@ -1834,7 +1857,8 @@ fn first_refusal(in status: PortStatus, in object: Slice[u8], inout text: ChunkS
             break;
         }
     }
-    text.extend(in trimmed(in all[0..stop]));
+    let (start, end) = trim_bounds(in all[0..stop]);
+    text.extend(in all[start..end]);
 }
 
 // Move the staged output `name` to `destination`.
@@ -1849,9 +1873,9 @@ fn place_output(in products: Slice[u8], name: Str, in destination: Slice[u8], sh
             in name.as_bytes(),
         );
     }
-    // A bare file name has no directory to make: `parent_of` answers the
+    // A bare file name has no directory to make: `parent_end` answers the
     // whole name when there is no `/`.
-    let directory = parent_of(in destination);
+    let directory = destination[0..parent_end(in destination)];
     if directory.len() < destination.len() && !make_directory(in directory) {
         return false;
     }
@@ -1866,7 +1890,7 @@ fn try_stage2_port(
     in stage: Slice[u8],
     sh7: bool,
     inout note: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     // A scratch directory an interrupted build left would block this one.
     remove_tree_quiet(in stage);
     let root = joined(in stage, ROOT_DIRECTORY);
@@ -1900,17 +1924,18 @@ fn try_stage2_port(
     }
     // A request big enough to run as phases builds its object in a second
     // process: the first one's memory is gone before the object phase grows.
-    if status.object == PORT_OBJECT_PHASES_PENDING && status.export == PORT_BUILT {
-        if !run_port_builder(
+    if status.object == PORT_OBJECT_PHASES_PENDING
+        && status.export == PORT_BUILT
+        && !run_port_builder(
             in job,
             in stage,
             in guest_package.as_slice(),
             FLAG_OBJECT_ONLY,
             inout status,
             inout note,
-        ) {
-            return false;
-        }
+        )
+    {
+        return false;
     }
     if status.export != PORT_BUILT || status.object != PORT_BUILT {
         note.extend(in "export reason ".as_bytes());
@@ -1942,7 +1967,7 @@ fn try_stage2_port(
 }
 
 // The reference compiler's `vesper build --lib` of the same port.
-fn run_reference_compiler(in job: PortJob) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+fn run_reference_compiler(in job: PortJob) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     if job.vesper.is_empty() {
         return fail_with(OPTION_VESPER, in " is required".as_bytes());
     }
@@ -1968,19 +1993,19 @@ fn run_reference_compiler(in job: PortJob) -> bool eff [Ffi[StdFs], Ffi[StdProce
     }
     let ran = run_command(sink c);
     if !ran.ok {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut message: ChunkSeq[u8] = report_line();
         message.extend(in job.vesper.as_slice());
         message.extend(in " failed (".as_bytes());
         message.extend(in ran.detail.as_slice());
         message.push(CLOSE_PAREN);
-        return fail(in message.as_slice());
+        return finish_error(sink message);
     }
     true
 }
 
 fn env_is(name: Str, expected: Str) -> bool eff [Ffi[StdEnv]] {
     match var_bytes(in name) {
-        Option::Some(value) => same(in trimmed(in value.as_slice()), in expected.as_bytes()),
+        Option::Some(value) => trimmed_is(in value.as_slice(), in expected.as_bytes()),
         Option::None => false,
     }
 }
@@ -2024,7 +2049,7 @@ fn port_object(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi
                 "SH7 qualification requires the raw port builder, not a precompiled artifact"
             );
         }
-        if var_bytes(in SERIAL_ENV).is_some() {
+        if let Option::Some(_) = var_bytes(in SERIAL_ENV) {
             return fail_text("VESPER_STAGE2_SERIAL is not supported by the port-object mode");
         }
         if !can_build {
@@ -2041,26 +2066,14 @@ fn port_object(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi
     }
     if can_build {
         let stage = suffixed(in job.object.as_slice(), SCRATCH_SUFFIX);
-        let mut note: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let built = try_stage2_port(in job, in stage.as_slice(), sh7, inout note);
-        remove_tree_quiet(in stage.as_slice());
-        if built {
-            return true;
-        }
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut message: ChunkSeq[u8] = report_line();
         if sh7 {
             message.extend(in "the Stage 2 port builder did not build ".as_bytes());
             message.extend(in job.library.as_slice());
             message.extend(in ", and ".as_bytes());
             message.extend(in BACKEND_ENV.as_bytes());
             message.extend(in "=sh7 forbids fallback: ".as_bytes());
-            message.extend(in note.as_slice());
-            return fail(in message.as_slice());
-        }
-        // A listed library always says so: its object should be Stage 2's, and
-        // a builder that cannot run at all would otherwise leave every listed
-        // port on the reference compiler unnoticed (#6549).
-        if job.listed {
+        } else if job.listed {
             message.extend(in "warning: ".as_bytes());
             message.extend(in job.library.as_slice());
             message.extend(in " is listed in ".as_bytes());
@@ -2069,13 +2082,23 @@ fn port_object(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi
                 in ", but the Stage 2 port builder did not build it, so the shipped compiler does: "
                     .as_bytes(),
             );
-            message.extend(in note.as_slice());
-            report_error(in message.as_slice());
-        } else if env_is(PORT_VERBOSE_ENV, PORT_VERBOSE_ON) {
+        } else {
             message.extend(in job.library.as_slice());
             message.extend(in " left to the shipped compiler: ".as_bytes());
-            message.extend(in note.as_slice());
-            report_error(in message.as_slice());
+        }
+        let built = try_stage2_port(in job, in stage.as_slice(), sh7, inout message);
+        remove_tree_quiet(in stage.as_slice());
+        if built {
+            return true;
+        }
+        if sh7 {
+            return finish_error(sink message);
+        }
+        // A listed library always says so: its object should be Stage 2's, and
+        // a builder that cannot run at all would otherwise leave every listed
+        // port on the reference compiler unnoticed (#6549).
+        if job.listed || env_is(PORT_VERBOSE_ENV, PORT_VERBOSE_ON) {
+            let _ = finish_error(sink message);
         }
     }
     run_reference_compiler(in job)

@@ -41,6 +41,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::words::put_ast_words;
 use @vesper/check-data::pack_text;
+use @vesper/check-data::util::{return_vector, take_vector};
 use self::state::{
     Binding,
     St,
@@ -380,6 +381,36 @@ fn bind_group(
     file: u32,
     inout exported: ChunkSeq[u32],
 ) {
+    let mut members = take_vector[u32](inout loader.work.ids);
+    let mut source = take_vector[u64](inout loader.work.words);
+    bind_group_with_buffers(
+        inout loader,
+        module,
+        local,
+        public,
+        start,
+        end,
+        file,
+        inout exported,
+        inout members,
+        inout source,
+    );
+    return_vector[u64](inout loader.work.words, sink source);
+    return_vector[u32](inout loader.work.ids, sink members);
+}
+
+fn bind_group_with_buffers(
+    inout loader: St,
+    module: u32,
+    local: u32,
+    public: bool,
+    start: u32,
+    end: u32,
+    file: u32,
+    inout exported: ChunkSeq[u32],
+    inout members: ChunkSeq[u32],
+    inout source: ChunkSeq[u64],
+) {
     if loader.item_kind.contains_key(pair(module, local))
         || loader.own_prefix.contains_key(pair(module, local))
     {
@@ -393,14 +424,14 @@ fn bind_group(
         );
         return;
     }
-    let mut members: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     for i in 0..loader.result_members.len() {
         let member = at32(in loader.result_members, i);
         let local_member = join_path(inout loader, local, member);
         members.push(local_member);
     }
     // The member set, sorted by resolved definition.
-    let mut source: ChunkSeq[u64] = ChunkSeq::new[u64]();
+
     for i in 0..loader.result_keys.len() {
         let target = at64(in loader.result_keys, i);
         let mut j = source.len();
@@ -777,7 +808,27 @@ fn enter_regions(
 }
 
 fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> AssembledModule {
-    let mut exported: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut exported = take_vector[u32](inout loader.work.ids);
+    let mut found = take_vector[u32](inout loader.work.ids);
+    let result = assemble_module_bytes_with_buffers(
+        inout loader,
+        in input,
+        module,
+        inout exported,
+        inout found,
+    );
+    return_vector[u32](inout loader.work.ids, sink found);
+    return_vector[u32](inout loader.work.ids, sink exported);
+    result
+}
+
+fn assemble_module_bytes_with_buffers(
+    inout loader: St,
+    in input: Slice[u8],
+    module: u32,
+    inout exported: ChunkSeq[u32],
+    inout found: ChunkSeq[u32],
+) -> AssembledModule {
     bind(inout loader, module, inout exported);
     loader.cur_module = module;
     enter_regions(inout loader, module);
@@ -806,7 +857,7 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
     loader.array_words_remaining = ARRAY_EXPANSION_LIMIT;
     loader.parsed_expr_count = ast.exprs.len();
     generic_scopes(inout loader, in ast);
-    let mut found: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     for i in 0..ast.m_items.len() {
         let item_row = item_at(in ast, at32(in ast.m_items, i));
         global_names(inout loader, in ast, item_row, inout found);
@@ -1387,21 +1438,12 @@ pub fn assembly_source(in assembly: Assembly, in input: Slice[u8]) -> Option[Str
         if start > end || end > input.len() || base > input.len() {
             return Option::None;
         }
-        while text.len() < base {
-            text.push(SOURCE_SEPARATOR);
+        let limit = base +% (end -% start);
+        if text.len() < limit {
+            text.resize(limit, SOURCE_SEPARATOR);
         }
-        if text.len() == base {
-            text.extend(in input[start..end]);
-        } else {
-            for j in start..end {
-                let offset = base +% (j -% start);
-                let byte = input.try_get(j)?;
-                if offset == text.len() {
-                    text.push(byte);
-                } else {
-                    text.try_set(offset, byte);
-                }
-            }
+        for j in start..end {
+            let _ = text.try_set(base +% (j -% start), input.try_get(j)?);
         }
     }
     String::from_utf8(in text.as_slice())
@@ -1421,8 +1463,9 @@ pub fn resolve_sugar_effect_row(
     }
     let module = n32(author);
     let diagnostics_before = assembly.loader.diags.len();
-    let mut unused_exports = ChunkSeq::new[u32]();
+    let mut unused_exports = take_vector[u32](inout assembly.loader.work.ids);
     bind(inout assembly.loader, module, inout unused_exports);
+    return_vector[u32](inout assembly.loader.work.ids, sink unused_exports);
     assembly.loader.cur_module = module;
     assembly.loader.cur_pkg = at32(in assembly.loader.mod_pkg, author);
     // The row resolves where the sugar is defined: no region applies.

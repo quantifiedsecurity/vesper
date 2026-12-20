@@ -6,7 +6,18 @@ use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, TyPass, Types, Vars, display, substitute, vars_new};
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add,
+    inc,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
+};
 use @vesper/check-data::world::{Adt, World, constructor, field_step};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, put_program, read_program};
 use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
@@ -537,9 +548,13 @@ fn collect_pattern_bound_names(
 
 // ----- borrowed_scrutinees ----------------------------------------------------
 
-fn borrowed_scrutinees(in ctx: Ctx, in program: Program, fi: u64) -> ChunkSeq[u32] {
+fn borrowed_scrutinees(
+    inout ctx.{types.work.ids, names}: Ctx,
+    in program: Program,
+    fi: u64,
+) -> ChunkSeq[u32] {
     let func = program.function(fi);
-    let mut matched = ChunkSeq::new[u32]();
+    let mut matched = take_vector[u32](inout ctx.types.work.ids);
     for bi in func.b0..add(func.b0, func.bc) {
         let block = program.block(bi);
         if block.term == Term::Match {
@@ -550,7 +565,7 @@ fn borrowed_scrutinees(in ctx: Ctx, in program: Program, fi: u64) -> ChunkSeq[u3
         }
     }
     let (param_count, params_op, _, _, _, _) = fn_header_offsets(in program, fi);
-    let mut bound_names = ChunkSeq::new[u32]();
+    let mut bound_names = take_vector[u32](inout ctx.types.work.ids);
     let mut pos = params_op;
     for i in 0..param_count {
         let param_name = n32(program.op(pos));
@@ -599,6 +614,8 @@ fn borrowed_scrutinees(in ctx: Ctx, in program: Program, fi: u64) -> ChunkSeq[u3
             }
         }
         if bound_names.len() == bound_len && r#out.len() == out_len {
+            return_vector[u32](inout ctx.types.work.ids, sink bound_names);
+            return_vector[u32](inout ctx.types.work.ids, sink matched);
             return r#out;
         }
     }
@@ -614,7 +631,7 @@ fn release_wildcards(
     in effects: ChunkSeq[u32],
     inout sites: ChunkSeq[DropSite],
 ) {
-    let borrowed = borrowed_scrutinees(in ctx, in program, fi);
+    let borrowed = borrowed_scrutinees(inout ctx, in program, fi);
     let func = program.function(fi);
     let (_, _, _, _, nv_op, _) = fn_header_offsets(in program, fi);
     for bi in func.b0..add(func.b0, func.bc) {
@@ -684,8 +701,10 @@ fn wild_handle(
     let kind = n32(program.op(pos));
     pos = add(pos, 3);
     if kind == Pat::Wild {
-        let mut seen = ChunkSeq::new[u32]();
-        return (holds(inout ctx, ty, in handles, inout seen), pos);
+        let mut seen = take_vector[u32](inout ctx.types.work.ids);
+        let resolved = (holds(inout ctx, ty, in handles, inout seen), pos);
+        return_vector[u32](inout ctx.types.work.ids, sink seen);
+        return resolved;
     }
     if kind == Pat::Bind {
         return (false, inc(pos));
@@ -766,7 +785,7 @@ fn refuse_unplaced(
     in handles: ChunkSeq[u32],
     inout err: ChunkSeq[u8],
 ) -> bool {
-    let borrowed = borrowed_scrutinees(in ctx, in program, fi);
+    let borrowed = borrowed_scrutinees(inout ctx, in program, fi);
     let func = program.function(fi);
     let (param_count, params_op, _, _, nv_op, locals_op) = fn_header_offsets(in program, fi);
     for bi in func.b0..add(func.b0, func.bc) {
@@ -835,8 +854,10 @@ fn refuse_unplaced(
                         ty = next_ty;
                     }
                     if ok {
-                        let mut seen = ChunkSeq::new[u32]();
-                        if holds(inout ctx, ty, in handles, inout seen) {
+                        let mut seen = take_vector[u32](inout ctx.types.work.ids);
+                        let held = holds(inout ctx, ty, in handles, inout seen);
+                        return_vector[u32](inout ctx.types.work.ids, sink seen);
+                        if held {
                             err.push(39);
                             push_sym(inout err, in ctx.names, func.name);
                             push_str(
@@ -1172,14 +1193,14 @@ fn apply_plan(
 // ----- check_rows -------------------------------------------------------------
 
 fn check_rows(
-    in ctx: Ctx,
+    inout ctx.{names, types}: Ctx,
     in program: Program,
     in metas: Slice[FnMeta],
     in sites: Slice[DropSite],
     inout r#out: ChunkSeq[u8],
 ) -> bool {
-    let mut seen_graphs = ChunkSeq::new[u32]();
-    let mut seen_effects = ChunkSeq::new[u32]();
+    let mut seen_graphs = take_vector[u32](inout ctx.types.work.ids);
+    let mut seen_effects = take_vector[u32](inout ctx.types.work.ids);
     let mut any_diag = false;
     let prefix_len: u64 = 4;
     for si in 0..sites.len() {
@@ -1255,6 +1276,8 @@ fn check_rows(
         }
         push_str(inout r#out, in "] to its effect row\n");
     }
+    return_vector[u32](inout ctx.types.work.ids, sink seen_effects);
+    return_vector[u32](inout ctx.types.work.ids, sink seen_graphs);
     !any_diag
 }
 
@@ -1276,7 +1299,7 @@ fn parse_decimal_slice(in bytes: ChunkSeq[u8], start: u64, end: u64) -> (bool, u
 }
 
 fn drop_callees_of(
-    in ctx: Ctx,
+    inout ctx.{types.work.ids, names}: Ctx,
     in program: Program,
     in metas: Slice[FnMeta],
     target: u32,
@@ -1301,7 +1324,7 @@ fn drop_callees_of(
     if !has_meta {
         return;
     }
-    let mut graphs = ChunkSeq::new[u32]();
+    let mut graphs = take_vector[u32](inout ctx.types.work.ids);
     for fi in 0..program.fn_count() {
         let func = program.function(fi);
         let mut has_drop = false;
@@ -1388,7 +1411,7 @@ fn drop_callees_of(
             }
         }
     }
-    let mut callees = ChunkSeq::new[u32]();
+    let mut callees = take_vector[u32](inout ctx.types.work.ids);
     for gi in 0..graphs.len() {
         let fi = find_fn_by_name(in program, u32_at(in graphs, gi));
         if fi == NONE64 {
@@ -1416,6 +1439,8 @@ fn drop_callees_of(
         }
         push_sym(inout r#out, in ctx.names, u32_at(in callees, ci));
     }
+    return_vector[u32](inout ctx.types.work.ids, sink graphs);
+    return_vector[u32](inout ctx.types.work.ids, sink callees);
 }
 
 // ----- harness entry ----------------------------------------------------------
@@ -1423,7 +1448,7 @@ fn drop_callees_of(
 fn read_drop_item(
     inout reader: Reader,
     in bytes: Slice[u8],
-    in ctx: Ctx,
+    inout ctx.{types.work.ids, nmap, tmap}: Ctx,
     inout program.{path_syms, paths}: Program,
     blk: u64,
     at: u64,
@@ -1437,11 +1462,12 @@ fn read_drop_item(
     if kind == 1 {
         let root = u32_at(in ctx.nmap, reader.word(in bytes));
         let plen = reader.word(in bytes);
-        let mut names = ChunkSeq::new[u32]();
+        let mut names = take_vector[u32](inout ctx.types.work.ids);
         for i in 0..plen {
             names.push(u32_at(in ctx.nmap, reader.word(in bytes)));
         }
         let path = program.add_path(in names);
+        return_vector[u32](inout ctx.types.work.ids, sink names);
         let ty = u32_at(in ctx.tmap, reader.word(in bytes));
         return DropItem { block: blk, at, kind: 1, value: 0, root, path, ty, keep: 0 };
     }
@@ -1457,7 +1483,7 @@ pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
     let mut program = read_program(inout reader, in bytes, in ctx);
     let meta_count = reader.word(in bytes);
     let mut metas = ChunkSeq::new[FnMeta]();
-    let mut fip_fns = ChunkSeq::new[u32]();
+    let mut fip_fns = take_vector[u32](inout ctx.types.work.ids);
     for i in 0..meta_count {
         let name = u32_at(in ctx.nmap, reader.word(in bytes));
         let fip = reader.word(in bytes) != 0;
@@ -1476,9 +1502,10 @@ pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
             let target = u32_at(in ctx.nmap, reader.word(in bytes));
             push_sym(inout r#out, in ctx.names, target);
             push_str(inout r#out, in ": ");
-            drop_callees_of(in ctx, in program, in metas.as_slice(), target, inout r#out);
+            drop_callees_of(inout ctx, in program, in metas.as_slice(), target, inout r#out);
             r#out.push(10);
         }
+        return_vector[u32](inout ctx.types.work.ids, sink fip_fns);
         return pack_text(in r#out);
     }
     let plan_count = reader.word(in bytes);
@@ -1504,7 +1531,7 @@ pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
                 before_inst.push(read_drop_item(
                     inout reader,
                     in bytes,
-                    in ctx,
+                    inout ctx,
                     inout program,
                     block,
                     at,
@@ -1517,7 +1544,7 @@ pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
                 after_inst.push(read_drop_item(
                     inout reader,
                     in bytes,
-                    in ctx,
+                    inout ctx,
                     inout program,
                     block,
                     at,
@@ -1526,8 +1553,14 @@ pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
             let before_term_count = reader.word(in bytes);
             for k in 0..before_term_count {
                 let block = reader.word(in bytes);
-                before_term
-                    .push(read_drop_item(inout reader, in bytes, in ctx, inout program, block, 0));
+                before_term.push(read_drop_item(
+                    inout reader,
+                    in bytes,
+                    inout ctx,
+                    inout program,
+                    block,
+                    0,
+                ));
             }
         }
         plans.push(FnPlan { fi, ok, splits, before_inst, after_inst, before_term });
@@ -1597,6 +1630,7 @@ pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
         }
         thread_tokens(inout program, in ctx.names);
     }
+    return_vector[u32](inout ctx.types.work.ids, sink fip_fns);
     if has_err {
         let mut r#out = ChunkSeq::new[u8]();
         push_str(inout r#out, in "ERR ");
@@ -1604,7 +1638,13 @@ pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
         return pack_text(in r#out);
     }
     let mut diag_out = ChunkSeq::new[u8]();
-    if !check_rows(in ctx, in program, in metas.as_slice(), in sites.as_slice(), inout diag_out) {
+    if !check_rows(
+        inout ctx,
+        in program,
+        in metas.as_slice(),
+        in sites.as_slice(),
+        inout diag_out,
+    ) {
         return pack_text(in diag_out);
     }
     let mut r#out = ChunkSeq::with_capacity[u64](1);

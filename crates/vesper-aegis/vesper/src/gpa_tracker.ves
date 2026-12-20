@@ -15,8 +15,8 @@ use self::gpa::{
     pages as gpa_pages,
     remove as gpa_remove,
 };
-use self::policy::AegisVerifyError;
 use self::issuer::fresh_issuer;
+use self::policy::AegisVerifyError;
 use self::tee_error::TeeError;
 
 pub const PAGE_4K: u64 = 4096;
@@ -181,12 +181,12 @@ pub fn range_merge(
             first: UnacceptedGpaRange {
                 gpa_base: a_base,
                 page_count_4k: a_pages,
-                issuer: a_issuer
+                issuer: a_issuer,
             },
             second: UnacceptedGpaRange {
                 gpa_base: b_base,
                 page_count_4k: b_pages,
-                issuer: b_issuer
+                issuer: b_issuer,
             },
             error: TeeError::TeForeignOwner,
         });
@@ -202,12 +202,12 @@ pub fn range_merge(
             first: UnacceptedGpaRange {
                 gpa_base: lo_base,
                 page_count_4k: lo_pages,
-                issuer: a_issuer
+                issuer: a_issuer,
             },
             second: UnacceptedGpaRange {
                 gpa_base: hi_base,
                 page_count_4k: hi_pages,
-                issuer: a_issuer
+                issuer: a_issuer,
             },
             error: TeeError::TeNotAdjacent,
         });
@@ -273,7 +273,10 @@ pub fn tracker_new() -> Option[GpaTracker] eff [Ffi[Crypto]] {
 // Gives up an owner without accepting or relinquishing it: its pages stay
 // pending, and the tracker counts it as leaked (the auditor's number). An owner
 // of another tracker comes back untouched, for its own tracker to abandon.
-pub fn abandon(inout t: GpaTracker, sink range: UnacceptedGpaRange) -> Option[UnacceptedGpaRange] {
+pub fn abandon(
+    inout t.{issuer, leaked}: GpaTracker,
+    sink range: UnacceptedGpaRange,
+) -> Option[UnacceptedGpaRange] {
     if range.issuer != t.issuer {
         return Option::Some(range);
     }
@@ -314,7 +317,7 @@ fn check_range(gpa_base: u64, page_count_4k: u64) -> Result[Span, TeeError] {
 // remap). Refuses ranges that are unaligned, empty, out of range, already
 // accepted (double accept), or overlap accepted or pending pages.
 pub fn announce(
-    inout t: GpaTracker,
+    inout t.{accepted, issuer, pending}: GpaTracker,
     gpa_base: u64,
     page_count_4k: u64,
 ) -> Result[UnacceptedGpaRange, TeeError] {
@@ -372,7 +375,11 @@ pub fn memory_new() -> SimulatedGuestMemory {
     }
 }
 
-pub fn memory_fail_at(inout m: SimulatedGuestMemory, gpa: u64, code: u64) {
+pub fn memory_fail_at(
+    inout m.{fail_armed, fail_code, fail_gpa}: SimulatedGuestMemory,
+    gpa: u64,
+    code: u64,
+) {
     m.fail_armed = true;
     m.fail_gpa = gpa;
     m.fail_code = code;
@@ -380,7 +387,11 @@ pub fn memory_fail_at(inout m: SimulatedGuestMemory, gpa: u64, code: u64) {
 
 // The host writes into a page that is not yet accepted. Accepted pages are
 // private: the write is refused.
-pub fn host_write(inout m: SimulatedGuestMemory, gpa: u64, byte: u8) -> Result[Unit, TeeError] {
+pub fn host_write(
+    inout m.{accepted, host_bytes, host_gpas}: SimulatedGuestMemory,
+    gpa: u64,
+    byte: u8,
+) -> Result[Unit, TeeError] {
     let p = gpa / PAGE_4K;
     if set_covers(in m.accepted, p, p +% 1) {
         return Result::Err[Unit, TeeError](TeeError::TeHostWriteToPrivatePage {
@@ -409,7 +420,17 @@ pub fn guest_read(in m: SimulatedGuestMemory, in t: GpaTracker, gpa: u64) -> Res
 
 // The hardware page-acceptance operation: accepts and zeroes one 4 KiB
 // page. `Option::None` is success; `Some(code)` is the backend status code.
-pub fn memory_accept_4k(inout m: SimulatedGuestMemory, gpa: u64) -> Option[u64] {
+pub fn memory_accept_4k(
+    inout m.{
+        accepted,
+        fail_armed,
+        fail_code,
+        fail_gpa,
+        host_bytes,
+        host_gpas
+    }: SimulatedGuestMemory,
+    gpa: u64,
+) -> Option[u64] {
     if m.fail_armed && m.fail_gpa == gpa {
         m.fail_armed = false;
         return Option::Some(m.fail_code);
@@ -439,7 +460,7 @@ pub fn memory_accept_4k(inout m: SimulatedGuestMemory, gpa: u64) -> Option[u64] 
 // `k` stay accepted and the owner of the remaining pages comes back with the
 // error.
 pub fn accept(
-    inout t: GpaTracker,
+    inout t.{accepted, issuer, pending}: GpaTracker,
     sink range: UnacceptedGpaRange,
     inout mem: SimulatedGuestMemory,
 ) -> Result[PrivatePageSlab, RangeFailure] {
@@ -491,7 +512,10 @@ pub fn accept(
 }
 
 // Gives an unaccepted range back to the host without accepting it.
-pub fn relinquish(inout t: GpaTracker, sink range: UnacceptedGpaRange) -> Option[RangeFailure] {
+pub fn relinquish(
+    inout t.{issuer, pending}: GpaTracker,
+    sink range: UnacceptedGpaRange,
+) -> Option[RangeFailure] {
     let UnacceptedGpaRange { gpa_base, page_count_4k, issuer } = range;
     if issuer != t.issuer {
         return Option::Some(RangeFailure {
@@ -519,7 +543,7 @@ pub fn tracker_check_access(in t: GpaTracker, gpa: u64, len: u64) -> Result[Unit
 // any page already accepted. `announce` and `accept` also track pending
 // pages and owners.
 pub fn accept_gpa_range(
-    inout t: GpaTracker,
+    inout t.{accepted, pending}: GpaTracker,
     gpa_base: u64,
     page_count_4k: u64,
 ) -> Result[Unit, AegisVerifyError] {
@@ -535,9 +559,7 @@ pub fn accept_gpa_range(
     ) {
         Option::Some(p) => {
             return Result::Err[Unit, AegisVerifyError](
-                AegisVerifyError::VeHypervisorGpaDoubleAccept {
-                    gpa_page_4k: p *% PAGE_4K,
-                }
+                AegisVerifyError::VeHypervisorGpaDoubleAccept { gpa_page_4k: p *% PAGE_4K }
             );
         },
         Option::None => {},

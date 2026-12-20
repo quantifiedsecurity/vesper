@@ -517,6 +517,11 @@ fn frame_at(in stack: Slice[u64], d: u64) -> u64 {
     }
 }
 
+struct Frames {
+    stack: ChunkSeq[u64],
+    depth: u64,
+}
+
 fn document(
     inout b: B,
     inout toks: ChunkSeq[Token],
@@ -524,8 +529,7 @@ fn document(
     in s: Slice[u32],
     in escapes: Slice[u32],
 ) -> Unit eff [Fail[Error]] {
-    let mut stack: ChunkSeq[u64] = ChunkSeq::with_capacity(STACK_CAPACITY);
-    let mut depth: u64 = 0;
+    let mut frames = Frames { stack: ChunkSeq::with_capacity[u64](STACK_CAPACITY), depth: 0 };
     let mut i: u64 = 0;
     // `i` is at a value. Each pass parses one value, then unwinds closed
     // containers until it reaches the next value or the end.
@@ -534,12 +538,12 @@ fn document(
         let mut opened = false;
         if c == Ascii::Lbrace || c == Ascii::Lbracket {
             let object = c == Ascii::Lbrace;
-            if depth >= b.lim.max_depth || depth >= hard_depth() {
+            if frames.depth >= b.lim.max_depth || frames.depth >= hard_depth() {
                 err(in b, in t, in escapes, ErrorKind::DepthLimit, pos(in b, in s, i));
             }
             let kind = if object { Kind::Object } else { Kind::Array };
             let start = pos(in b, in s, i);
-            let token = push(in b, inout toks, in t, in escapes, kind, depth, start);
+            let token = push(in b, inout toks, in t, in escapes, kind, frames.depth, start);
             entry(in b, in t, in escapes, i);
             i = i +% 1;
             let close: u64 = if object {
@@ -553,39 +557,39 @@ fn document(
                 i = i +% 1;
             } else {
                 let frame = (token *% 2) +% (if object { 1 } else { 0 });
-                if stack.len() > depth {
-                    stack.try_set(depth, frame);
+                if frames.stack.len() > frames.depth {
+                    frames.stack.try_set(frames.depth, frame);
                 } else {
-                    stack.push(frame);
+                    frames.stack.push(frame);
                 }
-                depth = depth +% 1;
+                frames.depth = frames.depth +% 1;
                 if object {
-                    i = key(inout b, inout toks, in t, in s, in escapes, i, token, depth);
+                    i = key(inout b, inout toks, in t, in s, in escapes, i, token, frames.depth);
                 }
                 opened = true;
             }
         } else if c == Ascii::Quote {
-            i = string(inout b, inout toks, in t, in s, in escapes, i, depth);
+            i = string(inout b, inout toks, in t, in s, in escapes, i, frames.depth);
         } else if c == Ascii::LowerN
             || c == Ascii::LowerT
             || c == Ascii::LowerF
             || c == Ascii::Minus
             || is_digit(c)
         {
-            i = scalar(in b, inout toks, in t, in s, in escapes, i, depth);
+            i = scalar(in b, inout toks, in t, in s, in escapes, i, frames.depth);
         } else {
             syntax(in b, in t, in s, in escapes, i);
         }
         if !opened {
             // A value just ended at structural `i`; close finished containers.
             loop {
-                if depth == 0 {
+                if frames.depth == 0 {
                     if i == b.s_len && b.truncated == none() {
                         return ();
                     }
                     syntax(in b, in t, in s, in escapes, i);
                 }
-                let frame = frame_at(in stack.as_slice(), depth -% 1);
+                let frame = frame_at(in frames.stack.as_slice(), frames.depth -% 1);
                 let object = (frame & 1) == 1;
                 let token = frame >> 1;
                 let close: u64 = if object {
@@ -598,13 +602,22 @@ fn document(
                     entry(in b, in t, in escapes, i);
                     i = i +% 1;
                     if object {
-                        i = key(inout b, inout toks, in t, in s, in escapes, i, token, depth);
+                        i = key(
+                            inout b,
+                            inout toks,
+                            in t,
+                            in s,
+                            in escapes,
+                            i,
+                            token,
+                            frames.depth,
+                        );
                     }
                     break;
                 } else if c2 == close {
                     entry(in b, in t, in escapes, i);
                     close_container(inout toks, token, pos(in b, in s, i) +% 1);
-                    depth = depth -% 1;
+                    frames.depth = frames.depth -% 1;
                     i = i +% 1;
                 } else {
                     syntax(in b, in t, in s, in escapes, i);

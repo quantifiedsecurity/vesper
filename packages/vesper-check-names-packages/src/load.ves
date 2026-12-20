@@ -56,10 +56,12 @@ use @vesper/ast::lower::{
     lower_source,
 };
 use @vesper/check-data::util::{
+    return_vector,
     stage2_heap_limit,
     stage2_heap_mark,
     stage2_heap_reset,
     stage2_heap_swap,
+    take_vector,
 };
 use self::constants::collect_constants;
 use self::rename::conf_at;
@@ -117,6 +119,12 @@ pub fn decode(inout loader: St, in input: Str) {
 }
 
 pub fn decode_bytes(inout loader: St, in input: Slice[u8]) {
+    let mut path = take_vector[u32](inout loader.work.ids);
+    decode_bytes_with_buffers(inout loader, in input, inout path);
+    return_vector[u32](inout loader.work.ids, sink path);
+}
+
+fn decode_bytes_with_buffers(inout loader: St, in input: Slice[u8], inout path: ChunkSeq[u32]) {
     let mut pos: u64 = 0;
     let pkg_count = rd(in input, inout pos);
     for pkg_index in 0..pkg_count {
@@ -145,7 +153,7 @@ pub fn decode_bytes(inout loader: St, in input: Slice[u8]) {
         loader.file_base.push(rd(in input, inout pos));
     }
     let mod_count = rd(in input, inout pos);
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+
     for module in 0..mod_count {
         let pkg = n32(rd(in input, inout pos));
         loader.mod_pkg.push(pkg);
@@ -690,10 +698,11 @@ fn collect_modules_bytes(inout loader: St, in input: Slice[u8], retain: bool) {
                 let top = stage2_heap_mark();
                 let limit = stage2_heap_limit();
                 if limit > top && (limit -% top) > PARSE_AST_SLAB_BYTES {
-                    let mut slab = ChunkSeq::new[u8]();
-                    slab.reserve(PARSE_AST_SLAB_BYTES);
-                    ast_perm_end = stage2_heap_mark();
-                    ast_perm = ast_perm_end -% PARSE_AST_SLAB_BYTES;
+                    // Cached ASTs still own the previous slab. Advance the
+                    // heap before parsing into a fresh, disjoint range.
+                    ast_perm = top;
+                    ast_perm_end = top +% PARSE_AST_SLAB_BYTES;
+                    let _ = stage2_heap_swap(ast_perm_end);
                 }
             }
             lower_package_source_perm(

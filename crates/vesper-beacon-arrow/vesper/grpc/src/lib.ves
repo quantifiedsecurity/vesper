@@ -65,9 +65,10 @@ use @vesper/prism-http2::{
     HTTP2_STREAM_ID_MASK,
     Http2StreamReader,
     append_http2_frame_header,
+    finish_http2_frame,
 };
 use self::encoding::{codec, encoding_headers, envelope, expand};
-use self::reason::{GRPC_MESSAGE, encode_reason, reason_limit};
+use self::reason::{GRPC_MESSAGE, encode_reason_literal, reason_limit};
 use self::receive::receive;
 
 // Batch headers have their own HPACK context, independent of the HTTP/2
@@ -509,18 +510,18 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
 // Wait for the server's acknowledgment before opening stream 1.
 pub fn call_start(
     inout c.{
-        control,
-        indexed,
-        reset_table,
-        started,
         can_index,
+        control,
         error,
+        indexed,
         last_stream,
         outbound,
         permit,
-        reader,
+        reader.stream_id,
         ready,
-        server
+        reset_table,
+        server,
+        started
     }: Call,
     in authority: Slice[u8],
     in path: Slice[u8],
@@ -567,18 +568,18 @@ fn valid_bearer(in token: Slice[u8]) -> bool {
 // belongs only to this stream and is never entered into the HPACK table.
 pub fn call_start_bearer(
     inout c.{
-        error,
-        started,
-        ready,
-        permit,
-        control,
-        reader,
-        last_stream,
-        server,
-        outbound,
         can_index,
+        control,
+        error,
         indexed,
-        reset_table
+        last_stream,
+        outbound,
+        permit,
+        reader.stream_id,
+        ready,
+        reset_table,
+        server,
+        started
     }: Call,
     in authority: Slice[u8],
     in path: Slice[u8],
@@ -601,18 +602,18 @@ pub fn call_start_bearer(
 
 fn start_request(
     inout c.{
-        error,
-        started,
-        ready,
-        permit,
         control,
-        reader,
-        last_stream,
-        server,
-        outbound,
-        can_index,
         indexed,
-        reset_table
+        reset_table,
+        started,
+        can_index,
+        error,
+        last_stream,
+        outbound,
+        permit,
+        reader.stream_id,
+        ready,
+        server
     }: Call,
     in authority: Slice[u8],
     in path: Slice[u8],
@@ -631,39 +632,40 @@ fn start_request(
     if !valid(in authority) || !valid(in path) || octet(in path, 0) != PATH_START {
         return BAD_HEADERS;
     }
-    let mut block = ChunkSeq::new[u8]();
+    let start = c.control.len();
+    append_http2_frame_header(
+        inout c.control,
+        c.reader.stream_id,
+        0,
+        HTTP2_HEADERS_FRAME,
+        HTTP2_END_HEADERS,
+    );
     let mut reset = c.reset_table;
     let mut indexed = c.indexed;
-    begin_headers(inout block, c.can_index, indexed, inout reset);
-    block.push(POST);
-    block.push(scheme);
-    block.push(AUTHORITY_NAME);
-    literal(inout block, in authority);
-    block.push(PATH_NAME);
-    literal(inout block, in path);
-    write_mime(inout block, c.can_index, inout indexed);
-    block.extend(in TE_TRAILERS.as_bytes());
-    encoding_headers(inout block, c.outbound);
+    begin_headers(inout c.control, c.can_index, indexed, inout reset);
+    c.control.push(POST);
+    c.control.push(scheme);
+    c.control.push(AUTHORITY_NAME);
+    literal(inout c.control, in authority);
+    c.control.push(PATH_NAME);
+    literal(inout c.control, in path);
+    write_mime(inout c.control, c.can_index, inout indexed);
+    c.control.extend(in TE_TRAILERS.as_bytes());
+    encoding_headers(inout c.control, c.outbound);
     if token.try_get(0) != Option::None {
-        block.push(NEVER_INDEXED_LITERAL);
-        literal(inout block, in AUTHORIZATION.as_bytes());
-        literal_size(inout block, BEARER_PREFIX.len() +% token.len());
-        block.extend(in BEARER_PREFIX.as_bytes());
-        block.extend(in token);
+        c.control.push(NEVER_INDEXED_LITERAL);
+        literal(inout c.control, in AUTHORIZATION.as_bytes());
+        let prefix = BEARER_PREFIX.as_bytes();
+        literal_size(inout c.control, prefix.len() +% token.len());
+        c.control.extend(in prefix);
+        c.control.extend(in token);
     }
-    if block.len() > MAX_FRAME {
+    if !finish_http2_frame(inout c.control, start, MAX_FRAME) {
+        c.control.truncate(start);
         return OVER_LIMIT;
     }
     c.reset_table = reset;
     c.indexed = indexed;
-    append_http2_frame_header(
-        inout c.control,
-        c.reader.stream_id,
-        block.len(),
-        HTTP2_HEADERS_FRAME,
-        HTTP2_END_HEADERS,
-    );
-    c.control.extend(in block.as_slice());
     c.started = true;
     OK
 }
@@ -876,7 +878,25 @@ pub fn call_half_close(
     OK
 }
 
-pub fn call_ack(inout c: Call, inout id: u64, inout code: u64) -> u64 {
+pub fn call_ack(
+    inout c.{
+        body,
+        checked,
+        cursor,
+        delivered,
+        error,
+        has_message,
+        inbound,
+        max_message,
+        message,
+        pending,
+        server,
+        started,
+        status
+    }: Call,
+    inout id: u64,
+    inout code: u64,
+) -> u64 {
     let mut start: u64 = 0;
     let mut end: u64 = 0;
     acknowledge(inout c, inout id, inout code, inout start, inout end)
@@ -936,7 +956,21 @@ fn acknowledge(
 // Elapsed time is measured from the start of this receive attempt.
 // Check buffered statuses first, including when the timeout is zero.
 pub fn call_wait_ack(
-    inout c: Call,
+    inout c.{
+        body,
+        checked,
+        cursor,
+        delivered,
+        error,
+        has_message,
+        inbound,
+        max_message,
+        message,
+        pending,
+        server,
+        started,
+        status
+    }: Call,
     elapsed_ns: u64,
     timeout_ns: u64,
     inout id: u64,
@@ -981,7 +1015,18 @@ fn send_status(
 // The sink owner reports whether it reserved a slot, is still waiting,
 // or has closed. A decode failure takes precedence over admission.
 pub fn call_admission(
-    inout c: Call,
+    inout c.{
+        error,
+        half_closed,
+        max_message,
+        offset,
+        outbound,
+        reply_started,
+        server,
+        started,
+        status,
+        unsent
+    }: Call,
     id: i64,
     in decode_error: Slice[u8],
     queue_state: u64,
@@ -1092,19 +1137,22 @@ pub fn call_reply(
     if !c.server || c.error != OK || !c.response || c.reply_started {
         return BAD_STATE;
     }
-    let mut block = ChunkSeq::new[u8]();
-    begin_headers(inout block, c.can_index, c.indexed, inout c.reset_table);
-    block.push(STATUS_OK_INDEX);
-    write_mime(inout block, c.can_index, inout c.indexed);
-    encoding_headers(inout block, c.outbound);
+    let start = c.control.len();
     append_http2_frame_header(
         inout c.control,
         c.reader.stream_id,
-        block.len(),
+        0,
         HTTP2_HEADERS_FRAME,
         HTTP2_END_HEADERS,
     );
-    c.control.extend(in block.as_slice());
+    begin_headers(inout c.control, c.can_index, c.indexed, inout c.reset_table);
+    c.control.push(STATUS_OK_INDEX);
+    write_mime(inout c.control, c.can_index, inout c.indexed);
+    encoding_headers(inout c.control, c.outbound);
+    if !finish_http2_frame(inout c.control, start, MAX_FRAME) {
+        c.control.truncate(start);
+        return OVER_LIMIT;
+    }
     c.reply_started = true;
     OK
 }
@@ -1161,7 +1209,7 @@ pub fn call_export_request(
         offset,
         outbound,
         permit,
-        reader,
+        reader.stream_id,
         ready,
         reset_table,
         server,
@@ -1311,8 +1359,51 @@ pub fn exchange_configure(
     OK
 }
 
-pub fn exchange_feed(inout x.{call, retired, waiting}: Exchange, in bytes: Slice[u8]) -> u64
-    eff [Ffi[Crypto]] {
+pub fn exchange_feed(
+    inout x.{
+        call.accepts,
+        call.block,
+        call.body,
+        call.can_index,
+        call.checked,
+        call.connection,
+        call.consumed,
+        call.control,
+        call.credit,
+        call.cursor,
+        call.decoder,
+        call.dynamic,
+        call.error,
+        call.half_closed,
+        call.inbound,
+        call.incoming,
+        call.indexed,
+        call.initial,
+        call.last_stream,
+        call.max_message,
+        call.max_payload,
+        call.offset,
+        call.outbound,
+        call.permit,
+        call.preface_bytes,
+        call.protected,
+        call.reader,
+        call.ready,
+        call.reason,
+        call.reply_started,
+        call.reset_table,
+        call.response,
+        call.route,
+        call.server,
+        call.settings,
+        call.started,
+        call.status,
+        call.unsent,
+        retired,
+        waiting
+    }: Exchange,
+    in bytes: Slice[u8],
+) -> u64 eff [Ffi[Crypto]] {
     if x.retired {
         return RECONNECT;
     }
@@ -1344,7 +1435,7 @@ pub fn exchange_drain(
         call.half_closed,
         call.max_payload,
         call.offset,
-        call.reader,
+        call.reader.stream_id,
         call.status,
         call.unsent,
         retired
@@ -1358,16 +1449,34 @@ pub fn exchange_drain(
 
 pub fn exchange_submit(
     inout x.{
-        call,
-        retired,
-        waiting,
         authority,
-        coding,
-        service,
-        streams_opened,
         batch_id,
+        call.can_index,
+        call.control,
+        call.error,
+        call.half_closed,
+        call.indexed,
+        call.last_stream,
+        call.max_message,
+        call.offset,
+        call.outbound,
+        call.pending,
+        call.permit,
+        call.reader.stream_id,
+        call.ready,
+        call.reply_started,
+        call.reset_table,
+        call.server,
+        call.started,
+        call.status,
+        call.unsent,
+        coding,
+        retired,
+        service,
         status_code,
-        status_message
+        status_message,
+        streams_opened,
+        waiting
     }: Exchange,
     in bytes: Slice[u8],
 ) -> u64 {
@@ -1376,16 +1485,34 @@ pub fn exchange_submit(
 
 fn submit_request(
     inout x.{
-        call,
+        batch_id,
+        call.can_index,
+        call.control,
+        call.error,
+        call.half_closed,
+        call.indexed,
+        call.last_stream,
+        call.max_message,
+        call.offset,
+        call.outbound,
+        call.pending,
+        call.permit,
+        call.reader.stream_id,
+        call.ready,
+        call.reply_started,
+        call.reset_table,
+        call.server,
+        call.started,
+        call.status,
+        call.unsent,
         retired,
+        status_code,
+        status_message,
+        streams_opened,
         waiting,
         authority,
         coding,
-        service,
-        streams_opened,
-        batch_id,
-        status_code,
-        status_message
+        service
     }: Exchange,
     in bytes: Slice[u8],
     in token: Slice[u8],
@@ -1444,7 +1571,26 @@ fn submit_request(
 }
 
 pub fn exchange_poll(
-    inout x.{call, waiting, retired, timeout_ns, status_code, status_message}: Exchange,
+    inout x.{
+        call.body,
+        call.checked,
+        call.cursor,
+        call.delivered,
+        call.error,
+        call.has_message,
+        call.inbound,
+        call.max_message,
+        call.message,
+        call.pending,
+        call.server,
+        call.started,
+        call.status,
+        retired,
+        status_code,
+        status_message,
+        waiting,
+        timeout_ns
+    }: Exchange,
     elapsed_ns: u64,
 ) -> u64 {
     if !x.waiting {
@@ -1481,7 +1627,60 @@ pub fn exchange_poll(
 // Retain the same batch until OK or an error. A pending status is never
 // resubmitted, even when the peer sends only a WINDOW_UPDATE.
 pub fn exchange_step(
-    inout x: Exchange,
+    inout x.{
+        authority,
+        batch_id,
+        call.accepts,
+        call.block,
+        call.body,
+        call.can_index,
+        call.checked,
+        call.connection,
+        call.consumed,
+        call.control,
+        call.credit,
+        call.cursor,
+        call.decoder,
+        call.delivered,
+        call.dynamic,
+        call.error,
+        call.half_closed,
+        call.has_message,
+        call.inbound,
+        call.incoming,
+        call.indexed,
+        call.initial,
+        call.last_stream,
+        call.max_message,
+        call.max_payload,
+        call.message,
+        call.offset,
+        call.outbound,
+        call.pending,
+        call.permit,
+        call.preface_bytes,
+        call.protected,
+        call.reader,
+        call.ready,
+        call.reason,
+        call.reply_started,
+        call.reset_table,
+        call.response,
+        call.route,
+        call.server,
+        call.settings,
+        call.started,
+        call.status,
+        call.unsent,
+        coding,
+        retired,
+        service,
+        status_code,
+        status_message,
+        streams_opened,
+        timeout_ns,
+        waiting
+    }: Exchange,
     in batch: Slice[u8],
     in plaintext: Slice[u8],
     elapsed_ns: u64,
@@ -1492,7 +1691,60 @@ pub fn exchange_step(
 // Like exchange_step, the input belongs to the authenticated h2 transport.
 // Supply the token at each step. Only opening a new stream consumes it.
 pub fn exchange_step_bearer(
-    inout x: Exchange,
+    inout x.{
+        authority,
+        batch_id,
+        call.accepts,
+        call.block,
+        call.body,
+        call.can_index,
+        call.checked,
+        call.connection,
+        call.consumed,
+        call.control,
+        call.credit,
+        call.cursor,
+        call.decoder,
+        call.delivered,
+        call.dynamic,
+        call.error,
+        call.half_closed,
+        call.has_message,
+        call.inbound,
+        call.incoming,
+        call.indexed,
+        call.initial,
+        call.last_stream,
+        call.max_message,
+        call.max_payload,
+        call.message,
+        call.offset,
+        call.outbound,
+        call.pending,
+        call.permit,
+        call.preface_bytes,
+        call.protected,
+        call.reader,
+        call.ready,
+        call.reason,
+        call.reply_started,
+        call.reset_table,
+        call.response,
+        call.route,
+        call.server,
+        call.settings,
+        call.started,
+        call.status,
+        call.unsent,
+        coding,
+        retired,
+        service,
+        status_code,
+        status_message,
+        streams_opened,
+        timeout_ns,
+        waiting
+    }: Exchange,
     in batch: Slice[u8],
     in plaintext: Slice[u8],
     elapsed_ns: u64,
@@ -1505,7 +1757,60 @@ pub fn exchange_step_bearer(
 }
 
 fn drive(
-    inout x: Exchange,
+    inout x.{
+        authority,
+        batch_id,
+        call.accepts,
+        call.block,
+        call.body,
+        call.can_index,
+        call.checked,
+        call.connection,
+        call.consumed,
+        call.control,
+        call.credit,
+        call.cursor,
+        call.decoder,
+        call.delivered,
+        call.dynamic,
+        call.error,
+        call.half_closed,
+        call.has_message,
+        call.inbound,
+        call.incoming,
+        call.indexed,
+        call.initial,
+        call.last_stream,
+        call.max_message,
+        call.max_payload,
+        call.message,
+        call.offset,
+        call.outbound,
+        call.pending,
+        call.permit,
+        call.preface_bytes,
+        call.protected,
+        call.reader,
+        call.ready,
+        call.reason,
+        call.reply_started,
+        call.reset_table,
+        call.response,
+        call.route,
+        call.server,
+        call.settings,
+        call.started,
+        call.status,
+        call.unsent,
+        coding,
+        retired,
+        service,
+        status_code,
+        status_message,
+        streams_opened,
+        timeout_ns,
+        waiting
+    }: Exchange,
     in batch: Slice[u8],
     in plaintext: Slice[u8],
     elapsed_ns: u64,
@@ -1533,7 +1838,23 @@ fn drive(
 
 // Flush all frames currently permitted by the peer's flow control before
 // blocking on the next read. Keep the preface queued throughout TLS setup.
-pub fn exchange_flush(inout x.{call, retired}: Exchange, connected: bool) -> ChunkSeq[u8] {
+pub fn exchange_flush(
+    inout x.{
+        call.connection,
+        call.consumed,
+        call.control,
+        call.credit,
+        call.error,
+        call.half_closed,
+        call.max_payload,
+        call.offset,
+        call.reader.stream_id,
+        call.status,
+        call.unsent,
+        retired
+    }: Exchange,
+    connected: bool,
+) -> ChunkSeq[u8] {
     let mut wire = ChunkSeq::new[u8]();
     if connected {
         loop {
@@ -1610,7 +1931,7 @@ pub fn call_finish(
         half_closed,
         max_payload,
         offset,
-        reader,
+        reader.stream_id,
         reply_started,
         reset_table,
         server,
@@ -1629,7 +1950,7 @@ pub fn call_finish_reason(
         half_closed,
         max_payload,
         offset,
-        reader,
+        reader.stream_id,
         reply_started,
         reset_table,
         server,
@@ -1684,13 +2005,11 @@ fn finish(
         if !is_utf8(in reason, 0, reason.len()) {
             return BAD_MESSAGE;
         }
-        let mut encoded = ChunkSeq::new[u8]();
-        if !encode_reason(inout encoded, in reason, limit) {
-            return OVER_LIMIT;
-        }
         block.push(LITERAL_NAME);
         literal(inout block, in GRPC_MESSAGE.as_bytes());
-        literal(inout block, in encoded.as_slice());
+        if !encode_reason_literal(inout block, in reason, limit) {
+            return OVER_LIMIT;
+        }
     }
     // END_STREAM belongs to HEADERS. Only the final fragment ends the block.
     let mut at: u64 = 0;
@@ -1718,8 +2037,50 @@ fn finish(
 
 // Supply the same nonempty comma-separated list of validated bearer tokens
 // on every read, including CONTINUATION frames. Denials queue status 16.
-pub fn call_feed_authorized(inout c: Call, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64
-    eff [Ffi[Crypto]] {
+pub fn call_feed_authorized(
+    inout c.{
+        accepts,
+        block,
+        body,
+        can_index,
+        checked,
+        connection,
+        consumed,
+        control,
+        credit,
+        cursor,
+        decoder,
+        dynamic,
+        error,
+        half_closed,
+        inbound,
+        incoming,
+        indexed,
+        initial,
+        last_stream,
+        max_message,
+        max_payload,
+        offset,
+        outbound,
+        permit,
+        preface_bytes,
+        protected,
+        reader,
+        ready,
+        reason,
+        reply_started,
+        reset_table,
+        response,
+        route,
+        server,
+        settings,
+        started,
+        status,
+        unsent
+    }: Call,
+    in bytes: Slice[u8],
+    in tokens: Slice[u8],
+) -> u64 eff [Ffi[Crypto]] {
     if c.error == OK {
         if !c.server || tokens.try_get(0) == Option::None || (!c.protected && c.response) {
             c.error = BAD_STATE;
@@ -1733,7 +2094,49 @@ pub fn call_feed_authorized(inout c: Call, in bytes: Slice[u8], in tokens: Slice
 }
 
 // Latched failures prevent partially parsed output from escaping.
-pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
+pub fn call_feed(
+    inout c.{
+        accepts,
+        block,
+        body,
+        can_index,
+        checked,
+        connection,
+        consumed,
+        control,
+        credit,
+        cursor,
+        decoder,
+        dynamic,
+        error,
+        half_closed,
+        inbound,
+        incoming,
+        indexed,
+        initial,
+        last_stream,
+        max_message,
+        max_payload,
+        offset,
+        outbound,
+        permit,
+        preface_bytes,
+        reader,
+        ready,
+        reason,
+        reply_started,
+        reset_table,
+        response,
+        route,
+        server,
+        settings,
+        started,
+        status,
+        unsent,
+        protected
+    }: Call,
+    in bytes: Slice[u8],
+) -> u64 eff [Ffi[Crypto]] {
     if c.error == OK {
         if c.protected {
             c.error = BAD_STATE;

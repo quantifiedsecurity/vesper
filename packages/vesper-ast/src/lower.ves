@@ -285,8 +285,8 @@ use self::{
     LIT_BOOL,
     LIT_BYTE_STRING,
     LIT_INT,
-    LIT_WIDE_INT,
     LIT_UNRESOLVED,
+    LIT_WIDE_INT,
     ListRef,
     Lit,
     MATCH_INOUT,
@@ -659,12 +659,12 @@ fn expect(inout l: L, k: u8) {
 }
 
 // Record the last event position for each token before lowering begins.
-fn index_events(inout l.{evpos, p.ev, p.ntok}: L) {
-    l.evpos.resize(l.p.ntok, 0);
-    for e in 0..l.p.ev.len() {
-        let v = u32_at(in l.p.ev, e);
+fn index_events(inout evpos: ChunkSeq[u32], ntok: u64, in events: Slice[u32]) {
+    evpos.resize(ntok, 0);
+    for e in 0..events.len() {
+        let v = events.try_get(e).unwrap_or(0);
         if v < Event::NodeStartBase {
-            l.evpos.try_set(w(v), n32(e));
+            evpos.try_set(w(v), n32(e));
         }
     }
 }
@@ -727,8 +727,8 @@ fn intern_text(inout l.{ast.names, text}: L, a: u64, b: u64) -> u32 {
 }
 
 // The AST symbol of token `i`'s text.
-fn tok_name(inout l.{ast.names, text, p.t, symmap}: L, i: u64) -> u32 {
-    match token_name(in l.p.t, in l.symmap, i) {
+fn tok_name(inout l.{ast.names, text}: L, token: TokenName) -> u32 {
+    match token {
         TokenName::MappedTokenSymbol(sym) => sym,
         TokenName::TokenSourceRange(a, b) => intern_text(inout l, a, b),
     }
@@ -1530,10 +1530,10 @@ fn ident(inout l: L) -> u32 {
     let k = kind(in l);
     if k == k_lower() || k == k_upper() || k == k_self_kw() {
         let i = bump(inout l);
-        tok_name(inout l, i)
+        tok_name(inout l, token_name(in l.p.t, in l.symmap, i))
     } else if !at(in l, k_eof()) {
         let i = bump(inout l);
-        tok_name(inout l, i)
+        tok_name(inout l, token_name(in l.p.t, in l.symmap, i))
     } else {
         l.s.error
     }
@@ -1570,7 +1570,7 @@ fn handle_starts(in l: L) -> bool {
 fn lower(inout l: L) -> u32 {
     if at_contextual_name(in l) {
         let i = bump(inout l);
-        return tok_name(inout l, i);
+        return tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
     }
     ident(inout l)
 }
@@ -1650,7 +1650,7 @@ fn qualified_path(inout l: L) -> (u32, bool) {
         package_name_buf(inout l);
     } else {
         let i = bump(inout l);
-        let name = tok_name(inout l, i);
+        let name = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
         push_name(inout l, name);
     }
     let mut upper_last = false;
@@ -1664,7 +1664,7 @@ fn qualified_path(inout l: L) -> (u32, bool) {
         bump(inout l);
         l.buf.push_str(in "::");
         let i = bump(inout l);
-        let name = tok_name(inout l, i);
+        let name = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
         push_name(inout l, name);
         upper_last = tk(in l, i) == k_upper();
     }
@@ -3862,7 +3862,8 @@ pub fn fold_integer_suffix_kind(in ast: Ast, id: u32) -> Option[u32] {
     let sym = symbol_from_id(node.a);
     let (start, end) = ast.names.span(sym);
     let length = end -% start;
-    let suffix = ast.names.lookup_span(sym, INTEGER_LITERAL_PREFIX.len(), length)?;
+    let prefix = INTEGER_LITERAL_PREFIX;
+    let suffix = ast.names.lookup_span(sym, prefix.len(), length)?;
     if fold_integer_literal_suffix(in ast, node.a, suffix.id(), node.b) {
         Option::Some(suffix.id())
     } else {
@@ -4279,27 +4280,25 @@ fn has_nominal_or_alias_decl(in ast: Ast, name: u32) -> bool {
     false
 }
 
-fn register_typed_value_enum_aliases(inout l.{ast, value_enums}: L) {
-    let total = l.value_enums.len() / VALUE_ENUM_WORDS;
+fn register_typed_value_enum_aliases(inout ast: Ast, in enums: ChunkSeq[u32]) {
+    let total = enums.len() / VALUE_ENUM_WORDS;
     for i in 0..total {
         let base = i *% VALUE_ENUM_WORDS;
-        let name = u32_at(in l.value_enums, base +% VALUE_ENUM_NAME_WORD);
-        let repr = u32_at(in l.value_enums, base +% VALUE_ENUM_REPR_WORD);
-        let start = u32_at(in l.value_enums, base +% VALUE_ENUM_START_WORD);
-        let end = u32_at(in l.value_enums, base +% VALUE_ENUM_END_WORD);
-        let public = u32_at(in l.value_enums, base +% VALUE_ENUM_PUBLIC_WORD)
-            == VALUE_ENUM_PUBLIC_FLAG;
+        let name = u32_at(in enums, base +% VALUE_ENUM_NAME_WORD);
+        let repr = u32_at(in enums, base +% VALUE_ENUM_REPR_WORD);
+        let start = u32_at(in enums, base +% VALUE_ENUM_START_WORD);
+        let end = u32_at(in enums, base +% VALUE_ENUM_END_WORD);
+        let public = u32_at(in enums, base +% VALUE_ENUM_PUBLIC_WORD) == VALUE_ENUM_PUBLIC_FLAG;
         let mut count: u64 = 0;
         for j in 0..total {
-            if u32_at(in l.value_enums, j *% VALUE_ENUM_WORDS +% VALUE_ENUM_NAME_WORD) == name {
+            if u32_at(in enums, j *% VALUE_ENUM_WORDS +% VALUE_ENUM_NAME_WORD) == name {
                 count = count +% 1;
             }
         }
-        if count == 1 && !has_nominal_or_alias_decl(in l.ast, name) {
-            let _ = l.ast.type_aliases
-                .alloc(TypeAliasNode { name, params: 0, ty: repr, start, end });
+        if count == 1 && !has_nominal_or_alias_decl(in ast, name) {
+            let _ = ast.type_aliases.alloc(TypeAliasNode { name, params: 0, ty: repr, start, end });
             if public {
-                l.ast.m_public.push(name);
+                ast.m_public.push(name);
             }
         }
     }
@@ -4970,7 +4969,7 @@ fn dimension(inout l: L) -> u32 {
 fn dimension_factor(inout l: L) -> u32 {
     if at(in l, k_int()) {
         let i = bump(inout l);
-        let n = tok_name(inout l, i);
+        let n = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
         named(inout l, n, 0)
     } else {
         ty(inout l)
@@ -5018,7 +5017,7 @@ fn type_args(inout l: L) -> u32 {
             && !(tword(in l, cur) == w_dyn() && dyn_trait_start(nth(in l, 1), nth(in l, 2)))
         {
             let li = bump(inout l);
-            let label = tok_name(inout l, li);
+            let label = tok_name(inout l, token_name(in l.p.t, in l.symmap, li));
             if eat(inout l, k_colon()) {
                 let name = upper(inout l);
                 let types = type_args(inout l);
@@ -5058,7 +5057,7 @@ fn type_args(inout l: L) -> u32 {
         } else if at(in l, k_int()) || value_type_arg(kind(in l), nth(in l, 1), nth(in l, 2)) {
             eat(inout l, k_at());
             let i = bump(inout l);
-            let n = tok_name(inout l, i);
+            let n = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
             let t = named(inout l, n, 0);
             push(inout l, t);
         } else {
@@ -5273,7 +5272,7 @@ fn use_item(inout l: L, public: bool) {
         }
         if (at(in l, k_lower()) || at_contextual_name(in l)) && nth(in l, 1) == k_colon_colon() {
             let i = bump(inout l);
-            let s = tok_name(inout l, i);
+            let s = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
             push(inout l, s);
             segs = inc(segs);
             continue;
@@ -5307,7 +5306,7 @@ fn use_name(inout l: L) -> u32 {
     let start = cur_start(in l);
     let name = if use_name_kind(in l) {
         let i = bump(inout l);
-        tok_name(inout l, i)
+        tok_name(inout l, token_name(in l.p.t, in l.symmap, i))
     } else {
         l.s.error
     };
@@ -5315,7 +5314,7 @@ fn use_name(inout l: L) -> u32 {
         bump(inout l);
         if use_name_kind(in l) {
             let i = bump(inout l);
-            tok_name(inout l, i)
+            tok_name(inout l, token_name(in l.p.t, in l.symmap, i))
         } else {
             none()
         }
@@ -5372,7 +5371,7 @@ fn path_rest(inout l: L) -> (u32, bool) {
         }
         first = false;
         let i = bump(inout l);
-        let name = tok_name(inout l, i);
+        let name = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
         push_name(inout l, name);
     }
     (intern_buf(inout l), !first)
@@ -6455,7 +6454,7 @@ fn handler_op(inout l: L, in heads: Slice[HandlerHead]) -> u32 {
         (selector, op)
     } else if (at(in l, k_upper()) || at_contextual_name(in l)) && nth(in l, 1) == k_colon_colon() {
         let token = bump(inout l);
-        let owner = tok_name(inout l, token);
+        let owner = tok_name(inout l, token_name(in l.p.t, in l.symmap, token));
         expect(inout l, k_colon_colon());
         (owner, lower(inout l))
     } else {
@@ -6842,7 +6841,7 @@ fn cast_operand(inout l: L, k: u8, lhs: u32) -> u32 {
     }
     if valid {
         let target_token = bump(inout l);
-        let target = tok_name(inout l, target_token);
+        let target = tok_name(inout l, token_name(in l.p.t, in l.symmap, target_token));
         push_name(inout l, target);
     } else {
         if at(in l, k_lower()) || at(in l, k_upper()) {
@@ -6982,7 +6981,7 @@ fn binary(inout l: L, min: u8) -> u32 {
     let mut lhs = if k == k_minus() || k == k_bang() || k == k_tilde() || k == k_star() {
         let start = cur_start(in l);
         let oi = bump(inout l);
-        let op = tok_name(inout l, oi);
+        let op = tok_name(inout l, token_name(in l.p.t, in l.symmap, oi));
         let token = idx(in l, 0);
         let suffix_operand = kind(in l) == k_suffixed_int();
         let plain_operand = kind(in l) == k_int();
@@ -7003,7 +7002,15 @@ fn binary(inout l: L, min: u8) -> u32 {
             } else {
                 negate(inout l, operand.a)
             };
-            let numeric = mk(inout l, EX_LITERAL, w(operand.start), w(operand.end), n, none(), none());
+            let numeric = mk(
+                inout l,
+                EX_LITERAL,
+                w(operand.start),
+                w(operand.end),
+                n,
+                none(),
+                none(),
+            );
             mk(inout l, EX_UNARY, start, end, vn.a, numeric, none())
         } else if k == k_minus()
             && plain_operand
@@ -7055,7 +7062,7 @@ fn binary(inout l: L, min: u8) -> u32 {
             intern_text(inout l, a, b)
         } else {
             let oi = bump(inout l);
-            tok_name(inout l, oi)
+            tok_name(inout l, token_name(in l.p.t, in l.symmap, oi))
         };
         let rhs = if step.right_expr {
             expr(inout l)
@@ -7306,7 +7313,7 @@ fn postfix(inout l: L) -> u32 {
                             open_interval(inout l, e, i)
                         } else {
                             let oi = bump(inout l);
-                            let op = tok_name(inout l, oi);
+                            let op = tok_name(inout l, token_name(in l.p.t, in l.symmap, oi));
                             let hi = dexpr(inout l);
                             let s = espan_start(in l, i);
                             let en = espan_end(in l, hi);
@@ -7471,13 +7478,13 @@ fn primary(inout l: L) -> u32 {
     }
     if k == k_lower() || k == k_self_kw() || at_contextual_name(in l) {
         let i = bump(inout l);
-        let n = tok_name(inout l, i);
+        let n = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
         let end = l.last;
         return mk(inout l, 2, start, end, n, none(), none());
     }
     if k == k_upper() {
         let i = bump(inout l);
-        let mut name = tok_name(inout l, i);
+        let mut name = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
         loop {
             if !eat(inout l, k_colon_colon()) {
                 break;
@@ -7666,7 +7673,7 @@ fn open_interval(inout l: L, base: u32, lo_in: u32) -> u32 {
     let ds = tstart(in l, dots);
     let de = tend(in l, dots);
     let oi = bump(inout l);
-    let op = tok_name(inout l, oi);
+    let op = tok_name(inout l, token_name(in l.p.t, in l.symmap, oi));
     let first = inc(ds);
     let lo = if lo_in == none() {
         let z = lit(inout l, 1, false, 0);
@@ -7842,7 +7849,7 @@ fn pattern_atom(inout l: L) -> u32 {
         if k == k_lower() && tword(in l, i) == w_underscore() {
             return mkp(inout l, 1, start, end, none(), none(), none());
         }
-        let n = tok_name(inout l, i);
+        let n = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
         return mkp(inout l, 2, start, end, n, none(), none());
     }
     if k == k_upper() {
@@ -9072,7 +9079,7 @@ fn run(inout l: L) {
         let s = intern_text(inout l, a, b);
         l.symmap.try_set(inc(k), s +% 1);
     }
-    index_events(inout l);
+    index_events(inout l.evpos, l.p.ntok, in l.p.ev.as_slice());
     // `contextual_item_names`: `fn break` and friends stay names.
     let mut prev_fn = false;
     let mut depth: u64 = 0;
@@ -9103,7 +9110,7 @@ fn run(inout l: L) {
         if !skipping_test && prev_fn && k == k_lower() {
             let wd = tword(in l, i);
             if wd == w_break() || wd == w_continue() || wd == w_for() || wd == w_loop() {
-                let n = tok_name(inout l, i);
+                let n = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
                 if !bound(in l, n) {
                     val_insert(inout l, n);
                 }
@@ -9141,7 +9148,7 @@ fn run(inout l: L) {
         // Package resolution binds a value enum's name itself (`bind_group`):
         // an alias of that name would answer `E::Missing` as an unknown name.
         if !l.value_enums.is_empty() && l.constant_lowering == ConstantLowering::Standalone {
-            register_typed_value_enum_aliases(inout l);
+            register_typed_value_enum_aliases(inout l.ast, in l.value_enums);
         }
         if !l.ast.constants.is_empty() && l.constant_lowering != ConstantLowering::ExpandedPackage {
             fold_local_constants(inout l);

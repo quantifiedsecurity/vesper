@@ -220,25 +220,38 @@ fn field_value(in prog: Prog, m: u64, k: u64, ring: bool) -> u64 {
     prog.map_word(m, at +% 2) & U32_MASK
 }
 
+struct MapTypes {
+    ptr_value: ChunkSeq[u64],
+    ptr_type: ChunkSeq[u64],
+    vars: ChunkSeq[u64],
+    member_types: ChunkSeq[u64],
+    member_names: ChunkSeq[u64],
+}
+
 // The start of `build`: the `.maps` types.
 fn maps_types(inout btf: Btf, in prog: Prog) {
     let int_ty = btf_int(inout btf, in "int", INT_SIZE, true);
     let ring_type = widen_u64(map_kernel_type(MapKind::RingBuf));
-    let mut ptr_value: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ptr_type: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vars: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut maps = MapTypes {
+        ptr_value: ChunkSeq::new[u64](),
+        ptr_type: ChunkSeq::new[u64](),
+        vars: ChunkSeq::new[u64](),
+        member_types: ChunkSeq::new[u64](),
+        member_names: ChunkSeq::new[u64](),
+    };
     let mut at: u64 = 0;
     for m in 0..prog.map_count() {
         let ring = prog.map_word(m, 2) == ring_type;
         let n = field_count(in prog, m, ring);
-        let mut member_types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        maps.member_names.clear();
+        maps.member_types.clear();
         for k in 0..n {
             let value = field_value(in prog, m, k, ring);
             let mut ptr_ty: u64 = 0;
             let mut found = false;
-            for j in 0..ptr_value.len() {
-                if !found && word(in ptr_value, j) == value {
-                    ptr_ty = word(in ptr_type, j);
+            for j in 0..maps.ptr_value.len() {
+                if !found && word(in maps.ptr_value, j) == value {
+                    ptr_ty = word(in maps.ptr_type, j);
                     found = true;
                 }
             }
@@ -248,37 +261,36 @@ fn maps_types(inout btf: Btf, in prog: Prog) {
                 btf_word(inout btf, int_ty);
                 btf_word(inout btf, value);
                 ptr_ty = btf_header(inout btf, 0, KIND_PTR, 0, array_ty);
-                ptr_value.push(value);
-                ptr_type.push(ptr_ty);
+                maps.ptr_value.push(value);
+                maps.ptr_type.push(ptr_ty);
             }
-            member_types.push(ptr_ty);
+            maps.member_types.push(ptr_ty);
         }
         let size = MAP_MEMBER_BYTES *% n;
-        let mut member_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in 0..n {
-            member_names.push(btf_str(inout btf, in field_name(k, ring).as_bytes()));
+            maps.member_names.push(btf_str(inout btf, in field_name(k, ring).as_bytes()));
         }
         let struct_ty = btf_header(inout btf, 0, KIND_STRUCT, n, size);
         for k in 0..n {
-            btf_word(inout btf, word(in member_names, k));
-            btf_word(inout btf, word(in member_types, k));
+            btf_word(inout btf, word(in maps.member_names, k));
+            btf_word(inout btf, word(in maps.member_types, k));
             btf_word(inout btf, k *% MAP_MEMBER_BITS);
         }
         let name = prog.pool[prog.map_word(m, 0)..prog.map_word(m, 1)];
         let var_name = btf_str(inout btf, in name);
         let var_ty = btf_header(inout btf, var_name, KIND_VAR, 0, struct_ty);
         btf_word(inout btf, VAR_GLOBAL_ALLOCATED);
-        vars.push(var_ty);
-        vars.push(at);
-        vars.push(size);
+        maps.vars.push(var_ty);
+        maps.vars.push(at);
+        maps.vars.push(size);
         at = at +% size;
     }
-    let var_count = vars.len() / 3;
+    let var_count = maps.vars.len() / 3;
     if var_count > 0 {
         let sec_name = btf_str(inout btf, in ".maps".as_bytes());
         let datasec = btf_header(inout btf, sec_name, KIND_DATASEC, var_count, at);
-        for i in 0..vars.len() {
-            btf_word(inout btf, word(in vars, i));
+        for i in 0..maps.vars.len() {
+            btf_word(inout btf, word(in maps.vars, i));
         }
     }
 }
@@ -352,6 +364,11 @@ fn c_identifier(in name: Slice[u8], inout r#out: ChunkSeq[u8]) {
     }
 }
 
+struct FunctionName {
+    name: ChunkSeq[u8],
+    id_bytes: ChunkSeq[u8],
+}
+
 // `add_func_types`: the `FUNC` of every subprogram; each (slot, type id)
 // is appended to `infos`.
 fn func_types(inout btf: Btf, in prog: Prog, inout infos: ChunkSeq[u64]) {
@@ -370,27 +387,28 @@ fn func_types(inout btf: Btf, in prog: Prog, inout infos: ChunkSeq[u64]) {
     btf_word(inout btf, a2_name);
     btf_word(inout btf, void_ptr);
     let starts = subprog_starts(in prog);
+    let mut symbol = FunctionName { name: ChunkSeq::new[u8](), id_bytes: ChunkSeq::new[u8]() };
     for k in 0..starts.len() {
         let start = word(in starts, k);
-        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        symbol.name.clear();
+        symbol.id_bytes.clear();
         let mut named = false;
         for f in 0..prog.fn_count() {
             if !named && prog.fn_word(f, 2) == start {
-                name.extend(in prog.pool[prog.fn_word(f, 0)..prog.fn_word(f, 1)]);
+                symbol.name.extend(in prog.pool[prog.fn_word(f, 0)..prog.fn_word(f, 1)]);
                 named = true;
             }
         }
         if !named {
             if start == 0 {
-                name.extend(in prog.name.as_slice());
+                symbol.name.extend(in prog.name.as_slice());
             } else {
-                put(inout name, SUB_PREFIX);
-                put_u64(inout name, start);
+                put(inout symbol.name, SUB_PREFIX);
+                put_u64(inout symbol.name, start);
             }
         }
-        let mut id_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        c_identifier(in name.as_slice(), inout id_bytes);
-        let name_off = btf_str(inout btf, in id_bytes.as_slice());
+        c_identifier(in symbol.name.as_slice(), inout symbol.id_bytes);
+        let name_off = btf_str(inout btf, in symbol.id_bytes.as_slice());
         let proto = if start == 0 { main_proto } else { sub_proto };
         let linkage = if start == 0 { FUNC_GLOBAL } else { FUNC_STATIC };
         let id = btf_header(inout btf, name_off, KIND_FUNC, linkage, proto);
@@ -407,6 +425,11 @@ fn line_words_at(in prog: Prog) -> u64 {
     (2 +% (funcs *% FUNC_WORDS))
 }
 
+struct BtfRecords {
+    infos: ChunkSeq[u64],
+    lines: ChunkSeq[u64],
+}
+
 pub fn program_btf(in prog: Prog) -> ProgBtf {
     let mut r#out = ProgBtf {
         btf: ChunkSeq::new[u8](),
@@ -417,9 +440,8 @@ pub fn program_btf(in prog: Prog) -> ProgBtf {
     };
     let mut btf = btf_new();
     maps_types(inout btf, in prog);
-    let mut infos: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    func_types(inout btf, in prog, inout infos);
-    let mut lines: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut records = BtfRecords { infos: ChunkSeq::new[u64](), lines: ChunkSeq::new[u64]() };
+    func_types(inout btf, in prog, inout records.infos);
     if prog.core.len() > 1 {
         let first = line_words_at(in prog);
         let count = word(in prog.core, first);
@@ -440,21 +462,21 @@ pub fn program_btf(in prog: Prog) -> ProgBtf {
             let text_at = word(in prog.core, at +% 2);
             let file_end = string_end(in prog.core_strs.as_slice(), file_at);
             let text_end = string_end(in prog.core_strs.as_slice(), text_at);
-            lines.push(slot);
-            lines.push(btf_str(inout btf, in prog.core_strs[file_at..file_end]));
-            lines.push(btf_str(inout btf, in prog.core_strs[text_at..text_end]));
-            lines.push(wrapping_shl_u64(line, wrapping_u32(LINE_COL_SHIFT)) | col);
+            records.lines.push(slot);
+            records.lines.push(btf_str(inout btf, in prog.core_strs[file_at..file_end]));
+            records.lines.push(btf_str(inout btf, in prog.core_strs[text_at..text_end]));
+            records.lines.push(wrapping_shl_u64(line, wrapping_u32(LINE_COL_SHIFT)) | col);
         }
     }
     // `build` adds the section's name after the lines
     let _section = btf_str(inout btf, in SECTION.as_bytes());
-    for k in 0..infos.len() {
-        push32(inout r#out.func_info, word(in infos, k));
+    for k in 0..records.infos.len() {
+        push32(inout r#out.func_info, word(in records.infos, k));
     }
-    for k in 0..lines.len() {
-        push32(inout r#out.line_info, word(in lines, k));
+    for k in 0..records.lines.len() {
+        push32(inout r#out.line_info, word(in records.lines, k));
     }
-    r#out.line_count = lines.len() / 4;
+    r#out.line_count = records.lines.len() / 4;
     r#out.btf = btf_finish(in btf);
     r#out
 }

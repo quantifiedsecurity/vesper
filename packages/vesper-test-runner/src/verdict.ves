@@ -231,13 +231,14 @@ fn place_all(in bytes: Slice[u8], in queries: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    order.resize(n, 0);
+    starts.resize(n, 0);
     for i in 0..n {
         let (begin, column) = line_start(in bytes, u64_at(in queries, i));
-        starts.push(begin);
+        let _ = starts.try_set(i, begin);
         r#out.push(0);
         r#out.push(column);
         // Insertion into `order`, by line start.
-        order.push(i);
         let mut k = i;
         loop {
             if k == 0 {
@@ -292,27 +293,7 @@ fn map_offset(
     }
 }
 
-// `rust_verdict` over the input words.
-pub fn verdict(in input: Slice[u8]) -> ChunkSeq[u64] {
-    let mut reader = Reader { pos: 0 };
-    let (src_start, src_end) = reader.text(in input);
-    let offset = reader.word(in input);
-    let line_count = reader.word(in input);
-    let mut lines: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..line_count {
-        lines.push(reader.word(in input));
-        lines.push(reader.word(in input));
-    }
-    let snippet_start = reader.word(in input);
-    let code_start = reader.word(in input);
-    let seg_count = reader.word(in input);
-    let mut segs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..seg_count {
-        segs.push(reader.word(in input));
-        segs.push(reader.word(in input));
-    }
-    // Per error: code start, code end, message start, message end, start, end.
-    let err_count = reader.word(in input);
+fn read_errors(inout reader: Reader, in input: Slice[u8], err_count: u64) -> ChunkSeq[u64] {
     let mut errs: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..err_count {
         let (err_code_start, err_code_end) = reader.text(in input);
@@ -324,6 +305,23 @@ pub fn verdict(in input: Slice[u8]) -> ChunkSeq[u64] {
         errs.push(reader.word(in input));
         errs.push(reader.word(in input));
     }
+    errs
+}
+
+// `rust_verdict` over the input words.
+pub fn verdict(in input: Slice[u8]) -> ChunkSeq[u64] {
+    let mut reader = Reader { pos: 0 };
+    let (src_start, src_end) = reader.text(in input);
+    let offset = reader.word(in input);
+    let line_count = reader.word(in input);
+    let lines = reader.word_pairs(in input, line_count);
+    let snippet_start = reader.word(in input);
+    let code_start = reader.word(in input);
+    let seg_count = reader.word(in input);
+    let segs = reader.word_pairs(in input, seg_count);
+    // Per error: code start, code end, message start, message end, start, end.
+    let err_count = reader.word(in input);
+    let errs = read_errors(inout reader, in input, err_count);
     let has_expected = reader.word(in input) != 0;
     let mut expected_start: u64 = 0;
     let mut expected_end: u64 = 0;
@@ -336,8 +334,9 @@ pub fn verdict(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The fence offset and each diagnostic's placed start, placed at once.
     let mut queries: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    queries.push(offset);
-    let mut placed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    queries.resize(inc(err_count), offset);
+    let mut placed = ChunkSeq::new[u64]();
+    placed.resize(err_count *% PAIR_WORDS, 0);
     for i in 0..err_count {
         let err_at = i *% ErrorRow::Words;
         let start = u64_at(in errs, add(err_at, ErrorRow::Start));
@@ -350,9 +349,9 @@ pub fn verdict(in input: Slice[u8]) -> ChunkSeq[u64] {
                 map_offset(in segs, in lines, offset, code_start, end),
             )
         };
-        placed.push(placed_start);
-        placed.push(placed_end);
-        queries.push(placed_start);
+        let _ = placed.try_set(i *% PAIR_WORDS, placed_start);
+        let _ = placed.try_set(inc(i *% PAIR_WORDS), placed_end);
+        let _ = queries.try_set(inc(i), placed_start);
     }
     let line_cols = place_all(in input[src_start..src_end], in queries);
     r#out.push(u64_at(in line_cols, 0));

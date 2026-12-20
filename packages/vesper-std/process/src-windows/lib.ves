@@ -186,8 +186,9 @@ fn push_u16_le(inout r#out: ChunkSeq[u8], w: u16) {
     r#out.push(wrapping_u8(wrapping_shr_u64(widen_u64(w), 8)));
 }
 
-fn alloc_utf16_bytes(in units: Slice[u16], with_double_nul: bool) -> u64 eff [Ffi[StdProcess]] {
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+fn alloc_utf16_bytes(inout bytes: ChunkSeq[u8], in units: Slice[u16], with_double_nul: bool) -> u64
+    eff [Ffi[StdProcess]] {
+    bytes.clear();
     for i in 0..units.len() {
         push_u16_le(inout bytes, get16(in units, i));
     }
@@ -254,8 +255,8 @@ fn append_win_arg(inout r#out: ChunkSeq[u8], in a: Slice[u8]) {
     r#out.push(COMMAND_QUOTE);
 }
 
-fn build_cmd_line(in c: ProcCommand, inout r#out: ChunkSeq[u16]) -> bool {
-    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+fn build_cmd_line(inout raw: ChunkSeq[u8], in c: ProcCommand, inout r#out: ChunkSeq[u16]) -> bool {
+    raw.clear();
     append_win_arg(inout raw, in c.program.as_slice());
     let n = c.arg_ends.len();
     for i in 0..n {
@@ -275,13 +276,14 @@ fn build_cmd_line(in c: ProcCommand, inout r#out: ChunkSeq[u16]) -> bool {
 // argument together. Percent expansion happens even inside the inner
 // pairs, so refuse it, literal quotes, and command-breaking controls.
 fn append_batch_atom(inout r#out: ChunkSeq[u16], in atom: Slice[u8]) -> bool {
-    let mut wide = ChunkSeq::new[u16]();
-    if !utf8_to_utf16(in atom, inout wide) {
+    let quotation = widen_u16(COMMAND_QUOTE);
+    r#out.push(quotation);
+    let start = r#out.len();
+    if !utf8_to_utf16(in atom, inout r#out) {
         return false;
     }
-    let quotation = widen_u16(COMMAND_QUOTE);
-    for index in 0..wide.len() {
-        let unit = get16(in wide.as_slice(), index);
+    for index in start..r#out.len() {
+        let unit = get16(in r#out.as_slice(), index);
         if (unit < widen_u16(COMMAND_SPACE) && unit != widen_u16(COMMAND_TAB))
             || unit == quotation
             || unit == COMMAND_PERCENT
@@ -290,23 +292,20 @@ fn append_batch_atom(inout r#out: ChunkSeq[u16], in atom: Slice[u8]) -> bool {
         }
     }
     r#out.push(quotation);
-    r#out.extend(in wide.as_slice());
-    r#out.push(quotation);
     r#out.len() < BATCH_COMMAND_LINE_LIMIT
 }
 
 fn build_batch_line(in c: ProcCommand, inout r#out: ChunkSeq[u16]) -> bool {
-    let mut program = ChunkSeq::new[u16]();
-    if !utf8_to_utf16(in c.program.as_slice(), inout program) {
+    if !utf8_to_utf16(in c.program.as_slice(), inout r#out) {
         return false;
     }
-    let path = program.as_slice();
-    if !starts_with_drive16(in path)
-        || !is_sep16(get16(in path, DRIVE_SEPARATOR_OFFSET))
-        || !unsafe_batch16(in path)
+    if !starts_with_drive16(in r#out.as_slice())
+        || !is_sep16(get16(in r#out.as_slice(), DRIVE_SEPARATOR_OFFSET))
+        || !unsafe_batch16(in r#out.as_slice())
     {
         return false;
     }
+    r#out.clear();
     if !utf8_to_utf16(in BATCH_INTERPRETER.as_bytes(), inout r#out)
         || !utf8_to_utf16(in BATCH_ARGUMENTS.as_bytes(), inout r#out)
         || !append_batch_atom(inout r#out, in c.program.as_slice())
@@ -456,11 +455,12 @@ fn append_parent_env(in c: ProcCommand, inout units: ChunkSeq[u16]) eff [Ffi[Std
     let _ = StdProcess::FreeEnvironmentStringsW(block);
 }
 
-fn build_env_block(in c: ProcCommand) -> u64 eff [Ffi[StdProcess]] {
+fn build_env_block(inout raw: ChunkSeq[u8], inout units: ChunkSeq[u16], in c: ProcCommand) -> u64
+    eff [Ffi[StdProcess]] {
     if !c.env_cleared && c.env_ops.is_empty() {
         return 0;
     }
-    let mut units: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    units.clear();
     if !c.env_cleared {
         append_parent_env(in c, inout units);
     }
@@ -475,7 +475,7 @@ fn build_env_block(in c: ProcCommand) -> u64 eff [Ffi[StdProcess]] {
             units.push(0);
         }
     }
-    alloc_utf16_bytes(in units.as_slice(), true)
+    alloc_utf16_bytes(inout raw, in units.as_slice(), true)
 }
 
 pub fn command(in program: Str) -> ProcCommand {
@@ -777,24 +777,23 @@ fn create_child(
     if app == 0 {
         return Result::Err(error_of(widen_u64(StdProcess::ERROR_NOT_ENOUGH_MEMORY)));
     }
-    let mut sources = ChunkSeq::new[u64]();
-    sources.push(input);
-    sources.push(output);
-    sources.push(errors);
-    let mut inherited = ChunkSeq::new[u64]();
+    let sources: [u64; 3] = [input, output, errors];
+    let mut inherited: [u64; 3] = [0, 0, 0];
     for index in 0..sources.len() {
-        match duplicate_stream(get64(in sources.as_slice(), index)) {
-            Result::Ok(handle) => inherited.push(handle),
+        match duplicate_stream(get64(in sources[0..sources.len()], index)) {
+            Result::Ok(handle) => {
+                inherited[index] = handle;
+            },
             Result::Err(error) => {
-                close_streams(in inherited.as_slice());
+                close_streams(in inherited[0..index]);
                 return Result::Err(error);
             },
         }
     }
-    let (attributes, handles) = match startup_attributes(in inherited.as_slice()) {
+    let (attributes, handles) = match startup_attributes(in inherited[0..inherited.len()]) {
         Result::Ok(pair) => pair,
         Result::Err(error) => {
-            close_streams(in inherited.as_slice());
+            close_streams(in inherited[0..inherited.len()]);
             return Result::Err(error);
         },
     };
@@ -819,9 +818,9 @@ fn create_child(
         ),
         show_window_and_reserved: 0,
         reserved2: 0,
-        std_input: get64(in inherited.as_slice(), widen_u64(stdin_stream())),
-        std_output: get64(in inherited.as_slice(), widen_u64(stdout_stream())),
-        std_error: get64(in inherited.as_slice(), widen_u64(stderr_stream())),
+        std_input: get64(in inherited[0..inherited.len()], widen_u64(stdin_stream())),
+        std_output: get64(in inherited[0..inherited.len()], widen_u64(stdout_stream())),
+        std_error: get64(in inherited[0..inherited.len()], widen_u64(stderr_stream())),
         attributes,
     };
     let creation_flags = if extended {
@@ -847,7 +846,7 @@ fn create_child(
         free_heap_ptr(attributes);
         free_heap_ptr(handles);
     }
-    close_streams(in inherited.as_slice());
+    close_streams(in inherited[0..inherited.len()]);
     match created {
         Result::Ok((ok, error)) => {
             if ok == 0 {
@@ -1066,7 +1065,7 @@ fn search16(in paths: Slice[u16], in name: Slice[u16], has_extension: bool) -> C
             dir.push(u);
         }
     }
-    ChunkSeq::new[u16]()
+    dir
 }
 
 fn lower16(u: u16) -> u16 {
@@ -1202,12 +1201,13 @@ fn resolve_exe(in c: ProcCommand) -> Result[ChunkSeq[u16], IoError] eff [Ffi[Std
     Result::Err(io_err(program_not_found()))
 }
 
-fn resolve_batch_interpreter() -> Result[ChunkSeq[u16], IoError] eff [Ffi[StdProcess]] {
+fn resolve_batch_interpreter(inout name: ChunkSeq[u16]) -> Result[ChunkSeq[u16], IoError]
+    eff [Ffi[StdProcess]] {
     let directory = host_dir16(WINDOWS_SYSTEM_DIRECTORY);
     if directory.is_empty() {
         return Result::Err(io_err(program_not_found()));
     }
-    let mut name = ChunkSeq::new[u16]();
+    name.clear();
     let _ = utf8_to_utf16(in BATCH_INTERPRETER.as_bytes(), inout name);
     Result::Ok(candidate16(in directory.as_slice(), in name.as_slice(), true))
 }
@@ -1285,9 +1285,11 @@ fn spawn_command(
         discard(sink c);
         return Result::Err(IoError { kind: invalid_input(), os: 0 });
     }
+    let mut cmd_w = ChunkSeq::new[u16]();
+    let mut raw = ChunkSeq::new[u8]();
     let resolved = match kind {
         LaunchKind::NativeProgram => resolve_exe(in c),
-        LaunchKind::ExplicitBatch => resolve_batch_interpreter(),
+        LaunchKind::ExplicitBatch => resolve_batch_interpreter(inout cmd_w),
     };
     let app = match resolved {
         Result::Ok(a) => a,
@@ -1300,9 +1302,9 @@ fn spawn_command(
         discard(sink c);
         return Result::Err(io_err(unsafe_batch_target()));
     }
-    let mut cmd_w: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    cmd_w.clear();
     let valid = match kind {
-        LaunchKind::NativeProgram => build_cmd_line(in c, inout cmd_w),
+        LaunchKind::NativeProgram => build_cmd_line(inout raw, in c, inout cmd_w),
         LaunchKind::ExplicitBatch => build_batch_line(in c, inout cmd_w),
     };
     if !valid {
@@ -1385,11 +1387,15 @@ fn spawn_command(
     } else {
         StdProcess::GetStdHandle(StdProcess::STD_ERROR_HANDLE)
     };
-    let env_ptr = build_env_block(in c);
+    let app_ptr = alloc_utf16_bytes(inout raw, in app.as_slice(), false);
+    // The executable path is now on the process heap. Reuse its UTF-16 buffer.
+    let mut wide = app;
+    let env_ptr = build_env_block(inout raw, inout wide, in c);
     let mut cwd_ptr: u64 = 0;
     if c.has_cwd {
-        let mut cwd_w: ChunkSeq[u16] = ChunkSeq::new[u16]();
-        if !utf8_to_utf16(in c.cwd.as_slice(), inout cwd_w) {
+        wide.clear();
+        if !utf8_to_utf16(in c.cwd.as_slice(), inout wide) {
+            free_heap_ptr(app_ptr);
             free_heap_ptr(env_ptr);
             close_handle_if(out_r);
             close_handle_if(out_w);
@@ -1402,7 +1408,7 @@ fn spawn_command(
             discard(sink c);
             return Result::Err(IoError { kind: invalid_input(), os: 0 });
         }
-        cwd_ptr = alloc_utf16_bytes(in cwd_w.as_slice(), false);
+        cwd_ptr = alloc_utf16_bytes(inout raw, in wide.as_slice(), false);
     }
     let mut pi = ProcessInfo { h_process: 0, h_thread: 0, pid_and_tid: 0 };
     let flags = if env_ptr != 0 {
@@ -1424,7 +1430,6 @@ fn spawn_command(
     } else {
         flags
     };
-    let app_ptr = alloc_utf16_bytes(in app.as_slice(), false);
     let res = create_child(
         app_ptr,
         in cmd_w.as_slice(),
@@ -1575,7 +1580,20 @@ fn finish(inout ch.{h_process, job, stdin_h, waited}: ProcChild) -> Result[ExitS
     status
 }
 
-pub fn wait(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
+pub fn wait(
+    inout ch.{
+        cut,
+        h_process,
+        job,
+        stderr_buf,
+        stderr_h,
+        stdin_h,
+        stdout_buf,
+        stdout_h,
+        waited,
+        limit
+    }: ProcChild
+) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
     if ch.waited {
         return Result::Err(IoError { kind: invalid_input(), os: 0 });
     }
@@ -1593,8 +1611,21 @@ pub fn wait(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProc
 // waited for), or `None` when the time runs out first (the child, and
 // what it wrote so far, stay; wait again, or `kill_tree`). 0 milliseconds
 // only checks. Waiting for a waited child is an `invalid_input()` error.
-pub fn wait_timeout(inout ch: ProcChild, millis: u64) -> Result[Option[ExitStatus], IoError]
-    eff [Ffi[StdProcess]] {
+pub fn wait_timeout(
+    inout ch.{
+        cut,
+        h_process,
+        job,
+        stderr_buf,
+        stderr_h,
+        stdin_h,
+        stdout_buf,
+        stdout_h,
+        waited,
+        limit
+    }: ProcChild,
+    millis: u64,
+) -> Result[Option[ExitStatus], IoError] eff [Ffi[StdProcess]] {
     if ch.waited {
         return Result::Err(IoError { kind: invalid_input(), os: 0 });
     }

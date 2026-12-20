@@ -27,7 +27,7 @@ use self::cpu::{
     ARCH_AARCH64,
     ARCH_NONE,
     ARCH_X86_64,
-    code_for,
+    check_target,
     cpu_function,
     cpu_words,
     has_prefix,
@@ -3346,7 +3346,7 @@ fn body_runtime_returns(in symbol: Slice[u8]) -> bool {
 // one.
 fn body_runtime_words(
     in symbol: Slice[u8],
-    in words: ChunkSeq[u64],
+    in words: Slice[u64],
     inout key: ChunkSeq[u64],
 ) -> bool {
     let params = body_runtime_params(in symbol);
@@ -3355,7 +3355,7 @@ fn body_runtime_words(
     }
     let returns = body_runtime_returns(in symbol);
     key.clear();
-    if !body_signature(in words.as_slice(), inout key) {
+    if !body_signature(in words, inout key) {
         return false;
     }
     let expected = if returns {
@@ -3630,7 +3630,7 @@ fn callback_words(
 
 // `plan_probe::body_call` of operation `op` of `eff_name`: the C symbol a
 // direct call imports (NONE when the plan has no such operation), with
-// its words in `words`: BODY_CALL_DIRECT (BODY_CALL_INDIRECT for a
+// its words appended to `words`: BODY_CALL_DIRECT (BODY_CALL_INDIRECT for a
 // callback type's call), the parameter count, a form and
 // a scalar word per parameter and for the result, then how it reads the
 // OS error code (BODY_ERRNO_NONE, or `os_error`, `body_os_error` of the
@@ -3646,6 +3646,9 @@ pub fn body_call(
     plan_cpu: bool,
     inout words: ChunkSeq[u64],
 ) -> u32 {
+    // Callers may pack several signatures into one buffer. Patching the
+    // call kind or rejecting this row must preserve the earlier rows.
+    let row_start = words.len();
     let lib = effect_lib(in state, eff_name);
     if lib == NONE64 {
         return NONE;
@@ -3943,8 +3946,10 @@ pub fn body_call(
             // signature is called through the runtime's declaration
             // (`foreign_import`): the words, the shared parameter count and
             // whether it returns.
-            if plain && !body_runtime_words(in symbol, in words, inout enums) {
-                let _ = words.try_set(0, BODY_CALL_SHARED);
+            if plain
+                && !body_runtime_words(in symbol, in words[row_start..words.len()], inout enums)
+            {
+                let _ = words.try_set(row_start, BODY_CALL_SHARED);
                 words.push(shared);
                 words.push(
                     if body_runtime_returns(in symbol) {
@@ -3961,7 +3966,7 @@ pub fn body_call(
             state.cpu_bytes.clear();
             let want = cpu_function(in symbol, inout state.cpu_bytes);
             if plain && plan_cpu && want != ARCH_NONE {
-                let _ = words.try_set(0, BODY_CALL_CPU);
+                let _ = words.try_set(row_start, BODY_CALL_CPU);
                 put_cpu_code(inout words, in state.cpu_bytes.as_slice(), want);
             } else {
                 plain = false;
@@ -3971,7 +3976,7 @@ pub fn body_call(
         }
     }
     if !plain {
-        words.clear();
+        words.truncate(row_start);
         words.push(BODY_CALL_OTHER);
     }
     state.work_words = enums;
@@ -4710,8 +4715,9 @@ fn triple_starts(in triple: Slice[u8], in arch: Slice[u8]) -> bool {
 // symbol `symbol`: the message when it is a `@vesper-std/cpu` function of
 // another architecture (or not one), empty when the call is fine.
 pub fn cpu_refusal(in symbol: Slice[u8], in triple: Slice[u8]) -> ChunkSeq[u8] {
-    let mut code = ChunkSeq::new[u8]();
     let mut error = ChunkSeq::new[u8]();
-    let _ = code_for(in symbol, cpu_target_arch(in triple), in triple, inout code, inout error);
+    let want = cpu_function(in symbol, inout error);
+    error.clear();
+    let _ = check_target(in symbol, want, cpu_target_arch(in triple), in triple, inout error);
     error
 }

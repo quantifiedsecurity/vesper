@@ -79,6 +79,7 @@ pub struct Db {
     m_edges_len: ChunkSeq[u64],
     edges: ChunkSeq[u64],
     log: ChunkSeq[u64],
+    fetched: ChunkSeq[u64],
     oracle: Oracle,
 }
 
@@ -114,6 +115,7 @@ pub fn db_new(nq: u64, sink eq: ChunkSeq[u64], sink oracle: Oracle) -> Db {
         m_edges_len: ChunkSeq::new(),
         edges: ChunkSeq::new(),
         log: ChunkSeq::new(),
+        fetched: ChunkSeq::new(),
         oracle,
     }
 }
@@ -184,13 +186,16 @@ fn execute(inout db: Db, q: u64, f: u64, m: u64) -> u64 {
     let mut changed: u64 = FIRST_REVISION;
     // Reads fetch (and may execute) other queries, which add their own
     // edges: this memo's go to the pool after them.
-    let mut reads_of: ChunkSeq[u64] = ChunkSeq::new();
+    let mut first: u64 = 0;
+    let mut len: u64 = 0;
     if recorded == NONE {
         note(inout db, Log::Missing, q, f);
     } else {
         let at = word_at(in db.oracle.at.as_slice(), recorded);
         fingerprint = word_at(in db.oracle.data.as_slice(), at +% Recorded::Fingerprint);
         let reads = word_at(in db.oracle.data.as_slice(), at +% Recorded::Reads);
+        first = at +% Recorded::First;
+        len = reads *% Read::Words;
         for i in 0..reads {
             let e = (at +% Recorded::First) +% (i *% Read::Words);
             let tag = word_at(in db.oracle.data.as_slice(), e +% Read::Tag);
@@ -202,15 +207,11 @@ fn execute(inout db: Db, q: u64, f: u64, m: u64) -> u64 {
                 let read_memo = fetch_memo(inout db, read_query, read_row);
                 changed = max64(changed, word_at(in db.m_changed.as_slice(), read_memo));
             }
-            reads_of.push(tag);
-            reads_of.push(read_row);
-            reads_of.push(read_query);
         }
     }
     let start = db.edges.len();
-    let len = reads_of.len();
-    for i in 0..len {
-        db.edges.push(word_at(in reads_of.as_slice(), i));
+    if len != 0 {
+        db.edges.extend(in db.oracle.data.as_slice()[first..(first +% len)]);
     }
     let mut row = m;
     if m == NONE {
@@ -306,6 +307,19 @@ fn fetch_memo(inout db: Db, q: u64, f: u64) -> u64 {
 pub fn fetch(inout db: Db, q: u64, f: u64) -> u64 {
     let m = fetch_memo(inout db, q, f);
     word_at(in db.m_fingerprint.as_slice(), m)
+}
+
+pub fn replay_fetch(inout db: Db, q: u64, f: u64) {
+    let result = fetch(inout db, q, f);
+    db.fetched.push(result);
+}
+
+// Append the fetch results to the log without copying its existing rows.
+pub fn finish_replay(sink db: Db) -> ChunkSeq[u64] {
+    let mut output = db.log;
+    output.push(db.fetched.len());
+    output.extend(in db.fetched.as_slice());
+    output
 }
 
 pub fn db_log(in db: Db) -> ChunkSeq[u64] {

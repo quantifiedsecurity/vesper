@@ -43,10 +43,6 @@ const BYTE_UNDERSCORE: u8 = 95;
 const BYTE_LOWER_A: u8 = 97;
 const BYTE_LOWER_Z: u8 = 122;
 
-// Conditional stack tags.
-const COND_GUARD: u8 = 1;
-const COND_CPLUSPLUS: u8 = 2;
-
 fn pack(status: u64, payload: u64) -> u64 {
     (status << STATUS_SHIFT) | payload
 }
@@ -249,7 +245,7 @@ pub fn migrate_strip_comments(in src: Slice[u8], inout r#out: Slice[u8]) -> u64 
 
 pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u64 {
     let n = src.len();
-    let mut stack: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut guard_depth: u64 = 0;
     let mut skip_depth: u64 = 0;
     let mut w: u64 = 0;
     let mut pos: u64 = 0;
@@ -431,9 +427,6 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
                     skip_depth = skip_depth +% 1;
                 } else if name_len == 5 && slice_eq_str(in src, name_start, name_len, in "endif") {
                     skip_depth = skip_depth -% 1;
-                    if skip_depth == 0 {
-                        let _ = stack.pop();
-                    }
                 }
             } else if name_len == 7 && slice_eq_str(in src, name_start, name_len, in "include") {
                 if argc == 1
@@ -456,16 +449,9 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
                 && argc == 1
                 && slice_is_ident(in src, arg1_start, arg1_len)
             {
-                stack.push(COND_GUARD);
+                guard_depth = guard_depth +% 1;
             } else if name_len == 6 && slice_eq_str(in src, name_start, name_len, in "define") {
-                let top_is_guard = if stack.len() > 0 {
-                    match stack.try_get(stack.len() -% 1) {
-                        Some(v) => v == COND_GUARD,
-                        None => false
-                    }
-                } else {
-                    false
-                };
+                let top_is_guard = guard_depth > 0;
                 if argc == 1 && slice_is_ident(in src, arg1_start, arg1_len) && top_is_guard {
                     // Accepted include guard `#define`.
                 } else {
@@ -476,16 +462,15 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
                 && argc == 1
                 && slice_eq_str(in src, arg1_start, arg1_len, in "__cplusplus")
             {
-                stack.push(COND_CPLUSPLUS);
                 skip_depth = 1;
             } else if name_len == 5
                 && slice_eq_str(in src, name_start, name_len, in "endif")
                 && argc == 0
             {
-                if stack.is_empty() {
+                if guard_depth == 0 {
                     return pack(FILTER_UNMATCHED_ENDIF, line_no);
                 }
-                let _ = stack.pop();
+                guard_depth = guard_depth -% 1;
             } else {
                 return pack(FILTER_UNSUPPORTED_DIRECTIVE, line_no);
             }
@@ -496,7 +481,7 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
         }
     }
 
-    if stack.len() > 0 {
+    if guard_depth > 0 || skip_depth > 0 {
         return pack(FILTER_UNTERMINATED_COND, 0);
     }
     pack(FILTER_OK, w)
@@ -4388,7 +4373,7 @@ fn decl_byte(in src: Slice[u8], pos: u64) -> u8 {
     }
 }
 
-fn decl_skip(in src: Slice[u8], inout p: Declarations) {
+fn decl_skip(in src: Slice[u8], inout p.{error, nodes, pos, collect_docs}: Declarations) {
     loop {
         let b = decl_byte(in src, p.pos);
         if is_ws(b) || b == BYTE_LF {
@@ -4590,9 +4575,33 @@ fn decl_quoted(in src: Slice[u8], inout p.{error, pos}: Declarations, b: u8) {
 
 // Skip a body or callback signature while checking delimiter balance.
 // Quoted data and comments cannot introduce new declarations.
+// Keep a single delimiter or operator inline for non-nested expressions.
+struct ParseStack {
+    top: Option[u64],
+    outer: ChunkSeq[u64],
+}
+
+fn parse_stack() -> ParseStack {
+    ParseStack { top: None, outer: ChunkSeq::new[u64]() }
+}
+
+fn push_marker(inout stack: ParseStack, marker: u64) {
+    match stack.top {
+        Some(old) => stack.outer.push(old),
+        None => {},
+    }
+    stack.top = Some(marker);
+}
+
+fn pop_marker(inout stack: ParseStack) -> Option[u64] {
+    let marker = stack.top;
+    stack.top = stack.outer.pop();
+    marker
+}
+
 fn decl_group(in src: Slice[u8], inout p: Declarations, close: u8) {
-    let mut stack: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    stack.push(close);
+    let mut stack = parse_stack();
+    push_marker(inout stack, widen_u64(close));
     loop {
         decl_skip(in src, inout p);
         if p.error != DeclError::None {
@@ -4610,15 +4619,15 @@ fn decl_group(in src: Slice[u8], inout p: Declarations, close: u8) {
         if b == BYTE_QUOTE || b == BYTE_APOS {
             decl_quoted(in src, inout p, b);
         } else if b == BYTE_LPAREN {
-            stack.push(BYTE_RPAREN);
+            push_marker(inout stack, widen_u64(BYTE_RPAREN));
         } else if b == BYTE_LBRACE {
-            stack.push(BYTE_RBRACE);
+            push_marker(inout stack, widen_u64(BYTE_RBRACE));
         } else if b == BYTE_LBRACKET {
-            stack.push(BYTE_RBRACKET);
+            push_marker(inout stack, widen_u64(BYTE_RBRACKET));
         } else if b == BYTE_RBRACE || b == BYTE_RPAREN || b == BYTE_RBRACKET {
-            match stack.pop() {
+            match pop_marker(inout stack) {
                 Some(expected) => {
-                    if expected != b {
+                    if expected != widen_u64(b) {
                         p.error = DeclError::Syntax;
                         return;
                     }
@@ -4628,7 +4637,7 @@ fn decl_group(in src: Slice[u8], inout p: Declarations, close: u8) {
                     return;
                 }
             }
-            if stack.is_empty() {
+            if stack.top == None {
                 return;
             }
         }
@@ -5090,7 +5099,7 @@ fn c_precedence(op: u64) -> u64 {
 // Postfix terms precede the variant they define. The adapter resolves
 // references to earlier enumerators and calls the checked C int evaluator.
 fn c_expression(in src: Slice[u8], inout p: Declarations, inout v.{shape}: DeclarationNode) {
-    let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ops = parse_stack();
     let mut operand = true;
     loop {
         decl_skip(in src, inout p);
@@ -5100,11 +5109,11 @@ fn c_expression(in src: Slice[u8], inout p: Declarations, inout v.{shape}: Decla
         let b = decl_byte(in src, p.pos);
         if operand {
             if decl_take(in src, inout p, BYTE_LPAREN) {
-                ops.push(DeclKind::Paren);
+                push_marker(inout ops, DeclKind::Paren);
                 continue;
             }
             if decl_take(in src, inout p, BYTE_HYPHEN) {
-                ops.push(DeclKind::Negate);
+                push_marker(inout ops, DeclKind::Negate);
                 continue;
             }
             if decl_take(in src, inout p, DECL_PLUS) {
@@ -5142,13 +5151,13 @@ fn c_expression(in src: Slice[u8], inout p: Declarations, inout v.{shape}: Decla
         }
         let mut paired = false;
         loop {
-            match ops.pop() {
+            match pop_marker(inout ops) {
                 None => {
                     break;
                 },
                 Some(top) => {
                     if c_precedence(top) < c_precedence(op) {
-                        ops.push(top);
+                        push_marker(inout ops, top);
                         break;
                     }
                     if top == DeclKind::Paren {
@@ -5160,7 +5169,7 @@ fn c_expression(in src: Slice[u8], inout p: Declarations, inout v.{shape}: Decla
             }
         }
         if op != DeclKind::Paren {
-            ops.push(op);
+            push_marker(inout ops, op);
             operand = true;
         } else if b == BYTE_RPAREN && paired {
             p.pos = p.pos +% 1;

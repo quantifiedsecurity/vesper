@@ -390,12 +390,14 @@ fn push_decimal_bytes(inout r#out: ChunkSeq[u8], v: u64) {
     }
 }
 
+const DECIMAL_RADIX: u64 = 10;
+const ZERO_DIGIT: u32 = 48;
+
 fn push_decimal(inout s: String, v: u64) {
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_decimal_bytes(inout digits, v);
-    for d in digits {
-        let _ok = s.push_char(widen_u32(d));
+    if v >= DECIMAL_RADIX {
+        push_decimal(inout s, v / DECIMAL_RADIX);
     }
+    let _ok = s.push_char(ZERO_DIGIT +% wrapping_u32(v % DECIMAL_RADIX));
 }
 
 // -1, 0 or 1 as `a` orders before, with or after `b` by bytes.
@@ -848,9 +850,10 @@ fn diagnostics(in policy: Policy, in bundle: Bundle, in ds: Slice[Diag]) -> Chun
         });
     }
     // Insertion sort of the positions (at most a few hundred).
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut order = ChunkSeq::new[u64]();
+    order.resize(made.len(), 0);
     for i in 0..made.len() {
-        order.push(i);
+        order.try_set(i, i);
         let mut j = i;
         loop {
             if j == 0 {
@@ -894,9 +897,10 @@ fn name_cmp(in ns: Slice[Name], i: u64, j: u64) -> i64 {
 
 // The names ascending and without repeats (a `BTreeSet`).
 fn name_set(in ns: ChunkSeq[Name]) -> ChunkSeq[Name] {
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut order = ChunkSeq::new[u64]();
+    order.resize(ns.len(), 0);
     for i in 0..ns.len() {
-        order.push(i);
+        order.try_set(i, i);
         let mut j = i;
         loop {
             if j == 0 {
@@ -946,21 +950,37 @@ fn finish(
     }
 }
 
+const PUBLIC_KEY_BYTES: u64 = 32;
+
 // Whether the 32 bytes at `pks[a * 32..]` and `pks[b * 32..]` are equal.
 fn same_key(in pks: Slice[u8], a: u64, b: u64) -> bool {
-    range_eq(in pks, a *% 32, (a *% 32) +% 32, in pks, b *% 32, (b *% 32) +% 32)
+    range_eq(
+        in pks,
+        a *% PUBLIC_KEY_BYTES,
+        (a *% PUBLIC_KEY_BYTES) +% PUBLIC_KEY_BYTES,
+        in pks,
+        b *% PUBLIC_KEY_BYTES,
+        (b *% PUBLIC_KEY_BYTES) +% PUBLIC_KEY_BYTES,
+    )
 }
 
 // The index of the builder whose key ID is `id`, or NONE.
 fn builder_index(in policy: Policy, in id: Str) -> u64 {
-    let mut i: u64 = 0;
-    for b in policy.builders {
+    for i in 0..policy.builders.len() {
+        let b = match policy.builders.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => return NONE,
+        };
         if b.key_id == id {
             return i;
         }
-        i = i +% 1;
     }
     NONE
+}
+
+struct VerifiedIndices {
+    parsed: ChunkSeq[u64],
+    seen: ChunkSeq[u64],
 }
 
 // `verify_attestations`: every envelope is verified, and an
@@ -991,15 +1011,16 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
     }
 
     // The trusted keys: each builder's decoded key at `pks[i * 32..]`.
-    let mut pks: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](nb *% 32);
+    let mut pks: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](nb *% PUBLIC_KEY_BYTES);
     // Builders whose key decoded, in order (the key map and key set).
-    let mut parsed: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut i: u64 = 0;
-    for b in policy.builders {
-        let bi = i;
-        i = i +% 1;
+    let mut indices = VerifiedIndices { parsed: ChunkSeq::new[u64](), seen: ChunkSeq::new[u64]() };
+    for bi in 0..nb {
+        let b = match policy.builders.try_get(bi) {
+            Option::Some(b) => b,
+            Option::None => continue,
+        };
         let start = pks.len();
-        pks.resize(i *% 32, 0);
+        pks.resize((bi +% 1) *% PUBLIC_KEY_BYTES, 0);
         if !label(in b.key_id.as_bytes()) || !label(in b.operator_id.as_bytes()) {
             ds.push(diag(Code::InvalidPolicy, Field::Builder, Msg::InvalidLabels));
             continue;
@@ -1008,7 +1029,7 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
             ds.push(keyed(Code::InvalidPolicy, bi, false, Field::Validity, Msg::EmptyValidity));
         }
         let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let status = if hex_into(in b.public_key.as_bytes(), 32, inout key) {
+        let status = if hex_into(in b.public_key.as_bytes(), PUBLIC_KEY_BYTES, inout key) {
             ed25519_check_public(in key.as_slice())
         } else {
             2
@@ -1023,7 +1044,7 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
             ));
             continue;
         }
-        for k in 0..32 {
+        for k in 0..PUBLIC_KEY_BYTES {
             let _ok = pks.try_set(start +% k, byte(in key.as_slice(), k));
         }
         if status == 5 {
@@ -1031,7 +1052,7 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
         }
         let mut dup_key = false;
         let mut dup_id = false;
-        for p in parsed {
+        for p in indices.parsed.as_slice() {
             if same_key(in pks.as_slice(), p, bi) {
                 dup_key = true;
             }
@@ -1054,26 +1075,26 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
         if dup_id {
             ds.push(keyed(Code::DuplicateKeyId, bi, false, Field::KeyId, Msg::DuplicateKeyId));
         }
-        parsed.push(bi);
+        indices.parsed.push(bi);
     }
     if !ds.is_empty() {
         return finish(in policy, in bundle, in ds, in no_names, in no_names);
     }
 
     // Every builder is valid and its key ID unique from here on.
-    let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut keys: ChunkSeq[Name] = ChunkSeq::new[Name]();
     let mut operators: ChunkSeq[Name] = ChunkSeq::new[Name]();
-    let mut s: u64 = 0;
-    for env in bundle.attestations {
-        let si = s;
-        s = s +% 1;
+    for si in 0..bundle.attestations.len() {
+        let env = match bundle.attestations.try_get(si) {
+            Option::Some(env) => env,
+            Option::None => continue,
+        };
         if !label(in env.statement.key_id.as_bytes()) {
             ds.push(diag(Code::InvalidStatement, Field::KeyId, Msg::InvalidStatementKey));
             continue;
         }
         let mut repeated = false;
-        for p in seen {
+        for p in indices.seen.as_slice() {
             match bundle.attestations.try_get(p) {
                 Option::Some(q) => if q.statement.key_id == env.statement.key_id {
                     repeated = true;
@@ -1091,7 +1112,7 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
             ));
             continue;
         }
-        seen.push(si);
+        indices.seen.push(si);
         let bi = builder_index(in policy, in env.statement.key_id);
         if bi == NONE {
             ds.push(keyed(Code::UnknownKey, si, true, Field::KeyId, Msg::UnknownKey));
@@ -1149,10 +1170,10 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
                     ));
                 }
                 let mut sig: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                let o = bi *% 32;
+                let o = bi *% PUBLIC_KEY_BYTES;
                 let good = hex_into(in env.signature.as_bytes(), 64, inout sig)
                     && ed25519_verify(
-                        in pks[o..(o +% 32)],
+                        in pks[o..(o +% PUBLIC_KEY_BYTES)],
                         in message.as_slice(),
                         in sig.as_slice(),
                     );
@@ -1297,14 +1318,15 @@ fn put_key(inout r#out: String, in t: Slice[u8]) {
 }
 
 // The key bytes of `t` (each key char's value as one byte) in `out`.
-fn key_bytes(inout r#out: ChunkSeq[u8], in t: Slice[u8]) {
-    r#out.clear();
+fn key_bytes(in t: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
     for i in 0..t.len() {
         let k = key_byte(byte(in t, i));
         if k != 256 {
             r#out.push(wrapping_u8(k));
         }
     }
+    r#out
 }
 
 // Whether the key of `t[t0..t1]` has the key bytes `k`. Keys compare as
@@ -1451,8 +1473,7 @@ fn std_impersonation(in candidate: Slice[u8], in org: Slice[u8]) -> bool {
     if starts_at(in candidate, 0, in "std/".as_bytes()) {
         return false;
     }
-    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    key_bytes(inout key, in org);
+    let key = key_bytes(in org);
     // The key's length in UTF-8: a key byte past ASCII is a two-byte char.
     let mut len = key.len();
     for x in key {
@@ -1476,6 +1497,11 @@ fn sp(in s: Slice[u64], i: u64) -> u64 {
 
 fn finding(reason: u64, similar_to: u64, edit_distance: u64, sink message: String) -> Finding {
     Finding { reason, similar_to, edit_distance, message }
+}
+
+struct NameComparison {
+    cand_full: ChunkSeq[u8],
+    other_full: ChunkSeq[u8],
 }
 
 // The crate's `screen_package_admission`. The catalog's package names are
@@ -1533,17 +1559,17 @@ pub fn screen(
     if !oversized {
         // `org/name`, and the keys of the namespace and the name (the key
         // of `org/name` is theirs around a `/`, as a namespace has none).
-        let mut cand_full: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](c.len());
-        cand_full.extend(c[c0..c1]);
-        cand_full.push(47);
-        cand_full.extend(c[c2..c3]);
-        let mut cand_org_key: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        key_bytes(inout cand_org_key, in c[c0..c1]);
-        let mut cand_pkg_key: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        key_bytes(inout cand_pkg_key, in c[c2..c3]);
+        let mut comparison = NameComparison {
+            cand_full: ChunkSeq::with_capacity[u8](c.len()),
+            other_full: ChunkSeq::with_capacity[u8](MAX_PACKAGE_NAME_LEN),
+        };
+        comparison.cand_full.extend(c[c0..c1]);
+        comparison.cand_full.push(47);
+        comparison.cand_full.extend(c[c2..c3]);
+        let cand_org_key = key_bytes(in c[c0..c1]);
+        let cand_pkg_key = key_bytes(in c[c2..c3]);
         let mut op: ChunkSeq[u64] = ChunkSeq::new[u64]();
         op.resize(4, 0);
-        let mut other_full: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](MAX_PACKAGE_NAME_LEN);
         let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut s: u64 = 0;
         for i in 0..count {
@@ -1560,10 +1586,10 @@ pub fn screen(
             let o1 = sp(in op.as_slice(), 1);
             let o2 = sp(in op.as_slice(), 2);
             let o3 = sp(in op.as_slice(), 3);
-            other_full.clear();
-            other_full.extend(ob[o0..o1]);
-            other_full.push(47);
-            other_full.extend(ob[o2..o3]);
+            comparison.other_full.clear();
+            comparison.other_full.extend(ob[o0..o1]);
+            comparison.other_full.push(47);
+            comparison.other_full.extend(ob[o2..o3]);
             let same_org = range_eq(in c, c0, c1, in ob, o0, o1);
             let same_pkg = range_eq(in c, c2, c3, in ob, o2, o3);
             let same_full = same_org && same_pkg;
@@ -1571,7 +1597,12 @@ pub fn screen(
             let keys = org_key && key_matches(in ob, o2, o3, in cand_pkg_key.as_slice());
             let conflated = (keys && !same_full) || (same_pkg && org_key && !same_org);
             if conflated {
-                let d = distance(in cand_full.as_slice(), in other_full.as_slice(), NONE, inout w);
+                let d = distance(
+                    in comparison.cand_full.as_slice(),
+                    in comparison.other_full.as_slice(),
+                    NONE,
+                    inout w,
+                );
                 let mut m = copy_text(in "candidate '");
                 m.push_str(candidate);
                 m.push_str("' conflates delimiter or lookalike characters with '");
@@ -1592,8 +1623,8 @@ pub fn screen(
                 NONE
             };
             let full_dist = bounded(
-                in cand_full.as_slice(),
-                in other_full.as_slice(),
+                in comparison.cand_full.as_slice(),
+                in comparison.other_full.as_slice(),
                 limit,
                 inout w,
             );

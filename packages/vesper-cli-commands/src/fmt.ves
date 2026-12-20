@@ -51,6 +51,7 @@ use super::{
     line,
     print,
     push_decimal,
+    quoted_argument,
     same,
     span_at,
     staged_sibling,
@@ -1200,16 +1201,16 @@ fn run_stdin(check: bool, diff: bool, mode: FormatMode) -> i64
         } else {
             Place { line: 0, column: 0 }
         };
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        input.clear();
         format_failure_message(
-            inout message,
+            inout input,
             mode == FormatMode::Recovery,
             code,
             fail_offset(run.fail),
             place.line,
             place.column,
         );
-        return fmt_failed(in message.as_slice(), false);
+        return fmt_failed(in input.as_slice(), false);
     }
     if !check {
         print(stdout_stream(), in run.output.as_slice());
@@ -1334,10 +1335,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
                 positional = true;
                 taken = true;
             } else if byte_at(in arg_text, 0) == Ascii::Dash && !arg_text.is_empty() {
-                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                message.extend(in "unknown fmt option '".as_bytes());
-                message.extend(in arg_text);
-                message.push(39);
+                let message = quoted_argument(in "unknown fmt option '", in arg_text);
                 return fmt_failed(in message.as_slice(), json);
             }
         }
@@ -1436,63 +1434,16 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
             paths_push(inout files, in path.as_slice());
         }
     }
-    let mut changed: u64 = 0;
-    let mut needs: u64 = 0;
-    let mut failed: u64 = 0;
-    let mut lines: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut reports: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let count = files.ends.len();
-    for i in 0..count {
-        let file = paths_get(in files, i);
-        let shown = file.as_slice();
-        let status = format_one(in shown, check, mode, inout stats, inout err, i);
-        if i != 0 {
-            reports.push(44);
-        }
-        if status == fmt_error() {
-            failed = failed +% 1;
-            lines.extend(in "fmt: error ".as_bytes());
-            lines.extend(in shown);
-            lines.extend(in ": ".as_bytes());
-            line(inout lines, in err.as_slice());
-            reports.push(123);
-            json_key(inout reports, in "error", true);
-            json_string(inout reports, in err.as_slice());
-            json_key(inout reports, in "path", false);
-            json_string(inout reports, in shown);
-            json_key(inout reports, in "status", false);
-            json_string(inout reports, in "error".as_bytes());
-            reports.push(125);
-        } else {
-            if status == fmt_needs_format() {
-                needs = needs +% 1;
-            } else if status == fmt_formatted() {
-                changed = changed +% 1;
-            }
-            let mut shown_diff: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            if diff && status == fmt_needs_format() {
-                shown_diff = fmt_diff_text(in shown, mode);
-            }
-            if status != fmt_unchanged() {
-                lines.extend(in shown_diff.as_slice());
-                lines.extend(in "fmt: ".as_bytes());
-                lines.extend(in status_name(status).as_bytes());
-                lines.push(32);
-                line(inout lines, in shown);
-            }
-            file_report(
-                inout reports,
-                status,
-                in stats.as_slice(),
-                check,
-                mode,
-                in shown,
-                true,
-                diff && status == fmt_needs_format(),
-                in shown_diff.as_slice(),
-            );
-        }
-    }
+    let (changed, needs, failed, body) = format_files(
+        in files,
+        mode,
+        check,
+        diff,
+        json,
+        inout stats,
+        inout err,
+    );
     let mut overall = fmt_unchanged();
     if failed > 0 {
         overall = fmt_error();
@@ -1512,7 +1463,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
         push_decimal(inout r#out, count);
         json_key(inout r#out, in "files", false);
         r#out.push(91);
-        r#out.extend(in reports.as_slice());
+        r#out.extend(in body.as_slice());
         r#out.push(93);
         json_key(inout r#out, in "formatted", false);
         push_decimal(inout r#out, changed);
@@ -1529,7 +1480,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
         r#out.push(125);
         r#out.push(Ascii::LineFeed);
     } else {
-        r#out.extend(in lines.as_slice());
+        r#out.extend(in body.as_slice());
         r#out.extend(in "fmt: ".as_bytes());
         r#out.extend(in status_name(overall).as_bytes());
         r#out.extend(in " (".as_bytes());
@@ -1544,13 +1495,86 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
     }
     print(stdout_stream(), in r#out.as_slice());
     if failed > 0 {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        push_decimal(inout message, failed);
-        message.extend(in " file(s) could not be formatted".as_bytes());
-        return fail(in message.as_slice());
+        r#out.clear();
+        push_decimal(inout r#out, failed);
+        r#out.extend(in " file(s) could not be formatted".as_bytes());
+        return fail(in r#out.as_slice());
     }
     if needs > 0 {
         return fail(in "source is not canonically formatted".as_bytes());
     }
     0
+}
+
+fn format_files(
+    in files: Paths,
+    mode: FormatMode,
+    check: bool,
+    diff: bool,
+    json: bool,
+    inout stats: ChunkSeq[u64],
+    inout err: ChunkSeq[u8],
+) -> (u64, u64, u64, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let mut changed: u64 = 0;
+    let mut needs: u64 = 0;
+    let mut failed: u64 = 0;
+    let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let count = files.ends.len();
+    for i in 0..count {
+        let file = paths_get(in files, i);
+        let shown = file.as_slice();
+        let status = format_one(in shown, check, mode, inout stats, inout err, i);
+        if json && i != 0 {
+            body.push(44);
+        }
+        if status == fmt_error() {
+            failed = failed +% 1;
+            if !json {
+                body.extend(in "fmt: error ".as_bytes());
+                body.extend(in shown);
+                body.extend(in ": ".as_bytes());
+                line(inout body, in err.as_slice());
+            } else {
+                body.push(123);
+                json_key(inout body, in "error", true);
+                json_string(inout body, in err.as_slice());
+                json_key(inout body, in "path", false);
+                json_string(inout body, in shown);
+                json_key(inout body, in "status", false);
+                json_string(inout body, in "error".as_bytes());
+                body.push(125);
+            }
+        } else {
+            if status == fmt_needs_format() {
+                needs = needs +% 1;
+            } else if status == fmt_formatted() {
+                changed = changed +% 1;
+            }
+            let mut shown_diff: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if diff && status == fmt_needs_format() {
+                shown_diff = fmt_diff_text(in shown, mode);
+            }
+            if !json && status != fmt_unchanged() {
+                body.extend(in shown_diff.as_slice());
+                body.extend(in "fmt: ".as_bytes());
+                body.extend(in status_name(status).as_bytes());
+                body.push(32);
+                line(inout body, in shown);
+            }
+            if json {
+                file_report(
+                    inout body,
+                    status,
+                    in stats.as_slice(),
+                    check,
+                    mode,
+                    in shown,
+                    true,
+                    diff && status == fmt_needs_format(),
+                    in shown_diff.as_slice(),
+                );
+            }
+        }
+    }
+    (changed, needs, failed, body)
 }

@@ -80,11 +80,30 @@ const PROGRAM_LENGTH: u64 = 3;
 const LENGTH_FIELD_BYTES: u64 = 4;
 const MAX_ENTRY_LENGTH: u64 = 0xffffffff;
 
-pub fn cfi_event(inout cfi: ChunkSeq[u64], kind: u64, offset: u64, first: u64, second: u64) {
-    cfi.push(kind);
-    cfi.push(offset);
-    cfi.push(first);
-    cfi.push(second);
+pub struct FrameEvents {
+    enabled: bool,
+    words: ChunkSeq[u64],
+    saved: ChunkSeq[u8],
+}
+
+pub fn frame_events(enabled: bool) -> FrameEvents {
+    FrameEvents { enabled, words: ChunkSeq::new[u64](), saved: ChunkSeq::new[u8]() }
+}
+
+pub fn cfi_event(
+    inout cfi.{enabled, words}: FrameEvents,
+    kind: u64,
+    offset: u64,
+    first: u64,
+    second: u64,
+) {
+    if !cfi.enabled {
+        return;
+    }
+    cfi.words.push(kind);
+    cfi.words.push(offset);
+    cfi.words.push(first);
+    cfi.words.push(second);
 }
 
 // DWARF numbers the x86-64 registers rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp
@@ -140,20 +159,24 @@ fn push_advance(inout buf: ChunkSeq[u8], inout location: u64, target: u64) {
 
 // The FDE instructions for one function from its recorded events. Offsets
 // past `code_len` (a resume after the final return) are dropped.
-pub fn system_v_program(in events: Slice[u64], code_len: u64, aarch64: bool) -> ChunkSeq[u8] {
+pub fn system_v_program(
+    inout events.{words, saved}: FrameEvents,
+    code_len: u64,
+    aarch64: bool,
+) -> ChunkSeq[u8] {
     let mut buf = ChunkSeq::new[u8]();
     let mut location: u64 = 0;
     let initial = if aarch64 { 0 } else { RETURN_ADDRESS_BYTES };
     let mut cfa = initial;
-    let mut saved = ChunkSeq::new[u8]();
+    events.saved.clear();
     let mut leaving = false;
-    let count = events.len() / EVENT_WORDS;
+    let count = events.words.len() / EVENT_WORDS;
     for index in 0..count {
         let base = index *% EVENT_WORDS;
-        let kind = event_word(in events, base +% EVENT_KIND);
-        let offset = event_word(in events, base +% EVENT_OFFSET);
-        let first = event_word(in events, base +% EVENT_FIRST);
-        let second = event_word(in events, base +% EVENT_SECOND);
+        let kind = event_word(in events.words.as_slice(), base +% EVENT_KIND);
+        let offset = event_word(in events.words.as_slice(), base +% EVENT_OFFSET);
+        let first = event_word(in events.words.as_slice(), base +% EVENT_FIRST);
+        let second = event_word(in events.words.as_slice(), base +% EVENT_SECOND);
         if offset >= code_len {
             continue;
         }
@@ -169,7 +192,7 @@ pub fn system_v_program(in events: Slice[u64], code_len: u64, aarch64: bool) -> 
             } else {
                 dwarf_register(first)
             };
-            saved.push(register);
+            events.saved.push(register);
             buf.push(DW_CFA_OFFSET | register);
             push_uleb(inout buf, wrapping_shr_u64(cfa -% second, SLOT_SHIFT));
         } else if kind == EVENT_LEAVE {
@@ -178,7 +201,7 @@ pub fn system_v_program(in events: Slice[u64], code_len: u64, aarch64: bool) -> 
             leaving = true;
             buf.push(DW_CFA_DEF_CFA_OFFSET);
             push_uleb(inout buf, initial);
-            for register in saved.as_slice() {
+            for register in events.saved.as_slice() {
                 buf.push(DW_CFA_RESTORE | register);
             }
         } else if kind == EVENT_RESUME && leaving {
@@ -266,8 +289,8 @@ pub fn absolute_frame(
     in programs: Slice[u8],
     aarch64: bool,
 ) -> ChunkSeq[u8] {
-    let mut ignored = ChunkSeq::new[u64]();
-    frame_section(in functions, in programs, aarch64, false, inout ignored)
+    let (frame, _relocations) = frame_section(in functions, in programs, aarch64, false);
+    frame
 }
 
 // For ELF each start is an offset into the function's text section. Record
@@ -277,11 +300,11 @@ pub fn frame_section(
     in programs: Slice[u8],
     aarch64: bool,
     relative: bool,
-    inout relocations: ChunkSeq[u64],
-) -> ChunkSeq[u8] {
+) -> (ChunkSeq[u8], ChunkSeq[u64]) {
     let mut buf = ChunkSeq::new[u8]();
+    let mut relocations = ChunkSeq::new[u64]();
     if functions.len() % FUNCTION_WORDS != 0 {
-        return buf;
+        return (buf, relocations);
     }
     let count = functions.len() / FUNCTION_WORDS;
     // CIE.
@@ -336,7 +359,7 @@ pub fn frame_section(
             || (relative && length > MAX_SDATA4)
             || (buf.len() +% LENGTH_FIELD_BYTES) > MAX_ENTRY_LENGTH
         {
-            return ChunkSeq::new[u8]();
+            return (ChunkSeq::new[u8](), ChunkSeq::new[u64]());
         }
         let fde_start = buf.len();
         push32(inout buf, 0);
@@ -356,7 +379,7 @@ pub fn frame_section(
         }
         pad_entry(inout buf, fde_start);
         if (buf.len() -% fde_start) > MAX_ENTRY_LENGTH {
-            return ChunkSeq::new[u8]();
+            return (ChunkSeq::new[u8](), ChunkSeq::new[u64]());
         }
         put32(inout buf, fde_start, wrapping_u32((buf.len() -% fde_start) -% LENGTH_FIELD_BYTES));
     }
@@ -364,5 +387,5 @@ pub fn frame_section(
     if !relative {
         push32(inout buf, 0);
     }
-    buf
+    (buf, relocations)
 }

@@ -571,16 +571,16 @@ fn holds_generator_body(in markers: ChunkSeq[u64], func: FnNode) -> bool {
 }
 
 // `rust_collect` over the input words.
+struct MutationScratch {
+    stack: ChunkSeq[u32],
+    comments: ChunkSeq[u64],
+}
+
 pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
     let (src_start, src_end) = reader.text(in input);
     let name_count = reader.word(in input);
-    let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..name_count {
-        let (name_start, name_end) = reader.text(in input);
-        names.push(name_start);
-        names.push(name_end);
-    }
+    let names = reader.text_ranges(in input, name_count);
     let src = input[src_start..src_end];
     let text = match String::from_utf8(in src) {
         Option::Some(decoded) => decoded,
@@ -596,8 +596,10 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
     let tokens = toks(in src);
     let attrs = extract_test_attrs(in src, in tokens.kind, in tokens.start, in tokens.end);
     let mut r#out = Sites { words: ChunkSeq::new[u64]() };
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut comments: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut scratch = MutationScratch {
+        stack: ChunkSeq::new[u32](),
+        comments: ChunkSeq::new[u64](),
+    };
     let mut name: String = String::new();
     let items = lowered.ast.m_items.len();
     for i in 0..items {
@@ -616,7 +618,7 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
                 in lowered.ast,
                 in ops,
                 in body,
-                inout stack,
+                inout scratch.stack,
                 inout r#out,
             );
         } else if item.kind == ITEM_FUNCTION {
@@ -630,11 +632,11 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
                 test = test || row.named_case_count > 0;
             }
             if !test {
-                preceding_comments(in tokens, widen_u64(func.start), inout comments);
-                let comment_count = comments.len() / PAIR_WORDS;
+                preceding_comments(in tokens, widen_u64(func.start), inout scratch.comments);
+                let comment_count = scratch.comments.len() / PAIR_WORDS;
                 for q in 0..comment_count {
-                    let comment_start = u64_at(in comments, q *% PAIR_WORDS);
-                    let comment_end = u64_at(in comments, inc(q *% PAIR_WORDS));
+                    let comment_start = u64_at(in scratch.comments, q *% PAIR_WORDS);
+                    let comment_end = u64_at(in scratch.comments, inc(q *% PAIR_WORDS));
                     let (is_row, row_start, row_end) = case_marker(
                         in src,
                         comment_start,
@@ -652,7 +654,7 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
                     in lowered.ast,
                     in ops,
                     in func,
-                    inout stack,
+                    inout scratch.stack,
                     inout r#out,
                 );
             }
@@ -673,7 +675,7 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
                     in lowered.ast,
                     in ops,
                     in func,
-                    inout stack,
+                    inout scratch.stack,
                     inout r#out,
                 );
             }
@@ -702,7 +704,7 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
                     in lowered.ast,
                     in ops,
                     in func,
-                    inout stack,
+                    inout scratch.stack,
                     inout r#out,
                 );
             }
@@ -712,8 +714,9 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
     // source order already).
     let site_count = r#out.words.len() / SiteWord::Words;
     let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](site_count);
+    order.resize(site_count, 0);
     for i in 0..site_count {
-        order.push(i);
+        let _ = order.try_set(i, i);
         let mut j = i;
         loop {
             if j == 0 {

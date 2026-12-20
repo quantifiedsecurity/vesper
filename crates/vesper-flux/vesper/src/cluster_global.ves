@@ -109,6 +109,10 @@ pub fn encode_global_manifest(
     r#out
 }
 
+const CHANNEL_WORKERS_INDEX: u64 = 2;
+const DECISION_COUNT_INDEX: u64 = 3;
+const HEADER_TAIL_WORDS: u64 = 4;
+
 pub fn decode_global_manifest(
     in bytes: Slice[u8],
     in expected_base_fp: Slice[u8],
@@ -158,31 +162,36 @@ pub fn decode_global_manifest(
     if cols != expected_cols {
         Fail::raise(ClErr::GlobalColumns);
     }
-    let mut col_vals = ChunkSeq::with_capacity[u64](cols);
+    // Reserve the header, then append the variable sections directly in wire order.
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(plan_fp_at);
+    r#out.push(workers);
+    r#out.push(cols);
+    let header_tail = r#out.len();
+    r#out.resize(header_tail +% HEADER_TAIL_WORDS, 0);
     for _ in 0..cols {
         let c_at = at;
         at = check_take(at, U32_BYTES, blen);
-        col_vals.push(le32(in bytes, c_at));
+        r#out.push(le32(in bytes, c_at));
     }
     let epoch_at = at;
     at = check_take(at, U64_BYTES, blen);
     let after_epoch = le64(in bytes, epoch_at);
-    let mut entry_words = ChunkSeq::with_capacity[u64](workers *% 3);
     for _ in 0..workers {
         let m_at = at;
         at = check_take(at, DIGEST_BYTES, blen);
         let tag_at = at;
         at = check_take(at, 1, blen);
         let tag = byte_at(in bytes, tag_at);
-        entry_words.push(m_at);
+        r#out.push(m_at);
         if tag == CHANNEL_ABSENT {
-            entry_words.push(0);
-            entry_words.push(0);
+            r#out.push(0);
+            r#out.push(0);
         } else if tag == CHANNEL_PRESENT {
             let ch_at = at;
             at = check_take(at, DIGEST_BYTES, blen);
-            entry_words.push(1);
-            entry_words.push(ch_at);
+            r#out.push(1);
+            r#out.push(ch_at);
         } else {
             Fail::raise(ClErr::GlobalChannelTag);
         }
@@ -206,7 +215,6 @@ pub fn decode_global_manifest(
     if count > max_decisions {
         Fail::raise(ClErr::GlobalDecisions);
     }
-    let mut dec_words = ChunkSeq::with_capacity[u64](count *% DECISION_STRIDE);
     for _ in 0..count {
         let da_at = at;
         at = check_take(at, U64_BYTES, blen);
@@ -216,24 +224,15 @@ pub fn decode_global_manifest(
         if w == 0 || w > max_workers {
             Fail::raise(ClErr::GlobalDecisions);
         }
-        dec_words.push(le64(in bytes, da_at));
-        dec_words.push(w);
+        r#out.push(le64(in bytes, da_at));
+        r#out.push(w);
     }
     if at != blen {
         Fail::raise(ClErr::TrailingBytes);
     }
-    let mut r#out = ChunkSeq::with_capacity[u64](
-        (7 +% cols) +% (entry_words.len() +% dec_words.len())
-    );
-    r#out.push(plan_fp_at);
-    r#out.push(workers);
-    r#out.push(cols);
-    r#out.push(after_epoch);
-    r#out.push(owner_at);
-    r#out.push(channel_workers);
-    r#out.push(count);
-    r#out.extend(in col_vals.as_slice());
-    r#out.extend(in entry_words.as_slice());
-    r#out.extend(in dec_words.as_slice());
+    r#out.try_set(header_tail, after_epoch);
+    r#out.try_set(header_tail +% 1, owner_at);
+    r#out.try_set(header_tail +% CHANNEL_WORKERS_INDEX, channel_workers);
+    r#out.try_set(header_tail +% DECISION_COUNT_INDEX, count);
     r#out
 }

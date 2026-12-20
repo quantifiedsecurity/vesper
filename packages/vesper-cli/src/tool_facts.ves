@@ -280,6 +280,12 @@ fn append_decimal(inout r#out: ChunkSeq[u8], n: u64) {
     r#out.push(wrapping_u8((n % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
 }
 
+fn decimal_bytes(n: u64) -> ChunkSeq[u8] {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append_decimal(inout digits, n);
+    digits
+}
+
 // What a kind's analysis found: the document, or that this build does not
 // answer the source.
 enum Facts {
@@ -290,8 +296,7 @@ enum Facts {
 // The `publish` facts of the source `source`: the parse
 // and check error counts, else every function's effect instances and the
 // interface export under `package`.
-fn publish(in source: ChunkSeq[u8], in package: Slice[u8]) -> Facts
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+fn publish(in source: ChunkSeq[u8], in package: Slice[u8]) -> Facts eff [Ffi[StdFs], Ffi[StdEnv]] {
     let source_text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return Facts::FactsDeclined,
@@ -325,13 +330,11 @@ fn publish(in source: ChunkSeq[u8], in package: Slice[u8]) -> Facts
         return Facts::FactsDeclined;
     }
     let world = world_of(text(in s));
-    let mut effects: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !effect_instances_json(in world, inout effects) {
-        return Facts::FactsDeclined;
-    }
     let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
     document.extend(in "{\"effects\":".as_bytes());
-    document.extend(in effects.as_slice());
+    if !effect_instances_json(in world, inout document) {
+        return Facts::FactsDeclined;
+    }
     // The release hashes the interface's exact bytes.
     let invalid = lock_graph_focus_error(in package);
     if invalid.pool.len() > 0 {
@@ -371,7 +374,7 @@ fn refusal(in message: Slice[u8]) -> Facts {
 // that may declare a linear struct is declined: tracing one needs the
 // resource trace, which the evaluator does not keep.
 fn top(in source: ChunkSeq[u8], in entry: Slice[u8], fuel: u64) -> Facts
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[HybridDriver]] {
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
     let source_text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return Facts::FactsDeclined,
@@ -382,8 +385,7 @@ fn top(in source: ChunkSeq[u8], in entry: Slice[u8], fuel: u64) -> Facts
         return Facts::FactsDocument(count_document(in KIND_TOP, in "syntax_errors", syntax));
     }
     // The session runs `entry` for `fuel` as `vesper run --entry --fuel` does.
-    let mut fuel_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    append_decimal(inout fuel_text, fuel);
+    let fuel_text = decimal_bytes(fuel);
     let mut session_args = args_new();
     args_push(inout session_args, in COMMAND_RUN.as_bytes());
     args_push(inout session_args, in TOP_SESSION_SOURCE.as_bytes());
@@ -408,7 +410,7 @@ fn top_in_session(
     in source: ChunkSeq[u8],
     in words: ChunkSeq[u64],
     in entry: Slice[u8],
-) -> Facts eff [Ffi[StdFs], Ffi[StdProcess], Ffi[HybridDriver]] {
+) -> Facts eff [Ffi[StdFs], Ffi[StdProcess]] {
     let parsed = s.parsed(in words.as_slice(), in source.as_slice());
     if is_failure(parsed) {
         return Facts::FactsDeclined;
@@ -480,7 +482,7 @@ fn top_in_session(
 // kind and its options), or `delegate()` for a kind this build does not
 // answer yet.
 pub fn run_tool_facts(in args: Args) -> i64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Fail[PrintFailed]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     let n = args_count(in args);
     if n <= ARG_KIND {
         return fail(in "tool-facts requires a kind".as_bytes());
@@ -977,7 +979,8 @@ fn char_bytes(lead: u8) -> u64 {
 
 // The first `MAX_HOVER_DIAGNOSTIC_CHARS` chars of `text`, a control char as a
 // space.
-fn put_hover_chars(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+fn hover_chars(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut i: u64 = 0;
     let mut chars: u64 = 0;
     loop {
@@ -994,6 +997,7 @@ fn put_hover_chars(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
         i = i +% len;
         chars = chars +% 1;
     }
+    r#out
 }
 
 // The callout answer for the span `start..end` over the check errors
@@ -1053,8 +1057,7 @@ fn put_answer(
         text.extend(in HOVER_RELATED.as_bytes());
         text.extend(in fields[label_at..(label_at +% label_len)]);
     }
-    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_hover_chars(inout shown, in text.as_slice());
+    let shown = hover_chars(in text.as_slice());
     json_string(inout r#out, in shown.as_slice());
     true
 }
@@ -1107,26 +1110,21 @@ fn put_callout_answers(
     true
 }
 
-// `vesper tool-facts shot`: the Chroma facts, the checker's answer for each
-// callout span in order (`null` when it has none), and the optional doctest
-// verdict when `--doctest` passed.
-fn shot(
+fn shot_chroma(
     in source: ChunkSeq[u8],
     in span_starts: ChunkSeq[u64],
     in span_ends: ChunkSeq[u64],
-    in doctest_json: Slice[u8],
-) -> Facts {
+    inout answers: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] {
     let analysis = analyze(in source, in hard_limits());
     let mut chroma_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut answers: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    answers.extend(in "[".as_bytes());
     match analysis {
-        Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
+        Analysis::AnalysisUnanswered => return Option::None,
         // The callout answers of a clean snippet are the hover's facts.
         Analysis::AnalysisChecked => {
             match checked_facts(in source) {
-                Option::Some(facts) => chroma_json.extend(in facts.as_slice()),
-                Option::None => return Facts::FactsDeclined,
+                Option::Some(facts) => chroma_json = facts,
+                Option::None => return Option::None,
             }
             // The hover's own analysis is the editor profile's.
             match analyze(in source, in editor_limits()) {
@@ -1138,12 +1136,12 @@ fn shot(
                         in span_ends,
                         inout answers,
                     ) {
-                        return Facts::FactsDeclined;
+                        return Option::None;
                     }
                 },
-                Analysis::AnalysisSyntax(_) => return Facts::FactsDeclined,
-                Analysis::AnalysisSemantic(_) => return Facts::FactsDeclined,
-                Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
+                Analysis::AnalysisSyntax(_) => return Option::None,
+                Analysis::AnalysisSemantic(_) => return Option::None,
+                Analysis::AnalysisUnanswered => return Option::None,
             }
         },
         // The hover runs under the editor profile, whose guards refuse
@@ -1160,8 +1158,8 @@ fn shot(
             put_first(inout chroma_json, in FALLBACK_CHECK, in fields.as_slice());
             // The hover's own analysis is the editor profile's.
             match analyze(in source, in editor_limits()) {
-                Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
-                Analysis::AnalysisChecked => return Facts::FactsDeclined,
+                Analysis::AnalysisUnanswered => return Option::None,
+                Analysis::AnalysisChecked => return Option::None,
                 Analysis::AnalysisBudget(_) => put_null_answers(inout answers, span_starts.len()),
                 Analysis::AnalysisSyntax(_) => put_null_answers(inout answers, span_starts.len()),
                 Analysis::AnalysisSemantic(hover_fields) => {
@@ -1191,11 +1189,25 @@ fn shot(
             }
         },
     }
-    answers.extend(in "]".as_bytes());
+    Option::Some(chroma_json)
+}
+
+// `vesper tool-facts shot`: the Chroma facts, the checker's answer for each
+// callout span in order (`null` when it has none), and the optional doctest
+// verdict when `--doctest` passed.
+fn shot(
+    in source: ChunkSeq[u8],
+    in span_starts: ChunkSeq[u64],
+    in span_ends: ChunkSeq[u64],
+    in doctest_json: Slice[u8],
+) -> Facts {
     let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    document.extend(in "{\"answers\":".as_bytes());
-    document.extend(in answers.as_slice());
-    document.extend(in ",\"chroma\":".as_bytes());
+    document.extend(in "{\"answers\":[".as_bytes());
+    let chroma_json = match shot_chroma(in source, in span_starts, in span_ends, inout document) {
+        Option::Some(json) => json,
+        Option::None => return Facts::FactsDeclined,
+    };
+    document.extend(in "],\"chroma\":".as_bytes());
     document.extend(in chroma_json.as_slice());
     if !doctest_json.is_empty() {
         document.extend(in ",\"doctest\":".as_bytes());

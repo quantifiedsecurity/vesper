@@ -219,14 +219,15 @@ fn has_sites(in p: Program, in names: Names, entry: u32, in sites: Sites) -> boo
     let mut todo = ChunkSeq::new[u64]();
     let first = w(entry_slot) -% 1;
     let _ = seen.try_set(first, true);
-    todo.push(first);
+    todo.resize(p.fn_count(), 0);
+    let _ = todo.try_set(0, first);
+    let mut top: u64 = 1;
     loop {
-        let fi = match todo.pop() {
-            Option::Some(i) => i,
-            Option::None => {
-                return false;
-            },
-        };
+        if top == 0 {
+            return false;
+        }
+        top = top -% 1;
+        let fi = todo.try_get(top).unwrap_or(first);
         let f = p.function(fi);
         for bi in f.b0..add(f.b0, f.bc) {
             let b = p.block(bi);
@@ -240,7 +241,8 @@ fn has_sites(in p: Program, in names: Names, entry: u32, in sites: Sites) -> boo
                         let row = sites.edges.try_get(i).unwrap_or(p.fn_count());
                         if !seen.try_get(row).unwrap_or(true) {
                             let _ = seen.try_set(row, true);
-                            todo.push(row);
+                            let _ = todo.try_set(top, row);
+                            top = inc(top);
                         }
                     }
                     continue;
@@ -262,7 +264,8 @@ fn has_sites(in p: Program, in names: Names, entry: u32, in sites: Sites) -> boo
                 let row = w(slot) -% 1;
                 if !seen.try_get(row).unwrap_or(false) {
                     let _ = seen.try_set(row, true);
-                    todo.push(row);
+                    let _ = todo.try_set(top, row);
+                    top = inc(top);
                 }
             }
         }
@@ -391,13 +394,18 @@ pub fn lowered_replay_input(in low: L, entry: u32, fuel: u64) -> Option[ChunkSeq
         Option::Some(bytes) => return Option::Some(bytes),
         Option::None => {},
     }
+    let words = replay_words(in low, entry, fuel)?;
+    Option::Some(le_bytes(in words.as_slice()))
+}
+
+fn replay_words(in low: L, entry: u32, fuel: u64) -> Option[ChunkSeq[u64]] {
     let mut names = low.ctx.names.deep_clone_in_heap();
     let sites = self::replay_sites::table(in low, inout names)?;
     let mut words = ChunkSeq::new[u64]();
     put_names(inout words, in names);
     program_body(inout words, in low.ctx, in low.program, entry, fuel);
     words.extend(in sites.as_slice());
-    Option::Some(le_bytes(in words.as_slice()))
+    Option::Some(words)
 }
 
 // `Runtime::run`'s refusals of an entry (`run_entry_error` of
@@ -415,8 +423,8 @@ pub const FOREIGN_PREFIX: Str = "Ffi$";
 // leaves no effect unhandled (no instance, no row tail).
 pub fn lowered_entry_error(in l: L, in entry: Str) -> Str {
     let no_imports = ChunkSeq::new[u32]();
-    let mut effects = ChunkSeq::new[u32]();
-    entry_error(in l, in entry, false, in no_imports, inout effects)
+    let mut bindings = empty_bindings();
+    entry_error(in l, in entry, false, in no_imports, inout bindings.host_effects)
 }
 
 // Check the declared entry type before evaluation. The evaluator can
@@ -424,8 +432,8 @@ pub fn lowered_entry_error(in l: L, in entry: Str) -> Str {
 // and the empty tuple printed for a Unit entry.
 pub fn lowered_jit_entry_error(in l: L, in entry: Str) -> Str {
     let no_imports = ChunkSeq::new[u32]();
-    let mut effects = ChunkSeq::new[u32]();
-    entry_error(in l, in entry, true, in no_imports, inout effects)
+    let mut bindings = empty_bindings();
+    entry_error(in l, in entry, true, in no_imports, inout bindings.host_effects)
 }
 
 // The only effects supplied by the native host are the linear effects of
@@ -704,12 +712,16 @@ fn reachable_functions(in p: Program, in names: Names, entry: u32) -> ChunkSeq[b
     let mut todo = ChunkSeq::new[u64]();
     let first = w(entry_slot) -% 1;
     let _ = keep.try_set(first, true);
-    todo.push(first);
+    // Each function enters the worklist at most once.
+    todo.resize(p.fn_count(), 0);
+    let _ = todo.try_set(0, first);
+    let mut top: u64 = 1;
     loop {
-        let fi = match todo.pop() {
-            Option::Some(i) => i,
-            Option::None => return keep,
-        };
+        if top == 0 {
+            return keep;
+        }
+        top = top -% 1;
+        let fi = todo.try_get(top).unwrap_or(first);
         let f = p.function(fi);
         for bi in f.b0..add(f.b0, f.bc) {
             let b = p.block(bi);
@@ -731,7 +743,8 @@ fn reachable_functions(in p: Program, in names: Names, entry: u32) -> ChunkSeq[b
                 let row = w(slot) -% 1;
                 if !keep.try_get(row).unwrap_or(true) {
                     let _ = keep.try_set(row, true);
-                    todo.push(row);
+                    let _ = todo.try_set(top, row);
+                    top = inc(top);
                 }
             }
         }
@@ -765,10 +778,14 @@ fn put_name_text(inout o: ChunkSeq[u8], in names: Names, sym: u32) {
 
 // Type `ty` as `{:?}` spells it, which names every type and effect it
 // holds.
-fn put_type_text(inout o: ChunkSeq[u8], in l: L, ty: u32) {
+fn type_text(in l: L, ty: u32) -> ChunkSeq[u8] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     debug_type(in l.ctx.types, in l.ctx.names, ty, inout text);
-    put_text_bytes(inout o, in text.as_slice());
+    text
+}
+
+fn put_type_text(inout o: ChunkSeq[u8], in l: L, ty: u32) {
+    put_text_bytes(inout o, in type_text(in l, ty).as_slice());
 }
 
 // The words of `ops[a..a+n]` as what they mean, not as the numbers they are
@@ -852,11 +869,15 @@ pub fn entry_code_bytes(inout l: L, in entry: Str) -> ChunkSeq[u8] {
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_name_text(inout o, in l.ctx.names, entry_name);
     put_program_code(inout o, in l, in keep.as_slice());
+    o.extend(in le_bytes(in entry_modes(in l).as_slice()).as_slice());
+    o
+}
+
+fn entry_modes(in l: L) -> ChunkSeq[u64] {
     let mut modes = ChunkSeq::new[u64]();
     float_mode_words(in l, inout modes);
     put_formal_slot_labels(in l, inout modes);
-    o.extend(in le_bytes(in modes.as_slice()).as_slice());
-    o
+    modes
 }
 
 fn declined_observed(in why: Str) -> ObservedOutput {

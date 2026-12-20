@@ -3,6 +3,7 @@
 // graph or with some blocks' out-edges cut (the bounds facts' graph, where a
 // block that calls a function returning `Never` falls through nowhere).
 
+use @vesper/check-data::util::{WorkVectors, return_vector, take_vector};
 use self::fun::{Blk, Fun, add, has, inc, insert, n32, set_u32, set_u8, u32_at, u8_at, w};
 
 const NONE32: u32 = 4294967295;
@@ -13,20 +14,33 @@ const T_MATCH: u8 = 3;
 // The successors of block `b` (`successors`), in order; none when `cut`
 // marks it.
 pub fn successors(in f: Fun, in cut: ChunkSeq[u8], b: u64, inout r#out: ChunkSeq[u32]) {
-    if u8_at(in cut, b) != 0 {
-        return;
+    let block = f.block(b);
+    for i in 0..edge_count(in block, u8_at(in cut, b)) {
+        r#out.push(edge(in f, in block, i));
     }
-    let k = f.block(b);
-    if k.term == T_JUMP {
-        r#out.push(k.yes);
-    } else if k.term == T_BRANCH {
-        r#out.push(k.yes);
-        r#out.push(k.no);
-    } else if k.term == T_MATCH {
-        for i in 0..w(k.tn) {
-            r#out.push(f.at(add(w(k.t0), i)));
-        }
+}
+
+fn edge_count(in block: Blk, cut: u8) -> u64 {
+    if cut != 0 {
+        return 0;
     }
+    if block.term == T_JUMP {
+        return 1;
+    }
+    if block.term == T_BRANCH {
+        return 2;
+    }
+    if block.term == T_MATCH {
+        return w(block.tn);
+    }
+    0
+}
+
+fn edge(in f: Fun, in block: Blk, index: u64) -> u32 {
+    if block.term == T_MATCH {
+        return f.at(add(w(block.t0), index));
+    }
+    if index == 0 { block.yes } else { block.no }
 }
 
 pub struct Graph {
@@ -84,8 +98,8 @@ impl Graph {
 // The graph of `f` with the out-edges of the blocks `cut` marks removed.
 pub fn graph(in f: Fun, in cut: ChunkSeq[u8]) -> Graph {
     let n = f.nblocks();
-    let reached = reach(in f, in cut);
-    let mut order: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut order = ChunkSeq::new[u32]();
+    let reached = reach(in f, in cut, inout order);
     for b in 0..n {
         if u8_at(in reached, b) != 0 {
             order.push(n32(b));
@@ -98,14 +112,14 @@ pub fn graph(in f: Fun, in cut: ChunkSeq[u8]) -> Graph {
         pred_start.push(total);
         total = total +% u32_at(in pred_count, b);
     }
-    let preds = pred_lists(in f, in cut, in order, in pred_start, w(total));
+    let (preds, filled) = pred_lists(in f, in cut, in order, in pred_start, w(total));
     let mut g = Graph { reached, order, pred_start, pred_count, preds, idom: ChunkSeq::new[u32]() };
-    g.idom = idoms(in f, in cut, in g);
+    g.idom = idoms(in f, in cut, in g, sink filled);
     g
 }
 
 // 1 for each block a walk from the entry reaches.
-fn reach(in f: Fun, in cut: ChunkSeq[u8]) -> ChunkSeq[u8] {
+fn reach(in f: Fun, in cut: ChunkSeq[u8], inout stack: ChunkSeq[u32]) -> ChunkSeq[u8] {
     let n = f.nblocks();
     let mut reached: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
     reached.resize(n, 0);
@@ -113,18 +127,16 @@ fn reach(in f: Fun, in cut: ChunkSeq[u8]) -> ChunkSeq[u8] {
         return reached;
     }
     set_u8(inout reached, 0, 1);
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
     stack.push(0);
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
     loop {
         let b = match stack.pop() {
             Option::Some(b) => b,
             Option::None => break,
         };
-        succ.clear();
-        successors(in f, in cut, w(b), inout succ);
-        for i in 0..succ.len() {
-            let s = u32_at(in succ, i);
+        let block = f.block(w(b));
+        let count = edge_count(in block, u8_at(in cut, w(b)));
+        for i in 0..count {
+            let s = edge(in f, in block, i);
             if w(s) < n && u8_at(in reached, w(s)) == 0 {
                 set_u8(inout reached, w(s), 1);
                 stack.push(s);
@@ -139,13 +151,12 @@ fn pred_counts(in f: Fun, in cut: ChunkSeq[u8], in order: ChunkSeq[u32]) -> Chun
     let n = f.nblocks();
     let mut pred_count: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
     pred_count.resize(n, 0);
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for j in 0..order.len() {
         let b = u32_at(in order, j);
-        succ.clear();
-        successors(in f, in cut, w(b), inout succ);
-        for i in 0..succ.len() {
-            let s = w(u32_at(in succ, i));
+        let block = f.block(w(b));
+        let count = edge_count(in block, u8_at(in cut, w(b)));
+        for i in 0..count {
+            let s = w(edge(in f, in block, i));
             if s < n {
                 set_u32(inout pred_count, s, u32_at(in pred_count, s) +% 1);
             }
@@ -162,19 +173,18 @@ fn pred_lists(
     in order: ChunkSeq[u32],
     in pred_start: ChunkSeq[u32],
     total: u64,
-) -> ChunkSeq[u32] {
+) -> (ChunkSeq[u32], ChunkSeq[u32]) {
     let n = f.nblocks();
     let mut filled: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
     filled.resize(n, 0);
     let mut preds: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](total);
     preds.resize(total, 0);
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for j in 0..order.len() {
         let b = u32_at(in order, j);
-        succ.clear();
-        successors(in f, in cut, w(b), inout succ);
-        for i in 0..succ.len() {
-            let s = w(u32_at(in succ, i));
+        let block = f.block(w(b));
+        let count = edge_count(in block, u8_at(in cut, w(b)));
+        for i in 0..count {
+            let s = w(edge(in f, in block, i));
             if s < n {
                 let at = add(w(u32_at(in pred_start, s)), w(u32_at(in filled, s)));
                 set_u32(inout preds, at, b);
@@ -182,33 +192,35 @@ fn pred_lists(
             }
         }
     }
-    preds
+    (preds, filled)
 }
 
 // The postorder of a depth-first walk from the entry, each block's
 // successors taken in order.
-fn post_order(in f: Fun, in cut: ChunkSeq[u8]) -> ChunkSeq[u32] {
+fn post_order(
+    in f: Fun,
+    in cut: ChunkSeq[u8],
+    inout path_blocks: ChunkSeq[u32],
+    inout path_next: ChunkSeq[u32],
+) -> ChunkSeq[u32] {
     let n = f.nblocks();
     let mut post: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut seen: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
     seen.resize(n, 0);
     // the walk's path: each block and the index of its next successor
-    let mut path_blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut path_next: ChunkSeq[u32] = ChunkSeq::new[u32]();
     path_blocks.push(0);
     path_next.push(0);
     set_u8(inout seen, 0, 1);
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
     loop {
         let b = match path_blocks.pop() {
             Option::Some(b) => b,
             Option::None => break,
         };
         let next = path_next.pop().unwrap_or(0);
-        succ.clear();
-        successors(in f, in cut, w(b), inout succ);
-        if w(next) < succ.len() {
-            let s = u32_at(in succ, w(next));
+        let block = f.block(w(b));
+        let count = edge_count(in block, u8_at(in cut, w(b)));
+        if w(next) < count {
+            let s = edge(in f, in block, w(next));
             path_blocks.push(b);
             path_next.push(next +% 1);
             if w(s) < n && u8_at(in seen, w(s)) == 0 {
@@ -253,15 +265,23 @@ fn intersect(in idom: ChunkSeq[u32], in post_number: ChunkSeq[u32], a: u32, b: u
 
 // `idoms`: Cooper, Harvey and Kennedy's iteration over the reverse
 // postorder of a depth-first walk from the entry.
-fn idoms(in f: Fun, in cut: ChunkSeq[u8], in g: Graph) -> ChunkSeq[u32] {
+fn idoms(
+    in f: Fun,
+    in cut: ChunkSeq[u8],
+    in g: Graph,
+    sink filled: ChunkSeq[u32],
+) -> ChunkSeq[u32] {
     let n = f.nblocks();
     let mut idom: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-    idom.resize(n, NONE32);
+
     if n == 0 {
         return idom;
     }
-    let post = post_order(in f, in cut);
-    let mut post_number: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    let mut post_number = filled;
+    post_number.clear();
+    // Both DFS stacks are empty when the walk finishes.
+    let post = post_order(in f, in cut, inout idom, inout post_number);
+    idom.resize(n, NONE32);
     post_number.resize(n, NONE32);
     for k in 0..post.len() {
         set_u32(inout post_number, w(u32_at(in post, k)), n32(k));
@@ -305,10 +325,10 @@ fn idoms(in f: Fun, in cut: ChunkSeq[u8], in g: Graph) -> ChunkSeq[u32] {
 
 // The natural loop of header `h` (`natural_loop`), sorted: the blocks that
 // reach a back edge into `h` without passing through `h`, and `h`.
-pub fn natural_loop(in g: Graph, h: u32) -> ChunkSeq[u32] {
+pub fn natural_loop(inout work.{ids}: WorkVectors, in g: Graph, h: u32) -> ChunkSeq[u32] {
     let mut blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
     blocks.push(h);
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut stack = take_vector[u32](inout work.ids);
     for k in 0..g.npreds(w(h)) {
         let p = g.pred(w(h), k);
         if g.dominates(h, p) {
@@ -326,7 +346,9 @@ pub fn natural_loop(in g: Graph, h: u32) -> ChunkSeq[u32] {
             }
         }
     }
-    blocks
+    let answer = blocks;
+    return_vector[u32](inout work.ids, sink stack);
+    answer
 }
 
 // Whether `h` heads a loop: a predecessor it dominates.

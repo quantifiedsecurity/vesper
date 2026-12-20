@@ -70,6 +70,20 @@ fn last(in depths: Slice[u64]) -> u64 {
     depths.len() -% 1
 }
 
+// The first n output words already contain the source-to-delta map.
+fn prior_node(in records: ChunkSeq[u64], emitted: u64, index: u64) -> u64 {
+    if index < emitted {
+        word(in records, index)
+    } else {
+        0
+    }
+}
+
+struct DifferentiatedCircuit {
+    diff: ChunkSeq[u64],
+    depths: ChunkSeq[u64],
+}
+
 // Differentiates `n` node records. The result is the differentiated index
 // of every node (`delta`), then the differentiated node records.
 pub fn circuit_assemble(
@@ -78,66 +92,80 @@ pub fn circuit_assemble(
     max_nodes: u64,
     max_depth: u64,
 ) -> ChunkSeq[u64] eff [Fail[CircErr]] {
-    let mut delta: ChunkSeq[u64] = ChunkSeq::new();
-    let mut diff: ChunkSeq[u64] = ChunkSeq::new();
-    for i in 0..n {
-        diff.push(0);
-    }
-    let mut depths: ChunkSeq[u64] = ChunkSeq::new();
+    let mut assembled = DifferentiatedCircuit { diff: ChunkSeq::new(), depths: ChunkSeq::new() };
+    assembled.diff.resize(n, 0);
     let mut at: u64 = 0;
     for i in 0..n {
         let tag = w(in nodes, at);
         let mut id: u64 = 0;
         if tag == TAG_INPUT {
-            let d = claim(inout depths, 0, max_nodes, max_depth);
-            diff.push(d);
-            diff.push(D_DELTA);
-            diff.push(w(in nodes, at +% 2));
-            id = last(in depths.as_slice());
+            let d = claim(inout assembled.depths, 0, max_nodes, max_depth);
+            assembled.diff.push(d);
+            assembled.diff.push(D_DELTA);
+            assembled.diff.push(w(in nodes, at +% 2));
+            id = last(in assembled.depths.as_slice());
             at = at +% 3;
         } else if tag == TAG_FILTER {
-            let a = word(in delta, w(in nodes, at +% 2));
-            let d = claim(inout depths, depth_of(in depths, a), max_nodes, max_depth);
-            diff.push(d);
-            diff.push(D_FILTER);
-            diff.push(a);
-            diff.push(w(in nodes, at +% 3));
-            diff.push(w(in nodes, at +% 4));
-            diff.push(w(in nodes, at +% 5));
-            id = last(in depths.as_slice());
+            let a = prior_node(in assembled.diff, i, w(in nodes, at +% 2));
+            let d = claim(
+                inout assembled.depths,
+                depth_of(in assembled.depths, a),
+                max_nodes,
+                max_depth,
+            );
+            assembled.diff.push(d);
+            assembled.diff.push(D_FILTER);
+            assembled.diff.push(a);
+            assembled.diff.push(w(in nodes, at +% 3));
+            assembled.diff.push(w(in nodes, at +% 4));
+            assembled.diff.push(w(in nodes, at +% 5));
+            id = last(in assembled.depths.as_slice());
             at = at +% 6;
         } else if tag == TAG_MAP {
-            let a = word(in delta, w(in nodes, at +% 2));
+            let a = prior_node(in assembled.diff, i, w(in nodes, at +% 2));
             let count = w(in nodes, at +% 3);
-            let d = claim(inout depths, depth_of(in depths, a), max_nodes, max_depth);
-            diff.push(d);
-            diff.push(D_MAP);
-            diff.push(a);
-            diff.push(count);
+            let d = claim(
+                inout assembled.depths,
+                depth_of(in assembled.depths, a),
+                max_nodes,
+                max_depth,
+            );
+            assembled.diff.push(d);
+            assembled.diff.push(D_MAP);
+            assembled.diff.push(a);
+            assembled.diff.push(count);
             for k in 0..(count +% count) {
-                diff.push(w(in nodes, (at +% 4) +% k));
+                assembled.diff.push(w(in nodes, (at +% 4) +% k));
             }
-            id = last(in depths.as_slice());
+            id = last(in assembled.depths.as_slice());
             at = (at +% 4) +% (count +% count);
         } else if tag == TAG_UNION {
-            let a = word(in delta, w(in nodes, at +% 2));
-            let b = word(in delta, w(in nodes, at +% 3));
-            let parent = max_word(depth_of(in depths, a), depth_of(in depths, b));
-            let d = claim(inout depths, parent, max_nodes, max_depth);
-            diff.push(d);
-            diff.push(D_UNION);
-            diff.push(a);
-            diff.push(b);
-            id = last(in depths.as_slice());
+            let a = prior_node(in assembled.diff, i, w(in nodes, at +% 2));
+            let b = prior_node(in assembled.diff, i, w(in nodes, at +% 3));
+            let parent = max_word(
+                depth_of(in assembled.depths, a),
+                depth_of(in assembled.depths, b),
+            );
+            let d = claim(inout assembled.depths, parent, max_nodes, max_depth);
+            assembled.diff.push(d);
+            assembled.diff.push(D_UNION);
+            assembled.diff.push(a);
+            assembled.diff.push(b);
+            id = last(in assembled.depths.as_slice());
             at = at +% 4;
         } else if tag == TAG_EXCHANGE {
-            let a = word(in delta, w(in nodes, at +% 2));
-            let d = claim(inout depths, depth_of(in depths, a), max_nodes, max_depth);
-            diff.push(d);
-            diff.push(D_EXCHANGE);
-            diff.push(a);
-            diff.push(w(in nodes, at +% 3));
-            id = last(in depths.as_slice());
+            let a = prior_node(in assembled.diff, i, w(in nodes, at +% 2));
+            let d = claim(
+                inout assembled.depths,
+                depth_of(in assembled.depths, a),
+                max_nodes,
+                max_depth,
+            );
+            assembled.diff.push(d);
+            assembled.diff.push(D_EXCHANGE);
+            assembled.diff.push(a);
+            assembled.diff.push(w(in nodes, at +% 3));
+            id = last(in assembled.depths.as_slice());
             at = at +% 4;
         } else if tag == TAG_JOIN {
             // D(join) = join(dA,prevB) + join(prevA,dB) + join(dA,dB).
@@ -145,40 +173,66 @@ pub fn circuit_assemble(
             let ob = w(in nodes, at +% 3);
             let ka = w(in nodes, at +% 4);
             let kb = w(in nodes, at +% 5);
-            let da = word(in delta, oa);
-            let db = word(in delta, ob);
-            let pa_d = claim(inout depths, 0, max_nodes, max_depth);
-            diff.push(pa_d);
-            diff.push(D_PREVIOUS);
-            diff.push(oa);
-            let pa = last(in depths.as_slice());
-            let pb_d = claim(inout depths, 0, max_nodes, max_depth);
-            diff.push(pb_d);
-            diff.push(D_PREVIOUS);
-            diff.push(ob);
-            let pb = last(in depths.as_slice());
-            let t1 = join_term(inout diff, inout depths, da, pb, ka, kb, max_nodes, max_depth);
-            let t2 = join_term(inout diff, inout depths, pa, db, ka, kb, max_nodes, max_depth);
-            let t3 = join_term(inout diff, inout depths, da, db, ka, kb, max_nodes, max_depth);
-            let parent = max_word(
-                max_word(depth_of(in depths, t1), depth_of(in depths, t2)),
-                depth_of(in depths, t3),
+            let da = prior_node(in assembled.diff, i, oa);
+            let db = prior_node(in assembled.diff, i, ob);
+            let pa_d = claim(inout assembled.depths, 0, max_nodes, max_depth);
+            assembled.diff.push(pa_d);
+            assembled.diff.push(D_PREVIOUS);
+            assembled.diff.push(oa);
+            let pa = last(in assembled.depths.as_slice());
+            let pb_d = claim(inout assembled.depths, 0, max_nodes, max_depth);
+            assembled.diff.push(pb_d);
+            assembled.diff.push(D_PREVIOUS);
+            assembled.diff.push(ob);
+            let pb = last(in assembled.depths.as_slice());
+            let t1 = join_term(
+                inout assembled.diff,
+                inout assembled.depths,
+                da,
+                pb,
+                ka,
+                kb,
+                max_nodes,
+                max_depth,
             );
-            let d = claim(inout depths, parent, max_nodes, max_depth);
-            diff.push(d);
-            diff.push(D_SUM3);
-            diff.push(t1);
-            diff.push(t2);
-            diff.push(t3);
-            id = last(in depths.as_slice());
+            let t2 = join_term(
+                inout assembled.diff,
+                inout assembled.depths,
+                pa,
+                db,
+                ka,
+                kb,
+                max_nodes,
+                max_depth,
+            );
+            let t3 = join_term(
+                inout assembled.diff,
+                inout assembled.depths,
+                da,
+                db,
+                ka,
+                kb,
+                max_nodes,
+                max_depth,
+            );
+            let parent = max_word(
+                max_word(depth_of(in assembled.depths, t1), depth_of(in assembled.depths, t2)),
+                depth_of(in assembled.depths, t3),
+            );
+            let d = claim(inout assembled.depths, parent, max_nodes, max_depth);
+            assembled.diff.push(d);
+            assembled.diff.push(D_SUM3);
+            assembled.diff.push(t1);
+            assembled.diff.push(t2);
+            assembled.diff.push(t3);
+            id = last(in assembled.depths.as_slice());
             at = at +% 6;
         } else {
             Fail::raise(CircErr::InvalidNode);
         }
-        diff.try_set(i, id);
-        delta.push(id);
+        assembled.diff.try_set(i, id);
     }
-    diff
+    assembled.diff
 }
 
 fn max_word(a: u64, b: u64) -> u64 {
@@ -258,6 +312,7 @@ fn plan_side(
     inout keys: ChunkSeq[u64],
     inout depths: ChunkSeq[u64],
     inout widths: ChunkSeq[u64],
+    inout scratch: ChunkSeq[u64],
     side: u64,
     k: u64,
     max_nodes: u64,
@@ -266,7 +321,7 @@ fn plan_side(
     if key_of(in keys, side) == (k +% 1) {
         return side;
     }
-    let mut scratch: ChunkSeq[u64] = ChunkSeq::new();
+    scratch.clear();
     scratch.push(side);
     scratch.push(k);
     plan_push(
@@ -282,6 +337,15 @@ fn plan_side(
         max_nodes,
         max_depth,
     )
+}
+
+struct CircuitPlan {
+    res: ChunkSeq[u64],
+    keys: ChunkSeq[u64],
+    depths: ChunkSeq[u64],
+    widths: ChunkSeq[u64],
+    map: ChunkSeq[u64],
+    scratch: ChunkSeq[u64],
 }
 
 // Plans `n` node records for a cluster partitioned by `cols` (one column per
@@ -305,26 +369,29 @@ pub fn circuit_plan(
             Fail::raise(CircErr::PartitionRange);
         }
     }
-    let mut res: ChunkSeq[u64] = ChunkSeq::new();
-    let mut keys: ChunkSeq[u64] = ChunkSeq::new();
-    let mut depths: ChunkSeq[u64] = ChunkSeq::new();
-    let mut widths: ChunkSeq[u64] = ChunkSeq::new();
-    let mut map: ChunkSeq[u64] = ChunkSeq::new();
+    let mut plan = CircuitPlan {
+        res: ChunkSeq::new(),
+        keys: ChunkSeq::new(),
+        depths: ChunkSeq::new(),
+        widths: ChunkSeq::new(),
+        map: ChunkSeq::new(),
+        scratch: ChunkSeq::new(),
+    };
     let mut at: u64 = 0;
     for i in 0..n {
         let tag = w(in nodes, at);
         let width = w(in nodes, at +% 1);
         let mut id: u64 = 0;
-        let mut scratch: ChunkSeq[u64] = ChunkSeq::new();
+        plan.scratch.clear();
         if tag == TAG_INPUT {
             let slot = w(in nodes, at +% 2);
-            scratch.push(slot);
+            plan.scratch.push(slot);
             id = plan_push(
-                inout res,
-                inout keys,
-                inout depths,
-                inout widths,
-                in scratch,
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
                 0,
                 TAG_INPUT,
                 width,
@@ -334,19 +401,19 @@ pub fn circuit_plan(
             );
             at = at +% 3;
         } else if tag == TAG_FILTER {
-            let a = word(in map, w(in nodes, at +% 2));
-            scratch.push(a);
-            scratch.push(w(in nodes, at +% 3));
-            scratch.push(w(in nodes, at +% 4));
-            scratch.push(w(in nodes, at +% 5));
-            let key = key_of(in keys, a);
+            let a = word(in plan.map, w(in nodes, at +% 2));
+            plan.scratch.push(a);
+            plan.scratch.push(w(in nodes, at +% 3));
+            plan.scratch.push(w(in nodes, at +% 4));
+            plan.scratch.push(w(in nodes, at +% 5));
+            let key = key_of(in plan.keys, a);
             id = plan_push(
-                inout res,
-                inout keys,
-                inout depths,
-                inout widths,
-                in scratch,
-                depth_of(in depths, a),
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
+                depth_of(in plan.depths, a),
                 TAG_FILTER,
                 width,
                 key,
@@ -355,28 +422,28 @@ pub fn circuit_plan(
             );
             at = at +% 6;
         } else if tag == TAG_MAP {
-            let a = word(in map, w(in nodes, at +% 2));
+            let a = word(in plan.map, w(in nodes, at +% 2));
             let count = w(in nodes, at +% 3);
-            scratch.push(a);
-            scratch.push(count);
-            let src = key_of(in keys, a);
+            plan.scratch.push(a);
+            plan.scratch.push(count);
+            let src = key_of(in plan.keys, a);
             let mut key = NONE_KEY;
             for f in 0..count {
                 let kind = w(in nodes, (at +% 4) +% (f +% f));
                 let v = w(in nodes, (at +% 5) +% (f +% f));
-                scratch.push(kind);
-                scratch.push(v);
+                plan.scratch.push(kind);
+                plan.scratch.push(v);
                 if key == NONE_KEY && src != NONE_KEY && kind == 0 && (v +% 1) == src {
                     key = f +% 1;
                 }
             }
             id = plan_push(
-                inout res,
-                inout keys,
-                inout depths,
-                inout widths,
-                in scratch,
-                depth_of(in depths, a),
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
+                depth_of(in plan.depths, a),
                 TAG_MAP,
                 width,
                 key,
@@ -385,21 +452,21 @@ pub fn circuit_plan(
             );
             at = (at +% 4) +% (count +% count);
         } else if tag == TAG_UNION {
-            let a = word(in map, w(in nodes, at +% 2));
-            let b = word(in map, w(in nodes, at +% 3));
-            scratch.push(a);
-            scratch.push(b);
+            let a = word(in plan.map, w(in nodes, at +% 2));
+            let b = word(in plan.map, w(in nodes, at +% 3));
+            plan.scratch.push(a);
+            plan.scratch.push(b);
             let mut key = NONE_KEY;
-            if key_of(in keys, a) == key_of(in keys, b) {
-                key = key_of(in keys, a);
+            if key_of(in plan.keys, a) == key_of(in plan.keys, b) {
+                key = key_of(in plan.keys, a);
             }
-            let parent = max_word(depth_of(in depths, a), depth_of(in depths, b));
+            let parent = max_word(depth_of(in plan.depths, a), depth_of(in plan.depths, b));
             id = plan_push(
-                inout res,
-                inout keys,
-                inout depths,
-                inout widths,
-                in scratch,
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
                 parent,
                 TAG_UNION,
                 width,
@@ -409,41 +476,44 @@ pub fn circuit_plan(
             );
             at = at +% 4;
         } else if tag == TAG_JOIN {
-            let oa = word(in map, w(in nodes, at +% 2));
-            let ob = word(in map, w(in nodes, at +% 3));
+            let oa = word(in plan.map, w(in nodes, at +% 2));
+            let ob = word(in plan.map, w(in nodes, at +% 3));
             let ka = w(in nodes, at +% 4);
             let kb = w(in nodes, at +% 5);
             let a = plan_side(
-                inout res,
-                inout keys,
-                inout depths,
-                inout widths,
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                inout plan.scratch,
                 oa,
                 ka,
                 max_nodes,
                 max_depth,
             );
             let b = plan_side(
-                inout res,
-                inout keys,
-                inout depths,
-                inout widths,
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                inout plan.scratch,
                 ob,
                 kb,
                 max_nodes,
                 max_depth,
             );
-            scratch.push(a);
-            scratch.push(b);
-            scratch.push(ka);
-            scratch.push(kb);
-            let parent = max_word(depth_of(in depths, a), depth_of(in depths, b));
+            plan.scratch.clear();
+            plan.scratch.push(a);
+            plan.scratch.push(b);
+            plan.scratch.push(ka);
+            plan.scratch.push(kb);
+            let parent = max_word(depth_of(in plan.depths, a), depth_of(in plan.depths, b));
             id = plan_push(
-                inout res,
-                inout keys,
-                inout depths,
-                inout widths,
-                in scratch,
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
                 parent,
                 TAG_JOIN,
                 width,
@@ -456,8 +526,8 @@ pub fn circuit_plan(
             // An exchange is only ever inserted by this planner.
             Fail::raise(CircErr::InvalidNode);
         }
-        map.push(id);
+        plan.map.push(id);
     }
-    res.push(word(in map, output));
-    res
+    plan.res.push(word(in plan.map, output));
+    plan.res
 }

@@ -208,6 +208,13 @@ fn sort_words(inout v: ChunkSeq[u64]) {
     }
 }
 
+struct HandleIndex {
+    first: ChunkSeq[u64],
+    keys: ChunkSeq[u64],
+    owner: ChunkSeq[u64],
+    sorted: ChunkSeq[u64],
+}
+
 // The phandle table, in the Rust build's order: node by node, `phandle`
 // then `linux,phandle` (the first property of each name). The first
 // malformed property or the first phandle already held by another node
@@ -215,10 +222,15 @@ fn sort_words(inout v: ChunkSeq[u64]) {
 fn phandles(in b: Slice[u8], inout t.{ph_a, ph_b, ph_c, ph_fault, phandles, nodes, props}: Fdt) {
     let n = t.nodes.len() / 3;
     // The first property of each kind per node, as a property index + 1.
-    let mut first: ChunkSeq[u64] = ChunkSeq::new();
+    let mut handles = HandleIndex {
+        first: ChunkSeq::new(),
+        keys: ChunkSeq::new(),
+        owner: ChunkSeq::new(),
+        sorted: ChunkSeq::new(),
+    };
     for i in 0..n {
-        first.push(0);
-        first.push(0);
+        handles.first.push(0);
+        handles.first.push(0);
     }
     let np = t.props.len() / 5;
     for p in 0..np {
@@ -230,15 +242,13 @@ fn phandles(in b: Slice[u8], inout t.{ph_a, ph_b, ph_c, ph_fault, phandles, node
         );
         if kind != 0 {
             let slot = (word(in t.props.as_slice(), base) *% 2) +% (kind -% 1);
-            if word(in first.as_slice(), slot) == 0 {
-                let _ = first.try_set(slot, p +% 1);
+            if word(in handles.first.as_slice(), slot) == 0 {
+                let _ = handles.first.try_set(slot, p +% 1);
             }
         }
     }
     // Entries (phandle << 32 | position) and their nodes, up to the first
     // malformed property.
-    let mut keys: ChunkSeq[u64] = ChunkSeq::new();
-    let mut owner: ChunkSeq[u64] = ChunkSeq::new();
     let mut bad = false;
     let mut bad_node: u64 = 0;
     let mut bad_kind: u64 = 0;
@@ -249,7 +259,7 @@ fn phandles(in b: Slice[u8], inout t.{ph_a, ph_b, ph_c, ph_fault, phandles, node
             break;
         }
         for k in 0..two() {
-            let p = word(in first.as_slice(), (id *% 2) +% k);
+            let p = word(in handles.first.as_slice(), (id *% 2) +% k);
             if p != 0 && !bad {
                 let base = (p -% 1) *% 5;
                 let at = word(in t.props.as_slice(), base +% 3);
@@ -264,39 +274,38 @@ fn phandles(in b: Slice[u8], inout t.{ph_a, ph_b, ph_c, ph_fault, phandles, node
                         Option::Some(v) => widen_u64(v),
                         Option::None => 0,
                     };
-                    keys.push((ph << 32) | owner.len());
-                    owner.push(id);
+                    handles.keys.push((ph << 32) | handles.owner.len());
+                    handles.owner.push(id);
                 }
             }
         }
         id = id +% 1;
     }
     // The first entry whose phandle an earlier entry of another node holds.
-    let mut sorted: ChunkSeq[u64] = ChunkSeq::new();
-    sorted.extend(in keys.as_slice());
-    sort_words(inout sorted);
+    handles.sorted.extend(in handles.keys.as_slice());
+    sort_words(inout handles.sorted);
     let none: u64 = 18446744073709551615;
     let mut dup = none;
     let mut i: u64 = 0;
-    let m = sorted.len();
+    let m = handles.sorted.len();
     loop {
         if i >= m {
             break;
         }
-        let key = word(in sorted.as_slice(), i);
+        let key = word(in handles.sorted.as_slice(), i);
         let ph = key >> 32;
-        let n0 = word(in owner.as_slice(), key & 4294967295);
+        let n0 = word(in handles.owner.as_slice(), key & 4294967295);
         let mut j = i +% 1;
         loop {
             if j >= m {
                 break;
             }
-            let kj = word(in sorted.as_slice(), j);
+            let kj = word(in handles.sorted.as_slice(), j);
             if (kj >> 32) != ph {
                 break;
             }
             let pos = kj & 4294967295;
-            if word(in owner.as_slice(), pos) != n0 && pos < dup {
+            if word(in handles.owner.as_slice(), pos) != n0 && pos < dup {
                 dup = pos;
             }
             j = j +% 1;
@@ -305,23 +314,32 @@ fn phandles(in b: Slice[u8], inout t.{ph_a, ph_b, ph_c, ph_fault, phandles, node
     }
     if dup != none {
         t.ph_fault = 2;
-        t.ph_a = word(in keys.as_slice(), dup) >> 32;
+        t.ph_a = word(in handles.keys.as_slice(), dup) >> 32;
     } else if bad {
         t.ph_fault = 1;
         t.ph_a = bad_node;
         t.ph_b = bad_kind;
         t.ph_c = bad_len;
     }
-    let count = if dup != none { dup } else { keys.len() };
+    let count = if dup != none { dup } else { handles.keys.len() };
     for e in 0..count {
-        t.phandles.push(word(in keys.as_slice(), e) >> 32);
-        t.phandles.push(word(in owner.as_slice(), e));
+        t.phandles.push(word(in handles.keys.as_slice(), e) >> 32);
+        t.phandles.push(word(in handles.owner.as_slice(), e));
     }
 }
 
 fn two() -> u64 { 2 }
 
+const MAX_DTB_DEPTH: u64 = 64;
+
 pub fn m_parse(in b: Slice[u8]) -> Fdt eff [Fail[DtbFault]] {
+    // At most 64 u64 parent indexes.
+    region ancestors(cap = 512) {
+        parse_device_tree[ancestors: Region](in b)
+    }
+}
+
+fn parse_device_tree[r: Region](in b: Slice[u8]) -> Fdt eff [r: Region, Fail[DtbFault]] {
     let blen = b.len();
     if blen < 36 {
         truncated(0);
@@ -400,7 +418,9 @@ pub fn m_parse(in b: Slice[u8]) -> Fdt eff [Fail[DtbFault]] {
         t.rsv.push(size);
     }
     // Structure block.
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new();
+
+    let mut stack = r.seq[u64]();
+    stack.reserve_exact(MAX_DTB_DEPTH);
     let mut count: u64 = 0;
     let mut i: u64 = 0;
     let mut root_done = false;
@@ -417,7 +437,7 @@ pub fn m_parse(in b: Slice[u8]) -> Fdt eff [Fail[DtbFault]] {
             let n = cstr(in b, off_struct, size_struct, i, off_struct);
             let name = off_struct +% i;
             i = align4((i +% n) +% 1);
-            if stack.len() == 64 {
+            if stack.len() == MAX_DTB_DEPTH {
                 Fail::raise(DtbFault::TooDeep);
             }
             if count == 65536 {

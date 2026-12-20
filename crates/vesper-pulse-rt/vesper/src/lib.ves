@@ -313,7 +313,7 @@ fn push_scalar(inout r#out: ChunkSeq[u8], c: u64) {
 // JSON reading
 // -------------------------------------------------------------------
 
-fn skip_ws(in input: Slice[u8], inout c: Cursor) {
+fn skip_ws(in input: Slice[u8], inout c.{at}: Cursor) {
     loop {
         if c.at >= input.len() {
             return;
@@ -328,7 +328,7 @@ fn skip_ws(in input: Slice[u8], inout c: Cursor) {
 }
 
 // The next significant byte, or a refusal at the end of the input.
-fn peek(in input: Slice[u8], inout c: Cursor) -> u8 eff [Fail[Refusal]] {
+fn peek(in input: Slice[u8], inout c.{at}: Cursor) -> u8 eff [Fail[Refusal]] {
     skip_ws(in input, inout c);
     match input.try_get(c.at) {
         Option::Some(b) => b,
@@ -339,7 +339,7 @@ fn peek(in input: Slice[u8], inout c: Cursor) -> u8 eff [Fail[Refusal]] {
     }
 }
 
-fn expect(in input: Slice[u8], inout c: Cursor, want: u8) -> Unit eff [Fail[Refusal]] {
+fn expect(in input: Slice[u8], inout c.{at}: Cursor, want: u8) -> Unit eff [Fail[Refusal]] {
     let b = peek(in input, inout c);
     if b != want {
         refuse(Reason::Syntax);
@@ -347,18 +347,18 @@ fn expect(in input: Slice[u8], inout c: Cursor, want: u8) -> Unit eff [Fail[Refu
     c.at = c.at +% 1;
 }
 
-fn enter(inout c: Cursor) -> Unit eff [Fail[Refusal]] {
+fn enter(inout c.{depth}: Cursor) -> Unit eff [Fail[Refusal]] {
     c.depth = c.depth +% 1;
     if c.depth >= MAX_DEPTH {
         refuse(Reason::Depth);
     }
 }
 
-fn leave(inout c: Cursor) {
+fn leave(inout c.{depth}: Cursor) {
     c.depth = c.depth -% 1;
 }
 
-fn literal(in input: Slice[u8], inout c: Cursor, in word: Str) -> Unit eff [Fail[Refusal]] {
+fn literal(in input: Slice[u8], inout c.{at}: Cursor, in word: Str) -> Unit eff [Fail[Refusal]] {
     let bytes = word.as_bytes();
     for i in 0..bytes.len() {
         if input.try_get(c.at +% i) != bytes.try_get(i) {
@@ -384,7 +384,7 @@ fn hex_value(b: u64) -> u64 {
 }
 
 // Four hex digits at the cursor.
-fn hex4(in input: Slice[u8], inout c: Cursor) -> u64 eff [Fail[Refusal]] {
+fn hex4(in input: Slice[u8], inout c.{at}: Cursor) -> u64 eff [Fail[Refusal]] {
     let mut v: u64 = 0;
     for _i in 0..HEX_DIGITS_PER_ESCAPE {
         if c.at >= input.len() {
@@ -404,7 +404,7 @@ fn hex4(in input: Slice[u8], inout c: Cursor) -> u64 eff [Fail[Refusal]] {
 // high surrogate takes the `\u` low surrogate that must follow it.
 fn push_unicode_escape(
     in input: Slice[u8],
-    inout c: Cursor,
+    inout c.{at}: Cursor,
     inout r#out: ChunkSeq[u8],
     first: u64,
 ) -> Unit eff [Fail[Refusal]] {
@@ -434,7 +434,7 @@ fn push_unicode_escape(
 // copied as they are; `read_text` checks that they are UTF-8.
 fn read_string(
     in input: Slice[u8],
-    inout c: Cursor,
+    inout c.{at}: Cursor,
     inout r#out: ChunkSeq[u8],
     strict: bool,
 ) -> Unit eff [Fail[Refusal]] {
@@ -488,7 +488,7 @@ fn read_string(
 // A string value that the descriptor reads (a key it knows, a name, a
 // variant): its bytes must be UTF-8. A string inside a member it ignores is
 // only checked for syntax, as serde_json skips it.
-fn read_text(in input: Slice[u8], inout c: Cursor, inout r#out: ChunkSeq[u8]) -> Unit
+fn read_text(in input: Slice[u8], inout c.{at}: Cursor, inout r#out: ChunkSeq[u8]) -> Unit
     eff [Fail[Refusal]] {
     let start = r#out.len();
     read_string(in input, inout c, inout r#out, true);
@@ -513,7 +513,7 @@ fn same(in a: Slice[u8], in b: Str) -> bool {
 
 // An unsigned 32-bit integer. Negative numbers, fractions, exponents and
 // leading zeros are refused, as are values past `u32::MAX`.
-fn read_u32(in input: Slice[u8], inout c: Cursor) -> u32 eff [Fail[Refusal]] {
+fn read_u32(in input: Slice[u8], inout c.{at}: Cursor) -> u32 eff [Fail[Refusal]] {
     let first = peek(in input, inout c);
     if first < ASCII_ZERO || first > ASCII_NINE {
         refuse(Reason::Number);
@@ -548,7 +548,7 @@ fn read_u32(in input: Slice[u8], inout c: Cursor) -> u32 eff [Fail[Refusal]] {
     narrow32(v)
 }
 
-fn read_bool(in input: Slice[u8], inout c: Cursor) -> bool eff [Fail[Refusal]] {
+fn read_bool(in input: Slice[u8], inout c.{at}: Cursor) -> bool eff [Fail[Refusal]] {
     let b = peek(in input, inout c);
     if b == ASCII_LOWER_T {
         literal(in input, inout c, in LITERAL_TRUE);
@@ -561,34 +561,40 @@ fn read_bool(in input: Slice[u8], inout c: Cursor) -> bool eff [Fail[Refusal]] {
 
 // The key of the member an ignored object steps to, and its colon. Like the
 // strings of an ignored value, the key is not UTF-8 checked.
-fn skip_key(in input: Slice[u8], inout c: Cursor) -> Unit eff [Fail[Refusal]] {
+fn skip_key(in input: Slice[u8], inout c.{at}: Cursor, inout scratch: ChunkSeq[u8]) -> Unit
+    eff [Fail[Refusal]] {
     if peek(in input, inout c) != ASCII_QUOTE {
         refuse(Reason::Key);
     }
-    let mut scratch = ChunkSeq::new[u8]();
+    scratch.clear();
     read_string(in input, inout c, inout scratch, false);
     expect(in input, inout c, ASCII_COLON);
+}
+
+struct IgnoredValue {
+    open: ChunkSeq[u8],
+    scratch: ChunkSeq[u8],
 }
 
 // Skip any JSON value (an unknown field's), checking its syntax. serde_json
 // skips an ignored value with no nesting limit, so this keeps its own stack of
 // the open containers and never recurses.
-fn skip_value(in input: Slice[u8], inout c: Cursor) -> Unit eff [Fail[Refusal]] {
-    let mut open = ChunkSeq::new[u8]();
+fn skip_value(in input: Slice[u8], inout c.{at}: Cursor) -> Unit eff [Fail[Refusal]] {
+    let mut ignored = IgnoredValue { open: ChunkSeq::new[u8](), scratch: ChunkSeq::new[u8]() };
     loop {
         // One value starts here: a container opens, or a scalar is read whole.
         let b = peek(in input, inout c);
         let mut opened = false;
         if b == ASCII_QUOTE {
-            let mut scratch = ChunkSeq::new[u8]();
-            read_string(in input, inout c, inout scratch, false);
+            ignored.scratch.clear();
+            read_string(in input, inout c, inout ignored.scratch, false);
         } else if b == ASCII_LBRACE {
             c.at = c.at +% 1;
             if peek(in input, inout c) == ASCII_RBRACE {
                 c.at = c.at +% 1;
             } else {
-                open.push(ASCII_LBRACE);
-                skip_key(in input, inout c);
+                ignored.open.push(ASCII_LBRACE);
+                skip_key(in input, inout c, inout ignored.scratch);
                 opened = true;
             }
         } else if b == ASCII_LBRACKET {
@@ -596,7 +602,7 @@ fn skip_value(in input: Slice[u8], inout c: Cursor) -> Unit eff [Fail[Refusal]] 
             if peek(in input, inout c) == ASCII_RBRACKET {
                 c.at = c.at +% 1;
             } else {
-                open.push(ASCII_LBRACKET);
+                ignored.open.push(ASCII_LBRACKET);
                 opened = true;
             }
         } else if b == ASCII_LOWER_T {
@@ -613,7 +619,7 @@ fn skip_value(in input: Slice[u8], inout c: Cursor) -> Unit eff [Fail[Refusal]] 
         if !opened {
             // A value ended: close containers until one has another member.
             loop {
-                let top = match open.try_get(open.len() -% 1) {
+                let top = match ignored.open.try_get(ignored.open.len() -% 1) {
                     Option::Some(t) => t,
                     Option::None => {
                         return;
@@ -627,22 +633,23 @@ fn skip_value(in input: Slice[u8], inout c: Cursor) -> Unit eff [Fail[Refusal]] 
                     ASCII_RBRACKET
                 };
                 if sep == closer {
-                    let _ = open.pop();
-                } else if sep == ASCII_COMMA {
+                    let _ = ignored.open.pop();
+                    continue;
+                }
+                if sep == ASCII_COMMA {
                     if top == ASCII_LBRACE {
-                        skip_key(in input, inout c);
+                        skip_key(in input, inout c, inout ignored.scratch);
                     }
                     break;
-                } else {
-                    refuse(Reason::Syntax);
                 }
+                refuse(Reason::Syntax);
             }
         }
     }
 }
 
 // A JSON number: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
-fn skip_number(in input: Slice[u8], inout c: Cursor) -> Unit eff [Fail[Refusal]] {
+fn skip_number(in input: Slice[u8], inout c.{at}: Cursor) -> Unit eff [Fail[Refusal]] {
     if byte_at(in input, c.at) == widen_u64(ASCII_MINUS) {
         c.at = c.at +% 1;
     }
@@ -681,7 +688,7 @@ fn is_digit(b: u64) -> bool {
     b >= widen_u64(ASCII_ZERO) && b <= widen_u64(ASCII_NINE)
 }
 
-fn skip_digits(in input: Slice[u8], inout c: Cursor) {
+fn skip_digits(in input: Slice[u8], inout c.{at}: Cursor) {
     loop {
         if c.at >= input.len() || !is_digit(byte_at(in input, c.at)) {
             return;
@@ -716,7 +723,7 @@ fn blank_slot() -> Slot {
 // key is in `key` and the cursor stands after the colon.
 fn object_next(
     in input: Slice[u8],
-    inout c: Cursor,
+    inout c.{at}: Cursor,
     inout key: ChunkSeq[u8],
     inout started: bool,
 ) -> bool eff [Fail[Refusal]] {
@@ -742,7 +749,7 @@ fn object_next(
 }
 
 // Step to the next element of the array the cursor is in.
-fn array_next(in input: Slice[u8], inout c: Cursor, inout started: bool) -> bool
+fn array_next(in input: Slice[u8], inout c.{at}: Cursor, inout started: bool) -> bool
     eff [Fail[Refusal]] {
     let b = peek(in input, inout c);
     if b == ASCII_RBRACKET {
@@ -760,13 +767,15 @@ fn array_next(in input: Slice[u8], inout c: Cursor, inout started: bool) -> bool
 }
 
 // The name of the string at the cursor, appended to the name pool.
-fn read_name(in input: Slice[u8], inout c: Cursor, inout o: Outputs) -> Run eff [Fail[Refusal]] {
+fn read_name(in input: Slice[u8], inout c.{at}: Cursor, inout o.{names}: Outputs) -> Run
+    eff [Fail[Refusal]] {
     let at = narrow32(o.names.len());
     read_text(in input, inout c, inout o.names);
     Run { first: at, count: narrow32(o.names.len()) -% at }
 }
 
-fn parse_integer(in input: Slice[u8], inout c: Cursor, inout s: Slot) -> Unit eff [Fail[Refusal]] {
+fn parse_integer(in input: Slice[u8], inout c: Cursor, inout s.{bits, shape, signed}: Slot) -> Unit
+    eff [Fail[Refusal]] {
     // serde also reads a struct variant from a sequence: [signed, bits].
     if peek(in input, inout c) == ASCII_LBRACKET {
         c.at = c.at +% 1;
@@ -869,8 +878,12 @@ fn parse_variants(in input: Slice[u8], inout c: Cursor, inout o: Outputs) -> Run
     Run { first, count: narrow32(mine.len()) }
 }
 
-fn parse_shape(in input: Slice[u8], inout c: Cursor, inout o: Outputs, inout s: Slot) -> Unit
-    eff [Fail[Refusal]] {
+fn parse_shape(
+    in input: Slice[u8],
+    inout c: Cursor,
+    inout o: Outputs,
+    inout s.{bits, count, first, shape, signed}: Slot,
+) -> Unit eff [Fail[Refusal]] {
     let mut word = ChunkSeq::new[u8]();
     if peek(in input, inout c) == ASCII_QUOTE {
         read_text(in input, inout c, inout word);
@@ -1374,13 +1387,11 @@ fn finish_value(
             refuse(Reason::UnknownFailure);
         }
         let s = slot_at(in o, widen_u64(o.failures_first) +% index);
-        let mut payload = ChunkSeq::new[u8]();
-        render_slot(in o, s, in data, 0, inout payload);
         fin.error.extend(in RENDER_FAIL_PREFIX.as_bytes());
         let names = o.names.as_slice();
         fin.error.extend(in names[widen_u64(s.name_at)..name_end(s.name_at, s.name_len)]);
         fin.error.extend(in RENDER_FAIL_MIDDLE.as_bytes());
-        fin.error.extend(in payload.as_slice());
+        render_slot(in o, s, in data, 0, inout fin.error);
     } else {
         refuse(Reason::NotNormal);
     }
@@ -1532,7 +1543,7 @@ fn close_input(input: Input) eff [Ffi[PulseRtInput]] {
 // Block until `fd` is readable (or hung up, or in error, which the next
 // read reports). False when waiting is not possible.
 fn wait_readable(fd: i32) -> bool eff [Ffi[PulseRtInput]] {
-    let mut fds = PulseRtInput::PollFd { fd, events: PulseRtInput::POLLIN, revents: 0 };
+    let mut fds = PollFd { fd, events: PulseRtInput::POLLIN, revents: 0 };
     loop {
         let (ready, err) = PulseRtInput::poll(inout fds, 1, POLL_FOREVER);
         if ready >= 0 {
@@ -1745,7 +1756,6 @@ const DRIVER_ENV_UNSET: u64 = 8589934592;
 const DRIVER_STARTED: u64 = 0;
 const DRIVER_NOT_COMPILED: u64 = 1;
 
-const ASCII_UPPER_A: u8 = 65;
 const ASCII_UPPER_Z: u8 = 90;
 const ASCII_CASE_GAP: u8 = 32;
 
@@ -1787,7 +1797,7 @@ fn names_driver(in text: Slice[u8], name: Str) -> bool {
 
 // The driver `text` (already trimmed) asks for.
 fn parse_driver(in text: Slice[u8]) -> u64 {
-    if text.len() == 0 || names_driver(in text, "auto") {
+    if text.is_empty() || names_driver(in text, "auto") {
         DRIVER_AUTO
     } else if names_driver(in text, "io_uring")
         || names_driver(in text, "io-uring")
@@ -1925,13 +1935,13 @@ fn run_entry(
         }
     }
     let unusable = check_driver();
-    if unusable.len() != 0 {
+    if !unusable.is_empty() {
         return report_failure(in unusable.as_slice());
     }
     let handle = PulseRtSession::pulse_rt_session_open(entry, frame_bytes, effects);
     if handle == 0 {
         let reason = last_error();
-        if reason.len() == 0 {
+        if reason.is_empty() {
             return RUNTIME_ERROR;
         }
         return report_failure(in reason.as_slice());
@@ -1944,13 +1954,13 @@ fn run_entry(
     if panicked {
         return RUNTIME_ERROR;
     }
-    if fin.error.len() != 0 {
+    if !fin.error.is_empty() {
         return report_failure(in fin.error.as_slice());
     }
-    if fin.line.len() != 0 {
-        if PulseRtSession::pulse_rt_write_line(STREAM_STDOUT, in fin.line.as_slice()) != 0 {
-            return report_failure(in last_error().as_slice());
-        }
+    if !fin.line.is_empty()
+        && PulseRtSession::pulse_rt_write_line(STREAM_STDOUT, in fin.line.as_slice()) != 0
+    {
+        return report_failure(in last_error().as_slice());
     }
     fin.exit_code
 }

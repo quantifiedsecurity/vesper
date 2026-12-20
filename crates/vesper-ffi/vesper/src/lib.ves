@@ -32,6 +32,21 @@ const DIGEST_BYTES: u64 = 32;
 
 const STATUS_OK: u64 = 0;
 const STATUS_MALFORMED: u64 = 1;
+copy struct CField {
+    start: u64,
+    len: u64,
+    offset: u64,
+    size: u64,
+}
+
+struct LayoutCheck {
+    fields: ChunkSeq[CField],
+    result: ChunkSeq[u64],
+}
+
+const MISMATCH_COUNT: u64 = 1;
+const MISMATCH_HEADER_WORDS: u64 = 2;
+const MISMATCH_WORDS: u64 = 4;
 const STATUS_MISMATCHES: u64 = 2;
 
 const MISMATCH_SIZE: u64 = 1;
@@ -245,10 +260,7 @@ pub fn ffi_check_c_layout(
     let mut c_align: u64 = 0;
 
     // Parallel arrays for parsed C fields: (start, len, offset, size).
-    let mut cf_start = ChunkSeq::new[u64]();
-    let mut cf_len = ChunkSeq::new[u64]();
-    let mut cf_off = ChunkSeq::new[u64]();
-    let mut cf_sz = ChunkSeq::new[u64]();
+    let mut check = LayoutCheck { fields: ChunkSeq::new[CField](), result: ChunkSeq::new[u64]() };
 
     let mut line_num: u64 = 2;
     loop {
@@ -337,9 +349,13 @@ pub fn ffi_check_c_layout(
                 let w3_e = line_end;
 
                 let name_len = w1_e -% w1_s;
-                for ci in 0..cf_start.len() {
-                    let s0 = (cf_start.try_get(ci)).unwrap_or(0);
-                    let l0 = (cf_len.try_get(ci)).unwrap_or(0);
+                for ci in 0..check.fields.len() {
+                    let field = match check.fields.try_get(ci) {
+                        Option::Some(field) => field,
+                        Option::None => return push_malformed(0),
+                    };
+                    let s0 = field.start;
+                    let l0 = field.len;
                     if slice_eq_slice(in output, w1_s, name_len, in output, s0, l0) {
                         return push_malformed(line_num);
                     }
@@ -351,10 +367,7 @@ pub fn ffi_check_c_layout(
                 {
                     return push_malformed(line_num);
                 }
-                cf_start.push(w1_s);
-                cf_len.push(name_len);
-                cf_off.push(f_off);
-                cf_sz.push(f_sz);
+                check.fields.push(CField { start: w1_s, len: name_len, offset: f_off, size: f_sz });
             }
         }
         line_num = line_num +% 1;
@@ -364,12 +377,13 @@ pub fn ffi_check_c_layout(
         return push_malformed(0);
     }
 
-    let mut problems = ChunkSeq::new[u64]();
+    check.result.push(STATUS_MISMATCHES);
+    check.result.push(0);
     if c_size != wire_size {
-        push_mismatch(inout problems, MISMATCH_SIZE, 0, wire_size, c_size);
+        push_mismatch(inout check.result, MISMATCH_SIZE, 0, wire_size, c_size);
     }
     if c_align > wire_align {
-        push_mismatch(inout problems, MISMATCH_ALIGN, 0, wire_align, c_align);
+        push_mismatch(inout check.result, MISMATCH_ALIGN, 0, wire_align, c_align);
     }
 
     let wire_count = wire_meta.len() / WIRE_META_STRIDE;
@@ -382,9 +396,13 @@ pub fn ffi_check_c_layout(
 
         let mut found = false;
         let mut found_idx: u64 = 0;
-        for ci in 0..cf_start.len() {
-            let s0 = (cf_start.try_get(ci)).unwrap_or(0);
-            let l0 = (cf_len.try_get(ci)).unwrap_or(0);
+        for ci in 0..check.fields.len() {
+            let field = match check.fields.try_get(ci) {
+                Option::Some(field) => field,
+                Option::None => return push_malformed(0),
+            };
+            let s0 = field.start;
+            let l0 = field.len;
             if slice_eq_slice(in output, s0, l0, in wire_names, name_pos, w_len) {
                 found = true;
                 found_idx = ci;
@@ -392,34 +410,32 @@ pub fn ffi_check_c_layout(
             }
         }
         if !found {
-            push_mismatch(inout problems, MISMATCH_MISSING_FIELD, wi, 0, 0);
+            push_mismatch(inout check.result, MISMATCH_MISSING_FIELD, wi, 0, 0);
         } else {
-            let co = (cf_off.try_get(found_idx)).unwrap_or(0);
-            let cs = (cf_sz.try_get(found_idx)).unwrap_or(0);
+            let field = match check.fields.try_get(found_idx) {
+                Option::Some(field) => field,
+                Option::None => return push_malformed(0),
+            };
+            let co = field.offset;
+            let cs = field.size;
             if co != w_off {
-                push_mismatch(inout problems, MISMATCH_FIELD_OFFSET, wi, w_off, co);
+                push_mismatch(inout check.result, MISMATCH_FIELD_OFFSET, wi, w_off, co);
             }
             if cs != w_sz {
-                push_mismatch(inout problems, MISMATCH_FIELD_SIZE, wi, w_sz, cs);
+                push_mismatch(inout check.result, MISMATCH_FIELD_SIZE, wi, w_sz, cs);
             }
         }
         name_pos = name_pos +% w_len;
     }
 
-    if problems.is_empty() {
-        let mut ok = ChunkSeq::new[u64]();
-        ok.push(STATUS_OK);
-        return ok;
+    let count = (check.result.len() -% MISMATCH_HEADER_WORDS) / MISMATCH_WORDS;
+    if count == 0 {
+        check.result.clear();
+        check.result.push(STATUS_OK);
+    } else {
+        check.result.try_set(MISMATCH_COUNT, count);
     }
-
-    let mut res = ChunkSeq::new[u64]();
-    res.push(STATUS_MISMATCHES);
-    res.push(problems.len() / 4);
-    for i in 0..problems.len() {
-        let v = (problems.try_get(i)).unwrap_or(0);
-        res.push(v);
-    }
-    res
+    check.result
 }
 
 /// BLAKE3 of `data` as its 32 digest bytes (the artifact and descriptor
@@ -451,6 +467,14 @@ const LAYOUT_DECL_HEADER_WORDS: u64 = 3;
 const LAYOUT_DECL_NAME_START: u64 = 0;
 const LAYOUT_DECL_NAME_LEN: u64 = 1;
 const LAYOUT_DECL_FIELD_COUNT: u64 = 2;
+const COMPILED_OFFSET: u64 = 2;
+const COMPILED_SIZE: u64 = 3;
+const COMPILED_ALIGNMENT: u64 = 4;
+const COMPILED_KIND: u64 = 5;
+const COMPILED_BITS: u64 = 6;
+const COMPILED_SIGNED: u64 = 7;
+const COMPILED_ENDIAN: u64 = 8;
+const COMPILED_FIELD_WORDS: u64 = 9;
 const LAYOUT_FIELD_WORDS: u64 = 6;
 const FIELD_NAME_START: u64 = 0;
 const FIELD_NAME_LEN: u64 = 1;
@@ -918,7 +942,9 @@ fn visit(
         let mut int_bits: u64 = 0;
         let mut int_signed: u64 = 0;
         let mut int_endian: u64 = 0;
-        let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let row = dst.len();
+        let nested = row +% COMPILED_FIELD_WORDS;
+        dst.resize(nested, 0);
         if tag == TY_BOOL {
             return fail(
                 inout err,
@@ -985,13 +1011,13 @@ fn visit(
                 p1,
                 inout visiting,
                 inout budget,
-                inout nested,
+                inout dst,
                 inout err,
             ) {
                 return false;
             }
-            field_size = u64_at(in nested.as_slice(), LAYOUT_HEADER_SIZE);
-            field_align = u64_at(in nested.as_slice(), LAYOUT_HEADER_ALIGN);
+            field_size = u64_at(in dst.as_slice(), nested +% LAYOUT_HEADER_SIZE);
+            field_align = u64_at(in dst.as_slice(), nested +% LAYOUT_HEADER_ALIGN);
             kind = KIND_STRUCT;
         } else {
             return fail(
@@ -1040,16 +1066,15 @@ fn visit(
         if field_align > alignment {
             alignment = field_align;
         }
-        dst.push(f_start);
-        dst.push(f_len);
-        dst.push(offset);
-        dst.push(field_size);
-        dst.push(field_align);
-        dst.push(kind);
-        dst.push(int_bits);
-        dst.push(int_signed);
-        dst.push(int_endian);
-        dst.extend(in nested.as_slice());
+        dst.try_set(row +% FIELD_NAME_START, f_start);
+        dst.try_set(row +% FIELD_NAME_LEN, f_len);
+        dst.try_set(row +% COMPILED_OFFSET, offset);
+        dst.try_set(row +% COMPILED_SIZE, field_size);
+        dst.try_set(row +% COMPILED_ALIGNMENT, field_align);
+        dst.try_set(row +% COMPILED_KIND, kind);
+        dst.try_set(row +% COMPILED_BITS, int_bits);
+        dst.try_set(row +% COMPILED_SIGNED, int_signed);
+        dst.try_set(row +% COMPILED_ENDIAN, int_endian);
     }
     if misaligned(size, alignment) {
         return fail(
@@ -1066,23 +1091,14 @@ fn visit(
         );
     }
     let _ = visiting.pop();
-    set_word(inout dst, header +% LAYOUT_HEADER_SIZE, size);
-    set_word(inout dst, header +% LAYOUT_HEADER_ALIGN, alignment);
+    dst.try_set(header +% LAYOUT_HEADER_SIZE, size);
+    dst.try_set(header +% LAYOUT_HEADER_ALIGN, alignment);
     true
 }
 
-// Replace word `at` of `words`: the words after it move out and back.
-fn set_word(inout words: ChunkSeq[u64], at: u64, value: u64) {
-    let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _ in at..words.len() {
-        tail.push(words.pop().unwrap_or(0));
-    }
-    // `tail` holds the words from the last down to `at`.
-    let _ = tail.pop();
-    words.push(value);
-    for _ in 0..tail.len() {
-        words.push(tail.pop().unwrap_or(0));
-    }
+struct LayoutWalk {
+    visiting: ChunkSeq[u64],
+    layout: ChunkSeq[u64],
 }
 
 /// Lays out the root declaration (`Registry::compile`): `[LAYOUT_OK, layout...]`
@@ -1096,9 +1112,9 @@ pub fn ffi_compile_layout(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[
     let starts = decl_starts(in meta);
     let ranges = decl_ranges(in meta, in starts.as_slice());
     let order = sort_items(in names, in ranges.as_slice(), starts.len());
-    let mut visiting: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut walk = LayoutWalk { visiting: ChunkSeq::new[u64](), layout: ChunkSeq::new[u64]() };
+    walk.layout.push(LAYOUT_OK);
     let mut budget = LAYOUT_FIELD_BUDGET;
-    let mut layout: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut err: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let ok = visit(
         in names,
@@ -1108,18 +1124,15 @@ pub fn ffi_compile_layout(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[
         in order.as_slice(),
         u64_at(in meta, LAYOUT_ROOT_START),
         u64_at(in meta, LAYOUT_ROOT_LEN),
-        inout visiting,
+        inout walk.visiting,
         inout budget,
-        inout layout,
+        inout walk.layout,
         inout err,
     );
     if !ok {
         return err;
     }
-    let mut result: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    result.push(LAYOUT_OK);
-    result.extend(in layout.as_slice());
-    result
+    walk.layout
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,7 +1145,7 @@ const VSYS_PARSED: u8 = 0;
 const VSYS_REFUSED: u8 = 1;
 const VSYS_POSITION_BYTES: u64 = 8;
 const VSYS_CODE_BYTES: u64 = 4;
-const BITS_PER_BYTE: u64 = 8;
+const BITS_PER_BYTE: u32 = 8;
 const BYTE_MASK: u64 = 255;
 
 fn push_le(inout bytes: ChunkSeq[u8], value: u64, width: u64) {

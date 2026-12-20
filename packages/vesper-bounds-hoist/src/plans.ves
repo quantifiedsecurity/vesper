@@ -3,6 +3,7 @@
 // of `hoist_function`, `next_loop` (facts.rs), `dominated_checks`. Each
 // writes the decision text `Step::decision` holds.
 
+use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
 use self::facts::{Edge, Facts, TermNode, facts_new};
 use self::fun::{
     Arg,
@@ -268,7 +269,7 @@ pub struct Order {
     encl: ChunkSeq[u32],
 }
 
-pub fn order_list(in f: Fun) -> Order {
+pub fn order_list(inout work.{bytes, ids, words}: WorkVectors, in f: Fun) -> Order {
     let g = graph(in f, in no_cut());
     let n = f.nblocks();
     let mut r#out = Order {
@@ -279,10 +280,10 @@ pub fn order_list(in f: Fun) -> Order {
         encl: ChunkSeq::new[u32](),
     };
     // (loop size, header) of each counted loop, sorted.
-    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut keys = take_vector[u64](inout work.words);
     for h in 0..n {
         if header(in f, h).ok {
-            let lp = natural_loop(in g, n32(h));
+            let lp = natural_loop(inout work, in g, n32(h));
             let size = lp.len();
             keys.push(wrapping_shl_u64(size, 32) | h);
         }
@@ -291,14 +292,14 @@ pub fn order_list(in f: Fun) -> Order {
     // The natural loop of every loop header, once: each counted loop below
     // asks every header's loop whether it holds the counted header, which
     // recomputed them all (and the headers) for each counted loop.
-    let mut loop_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut loop_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut loop_blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut heads: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut loop_at = take_vector[u64](inout work.words);
+    let mut loop_len = take_vector[u64](inout work.words);
+    let mut loop_blocks = take_vector[u32](inout work.ids);
+    let mut heads = take_vector[u8](inout work.bytes);
     for x in 0..n {
         loop_at.push(loop_blocks.len());
         if is_loop_header(in g, n32(x)) {
-            let l = natural_loop(in g, n32(x));
+            let l = natural_loop(inout work, in g, n32(x));
             loop_len.push(l.len());
             loop_blocks.extend(in l.as_slice());
             heads.push(1);
@@ -336,7 +337,13 @@ pub fn order_list(in f: Fun) -> Order {
             }
         }
     }
-    r#out
+    let answer = r#out;
+    return_vector[u8](inout work.bytes, sink heads);
+    return_vector[u32](inout work.ids, sink loop_blocks);
+    return_vector[u64](inout work.words, sink loop_len);
+    return_vector[u64](inout work.words, sink loop_at);
+    return_vector[u64](inout work.words, sink keys);
+    answer
 }
 
 // Whether the sorted run of `len` blocks at `at` in `blocks` holds `x`.
@@ -362,7 +369,8 @@ fn has_in_run(in blocks: ChunkSeq[u32], at: u64, len: u64, x: u32) -> bool {
 
 // The `Order` decision: `h(b,..)` or `h(-)` for each.
 pub fn order_text(in f: Fun, inout o: ChunkSeq[u8]) {
-    let ord = order_list(in f);
+    let mut work = work_vectors();
+    let ord = order_list(inout work, in f);
     for j in 0..ord.hs.len() {
         if j > 0 {
             o.push(32);
@@ -372,12 +380,13 @@ pub fn order_text(in f: Fun, inout o: ChunkSeq[u8]) {
         if u8_at(in ord.has, j) == 0 {
             o.push(45);
         } else {
-            let mut l: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut l = take_vector[u32](inout work.ids);
             let e0 = u64_at(in ord.e0, j);
             for q in 0..u64_at(in ord.en, j) {
                 l.push(u32_at(in ord.encl, add(e0, q)));
             }
             put_blocks(inout o, in l);
+            return_vector[u32](inout work.ids, sink l);
         }
         o.push(41);
     }
@@ -742,11 +751,11 @@ impl Counted {
     // The sorted keys of `n` offsets from `a`, joined by `join`.
     fn put_terms(in self, in f: Fun, a: u32, n: u32, join: u8, inout o: ChunkSeq[u8]) {
         let mut keys = keys_new();
-        let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
         for i in 0..w(n) {
-            buf.clear();
-            self.put_offset(in f, u64_at(in self.offs, add(w(a), i)), inout buf);
-            let k = keys.add_key(in buf);
+            let start = keys.bytes.len();
+            self.put_offset(in f, u64_at(in self.offs, add(w(a), i)), inout keys.bytes);
+            keys.starts.push(start);
+            keys.lens.push(keys.bytes.len() -% start);
         }
         let order = keys.sorted();
         for i in 0..order.len() {
@@ -1050,7 +1059,8 @@ fn no_plan(head: Head) -> CountedPlan {
 
 // The decision of a `Counted` step: `none`, or the plan's text.
 pub fn counted_text(in f: Fun, inout o: ChunkSeq[u8]) {
-    let plan = counted_plan(in f);
+    let mut work = work_vectors();
+    let plan = counted_plan(inout work, in f);
     if !plan.ok {
         put(inout o, "none");
         return;
@@ -1107,6 +1117,7 @@ fn loop_def(in c: Counted, v: u32) -> u64 {
 // decremented value and every read of the slot after the decrement to the
 // induction values.
 fn countdown_step(
+    inout work.{ids}: WorkVectors,
     in f: Fun,
     in g: Graph,
     inout c: Counted,
@@ -1116,12 +1127,46 @@ fn countdown_step(
     wx: u64,
     value: u32,
 ) -> bool {
+    let mut after = take_vector[u32](inout work.ids);
+    let mut seen = take_vector[u32](inout work.ids);
+    let mut stack = take_vector[u32](inout work.ids);
+    let result = countdown_step_with_buffers(
+        in f,
+        in g,
+        inout c,
+        h,
+        slot,
+        wb,
+        wx,
+        value,
+        inout after,
+        inout seen,
+        inout stack,
+    );
+    return_vector[u32](inout work.ids, sink after);
+    return_vector[u32](inout work.ids, sink seen);
+    return_vector[u32](inout work.ids, sink stack);
+    result
+}
+
+fn countdown_step_with_buffers(
+    in f: Fun,
+    in g: Graph,
+    inout c: Counted,
+    h: u32,
+    slot: u32,
+    wb: u32,
+    wx: u64,
+    value: u32,
+    inout after: ChunkSeq[u32],
+    inout seen: ChunkSeq[u32],
+    inout stack: ChunkSeq[u32],
+) -> bool {
     let hk = f.block(w(h));
     if hk.term != T_BRANCH || has(in c.blocks, hk.yes) || wb == h {
         return false;
     }
     // The decremented value, through the parameters that carry it.
-    let mut after: ChunkSeq[u32] = ChunkSeq::new[u32]();
     after.push(value);
     let mut v = value;
     loop {
@@ -1209,8 +1254,6 @@ fn countdown_step(
     }
     // Nothing after the decrement reaches it or the read again before the
     // header does.
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
     successors(in f, in no_cut(), w(wb), inout stack);
     loop {
         let n = stack.len();
@@ -1249,7 +1292,58 @@ fn countdown_step(
 }
 
 // `counted_plan` for the step's header.
-pub fn counted_plan(in f: Fun) -> CountedPlan {
+pub fn counted_plan(inout work.{bytes, ids, words}: WorkVectors, in f: Fun) -> CountedPlan {
+    let mut latches = take_vector[u32](inout work.ids);
+    let mut locals = take_vector[u32](inout work.ids);
+    let mut kplace = take_vector[u32](inout work.ids);
+    let mut kread = take_vector[u64](inout work.words);
+    let mut kstable = take_vector[u8](inout work.bytes);
+    let mut kwidth = take_vector[u64](inout work.words);
+    let mut cdest = take_vector[u32](inout work.ids);
+    let mut cacc = take_vector[u64](inout work.words);
+    let mut ckey = take_vector[u64](inout work.words);
+    let mut buf = take_vector[u8](inout work.bytes);
+    let result = counted_plan_with_buffers(
+        inout work,
+        in f,
+        inout latches,
+        inout locals,
+        inout kplace,
+        inout kread,
+        inout kstable,
+        inout kwidth,
+        inout cdest,
+        inout cacc,
+        inout ckey,
+        inout buf,
+    );
+    return_vector[u32](inout work.ids, sink latches);
+    return_vector[u32](inout work.ids, sink locals);
+    return_vector[u32](inout work.ids, sink kplace);
+    return_vector[u64](inout work.words, sink kread);
+    return_vector[u8](inout work.bytes, sink kstable);
+    return_vector[u64](inout work.words, sink kwidth);
+    return_vector[u32](inout work.ids, sink cdest);
+    return_vector[u64](inout work.words, sink cacc);
+    return_vector[u64](inout work.words, sink ckey);
+    return_vector[u8](inout work.bytes, sink buf);
+    result
+}
+
+fn counted_plan_with_buffers(
+    inout work.{ids}: WorkVectors,
+    in f: Fun,
+    inout latches: ChunkSeq[u32],
+    inout locals: ChunkSeq[u32],
+    inout kplace: ChunkSeq[u32],
+    inout kread: ChunkSeq[u64],
+    inout kstable: ChunkSeq[u8],
+    inout kwidth: ChunkSeq[u64],
+    inout cdest: ChunkSeq[u32],
+    inout cacc: ChunkSeq[u64],
+    inout ckey: ChunkSeq[u64],
+    inout buf: ChunkSeq[u8],
+) -> CountedPlan {
     let h = f.header;
     let head = header(in f, w(h));
     if !head.ok {
@@ -1259,7 +1353,7 @@ pub fn counted_plan(in f: Fun) -> CountedPlan {
     if g.npreds(w(h)) == 0 {
         return no_plan(head);
     }
-    let blocks = natural_loop(in g, h);
+    let blocks = natural_loop(inout work, in g, h);
     if !has(in blocks, head.body) {
         return no_plan(head);
     }
@@ -1280,12 +1374,11 @@ pub fn counted_plan(in f: Fun) -> CountedPlan {
             return no_plan(head);
         }
     }
-    if opaque(in f, in blocks) || escapes(in f, in blocks) {
+    if opaque(in f, in blocks) || escapes(inout work, in f, in blocks) {
         return no_plan(head);
     }
     // The bound never changes; the index changes only in latch blocks that
     // jump straight back to the header.
-    let mut latches: ChunkSeq[u32] = ChunkSeq::new[u32]();
     // a count-down loop's decrements: (block, instruction, value)
     let mut nwrites: u64 = 0;
     let mut wb: u32 = 0;
@@ -1375,11 +1468,11 @@ pub fn counted_plan(in f: Fun) -> CountedPlan {
     // A count-down loop's index values: the decremented value and the reads
     // of the slot after the decrement.
     if head.down
-        && (nwrites != 1 || !countdown_step(in f, in g, inout c, h, head.index, wb, wx, wv))
+        && (nwrites != 1
+            || !countdown_step(inout work, in f, in g, inout c, h, head.index, wb, wx, wv))
     {
         return no_plan(head);
     }
-    let mut locals: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for bi in 0..c.blocks.len() {
         let k = f.block(w(u32_at(in c.blocks, bi)));
         for j in 0..w(k.ic) {
@@ -1422,16 +1515,8 @@ pub fn counted_plan(in f: Fun) -> CountedPlan {
     // Candidate accesses, by receiver place and index form.
     let mut keys = keys_new();
     // per key: place, read instruction, form
-    let mut kplace: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut kread: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut kstable: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut kform: ChunkSeq[Lin] = ChunkSeq::new[Lin]();
-    let mut kwidth: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // candidates: (dest, access, key), the last insertion of a dest wins
-    let mut cdest: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut cacc: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ckey: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for bi in 0..c.blocks.len() {
         let b = u32_at(in c.blocks, bi);
         let k = f.block(w(b));
@@ -1561,7 +1646,13 @@ pub fn counted_plan(in f: Fun) -> CountedPlan {
 
 // `loop_entry`: the preheader of loop `blocks` when it can be versioned,
 // NONE32 otherwise.
-fn loop_entry(in f: Fun, in g: Graph, h: u32, in blocks: ChunkSeq[u32]) -> u32 {
+fn loop_entry(
+    inout work.{ids}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+    h: u32,
+    in blocks: ChunkSeq[u32],
+) -> u32 {
     let outside = outside_preds(in g, h, in blocks);
     if outside.len() != 1 {
         return NONE32;
@@ -1579,7 +1670,7 @@ fn loop_entry(in f: Fun, in g: Graph, h: u32, in blocks: ChunkSeq[u32]) -> u32 {
             return NONE32;
         }
     }
-    if opaque(in f, in blocks) || escapes(in f, in blocks) {
+    if opaque(in f, in blocks) || escapes(inout work, in f, in blocks) {
         return NONE32;
     }
     pre
@@ -1622,13 +1713,14 @@ fn no_loop() -> LoopPlan {
 
 // `loop_candidate`: what to guard in loop `blocks` headed by `h`.
 fn loop_candidate(
+    inout work.{ids}: WorkVectors,
     in f: Fun,
     inout fa: Facts,
     in g: Graph,
     h: u32,
     in blocks: ChunkSeq[u32],
 ) -> LoopPlan {
-    let pre = loop_entry(in f, in g, h, in blocks);
+    let pre = loop_entry(inout work, in f, in g, h, in blocks);
     if pre == NONE32 {
         return no_loop();
     }
@@ -1795,10 +1887,25 @@ fn put_loop(in f: Fun, in lp: LoopPlan, inout o: ChunkSeq[u8]) {
 
 // `next_loop`: the next untried loop with something to guard; adds the
 // headers it tries to `tried`.
-pub fn next_loop(in f: Fun, inout tried: ChunkSeq[u32]) -> LoopPlan {
+pub fn next_loop(
+    inout work.{ids, words}: WorkVectors,
+    in f: Fun,
+    inout tried: ChunkSeq[u32],
+) -> LoopPlan {
+    let mut keys = take_vector[u64](inout work.words);
+    let result = next_loop_with_buffers(inout work, in f, inout tried, inout keys);
+    return_vector[u64](inout work.words, sink keys);
+    result
+}
+
+fn next_loop_with_buffers(
+    inout work.{ids}: WorkVectors,
+    in f: Fun,
+    inout tried: ChunkSeq[u32],
+    inout keys: ChunkSeq[u64],
+) -> LoopPlan {
     let g = graph(in f, in no_cut());
     // (loop size, header) of the untried non-counted loops.
-    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for j in 0..g.order.len() {
         let h = u32_at(in g.order, j);
         if has(in tried, h) {
@@ -1811,7 +1918,7 @@ pub fn next_loop(in f: Fun, inout tried: ChunkSeq[u32]) -> LoopPlan {
         if !is_loop_header(in g, h) || header(in f, w(h)).ok {
             continue;
         }
-        let lp = natural_loop(in g, h);
+        let lp = natural_loop(inout work, in g, h);
         let size = lp.len();
         keys.push(wrapping_shl_u64(size, 32) | w(h));
     }
@@ -1826,8 +1933,8 @@ pub fn next_loop(in f: Fun, inout tried: ChunkSeq[u32]) -> LoopPlan {
     for j in 0..keys.len() {
         let h = n32(u64_at(in keys, j) & 4294967295);
         let new = insert(inout tried, h);
-        let blocks = natural_loop(in g, h);
-        let lp = loop_candidate(in f, inout fa, in g, h, in blocks);
+        let blocks = natural_loop(inout work, in g, h);
+        let lp = loop_candidate(inout work, in f, inout fa, in g, h, in blocks);
         if lp.ok {
             return lp;
         }
@@ -1839,7 +1946,8 @@ pub fn next_loop(in f: Fun, inout tried: ChunkSeq[u32]) -> LoopPlan {
 // the headers tried after it.
 pub fn compared_loop_text(in f: Fun, inout o: ChunkSeq[u8]) {
     let mut tried = copy_u32(in f.tried);
-    let lp = next_loop(in f, inout tried);
+    let mut work = work_vectors();
+    let lp = next_loop(inout work, in f, inout tried);
     if lp.ok {
         put_loop(in f, in lp, inout o);
     } else {
@@ -1861,7 +1969,8 @@ fn copy_u32(in s: ChunkSeq[u32]) -> ChunkSeq[u32] {
 
 // The `Dominated` decision: `b:k` for each.
 pub fn dominated_text(in f: Fun, inout o: ChunkSeq[u8]) {
-    let l = dominated_list(in f);
+    let mut work = work_vectors();
+    let l = dominated_list(inout work, in f);
     for q in 0..l.len() {
         let x = u64_at(in l, q);
         if q > 0 {
@@ -1898,7 +2007,7 @@ impl ElementAccess {
 // `dominated_checks`: (block << 32 | instruction) for each element access a
 // checked access of the same stable place dominates at the same index (or,
 // for constant indices, at a larger or equal one).
-pub fn dominated_list(in f: Fun) -> ChunkSeq[u64] {
+pub fn dominated_list(inout work.{words}: WorkVectors, in f: Fun) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let g = graph(in f, in no_cut());
     let all = all_blocks(in f);
@@ -1916,7 +2025,7 @@ pub fn dominated_list(in f: Fun) -> ChunkSeq[u64] {
     // Each block's accesses are contiguous, so visiting a dominator only
     // requires reading that block's range.
     let mut accesses = ChunkSeq::new[ElementAccess]();
-    let mut starts = ChunkSeq::with_capacity[u64](inc(f.nblocks()));
+    let mut starts = take_vector[u64](inout work.words);
     // place -> 0 unknown, 1 unstable, 2 stable
     let mut stable: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](f.pparent.len());
     stable.resize(f.pparent.len(), 0);
@@ -2034,5 +2143,7 @@ pub fn dominated_list(in f: Fun) -> ChunkSeq[u64] {
             }
         }
     }
-    r#out
+    let answer = r#out;
+    return_vector[u64](inout work.words, sink starts);
+    answer
 }

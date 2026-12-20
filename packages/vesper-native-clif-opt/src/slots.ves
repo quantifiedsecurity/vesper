@@ -832,6 +832,16 @@ copy struct Step {
 
 // `promote_slots`: mem2reg over explicit slots whose address does not
 // escape.
+struct RenameWork {
+    undo_v: ChunkSeq[u32],
+    stack: ChunkSeq[Step],
+}
+
+struct PlacementWork {
+    touched: ChunkSeq[u64],
+    work: ChunkSeq[u64],
+}
+
 pub fn promote_slots(inout f: Func) {
     let ns = f.nslots();
     if ns == 0 {
@@ -1117,22 +1127,27 @@ pub fn promote_slots(inout f: Func) {
     placed.resize(nbl, 0);
     let mut queued = ChunkSeq::new[u8]();
     queued.resize(nbl, 0);
+    let mut placement = PlacementWork {
+        touched: ChunkSeq::new[u64](),
+        work: ChunkSeq::new[u64](),
+    };
+
     for c in 0..n {
         let storing = list_of(in def_blocks, c);
         if storing.is_empty() {
             continue;
         }
         // The blocks whose flags this cell set, to clear them after.
-        let mut touched = ChunkSeq::new[u64]();
-        let mut work = ChunkSeq::new[u64]();
+        placement.touched.clear();
+        placement.work.clear();
         for k in 0..storing.len() {
             let b = g64(in def_blocks.val.as_slice(), w(u32_at(in storing, k)));
-            work.push(b);
-            touched.push(b);
+            placement.work.push(b);
+            placement.touched.push(b);
             s8(inout queued, b, 1);
         }
         loop {
-            let b = match work.pop() {
+            let b = match placement.work.pop() {
                 Option::Some(x) => x,
                 Option::None => break,
             };
@@ -1143,16 +1158,16 @@ pub fn promote_slots(inout f: Func) {
                     continue;
                 }
                 s8(inout placed, fb, 1);
-                touched.push(fb);
+                placement.touched.push(fb);
                 let e = list_push(inout phis, fb, c);
                 if g8(in queued.as_slice(), fb) == 0 {
                     s8(inout queued, fb, 1);
-                    work.push(fb);
+                    placement.work.push(fb);
                 }
             }
         }
-        for k in 0..touched.len() {
-            let b = g64(in touched.as_slice(), k);
+        for k in 0..placement.touched.len() {
+            let b = g64(in placement.touched.as_slice(), k);
             s8(inout placed, b, 0);
             s8(inout queued, b, 0);
         }
@@ -1197,12 +1212,16 @@ pub fn promote_slots(inout f: Func) {
             let e = list_push(inout kids, g64(in index.as_slice(), w(idom)), bi);
         }
     }
-    let mut undo_c = ChunkSeq::new[u64]();
-    let mut undo_v = ChunkSeq::new[u32]();
-    let mut stack = ChunkSeq::new[Step]();
-    stack.push(Step { enter: true, bi: 0, mark: 0 });
+    let mut undo_c = placement.touched;
+    undo_c.clear();
+    let mut rename = RenameWork {
+        undo_v: ChunkSeq::with_capacity[u32](n),
+        stack: ChunkSeq::with_capacity[Step](nbl),
+    };
+
+    rename.stack.push(Step { enter: true, bi: 0, mark: 0 });
     loop {
-        let step = match stack.pop() {
+        let step = match rename.stack.pop() {
             Option::Some(x) => x,
             Option::None => break,
         };
@@ -1215,7 +1234,7 @@ pub fn promote_slots(inout f: Func) {
                     Option::Some(x) => x,
                     Option::None => break,
                 };
-                let v = match undo_v.pop() {
+                let v = match rename.undo_v.pop() {
                     Option::Some(x) => x,
                     Option::None => break,
                 };
@@ -1231,7 +1250,7 @@ pub fn promote_slots(inout f: Func) {
             let e = w(u32_at(in es, k));
             let c = g64(in phis.val.as_slice(), e);
             undo_c.push(c);
-            undo_v.push(u32_at(in current, c));
+            rename.undo_v.push(u32_at(in current, c));
             s32(inout current, c, g32(in phi_param.as_slice(), e));
         }
         let body = block_insts(in f, block);
@@ -1247,7 +1266,7 @@ pub fn promote_slots(inout f: Func) {
                     f.alias(r, u32_at(in current, c));
                 } else {
                     undo_c.push(c);
-                    undo_v.push(u32_at(in current, c));
+                    rename.undo_v.push(u32_at(in current, c));
                     s32(inout current, c, g32(in acc_value.as_slice(), w(inst)));
                     f.remove_inst(inst);
                 }
@@ -1267,7 +1286,7 @@ pub fn promote_slots(inout f: Func) {
                 }
             }
         }
-        stack.push(Step { enter: false, bi, mark });
+        rename.stack.push(Step { enter: false, bi, mark });
         let ch = list_of(in kids, bi);
         let mut k = ch.len();
         loop {
@@ -1276,7 +1295,7 @@ pub fn promote_slots(inout f: Func) {
             }
             k = k -% 1;
             let child = g64(in kids.val.as_slice(), w(u32_at(in ch, k)));
-            stack.push(Step { enter: true, bi: child, mark: 0 });
+            rename.stack.push(Step { enter: true, bi: child, mark: 0 });
         }
     }
 }

@@ -1,0 +1,47 @@
+// deps: @vesper/ffi-lowering
+// deps: @vesper/vsys
+// expect: 1
+// Stage 2 appends all foreign signatures to one buffer. A shared runtime
+// symbol rewrites its tag; an unsupported errno target discards a signature.
+// Neither operation may alter any words from earlier calls.
+use @vesper/ffi-lowering::{
+    BODY_CALL_DIRECT, BODY_CALL_OTHER, BODY_CALL_SHARED, BODY_ERRNO_UNSUPPORTED,
+    H_DIRECT, body_call, body_os_error, read_library, s_new,
+};
+use @vesper/vsys::parse_and_encode;
+use @vesper/vsys::lexer::VsysError;
+
+pub fn main() -> u64 {
+    let mut descriptor = ChunkSeq::new[u8]();
+    descriptor.extend(in "sys library Files (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"c\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") {".as_bytes());
+    descriptor.extend(in "fn close(fd: i32) -> ForeignVal[i32] errno; fn write(fd: i32, nocapture in buf: CSlice[u8]) -> ForeignVal[i64] errno; }".as_bytes());
+    let bytes = handle Fail[VsysError] in {
+        parse_and_encode(in descriptor.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    };
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut state = s_new();
+    read_library(in bytes.as_slice(), 0, bytes.len(), H_DIRECT, inout state);
+    let files = state.intern(in "Ffi$Files".as_bytes());
+    let close = state.intern(in "close".as_bytes());
+    let write = state.intern(in "write".as_bytes());
+    let errno = body_os_error(in "linux".as_bytes());
+    let mut words = ChunkSeq::new[u64]();
+    let _ = body_call(inout state, files, close, errno, false, true, inout words);
+    let shared = words.len();
+    let _ = body_call(inout state, files, write, errno, false, true, inout words);
+    let rejected = words.len();
+    let _ = body_call(inout state, files, close, BODY_ERRNO_UNSUPPORTED, false, true, inout words);
+    if words.try_get(0) == Option::Some(BODY_CALL_DIRECT)
+        && words.try_get(shared) == Option::Some(BODY_CALL_SHARED)
+        && words.try_get(rejected) == Option::Some(BODY_CALL_OTHER)
+        && words.len() == rejected +% 1 {
+        1
+    } else {
+        0
+    }
+}

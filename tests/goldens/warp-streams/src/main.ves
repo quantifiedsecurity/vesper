@@ -1,0 +1,1081 @@
+// Replays data/warp-streams.calls: the calls the Rust `StreamSet` of vesper-warp answered, made again on the
+// Vesper `@vesper/warp-streams` with the same arguments. A row is an operation, its arguments, `->`, `ok` or
+// `err`, and the tokens of the result; the rows of a connection are in the order the calls were made, and a
+// `new` row starts the next connection. Every result must match word for word, the `state` rows included:
+// the counters, credit, limits, records held and live streams. See docs/maintenance/record-and-replay.md and
+// tools/warp-oracles/warp-streams, which records it.
+use @vesper/warp::{CfgErr, FrameW, PeerParams, RecvState, SendState, Sp};
+use @vesper/warp-streams::{
+    PacketFrames,
+    ParamsError,
+    SentFrame,
+    StreamError,
+    StreamEvent,
+    StreamSet,
+    TransportError,
+    frames_at,
+    frames_len,
+    frames_new,
+    frames_push,
+    set_commit,
+    set_control_outstanding,
+    set_crypto_read,
+    set_crypto_readable,
+    set_crypto_write,
+    set_fill,
+    set_finish,
+    set_handshake_done_acked,
+    set_has_pending,
+    set_len,
+    set_new,
+    set_on_all_packets_lost,
+    set_on_crypto_frame,
+    set_on_frame,
+    set_on_packet_acked,
+    set_on_packet_lost,
+    set_open,
+    set_poll_event,
+    set_priority,
+    set_queue_handshake_done,
+    set_queue_new_connection_id,
+    set_queue_new_token,
+    set_queue_retire_connection_id,
+    set_raise_peer_params,
+    set_read,
+    set_readable,
+    set_recv_credit,
+    set_recv_state,
+    set_requeue,
+    set_reset,
+    set_reset_streams,
+    set_send_credit,
+    set_send_state,
+    set_set_peer_params,
+    set_set_priority,
+    set_stats,
+    set_stop_sending,
+    set_stream_limits,
+    set_tracked_frames,
+    set_write,
+    set_write_space,
+    SetConfig,
+};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    decode_words,
+    index,
+    matches,
+    name,
+    push_bytes,
+    push_word,
+    push_words,
+};
+
+// The operations of the golden.
+const OP_NEW: Str = "new";
+const OP_STATE: Str = "state";
+const OP_SEND_STATE: Str = "send_state";
+const OP_RECV_STATE: Str = "recv_state";
+const OP_OPEN: Str = "open";
+const OP_WRITE: Str = "write";
+const OP_WRITE_SPACE: Str = "write_space";
+const OP_FINISH: Str = "finish";
+const OP_RESET: Str = "reset";
+const OP_STOP_SENDING: Str = "stop_sending";
+const OP_READ: Str = "read";
+const OP_READABLE: Str = "readable";
+const OP_SET_PRIORITY: Str = "set_priority";
+const OP_PRIORITY: Str = "priority";
+const OP_ON_FRAME: Str = "on_frame";
+const OP_FILL: Str = "fill";
+const OP_COMMIT: Str = "commit";
+const OP_REQUEUE: Str = "requeue";
+const OP_ACKED: Str = "acked";
+const OP_LOST: Str = "lost";
+const OP_ALL_LOST: Str = "on_all_packets_lost";
+const OP_POLL_EVENT: Str = "poll_event";
+const OP_HAS_PENDING: Str = "has_pending";
+const OP_QUEUE_NEW_CID: Str = "queue_new_connection_id";
+const OP_QUEUE_RETIRE_CID: Str = "queue_retire_connection_id";
+const OP_QUEUE_NEW_TOKEN: Str = "queue_new_token";
+const OP_QUEUE_HANDSHAKE_DONE: Str = "queue_handshake_done";
+const OP_ON_CRYPTO_FRAME: Str = "on_crypto_frame";
+const OP_CRYPTO_WRITE: Str = "crypto_write";
+const OP_CRYPTO_READ: Str = "crypto_read";
+const OP_RESET_STREAMS: Str = "reset_streams";
+const OP_RAISE_PEER_PARAMS: Str = "raise_peer_params";
+const OP_SET_PEER_PARAMS: Str = "set_peer_params";
+
+// The fewest rows of the golden (recorded: 9,939 of them, 9 connections, 342 of the fills empty).
+const LEAST_ROWS: u64 = 10000;
+const LEAST_CONNECTIONS: u64 = 30;
+const LEAST_FILLS: u64 = 800;
+
+// A word of a `w` token, or 0.
+const SPACE: u8 = 32;
+// A `fill` row's frames are five words each: tag then four fields.
+const FRAME_WORDS: u64 = 5;
+// The tags of a `SentFrame` in a `fill` or `commit` row.
+const SF_STREAM: u64 = 0;
+const SF_CRYPTO: u64 = 1;
+const SF_RESET_STREAM: u64 = 2;
+const SF_STOP_SENDING: u64 = 3;
+const SF_MAX_DATA: u64 = 4;
+const SF_MAX_STREAM_DATA: u64 = 5;
+const SF_MAX_STREAMS: u64 = 6;
+const SF_DATA_BLOCKED: u64 = 7;
+const SF_STREAM_DATA_BLOCKED: u64 = 8;
+const SF_STREAMS_BLOCKED: u64 = 9;
+const SF_HANDSHAKE_DONE: u64 = 10;
+const SF_NEW_CONNECTION_ID: u64 = 11;
+const SF_RETIRE_CONNECTION_ID: u64 = 12;
+// The tags of a peer frame in an `on_frame` row.
+const PF_STREAM: u64 = 0;
+const PF_RESET_STREAM: u64 = 1;
+const PF_STOP_SENDING: u64 = 2;
+const PF_MAX_STREAM_DATA: u64 = 3;
+const PF_STREAM_DATA_BLOCKED: u64 = 4;
+const PF_MAX_DATA: u64 = 5;
+const PF_MAX_STREAMS: u64 = 6;
+const PF_DATA_BLOCKED: u64 = 7;
+const PF_STREAMS_BLOCKED: u64 = 8;
+const PF_CRYPTO: u64 = 9;
+// The flag bits of a STREAM frame word: FIN and a Length field.
+const FLAG_FIN: u64 = 1;
+const FLAG_LENGTH: u64 = 2;
+
+fn golden() -> Str {
+    include_str("data/warp-streams.calls")
+}
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(0)
+}
+
+fn flag_word(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Result tokens, separated by one space
+
+fn sep(inout got: ChunkSeq[u8]) {
+    if got.len() > 0 {
+        got.push(SPACE);
+    }
+}
+
+fn tok_n(inout got: ChunkSeq[u8], v: u64) {
+    sep(inout got);
+    push_word(inout got, v);
+}
+
+fn tok_b(inout got: ChunkSeq[u8], v: bool) {
+    tok_n(inout got, flag_word(v));
+}
+
+fn tok_w(inout got: ChunkSeq[u8], in ws: Slice[u64]) {
+    sep(inout got);
+    push_words(inout got, in ws);
+}
+
+fn tok_s(inout got: ChunkSeq[u8], in bs: Slice[u8]) {
+    sep(inout got);
+    push_bytes(inout got, in bs);
+}
+
+fn tok_error(inout got: ChunkSeq[u8], e: StreamError) {
+    match e {
+        StreamError::SeUnknownStream { id } => {
+            tok_n(inout got, 0);
+            tok_n(inout got, id);
+            tok_n(inout got, 0);
+        },
+        StreamError::SeNotWritable { id } => {
+            tok_n(inout got, 1);
+            tok_n(inout got, id);
+            tok_n(inout got, 0);
+        },
+        StreamError::SeNotReadable { id } => {
+            tok_n(inout got, 2);
+            tok_n(inout got, id);
+            tok_n(inout got, 0);
+        },
+        StreamError::SeStreamLimit { uni } => {
+            tok_n(inout got, 3);
+            tok_b(inout got, uni);
+            tok_n(inout got, 0);
+        },
+        StreamError::SeFinished { id } => {
+            tok_n(inout got, 4);
+            tok_n(inout got, id);
+            tok_n(inout got, 0);
+        },
+        StreamError::SeReset { stream_id, error_code } => {
+            tok_n(inout got, 5);
+            tok_n(inout got, stream_id);
+            tok_n(inout got, error_code);
+        },
+        StreamError::SeBadErrorCode => {
+            tok_n(inout got, 6);
+            tok_n(inout got, 0);
+            tok_n(inout got, 0);
+        },
+        StreamError::SeBadPriority { urgency } => {
+            tok_n(inout got, 7);
+            tok_n(inout got, urgency);
+            tok_n(inout got, 0);
+        },
+    }
+}
+
+fn tok_transport(inout got: ChunkSeq[u8], e: TransportError) {
+    tok_n(inout got, e.code);
+    tok_n(inout got, e.frame_type);
+}
+
+fn send_state_word(s: Option[SendState]) -> u64 {
+    match s {
+        Option::None => 0,
+        Option::Some(SendState::Ready) => 1,
+        Option::Some(SendState::Send) => 2,
+        Option::Some(SendState::DataSent) => 3,
+        Option::Some(SendState::DataRecvd) => 4,
+        Option::Some(SendState::ResetSent) => 5,
+        Option::Some(SendState::ResetRecvd) => 6,
+    }
+}
+
+fn recv_state_word(s: Option[RecvState]) -> u64 {
+    match s {
+        Option::None => 0,
+        Option::Some(RecvState::Recv) => 1,
+        Option::Some(RecvState::SizeKnown) => 2,
+        Option::Some(RecvState::DataRecvd) => 3,
+        Option::Some(RecvState::DataRead) => 4,
+        Option::Some(RecvState::ResetRecvd) => 5,
+        Option::Some(RecvState::ResetRead) => 6,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arguments
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_words(in text[a..b])
+}
+
+fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+fn peer_of(in w: Slice[u64]) -> PeerParams {
+    PeerParams {
+        initial_max_data: word_at(in w, 0),
+        initial_max_stream_data_bidi_local: word_at(in w, 1),
+        initial_max_stream_data_bidi_remote: word_at(in w, 2),
+        initial_max_stream_data_uni: word_at(in w, 3),
+        initial_max_streams_bidi: word_at(in w, 4),
+        initial_max_streams_uni: word_at(in w, 5),
+    }
+}
+
+fn config_of(in w: Slice[u64]) -> SetConfig {
+    SetConfig {
+        max_streams_bidi: word_at(in w, 0),
+        max_streams_uni: word_at(in w, 1),
+        stream_window: word_at(in w, 2),
+        send_buffer: word_at(in w, 3),
+        conn_window: word_at(in w, 4),
+        crypto_buffer: word_at(in w, 5),
+        tracked_frames: word_at(in w, 6),
+        event_capacity: word_at(in w, 7),
+    }
+}
+
+fn sent_frame_of(in w: Slice[u64], at: u64) -> SentFrame {
+    let tag = word_at(in w, at);
+    let a = word_at(in w, at +% 1);
+    let b = word_at(in w, at +% 2);
+    let c = word_at(in w, at +% 3);
+    let d = word_at(in w, at +% 4);
+    if tag == SF_STREAM {
+        SentFrame::SfStream { stream_id: a, offset: b, len: c, fin: d != 0 }
+    } else if tag == SF_CRYPTO {
+        SentFrame::SfCrypto { space: a, offset: b, len: c }
+    } else if tag == SF_RESET_STREAM {
+        SentFrame::SfResetStream { stream_id: a }
+    } else if tag == SF_STOP_SENDING {
+        SentFrame::SfStopSending { stream_id: a }
+    } else if tag == SF_MAX_DATA {
+        SentFrame::SfMaxData
+    } else if tag == SF_MAX_STREAM_DATA {
+        SentFrame::SfMaxStreamData { stream_id: a }
+    } else if tag == SF_MAX_STREAMS {
+        SentFrame::SfMaxStreams { uni: a != 0 }
+    } else if tag == SF_DATA_BLOCKED {
+        SentFrame::SfDataBlocked { limit: a }
+    } else if tag == SF_STREAM_DATA_BLOCKED {
+        SentFrame::SfStreamDataBlocked { stream_id: a, limit: b }
+    } else if tag == SF_STREAMS_BLOCKED {
+        SentFrame::SfStreamsBlocked { uni: a != 0, limit: b }
+    } else if tag == SF_HANDSHAKE_DONE {
+        SentFrame::SfHandshakeDone
+    } else if tag == SF_NEW_CONNECTION_ID {
+        SentFrame::SfNewConnectionId { seq: a }
+    } else if tag == SF_RETIRE_CONNECTION_ID {
+        SentFrame::SfRetireConnectionId { seq: a }
+    } else {
+        SentFrame::SfNewToken
+    }
+}
+
+fn frames_of(in w: Slice[u64]) -> PacketFrames {
+    let mut rec = frames_new();
+    let n = w.len() / FRAME_WORDS;
+    for i in 0..n {
+        frames_push(inout rec, sent_frame_of(in w, i *% FRAME_WORDS));
+    }
+    rec
+}
+
+fn push_sent(inout ws: ChunkSeq[u64], f: SentFrame) {
+    let mut tag: u64 = SF_NEW_CONNECTION_ID +% 2;
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    let mut c: u64 = 0;
+    let mut d: u64 = 0;
+    match f {
+        SentFrame::SfStream { stream_id, offset, len, fin } => {
+            tag = SF_STREAM;
+            a = stream_id;
+            b = offset;
+            c = len;
+            d = flag_word(fin);
+        },
+        SentFrame::SfCrypto { space, offset, len } => {
+            tag = SF_CRYPTO;
+            a = space;
+            b = offset;
+            c = len;
+        },
+        SentFrame::SfResetStream { stream_id } => {
+            tag = SF_RESET_STREAM;
+            a = stream_id;
+        },
+        SentFrame::SfStopSending { stream_id } => {
+            tag = SF_STOP_SENDING;
+            a = stream_id;
+        },
+        SentFrame::SfMaxData => {
+            tag = SF_MAX_DATA;
+        },
+        SentFrame::SfMaxStreamData { stream_id } => {
+            tag = SF_MAX_STREAM_DATA;
+            a = stream_id;
+        },
+        SentFrame::SfMaxStreams { uni } => {
+            tag = SF_MAX_STREAMS;
+            a = flag_word(uni);
+        },
+        SentFrame::SfDataBlocked { limit } => {
+            tag = SF_DATA_BLOCKED;
+            a = limit;
+        },
+        SentFrame::SfStreamDataBlocked { stream_id, limit } => {
+            tag = SF_STREAM_DATA_BLOCKED;
+            a = stream_id;
+            b = limit;
+        },
+        SentFrame::SfStreamsBlocked { uni, limit } => {
+            tag = SF_STREAMS_BLOCKED;
+            a = flag_word(uni);
+            b = limit;
+        },
+        SentFrame::SfHandshakeDone => {
+            tag = SF_HANDSHAKE_DONE;
+        },
+        SentFrame::SfNewConnectionId { seq } => {
+            tag = SF_NEW_CONNECTION_ID;
+            a = seq;
+        },
+        SentFrame::SfRetireConnectionId { seq } => {
+            tag = SF_RETIRE_CONNECTION_ID;
+            a = seq;
+        },
+        SentFrame::SfNewToken => {
+            tag = SF_NEW_CONNECTION_ID +% 2;
+        },
+    }
+    ws.push(tag);
+    ws.push(a);
+    ws.push(b);
+    ws.push(c);
+    ws.push(d);
+}
+
+// The `FrameW` an `on_frame` row names, over a buffer holding the frame's data.
+fn peer_frame_of(in w: Slice[u64], data_len: u64) -> FrameW {
+    let tag = word_at(in w, 0);
+    let a = word_at(in w, 1);
+    let b = word_at(in w, 2);
+    let c = word_at(in w, 3);
+    let span = Sp { start: 0, len: data_len };
+    if tag == PF_STREAM {
+        FrameW::Stream {
+            stream_id: a,
+            offset: b,
+            data: span,
+            fin: (c & FLAG_FIN) != 0,
+            has_length: (c & FLAG_LENGTH) != 0,
+        }
+    } else if tag == PF_RESET_STREAM {
+        FrameW::ResetStream { stream_id: a, error_code: b, final_size: c }
+    } else if tag == PF_STOP_SENDING {
+        FrameW::StopSending { stream_id: a, error_code: b }
+    } else if tag == PF_MAX_STREAM_DATA {
+        FrameW::MaxStreamData { stream_id: a, max: b }
+    } else if tag == PF_STREAM_DATA_BLOCKED {
+        FrameW::StreamDataBlocked { stream_id: a, limit: b }
+    } else if tag == PF_MAX_DATA {
+        FrameW::MaxData { max: a }
+    } else if tag == PF_MAX_STREAMS {
+        FrameW::MaxStreams { uni: a == 1, max: b }
+    } else if tag == PF_DATA_BLOCKED {
+        FrameW::DataBlocked { limit: a }
+    } else if tag == PF_STREAMS_BLOCKED {
+        FrameW::StreamsBlocked { uni: a == 1, limit: b }
+    } else if tag == PF_CRYPTO {
+        FrameW::Crypto { offset: a, data: span }
+    } else {
+        FrameW::HandshakeDone
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+
+fn peer_default() -> PeerParams {
+    PeerParams {
+        initial_max_data: 0,
+        initial_max_stream_data_bidi_local: 0,
+        initial_max_stream_data_bidi_remote: 0,
+        initial_max_stream_data_uni: 0,
+        initial_max_streams_bidi: 0,
+        initial_max_streams_uni: 0,
+    }
+}
+
+fn config_default() -> SetConfig {
+    SetConfig {
+        max_streams_bidi: 1,
+        max_streams_uni: 1,
+        stream_window: 64,
+        send_buffer: 64,
+        conn_window: 64,
+        crypto_buffer: 4096,
+        tracked_frames: 16,
+        event_capacity: 4,
+    }
+}
+
+// A stream layer to stand in until a `new` row answers.
+fn placeholder() -> StreamSet {
+    handle Fail[CfgErr] in {
+        set_new(false, config_default(), peer_default())
+    } with {
+        return s => s,
+        raise(e, k) => set_new_unreachable(),
+    }
+}
+
+fn set_new_unreachable() -> StreamSet {
+    handle Fail[CfgErr] in {
+        set_new(false, config_default(), peer_default())
+    } with {
+        return s => s,
+        raise(e, k) => set_new_unreachable(),
+    }
+}
+
+fn cfg_code(e: CfgErr) -> u64 {
+    match e {
+        CfgErr::EmptyBuffers => 0,
+        CfgErr::CryptoBufferTooSmall => 1,
+        CfgErr::LimitsOutOfRange => 2,
+        CfgErr::TooManyStreams => 3,
+        CfgErr::TooFewTrackedFrames => 4,
+    }
+}
+
+// The code of a refused configuration (0 to 4), or 5 and the new stream layer.
+fn make(server: bool, cfg: SetConfig, peer: PeerParams) -> (u64, StreamSet) {
+    handle Fail[CfgErr] in {
+        (5, set_new(server, cfg, peer))
+    } with {
+        return v => v,
+        raise(e, k) => (cfg_code(e), placeholder()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One operation of a row; `true` is an `ok` result. The tokens go to `got`.
+
+fn do_open(inout set: StreamSet, uni: bool, inout got: ChunkSeq[u8]) -> bool {
+    let r = handle Fail[StreamError] in {
+        let id = set_open(inout set, uni);
+        tok_n(inout got, id);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_write(inout set: StreamSet, id: u64, in data: Slice[u8], inout got: ChunkSeq[u8]) -> bool {
+    let r = handle Fail[StreamError] in {
+        let n = set_write(inout set, id, in data);
+        tok_n(inout got, n);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_write_space(inout set: StreamSet, id: u64, inout got: ChunkSeq[u8]) -> bool {
+    let r = handle Fail[StreamError] in {
+        let n = set_write_space(in set, id);
+        tok_n(inout got, n);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_finish(inout set: StreamSet, id: u64, inout got: ChunkSeq[u8]) -> bool {
+    let r = handle Fail[StreamError] in {
+        set_finish(inout set, id);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_reset(inout set: StreamSet, id: u64, code: u64, inout got: ChunkSeq[u8]) -> bool {
+    let r = handle Fail[StreamError] in {
+        set_reset(inout set, id, code);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_stop_sending(inout set: StreamSet, id: u64, code: u64, inout got: ChunkSeq[u8]) -> bool {
+    let r = handle Fail[StreamError] in {
+        set_stop_sending(inout set, id, code);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_read(inout set: StreamSet, id: u64, cap: u64, inout got: ChunkSeq[u8]) -> bool {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(cap, 0);
+    let r = handle Fail[StreamError] in {
+        let o = set_read(inout set, id, inout buf.as_slice_mut());
+        tok_n(inout got, o.len);
+        tok_b(inout got, o.fin);
+        tok_s(inout got, in buf[0..o.len]);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_readable(inout set: StreamSet, id: u64, inout got: ChunkSeq[u8]) -> bool {
+    let r = handle Fail[StreamError] in {
+        let n = set_readable(in set, id);
+        tok_n(inout got, n);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_set_priority(
+    inout set: StreamSet,
+    id: u64,
+    urgency: u64,
+    inc: bool,
+    inout got: ChunkSeq[u8]
+) -> bool {
+    let r = handle Fail[StreamError] in {
+        set_set_priority(inout set, id, urgency, inc);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_error(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_priority(in set: StreamSet, id: u64, inout got: ChunkSeq[u8]) {
+    match set_priority(in set, id) {
+        Option::Some((urgency, inc)) => {
+            tok_b(inout got, true);
+            tok_n(inout got, urgency);
+            tok_b(inout got, inc);
+        },
+        Option::None => {
+            tok_b(inout got, false);
+            tok_n(inout got, 0);
+            tok_b(inout got, false);
+        },
+    }
+}
+
+fn do_on_frame(
+    inout set: StreamSet,
+    in w: Slice[u64],
+    in data: Slice[u8],
+    inout got: ChunkSeq[u8]
+) -> bool {
+    let f = peer_frame_of(in w, data.len());
+    let r = handle Fail[TransportError] in {
+        set_on_frame(inout set, f, in data);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_transport(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_on_crypto_frame(
+    inout set: StreamSet,
+    space: u64,
+    offset: u64,
+    in data: Slice[u8],
+    inout got: ChunkSeq[u8],
+) -> bool {
+    let r = handle Fail[TransportError] in {
+        set_on_crypto_frame(inout set, space, offset, in data);
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_transport(inout got, e);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn params_code(e: ParamsError) -> u64 {
+    match e {
+        ParamsError::PeReduced => 0,
+        ParamsError::PeLimitsOutOfRange => 1,
+        ParamsError::PeStreamsOpen => 2,
+    }
+}
+
+fn do_params(inout set: StreamSet, which: u64, peer: PeerParams, inout got: ChunkSeq[u8]) -> bool {
+    let r = handle Fail[ParamsError] in {
+        if which == 0 {
+            set_reset_streams(inout set, peer);
+        } else if which == 1 {
+            set_raise_peer_params(inout set, peer);
+        } else {
+            set_set_peer_params(inout set, peer);
+        }
+        Option::None
+    } with {
+        return ok => ok,
+        raise(e, k) => Option::Some(e),
+    };
+    match r {
+        Option::Some(e) => {
+            tok_n(inout got, params_code(e));
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn do_state(in set: StreamSet, inout got: ChunkSeq[u8]) {
+    let st = set_stats(in set);
+    let (tx_max, tx_sent) = set_send_credit(in set);
+    let (rx_max, rx_high) = set_recv_credit(in set);
+    let (peer_bidi, peer_uni, local_bidi, local_uni) = set_stream_limits(in set);
+    let mut ws = ChunkSeq::new[u64]();
+    ws.push(st.streams_opened_local);
+    ws.push(st.streams_opened_remote);
+    ws.push(st.streams_closed);
+    ws.push(st.stream_bytes_sent);
+    ws.push(st.stream_bytes_retransmitted);
+    ws.push(st.stream_bytes_received);
+    ws.push(st.stream_frames_lost);
+    ws.push(st.crypto_bytes_sent);
+    ws.push(st.control_frames_sent);
+    ws.push(st.control_frames_lost);
+    ws.push(st.blocked_frames_sent);
+    ws.push(st.packets_acked);
+    ws.push(st.packets_lost);
+    ws.push(st.records_evicted);
+    ws.push(st.events_dropped);
+    ws.push(tx_max);
+    ws.push(tx_sent);
+    ws.push(rx_max);
+    ws.push(rx_high);
+    ws.push(peer_bidi);
+    ws.push(peer_uni);
+    ws.push(local_bidi);
+    ws.push(local_uni);
+    ws.push(set_tracked_frames(in set));
+    ws.push(set_len(in set));
+    ws.push(flag_word(set_handshake_done_acked(in set)));
+    ws.push(flag_word(set_control_outstanding(in set)));
+    tok_w(inout got, in ws.as_slice());
+}
+
+fn do_fill(inout set: StreamSet, cap: u64, inout got: ChunkSeq[u8]) -> PacketFrames {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(cap, 0);
+    let mut rec = frames_new();
+    let len = set_fill(inout set, inout buf.as_slice_mut(), inout rec);
+    tok_n(inout got, len);
+    tok_s(inout got, in buf[0..len]);
+    tok_n(inout got, frames_len(in rec));
+    let mut ws = ChunkSeq::new[u64]();
+    for j in 0..frames_len(in rec) {
+        push_sent(inout ws, frames_at(in rec, j));
+    }
+    tok_w(inout got, in ws.as_slice());
+    rec
+}
+
+fn do_poll_event(inout set: StreamSet, inout got: ChunkSeq[u8]) {
+    let mut kind: u64 = 0;
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    match set_poll_event(inout set) {
+        Option::None => {},
+        Option::Some(StreamEvent::EvOpened { id }) => {
+            kind = 1;
+            a = id;
+        },
+        Option::Some(StreamEvent::EvReadable { id }) => {
+            kind = 2;
+            a = id;
+        },
+        Option::Some(StreamEvent::EvWritable { id }) => {
+            kind = 3;
+            a = id;
+        },
+        Option::Some(StreamEvent::EvReset { stream_id, error_code }) => {
+            kind = 4;
+            a = stream_id;
+            b = error_code;
+        },
+        Option::Some(StreamEvent::EvStopSending { stream_id, error_code }) => {
+            kind = 5;
+            a = stream_id;
+            b = error_code;
+        },
+        Option::Some(StreamEvent::EvFinished { id }) => {
+            kind = 6;
+            a = id;
+        },
+    }
+    tok_n(inout got, kind);
+    tok_n(inout got, a);
+    tok_n(inout got, b);
+}
+
+// ---------------------------------------------------------------------------
+// The replay
+
+// Makes row `c` again; `connections` and `fills` count the rows of those kinds.
+fn step(
+    inout set: StreamSet,
+    inout got: ChunkSeq[u8],
+    inout connections: u64,
+    inout fills: u64,
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+) -> bool {
+    got.clear();
+    let (a, b) = name(in text, c);
+    let op = text[a..b];
+    let mut did = true;
+    if op.eq(in OP_NEW.as_bytes()) {
+        connections = connections +% 1;
+        let cfg = arg_words(in text, in ix, c, 1);
+        let peer = arg_words(in text, in ix, c, 2);
+        let (code, made) = make(
+            arg_word(in text, in ix, c, 0) != 0,
+            config_of(in cfg.as_slice()),
+            peer_of(in peer.as_slice())
+        );
+        if code == 5 {
+            set = made;
+        } else {
+            did = false;
+            tok_n(inout got, code);
+        }
+    } else if op.eq(in OP_STATE.as_bytes()) {
+        do_state(in set, inout got);
+    } else if op.eq(in OP_SEND_STATE.as_bytes()) {
+        tok_n(inout got, send_state_word(set_send_state(in set, arg_word(in text, in ix, c, 0))));
+    } else if op.eq(in OP_RECV_STATE.as_bytes()) {
+        tok_n(inout got, recv_state_word(set_recv_state(in set, arg_word(in text, in ix, c, 0))));
+    } else if op.eq(in OP_OPEN.as_bytes()) {
+        did = do_open(inout set, arg_word(in text, in ix, c, 0) != 0, inout got);
+    } else if op.eq(in OP_WRITE.as_bytes()) {
+        let data = arg_bytes(in text, in ix, c, 1);
+        did = do_write(inout set, arg_word(in text, in ix, c, 0), in data.as_slice(), inout got);
+    } else if op.eq(in OP_WRITE_SPACE.as_bytes()) {
+        did = do_write_space(inout set, arg_word(in text, in ix, c, 0), inout got);
+    } else if op.eq(in OP_FINISH.as_bytes()) {
+        did = do_finish(inout set, arg_word(in text, in ix, c, 0), inout got);
+    } else if op.eq(in OP_RESET.as_bytes()) {
+        did = do_reset(
+            inout set,
+            arg_word(in text, in ix, c, 0),
+            arg_word(in text, in ix, c, 1),
+            inout got
+        );
+    } else if op.eq(in OP_STOP_SENDING.as_bytes()) {
+        did = do_stop_sending(
+            inout set,
+            arg_word(in text, in ix, c, 0),
+            arg_word(in text, in ix, c, 1),
+            inout got,
+        );
+    } else if op.eq(in OP_READ.as_bytes()) {
+        did = do_read(
+            inout set,
+            arg_word(in text, in ix, c, 0),
+            arg_word(in text, in ix, c, 1),
+            inout got
+        );
+    } else if op.eq(in OP_READABLE.as_bytes()) {
+        did = do_readable(inout set, arg_word(in text, in ix, c, 0), inout got);
+    } else if op.eq(in OP_SET_PRIORITY.as_bytes()) {
+        did = do_set_priority(
+            inout set,
+            arg_word(in text, in ix, c, 0),
+            arg_word(in text, in ix, c, 1),
+            arg_word(in text, in ix, c, 2) != 0,
+            inout got,
+        );
+    } else if op.eq(in OP_PRIORITY.as_bytes()) {
+        do_priority(in set, arg_word(in text, in ix, c, 0), inout got);
+    } else if op.eq(in OP_ON_FRAME.as_bytes()) {
+        let w = arg_words(in text, in ix, c, 0);
+        let data = arg_bytes(in text, in ix, c, 1);
+        did = do_on_frame(inout set, in w.as_slice(), in data.as_slice(), inout got);
+    } else if op.eq(in OP_FILL.as_bytes()) {
+        fills = fills +% 1;
+        let _rec = do_fill(inout set, arg_word(in text, in ix, c, 0), inout got);
+    } else if op.eq(in OP_COMMIT.as_bytes()) {
+        let w = arg_words(in text, in ix, c, 1);
+        let rec = frames_of(in w.as_slice());
+        set_commit(inout set, arg_word(in text, in ix, c, 0), in rec);
+    } else if op.eq(in OP_REQUEUE.as_bytes()) {
+        let w = arg_words(in text, in ix, c, 0);
+        let rec = frames_of(in w.as_slice());
+        set_requeue(inout set, in rec);
+    } else if op.eq(in OP_ACKED.as_bytes()) {
+        set_on_packet_acked(inout set, arg_word(in text, in ix, c, 0));
+    } else if op.eq(in OP_LOST.as_bytes()) {
+        set_on_packet_lost(inout set, arg_word(in text, in ix, c, 0));
+    } else if op.eq(in OP_ALL_LOST.as_bytes()) {
+        set_on_all_packets_lost(inout set);
+    } else if op.eq(in OP_POLL_EVENT.as_bytes()) {
+        do_poll_event(inout set, inout got);
+    } else if op.eq(in OP_HAS_PENDING.as_bytes()) {
+        tok_b(inout got, set_has_pending(inout set));
+    } else if op.eq(in OP_QUEUE_NEW_CID.as_bytes()) {
+        let cid = arg_bytes(in text, in ix, c, 2);
+        let token = arg_bytes(in text, in ix, c, 3);
+        let queued = set_queue_new_connection_id(
+            inout set,
+            arg_word(in text, in ix, c, 0),
+            arg_word(in text, in ix, c, 1),
+            in cid.as_slice(),
+            in token.as_slice(),
+        );
+        tok_b(inout got, queued);
+    } else if op.eq(in OP_QUEUE_RETIRE_CID.as_bytes()) {
+        tok_b(inout got, set_queue_retire_connection_id(inout set, arg_word(in text, in ix, c, 0)));
+    } else if op.eq(in OP_QUEUE_NEW_TOKEN.as_bytes()) {
+        let token = arg_bytes(in text, in ix, c, 0);
+        tok_b(inout got, set_queue_new_token(inout set, in token.as_slice()));
+    } else if op.eq(in OP_QUEUE_HANDSHAKE_DONE.as_bytes()) {
+        set_queue_handshake_done(inout set);
+    } else if op.eq(in OP_ON_CRYPTO_FRAME.as_bytes()) {
+        let data = arg_bytes(in text, in ix, c, 2);
+        did = do_on_crypto_frame(
+            inout set,
+            arg_word(in text, in ix, c, 0),
+            arg_word(in text, in ix, c, 1),
+            in data.as_slice(),
+            inout got,
+        );
+    } else if op.eq(in OP_CRYPTO_WRITE.as_bytes()) {
+        let data = arg_bytes(in text, in ix, c, 1);
+        tok_n(
+            inout got,
+            set_crypto_write(inout set, arg_word(in text, in ix, c, 0), in data.as_slice())
+        );
+    } else if op.eq(in OP_CRYPTO_READ.as_bytes()) {
+        let space = arg_word(in text, in ix, c, 0);
+        let cap = arg_word(in text, in ix, c, 1);
+        let mut buf = ChunkSeq::new[u8]();
+        buf.resize(cap, 0);
+        tok_n(inout got, set_crypto_readable(in set, space));
+        let k = set_crypto_read(inout set, space, inout buf.as_slice_mut());
+        tok_n(inout got, k);
+        tok_s(inout got, in buf[0..k]);
+    } else if op.eq(in OP_RESET_STREAMS.as_bytes()) {
+        let peer = arg_words(in text, in ix, c, 0);
+        did = do_params(inout set, 0, peer_of(in peer.as_slice()), inout got);
+    } else if op.eq(in OP_RAISE_PEER_PARAMS.as_bytes()) {
+        let peer = arg_words(in text, in ix, c, 0);
+        did = do_params(inout set, 1, peer_of(in peer.as_slice()), inout got);
+    } else if op.eq(in OP_SET_PEER_PARAMS.as_bytes()) {
+        let peer = arg_words(in text, in ix, c, 0);
+        did = do_params(inout set, 2, peer_of(in peer.as_slice()), inout got);
+    } else {
+        return false;
+    }
+    matches(in text, in ix, c, did, in got.as_slice())
+}
+
+// The number of the first row that differs, plus one, or 0 when every row matches.
+fn first_difference() -> u64 {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut set = placeholder();
+    let mut got = ChunkSeq::new[u8]();
+    let mut connections: u64 = 0;
+    let mut fills: u64 = 0;
+    let rows = call_count(in ix);
+    for i in 0..rows {
+        if !step(
+            inout set,
+            inout got,
+            inout connections,
+            inout fills,
+            in text,
+            in ix,
+            call(in ix, i)
+        ) {
+            return i +% 1;
+        }
+    }
+    if rows < LEAST_ROWS || connections < LEAST_CONNECTIONS || fills < LEAST_FILLS {
+        return rows +% 1;
+    }
+    0
+}
+
+test {
+    fn test_replay() -> bool {
+        first_difference() == 0
+    }
+}

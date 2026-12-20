@@ -43,6 +43,7 @@ use @vesper/ast::lower::{
     shift_count_type_source,
     untyped_integer_bounds,
 };
+use @vesper/check-data::util::{return_vector, take_vector};
 use self::bind;
 use self::load::{fn_at, tr};
 use self::rename::constant_definition;
@@ -572,11 +573,21 @@ fn reference(inout loader: St, module: u32, name: u32, definition: u32) -> u32 {
     none()
 }
 
-fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Option[u64] {
+struct EvalScratch {
+    locals: ChunkSeq[u64],
+    parent_bounds: ChunkSeq[IntegerFoldBounds],
+}
+
+fn evaluate(
+    in loader: St,
+    plan: ConstantPlan,
+    inout stack: ChunkSeq[u64],
+    inout scratch: EvalScratch,
+) -> Option[u64] {
     stack.clear();
-    let mut locals = ChunkSeq::new[u64]();
+    scratch.locals.clear();
     let mut bounds = plan.bounds;
-    let mut parent_bounds = ChunkSeq::new[IntegerFoldBounds]();
+    scratch.parent_bounds.clear();
     let mut type_text = String::new();
     for i in plan.first..plan.end {
         let step = match loader.constant_steps.try_get(i) {
@@ -584,14 +595,14 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
             Option::None => return Option::None,
         };
         if step.kind == STEP_SHIFT_TYPE {
-            parent_bounds.push(bounds);
+            scratch.parent_bounds.push(bounds);
             if n32(step.value) != none() {
                 type_text.clear();
                 push_sym(in loader, n32(step.value), inout type_text);
                 bounds = integer_fold_bounds(in type_text.as_str())?;
             }
         } else if step.kind == STEP_SHIFT_END {
-            bounds = parent_bounds.pop()?;
+            bounds = scratch.parent_bounds.pop()?;
         } else if step.kind == STEP_SHIFT_LITERAL || step.kind == STEP_SHIFT_NEGATIVE {
             let (ok, value) = fold_integer_operand(
                 step.kind == STEP_SHIFT_NEGATIVE,
@@ -605,9 +616,9 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
         } else if step.kind == STEP_LITERAL {
             stack.push(step.value);
         } else if step.kind == STEP_BIND {
-            locals.push(stack.pop()?);
+            scratch.locals.push(stack.pop()?);
         } else if step.kind == STEP_LOCAL {
-            stack.push(locals.try_get(step.value)?);
+            stack.push(scratch.locals.try_get(step.value)?);
         } else if step.kind == STEP_REFERENCE {
             let row = step.value;
             if at8(in loader.lit_kind, row) != plan.literal_kind
@@ -665,6 +676,34 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
 }
 
 pub fn fold_package_constants(inout loader: St) {
+    let mut remaining = take_vector[u32](inout loader.work.ids);
+    let mut ready = take_vector[u32](inout loader.work.ids);
+    let mut unused_exports = take_vector[u32](inout loader.work.ids);
+    let mut stack = take_vector[u64](inout loader.work.words);
+    let mut parent_types = take_vector[u32](inout loader.work.ids);
+    fold_package_constants_with_buffers(
+        inout loader,
+        inout remaining,
+        inout ready,
+        inout unused_exports,
+        inout stack,
+        inout parent_types,
+    );
+    return_vector[u32](inout loader.work.ids, sink parent_types);
+    return_vector[u64](inout loader.work.words, sink stack);
+    return_vector[u32](inout loader.work.ids, sink unused_exports);
+    return_vector[u32](inout loader.work.ids, sink ready);
+    return_vector[u32](inout loader.work.ids, sink remaining);
+}
+
+fn fold_package_constants_with_buffers(
+    inout loader: St,
+    inout remaining: ChunkSeq[u32],
+    inout ready: ChunkSeq[u32],
+    inout unused_exports: ChunkSeq[u32],
+    inout stack: ChunkSeq[u64],
+    inout parent_types: ChunkSeq[u32],
+) {
     let count = loader.constant_plans.len();
     if count == 0 {
         return;
@@ -679,10 +718,9 @@ pub fn fold_package_constants(inout loader: St) {
     let mut first_dependent = ChunkSeq::new[u32]();
     first_dependent.resize(count, none());
     let mut dependents = ChunkSeq::new[Dependent]();
-    let mut remaining = ChunkSeq::new[u32]();
-    let mut ready = ChunkSeq::new[u32]();
+
     let mut module = none();
-    let mut unused_exports = ChunkSeq::new[u32]();
+
     loader.report_binding_errors = false;
     for i in 0..count {
         let plan = match loader.constant_plans.try_get(i) {
@@ -695,7 +733,7 @@ pub fn fold_package_constants(inout loader: St) {
             bind(inout loader, module, inout unused_exports);
         }
         let mut ty = at32(in loader.lit_type, w(plan.row));
-        let mut parent_types = ChunkSeq::new[u32]();
+        parent_types.clear();
         let mut pending: u32 = 0;
         for j in plan.first..plan.end {
             if let Option::Some(step) = loader.constant_steps.try_get(j) {
@@ -759,13 +797,17 @@ pub fn fold_package_constants(inout loader: St) {
     }
     loader.report_binding_errors = true;
     loader.err_code = 0;
-    let mut stack = ChunkSeq::new[u64]();
+
+    let mut scratch = EvalScratch {
+        locals: ChunkSeq::new[u64](),
+        parent_bounds: ChunkSeq::new[IntegerFoldBounds](),
+    };
     let mut cursor: u64 = 0;
     while cursor < ready.len() {
         let index = w(at32(in ready, cursor));
         cursor = inc(cursor);
         if let Option::Some(plan) = loader.constant_plans.try_get(index) {
-            if let Option::Some(value) = evaluate(in loader, plan, inout stack) {
+            if let Option::Some(value) = evaluate(in loader, plan, inout stack, inout scratch) {
                 let negative = folded_integer_negative(value, plan.bounds);
                 loader.lit_kind.try_set(w(plan.row), plan.literal_kind);
                 loader.lit_neg.try_set(w(plan.row), if negative { 1 } else { 0 });

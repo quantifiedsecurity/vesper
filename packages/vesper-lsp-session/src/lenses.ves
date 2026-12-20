@@ -292,48 +292,48 @@ fn lenses_input(
     in picked: Slice[u64],
     in models: Models,
     in ledger: Slice[u8],
+    inout blob: ChunkSeq[u8],
 ) -> ChunkSeq[u8] {
-    let mut body = ChunkSeq::new[u8]();
-    put_index_limits(inout body);
-    put_word(inout body, uri.len());
-    put_word(inout body, text.len());
-    put_word(inout body, wrapping_u64(version));
-    put_word(inout body, PROOF_LEDGER_ENTRIES);
-    put_word(inout body, MODEL_PROOF_LEDGER_ENTRIES);
-    put_word(inout body, LENS_ROUNDS);
-    let mut blob = ChunkSeq::new[u8]();
+    let mut input = ChunkSeq::new[u8]();
+    put_word(inout input, 0);
+    put_index_limits(inout input);
+    put_word(inout input, uri.len());
+    put_word(inout input, text.len());
+    put_word(inout input, wrapping_u64(version));
+    put_word(inout input, PROOF_LEDGER_ENTRIES);
+    put_word(inout input, MODEL_PROOF_LEDGER_ENTRIES);
+    put_word(inout input, LENS_ROUNDS);
+    let blob_start = blob.len();
     blob.extend(in uri);
     blob.extend(in text);
-    put_word(inout body, picked.len());
+    put_word(inout input, picked.len());
     for i in 0..picked.len() {
         let f = picked.try_get(i).unwrap_or(0);
         let at = proof.name_at.try_get(f).unwrap_or(0);
         let len = proof.name_len.try_get(f).unwrap_or(0);
-        put_word(inout body, len);
-        put_word(inout body, proof.start.try_get(f).unwrap_or(0));
+        put_word(inout input, len);
+        put_word(inout input, proof.start.try_get(f).unwrap_or(0));
         extend_range(inout blob, in proof.names.as_slice(), at, len);
     }
-    put_word(inout body, models.count);
-    body.extend(in models.rows.as_slice());
+    put_word(inout input, models.count);
+    input.extend(in models.rows.as_slice());
     blob.extend(in models.blob.as_slice());
     // The recorded jobs, then the lenses' own operation.
-    put_word(inout body, record_count(in ledger) +% 1);
-    replay(in ledger, inout body, inout blob);
-    put_word(inout body, OP_CODE_LENSES);
+    put_word(inout input, record_count(in ledger) +% 1);
+    replay(in ledger, inout input, inout blob);
+    put_word(inout input, OP_CODE_LENSES);
     for _ in 0..OP_WORDS {
-        put_word(inout body, 0);
+        put_word(inout input, 0);
     }
     // The operation's source and current digests: the document's.
     let digest = blake3(in text);
-    let mut hash = ChunkSeq::new[u8]();
-    digest_bytes(digest, inout hash);
-    blob.extend(in hash.as_slice());
-    blob.extend(in hash.as_slice());
+    digest_bytes(digest, inout blob);
+    digest_bytes(digest, inout blob);
     // The words, led by their count (itself included), then the blob.
-    let mut input = ChunkSeq::new[u8]();
-    put_word(inout input, (body.len() / WORD_BYTES) +% 1);
-    input.extend(in body.as_slice());
-    input.extend(in blob.as_slice());
+    let count = input.len() / WORD_BYTES;
+    input.try_write_u64_le(0, count);
+    input.extend(in blob[blob_start..blob.len()]);
+    blob.truncate(blob_start);
     input
 }
 
@@ -426,6 +426,7 @@ fn proof_lenses(
         in picked.as_slice(),
         in models,
         in ledger,
+        inout result,
     );
     let answer = proof_lenses_bytes(in input.as_slice());
     if !lens_array(in answer.as_slice(), inout result) {

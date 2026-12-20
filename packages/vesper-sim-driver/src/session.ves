@@ -8,7 +8,7 @@
 // A value this port cannot answer for (a float that is not an integer, a
 // value that does not conform to its type) stops the session with the
 // declined status; the caller then reports that the session is not ported.
-use self::decode::{DECLINED, DECODED, decode, float_bits};
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/json-doc::json::{
     ARRAY,
@@ -63,6 +63,7 @@ use @vesper/simpulse::{
     kernel_yield_task,
 };
 use @vesper/tool-kit::{push_decimal, same};
+use self::decode::{DECLINED, DECODED, decode, float_bits};
 use self::expect::{
     Recorded,
     identity_mismatch,
@@ -199,7 +200,7 @@ use self::validate::{
     validate_docs,
 };
 use self::wire::from_wire;
-use self::world::{Types, import, pass_of, types_new, vars_new};
+use self::world::{SimWork, Types, import, pass_of, sim_work, types_new, vars_new};
 use self::wstate::{
     TIMER_WARP_BURST,
     Warp,
@@ -345,6 +346,7 @@ const I32_SIGN: u64 = 2147483648;
 // kernel, the host's machines, and per source task (the instances, in
 // scenario order, SimPulse task `i + 1` each) its state.
 pub struct Sess {
+    work: SimWork,
     f: Doc,
     s: Doc,
     t: Types,
@@ -706,11 +708,15 @@ fn close_event(inout out_text: ChunkSeq[u8]) {
 // the command puts before it.
 fn stop(inout error: ChunkSeq[u8], in kernel: Kernel, in detail: Slice[u8]) -> u64 {
     error.clear();
+    interrupted_prefix(inout error, in kernel);
+    error.extend(in detail);
+    STEP_STOP
+}
+
+fn interrupted_prefix(inout error: ChunkSeq[u8], in kernel: Kernel) {
     put_text(inout error, in "interrupted at ");
     put_u64(inout error, kernel_now_ns(in kernel));
     put_text(inout error, in " ns with owners retained: ");
-    error.extend(in detail);
-    STEP_STOP
 }
 
 // `Debug` of an error that names a task: `Variant { task: "NAME" ...`.
@@ -724,7 +730,19 @@ fn put_task_error(inout detail: ChunkSeq[u8], in variant: Str, in z: Sess, i: u6
 }
 
 fn stop_task(inout z: Sess, in variant: Str, i: u64) -> u64 {
-    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let result = stop_task_with_buffers(inout z, in variant, i, inout detail);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    result
+}
+
+fn stop_task_with_buffers(
+    inout z: Sess,
+    in variant: Str,
+    i: u64,
+    inout detail: ChunkSeq[u8],
+) -> u64 {
+    detail.clear();
     put_task_error(inout detail, in variant, in z, i);
     put_text(inout detail, in " }");
     stop(inout z.error, in z.kernel, in detail.as_slice())
@@ -756,6 +774,21 @@ fn param_type(inout t: Types, in f: Doc, function: u64, i: u64) -> u64 {
 
 // The wire form of the arguments of task `i`: `[A,B]`.
 fn task_arguments(inout z: Sess, i: u64, inout wire: ChunkSeq[u8]) -> bool {
+    let mut encoded = take_vector[u8](inout z.work.bytes);
+    let mut error = take_vector[u8](inout z.work.bytes);
+    let result = task_arguments_with_buffers(inout z, i, inout wire, inout encoded, inout error);
+    return_vector[u8](inout z.work.bytes, sink error);
+    return_vector[u8](inout z.work.bytes, sink encoded);
+    result
+}
+
+fn task_arguments_with_buffers(
+    inout z: Sess,
+    i: u64,
+    inout wire: ChunkSeq[u8],
+    inout encoded: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool {
     let node = task_node(in z, i);
     let entry = text_of(in z.s, sfield(in z.s, node, in MEMBER_ENTRY, POS_TASK_ENTRY));
     let function = field_of(in z.f, z.functions, in entry.as_slice());
@@ -766,8 +799,8 @@ fn task_arguments(inout z: Sess, i: u64, inout wire: ChunkSeq[u8]) -> bool {
             wire.push(COMMA);
         }
         let ty = param_type(inout z.t, in z.f, function, a);
-        let mut encoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        encoded.clear();
+        error.clear();
         let status = decode(
             in z.f,
             z.adts,
@@ -811,9 +844,21 @@ fn task_result(inout z: Sess, i: u64) -> u64 {
 
 // `Runtime::begin_external`: the begin request of task `i`.
 fn begin_request(inout z: Sess, i: u64, inout request: ChunkSeq[u8]) -> bool {
+    let mut arguments = take_vector[u8](inout z.work.bytes);
+    let result = begin_request_with_buffers(inout z, i, inout request, inout arguments);
+    return_vector[u8](inout z.work.bytes, sink arguments);
+    result
+}
+
+fn begin_request_with_buffers(
+    inout z: Sess,
+    i: u64,
+    inout request: ChunkSeq[u8],
+    inout arguments: ChunkSeq[u8],
+) -> bool {
     let node = task_node(in z, i);
     let entry = text_of(in z.s, sfield(in z.s, node, in MEMBER_ENTRY, POS_TASK_ENTRY));
-    let mut arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    arguments.clear();
     if !task_arguments(inout z, i, inout arguments) {
         return false;
     }
@@ -884,26 +929,24 @@ fn kernel_error(
     if !replaying || code != KERNEL_REPLAY_MISMATCH {
         return STEP_DECLINED;
     }
-    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_text(inout detail, in "Simulator(ReplayMismatch { index: ");
-    put_u64(inout detail, value);
-    put_text(inout detail, in ", expected: ");
+    error.clear();
+    if interrupt {
+        interrupted_prefix(inout error, in kernel);
+    }
+    put_text(inout error, in "Simulator(ReplayMismatch { index: ");
+    put_u64(inout error, value);
+    put_text(inout error, in ", expected: ");
     match expected.events.try_get(value) {
         Option::Some(recorded) => {
-            put_text(inout detail, in "Some(");
-            put_debug_journal(inout detail, recorded);
-            detail.push(CLOSE_PAREN);
+            put_text(inout error, in "Some(");
+            put_debug_journal(inout error, recorded);
+            error.push(CLOSE_PAREN);
         },
-        Option::None => put_text(inout detail, in "None"),
+        Option::None => put_text(inout error, in "None"),
     }
-    put_text(inout detail, in ", actual: ");
-    put_debug_journal(inout detail, kernel_mismatch(in kernel));
-    put_text(inout detail, in " })");
-    if interrupt {
-        return stop(inout error, in kernel, in detail.as_slice());
-    }
-    error.clear();
-    error.extend(in detail.as_slice());
+    put_text(inout error, in ", actual: ");
+    put_debug_journal(inout error, kernel_mismatch(in kernel));
+    put_text(inout error, in " })");
     STEP_STOP
 }
 
@@ -930,12 +973,24 @@ fn budget_ok(in z: Sess, additional: u64) -> bool {
 // A source event checked against the budget (with `alongside` more events
 // reserved) and a replay's recorded trace, without recording it.
 fn check_source(inout z: Sess, in event: Slice[u8], alongside: u64) -> u64 {
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let result = check_source_with_buffers(inout z, in event, alongside, inout detail);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    result
+}
+
+fn check_source_with_buffers(
+    inout z: Sess,
+    in event: Slice[u8],
+    alongside: u64,
+    inout detail: ChunkSeq[u8],
+) -> u64 {
     if !budget_ok(in z, 1 +% alongside) {
         return stop(inout z.error, in z.kernel, in "EventLimit".as_bytes());
     }
     if z.replaying {
         let at = z.trace_cursor;
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         let matches = match z.expected.trace.try_get(at) {
             Option::Some(recorded) => same(in recorded.as_slice(), in event),
             Option::None => false,
@@ -978,6 +1033,17 @@ fn emit(inout z: Sess, sink event: ChunkSeq[u8]) -> u64 {
 // Model events checked against the budget and a replay's recorded model
 // trace, without recording them.
 fn check_model(inout z: Sess, in events: ChunkSeq[ChunkSeq[u8]]) -> u64 {
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let result = check_model_with_buffers(inout z, in events, inout detail);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    result
+}
+
+fn check_model_with_buffers(
+    inout z: Sess,
+    in events: ChunkSeq[ChunkSeq[u8]],
+    inout detail: ChunkSeq[u8],
+) -> u64 {
     if !budget_ok(in z, events.len()) {
         return stop(inout z.error, in z.kernel, in "EventLimit".as_bytes());
     }
@@ -992,7 +1058,7 @@ fn check_model(inout z: Sess, in events: ChunkSeq[ChunkSeq[u8]]) -> u64 {
             Option::None => false,
         };
         if !matches {
-            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            detail.clear();
             put_text(inout detail, in "ModelTraceMismatch { index: ");
             put_u64(inout detail, index);
             put_text(inout detail, in ", expected: ");
@@ -1029,12 +1095,19 @@ fn commit_model(
 // The end of a replay: the whole recording must have been consumed, and the
 // outputs must be the recorded ones.
 fn finish_checks(inout z: Sess) -> u64 {
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let result = finish_checks_with_buffers(inout z, inout detail);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    result
+}
+
+fn finish_checks_with_buffers(inout z: Sess, inout detail: ChunkSeq[u8]) -> u64 {
     if !z.replaying {
         return STEP_OK;
     }
     let unconsumed = kernel_unconsumed(in z.kernel);
     if unconsumed != 0 {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_text(inout detail, in "Simulator(ReplayUnconsumed { remaining: ");
         put_u64(inout detail, unconsumed);
         put_text(inout detail, in " })");
@@ -1042,7 +1115,7 @@ fn finish_checks(inout z: Sess) -> u64 {
     }
     let left = z.expected.trace.len() -% z.trace_cursor;
     if left != 0 {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_text(inout detail, in "TraceUnconsumed { remaining: ");
         put_u64(inout detail, left);
         put_text(inout detail, in " }");
@@ -1050,7 +1123,7 @@ fn finish_checks(inout z: Sess) -> u64 {
     }
     let model_left = z.expected.model_trace.len() -% z.model_cursor;
     if model_left != 0 {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_text(inout detail, in "ModelTraceUnconsumed { remaining: ");
         put_u64(inout detail, model_left);
         put_text(inout detail, in " }");
@@ -1096,7 +1169,7 @@ fn finish_checks(inout z: Sess) -> u64 {
         }
     }
     if best != NONE || !task.is_empty() {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_text(inout detail, in "OutputMismatch { task: ");
         put_debug_str(inout detail, in task.as_slice(), 0, task.len());
         put_text(inout detail, in " }");
@@ -1107,7 +1180,7 @@ fn finish_checks(inout z: Sess) -> u64 {
     durable_texts(inout z.m, inout names, inout texts);
     let mut log: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if durable_mismatch(in z.expected, in names, in texts, inout log) {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_text(inout detail, in "DurableMismatch { log: ");
         put_debug_str(inout detail, in log.as_slice(), 0, log.len());
         put_text(inout detail, in " }");
@@ -1391,6 +1464,13 @@ fn spawn_timers(
 // Spawn the tasks (SimPulse task `i + 1` is task `i` of the scenario), then
 // the timers of the model's faults.
 fn spawn_tasks(inout z: Sess) -> u64 {
+    let mut first = take_vector[u64](inout z.work.words);
+    let result = spawn_tasks_with_buffers(inout z, inout first);
+    return_vector[u64](inout z.work.words, sink first);
+    result
+}
+
+fn spawn_tasks_with_buffers(inout z: Sess, inout first: ChunkSeq[u64]) -> u64 {
     let tasks = sfield(in z.s, root(in z.s), in MEMBER_TASKS, POS_SCENARIO_TASKS);
     for i in 0..items(in z.s, tasks) {
         let node = item(in z.s, tasks, i);
@@ -1411,7 +1491,7 @@ fn spawn_tasks(inout z: Sess) -> u64 {
         }
     }
     if z.w.has_warp {
-        let mut first: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        first.clear();
         warp_initial_timers(in z.w, inout first);
         let status = spawn_timers(inout z, in first.as_slice());
         if status != STEP_OK {
@@ -1474,6 +1554,7 @@ pub fn sess_new(
         warp_none()
     };
     Sess {
+        work: sim_work(),
         f,
         s,
         t,
@@ -1543,6 +1624,13 @@ pub fn sess_new(
 
 // Run the session to its end.
 pub fn sess_run(inout z: Sess) -> u64 {
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let result = sess_run_with_buffers(inout z, inout detail);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    result
+}
+
+fn sess_run_with_buffers(inout z: Sess, inout detail: ChunkSeq[u8]) -> u64 {
     let spawned = spawn_tasks(inout z);
     if spawned == STEP_STOP {
         return SESSION_STOPPED;
@@ -1590,7 +1678,7 @@ pub fn sess_run(inout z: Sess) -> u64 {
         z.dispatches = z.dispatches +% 1;
         let now = kernel_now_ns(in z.kernel);
         let status = if now > z.max_virtual {
-            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            detail.clear();
             put_text(inout detail, in "VirtualTimeLimit { at_ns: ");
             put_u64(inout detail, now);
             put_text(inout detail, in " }");
@@ -1665,25 +1753,23 @@ fn read_outcome(in s: Doc, entry: u64, inout rk: u64, inout rv: u64, inout text:
         rk = RESULT_ERROR;
         let code = outcome_field(in s, payload, in MEMBER_CODE);
         // An `i32` code: its sign extension, and its text.
-        let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout text, in "{\"error\":{\"code\":");
         match u64_value(in s, code) {
             Option::Some(n) => {
                 rv = n;
-                put_u64(inout shown, n);
+                put_u64(inout text, n);
             },
             Option::None => {
                 match negative_code(in s, code) {
                     Option::Some(n) => {
                         rv = wrapping_u64(n);
-                        shown.push(MINUS);
-                        put_u64(inout shown, 0 -% wrapping_u64(n));
+                        text.push(MINUS);
+                        put_u64(inout text, 0 -% wrapping_u64(n));
                     },
                     Option::None => {},
                 }
             },
         }
-        put_text(inout text, in "{\"error\":{\"code\":");
-        text.extend(in shown.as_slice());
         put_text(inout text, in "}}");
     }
 }
@@ -1711,12 +1797,45 @@ fn read_delivery(
     inout rk: u64,
     inout rv: u64,
 ) -> bool {
+    let mut error = take_vector[u8](inout z.work.bytes);
+    let mut canonical = take_vector[u8](inout z.work.bytes);
+    let mut failure = take_vector[u8](inout z.work.bytes);
+    let result = read_delivery_with_buffers(
+        inout z,
+        i,
+        step,
+        binding,
+        inout d,
+        inout rk,
+        inout rv,
+        inout error,
+        inout canonical,
+        inout failure,
+    );
+    return_vector[u8](inout z.work.bytes, sink failure);
+    return_vector[u8](inout z.work.bytes, sink canonical);
+    return_vector[u8](inout z.work.bytes, sink error);
+    result
+}
+
+fn read_delivery_with_buffers(
+    inout z: Sess,
+    i: u64,
+    step: u64,
+    binding: u64,
+    inout d: Delivery,
+    inout rk: u64,
+    inout rv: u64,
+    inout error: ChunkSeq[u8],
+    inout canonical: ChunkSeq[u8],
+    inout failure: ChunkSeq[u8],
+) -> bool {
     let node = task_node(in z, i);
     let script = sfield(in z.s, node, in MEMBER_SCRIPT, POS_TASK_SCRIPT);
     let entry = item(in z.s, script, step);
     let at = binding *% BIND_WORDS;
     let result = col(in z.bound, at +% BIND_RESULT);
-    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.clear();
     let status = decode(
         in z.f,
         z.adts,
@@ -1743,8 +1862,8 @@ fn read_delivery(
             .unwrap_or(0);
         let ty = z.bound.kids.try_get(((first +% argument) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
         let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut canonical: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        canonical.clear();
+        failure.clear();
         let status = decode(
             in z.f,
             z.adts,
@@ -1781,6 +1900,13 @@ fn read_delivery(
 
 // What the wake of a task is delivered as, or STEP_STOP's unexpected wake.
 fn dispatch(inout z: Sess, next: Next) -> u64 {
+    let mut error = take_vector[u8](inout z.work.bytes);
+    let result = dispatch_with_buffers(inout z, next, inout error);
+    return_vector[u8](inout z.work.bytes, sink error);
+    result
+}
+
+fn dispatch_with_buffers(inout z: Sess, next: Next, inout error: ChunkSeq[u8]) -> u64 {
     let slot = next.task -% 1;
     let timer = get(in z.task_timer.as_slice(), slot);
     if timer != 0 {
@@ -1857,7 +1983,7 @@ fn dispatch(inout z: Sess, next: Next) -> u64 {
                 in z.bound,
                 (get(in z.pending_binding.as_slice(), i) *% BIND_WORDS) +% BIND_RESULT,
             );
-            let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            error.clear();
             let status = decode(
                 in z.f,
                 z.adts,
@@ -1997,11 +2123,40 @@ fn drive(inout z: Sess, task: u64, in first_reply: Slice[u8]) -> u64 {
 
 // The task's value arrived: its output event, and the task finished.
 fn complete_task(inout z: Sess, i: u64, task: u64, in doc: Doc, value: u64) -> u64 {
+    let mut held = take_vector[u8](inout z.work.bytes);
+    let mut audit = take_vector[u8](inout z.work.bytes);
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let result = complete_task_with_buffers(
+        inout z,
+        i,
+        task,
+        in doc,
+        value,
+        inout held,
+        inout audit,
+        inout detail,
+    );
+    return_vector[u8](inout z.work.bytes, sink detail);
+    return_vector[u8](inout z.work.bytes, sink audit);
+    return_vector[u8](inout z.work.bytes, sink held);
+    result
+}
+
+fn complete_task_with_buffers(
+    inout z: Sess,
+    i: u64,
+    task: u64,
+    in doc: Doc,
+    value: u64,
+    inout held: ChunkSeq[u8],
+    inout audit: ChunkSeq[u8],
+    inout detail: ChunkSeq[u8],
+) -> u64 {
     if z.w.has_warp {
         let name = sess_text(in z.names, i);
-        let mut held: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        held.clear();
         if warp_held(inout z.w, in name.as_slice(), inout held) {
-            let mut audit: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            audit.clear();
             warp_leak_task(inout z.w, in name.as_slice(), inout audit);
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put_text(inout message, in "the task finished while still holding UMEM frames [");
@@ -2055,7 +2210,7 @@ fn complete_task(inout z: Sess, i: u64, task: u64, in doc: Doc, value: u64) -> u
     let script = sfield(in z.s, task_node(in z, i), in MEMBER_SCRIPT, POS_TASK_SCRIPT);
     let remaining = items(in z.s, script) -% get(in z.script_at.as_slice(), i);
     if remaining != 0 {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_task_error(inout detail, in "UnconsumedScript", in z, i);
         put_text(inout detail, in ", remaining: ");
         put_u64(inout detail, remaining);
@@ -2081,13 +2236,60 @@ fn operation(
     request: u64,
     inout next_reply: ChunkSeq[u8],
 ) -> u64 {
-    let mut effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut effect = take_vector[u8](inout z.work.bytes);
+    let mut op = take_vector[u8](inout z.work.bytes);
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let mut starts = take_vector[u64](inout z.work.words);
+    let mut ends = take_vector[u64](inout z.work.words);
+    let mut wire = take_vector[u8](inout z.work.bytes);
+    let mut shown = take_vector[u8](inout z.work.bytes);
+    let result = operation_with_buffers(
+        inout z,
+        i,
+        task,
+        in doc,
+        request,
+        inout next_reply,
+        inout effect,
+        inout op,
+        inout detail,
+        inout starts,
+        inout ends,
+        inout wire,
+        inout shown,
+    );
+    return_vector[u8](inout z.work.bytes, sink shown);
+    return_vector[u8](inout z.work.bytes, sink wire);
+    return_vector[u64](inout z.work.words, sink ends);
+    return_vector[u64](inout z.work.words, sink starts);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    return_vector[u8](inout z.work.bytes, sink op);
+    return_vector[u8](inout z.work.bytes, sink effect);
+    result
+}
+
+fn operation_with_buffers(
+    inout z: Sess,
+    i: u64,
+    task: u64,
+    in doc: Doc,
+    request: u64,
+    inout next_reply: ChunkSeq[u8],
+    inout effect: ChunkSeq[u8],
+    inout op: ChunkSeq[u8],
+    inout detail: ChunkSeq[u8],
+    inout starts: ChunkSeq[u64],
+    inout ends: ChunkSeq[u64],
+    inout wire: ChunkSeq[u8],
+    inout shown: ChunkSeq[u8],
+) -> u64 {
+    effect.clear();
     put_str_of(inout effect, in doc, field(in doc, request, in MEMBER_EFFECT));
-    let mut op: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    op.clear();
     put_str_of(inout op, in doc, field(in doc, request, in MEMBER_OPERATION));
     let binding = find_binding(in z, in effect.as_slice(), in op.as_slice());
     if binding == NONE {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_task_error(inout detail, in "UnboundOperation", in z, i);
         put_text(inout detail, in ", effect: ");
         put_debug_str(inout detail, in effect.as_slice(), 0, effect.len());
@@ -2106,8 +2308,8 @@ fn operation(
     }
     let mut arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // Where each argument starts and ends in `arguments`.
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    starts.clear();
+    ends.clear();
     arguments.push(OPEN_BRACKET);
     for a in 0..count {
         if a > 0 {
@@ -2179,8 +2381,8 @@ fn operation(
     }
     if action == ACT_CLOCK || action == ACT_CANCEL_REQUESTED {
         // The response is known at once: resume the machine with it.
-        let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        wire.clear();
+        shown.clear();
         if action == ACT_CLOCK {
             put_text(inout wire, in WIRE_UINT_OPEN);
             put_u64(inout wire, at_ns);
@@ -2306,10 +2508,47 @@ fn script_operation(
     in effect: Slice[u8],
     in op: Slice[u8],
 ) -> u64 {
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let mut expected_arguments = take_vector[u8](inout z.work.bytes);
+    let mut no_wire = take_vector[u8](inout z.work.bytes);
+    let mut error = take_vector[u8](inout z.work.bytes);
+    let mut ignored = take_vector[u8](inout z.work.bytes);
+    let result = script_operation_with_buffers(
+        inout z,
+        i,
+        task,
+        in effect,
+        in op,
+        inout detail,
+        inout expected_arguments,
+        inout no_wire,
+        inout error,
+        inout ignored,
+    );
+    return_vector[u8](inout z.work.bytes, sink ignored);
+    return_vector[u8](inout z.work.bytes, sink error);
+    return_vector[u8](inout z.work.bytes, sink no_wire);
+    return_vector[u8](inout z.work.bytes, sink expected_arguments);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    result
+}
+
+fn script_operation_with_buffers(
+    inout z: Sess,
+    i: u64,
+    task: u64,
+    in effect: Slice[u8],
+    in op: Slice[u8],
+    inout detail: ChunkSeq[u8],
+    inout expected_arguments: ChunkSeq[u8],
+    inout no_wire: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+    inout ignored: ChunkSeq[u8],
+) -> u64 {
     let cursor = get(in z.script_at.as_slice(), i);
     let script = sfield(in z.s, task_node(in z, i), in MEMBER_SCRIPT, POS_TASK_SCRIPT);
     if cursor >= items(in z.s, script) {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_task_error(inout detail, in "MissingScript", in z, i);
         put_text(inout detail, in ", effect: ");
         put_debug_str(inout detail, in effect, 0, effect.len());
@@ -2325,15 +2564,15 @@ fn script_operation(
     let first = col(in z.bound, at +% BIND_KIDS);
     let count = col(in z.bound, at +% BIND_PARAMS);
     let given = sfield(in z.s, entry, in MEMBER_ARGUMENTS, POS_ENTRY_ARGUMENTS);
-    let mut expected_arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    expected_arguments.clear();
     expected_arguments.push(OPEN_BRACKET);
     for a in 0..count {
         if a > 0 {
             expected_arguments.push(COMMA);
         }
         let ty = z.bound.kids.try_get(((first +% a) *% KID_WORDS) +% KID_TYPE).unwrap_or(0);
-        let mut no_wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        no_wire.clear();
+        error.clear();
         let status = decode(
             in z.f,
             z.adts,
@@ -2366,7 +2605,7 @@ fn script_operation(
         || !same(in expected_operation.as_slice(), in op)
         || !same(in expected_arguments.as_slice(), in actual_arguments.as_slice())
     {
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        detail.clear();
         put_task_error(inout detail, in "ScriptMismatch", in z, i);
         put_text(inout detail, in ", index: ");
         put_u64(inout detail, cursor);
@@ -2391,7 +2630,7 @@ fn script_operation(
         .unwrap_or(0);
     let mut rk: u64 = RESULT_SUCCESS;
     let mut rv: u64 = 0;
-    let mut ignored: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ignored.clear();
     read_outcome(in z.s, entry, inout rk, inout rv, inout ignored);
     set(inout z.wait, i, WAIT_SCRIPT);
     set(inout z.wait_step, i, cursor);
@@ -2467,12 +2706,25 @@ fn set_wait(
 
 // `SessionError::Model` and its relatives: `VARIANT { task: "T", message: "M" }`.
 fn stop_model(
-    inout z.{error, kernel}: Sess,
+    inout z.{error, kernel, work.bytes}: Sess,
     in variant: Str,
     in task: Slice[u8],
     in message: Slice[u8],
 ) -> u64 {
-    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let result = stop_model_with_buffers(inout z, in variant, in task, in message, inout detail);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    result
+}
+
+fn stop_model_with_buffers(
+    inout z.{error, kernel}: Sess,
+    in variant: Str,
+    in task: Slice[u8],
+    in message: Slice[u8],
+    inout detail: ChunkSeq[u8],
+) -> u64 {
+    detail.clear();
     put_text(inout detail, in variant);
     put_text(inout detail, in " { task: ");
     put_debug_str(inout detail, in task, 0, task.len());
@@ -2522,6 +2774,47 @@ fn model_operation(
     in starts: Slice[u64],
     in ends: Slice[u64],
     inout next_reply: ChunkSeq[u8],
+) -> u64 {
+    let mut wire = take_vector[u8](inout z.work.bytes);
+    let mut canonical = take_vector[u8](inout z.work.bytes);
+    let mut error = take_vector[u8](inout z.work.bytes);
+    let result = model_operation_with_buffers(
+        inout z,
+        i,
+        task,
+        binding,
+        action,
+        in effect,
+        in op,
+        in arguments,
+        in starts,
+        in ends,
+        inout next_reply,
+        inout wire,
+        inout canonical,
+        inout error,
+    );
+    return_vector[u8](inout z.work.bytes, sink error);
+    return_vector[u8](inout z.work.bytes, sink canonical);
+    return_vector[u8](inout z.work.bytes, sink wire);
+    result
+}
+
+fn model_operation_with_buffers(
+    inout z: Sess,
+    i: u64,
+    task: u64,
+    binding: u64,
+    action: u64,
+    in effect: Slice[u8],
+    in op: Slice[u8],
+    in arguments: Slice[u8],
+    in starts: Slice[u64],
+    in ends: Slice[u64],
+    inout next_reply: ChunkSeq[u8],
+    inout wire: ChunkSeq[u8],
+    inout canonical: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
 ) -> u64 {
     let now = kernel_now_ns(in z.kernel);
     let name = sess_text(in z.names, i);
@@ -2604,9 +2897,9 @@ fn model_operation(
     if o.code == STEP_IMMEDIATE {
         let result = col(in z.bound, (binding *% BIND_WORDS) +% BIND_RESULT);
         let doc = parse(in o.response.as_slice());
-        let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut canonical: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        wire.clear();
+        canonical.clear();
+        error.clear();
         let status = decode(
             in z.f,
             z.adts,
@@ -2684,6 +2977,21 @@ fn model_operation(
 // A model-internal timer task woke: it sleeps until its time, fires once and
 // finishes.
 fn dispatch_timer(inout z: Sess, next: Next, k: u64) -> u64 {
+    let mut task = take_vector[u8](inout z.work.bytes);
+    let mut detail = take_vector[u8](inout z.work.bytes);
+    let result = dispatch_timer_with_buffers(inout z, next, k, inout task, inout detail);
+    return_vector[u8](inout z.work.bytes, sink detail);
+    return_vector[u8](inout z.work.bytes, sink task);
+    result
+}
+
+fn dispatch_timer_with_buffers(
+    inout z: Sess,
+    next: Next,
+    k: u64,
+    inout task: ChunkSeq[u8],
+    inout detail: ChunkSeq[u8],
+) -> u64 {
     if next.wk == WAKE_START {
         let at = get(in z.timers.as_slice(), (k *% TIMER_WORDS) +% TIMER_AT);
         let now = kernel_now_ns(in z.kernel);
@@ -2707,9 +3015,9 @@ fn dispatch_timer(inout z: Sess, next: Next, k: u64) -> u64 {
         }
         return STEP_OK;
     }
-    let mut task: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    task.clear();
     timer_task_name(in z.w, in z.m, in z.timers.as_slice(), k, inout task);
-    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    detail.clear();
     put_text(inout detail, in "UnexpectedWake { task: ");
     put_debug_str(inout detail, in task.as_slice(), 0, task.len());
     put_text(inout detail, in " }");
@@ -2805,8 +3113,24 @@ fn fire_timer(inout z: Sess, k: u64) -> u64 {
 
 // A Warp timer that failed: `Model`, `ModelBudget` or `Conservation` of the
 // timer's task.
-fn warp_fire_error(inout z.{error, kernel, m, timers, w}: Sess, k: u64, in o: Out) -> u64 {
-    let mut task: ChunkSeq[u8] = ChunkSeq::new[u8]();
+fn warp_fire_error(
+    inout z.{error, kernel, work.bytes, m, timers, w}: Sess,
+    k: u64,
+    in o: Out,
+) -> u64 {
+    let mut task = take_vector[u8](inout z.work.bytes);
+    let result = warp_fire_error_with_buffers(inout z, k, in o, inout task);
+    return_vector[u8](inout z.work.bytes, sink task);
+    result
+}
+
+fn warp_fire_error_with_buffers(
+    inout z.{error, kernel, work.bytes, m, timers, w}: Sess,
+    k: u64,
+    in o: Out,
+    inout task: ChunkSeq[u8],
+) -> u64 {
+    task.clear();
     timer_task_name(in z.w, in z.m, in z.timers.as_slice(), k, inout task);
     if o.code == STEP_BUDGET {
         return stop_model(inout z, in "ModelBudget", in task.as_slice(), in o.message.as_slice());
@@ -2836,13 +3160,26 @@ fn timer_task_name(
 // What a failed fault is: `Model { task: "model:fault#N", message }` or one
 // of the limits.
 fn fault_error(
-    inout z.{error, kernel, m, timers, w}: Sess,
+    inout z.{error, kernel, work.bytes, m, timers, w}: Sess,
     k: u64,
     code: u64,
     in message: Slice[u8],
 ) -> u64 {
+    let mut task = take_vector[u8](inout z.work.bytes);
+    let result = fault_error_with_buffers(inout z, k, code, in message, inout task);
+    return_vector[u8](inout z.work.bytes, sink task);
+    result
+}
+
+fn fault_error_with_buffers(
+    inout z.{error, kernel, work.bytes, m, timers, w}: Sess,
+    k: u64,
+    code: u64,
+    in message: Slice[u8],
+    inout task: ChunkSeq[u8],
+) -> u64 {
     if code == FIRE_MODEL {
-        let mut task: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        task.clear();
         timer_task_name(in z.w, in z.m, in z.timers.as_slice(), k, inout task);
         return stop_model(inout z, in "Model", in task.as_slice(), in message);
     }
@@ -2854,6 +3191,22 @@ fn fault_error(
 
 // A fault of the scenario fired.
 fn fire_fault(inout z: Sess, k: u64, index: u64, now: u64) -> u64 {
+    let mut lost_now = take_vector[u64](inout z.work.words);
+    let mut released = take_vector[u64](inout z.work.words);
+    let result = fire_fault_with_buffers(inout z, k, index, now, inout lost_now, inout released);
+    return_vector[u64](inout z.work.words, sink released);
+    return_vector[u64](inout z.work.words, sink lost_now);
+    result
+}
+
+fn fire_fault_with_buffers(
+    inout z: Sess,
+    k: u64,
+    index: u64,
+    now: u64,
+    inout lost_now: ChunkSeq[u64],
+    inout released: ChunkSeq[u64],
+) -> u64 {
     let info = fault_info(in z.s, z.model_node, in z.m, index);
     let mut o = out_new();
     if info.kind == FAULT_CRASH {
@@ -2870,8 +3223,8 @@ fn fire_fault(inout z: Sess, k: u64, index: u64, now: u64) -> u64 {
         );
         let epoch = o.epoch;
         let pname = process_name(in z.m, info.process);
-        let mut lost_now: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut released: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        lost_now.clear();
+        released.clear();
         let mut json: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
         let mut lines: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
         for idx in 0..z.names.len() {

@@ -9,6 +9,7 @@ it, so the root `Cargo.lock` and the Bazel graph do not carry `quinn-proto`.
 | Crate | Oracle for | Vesper implementation |
 | --- | --- | --- |
 | `prism-h3` (`oracle-prism-h3`) | the Rust Warp endpoint and `quinn-proto` as peers of the Prism H3 endpoint, and the adapter that serves HTTP/3 over the Rust Warp endpoint | `crates/vesper-prism-h3/vesper` (the `vesper-endpoint` feature) |
+| `warp-streams` (`oracle-warp-streams`) | the Rust `StreamSet` of `vesper-warp`: a recorder that drives it with a seeded generator and writes the calls and answers | `packages/vesper-warp-streams`, replayed by `tests/goldens/warp-streams` |
 
 | Suite | What it compares |
 | --- | --- |
@@ -30,6 +31,17 @@ name a `vesper` binary (for example the bootstrap compiler or `bazel build //:ve
 Run them when you change the Vesper endpoint, its HTTP/3 framing or its scheduling, and compare
 the verdicts. `crates/vesper-prism-h3/interop` also depends on `oracle-prism-h3` for its Warp
 software NIC peer.
+
+## Record the stream-layer golden
+
+```sh
+cd tools/warp-oracles
+cargo +1.100.0 run -p oracle-warp-streams -- ../../tests/goldens/warp-streams/data/warp-streams.calls 30 300
+```
+
+The arguments after the output path are the number of connections and the operations per connection.
+`aspect acceptance test-goldens` replays the file against `@vesper/warp-streams` and requires every
+recorded answer to match.
 
 ## Rules
 

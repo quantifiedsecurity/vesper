@@ -759,10 +759,9 @@ fn read_place(
 }
 
 fn read_args(
-    inout f.{args, pdepth, plast, pmask, pparent, pslots}: Fun,
+    inout f.{args, pdepth, plast, pmask, pool, pparent, pslots}: Fun,
     inout r: Reader,
     in b: Slice[u8],
-    inout uses: ChunkSeq[u32],
 ) -> u32 {
     let n = r.word(in b);
     for i in 0..n {
@@ -775,7 +774,7 @@ fn read_args(
             0
         };
         f.args.push(Arg { pass, value, place });
-        uses.push(value);
+        f.pool.push(value);
     }
     n32(n)
 }
@@ -844,7 +843,7 @@ fn read_inst(inout f: Fun, inout r: Reader, in b: Slice[u8]) {
     let tyname = n32(r.word(in b));
     let fallible = r.word(in b);
     let op = wrapping_u8(r.word(in b));
-    let mut uses: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let uses_start = f.pool.len();
     let mut i = Ins {
         dest,
         flags,
@@ -881,7 +880,7 @@ fn read_inst(inout f: Fun, inout r: Reader, in b: Slice[u8]) {
         i.place = p;
     } else if op == Word::Bind {
         i.a = n32(r.word(in b));
-        uses.push(i.a);
+        f.pool.push(i.a);
         i.bind = n32(r.word(in b));
         let n = r.word(in b);
         i.n0 = n32(f.pool.len());
@@ -891,50 +890,47 @@ fn read_inst(inout f: Fun, inout r: Reader, in b: Slice[u8]) {
         }
     } else if op == Word::Write {
         i.a = n32(r.word(in b));
-        uses.push(i.a);
+        f.pool.push(i.a);
         // 1 for a compound assignment
         i.sub = r.word(in b);
         i.place = read_place(inout f, inout r, in b);
     } else if op == Word::One {
         i.a = n32(r.word(in b));
-        uses.push(i.a);
+        f.pool.push(i.a);
     } else if op == Word::Binary {
         let s = n32(r.word(in b));
         i.sub = binary_class(in f, s);
         i.a = n32(r.word(in b));
         i.b = n32(r.word(in b));
-        uses.push(i.a);
-        uses.push(i.b);
+        f.pool.push(i.a);
+        f.pool.push(i.b);
     } else if op == Word::List {
         let n = r.word(in b);
         for k in 0..n {
-            uses.push(n32(r.word(in b)));
+            f.pool.push(n32(r.word(in b)));
         }
     } else if op == Word::Call {
         let s = n32(r.word(in b));
         i.sub = callee_class(in f, s);
         i.place = s;
-        i.gn = read_args(inout f, inout r, in b, inout uses);
+        i.gn = read_args(inout f, inout r, in b);
     } else if op == Word::Seq {
         i.sub = r.word(in b);
-        i.gn = read_args(inout f, inout r, in b, inout uses);
+        i.gn = read_args(inout f, inout r, in b);
     } else if op == Word::Tiled || op == Word::Fip {
-        i.gn = read_args(inout f, inout r, in b, inout uses);
+        i.gn = read_args(inout f, inout r, in b);
     } else if op == Word::Indirect {
-        uses.push(n32(r.word(in b)));
-        i.gn = read_args(inout f, inout r, in b, inout uses);
+        f.pool.push(n32(r.word(in b)));
+        i.gn = read_args(inout f, inout r, in b);
     } else if op == Word::Handle {
         let has_state = r.word(in b);
         let v = n32(r.word(in b));
         if has_state != 0 {
-            uses.push(v);
+            f.pool.push(v);
         }
     }
-    i.u0 = n32(f.pool.len());
-    i.un = n32(uses.len());
-    for k in 0..uses.len() {
-        f.pool.push(u32_at(in uses, k));
-    }
+    i.u0 = n32(uses_start);
+    i.un = n32((f.pool.len() -% uses_start) -% w(i.nn));
     f.insts.push(i);
 }
 
@@ -1026,9 +1022,9 @@ pub fn read_fun(in b: Slice[u8]) -> Fun {
     }
     // `@fip` slots.
     let nj = r.word(in b);
-    let mut joins: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut joins = Reader { pos: r.pos };
     for i in 0..nj {
-        joins.push(n32(r.word(in b)));
+        let _ = r.word(in b);
     }
     let nc = r.word(in b);
     for i in 0..nc {
@@ -1043,6 +1039,10 @@ pub fn read_fun(in b: Slice[u8]) -> Fun {
     }
     // Blocks.
     let nb = r.word(in b);
+    f.joins.resize(nb, 0);
+    for i in 0..nj {
+        set_u8(inout f.joins, w(n32(joins.word(in b))), 1);
+    }
     for bi in 0..nb {
         let p0 = n32(f.pool.len());
         let pn = read_values(inout f, inout r, in b);
@@ -1069,10 +1069,6 @@ pub fn read_fun(in b: Slice[u8]) -> Fun {
             blk.tn = read_values(inout f, inout r, in b);
         }
         f.blocks.push(blk);
-    }
-    f.joins.resize(nb, 0);
-    for i in 0..joins.len() {
-        set_u8(inout f.joins, w(u32_at(in joins, i)), 1);
     }
     f
 }

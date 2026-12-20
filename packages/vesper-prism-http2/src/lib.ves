@@ -92,6 +92,24 @@ pub fn append_http2_frame_header(
     push_be(inout output, widen_u64(stream_id), STREAM_FIELD_BYTES);
 }
 
+// Complete a header reserved before appending a payload of unknown length.
+// Leave the frame intact on failure so the writer can roll it back.
+pub fn finish_http2_frame(inout output: ChunkSeq[u8], start: u64, limit: u64) -> bool {
+    if start > output.len() || output.len() -% start < HTTP2_FRAME_HEADER_BYTES {
+        return false;
+    }
+    let length = output.len() -% start -% HTTP2_FRAME_HEADER_BYTES;
+    if length > limit || length > MAX_FRAME_PAYLOAD {
+        return false;
+    }
+    for index in 0..LENGTH_FIELD_BYTES {
+        let remaining = LENGTH_FIELD_BYTES -% (index +% 1);
+        let shift = wrapping_u32(remaining) *% BITS_PER_BYTE;
+        output.try_set(start +% index, wrapping_u8(wrapping_shr_u64(length, shift)));
+    }
+    true
+}
+
 fn read_be(in bytes: Slice[u8]) -> u32 {
     let mut value: u32 = 0;
     for byte in bytes {
@@ -200,7 +218,14 @@ fn stream_frame_payload(
 // When a HEADERS frame carries END_STREAM without END_HEADERS, end_stream
 // becomes true on the continuation that completes that header block.
 pub fn read_http2_stream_frame(
-    inout reader: Http2StreamReader,
+    inout reader.{
+        end_after_headers,
+        ended,
+        pending_headers,
+        seen_headers,
+        max_frame_payload,
+        stream_id
+    }: Http2StreamReader,
     in bytes: Slice[u8],
 ) -> Result[Option[Http2StreamFrame], Http2FrameError] {
     let frame = match read_http2_frame(in bytes, reader.max_frame_payload)? {
@@ -256,6 +281,28 @@ pub fn read_http2_stream_frame(
 }
 
 test {
+    fn test_finish_header_preserves_prefix_and_rejects_excess_payload() -> bool {
+        let mut wire = ChunkSeq::new[u8]();
+        wire.push(1);
+        let start = wire.len();
+        append_http2_frame_header(inout wire, 1, 0, HTTP2_HEADERS_FRAME, HTTP2_END_HEADERS);
+        let payload_start = wire.len();
+        wire.resize(payload_start +% 256, 0);
+        !finish_http2_frame(inout wire, start, 255)
+            && wire.try_get(start +% 1) == Option::Some(0)
+            && finish_http2_frame(inout wire, start, 256)
+            && wire.try_get(0) == Option::Some(1)
+            && read_http2_frame(in wire[start..wire.len()], MIN_FRAME_PAYLOAD)
+                == Result::Ok(
+                    Option::Some(Http2Frame {
+                        stream_id: 1,
+                        kind: HTTP2_HEADERS_FRAME,
+                        flags: HTTP2_END_HEADERS,
+                        next: HTTP2_FRAME_HEADER_BYTES +% 256,
+                    })
+                )
+    }
+
     fn test_frame_bounds_and_reserved_bit() -> bool {
         let partial_header = "\x00\x00\x01";
         let partial_payload = "\x00\x00\x03\x01\x04\x00\x00\x00\x01ab";

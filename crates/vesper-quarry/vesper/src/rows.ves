@@ -53,6 +53,11 @@ pub fn set_val(inout q.{rows}: Q, row: u64, slot: u64, v: Val) {
     q.rows.try_set(at +% 2, v.b);
 }
 
+struct RightMatches {
+    slots: ChunkSeq[u64],
+    matched: ChunkSeq[bool],
+}
+
 // `run`: the rows of plan n, as a range of `rowset`.
 pub fn run(inout ds: D, inout q: Q, n: u64) -> (u64, u64) {
     let x = node(in q, n);
@@ -116,11 +121,13 @@ pub fn run(inout ds: D, inout q: Q, n: u64) -> (u64, u64) {
         let (ls, le) = run(inout ds, inout q, x.b);
         let (rs, re) = run(inout ds, inout q, x.c);
         // The right side's scan slots, and which right rows matched.
-        let mut slots = ChunkSeq::new[u64]();
-        slots_of(in q, x.c, inout slots);
-        let mut matched = ChunkSeq::new[bool]();
+        let mut right = RightMatches {
+            slots: ChunkSeq::new[u64](),
+            matched: ChunkSeq::new[bool](),
+        };
+        slots_of(in q, x.c, inout right.slots);
         for j in rs..re {
-            matched.push(false);
+            right.matched.push(false);
         }
         let w = width(in q);
         let first = ds.rowset.len();
@@ -141,15 +148,15 @@ pub fn run(inout ds: D, inout q: Q, n: u64) -> (u64, u64) {
                     let v = row_val(in q, l, k);
                     set_val(inout q, row, k, v);
                 }
-                for k in 0..slots.len() {
-                    let slot = cw(in slots, k);
+                for k in 0..right.slots.len() {
+                    let slot = cw(in right.slots, k);
                     let v = row_val(in q, r, slot);
                     set_val(inout q, row, slot, v);
                 }
                 charge_row(inout q, row);
                 if q.err == 0 && holds(in ds, inout q, x.d, row) {
                     matched_left = true;
-                    matched.try_set(j -% rs, true);
+                    right.matched.try_set(j -% rs, true);
                     ds.rowset.push(row);
                 } else {
                     q.rows.truncate(row);
@@ -165,7 +172,7 @@ pub fn run(inout ds: D, inout q: Q, n: u64) -> (u64, u64) {
                 if q.err != 0 {
                     break;
                 }
-                let m = match matched.try_get(j -% rs) {
+                let m = match right.matched.try_get(j -% rs) {
                     Option::Some(b) => b,
                     Option::None => false,
                 };
@@ -330,6 +337,11 @@ pub fn table_bytes_in(in q: Q, in s: Slice[u64], t: CTab) -> u64 {
     bytes
 }
 
+struct RowSchema {
+    tags: ChunkSeq[u64],
+    nulls: ChunkSeq[bool],
+}
+
 // `validate_rows` reading `s` in place, with the table's column types and
 // nullability looked up once.
 pub fn validate_rows_in(inout q: Q, in s: Slice[u64], t: CTab) {
@@ -341,12 +353,14 @@ pub fn validate_rows_in(inout q: Q, in s: Slice[u64], t: CTab) {
     let tab = ctab(in q, c);
     // Per column: the tag a non-null value must have, and whether NULL is
     // allowed.
-    let mut tags = ChunkSeq::with_capacity[u64](tab.n);
-    let mut nulls = ChunkSeq::with_capacity[bool](tab.n);
+    let mut schema = RowSchema {
+        tags: ChunkSeq::with_capacity[u64](tab.n),
+        nulls: ChunkSeq::with_capacity[bool](tab.n),
+    };
     for k in 0..tab.n {
         let col = ccol(in q, tab.start +% k);
-        tags.push(col.ty +% 1);
-        nulls.push(col.nullable);
+        schema.tags.push(col.ty +% 1);
+        schema.nulls.push(col.nullable);
     }
     let mut p = t.start;
     for r in 0..t.n {
@@ -359,12 +373,12 @@ pub fn validate_rows_in(inout q: Q, in s: Slice[u64], t: CTab) {
         for k in 0..nvals {
             let tag = sw(in s, at);
             let ok = if tag == 0 {
-                match nulls.try_get(k) {
+                match schema.nulls.try_get(k) {
                     Option::Some(b) => b,
                     Option::None => false,
                 }
             } else {
-                tag == cw(in tags, k) && (tag != 3 || finite(sw(in s, at +% 1)))
+                tag == cw(in schema.tags, k) && (tag != 3 || finite(sw(in s, at +% 1)))
             };
             if !ok {
                 let col = ccol(in q, tab.start +% k);

@@ -271,6 +271,9 @@ pub fn optimize_q(in plan: Slice[u64]) -> Q {
 //   nout, (name off, name len, ty, nullable)*, nparams,
 //   (name off, name len, ty, nullable)*
 // with ranges into pool.
+const PROJECTION_WORDS: u64 = 3;
+const PROJECTION_EXPR: u64 = 2;
+
 pub fn prepare_q(
     in tabs: Slice[CTab],
     in cols: Slice[CCol],
@@ -365,9 +368,8 @@ pub fn prepare_q(
         }
         plan = new_filter(inout q, pred, plan);
     }
-    // Projection: expressions in `ex` (their positions in `projs`), output
-    // names as ranges in `rows` (scratch), as (off, len) pairs.
-    let mut projs = ChunkSeq::new[u64]();
+    // One row per projected column: output name offset, length, expression.
+    let mut nproj: u64 = 0;
     for s in 0..q.sels.len() {
         let sel = match q.sels.try_get(s) {
             Option::Some(x) => x,
@@ -398,7 +400,7 @@ pub fn prepare_q(
                 noff = sel.aoff;
                 nlen = sel.alen;
             }
-            let bn = projs.len() +% 1;
+            let bn = nproj +% 1;
             if !bound(inout q, bn, 2, "expanded projection limit") {
                 return q;
             }
@@ -416,7 +418,7 @@ pub fn prepare_q(
                     }
                     return q;
                 }
-                i = i +% 2;
+                i = i +% PROJECTION_WORDS;
             }
             q.rows.push(noff);
             q.rows.push(nlen);
@@ -433,7 +435,8 @@ pub fn prepare_q(
                 fail(inout q, 5, "NULL projection has no inferable type");
                 return q;
             }
-            projs.push(p);
+            q.rows.push(p);
+            nproj = nproj +% 1;
         }
     }
     let mut used: u64 = 0;
@@ -460,16 +463,16 @@ pub fn prepare_q(
         q.words.push(c.ty);
         q.words.push(bool_word(c.nullable));
     }
-    q.words.push(projs.len());
-    for i in 0..projs.len() {
-        let e = cw(in projs, i);
+    q.words.push(nproj);
+    for i in 0..nproj {
+        let e = cw(in q.rows, i *% PROJECTION_WORDS +% PROJECTION_EXPR);
         copy_expr(inout q, e);
     }
-    q.words.push(projs.len());
-    for i in 0..projs.len() {
-        let p = cw(in projs, i);
-        q.words.push(cw(in q.rows, i *% 2));
-        q.words.push(cw(in q.rows, (i *% 2) +% 1));
+    q.words.push(nproj);
+    for i in 0..nproj {
+        let p = cw(in q.rows, i *% PROJECTION_WORDS +% PROJECTION_EXPR);
+        q.words.push(cw(in q.rows, i *% PROJECTION_WORDS));
+        q.words.push(cw(in q.rows, (i *% PROJECTION_WORDS) +% 1));
         let w = ex_ty(in q, p) -% 1;
         q.words.push(w);
         let w2 = ex(in q, p +% 2);

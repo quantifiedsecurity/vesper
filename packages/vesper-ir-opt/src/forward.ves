@@ -77,6 +77,13 @@ fn is_scalar(in cls: ChunkSeq[u8], ty: u32) -> bool {
 
 // The scratch state one function's blocks share.
 pub struct Scratch {
+    places: ChunkSeq[u32],
+    isym: ChunkSeq[u32],
+    tokens: ChunkSeq[u32],
+    prior: ChunkSeq[u32],
+    qd: ChunkSeq[u32],
+    qs: ChunkSeq[u64],
+    qc: ChunkSeq[u32],
     // place texts
     pn: Names,
     buf: ChunkSeq[u8],
@@ -89,7 +96,19 @@ pub struct Scratch {
 pub fn scratch_new(names_len: u64) -> Scratch {
     let mut lmark: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](names_len);
     lmark.resize(names_len, 0);
-    Scratch { pn: names_new(), buf: ChunkSeq::new[u8](), pidx: ChunkSeq::new[u32](), lmark }
+    Scratch {
+        places: ChunkSeq::new[u32](),
+        isym: ChunkSeq::new[u32](),
+        tokens: ChunkSeq::new[u32](),
+        prior: ChunkSeq::new[u32](),
+        qd: ChunkSeq::new[u32](),
+        qs: ChunkSeq::new[u64](),
+        qc: ChunkSeq::new[u32](),
+        pn: names_new(),
+        buf: ChunkSeq::new[u8](),
+        pidx: ChunkSeq::new[u32](),
+        lmark,
+    }
 }
 
 fn is_local(in sc: Scratch, s: u32) -> bool {
@@ -110,8 +129,8 @@ fn forward_block(
     bk: BlockRow,
     inout aliases: ChunkSeq[u32],
 ) -> (u8, u64) {
-    let mut places: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut isym: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](bk.ic);
+    sc.places.clear();
+    sc.isym.clear();
     for k in 0..bk.ic {
         let i = p.inst(add(bk.i0, k));
         let mut s: u32 = NONE;
@@ -127,30 +146,20 @@ fn forward_block(
         } else if i.op == Op::Write || i.op == Op::Bind {
             s = place_text(in p, in names, inout sc.pn, inout sc.buf, i);
         }
-        isym.push(s);
+        sc.isym.push(s);
         if s != NONE && creates {
             if w(s) >= sc.pidx.len() {
                 sc.pidx.resize(sc.pn.len(), NONE);
             }
             if at32(in sc.pidx, w(s)) == NONE {
-                sc.pidx.try_set(w(s), n32(places.len()));
-                places.push(s);
+                sc.pidx.try_set(w(s), n32(sc.places.len()));
+                sc.places.push(s);
             }
         }
     }
-    let r = forward_places(
-        in p,
-        in names,
-        in cls,
-        in v,
-        in sc,
-        bk,
-        in places,
-        in isym,
-        inout aliases,
-    );
-    for k in 0..places.len() {
-        sc.pidx.try_set(w(at32(in places, k)), NONE);
+    let r = forward_places(in p, in names, in cls, in v, inout sc, bk, inout aliases);
+    for k in 0..sc.places.len() {
+        sc.pidx.try_set(w(at32(in sc.places, k)), NONE);
     }
     r
 }
@@ -167,53 +176,51 @@ fn forward_places(
     in names: Names,
     in cls: ChunkSeq[u8],
     in v: FnView,
-    in sc: Scratch,
+    inout sc: Scratch,
     bk: BlockRow,
-    in places: ChunkSeq[u32],
-    in isym: ChunkSeq[u32],
     inout aliases: ChunkSeq[u32],
 ) -> (u8, u64) {
     let mut rules = memory_rules();
-    let np = places.len();
+    let np = sc.places.len();
     for a in 0..np {
         for b in 0..np {
-            if !overlaps(in sc.pn, at32(in places, a), at32(in places, b)) {
+            if !overlaps(in sc.pn, at32(in sc.places, a), at32(in sc.places, b)) {
                 rules.rel_add(wrapping_i64(a), wrapping_i64(b));
             }
         }
     }
     let arity = memory_arity();
     let mut g = egraph_new(in arity);
-    let mut tokens: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    sc.tokens.clear();
     let mut bad = false;
     let entry = block_entry(in p, bk);
     let st = g.add(V_START, wrapping_i64(entry), 0, 0);
-    if !set_token(inout tokens, entry, st) {
+    if !set_token(inout sc.tokens, entry, st) {
         bad = true;
     }
-    let mut prior: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    sc.prior.clear();
     let pa = block_params_at(in p, bk);
     let npar = p.op(pa);
     for k in 0..npar {
         let x = n32(p.op(add(inc(pa), k)));
         if is_scalar(in cls, v.vtype(w(x))) {
-            prior.push(x);
+            sc.prior.push(x);
         }
     }
     // queries: dest, candidates[qs[k]..qs[k+1]]
-    let mut qd: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut qs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut qc: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    sc.qd.clear();
+    sc.qs.clear();
+    sc.qc.clear();
     for k in 0..bk.ic {
         let i = p.inst(add(bk.i0, k));
-        let s = at32(in isym, k);
+        let s = at32(in sc.isym, k);
         if i.op == Op::Read && p.op(add(i.a, 2)) == TyPass::Sink && is_scalar(in cls, i.ty) {
             let pi = place_index(in sc, s);
             if pi != NONE {
                 if i.has_token == 0 {
                     return (S_NO_TOKEN, 0);
                 }
-                let t = token(in tokens, i.tin);
+                let t = token(in sc.tokens, i.tin);
                 if t == NONE {
                     bad = true;
                 } else {
@@ -221,12 +228,12 @@ fn forward_places(
                     let rd = g.add(V_READ, wrapping_i64(w(pi)), t, 0);
                     g.union(x, rd);
                 }
-                qd.push(i.dest);
-                qs.push(qc.len());
-                for j in 0..prior.len() {
-                    let c = at32(in prior, j);
+                sc.qd.push(i.dest);
+                sc.qs.push(sc.qc.len());
+                for j in 0..sc.prior.len() {
+                    let c = at32(in sc.prior, j);
                     if v.vtype(w(c)) == i.ty {
-                        qc.push(c);
+                        sc.qc.push(c);
                     }
                 }
             }
@@ -249,7 +256,7 @@ fn forward_places(
                     wv = value;
                 }
             }
-            let t = token(in tokens, i.tin);
+            let t = token(in sc.tokens, i.tin);
             if t == NONE {
                 bad = true;
             } else {
@@ -259,34 +266,34 @@ fn forward_places(
                 } else {
                     g.add(V_BARRIER, wrapping_i64(w(i.dest)), t, 0)
                 };
-                if !set_token(inout tokens, i.tout, x) {
+                if !set_token(inout sc.tokens, i.tout, x) {
                     bad = true;
                 }
             }
         }
         if is_scalar(in cls, i.ty) {
-            prior.push(i.dest);
+            sc.prior.push(i.dest);
         }
     }
-    if qd.is_empty() {
+    if sc.qd.is_empty() {
         return (S_OK, 0);
     }
     if bad {
         return (S_BAD_STATE, 0);
     }
-    qs.push(qc.len());
+    sc.qs.push(sc.qc.len());
     let r = run_rounds(inout g, in rules, ROUNDS);
     let mut count: u64 = 0;
-    for q in 0..qd.len() {
-        let dest = at32(in qd, q);
+    for q in 0..sc.qd.len() {
+        let dest = at32(in sc.qd, q);
         let root = g.lookup(V_REF, wrapping_i64(w(dest)), 0, 0);
         if root == NONE {
             continue;
         }
-        let lo = qs.try_get(q).unwrap_or(0);
-        let hi = qs.try_get(inc(q)).unwrap_or(0);
+        let lo = sc.qs.try_get(q).unwrap_or(0);
+        let hi = sc.qs.try_get(inc(q)).unwrap_or(0);
         for j in lo..hi {
-            let c = at32(in qc, j);
+            let c = at32(in sc.qc, j);
             let x = g.lookup(V_REF, wrapping_i64(w(c)), 0, 0);
             if x != NONE && x == root {
                 if w(dest) >= aliases.len() {
@@ -425,6 +432,14 @@ pub fn forward_program_kept(
             swap(inout marks, inout sc.lmark);
             stage2_heap_reset(base);
             sc = Scratch {
+                places: ChunkSeq::new[u32](),
+                isym: ChunkSeq::new[u32](),
+                tokens: ChunkSeq::new[u32](),
+                prior: ChunkSeq::new[u32](),
+                qd: ChunkSeq::new[u32](),
+                qs: ChunkSeq::new[u64](),
+                qc: ChunkSeq::new[u32](),
+
                 pn: names_new(),
                 buf: ChunkSeq::new[u8](),
                 pidx: ChunkSeq::new[u32](),

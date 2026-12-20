@@ -101,7 +101,7 @@ pub copy struct WindowsRuntime {
     pub direct_storage: EntryPointStatus,
 }
 
-fn load(in name: Str, flags: u32) -> Result[u64, EntryPointStatus] eff [Ffi[IgnisWin32]] {
+fn load_library(in name: Str, flags: u32) -> Result[u64, EntryPointStatus] eff [Ffi[IgnisWin32]] {
     let (module, error) = match IgnisWin32::LoadLibraryExA(in name.as_bytes(), 0, flags) {
         Result::Ok(result) => result,
         Result::Err(_) => return Result::Err(EntryPointStatus::InvalidForeignReturn),
@@ -113,7 +113,7 @@ fn load(in name: Str, flags: u32) -> Result[u64, EntryPointStatus] eff [Ffi[Igni
 }
 
 fn probe_export(in library: Str, in symbol: Str) -> EntryPointStatus eff [Ffi[IgnisWin32]] {
-    let module = match load(in library, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let module = match load_library(in library, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(status) => return status,
     };
@@ -506,7 +506,7 @@ pub fn open_graph_swap_chain(
 
 fn retain_device_interface(device: u64, in iid: Guid) -> Result[(u64, u64), FenceProbeError]
     eff [Ffi[IgnisWin32]] {
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
     };
@@ -533,7 +533,7 @@ fn open_composition_on(
     {
         return Result::Err(CompositionSwapChainError::InvalidCompositionExtent);
     }
-    let dxgi = match load(in DXGI_DLL, SEARCH_SYSTEM32) {
+    let dxgi = match load_library(in DXGI_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) =>
             return Result::Err(CompositionSwapChainError::CompositionRuntime(
@@ -1003,7 +1003,7 @@ fn submit_composition_slot(
     device: u64,
     queue: u64,
     chain: u64,
-    inout slot: CompositionSlot,
+    inout slot.{heap, target, terminal, work}: CompositionSlot,
     color: Option[CompositionClearColor],
     width: u32,
     height: u32,
@@ -1181,12 +1181,22 @@ fn render_composition_clear(
     let mut points = ChunkSeq::new[RecordedSignal]();
     points.push(RecordedSignal { queue: 0, fence: frame.fence, value: COPY_TERMINAL_VALUE });
     let mut progress = NativeSubmissionProgress { signals: points, next: 0 };
-    let mut observed = ChunkSeq::new[ObservedQueueSignal]();
-    retire_recorded_submission(inout progress, inout observed)?;
+    let completed = retire_with_signals(inout progress)?;
+    if completed.len() != progress.signals.len() {
+        return Result::Err(FenceProbeError::QueueCompletionUncertain);
+    }
     if readback {
         return Result::Ok(Option::Some(wrapping_u32(transfer_cpu_word(frame.readback, false, 0)?)));
     }
     Result::Ok(Option::None)
+}
+
+fn retire_with_signals(
+    inout progress: NativeSubmissionProgress
+) -> Result[ChunkSeq[ObservedQueueSignal], FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let mut observed = ChunkSeq::new[ObservedQueueSignal]();
+    retire_recorded_submission(inout progress, inout observed)?;
+    Result::Ok(observed)
 }
 
 /// Clears the current back buffer and waits for its render work to retire.
@@ -1389,7 +1399,7 @@ fn dxgi_warp_adapter(factory: u64) -> Result[u64, FenceProbeError] eff [Ffi[Igni
 }
 
 fn open_system_warp_device(module: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let dxgi = match load(in DXGI_DLL, SEARCH_SYSTEM32) {
+    let dxgi = match load_library(in DXGI_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
     };
@@ -1620,7 +1630,7 @@ fn query_fence_barriers(
 
 /// Queries enhanced barrier support on the default Windows D3D12 adapter.
 pub fn probe_enhanced_barriers() -> Result[bool, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
     };
@@ -1644,7 +1654,7 @@ pub fn probe_native_fence(initial: u64) -> Result[u64, FenceProbeError] eff [Ffi
     if initial == D3D12_DEVICE_REMOVED_VALUE {
         return Result::Err(FenceProbeError::InvalidInitialValue);
     }
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
     };
@@ -3924,7 +3934,7 @@ fn poll_recorded_signals(
 }
 
 fn poll_native_submission(
-    inout progress: NativeSubmissionProgress,
+    inout progress.{next, signals}: NativeSubmissionProgress,
     event_budget: u64,
     inout observed: ChunkSeq[ObservedQueueSignal],
 ) -> Result[bool, FenceProbeError] eff [Ffi[IgnisWin32]] {
@@ -4029,7 +4039,7 @@ fn await_graph_fence_packet(
 }
 
 fn retire_recorded_submission_iocp(
-    inout progress: NativeSubmissionProgress,
+    inout progress.{next, signals}: NativeSubmissionProgress,
     inout dispatcher: IocpDispatcher,
     inout observed: ChunkSeq[ObservedQueueSignal],
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
@@ -4085,13 +4095,14 @@ fn submit_recorded_batches(
     in barriers: Slice[RecordedBarrierBatch],
 ) -> Result[NativeSubmissionProgress, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let mut submitted = ChunkSeq::new[u64]();
+    submitted.resize(queues.len(), 0);
     let queue_count = wrapping_u32(queues.len());
     for i in 0..queues.len() {
         let binding = match queues.try_get(i) {
             Option::Some(binding) => binding,
             Option::None => return Result::Err(FenceProbeError::InvalidInterface),
         };
-        submitted.push(completed_value(binding.fence)?);
+        submitted.try_set(i, completed_value(binding.fence)?);
     }
     let mut submission = prepare_recorded_submission(
         queue_count,
@@ -4247,16 +4258,30 @@ fn release_if_present(object: u64) -> bool eff [Ffi[IgnisWin32]] {
 /// terminal signal from the direct queue.
 pub fn probe_cross_queue_fences() -> Result[u64, FenceProbeError]
     eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let (value, _) = run_cross_queue_probe(Option::None)?;
+    Result::Ok(value)
+}
+
+fn run_cross_queue_probe(
+    payload: Option[u64]
+) -> Result[(u64, ChunkSeq[ObservedQueueSignal]), FenceProbeError]
+    eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let mut signals = ChunkSeq::new[ObservedQueueSignal]();
-    let commands = cross_queue_commands(false);
-    probe_cross_queue(Option::None, in commands.as_slice(), inout signals)
+    let readback = match payload {
+        Option::Some(value) => probe_cross_queue_copy_signals(value, inout signals)?,
+        Option::None => {
+            let commands = cross_queue_commands(false);
+            probe_cross_queue(Option::None, in commands.as_slice(), inout signals)?
+        },
+    };
+    Result::Ok((readback, signals))
 }
 
 /// Copies through a copy queue and a direct queue with a GPU-side dependency.
 pub fn probe_cross_queue_copy(value: u64) -> Result[u64, FenceProbeError]
     eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
-    probe_cross_queue_copy_signals(value, inout signals)
+    let (readback, _) = run_cross_queue_probe(Option::Some(value))?;
+    Result::Ok(readback)
 }
 
 /// Reads back a copied word and reports the original queue signals. A caller
@@ -4306,14 +4331,18 @@ pub fn poll_cross_queue_readback(
 /// same linear submission when another poll is needed, without waiting.
 pub fn try_finish_cross_queue_readback(
     sink pending: PendingCrossQueueReadback
-) -> CrossQueueReadbackOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+) -> CrossQueueReadbackOutcome eff [Ffi[IgnisWin32]] {
     if pending.progress.next != pending.progress.signals.len() {
         return CrossQueueReadbackOutcome::ReadbackPending(pending);
     }
-    let mut observed = ChunkSeq::new[ObservedQueueSignal]();
-    CrossQueueReadbackOutcome::ReadbackFinished(finish_cross_queue_readback(
-        sink pending,
-        inout observed,
+    let PendingCrossQueueReadback { module, device, objects, queues, progress } = pending;
+    CrossQueueReadbackOutcome::ReadbackFinished(collect_cross_queue_readback(
+        module,
+        device,
+        objects,
+        in queues.as_slice(),
+        in progress,
+        Result::Ok(()),
     ))
 }
 
@@ -4431,7 +4460,7 @@ fn begin_cross_queue_readback(
     in prefix: Slice[CopyPlanCommand],
     in commands: Slice[CopyPlanCommand],
 ) -> Result[PendingCrossQueueReadback, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
     };
@@ -4509,7 +4538,7 @@ fn release_cross_queue_readback(
 }
 
 pub fn probe_windows_runtime() -> WindowsRuntime eff [Ffi[IgnisWin32]] {
-    let device = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let device = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => {
             let device = check_device(module);
             let _ = IgnisWin32::FreeLibrary(module);
@@ -5127,7 +5156,7 @@ fn open_agility_device_with_features(
     in iid: Guid,
     work_graph_experiments: bool,
 ) -> Result[(u64, u64), FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
     };
@@ -6333,21 +6362,25 @@ pub fn execute_agility_timed_transfer_graph(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal],
 ) -> Result[TimedCopyReadback, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    let mut selected = ChunkSeq::new[u64]();
-    selected.push(pass_index);
-    let (_, timings) = execute_agility_profiled_transfer_graph(
-        sdk,
-        in sdk_path,
-        in selected.as_slice(),
-        in queues,
-        in resources,
-        in passes,
-        in commands,
-        in batches,
-        in barriers,
-        readback,
-        inout signals,
-    )?;
+    // One u64 timestamp selection.
+    let result = region selection(cap = 8) {
+        let mut selected = selection.seq[u64]();
+        selected.push(pass_index);
+        execute_agility_profiled_transfer_graph(
+            sdk,
+            in sdk_path,
+            in selected.as_slice(),
+            in queues,
+            in resources,
+            in passes,
+            in commands,
+            in batches,
+            in barriers,
+            readback,
+            inout signals,
+        )
+    };
+    let (_, timings) = result?;
     match timings.try_get(0) {
         Option::Some(timing) => Result::Ok(timing.readback),
         Option::None => Result::Err(FenceProbeError::InvalidInterface),
@@ -6399,6 +6432,7 @@ pub fn execute_agility_profiled_transfer_graph(
     let (module, device) = open_agility_device_iid(sdk, in sdk_path, in iid)?;
     let mut targets = ChunkSeq::new[GraphTimestampTarget]();
     let mut heaps = ChunkSeq::new[u64]();
+    heaps.resize(pass_indices.len(), 0);
     let mut result: Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] = Result::Err(
         FenceProbeError::InvalidInterface
     );
@@ -6409,7 +6443,7 @@ pub fn execute_agility_profiled_transfer_graph(
         };
         match create_cpu_timestamp_heap(device, selection.kind) {
             Result::Ok(heap) => {
-                heaps.push(heap);
+                heaps.try_set(i, heap);
                 targets.push(GraphTimestampTarget { heap, pass_index: selection.pass_index });
             },
             Result::Err(error) => {
@@ -6418,7 +6452,7 @@ pub fn execute_agility_profiled_transfer_graph(
             },
         }
     }
-    if heaps.len() == pass_indices.len() {
+    if targets.len() == pass_indices.len() {
         let shader = ChunkSeq::new[u8]();
         let inputs = ChunkSeq::new[SharedGraphInput]();
         let imported = ChunkSeq::new[BufferGraphImportedBuffer]();
@@ -6718,7 +6752,7 @@ fn probe_gpu_copy_plan_at(
     force_legacy: bool,
     terminal: u64,
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
     };
@@ -6862,7 +6896,10 @@ pub linear struct StorageCpuFallbackRuntime {
 /// Opts the process into the built-in CPU path before creating any factory.
 pub fn open_storage_cpu_fallback_runtime() -> Result[StorageCpuFallbackRuntime, StorageNativeError]
     eff [Ffi[IgnisWin32]] {
-    let module = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let module = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
     };
@@ -7020,7 +7057,10 @@ pub fn compress_storage_gdeflate(in source: Slice[u8]) -> Result[ChunkSeq[u8], S
     if source.is_empty() || source.len() > STORAGE_REQUEST_SIZE_MAX {
         return Result::Err(StorageNativeError::InvalidRequestSize);
     }
-    let module = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let module = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
     };
@@ -7216,11 +7256,14 @@ fn query_storage_on_device(d3d12: u64, storage: u64) -> Result[u32, StorageNativ
 /// Queries the GDeflate flags of a live file-source IDStorageQueue2 on the
 /// default D3D12 adapter.
 pub fn probe_storage_gdeflate() -> Result[u32, StorageNativeError] eff [Ffi[IgnisWin32]] {
-    let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let storage = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
     };
-    let d3d12 = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let d3d12 = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => {
             let _ = IgnisWin32::FreeLibrary(storage);
@@ -8154,7 +8197,10 @@ fn begin_agility_storage_file_resource(
     {
         return Result::Err(StorageNativeError::InvalidRequestSize);
     }
-    let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let storage = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
     };
@@ -10497,7 +10543,10 @@ pub fn open_storage_buffer_pool(
         Result::Ok(port) => port,
         Result::Err(error) => return Result::Err(StorageNativeError::CompletionPortFailed(error)),
     };
-    let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let storage = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(module) => module,
         Result::Err(error) => {
             iocp_close(in port);
@@ -11573,7 +11622,10 @@ pub fn open_storage_texture_session_with_policies(
     heap_policy: StorageHeapPolicy,
     decompression_policy: StorageGDeflatePolicy,
 ) -> Result[StorageTextureSession, StorageNativeError] eff [Ffi[IgnisWin32]] {
-    let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let storage = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(storage) => storage,
         Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
     };
@@ -11750,7 +11802,10 @@ pub fn enable_graph_storage(
         graph.storage.decompression_policy = policy;
         return Result::Ok(());
     }
-    let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let storage = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(storage) => storage,
         Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
     };
@@ -11814,7 +11869,10 @@ pub fn begin_session_storage_texture_load(
     {
         return Result::Err(StorageNativeError::InvalidRequestSize);
     }
-    let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let storage = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(storage) => storage,
         Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
     };
@@ -12589,7 +12647,7 @@ fn storage_device(
     if sampling {
         return open_agility_device(sdk_version, in sdk_path);
     }
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
     };
@@ -12679,7 +12737,7 @@ pub fn probe_warp_storage_sampling_uses_direct_heap(
     {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) =>
             return Result::Err(ShaderDeliveryError::DeliveryRuntime(
@@ -12822,7 +12880,10 @@ fn probe_storage_words_with_shader(
             _ => return Result::Err(StorageNativeError::InvalidRequestSize),
         }
     }
-    let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let storage = match load_library(
+        in DIRECT_STORAGE_DLL,
+        SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+    ) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
     };
@@ -13442,7 +13503,7 @@ pub fn open_verified_compute_session(
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
     let dxil = take_verified_dxil(sink shader);
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) =>
             return Result::Err(ShaderDeliveryError::DeliveryRuntime(
@@ -13891,7 +13952,7 @@ fn run_compute_pipeline_cache(
     in dxil: Slice[u8],
     statistics: bool,
 ) -> Result[PipelineCacheReport, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) =>
             return Result::Err(ShaderDeliveryError::DeliveryRuntime(
@@ -14397,7 +14458,7 @@ pub fn open_cached_graphics_session(
     if !stages {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) =>
             return Result::Err(ShaderDeliveryError::DeliveryRuntime(
@@ -14964,7 +15025,7 @@ fn store_shader_database(
     if key.is_empty() || key.len() > STORAGE_REQUEST_SIZE_MAX || dxil.is_empty() {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+    let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) =>
             return Result::Err(ShaderDeliveryError::DeliveryRuntime(
@@ -15123,7 +15184,7 @@ pub fn compile_native_dxc(
     if length == 0 || length > DXC_MAX_SOURCE_BYTES {
         return Result::Err(DxcError::DxcInvalidSource);
     }
-    let module = match load(in DXC_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+    let module = match load_library(in DXC_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(DxcError::DxcUnavailable(error)),
     };
@@ -19136,21 +19197,22 @@ fn valid_mesh_copy_handoff(
     in batches: Slice[BufferGraphBarrierBatch],
     in barriers: Slice[CopyPlanBarrier],
 ) -> bool {
-    let mut initial = ChunkSeq::new[u64]();
+    let mut known = ChunkSeq::new[u64]();
+    known.resize(queues.len(), 0);
     for i in 0..queues.len() {
         let Option::Some(queue) = queues.try_get(i) else {
             return false;
         };
-        initial.push(queue.initial_fence);
+        known.try_set(i, queue.initial_fence);
     }
     let Result::Ok(order) = queue_submission_order_after(
         wrapping_u32(queues.len()),
         in commands,
-        in initial.as_slice(),
+        in known.as_slice(),
     ) else {
         return false;
     };
-    let mut known = ChunkSeq::new[u64]();
+    known.clear();
     known.resize(queues.len(), 0);
     let mut signals = ChunkSeq::new[MeshHandoffSignal]();
     let mut epoch: u64 = 0;
@@ -19685,7 +19747,7 @@ test {
 
     // @case storage_eviction_uses_native_fences()
     fn storage_eviction_uses_native_fences() -> bool eff [Ffi[IgnisWin32]] {
-        let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+        let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
             Result::Ok(value) => value,
             Result::Err(_) => return false,
         };
@@ -20022,7 +20084,7 @@ test {
 
     // @case d3d12_copy_compute_direct_timelines()
     fn native_copy_compute_direct_timelines() -> bool eff [Ffi[IgnisWin32]] {
-        let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+        let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
             Result::Ok(module) => module,
             Result::Err(_) => return false,
         };

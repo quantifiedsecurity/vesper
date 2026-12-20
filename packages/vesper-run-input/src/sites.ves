@@ -13,7 +13,17 @@ use @vesper/check-data::types::{
     default_type,
     display,
 };
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    add,
+    inc,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    w,
+};
 use @vesper/check-layout::{layout_of, layouts_new};
 use @vesper/ir-opt::view::{FnView, fn_view};
 use @vesper/place-ir::{FnRow, InstRow, Program};
@@ -316,8 +326,7 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
         // (value, instruction) of every `TryGet` view in the function.
-        let mut view_values = ChunkSeq::new[u64]();
-        let mut view_insts = ChunkSeq::new[u64]();
+        let mut definitions = ChunkSeq::new[ViewDefinition]();
         for bi in f.b0..add(f.b0, f.bc) {
             let b = program.block(bi);
             for ii in b.i0..add(b.i0, b.ic) {
@@ -326,13 +335,12 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
                     let pool = program.pool_row(program.op(inst.a));
                     let label = pool.label;
                     if names.spells(label, in TRY_GET.as_bytes()) {
-                        view_values.push(w(inst.dest));
-                        view_insts.push(ii);
+                        definitions.push(ViewDefinition { value: w(inst.dest), instruction: ii });
                     }
                 }
             }
         }
-        if view_values.is_empty() {
+        if definitions.is_empty() {
             continue;
         }
         for bi in f.b0..add(f.b0, f.bc) {
@@ -351,9 +359,9 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
                 }
                 let value = program.op(inst.a);
                 let mut def = MISSING_DECL;
-                for k in 0..view_values.len() {
-                    if view_values.try_get(k).unwrap_or(MISSING_DECL) == value {
-                        def = view_insts.try_get(k).unwrap_or(MISSING_DECL);
+                for binding in definitions {
+                    if binding.value == value {
+                        def = binding.instruction;
                     }
                 }
                 if def == MISSING_DECL {
@@ -593,8 +601,9 @@ fn handle_site(
     }
     let names = sorted_names(in l.ctx.names, inout free);
     let mut args = ChunkSeq::new[u32]();
+    args.resize(h.arg_ty_count, 0);
     for i in 0..h.arg_ty_count {
-        args.push(n32(l.ast.x(add(h.arg_ty_start, i))));
+        let _ = args.try_set(i, n32(l.ast.x(add(h.arg_ty_start, i))));
     }
     let key = instance_key(inout l, h.eff_name, in args);
     let mut flags: u64 = 0;
@@ -742,8 +751,9 @@ fn call_site(
     let at = add(inc(args_at), l.program.op(args_at) *% ARG_WORDS);
     let count = l.program.op(at);
     let mut types = ChunkSeq::new[u32]();
+    types.resize(count, 0);
     for i in 0..count {
-        types.push(n32(l.program.op(add(inc(at), i))));
+        let _ = types.try_set(i, n32(l.program.op(add(inc(at), i))));
     }
     let key = instance_key(inout l, effect, in types);
     words.push(global);
@@ -1010,29 +1020,32 @@ pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
                     // The closure's captured names and lifted body, as the
                     // Rust encoding writes them; the body is an edge so its
                     // own sites are checked.
-                    let mut row = ChunkSeq::new[u64]();
-                    if let Option::Some(body) = closure_body_row(in l, inst, inout row) {
+                    let mark = s.words.len();
+                    s.words.push(global);
+                    if let Option::Some(body) = closure_body_row(in l, inst, inout s.words) {
                         let slot = u32_at(in rows, w(body));
                         if slot != 0 {
                             s.edges.push(w(slot -% 1));
-                            s.words.push(global);
-                            s.words.extend(in row.as_slice());
                             ready = true;
                         }
                     }
+                    if !ready {
+                        s.words.truncate(mark);
+                    }
                 } else if inst.op == Op::Try {
                     let ty = view.vtype(l.program.op(inst.a));
-                    let mut args = ChunkSeq::new[u32]();
+                    let mut args = take_vector[u32](inout l.ctx.types.work.ids);
                     if ty != MISSING_NAME {
                         let node = l.ctx.types.node(ty);
                         if node.kind == TyKind::Named
                             && w(node.n) == RESULT_ARITY
                             && l.ctx.names.spells(node.name, in RESULT_NAME.as_bytes())
                         {
-                            args.push(l.ctx.types.arg(ty, RESULT_ERROR_ARG));
+                            args.resize(1, l.ctx.types.arg(ty, RESULT_ERROR_ARG));
                         }
                     }
                     let key = instance_key(inout l, fail, in args);
+                    return_vector[u32](inout l.ctx.types.work.ids, sink args);
                     s.words.push(global);
                     s.words.push(SITE_TRY);
                     s.words.push(key);
@@ -1047,4 +1060,9 @@ pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
         }
     }
     s
+}
+
+copy struct ViewDefinition {
+    value: u64,
+    instruction: u64,
 }

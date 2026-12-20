@@ -24,7 +24,7 @@ use self::doc_links::{
     facts_from_source,
     read_doc_facts,
 };
-use self::json::{pack, put, put_bytes, put_string, put_u64};
+use self::json::{pack, pack_reusing, put, put_bytes, put_string, put_u64};
 use self::proof::proof_models;
 pub use self::proof::{proof_models_bytes};
 use self::ownership::{lens_facts, lens_requests, lens_view};
@@ -139,7 +139,7 @@ fn error(code: u64, e: SpanError) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u8]();
     r#out.push(69);
     put_error(inout r#out, code, e);
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 fn plain_error(code: u64) -> ChunkSeq[u64] {
@@ -200,41 +200,43 @@ fn symbols_json_body(
     let mut remaining = MAX_OUTPUT_BYTES;
     let mut total: u64 = 2;
     body.push(91);
-    let mut symbol_json = ChunkSeq::new[u8]();
     for i in 0..decl_count(in index) {
         if decl_name_len(in index, i) > remaining {
             err_code = ERR_OUTPUT_BYTES;
             err_span = SpanError::InvalidLimits;
             return false;
         }
-        symbol_json.clear();
-        if !symbol(inout symbol_json, inout index, i, in uri, false) {
+        let before = body.len();
+        if i > 0 {
+            body.push(44);
+        }
+        let start = body.len();
+        if !symbol(inout body, inout index, i, in uri, false) {
+            body.truncate(before);
             err_code = ix_err(in index);
             err_span = ix_span_err(in index);
             return false;
         }
-        let n = symbol_json.len();
+        let n = body.len() -% start;
         if n >= remaining {
+            body.truncate(before);
             err_code = ERR_OUTPUT_BYTES;
             err_span = SpanError::InvalidLimits;
             return false;
         }
         remaining = remaining -% (n +% 1);
         if i > 0 {
-            body.push(44);
             total = total +% 1;
         }
         total = total +% n;
-        if hierarchical {
-            put_bytes(inout body, in symbol_json.as_slice());
-        } else {
-            symbol_json.clear();
-            if !symbol(inout symbol_json, inout index, i, in uri, true) {
+        if !hierarchical {
+            body.truncate(start);
+            if !symbol(inout body, inout index, i, in uri, true) {
+                body.truncate(before);
                 err_code = ix_err(in index);
                 err_span = ix_span_err(in index);
                 return false;
             }
-            put_bytes(inout body, in symbol_json.as_slice());
         }
     }
     if total > MAX_OUTPUT_BYTES {
@@ -250,22 +252,21 @@ fn symbols_json_body(
 // hierarchical shape or the session's legacy `SymbolInformation` shape,
 // appended to `out` as `R<json>` or `E<error>`.
 fn symbols_answer(inout r#out: ChunkSeq[u8], inout index: Ix, in uri: Str, hierarchical: bool) {
-    let mut body = ChunkSeq::new[u8]();
+    let start = r#out.len();
+    r#out.push(82);
     let mut err_code: u64 = ERR_NONE;
     let mut err_span = SpanError::InvalidLimits;
     if !symbols_json_body(
-        inout body,
+        inout r#out,
         inout index,
         in uri,
         hierarchical,
         inout err_code,
         inout err_span,
     ) {
+        r#out.truncate(start);
         put_error_answer(inout r#out, err_code, err_span);
-        return;
     }
-    r#out.push(82);
-    put_bytes(inout r#out, in body.as_slice());
 }
 
 pub fn default_index_limits() -> Limits {
@@ -326,7 +327,7 @@ pub fn lsp_document_symbols(in input: Str) -> ChunkSeq[u64] {
     let mut index = index_new(sink src, in limits);
     let mut r#out = ChunkSeq::new[u8]();
     symbols_answer(inout r#out, inout index, in uri, hierarchical);
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // Task "symbols kept": the "symbols" words with a repeat count `n` after
@@ -354,7 +355,7 @@ pub fn lsp_document_symbols_kept(in input: Str) -> ChunkSeq[u64] {
         }
         symbols_answer(inout r#out, inout index, in uri, hierarchical);
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // The answer to one definition request on `index` (after the URI check),
@@ -549,7 +550,7 @@ pub fn lsp_definition(in input: Str) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u8]();
     let none = doc_facts_new();
     definition_answer(inout r#out, inout index, in uri, line, character, in none, false);
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // Task "definitions": `definition` for many cursors on one document whose
@@ -601,7 +602,7 @@ pub fn lsp_definitions(in input: Str) -> ChunkSeq[u64] {
         let character = wrapping_u32(word(in bytes, inout cursors));
         definition_answer(inout r#out, inout index, in uri, line, character, in facts, has_facts);
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // Task "workspace": the ten index-limit words, the query length and the
@@ -650,30 +651,31 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
             if (decl_name_len(in index, i) +% uri.len()) > remaining {
                 return plain_error(ERR_OUTPUT_BYTES);
             }
-            let mut symbol_json = ChunkSeq::new[u8]();
+            if count > 0 {
+                r#out.push(44);
+            }
+            let start = r#out.len();
             let (sel_start, sel_end) = decl_selection(in index, i);
-            put(inout symbol_json, in "{\"kind\":");
-            put_u64(inout symbol_json, decl_kind(in index, i));
-            put(inout symbol_json, in ",\"location\":{\"range\":");
-            if !put_source_range(inout symbol_json, inout index, sel_start, sel_end) {
+            put(inout r#out, in "{\"kind\":");
+            put_u64(inout r#out, decl_kind(in index, i));
+            put(inout r#out, in ",\"location\":{\"range\":");
+            if !put_source_range(inout r#out, inout index, sel_start, sel_end) {
                 return error(ix_err(in index), ix_span_err(in index));
             }
-            put(inout symbol_json, in ",\"uri\":");
-            put_string(inout symbol_json, in uri.as_bytes());
-            put(inout symbol_json, in "},\"name\":");
-            put_name_string(inout symbol_json, in index, decl_name(in index, i));
-            symbol_json.push(125);
-            let n = symbol_json.len();
+            put(inout r#out, in ",\"uri\":");
+            put_string(inout r#out, in uri.as_bytes());
+            put(inout r#out, in "},\"name\":");
+            put_name_string(inout r#out, in index, decl_name(in index, i));
+            r#out.push(125);
+            let n = r#out.len() -% start;
             if n >= remaining {
                 return plain_error(ERR_OUTPUT_BYTES);
             }
             remaining = remaining -% (n +% 1);
             if count > 0 {
-                r#out.push(44);
                 total = total +% 1;
             }
             total = total +% n;
-            put_bytes(inout r#out, in symbol_json.as_slice());
             count = count +% 1;
         }
     }
@@ -681,7 +683,7 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
         return plain_error(ERR_OUTPUT_BYTES);
     }
     r#out.push(93);
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 pub fn workspace_symbol_query_ok(in query: Slice[u8]) -> bool {
@@ -727,30 +729,34 @@ pub fn workspace_symbols_doc(
         if (decl_name_len(in index, i) +% uri_s.len()) > remaining {
             return false;
         }
-        let mut symbol_json = ChunkSeq::new[u8]();
+        let before = r#out.len();
+        if count > 0 {
+            r#out.push(44);
+        }
+        let start = r#out.len();
         let (sel_start, sel_end) = decl_selection(in index, i);
-        put(inout symbol_json, in "{\"kind\":");
-        put_u64(inout symbol_json, decl_kind(in index, i));
-        put(inout symbol_json, in ",\"location\":{\"range\":");
-        if !put_source_range(inout symbol_json, inout index, sel_start, sel_end) {
+        put(inout r#out, in "{\"kind\":");
+        put_u64(inout r#out, decl_kind(in index, i));
+        put(inout r#out, in ",\"location\":{\"range\":");
+        if !put_source_range(inout r#out, inout index, sel_start, sel_end) {
+            r#out.truncate(before);
             return false;
         }
-        put(inout symbol_json, in ",\"uri\":");
-        put_string(inout symbol_json, in uri_s.as_bytes());
-        put(inout symbol_json, in "},\"name\":");
-        put_name_string(inout symbol_json, in index, decl_name(in index, i));
-        symbol_json.push(125);
-        let n = symbol_json.len();
+        put(inout r#out, in ",\"uri\":");
+        put_string(inout r#out, in uri_s.as_bytes());
+        put(inout r#out, in "},\"name\":");
+        put_name_string(inout r#out, in index, decl_name(in index, i));
+        r#out.push(125);
+        let n = r#out.len() -% start;
         if n >= remaining {
+            r#out.truncate(before);
             return false;
         }
         remaining = remaining -% (n +% 1);
         if count > 0 {
-            r#out.push(44);
             total = total +% 1;
         }
         total = total +% n;
-        put_bytes(inout r#out, in symbol_json.as_slice());
         count = count +% 1;
     }
     total <= MAX_OUTPUT_BYTES
@@ -818,7 +824,7 @@ pub fn lsp_hovers(in input: Str) -> ChunkSeq[u64] {
             put_error_answer(inout r#out, code, ix_span_err(in index));
         }
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // One hover of the Vesper session: the checker's context
@@ -1029,7 +1035,7 @@ pub fn lsp_anvil_actions(in input: Str) -> ChunkSeq[u64] {
             in b[args_at..args_end],
         );
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // Task "macro preview": `vesper/macroPreview` (macro_preview.ves). The
@@ -1045,7 +1051,7 @@ pub fn lsp_macro_preview(in input: Str) -> ChunkSeq[u64] {
     for k in 0..rounds {
         macro_preview(inout r#out, inout tree, in b, r.pos);
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // `recovery::gate_answer`: the recovery gate of a damaged document,
@@ -1059,7 +1065,7 @@ pub fn lsp_recovery_gate(in input: Str) -> ChunkSeq[u64] {
     for k in 0..rounds {
         recovery_gate(inout r#out, inout unavailable, in b, r.pos);
     }
-    pack(in r#out.as_slice())
+    pack_reusing(sink r#out, sink unavailable)
 }
 
 // `database::signature_answer`: the checked signature snapshot,
@@ -1074,7 +1080,7 @@ pub fn lsp_signature(in input: Str) -> ChunkSeq[u64] {
     for k in 0..rounds {
         signature(inout r#out, inout headers, inout keys, in b, r.pos);
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // `lint::preflight_answer`: the lexical budgets of `vesper lint`,
@@ -1087,7 +1093,7 @@ pub fn lsp_lint_preflight(in input: Str) -> ChunkSeq[u64] {
     for k in 0..rounds {
         lint_preflight(inout r#out, in b, r.pos);
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // `doc_target` answers this when the reference analysis failed (the error code is in `err`).
@@ -1124,7 +1130,7 @@ pub fn lsp_semantic_tokens(in input: Str) -> ChunkSeq[u64] {
             Option::None => r#out.push(ANSWER_DEFERRED),
         }
     }
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // The `SemanticTokensLegend` of the semantic tokens, as `R<json>`.
@@ -1133,7 +1139,7 @@ pub fn lsp_semantic_tokens_legend(in input: Str) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u8]();
     r#out.push(ANSWER_RESULT);
     semantic_tokens_legend(inout r#out);
-    pack(in r#out.as_slice())
+    pack(sink r#out)
 }
 
 // `document.index().span(selection)` under the editor's default index limits:
