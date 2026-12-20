@@ -7016,7 +7016,7 @@ fn main() -> u64 {
     [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`crates/vesper-silicon/vesper`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
     [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`crates/vesper-ebpf/vesper` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
     [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether` (`crates/vesper-aether/vesper` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
-    [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`crates/vesper-vault/vesper` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
+    [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`packages/vesper-vault` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
     [#link(<ch-28>)[Chapter 31]], [Vesper Aegis (Confidential Computing)], [`@vesper/aegis` (`packages/vesper-aegis`, self-hosted Vesper): TDX / SEV-SNP / CCA quotes, `HostBounceGrant` single-fetch DMA],
   ),
   kind: table,
@@ -7456,7 +7456,7 @@ theorem fork_clones_nonce_disjoint (start i j cᵢ cⱼ : Nat) (ne : i ≠ j)
 <ch-27>
 #chapter-deck[Secret Tracking, Timing Controls, Zeroization, and Nonce Ownership]
 
-*Vesper Vault* (`@vesper/vault`, self-hosted in `crates/vesper-vault/vesper` over the thin `vesper-crypto-sys` C-ABI shim) covers AEAD framing, post-quantum key establishment, and secret-memory handling. It complements the TLS bridge in #link(<ch-33-1>)[Section 36.1]. The design combines linear `NonceTicket` values, SSA taint checks (`eff [ConstTime]`), hardware timing controls (`DIT` and `DOITM`), `SecretSlab` zeroization, and Lean 4 bit-blasting. Each mechanism addresses a distinct threat; the draft does not establish complete timing-leak resistance or physical secret erasure.
+*Vesper Vault* (`@vesper/vault`, self-hosted in `packages/vesper-vault` over the thin `vesper-crypto-sys` C-ABI shim) covers AEAD framing, post-quantum key establishment, and secret-memory handling. It complements the TLS bridge in #link(<ch-33-1>)[Section 36.1]. The design combines linear `NonceTicket` values, SSA taint checks (`eff [ConstTime]`), hardware timing controls (`DIT` and `DOITM`), `SecretSlab` zeroization, and Lean 4 bit-blasting. Each mechanism addresses a distinct threat; the draft does not establish complete timing-leak resistance or physical secret erasure.
 
 === 30.1 Constant-Time Execution, Secret Zeroization, and Nonce Guarantees
 <ch-27-1>
@@ -7617,7 +7617,7 @@ theorem tagKernel_ct (fuel : Nat) (s₁ s₂ : State) (h : LowEq tagΓ s₁ s₂
 
 === 30.5 Constant-Time SSA Taint Verifier and Crypto Shim Boundary (`@vesper/vault`)
 <ch-27-5>
-`@vesper/vault` (`crates/vesper-vault/vesper`) owns AEAD framing, `X25519MLKEM768` KEM orchestration, constant-time tag verification, and the two-phase `eff [ConstTime]` verifier, while low-level field/permutation primitives sit behind `vesper-crypto-sys` (~1.5k lines over vetted RustCrypto/`libcrux`/`dalek` or BoringSSL/`aws-lc`). Phase 1 propagates secret taint forward from `Sec*` parameters and `SecretSlab` loads across ALU, bitwise-select, and memory-value edges (clearing taint only at explicit `declassify_bool` nodes) to reject secret-tainted branch predicates, load/store addresses, and variable-latency `udiv`/`sdiv`/`rem` opcodes; Phase 2 audits post-regalloc machine blocks to verify that `ct_select` lowered to `cmov`/`csel` rather than conditional jumps and that any spilled `Sec*` stack slots are zero-scrubbed before epilogue return.
+`@vesper/vault` (`packages/vesper-vault`) owns AEAD framing, `X25519MLKEM768` KEM orchestration, constant-time tag verification, and the two-phase `eff [ConstTime]` verifier, while low-level field/permutation primitives sit behind `vesper-crypto-sys` (~1.5k lines over vetted RustCrypto/`libcrux`/`dalek` or BoringSSL/`aws-lc`). Phase 1 propagates secret taint forward from `Sec*` parameters and `SecretSlab` loads across ALU, bitwise-select, and memory-value edges (clearing taint only at explicit `declassify_bool` nodes) to reject secret-tainted branch predicates, load/store addresses, and variable-latency `udiv`/`sdiv`/`rem` opcodes; Phase 2 audits post-regalloc machine blocks to verify that `ct_select` lowered to `cmov`/`csel` rather than conditional jumps and that any spilled `Sec*` stack slots are zero-scrubbed before epilogue return.
 
 
 == 31. Vesper Aegis: Hardware Confidential Computing and Enclaves

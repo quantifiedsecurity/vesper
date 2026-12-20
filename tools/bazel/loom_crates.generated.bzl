@@ -781,12 +781,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-sim-session": [
-        struct(
-            name = "port_package",
-            directory = "port",
-        ),
-    ],
     "crates/vesper-simd": [
         struct(
             name = "hybrid_native_package",
@@ -832,13 +826,6 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-        ),
-    ],
-    "crates/vesper-vault": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-crypto:package"],
         ),
     ],
 }
