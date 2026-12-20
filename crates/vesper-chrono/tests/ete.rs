@@ -9,12 +9,8 @@ use vesper_chrono::ete::{
 // Pass Vesper's typed result on to the existing reconstruction tests.
 // Check the complete Rust result first, including failures.
 fn decode_elements(bytes: &[u8]) -> Result<Vec<EteElementAt>, EteError> {
-    let actual = vesper_chrono::trace::decode_elements(bytes, false);
-    assert_eq!(
-        actual,
-        vesper_chrono::ete::decode_elements(bytes),
-        "{bytes:02x?}"
-    );
+    let actual = vesper_chrono::ete::decode_elements(bytes);
+    assert_eq!(actual, EteDecoder::new(bytes).collect(), "{bytes:02x?}");
     actual
 }
 

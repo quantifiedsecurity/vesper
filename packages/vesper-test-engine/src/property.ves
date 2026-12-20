@@ -21,10 +21,28 @@ use @vesper/run::{
     evaluate_args,
     int_val,
 };
-use @vesper/run-input::checked_ir_bytes;
+use @vesper/run-input::{checked_ir_bytes, entry_code_bytes};
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-runner::util::push_decimal;
-use super::tests::{PIN_ARG_WORDS, PIN_BOOL, PIN_INT};
+use super::tests::{
+    PIN_ARG_WORDS,
+    PIN_BOOL,
+    PIN_HIGH_WORD,
+    PIN_INT,
+    PIN_KIND_WORD,
+    PIN_LOW_WORD,
+    PIN_SIGN_WORD,
+};
+use super::verdicts::{
+    VERDICT_PROPERTY,
+    VerdictCache,
+    key_name,
+    key_new,
+    lookup,
+    put_number,
+    put_part,
+    store,
+};
 
 pub const DEFAULT_PROPERTY_CASES: u64 = 64;
 const DEFAULT_PROPERTY_SEED: u64 = 0x00c0ffee;
@@ -67,6 +85,8 @@ copy enum Carrier {
 
 pub enum PropertyResult {
     PropertyDone(bool, ChunkSeq[u8], bool, ChunkSeq[u8]),
+    // The message of a passing verdict the cache kept.
+    PropertyCached(ChunkSeq[u8]),
     PropertyDeclined,
 }
 
@@ -434,6 +454,15 @@ fn shrink_tape(
         let sign = if zigzag { orig & 1 } else { 0 };
         let mut lo: u64 = 0;
         let mut hi: u64 = if zigzag { orig >> 1 } else { orig };
+        // The search takes `lo` as passing. For a negative word that is -1,
+        // which the zero attempt above did not test.
+        if sign == 1 && hi > 0 {
+            let _ = cand.try_set(i, 1);
+            runs = runs +% 1;
+            if tape_fails(in bytes, in entry, in carriers, in cand.as_slice(), inout best_msg) {
+                hi = 0;
+            }
+        }
         loop {
             if (hi -% lo) <= 1 || runs >= DEFAULT_SHRINK_MAX_RUNS {
                 break;
@@ -511,10 +540,11 @@ fn pin_tape(in carriers: Slice[Carrier], in pins: Slice[u8], pin: u64) -> Option
     let first = WORD_BYTES *% (1 +% (pin *% carriers.len() *% PIN_ARG_WORDS));
     for k in 0..carriers.len() {
         let at = first +% (k *% PIN_ARG_WORDS *% WORD_BYTES);
-        let kind = pins.try_read_u64_le(at).unwrap_or(PIN_ARG_WORDS);
-        let sign = pins.try_read_u64_le(at +% WORD_BYTES).unwrap_or(0);
-        let high = pins.try_read_u64_le(at +% (2 *% WORD_BYTES)).unwrap_or(0);
-        let low = pins.try_read_u64_le(at +% (3 *% WORD_BYTES)).unwrap_or(0);
+        let kind = pins.try_read_u64_le(at +% (PIN_KIND_WORD *% WORD_BYTES))
+            .unwrap_or(PIN_ARG_WORDS);
+        let sign = pins.try_read_u64_le(at +% (PIN_SIGN_WORD *% WORD_BYTES)).unwrap_or(0);
+        let high = pins.try_read_u64_le(at +% (PIN_HIGH_WORD *% WORD_BYTES)).unwrap_or(0);
+        let low = pins.try_read_u64_le(at +% (PIN_LOW_WORD *% WORD_BYTES)).unwrap_or(0);
         let c = carriers.try_get(k).unwrap_or(Carrier::PropBool);
         if is_bool_carrier(c) {
             if kind != PIN_BOOL {
@@ -537,7 +567,8 @@ pub fn run_property(
     cases_n: u64,
     fuel: u64,
     in pins: Slice[u8],
-) -> PropertyResult {
+    in cache: VerdictCache,
+) -> PropertyResult eff [Ffi[StdFs]] {
     let bindings = empty_bindings();
     let bytes = match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
         Result::Ok(b) => b,
@@ -547,6 +578,22 @@ pub fn run_property(
         Option::Some(c) => c,
         Option::None => return PropertyResult::PropertyDeclined,
     };
+    // The verdict of the same program, declarations, count, fuel and pins.
+    let mut verdict_name = String::new();
+    if !cache.dir.is_empty() && !cache.declarations.is_empty() {
+        let mut key = key_new(VERDICT_PROPERTY);
+        put_part(inout key, in entry.as_bytes());
+        put_number(inout key, cases_n);
+        put_number(inout key, fuel);
+        put_part(inout key, in pins);
+        let code = entry_code_bytes(inout l, in entry);
+        put_part(inout key, in code.as_slice());
+        put_part(inout key, in cache.declarations.as_slice());
+        verdict_name = key_name(in key.as_slice());
+        if let Option::Some(message) = lookup(in cache.dir.as_slice(), in verdict_name.as_str()) {
+            return PropertyResult::PropertyCached(message);
+        }
+    }
     let total_cases = if cases_n > 0 {
         cases_n
     } else {
@@ -565,6 +612,13 @@ pub fn run_property(
         }
         match eval_case(in bytes.as_slice(), in entry, in drawn.vals.as_slice()) {
             EvalCase::CaseDeclined => return PropertyResult::PropertyDeclined,
+            EvalCase::CaseFuel => {
+                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                push_str(inout message, in "pinned case=(");
+                format_args_tuple(inout message, in carriers.as_slice(), in drawn.raw.as_slice());
+                push_str(inout message, in ") exhausted the fuel limit");
+                return PropertyResult::PropertyDone(false, message, false, ChunkSeq::new[u8]());
+            },
             EvalCase::CaseFail(failure) => {
                 let mut message = failure;
                 push_str(inout message, in "; pinned case=(");
@@ -636,5 +690,8 @@ pub fn run_property(
     push_str(inout ok_msg, in "ok (");
     push_decimal(inout ok_msg, generated_run);
     push_str(inout ok_msg, in " case(s))");
+    if !verdict_name.is_empty() {
+        store(in cache.dir.as_slice(), in verdict_name.as_str(), in ok_msg.as_slice());
+    }
     PropertyResult::PropertyDone(true, ok_msg, false, ChunkSeq::new[u8]())
 }

@@ -85,6 +85,7 @@ const UNDERSCORE: u8 = 95;
 const DOLLAR: u8 = 36;
 const SCRATCH_MARK: u8 = 83;
 const REPO_MARK: u8 = 82;
+const LINK_MARK: u8 = 76;
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
@@ -107,6 +108,27 @@ const PATH_SEPARATOR: u8 = 58;
 const KIND_TEXT: u8 = 116;
 // A file the run changed whose content the recording does not keep (a built program).
 const KIND_ANY: u8 = 120;
+// A file kept as the FNV-1a hash of its bytes, in sixteen lowercase hexadecimal digits: one
+// too large or too binary to keep, whose exact content still has to match.
+const KIND_HASH: u8 = 104;
+// A text file whose digit runs are masked in the recording and in the run: one with
+// measurements (timings, counts of a host) in it.
+const KIND_DIGITS: u8 = 100;
+// The mask key that masks every digit run.
+const EVERY_DIGIT: Str = "";
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const HASH_DIGITS: u64 = 16;
+const NIBBLE_RADIX: u64 = 16;
+const HEX_LETTER_FIRST: u64 = 10;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const HYPHEN: u8 = 45;
+// A result token `m<key>` says the output holds a measurement or a generated name: the
+// characters after each `key` (a time, a process id, a clock) are compared as one `#`. An
+// empty key masks every run of digits.
+const MASK_MARK: u8 = 109;
+const DIGIT_MASK: u8 = 35;
 const HEAD_BYTES: u64 = 4;
 // An ELF header up to and including `e_machine`, and a Mach-O header up to its CPU type.
 const ELF_HEAD_BYTES: u64 = 20;
@@ -116,6 +138,9 @@ const ELF_MAGIC_REST: Str = "ELF";
 const MACHO_MAGIC_FIRST: u8 = 207;
 const MACHO_MAGIC_REST: [u8; 3] = [250, 237, 254];
 const SOURCE_SUFFIX: Str = ".ves";
+const PAD_MARK: Str = "pad";
+const HOME_DIRECTORY: Str = "/.home/";
+const HOME_SHARED: Str = "root";
 // The argument tokens of a row: argv, files, stdin.
 const ARG_ARGV: u64 = 0;
 const ARG_FILES: u64 = 1;
@@ -125,7 +150,15 @@ const ARG_CWD: u64 = 3;
 const PATH_VARIABLE: Str = "PATH";
 const HOME_VARIABLE: Str = "HOME";
 const BUILD_UI_VARIABLE: Str = "VESPER_BUILD_UI";
+// The directory holding libvesper_crypto_sys.a, which a tool that checks signatures
+// links, and the variable a program run by an `exec` row finds the compiler in.
+const LINK_VARIABLE: Str = "VESPER_CRYPTO_SYS_DIR";
+const COMPILER_VARIABLE: Str = "VESPER_COMPILER";
 const BUILD_UI_VALUE: Str = "simple";
+// `vesper test` keeps verdicts under the home directory, which a replay shares
+// with every other: off, so a row answers the same on every run.
+const NO_TEST_CACHE_VARIABLE: Str = "VESPER_NO_TEST_CACHE";
+const NO_TEST_CACHE_VALUE: Str = "1";
 const SCRATCH_MARK_TEXT: Str = "$S";
 const REPO_MARK_TEXT: Str = "$R";
 
@@ -177,7 +210,7 @@ fn parse_decimal(in d: Slice[u8]) -> u64 {
 }
 
 // `arg` with `$S` and `$R` replaced by the directory and the repository.
-fn expand(in arg: Slice[u8], in dir: Str, in repo: Str) -> ChunkSeq[u8] {
+fn expand(in arg: Slice[u8], in dir: Str, in repo: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     let mut buf = ChunkSeq::new[u8]();
     let n = arg.len();
     let mut i: u64 = 0;
@@ -192,6 +225,13 @@ fn expand(in arg: Slice[u8], in dir: Str, in repo: Str) -> ChunkSeq[u8] {
             i = i +% 2;
         } else if b == DOLLAR && next == REPO_MARK {
             buf.extend(in repo.as_bytes());
+            i = i +% 2;
+        } else if b == DOLLAR && next == LINK_MARK {
+            // The directory of the native libraries a build links, when the
+            // environment names one; else nothing, so the build fails.
+            if let Option::Some(link) = var(in LINK_VARIABLE) {
+                buf.extend(in link.as_bytes());
+            }
             i = i +% 2;
         } else {
             buf.push(b);
@@ -252,6 +292,58 @@ fn put_file(in location: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     }
 }
 
+// The bytes of a file recorded as `NUL pad NUL head NUL fill NUL count NUL tail`: the head, the
+// fill byte `count` times, then the tail. A file too large to keep whole (a limit test's
+// input) is kept this way; any other recorded content is the file as it is.
+fn padded(in data: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let lead = PAD_MARK.len() +% 2;
+    if data.len() < lead
+        || byte(in data, 0) != NUL
+        || !data[1..(lead -% 1)].eq(in PAD_MARK.as_bytes())
+        || byte(in data, lead -% 1) != NUL
+    {
+        return Option::None;
+    }
+    let mut at = lead;
+    let (h0, h1) = next_text(in data, inout at);
+    let (f0, f1) = next_text(in data, inout at);
+    let (c0, c1) = next_text(in data, inout at);
+    let count = parse_decimal(in data[c0..c1]);
+    let mut whole = ChunkSeq::new[u8]();
+    whole.extend(in data[h0..h1]);
+    for _ in 0..count {
+        whole.push(byte(in data, f0));
+    }
+    if f1 > f0 && at <= data.len() {
+        whole.extend(in data[at..data.len()]);
+    }
+    Option::Some(whole)
+}
+
+// Makes the directory a row starts in below the scratch directory, which no file may have made.
+fn make_start_dir(in start: Slice[u8], in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs]] {
+    if start.is_empty()
+        || start.eq(in SCRATCH_MARK_TEXT.as_bytes())
+        || start.eq(in REPO_MARK_TEXT.as_bytes())
+    {
+        return true;
+    }
+    let expanded = expand(in start, in dir, in repo);
+    match String::from_utf8(in expanded.as_slice()) {
+        Option::Some(text) => {
+            handle Fail[IoError] in {
+                create_dir_all(in text.as_str());
+                true
+            } with {
+                return made => made,
+                raise(_, _) => false,
+            }
+        },
+        Option::None => false,
+    }
+}
+
 // Writes the recorded files into `dir`.
 fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let mut at: u64 = 0;
@@ -275,7 +367,12 @@ fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
             Option::Some(rel) => location.push_str(in rel.as_str()),
             Option::None => return false,
         }
-        ok = ok && put_file(in location.as_str(), in files[at..end]);
+        match padded(in files[at..end]) {
+            Option::Some(whole) => {
+                ok = ok && put_file(in location.as_str(), in whole.as_slice());
+            },
+            Option::None => ok = ok && put_file(in location.as_str(), in files[at..end]),
+        }
         at = end;
     }
     ok
@@ -289,10 +386,32 @@ fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [F
     }
 }
 
+// The home directory of a program an `exec` row runs: below the scratch directory, so a cache or
+// store it keeps there is part of the run, and one for each directory the row starts in, so the
+// rows of a session do not see each other's.
+fn home_of(in start: Slice[u8], in dir: Str) -> String {
+    let mut leaf_at: u64 = 0;
+    for i in 0..start.len() {
+        if byte(in start, i) == SLASH {
+            leaf_at = i +% 1;
+        }
+    }
+    let mut home = String::new();
+    home.push_str(in dir);
+    home.push_str(in HOME_DIRECTORY);
+    if leaf_at == 0 {
+        home.push_str(in HOME_SHARED);
+    } else if let Option::Some(leaf) = String::from_utf8(in start[leaf_at..start.len()]) {
+        home.push_str(in leaf.as_str());
+    }
+    home
+}
+
 // The black box command for `program` in `dir`, with the recorded arguments
 // (all of them, or all but the first when that names the program).
 fn command(
     in compiler: Str,
+    in vesper: Str,
     in dir: Str,
     in repo: Str,
     in argv: Slice[u8],
@@ -315,8 +434,19 @@ fn command(
         }
     }
     let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
+    good = good
+        && set_env(inout spec, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE) == Result::Ok(());
     good = good && pass_variable(inout spec, in PATH_VARIABLE);
-    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    if skip_first {
+        let home = home_of(in start, in dir);
+        good = good && set_env(inout spec, in HOME_VARIABLE, in home.as_str()) == Result::Ok(());
+    } else {
+        good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    }
+    // A tool finds the compiler as it does when `vesper <tool>` starts it.
+    if skip_first {
+        good = good && set_env(inout spec, in COMPILER_VARIABLE, in vesper) == Result::Ok(());
+    }
     let mut at: u64 = 0;
     let n = argv.len();
     let mut skipping = skip_first;
@@ -382,6 +512,71 @@ fn execute(sink spec: CommandSpec, in stdin: Slice[u8]) -> Option[Captured] eff 
     }
 }
 
+fn is_digit(b: u8) -> bool {
+    b >= DIGIT_ZERO && b <= DIGIT_NINE
+}
+
+// A character of a measured or generated name after a mask key: a lowercase hexadecimal digit
+// or a hyphen.
+fn is_unique_name_char(b: u8) -> bool {
+    is_digit(b) || (b >= LOWER_A && b <= LOWER_F) || b == HYPHEN
+}
+
+// `data` with each run of lowercase hexadecimal digits and hyphens that follows `key`
+// (every run of digits, when `key` is empty) replaced by one `#`.
+fn mask_digits(in data: Slice[u8], in key: Slice[u8]) -> ChunkSeq[u8] {
+    let mut masked = ChunkSeq::new[u8]();
+    let n = data.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let here = byte(in data, i);
+        if key.is_empty() && is_digit(here) {
+            masked.push(DIGIT_MASK);
+            while i < n && is_digit(byte(in data, i)) {
+                i = i +% 1;
+            }
+        } else if !key.is_empty() && starts_with_at(in data, i, in key) {
+            masked.extend(in key);
+            masked.push(DIGIT_MASK);
+            i = i +% key.len();
+            while i < n && is_unique_name_char(byte(in data, i)) {
+                i = i +% 1;
+            }
+        } else {
+            masked.push(here);
+            i = i +% 1;
+        }
+    }
+    masked
+}
+
+// The FNV-1a hash of `data` as sixteen lowercase hexadecimal digits.
+fn hash_text(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut h = FNV_OFFSET;
+    for i in 0..data.len() {
+        h = (h ^ widen_u64(byte(in data, i))) *% FNV_PRIME;
+    }
+    // The digits least significant first, then reversed.
+    let mut reversed = ChunkSeq::new[u8]();
+    for _ in 0..HASH_DIGITS {
+        let nibble = h % NIBBLE_RADIX;
+        h = h / NIBBLE_RADIX;
+        if nibble < HEX_LETTER_FIRST {
+            reversed.push(wrapping_u8(nibble +% widen_u64(DIGIT_ZERO)));
+        } else {
+            reversed.push(wrapping_u8(nibble -% HEX_LETTER_FIRST +% widen_u64(LOWER_A)));
+        }
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    for k in 0..HASH_DIGITS {
+        digits.push(byte(in reversed.as_slice(), HASH_DIGITS -% 1 -% k));
+    }
+    digits
+}
+
 // Whether the output is the recorded one.
 fn same_output(
     output: Captured,
@@ -406,8 +601,14 @@ fn same_output(
     let (g, h) = result_at(in text, in ix, c, RESULT_STDERR);
     let expected_out = decode_bytes(in text[e..f]);
     let expected_err = decode_bytes(in text[g..h]);
-    let got_out = normalise(in output.stdout_bytes.as_slice(), in dir, in repo);
-    let got_err = normalise(in output.stderr_bytes.as_slice(), in dir, in repo);
+    let mut got_out = normalise(in output.stdout_bytes.as_slice(), in dir, in repo);
+    let mut got_err = normalise(in output.stderr_bytes.as_slice(), in dir, in repo);
+    let (ma, mb) = marked_result(in text, in ix, c, MASK_MARK);
+    if ma < mb {
+        let key = decode_bytes(in text[ma..mb]);
+        got_out = mask_digits(in got_out.as_slice(), in key.as_slice());
+        got_err = mask_digits(in got_err.as_slice(), in key.as_slice());
+    }
     let status_same = exited && wrapping_u64(status) == decode_word(in text[a..b]);
     let out_same = status_only || got_out.as_slice().eq(in expected_out.as_slice());
     let err_same = status_only || got_err.as_slice().eq(in expected_err.as_slice());
@@ -574,9 +775,17 @@ fn output_file_matches(
     in dir: Str,
     in repo: Str,
 ) -> bool {
+    if kind == KIND_HASH {
+        return hash_text(in got).as_slice().eq(in recorded);
+    }
     if kind == KIND_TEXT {
         let seen = normalise(in got, in dir, in repo);
         return seen.as_slice().eq(in recorded);
+    }
+    if kind == KIND_DIGITS {
+        let seen = normalise(in got, in dir, in repo);
+        let masked = mask_digits(in seen.as_slice(), in EVERY_DIGIT.as_bytes());
+        return masked.as_slice().eq(in recorded);
     }
     let head = head_len(in recorded);
     if got.len() < head || recorded.len() < head {
@@ -820,6 +1029,9 @@ fn replay_in(
     let stdin = decode_bytes(in text[x..y]);
     let (p, q) = arg(in text, in ix, c, ARG_CWD);
     let start = decode_bytes(in text[p..q]);
+    if !make_start_dir(in start.as_slice(), in directory.as_str(), in repo) {
+        return OUTCOME_FAILED;
+    }
     let (n0, n1) = name(in text, c);
     let runs_program = text[n0..n1].eq(in EXEC_NAME.as_bytes());
     let mut program = String::new();
@@ -838,6 +1050,7 @@ fn replay_in(
     };
     let spec = match command(
         in program.as_str(),
+        in compiler,
         in directory.as_str(),
         in repo,
         in argv.as_slice(),

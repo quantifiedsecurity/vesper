@@ -489,22 +489,17 @@ pub fn load_pvh(
     memory: &mut GuestMemory,
     cmdline: &str,
 ) -> Result<BootCpuState, PvhError> {
-    #[cfg(feature = "vesper-port")]
-    {
-        let mut ram = [0u64; crate::guest_mem::MAX_LAYOUT_WORDS];
-        let n = memory.layout_words(&mut ram);
-        crate::binding::pvh_load(
-            image.entry,
-            &image.segments,
-            elf,
-            cmdline.as_bytes(),
-            &ram[..n],
-            memory.boot_memory(),
-        )
-        .map_err(PvhError::from)
-    }
-    #[cfg(not(feature = "vesper-port"))]
-    load_pvh_reference(image, elf, memory, cmdline)
+    let mut ram = [0u64; crate::guest_mem::MAX_LAYOUT_WORDS];
+    let n = memory.layout_words(&mut ram);
+    crate::binding::pvh_load(
+        image.entry,
+        &image.segments,
+        elf,
+        cmdline.as_bytes(),
+        &ram[..n],
+        memory.boot_memory(),
+    )
+    .map_err(PvhError::from)
 }
 
 /// The Rust loader for differential tests.
@@ -613,20 +608,15 @@ pub fn load_pvh_reference(
 /// `PT_LOAD` segment holding `code` at `paddr` and a `PT_NOTE` with the
 /// 32-bit entry `paddr` (4-byte descriptor).
 pub fn build_test_pvh_elf(paddr: u32, code: &[u8]) -> Vec<u8> {
-    #[cfg(feature = "vesper-port")]
-    {
-        let size = crate::binding::pvh_elf_size(code.len() as u64)
-            .and_then(|size| usize::try_from(size).ok())
-            .expect("PVH guest length fits in host memory");
-        let mut bytes = vec![0; size];
-        assert!(crate::binding::pvh_encode_elf(paddr, code, &mut bytes));
-        bytes
-    }
-    #[cfg(not(feature = "vesper-port"))]
-    build_test_pvh_elf_reference(paddr, code)
+    let size = crate::binding::pvh_elf_size(code.len() as u64)
+        .and_then(|size| usize::try_from(size).ok())
+        .expect("PVH guest length fits in host memory");
+    let mut bytes = vec![0; size];
+    assert!(crate::binding::pvh_encode_elf(paddr, code, &mut bytes));
+    bytes
 }
 
-/// Rust guest encoder used by the differential and the default build.
+/// Rust guest encoder used by differential tests.
 #[doc(hidden)]
 pub fn build_test_pvh_elf_reference(paddr: u32, code: &[u8]) -> Vec<u8> {
     /// The two program headers: the code segment and the note.
@@ -727,10 +717,10 @@ mod loader_tests {
         assert_eq!(guest.read_u16(u64::from(ENTRY)), Ok(0));
     }
 
-    #[cfg(feature = "vesper-port")]
     #[test]
     fn guest_elf_fixture_matches_rust_and_preserves_short_output() {
         let code: Vec<_> = (0..8192).map(|n| n as u8).collect();
+        let mut cases = 0;
         for address in [0, 1, ENTRY, u32::MAX] {
             for length in [0, 1, 10, 255, 256, 4095, 4096, code.len()] {
                 let input = &code[..length];
@@ -742,9 +732,11 @@ mod loader_tests {
                 let mut exact = vec![0x5a; expected.len()];
                 assert!(crate::binding::pvh_encode_elf(address, input, &mut exact));
                 assert_eq!(exact, expected);
+                cases += 1;
             }
         }
         assert_eq!(crate::binding::pvh_elf_size(u64::MAX), None);
+        println!("flip-gate differential differences=0 cases={cases}");
     }
 
     #[cfg(feature = "vesper-port")]
@@ -767,7 +759,6 @@ mod loader_tests {
         );
     }
 
-    #[cfg(feature = "vesper-port")]
     fn compare(mut guest: GuestMemory, image: &PvhImage, elf: &[u8], cmdline: &str) {
         guest.boot_memory().fill(0xa5);
         let mut rust = guest.clone();
@@ -776,7 +767,6 @@ mod loader_tests {
         assert_eq!(guest.port_view(), rust.port_view());
     }
 
-    #[cfg(feature = "vesper-port")]
     #[test]
     fn discontiguous_guest_boot_matches_rust_including_partial_errors() {
         let elf = build_test_pvh_elf(ENTRY, &[1, 2, 3]);
@@ -790,6 +780,11 @@ mod loader_tests {
             mem_bytes: 4096,
             executable: false,
         });
+        let mut cases = 0;
+        let mut check = |guest, image: &PvhImage, bytes: &[u8], cmdline: &str| {
+            compare(guest, image, bytes, cmdline);
+            cases += 1;
+        };
         for cmdline in [
             "",
             "quiet",
@@ -797,12 +792,12 @@ mod loader_tests {
             &"x".repeat(CMDLINE_MAX_BYTES - 1),
             &"x".repeat(CMDLINE_MAX_BYTES),
         ] {
-            compare(memory.clone(), &image, &elf, cmdline);
+            check(memory.clone(), &image, &elf, cmdline);
         }
         for omitted in 0..LAYOUT.len() {
             let mut layout = LAYOUT.to_vec();
             layout.remove(omitted);
-            compare(GuestMemory::new(&layout).unwrap(), &image, &elf, "");
+            check(GuestMemory::new(&layout).unwrap(), &image, &elf, "");
         }
         for first in [0, 1] {
             for (offset, bytes, len) in [
@@ -818,12 +813,31 @@ mod loader_tests {
                 segment.file_offset = offset;
                 segment.file_bytes = bytes;
                 segment.mem_bytes = len;
-                compare(memory.clone(), &changed, &elf, "");
+                check(memory.clone(), &changed, &elf, "");
             }
         }
         for len in 0..=elf.len() {
-            compare(memory.clone(), &image, &elf[..len], "");
+            check(memory.clone(), &image, &elf[..len], "");
         }
+        // Directly constructed images may overlap boot records or cross a
+        // region boundary. Compare all bytes even when a later segment fails.
+        for &(base, size) in LAYOUT {
+            for address in [base, base + size - 1, base + size, u64::MAX] {
+                for file_bytes in [0, 1, 2] {
+                    for mem_bytes in [0, 1, 2, size, u64::MAX] {
+                        for segment in 0..image.segments.len() {
+                            let mut changed = image.clone();
+                            let target = &mut changed.segments[segment];
+                            target.paddr = address;
+                            target.file_bytes = file_bytes;
+                            target.mem_bytes = mem_bytes;
+                            check(memory.clone(), &changed, &elf, "console=ttyS0");
+                        }
+                    }
+                }
+            }
+        }
+        println!("flip-gate differential differences=0 cases={cases}");
     }
 
     #[cfg(feature = "vesper-port")]

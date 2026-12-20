@@ -1,1 +1,0 @@
-int f(int a), g(int b);

@@ -1,2 +1,0 @@
-#ifndef G
-#define G

@@ -95,6 +95,7 @@ test {
 fn property_result(temp: &TempDir) -> Value {
     let output = support::vesper()
         .env("HOME", &temp.0)
+        .env("USERPROFILE", &temp.0)
         .current_dir(&temp.0)
         .args(["test", ".", "--json"])
         .output()
@@ -104,7 +105,6 @@ fn property_result(temp: &TempDir) -> Value {
 }
 
 #[test]
-#[ignore = "the Vesper test engine has no verdict cache yet (#8555)"]
 fn property_cache_follows_the_selected_model() {
     let manifest =
         "[package]\nname = \"@test/model-cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
@@ -146,7 +146,6 @@ test { @test(cases = 4) fn prop_model(n: i64) -> bool { helper(n) } }
 }
 
 #[test]
-#[ignore = "the Vesper test engine has no verdict cache yet (#8555)"]
 fn property_cache_tracks_reachable_functions_in_packages() {
     let manifest = "[package]\nname = \"@test/cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
     let source = r#"
@@ -202,12 +201,12 @@ test {
 }
 
 #[test]
-#[ignore = "the Vesper test engine has no verdict cache yet (#8555)"]
 fn standalone_negative_cache_tracks_type_declarations() {
     let temp = TempDir::new(&[("suite.ves", ANVIL_SUITE)]);
-    let run = || {
-        let output = support::vesper()
+    let run_raw = || {
+        support::vesper()
             .env("HOME", &temp.0)
+            .env("USERPROFILE", &temp.0)
             .current_dir(&temp.0)
             .args([
                 "test",
@@ -217,9 +216,9 @@ fn standalone_negative_cache_tracks_type_declarations() {
                 "--json",
             ])
             .output()
-            .unwrap();
-        parse_json(&output)["files"][0]["tests"][0].clone()
+            .unwrap()
     };
+    let run = || parse_json(&run_raw())["files"][0]["tests"][0].clone();
     assert_eq!(run()["passed"], true);
     assert_eq!(run()["engine"], "cache");
     fs::write(
@@ -227,9 +226,11 @@ fn standalone_negative_cache_tracks_type_declarations() {
         ANVIL_SUITE.replace("linear struct", "copy struct"),
     )
     .unwrap();
-    let changed = run();
-    assert_eq!(changed["engine"], "checker");
-    assert_eq!(changed["passed"], false);
+    // The `copy` declaration no longer leaks, so the expectation is unmet: the
+    // old verdict is not served from the cache.
+    let changed = run_raw();
+    assert!(!changed.status.success());
+    assert!(!String::from_utf8_lossy(&changed.stdout).contains("\"engine\":\"cache\""));
 }
 
 /// A failing property that always fails above a bound.

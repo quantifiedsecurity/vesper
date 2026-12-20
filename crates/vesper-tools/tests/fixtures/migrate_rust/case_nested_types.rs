@@ -1,1 +1,0 @@
-#[repr(C)] pub struct A { pub a: &'static [u8], pub b: *const *const u8, pub c: *mut A, pub d: fn(), pub e: Option<fn()>, pub f: dyn T, pub g: impl T, pub h: (), pub i: !, pub j: u128, pub k: i128, pub l: char, pub m: str }

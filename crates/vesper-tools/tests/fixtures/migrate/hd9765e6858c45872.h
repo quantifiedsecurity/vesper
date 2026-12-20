@@ -1,1 +1,0 @@
-uint32_t a(void); uint32_t b(void); uint32_t c(void);

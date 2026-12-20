@@ -1,1 +1,0 @@
-void f(const size_t * _Nonnull p);

@@ -1,8 +1,8 @@
 //! Real TLS/TCP transport and an independent tonic HTTP/2 peer. The
 //! client passes arbitrary read fragments through Vesper TLS and HTTP/2.
 extern crate vesper_crypto_sys;
-use beacon_grpc::Call;
-use beacon_ipc::Writer;
+use beacon_grpc::{BatchInput, BatchPolicy, Call};
+use beacon_ipc::{ReceiveLimits, Receiver, Writer};
 use beacon_otlp::{Otlp, Signal};
 use std::net::{SocketAddr, TcpListener as StdListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -20,7 +20,8 @@ use vesper_beacon_arrow::otap::proto::{
 };
 use vesper_beacon_arrow::otap::schema::value_type;
 use vesper_beacon_arrow::otap::{
-    DecodedValue, EncoderConfig, LogRecord, LogsEncoder, Resource, ResourceGroup, Scope, Severity,
+    DEFAULT_HPACK_TABLE_BYTES, DecodeError, DecodeLimits, DecodedValue, EncoderConfig,
+    HeaderPolicy, LogRecord, LogsEncoder, OtapDecoder, Resource, ResourceGroup, Scope, Severity,
 };
 
 const HOST: &str = "localhost";
@@ -46,6 +47,13 @@ const FIELD_LIMIT: u64 = 1024;
 const BAD_WINDOW: u64 = 3;
 const BAD_HEADERS: u64 = 4;
 const BAD_MESSAGE: u64 = 5;
+const OVER_LIMIT: u64 = 6;
+const HEADERS_UNSUPPORTED: u64 = 17;
+const TOO_MANY_PAYLOADS: u64 = 18;
+const BAD_SCHEMA_ID: u64 = 19;
+const PAYLOAD_TOO_LARGE: u64 = 20;
+const INSERT_HEADER: &[u8] = b"\x40\x05x-bin\x03\x00\xffa";
+const INDEX_HEADER: &[u8] = b"\xbe";
 const DICTIONARY_CAP: u64 = 256;
 const LOG_TIMESTAMP: u64 = 5;
 const ABSENT: i64 = -1;
@@ -615,11 +623,8 @@ fn bidirectional_server_routes_messages_and_drains_before_trailers() {
 #[test]
 fn otap_batch_header_table_matches_the_stream_decoder() {
     use beacon_grpc::BatchHeaders;
-    use vesper_beacon_arrow::otap::{DEFAULT_HPACK_TABLE_BYTES, DecodeError, HeaderDecoder};
+    use vesper_beacon_arrow::otap::HeaderDecoder;
     const MAX_BYTES: usize = 4096;
-    const OVER_LIMIT: u64 = 6;
-    const INDEX: u8 = 0xbe;
-    const INSERT: &[u8] = b"\x40\x05x-bin\x03\x00\xffa";
     const REPLACE: &[u8] = b"\x7e\x01b";
     let compare = |capacity: usize, blocks: &[&[u8]]| {
         let mut native = BatchHeaders::new(capacity as u64, MAX_BYTES as u64);
@@ -655,19 +660,304 @@ fn otap_batch_header_table_matches_the_stream_decoder() {
         }
     };
     for capacity in [0, 39, 40, 78, DEFAULT_HPACK_TABLE_BYTES] {
-        compare(capacity, &[INSERT, &[INDEX]]);
+        compare(capacity, &[INSERT_HEADER, INDEX_HEADER]);
     }
     compare(
         DEFAULT_HPACK_TABLE_BYTES,
-        &[INSERT, REPLACE, &[INDEX, INDEX + 1]],
+        &[
+            INSERT_HEADER,
+            REPLACE,
+            &[INDEX_HEADER[0], INDEX_HEADER[0] + 1],
+        ],
     );
-    compare(DEFAULT_HPACK_TABLE_BYTES, &[INSERT, &[INDEX; 103]]);
-    compare(DEFAULT_HPACK_TABLE_BYTES, &[INSERT, b"\x40\x01\xff\x00"]);
-    compare(DEFAULT_HPACK_TABLE_BYTES, &[&[INDEX]]);
+    compare(
+        DEFAULT_HPACK_TABLE_BYTES,
+        &[INSERT_HEADER, &[INDEX_HEADER[0]; 103]],
+    );
+    compare(
+        DEFAULT_HPACK_TABLE_BYTES,
+        &[INSERT_HEADER, b"\x40\x01\xff\x00"],
+    );
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[INDEX_HEADER]);
     compare(100, &[&[0x3f, 0xe1, 0x1f]]);
     compare(DEFAULT_HPACK_TABLE_BYTES, &[&[0x20]]);
-    for end in 0..INSERT.len() {
-        compare(DEFAULT_HPACK_TABLE_BYTES, &[&INSERT[..end]]);
+    for end in 0..INSERT_HEADER.len() {
+        compare(DEFAULT_HPACK_TABLE_BYTES, &[&INSERT_HEADER[..end]]);
+    }
+}
+
+fn read_input(input: &mut BatchInput, bytes: &[u8], limits: DecodeLimits) -> u64 {
+    input.read(
+        bytes,
+        limits.max_payloads as u64,
+        limits.max_schema_id_bytes as u64,
+        limits.max_payload_bytes as u64,
+    )
+}
+
+fn assert_empty_input(input: &BatchInput) {
+    let view = input.as_ref();
+    assert_eq!(view.batch_id(), 0);
+    assert!(view.raw().as_slice().is_empty());
+    assert!(view.headers().bytes().as_slice().is_empty());
+    assert!(view.headers().ends().as_slice().is_empty());
+    assert!(view.kinds().as_slice().is_empty());
+    assert!(view.names().as_slice().is_empty());
+    assert!(view.name_sizes().as_slice().is_empty());
+    assert!(view.records().as_slice().is_empty());
+    assert!(view.record_sizes().as_slice().is_empty());
+}
+
+#[test]
+fn batch_input_matches_otap_header_policies_and_resets_after_errors() {
+    for policy in [
+        BatchPolicy::Reject,
+        BatchPolicy::KeepRaw,
+        BatchPolicy::Decode,
+    ] {
+        for max_bytes in [
+            0,
+            1,
+            INSERT_HEADER.len() - 1,
+            INSERT_HEADER.len(),
+            31,
+            32,
+            33,
+            39,
+            40,
+            80,
+        ] {
+            let headers = match policy {
+                BatchPolicy::Reject => HeaderPolicy::Reject,
+                BatchPolicy::KeepRaw => HeaderPolicy::KeepRaw { max_bytes },
+                BatchPolicy::Decode => HeaderPolicy::Decode {
+                    max_bytes,
+                    max_table_size: DEFAULT_HPACK_TABLE_BYTES,
+                },
+            };
+            let limits = DecodeLimits {
+                headers,
+                ..DecodeLimits::default()
+            };
+            let mut native =
+                BatchInput::new(policy, DEFAULT_HPACK_TABLE_BYTES as u64, max_bytes as u64);
+            let mut oracle = OtapDecoder::new(limits);
+            for block in [
+                INSERT_HEADER,
+                b"",
+                INDEX_HEADER,
+                b"\xbe\xbe",
+                b"\x80",
+                b"\x00\x00\x00",
+                b"\xff",
+                INDEX_HEADER,
+                INSERT_HEADER,
+                b"\x40\x01\xff\x00",
+                INDEX_HEADER,
+                INSERT_HEADER,
+                INDEX_HEADER,
+            ] {
+                let batch = BatchArrowRecords {
+                    batch_id: i64::MIN,
+                    arrow_payloads: vec![],
+                    headers: block.to_vec(),
+                };
+                let status = read_input(&mut native, &batch.encode_to_vec(), limits);
+                match oracle.decode(&batch) {
+                    Ok(decoded) => {
+                        assert_eq!(status, OK, "{policy:?} {max_bytes} {block:?}");
+                        let view = native.as_ref();
+                        assert_eq!(view.batch_id(), decoded.batch_id);
+                        assert_eq!(view.raw().as_slice(), decoded.headers);
+                        let mut bytes = Vec::new();
+                        let mut ends = Vec::new();
+                        for (name, value) in decoded.header_fields {
+                            bytes.extend_from_slice(name.as_bytes());
+                            ends.push(bytes.len() as u64);
+                            bytes.extend(value);
+                            ends.push(bytes.len() as u64);
+                        }
+                        assert_eq!(view.headers().bytes().as_slice(), bytes);
+                        assert_eq!(view.headers().ends().as_slice(), ends);
+                    }
+                    Err(err) => {
+                        let code = match err {
+                            DecodeError::HeadersUnsupported => HEADERS_UNSUPPORTED,
+                            DecodeError::HeadersTooLarge => OVER_LIMIT,
+                            DecodeError::BadHeaders(_) => BAD_HEADERS,
+                            other => panic!("{other:?}"),
+                        };
+                        assert_eq!(status, code, "{policy:?} {max_bytes} {block:?}");
+                        assert_empty_input(&native);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn batch_input_rolls_back_headers_and_partial_payloads() {
+    let mut input = BatchInput::new(
+        BatchPolicy::Decode,
+        DEFAULT_HPACK_TABLE_BYTES as u64,
+        MAX_MESSAGE,
+    );
+    let limits = DecodeLimits::default();
+    let make = |headers: &[u8]| {
+        BatchArrowRecords {
+            batch_id: -1,
+            headers: headers.to_vec(),
+            arrow_payloads: vec![],
+        }
+        .encode_to_vec()
+    };
+    let insert = make(INSERT_HEADER);
+    let index = make(INDEX_HEADER);
+    assert_eq!(read_input(&mut input, &insert, limits), OK);
+    input.reset();
+    assert_empty_input(&input);
+    assert_eq!(read_input(&mut input, &index, limits), BAD_HEADERS);
+    let payload = log_request();
+    for (schema, record, count, error) in [
+        (0, MAX_MESSAGE, 1, BAD_SCHEMA_ID),
+        (MAX_MESSAGE, 0, 1, PAYLOAD_TOO_LARGE),
+        (MAX_MESSAGE, MAX_MESSAGE, 0, TOO_MANY_PAYLOADS),
+    ] {
+        let wire = [payload.as_slice(), &insert].concat();
+        assert_eq!(input.read(&wire, count, schema, record), error);
+        assert_empty_input(&input);
+        assert_eq!(read_input(&mut input, &index, limits), BAD_HEADERS);
+    }
+    for bad in [b"\x80".as_slice(), b"\x12\x01\x80", b"\x12\x03\x0a\x01\xff"] {
+        let wire = [payload.as_slice(), &insert, bad].concat();
+        assert_eq!(read_input(&mut input, &wire, limits), BAD_MESSAGE);
+        assert_empty_input(&input);
+        assert_eq!(read_input(&mut input, &index, limits), BAD_HEADERS);
+    }
+}
+
+#[test]
+fn batch_input_preserves_payload_boundaries_across_range_growth() {
+    use vesper_beacon_arrow::otap::proto::ArrowPayload;
+    let mut input = BatchInput::new(BatchPolicy::KeepRaw, 0, MAX_MESSAGE);
+    for count in [15, 16, 17, 64, 1] {
+        let batch = BatchArrowRecords {
+            batch_id: i64::MAX,
+            headers: vec![0xff],
+            arrow_payloads: (0..count)
+                .map(|i| ArrowPayload {
+                    schema_id: format!("λ:{i}"),
+                    r#type: i,
+                    record: vec![i as u8; i as usize],
+                })
+                .collect(),
+        };
+        let bytes = batch.encode_to_vec();
+        assert_eq!(
+            input.read(&bytes, count as u64, MAX_MESSAGE, MAX_MESSAGE),
+            OK
+        );
+        let view = input.as_ref();
+        assert_eq!(view.raw().as_slice(), batch.headers);
+        let mut name = 0;
+        let mut record = 0;
+        for (i, payload) in batch.arrow_payloads.iter().enumerate() {
+            let next_name = name + view.name_sizes().as_slice()[i] as usize;
+            let next_record = record + view.record_sizes().as_slice()[i] as usize;
+            assert_eq!(view.kinds().as_slice()[i], payload.r#type as u64);
+            assert_eq!(
+                &view.names().as_slice()[name..next_name],
+                payload.schema_id.as_bytes()
+            );
+            assert_eq!(
+                &view.records().as_slice()[record..next_record],
+                payload.record
+            );
+            name = next_name;
+            record = next_record;
+        }
+        assert_eq!(name, view.names().as_slice().len());
+        assert_eq!(record, view.records().as_slice().len());
+        assert_eq!(
+            input.read(&bytes, count as u64 - 1, MAX_MESSAGE, MAX_MESSAGE),
+            TOO_MANY_PAYLOADS
+        );
+        assert_empty_input(&input);
+    }
+}
+
+#[test]
+fn grpc_batches_feed_the_vesper_ipc_receiver_without_host_protobuf_decoding() {
+    const LOGS: u64 = 3;
+    let l = DecodeLimits::default();
+    let mut input = BatchInput::new(
+        BatchPolicy::Decode,
+        DEFAULT_HPACK_TABLE_BYTES as u64,
+        MAX_MESSAGE,
+    );
+    let mut receiver = Receiver::new();
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    let mut writer = LogsEncoder::new(EncoderConfig::default());
+    for (id, headers) in [(-1, INSERT_HEADER), (BATCH_ID, INDEX_HEADER)] {
+        let mut row = LogRecord::default();
+        row.set_body(BODY);
+        row.attributes.insert("route", "/status").unwrap();
+        let mut batch = writer.encode_logs(&[row]).unwrap();
+        batch.batch_id = id;
+        batch.headers = headers.to_vec();
+        assert_eq!(client.batch(&batch.encode_to_vec(), 1), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert!(server.next());
+        assert_eq!(
+            read_input(&mut input, server.as_ref().message().as_slice(), l),
+            OK
+        );
+        let view = input.as_ref();
+        assert_eq!(view.batch_id(), id);
+        assert_eq!(view.headers().bytes().as_slice(), b"x-bin\x00\xffa");
+        assert_eq!(view.kinds().as_slice().len(), batch.arrow_payloads.len());
+        let mut signal = 0;
+        let (mut ends, mut lengths, mut cells) = (Vec::new(), Vec::new(), Vec::new());
+        assert!(receiver.batch(
+            ReceiveLimits {
+                payloads: l.max_payloads as u64,
+                streams: l.max_streams as u64,
+                schema_bytes: l.max_schema_id_bytes as u64,
+                payload_bytes: l.max_payload_bytes as u64,
+                rows: l.max_rows as u64,
+                decompressed: l.max_decompressed_bytes as u64,
+                stream_bytes: l.max_stream_bytes as u64,
+            },
+            view.kinds().as_slice(),
+            view.names().as_slice(),
+            view.name_sizes().as_slice(),
+            view.records().as_slice(),
+            view.record_sizes().as_slice(),
+            &mut signal,
+            &mut ends,
+            &mut lengths,
+            &mut cells,
+        ));
+        assert_eq!(signal, LOGS);
+        assert!(cells.windows(BODY.len()).any(|s| s == BODY.as_bytes()));
+        assert_eq!(
+            server.admission(view.batch_id(), &[], RESERVED, 0, TIMEOUT_NS),
+            OK
+        );
+        assert_eq!(client.feed(&server.drain()), OK);
+        let (mut ack, mut code) = (0, 0);
+        assert_eq!(client.wait_ack(0, 0, &mut ack, &mut code), OK);
+        assert_eq!((ack, code), (id as u64, OK));
     }
 }
 

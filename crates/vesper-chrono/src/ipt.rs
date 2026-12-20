@@ -624,5 +624,10 @@ impl Iterator for PtDecoder<'_> {
 
 /// Decode a whole buffer that starts at a PSB.
 pub fn decode_packets(bytes: &[u8]) -> Result<Vec<PtPacketAt>, PtError> {
+    #[cfg(vesper_port)]
+    {
+        crate::trace::decode_packets(bytes, false)
+    }
+    #[cfg(not(vesper_port))]
     PtDecoder::new(bytes).collect()
 }

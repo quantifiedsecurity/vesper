@@ -61,11 +61,39 @@ target ISA and the harness version (domain `vesper.anvil.verdict.v1`). A test
 is cacheable only when it is not ignored, needs no PMU counters, and has no
 `Ffi`, `Unsafe`, `Io`, `Fs`, `Env` or `Process` effect.
 
+## Verdict cache
+
+A passing property or `expect_error` test is kept under
+`$HOME/.vesper/test-verdicts` (`$USERPROFILE` on Windows), one file per key
+holding the verdict's message. The next run with the same key reports engine
+`cache` and `"cached": true`. `--no-cache` bypasses the cache, and so does a
+non-empty `VESPER_NO_TEST_CACHE`. The key of a property test is a BLAKE3 digest over:
+
+- the test's kind, entry, case count, fuel and `@test_case` pins;
+- the code the entry reaches by direct calls, with every name and type
+  spelled out and without source offsets (`entry_code_bytes` of
+  `@vesper/run-input`). Code that cannot be followed by direct calls (closures,
+  handlers, `try`, sequences, vectors, indirect calls, views) makes every
+  function of the program count as reached. Editing a function the entry does
+  not reach, or the layout or comments of the source, leaves the key alone;
+  selecting another model with `use model` changes it;
+- a digest of the source's declarations (`source_digest` of
+  `@vesper/test-runner`): the tokens of every top-level item that holds no
+  code, so a changed type, struct field, effect or trait signature changes the
+  key whether or not the entry uses it.
+
+An `expect_error` test is keyed on its kind, entry, expectation and the exact
+source text, because the spans an expectation names are matched byte for byte.
+
+An expectation the checker does not meet is a decline, as a rule the checker does not
+cover is; only a matched expectation is kept.
+
 ## Known gaps
 
 - Every test runs on the evaluator; there is no JIT engine.
 - Budget gates are not enforced. A budget-gate test that passes is reported
   as failed with "budget gate not enforced" and the names of the gates.
-- `vesper test` does not store verdicts. `--no-cache` is accepted and has no
-  effect.
+- `vesper test` keeps the verdicts of passing property and `expect_error`
+  tests, not those of unit, SimPulse or integration tests (see "Verdict
+  cache"). Verdicts of a failing test are never kept.
 - Property inputs are limited to scalar carriers.

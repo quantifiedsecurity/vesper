@@ -28,9 +28,9 @@ Vesper packages under [`vesper/`](vesper):
   `vesper/src-linux`) holds hardware-counter math, generic event encodings,
   sysfs format parsing, perf group-read decoding and the perf mmap seqlock
   reads. `build.rs` links its event encoder, `@vesper/bench-pmu-port`
-  (`port/events_port`), into the crate. The opt-in
-  `resolve_event_vesper` resolves sysfs events through Vesper; the default
-  resolver is Rust. The extended-event decoder accepts the kernel group
+  (`port/events_port`), into the crate. The public `resolve_event` and
+  `resolve_event_vesper` names share the Vesper resolver. Rust supplies
+  device callbacks and keeps the earlier resolver as a test oracle. The extended-event decoder accepts the kernel group
   header and one through eight value/ID pairs and checks the whole input
   before writing caller storage.
 - `@vesper/bench-alloc` ([`vesper/alloc`](vesper/alloc)) folds

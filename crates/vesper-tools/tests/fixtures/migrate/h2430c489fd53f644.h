@@ -1,1 +1,0 @@
-uint32_t f(void); uint32_t g(void);

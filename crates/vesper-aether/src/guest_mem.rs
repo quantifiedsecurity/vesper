@@ -227,7 +227,6 @@ impl GuestMemory {
     }
 
     /// The PVH loader resolves GPAs using the paired layout words.
-    #[cfg(feature = "vesper-port")]
     pub(crate) fn boot_memory(&mut self) -> &mut [u8] {
         &mut self.bytes
     }

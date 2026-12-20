@@ -58,6 +58,11 @@ pub(crate) fn gate(name: &str, rust: impl FnMut() -> u64, vesper: impl FnMut() -
     };
     let report = run_abba(run, &mut Arm(rust), &mut Arm(vesper)).expect("ABBA run");
     let pairs = report.pairs();
+    let samples = pairs
+        .iter()
+        .map(|p| format!("{}:{}", p.baseline_total(), p.candidate_total()))
+        .collect::<Vec<_>>();
+    println!("flip-gate pairs {name} {}", samples.join(" "));
     let mut ratios: Vec<f64> = pairs
         .iter()
         .map(|p| p.candidate_total() as f64 / p.baseline_total() as f64)

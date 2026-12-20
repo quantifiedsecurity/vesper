@@ -1,5 +1,8 @@
 //! Greedy decoding of the bundled stories260K model on the device against
 //! vesper-tensor's CPU decoder and the llama2.c reference text.
+#[path = "support/differential.rs"]
+mod differential;
+
 use vesper_gpu_compute::tensor::{GpuKvCache, GpuModel, leaked_sessions};
 use vesper_gpu_compute::{GpuError, test_context};
 use vesper_tensor::attention::AttentionMode;
@@ -54,6 +57,7 @@ fn greedy_decoding_matches_the_cpu_tokens_and_the_reference_text() {
 
 #[test]
 fn logits_track_the_cpu_decoder_within_tolerance() {
+    const LOGIT_TOLERANCE: f64 = 1e-4;
     let Some(ctx) = test_context() else { return };
     let model = Model::from_llama2c(MODEL).unwrap();
     let gpu = GpuModel::upload(&ctx, &model).unwrap();
@@ -63,20 +67,26 @@ fn logits_track_the_cpu_decoder_within_tolerance() {
     let mut session = cache.begin().unwrap();
     let mut token = BOS;
     let mut worst = 0.0f64;
-    for _ in 0..40 {
+    for position in 0..40 {
         let cpu = model
             .forward(&mut cache, &mut session, token, AttentionMode::TwoPass)
             .unwrap()
             .to_vec();
         let g = gpu.forward(&mut gcache, &mut gsession, token).unwrap();
+        assert_eq!(g.len(), cpu.len());
+        differential::capture(
+            &format!("logits-{position}"),
+            g.iter().flat_map(|v| v.to_le_bytes()),
+        );
         for (a, b) in g.iter().zip(&cpu) {
             let err = f64::from((a - b).abs()) / (1.0 + f64::from(b.abs()));
+            assert!(err.is_finite(), "non-finite logit at position {position}");
             worst = worst.max(err);
         }
         token = vesper_tensor::ops::argmax(&cpu).unwrap() as u32;
     }
     eprintln!("worst relative logit error over 40 positions: {worst:e}");
-    assert!(worst < 1e-4, "logits differ by {worst}");
+    assert!(worst < LOGIT_TOLERANCE, "logits differ by {worst}");
     gcache.release(gsession).unwrap();
     cache.release(session).unwrap();
 }

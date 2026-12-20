@@ -1,1 +1,0 @@
-struct S { size_t x,y; }; void f(const struct S *ptr);

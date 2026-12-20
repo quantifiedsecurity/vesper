@@ -1,1 +1,0 @@
-typedef struct P { uint32_t x, y; } Pair, *PairPtr; void f(PairPtr ptr);

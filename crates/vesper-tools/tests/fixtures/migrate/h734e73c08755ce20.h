@@ -1,1 +1,0 @@
-void f(uint32_t * const p); void g(const uint32_t * const p); void visible(void);

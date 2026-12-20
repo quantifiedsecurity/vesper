@@ -111,7 +111,17 @@ test file only while some of its tests are not
 in a golden. A file is deleted when every test of it passes on the
 recording compiler and every invocation it makes (the compiler, a C compiler
 or archiver, a program the build produced) is a row under `tests/cli/`, with
-the files the runs wrote. The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
+the files the runs wrote. The packages `tests/cli/tools-1` to `tools-12` replay the Vesper tool executables
+(`vesper-attest`, `vesper-audit`, `vesper-cas`, `vesper-fuzz`, `vesper-grammar`,
+`vesper-highlight`, `vesper-json`, `vesper-migrate`, `vesper-publish`, `vesper-refute`,
+`vesper-replay`, `vesper-resolve`, `vesper-sbom`, `vesper-semver`, `vesper-shot`,
+`vesper-simd`, `vesper-tee`, `vesper-top`, `vesper-traceparent`): a session builds the
+tool with `$VESPER build $R/packages/vesper-tool-<name>`, and each case is one `exec` row in a
+directory of its own, holding the case's files, whose status, output and written files are the
+answers of the Rust tool. A tool whose rows do not fit one package starts a session in each.
+The rows of `simd` name the x86_64 Linux host and those of `top` mask the digits of the host
+banner, so the tool replays run on x86_64 Linux.
+The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C
 compiler, a missing tool) or need what a row cannot hold (a sparse file, a
@@ -126,7 +136,10 @@ is written `$S` and the repository `$R`, in the arguments and in the output.
 The replay makes a fresh scratch directory, writes the files, runs `$VESPER`
 there with the same arguments and working directory, and requires the same
 status, stdout and stderr. A row that differs is named on standard error
-(`cli row 7 differs`).
+(`cli row 7 differs`). The replay sets `VESPER_NO_TEST_CACHE=1`, so a
+`vesper test` row neither reads nor writes the verdict cache under the home
+directory, which every replay shares. A Rust test that depends on the cache
+across runs stays Rust.
 
 ### Programs and output files
 
@@ -149,7 +162,11 @@ exec <argv> <files> <stdin> <cwd> c<id>.<step> -> ok n<status> s<stdout> s<stder
   `$S/<dir>` for a directory below it.
 - `o<outputs>` lists the files the run created or changed: for each, its
   path, a kind letter, a decimal length and the content, ended by NUL bytes.
-  Kind `t` is text and must equal the recording. Kind `b` is a binary (an
+  Kind `t` is text (or any bytes) and must equal the recording. Kind `h` is
+  a file kept as the FNV-1a hash of its bytes, sixteen hexadecimal digits, for
+  one too large to keep whole: it must hash the same. Kind `d` is text whose
+  digit runs are masked (`#`) in the recording and in the run, for a file with
+  timings in it. Kind `b` is a binary (an
   object, an executable, an archive) and must begin with the recorded magic
   (for an ELF file through `e_machine`, for a Mach-O file through its CPU
   type, so a wrong target fails) and hold each recorded name: the symbols and strings of the file, not
@@ -158,6 +175,22 @@ exec <argv> <files> <stdin> <cwd> c<id>.<step> -> ok n<status> s<stdout> s<stder
   are text. A row with an `o` token, empty or not, also requires that no other
   file in the scratch directory was created or changed, so a lock file that
   must stay as it was, or must not appear, is checked.
+
+An `exec` row runs with `VESPER_COMPILER` set to the compiler under test, as
+`vesper <tool>` sets it, and with `HOME` set to `$S/.home/<leaf>`, where `<leaf>` is the
+last component of the row's directory (`root` for `$S`). A cache or store the
+program keeps in its home is then part of the run and is listed in the row's
+outputs. `$L` in an argument is the directory named by `VESPER_CRYPTO_SYS_DIR`
+(`libvesper_crypto_sys.a`), which the tools that check signatures link.
+
+A result token `m<key>` marks a row whose output holds a measurement or a name
+that differs every run (a time, a process id). After each occurrence of the key
+the run of lowercase hexadecimal digits and hyphens is compared as one `#`; the
+recorded output already holds the `#`. An empty key masks every run of digits.
+
+A file whose recorded content is `NUL pad NUL head NUL fill NUL count NUL tail`
+is written as the head, the fill byte `count` times and the tail: the input of
+a limit test, too large to keep whole.
 
 A run that did not exit by itself (a signal, a timeout) never matches a
 recorded status. A session whose steps are not consecutive from 1 fails the
@@ -207,6 +240,12 @@ The recorders are patches to the tag, not part of main:
   `vesper-port-abi`, makes `vesper-port-harness` instrument a library's
   generated binding so every `pub fn` reports its arguments and result, and
   adds `vesper-glue`, which trims, merges and generates replay glue.
+- `tools/goldens/rust-recorder-fail-rows.patch` applies on top of it for a
+  library whose functions raise several `Fail` rows. The recorder keeps the
+  user row of a generated error enum and drops the builtin `RuntimeError` and
+  `ArithOverflow` rows, and `vesper-glue` lets a builtin row escape to a
+  handler that fails the replay, so a recorded call that starts to raise one
+  is a mismatch.
 - `tools/goldens/rust-cli-recorder.patch` adds `vesper-cli-shim`, which stands
   in for the compiler, for `cc` and `ar`, and for the programs a build
   produces, and appends one row per run, and `vesper-cli-record`, which runs

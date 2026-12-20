@@ -4,8 +4,8 @@
 synthesizer) is the Vesper package
 [`packages/vesper-tool-migrate`](../../packages/vesper-tool-migrate). It is
 built with the shipped compiler as the `vesper-migrate` tool and checked
-against the recorded answers in `crates/vesper-tools/goldens/migrate.answers`
-(`crates/vesper-tools/tests/vesper_tools.rs`). The kernels it calls are the
+against recorded answers by the replays `tests/cli/tools-3` and
+`tests/cli/tools-6`. The kernels it calls are the
 `@vesper/migrate` package in [vesper/](vesper/src/lib.ves).
 
 This crate holds the differential shadow harness, [`shadow`](src/shadow.rs):

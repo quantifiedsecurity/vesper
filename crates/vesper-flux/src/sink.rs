@@ -833,6 +833,7 @@ mod tests {
             vec![OUTPUT_TAG],
             vec![EPOCH_TAG],
         ];
+        let mut scans = 0;
         for len in 0..=4 {
             for mut code in 0..cases.len().pow(len) {
                 let rows: Vec<_> = (0..len)
@@ -852,8 +853,10 @@ mod tests {
                     scan_records(&rows, limits),
                     "{rows:?}"
                 );
+                scans += 1;
             }
         }
+        println!("flip-gate differential differences=0 cases={scans}");
     }
 
     #[test]
@@ -925,16 +928,21 @@ mod tests {
             for _ in 0..REPETITIONS {
                 black_box(scan(black_box(&rows), limits).unwrap());
             }
-            start.elapsed().as_secs_f64()
+            start.elapsed().as_nanos()
         };
         let mut ratios = [0.0; SAMPLES];
+        let mut pairs = Vec::with_capacity(SAMPLES);
         for ratio in &mut ratios {
             let a = measure(reference);
             let b = measure(candidate);
             let b2 = measure(candidate);
             let a2 = measure(reference);
-            *ratio = (b + b2) / (a + a2);
+            let rust = a + a2;
+            let vesper = b + b2;
+            *ratio = vesper as f64 / rust as f64;
+            pairs.push(format!("{rust}:{vesper}"));
         }
+        println!("flip-gate pairs {operation} {}", pairs.join(" "));
         ratios.sort_by(f64::total_cmp);
         eprintln!(
             "Quarry {operation} over {} entries, Vesper/Rust median {:.3}x, samples {ratios:?}",

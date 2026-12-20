@@ -43,8 +43,8 @@ effects, answers time-travel queries and tracks the provenance of linear obligat
 
 `build.rs` links the `@vesper/chrono` package in [`vesper/`](vesper) into
 every build, and the modules it backs forward to Vesper, including the x86
-instruction decoder, the CoreSight formatter, the PT code-image geometry and
-parts of the timeline, ring and capture modules. Further Vesper paths
+instruction decoder, the CoreSight formatter, whole-buffer PT and ETE decoding,
+the PT code-image geometry and parts of the timeline, ring and capture modules. Further Vesper paths
 are opt-in through `*_vesper` functions and `vesper` submodules, described
 below; the Rust versions remain the defaults there. Rust supplies file reads,
 child launch and reaping, the default capture session guard, and the default
@@ -148,11 +148,14 @@ for the reference had the following SHA-256 digests.
 | libvulkan_lvp.so | 1,201,287 | `e50da6c31077f2f255daf5494c9bd903092b367ea1739b21cfe32469661f7c59` |
 | libLLVM.so.22.1 | 17,320,409 | `ec38027999722196fd214aa7648caa5b8e27b20ee253e2ca3114d48d5f376288` |
 
-The opt-in `trace::decode_packets` and `trace::decode_elements` calls accept
-the same byte streams as the Rust PT and ETE decoders. Set `resync` to
-start at the first synchronization packet. Their differential tests
-compare every two-byte prefix, synchronized continuations and streams
-from the independent encoders in `tests/ipt.rs` and `tests/ete.rs`.
+`ipt::decode_packets` and `ete::decode_elements` use Vesper for strict
+whole-buffer decoding. For incremental decoding, the Rust iterators
+`PtDecoder` and `EteDecoder` yield one item at a time. To start at the
+first synchronization packet, pass `true` for `resync` to
+`trace::decode_packets` or `trace::decode_elements`.
+The differential tests compare full results against the iterators for
+every two-byte prefix, synchronized continuations and streams from the
+independent encoders in `tests/ipt.rs` and `tests/ete.rs`.
 
 To replay a recorded Intel PT stream, set `VESPER_LLDB_INTELPT` to
 [LLDB's intelpt-trace directory at llvmorg-20.1.8](https://github.com/llvm/llvm-project/tree/llvmorg-20.1.8/lldb/test/API/commands/trace/intelpt-trace)

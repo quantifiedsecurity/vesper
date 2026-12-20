@@ -110,6 +110,18 @@ The host publishes that count and the new record after Quarry commits,
 before it attempts the checkpoint. A checkpoint error can therefore
 follow a durable commit. The host retains the database handles and I/O.
 
+With `vesper-quarry-outputs`, Vesper reconstructs each epoch from the
+scanned records. It reads declarations before output rows, checks row
+widths in scan order and consolidates weights in unsigned epoch order.
+The last declaration for each epoch determines its width. Empty epochs
+remain visible even when all their weights cancel.
+
+Run `aspect ci flip-gate -- flux-quarry-scan --portable` with
+`VESPER_PORT_COMPILER` pointing to the standalone compiler. The gate
+checks both recovery and output reconstruction on each scan, exercises
+the transaction path in the source and sink tests, and times the two
+scan operations separately from database I/O.
+
 | Check | Coverage |
 | --- | --- |
 | `recovery_matches_scan_order_and_error_precedence` | All 16,105 sequences of zero to four records from eleven fixtures. Checks unordered outputs, missing or duplicate declarations, duplicate commits, malformed rows, unsigned epoch limits and error precedence. |

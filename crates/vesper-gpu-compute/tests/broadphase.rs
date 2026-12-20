@@ -1,5 +1,8 @@
 //! The device sort-and-sweep broadphase against vesper-kinetic's CPU LBVH and
 //! brute-force pair sets, bit for bit, plus determinism and typed errors.
+#[path = "support/differential.rs"]
+mod differential;
+
 use vesper_gpu_compute::broadphase::{BroadphaseError, GpuBroadphase, order_key};
 use vesper_gpu_compute::test_context;
 use vesper_kinetic::lbvh::{Aabb, Lbvh, LbvhError, brute_force_pairs};
@@ -218,7 +221,18 @@ fn device_output_is_deterministic_across_runs_and_contexts() {
         }
     }
     // The device sort is the unique ascending (key, index) order.
-    let (_, keys, _) = first.unwrap();
+    let (order, keys, pairs) = first.unwrap();
+    for (case, rows) in [
+        ("device_order", &order),
+        ("sorted_keys", &keys),
+        ("pairs", &pairs),
+    ] {
+        differential::capture(
+            case,
+            rows.iter()
+                .flat_map(|(a, b)| a.to_le_bytes().into_iter().chain(b.to_le_bytes())),
+        );
+    }
     let mut expected: Vec<(u32, u32)> = boxes
         .iter()
         .enumerate()

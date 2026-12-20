@@ -683,8 +683,16 @@ fn vesper_pvh_matches_guest_memory() {
         }
         let len = mib * MIB;
         let mut memory = GuestMemory::new(&[(0, len as u64)]).unwrap();
-        let oracle = parse_pvh_elf(elf, &memory)
+        let mut rust = memory.clone();
+        let oracle = parse_pvh_elf_reference(elf, &rust)
+            .and_then(|image| load_pvh_reference(&image, elf, &mut rust, cmdline));
+        let public = parse_pvh_elf(elf, &memory)
             .and_then(|image| load_pvh(&image, elf, &mut memory, cmdline));
+        assert_eq!(public, oracle);
+        assert!(
+            memory.region_bytes(0) == rust.region_bytes(0),
+            "public loader changed RAM"
+        );
         if oracle.is_err() {
             assert_eq!(actual.status.code(), Some(1));
             assert!(actual.stdout.is_empty());

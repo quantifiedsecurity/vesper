@@ -5,6 +5,9 @@
 //! required to agree to 1e-6 relative (the device may fuse multiply-adds);
 //! RMSNorm reduces in a tree (1e-5); RoPE and attention use the device's
 //! `pow`, `sin`, `cos` and `exp` (2e-5 and 1e-5).
+#[path = "support/differential.rs"]
+mod differential;
+
 use vesper_gpu_compute::tensor::{MAX_ATTENTION_TOKENS, TensorKernels, rope_frequencies};
 use vesper_gpu_compute::{Buffer, Context, GpuError, test_context};
 use vesper_tensor::attention::{AttentionMode, AttentionShape, paged_gqa_attention};
@@ -33,6 +36,15 @@ fn close(gpu: &[f32], cpu: &[f32], tol: f32, what: &str) -> f32 {
         assert!(err <= tol, "{what}[{i}]: GPU {g} vs CPU {c}");
     }
     worst
+}
+
+fn compare(gpu: &[f32], cpu: &[f32], tol: f32, case: &str) -> f32 {
+    capture(case, gpu);
+    close(gpu, cpu, tol, case)
+}
+
+fn capture(case: &str, gpu: &[f32]) {
+    differential::capture(case, gpu.iter().flat_map(|v| v.to_le_bytes()));
 }
 
 fn read(buffer: &Buffer, n: usize) -> Vec<f32> {
@@ -75,9 +87,15 @@ fn matmul_matches_cpu_matvec_rows() {
                 .matvec(&a[r * kk..(r + 1) * kk], &mut expected[r * n..(r + 1) * n])
                 .unwrap();
         }
-        close(&read(&out, m * n), &expected, 1e-6, "matmul");
+        let case = format!("matmul-{m}-{n}-{kk}");
+        compare(&read(&out, m * n), &expected, 1e-6, &case);
         let accumulated: Vec<f32> = expected.iter().zip(&init).map(|(e, i)| i + e).collect();
-        close(&read(&acc, m * n), &accumulated, 1e-6, "matmul accumulate");
+        compare(
+            &read(&acc, m * n),
+            &accumulated,
+            1e-6,
+            &format!("{case}-accumulate"),
+        );
     }
 }
 
@@ -114,7 +132,12 @@ fn rms_norm_matches_cpu_per_row() {
             )
             .unwrap();
         }
-        close(&read(&out, rows * n), &expected, 1e-5, "rms_norm");
+        compare(
+            &read(&out, rows * n),
+            &expected,
+            1e-5,
+            &format!("rms_norm-{rows}-{n}"),
+        );
     }
 }
 
@@ -137,7 +160,7 @@ fn rope_matches_cpu_up_to_long_positions() {
             let mut expected = x.clone();
             rope(&mut expected, head_dim, position, 10_000.0).unwrap();
             let what = format!("rope head_dim {head_dim} position {position}");
-            worst = worst.max(close(&read(&xb, len), &expected, 2e-5, &what));
+            worst = worst.max(compare(&read(&xb, len), &expected, 2e-5, &what));
         }
     }
     eprintln!("worst RoPE relative error: {worst:e}");
@@ -159,7 +182,7 @@ fn swiglu_matches_cpu() {
     rec.submit().unwrap().wait().unwrap();
     let mut expected = gate.clone();
     swiglu(&mut expected, &up).unwrap();
-    close(&read(&gb, n), &expected, 1e-6, "swiglu");
+    compare(&read(&gb, n), &expected, 1e-6, "swiglu");
 }
 
 /// Fills a CPU KvPool and the device page pool with the same tokens (the
@@ -234,14 +257,20 @@ fn paged_attention_matches_cpu_two_pass_and_online() {
                 .unwrap();
             rec.submit().unwrap().wait().unwrap();
             let gpu = read(&out, q.len());
+            let case = format!("attention-{query_heads}-{kv_heads}-{head_dim}-{tokens}");
+            capture(&case, &gpu);
             for mode in [AttentionMode::TwoPass, AttentionMode::Online] {
                 let mut scores = vec![0.0f32; query_heads * tokens];
                 let mut expected = vec![0.0f32; q.len()];
                 paged_gqa_attention(&pool, &seq, shape, &q, &mut scores, &mut expected, mode)
                     .unwrap();
-                worst = worst.max(close(&gpu, &expected, 1e-5, "attention"));
+                worst = worst.max(close(&gpu, &expected, 1e-5, &case));
             }
         }
+        let words = pages * TOKENS_PER_PAGE * kv_dim;
+        let case = format!("kv_write-{query_heads}-{kv_heads}-{head_dim}");
+        capture(&format!("{case}-keys"), &read(&keys, words));
+        capture(&format!("{case}-values"), &read(&vals, words));
         pool.release(seq).unwrap();
     }
     eprintln!("worst attention relative error: {worst:e}");

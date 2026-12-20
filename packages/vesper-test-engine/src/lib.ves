@@ -20,6 +20,7 @@
 // - tests.ves: discovery over @vesper/test-runner.
 // - evaluate.ves: the checks and the evaluator.
 // - report.ves: the text and JSON reports.
+// - verdicts.ves: the cache of passing property and `expect_error` verdicts.
 
 use @vesper-std/fs::is_dir_path;
 use @vesper/ast::Ast;
@@ -54,6 +55,7 @@ use @vesper/driver-front::host::{
 use @vesper/driver-front::load::{GraphRead, SourceOverlay, package_display, read_graph_overlays};
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
+use @vesper/test-runner::fingerprint::source_digest;
 use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases};
 use @vesper/test-runner::util::{location, push_decimal};
 use self::doctest::run_doctest_file;
@@ -128,6 +130,17 @@ use self::tests::{
     ROW_SPEC_START,
     ROW_WORDS,
     discover_unit,
+};
+use self::verdicts::{
+    VERDICT_EXPECT_ERROR,
+    VerdictCache,
+    cache_off,
+    key_name,
+    key_new,
+    lookup,
+    put_number,
+    put_part,
+    store,
 };
 
 // What running the command left: whether this engine declines it, what it
@@ -343,23 +356,45 @@ fn negative_case(
     in regions: ChunkSeq[ForgeRegion],
     in original: Slice[u8],
     in map: ChunkSeq[u64],
-) -> Option[Case] {
+    in cache: VerdictCache,
+) -> Option[Case] eff [Ffi[StdFs]] {
     let name_start = rows.try_get(at +% ROW_NAME).unwrap_or(0);
     let entry_start = rows.try_get(at +% ROW_ENTRY_START).unwrap_or(0);
+    let entry_end = rows.try_get(at +% ROW_ENTRY_END).unwrap_or(0);
     let span_start = rows.try_get(at +% ROW_SPAN_START).unwrap_or(0);
     let item = rows.try_get(at +% ROW_ITEM).unwrap_or(ITEM_NONE);
     let spec_start = rows.try_get(at +% ROW_SPEC_START).unwrap_or(0);
     let spec_end = rows.try_get(at +% ROW_SPEC_END).unwrap_or(0);
-    let message = match run_negative(
-        in text,
-        in drop,
-        item,
-        in specs[spec_start..spec_end],
-        in regions,
-    ) {
-        Negative::NegativeMatched(message) => message,
-        Negative::NegativeDeclined => return Option::None,
-    };
+    // The verdict of the same source, entry and expectation.
+    let mut verdict_name = String::new();
+    if !cache.dir.is_empty() {
+        let mut key = key_new(VERDICT_EXPECT_ERROR);
+        put_part(inout key, in names[entry_start..entry_end]);
+        put_number(inout key, item);
+        put_part(inout key, in specs[spec_start..spec_end]);
+        // The spans an expectation names are matched byte for byte.
+        put_part(inout key, in text.as_bytes());
+        verdict_name = key_name(in key.as_slice());
+    }
+    let mut kept = false;
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !verdict_name.is_empty() {
+        if let Option::Some(found) = lookup(in cache.dir.as_slice(), in verdict_name.as_str()) {
+            message = found;
+            kept = true;
+        }
+    }
+    if !kept {
+        match run_negative(in text, in drop, item, in specs[spec_start..spec_end], in regions) {
+            Negative::NegativeMatched(found) => {
+                message = found;
+                if !verdict_name.is_empty() {
+                    store(in cache.dir.as_slice(), in verdict_name.as_str(), in message.as_slice());
+                }
+            },
+            Negative::NegativeDeclined => return Option::None,
+        };
+    }
     let (line, column) = case_location(in original, in map, span_start);
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     name.extend(in names[name_start..entry_start]);
@@ -377,6 +412,7 @@ fn negative_case(
         sim_pulse: false,
         has_pin: false,
         pin: ChunkSeq::new[u8](),
+        cached: kept,
     })
 }
 
@@ -426,7 +462,7 @@ fn file_step(
     packaged: bool,
     in session: HostSession,
     in entry_prefix: Slice[u8],
-) -> FileStep eff [Ffi[RunHost]] {
+) -> FileStep eff [Ffi[StdFs], Ffi[RunHost]] {
     let original = original_text.as_bytes();
     let words = parse_for(in original_text, true);
     let count = diagnostic_count(in words);
@@ -606,6 +642,12 @@ fn file_step(
             libraries = found;
         }
     }
+    // The cache the property and `expect_error` verdicts are kept in.
+    let mut verdicts = cache_off();
+    if !o.cache_dir.is_empty() && !packaged {
+        verdicts.dir.extend(in o.cache_dir.as_slice());
+        verdicts.declarations = source_digest(text.as_bytes());
+    }
     let mut program = if packaged {
         // The package load checked the assembled modules.
         joined = match dh_session_text(in session) {
@@ -674,6 +716,7 @@ fn file_step(
                     in regions,
                     in original,
                     in map,
+                    in verdicts,
                 ) {
                     Option::Some(c) => cases.push(sink c),
                     Option::None => return FileStep::StepDeclined,
@@ -702,6 +745,10 @@ fn file_step(
             },
         }
     };
+    if packaged && !o.cache_dir.is_empty() {
+        verdicts.dir.extend(in o.cache_dir.as_slice());
+        verdicts.declarations = source_digest(joined.as_bytes());
+    }
     let use_joined = packaged || !joined.is_empty();
     let mut cases: ChunkSeq[Case] = ChunkSeq::new[Case]();
     for k in 0..selected.len() {
@@ -719,6 +766,7 @@ fn file_step(
                 in regions,
                 in original,
                 in map,
+                in verdicts,
             ) {
                 Option::Some(c) => cases.push(sink c),
                 Option::None => return FileStep::StepDeclined,
@@ -758,8 +806,27 @@ fn file_step(
                 cases_n,
                 o.fuel,
                 in specs[pin_start..pin_end],
+                in verdicts,
             ) {
                 PropertyResult::PropertyDeclined => return FileStep::StepDeclined,
+                PropertyResult::PropertyCached(message) => {
+                    cases.push(Case {
+                        name: prop_name,
+                        line,
+                        column,
+                        passed: true,
+                        message,
+                        has_result: false,
+                        result: ChunkSeq::new[u8](),
+                        negative: false,
+                        budget_gate: false,
+                        property: true,
+                        sim_pulse: false,
+                        has_pin: false,
+                        pin: ChunkSeq::new[u8](),
+                        cached: true,
+                    });
+                },
                 PropertyResult::PropertyDone(passed, message, has_pin, pin) => {
                     cases.push(Case {
                         name: prop_name,
@@ -775,6 +842,7 @@ fn file_step(
                         sim_pulse: false,
                         has_pin,
                         pin,
+                        cached: false,
                     });
                 },
             };
@@ -820,6 +888,7 @@ fn file_step(
                         sim_pulse: true,
                         has_pin: false,
                         pin: ChunkSeq::new[u8](),
+                        cached: false,
                     });
                 },
             };
@@ -880,6 +949,7 @@ fn file_step(
                     sim_pulse: false,
                     has_pin: false,
                     pin: ChunkSeq::new[u8](),
+                    cached: false,
                 });
             },
         };

@@ -1,1 +1,0 @@
-typedef int uint32_t;

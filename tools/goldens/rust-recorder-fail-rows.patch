@@ -1,0 +1,187 @@
+diff -ruN a/crates/vesper-port-abi/src/record.rs b/crates/vesper-port-abi/src/record.rs
+--- a/crates/vesper-port-abi/src/record.rs	2026-12-20 00:03:11.004119255 +0000
++++ b/crates/vesper-port-abi/src/record.rs	2026-12-20 00:03:11.022395199 +0000
+@@ -333,6 +333,8 @@
+         self.new_handle = Some((kind, words));
+         self.finish_many(STATUS_OK, fields);
+     }
++    /// The call failed with a generated multi-row Fail enum: not recorded.
++    pub fn err_dropped(self) {}
+     /// The call failed with `e`.
+     pub fn err<E: Abi>(self, e: &E) {
+         let token = abi_token(e);
+diff -ruN a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
+--- a/crates/vesper-port-harness/src/bin/vesper-glue.rs	2026-12-20 00:03:11.004672447 +0000
++++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs	2026-12-20 00:03:11.014405993 +0000
+@@ -207,6 +207,8 @@
+     params: Vec<Param>,
+     ret: Ty,
+     fail: Option<Ty>,
++    /// Builtin failure rows (`RuntimeError`, `ArithOverflow`): the replay lets them propagate to its top handler, so any one of them fails the replay.
++    extra: Vec<String>,
+     /// The function returns a `Result[ret, fail]` value instead of raising `Fail`.
+     result: bool,
+ }
+@@ -507,6 +509,7 @@
+     };
+     let ret_text = ret_text.trim().trim_start_matches("->").trim();
+     let mut fail = None;
++    let mut extra: Vec<String> = Vec::new();
+     let mut result = false;
+     let ret = match ret_text.strip_prefix("Result[").and_then(|r| r.strip_suffix(']')).map(split_top) {
+         Some(parts) if parts.len() == 2 => {
+@@ -520,13 +523,26 @@
+         let inner = eff.trim().trim_start_matches('[').trim_end_matches(']');
+         for e in split_top(inner) {
+             if let Some(f) = e.strip_prefix("Fail[") {
+-                fail = Some(parse_ty(f.trim_end_matches(']'), known)?);
++                let row = f.trim_end_matches(']').trim();
++                if row == "RuntimeError" || row == "ArithOverflow" {
++                    extra.push(row.to_string());
++                    continue;
++                }
++                fail = Some(parse_ty(row, known)?);
+             } else {
+                 return Err(format!("effect `{e}`"));
+             }
+         }
+     }
+-    Ok(Func { name, params, ret, fail, result })
++    Ok(Func { name, params, ret, fail, extra, result })
++}
++
++fn extra_eff(f: &Func) -> String {
++    if f.extra.is_empty() {
++        String::new()
++    } else {
++        format!(" eff [{}]", f.extra.iter().map(|r| format!("Fail[{r}]")).collect::<Vec<_>>().join(", "))
++    }
+ }
+ 
+ fn snake(name: &str) -> String {
+@@ -1237,19 +1253,20 @@
+             let r = ty_text(&f.ret);
+             let et = ty_text(e);
+             if f.result {
+-                let _ = writeln!(tries, "fn try_{fname}({}) -> Result[{r}, {et}] {{\n    {call}\n}}\n", header_params.join(", "));
++                let _ = writeln!(tries, "fn try_{fname}({}) -> Result[{r}, {et}]{} {{\n    {call}\n}}\n", header_params.join(", "), extra_eff(f));
+             } else {
+                 let _ = writeln!(
+                     tries,
+-                    "fn try_{fname}({}) -> Result[{r}, {et}] {{\n    handle Fail[{et}] in {{\n        Result::Ok[{r}, {et}]({call})\n    }} with {{\n        return v => v,\n        raise(e, _) => Result::Err[{r}, {et}](e),\n    }}\n}}\n",
+-                    header_params.join(", ")
++                    "fn try_{fname}({}) -> Result[{r}, {et}]{} {{\n    handle Fail[{et}] in {{\n        Result::Ok[{r}, {et}]({call})\n    }} with {{\n        return v => v,\n        raise(e, _) => Result::Err[{r}, {et}](e),\n    }}\n}}\n",
++                    header_params.join(", "),
++                    extra_eff(f)
+                 );
+             }
+         }
+         if session {
+-            let _ = writeln!(checks, "fn step_{fname}(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {{");
++            let _ = writeln!(checks, "fn step_{fname}(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool{} {{", extra_eff(f));
+         } else {
+-            let _ = writeln!(checks, "fn check_{fname}(in text: Slice[u8], in ix: Index, c: Call) -> bool {{");
++            let _ = writeln!(checks, "fn check_{fname}(in text: Slice[u8], in ix: Index, c: Call) -> bool{} {{", extra_eff(f));
+         }
+         if !f.params.is_empty() {
+             // The arguments are read one after the other from the first one's position.
+@@ -1771,14 +1788,14 @@
+     out.push_str(&checks);
+     let plain: Vec<&&Func> = funcs.iter().filter(|f| !in_session(f) || fails_plain(f)).collect();
+     let sessioned: Vec<&&Func> = funcs.iter().filter(|f| in_session(f)).collect();
+-    out.push_str("// Makes the recorded call again, if it is a call of `function`. A function the replay\n// leaves out (see the notes at the top) has its calls passed over.\nfn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Slice[u8]) -> bool {\n");
++    out.push_str("// Makes the recorded call again, if it is a call of `function`. A function the replay\n// leaves out (see the notes at the top) has its calls passed over.\nfn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Slice[u8]) -> bool@@EFF@@ {\n");
+     // One early return a function, not a chain of `else if`, which the formatter's depth limit refuses.
+     for f in &plain {
+         let _ = writeln!(out, "    if function.eq(in FN_{}.as_bytes()) {{\n        return check_{}(in text, in ix, c);\n    }}", upper(&f.name), f.name);
+     }
+     out.push_str("    true\n}\n\n");
+     if !sessioned.is_empty() {
+-        out.push_str("// Makes the recorded call again inside its session, if it is a call of `function`.\nfn step_call(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables, in function: Slice[u8]) -> bool {\n");
++        out.push_str("// Makes the recorded call again inside its session, if it is a call of `function`.\nfn step_call(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables, in function: Slice[u8]) -> bool@@EFF@@ {\n");
+         for f in &sessioned {
+             let _ = writeln!(out, "    if function.eq(in FN_{}.as_bytes()) {{\n        return step_{}(in text, in ix, c, inout t);\n    }}", upper(&f.name), f.name);
+         }
+@@ -1812,12 +1829,33 @@
+     };
+     let _ = write!(
+         out,
+-        "// Replays every recorded call: a plain call on its own, a session's calls in order on fresh\n// handles. All must match, and there must be at least `LEAST_*` calls of each function (so an\n// emptied golden cannot pass). One pass, since indexing the golden is most of the cost.\nfn replay_all() -> bool {{\n    let text = golden().as_bytes();\n    let ix = index(in text);\n    let mut counts = ChunkSeq::new[u64]();\n{session_state}    let mut all_match = true;\n    for i in 0..call_count(in ix) {{\n        let c = call(in ix, i);\n        let (fa, fb) = name(in text, c);\n{}    }}\n{}    all_match\n}}\n\ntest {{\n    fn test_replay() -> bool {{\n        replay_all()\n    }}\n}}\n",
++        "// Replays every recorded call: a plain call on its own, a session's calls in order on fresh\n// handles. All must match, and there must be at least `LEAST_*` calls of each function (so an\n// emptied golden cannot pass). One pass, since indexing the golden is most of the cost.\nfn replay_all() -> bool@@EFF@@ {{\n    let text = golden().as_bytes();\n    let ix = index(in text);\n    let mut counts = ChunkSeq::new[u64]();\n{session_state}    let mut all_match = true;\n    for i in 0..call_count(in ix) {{\n        let c = call(in ix, i);\n        let (fa, fb) = name(in text, c);\n{}    }}\n{}    all_match\n}}\n\ntest {{\n    fn test_replay() -> bool {{\n        @@HANDLE_OPEN@@replay_all()@@HANDLE_CLOSE@@\n    }}\n}}\n",
+         session_arm,
+         floors.join("")
+     );
+ 
+     fs::create_dir_all(out_dir.join("src")).unwrap();
++    {
++        let mut rows: Vec<String> = Vec::new();
++        for f in &funcs {
++            for r in &f.extra {
++                if !rows.contains(r) {
++                    rows.push(r.clone());
++                }
++            }
++        }
++        let eff = if rows.is_empty() {
++            String::new()
++        } else {
++            format!(" eff [{}]", rows.iter().map(|r| format!("Fail[{r}]")).collect::<Vec<_>>().join(", "))
++        };
++        let (mut open, mut close) = (String::new(), String::new());
++        for r in &rows {
++            open.push_str(&format!("handle Fail[{r}] in {{ "));
++            close.push_str(&format!(" }} with {{ return v => v, raise(_, _) => false }}"));
++        }
++        out = out.replace("@@EFF@@", &eff).replace("@@HANDLE_OPEN@@", &open).replace("@@HANDLE_CLOSE@@", &close);
++    }
+     fs::write(out_dir.join("src/main.ves"), out).unwrap();
+     let crate_name = crate_dir.file_name().unwrap().to_string_lossy().to_string();
+     let loom_out = format!(
+diff -ruN a/crates/vesper-port-harness/src/record.rs b/crates/vesper-port-harness/src/record.rs
+--- a/crates/vesper-port-harness/src/record.rs	2026-12-20 00:03:11.004817112 +0000
++++ b/crates/vesper-port-harness/src/record.rs	2026-12-20 00:03:11.018216577 +0000
+@@ -334,8 +334,9 @@
+             match (parts.first().and_then(|t| result_kind(t, &handles, &sessions)), parts.len()) {
+                 (Some(kind), 2) => match record_ok(&kind, "(*__v)", binding, public) {
+                     Some(text) => format!(
+-                        "    match &__out {{\n        Ok(__v) => {{ {} }}\n        Err(__e) => __rec.err(__e),\n    }}\n",
+-                        text.replace("&*__v", "__v")
++                        "    match &__out {{\n        Ok(__v) => {{ {} }}\n        Err(__e) => {},\n    }}\n",
++                        text.replace("&*__v", "__v"),
++                        generated_err_arm(binding, parts[1].trim())
+                     ),
+                     None => {
+                         ok = false;
+@@ -413,3 +414,32 @@
+     }
+     out
+ }
++
++/// The `Err` arm of a result whose error type is `ty`: an `Abi` type is recorded as it is; a
++/// generated multi-row enum records its user row (a variant whose payload has an `Abi` impl in
++/// the binding) and drops the builtin rows.
++fn generated_err_arm(binding: &str, ty: &str) -> String {
++    if binding.contains(&format!("Abi for {ty} ")) || !binding.contains(&format!("pub enum {ty} ")) {
++        return "__rec.err(__e)".to_string();
++    }
++    let header = format!("pub enum {ty} {{");
++    let Some(start) = binding.find(&header) else { return "{ let _ = __e; __rec.err_dropped() }".to_string() };
++    let body = &binding[start + header.len()..];
++    let end = body.find("\n}").unwrap_or(body.len());
++    let mut user = None;
++    for line in body[..end].lines() {
++        let line = line.trim().trim_end_matches(',');
++        let Some((variant, payload)) = line.split_once('(') else { continue };
++        let payload = payload.trim_end_matches(')');
++        if payload.starts_with("vesper_port_abi::") {
++            continue;
++        }
++        if binding.contains(&format!("Abi for {payload} ")) {
++            user = Some(variant.trim().to_string());
++        }
++    }
++    match user {
++        Some(v) => format!("match __e {{ {ty}::{v}(__u) => __rec.err(__u), _ => __rec.err_dropped() }}"),
++        None => "{ let _ = __e; __rec.err_dropped() }".to_string(),
++    }
++}

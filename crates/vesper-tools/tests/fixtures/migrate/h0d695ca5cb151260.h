@@ -1,1 +1,0 @@
-struct S { uint8_t x,y; }; void f(const struct S *ptr);

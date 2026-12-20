@@ -297,6 +297,24 @@ def _abba(ctx: TaskContext) -> int:
         ctx.std.process.exit(2, "Expected <rust-binary> <vesper-binary> [pairs] [workload]")
     return _timing_pairs(ctx, ctx.std.env.current_dir(), values[0], values[1], int(_default(values, 2, "10")), _default(values, 3, "runtime"))
 
+_GPU_DRIVER_COMMIT = "6628b18a31135f0ba3c4d6c59eeefa85f84122e8"
+_GPU_RUNTIME_BLOB = "fde24eca99c28e27aa4a9a925cf202215c716cad"
+_GPU_RAW_OUT_CACHE = ".raw-out"
+
+def _gpu_driver_runtime(ctx: TaskContext, tree: str):
+    # The pinned Rust drivers call a Vesper runtime whose identifier out
+    # is a keyword in Stage 2. Escape only its identifier uses in this blob.
+    path = tree + "/crates/vesper-gpu-compute/vesper/src/lib.ves"
+    original = capture(ctx, "git", ["cat-file", "blob", _GPU_RUNTIME_BLOB], tree)
+    escaped = original
+    for use in [" out:", " out.", " out);", "\n    out\n"]:
+        escaped = escaped.replace(use, use.replace("out", "r#out"))
+    current = ctx.std.fs.read_to_string(path).replace("\r\n", "\n")
+    if current == original:
+        ctx.std.fs.write(path, escaped)
+    elif current != escaped:
+        ctx.std.process.exit(1, "Unexpected GPU runtime edits in " + path)
+
 def _gpu(ctx: TaskContext) -> int:
     values = ctx.args.tool_args
     if not values or values[0] not in ["runtime", "broadphase", "generation"]:
@@ -305,17 +323,20 @@ def _gpu(ctx: TaskContext) -> int:
     if workload == "runtime":
         commit = ctx.std.env.var("GPU_RUST_RUNTIME_COMMIT") or "0787bb712cde55149c3b2f98fcee93af6f1d8892"
     else:
-        commit = ctx.std.env.var("GPU_RUST_DRIVER_COMMIT") or "6628b18a31135f0ba3c4d6c59eeefa85f84122e8"
+        commit = ctx.std.env.var("GPU_RUST_DRIVER_COMMIT") or _GPU_DRIVER_COMMIT
     example = workload + "_bench"
     root = ctx.std.env.aspect_root_dir()
     target = _target(ctx, root)
     cache = target + "/gpu-compute-rust-baseline"
     suffix = _exe_suffix(ctx)
-    rust = _example(cache, suffix, example + "." + commit)
+    escape_out = workload != "runtime" and commit == _GPU_DRIVER_COMMIT
+    rust = _example(cache, suffix, example + "." + commit + (_GPU_RAW_OUT_CACHE if escape_out else ""))
     if not ctx.std.process.which(rust):
         tree = cache + "/tree-" + commit
         ctx.std.fs.create_dir_all(cache)
         _persistent_tree(ctx, root, tree, commit)
+        if escape_out:
+            _gpu_driver_runtime(ctx, tree)
         source = "crates/vesper-gpu-compute/examples/" + example + ".rs"
         example_commit = ctx.std.env.var("GPU_EXAMPLE_COMMIT") or "086e3684361b70921b5492f0274bf20f92f9c97d"
         ctx.std.fs.write(tree + "/" + source, capture(ctx, "git", ["show", example_commit + ":" + source], root))

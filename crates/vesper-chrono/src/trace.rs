@@ -1,4 +1,4 @@
-//! Opt-in batch decoders and control flow reconstruction backed by Vesper.
+//! Batch decoders and optional control flow reconstruction backed by Vesper.
 //! A resynchronizing decode starts at the first PSB (PT) or A-Sync (ETE)
 //! and retains offsets into the input.
 //! These adapters only translate the generated ABI into Chrono's public types.

@@ -1,0 +1,129 @@
+// The part of a source that a cached `vesper test` verdict depends on beside
+// the code the test runs: a digest of the declarations' tokens, so a change of
+// layout, comments or offsets leaves it alone.
+//
+// `source_digest(src)` hashes the kind and text of every token outside
+// trivia, item by item, leaving out the items that hold code (`fn`, `impl`,
+// `model` and `test` items): the code a test reaches is the program's own
+// (`entry_code_bytes`), what stays are the declarations that program is typed
+// against, whether or not it reaches them. A top-level item ends at the `}` or
+// `;` that brings the nesting back to zero. The answer is the 32-byte digest,
+// or empty when the lexer did not read the whole source, which no digest could
+// vouch for.
+
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{
+    k_at,
+    k_block_comment,
+    k_comment,
+    k_fn,
+    k_impl,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_lower,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_semi,
+    k_whitespace,
+};
+use @vesper/front::lex::{lex, token_end};
+use self::util::{BYTE_BITS, WORD_BITS};
+
+// The contextual words that open an item holding code.
+const MODEL_WORD: Str = "model";
+const TEST_WORD: Str = "test";
+
+fn is_trivia(kind: u8) -> bool {
+    kind == k_whitespace() || kind == k_comment() || kind == k_block_comment()
+}
+
+// `value` as eight little-endian bytes.
+fn put_u64_le(inout buf: ChunkSeq[u8], value: u64) {
+    let mut shift: u32 = 0;
+    loop {
+        if shift >= WORD_BITS {
+            break;
+        }
+        buf.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+        shift = shift +% BYTE_BITS;
+    }
+}
+
+fn spelled(in src: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
+    let want = word.as_bytes();
+    if end -% start != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if src.try_get(start +% i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn source_digest(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut diags = diags_new();
+    let lexed = lex(in src, inout diags);
+    if !diags.code.is_empty() {
+        return ChunkSeq::new[u8]();
+    }
+    let mut canon: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut item: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut depth: u64 = 0;
+    // Whether the item's head, up to its first top-level `{`, is read, and
+    // whether the item holds code.
+    let mut head_done = false;
+    let mut holds_code = false;
+    let mut after_at = false;
+    let tokens = lexed.kind.len();
+    for i in 0..tokens {
+        let kind = lexed.kind.try_get(i).unwrap_or(0);
+        if is_trivia(kind) {
+            continue;
+        }
+        let start = widen_u64(lexed.start.try_get(i).unwrap_or(0));
+        let end = token_end(in lexed, i);
+        if depth == 0 && !head_done {
+            if kind == k_fn() || kind == k_impl() {
+                holds_code = true;
+            } else if kind == k_lower()
+                && !after_at
+                && (spelled(in src, start, end, in MODEL_WORD)
+                    || spelled(in src, start, end, in TEST_WORD))
+            {
+                holds_code = true;
+            }
+        }
+        item.push(kind);
+        put_u64_le(inout item, end -% start);
+        item.extend(in src[start..end]);
+        after_at = kind == k_at();
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            if kind == k_l_brace() && depth == 0 {
+                head_done = true;
+            }
+            depth = depth +% 1;
+        } else if kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket() {
+            depth = if depth == 0 { 0 } else { depth -% 1 };
+        }
+        let closes = depth == 0 && (kind == k_r_brace() || kind == k_semi());
+        if closes {
+            if !holds_code {
+                canon.extend(in item.as_slice());
+            }
+            item.clear();
+            head_done = false;
+            holds_code = false;
+        }
+    }
+    if !holds_code {
+        canon.extend(in item.as_slice());
+    }
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in canon.as_slice()), inout digest);
+    digest
+}

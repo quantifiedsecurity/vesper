@@ -1,1 +1,0 @@
-uint64_t f(uint32_t value); void g(const uint32_t *data, size_t n);

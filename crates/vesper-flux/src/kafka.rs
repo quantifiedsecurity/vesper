@@ -2019,6 +2019,16 @@ mod tests {
     }
 
     #[test]
+    fn progress_epochs_keep_their_decimal_value_across_digit_boundaries() {
+        let tag = circuit_tag(&fp());
+        for epoch in [0, 9, 10, 11, 99, 100, 101, u64::MAX / 10, u64::MAX] {
+            let metadata = progress_metadata(epoch, &tag);
+            assert_eq!(metadata, progress_metadata_ref(epoch, &tag));
+            assert_eq!(parse_progress(&metadata), Ok((epoch, hex_ref(&tag))));
+        }
+    }
+
+    #[test]
     fn kafka_helpers_match_reference() {
         let header = CdcHeader {
             source_lsn: 42,

@@ -1,0 +1,97 @@
+// The verdict cache of `vesper test`: a passing property or `expect_error`
+// verdict is kept under the key of everything it depends on, so the next
+// run with the same key answers from the cache (engine `cache`). One file
+// per key in the cache directory @vesper/cli-engine-commands names, holding
+// the verdict's message; a failing verdict is never kept.
+//
+// A key covers: the test's kind, entry, case count, fuel and pins, the code
+// the entry reaches (@vesper/run-input::entry_code_bytes, which has no source
+// offsets and leaves out the code it cannot reach), and the digest of the
+// source's declarations (@vesper/test-runner::fingerprint), which the code
+// does not carry whether or not it reaches them. `VERDICT_VERSION` changes
+// with any change of the engine that can change an answer.
+
+use @vesper-std/fs::{IoError, create_dir_all_path, replace_path};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper/cli-commands::join;
+use @vesper/cli-commands::doc_store::bounded;
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const VERDICT_DOMAIN: Str = "vesper.test.verdict";
+const VERDICT_VERSION: u64 = 1;
+// The longest message a verdict keeps.
+const MAX_VERDICT_BYTES: u64 = 65536;
+
+// What a run of one source keeps its verdicts by: the cache directory (empty
+// when nothing is cached) and the digest of the source's declarations (empty
+// when the lexer could not read the source).
+pub struct VerdictCache {
+    pub dir: ChunkSeq[u8],
+    pub declarations: ChunkSeq[u8],
+}
+
+pub fn cache_off() -> VerdictCache {
+    VerdictCache { dir: ChunkSeq::new[u8](), declarations: ChunkSeq::new[u8]() }
+}
+
+pub const VERDICT_PROPERTY: u64 = 1;
+pub const VERDICT_EXPECT_ERROR: u64 = 2;
+
+fn put_word(inout buf: ChunkSeq[u8], value: u64) {
+    for i in 0..WORD_BYTES {
+        buf.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% BYTE_BITS))));
+    }
+}
+
+// The key of a verdict of `kind`, as the bytes `put_part` and `put_number`
+// extend.
+pub fn key_new(kind: u64) -> ChunkSeq[u8] {
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_part(inout key, in VERDICT_DOMAIN.as_bytes());
+    put_word(inout key, VERDICT_VERSION);
+    put_word(inout key, kind);
+    key
+}
+
+pub fn put_part(inout key: ChunkSeq[u8], in bytes: Slice[u8]) {
+    put_word(inout key, bytes.len());
+    key.extend(in bytes);
+}
+
+pub fn put_number(inout key: ChunkSeq[u8], value: u64) {
+    put_word(inout key, value);
+}
+
+// The cache file name of `key`: its BLAKE3 digest in hex.
+pub fn key_name(in key: Slice[u8]) -> String {
+    let mut hex = String::new();
+    digest_hex(blake3(in key), inout hex);
+    hex
+}
+
+// The message of the passing verdict kept under `name`, if any.
+pub fn lookup(in dir: Slice[u8], in name: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if dir.is_empty() {
+        return Option::None;
+    }
+    let path = join(in dir, in name.as_bytes(), false);
+    bounded(in path.as_slice(), MAX_VERDICT_BYTES)
+}
+
+// Keeps `message` as the passing verdict under `name`; a cache that cannot
+// be written is left as it is. `replace_path` publishes the file whole, so an
+// interrupted write leaves nothing a later write trips over.
+pub fn store(in dir: Slice[u8], in name: Str, in message: Slice[u8]) eff [Ffi[StdFs]] {
+    if dir.is_empty() || message.len() > MAX_VERDICT_BYTES {
+        return;
+    }
+    let path = join(in dir, in name.as_bytes(), false);
+    handle Fail[IoError] in {
+        create_dir_all_path(in dir);
+        replace_path(in path.as_slice(), in message);
+    } with {
+        return v => v,
+        raise(_, _) => {},
+    }
+}

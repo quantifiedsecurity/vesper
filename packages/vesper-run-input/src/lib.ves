@@ -17,12 +17,12 @@
 
 use @vesper/check-data::input::{Ctx, put_world};
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::TyKind;
+use @vesper/check-data::types::{TyKind, debug_type};
 use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::lowered_run_source;
 use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
 use @vesper/place-ir-lower::lower::L;
-use @vesper/place-ir::codes::Op;
+use @vesper/place-ir::codes::{Op, Tag};
 use @vesper/run::{
     AT_COMPARE_EXCHANGE,
     AT_FETCH_ADD,
@@ -663,6 +663,200 @@ pub fn checked_ir_bytes(
         },
         Option::None => Result::Err(declined_observed(in reason(why))),
     }
+}
+
+// Whether `op` is one the code walk of `entry_code_bytes` follows by direct
+// calls alone: any other operation may reach a function some other way.
+fn follows_direct_calls(op: u8) -> bool {
+    op == Op::Const
+        || op == Op::Unit
+        || op == Op::Read
+        || op == Op::Bind
+        || op == Op::Write
+        || op == Op::Unary
+        || op == Op::Binary
+        || op == Op::Tuple
+        || op == Op::Data
+        || op == Op::Project
+        || op == Op::Index
+        || op == Op::Call
+        || op == Op::Loop
+        || op == Op::Exit
+}
+
+// The functions `entry_code_bytes` keeps: the entry and what it reaches by
+// direct calls and bare function reads, or every function when an
+// instruction on the way reaches code any other way (or there is no entry).
+fn reachable_functions(in p: Program, in names: Names, entry: u32) -> ChunkSeq[bool] {
+    let mut keep = ChunkSeq::new[bool]();
+    keep.resize(p.fn_count(), false);
+    let mut rows = ChunkSeq::new[u32]();
+    rows.resize(names.len(), 0);
+    for i in 0..p.fn_count() {
+        let _ = rows.try_set(w(p.function(i).name), n32(inc(i)));
+    }
+    let entry_slot = u32_at(in rows, w(entry));
+    if entry_slot == 0 {
+        keep.resize(p.fn_count(), true);
+        return keep;
+    }
+    let views = view_binds(in p, in names);
+    let mut todo = ChunkSeq::new[u64]();
+    let first = w(entry_slot) -% 1;
+    let _ = keep.try_set(first, true);
+    todo.push(first);
+    loop {
+        let fi = match todo.pop() {
+            Option::Some(i) => i,
+            Option::None => return keep,
+        };
+        let f = p.function(fi);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = p.inst(ii);
+                if !follows_direct_calls(inst.op) || views.is_view(ii) {
+                    let mut all = ChunkSeq::new[bool]();
+                    all.resize(p.fn_count(), true);
+                    return all;
+                }
+                let bare_read = inst.op == Op::Read && p.op(inc(inst.a)) == 0;
+                if inst.op != Op::Call && !bare_read {
+                    continue;
+                }
+                let slot = u32_at(in rows, w(n32(p.op(inst.a))));
+                if slot == 0 {
+                    continue;
+                }
+                let row = w(slot) -% 1;
+                if !keep.try_get(row).unwrap_or(true) {
+                    let _ = keep.try_set(row, true);
+                    todo.push(row);
+                }
+            }
+        }
+    }
+}
+
+// What stands for a source offset in `put_operands`, the one word that no
+// operand of another kind can be told from.
+const OFFSET_MARK: u64 = 18446744073709551615;
+
+fn put_word_bytes(inout o: ChunkSeq[u8], value: u64) {
+    for b in 0..WORD_BYTES {
+        o.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(b) *% BYTE_BITS)));
+    }
+}
+
+// `text` as its length and its bytes.
+fn put_text_bytes(inout o: ChunkSeq[u8], in text: Slice[u8]) {
+    put_word_bytes(inout o, text.len());
+    o.extend(in text);
+}
+
+// The spelling of name `sym`.
+fn put_name_text(inout o: ChunkSeq[u8], in names: Names, sym: u32) {
+    let size = names.size(sym);
+    put_word_bytes(inout o, size);
+    for i in 0..size {
+        o.push(names.byte(sym, i));
+    }
+}
+
+// Type `ty` as `{:?}` spells it, which names every type and effect it
+// holds.
+fn put_type_text(inout o: ChunkSeq[u8], in l: L, ty: u32) {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    debug_type(in l.ctx.types, in l.ctx.names, ty, inout text);
+    put_text_bytes(inout o, in text.as_slice());
+}
+
+// The words of `ops[a..a+n]` as what they mean, not as the numbers they are
+// here: a name is spelled, a type written out, a pool or path operand is the
+// row it names, and a source offset is `OFFSET_MARK`. So the bytes do not
+// move with where the code sits or with what else the program holds.
+fn put_operands(inout o: ChunkSeq[u8], in l: L, a: u64, n: u64) {
+    for i in a..add(a, n) {
+        let kind = l.program.tags.try_get(i).unwrap_or(Tag::Raw);
+        let x = l.program.op(i);
+        if kind == Tag::SourceOffset {
+            put_word_bytes(inout o, OFFSET_MARK);
+        } else if kind == Tag::Name {
+            put_name_text(inout o, in l.ctx.names, n32(x));
+        } else if kind == Tag::OptName {
+            if x == 0 {
+                put_word_bytes(inout o, 0);
+            } else {
+                put_name_text(inout o, in l.ctx.names, n32(x -% 1));
+            }
+        } else if kind == Tag::Type {
+            put_type_text(inout o, in l, n32(x));
+        } else if kind == Tag::Pool {
+            let row = l.program.pool_row(x);
+            put_word_bytes(inout o, row.kind);
+            put_name_text(inout o, in l.ctx.names, row.label);
+        } else if kind == Tag::Path {
+            let row = l.program.path(x);
+            put_word_bytes(inout o, row.n);
+            for k in 0..row.n {
+                put_name_text(inout o, in l.ctx.names, l.program.path_name(x, k));
+            }
+        } else {
+            put_word_bytes(inout o, x);
+        }
+    }
+}
+
+// The kept functions of `l.program` as bytes with no source locations.
+fn put_program_code(inout o: ChunkSeq[u8], in l: L, in keep: Slice[bool]) {
+    for fi in 0..l.program.fn_count() {
+        if !keep.try_get(fi).unwrap_or(false) {
+            continue;
+        }
+        let f = l.program.function(fi);
+        put_name_text(inout o, in l.ctx.names, f.name);
+        put_operands(inout o, in l, f.ha, f.hn);
+        put_word_bytes(inout o, f.bc);
+        for bi in 0..f.bc {
+            let bk = l.program.block(add(f.b0, bi));
+            put_operands(inout o, in l, bk.ha, bk.hn);
+            put_word_bytes(inout o, bk.ic);
+            for k in 0..bk.ic {
+                let i = l.program.inst(add(bk.i0, k));
+                put_word_bytes(inout o, w(i.dest));
+                put_type_text(inout o, in l, i.ty);
+                put_word_bytes(inout o, i.has_token);
+                put_word_bytes(inout o, i.tin);
+                put_word_bytes(inout o, i.tout);
+                put_word_bytes(inout o, i.fallible);
+                put_word_bytes(inout o, widen_u64(i.op));
+                put_operands(inout o, in l, i.a, i.n);
+            }
+            put_word_bytes(inout o, widen_u64(bk.term));
+            put_operands(inout o, in l, bk.ta, bk.tn);
+        }
+        put_operands(inout o, in l, f.ta, f.tn);
+    }
+}
+
+// What `checked_ir_bytes` of `entry` evaluates, as bytes that do not depend
+// on source locations or on the functions `entry` cannot reach: the code of
+// the reachable functions with every name and type spelled out, and the
+// float modes and labelled slots. Two sources that differ only in layout,
+// comments or unreachable code give the same bytes; a verdict cache keys on
+// them. What the code leaves out, the declarations of its types and
+// effects, the caller covers.
+pub fn entry_code_bytes(inout l: L, in entry: Str) -> ChunkSeq[u8] {
+    let entry_name = l.ctx.names.intern(in entry.as_bytes());
+    let keep = reachable_functions(in l.program, in l.ctx.names, entry_name);
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_name_text(inout o, in l.ctx.names, entry_name);
+    put_program_code(inout o, in l, in keep.as_slice());
+    let mut modes = ChunkSeq::new[u64]();
+    float_mode_words(in l, inout modes);
+    put_formal_slot_labels(in l, inout modes);
+    o.extend(in le_bytes(in modes.as_slice()).as_slice());
+    o
 }
 
 fn declined_observed(in why: Str) -> ObservedOutput {

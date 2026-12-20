@@ -10,12 +10,8 @@ use vesper_chrono::ipt_flow::{BranchKind, CodeImage, FlowError, FlowLimits, Flow
 // Pass Vesper's typed result on to the existing reconstruction tests.
 // Check the complete Rust result first, including failures.
 fn decode_packets(bytes: &[u8]) -> Result<Vec<PtPacketAt>, PtError> {
-    let actual = vesper_chrono::trace::decode_packets(bytes, false);
-    assert_eq!(
-        actual,
-        vesper_chrono::ipt::decode_packets(bytes),
-        "{bytes:02x?}"
-    );
+    let actual = vesper_chrono::ipt::decode_packets(bytes);
+    assert_eq!(actual, PtDecoder::new(bytes).collect(), "{bytes:02x?}");
     actual
 }
 
