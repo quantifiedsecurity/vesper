@@ -270,3 +270,90 @@ pub fn core_value_fits_i32(v: u64) -> bool {
 pub fn core_offset_fits_i16(v: u64) -> bool {
     v <= CORE_I16_MAX_U64
 }
+
+const KERNEL_OBJ_NAME_MAX: u64 = 15;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_Z: u8 = 90;
+const BYTE_UNDERSCORE: u8 = 95;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_Z: u8 = 122;
+const BYTE_DOT: u8 = 46;
+
+const PSEUDO_MAP_FD: u8 = 1;
+const RELOC_OK: u64 = 0;
+const RELOC_ERR_MISSING_MAP: u64 = 1;
+const RELOC_ERR_MISSING_SLOT: u64 = 2;
+const RELOC_ERR_NOT_MAP_LOAD: u64 = 3;
+
+fn is_kernel_name_byte(b: u8) -> bool {
+    (b >= BYTE_ZERO && b <= BYTE_NINE)
+        || (b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z)
+        || (b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z)
+        || b == BYTE_UNDERSCORE
+        || b == BYTE_DOT
+}
+
+/// Validates a BPF object name: at most 15 ASCII bytes in `[A-Za-z0-9_.]`.
+pub fn kernel_name_valid(in name: Str) -> bool {
+    if name.len() > KERNEL_OBJ_NAME_MAX {
+        return false;
+    }
+    for i in 0..name.len() {
+        let b = match name.try_byte_at(i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !is_kernel_name_byte(b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rewrites map indices in `LD_IMM64 BPF_PSEUDO_MAP_FD` slots to `fds`.
+/// Returns `0` on success, `1` for missing map, `2` for missing slot, `3` for
+/// wrong `src` tag, storing the failing map or slot index in `err_val`.
+pub fn kernel_relocate_maps(
+    inout slots: Slice[RawInsn],
+    in reloc_slots: Slice[u64],
+    in reloc_maps: Slice[u64],
+    in fds: Slice[i32],
+    inout err_val: u64,
+) -> u64 {
+    let n = reloc_slots.len();
+    for i in 0..n {
+        let at = match reloc_slots.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let map = match reloc_maps.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let fd = match fds.try_get(map) {
+            Option::Some(v) => v,
+            Option::None => {
+                err_val = map;
+                return RELOC_ERR_MISSING_MAP;
+            },
+        };
+        let slot = match slots.try_get(at) {
+            Option::Some(s) => s,
+            Option::None => {
+                err_val = at;
+                return RELOC_ERR_MISSING_SLOT;
+            },
+        };
+        if slot.src != PSEUDO_MAP_FD {
+            err_val = at;
+            return RELOC_ERR_NOT_MAP_LOAD;
+        }
+        slots.try_set(
+            at,
+            RawInsn { code: slot.code, dst: slot.dst, src: slot.src, off: slot.off, imm: fd },
+        );
+    }
+    RELOC_OK
+}

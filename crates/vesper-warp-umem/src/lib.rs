@@ -59,7 +59,7 @@ mod binding;
 #[path = "port/error.rs"]
 mod port_error;
 #[cfg(feature = "vesper-port")]
-pub(crate) use port_error::{AuditError, LocationCounts, PortError};
+pub(crate) use port_error::{AuditError, LocationCounts, PortError, TraceEndpoints, TraceLocation};
 
 /// Live Vesper sequence and box allocations of the Vesper build (for leak
 /// tests; the Rust allocator never sees them).

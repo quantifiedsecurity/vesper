@@ -341,6 +341,34 @@ fn no_overflow(
     Option::Some(opposite(both(inout ctx, risky, flipped)?))
 }
 
+// Only decode wires that are the builder's own Boolean constants.
+fn known_factor(in ctx: Context, in value: Term) -> Option[u64] {
+    let mut n = 0u64;
+    for i in 0..value.bits.len() {
+        let wire = value.bits.try_get(i)?;
+        if wire == truth(in ctx) {
+            n = n | wrapping_shl_u64(1, wrapping_u32(i));
+        } else if wire != ctx.falsity {
+            return Option::None;
+        }
+    }
+    Option::Some(n)
+}
+
+// For a positive constant c, x*c fits exactly when x <= floor(MAX/c).
+// Keeping the comparison in the original width lets the solver reuse a
+// matching input refinement without reasoning about two multipliers.
+fn fits_factor(inout ctx: Context, in x: Term, factor: u64) -> Option[u64] {
+    if factor == 0 {
+        return Option::Some(truth(in ctx));
+    }
+    let width = x.bits.len();
+    let maximum = wrapping_shr_u64(~0u64, wrapping_u32(MAX_TERM_WIDTH -% width));
+    let bound = constant(in ctx, KIND_UNSIGNED, width, maximum / factor)?;
+    let exceeds = word_predicate(inout ctx.g, in bound.bits, in x.bits, true, false)?;
+    Option::Some(opposite(exceeds))
+}
+
 fn no_product_overflow(
     inout ctx: Context,
     in a: Term,
@@ -348,6 +376,14 @@ fn no_product_overflow(
     in result: ChunkSeq[u64],
 ) -> Option[u64] {
     let width = a.bits.len();
+    if a.kind == KIND_UNSIGNED && width <= MAX_TERM_WIDTH {
+        if let Option::Some(right) = known_factor(in ctx, in b) {
+            return fits_factor(inout ctx, in a, right);
+        }
+        if let Option::Some(left) = known_factor(in ctx, in a) {
+            return fits_factor(inout ctx, in b, left);
+        }
+    }
     if width <= MAX_WIDENED_FACTOR {
         let wide = width *% 2;
         let x = extend(in ctx, in a, wide);
@@ -726,6 +762,34 @@ test {
             Option::None => return false,
         };
         prove(inout ctx, in q_ok) == PROVED && prove(inout ctx, in r_ok) == PROVED
+    }
+
+    fn factor_status(width: u64, factor: u64, limit: u64, left: bool) -> Option[u64] {
+        let mut ctx = start()?;
+        let x = fresh(inout ctx, KIND_UNSIGNED, width)?;
+        let c = constant(in ctx, KIND_UNSIGNED, width, factor)?;
+        let maximum = constant(in ctx, KIND_UNSIGNED, width, limit)?;
+        let bound = binary(inout ctx, Op::TermLe, in x, in maximum)?;
+        if !assume(inout ctx, in bound) {
+            return Option::None;
+        }
+        let product = if left {
+            binary(inout ctx, Op::TermMul, in c, in x)?
+        } else {
+            binary(inout ctx, Op::TermMul, in x, in c)?
+        };
+        let fits = from_literal(in ctx, product.defined, truth(in ctx));
+        Option::Some(prove(inout ctx, in fits))
+    }
+
+    fn test_checked_constant_products_at_unsigned_limits() -> bool {
+        factor_status(8, 3, 85, false) == Option::Some(PROVED)
+            && factor_status(8, 3, 86, false) == Option::Some(REFUTED)
+            && factor_status(8, 5, 51, true) == Option::Some(PROVED)
+            && factor_status(8, 5, 52, true) == Option::Some(REFUTED)
+            && factor_status(64, 0, ~0u64, false) == Option::Some(PROVED)
+            && factor_status(64, ~0u64, 1, true) == Option::Some(PROVED)
+            && factor_status(64, ~0u64, 2, true) == Option::Some(REFUTED)
     }
 
     fn test_product_of_small_factors_fits() -> bool {

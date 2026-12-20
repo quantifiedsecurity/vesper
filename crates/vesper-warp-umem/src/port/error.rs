@@ -80,6 +80,67 @@ pub enum AuditError {
     },
 }
 
+/// Port wire enum for `Location` (prefixed variants avoid Vesper's shared
+/// package-wide variant namespace).
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceLocation {
+    LocFree,
+    LocFillRing,
+    LocNicRx,
+    LocRxRing,
+    LocAppRx,
+    LocAppTx,
+    LocTxRing,
+    LocNicTx,
+    LocCompletionRing,
+    LocInFlight,
+    LocLeaked,
+}
+
+/// Source and destination locations returned by `binding::transition_endpoints`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceEndpoints {
+    pub from: TraceLocation,
+    pub to: TraceLocation,
+}
+
+impl From<Location> for TraceLocation {
+    fn from(loc: Location) -> Self {
+        match loc {
+            Location::Free => Self::LocFree,
+            Location::FillRing => Self::LocFillRing,
+            Location::NicRx => Self::LocNicRx,
+            Location::RxRing => Self::LocRxRing,
+            Location::AppRx => Self::LocAppRx,
+            Location::AppTx => Self::LocAppTx,
+            Location::TxRing => Self::LocTxRing,
+            Location::NicTx => Self::LocNicTx,
+            Location::CompletionRing => Self::LocCompletionRing,
+            Location::InFlight => Self::LocInFlight,
+            Location::Leaked => Self::LocLeaked,
+        }
+    }
+}
+
+impl From<TraceLocation> for Location {
+    fn from(loc: TraceLocation) -> Self {
+        match loc {
+            TraceLocation::LocFree => Self::Free,
+            TraceLocation::LocFillRing => Self::FillRing,
+            TraceLocation::LocNicRx => Self::NicRx,
+            TraceLocation::LocRxRing => Self::RxRing,
+            TraceLocation::LocAppRx => Self::AppRx,
+            TraceLocation::LocAppTx => Self::AppTx,
+            TraceLocation::LocTxRing => Self::TxRing,
+            TraceLocation::LocNicTx => Self::NicTx,
+            TraceLocation::LocCompletionRing => Self::CompletionRing,
+            TraceLocation::LocInFlight => Self::InFlight,
+            TraceLocation::LocLeaked => Self::Leaked,
+        }
+    }
+}
+
 // The refused-config message codes of `packages/vesper-warp-umem/src/config.ves`; the last one,
 // 6 (backend geometry differs), is every other code.
 const CONFIG_FRAME_COUNT: u32 = 0;

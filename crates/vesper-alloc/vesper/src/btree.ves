@@ -1,0 +1,78 @@
+// Pure-logic validation, capacity planning, split targeting, and rebalance
+// decision helpers matching crates/vesper-alloc/src/cache_btree.rs.
+
+pub const BTREE_B: u64 = 16;
+pub const BTREE_MIN: u64 = 8;
+pub const BTREE_MAX_HEIGHT: u64 = 16;
+pub const BTREE_MAX_LEN_LIMIT: u64 = 2147483647; // u32::MAX / 2
+
+// `btree_rebalance_plan` action codes.
+pub const BTREE_REBALANCE_BORROW_RIGHT: u32 = 0;
+pub const BTREE_REBALANCE_MERGE_RIGHT: u32 = 1;
+pub const BTREE_REBALANCE_BORROW_LEFT: u32 = 2;
+pub const BTREE_REBALANCE_MERGE_LEFT: u32 = 3;
+
+const U64_MAX: u64 = 18446744073709551615;
+
+/// Outcome of `btree_reserve_plan`.
+pub copy struct BTreeReservePlan {
+    ok: bool,
+    leaves: u64,
+    inners: u64,
+}
+
+/// Destination node and adjusted index returned by `btree_split_target`.
+pub copy struct BTreeSplitTarget {
+    go_left: bool,
+    insert_pos: u64,
+}
+
+/// Validates `CacheBTreeConfig::max_len` (`1..=u32::MAX / 2`).
+pub fn btree_config_validate(max_len: u64) -> bool {
+    max_len != 0 && max_len <= BTREE_MAX_LEN_LIMIT
+}
+
+/// Computes worst-case (half-fill) leaf and inner slab counts for `entries`.
+pub fn btree_reserve_plan(entries: u64) -> BTreeReservePlan {
+    let min_minus_one = BTREE_MIN -% 1;
+    let leaves_raw = (entries / BTREE_MIN) +% (if (entries % BTREE_MIN) != 0 { 1 } else { 0 });
+    let leaves = if leaves_raw == 0 { 1 } else { leaves_raw };
+    let inners_base = (leaves / min_minus_one)
+        +% (if (leaves % min_minus_one) != 0 { 1 } else { 0 });
+    if inners_base > U64_MAX -% BTREE_MAX_HEIGHT {
+        return BTreeReservePlan { ok: false, leaves: 0, inners: 0 };
+    }
+    BTreeReservePlan { ok: true, leaves, inners: inners_base +% BTREE_MAX_HEIGHT }
+}
+
+/// Number of inner nodes required for a split cascade along `path`.
+pub fn btree_provision_inners(full_inners: u64, depth: u64) -> u64 {
+    full_inners +% (if full_inners == depth { 1 } else { 0 })
+}
+
+/// Chooses the destination node and adjusted index when inserting into a split node.
+/// `key_gt_right_first` is only meaningful when splitting a leaf at `pos == BTREE_MIN`;
+/// pass `false` for inner-node splits.
+pub fn btree_split_target(pos: u64, key_gt_right_first: bool) -> BTreeSplitTarget {
+    if pos <= BTREE_MIN && !(pos == BTREE_MIN && key_gt_right_first) {
+        BTreeSplitTarget { go_left: true, insert_pos: pos }
+    } else {
+        BTreeSplitTarget { go_left: false, insert_pos: pos -% BTREE_MIN }
+    }
+}
+
+/// Selects borrow vs merge action with the chosen sibling for an underfull node.
+/// `use_right` is `slot + 1 < parent_len`; `sibling_len` is the chosen sibling's length.
+pub fn btree_rebalance_plan(use_right: bool, sibling_len: u64) -> u32 {
+    if use_right {
+        if sibling_len > BTREE_MIN {
+            BTREE_REBALANCE_BORROW_RIGHT
+        } else {
+            BTREE_REBALANCE_MERGE_RIGHT
+        }
+    } else if sibling_len > BTREE_MIN {
+        BTREE_REBALANCE_BORROW_LEFT
+    } else {
+        BTREE_REBALANCE_MERGE_LEFT
+    }
+}

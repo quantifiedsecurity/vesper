@@ -2034,16 +2034,16 @@ pub fn epoll_driver_cancel_all(inout d: EpollDriver) -> u32 eff [Ffi[PulseSys]] 
 
 const EPOLL_BATCH_LIMIT: u64 = 64;
 
-// Append the tokens of fired registrations to `fired`; when
-// `block`, wait until one fires. `EINTR` is retried. 0 or the errno.
-fn io_wait[r: Region](in d: EpollDriver, block: bool, inout fired: RegionSeq[r, u64]) -> u32
-    eff [r: Region, Ffi[PulseSys]] {
+// Collect one batch of tokens before rearming any registration. When
+// `block`, wait until one fires. `EINTR` is retried. Return fired tokens even on error.
+fn io_wait(in d: EpollDriver, block: bool) -> (ChunkSeq[u64], u32) eff [Ffi[PulseSys]] {
+    let mut fired = ChunkSeq::with_capacity[u64](EPOLL_BATCH_LIMIT);
     let mut timeout: i32 = if block { -1 } else { 0 };
     loop {
         // Each registration is one-shot and rearmed only after this loop.
         // Once every request fired, another epoll_wait can only return zero.
         if fired.len() >= EPOLL_BATCH_LIMIT || fired.len() >= d.waiting.len() {
-            return 0;
+            return (fired, 0);
         }
         let mut ev = EpollEvent { w0: 0, w1: 0, w2: 0, w3: 0 };
         let (rc, err) = PulseSys::epoll_wait(d.poller.fd, inout ev, 1, timeout);
@@ -2051,10 +2051,10 @@ fn io_wait[r: Region](in d: EpollDriver, block: bool, inout fired: RegionSeq[r, 
             if err == PulseSys::EINTR_ERR {
                 continue;
             }
-            return err;
+            return (fired, err);
         }
         if rc == 0 {
-            return 0;
+            return (fired, 0);
         }
         fired.push(epoll_event_token(ev));
         timeout = 0;
@@ -2093,20 +2093,12 @@ pub fn epoll_driver_poll(inout d: EpollDriver, wait: bool) -> EpollPoll eff [Ffi
     let mut error: u32 = 0;
     if d.waiting.len() > 0 {
         let block = wait && !epoll_driver_has_ready(in d);
-        // EPOLL_BATCH_LIMIT tokens, one u64 each.
-        region batch(cap = 512) {
-            let mut fired = batch.seq[u64]();
-            fired.reserve_exact(EPOLL_BATCH_LIMIT);
-            let we = io_wait[batch: Region](in d, block, inout fired);
-            if we != 0 {
-                error = we;
-            }
-            for k in 0..fired.len() {
-                let token = fired.try_get(k).unwrap_or(0);
-                let se = io_service(inout d, token);
-                if se != 0 && error == 0 {
-                    error = se;
-                }
+        let (fired, wait_error) = io_wait(in d, block);
+        error = wait_error;
+        for k in 0..fired.len() {
+            let se = io_service(inout d, fired.try_get(k).unwrap_or(0));
+            if se != 0 && error == 0 {
+                error = se;
             }
         }
     }

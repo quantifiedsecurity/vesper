@@ -192,3 +192,88 @@ impl InFlightQuicPkt {
         self.held_frame.consume().0
     }
 }
+
+#[cfg(all(test, feature = "vesper-port"))]
+mod tests {
+    use super::*;
+    use crate::binding;
+
+    #[test]
+    fn vesper_frame_ledger_matches_rust() {
+        const FRAMES: u32 = 32;
+        let rust = Ledger::new(FRAMES);
+        let mut vesper = binding::ledger_new(FRAMES);
+
+        let sequence = [
+            0u32,
+            5,
+            5,
+            31,
+            32,
+            u32::MAX,
+            1,
+            17,
+            0,
+            12,
+            12,
+            31,
+            7,
+            2,
+            3,
+            3,
+            19,
+            100,
+        ];
+        for (step, chunk) in sequence.iter().copied().enumerate() {
+            let was_leaked = rust.is_leaked(chunk);
+            let v_was_leaked = binding::ledger_is_leaked(&vesper, chunk);
+            assert_eq!(v_was_leaked, was_leaked, "step {step} chunk {chunk}");
+
+            rust.record_leak(chunk);
+            let expected_transition = !was_leaked && chunk < FRAMES;
+            let v_transition = binding::ledger_record_leak(&mut vesper, chunk);
+            assert_eq!(
+                v_transition, expected_transition,
+                "step {step} chunk {chunk}"
+            );
+
+            assert_eq!(
+                binding::ledger_is_leaked(&vesper, chunk),
+                rust.is_leaked(chunk),
+                "post is_leaked step {step}"
+            );
+            assert_eq!(
+                binding::ledger_leak_count(&vesper),
+                rust.leak_count(),
+                "leak_count step {step}"
+            );
+            if step % 3 == 0 {
+                assert_eq!(
+                    binding::ledger_take_unreconciled(&mut vesper),
+                    rust.take_unreconciled(),
+                    "take_unreconciled step {step}"
+                );
+            }
+        }
+        assert_eq!(
+            binding::ledger_take_unreconciled(&mut vesper),
+            rust.take_unreconciled()
+        );
+        assert_eq!(binding::ledger_take_unreconciled(&mut vesper), 0);
+
+        for pn in [
+            0u64,
+            1,
+            MAX_PACKET_NUMBER_EXCLUSIVE - 1,
+            MAX_PACKET_NUMBER_EXCLUSIVE,
+            MAX_PACKET_NUMBER_EXCLUSIVE + 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                binding::is_valid_packet_number(pn),
+                pn < MAX_PACKET_NUMBER_EXCLUSIVE,
+                "packet number {pn}"
+            );
+        }
+    }
+}

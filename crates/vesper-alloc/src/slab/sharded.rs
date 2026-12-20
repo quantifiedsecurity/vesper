@@ -80,8 +80,28 @@ impl Default for ShardedSlabConfig {
     }
 }
 
+const SHARDED_CFG_OK: u32 = 0;
+const SHARDED_CFG_BAD_SHARDS: u32 = 1;
+const SHARDED_CFG_BAD_SLABS_PER_SHARD: u32 = 2;
+
 impl ShardedSlabConfig {
     pub fn validate(self) -> Result<(), SlabError> {
+        match crate::port_binding::sharded_slab_config_validate(
+            self.shards as u64,
+            self.max_slabs_per_shard as u64,
+            self.remote_batch as u64,
+        ) {
+            SHARDED_CFG_OK => Ok(()),
+            SHARDED_CFG_BAD_SHARDS => Err(SlabError::InvalidConfig("shards must be 1..=256")),
+            SHARDED_CFG_BAD_SLABS_PER_SHARD => Err(SlabError::InvalidConfig(
+                "max_slabs_per_shard must be 1..=4096",
+            )),
+            _ => Err(SlabError::InvalidConfig("remote_batch must be 1..=4096")),
+        }
+    }
+
+    #[cfg(test)]
+    fn validate_reference(self) -> Result<(), SlabError> {
         if self.shards == 0 || self.shards > MAX_SHARDS {
             return Err(SlabError::InvalidConfig("shards must be 1..=256"));
         }
@@ -318,7 +338,10 @@ impl LocalShard {
     fn release(&mut self, slab: u32, slot: u32, generation: u64) -> Result<(), SlabError> {
         let mem = self.slabs.get_mut(slab as usize).ok_or(SlabError::Stale)?;
         let current = mem.slots.get_mut(slot as usize).ok_or(SlabError::Stale)?;
-        if *current != generation || generation == 0 {
+        const SLAB_SLOT_OK: u32 = 0;
+        if crate::port_binding::slab_validate_slot(0, 0, true, *current != 0, *current, generation)
+            != SLAB_SLOT_OK
+        {
             return Err(SlabError::Stale);
         }
         *current = 0;
@@ -333,7 +356,12 @@ impl LocalShard {
         if self.slabs.len() >= max_slabs {
             return Err(SlabError::CapacityExceeded { max_slabs });
         }
-        let count = SLAB_BYTES / SLAB_SIZE_CLASSES[class];
+        let class_slabs = self.slabs.iter().filter(|s| s.class == class).count();
+        let plan = crate::port_binding::sharded_provision_plan(class as u64, class_slabs as u64);
+        if !plan.ok {
+            return Err(SlabError::SizeOverflow);
+        }
+        let count = plan.count as usize;
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(count)
@@ -344,10 +372,7 @@ impl LocalShard {
             .map_err(|_| SlabError::OutOfMemory)?;
         // The free stack must hold every slot of every slab of this class,
         // including slots currently allocated, so frees never allocate.
-        let class_slabs = self.slabs.iter().filter(|s| s.class == class).count() + 1;
-        let total = class_slabs
-            .checked_mul(count)
-            .ok_or(SlabError::SizeOverflow)?;
+        let total = plan.total_slots as usize;
         let free = &mut self.classes[class].free;
         free.try_reserve(total - free.len())
             .map_err(|_| SlabError::OutOfMemory)?;
@@ -732,15 +757,15 @@ impl Shard {
         let shard = self.index as u16;
         let local = self.local();
         let generation = local.next_generation;
-        let next = generation
-            .checked_add(1)
+        let next = crate::port_binding::arena_successor(generation)
             .ok_or(SlabError::ExhaustedGenerations)?;
         let (slab, slot) = local.classes[class].free.pop().ok_or(SlabError::Stale)?;
         let mem = &mut local.slabs[slab as usize];
         mem.slots[slot as usize] = generation;
         let stride = SLAB_SIZE_CLASSES[class];
-        let offset = slot as usize * stride;
-        debug_assert!(offset + stride <= SLAB_BYTES);
+        let loc = crate::port_binding::slab_slot_offset(slot as u64, stride as u64, size as u64);
+        debug_assert!(loc.ok);
+        let offset = loc.offset as usize;
         // SAFETY: slots partition the slab; `offset + size <= SLAB_BYTES`.
         let ptr = unsafe { NonNull::new_unchecked(mem.ptr.as_ptr().add(offset)) };
         // SAFETY: the slot is exclusively owned by the new block.
@@ -931,5 +956,46 @@ impl fmt::Debug for ShardBlock {
             .field("generation", &self.generation)
             .field("len", &self.len)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesper_sharded_config_matches_reference() {
+        for shards in [0usize, 1, 4, 256, 257] {
+            for max_slabs_per_shard in [0usize, 1, 16, 4096, 4097] {
+                for remote_batch in [0usize, 1, 64, 4096, 4097] {
+                    let cfg = ShardedSlabConfig {
+                        shards,
+                        max_slabs_per_shard,
+                        remote_batch,
+                    };
+                    assert_eq!(cfg.validate(), cfg.validate_reference(), "{cfg:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vesper_sharded_provision_plan_matches_reference() {
+        for (class, &class_bytes) in SLAB_SIZE_CLASSES.iter().enumerate() {
+            for class_slabs in [0usize, 1, 2, 16, 4096] {
+                let got =
+                    crate::port_binding::sharded_provision_plan(class as u64, class_slabs as u64);
+                let count = SLAB_BYTES / class_bytes;
+                let expected = (class_slabs + 1).checked_mul(count).map(|t| (count, t));
+                assert_eq!(
+                    got.ok
+                        .then_some((got.count as usize, got.total_slots as usize)),
+                    expected,
+                    "class={class} class_slabs={class_slabs}"
+                );
+            }
+        }
+        assert!(!crate::port_binding::sharded_provision_plan(48, 0).ok);
+        assert!(!crate::port_binding::sharded_provision_plan(0, u64::MAX).ok);
     }
 }

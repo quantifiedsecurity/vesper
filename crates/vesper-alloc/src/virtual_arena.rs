@@ -266,23 +266,49 @@ impl fmt::Debug for VirtualArena {
     }
 }
 
+const VA_INIT_OK: u32 = 0;
+const VA_INIT_ZERO_RESERVE: u32 = 1;
+const VA_INIT_BAD_MAX_ALLOCS: u32 = 2;
+
+const VA_ALLOC_OK: u32 = 0;
+const VA_ALLOC_INVALID_ALIGN: u32 = 1;
+const VA_ALLOC_TOO_MANY_ALLOCS: u32 = 2;
+const VA_ALLOC_SIZE_OVERFLOW: u32 = 3;
+
+const VA_RESOLVE_CROSS_ARENA: u32 = 1;
+const VA_RESOLVE_STALE: u32 = 2;
+
+const VA_EXTEND_OK: u32 = 0;
+const VA_EXTEND_NOT_TIP: u32 = 1;
+const VA_EXTEND_PROTECTED: u32 = 2;
+const VA_EXTEND_SIZE_OVERFLOW: u32 = 3;
+
+const HOLE_NOOP: u32 = 0;
+const HOLE_MERGE_BOTH: u32 = 1;
+const HOLE_MERGE_PREV: u32 = 2;
+const HOLE_MERGE_NEXT: u32 = 3;
+
 impl VirtualArena {
     pub fn new(config: VirtualArenaConfig) -> Result<Self, VirtualArenaError> {
-        if config.reserve_bytes == 0 {
-            return Err(VirtualArenaError::InvalidConfig(
-                "reserve_bytes must be nonzero",
-            ));
-        }
-        if config.max_allocations == 0 || config.max_allocations > u32::MAX as usize {
-            return Err(VirtualArenaError::InvalidConfig(
-                "max_allocations must be 1..=u32::MAX",
-            ));
-        }
-        let reserved = config
-            .reserve_bytes
-            .checked_next_multiple_of(VIRTUAL_PAGE)
-            .filter(|n| *n <= isize::MAX as usize)
-            .ok_or(VirtualArenaError::SizeOverflow)?;
+        let init = crate::port_binding::virtual_arena_config_validate(
+            config.reserve_bytes as u64,
+            config.max_allocations as u64,
+            isize::MAX as u64,
+        );
+        let reserved = match init.status {
+            VA_INIT_OK => init.reserved as usize,
+            VA_INIT_ZERO_RESERVE => {
+                return Err(VirtualArenaError::InvalidConfig(
+                    "reserve_bytes must be nonzero",
+                ));
+            }
+            VA_INIT_BAD_MAX_ALLOCS => {
+                return Err(VirtualArenaError::InvalidConfig(
+                    "max_allocations must be 1..=u32::MAX",
+                ));
+            }
+            _ => return Err(VirtualArenaError::SizeOverflow),
+        };
         let id = {
             let mut id = NEXT_ARENA.load(Ordering::Relaxed);
             loop {
@@ -361,8 +387,7 @@ impl VirtualArena {
 
     fn next_serial(&mut self) -> Result<u64, VirtualArenaError> {
         let s = self.next_serial;
-        self.next_serial = s
-            .checked_add(1)
+        self.next_serial = crate::port_binding::arena_successor(s)
             .ok_or(VirtualArenaError::InvalidConfig("serials exhausted"))?;
         Ok(s)
     }
@@ -386,27 +411,30 @@ impl VirtualArena {
         len: usize,
         align: usize,
     ) -> Result<VirtualBytes, VirtualArenaError> {
-        if !align.is_power_of_two() || align > VIRTUAL_PAGE {
-            return Err(VirtualArenaError::InvalidAlignment { align });
-        }
-        if self.allocs.len() >= self.config.max_allocations {
-            return Err(VirtualArenaError::TooManyAllocations {
-                limit: self.config.max_allocations,
-            });
-        }
-        let start = self
-            .cursor
-            .checked_next_multiple_of(align)
-            .ok_or(VirtualArenaError::SizeOverflow)?;
-        let end = start
-            .checked_add(len)
-            .ok_or(VirtualArenaError::SizeOverflow)?;
-        if end > self.reserved {
-            return Err(VirtualArenaError::Exhausted {
-                requested: len,
-                available: self.reserved.saturating_sub(start),
-            });
-        }
+        let plan = crate::port_binding::virtual_arena_plan_alloc(
+            self.cursor as u64,
+            self.reserved as u64,
+            len as u64,
+            align as u64,
+            self.allocs.len() as u64,
+            self.config.max_allocations as u64,
+        );
+        let (start, end) = match plan.status {
+            VA_ALLOC_OK => (plan.start as usize, plan.end as usize),
+            VA_ALLOC_INVALID_ALIGN => return Err(VirtualArenaError::InvalidAlignment { align }),
+            VA_ALLOC_TOO_MANY_ALLOCS => {
+                return Err(VirtualArenaError::TooManyAllocations {
+                    limit: self.config.max_allocations,
+                });
+            }
+            VA_ALLOC_SIZE_OVERFLOW => return Err(VirtualArenaError::SizeOverflow),
+            _ => {
+                return Err(VirtualArenaError::Exhausted {
+                    requested: len,
+                    available: plan.available as usize,
+                });
+            }
+        };
         self.allocs
             .try_reserve(1)
             .map_err(|_| VirtualArenaError::Exhausted {
@@ -426,14 +454,20 @@ impl VirtualArena {
     }
 
     fn resolve(&self, h: &VirtualBytes) -> Result<Alloc, VirtualArenaError> {
-        if h.arena != self.id {
-            return Err(VirtualArenaError::CrossArena);
+        let slot = self.allocs.get(h.index as usize).copied();
+        let slot_serial = slot.map_or(0, |a| a.serial);
+        match crate::port_binding::virtual_arena_resolve(
+            h.arena,
+            self.id,
+            h.index as u64,
+            self.allocs.len() as u64,
+            slot_serial,
+            h.serial,
+        ) {
+            VA_RESOLVE_CROSS_ARENA => Err(VirtualArenaError::CrossArena),
+            VA_RESOLVE_STALE => Err(VirtualArenaError::Stale),
+            _ => Ok(slot.expect("validated live slot")),
         }
-        self.allocs
-            .get(h.index as usize)
-            .copied()
-            .filter(|a| a.serial == h.serial)
-            .ok_or(VirtualArenaError::Stale)
     }
 
     pub fn len(&self, h: &VirtualBytes) -> Result<usize, VirtualArenaError> {
@@ -461,26 +495,32 @@ impl VirtualArena {
     /// Grows the newest allocation in place by `additional` zeroed bytes.
     pub fn extend(&mut self, h: &VirtualBytes, additional: usize) -> Result<(), VirtualArenaError> {
         let a = self.resolve(h)?;
-        if h.index as usize + 1 != self.allocs.len() {
-            return Err(VirtualArenaError::NotTip);
-        }
-        if self
-            .marks
-            .last()
-            .is_some_and(|m| m.allocs > h.index as usize)
-        {
-            return Err(VirtualArenaError::ProtectedByWatermark);
-        }
-        let end = a.start + a.len;
-        let new_end = end
-            .checked_add(additional)
-            .ok_or(VirtualArenaError::SizeOverflow)?;
-        if new_end > self.reserved {
-            return Err(VirtualArenaError::Exhausted {
-                requested: additional,
-                available: self.reserved - end,
-            });
-        }
+        let (has_mark, mark_allocs) = match self.marks.last() {
+            Some(m) => (true, m.allocs as u64),
+            None => (false, 0),
+        };
+        let plan = crate::port_binding::virtual_arena_plan_extend(
+            h.index as u64,
+            self.allocs.len() as u64,
+            has_mark,
+            mark_allocs,
+            a.start as u64,
+            a.len as u64,
+            additional as u64,
+            self.reserved as u64,
+        );
+        let (end, new_end) = match plan.status {
+            VA_EXTEND_OK => (plan.end as usize, plan.new_end as usize),
+            VA_EXTEND_NOT_TIP => return Err(VirtualArenaError::NotTip),
+            VA_EXTEND_PROTECTED => return Err(VirtualArenaError::ProtectedByWatermark),
+            VA_EXTEND_SIZE_OVERFLOW => return Err(VirtualArenaError::SizeOverflow),
+            _ => {
+                return Err(VirtualArenaError::Exhausted {
+                    requested: additional,
+                    available: plan.available as usize,
+                });
+            }
+        };
         self.zero(end, new_end)?;
         self.allocs[h.index as usize].len += additional;
         self.cursor = new_end;
@@ -489,7 +529,10 @@ impl VirtualArena {
     }
 
     pub fn checkpoint(&mut self) -> Result<VirtualMark, VirtualArenaError> {
-        if self.marks.len() >= self.config.max_checkpoints {
+        if !crate::port_binding::virtual_arena_can_checkpoint(
+            self.marks.len() as u64,
+            self.config.max_checkpoints as u64,
+        ) {
             return Err(VirtualArenaError::TooManyCheckpoints {
                 limit: self.config.max_checkpoints,
             });
@@ -564,12 +607,15 @@ impl VirtualArena {
     // ----- VirtualVec ------------------------------------------------------
 
     fn elem_layout<T>() -> Result<(), VirtualArenaError> {
-        if size_of::<T>() == 0 {
-            return Err(VirtualArenaError::InvalidConfig(
-                "zero-sized VirtualVec elements are unsupported",
-            ));
-        }
-        if align_of::<T>() > VIRTUAL_PAGE {
+        if !crate::port_binding::virtual_elem_layout_valid(
+            size_of::<T>() as u64,
+            align_of::<T>() as u64,
+        ) {
+            if size_of::<T>() == 0 {
+                return Err(VirtualArenaError::InvalidConfig(
+                    "zero-sized VirtualVec elements are unsupported",
+                ));
+            }
             return Err(VirtualArenaError::InvalidAlignment {
                 align: align_of::<T>(),
             });
@@ -652,13 +698,14 @@ impl VirtualArena {
         let fail = |error| VirtualPushError { value, error };
         let a = self.resolve(&v.bytes).map_err(fail)?;
         if v.len == v.cap {
-            let add = v.cap.max(4);
-            let add_bytes = add
-                .checked_mul(size_of::<T>())
-                .ok_or(VirtualArenaError::SizeOverflow)
+            let growth =
+                crate::port_binding::virtual_vec_growth_plan(v.cap as u64, size_of::<T>() as u64);
+            if !growth.ok {
+                return Err(fail(VirtualArenaError::SizeOverflow));
+            }
+            self.extend(&v.bytes, growth.add_bytes as usize)
                 .map_err(fail)?;
-            self.extend(&v.bytes, add_bytes).map_err(fail)?;
-            v.cap += add;
+            v.cap = growth.new_cap as usize;
         }
         // SAFETY: `len < cap` and the range holds `cap` aligned T slots.
         unsafe {
@@ -746,16 +793,20 @@ impl VirtualChunkBacking {
     /// Reserves `reserve_bytes` of address space (rounded up to a page, or to
     /// 2 MiB with the hint).
     pub fn new(reserve_bytes: usize, huge_pages: bool) -> Result<Self, VirtualArenaError> {
-        if reserve_bytes == 0 {
-            return Err(VirtualArenaError::InvalidConfig(
-                "reserve_bytes must be nonzero",
-            ));
-        }
-        let unit = if huge_pages { HUGE_PAGE } else { VIRTUAL_PAGE };
-        let len = reserve_bytes
-            .checked_next_multiple_of(unit)
-            .filter(|n| *n <= isize::MAX as usize)
-            .ok_or(VirtualArenaError::SizeOverflow)?;
+        let init = crate::port_binding::virtual_chunk_config_validate(
+            reserve_bytes as u64,
+            huge_pages,
+            isize::MAX as u64,
+        );
+        let len = match init.status {
+            VA_INIT_OK => init.reserved as usize,
+            VA_INIT_ZERO_RESERVE => {
+                return Err(VirtualArenaError::InvalidConfig(
+                    "reserve_bytes must be nonzero",
+                ));
+            }
+            _ => return Err(VirtualArenaError::SizeOverflow),
+        };
         Ok(Self {
             res: Reservation::new(len, huge_pages, false)?,
             cursor: 0,
@@ -770,11 +821,12 @@ impl VirtualChunkBacking {
     /// obtain a replacement chunk before it returns its spares, so twice its
     /// reservation bound, plus alignment slack for 64 chunks.
     pub fn reservation_for(config: &crate::RegionConfig) -> Option<usize> {
-        let align = crate::CHUNK_ALIGN.max(config.max_align);
-        config
-            .max_reserved_bytes
-            .checked_mul(2)?
-            .checked_add(align.checked_mul(64)?)
+        crate::port_binding::virtual_chunk_reservation_for(
+            config.max_reserved_bytes as u64,
+            crate::CHUNK_ALIGN as u64,
+            config.max_align as u64,
+        )
+        .map(|v| v as usize)
     }
 
     pub fn stats(&self) -> VirtualChunkStats {
@@ -812,26 +864,37 @@ impl VirtualChunkBacking {
     /// `false` if bookkeeping memory is unavailable; the gap is then only lost
     /// address space until the cursor passes below it.
     fn add_hole(&mut self, start: usize, len: usize) -> bool {
-        if len == 0 {
-            return true;
-        }
         let i = self.holes.partition_point(|h| h.0 < start);
-        let joins_prev = i > 0 && {
-            let p = self.holes[i - 1];
-            p.0 + p.1 == start
+        let (has_prev, prev_start, prev_len) = if i > 0 {
+            (true, self.holes[i - 1].0 as u64, self.holes[i - 1].1 as u64)
+        } else {
+            (false, 0, 0)
         };
-        let joins_next = i < self.holes.len() && start + len == self.holes[i].0;
-        match (joins_prev, joins_next) {
-            (true, true) => {
+        let (has_next, next_start) = if i < self.holes.len() {
+            (true, self.holes[i].0 as u64)
+        } else {
+            (false, 0)
+        };
+        match crate::port_binding::virtual_chunk_hole_action(
+            start as u64,
+            len as u64,
+            has_prev,
+            prev_start,
+            prev_len,
+            has_next,
+            next_start,
+        ) {
+            HOLE_NOOP => {}
+            HOLE_MERGE_BOTH => {
                 let next = self.holes.remove(i);
                 self.holes[i - 1].1 += len + next.1;
             }
-            (true, false) => self.holes[i - 1].1 += len,
-            (false, true) => {
+            HOLE_MERGE_PREV => self.holes[i - 1].1 += len,
+            HOLE_MERGE_NEXT => {
                 self.holes[i].0 = start;
                 self.holes[i].1 += len;
             }
-            (false, false) => {
+            _ => {
                 if self.holes.try_reserve(1).is_err() {
                     return false;
                 }
@@ -846,26 +909,33 @@ impl VirtualChunkBacking {
     /// 64 KiB-aligned `VirtualAlloc`).
     fn align_offset(&self, offset: usize, align: usize) -> Option<usize> {
         let base = self.res.base().as_ptr() as usize;
-        let abs = base.checked_add(offset)?.checked_next_multiple_of(align)?;
-        Some(abs - base)
+        crate::port_binding::virtual_align_offset(base as u64, offset as u64, align as u64)
+            .map(|v| v as usize)
     }
 
     fn take_hole(&mut self, size: usize, align: usize) -> Option<usize> {
-        let (i, at) = self.holes.iter().enumerate().find_map(|(i, &(s, l))| {
-            let at = self.align_offset(s, align)?;
-            (at.checked_add(size)? <= s + l).then_some((i, at))
+        let base = self.res.base().as_ptr() as u64;
+        let (i, split) = self.holes.iter().enumerate().find_map(|(i, &(s, l))| {
+            let split = crate::port_binding::virtual_chunk_take_hole(
+                s as u64,
+                l as u64,
+                base,
+                size as u64,
+                align as u64,
+            );
+            split.fits.then_some((i, split))
         })?;
         // Splitting may need one more entry; reserve before mutating.
         self.holes.try_reserve(1).ok()?;
-        let (s, l) = self.holes.remove(i);
-        let suffix = (at + size, s + l - (at + size));
-        let prefix = (s, at - s);
+        self.holes.remove(i);
+        let suffix = (split.suffix_start as usize, split.suffix_len as usize);
+        let prefix = (split.prefix_start as usize, split.prefix_len as usize);
         for h in [suffix, prefix] {
             if h.1 > 0 {
                 self.holes.insert(i, h);
             }
         }
-        Some(at)
+        Some(split.at as usize)
     }
 }
 
@@ -1021,5 +1091,304 @@ mod tests {
         assert_ne!(h1, h2);
         assert_eq!(arena.bytes_addr(&h2).unwrap(), base_before);
         assert!(arena.bytes(&h2).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn vesper_virtual_arena_math_matches_reference() {
+        for reserve in [
+            0usize,
+            1,
+            4095,
+            4096,
+            4097,
+            isize::MAX as usize - 4095,
+            isize::MAX as usize,
+            usize::MAX,
+        ] {
+            for max_allocs in [0usize, 1, u32::MAX as usize, u32::MAX as usize + 1] {
+                let got = crate::port_binding::virtual_arena_config_validate(
+                    reserve as u64,
+                    max_allocs as u64,
+                    isize::MAX as u64,
+                );
+                let expected = if reserve == 0 {
+                    (VA_INIT_ZERO_RESERVE, 0)
+                } else if max_allocs == 0 || max_allocs > u32::MAX as usize {
+                    (VA_INIT_BAD_MAX_ALLOCS, 0)
+                } else if let Some(n) = reserve
+                    .checked_next_multiple_of(VIRTUAL_PAGE)
+                    .filter(|n| *n <= isize::MAX as usize)
+                {
+                    (VA_INIT_OK, n as u64)
+                } else {
+                    (3, 0)
+                };
+                assert_eq!(
+                    (got.status, got.reserved),
+                    expected,
+                    "{reserve} {max_allocs}"
+                );
+            }
+        }
+
+        for cursor in [0usize, 1, 7, 4095, 4096, usize::MAX - 3] {
+            for len in [0usize, 1, 16, 4096, 8192, usize::MAX] {
+                for align in [0usize, 1, 3, 8, 4096, 8192] {
+                    let got = crate::port_binding::virtual_arena_plan_alloc(
+                        cursor as u64,
+                        8192,
+                        len as u64,
+                        align as u64,
+                        2,
+                        4,
+                    );
+                    let expected = if !align.is_power_of_two() || align > VIRTUAL_PAGE {
+                        (VA_ALLOC_INVALID_ALIGN, 0, 0, 0)
+                    } else if let Some(start) = cursor.checked_next_multiple_of(align) {
+                        if let Some(end) = start.checked_add(len) {
+                            let available = 8192usize.saturating_sub(start) as u64;
+                            if end > 8192 {
+                                (4, start as u64, end as u64, available)
+                            } else {
+                                (VA_ALLOC_OK, start as u64, end as u64, available)
+                            }
+                        } else {
+                            (VA_ALLOC_SIZE_OVERFLOW, 0, 0, 0)
+                        }
+                    } else {
+                        (VA_ALLOC_SIZE_OVERFLOW, 0, 0, 0)
+                    };
+                    assert_eq!(
+                        (got.status, got.start, got.end, got.available),
+                        expected,
+                        "c={cursor} l={len} a={align}"
+                    );
+                }
+            }
+        }
+        let full = crate::port_binding::virtual_arena_plan_alloc(0, 8192, 16, 8, 4, 4);
+        assert_eq!(full.status, VA_ALLOC_TOO_MANY_ALLOCS);
+    }
+
+    #[test]
+    fn vesper_virtual_bookkeeping_matches_reference() {
+        const VA_RESOLVE_OK: u32 = 0;
+        const VA_EXTEND_EXHAUSTED: u32 = 4;
+        const VA_INIT_SIZE_OVERFLOW: u32 = 3;
+        const HOLE_INSERT: u32 = 4;
+
+        // virtual_arena_resolve
+        for handle_arena in [1u64, 2] {
+            for arena_id in [1u64] {
+                for handle_index in [0u64, 1, 2] {
+                    for allocs_len in [0u64, 2] {
+                        for (slot_serial, handle_serial) in [(1, 1), (1, 2)] {
+                            let got = crate::port_binding::virtual_arena_resolve(
+                                handle_arena,
+                                arena_id,
+                                handle_index,
+                                allocs_len,
+                                slot_serial,
+                                handle_serial,
+                            );
+                            let expected = if handle_arena != arena_id {
+                                VA_RESOLVE_CROSS_ARENA
+                            } else if handle_index >= allocs_len || slot_serial != handle_serial {
+                                VA_RESOLVE_STALE
+                            } else {
+                                VA_RESOLVE_OK
+                            };
+                            assert_eq!(got, expected);
+                        }
+                    }
+                }
+            }
+        }
+
+        // virtual_arena_plan_extend
+        for (idx, len_allocs) in [(0usize, 1usize), (0, 2)] {
+            for (has_mark, mark_allocs) in [(false, 0usize), (true, 0), (true, 1)] {
+                for additional in [0usize, 16, 8192, usize::MAX] {
+                    let start = 0usize;
+                    let len = 64usize;
+                    let reserved = 4096usize;
+                    let got = crate::port_binding::virtual_arena_plan_extend(
+                        idx as u64,
+                        len_allocs as u64,
+                        has_mark,
+                        mark_allocs as u64,
+                        start as u64,
+                        len as u64,
+                        additional as u64,
+                        reserved as u64,
+                    );
+                    let expected = if idx + 1 != len_allocs {
+                        (VA_EXTEND_NOT_TIP, 0, 0, 0)
+                    } else if has_mark && mark_allocs > idx {
+                        (VA_EXTEND_PROTECTED, 0, 0, 0)
+                    } else {
+                        let end = start + len;
+                        match end.checked_add(additional) {
+                            None => (VA_EXTEND_SIZE_OVERFLOW, end as u64, 0, 0),
+                            Some(new_end) if new_end > reserved => (
+                                VA_EXTEND_EXHAUSTED,
+                                end as u64,
+                                new_end as u64,
+                                reserved.saturating_sub(end) as u64,
+                            ),
+                            Some(new_end) => (
+                                VA_EXTEND_OK,
+                                end as u64,
+                                new_end as u64,
+                                (reserved - end) as u64,
+                            ),
+                        }
+                    };
+                    assert_eq!(
+                        (got.status, got.end, got.new_end, got.available),
+                        expected,
+                        "idx={idx} la={len_allocs} hm={has_mark} ma={mark_allocs} add={additional}"
+                    );
+                }
+            }
+        }
+
+        // virtual_arena_can_checkpoint & virtual_elem_layout_valid
+        for marks in [0u64, 1, 4] {
+            for max_cp in [0u64, 1, 4] {
+                assert_eq!(
+                    crate::port_binding::virtual_arena_can_checkpoint(marks, max_cp),
+                    marks < max_cp
+                );
+            }
+        }
+        for es in [0u64, 1, 8, 4096] {
+            for ea in [1u64, 8, 4096, 8192] {
+                assert_eq!(
+                    crate::port_binding::virtual_elem_layout_valid(es, ea),
+                    es != 0 && ea <= VIRTUAL_PAGE as u64
+                );
+            }
+        }
+
+        // virtual_vec_growth_plan
+        for cap in [0usize, 1, 3, 4, 8, usize::MAX / 2 + 1, usize::MAX] {
+            for elem_size in [1usize, 8, 64] {
+                let got =
+                    crate::port_binding::virtual_vec_growth_plan(cap as u64, elem_size as u64);
+                let add = cap.max(4);
+                let expected = add
+                    .checked_mul(elem_size)
+                    .and_then(|bytes| cap.checked_add(add).map(|nc| (add, bytes, nc)));
+                assert_eq!(
+                    got.ok.then_some((
+                        got.add as usize,
+                        got.add_bytes as usize,
+                        got.new_cap as usize
+                    )),
+                    expected,
+                    "cap={cap} es={elem_size}"
+                );
+            }
+        }
+
+        // virtual_chunk_config_validate
+        for reserve in [0usize, 1, 4096, 4097, HUGE_PAGE, HUGE_PAGE + 1, usize::MAX] {
+            for huge in [false, true] {
+                let got = crate::port_binding::virtual_chunk_config_validate(
+                    reserve as u64,
+                    huge,
+                    isize::MAX as u64,
+                );
+                let unit = if huge { HUGE_PAGE } else { VIRTUAL_PAGE };
+                let expected = if reserve == 0 {
+                    (VA_INIT_ZERO_RESERVE, 0)
+                } else if let Some(n) = reserve
+                    .checked_next_multiple_of(unit)
+                    .filter(|n| *n <= isize::MAX as usize)
+                {
+                    (VA_INIT_OK, n as u64)
+                } else {
+                    (VA_INIT_SIZE_OVERFLOW, 0)
+                };
+                assert_eq!(
+                    (got.status, got.reserved),
+                    expected,
+                    "reserve={reserve} huge={huge}"
+                );
+            }
+        }
+
+        // virtual_chunk_reservation_for
+        for max_res in [0usize, 1024, usize::MAX / 2, usize::MAX] {
+            for max_align in [8usize, crate::CHUNK_ALIGN, 4096, usize::MAX] {
+                let got = crate::port_binding::virtual_chunk_reservation_for(
+                    max_res as u64,
+                    crate::CHUNK_ALIGN as u64,
+                    max_align as u64,
+                )
+                .map(|v| v as usize);
+                let align = crate::CHUNK_ALIGN.max(max_align);
+                let expected = max_res
+                    .checked_mul(2)
+                    .and_then(|d| align.checked_mul(64).and_then(|s| d.checked_add(s)));
+                assert_eq!(got, expected, "mr={max_res} ma={max_align}");
+            }
+        }
+
+        // virtual_align_offset & virtual_chunk_hole_action & virtual_chunk_take_hole
+        for base in [0usize, 16, 4096, usize::MAX - 4] {
+            for offset in [0usize, 1, 7, 16, 4095] {
+                for align in [1usize, 8, 64, 4096] {
+                    let got = crate::port_binding::virtual_align_offset(
+                        base as u64,
+                        offset as u64,
+                        align as u64,
+                    )
+                    .map(|v| v as usize);
+                    let expected = base
+                        .checked_add(offset)
+                        .and_then(|abs| abs.checked_next_multiple_of(align))
+                        .map(|abs| abs - base);
+                    assert_eq!(got, expected, "b={base} o={offset} a={align}");
+                }
+            }
+        }
+
+        assert_eq!(
+            crate::port_binding::virtual_chunk_hole_action(10, 0, false, 0, 0, false, 0),
+            HOLE_NOOP
+        );
+        assert_eq!(
+            crate::port_binding::virtual_chunk_hole_action(10, 5, true, 0, 10, true, 15),
+            HOLE_MERGE_BOTH
+        );
+        assert_eq!(
+            crate::port_binding::virtual_chunk_hole_action(10, 5, true, 0, 10, true, 20),
+            HOLE_MERGE_PREV
+        );
+        assert_eq!(
+            crate::port_binding::virtual_chunk_hole_action(10, 5, true, 0, 5, true, 15),
+            HOLE_MERGE_NEXT
+        );
+        assert_eq!(
+            crate::port_binding::virtual_chunk_hole_action(10, 5, true, 0, 5, true, 20),
+            HOLE_INSERT
+        );
+
+        let split = crate::port_binding::virtual_chunk_take_hole(10, 100, 0, 16, 16);
+        assert!(split.fits);
+        assert_eq!(
+            (
+                split.at,
+                split.prefix_start,
+                split.prefix_len,
+                split.suffix_start,
+                split.suffix_len
+            ),
+            (16, 10, 6, 32, 78)
+        );
+        let no_fit = crate::port_binding::virtual_chunk_take_hole(10, 10, 0, 16, 16);
+        assert!(!no_fit.fits);
     }
 }

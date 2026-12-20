@@ -228,7 +228,7 @@ impl<T> fmt::Debug for RegionSlotArena<T> {
 }
 
 fn successor(current: u64) -> Option<u64> {
-    current.checked_add(1)
+    crate::port_binding::arena_successor(current)
 }
 
 fn mint_id(counter: &AtomicU64) -> Result<ArenaId, ArenaError> {
@@ -272,7 +272,35 @@ fn value_mut<T>(entry: &mut Entry<T>) -> &mut T {
         _ => unreachable!("validated occupied entry"),
     }
 }
+const ARENA_SLOT_FOREIGN: u32 = 1;
+const ARENA_SLOT_STALE: u32 = 2;
+
 fn key_index<T>(entries: &[Entry<T>], key: ArenaKey<T>) -> Result<usize, ArenaError> {
+    let expected = header(entries).id;
+    let check = crate::port_binding::arena_key_slot_index(
+        expected.bits(),
+        key.arena.bits(),
+        key.slot as u64,
+        entries.len() as u64,
+    );
+    let index = match check.status {
+        ARENA_SLOT_FOREIGN => {
+            return Err(ArenaError::ForeignArena {
+                expected,
+                found: key.arena,
+            });
+        }
+        ARENA_SLOT_STALE => return Err(ArenaError::StaleKey),
+        _ => check.index as usize,
+    };
+    match entries.get(index) {
+        Some(Entry::Occupied { generation, .. }) if *generation == key.generation => Ok(index),
+        _ => Err(ArenaError::StaleKey),
+    }
+}
+
+#[cfg(test)]
+fn key_index_reference<T>(entries: &[Entry<T>], key: ArenaKey<T>) -> Result<usize, ArenaError> {
     let expected = header(entries).id;
     if key.arena != expected {
         return Err(ArenaError::ForeignArena {
@@ -290,6 +318,17 @@ fn key_index<T>(entries: &[Entry<T>], key: ArenaKey<T>) -> Result<usize, ArenaEr
     }
 }
 fn request_entries<T>(payload_slots: usize) -> Result<usize, ArenaError> {
+    crate::port_binding::arena_request_entries(
+        payload_slots as u64,
+        size_of::<Entry<T>>() as u64,
+        isize::MAX as u64,
+    )
+    .map(|entries| entries as usize)
+    .ok_or(AllocError::SizeOverflow.into())
+}
+
+#[cfg(test)]
+fn request_entries_reference<T>(payload_slots: usize) -> Result<usize, ArenaError> {
     if payload_slots > u32::MAX as usize {
         return Err(AllocError::SizeOverflow.into());
     }
@@ -315,7 +354,7 @@ impl<B: ChunkBacking> Region<B> {
         items: usize,
     ) -> Result<RegionSlotArena<T>, ArenaError> {
         let layout = Layout::new::<Entry<T>>();
-        if layout.size() > HARD_MAX_ARENA_ENTRY_BYTES {
+        if !crate::port_binding::arena_entry_layout_valid(layout.size() as u64) {
             return Err(ArenaError::UnsupportedEntryLayout);
         }
         let count = request_entries::<T>(items)?;
@@ -369,12 +408,14 @@ impl<B: ChunkBacking> Region<B> {
     ) -> Result<(), ArenaError> {
         let entries = self.vec_as_slice(&owner.entries)?;
         let live = header(entries).live;
-        let required_live = live
-            .checked_add(additional)
-            .ok_or(AllocError::SizeOverflow)?;
-        request_entries::<T>(required_live)?;
-        let vacant = entries.len() - 1 - live;
-        let new_slots = additional.saturating_sub(vacant);
+        let new_slots = crate::port_binding::arena_plan_reserve(
+            live as u64,
+            entries.len() as u64,
+            additional as u64,
+            size_of::<Entry<T>>() as u64,
+            isize::MAX as u64,
+        )
+        .ok_or(AllocError::SizeOverflow)? as usize;
         self.vec_reserve(&mut owner.entries, new_slots)?;
         Ok(())
     }
@@ -599,5 +640,95 @@ mod tests {
             Err(ArenaError::StaleKey)
         );
         assert_eq!(region.arena_get(&owner, key).unwrap(), "value");
+    }
+
+    #[test]
+    fn vesper_arena_helpers_match_reference() {
+        for v in [0u64, 1, 42, u64::MAX - 1, u64::MAX] {
+            assert_eq!(successor(v), v.checked_add(1), "successor {v}");
+        }
+        for slots in [
+            0usize,
+            1,
+            16,
+            1024,
+            u32::MAX as usize,
+            u32::MAX as usize + 1,
+        ] {
+            assert_eq!(
+                request_entries::<u64>(slots),
+                request_entries_reference::<u64>(slots),
+                "slots {slots}"
+            );
+        }
+        for bytes in [
+            0u64,
+            1,
+            HARD_MAX_ARENA_ENTRY_BYTES as u64,
+            HARD_MAX_ARENA_ENTRY_BYTES as u64 + 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                crate::port_binding::arena_entry_layout_valid(bytes),
+                bytes <= HARD_MAX_ARENA_ENTRY_BYTES as u64,
+                "bytes {bytes}"
+            );
+        }
+
+        // Differential test for arena_key_slot_index / key_index_reference.
+        let mut region = Region::new(RegionConfig::default()).unwrap();
+        let mut owner = region.arena_new::<u64>().unwrap();
+        let k = region.arena_insert(&mut owner, 99).unwrap();
+        let entries = region.vec_as_slice(&owner.entries).unwrap();
+        for bad_key in [
+            k,
+            ArenaKey {
+                arena: ArenaId(k.arena.bits() + 1),
+                ..k
+            },
+            ArenaKey {
+                slot: u32::MAX,
+                ..k
+            },
+            ArenaKey { slot: 100, ..k },
+            ArenaKey {
+                generation: k.generation + 1,
+                ..k
+            },
+        ] {
+            assert_eq!(
+                key_index(entries, bad_key),
+                key_index_reference(entries, bad_key),
+                "bad_key={bad_key:?}"
+            );
+        }
+
+        // Differential test for arena_plan_reserve.
+        let entry_size = size_of::<Entry<u64>>();
+        for live in [0usize, 1, 4, u32::MAX as usize] {
+            for entries_len in [1usize, 2, 6, 10] {
+                for additional in [0usize, 1, 3, u32::MAX as usize, usize::MAX] {
+                    let got = crate::port_binding::arena_plan_reserve(
+                        live as u64,
+                        entries_len as u64,
+                        additional as u64,
+                        entry_size as u64,
+                        isize::MAX as u64,
+                    )
+                    .map(|v| v as usize);
+                    let expected = live
+                        .checked_add(additional)
+                        .and_then(|req| request_entries_reference::<u64>(req).ok())
+                        .map(|_| {
+                            let vacant = (entries_len - 1).saturating_sub(live);
+                            additional.saturating_sub(vacant)
+                        });
+                    assert_eq!(
+                        got, expected,
+                        "live={live} entries_len={entries_len} add={additional}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1877,10 +1877,97 @@ pub fn foreign_target_refusal(
 // function of another architecture than the object `triple`: the error text
 // (`cpu::code_for`), or empty. The first call by program order is reported.
 pub fn foreign_cpu_refusal(in p: Program, in names: Names, in triple: Slice[u8]) -> ChunkSeq[u8] {
+    let all = ChunkSeq::new[bool]();
+    cpu_calls(in p, in names, in triple, in all.as_slice())
+}
+
+// Op::Exit stores its target name after the returned value.
+const EXIT_TARGET_OPERAND: u64 = 1;
+
+// Only build an entry graph when a target mismatch actually exists. A
+// missing root or a nested body whose target is not a direct symbol keeps
+// the whole-program check. The JIT has no object roots and uses it directly.
+pub fn object_cpu_refusal(
+    in p: Program,
+    in names: Names,
+    in triple: Slice[u8],
+    in roots: ChunkSeq[u32],
+) -> ChunkSeq[u8] {
+    let refusal = foreign_cpu_refusal(in p, in names, in triple);
+    if refusal.is_empty() || roots.is_empty() {
+        return refusal;
+    }
+    let mut rows = ChunkSeq::new[u64]();
+    rows.resize(names.len(), NONE64);
+    for fi in 0..p.fn_count() {
+        let name = w(p.function(fi).name);
+        if rows.try_get(name).unwrap_or(NONE64) != NONE64 || !rows.try_set(name, fi) {
+            return refusal;
+        }
+    }
+    // Mark a function on enqueue so each graph uses at most one slot.
+    let queued = p.fn_count();
+    let mut todo = ChunkSeq::with_capacity[u64](queued);
+    todo.resize(queued, 0);
+    let mut end: u64 = 0;
+    let mut live = ChunkSeq::new[bool]();
+    live.resize(p.insts.len(), false);
+    for ri in 0..roots.len() {
+        let name = w(u32_at(in roots, ri));
+        let row = rows.try_get(name).unwrap_or(NONE64);
+        if row == NONE64 {
+            return refusal;
+        }
+        if row != queued {
+            rows.try_set(name, queued);
+            todo.try_set(end, row);
+            end = end +% 1;
+        }
+    }
+    let mut at: u64 = 0;
+    while at < end {
+        let f = p.function(u64_at(in todo, at));
+        at = at +% 1;
+        for bi in f.b0..(f.b0 +% f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..(block.i0 +% block.ic) {
+                let inst = p.inst(ii);
+                if inst.op == Op::Handle || inst.op == Op::Closure {
+                    return refusal;
+                }
+                if inst.op == Op::Call {
+                    live.try_set(ii, true);
+                }
+                if inst.op == Op::Call || inst.op == Op::Read || inst.op == Op::Exit {
+                    let operand = if inst.op == Op::Exit {
+                        inst.a +% EXIT_TARGET_OPERAND
+                    } else {
+                        inst.a
+                    };
+                    let symbol = p.op(operand);
+                    let row = rows.try_get(symbol).unwrap_or(NONE64);
+                    if row < queued {
+                        rows.try_set(symbol, queued);
+                        todo.try_set(end, row);
+                        end = end +% 1;
+                    }
+                }
+            }
+        }
+    }
+    cpu_calls(in p, in names, in triple, in live.as_slice())
+}
+
+fn cpu_calls(
+    in p: Program,
+    in names: Names,
+    in triple: Slice[u8],
+    in live: Slice[bool],
+) -> ChunkSeq[u8] {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..p.insts.len() {
         let inst = p.inst(i);
-        if inst.op != Op::Call {
+        if inst.op != Op::Call || !live.try_get(i).unwrap_or(true) {
             continue;
         }
         let callee = n32(p.op(inst.a));

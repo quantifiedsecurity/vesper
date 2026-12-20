@@ -6,6 +6,7 @@
 
 use super::{Region, RegionId, RegionVec};
 use crate::{AllocError, ChunkBacking, HandleError, InsertError, OwnerError, RegionError};
+#[cfg(test)]
 use std::alloc::Layout;
 use std::fmt;
 use std::mem::{MaybeUninit, align_of, size_of};
@@ -189,6 +190,10 @@ impl<A: Copy, B: Copy, const N: usize> fmt::Debug for RegionTiled2<A, B, N> {
     }
 }
 
+const TILED_LAYOUT_OK: u32 = 0;
+const TILED_LAYOUT_BAD_WIDTH: u32 = 1;
+
+#[cfg(test)]
 fn rounded_column<T>(width: usize) -> Option<usize> {
     size_of::<T>()
         .checked_mul(width)?
@@ -197,6 +202,25 @@ fn rounded_column<T>(width: usize) -> Option<usize> {
 }
 
 fn validate_layout<A: Copy, B: Copy, const N: usize>() -> Result<(), TiledError> {
+    match crate::port_binding::tiled_layout_validate(
+        N as u64,
+        size_of::<A>() as u64,
+        align_of::<A>() as u64,
+        size_of::<B>() as u64,
+        align_of::<B>() as u64,
+        size_of::<usize>() as u64,
+        size_of::<Tile2<A, B, N>>() as u64,
+        align_of::<Tile2<A, B, N>>() as u64,
+        isize::MAX as u64,
+    ) {
+        TILED_LAYOUT_OK => Ok(()),
+        TILED_LAYOUT_BAD_WIDTH => Err(TiledError::UnsupportedTileWidth { width: N }),
+        _ => Err(TiledError::UnsupportedFieldLayout),
+    }
+}
+
+#[cfg(test)]
+fn validate_layout_reference<A: Copy, B: Copy, const N: usize>() -> Result<(), TiledError> {
     if !matches!(N, 8 | 16 | 32 | 64) {
         return Err(TiledError::UnsupportedTileWidth { width: N });
     }
@@ -221,6 +245,13 @@ fn validate_layout<A: Copy, B: Copy, const N: usize>() -> Result<(), TiledError>
 }
 
 fn tile_capacity<const N: usize>(rows: usize) -> Result<usize, AllocError> {
+    crate::port_binding::tiled_capacity(rows as u64, N as u64)
+        .map(|c| c as usize)
+        .ok_or(AllocError::SizeOverflow)
+}
+
+#[cfg(test)]
+fn tile_capacity_reference<const N: usize>(rows: usize) -> Result<usize, AllocError> {
     (rows / N)
         .checked_add(usize::from(!rows.is_multiple_of(N)))
         .ok_or(AllocError::SizeOverflow)
@@ -395,5 +426,62 @@ impl<R: ChunkBacking> Region<R> {
             owner: RegionTiled2 { tiles: error.owner },
             error: error.error,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesper_tiled_layout_matches_reference() {
+        assert_eq!(
+            validate_layout::<u64, u32, 8>(),
+            validate_layout_reference::<u64, u32, 8>()
+        );
+        assert_eq!(
+            validate_layout::<u64, u32, 16>(),
+            validate_layout_reference::<u64, u32, 16>()
+        );
+        assert_eq!(
+            validate_layout::<u64, u32, 32>(),
+            validate_layout_reference::<u64, u32, 32>()
+        );
+        assert_eq!(
+            validate_layout::<u64, u32, 64>(),
+            validate_layout_reference::<u64, u32, 64>()
+        );
+        assert_eq!(
+            validate_layout::<u64, u32, 12>(),
+            validate_layout_reference::<u64, u32, 12>()
+        );
+        assert_eq!(
+            validate_layout::<(), u32, 8>(),
+            validate_layout_reference::<(), u32, 8>()
+        );
+
+        for width in [0u64, 1, 7, 8, 12, 16, 32, 64, 128] {
+            assert_eq!(
+                crate::port_binding::tiled_width_valid(width),
+                matches!(width, 8 | 16 | 32 | 64),
+                "width {width}"
+            );
+        }
+
+        for rows in [0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, usize::MAX] {
+            assert_eq!(tile_capacity::<8>(rows), tile_capacity_reference::<8>(rows));
+            assert_eq!(
+                tile_capacity::<16>(rows),
+                tile_capacity_reference::<16>(rows)
+            );
+            assert_eq!(
+                tile_capacity::<32>(rows),
+                tile_capacity_reference::<32>(rows)
+            );
+            assert_eq!(
+                tile_capacity::<64>(rows),
+                tile_capacity_reference::<64>(rows)
+            );
+        }
     }
 }

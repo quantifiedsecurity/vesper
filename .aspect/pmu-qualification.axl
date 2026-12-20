@@ -1,9 +1,23 @@
 """Compare real perf and RDPMC counts on the same CPU and workload."""
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
-load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/native-package.axl", "build_package", "package_compiler")
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 
 _PACKAGE = "crates/vesper-bench-pmu/vesper/rdpmc/compare"
+_TARGET = "x86_64-unknown-linux-gnu"
+_CPU_MANIFEST = """[package]
+name = "@vesper-test/cpu-target"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Ffi[StdCpu]"]
+[dependencies]
+"@vesper-std/cpu" = { version = "^0.1", path = "../cpu" }
+"""
+_CPU_SOURCE = """use @vesper-std/cpu::{aarch64_cntvct, x86_rdtsc};
+fn arm_timer() -> u64 eff [Ffi[StdCpu]] { aarch64_cntvct() }
+pub fn main() -> u64 eff [Ffi[StdCpu]] { %s() }
+"""
 _ROUNDS = 12
 _PROBE_SECONDS = 15
 _OUTPUT_LIMIT = 4096
@@ -79,6 +93,41 @@ def _run(ctx):
     stream.close()
     ctx.std.io.stdout.write("CPU %s completed %d samples with checksum %d\n" % (cpu, len(lines) - 1, expected))
     return 0
+
+def _build_targets(ctx):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("PMU build checks require Linux x86-64")
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "pmu-target-")
+    compiler = package_compiler(ctx, root, work)
+    build_package(ctx, root, work, compiler, "compare", _PACKAGE, work + "/compare", ["-lz", "-latomic"])
+    check(ctx, "cp", ["-R", "packages/vesper-std/cpu", work + "/cpu"], root)
+    ctx.std.fs.create_dir_all(work + "/timer/src")
+    ctx.std.fs.write(work + "/timer/Loom.toml", _CPU_MANIFEST)
+    source = work + "/timer/src/main.ves"
+    ctx.std.fs.write(source, _CPU_SOURCE % "x86_rdtsc")
+    build_package(ctx, work, work, compiler, "clock", "timer", work + "/clock")
+    ctx.std.fs.write(source, _CPU_SOURCE % "arm_timer")
+    argv = ["emit", "timer", "--emit", "object", "--target", _TARGET, "-o", "wrong.o"]
+    if compiler.native:
+        child = command(ctx, compiler.native, argv, work)
+    else:
+        child = command(ctx, compiler.wasmtime, ["run", "--allow-precompiled", "--dir", ".::.", compiler.cli] + argv, work)
+    result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+    if result.status.code != 1 or "vstd_cpu_cntvct" not in result.stderr or "aarch64 instruction" not in result.stderr:
+        fail("expected the reachable ARM instruction diagnostic, got " + result.stderr)
+
+pmu_build_targets = task(
+    kind = "test-pmu-targets",
+    group = ["acceptance"],
+    summary = "Build PMU compare without hardware access and check CPU instruction reachability",
+    implementation = _build_targets,
+    args = {
+        "compiler": args.string(description = "Native standalone compiler"),
+        "stage2": args.string(description = "Standalone CLI Wasm"),
+        "wasmtime": args.string(description = "Path to Wasmtime"),
+    },
+)
 
 pmu_qualification = task(
     kind = "compare-pmu",

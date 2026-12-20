@@ -492,6 +492,171 @@ impl Abi for crate::SoftStepReport {
     }
 }
 
+impl Abi for crate::TraceEndpoints {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.from, &mut out[0..]);
+        Abi::put(&self.to, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::TraceEndpoints { from: Abi::get(&words[0..]), to: Abi::get(&words[1..]) }
+    }
+}
+
+impl Abi for crate::TraceLocation {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::TraceLocation::LocFree => {
+                out[0] = 0;
+            }
+            crate::TraceLocation::LocFillRing => {
+                out[0] = 1;
+            }
+            crate::TraceLocation::LocNicRx => {
+                out[0] = 2;
+            }
+            crate::TraceLocation::LocRxRing => {
+                out[0] = 3;
+            }
+            crate::TraceLocation::LocAppRx => {
+                out[0] = 4;
+            }
+            crate::TraceLocation::LocAppTx => {
+                out[0] = 5;
+            }
+            crate::TraceLocation::LocTxRing => {
+                out[0] = 6;
+            }
+            crate::TraceLocation::LocNicTx => {
+                out[0] = 7;
+            }
+            crate::TraceLocation::LocCompletionRing => {
+                out[0] = 8;
+            }
+            crate::TraceLocation::LocInFlight => {
+                out[0] = 9;
+            }
+            crate::TraceLocation::LocLeaked => {
+                out[0] = 10;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::TraceLocation::LocFree,
+            1 => crate::TraceLocation::LocFillRing,
+            2 => crate::TraceLocation::LocNicRx,
+            3 => crate::TraceLocation::LocRxRing,
+            4 => crate::TraceLocation::LocAppRx,
+            5 => crate::TraceLocation::LocAppTx,
+            6 => crate::TraceLocation::LocTxRing,
+            7 => crate::TraceLocation::LocNicTx,
+            8 => crate::TraceLocation::LocCompletionRing,
+            9 => crate::TraceLocation::LocInFlight,
+            10 => crate::TraceLocation::LocLeaked,
+            tag => panic!("invalid TraceLocation tag {tag} from Vesper"),
+        }
+    }
+}
+
+impl Abi for crate::TransitionKind {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::TransitionKind::NicPullFill => {
+                out[0] = 0;
+            }
+            crate::TransitionKind::NicDeliver => {
+                out[0] = 1;
+            }
+            crate::TransitionKind::Harvest => {
+                out[0] = 2;
+            }
+            crate::TransitionKind::HarvestReject => {
+                out[0] = 3;
+            }
+            crate::TransitionKind::Recycle => {
+                out[0] = 4;
+            }
+            crate::TransitionKind::RejectToFree => {
+                out[0] = 5;
+            }
+            crate::TransitionKind::RecycleToFree => {
+                out[0] = 6;
+            }
+            crate::TransitionKind::TurnAround => {
+                out[0] = 7;
+            }
+            crate::TransitionKind::AllocTx => {
+                out[0] = 8;
+            }
+            crate::TransitionKind::AbandonTx => {
+                out[0] = 9;
+            }
+            crate::TransitionKind::Submit => {
+                out[0] = 10;
+            }
+            crate::TransitionKind::NicConsumeTx => {
+                out[0] = 11;
+            }
+            crate::TransitionKind::NicComplete => {
+                out[0] = 12;
+            }
+            crate::TransitionKind::CompleteLeased => {
+                out[0] = 13;
+            }
+            crate::TransitionKind::CompleteRetired => {
+                out[0] = 14;
+            }
+            crate::TransitionKind::CompleteLeaked => {
+                out[0] = 15;
+            }
+            crate::TransitionKind::Retire => {
+                out[0] = 16;
+            }
+            crate::TransitionKind::Replenish => {
+                out[0] = 17;
+            }
+            crate::TransitionKind::LeakRx => {
+                out[0] = 18;
+            }
+            crate::TransitionKind::LeakTx => {
+                out[0] = 19;
+            }
+            crate::TransitionKind::LeakInFlight => {
+                out[0] = 20;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::TransitionKind::NicPullFill,
+            1 => crate::TransitionKind::NicDeliver,
+            2 => crate::TransitionKind::Harvest,
+            3 => crate::TransitionKind::HarvestReject,
+            4 => crate::TransitionKind::Recycle,
+            5 => crate::TransitionKind::RejectToFree,
+            6 => crate::TransitionKind::RecycleToFree,
+            7 => crate::TransitionKind::TurnAround,
+            8 => crate::TransitionKind::AllocTx,
+            9 => crate::TransitionKind::AbandonTx,
+            10 => crate::TransitionKind::Submit,
+            11 => crate::TransitionKind::NicConsumeTx,
+            12 => crate::TransitionKind::NicComplete,
+            13 => crate::TransitionKind::CompleteLeased,
+            14 => crate::TransitionKind::CompleteRetired,
+            15 => crate::TransitionKind::CompleteLeaked,
+            16 => crate::TransitionKind::Retire,
+            17 => crate::TransitionKind::Replenish,
+            18 => crate::TransitionKind::LeakRx,
+            19 => crate::TransitionKind::LeakTx,
+            20 => crate::TransitionKind::LeakInFlight,
+            tag => panic!("invalid TransitionKind tag {tag} from Vesper"),
+        }
+    }
+}
+
 impl Abi for crate::UmemConfig {
     const WORDS: usize = 7;
     fn put(&self, out: &mut [u64]) {
@@ -590,6 +755,67 @@ impl<'a> DeviceRef<'a> {
     pub fn epoch(&self) -> u32 {
         let w: &'a [u64] = self.words;
         <u32 as Abi>::get(&w[94..])
+    }
+}
+
+/// Owned handle of a Vesper `FrameLedger` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_umem_FrameLedger_drop`.
+pub struct FrameLedger {
+    words: [u64; 3],
+}
+
+impl FrameLedger {
+    /// # Safety
+    /// `words` must hold a `FrameLedger` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> FrameLedgerRef<'_> {
+        FrameLedgerRef { words: &self.words }
+    }
+}
+
+impl Drop for FrameLedger {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_umem_FrameLedger_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for FrameLedger {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FrameLedger { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for FrameLedger {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for FrameLedger {}
+
+/// A borrowed view of a Vesper `FrameLedger` value, read in place.
+#[derive(Clone, Copy)]
+pub struct FrameLedgerRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> FrameLedgerRef<'a> {
+    pub fn leaked(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn leak_count(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[1..])
+    }
+    pub fn unreconciled(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[2..])
     }
 }
 
@@ -878,6 +1104,8 @@ const _: () = assert!(<Option<crate::AuditError> as Abi>::WORDS == 6);
 const _: () = assert!(<Option<crate::DriverLoc> as Abi>::WORDS == 3);
 const _: () = assert!(<Option<crate::PortError> as Abi>::WORDS == 5);
 const _: () = assert!(<Option<crate::RingError> as Abi>::WORDS == 4);
+const _: () = assert!(<Option<crate::TraceLocation> as Abi>::WORDS == 2);
+const _: () = assert!(<Option<crate::TransitionKind> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(u32, u32), crate::PortError> as Abi>::WORDS == 5);
 const _: () = assert!(<Result<Option<(u32, u32, u32)>, crate::RxRejected> as Abi>::WORDS == 8);
@@ -904,6 +1132,9 @@ const _: () = assert!(<crate::RxRejected as Abi>::WORDS == 7);
 const _: () = assert!(<crate::SoftNicMode as Abi>::WORDS == 1);
 const _: () = assert!(<crate::SoftNicStats as Abi>::WORDS == 8);
 const _: () = assert!(<crate::SoftStepReport as Abi>::WORDS == 5);
+const _: () = assert!(<crate::TraceEndpoints as Abi>::WORDS == 2);
+const _: () = assert!(<crate::TraceLocation as Abi>::WORDS == 1);
+const _: () = assert!(<crate::TransitionKind as Abi>::WORDS == 1);
 const _: () = assert!(<crate::UmemConfig as Abi>::WORDS == 7);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
@@ -913,6 +1144,7 @@ unsafe extern "C" {
     fn vesper_umem_seq_free(seq: i64) -> i64;
     fn vesper_umem_live_allocations() -> i64;
     fn vesper_umem_Device_drop(value: *mut u64) -> i64;
+    fn vesper_umem_FrameLedger_drop(value: *mut u64) -> i64;
     fn vesper_umem_Nic_drop(value: *mut u64) -> i64;
     fn vesper_umem_RingCore_drop(value: *mut u64) -> i64;
     fn vesper_umem_SpscRing_drop(value: *mut u64) -> i64;
@@ -931,6 +1163,15 @@ unsafe extern "C" {
     fn vesper_umem_device_step(result: *mut u64, d: *mut u64, mem: *mut u64, fill_batch: i64, tx_batch: i64, rx_batch: i64) -> i64;
     fn vesper_umem_device_take_trace(d: *mut u64) -> i64;
     fn vesper_umem_device_trace(d: *mut u64) -> i64;
+    fn vesper_umem_is_valid_packet_number(pkt_num: i64) -> i64;
+    fn vesper_umem_ledger_is_leaked(ledger: *mut u64, chunk: i64) -> i64;
+    fn vesper_umem_ledger_leak_count(ledger: *mut u64) -> i64;
+    fn vesper_umem_ledger_new(result: *mut u64, frames: i64) -> i64;
+    fn vesper_umem_ledger_record_leak(ledger: *mut u64, chunk: i64) -> i64;
+    fn vesper_umem_ledger_take_unreconciled(ledger: *mut u64) -> i64;
+    fn vesper_umem_location_from_index(result: *mut u64, idx: i64) -> i64;
+    fn vesper_umem_location_index(loc: *mut u64) -> i64;
+    fn vesper_umem_location_lean_name_bytes(loc: *mut u64, buf: *mut u64) -> i64;
     fn vesper_umem_ring_core_capacity(r: *mut u64) -> i64;
     fn vesper_umem_ring_core_committed(r: *mut u64) -> i64;
     fn vesper_umem_ring_core_consumer_index(r: *mut u64) -> i64;
@@ -947,6 +1188,11 @@ unsafe extern "C" {
     fn vesper_umem_ring_core_unreserve(result: *mut u64, r: *mut u64, n: i64) -> i64;
     fn vesper_umem_ring_core_write(result: *mut u64, r: *mut u64, idx: i64, value: i64) -> i64;
     fn vesper_umem_soft_nic_new(result: *mut u64, config: *mut u64, mode: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_umem_transition_endpoints(result: *mut u64, kind: *mut u64) -> i64;
+    fn vesper_umem_transition_endpoints_packed(kind: i64) -> i64;
+    fn vesper_umem_transition_from_index(result: *mut u64, idx: i64) -> i64;
+    fn vesper_umem_transition_index(kind: *mut u64) -> i64;
+    fn vesper_umem_transition_lean_name_bytes(kind: *mut u64, buf: *mut u64) -> i64;
     fn vesper_umem_xsk_abandon_tx(result: *mut u64, d: *mut u64, chunk: i64) -> i64;
     fn vesper_umem_xsk_alloc_tx(result: *mut u64, d: *mut u64, mem: *mut u64, len: i64) -> i64;
     fn vesper_umem_xsk_attach(result: *mut u64, d: *mut u64, config: *mut u64) -> i64;
@@ -1131,6 +1377,95 @@ pub fn device_trace(d: &Device) -> Vec<u64> {
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
+/// Calls `is_valid_packet_number` of the Vesper library `umem` (`vesper_umem_is_valid_packet_number`).
+pub fn is_valid_packet_number(pkt_num: u64) -> bool {
+    // SAFETY: `vesper_umem_is_valid_packet_number` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_is_valid_packet_number(pkt_num as i64) };
+    raw != 0
+}
+
+/// Calls `ledger_is_leaked` of the Vesper library `umem` (`vesper_umem_ledger_is_leaked`).
+pub fn ledger_is_leaked(ledger: &FrameLedger, chunk: u32) -> bool {
+    let mut arg_ledger = ledger.words;
+    // SAFETY: `vesper_umem_ledger_is_leaked` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_ledger_is_leaked(arg_ledger.as_mut_ptr(), chunk as i64) };
+    raw != 0
+}
+
+/// Calls `ledger_leak_count` of the Vesper library `umem` (`vesper_umem_ledger_leak_count`).
+pub fn ledger_leak_count(ledger: &FrameLedger) -> u32 {
+    let mut arg_ledger = ledger.words;
+    // SAFETY: `vesper_umem_ledger_leak_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_ledger_leak_count(arg_ledger.as_mut_ptr()) };
+    raw as u32
+}
+
+/// Calls `ledger_new` of the Vesper library `umem` (`vesper_umem_ledger_new`).
+pub fn ledger_new(frames: u32) -> FrameLedger {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_umem_ledger_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_ledger_new(result.as_mut_ptr(), frames as i64) };
+    unsafe { FrameLedger::from_words(&result[0..]) }
+}
+
+/// Calls `ledger_record_leak` of the Vesper library `umem` (`vesper_umem_ledger_record_leak`).
+pub fn ledger_record_leak(ledger: &mut FrameLedger, chunk: u32) -> bool {
+    // SAFETY: `vesper_umem_ledger_record_leak` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_ledger_record_leak(ledger.words.as_mut_ptr(), chunk as i64) };
+    raw != 0
+}
+
+/// Calls `ledger_take_unreconciled` of the Vesper library `umem` (`vesper_umem_ledger_take_unreconciled`).
+pub fn ledger_take_unreconciled(ledger: &mut FrameLedger) -> u32 {
+    // SAFETY: `vesper_umem_ledger_take_unreconciled` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_ledger_take_unreconciled(ledger.words.as_mut_ptr()) };
+    raw as u32
+}
+
+/// Calls `location_from_index` of the Vesper library `umem` (`vesper_umem_location_from_index`).
+pub fn location_from_index(idx: u32) -> Option<crate::TraceLocation> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_umem_location_from_index` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_location_from_index(result.as_mut_ptr(), idx as i64) };
+    <Option<crate::TraceLocation> as Abi>::get(&result[0..])
+}
+
+/// Calls `location_index` of the Vesper library `umem` (`vesper_umem_location_index`).
+pub fn location_index(loc: crate::TraceLocation) -> u32 {
+    let mut arg_loc = [0u64; <crate::TraceLocation as Abi>::WORDS];
+    Abi::put(&loc, &mut arg_loc);
+    // SAFETY: `vesper_umem_location_index` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_location_index(arg_loc.as_mut_ptr()) };
+    raw as u32
+}
+
+/// Calls `location_lean_name_bytes` of the Vesper library `umem` (`vesper_umem_location_lean_name_bytes`).
+pub fn location_lean_name_bytes(loc: crate::TraceLocation, buf: &mut Vec<u8>) -> () {
+    let mut arg_loc = [0u64; <crate::TraceLocation as Abi>::WORDS];
+    Abi::put(&loc, &mut arg_loc);
+    // SAFETY: `vesper_umem_location_lean_name_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq_mut(RUNTIME, buf, |seq_buf| unsafe { vesper_umem_location_lean_name_bytes(arg_loc.as_mut_ptr(), seq_buf) });
+    { let _ = raw; }
+}
+
 /// Calls `ring_core_capacity` of the Vesper library `umem` (`vesper_umem_ring_core_capacity`).
 pub fn ring_core_capacity(r: &RingCore) -> u32 {
     let mut arg_r = r.words;
@@ -1303,6 +1638,59 @@ pub fn soft_nic_new(config: crate::UmemConfig, mode: crate::SoftNicMode) -> Resu
         1 => Err(<crate::PortError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_umem_soft_nic_new"),
     }
+}
+
+/// Calls `transition_endpoints` of the Vesper library `umem` (`vesper_umem_transition_endpoints`).
+pub fn transition_endpoints(kind: crate::TransitionKind) -> crate::TraceEndpoints {
+    let mut result = [0u64; 2];
+    let mut arg_kind = [0u64; <crate::TransitionKind as Abi>::WORDS];
+    Abi::put(&kind, &mut arg_kind);
+    // SAFETY: `vesper_umem_transition_endpoints` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_transition_endpoints(result.as_mut_ptr(), arg_kind.as_mut_ptr()) };
+    <crate::TraceEndpoints as Abi>::get(&result[0..])
+}
+
+/// Calls `transition_endpoints_packed` of the Vesper library `umem` (`vesper_umem_transition_endpoints_packed`).
+pub fn transition_endpoints_packed(kind: u64) -> u64 {
+    // SAFETY: `vesper_umem_transition_endpoints_packed` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_transition_endpoints_packed(kind as i64) };
+    raw as u64
+}
+
+/// Calls `transition_from_index` of the Vesper library `umem` (`vesper_umem_transition_from_index`).
+pub fn transition_from_index(idx: u32) -> Option<crate::TransitionKind> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_umem_transition_from_index` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_transition_from_index(result.as_mut_ptr(), idx as i64) };
+    <Option<crate::TransitionKind> as Abi>::get(&result[0..])
+}
+
+/// Calls `transition_index` of the Vesper library `umem` (`vesper_umem_transition_index`).
+pub fn transition_index(kind: crate::TransitionKind) -> u32 {
+    let mut arg_kind = [0u64; <crate::TransitionKind as Abi>::WORDS];
+    Abi::put(&kind, &mut arg_kind);
+    // SAFETY: `vesper_umem_transition_index` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_umem_transition_index(arg_kind.as_mut_ptr()) };
+    raw as u32
+}
+
+/// Calls `transition_lean_name_bytes` of the Vesper library `umem` (`vesper_umem_transition_lean_name_bytes`).
+pub fn transition_lean_name_bytes(kind: crate::TransitionKind, buf: &mut Vec<u8>) -> () {
+    let mut arg_kind = [0u64; <crate::TransitionKind as Abi>::WORDS];
+    Abi::put(&kind, &mut arg_kind);
+    // SAFETY: `vesper_umem_transition_lean_name_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq_mut(RUNTIME, buf, |seq_buf| unsafe { vesper_umem_transition_lean_name_bytes(arg_kind.as_mut_ptr(), seq_buf) });
+    { let _ = raw; }
 }
 
 /// Calls `xsk_abandon_tx` of the Vesper library `umem` (`vesper_umem_xsk_abandon_tx`).

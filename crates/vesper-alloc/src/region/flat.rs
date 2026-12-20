@@ -3,6 +3,7 @@
 
 use super::{Region, RegionId, RegionVec};
 use crate::{AllocError, ChunkBacking, HandleError, OwnerError, RegionError};
+#[cfg(test)]
 use std::alloc::Layout;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
@@ -16,6 +17,8 @@ pub const HARD_MAX_FLAT_GROUP_BYTES: usize = 64 * 1024;
 const EMPTY: u8 = 0x80;
 const DELETED: u8 = 0xfe;
 const LIVE_PER_GROUP: usize = 14;
+const FLAT_RESERVE_OK: u32 = 0;
+const FLAT_RESERVE_OVERFLOW: u32 = 1;
 
 /// A positive power-of-two group limit, at most [`HARD_MAX_FLAT_GROUPS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,14 +256,18 @@ fn hash_key<K: Hash>(key: &K) -> u64 {
 }
 
 fn tag(hash: u64) -> u8 {
+    crate::port_binding::flat_tag(hash)
+}
+
+#[cfg(test)]
+fn tag_reference(hash: u64) -> u8 {
     (hash >> 57) as u8
 }
 
 fn find<K: Eq, V>(groups: &[Group<K, V>], key: &K, hash: u64) -> Option<Slot> {
-    let mask = groups.len() - 1;
-    let start = hash as usize & mask;
+    let num_groups = groups.len() as u64;
     for step in 0..groups.len() {
-        let group = (start + step) & mask;
+        let group = crate::port_binding::flat_probe_group(hash, step as u64, num_groups) as usize;
         for lane in 0..FLAT_GROUP_WIDTH {
             if groups[group].control[lane] == tag(hash) {
                 let entry = groups[group].entries[lane].as_ref().expect("occupied slot");
@@ -280,22 +287,35 @@ fn find<K: Eq, V>(groups: &[Group<K, V>], key: &K, hash: u64) -> Option<Slot> {
 // A second, callback-free bounded pass finds the earliest reusable vacancy.
 // Equality search has already finished before insertion calls this helper.
 fn vacancy<K, V>(groups: &[Group<K, V>], hash: u64) -> Slot {
-    let mask = groups.len() - 1;
-    let start = hash as usize & mask;
+    let num_groups = groups.len() as u64;
     for step in 0..groups.len() {
-        let group = (start + step) & mask;
-        if let Some(lane) = groups[group]
-            .control
-            .iter()
-            .position(|&control| control >= EMPTY)
-        {
-            return Slot { group, lane };
+        let group = crate::port_binding::flat_probe_group(hash, step as u64, num_groups) as usize;
+        let control = &groups[group].control;
+        let lo = u64::from_le_bytes(control[0..8].try_into().expect("8 control bytes"));
+        let hi = u64::from_le_bytes(control[8..16].try_into().expect("8 control bytes"));
+        if let Some(lane) = crate::port_binding::flat_first_vacant_lane(lo, hi) {
+            return Slot {
+                group,
+                lane: lane as usize,
+            };
         }
     }
     unreachable!("live threshold leaves a vacant lane")
 }
 
 fn groups_for(entries: usize, max_groups: usize) -> Result<usize, FlatError> {
+    let plan = crate::port_binding::flat_groups_for(entries as u64, max_groups as u64);
+    if !plan.ok {
+        return Err(FlatError::CapacityLimit {
+            requested: entries,
+            max: plan.max_entries as usize,
+        });
+    }
+    Ok(plan.groups as usize)
+}
+
+#[cfg(test)]
+fn groups_for_reference(entries: usize, max_groups: usize) -> Result<usize, FlatError> {
     let max = LIVE_PER_GROUP * max_groups;
     if entries > max {
         return Err(FlatError::CapacityLimit {
@@ -310,6 +330,18 @@ fn groups_for(entries: usize, max_groups: usize) -> Result<usize, FlatError> {
 }
 
 fn validate_layout<K, V>() -> Result<(), FlatError> {
+    if !crate::port_binding::flat_layout_valid(
+        size_of::<Group<K, V>>() as u64,
+        align_of::<Group<K, V>>() as u64,
+        isize::MAX as u64,
+    ) {
+        return Err(FlatError::UnsupportedEntryLayout);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_layout_reference<K, V>() -> Result<(), FlatError> {
     let bytes = size_of::<Group<K, V>>();
     if bytes == 0
         || bytes > HARD_MAX_FLAT_GROUP_BYTES
@@ -427,7 +459,7 @@ impl<R: ChunkBacking> Region<R> {
         entries: usize,
         config: FlatConfig,
     ) -> Result<RegionFlatTable<K, V>, FlatError> {
-        if !config.max_groups.is_power_of_two() || config.max_groups > HARD_MAX_FLAT_GROUPS {
+        if !crate::port_binding::flat_config_validate(config.max_groups as u64) {
             return Err(FlatError::InvalidMaxGroups {
                 max_groups: config.max_groups,
             });
@@ -614,20 +646,32 @@ impl<R: ChunkBacking> Region<R> {
         let groups = self
             .vec_as_slice(&owner.groups)
             .map_err(RegionError::from)?;
-        let required = groups[0]
-            .header
-            .len
-            .checked_add(additional)
-            .ok_or(AllocError::SizeOverflow)?;
-        let count = groups_for(required, groups[0].header.max_groups)?;
-        if count <= groups.len() {
+        let len = groups[0].header.len;
+        let max_groups = groups[0].header.max_groups;
+        let current_groups = groups.len();
+        let plan = crate::port_binding::flat_plan_reserve(
+            len as u64,
+            additional as u64,
+            current_groups as u64,
+            max_groups as u64,
+            size_of::<Group<K, V>>() as u64,
+            isize::MAX as u64,
+        );
+        match plan.status {
+            FLAT_RESERVE_OK => {}
+            FLAT_RESERVE_OVERFLOW => return Err(AllocError::SizeOverflow.into()),
+            _ => {
+                return Err(FlatError::CapacityLimit {
+                    requested: len + additional,
+                    max: plan.max_entries as usize,
+                });
+            }
+        }
+        if plan.additional_groups == 0 {
             return Ok(());
         }
-        count
-            .checked_mul(size_of::<Group<K, V>>())
-            .filter(|&bytes| bytes <= isize::MAX as usize)
-            .ok_or(AllocError::SizeOverflow)?;
-        let additional_groups = count - groups.len();
+        let count = plan.count as usize;
+        let additional_groups = plan.additional_groups as usize;
         self.vec_reserve_exact(&mut owner.groups, additional_groups)?;
         initialize(self, &mut owner.groups, count);
         rehash(
@@ -668,5 +712,156 @@ impl<R: ChunkBacking> Region<R> {
             },
             error: error.error,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesper_flat_helpers_match_reference() {
+        for h in [
+            0u64,
+            1,
+            1 << 56,
+            1 << 57,
+            0x7f << 57,
+            0xfe00_0000_0000_0000,
+            u64::MAX,
+            0x0123_4567_89ab_cdef,
+        ] {
+            assert_eq!(tag(h), tag_reference(h), "hash {h:#x}");
+        }
+
+        for max_groups in [1usize, 2, 16, 1024, HARD_MAX_FLAT_GROUPS] {
+            for entries in [
+                0usize,
+                1,
+                13,
+                14,
+                15,
+                28,
+                29,
+                max_groups * LIVE_PER_GROUP,
+                max_groups * LIVE_PER_GROUP + 1,
+            ] {
+                assert_eq!(
+                    groups_for(entries, max_groups),
+                    groups_for_reference(entries, max_groups),
+                    "entries={entries} max_groups={max_groups}"
+                );
+            }
+        }
+
+        assert_eq!(
+            validate_layout::<u64, u64>(),
+            validate_layout_reference::<u64, u64>()
+        );
+        assert_eq!(
+            validate_layout::<u8, [u8; 4096]>(),
+            validate_layout_reference::<u8, [u8; 4096]>()
+        );
+
+        // flat_config_validate
+        for mg in [
+            0usize,
+            1,
+            2,
+            3,
+            1024,
+            HARD_MAX_FLAT_GROUPS,
+            HARD_MAX_FLAT_GROUPS * 2,
+            usize::MAX,
+        ] {
+            assert_eq!(
+                crate::port_binding::flat_config_validate(mg as u64),
+                mg.is_power_of_two() && mg <= HARD_MAX_FLAT_GROUPS,
+                "max_groups={mg}"
+            );
+        }
+
+        // flat_probe_group
+        for num_groups in [1usize, 2, 16, 1024] {
+            let mask = num_groups - 1;
+            for hash in [0u64, 1, 17, 0xdead_beef_cafe_babe, u64::MAX] {
+                for step in 0..num_groups.min(4) {
+                    let expected = ((hash as usize & mask) + step) & mask;
+                    assert_eq!(
+                        crate::port_binding::flat_probe_group(hash, step as u64, num_groups as u64)
+                            as usize,
+                        expected,
+                        "ng={num_groups} h={hash:#x} step={step}"
+                    );
+                }
+            }
+        }
+
+        // flat_first_vacant_lane
+        let full = [0x01u8; FLAT_GROUP_WIDTH];
+        let mut cases = vec![full];
+        for idx in [0usize, 1, 7, 8, 9, 15] {
+            let mut c = full;
+            c[idx] = EMPTY;
+            cases.push(c);
+            let mut d = full;
+            d[idx] = DELETED;
+            cases.push(d);
+        }
+        for c in cases {
+            let lo = u64::from_le_bytes(c[0..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let expected = c.iter().position(|&b| b >= EMPTY);
+            assert_eq!(
+                crate::port_binding::flat_first_vacant_lane(lo, hi).map(|v| v as usize),
+                expected,
+                "control={c:?}"
+            );
+        }
+
+        // flat_plan_reserve
+        let group_bytes = size_of::<Group<u64, u64>>();
+        const FLAT_RESERVE_CAPACITY_LIMIT: u32 = 2;
+        for len in [0usize, 1, 13, 14] {
+            for additional in [0usize, 1, 15, usize::MAX] {
+                for current_groups in [1usize, 2, 4] {
+                    let max_groups = 4usize;
+                    let got = crate::port_binding::flat_plan_reserve(
+                        len as u64,
+                        additional as u64,
+                        current_groups as u64,
+                        max_groups as u64,
+                        group_bytes as u64,
+                        isize::MAX as u64,
+                    );
+                    let expected = match len.checked_add(additional) {
+                        None => (FLAT_RESERVE_OVERFLOW, 0, 0),
+                        Some(req) => match groups_for_reference(req, max_groups) {
+                            Err(_) => (FLAT_RESERVE_CAPACITY_LIMIT, 0, 0),
+                            Ok(count) if count <= current_groups => (FLAT_RESERVE_OK, count, 0),
+                            Ok(count) => {
+                                if count
+                                    .checked_mul(group_bytes)
+                                    .is_some_and(|b| b <= isize::MAX as usize)
+                                {
+                                    (FLAT_RESERVE_OK, count, count - current_groups)
+                                } else {
+                                    (FLAT_RESERVE_OVERFLOW, 0, 0)
+                                }
+                            }
+                        },
+                    };
+                    assert_eq!(
+                        (
+                            got.status,
+                            got.count as usize,
+                            got.additional_groups as usize
+                        ),
+                        expected,
+                        "len={len} add={additional} cur={current_groups}"
+                    );
+                }
+            }
+        }
     }
 }

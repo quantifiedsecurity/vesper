@@ -918,6 +918,7 @@ pub fn pmu_pair_delta(start_cycles: u64, start_instructions: u64, start_enabled:
     let raw = unsafe { vesper_bench_pmu_pmu_pair_delta(result.as_mut_ptr(), start_cycles as i64, start_instructions as i64, start_enabled as i64, start_running as i64, cycles as i64, instructions as i64, enabled as i64, running as i64) };
     vesper_port_abi::mirror_from_words::<repr::WindowDelta>(&result[0..])
 }
+
 /// Calls `pmu_parse_event` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_parse_event`).
 pub fn pmu_parse_event(name: &[u8]) -> Option<u32> {
     let mut result = [0u64; 2];

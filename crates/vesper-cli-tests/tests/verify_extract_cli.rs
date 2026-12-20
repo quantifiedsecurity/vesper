@@ -1684,13 +1684,15 @@ end Vesper
         String::from_utf8_lossy(&emitted.stderr)
     );
     let module = String::from_utf8(emitted.stdout).unwrap();
+    // Scalars are inlined. Aggregate initializers retain the source name.
     for scalar in ["BIN", "MASK", "END", "HIGH"] {
+        assert!(!module.contains(&format!("«{scalar}»")), "{scalar}");
         assert!(!module.contains(&format!("«const${scalar}»")), "{scalar}");
     }
-    for name in ["const$DATA", "const$NEST"] {
+    for name in ["DATA", "NEST"] {
         let body = module
             .lines()
-            .find(|line| line.contains(&format!("«$block_{name}_0»  :")))
+            .find(|line| line.contains(&format!("«$block_{name}_0»")))
             .expect("extracted array constant initializer");
         assert!(!body.contains(INT64_TYPE), "{body}");
     }
@@ -2144,7 +2146,8 @@ fn lean_matches_intern_growth_reuse_and_operator_ids() {
         section("pub fn hash_str(", "// Each scalar sequence"),
         "impl Interner {",
         section("    fn range(", "    // The symbol for `s`"),
-        section("    pub fn lookup_view(", "    // The byte length"),
+        // Stop after intern. Cross-interner copies require additional helpers.
+        section("    pub fn lookup_view(", "    pub fn intern_symbol_of("),
         "}",
         &tail[tail.find(ENTRY).unwrap()..],
         "fn main() -> u64 {",
@@ -2303,7 +2306,7 @@ fn keep(x:bool)->bool ensures result==x {x}"#;
     const CONTRACTS_SECTION: &str = "-- contracts\n";
     const LOOP_FUEL: &str = "def «count$fuel»";
     const CALLER_FUEL: &str = "def «from_constant$fuel»";
-    const SKIPPED_CONSTANT: &str = "«const$LIMIT»";
+    const SKIPPED_CONSTANTS: [&str; 2] = ["«LIMIT»", "«const$LIMIT»"];
     const PARTIAL_DEFINITION: &str = "partial def";
     const EXECUTABLE_LOOP: &str = "Vesper.count";
     const LOOP_STATUS: &str = "count: fuel";
@@ -2326,7 +2329,9 @@ fn keep(x:bool)->bool ensures result==x {x}"#;
     assert!(proof.contains(LOOP_FUEL) && !proof.contains(PARTIAL_DEFINITION));
     for module in [code, proof] {
         assert!(module.contains(CALLER_FUEL));
-        assert!(!module.contains(SKIPPED_CONSTANT));
+        for name in SKIPPED_CONSTANTS {
+            assert!(!module.contains(name), "{name}");
+        }
     }
     if let Some(lean) = lean() {
         let fixture = Fixture::new(LOOP.as_bytes());
@@ -2377,6 +2382,7 @@ pub fn main() -> u64 { forward(in |x| x +% 2) }
 "#;
     const FORWARD: &str = "read(in k, x)";
     const FORWARD_DEF: &str = "def «forward»";
+    const SHADOW: &str = "let read = |in f: fn(u64) -> u64, x: u64| f(x) +% 8; run(in |x|";
 
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     for source in [
@@ -2391,6 +2397,31 @@ pub fn main() -> u64 { forward(in |x| x +% 2) }
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // The local callable's own signature determines whether it borrows k.
+    // Its extra addition distinguishes it from the top-level function.
+    let local = SOURCE.replace("run(in |x|", SHADOW);
+    let fixture = Fixture::new(local.as_bytes());
+    let runtime = run_fixture_cli(&fixture, &["run"]);
+    assert!(runtime.status.success());
+    assert_eq!(String::from_utf8_lossy(&runtime.stdout).trim(), "50");
+    let emitted = emit_callback_lean(&local);
+    assert!(emitted.status.success());
+    if let Some(lean) = lean() {
+        let path = fixture.root.join("Local.lean");
+        let module = String::from_utf8(emitted.stdout).unwrap();
+        fs::write(
+            &path,
+            module + "\nexample : Vesper.main = 50 := by decide\n",
+        )
+        .unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr)
+        );
+    }
     for mutant in [
         SOURCE
             .replace("fn read(in k", "fn read(sink k")
@@ -2399,10 +2430,9 @@ pub fn main() -> u64 { forward(in |x| x +% 2) }
             .replace("fn read(in k", "fn read(inout k")
             .replace(FORWARD, "read(inout k, x)"),
         SOURCE.replace("fn read(in k: fn", "fn read(in k: copy fn"),
-        SOURCE.replace(
-            "run(in |x|",
-            "let read = |in f: fn(u64) -> u64, x: u64| f(x); run(in |x|",
-        ),
+        local
+            .replace("|in f", "|sink f")
+            .replace(FORWARD, "read(sink k, x)"),
         SOURCE.replace(
             "run(in |x| read(in k, x))",
             "let g = |x: u64| read(in k, x); g(40)",
@@ -2559,7 +2589,7 @@ pub fn mutate() -> Window {
     scan(in |w| { value = 1; Some(w) }, 1, Window { lower: 0, upper: 0, result: value })
 }
 "#;
-    const MUTATION: &str = "E0410";
+    const CALL_CONFLICT: &str = "ownership-call";
 
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let baseline = emit_callback_lean(SCAN);
@@ -2595,12 +2625,16 @@ pub fn mutate() -> Window {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // The literal may write the local while lent, provided the other
+    // argument does not simultaneously read that same local.
+    let independent = SCAN.to_owned() + &MUTATE.replace("result: value", "result: 0");
+    assert!(emit_callback_lean(&independent).status.success());
     for (mutant, reason) in [
         (
             SCAN.replace("result: u8", "result: ChunkSeq[u8]") + ARRAY_ESCAPE,
             CALLBACK_CAPTURE,
         ),
-        (SCAN.to_owned() + MUTATE, MUTATION),
+        (SCAN.to_owned() + MUTATE, CALL_CONFLICT),
         (
             SCAN.replace("fn(Window)", "fn(inout Window)")
                 .replace("step(window)", "step(inout window)"),

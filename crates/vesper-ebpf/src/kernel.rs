@@ -87,17 +87,35 @@ fn put_u64(a: &mut [u8; ATTR_SIZE], at: usize, v: u64) {
     a[at..at + 8].copy_from_slice(&v.to_ne_bytes());
 }
 
-fn put_name(a: &mut [u8; ATTR_SIZE], at: usize, name: &str) -> Result<(), LoadError> {
+const RELOC_OK: u64 = 0;
+const RELOC_ERR_MISSING_MAP: u64 = 1;
+const RELOC_ERR_MISSING_SLOT: u64 = 2;
+
+#[cfg(vesper_port)]
+fn name_valid(name: &str) -> bool {
+    crate::port::ffi::program_kernel_name_valid(name)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn name_valid_reference(name: &str) -> bool {
     let b = name.as_bytes();
     // BPF_OBJ_NAME_LEN is 16 including the terminating NUL, and the kernel
     // accepts only [A-Za-z0-9_.].
-    if b.len() > 15
-        || !b
-            .iter()
+    b.len() <= 15
+        && b.iter()
             .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.')
-    {
+}
+
+#[cfg(not(vesper_port))]
+fn name_valid(name: &str) -> bool {
+    name_valid_reference(name)
+}
+
+fn put_name(a: &mut [u8; ATTR_SIZE], at: usize, name: &str) -> Result<(), LoadError> {
+    if !name_valid(name) {
         return Err(LoadError::Invalid(format!("object name {name:?}")));
     }
+    let b = name.as_bytes();
     a[at..at + b.len()].copy_from_slice(b);
     Ok(())
 }
@@ -145,7 +163,35 @@ pub fn create_map(def: &MapDef) -> Result<Fd, LoadError> {
 }
 
 /// Rewrite map indices in `LD_IMM64 BPF_PSEUDO_MAP_FD` to `fds`.
+#[cfg(vesper_port)]
 pub fn relocate(prog: &Program, fds: &[i32]) -> Result<Vec<RawInsn>, LoadError> {
+    let mut insns = prog.insns.clone();
+    let reloc_slots: Vec<u64> = prog.map_relocs.iter().map(|&(at, _)| at as u64).collect();
+    let reloc_maps: Vec<u64> = prog.map_relocs.iter().map(|&(_, map)| map as u64).collect();
+    let mut err_val = 0u64;
+    let status = crate::port::ffi::program_kernel_relocate_maps(
+        &mut insns,
+        &reloc_slots,
+        &reloc_maps,
+        fds,
+        &mut err_val,
+    );
+    match status {
+        RELOC_OK => Ok(insns),
+        RELOC_ERR_MISSING_MAP => Err(LoadError::Invalid(format!(
+            "relocation to missing map {err_val}"
+        ))),
+        RELOC_ERR_MISSING_SLOT => Err(LoadError::Invalid(format!(
+            "relocation at missing slot {err_val}"
+        ))),
+        _ => Err(LoadError::Invalid(format!(
+            "slot {err_val} is not a map load"
+        ))),
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn relocate_reference(prog: &Program, fds: &[i32]) -> Result<Vec<RawInsn>, LoadError> {
     let mut insns = prog.insns.clone();
     for &(at, map) in &prog.map_relocs {
         let fd = *fds
@@ -160,6 +206,11 @@ pub fn relocate(prog: &Program, fds: &[i32]) -> Result<Vec<RawInsn>, LoadError> 
         slot.imm = fd;
     }
     Ok(insns)
+}
+
+#[cfg(not(vesper_port))]
+pub fn relocate(prog: &Program, fds: &[i32]) -> Result<Vec<RawInsn>, LoadError> {
+    relocate_reference(prog, fds)
 }
 
 /// Create the program's maps, apply CO-RE relocations and kfunc ids
@@ -638,6 +689,74 @@ pub fn load_btf(btf: &[u8]) -> Result<Fd, LoadError> {
                 errno: e,
                 log: String::from_utf8_lossy(&log[..end]).into_owned(),
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::ProgramType;
+
+    #[test]
+    fn vesper_kernel_helpers_match_reference() {
+        let names = [
+            "",
+            "a",
+            "map_0.test",
+            "0123456789abcde",
+            "0123456789abcdef",
+            "bad-name",
+            "bad name",
+            "bad/name",
+            "AZaz09_.",
+            "non_ascii_\u{00e9}",
+            "nul\0byte",
+        ];
+        for name in names {
+            assert_eq!(name_valid(name), name_valid_reference(name), "{name:?}");
+        }
+
+        let map_load = RawInsn {
+            code: 0x18,
+            dst: 1,
+            src: pseudo::MAP_FD,
+            off: 0,
+            imm: 0,
+        };
+        let other = RawInsn {
+            code: 0x18,
+            dst: 1,
+            src: 0,
+            off: 0,
+            imm: 9,
+        };
+        let mk_prog = |insns: Vec<RawInsn>, map_relocs: Vec<(usize, usize)>| Program {
+            name: "test".to_owned(),
+            prog_type: ProgramType::Xdp,
+            license: "Dual MIT/GPL".to_owned(),
+            maps: Vec::new(),
+            insns,
+            map_relocs,
+            core_relos: Vec::new(),
+            kfuncs: Vec::new(),
+            lines: Vec::new(),
+            functions: Vec::new(),
+            attach: String::new(),
+        };
+
+        let cases = [
+            (
+                mk_prog(vec![map_load, map_load], vec![(0, 0), (1, 1)]),
+                vec![7, 13],
+            ),
+            (mk_prog(vec![map_load], vec![(0, 1)]), vec![7]),
+            (mk_prog(vec![map_load], vec![(2, 0)]), vec![7]),
+            (mk_prog(vec![other], vec![(0, 0)]), vec![7]),
+            (mk_prog(vec![], vec![]), vec![]),
+        ];
+        for (prog, fds) in cases {
+            assert_eq!(relocate(&prog, &fds), relocate_reference(&prog, &fds));
         }
     }
 }

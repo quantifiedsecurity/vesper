@@ -1,0 +1,577 @@
+// Pure-logic validation and layout math for VirtualArena
+// (crates/vesper-alloc/src/virtual_arena.rs) and RegionFlatTable
+// (crates/vesper-alloc/src/region/flat.rs).
+
+pub const VIRTUAL_PAGE: u64 = 4096;
+pub const VIRTUAL_MAX_ALLOCATIONS: u64 = 4294967295;
+
+pub const VA_INIT_OK: u32 = 0;
+pub const VA_INIT_ZERO_RESERVE: u32 = 1;
+pub const VA_INIT_BAD_MAX_ALLOCS: u32 = 2;
+pub const VA_INIT_SIZE_OVERFLOW: u32 = 3;
+
+pub const VA_ALLOC_OK: u32 = 0;
+pub const VA_ALLOC_INVALID_ALIGN: u32 = 1;
+pub const VA_ALLOC_TOO_MANY_ALLOCS: u32 = 2;
+pub const VA_ALLOC_SIZE_OVERFLOW: u32 = 3;
+pub const VA_ALLOC_EXHAUSTED: u32 = 4;
+
+pub const VIRTUAL_HUGE_PAGE: u64 = 2097152;
+pub const VIRTUAL_VEC_MIN_GROWTH: u64 = 4;
+pub const VIRTUAL_CHUNK_RESERVE_FACTOR: u64 = 2;
+pub const VIRTUAL_CHUNK_ALIGN_SLACK: u64 = 64;
+
+pub const VA_RESOLVE_OK: u32 = 0;
+pub const VA_RESOLVE_CROSS_ARENA: u32 = 1;
+pub const VA_RESOLVE_STALE: u32 = 2;
+
+pub const VA_EXTEND_OK: u32 = 0;
+pub const VA_EXTEND_NOT_TIP: u32 = 1;
+pub const VA_EXTEND_PROTECTED: u32 = 2;
+pub const VA_EXTEND_SIZE_OVERFLOW: u32 = 3;
+pub const VA_EXTEND_EXHAUSTED: u32 = 4;
+
+pub const HOLE_NOOP: u32 = 0;
+pub const HOLE_MERGE_BOTH: u32 = 1;
+pub const HOLE_MERGE_PREV: u32 = 2;
+pub const HOLE_MERGE_NEXT: u32 = 3;
+pub const HOLE_INSERT: u32 = 4;
+
+pub const FLAT_LIVE_PER_GROUP: u64 = 14;
+pub const FLAT_MAX_GROUP_BYTES: u64 = 65536;
+pub const FLAT_HARD_MAX_GROUPS: u64 = 4096;
+pub const FLAT_CONTROL_EMPTY: u64 = 128;
+pub const FLAT_HALF_LANES: u64 = 8;
+const FLAT_TAG_SHIFT: u64 = 57;
+const FLAT_BYTE_BITS: u64 = 8;
+const FLAT_BYTE_MASK: u64 = 255;
+const U64_MAX: u64 = 18446744073709551615;
+const HIGH_BIT_U64: u64 = 9223372036854775808;
+
+// `flat_plan_reserve` status codes.
+pub const FLAT_RESERVE_OK: u32 = 0;
+pub const FLAT_RESERVE_OVERFLOW: u32 = 1;
+pub const FLAT_RESERVE_CAPACITY_LIMIT: u32 = 2;
+
+/// Outcome of validating a `VirtualArenaConfig`.
+pub copy struct VirtualArenaInit {
+    status: u32,
+    reserved: u64,
+}
+
+/// Outcome of planning a `VirtualArena::alloc_bytes` request.
+pub copy struct VirtualAllocPlan {
+    status: u32,
+    start: u64,
+    end: u64,
+    available: u64,
+}
+
+/// Outcome of planning a `VirtualArena::extend` request.
+pub copy struct VirtualExtendPlan {
+    status: u32,
+    end: u64,
+    new_end: u64,
+    available: u64,
+}
+
+/// Outcome of planning `VirtualArena::vec_push` capacity growth.
+pub copy struct VirtualVecGrowth {
+    ok: bool,
+    add: u64,
+    add_bytes: u64,
+    new_cap: u64,
+}
+
+/// Result of splitting a hole in `VirtualChunkBacking::take_hole`.
+pub copy struct VirtualHoleSplit {
+    fits: bool,
+    at: u64,
+    prefix_start: u64,
+    prefix_len: u64,
+    suffix_start: u64,
+    suffix_len: u64,
+}
+
+/// Outcome of computing the group count for a `RegionFlatTable`.
+pub copy struct FlatGroupsPlan {
+    ok: bool,
+    groups: u64,
+    max_entries: u64,
+}
+
+/// Outcome of planning `RegionFlatTable::flat_reserve`.
+pub copy struct FlatReservePlan {
+    status: u32,
+    count: u64,
+    additional_groups: u64,
+    max_entries: u64,
+}
+
+fn is_power_of_two_u64(x: u64) -> bool {
+    x != 0 && (x & (x -% 1)) == 0
+}
+
+fn next_multiple_pow2(value: u64, align: u64) -> Option[u64] {
+    let mask = align -% 1;
+    if value > U64_MAX -% mask {
+        return Option::None;
+    }
+    Option::Some((value +% mask) & (mask ^ U64_MAX))
+}
+
+fn next_power_of_two_u64(x: u64) -> u64 {
+    if x <= 1 {
+        return 1;
+    }
+    if x > HIGH_BIT_U64 {
+        return 0;
+    }
+    let mut p: u64 = 1;
+    while p < x {
+        p = p +% p;
+    }
+    p
+}
+
+/// Validates `VirtualArenaConfig` and returns the page-rounded reservation size.
+pub fn virtual_arena_config_validate(
+    reserve_bytes: u64,
+    max_allocations: u64,
+    isize_max: u64,
+) -> VirtualArenaInit {
+    if reserve_bytes == 0 {
+        return VirtualArenaInit { status: VA_INIT_ZERO_RESERVE, reserved: 0 };
+    }
+    if max_allocations == 0 || max_allocations > VIRTUAL_MAX_ALLOCATIONS {
+        return VirtualArenaInit { status: VA_INIT_BAD_MAX_ALLOCS, reserved: 0 };
+    }
+    let reserved = match next_multiple_pow2(reserve_bytes, VIRTUAL_PAGE) {
+        Option::Some(n) if n <= isize_max => n,
+        _ => {
+            return VirtualArenaInit { status: VA_INIT_SIZE_OVERFLOW, reserved: 0 };
+        },
+    };
+    VirtualArenaInit { status: VA_INIT_OK, reserved }
+}
+
+/// Checks alignment, allocation cap, overflow, and remaining space for
+/// `VirtualArena::alloc_bytes`.
+pub fn virtual_arena_plan_alloc(
+    cursor: u64,
+    reserved: u64,
+    len: u64,
+    align: u64,
+    alloc_count: u64,
+    max_allocations: u64,
+) -> VirtualAllocPlan {
+    if !is_power_of_two_u64(align) || align > VIRTUAL_PAGE {
+        return VirtualAllocPlan { status: VA_ALLOC_INVALID_ALIGN, start: 0, end: 0, available: 0 };
+    }
+    if alloc_count >= max_allocations {
+        return VirtualAllocPlan {
+            status: VA_ALLOC_TOO_MANY_ALLOCS,
+            start: 0,
+            end: 0,
+            available: 0,
+        };
+    }
+    match next_multiple_pow2(cursor, align) {
+        Option::Some(start) => {
+            if len > U64_MAX -% start {
+                return VirtualAllocPlan {
+                    status: VA_ALLOC_SIZE_OVERFLOW,
+                    start: 0,
+                    end: 0,
+                    available: 0,
+                };
+            }
+            let end = start +% len;
+            if end > reserved {
+                let available = if reserved > start {
+                    reserved -% start
+                } else {
+                    0
+                };
+                return VirtualAllocPlan { status: VA_ALLOC_EXHAUSTED, start, end, available };
+            }
+            VirtualAllocPlan { status: VA_ALLOC_OK, start, end, available: reserved -% start }
+        },
+        Option::None =>
+            VirtualAllocPlan { status: VA_ALLOC_SIZE_OVERFLOW, start: 0, end: 0, available: 0 },
+    }
+}
+
+/// Extracts the 7-bit control tag from a 64-bit hash (`flat::tag`).
+pub fn flat_tag(hash: u64) -> u8 {
+    wrapping_u8(hash >> FLAT_TAG_SHIFT)
+}
+
+/// Computes the power-of-two group count needed for `entries` (`flat::groups_for`).
+pub fn flat_groups_for(entries: u64, max_groups: u64) -> FlatGroupsPlan {
+    let max_entries = FLAT_LIVE_PER_GROUP *% max_groups;
+    if entries > max_entries {
+        return FlatGroupsPlan { ok: false, groups: 0, max_entries };
+    }
+    let rem = entries % FLAT_LIVE_PER_GROUP;
+    let base = (entries / FLAT_LIVE_PER_GROUP) +% (if rem != 0 { 1 } else { 0 });
+    let need = if base == 0 { 1 } else { base };
+    FlatGroupsPlan { ok: true, groups: next_power_of_two_u64(need), max_entries }
+}
+
+/// Validates that a `RegionFlatTable` group size and alignment are supported.
+pub fn flat_layout_valid(group_bytes: u64, group_align: u64, isize_max: u64) -> bool {
+    if group_bytes == 0 || group_bytes > FLAT_MAX_GROUP_BYTES {
+        return false;
+    }
+    if !is_power_of_two_u64(group_align) {
+        return false;
+    }
+    let mask = group_align -% 1;
+    mask <= isize_max && group_bytes <= isize_max -% mask
+}
+
+fn checked_mul_u64(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        return Option::Some(0);
+    }
+    let mut acc: u64 = 0;
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        if (y & 1) != 0 {
+            if x > U64_MAX -% acc {
+                return Option::None;
+            }
+            acc = acc +% x;
+        }
+        y = y >> 1;
+        if y != 0 {
+            if x > U64_MAX / 2 {
+                return Option::None;
+            }
+            x = x +% x;
+        }
+    }
+    Option::Some(acc)
+}
+
+fn checked_next_multiple(value: u64, align: u64) -> Option[u64] {
+    if align == 0 {
+        return Option::None;
+    }
+    if is_power_of_two_u64(align) {
+        return next_multiple_pow2(value, align);
+    }
+    let rem = value % align;
+    if rem == 0 {
+        return Option::Some(value);
+    }
+    let add = align -% rem;
+    if value > U64_MAX -% add {
+        return Option::None;
+    }
+    Option::Some(value +% add)
+}
+
+/// Validates a `VirtualBytes` handle against arena identity, table length, and serial.
+pub fn virtual_arena_resolve(
+    handle_arena: u64,
+    arena_id: u64,
+    handle_index: u64,
+    allocs_len: u64,
+    slot_serial: u64,
+    handle_serial: u64,
+) -> u32 {
+    if handle_arena != arena_id {
+        return VA_RESOLVE_CROSS_ARENA;
+    }
+    if handle_index >= allocs_len || slot_serial != handle_serial {
+        return VA_RESOLVE_STALE;
+    }
+    VA_RESOLVE_OK
+}
+
+/// Plans an in-place extension of the tip allocation in `VirtualArena::extend`.
+pub fn virtual_arena_plan_extend(
+    handle_index: u64,
+    allocs_len: u64,
+    has_mark: bool,
+    mark_allocs: u64,
+    start: u64,
+    len: u64,
+    additional: u64,
+    reserved: u64,
+) -> VirtualExtendPlan {
+    if handle_index +% 1 != allocs_len {
+        return VirtualExtendPlan { status: VA_EXTEND_NOT_TIP, end: 0, new_end: 0, available: 0 };
+    }
+    if has_mark && mark_allocs > handle_index {
+        return VirtualExtendPlan { status: VA_EXTEND_PROTECTED, end: 0, new_end: 0, available: 0 };
+    }
+    let end = start +% len;
+    if additional > U64_MAX -% end {
+        return VirtualExtendPlan {
+            status: VA_EXTEND_SIZE_OVERFLOW,
+            end,
+            new_end: 0,
+            available: 0,
+        };
+    }
+    let new_end = end +% additional;
+    if new_end > reserved {
+        let available = if reserved > end { reserved -% end } else { 0 };
+        return VirtualExtendPlan { status: VA_EXTEND_EXHAUSTED, end, new_end, available };
+    }
+    VirtualExtendPlan { status: VA_EXTEND_OK, end, new_end, available: reserved -% end }
+}
+
+/// True when `VirtualArena::checkpoint` may push another watermark.
+pub fn virtual_arena_can_checkpoint(marks_len: u64, max_checkpoints: u64) -> bool {
+    marks_len < max_checkpoints
+}
+
+/// True when an element size and alignment are valid for `VirtualVec<T>`.
+pub fn virtual_elem_layout_valid(elem_size: u64, elem_align: u64) -> bool {
+    elem_size != 0 && elem_align <= VIRTUAL_PAGE
+}
+
+/// Plans capacity doubling growth for `VirtualArena::vec_push`.
+pub fn virtual_vec_growth_plan(cap: u64, elem_size: u64) -> VirtualVecGrowth {
+    let add = if cap < VIRTUAL_VEC_MIN_GROWTH {
+        VIRTUAL_VEC_MIN_GROWTH
+    } else {
+        cap
+    };
+    match checked_mul_u64(add, elem_size) {
+        Option::Some(add_bytes) => {
+            if add > U64_MAX -% cap {
+                VirtualVecGrowth { ok: false, add: 0, add_bytes: 0, new_cap: 0 }
+            } else {
+                VirtualVecGrowth { ok: true, add, add_bytes, new_cap: cap +% add }
+            }
+        },
+        Option::None => VirtualVecGrowth { ok: false, add: 0, add_bytes: 0, new_cap: 0 },
+    }
+}
+
+/// Validates `VirtualChunkBacking::new` arguments and returns the rounded size.
+pub fn virtual_chunk_config_validate(
+    reserve_bytes: u64,
+    huge_pages: bool,
+    isize_max: u64,
+) -> VirtualArenaInit {
+    if reserve_bytes == 0 {
+        return VirtualArenaInit { status: VA_INIT_ZERO_RESERVE, reserved: 0 };
+    }
+    let unit = if huge_pages {
+        VIRTUAL_HUGE_PAGE
+    } else {
+        VIRTUAL_PAGE
+    };
+    match next_multiple_pow2(reserve_bytes, unit) {
+        Option::Some(reserved) if reserved <= isize_max => VirtualArenaInit {
+            status: VA_INIT_OK,
+            reserved,
+        },
+        _ => VirtualArenaInit { status: VA_INIT_SIZE_OVERFLOW, reserved: 0 },
+    }
+}
+
+/// Computes the address space size required by `VirtualChunkBacking::reservation_for`.
+pub fn virtual_chunk_reservation_for(
+    max_reserved_bytes: u64,
+    chunk_align: u64,
+    max_align: u64,
+) -> Option[u64] {
+    let align = if chunk_align > max_align {
+        chunk_align
+    } else {
+        max_align
+    };
+    match checked_mul_u64(max_reserved_bytes, VIRTUAL_CHUNK_RESERVE_FACTOR) {
+        Option::Some(doubled) => match checked_mul_u64(align, VIRTUAL_CHUNK_ALIGN_SLACK) {
+            Option::Some(slack) if doubled <= U64_MAX -% slack => Option::Some(doubled +% slack),
+            _ => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+/// Smallest offset `>= offset` whose absolute address `base + result` is `align`-aligned.
+pub fn virtual_align_offset(base: u64, offset: u64, align: u64) -> Option[u64] {
+    if offset > U64_MAX -% base {
+        return Option::None;
+    }
+    let sum = base +% offset;
+    match checked_next_multiple(sum, align) {
+        Option::Some(abs) => Option::Some(abs -% base),
+        Option::None => Option::None,
+    }
+}
+
+/// Classifies the interval-coalescing action for `VirtualChunkBacking::add_hole`.
+pub fn virtual_chunk_hole_action(
+    start: u64,
+    len: u64,
+    has_prev: bool,
+    prev_start: u64,
+    prev_len: u64,
+    has_next: bool,
+    next_start: u64,
+) -> u32 {
+    if len == 0 {
+        return HOLE_NOOP;
+    }
+    let joins_prev = has_prev && prev_start +% prev_len == start;
+    let joins_next = has_next && start +% len == next_start;
+    if joins_prev && joins_next {
+        HOLE_MERGE_BOTH
+    } else if joins_prev {
+        HOLE_MERGE_PREV
+    } else if joins_next {
+        HOLE_MERGE_NEXT
+    } else {
+        HOLE_INSERT
+    }
+}
+
+/// Checks whether a hole `(hole_start, hole_len)` can satisfy `(size, align)`
+/// relative to `base` and returns any prefix/suffix remainders.
+pub fn virtual_chunk_take_hole(
+    hole_start: u64,
+    hole_len: u64,
+    base: u64,
+    size: u64,
+    align: u64,
+) -> VirtualHoleSplit {
+    match virtual_align_offset(base, hole_start, align) {
+        Option::Some(at) => {
+            if size > U64_MAX -% at {
+                return VirtualHoleSplit {
+                    fits: false,
+                    at: 0,
+                    prefix_start: 0,
+                    prefix_len: 0,
+                    suffix_start: 0,
+                    suffix_len: 0,
+                };
+            }
+            let end = at +% size;
+            let hole_end = hole_start +% hole_len;
+            if end > hole_end {
+                return VirtualHoleSplit {
+                    fits: false,
+                    at: 0,
+                    prefix_start: 0,
+                    prefix_len: 0,
+                    suffix_start: 0,
+                    suffix_len: 0,
+                };
+            }
+            VirtualHoleSplit {
+                fits: true,
+                at,
+                prefix_start: hole_start,
+                prefix_len: at -% hole_start,
+                suffix_start: end,
+                suffix_len: hole_end -% end,
+            }
+        },
+        Option::None => VirtualHoleSplit {
+            fits: false,
+            at: 0,
+            prefix_start: 0,
+            prefix_len: 0,
+            suffix_start: 0,
+            suffix_len: 0,
+        },
+    }
+}
+
+/// Validates `FlatConfig::max_groups` (positive power of two `<= FLAT_HARD_MAX_GROUPS`).
+pub fn flat_config_validate(max_groups: u64) -> bool {
+    is_power_of_two_u64(max_groups) && max_groups <= FLAT_HARD_MAX_GROUPS
+}
+
+/// Plans group reservation for `RegionFlatTable::flat_reserve`.
+pub fn flat_plan_reserve(
+    len: u64,
+    additional: u64,
+    current_groups: u64,
+    max_groups: u64,
+    group_bytes: u64,
+    isize_max: u64,
+) -> FlatReservePlan {
+    if additional > U64_MAX -% len {
+        return FlatReservePlan {
+            status: FLAT_RESERVE_OVERFLOW,
+            count: 0,
+            additional_groups: 0,
+            max_entries: 0,
+        };
+    }
+    let required = len +% additional;
+    let plan = flat_groups_for(required, max_groups);
+    if !plan.ok {
+        return FlatReservePlan {
+            status: FLAT_RESERVE_CAPACITY_LIMIT,
+            count: 0,
+            additional_groups: 0,
+            max_entries: plan.max_entries,
+        };
+    }
+    let count = plan.groups;
+    if count <= current_groups {
+        return FlatReservePlan {
+            status: FLAT_RESERVE_OK,
+            count,
+            additional_groups: 0,
+            max_entries: plan.max_entries,
+        };
+    }
+    match checked_mul_u64(count, group_bytes) {
+        Option::Some(bytes) if bytes <= isize_max => FlatReservePlan {
+            status: FLAT_RESERVE_OK,
+            count,
+            additional_groups: count -% current_groups,
+            max_entries: plan.max_entries,
+        },
+        _ => FlatReservePlan {
+            status: FLAT_RESERVE_OVERFLOW,
+            count: 0,
+            additional_groups: 0,
+            max_entries: plan.max_entries,
+        },
+    }
+}
+
+/// Computes the group index visited at probe `step` for a power-of-two `num_groups`.
+pub fn flat_probe_group(hash: u64, step: u64, num_groups: u64) -> u64 {
+    let mask = num_groups -% 1;
+    ((hash & mask) +% step) & mask
+}
+
+/// Returns the first lane index (`0..16`) whose control byte is `>= FLAT_CONTROL_EMPTY`,
+/// reading a 16-byte control group packed as two little-endian `u64` words.
+pub fn flat_first_vacant_lane(control_lo: u64, control_hi: u64) -> Option[u64] {
+    let mut lo = control_lo;
+    let mut lane: u64 = 0;
+    while lane < FLAT_HALF_LANES {
+        if (lo & FLAT_BYTE_MASK) >= FLAT_CONTROL_EMPTY {
+            return Option::Some(lane);
+        }
+        lo = lo >> FLAT_BYTE_BITS;
+        lane = lane +% 1;
+    }
+    let mut hi = control_hi;
+    let mut hi_lane: u64 = 0;
+    while hi_lane < FLAT_HALF_LANES {
+        if (hi & FLAT_BYTE_MASK) >= FLAT_CONTROL_EMPTY {
+            return Option::Some(FLAT_HALF_LANES +% hi_lane);
+        }
+        hi = hi >> FLAT_BYTE_BITS;
+        hi_lane = hi_lane +% 1;
+    }
+    Option::None
+}

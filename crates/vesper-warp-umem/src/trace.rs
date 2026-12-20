@@ -179,3 +179,82 @@ pub struct Transition {
     pub kind: TransitionKind,
     pub chunk: u32,
 }
+
+#[cfg(all(test, feature = "vesper-port"))]
+mod tests {
+    use super::*;
+    use crate::binding;
+    use crate::port_error::TraceLocation;
+
+    const ALL_TRANSITIONS: [TransitionKind; 21] = [
+        TransitionKind::NicPullFill,
+        TransitionKind::NicDeliver,
+        TransitionKind::Harvest,
+        TransitionKind::HarvestReject,
+        TransitionKind::Recycle,
+        TransitionKind::RejectToFree,
+        TransitionKind::RecycleToFree,
+        TransitionKind::TurnAround,
+        TransitionKind::AllocTx,
+        TransitionKind::AbandonTx,
+        TransitionKind::Submit,
+        TransitionKind::NicConsumeTx,
+        TransitionKind::NicComplete,
+        TransitionKind::CompleteLeased,
+        TransitionKind::CompleteRetired,
+        TransitionKind::CompleteLeaked,
+        TransitionKind::Retire,
+        TransitionKind::Replenish,
+        TransitionKind::LeakRx,
+        TransitionKind::LeakTx,
+        TransitionKind::LeakInFlight,
+    ];
+
+    #[test]
+    fn vesper_trace_matches_rust() {
+        for loc in LOCATIONS {
+            let wire = TraceLocation::from(loc);
+            let idx = binding::location_index(wire);
+            assert_eq!(idx as usize, loc.index(), "{loc:?}");
+            assert_eq!(
+                binding::location_from_index(idx).map(Location::from),
+                Some(loc),
+                "{loc:?}"
+            );
+            let mut buf = Vec::new();
+            binding::location_lean_name_bytes(wire, &mut buf);
+            assert_eq!(buf.as_slice(), loc.lean_name().as_bytes(), "{loc:?}");
+        }
+        assert_eq!(binding::location_from_index(LOCATIONS.len() as u32), None);
+        assert_eq!(binding::location_from_index(u32::MAX), None);
+
+        for (i, kind) in ALL_TRANSITIONS.iter().copied().enumerate() {
+            let idx = binding::transition_index(kind);
+            assert_eq!(idx as usize, i, "{kind:?}");
+            assert_eq!(binding::transition_from_index(idx), Some(kind), "{kind:?}");
+
+            let ep = binding::transition_endpoints(kind);
+            assert_eq!(
+                (Location::from(ep.from), Location::from(ep.to)),
+                kind.endpoints(),
+                "{kind:?}"
+            );
+            let packed = binding::transition_endpoints_packed(idx as u64);
+            let (from, to) = kind.endpoints();
+            assert_eq!(
+                packed,
+                ((from.index() as u64) << 8) | (to.index() as u64),
+                "{kind:?}"
+            );
+
+            let mut buf = Vec::new();
+            binding::transition_lean_name_bytes(kind, &mut buf);
+            assert_eq!(buf.as_slice(), kind.lean_name().as_bytes(), "{kind:?}");
+        }
+        assert_eq!(
+            binding::transition_from_index(ALL_TRANSITIONS.len() as u32),
+            None
+        );
+        assert_eq!(binding::transition_from_index(u32::MAX), None);
+    }
+}
