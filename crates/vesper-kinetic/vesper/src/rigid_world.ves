@@ -22,6 +22,11 @@ use self::manifold::{pair_manifold, reduce_cands};
 use self::sap::RADIX_BUCKETS as RADIX;
 use self::solve::{
     BODY as BODY_WORDS,
+    BODY_INV_MASS,
+    BODY_Q,
+    MU_A,
+    MU_B,
+    MU_WORDS,
     MAN as MAN_WORDS,
     POINT as POINT_WORDS,
     Q4,
@@ -50,6 +55,8 @@ use self::solve::{
     solve as run_solve,
 };
 use self::joint_setup::{
+    IN_A,
+    IN_B,
     IN_COLLIDE_CONNECTED,
     JOINT_DRIVE_KIND,
     JOINT_DRIVE_VALUES,
@@ -64,26 +71,25 @@ use self::joint_setup::{
     joint_init,
 };
 use self::sleep::{update_sleep_pass, wake_island_pass};
-use self::util::{is_zero32, same_value32};
+use self::util::{F32_EXP_MASK, is_zero32, same_value32};
 use self::{ColoringError, LbvhError, RigidFailure};
 
 // Words of `joint_state_into`: the coordinate and its rate.
 pub const JOINT_STATE_WORDS: u64 = 2;
+const JOINT_STATE_COORDINATE: u64 = 0;
+const JOINT_STATE_RATE: u64 = 1;
 
 const U64_MAX: u64 = 0xffffffffffffffff;
 // The empty sum of f64 in Rust (`Iterator::sum`) is -0.0.
 const F64_NEG_ZERO: u64 = 0x8000000000000000;
-const F32_EXPONENT_MASK: u32 = 0x7f800000;
 const HALF_U32: u64 = 2147483647;
 
 // Words of a body record in the solver (`BODY` in solve.ves) and the offsets
 // of its fields: position, orientation, velocity, angular velocity, inverse
 // mass, inverse inertia, inertia frame and the frame flag.
 const BODY_X: u64 = 0;
-const BODY_Q: u64 = 3;
 const BODY_V: u64 = 7;
 const BODY_W: u64 = 10;
-const BODY_INV_MASS: u64 = 13;
 const BODY_INV_INERTIA: u64 = 14;
 const BODY_FRAME: u64 = 17;
 const BODY_FRAME_FLAG: u64 = 21;
@@ -269,6 +275,7 @@ pub struct Scratch {
     offsets: ChunkSeq[u32],
     sorted: ChunkSeq[u32],
     saved: ChunkSeq[f32],
+    saved_jf: ChunkSeq[f32],
     // The sleep state of the tick in progress: the flags and quiet ticks, the
     // flags before the sleep pass, the islands and their edges, the quiet
     // bodies, and the pairs deferred to a waking island.
@@ -319,7 +326,7 @@ fn f(bits: u32) -> f32 {
 }
 
 fn finite_bits(bits: u32) -> bool {
-    (bits & F32_EXPONENT_MASK) != F32_EXPONENT_MASK
+    (bits & F32_EXP_MASK) != F32_EXP_MASK
 }
 
 // A finite, non-negative f32 (`v.is_finite() && v >= 0.0`).
@@ -761,8 +768,6 @@ fn zeros_u8(n: u64) -> ChunkSeq[u8] {
 const MAX_POINTS: u64 = 4;
 const MAN_HEADER: u64 = 9;
 const POINT_LOCAL_B: u64 = 3;
-// Words of a manifold's body list: a, b, point count.
-const MU_WORDS: u64 = 3;
 // The solver's "no body" index (a manifold against the ground).
 const NO_BODY: u64 = U64_MAX;
 // Words per body of the solver's scratch.
@@ -870,6 +875,7 @@ fn scratch_new(n: u64) -> Scratch {
         offsets: ChunkSeq::with_capacity[u32](0),
         sorted: ChunkSeq::with_capacity[u32](0),
         saved: ChunkSeq::with_capacity[f32](n *% BODY_WORDS),
+        saved_jf: ChunkSeq::with_capacity[f32](0),
         asleep: zeros_u8(n),
         ticks_work: zeros_u32(n),
         woken: zeros_u8(n),
@@ -1702,8 +1708,8 @@ impl RigidWorld {
         self.scratch.ca.clear();
         self.scratch.cb.clear();
         for m in 0..count {
-            let a = self.scratch.next_mu.try_get(m *% MU_WORDS).unwrap_or(0);
-            let b = self.scratch.next_mu.try_get((m *% MU_WORDS) +% 1).unwrap_or(0);
+            let a = self.scratch.next_mu.try_get((m *% MU_WORDS) +% MU_A).unwrap_or(0);
+            let b = self.scratch.next_mu.try_get((m *% MU_WORDS) +% MU_B).unwrap_or(0);
             self.scratch.ca.push(a);
             self.scratch.cb.push(
                 if b == no_body() {
@@ -1763,6 +1769,8 @@ impl RigidWorld {
         // The substep solver over the bodies as they are.
         self.scratch.saved.clear();
         self.scratch.saved.extend(in self.bodies.as_slice());
+        self.scratch.saved_jf.clear();
+        self.scratch.saved_jf.extend(in self.jf.as_slice());
         self.scratch.solve.clear();
         self.scratch.solve.resize(SOLVE_SCRATCH_WORDS *% n, 0.0);
         run_solve(
@@ -1790,6 +1798,8 @@ impl RigidWorld {
             if !finite {
                 self.bodies.clear();
                 self.bodies.extend(in self.scratch.saved.as_slice());
+                self.jf.clear();
+                self.jf.extend(in self.scratch.saved_jf.as_slice());
                 raise_rigid(RigidFailure::NonFinite { body: wrapping_usize(i) });
             }
         }
@@ -2087,12 +2097,12 @@ impl RigidWorld {
         }
         self.jf.extend(in jf.as_slice());
         self.ju.extend(in ju.as_slice());
-        self.wake(widen_u64(word(in input, 0)));
-        if word(in input, 1) != no_body() {
-            self.wake(widen_u64(word(in input, 1)));
+        self.wake(widen_u64(word(in input, IN_A)));
+        if word(in input, IN_B) != no_body() {
+            self.wake(widen_u64(word(in input, IN_B)));
         }
-        let a = widen_u64(word(in input, 0));
-        let b = word(in input, 1);
+        let a = widen_u64(word(in input, IN_A));
+        let b = word(in input, IN_B);
         if word(in input, IN_COLLIDE_CONNECTED) == 0 && b != no_body() {
             self.connect(pair_key(a, widen_u64(b)));
         }
@@ -2181,7 +2191,7 @@ impl RigidWorld {
             return false;
         }
         dst.try_set(
-            0,
+            JOINT_STATE_COORDINATE,
             to_bits_f32(joint_coordinate_of(
                 in self.bodies.as_slice(),
                 in self.jf.as_slice(),
@@ -2190,7 +2200,7 @@ impl RigidWorld {
             ))
         );
         dst.try_set(
-            1,
+            JOINT_STATE_RATE,
             to_bits_f32(joint_rate_of(
                 in self.bodies.as_slice(),
                 in self.jf.as_slice(),
@@ -2307,8 +2317,8 @@ impl RigidWorld {
         self.scratch.edge_b.clear();
         let manifolds = self.scratch.next_mu.len() / MU_WORDS;
         for m in 0..manifolds {
-            let a = self.scratch.next_mu.try_get(m *% MU_WORDS).unwrap_or(0);
-            let b = self.scratch.next_mu.try_get((m *% MU_WORDS) +% 1).unwrap_or(0);
+            let a = self.scratch.next_mu.try_get((m *% MU_WORDS) +% MU_A).unwrap_or(0);
+            let b = self.scratch.next_mu.try_get((m *% MU_WORDS) +% MU_B).unwrap_or(0);
             self.sleep_edge(a, b);
         }
         for j in 0..self.joint_count() {

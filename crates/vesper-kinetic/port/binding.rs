@@ -759,15 +759,15 @@ impl<'a> vesper__kinetic__engine__WorldRef<'a> {
 /// Owned handle of a Vesper `vesper__kinetic__rigid_1world__RigidWorld` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_kinetic_vesper__kinetic__rigid_1world__RigidWorld_drop`.
 pub struct vesper__kinetic__rigid_1world__RigidWorld {
-    words: [u64; 78],
+    words: [u64; 79],
 }
 
 impl vesper__kinetic__rigid_1world__RigidWorld {
     /// # Safety
     /// `words` must hold a `vesper__kinetic__rigid_1world__RigidWorld` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 78];
-        owned.copy_from_slice(&words[..78]);
+        let mut owned = [0u64; 79];
+        owned.copy_from_slice(&words[..79]);
         Self { words: owned }
     }
 
@@ -921,22 +921,22 @@ impl<'a> vesper__kinetic__rigid_1world__RigidWorldRef<'a> {
     }
     pub fn scratch(&self) -> vesper__kinetic__rigid_1world__ScratchRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__kinetic__rigid_1world__ScratchRef { words: &w[29..78] }
+        vesper__kinetic__rigid_1world__ScratchRef { words: &w[29..79] }
     }
 }
 
 /// Owned handle of a Vesper `vesper__kinetic__rigid_1world__Scratch` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_kinetic_vesper__kinetic__rigid_1world__Scratch_drop`.
 pub struct vesper__kinetic__rigid_1world__Scratch {
-    words: [u64; 49],
+    words: [u64; 50],
 }
 
 impl vesper__kinetic__rigid_1world__Scratch {
     /// # Safety
     /// `words` must hold a `vesper__kinetic__rigid_1world__Scratch` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 49];
-        owned.copy_from_slice(&words[..49]);
+        let mut owned = [0u64; 50];
+        owned.copy_from_slice(&words[..50]);
         Self { words: owned }
     }
 
@@ -1080,93 +1080,97 @@ impl<'a> vesper__kinetic__rigid_1world__ScratchRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[26]) }
     }
-    pub fn asleep(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn saved_jf(&self) -> vesper_port_abi::SeqRef<'a, f32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[27]) }
     }
-    pub fn ticks_work(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn asleep(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[28]) }
     }
-    pub fn woken(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn ticks_work(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[29]) }
     }
-    pub fn island(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn woken(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[30]) }
     }
-    pub fn island_awake(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn island(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[31]) }
     }
-    pub fn is_dyn(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn island_awake(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[32]) }
     }
-    pub fn quiet(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn is_dyn(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[33]) }
     }
-    pub fn edge_a(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn quiet(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[34]) }
     }
-    pub fn edge_b(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn edge_a(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[35]) }
     }
-    pub fn deferred(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn edge_b(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[36]) }
     }
-    pub fn empty_u(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn deferred(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[37]) }
     }
-    pub fn solve(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+    pub fn empty_u(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[38]) }
     }
-    pub fn verts_a(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn solve(&self) -> vesper_port_abi::SeqRef<'a, f32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[39]) }
     }
-    pub fn verts_b(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn verts_a(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[40]) }
     }
-    pub fn shape_a(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn verts_b(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[41]) }
     }
-    pub fn shape_b(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn shape_a(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[42]) }
     }
-    pub fn gjk_out(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn shape_b(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[43]) }
     }
-    pub fn probe(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn gjk_out(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[44]) }
     }
-    pub fn cands(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn probe(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[45]) }
     }
-    pub fn kept(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn cands(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[46]) }
     }
-    pub fn out_cands(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn kept(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[47]) }
     }
-    pub fn out_normal(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn out_cands(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[48]) }
+    }
+    pub fn out_normal(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[49]) }
     }
 }
 
@@ -2654,7 +2658,7 @@ pub fn rigid_world_manifold_count(w: &vesper__kinetic__rigid_1world__RigidWorld)
 
 /// Calls `rigid_world_new` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_new`).
 pub fn rigid_world_new(cfg: &[u32], max_manifolds: u64, colliders: &[u32], pool: &[u32], bodies: &[u32]) -> Result<vesper__kinetic__rigid_1world__RigidWorld, crate::port::RigidFailure> {
-    let mut result = [0u64; 78];
+    let mut result = [0u64; 79];
     let mut fail = [0u64; 5];
     // SAFETY: `vesper_kinetic_rigid_world_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and

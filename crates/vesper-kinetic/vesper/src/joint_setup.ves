@@ -2,8 +2,12 @@
 // packed lanes (src/rigid/joints.rs `add_joint`): the validation, the unit
 // axes, the hinge limit references and the prismatic rest orientation.
 
+use self::util::{F32_EXP_MASK, is_zero32};
 use self::solve::{
+    pi_f32,
     BODY,
+    BODY_INV_MASS,
+    BODY_Q,
     J_ANCHOR_A,
     J_ANCHOR_B,
     J_ANG_COMPLIANCE,
@@ -40,8 +44,8 @@ use self::solve::{
 // anchors, the two compliances and the collide-connected flag, the two hinge
 // or prismatic axes, and the limit flag with its two bounds.
 pub const JOINT_INPUT_WORDS: u64 = 21;
-const IN_A: u64 = 0;
-const IN_B: u64 = 1;
+pub const IN_A: u64 = 0;
+pub const IN_B: u64 = 1;
 const IN_KIND: u64 = 2;
 const IN_ANCHOR_A: u64 = 3;
 const IN_ANCHOR_B: u64 = 6;
@@ -84,14 +88,12 @@ pub const MAX_JOINTS: u64 = 1073741823;
 const MIN_UNIT_LENGTH: f32 = 0.000001;
 // The hinge limits are within [-pi, pi] (0x40490fdb); prismatic limits are
 // finite (f32::MAX, 0x7f7fffff).
-const PI_BITS: u32 = 1078530011;
 const F32_MAX_BITS: u32 = 2139095039;
-const F32_EXPONENT_MASK: u32 = 0x7f800000;
 // `perpendicular` picks the first axis whose component is below this.
 const PERPENDICULAR_BOUND: f32 = 0.57;
 
 fn finite_bits(bits: u32) -> bool {
-    (bits & F32_EXPONENT_MASK) != F32_EXPONENT_MASK
+    (bits & F32_EXP_MASK) != F32_EXP_MASK
 }
 
 fn finite(x: f32) -> bool {
@@ -151,22 +153,25 @@ fn put_vec(inout dst: Slice[f32], at: u64, v: V3) {
     dst.try_set(at +% 2, v.z);
 }
 
+// The scalar part of an orientation.
+const QUAT_W: u64 = 3;
+
 fn body_q(in bodies: Slice[f32], i: u64, none: bool) -> Q4 {
     if none {
         Q4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
     } else {
-        let at = (i *% BODY) +% 3;
+        let at = (i *% BODY) +% BODY_Q;
         Q4 {
             x: bodies.try_get(at).unwrap_or(0.0),
             y: bodies.try_get(at +% 1).unwrap_or(0.0),
             z: bodies.try_get(at +% 2).unwrap_or(0.0),
-            w: bodies.try_get(at +% 3).unwrap_or(1.0),
+            w: bodies.try_get(at +% QUAT_W).unwrap_or(1.0),
         }
     }
 }
 
 fn is_fixed(in bodies: Slice[f32], i: u64, none: bool) -> bool {
-    none || bodies.try_get((i *% BODY) +% 13).unwrap_or(0.0) == 0.0
+    none || bodies.try_get((i *% BODY) +% BODY_INV_MASS).unwrap_or(0.0) == 0.0
 }
 
 // Validates joint `input` against `bodies` (the packed solver records) and
@@ -220,7 +225,7 @@ pub fn joint_init(
     }
     put_vec(inout jf, J_ANCHOR_A, anchor_a);
     put_vec(inout jf, J_ANCHOR_B, anchor_b);
-    jf.try_set(J_REST +% 3, 1.0);
+    jf.try_set(J_REST +% QUAT_W, 1.0);
     jf.try_set(J_COMPLIANCE, compliance);
     jf.try_set(J_ANG_COMPLIANCE, ang_compliance);
     if kind == KIND_HINGE {
@@ -229,7 +234,7 @@ pub fn joint_init(
         if !(ua.ok && ub.ok) {
             return JOINT_HINGE_AXES;
         }
-        if has_limits && !limits_ok(lo, hi, from_bits_f32(PI_BITS)) {
+        if has_limits && !limits_ok(lo, hi, pi_f32()) {
             return JOINT_HINGE_LIMITS;
         }
         put_vec(inout jf, J_AXIS_A, ua.v);
@@ -253,7 +258,7 @@ pub fn joint_init(
         jf.try_set(J_REST, rest.x);
         jf.try_set(J_REST +% 1, rest.y);
         jf.try_set(J_REST +% 2, rest.z);
-        jf.try_set(J_REST +% 3, rest.w);
+        jf.try_set(J_REST +% QUAT_W, rest.w);
     }
     if has_limits && kind != KIND_BALL {
         jf.try_set(J_LO, lo);

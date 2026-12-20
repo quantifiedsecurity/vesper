@@ -1724,3 +1724,27 @@ fn hull_and_segment_failures_agree() {
     assert!(port::rigid_world_new(&words, max, &cw, &pool[1..], &bw).is_err());
     assert!(port::rigid_world_new(&words, max, &cw, &[], &bw).is_err());
 }
+
+/// Where the failed step's joint is anchored: a finite point whose distance
+/// overflows binary32 in the solver.
+const FAR_ANCHOR: f32 = 1e20;
+
+#[test]
+fn failed_steps_keep_joint_state() {
+    let config = RigidConfig {
+        substeps: 1,
+        ground: None,
+        ..base_config()
+    };
+    let body = RigidBody::new([0.0; 3], 1.0, [1.0; 3], 0);
+    let (mut rust, mut vesper) = construct(config, &[body], &colliders()).unwrap();
+    let joint = RigidJoint::ball(0, None, [0.0; 3], [FAR_ANCHOR, 0.0, 0.0]);
+    assert!(add_joint_both(&mut rust, &mut vesper, joint, "far anchor"));
+    let failed = run_both_in(&mut rust, &mut vesper, 2, "far anchor");
+    assert!(matches!(failed, Some(RigidError::NonFinite { .. })));
+    assert_eq!(
+        rust.joint_force(0).map(f32::to_bits),
+        Some(0.0f32.to_bits())
+    );
+    assert_same(&rust, &vesper, "after the failed step");
+}

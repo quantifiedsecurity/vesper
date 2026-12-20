@@ -1436,6 +1436,7 @@ impl RigidWorld {
             .map_err(RigidError::Coloring)?;
         self.layers = self.colorer.layer_count();
         let saved = self.bodies.clone();
+        let saved_joints = self.joints.clone();
         self.solve();
         if let Some(body) = self
             .bodies
@@ -1443,6 +1444,7 @@ impl RigidWorld {
             .position(|s| !(finite3(s.x) && finite3(s.v) && finite3(s.w)))
         {
             self.bodies = saved;
+            self.joints = saved_joints;
             return Err(RigidError::NonFinite { body });
         }
         if self.sleep.is_some() {

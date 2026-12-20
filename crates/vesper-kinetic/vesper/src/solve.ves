@@ -23,6 +23,14 @@ use self::cells::gu;
 use self::util::{g8, is_zero32, same_value32};
 
 pub const BODY: u64 = 22;
+// The orientation and the inverse mass in a body's record.
+pub const BODY_Q: u64 = 3;
+pub const BODY_INV_MASS: u64 = 13;
+// A manifold's header: the two bodies and the point count.
+pub const MU_WORDS: u64 = 3;
+pub const MU_A: u64 = 0;
+pub const MU_B: u64 = 1;
+pub const MU_POINTS: u64 = 2;
 pub const MAN: u64 = 41;
 pub const POINT: u64 = 8;
 pub const JOINT: u64 = 37;
@@ -34,6 +42,12 @@ const F32_ABS: u32 = 2147483647;
 const TANGENT_MIN_BITS: u32 = 814313567;
 // 1.0e-9f32 = 0x3089705f
 const PI_BITS: u32 = 1078530011;
+
+// The largest hinge limit.
+pub fn pi_f32() -> f32 {
+    from_bits_f32(PI_BITS)
+}
+
 // 0x40490fdb
 
 pub const J_ANCHOR_A: u64 = 0;
@@ -336,7 +350,7 @@ fn angular_weight(in b: Slice[f32], i: u64, x: V3) -> f32 {
 // Rotate body `i` by the angular impulse `l`: `q += ½ [I⁻¹ l, 0] q`.
 fn turn(inout b: Slice[f32], i: u64, l: V3) {
     let dq = inv_inertia_world(in b, i, l);
-    let base = (i *% BODY) +% 3;
+    let base = (i *% BODY) +% BODY_Q;
     let qx = gf(in b, base);
     let qy = gf(in b, base +% 1);
     let qz = gf(in b, base +% 2);
@@ -773,7 +787,7 @@ fn centroid_arms(in b: Slice[f32], in mf: Slice[f32], a: u32, ob: u32, count: u6
     let nx = gf(in mf, base);
     let ny = gf(in mf, base +% 1);
     let nz = gf(in mf, base +% 2);
-    let ba = (widen_u64(a) *% BODY) +% 3;
+    let ba = (widen_u64(a) *% BODY) +% BODY_Q;
     let ua = rot(
         gf(in b, ba),
         gf(in b, ba +% 1),
@@ -786,7 +800,7 @@ fn centroid_arms(in b: Slice[f32], in mf: Slice[f32], a: u32, ob: u32, count: u6
     let rad_a = gf(in mf, base +% 3);
     let ra = V3 { x: ua.x - nx * rad_a, y: ua.y - ny * rad_a, z: ua.z - nz * rad_a };
     if ob != NONE {
-        let bb = (widen_u64(ob) *% BODY) +% 3;
+        let bb = (widen_u64(ob) *% BODY) +% BODY_Q;
         let ub = rot(
             gf(in b, bb),
             gf(in b, bb +% 1),
@@ -1303,10 +1317,10 @@ fn joint_velocity(
 ) {
     let base = jb(k);
     let ub = k *% JU_WORDS;
-    let a = gu(in ju, ub);
-    let ob = gu(in ju, ub +% 1);
-    let kind = gu(in ju, ub +% 2);
-    let drive = gu(in ju, ub +% 4);
+    let a = gu(in ju, ub +% JU_A);
+    let ob = gu(in ju, ub +% JU_B);
+    let kind = gu(in ju, ub +% JU_KIND);
+    let drive = gu(in ju, ub +% JU_DRIVE);
     let friction = gf(in jf, base +% J_FRICTION);
     let max_force = gf(in jf, base +% J_MAX_FORCE);
     let damping = gf(in jf, base +% J_DAMPING);
@@ -1377,11 +1391,11 @@ fn project_joint(
 ) {
     let base = jb(k);
     let ub = k *% JU_WORDS;
-    let a = gu(in ju, ub);
-    let ob = gu(in ju, ub +% 1);
-    let kind = gu(in ju, ub +% 2);
-    let has_limits = gu(in ju, ub +% 3) != 0;
-    let drive = gu(in ju, ub +% 4);
+    let a = gu(in ju, ub +% JU_A);
+    let ob = gu(in ju, ub +% JU_B);
+    let kind = gu(in ju, ub +% JU_KIND);
+    let has_limits = gu(in ju, ub +% JU_LIMITS) != 0;
+    let drive = gu(in ju, ub +% JU_DRIVE);
     if sleeping && !live(in b, in asleep, sleeping, a, ob) {
         return;
     }
@@ -1549,7 +1563,7 @@ pub fn solve(
     inout sc: Slice[f32],
 ) {
     let nb = b.len() / BODY;
-    let nm = mu.len() / 3;
+    let nm = mu.len() / MU_WORDS;
     let nj = ju.len() / 5;
     let layers = if layer_off.len() > 0 {
         layer_off.len() -% 1
@@ -1576,9 +1590,9 @@ pub fn solve(
                     let c = coordinate(
                         in b,
                         in jf,
-                        gu(in ju, ub),
-                        gu(in ju, ub +% 1),
-                        gu(in ju, ub +% 2),
+                        gu(in ju, ub +% JU_A),
+                        gu(in ju, ub +% JU_B),
+                        gu(in ju, ub +% JU_KIND),
                         k,
                     );
                     sf(inout jf, base +% J_COORD_START, c);
@@ -1626,10 +1640,10 @@ pub fn solve(
             sf(inout jf, base +% J_LAMBDA_DRIVE, 0.0);
         }
         for mi in 0..nm {
-            let ub = mi *% 3;
-            let a = gu(in mu, ub);
-            let ob = gu(in mu, ub +% 1);
-            let count = widen_u64(gu(in mu, ub +% 2));
+            let ub = mi *% MU_WORDS;
+            let a = gu(in mu, ub +% MU_A);
+            let ob = gu(in mu, ub +% MU_B);
+            let count = widen_u64(gu(in mu, ub +% MU_POINTS));
             let n = gv(in mf, mbase(mi));
             for k in 0..count {
                 let pts = points_of(in b, in mf, a, ob, mi, k);
@@ -1649,13 +1663,13 @@ pub fn solve(
                     project_joint(inout b, in asleep, sleeping, inout jf, in ju, mi -% nm, h);
                     continue;
                 }
-                let ub = mi *% 3;
-                let a = gu(in mu, ub);
-                let ob = gu(in mu, ub +% 1);
+                let ub = mi *% MU_WORDS;
+                let a = gu(in mu, ub +% MU_A);
+                let ob = gu(in mu, ub +% MU_B);
                 if sleeping && !live(in b, in asleep, sleeping, a, ob) {
                     continue;
                 }
-                let count = widen_u64(gu(in mu, ub +% 2));
+                let count = widen_u64(gu(in mu, ub +% MU_POINTS));
                 project_manifold(inout b, in sc, inout mf, a, ob, count, mi);
             }
         }
@@ -1691,13 +1705,13 @@ pub fn solve(
                     joint_velocity(inout b, in asleep, sleeping, in jf, in ju, mi -% nm, h);
                     continue;
                 }
-                let ub = mi *% 3;
-                let a = gu(in mu, ub);
-                let ob = gu(in mu, ub +% 1);
+                let ub = mi *% MU_WORDS;
+                let a = gu(in mu, ub +% MU_A);
+                let ob = gu(in mu, ub +% MU_B);
                 if sleeping && !live(in b, in asleep, sleeping, a, ob) {
                     continue;
                 }
-                let count = widen_u64(gu(in mu, ub +% 2));
+                let count = widen_u64(gu(in mu, ub +% MU_POINTS));
                 velocity_manifold(inout b, in sc, in mf, a, ob, count, mi, h, bounce_floor);
             }
         }
@@ -1717,11 +1731,26 @@ pub const JU_DRIVE: u64 = 4;
 // hinge angle or the prismatic offset; zero for a ball joint.
 pub fn joint_coordinate_of(in b: Slice[f32], in jf: Slice[f32], in ju: Slice[u32], k: u64) -> f32 {
     let ub = k *% JU_WORDS;
-    coordinate(in b, in jf, gu(in ju, ub), gu(in ju, ub +% 1), gu(in ju, ub +% 2), k)
+    coordinate(
+        in b,
+        in jf,
+        gu(in ju, ub +% JU_A),
+        gu(in ju, ub +% JU_B),
+        gu(in ju, ub +% JU_KIND),
+        k
+    )
 }
 
 // The rate of joint `k`'s free coordinate (`RigidWorld::joint_rate`).
 pub fn joint_rate_of(in b: Slice[f32], in jf: Slice[f32], in ju: Slice[u32], k: u64) -> f32 {
     let ub = k *% JU_WORDS;
-    coordinate_rate(in b, in jf, gu(in ju, ub), gu(in ju, ub +% 1), gu(in ju, ub +% 2), k).rate
+    coordinate_rate(
+        in b,
+        in jf,
+        gu(in ju, ub +% JU_A),
+        gu(in ju, ub +% JU_B),
+        gu(in ju, ub +% JU_KIND),
+        k
+    )
+        .rate
 }
