@@ -10,6 +10,19 @@ use vesper_port_pilot::kit::*;
 #[test]
 fn handles_and_sequences_return_every_allocation() {
     let before = live_allocations();
+    for (exit, stop_after, early, expected) in [
+        ("fallthrough", 4, false, Ok(6)),
+        ("break", 2, false, Ok(4)),
+        ("return", 2, true, Ok(4)),
+        ("Fail", 0, false, Err(KitError::Empty)),
+    ] {
+        assert_eq!(nested_lengths(3, stop_after, early), expected, "{exit}");
+        assert_eq!(
+            live_allocations(),
+            before,
+            "nested buffers leaked on {exit}"
+        );
+    }
     let mut slab = TokenSlab::new();
     for i in 0..100_000u64 {
         let mut c = Counter::new();

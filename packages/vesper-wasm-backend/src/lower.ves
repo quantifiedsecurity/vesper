@@ -8,7 +8,7 @@
 use @vesper/check-data::names::{GENERATOR_FRAME_PREFIX, OUT_STORAGE, function_region_lookup};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
-use @vesper/place-ir::READ_PASS_AT;
+use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
 use self::cfg::{Cfg, cfg_of, reaches_header, topological};
 use self::cps::{CpsEmit, CpsPoint, cps_emit_new, prepare_cps};
@@ -1832,8 +1832,12 @@ impl L {
     }
 
     // The `fields` closure of `copy_fn`.
-    fn copy_fields(inout self, inout code: Code, in field_tys: ChunkSeq[u32], base: u64)
-        eff [Fail[WErr]] {
+    fn copy_fields(
+        inout self,
+        inout code: Code,
+        in field_tys: ChunkSeq[u32],
+        base: u64
+    ) eff [Fail[WErr]] {
         let value: u32 = 0;
         let mark: u32 = 1;
         let delta: u32 = 2;
@@ -2204,8 +2208,11 @@ impl L {
     // ----- function bodies -------------------------------------------------
 
     // `Emit::function`.
-    pub fn function(inout self, inst: Inst, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8]
-        eff [Fail[WErr]] {
+    pub fn function(
+        inout self,
+        inst: Inst,
+        inout refusal: ChunkSeq[u8]
+    ) -> ChunkSeq[u8] eff [Fail[WErr]] {
         let info = self.ctx.ir.info(inst.fn_index);
         if stage2_heap_mark() == 0 {
             em_reset(inout self.cur_fn, inst, info, self.heap_wide());
@@ -2553,7 +2560,7 @@ impl L {
     fn write_element(
         inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count},
         binding: ElementBinding,
-        val: u32,
+        val: u32
     ) {
         let zero = self.const_local(0);
         self.elem_store(binding.address, zero, binding.stride, val);
@@ -2573,8 +2580,11 @@ impl L {
     }
 
     // `read_place` over path `path` (`segs`): (local, type).
-    pub fn read_place(inout self, root: u32, in segs: ChunkSeq[u32]) -> (u32, u32)
-        eff [Fail[WErr]] {
+    pub fn read_place(
+        inout self,
+        root: u32,
+        in segs: ChunkSeq[u32]
+    ) -> (u32, u32) eff [Fail[WErr]] {
         let mut value = self.read_name(root);
         let mut ty = self.local_type(root);
         for i in 0..segs.len() {
@@ -2884,8 +2894,14 @@ impl L {
 
     // `node_within`: the children `ys[k..]` (latest in reverse postorder
     // first) as `block` frames around `x`, each followed by its subtree.
-    fn node_within(inout self, fn_index: u64, x: u64, in ys: ChunkSeq[u64], k: u64, in cfg: Cfg)
-        eff [Fail[WErr]] {
+    fn node_within(
+        inout self,
+        fn_index: u64,
+        x: u64,
+        in ys: ChunkSeq[u64],
+        k: u64,
+        in cfg: Cfg
+    ) eff [Fail[WErr]] {
         if k >= ys.len() {
             if self.cur_fn.cps.active && x == u64_at(in cfg.order, 0) {
                 self.cur_fn.cps.prologue_at = self.cur_fn.code.bytes.len();
@@ -4121,6 +4137,9 @@ impl L {
     // one reaches the scrutinee and no other holder of the old block.
     fn bind_writable(inout self, at: u64, val: u32, ty: u32, vid: u64) eff [Fail[WErr]] {
         let kind = self.ctx.ir.word(at);
+        if kind == Pat::Wild {
+            return;
+        }
         if kind != Pat::Tuple && kind != Pat::Constructor {
             // The whole scrutinee bound to a name has no cell of its own.
             Fail::raise(werr(K_NOT_PORTED, 0, WRITABLE_MATCH_SITE));
@@ -4140,8 +4159,18 @@ impl L {
         inout self.{alloc, ctx, cur_fn.code, cur_fn.inline_heap, cur_fn.locals, cur_fn.param_count},
         at: u64,
         val: u32,
-        ty: u32,
+        ty: u32
     ) -> u32 eff [Fail[WErr]] {
+        // A Box owns its payload slot exclusively. Keep the allocation so a
+        // write through a pattern updates that slot at its original address.
+        if self.ctx.ir.word(at) == Pat::Constructor {
+            let resolved = self.ctx.default_ty(ty);
+            if constructor_step(in self.ctx.world, in self.ctx.types, resolved)
+                == PlaceElem::DerefBox
+            {
+                return val;
+            }
+        }
         let slots = if self.ctx.ir.word(at) == Pat::Tuple {
             let tuple_ty = self.ctx.default_ty(ty);
             if self.ctx.types.kind(tuple_ty) != TyKind::Tuple {
@@ -4905,8 +4934,13 @@ impl L {
     // `widen_k(x)`, `narrow_k(x)` (checked: `ArithOverflow` past `k`) and
     // `wrapping_k(x)` between the lowered integer kinds (#1506): push the
     // result, or false for another operator.
-    fn conversion(inout self, op_name: u32, operand: u32, from: u8, ty: u32) -> bool
-        eff [Fail[WErr]] {
+    fn conversion(
+        inout self,
+        op_name: u32,
+        operand: u32,
+        from: u8,
+        ty: u32
+    ) -> bool eff [Fail[WErr]] {
         let kind = if self.has_prefix(op_name, "widen_") {
             CONVERSION_WIDEN
         } else if self.has_prefix(op_name, "narrow_") {
@@ -5291,8 +5325,11 @@ impl L {
         (passes, tys)
     }
 
-    fn indexed_argument(inout self, value: u64, inout cells: ChunkSeq[Cell]) -> Option[u32]
-        eff [Fail[WErr]] {
+    fn indexed_argument(
+        inout self,
+        value: u64,
+        inout cells: ChunkSeq[Cell]
+    ) -> Option[u32] eff [Fail[WErr]] {
         let elem_entry = if value < self.cur_fn.elems.len() {
             u64_at(in self.cur_fn.elems, value)
         } else {
@@ -5354,8 +5391,12 @@ impl L {
     // taking it fills in: each written capture's word is the address of its
     // name's own cell when the name is an `inout` parameter, else of a new
     // cell holding the name's value that `writeback` stores back.
-    fn place_lent_captures(inout self, value: u64, closure: u32, inout cells: ChunkSeq[Cell])
-        eff [Fail[WErr]] {
+    fn place_lent_captures(
+        inout self,
+        value: u64,
+        closure: u32,
+        inout cells: ChunkSeq[Cell]
+    ) eff [Fail[WErr]] {
         for i in 0..self.cur_fn.lent_captures.len() {
             let lent = match self.cur_fn.lent_captures.try_get(i) {
                 Option::Some(x) => x,
@@ -5840,8 +5881,13 @@ impl L {
     // A call of a StdEnv or StdFs function: its shim (src/host.ves) on the
     // argument words, with handles, `FsMeta` and `Option` results built
     // here.
-    fn host_call(inout self, dest_val: u64, ename: u32, opname: u32, operands: u64)
-        eff [Fail[WErr]] {
+    fn host_call(
+        inout self,
+        dest_val: u64,
+        ename: u32,
+        opname: u32,
+        operands: u64
+    ) eff [Fail[WErr]] {
         let decl_id = self.ctx.facts.decl_of(ename);
         if decl_id == 0 {
             Fail::raise(werr(K_UNSUPPORTED, U_EXTERNAL_FUNCTION, 243));
@@ -6447,8 +6493,11 @@ impl L {
         r#out
     }
 
-    fn writeback_handler_cells(inout self, in cells: ChunkSeq[u32], in cell_slots: ChunkSeq[u32])
-        eff [Fail[WErr]] {
+    fn writeback_handler_cells(
+        inout self,
+        in cells: ChunkSeq[u32],
+        in cell_slots: ChunkSeq[u32]
+    ) eff [Fail[WErr]] {
         for k in 0..cells.len() {
             let val = self.local();
             self.load(u32_at(in cells, k), 0);
@@ -7501,7 +7550,7 @@ impl L {
         inout self.{cur_fn.code.bytes, cur_fn.code.count},
         i: u32,
         n: u32,
-        optional: bool,
+        optional: bool
     ) {
         self.cur_fn.code.get(i);
         self.cur_fn.code.get(n);
@@ -7755,6 +7804,74 @@ impl L {
         grown
     }
 
+    // Wasm uses a bump heap. On clear or truncate, the last child is often
+    // the allocation at the tip. Visit owned buffers last to first so that
+    // dropping one can expose the next. Noncontiguous storage stays with
+    // the surrounding heap rewind. Never cross an active loop mark, a
+    // caller's heap boundary or a region descriptor.
+    fn drop_buffer_suffix(
+        inout self,
+        ty: u32,
+        base: u32,
+        len: u32,
+        keep: u32,
+    ) eff [Fail[WErr]] {
+        let mark = self.cur_fn.heap_mark;
+        if mark == NONE32
+            || self.cur_fn.heap_moves
+            || self.cur_fn.structured
+            || self.ctx.facts.threads != 0
+        {
+            return;
+        }
+        let seq = self.ctx.default_ty(ty);
+        if self.ctx.types.name(seq) != self.ctx.syms.chunkseq {
+            return;
+        }
+        let child = self.ctx.types.arg(seq, 0);
+        if self.seq_kind(child) != SK_BUF || self.region_sequence_type(child) {
+            return;
+        }
+        let index = self.local();
+        self.cur_fn.code.get(len);
+        self.cur_fn.code.set(index);
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.cur_fn.code.get(index);
+        self.cur_fn.code.get(keep);
+        self.cur_fn.code.op(OP_I64_LE_U);
+        self.cur_fn.code.br_if(1);
+        self.cur_fn.code.get(index);
+        self.cur_fn.code.i64_const(1);
+        self.cur_fn.code.op(OP_I64_SUB);
+        self.cur_fn.code.set(index);
+        let value = self.elem_load(base, index, ARRAY_WORD_STRIDE);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.get(mark);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.cur_fn.code.open(OP_IF);
+        let nested = self.ctx.default_ty(child);
+        if self.ctx.types.name(nested) == self.ctx.syms.chunkseq {
+            let (data, count) = self.parts(value, nested);
+            let zero = self.const_local(0);
+            self.drop_buffer_suffix(nested, data, count, zero);
+        }
+        // Use capacity and alignment, not just the initialized length.
+        let boundary = self.const_local(0);
+        self.pin_buffer(boundary, value, child);
+        self.cur_fn.code.get(boundary);
+        self.cur_fn.code.global_get(self.heap);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.global_set(self.heap);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+    }
+
     // Add `delta` to the length of buffer `buf` (its capacity has room).
     fn bump_len(inout self.{cur_fn.code}, buf: u32, delta: u32) {
         self.cur_fn.code.get(buf);
@@ -7880,8 +7997,14 @@ impl L {
     }
 
     // `==` (`!=` when `is_ne`) of byte views or strings, one a view.
-    fn view_eq(inout self, lhs: u32, lhs_ty: u32, rhs: u32, rhs_ty: u32, is_ne: bool) -> u32
-        eff [Fail[WErr]] {
+    fn view_eq(
+        inout self,
+        lhs: u32,
+        lhs_ty: u32,
+        rhs: u32,
+        rhs_ty: u32,
+        is_ne: bool
+    ) -> u32 eff [Fail[WErr]] {
         if self.stride(lhs_ty) != 1 || self.stride(rhs_ty) != 1 {
             Fail::raise(werr(K_UNSUPPORTED, U_GENERIC_OPERATION, 235));
         }
@@ -8123,6 +8246,7 @@ impl L {
             // A static string is copied first, so the literal stays.
             let grown = self.room(args_at, recv, n, stride);
             let zero = self.const_local(0);
+            self.drop_buffer_suffix(recv_ty, base, n, zero);
             self.set_len(grown, zero);
             self.unit_into(dest_val);
         } else if seq_op == SQ_TRUNCATE {
@@ -8132,6 +8256,7 @@ impl L {
             self.cur_fn.code.op(OP_I64_LT_U);
             self.cur_fn.code.open(OP_IF);
             let buffer = self.sequence_buffer(recv, recv_ty);
+            self.drop_buffer_suffix(recv_ty, base, n, amount);
             self.set_len(buffer, amount);
             self.cur_fn.code.op(OP_END);
             self.unit_into(dest_val);
@@ -8354,8 +8479,15 @@ impl L {
 
     // `read_u32_le`, `try_write_u64_be` and the other fixed-width accesses
     // of a byte sequence or slice (`Wide`, variant `k` of `seq_code`).
-    fn wide(inout self, args_at: u64, k: u64, recv: u32, recv_ty: u32, ty: u32, dest_val: u64)
-        eff [Fail[WErr]] {
+    fn wide(
+        inout self,
+        args_at: u64,
+        k: u64,
+        recv: u32,
+        recv_ty: u32,
+        ty: u32,
+        dest_val: u64
+    ) eff [Fail[WErr]] {
         let bytes = wide_bytes(k);
         let big = (k & 4) != 0;
         let write = (k & 2) != 0;

@@ -1,0 +1,579 @@
+use super::{
+    FmtFail, format, format_recovery, format_with_proof_comments, recovery_formatted, recovery_ok,
+    recovery_output
+};
+
+test {
+    const TEST_MAX_BYTES: u64 = 65536;
+    const TEST_MAX_TOKENS: u64 = 4096;
+    const TEST_MAX_NODES: u64 = 65536;
+    const TEST_MAX_DEPTH: u64 = 24;
+    const TEST_MAX_WORK: u64 = 4194304;
+
+    // Whether `messy` formats to exactly `canonical`.
+    fn formats_to(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            a.as_slice().eq(in canonical.as_bytes())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_verbatim(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            a.as_slice().eq(in want)
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_fmt_off_keeps_statements_as_written() -> bool {
+        formats_verbatim(
+            in "fn f() -> u64 {\n    let   a  =  1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let   c  =  2;\n    a\n}\n",
+            in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n",
+        )
+            && formats_verbatim(
+                in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n",
+                in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n",
+            )
+    }
+
+    fn test_fmt_off_keeps_items_to_the_end_of_the_marker_region() -> bool {
+        formats_verbatim(
+            in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn   c( )->u64{3}\n",
+            in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 { 3 }\n",
+        )
+            && formats_verbatim(
+                in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n",
+                in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 { 3 }\n",
+            )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_arm_comments(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            a.as_slice().eq(in want)
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_a_comment_after_a_block_brace_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f() -> u64 { // note\n    0\n}\n",
+            in "fn f() -> u64 { // note\n    0\n}\n",
+        )
+            && formats_arm_comments(
+                in "fn f() -> u64 { // only\n}\n",
+                in "fn f() -> u64 {\n    // only\n}\n",
+            )
+    }
+
+    fn test_a_comment_after_a_match_arm_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2,\n    }\n}\n",
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2,\n    }\n}\n",
+        )
+    }
+
+    fn test_a_comment_after_the_last_match_arm_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2 // other\n    }\n}\n",
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2 // other\n    }\n}\n",
+        )
+    }
+
+    // A spaced `!` after a contextual word is a unary operator, not a macro
+    // call's bang.
+    fn test_unary_bang_after_clause_word() -> bool {
+        formats_to(
+            in "fn f(x:bool)->bool ensures !x {x}",
+            in "fn f(x: bool) -> bool ensures !x {\n    x\n}\n",
+        )
+    }
+
+    // A spaced `!` after any other name is still a macro call's bang.
+    fn test_spaced_macro_bang_is_refused() -> bool {
+        !formats_to(in "fn f()->u64{missing !(1)}", in "fn f() -> u64 {\n    missing !(1)\n}\n")
+    }
+
+    const RECOVERY_BROKEN_TAIL: Str = "\nfn broken( {\n";
+    const RECOVERY_MANY_FUNCTIONS: u64 = 700;
+    // The recovery tests' limits: each parser call prepays `PARSER_WORK`, and
+    // the many-function source needs the enlarged token ceiling.
+    const RECOVERY_TEST_BYTES: u64 = 1048576;
+    const RECOVERY_TEST_TOKENS: u64 = 262144;
+    const RECOVERY_TEST_WORK: u64 = 268435456;
+
+    // Recovery formats the complete declarations around a damaged one,
+    // whatever their kind.
+    fn test_recovery_formats_complete_types() -> bool {
+        let r = format_recovery(
+            in "struct S{x:u64}\nenum E{A,B(u64)}\nfn bad(){x.}",
+            RECOVERY_TEST_BYTES,
+            RECOVERY_TEST_BYTES,
+            RECOVERY_TEST_TOKENS,
+            TEST_MAX_NODES,
+            TEST_MAX_DEPTH,
+            RECOVERY_TEST_WORK,
+        );
+        let output = recovery_output(in r);
+        let want = "struct S { x: u64 }\nenum E {\n    A,\n    B(u64)\n}\nfn bad(){x.}".as_bytes();
+        recovery_ok(in r) && recovery_formatted(in r) == 2 && output.as_slice().eq(in want)
+    }
+
+    // The recovery token and declaration ceilings are the recovery parser's
+    // own, so a source of many functions with one damaged tail still
+    // recovers.
+    fn test_recovery_beyond_old_token_cap() -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        let function = "fn g(a:u64)->u64{a}\n".as_bytes();
+        for _ in 0..RECOVERY_MANY_FUNCTIONS {
+            for i in 0..function.len() {
+                text.push(function.try_get(i).unwrap_or(0));
+            }
+        }
+        let tail = RECOVERY_BROKEN_TAIL.as_bytes();
+        for i in 0..tail.len() {
+            text.push(tail.try_get(i).unwrap_or(0));
+        }
+        match String::from_utf8(in text.as_slice()) {
+            Option::Some(source) => {
+                let r = format_recovery(
+                    in source.as_str(),
+                    RECOVERY_TEST_BYTES,
+                    RECOVERY_TEST_BYTES,
+                    RECOVERY_TEST_TOKENS,
+                    TEST_MAX_NODES,
+                    TEST_MAX_DEPTH,
+                    RECOVERY_TEST_WORK,
+                );
+                recovery_ok(in r) && recovery_formatted(in r) == RECOVERY_MANY_FUNCTIONS
+            },
+            Option::None => false,
+        }
+    }
+
+    fn formats_with_proof_comments(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format_with_proof_comments(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            a.as_slice().eq(in want)
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_proof_comments_are_wrapped_with_the_rest_of_the_file() -> bool {
+        formats_with_proof_comments(
+            in "fn f(x:u64)->u64 {\n    x\n}\n// @verify ensures result ==> !(reps.len() != steps.len() || steps.len() == 0 || steps.len() > MAX_STEPS\n// @verify     || steps.len() > budget || columns == 0 || columns > MAX_COLUMNS)\n",
+            in "fn f(x: u64) -> u64 {\n    x\n}\n// @verify ensures result\n// @verify     ==> !(reps.len() != steps.len() || steps.len() == 0 || steps.len() > MAX_STEPS\n// @verify         || steps.len() > budget || columns == 0 || columns > MAX_COLUMNS)\n",
+        )
+    }
+
+    fn test_proof_comments_in_a_fmt_off_region_stay_as_written() -> bool {
+        formats_with_proof_comments(
+            in "fn f() -> u64 {\n    // fmt: off\n    // @verify ensures result==0\n    // fmt: on\n    // @verify ensures result==0\n    0\n}\n",
+            in "fn f() -> u64 {\n    // fmt: off\n    // @verify ensures result==0\n    // fmt: on\n    // @verify ensures result == 0\n    0\n}\n",
+        )
+    }
+
+    fn test_a_short_item_stays_on_one_line() -> bool {
+        formats_verbatim(
+            in "fn zero() -> u64 {\n    0\n}\nstruct Guard {\n    id: u64\n}\n",
+            in "fn zero() -> u64 { 0 }\nstruct Guard { id: u64 }\n",
+        )
+            && formats_verbatim(
+                in "fn name(x: u64) -> u64 { x }\nstruct Pair { a: u64, b: u64 }\nstruct Trail { a: u64, }\nfn stmt() -> u64 { let a = 1; a }\n",
+                in "fn name(x: u64) -> u64 {\n    x\n}\n\nstruct Pair {\n    a: u64,\n    b: u64,\n}\n\nstruct Trail {\n    a: u64,\n}\n\nfn stmt() -> u64 {\n    let a = 1;\n    a\n}\n",
+            )
+    }
+
+    fn test_extra_whitespace_in_a_short_header_is_not_counted() -> bool {
+        formats_to(
+            in "fn                                                  zero()   ->   u64   {   0   }\n",
+            in "fn zero() -> u64 { 0 }\n",
+        )
+    }
+
+    fn test_a_chain_keeps_a_receiver_of_eight_columns_on_its_line() -> bool {
+        formats_verbatim(
+            in "fn f() -> u64 {\n    q.plan.push(Node { kind: 2, a: b.kind, b: plan, c: rhs, d: on, e: 0, f: none(), g: none(), h: 1 });\n    0\n}\n",
+            in "fn f() -> u64 {\n    q.plan.push(Node {\n        kind: 2,\n        a: b.kind,\n        b: plan,\n        c: rhs,\n        d: on,\n        e: 0,\n        f: none(),\n        g: none(),\n        h: 1,\n    });\n    0\n}\n",
+        )
+    }
+
+    fn test_ch3_four_axis_struct_decls() -> bool {
+        formats_to(
+            in "linear+lifo struct Guard{id:u64}",
+            in "linear + lifo struct Guard { id: u64 }\n",
+        )
+            && formats_to(
+                in "pinned+uncontended struct Cell{value:u64}",
+                in "pinned + uncontended struct Cell { value: u64 }\n",
+            )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_rows(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            a.as_slice().eq(in want)
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_a_table_of_scalars_keeps_its_rows() -> bool {
+        formats_rows(
+            in "fn f() -> u64 {\n    let m = [\n        1, 0, 0, 0,\n        0, 1, 0, 0,\n        0, 0, 1, 0,\n        0, 0, 0, 1,\n    ];\n    0\n}\n",
+            in "fn f() -> u64 {\n    let m = [\n        1, 0, 0, 0,\n        0, 1, 0, 0,\n        0, 0, 1, 0,\n        0, 0, 0, 1,\n    ];\n    0\n}\n",
+        )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let o = [1, 2,\n        3, 4, 5];\n    0\n}\n",
+                in "fn f() -> u64 {\n    let o = [1, 2, 3, 4, 5];\n    0\n}\n",
+            )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let m = [\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n    ];\n    0\n}\n",
+                in "fn f() -> u64 {\n    let m = [\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n    ];\n    0\n}\n",
+            )
+    }
+
+    fn test_blank_lines_between_list_elements_stay() -> bool {
+        formats_rows(
+            in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(1,\n\n        2);\n    0\n}\n",
+            in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2,\n    );\n    0\n}\n",
+        )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2\n    );\n    0\n}\n",
+                in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2,\n    );\n    0\n}\n",
+            )
+    }
+
+    fn test_ch3_ghost_struct_and_at_zero() -> bool {
+        formats_to(
+            in "ghost linear struct DmaSlotPerm[@slot:u32]{}",
+            in "ghost linear struct DmaSlotPerm[@slot: u32] {}\n",
+        )
+            && formats_to(
+                in "fn use_perm(@0 p:DmaSlotPerm[0])->u64{let @0 q=p;0}",
+                in "fn use_perm(@0 p: DmaSlotPerm[0]) -> u64 {\n    let @0 q = p;\n    0\n}\n",
+            )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_clauses(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            a.as_slice().eq(in want)
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_where_and_ensures_move_to_lines_of_their_own_when_the_header_is_long() -> bool {
+        formats_clauses(
+            in "pub fn clamp_to_bound(first_argument: u64, second_argument: u64, third_argument: u64) -> u64 where first_argument < second_argument ensures result >= first_argument && result <= second_argument { first_argument }\n",
+            in "pub fn clamp_to_bound(first_argument: u64, second_argument: u64, third_argument: u64) -> u64\n    where first_argument < second_argument\n    ensures result >= first_argument && result <= second_argument {\n    first_argument\n}\n",
+        )
+            && formats_clauses(
+                in "fn short(x: u64) -> u64 where x > 0 ensures result > x { x }\n",
+                in "fn short(x: u64) -> u64 where x > 0 ensures result > x {\n    x\n}\n",
+            )
+    }
+
+    fn test_an_effect_row_wraps_before_the_parameters() -> bool {
+        formats_clauses(
+            in "fn open_longer_name(in path: Slice[u8], limit: u64) -> Opened eff [Ffi[StdFs], Fail[FmtStop], Alloc] { 0 }\n",
+            in "fn open_longer_name(in path: Slice[u8], limit: u64) -> Opened\n    eff [Ffi[StdFs], Fail[FmtStop], Alloc] {\n    0\n}\n",
+        )
+            && formats_clauses(
+                in "fn short(x: u64) -> u64 eff [Alloc] { x }\n",
+                in "fn short(x: u64) -> u64 eff [Alloc] {\n    x\n}\n",
+            )
+    }
+
+    fn test_a_field_named_ensures_is_not_a_clause() -> bool {
+        formats_clauses(
+            in "struct Contract { requires: u32, ensures: u32 }\n",
+            in "struct Contract {\n    requires: u32,\n    ensures: u32,\n}\n",
+        )
+    }
+
+    fn test_ch3_field_at_at_mode_override() -> bool {
+        formats_to(
+            in "struct Boxed{raw:u64 @@ linear+portable}",
+            in "struct Boxed { raw: u64 @@ linear + portable }\n",
+        )
+            && formats_to(
+                in "struct Boxed{raw:u64 @@copy}",
+                in "struct Boxed { raw: u64 @@copy }\n",
+            )
+    }
+
+    fn test_ch3_generic_mode_bound_and_capsule() -> bool {
+        formats_to(
+            in "fn send[T:mod portable+uncontended](sink x:T)->Capsule[T]{Capsule::seal(x)}",
+            in "fn send[T: mod portable + uncontended](sink x: T) -> Capsule[T] {\n    Capsule::seal(x)\n}\n",
+        )
+            && formats_to(
+                in "fn recv[T:mod portable+uncontended](sink c:Capsule[T])->T{Capsule::open(c)}",
+                in "fn recv[T: mod portable + uncontended](sink c: Capsule[T]) -> T {\n    Capsule::open(c)\n}\n",
+            )
+    }
+
+    // A leading `!`, `-` or `~` after a block or a `;` is unary.
+    fn test_unary_operator_after_a_block() -> bool {
+        formats_to(
+            in "fn f(x:bool)->bool{if x{return true;}\n!x}",
+            in "fn f(x: bool) -> bool {\n    if x {\n        return true;\n    }\n    !x\n}\n",
+        )
+            && formats_to(
+                in "fn f(x:i64)->i64{loop{break;}\n-x}",
+                in "fn f(x: i64) -> i64 {\n    loop {\n        break;\n    }\n    -x\n}\n",
+            )
+            && formats_to(in "fn f(x:i64)->i64{x-1}", in "fn f(x: i64) -> i64 {\n    x - 1\n}\n")
+    }
+
+    // `while`, `for` and `where` keep the space before their `(`; a call of a
+    // function with such a name does not get one.
+    fn test_keywords_before_a_parenthesis() -> bool {
+        formats_to(
+            in "fn f(n:u64){while(n+%1)<2{break;}}",
+            in "fn f(n: u64) {\n    while (n +% 1) < 2 {\n        break;\n    }\n}\n",
+        )
+            && formats_to(
+                in "impl [A:Eq,B:Eq] Eq for(A,B){}",
+                in "impl [A: Eq, B: Eq] Eq for (A, B) {}\n",
+            )
+            && formats_to(
+                in "fn for(x:i64)->i64{x}\nfn break()->i64{3}\nfn f()->i64{wrapping_add(break(),for(4))}",
+                in "fn for(x: i64) -> i64 {\n    x\n}\n\nfn break() -> i64 { 3 }\nfn f() -> i64 { wrapping_add(break(), for(4)) }\n",
+            )
+    }
+
+    // An attribute that marks a declaration stands on a line of its own.
+    fn test_declaration_attributes_take_their_own_line() -> bool {
+        formats_to(in "@allow(unused) fn f(){}", in "@allow(unused)\nfn f() {}\n")
+            && formats_to(
+                in "@must_inspect pub fn f()->u64{1}",
+                in "@must_inspect\npub fn f() -> u64 { 1 }\n",
+            )
+            && formats_to(in "@trusted fn f(){}", in "@trusted\nfn f() {}\n")
+            && formats_to(
+                in "fn f(x:u64)->u64{let q=@allow(unused){x};q}",
+                in "fn f(x: u64) -> u64 {\n    let q = @allow(unused) {\n        x\n    };\n    q\n}\n",
+            )
+    }
+
+    // The item after an item with a lint attribute is set off by a blank line.
+    fn test_lint_attribute_starts_an_item() -> bool {
+        formats_to(
+            in "fn a(){let x=1;let y=x;}\n@deny(unused) fn b(){}",
+            in "fn a() {\n    let x = 1;\n    let y = x;\n}\n\n@deny(unused)\nfn b() {}\n",
+        )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_as(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            a.as_slice().eq(in want)
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_suffixed_numbers_and_bytes_pack_like_plain_numbers() -> bool {
+        formats_as(
+            in "fn f() -> u64 { let c = [b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o', b'p', b'q', b'r', b's']; 0 }\n",
+            in "fn f() -> u64 {\n    let c = [\n        b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o',\n        b'p', b'q', b'r', b's',\n    ];\n    0\n}\n",
+        )
+            && formats_as(
+                in "fn f() -> u64 { let a = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64]; 0 }\n",
+                in "fn f() -> u64 {\n    let a = [\n        0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64,\n        14u64, 15u64, 16u64, 17u64,\n    ];\n    0\n}\n",
+            )
+    }
+
+    fn test_imports_merge_sort_and_drop_single_braces() -> bool {
+        formats_to(
+            in "use @a/b::{y, x};\nuse @a/b::z;\nuse @a/b::{x};\n",
+            in "use @a/b::{x, y, z};\n",
+        )
+            && formats_to(in "use @a/b::{x};\n", in "use @a/b::x;\n")
+            && formats_to(
+                in "use @a/c::q;\nuse @a/b::{r as s, p};\n",
+                in "use @a/b::{p, r as s};\nuse @a/c::q;\n",
+            )
+    }
+
+    fn test_imports_next_to_comments_and_visibility_stay() -> bool {
+        formats_to(
+            in "use @a/b::{y, x};\n// note\nuse @a/b::z;\npub use @a/b::{q, p};\n",
+            in "use @a/b::{x, y};\n// note\nuse @a/b::z;\npub use @a/b::{q, p};\n",
+        )
+            && formats_to(
+                in "use @a/b::{y, x};\n\nuse @a/b::z;\n",
+                in "use @a/b::{x, y};\n\nuse @a/b::z;\n",
+            )
+    }
+
+    fn test_long_import_list_takes_a_line_per_name() -> bool {
+        formats_to(
+            in "use @a/b::{alpha_function_name, beta_function_name, gamma_function_name, delta_function_name, epsilon};\n",
+            in "use @a/b::{\n    alpha_function_name,\n    beta_function_name,\n    delta_function_name,\n    epsilon,\n    gamma_function_name,\n};\n",
+        )
+    }
+
+    fn test_broken_lists_end_in_commas_and_flat_lists_do_not() -> bool {
+        formats_to(
+            in "fn f() -> u64 {\n    let x = call(alpha_long_argument_name_number_one, beta_long_argument_name_number_two, gamma_long_argument_name_number_three);\n    x\n}\n",
+            in "fn f() -> u64 {\n    let x = call(\n        alpha_long_argument_name_number_one,\n        beta_long_argument_name_number_two,\n        gamma_long_argument_name_number_three,\n    );\n    x\n}\n",
+        )
+            && formats_to(
+                in "fn f() -> u64 { call(1, 2,) }\n",
+                in "fn f() -> u64 { call(1, 2) }\n",
+            )
+            && formats_to(
+                in "struct P { x: u64, y: u64 }\nenum E { A, B(u64) }\n",
+                in "struct P {\n    x: u64,\n    y: u64,\n}\n\nenum E {\n    A,\n    B(u64),\n}\n",
+            )
+    }
+
+    fn test_a_one_element_tuple_keeps_its_comma() -> bool {
+        formats_to(in "fn f() -> (u64,) { (1,) }\n", in "fn f() -> (u64,) { (1,) }\n")
+    }
+
+    fn test_a_repeat_array_takes_no_comma_after_its_length() -> bool {
+        formats_to(
+            in "fn f() -> u64 { let a = [some_long_function_name_one_with_more_letters(111111111, 222222222, 333333333, 444444444, 55555555555); 2]; a[0] }\n",
+            in "fn f() -> u64 {\n    let a = [\n        some_long_function_name_one_with_more_letters(\n            111111111,\n            222222222,\n            333333333,\n            444444444,\n            55555555555,\n        ); 2\n    ];\n    a[0]\n}\n",
+        )
+    }
+
+    fn test_an_open_effect_row_takes_no_comma_after_its_tail() -> bool {
+        formats_to(
+            in "fn long_function_name_with_open_row(first_argument: u64, second_argument: u64) -> u64 eff [SomeVeryLongEffectName, AnotherVeryLongEffectName, YetAnotherEffectName | tail_row_variable] { 0 }\n",
+            in "fn long_function_name_with_open_row(first_argument: u64, second_argument: u64) -> u64\n    eff [\n        SomeVeryLongEffectName,\n        AnotherVeryLongEffectName,\n        YetAnotherEffectName | tail_row_variable\n    ] {\n    0\n}\n",
+        )
+    }
+
+    fn test_a_model_selection_is_not_sorted_with_imports() -> bool {
+        formats_to(
+            in "use model @a/b::Order;\nuse @a/b::x;\n",
+            in "use model @a/b::Order;\nuse @a/b::x;\n",
+        )
+    }
+
+    fn test_a_sugar_pattern_keeps_the_commas_it_matches() -> bool {
+        formats_to(
+            in "pub sugar pair: call { rule (pair!($x:expr, $y:expr,)) => { $x +% $y } }\n",
+            in "pub sugar pair: call {\n    rule (\n        pair!(\n            $x:expr,\n            $y:expr,\n        )\n    ) => {\n        $x +% $y\n    }\n}\n",
+        )
+    }
+
+    fn test_a_clock_indexed_type_takes_no_comma_after_its_payload() -> bool {
+        formats_to(
+            in "fn f(x: Later[k, SomeVeryLongPayloadTypeNameNumberOneAndMoreAndMoreAndMoreAndMoreAndMoreAndMoreAndMoreAndMoreAndMoreAndMore]) -> u64 { 0 }\n",
+            in "fn f(\n    x: Later[\n        k,\n        SomeVeryLongPayloadTypeNameNumberOneAndMoreAndMoreAndMoreAndMoreAndMoreAndMoreAndMoreAndMoreAndMoreAndMore\n    ]\n) -> u64 {\n    0\n}\n",
+        )
+    }
+
+    fn test_an_infix_sugar_header_takes_no_comma_after_its_associativity() -> bool {
+        formats_to(
+            in "pub sugar pipe_with_a_remarkably_long_operator_name_for_the_test_of_wrapping_xxxxxxxxxxxxxxxxx: infix(`|?>`, additive, left) { rule ($a:expr, $b:expr) => { $a } }\n",
+            in "pub sugar pipe_with_a_remarkably_long_operator_name_for_the_test_of_wrapping_xxxxxxxxxxxxxxxxx: infix(\n    `|?>`,\n    additive,\n    left\n) {\n    rule ($a:expr, $b:expr) => {\n        $a\n    }\n}\n",
+        )
+    }
+
+    fn test_ch7_2_colorless_modal_and_effect_polymorphic_traits() -> bool {
+        formats_to(
+            in "pub trait Source[r:eff=[]]{type Item:mod linear;fn next(inout self)->Option[Self::Item] eff[r];}",
+            in "pub trait Source[r: eff = []] {\n    type Item: mod linear;\n    fn next(inout self) -> Option[Self::Item] eff [r];\n}\n",
+        )
+            && formats_to(
+                in "pub fn fold_source[S,T,Acc,r1:eff,r2:eff](inout src:S,sink init:Acc,f:fn(sink Acc,sink T)->Acc eff[r2])->Acc eff[r1|r2] where S:Source[r1,Item=T]{init}",
+                in "pub fn fold_source[S, T, Acc, r1: eff, r2: eff](\n    inout src: S,\n    sink init: Acc,\n    f: fn(sink Acc, sink T) -> Acc eff [r2],\n) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] {\n    init\n}\n",
+            )
+            && formats_to(
+                in "pub trait Fallible[r:eff=[Io,Yield]]{type Item:affine;fn poll(inout self)->Self::Item eff[Io,r];}",
+                in "pub trait Fallible[r: eff = [Io, Yield]] {\n    type Item: affine;\n    fn poll(inout self) -> Self::Item eff [Io, r];\n}\n",
+            )
+            && formats_to(
+                in "fn head[S:Source[Item=u64],r1:eff,r2:eff](inout s:S)->Option[u64] eff[Io,r1|r2]{s.next()}",
+                in "fn head[S: Source[Item = u64], r1: eff, r2: eff](inout s: S) -> Option[u64] eff [Io, r1 | r2] {\n    s.next()\n}\n",
+            )
+    }
+}

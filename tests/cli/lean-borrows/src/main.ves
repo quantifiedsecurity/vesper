@@ -1,0 +1,92 @@
+// The reserved inout loan permits reading s for the argument. The extracted
+// Lean definition must read the old element before applying the update.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/env::var;
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const SCRATCH_PARENT: Str = "/tmp";
+const SOURCE: Str = "inc.ves";
+const COMMAND: Str = "emit";
+const FORMAT_FLAG: Str = "--emit";
+const FORMAT: Str = "lean";
+const DEFINITION: Str = "def «inc»";
+const READ: Str = "getElem!";
+const UPDATE: Str = "setIfInBounds";
+const LINE_FEED: u8 = 10;
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 65536;
+const PASSED: u64 = 0;
+const FAILED: u64 = 1;
+
+fn reads_before_update(in output: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    while start < output.len() {
+        let rest = output[start..output.len()];
+        let len = rest.find_byte(LINE_FEED).unwrap_or(rest.len());
+        let line = rest[0..len];
+        if starts_with(in line, in DEFINITION.as_bytes()) {
+            return match (find(in line, in READ.as_bytes()), find(in line, in UPDATE.as_bytes())) {
+                (Option::Some(read), Option::Some(update)) => read < update,
+                _ => false,
+            };
+        }
+        start = start +% len +% 1;
+    }
+    false
+}
+
+fn extract(in compiler: Str, in scratch: ScratchDir) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let file = match write_file(
+        in scratch,
+        in SOURCE,
+        in include_str("data/inc.golden").as_bytes()
+    ) {
+        Result::Ok(file) => file,
+        Result::Err(_) => return false,
+    };
+    let directory = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in COMMAND) != Result::Ok(())
+        || add_arg(inout spec, in file.as_str()) != Result::Ok(())
+        || add_arg(inout spec, in FORMAT_FLAG) != Result::Ok(())
+        || add_arg(inout spec, in FORMAT) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(status) =>
+                status.exited
+                    && status.code == 0
+                    && !output.truncated
+                    && reads_before_update(in output.stdout_bytes.as_slice()),
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let passed = extract(in compiler.as_str(), in scratch);
+    let cleaned = close(sink scratch);
+    if passed && cleaned == Result::Ok(()) {
+        PASSED
+    } else {
+        FAILED
+    }
+}

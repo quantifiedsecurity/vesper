@@ -119,25 +119,25 @@ abbrev IssueOp := SessionBuilder → Ty → FuncRef → Value → Value → Int6
 
 theorem request_steps (prep : PrepOp) (get : LocalOp) (save : WriteOp) (copy : CopyOp)
     (issue : IssueOp) (a : ParkInputs) (b : SessionBuilder) :
-    let p := prep b a.ptr a.body.session.ctx a.depth true (asSigned a.offset)
+    let p := rawResult b (prep b a.ptr a.body.session.ctx a.depth true (asSigned a.offset))
     let x := rawResult p.2 (get p.2 (var_at a.body.locals a.index))
     let t := if a.scalar then save x.2 plainFlags x.1 p.1.staged 0
              else copy a.body x.2 x.1 p.1.staged a.len
     openParkRequest prep get save copy issue a.body b a.ptr a.depth a.op true a.len a.offset
       a.index a.scalar =
-      withSource (issue (rawResult p.2 t).2 a.ptr a.body.session.park_fn a.body.session.ctx p.1.identity
+      withSource (rawResult b (issue (rawResult p.2 t).2 a.ptr a.body.session.park_fn a.body.session.ctx p.1.identity
         (asSigned a.op) (asSigned a.len) (asSigned a.offset) a.body.session.violation
-        true (asSigned a.offset)) (sourceAt a x.1) := by
+        true (asSigned a.offset))) (sourceAt a x.1) := by
   cases a with
   | mk _ _ _ _ _ _ _ scalar => cases scalar <;> rfl
 
 theorem no_buffer_steps (prep : PrepOp) (get : LocalOp) (save : WriteOp) (copy : CopyOp)
     (issue : IssueOp) (a : ParkInputs) (b : SessionBuilder) :
-    let p := prep b a.ptr a.body.session.ctx a.depth false (asSigned a.offset)
+    let p := rawResult b (prep b a.ptr a.body.session.ctx a.depth false (asSigned a.offset))
     openParkRequest prep get save copy issue a.body b a.ptr a.depth a.op false a.len a.offset
       a.index a.scalar =
-      withSource (issue p.2 a.ptr a.body.session.park_fn a.body.session.ctx p.1.identity
-        (asSigned a.op) 0 0 a.body.session.violation false (asSigned a.offset)) ⟨invalid⟩ := by
+      withSource (rawResult b (issue p.2 a.ptr a.body.session.park_fn a.body.session.ctx p.1.identity
+        (asSigned a.op) 0 0 a.body.session.violation false (asSigned a.offset))) ⟨invalid⟩ := by
   rfl
 
 -- Fuel remaining after each generated branch has dispatched its callees.
@@ -145,6 +145,23 @@ abbrev bufferedDepth : Nat := 10
 abbrev directDepth : Nat := 8
 abbrev beforeCopy : Nat := 6
 abbrev beforePrep : Nat := 8
+
+private theorem prep_frame {k : Nat} {b : SessionBuilder} {ptr : Ty} {ctx : Value}
+    {depth : UInt64} {buffer : Bool} {off : Int64} {p : Preparation}
+    (run : «session_park_prep_v2$fuel» (k+2) b ptr ctx depth buffer off = some p) :
+    { b with raw := p.2.raw } = p.2 := by
+  simp only [«session_park_prep_v2$fuel»,«$block_session_park_prep_v2_0$fuel»,
+    Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at run
+  grind
+
+private theorem issue_frame {k : Nat} {b : SessionBuilder} {r : Request} {out : Issued}
+    (run : parkFuel k r b = some out) : {b with raw := out.2.raw} = out.2 := by
+  match k with
+  | 0 | 1 => cases run
+  | n+2 =>
+    simp only [parkFuel,«session_park_emit_v2$fuel»,«$block_session_park_emit_v2_0$fuel»,
+      Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at run
+    grind
 
 theorem buffered_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
     (v : Binding) (t : Sink) (out : Issued) (k : Nat)
@@ -154,8 +171,13 @@ theorem buffered_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
     (stage : stageFuel a.body a.scalar a.len p.1.staged (k+beforeCopy) (rawResult p.2 v) = some t)
     (emit : parkFuel k (fromPreparation (a.request true) p) (rawResult p.2 t).2 = some out) :
     requestFuelAt a true b (k+bufferedDepth) = some (withSource out (sourceAt a v.1)) := by
+  have last := issue_frame emit
+  change {p.2 with raw := out.2.raw} = out.2 at last
   simp only [parkFuel,fromPreparation,ParkInputs.request,asSigned,ite_true,rawResult] at emit
   unfold asSigned beforePrep at prep
+  have frame := prep_frame (k := k+6) prep
+  have helpers := congrArg SessionBuilder.helpers frame
+  change b.helpers = p.2.helpers at helpers
   unfold beforeCopy at read
   cases eq : a.scalar <;>
     simp only [stageFuel,rawResult,eq,plainFlags,Bool.false_eq_true,ite_true,ite_false,beforeCopy] at stage <;>
@@ -170,8 +192,9 @@ theorem buffered_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
     «$block_Body::park_request_9$fuel»,
     «$block_Body::park_request_10$fuel»,
     «$block_Body::park_request_12$fuel»,
-    prep,read,stage,emit,sourceAt,withSource,Option.bind_eq_bind,Option.bind_some,
-    Option.pure_def,Bool.false_eq_true,ite_true,ite_false]
+    prep,frame,read,sourceAt,withSource,Option.bind_eq_bind,Option.bind_some,
+    Option.pure_def,Bool.false_eq_true,ite_true,ite_false] <;>
+    simp only [helpers,stage,emit,last,Option.bind_some]
 
 theorem direct_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
     (out : Issued) (k : Nat)
@@ -179,8 +202,10 @@ theorem direct_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
       (asSigned a.offset) = some p)
     (emit : parkFuel k (fromPreparation (a.request false) p) p.2 = some out) :
     requestFuelAt a false b (k+directDepth) = some (withSource out ⟨invalid⟩) := by
+  have last := issue_frame emit
   simp only [parkFuel,fromPreparation,ParkInputs.request,asSigned,Bool.false_eq_true,ite_false] at emit
   unfold asSigned beforeCopy at prep
+  have frame := prep_frame (k := k+4) prep
   simp only [requestFuelAt,«Body::park_request$fuel»,
     «$block_Body::park_request_0$fuel»,
     «$block_Body::park_request_2$fuel»,
@@ -189,7 +214,8 @@ theorem direct_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
     «$block_Body::park_request_9$fuel»,
     «$block_Body::park_request_11$fuel»,
     «$block_Body::park_request_12$fuel»,
-    prep,emit,withSource,Option.bind_eq_bind,Option.bind_some,Option.pure_def,Bool.false_eq_true,ite_false]
+    prep,frame,emit,withSource,Option.bind_eq_bind,Option.bind_some,Option.pure_def,Bool.false_eq_true,ite_false]
+  rw [raw_chain frame last]
 
 theorem request_calls (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k : Nat) :
     let r := a.request true
@@ -199,12 +225,14 @@ theorem request_calls (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k :
     requestAt l a true b k =
       withSource (emitPark (parkOps l.ops k) (fromPreparation r p) (rawResult p.2 t).2) (sourceAt a x.1) := by
   simp only [requestAt,request_steps,emitPark,fromPreparation,ParkInputs.request,stageBuffer,ite_true]
+  simp only [rawResult,parkAt,openPrepV,openParkV,Id.run,pure]
 
 theorem direct_calls (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k : Nat) :
     requestAt l a false b k =
       withSource (directPark l.ops k (a.request false) b a.depth) ⟨invalid⟩ := by
   simp only [requestAt,no_buffer_steps,directPark,emitPark,fromPreparation,ParkInputs.request,
     Bool.false_eq_true,ite_false]
+  simp only [rawResult,parkAt,openPrepV,openParkV,Id.run,pure]
 
 theorem direct_emission (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (ty : UInt32)
     (ok : Headroom b.raw a.body.session.ctx.id (parkSpace + preparationSlots))

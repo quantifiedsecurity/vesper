@@ -29,6 +29,7 @@ const X_STRUCT: u8 = 4;
 const X_INDEX: u8 = 6;
 const X_ASSIGN: u8 = 9;
 const X_BLOCK: u8 = 10;
+const X_MATCH: u8 = 14;
 
 fn node(kind: u8, a: u64, b: u64, c: u64, n: u64) -> Ex {
     Ex { kind, s0: 0, s1: 0, a, b, c, n, m: 0, x: 0 }
@@ -106,7 +107,7 @@ fn stream_place(inout a: Ast, inout c: Ctx, id: u64) -> u64 {
 }
 
 fn write_back(
-    inout a.{exs, pts, pxs}: Ast,
+    inout a.{exs, pts, pxs, xs}: Ast,
     inout c.{names, world.expr_types, types.unit}: Ctx,
     inout rows: ChunkSeq[u64],
     place: u64,
@@ -114,6 +115,7 @@ fn write_back(
     variant: u32,
     field: u32,
     actual: u32,
+    verified: bool,
 ) {
     let symbol = temp_symbol(inout c, a.exs.len());
     let inner = binding(inout a, Pat::Bind, symbol, 0, 0);
@@ -121,12 +123,22 @@ fn write_back(
     a.pxs.push(w(field));
     a.pxs.push(inner);
     let pattern = binding(inout a, Pat::Constructor, variant, fields, 1);
-    statement(inout rows, LET_STATEMENT, pattern, wrapped);
     let payload = typed_expr(inout a, inout c, node(X_NAME, w(symbol), 0, 0, 0), actual);
     let assign = c.names.intern(in "=".as_bytes());
     let unit = c.types.unit;
     let write = typed_expr(inout a, inout c, node(X_ASSIGN, w(assign), place, payload, 0), unit);
-    statement(inout rows, EXPR_STATEMENT, 0, write);
+    if verified {
+        // Unlike a let pattern this tests the tag before projecting words
+        // from a multi-implementation cursor. The mismatch path traps.
+        let arms = a.xs.len();
+        a.xs.push(pattern);
+        a.xs.push(write);
+        let checked = typed_expr(inout a, inout c, node(X_MATCH, wrapped, arms, 0, 1), unit);
+        statement(inout rows, EXPR_STATEMENT, 0, checked);
+    } else {
+        statement(inout rows, LET_STATEMENT, pattern, wrapped);
+        statement(inout rows, EXPR_STATEMENT, 0, write);
+    }
 }
 
 fn lower_arguments(
@@ -136,6 +148,7 @@ fn lower_arguments(
     id: u64,
     call: Ex,
     f: FnR,
+    verified: bool,
 ) -> bool {
     let mut changed = false;
     for i in 0..call.n {
@@ -192,7 +205,17 @@ fn lower_arguments(
             );
             arg = temp(inout a, inout c, inout before, packed, storage);
             if formal.pass == TyPass::Inout {
-                write_back(inout a, inout c, inout after, place, arg, variant, field, actual);
+                write_back(
+                    inout a,
+                    inout c,
+                    inout after,
+                    place,
+                    arg,
+                    variant,
+                    field,
+                    actual,
+                    verified
+                );
             }
         } else if formal.pass != TyPass::Inout {
             // Evaluate every value argument in source order, including those
@@ -204,7 +227,12 @@ fn lower_arguments(
     }
     let mut inner = call;
     inner.b = a.xs.len();
-    if !after.is_empty() {
+    // The verified backend handles only pure borrowed calls. No abort edge
+    // can bypass the generated write-back, so it needs no Wasm cleanup marker.
+    if verified && !after.is_empty() && f.effects != c.types.empty_row {
+        return false;
+    }
+    if !verified && !after.is_empty() {
         inner.x = inner.x | CALL_STREAM_WRITEBACK;
         let marker = c.names.intern(in STREAM_END_BORROW.as_bytes());
         let unit = c.types.unit;
@@ -242,7 +270,12 @@ fn lower_arguments(
     true
 }
 
-pub fn lower_stream_arguments(inout a: Ast, inout c: Ctx, in layouts: StreamLayouts) -> bool {
+pub fn lower_stream_arguments(
+    inout a: Ast,
+    inout c: Ctx,
+    in layouts: StreamLayouts,
+    verified: bool,
+) -> bool {
     let count = a.exs.len();
     for id in 0..count {
         let call = a.ex(id);
@@ -258,7 +291,9 @@ pub fn lower_stream_arguments(inout a: Ast, inout c: Ctx, in layouts: StreamLayo
             continue;
         }
         let f = a.function(index);
-        if f.param_count == call.n && !lower_arguments(inout a, inout c, in layouts, id, call, f) {
+        if f.param_count == call.n
+            && !lower_arguments(inout a, inout c, in layouts, id, call, f, verified)
+        {
             return false;
         }
     }

@@ -30,7 +30,16 @@ use @vesper/check-data::names::{
     function_region_name,
     region_identity,
 };
-use @vesper/check-data::types::{TyKind, Types, Vars, default_type, display, substitute, vars_new};
+use @vesper/check-data::types::{
+    TyKind,
+    TyPass,
+    Types,
+    Vars,
+    default_type,
+    display,
+    substitute,
+    vars_new,
+};
 use @vesper/check-data::util::{
     add,
     inc,
@@ -47,7 +56,7 @@ use @vesper/check-data::util::{
 use @vesper/check-data::world::{Adt, Field, Variant, World, constructor};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{InstRow, Program, read_program};
-use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use self::certificate::put_debug;
 use self::cover::{Rf, rf_copy, rf_has, rf_len, rf_new, rf_push};
 use self::evidence::{Sites, less, sites_new};
@@ -278,6 +287,8 @@ pub copy struct Sy {
     runtime: u32,
     result: u32,
     ok: u32,
+    some: u32,
+    none: u32,
     err: u32,
     raise: u32,
     oob: u32,
@@ -334,6 +345,8 @@ fn sy_new(inout n: Names) -> Sy {
         runtime: n.intern(in "RuntimeError".as_bytes()),
         result: n.intern(in "Result".as_bytes()),
         ok: n.intern(in "Ok".as_bytes()),
+        some: n.intern(in "Some".as_bytes()),
+        none: n.intern(in "None".as_bytes()),
         err: n.intern(in "Err".as_bytes()),
         raise: n.intern(in "Fail::raise".as_bytes()),
         oob: n.intern(in "IndexOutOfBounds".as_bytes()),
@@ -429,6 +442,7 @@ pub struct Lw {
     sw: ChunkSeq[SWord],
     paths: ChunkSeq[u32],
     layout_work: ChunkSeq[ChunkSeq[LField]],
+    block_work: ChunkSeq[u64],
     // type id -> shape (a << 20 | n) + 1, or 0
     shapes: ChunkSeq[u64],
     // tuple element symbols "0", "1", ...
@@ -617,6 +631,7 @@ pub fn decode(
         sw: ChunkSeq::new[SWord](),
         paths: ChunkSeq::new[u32](),
         layout_work: ChunkSeq::new[ChunkSeq[LField]](),
+        block_work: ChunkSeq::new[u64](),
         shapes: ChunkSeq::new[u64](),
         digits: ChunkSeq::new[u32](),
         regions_active: false,
@@ -932,6 +947,17 @@ fn flatten(
         let n = node.name;
         if n == lw.sy.unit || n == lw.sy.never {
             return 0;
+        }
+        if n == lw.c.world.k.chunk_seq && node.n == 1 {
+            let elem = lw.c.types.arg(ty, 0);
+            let kind = scalar_kind(lw.sy, lw.c.types.node(elem).name);
+            if kind == K_I64 || kind == K_U64 {
+                push_word(inout lw, in path, emit, K_U64);
+                for _ in 0..INLINE_SEQ_CAPACITY {
+                    push_word(inout lw, in path, emit, kind);
+                }
+                return INLINE_SEQ_WORDS;
+            }
         }
         if n == lw.sy.region_box {
             push_word(inout lw, in path, emit, K_U64);
@@ -2563,8 +2589,10 @@ fn alloc(in lw: Lw, inout fl.{next_slot, f.name}: Fl, words: u64) -> u64 eff [Fa
 }
 
 // A comparison's constant and result are dead on both edges of its branch.
-fn compare_scratch(in lw: Lw, inout fl.{compare_scratch, f.name, next_slot}: Fl) -> u64
-    eff [Fail[VErr]] {
+fn compare_scratch(
+    in lw: Lw,
+    inout fl.{compare_scratch, f.name, next_slot}: Fl
+) -> u64 eff [Fail[VErr]] {
     if fl.compare_scratch == NONE {
         let slot = alloc(in lw, inout fl, COMPARE_SCRATCH_WORDS);
         fl.compare_scratch = slot;
@@ -2860,8 +2888,13 @@ pub copy struct Part {
 
 // `parts`: the sub-values a non-leaf pattern destructures, and the enum
 // tag the value must carry (NONE for none).
-fn parts(inout lw: Lw, in fl: Fl, at: u64, ty0: u32, inout r#out: ChunkSeq[Part]) -> u64
-    eff [Fail[VErr]] {
+fn parts(
+    inout lw: Lw,
+    in fl: Fl,
+    at: u64,
+    ty0: u32,
+    inout r#out: ChunkSeq[Part]
+) -> u64 eff [Fail[VErr]] {
     let ty = lw.dflt(ty0);
     let kind = lw.op(at);
     let func = fl.f.name;
@@ -3222,8 +3255,13 @@ fn raise_runtime_error(
 }
 
 // `status_is`: branch to `otherwise` unless the word at `status` is `code`.
-fn status_is(inout fl.{max_rows, rows}: Fl, status: u64, code: u64, tmp: u64, otherwise: u64)
-    eff [Fail[VErr]] {
+fn status_is(
+    inout fl.{max_rows, rows}: Fl,
+    status: u64,
+    code: u64,
+    tmp: u64,
+    otherwise: u64
+) eff [Fail[VErr]] {
     push(inout fl, lir(LIR_CONST, 0, 0, tmp, code, 0));
     push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, inc(tmp), status, tmp));
     push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, inc(tmp), otherwise, 0));
@@ -3302,8 +3340,14 @@ pub copy struct Arg {
 }
 
 // `call` (no capabilities, no catch): planned function `n`.
-fn call(inout lw: Lw, inout fl: Fl, in plan: Plan, n: u64, in args: ChunkSeq[Arg], dst: u64)
-    eff [Fail[VErr]] {
+fn call(
+    inout lw: Lw,
+    inout fl: Fl,
+    in plan: Plan,
+    n: u64,
+    in args: ChunkSeq[Arg],
+    dst: u64
+) eff [Fail[VErr]] {
     call_catch(inout lw, inout fl, in plan, n, in args, dst, 0, 0);
 }
 
@@ -3336,8 +3380,14 @@ fn call_catch(
 
 // The header slot of region capability `label` in scope (`own`, the block
 // being opened, resolves to `own_slot` first).
-fn cap_slot(in lw: Lw, in fl: Fl, label: u32, own: u32, identity: u32, own_slot: u64) -> u64
-    eff [Fail[VErr]] {
+fn cap_slot(
+    in lw: Lw,
+    in fl: Fl,
+    label: u32,
+    own: u32,
+    identity: u32,
+    own_slot: u64
+) -> u64 eff [Fail[VErr]] {
     if own != NONE32 && (label == own || label == identity) {
         return own_slot;
     }
@@ -3618,8 +3668,11 @@ fn handle_fail(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
 
 // ----- regions --------------------------------------------------------------------
 
-fn word(in lw: Lw, inout fl.{f.name, max_rows, next_slot, rows}: Fl, v: u64) -> u64
-    eff [Fail[VErr]] {
+fn word(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_slot, rows}: Fl,
+    v: u64
+) -> u64 eff [Fail[VErr]] {
     let dst = alloc(in lw, inout fl, 1);
     push(inout fl, lir(LIR_CONST, 0, 0, dst, v, 0));
     dst
@@ -3640,8 +3693,12 @@ fn store_ptr(inout fl.{max_rows, rows}: Fl, ptr: u64, offset: u64, src: u64) eff
     push(inout fl, lir(LIR_STORE_PTR, 0, 0, ptr, offset, src));
 }
 
-fn add_u64(in lw: Lw, inout fl.{f.name, max_rows, next_slot, rows}: Fl, a: u64, b: u64) -> u64
-    eff [Fail[VErr]] {
+fn add_u64(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_slot, rows}: Fl,
+    a: u64,
+    b: u64
+) -> u64 eff [Fail[VErr]] {
     let dst = alloc(in lw, inout fl, 1);
     push(inout fl, lir(LIR_ARITH, OP_ADD, K_U64, dst, a, b));
     dst
@@ -3683,8 +3740,14 @@ fn heap_alloc(
 
 // `region label(capacity) { body }`: open a header, run the body's nested
 // function with the captured places and capabilities, close.
-fn region_block(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, x: Hx, capacity: u64)
-    eff [Fail[VErr]] {
+fn region_block(
+    inout lw: Lw,
+    inout fl: Fl,
+    in plan: Plan,
+    ins: InstRow,
+    x: Hx,
+    capacity: u64
+) eff [Fail[VErr]] {
     let label = x.label -% 1;
     let bn = nested_name(inout lw.c.names, "handler_body", x.b0, x.b1);
     let body = nested_instance(inout lw.c.names, fl.f.name, bn);
@@ -3952,8 +4015,14 @@ fn try_(inout lw: Lw, inout fl: Fl, in plan: Plan, v: u64, ins: InstRow) eff [Fa
 }
 
 // `index`: `base[index]` on a tuple of equally sized elements.
-fn index_op(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, base: u64, idx: u64)
-    eff [Fail[VErr]] {
+fn index_op(
+    inout lw: Lw,
+    inout fl: Fl,
+    in plan: Plan,
+    ins: InstRow,
+    base: u64,
+    idx: u64
+) eff [Fail[VErr]] {
     let ty = typed(in fl, base);
     let node = lw.c.types.node(ty);
     if node.kind != TyKind::Tuple {
@@ -3996,12 +4065,161 @@ fn index_op(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, base: u64, 
     push(inout fl, lir(LIR_LABEL, 0, 0, done, 0, 0));
 }
 
-// `instruction`.
+// The Seq pool also encodes replace on ordinary value slots. Its first
+// evaluated argument holds the old value and its place is the destination.
+const REPLACE_LABEL: Str = "Replace";
+const INLINE_SEQ_CAPACITY: u64 = 8;
+const INLINE_SEQ_WORDS: u64 = INLINE_SEQ_CAPACITY +% 1;
+const SEQ_NEW_LABEL: Str = "New";
+const SEQ_PUSH_LABEL: Str = "Push";
+const SEQ_GET_LABEL: Str = "TryGet";
+const SEQ_LEN_LABEL: Str = "Len";
+const SEQ_BINARY_ARITY: u64 = 2;
+const SCALAR_OPTION_WORDS: u64 = 2;
+const REPLACE_ARITY: u64 = 2;
+const POOL_HEADER_WORDS: u64 = 2;
+const ARGUMENT_WORDS: u64 = 4;
+const ARGUMENT_VALUE: u64 = 1;
+const ARGUMENT_ROOT: u64 = 2;
+const ARGUMENT_PATH: u64 = 3;
+
+fn replace_slot(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
+    let first = add(ins.a, POOL_HEADER_WORDS);
+    let second = add(first, ARGUMENT_WORDS);
+    if ins.n != POOL_HEADER_WORDS +% REPLACE_ARITY *% ARGUMENT_WORDS
+        || lw.op(inc(ins.a)) != REPLACE_ARITY
+        || lw.op(first) != widen_u64(TyPass::Inout)
+    {
+        Fail::raise(err(E_INVALID, tx("invalid replace arguments")));
+    }
+    let root = lw.op(add(first, ARGUMENT_ROOT));
+    if root == 0 {
+        Fail::raise(err(E_INVALID, tx("replace without a place")));
+    }
+    let components = path_comps(in lw, lw.op(add(first, ARGUMENT_PATH)));
+    let (slot, shape) = place(inout lw, inout fl, n32(root -% 1), in components);
+    let (old, prior) = value(in lw, in fl, lw.op(add(first, ARGUMENT_VALUE)));
+    let (new_value, next) = value(in lw, in fl, lw.op(add(second, ARGUMENT_VALUE)));
+    let (dst, result) = value_of(inout lw, inout fl, w(ins.dest), ins.ty);
+    if prior.n != shape.n || next.n != shape.n || result.n != shape.n {
+        Fail::raise(err(E_INVALID, tx("replace shape mismatch")));
+    }
+    copy_words(inout fl, dst, old, shape.n);
+    copy_words(inout fl, slot, new_value, shape.n);
+}
+
+// Inline integer sequences occupy a length word followed by initialized slots.
+// Select a slot using checked branches so no dynamic frame address escapes.
+fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff [Fail[VErr]] {
+    let count = lw.op(inc(ins.a));
+    if ins.n != add(POOL_HEADER_WORDS, count *% ARGUMENT_WORDS) {
+        return false;
+    }
+    if count == 0 && lw.c.names.spells(label, in SEQ_NEW_LABEL.as_bytes()) {
+        let ty = lw.dflt(ins.ty);
+        if lw.c.types.name(ty) != lw.c.world.k.chunk_seq {
+            return false;
+        }
+        let (dst, shape) = value_of(inout lw, inout fl, w(ins.dest), ins.ty);
+        for i in 0..shape.n {
+            push(inout fl, lir(LIR_CONST, 0, 0, add(dst, i), 0, 0));
+        }
+        return true;
+    }
+    let length = count == 1 && lw.c.names.spells(label, in SEQ_LEN_LABEL.as_bytes());
+    let append = count == SEQ_BINARY_ARITY
+        && lw.c.names.spells(label, in SEQ_PUSH_LABEL.as_bytes());
+    let get = count == SEQ_BINARY_ARITY && lw.c.names.spells(label, in SEQ_GET_LABEL.as_bytes());
+    if !length && !append && !get {
+        return false;
+    }
+    let first = add(ins.a, POOL_HEADER_WORDS);
+    let v = lw.op(add(first, ARGUMENT_VALUE));
+    let ty = lw.dflt(typed(in fl, v));
+    if lw.c.types.name(ty) != lw.c.world.k.chunk_seq {
+        return false;
+    }
+    let (src, shape) = value(in lw, in fl, v);
+    let (dst, result) = value_of(inout lw, inout fl, w(ins.dest), ins.ty);
+    if shape.n != INLINE_SEQ_WORDS {
+        Fail::raise(err(E_INVALID, tx("invalid sequence shape")));
+    }
+    if length {
+        copy_words(inout fl, dst, src, 1);
+        return true;
+    }
+    let second = add(first, ARGUMENT_WORDS);
+    let (arg, arg_shape) = value(in lw, in fl, lw.op(add(second, ARGUMENT_VALUE)));
+    if arg_shape.n != 1 {
+        Fail::raise(err(E_INVALID, tx("invalid sequence operand")));
+    }
+    let tmp = compare_scratch(in lw, inout fl);
+    let done = fresh(inout fl);
+    if append {
+        let root = lw.op(add(first, ARGUMENT_ROOT));
+        if root == 0 || lw.op(first) != widen_u64(TyPass::Inout) {
+            Fail::raise(err(E_INVALID, tx("push without a mutable place")));
+        }
+        let components = path_comps(in lw, lw.op(add(first, ARGUMENT_PATH)));
+        let (slot, target) = place(inout lw, inout fl, n32(root -% 1), in components);
+        if target.n != shape.n {
+            Fail::raise(err(E_INVALID, tx("invalid push destination")));
+        }
+        for i in 0..INLINE_SEQ_CAPACITY {
+            let next = fresh(inout fl);
+            status_is(inout fl, slot, i, tmp, next);
+            copy_words(inout fl, add(inc(slot), i), arg, 1);
+            push(inout fl, lir(LIR_CONST, 0, 0, slot, inc(i), 0));
+            push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
+            push(inout fl, lir(LIR_LABEL, 0, 0, next, 0, 0));
+        }
+        push(inout fl, lir(LIR_TRAP, T_OVERFLOW, 0, 0, 0, 0));
+    } else {
+        let mut some = NONE;
+        let mut none = NONE;
+        let mut layout = take_vector[LField](inout lw.layout_work);
+        let sy = lw.sy;
+        if result.n != SCALAR_OPTION_WORDS
+            || !variant_layout(inout lw, ins.ty, sy.some, fl.f.name, inout some, inout layout)
+            || !variant_layout(inout lw, ins.ty, sy.none, fl.f.name, inout none, inout layout)
+        {
+            Fail::raise(err(E_INVALID, tx("invalid try_get result")));
+        }
+        return_vector(inout lw.layout_work, sink layout);
+        push(inout fl, lir(LIR_CONST, 0, 0, dst, none, 0));
+        push(inout fl, lir(LIR_CONST, 0, 0, inc(dst), 0, 0));
+        push(inout fl, lir(LIR_COMPARE, C_LT, K_U64, tmp, arg, src));
+        push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, tmp, done, 0));
+        for i in 0..INLINE_SEQ_CAPACITY {
+            let next = fresh(inout fl);
+            status_is(inout fl, arg, i, tmp, next);
+            push(inout fl, lir(LIR_CONST, 0, 0, dst, some, 0));
+            copy_words(inout fl, inc(dst), add(inc(src), i), 1);
+            push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
+            push(inout fl, lir(LIR_LABEL, 0, 0, next, 0, 0));
+        }
+    }
+    push(inout fl, lir(LIR_LABEL, 0, 0, done, 0, 0));
+    true
+}
+
 fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fail[VErr]] {
     let a = ins.a;
     let op = ins.op;
     let sy = lw.sy;
     let dest = w(ins.dest);
+    if op == Op::Seq {
+        let row = lw.p.pool_row(lw.op(a));
+        if row.kind == PoolKind::MakeSeq
+            && lw.c.names.spells(row.label, in REPLACE_LABEL.as_bytes())
+        {
+            replace_slot(inout lw, inout fl, ins);
+            return;
+        }
+        if row.kind == PoolKind::MakeSeq && inline_seq(inout lw, inout fl, ins, row.label) {
+            return;
+        }
+    }
     if op == Op::Const {
         let lk = lw.op(a);
         let lo = lw.op(inc(a));
@@ -4747,7 +4965,7 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
             }
         }
     }
-    let reached = reached_blocks(in lw, f);
+    let reached = reached_blocks(in lw.p, inout lw.block_work, f);
     for k in 0..f.bc {
         fl.block = k;
         if k > 0 {
@@ -4923,26 +5141,43 @@ fn same_value(in lw: Lw, f: Fn, a: u64, b: u64) -> bool {
     x != NONE && x == read_root(in lw, f, b)
 }
 
-// Which blocks the entry block or a terminator reaches by index.
-fn reached_blocks(in lw: Lw, f: Fn) -> ChunkSeq[bool] {
-    let mut reached = ChunkSeq::new[bool]();
-    for k in 0..f.bc {
-        reached.push(k == 0);
+// Queue each valid successor once, including targets of backward jumps.
+fn visit_block(inout reached: ChunkSeq[bool], inout work: ChunkSeq[u64], target: u64) {
+    if !reached.try_get(target).unwrap_or(true) {
+        let _ = reached.try_set(target, true);
+        work.push(target);
     }
-    for k in 0..f.bc {
-        let b = lw.p.block(add(f.b0, k));
+}
+
+fn reached_blocks(in p: Program, inout work: ChunkSeq[u64], f: Fn) -> ChunkSeq[bool] {
+    let mut reached = ChunkSeq::new[bool]();
+    reached.resize(f.bc, false);
+    work.clear();
+    visit_block(inout reached, inout work, 0);
+    // A break or return can leave a chain of dead blocks ending in a loop
+    // backedge. Do not feed that edge into the certificate's range join.
+    loop {
+        let k = match work.pop() {
+            Option::Some(block) => block,
+            Option::None => break,
+        };
+        let b = p.block(add(f.b0, k));
         let t = b.term;
         if t == Term::Jump {
-            let ok = reached.try_set(lw.op(b.ta), true);
+            let target = u64_at(in p.ops, b.ta);
+            visit_block(inout reached, inout work, target);
         } else if t == Term::Branch {
-            let yes = reached.try_set(lw.op(inc(b.ta)), true);
-            let no = reached.try_set(lw.op(add(b.ta, 2)), true);
+            let target = u64_at(in p.ops, inc(b.ta));
+            visit_block(inout reached, inout work, target);
+            let alternate = u64_at(in p.ops, add(b.ta, 2));
+            visit_block(inout reached, inout work, alternate);
         } else if t == Term::Match {
-            let n = lw.op(inc(b.ta));
+            let n = u64_at(in p.ops, inc(b.ta));
             let mut at = add(b.ta, 2);
             for i in 0..n {
-                at = pattern_end(in lw.p.ops, at, 0);
-                let ok = reached.try_set(lw.op(at), true);
+                at = pattern_end(in p.ops, at, 0);
+                let target = u64_at(in p.ops, at);
+                visit_block(inout reached, inout work, target);
                 at = inc(at);
             }
         }

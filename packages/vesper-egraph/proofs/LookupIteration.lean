@@ -82,9 +82,9 @@ def RunsIteration (labels : LabelPass) (skip : Skipping) (base : Shifter)
       r.recursive r.consume r.error r.expr r.report min p r.op r.place =
       loopReply id (fun out => let q := out.2; next out.1 cp
         r.recursive r.consume r.error r.expr r.report min q r.op r.place) action ∧
-    «$block_parse_binary_inner_37$fuel» (m := Option) (n+cost) lhs cp
+    «$block_parse_binary_inner_64$fuel» (m := Option) (n+cost) lhs cp
       r.recursive r.consume r.error r.expr r.report min p r.op r.place =
-      loopReply some (fun out => let q := out.2; «$block_parse_binary_inner_37$fuel» n out.1 cp
+      loopReply some (fun out => let q := out.2; «$block_parse_binary_inner_64$fuel» n out.1 cp
         r.recursive r.consume r.error r.expr r.report min q r.op r.place) action
 
 def operandWork (step : BinaryStep) := operandCost step.right_expr + readCost
@@ -191,12 +191,12 @@ theorem surface_assemble (base : Shifter) (cp custom : UInt64) (lhs rhs : Ex)
   let checked := checkedWrite right k lhs
   let q := markedResult p before after custom
   ∃ budget, ∀ n ≥ budget, ∀ (next : Infix141) (min : UInt64),
-    assembled base n next lhs custom k opt simple cp right
+    assembled base n next lhs custom k opt cp simple right
       r.recursive r.consume r.error r.expr r.report min p r.op r.place rhs =
       next cp value r.recursive r.consume r.error r.expr r.report min q r.op r.place ∧
-    «$block_parse_binary_inner_108$fuel» (m := Option) (n+assembleCost custom checked) lhs custom k opt simple cp right
+    «$block_parse_binary_inner_135$fuel» (m := Option) (n+assembleCost custom checked) lhs custom k opt cp simple right
       r.recursive r.consume r.error r.expr r.report min p r.op r.place rhs =
-      «$block_parse_binary_inner_141$fuel» n cp value
+      «$block_parse_binary_inner_168$fuel» n cp value
         r.recursive r.consume r.error r.expr r.report min q r.op r.place := by
   obtain ⟨⟨a, exec⟩, ⟨b, fuel⟩⟩ := checkpoint_exact base p cp (insertionKind custom)
     before after events pos width

@@ -97,6 +97,7 @@ use @vesper/place-ir-lower::ast::{
     FnR,
     Hd,
     MATCH_OR_LIMIT,
+    MATCH_WRITABLE,
     PT_MUTABLE,
     PathR,
     Pm,
@@ -296,6 +297,7 @@ copy struct Binding {
     open: u64,
 }
 
+const EXTEND_SEQUENCE: Str = "extend";
 const EXTEND_FROM_SLICE: Str = "extend_from_slice";
 
 fn sequence_binding(in tc: Tc, expr: Ex) -> u64 {
@@ -364,7 +366,7 @@ fn check_sequence_unborrowed(inout tc: Tc, site: Ex) {
     }
 }
 
-fn check_region_extension(inout tc: Tc, in a: Ast, target: u64, arg: u64) {
+fn check_sequence_extension(inout tc: Tc, in a: Ast, target: u64, arg: u64) {
     let source = a.ex(arg);
     let mut base = arg;
     if source.kind == X_CALL {
@@ -390,7 +392,7 @@ fn check_region_extension(inout tc: Tc, in a: Ast, target: u64, arg: u64) {
             return;
         }
     }
-    projection_fault(inout tc, source, ProjectionError::Overlapping);
+    projection_fault(inout tc, source, ProjectionError::SelfExtension);
 }
 
 // One kind a use of an open binding settled to, or the hint it gives.
@@ -410,9 +412,16 @@ pub const REPLACE_OPERATION: Str = "replace";
 const CHUNK_SEQ_FINISH_OPERATION: Str = "ChunkSeq::finish";
 const PLACE_SECOND_ARG: u64 = 1;
 
+enum ConstantFaultKind: _ {
+    FixedKind = 0,
+    ConflictingUses = 1,
+    LiteralRange = 2,
+}
+
 copy struct ConstantTypeFault {
     start: u64,
     end: u64,
+    kind: u8,
 }
 
 enum UpdateError: _ {
@@ -464,6 +473,7 @@ enum ProjectionError: _ {
     TupleIndex = 15,
     FrozenSequence = 16,
     LiveSequenceView = 17,
+    SelfExtension = 18,
 }
 
 copy struct ProjectionFault {
@@ -814,7 +824,7 @@ fn note_lit_use(inout tc: Tc, pid: u64, ty: u32) {
 
 // Adds a hint for each open binding whose uses settled to exactly one kind
 // other than the default (`settled_kinds`); whether any was added.
-fn settle_lit_hints(inout tc: Tc) -> bool {
+fn settle_lit_hints(inout tc: Tc, in a: Ast) -> bool {
     let mut added = false;
     for i in 0..tc.lit_uses.len() {
         let u = match tc.lit_uses.try_get(i) {
@@ -844,6 +854,13 @@ fn settle_lit_hints(inout tc: Tc) -> bool {
         if one && first {
             tc.lit_hints.push(LitUse { pid: u.pid, ty: u.ty });
             added = true;
+        } else if first && !one && tc.constant_type_fault.is_none() {
+            let site = a.pt(u.pid);
+            tc.constant_type_fault = Option::Some(ConstantTypeFault {
+                start: site.s0,
+                end: site.s1,
+                kind: ConstantFaultKind::ConflictingUses,
+            });
         }
     }
     added
@@ -3555,7 +3572,26 @@ fn check_projection_fields(
     }
 }
 
+fn check_shared_box_write(inout tc: Tc, in a: Ast, id: u64, owner: bool) {
+    let mut place = a.ex(id);
+    while place.kind == X_FIELD || place.kind == X_INDEX {
+        place = a.ex(place.a);
+    }
+    let slot = sequence_binding(in tc, place);
+    if slot != NONE64 {
+        if let Option::Some(binding) = tc.env.try_get(slot) {
+            // A payload binding is local, with no projected parameter row.
+            if binding.pass == TyPass::In && (owner || binding.projected_param == NONE64) {
+                projection_fault(inout tc, place, ProjectionError::ReadOnly);
+            }
+        }
+    }
+}
+
 fn check_projection_access(inout tc: Tc, in a: Ast, id: u64, pass: u8) {
+    if pass == TyPass::Inout {
+        check_shared_box_write(inout tc, in a, id, false);
+    }
     if a.projs.is_empty() || tc.projection_fault.is_some() || id == tc.projection_child {
         return;
     }
@@ -4798,7 +4834,11 @@ pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8,
         && call_argument_is_place(in tc, in a, value)
         && projected_argument_pass(in tc, in a, pass, ty) == TyPass::Sink
     {
-        tc.passing_mode_fault = Option::Some((site, PassingFault::MissingSink, NONE32));
+        if borrowed_match_place(in tc, in a, value) {
+            projection_fault(inout tc, site, ProjectionError::Moving);
+        } else {
+            tc.passing_mode_fault = Option::Some((site, PassingFault::MissingSink, NONE32));
+        }
     }
 }
 
@@ -6672,6 +6712,37 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             } else {
                 check_owned_expr(inout tc, in a, val, exp)
             };
+            // A hint on `let y = x` constrains the same literal as x. If
+            // distinct uses have settled x and y to different integer kinds,
+            // binding y at its hint below would silently change x's kind.
+            // Only the final run has stable hints for the whole chain.
+            if !tc.lit_probe
+                && hint != NONE32
+                && vt != hint
+                && is_int_ty(in tc, vt)
+                && a.ex(val).kind == X_NAME
+                && tc.constant_type_fault.is_none()
+            {
+                let site = a.ex(val);
+                tc.constant_type_fault = Option::Some(ConstantTypeFault {
+                    start: site.s0,
+                    end: site.s1,
+                    kind: ConstantFaultKind::ConflictingUses,
+                });
+            }
+            if !tc.lit_probe && hint != NONE32 && tc.constant_type_fault.is_none() {
+                let site = a.ex(val);
+                if site.kind == X_LITERAL
+                    && (site.a == Lit::Int || site.a == Lit::WideInt)
+                    && !literal_fits(in tc, in a, val, hint)
+                {
+                    tc.constant_type_fault = Option::Some(ConstantTypeFault {
+                        start: site.s0,
+                        end: site.s1,
+                        kind: ConstantFaultKind::LiteralRange,
+                    });
+                }
+            }
             if base && vt != tc.never_ty {
                 if tc.types.kind(vt) != TyKind::Named
                     || tc.types.name(vt) != owner
@@ -6875,6 +6946,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         tc.sequence_match_subject = e.a;
         let vt = check_expr(inout tc, in a, e.a, tc.infer_ty);
         tc.sequence_match_subject = previous_subject;
+        let node = tc.types.node(vt);
+        let boxed = tc.world.box_active
+            && node.kind == TyKind::Named
+            && node.name == tc.world.k.box_
+            && node.n == 1;
+        if e.c == MATCH_WRITABLE {
+            check_shared_box_write(inout tc, in a, e.a, true);
+        }
         if !tc.sugar.policies.regions.is_empty() {
             let borrowed = borrowed_match_place(in tc, in a, e.a);
             check_value_place(inout tc, in a, e.a, vt, !borrowed);
@@ -6899,6 +6978,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             let base = tc.env.len();
             push_scope(inout tc);
             bind_pat(inout tc, in a, pt, vt);
+            if boxed && e.c != MATCH_WRITABLE && a.pt(pt).kind == Pat::Constructor {
+                for slot in base..tc.env.len() {
+                    if let Option::Some(local) = tc.env.try_get_mut(slot) {
+                        local.pass = TyPass::In;
+                    }
+                }
+            }
             if !a.first_match_row(e, i) {
                 if tc.or_pattern_fault.is_none()
                     && !match_bindings_agree(in tc, base, in bindings.as_slice())
@@ -8013,16 +8099,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             let chunk = tname == tc.world.k.chunk_seq || regional;
                             for ai in 0..e.n {
                                 let av = call_arg_expr(in a, e, ai);
-                                if regional
-                                    && (is_op(in tc, mname, in "extend")
-                                        || is_op(in tc, mname, in EXTEND_FROM_SLICE))
+                                if chunk
+                                    && (is_op(in tc, mname, in EXTEND_SEQUENCE)
+                                        || (regional && is_op(in tc, mname, in EXTEND_FROM_SLICE)))
                                 {
-                                    check_region_extension(inout tc, in a, ce.a, av);
+                                    check_sequence_extension(inout tc, in a, ce.a, av);
                                 }
                                 let pt = seq_arg_goal(inout tc, bt, mname, ai, e.n);
                                 let at = check_expr(inout tc, in a, av, pt);
                                 if regional
-                                    && (is_op(in tc, mname, in "extend")
+                                    && (is_op(in tc, mname, in EXTEND_SEQUENCE)
                                         || is_op(in tc, mname, in EXTEND_FROM_SLICE))
                                 {
                                     let source = tc.types.name(at);
@@ -8086,7 +8172,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 tc.bool_ty
                             } else if is_op(in tc, mname, in "push")
                                 || is_op(in tc, mname, in "clear")
-                                || is_op(in tc, mname, in "extend")
+                                || is_op(in tc, mname, in EXTEND_SEQUENCE)
                                 || (regional && is_op(in tc, mname, in EXTEND_FROM_SLICE))
                                 || is_op(in tc, mname, in "resize")
                                 || is_op(in tc, mname, in "truncate")
@@ -8356,7 +8442,11 @@ fn check_fixed_constant_initializer(inout tc: Tc, in a: Ast, f: FnR, actual: u32
         && a.ex(value.b).kind == X_LITERAL
         && conv_target_type(inout tc, n32(value.a)) == actual
     {
-        tc.constant_type_fault = Option::Some(ConstantTypeFault { start: value.s0, end: value.s1 });
+        tc.constant_type_fault = Option::Some(ConstantTypeFault {
+            start: value.s0,
+            end: value.s1,
+            kind: ConstantFaultKind::FixedKind,
+        });
     }
 }
 
@@ -8689,6 +8779,7 @@ fn check_fn_with_literal_typing(
     if tc.lit_open.is_empty() || !tc.lit_mismatch {
         return;
     }
+    let mut settled_fault = constant_type_fault;
     for _round in 0..LITERAL_PROBE_ROUNDS {
         undo_fn_run(inout tc, n_spans, n_calls, n_pairs);
         undo_trait_calls(inout tc, n_tcalls);
@@ -8709,7 +8800,12 @@ fn check_fn_with_literal_typing(
         tc.unresolved_call_fault = unresolved_call_fault;
         tc.projection_fault = projection_fault;
         check_fn_body(inout tc, in a, f);
-        if !settle_lit_hints(inout tc) {
+        let before = tc.constant_type_fault;
+        if !settle_lit_hints(inout tc, in a) {
+            // Ignore provisional conflicts until the hints reach a fixed point.
+            if before.is_none() {
+                settled_fault = tc.constant_type_fault;
+            }
             break;
         }
     }
@@ -8720,7 +8816,7 @@ fn check_fn_with_literal_typing(
     tc.region_fault = region_fault;
     tc.range_fault = range_fault;
     tc.sequence_view_fault = sequence_view_fault;
-    tc.constant_type_fault = constant_type_fault;
+    tc.constant_type_fault = settled_fault;
     tc.update_fault = update_fault;
     tc.guard_fault = guard_fault;
     tc.unary_fault = unary_fault;
@@ -9489,8 +9585,14 @@ pub fn typecheck_ast_traits(
         nmap: ChunkSeq::new[u32](),
     };
     if let Option::Some(fault) = tc.constant_type_fault {
-        region_errors
-            .extend(in "E0200 fixed literal kind differs from the constant's type at ".as_bytes());
+        let message = if fault.kind == ConstantFaultKind::ConflictingUses {
+            "E0200 conflicting integer kinds for aliases of the same literal at "
+        } else if fault.kind == ConstantFaultKind::LiteralRange {
+            "E0209 integer literal is outside the inferred kind's range at "
+        } else {
+            "E0200 fixed literal kind differs from the constant's type at "
+        };
+        region_errors.extend(in message.as_bytes());
         push_decimal(inout region_errors, fault.start);
         region_errors.extend(in "..".as_bytes());
         push_decimal(inout region_errors, fault.end);
@@ -9535,6 +9637,8 @@ pub fn typecheck_ast_traits(
             "E0300 a projected parameter requires a place at "
         } else if fault.kind == ProjectionError::Overlapping {
             "E0301 overlapping projected argument loans at "
+        } else if fault.kind == ProjectionError::SelfExtension {
+            "E0301 extend cannot read from the sequence it writes at "
         } else if fault.kind == ProjectionError::InvalidPath {
             "E0300 invalid projected parameter field at "
         } else if fault.kind == ProjectionError::DuplicatePath {

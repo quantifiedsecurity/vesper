@@ -116,6 +116,46 @@ fn handles_own_sequences_of_handles() {
 }
 
 #[test]
+fn graph_drops_owned_sequence_elements_last_to_first() {
+    // Observe the two Gain destructors. Keep the intervening Delay's real
+    // destructor so the allocation counter also checks its nested buffer.
+    static ORDER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    extern "C" fn record_gain(value: *const u64) {
+        // SAFETY: only the two Gain boxes use this drop slot. Their payload
+        // is a single word, still live until this callback returns.
+        let gain = unsafe { value.read() };
+        ORDER.lock().unwrap_or_else(|e| e.into_inner()).push(gain);
+    }
+    unsafe extern "C" {
+        fn vesper_widen_graph_new(result: *mut u64, k: i64, n: i64, tail: i64) -> i64;
+        fn vesper_widen_Graph_drop(value: *mut u64) -> i64;
+    }
+    settled(|| {
+        const GRAPH_WORDS: usize = 4;
+        const PROCS: usize = 0;
+        let mut graph = [0_u64; GRAPH_WORDS];
+        let drop_table = [record_gain as *const ()];
+        // SAFETY: the ABI v3 constructor fills the four Graph words. The
+        // first owns a sequence of one-word Box[dyn Proc] addresses. Only
+        // the vtable pointer at the start of each Gain block is replaced.
+        // No method is invoked, so only slot zero (drop) is read. The table
+        // lives through the synchronous drop of this exclusively owned graph.
+        unsafe {
+            vesper_widen_graph_new(graph.as_mut_ptr(), 2, 4, 0);
+            let procs = vesper_port_abi::seq_copy::<u64>(graph[PROCS]);
+            let [first, _, last] = procs.as_slice() else {
+                panic!("expected gain, delay, gain");
+            };
+            for block in [*first, *last] {
+                (block as *mut u64).write(drop_table.as_ptr() as u64);
+            }
+            vesper_widen_Graph_drop(graph.as_mut_ptr());
+        }
+        assert_eq!(*ORDER.lock().unwrap(), [3, 2]);
+    });
+}
+
+#[test]
 fn a_graph_of_boxed_objects_lives_in_vesper_across_calls() {
     settled(|| {
         // gain(2) -> delay(2) -> gain(3): the output is 6x the input of two

@@ -244,7 +244,7 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
 
 ## Command-line replays
 
-Each package under `tests/cli/` holds `data/cli.calls` and a `main` that calls
+Most packages under `tests/cli/` hold `data/cli.calls` and a `main` that calls
 `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
 `@vesper-test/cli` (`packages/vesper-test-cli`). `vesper-cli-tests` keeps a Rust
 test file only while some of its tests are not
@@ -261,6 +261,19 @@ directory of its own, holding the case's files, whose status, output and written
 answers of the Rust tool. A tool whose rows do not fit one package starts a session in each.
 The rows of `simd` name the x86_64 Linux host and those of `top` mask the digits of the host
 banner, so the tool replays run on x86_64 Linux.
+
+The verified-codegen replay
+checks the RV64 ELF header on every host. On Linux it also runs the binary
+when `qemu-riscv64` or `qemu-riscv64-static` is available on `PATH`.
+On x86-64 Linux it builds and runs the multi-module token runner and the
+tagged-stream fixture with the default optimizations and with `--no-opt`.
+
+Some tests assert a property of the output directly through
+`@vesper-test/blackbox`. For example, `tests/cli/lean-borrows` emits Lean
+for `data/inc.golden` and checks that the receiver read precedes the
+update in the extracted definition. A Rust test file can be removed when
+the Vesper suite covers all of its invocations, outputs and assertions.
+
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has

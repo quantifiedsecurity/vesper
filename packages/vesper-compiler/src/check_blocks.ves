@@ -2,8 +2,13 @@
 // No host ownership check substitutes for these source-language rules.
 // Blocks and control-flow expressions produce values, never places.
 // @verify ensures result.place == -1
-fn c_block(at: i64, env: CEnv, row: i64, loans: CEnv, depth: i64) -> CExpr
-    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_block(
+    at: i64,
+    env: CEnv,
+    row: i64,
+    loans: CEnv,
+    depth: i64
+) -> CExpr eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let start = c_token(at).start;
     let end = c_group(at, 0);
     let value = c_statements(c_take(at, lbrace_kind()), env, row, loans, depth + 1, start, end);
@@ -18,6 +23,120 @@ fn c_block(at: i64, env: CEnv, row: i64, loans: CEnv, depth: i64) -> CExpr
         value_start: value.value_start,
         value_end: value.value_end,
     }
+}
+
+// A single Fail row with an aborting raise clause. The continuation is
+// deliberately outside the supported subset, so a reference to it cannot
+// resolve as an ordinary binding.
+fn c_handle_fail(
+    at: i64,
+    env: CEnv,
+    row: i64,
+    loans: CEnv,
+    depth: i64
+) -> CExpr eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let effect = c_next(at);
+    let valid = if !c_word(effect, fail_word()) || row >= 0 {
+        c_unsupported(c_rule_effect(), at)
+    } else {
+        0
+    };
+    let payload = c_type(c_take(c_next(effect), lbracket_kind()), 0);
+    let valid = c_valid_type(payload.ty, effect, payload.next, 0);
+    let open = c_take(c_take(payload.next, rbracket_kind()), in_kind());
+    let body = c_block(open, env, effect, loans, depth + 1);
+    let arms = c_take(c_take(body.next, with_kind()), lbrace_kind());
+    let result = c_token(c_take(arms, return_kind()));
+    let normal = c_bind_name(body.env, result, body.ty, c_sink_pass());
+    let returned = c_expr(
+        c_take(result.end, fat_arrow_kind()),
+        normal,
+        c_consume_use(),
+        row,
+        loans,
+        depth + 1,
+        false
+    );
+    let valid = c_exhaust(returned.env, env.count, returned.env.count, result.start, returned.end);
+    let raise_at = c_take(returned.next, comma_kind());
+    let error = c_token(c_take(c_next(raise_at), lparen_kind()));
+    let resume = c_token(c_take(error.end, comma_kind()));
+    let valid = if !c_word(raise_at, c_raise_name())
+        || c_name(error, resume)
+        || c_lookup(body.env, resume, env.count) >= 0
+        || c_find(resume, fn_kind(), 0) >= 0
+    {
+        c_unsupported(c_rule_effect(), raise_at)
+    } else {
+        0
+    };
+    let abort = c_bind_name(body.env, error, payload.ty, c_sink_pass());
+    let handler = c_take(c_take(resume.end, rparen_kind()), fat_arrow_kind());
+    let raised = c_expr(handler, abort, c_consume_use(), row, loans, depth + 1, false);
+    let valid = c_exhaust(raised.env, env.count, raised.env.count, error.start, raised.end);
+    let close = if c_kind(raised.next) == comma_kind() {
+        c_next(raised.next)
+    } else {
+        raised.next
+    };
+    let end = c_take(close, rbrace_kind());
+    let ty = c_join_type(returned.ty, raised.ty, at, end);
+    let joined = c_join(
+        body.env,
+        c_truncate(returned.env, env.count),
+        c_truncate(raised.env, env.count),
+        0,
+        at,
+        end
+    );
+    c_result(ty, end, joined, at, end, -1)
+}
+
+fn c_range_loop(
+    at: i64,
+    env: CEnv,
+    row: i64,
+    loans: CEnv,
+    depth: i64
+) -> CExpr eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let name = c_token(c_next(at));
+    let first = c_take(c_take(c_next(at), lower_kind()), in_kind());
+    let lo = c_expr(first, env, c_consume_use(), row, loans, depth + 1, true);
+    let hi = c_expr(
+        c_take(
+            lo.next,
+            if c_kind(lo.next) == dot_dot_eq_kind() {
+                dot_dot_eq_kind()
+            } else {
+                dot_dot_kind()
+            }
+        ),
+        lo.env,
+        c_consume_use(),
+        row,
+        loans,
+        depth + 1,
+        true
+    );
+    let ty = c_join_type(lo.ty, hi.ty, first, hi.end);
+    let valid = if !c_integer(ty) {
+        c_error(c_e_type_mismatch(), first, hi.end)
+    } else {
+        0
+    };
+    // Keep the literal kind open until the loop variable is used. A bound
+    // from a binding must share the same constraint as the loop variable.
+    let ranged = c_constrain(hi.env, lo.ty, hi.ty);
+    let inner = c_bind_name(ranged, name, ty, c_sink_pass());
+    let body = c_block(hi.next, inner, row, loans, depth + 1);
+    let unit = CType { tag: c_unit_tag(), at: 0 };
+    let valid = c_expect_type(unit, body.ty, body.start, body.end);
+    let valid = if body.env.moved != hi.env.moved {
+        c_unsupported(c_rule_expression(), at)
+    } else {
+        0
+    };
+    c_result(unit, body.next, c_truncate(body.env, env.count), at, body.end, -1)
 }
 
 // @verify ensures result.place == -1
@@ -35,23 +154,49 @@ fn c_statements(
         c_result(CType { tag: c_unit_tag(), at: 0 }, at, env, start, end, -1)
     } else if c_kind(at) == rbrace_kind() {
         c_result(CType { tag: c_unit_tag(), at: 0 }, c_next(at), env, start, end, -1)
+    } else if c_word(at, for_word()) && c_kind(c_next(at)) == lower_kind() {
+        let loop_body = c_range_loop(at, env, row, loans, depth + 1);
+        c_statements(loop_body.next, loop_body.env, row, loans, depth, start, end)
     } else if c_kind(at) == let_kind() {
-        let pat = c_next(at);
+        let first = c_next(at);
+        let pat = if c_word(first, mut_word()) {
+            c_next(first)
+        } else {
+            first
+        };
         let next = c_pattern_end(pat);
         let annotation = if c_kind(next) == colon_kind() {
             c_type(c_next(next), 0)
         } else {
             CTypeAt { ty: CType { tag: -1, at: 0 }, next }
         };
-        let value = c_expr(
-            c_take(annotation.next, eq_kind()),
-            env,
-            c_consume_use(),
-            row,
-            loans,
-            depth + 1,
-            false,
-        );
+        let init = c_take(annotation.next, eq_kind());
+        let value = if annotation.ty.tag == c_sequence_tag()
+            && c_literal_name(
+                c_token(init),
+                c_chunk_seq_length(),
+                c_chunk_seq_head(),
+                c_chunk_seq_tail(),
+                0
+            )
+            && c_kind(c_next(init)) == colon_colon_kind()
+            && c_word(c_next(c_next(init)), c_new_method())
+            && c_kind(c_next(c_next(c_next(init)))) == lparen_kind()
+        {
+            let open = c_next(c_next(c_next(init)));
+            let done = c_take(c_next(open), rparen_kind());
+            c_result(annotation.ty, done, env, init, done, -1)
+        } else {
+            c_expr(
+                init,
+                env,
+                c_consume_use(),
+                row,
+                loans,
+                depth + 1,
+                false,
+            )
+        };
         let valid = if annotation.ty.tag >= 0 {
             c_valid_type(annotation.ty, value.start, value.end, 0)
         } else {
@@ -74,7 +219,7 @@ fn c_statements(
             } else {
                 value.ty
             },
-            value.env,
+            c_constrain(value.env, value.ty, annotation.ty),
             depth + 1,
         );
         c_statements(c_take(value.next, semi_kind()), binding.env, row, loans, depth, start, end)
@@ -95,8 +240,13 @@ fn c_statements(
 }
 
 // @verify ensures result.place == -1
-fn c_if(at: i64, env: CEnv, row: i64, loans: CEnv, depth: i64) -> CExpr
-    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_if(
+    at: i64,
+    env: CEnv,
+    row: i64,
+    loans: CEnv,
+    depth: i64
+) -> CExpr eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let start = c_token(at).start;
     let cond = c_expr(c_next(at), env, c_consume_use(), row, loans, depth + 1, true);
     let valid = c_expect_type(CType { tag: c_bool_tag(), at: 0 }, cond.ty, cond.start, cond.end);
@@ -110,23 +260,65 @@ fn c_if(at: i64, env: CEnv, row: i64, loans: CEnv, depth: i64) -> CExpr
     c_result(result_ty, b.next, c_join(cond.env, a.env, b.env, 0, start, b.end), start, b.end, -1)
 }
 
+fn c_option_coverage(
+    at: i64,
+    some: bool,
+    none: bool,
+    start: i64,
+    end: i64
+) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if c_kind(at) == rbrace_kind() {
+        if some && none {
+            0
+        } else {
+            c_error(c_e_non_exhaustive(), start, end)
+        }
+    } else {
+        let variant = if c_word(at, option_word()) {
+            c_take(c_next(at), colon_colon_kind())
+        } else {
+            at
+        };
+        let body = c_take(c_pattern_end(at), fat_arrow_kind());
+        let next = c_syntax_expr_end(body, 0);
+        let rest = if c_kind(next) == comma_kind() {
+            c_next(next)
+        } else {
+            next
+        };
+        c_option_coverage(
+            rest,
+            some || c_word(variant, some_word()),
+            none || c_word(variant, none_word()),
+            start,
+            end
+        )
+    }
+}
+
 // @verify ensures result.place == -1
-fn c_match(at: i64, env: CEnv, row: i64, loans: CEnv, depth: i64) -> CExpr
-    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_match(
+    at: i64,
+    env: CEnv,
+    row: i64,
+    loans: CEnv,
+    depth: i64
+) -> CExpr eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let start = c_token(at).start;
     let value = c_expr(c_next(at), env, c_consume_use(), row, loans, depth + 1, true);
     let end = c_group(value.next, 0);
     let arms = c_take(value.next, lbrace_kind());
-    let valid = if value.ty.tag != c_nominal_tag() {
+    let valid = if value.ty.tag == c_option_tag() {
+        c_option_coverage(arms, false, false, start, end)
+    } else if value.ty.tag == c_nominal_tag() {
+        let d = c_decl(c_find(c_token(value.ty.at), c_any_adt_kind(), 0));
+        if d.kind == enum_kind() {
+            c_coverage(c_next(d.body), arms, start, end)
+        } else {
+            0
+        }
+    } else {
         c_unsupported(c_rule_pattern(), at)
-    } else {
-        0
-    };
-    let d = c_decl(c_find(c_token(value.ty.at), c_any_adt_kind(), 0));
-    let valid = if d.kind == enum_kind() {
-        c_coverage(c_next(d.body), arms, start, end)
-    } else {
-        0
     };
     let result = c_match_arms(
         arms,

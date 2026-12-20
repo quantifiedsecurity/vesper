@@ -48,21 +48,23 @@ def sugarProfile : UInt8 := 1
 def specProfile : UInt8 := 2
 
 def rejection (d : Diags) (message : Array UInt8) : Tokens × Diags :=
-  ({ tokens_new 0 with rejected := true }, (diag_push d limitCode 0 0 message).2)
+  ({ tokens_new 0 with rejected := true },
+    (record_diag { d with text := message } limitCode 0 0 d.text.size.toUInt64).2)
 
 theorem rejection_facts (d : Diags) (message : Array UInt8) :
     let out := rejection d message
     out.1.rejected = true ∧ out.1.limited = false ∧ out.1.kind.size = 0 ∧
       out.1.start.size = 0 ∧ out.1.sym.size = 0 ∧
       out.2.code = d.code.push limitCode ∧ out.2.start = d.start.push 0 ∧
-      out.2.end = d.end.push 0 ∧ out.2.text = d.text ++ message := by
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+      out.2.end = d.end.push 0 ∧ out.2.text = message ∧
+      out.2.at = d.at.push (narrow d.text.size.toUInt64) := by
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 theorem emitted_bounded (b : Array UInt8) (d : Diags) (c : Bool) (profile : UInt8)
     (bytes rows errors : UInt64) (scan : ScanTokens) (report : ReportLimit) :
     bounded_tokens b d c profile bytes rows errors scan report =
       match firstFailure b.size.toUInt64 bytes rows errors with
-      | some f => rejection d (limitReport report #[] f)
+      | some f => rejection d (limitReport report d.text f)
       | none => scan d c profile rows errors := by
   simp [bounded_tokens, emitted_preflight, Id.run, pure]
   cases firstFailure b.size.toUInt64 bytes rows errors <;> rfl
@@ -150,7 +152,7 @@ theorem entry_tables (key : LexEntry) (r : LexerRun) (fits : r.src.size < 2^32)
     (d : Diags) (bytes rows errors : UInt64) (post : ScanDiagnostics) (report : ReportLimit) :
     let out := entryFunction key r.src d bytes rows errors (projectedScan r fits post) report
     match firstFailure r.src.size.toUInt64 bytes rows errors with
-    | some f => out = rejection d (limitReport report #[] f)
+    | some f => out = rejection d (limitReport report d.text f)
     | none => ScannedTable (configure r (entryClassified key) (entryProfile key) rows errors) d out.1 := by
   dsimp only
   rw [entry_arguments, emitted_bounded]
@@ -237,7 +239,7 @@ theorem entry_accepted_iff (key : LexEntry) (r : LexerRun) (fits : r.src.size < 
   cases test : firstFailure r.src.size.toUInt64 bytes rows errors with
   | some f =>
     rw [test] at facts
-    change out = rejection d (limitReport report #[] f) at facts
+    change out = rejection d (limitReport report d.text f) at facts
     rw [facts, (rejection_facts ..).1]
     simp
   | none =>

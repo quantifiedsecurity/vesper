@@ -177,8 +177,11 @@ theorem push_exact (base : LabelPass) (d : Diags) (code : UInt8)
       obtain ⟨q,rfl⟩ : ∃ q, n = q + pushEntry := ⟨_, (Nat.sub_add_cancel h).symm⟩
       exact (push_room base q d code a b m cap full).2
 
-def parserMessage (p : P) (kind limit : UInt64) (report : ReportLimit) :=
-  (limit_message (Array.emptyWithCapacity 0) kind limit p.src.size.toUInt64 report).2
+def parserMessage (p : P) (kind limit : UInt64) (report : ReportLimit) (buf : Array UInt8) :=
+  (limit_message buf kind limit p.src.size.toUInt64 report).2
+
+def reported (p : P) (kind limit : UInt64) (report : ReportLimit) (d : Diags) :=
+  { d with text := parserMessage p kind limit report d.text }
 
 def halted (p : P) (kind : UInt64) (diags : Diags) :=
   { p with halted := true, halt_kind := kind, d := diags }
@@ -192,26 +195,27 @@ theorem halt_call (labels : LabelPass) (skip : Skipping) (n : Nat)
     (p : P) (kind limit : UInt64) (report : ReportLimit) (live : p.halted = false)
     (diags : Diags) (q : P)
     (write : limitedPush labels n p.d limitCode (parse_cur_start p) (parse_cur_start p)
-        (parserMessage p kind limit report) p.max_diag = ((),diags))
+        #[] p.max_diag = ((),diags))
     (writeFuel : «diag_push_limit$fuel» (m := Option) n p.d limitCode
-        (parse_cur_start p) (parse_cur_start p) (parserMessage p kind limit report) p.max_diag = some ((),diags))
-    (drain : opend (drainLoop skip n) (halted p kind diags) = ((),q))
-    (drainFuel : «drain_events$fuel» (m := Option) n (halted p kind diags) = some ((),q)) :
+        (parse_cur_start p) (parse_cur_start p) #[] p.max_diag = some ((),diags))
+    (drain : opend (drainLoop skip n) (halted p kind (reported p kind limit report diags)) = ((),q))
+    (drainFuel : «drain_events$fuel» (m := Option) n (halted p kind (reported p kind limit report diags)) = some ((),q)) :
     exhaustion labels skip n p kind limit report = ((),q) ∧
     «exhaust$fuel» (m := Option) (n+exhaustEntry) p kind limit report = some ((),q) := by
   simp only [exhaustion, openj, «exhaust$fuel», «$block_exhaust_0$fuel»,
     «$block_exhaust_2$fuel», «$block_exhaust_3$fuel», exhaustEntry, live, Bool.false_eq_true, ite_false,
     Id.run, pure]
-  unfold parserMessage limitCode at write writeFuel
-  unfold halted at drain drainFuel
-  simp only [write, writeFuel, drain, drainFuel, Bind.bind, Option.bind, and_self]
+  unfold limitCode at write writeFuel
+  have emptyText : "".toUTF8.data = #[] := by rfl
+  unfold halted reported parserMessage at drain drainFuel
+  simp only [emptyText, write, writeFuel, drain, drainFuel, Bind.bind, Option.bind, and_self]
 
 def Exhausted (p : P) (kind limit : UInt64) (report : ReportLimit) (q : P) : Prop :=
   if p.halted then q = p else
     ∃ u, RetainedDiagnostics p.d p.max_diag u ∧
       let loc := parse_cur_start p
-      let updated := (diag_push u limitCode loc loc (parserMessage p kind limit report)).2
-      Drains (halted p kind updated) q
+      let updated := (diag_push u limitCode loc loc #[]).2
+      Drains (halted p kind (reported p kind limit report updated)) q
 
 theorem exhaust_exact (labels : LabelPass) (skip : Skipping) (p : P)
     (kind limit : UInt64) (report : ReportLimit) :
@@ -230,10 +234,11 @@ theorem exhaust_exact (labels : LabelPass) (skip : Skipping) (p : P)
       rfl
   | false =>
     let loc := parse_cur_start p
-    let msg := parserMessage p kind limit report
+    let msg : Array UInt8 := #[]
     obtain ⟨u,kept,⟨a,write⟩,⟨b,writeFuel⟩⟩ := push_exact labels p.d limitCode loc loc msg p.max_diag
     let updated := (diag_push u limitCode loc loc msg).2
-    obtain ⟨q,path,⟨c,drain⟩,⟨e,drainFuel⟩⟩ := drain_exact skip (halted p kind updated)
+    obtain ⟨q,path,⟨c,drain⟩,⟨e,drainFuel⟩⟩ :=
+      drain_exact skip (halted p kind (reported p kind limit report updated))
     let bound := max (max a b) (max c e)
     have runs := fun (n : Nat) (h : n ≥ bound) =>
       halt_call labels skip n p kind limit report live updated q

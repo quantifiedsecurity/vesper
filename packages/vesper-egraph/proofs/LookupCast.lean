@@ -250,9 +250,9 @@ theorem cast_dispatch (next : Infix65) (n : Nat) (cp min : UInt64)
   infixDispatch next lhs cp r.recursive r.consume r.error r.expr r.report min p r.op r.place =
     (if done then (lhs,p) else next lhs 0 0 k false true castPower cp
       r.recursive r.consume r.error r.expr r.report min p r.op r.place) ∧
-  «$block_parse_binary_inner_37$fuel» (m := Option) (n+dispatchCost 0 true done) lhs cp
+  «$block_parse_binary_inner_64$fuel» (m := Option) (n+dispatchCost 0 true done) lhs cp
     r.recursive r.consume r.error r.expr r.report min p r.op r.place =
-    (if done then some (lhs,p) else «$block_parse_binary_inner_65$fuel» n lhs 0 0 k false true castPower cp
+    (if done then some (lhs,p) else «$block_parse_binary_inner_92$fuel» n lhs 0 0 k false true castPower cp
       r.recursive r.consume r.error r.expr r.report min p r.op r.place) := by
   have act := infix_dispatch next n cp min lhs r p
   obtain ⟨cast, opt, _⟩ := cast_flags op

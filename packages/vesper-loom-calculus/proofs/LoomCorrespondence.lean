@@ -6491,10 +6491,21 @@ def runComplete (o : OtherOrders) (f : Nat) :=
 
 theorem complete_both (o : OtherOrders) (b l v result out : L) (da : UInt64)
     (idx : IndexRuns (.build b) l) (propagated : Runs (.entry l) v)
+    (frame : fixed v = fixed l)
     (final : Both (fun f => runChecks f v) (fun f => «final_checks$fuel» f v) ((), result))
     (finish : Both (fun f => runFinish o f result da)
       (fun f => «finish_snapshot$fuel» f result da) ((), out)) :
     Both (fun f => runComplete o f b da) (fun f => «complete_snapshot$fuel» f b da) ((), out) := by
+  have fields := congrArg (fun base : L => {base with
+    queue := v.queue
+    queued := v.queued
+    rrow := v.rrow
+    hasn := v.hasn
+    nc := v.nc
+    np := v.np
+    plist := v.plist
+    pstart := v.pstart}) frame.symm
+  dsimp only [fixed] at fields
   obtain ⟨i, index⟩ := idx
   have closure : Both (fun f => execute f (.entry l))
       (fun f => «propagate$fuel» f l) ((), v) := ⟨propagated.code, propagated.proof⟩
@@ -6507,7 +6518,7 @@ theorem complete_both (o : OtherOrders) (b l v result out : L) (da : UInt64)
     have r := rj (f + k) (by unfold k; omega)
     have s := rx (f + k) (by unfold k; omega)
     have t := ry (f + k) (by unfold k; omega)
-    simp only [runComplete, openy, a, r, s, t]
+    simp only [runComplete, openy, a, r, fields, s, t]
     rfl
   · have a : «reverse_index$fuel» (m := Option) (f + k) b = some ((), l) :=
       (index (f + k) (by unfold k; omega)).2
@@ -6515,7 +6526,7 @@ theorem complete_both (o : OtherOrders) (b l v result out : L) (da : UInt64)
     have s := cx (f + k) (by unfold k; omega)
     have t := cy (f + k) (by unfold k; omega)
     rw [← Nat.add_assoc]
-    simp only [«complete_snapshot$fuel», Bind.bind, Option.bind, a, r, s, t]
+    simp only [«complete_snapshot$fuel», Bind.bind, Option.bind, a, r, fields, s, t]
     rfl
 
 
@@ -6552,7 +6563,15 @@ theorem checked_complete {b : L} (ok : Declarations b) (space : roomForNodes b)
   rw [len] at finish
   obtain ⟨fit, allocated⟩ := room added reports
   obtain ⟨out, s, done, post⟩ := finish fit allocated
-  exact ⟨added, out, s, reports, decision, names, complete_both o b l v result out da index run final done, post⟩
+  obtain ⟨l', idx, _, valid⟩ := forward_input (declaration_input ok)
+  have same : l' = l := by
+    obtain ⟨i, first⟩ := idx
+    obtain ⟨j, second⟩ := index
+    exact congrArg Prod.snd (((first (i+j) (by omega)).1).symm.trans (second (i+j) (by omega)).1)
+  subst l'
+  obtain ⟨u, other, frame, _, _⟩ := emitted_closure valid
+  rw [other.unique run] at frame
+  exact ⟨added, out, s, reports, decision, names, complete_both o b l v result out da index run frame final done, post⟩
 
 end
 
@@ -7808,6 +7827,12 @@ theorem dense_fields {b l : L} {caps : Bool} {n : UInt64}
   rw [eq] at h
   exact h
 
+def initializedFields (b out : L) : L :=
+  { b with
+    ea := out.ea, eb := out.eb, frow := out.frow, hasn := out.hasn
+    nfirst := out.nfirst, nrow := out.nrow, queue := out.queue, queued := out.queued
+    reach := out.reach, rrow := out.rrow, nc := out.nc, nf := out.nf }
+
 theorem prepare_step (mark : L → Bool → Unit × L) (denseFn : L → Bool → UInt64 × L)
     (initFn : L → UInt64 → Unit × L) (b : L) :
     openZ mark denseFn initFn b b.np =
@@ -7815,7 +7840,8 @@ theorem prepare_step (mark : L → Bool → Unit × L) (denseFn : L → Bool →
       let c := denseFn x true
       let y := (mark { denseFields x c.2 with nc := c.1 } false).2
       let l := denseFn y false
-      ((), (initFn { denseFields y l.2 with nf := l.1 } b.np).2) := by
+      let base := { denseFields y l.2 with nf := l.1 }
+      ((), initializedFields base (initFn base b.np).2) := by
   rfl
 
 theorem prepare_check {m : Type → Type} [Monad m] [VesperDiverge m] (f : Nat) (b : L) :
@@ -7824,8 +7850,9 @@ theorem prepare_check {m : Type → Type} [Monad m] [VesperDiverge m] (f : Nat) 
       let c ← «dense$fuel» f x.2 true
       let y ← «mark_universe$fuel» f { denseFields x.2 c.2 with nc := c.1 } false
       let l ← «dense$fuel» f y.2 false
-      let out ← «initialize_rows$fuel» f { denseFields y.2 l.2 with nf := l.1 } b.np
-      pure ((), out.2)) := by
+      let base := { denseFields y.2 l.2 with nf := l.1 }
+      let out ← «initialize_rows$fuel» f base b.np
+      pure ((), initializedFields base out.2)) := by
   rfl
 
 
@@ -7850,6 +7877,7 @@ theorem prepare_both (b x c y l : L) (nc nf : UInt64)
     specialize rn (f + k) (by unfold k; omega)
     specialize rp (f + k) (by unfold k; omega)
     simp only [prepareCode, prepare_step, ri, rj, dense_fields d, rm, rn, dense_fields g, rp]
+    rfl
   · specialize ci (f + k) (by unfold k; omega)
     specialize cj (f + k) (by unfold k; omega)
     specialize cm (f + k) (by unfold k; omega)

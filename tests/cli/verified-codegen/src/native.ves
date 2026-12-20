@@ -1,0 +1,116 @@
+// Give each mode its own directory. A failed build cannot reuse a previous
+// executable and an accidental infinite loop fails at the process timeout.
+use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-std/fs::{IoError, write_stderr};
+
+const SCRATCH_PARENT: Str = "/tmp";
+const OUTPUT: Str = "/program";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 65536;
+const BUILD: Str = "build";
+const NO_OPT: Str = "--no-opt";
+const CODEGEN: Str = "--codegen";
+const VERIFIED: Str = "verified";
+const OUTPUT_FLAG: Str = "-o";
+const OPTIMIZED_FAILURE: Str = " failed verified build or execution (optimized)\n";
+const PLAIN_FAILURE: Str = " failed verified build or execution (--no-opt)\n";
+
+fn exits_with(sink command: CommandSpec, expected: i64) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let output = match run(sink command) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && status.code == expected && !output.truncated {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+fn build_and_run(
+    in compiler: Str,
+    in source: Str,
+    in directory: Str,
+    optimize: bool,
+    expected: i64,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut program = String::new();
+    program.push_str(in directory);
+    program.push_str(in OUTPUT);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in directory, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in BUILD) != Result::Ok(())
+        || add_arg(inout spec, in source) != Result::Ok(())
+        || (!optimize && add_arg(inout spec, in NO_OPT) != Result::Ok(()))
+        || add_arg(inout spec, in CODEGEN) != Result::Ok(())
+        || add_arg(inout spec, in VERIFIED) != Result::Ok(())
+        || add_arg(inout spec, in OUTPUT_FLAG) != Result::Ok(())
+        || add_arg(inout spec, in program.as_str()) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    if !exits_with(sink spec, 0) {
+        return false;
+    }
+    match prepare(in program.as_str(), in directory, limits) {
+        Result::Ok(executable) => exits_with(sink executable, expected),
+        Result::Err(_) => false,
+    }
+}
+
+pub fn check_both_modes(
+    in compiler: Str,
+    in repo: Str,
+    in fixture: Str,
+    expected: i64
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut source = String::new();
+    source.push_str(in repo);
+    source.push_str(in fixture);
+    for optimize in [true, false] {
+        let scratch = match open(in SCRATCH_PARENT) {
+            Result::Ok(scratch) => scratch,
+            Result::Err(_) => return false,
+        };
+        let directory = path(in scratch);
+        let ok = build_and_run(
+            in compiler,
+            in source.as_str(),
+            in directory.as_str(),
+            optimize,
+            expected
+        );
+        let cleaned = close(sink scratch);
+        if !ok {
+            let detail = if optimize {
+                OPTIMIZED_FAILURE
+            } else {
+                PLAIN_FAILURE
+            };
+            handle Fail[IoError] in {
+                write_stderr(in fixture.as_bytes());
+                write_stderr(in detail.as_bytes());
+            } with {
+                return _ => (),
+                raise(_, _) => (),
+            }
+            return false;
+        }
+        if cleaned != Result::Ok(()) {
+            return false;
+        }
+    }
+    true
+}

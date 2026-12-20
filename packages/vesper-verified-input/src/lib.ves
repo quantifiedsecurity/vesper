@@ -15,6 +15,7 @@
 // reads); the functions' generics and the calls' type arguments come from the
 // checker's call table.
 
+use @vesper/ast::Ast;
 use @vesper/check-data::input::put_world;
 use @vesper/check-data::names::REGION_OPERATIONS;
 use @vesper/check-data::util::{put_text_words, return_vector, take_vector, u64_at, w};
@@ -262,9 +263,28 @@ pub fn verified_input_source(
     inout r#out: ChunkSeq[u8],
     inout code: u64,
 ) -> u64 {
+    let (module, lowered_generators) = match verified_source_module(in source, ast_optimize) {
+        Option::Some(module) => module,
+        Option::None => return INPUT_LOWERING_DECLINED,
+    };
+    verified_input_of(
+        in source,
+        in module,
+        lowered_generators,
+        in entry,
+        arch,
+        os,
+        protocol,
+        optimize_first,
+        inout r#out,
+        inout code,
+    )
+}
+
+pub fn verified_source_module(in source: Str, ast_optimize: bool) -> Option[(Ast, bool)] {
     let (parsed, lowered_generators) = match lower_source_generators(in source) {
         Option::Some(pair) => pair,
-        Option::None => return INPUT_LOWERING_DECLINED,
+        Option::None => return Option::None,
     };
     // As the driver, which lowers the AST optimizer's rewrite when it
     // changed an expression (`vesper build` always runs it).
@@ -276,7 +296,7 @@ pub fn verified_input_source(
         };
         let typed = match typed_opt {
             Option::Some(t) => t,
-            Option::None => return INPUT_LOWERING_DECLINED,
+            Option::None => return Option::None,
         };
         let (optimized, changed) = optimize_checked(
             sink typed.ast,
@@ -288,12 +308,29 @@ pub fn verified_input_source(
         } else {
             match lower_source_generators(in source) {
                 Option::Some((a, _)) => a,
-                Option::None => return INPUT_LOWERING_DECLINED,
+                Option::None => return Option::None,
             }
         }
     } else {
         parsed
     };
+    Option::Some((module, lowered_generators))
+}
+
+// The source is the span table for this module. In a package it is the
+// joined source, which cannot be reparsed as a standalone file.
+fn verified_input_of(
+    in source: Str,
+    in module: Ast,
+    lowered_generators: bool,
+    in entry: Str,
+    arch: u64,
+    os: u64,
+    protocol: u64,
+    optimize_first: bool,
+    inout r#out: ChunkSeq[u8],
+    inout code: u64,
+) -> u64 {
     if !lowered_generators {
         match tensor_module_of(in module) {
             TensorModule::NotTensor => {},
@@ -311,6 +348,20 @@ pub fn verified_input_source(
         Option::Some(l) => l,
         Option::None => return INPUT_LOWERING_DECLINED,
     };
+    encode_program(sink l, in calls, in entry, arch, os, protocol, optimize_first, inout r#out)
+}
+
+fn encode_program(
+    sink lowered: L,
+    in calls: ChunkSeq[u64],
+    in entry: Str,
+    arch: u64,
+    os: u64,
+    protocol: u64,
+    optimize_first: bool,
+    inout r#out: ChunkSeq[u8],
+) -> u64 {
+    let mut l = lowered;
     if optimize_first && !optimize(inout l) {
         return INPUT_OPTIMIZER_DECLINED;
     }
@@ -432,11 +483,12 @@ const SUMMARY_NEWLINE: u8 = 10;
 // `summary`, or a decline of `verified_input_source`.
 pub fn verified_executable(
     in source: Str,
+    in module: Ast,
+    lowered_generators: bool,
     in entry: Str,
     arch: u64,
     os: u64,
     protocol: u64,
-    ast_optimize: bool,
     optimize_first: bool,
     inout summary: ChunkSeq[u8],
     inout object: ChunkSeq[u8],
@@ -444,13 +496,14 @@ pub fn verified_executable(
     inout code: u64,
 ) -> u64 {
     let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let status = verified_input_source(
+    let status = verified_input_of(
         in source,
+        in module,
+        lowered_generators,
         in entry,
         arch,
         os,
         protocol,
-        ast_optimize,
         optimize_first,
         inout input,
         inout code,
@@ -458,6 +511,49 @@ pub fn verified_executable(
     if status != INPUT_BUILT {
         return status;
     }
+    emit_verified(in input, inout summary, inout object, inout code_size)
+}
+
+// The Stage 2 checker already resolved the complete set of poll targets.
+// Keep the same certificate requirement and emission pipeline as scalar input.
+pub fn verified_stream_executable(
+    sink lowered: L,
+    in calls: ChunkSeq[u64],
+    in entry: Str,
+    arch: u64,
+    os: u64,
+    protocol: u64,
+    optimize_first: bool,
+    inout summary: ChunkSeq[u8],
+    inout object: ChunkSeq[u8],
+    inout code_size: ChunkSeq[u8],
+) -> u64 {
+    let mut input = ChunkSeq::new[u8]();
+    // Read forwarding cannot handle boxes. Tagged streams have already
+    // eliminated dynamic boxes, but the front end retains the source flag.
+    let forward = optimize_first && !lowered.ctx.world.box_active;
+    let status = encode_program(
+        sink lowered,
+        in calls,
+        in entry,
+        arch,
+        os,
+        protocol,
+        forward,
+        inout input,
+    );
+    if status != INPUT_BUILT {
+        return status;
+    }
+    emit_verified(in input, inout summary, inout object, inout code_size)
+}
+
+fn emit_verified(
+    in input: ChunkSeq[u8],
+    inout summary: ChunkSeq[u8],
+    inout object: ChunkSeq[u8],
+    inout code_size: ChunkSeq[u8],
+) -> u64 {
     let words = compile_bytes(in input.as_slice());
     let at = unpack(in words.as_slice(), 0, inout summary);
     if starts_with(in summary.as_slice(), in "error: ".as_bytes()) {

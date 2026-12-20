@@ -5728,9 +5728,14 @@ theorem enqueue_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : Gr
       head parent src.pkg src.item b g gi) result := by
   obtain ⟨run, cost, fuel⟩ := tail
   obtain ⟨start, visit⟩ := (emitted_enqueue z.rules.find b target parent).2
+  have frame : let next := (runEnqueue z.rules.find b target parent).2
+               {b with par_pkg := next.par_pkg, par_item := next.par_item, par_parent := next.par_parent, q := next.q} = next := by
+    rw [(emitted_enqueue z.rules.find b target parent).1]
+    split <;> rfl
   constructor
   · simp only [enqueueEdge, «open_$block_requirements_in_31», «open_$block_requirements_in_40»,
       Id.run, pure]
+    erw [frame]
     exact run
   · refine ⟨start + cost + enqueueEdgeCost, ?_⟩
     intro f enough
@@ -5740,6 +5745,7 @@ theorem enqueue_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : Gr
     rw [total]
     simp only [«$block_requirements_in_31$fuel», «$block_requirements_in_40$fuel», ready,
       Option.bind_eq_bind, Option.bind_some]
+    rw [frame]
     exact fuel spare (by unfold spare; omega)
 
 abbrev callEdgeCost : Nat := 3

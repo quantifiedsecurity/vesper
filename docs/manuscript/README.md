@@ -69,8 +69,13 @@ then verify the compiled PDF:
 
 ```sh
 aspect manuscript test
+aspect manuscript check-layout
 aspect manuscript verify -- --typst /path/to/typst --lean /path/to/lean --vesper /path/to/vesper
 ```
+
+`check-layout` checks the published PDF against the source and reports
+page, bookmark, link and listing counts. Only full verification runs the
+Lean kernel audit.
 
 Verification compares the rendered Lean blocks with their source fences. It
 checks the displayed declaration headers against the cited Lean sources and

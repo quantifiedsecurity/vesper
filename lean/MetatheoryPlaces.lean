@@ -2931,10 +2931,39 @@ theorem branch_disagreement_rejected (G2 : Pcg) :
 
 end Examples
 
+/-! ## Exclusive box projection
+
+Represent a box by a linear handle paired with its current payload. The
+left child models the owner token and the right child the dereference
+edge. Only the latter is exposed through the payload borrow. This models
+ownership and disjointness, independently of the physical heap layout.
+-/
+
+def ownedBox (owner : Nat) (payload : Val) : Val := .pair (.hdl owner) payload
+
+def derefBox (p : Path) : Path := true :: p
+
+theorem box_deref_inout_preserves_owner {owner : Nat} {payload replacement : Val}
+    {payloadTy fieldTy : Ty} {p : Path}
+    (typed : VT payload payloadTy) (focus : VT (payload.at p) fieldTy)
+    (newValue : VT replacement fieldTy)
+    (unique : payload.cnt owner = 0) (fresh : replacement.cnt owner = 0) :
+    let updated := (ownedBox owner payload).set (derefBox p) replacement
+    updated.at [false] = .hdl owner ∧ updated.cnt owner = 1 ∧
+    VT updated (.pair .hdl payloadTy) ∧ updated.at (derefBox p) = replacement ∧
+    ∀ q, ¬ Ovl p q → updated.at (derefBox q) = payload.at q := by
+  have valid := valid_of_vt_at focus
+  have count := cnt_set owner replacement valid
+  have absent : (payload.set p replacement).cnt owner = 0 := by omega
+  refine ⟨rfl, ?_, ⟨trivial, vt_replace typed focus newValue⟩,
+    at_set_same replacement valid, fun q h => at_set_disj payload replacement h⟩
+  simp [ownedBox, derefBox, Val.set, Val.cnt, absent]
+
 end Vesper.Metatheory.Places
 
 
 /-! ## Axiom audit: every theorem above, checked by `tests/metatheory_places.rs`. -/
+#print axioms Vesper.Metatheory.Places.box_deref_inout_preserves_owner
 
 #print axioms Vesper.Metatheory.Places.Mode.le_refl
 #print axioms Vesper.Metatheory.Places.Mode.le_trans

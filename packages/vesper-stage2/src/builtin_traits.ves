@@ -1,33 +1,18 @@
-// The builtin `Eq`, `Ord` and `Hash` traits of the Rust frontend
-// (src/pact_frontend/builtin_traits.rs) as source text for Stage 2's
-// loader: the fixed prelude (`Ordering`, the three traits, the hash
-// helpers and the scalar, unit and tuple conformances) and the derived
-// conformance requested by `@derive(Ord)` or `impl Ord for Point {}`.
-//
-// The Rust frontend parses the same text (`items`), so the generated
-// functions (`impl$Ord.Point$cmp`, ...) have the bodies Rust's have. The
-// prelude goes into the loader's generated module; a derived conformance
-// is appended to the text of the module that asks for it, where the
-// struct's name resolves as it does there.
+// The fixed trait definitions and instances belong to @vesper-std/core.
+// Only derived conformances are generated here, in the declaring module
+// where the struct and its fields resolve.
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{ConfNode, TraitRefNode, TypeNode, none as ast_none};
 use @vesper/ast::lower::lower_source;
+use @vesper-std/core::{core_traits_source as builtin_traits_source};
 
 const FNV_OFFSET: Str = "14695981039346656037";
-const FNV_PRIME: Str = "1099511628211";
 const HASH_MIX: Str = "vesper_builtin_hash_mix";
-const HELPER: Str = "vesper_builtin_";
-const I64_WORD: Str = "vesper_builtin_i64_word";
-// The largest tuple arity with builtin conformances.
-const MAX_TUPLE: u64 = 4;
-// The smallest one.
-const MIN_TUPLE: u64 = 2;
 
 // Separates the components of a conformance's `lhs`/`rhs` lists.
 const B_SEP: u8 = 0;
-const B_ZERO: u8 = 48;
 const B_TAB: u8 = 9;
 const B_LF: u8 = 10;
 const B_CR: u8 = 13;
@@ -79,11 +64,6 @@ fn ident_byte(b: u8) -> bool {
 
 fn put(inout r#out: ChunkSeq[u8], in s: Str) {
     r#out.extend(in s.as_bytes());
-}
-
-// The digit of `d` (below 10).
-fn put_digit(inout r#out: ChunkSeq[u8], d: u64) {
-    r#out.push(B_ZERO +% wrapping_u8(d));
 }
 
 // The code tokens of `src`, as `starts[i]..ends[i]`: identifiers (letters,
@@ -325,172 +305,8 @@ pub fn builtin_trait_use(in src: Slice[u8]) -> (bool, bool) {
     (named, false)
 }
 
-// `fn vesper_builtin_<t>_bits`: a scalar's bits as a u64, one binary digit
-// per step.
-fn put_bits_helper(inout r#out: ChunkSeq[u8], in t: Str) {
-    put(inout r#out, "fn ");
-    put(inout r#out, HELPER);
-    put(inout r#out, t);
-    put(inout r#out, "_bits(x: ");
-    put(inout r#out, t);
-    put(inout r#out, ", acc: u64, weight: u64) -> u64 { if x == 0 { acc } else { ");
-    put(inout r#out, HELPER);
-    put(inout r#out, t);
-    put(
-        inout r#out,
-        "_bits(x / 2, if x % 2 == 1 { wrapping_add(acc, weight) } else { acc }, wrapping_mul(weight, 2)) } }\n",
-    );
-}
-
-// The `Eq`, `Ord` and `Hash` conformances of scalar `s`.
-fn put_scalar(inout r#out: ChunkSeq[u8], in s: Str) {
-    let is_bool = same(in s.as_bytes(), in "bool");
-    put(inout r#out, "impl Eq for ");
-    put(inout r#out, s);
-    put(inout r#out, " { fn eq(in self, in other: ");
-    put(inout r#out, s);
-    put(inout r#out, ") -> bool { self == other } }\n");
-    put(inout r#out, "impl Ord for ");
-    put(inout r#out, s);
-    put(inout r#out, " { fn cmp(in self, in other: ");
-    put(inout r#out, s);
-    put(inout r#out, ") -> Ordering { ");
-    if is_bool {
-        put(inout r#out, "if self == other { Equal } else if other { Less } else { Greater }");
-    } else {
-        put(
-            inout r#out,
-            "if self < other { Less } else if self == other { Equal } else { Greater }",
-        );
-    }
-    put(inout r#out, " } }\n");
-    put(inout r#out, "impl Hash for ");
-    put(inout r#out, s);
-    put(inout r#out, " { fn hash(in self) -> u64 { ");
-    put(inout r#out, HASH_MIX);
-    put(inout r#out, "(");
-    put(inout r#out, FNV_OFFSET);
-    put(inout r#out, ", ");
-    if is_bool {
-        put(inout r#out, "if self { 1 } else { 0 }");
-    } else if same(in s.as_bytes(), in "i64") {
-        put(inout r#out, I64_WORD);
-        put(inout r#out, "(self)");
-    } else if same(in s.as_bytes(), in "u64") {
-        put(inout r#out, "self");
-    } else {
-        put(inout r#out, HELPER);
-        put(inout r#out, s);
-        put(inout r#out, "_bits(self, 0, 1)");
-    }
-    put(inout r#out, ") } }\n");
-}
-
-struct ConformanceText {
-    head: ChunkSeq[u8],
-    ty: ChunkSeq[u8],
-    lhs: ChunkSeq[u8],
-    rhs: ChunkSeq[u8],
-    wheres: ChunkSeq[u8],
-    body: ChunkSeq[u8],
-}
-
-fn conformance_text() -> ConformanceText {
-    ConformanceText {
-        head: ChunkSeq::new[u8](),
-        ty: ChunkSeq::new[u8](),
-        lhs: ChunkSeq::new[u8](),
-        rhs: ChunkSeq::new[u8](),
-        wheres: ChunkSeq::new[u8](),
-        body: ChunkSeq::new[u8](),
-    }
-}
-
-// The fixed prelude of `builtin_traits::items`, in its order.
 pub fn append_builtin_prelude(inout r#out: ChunkSeq[u8]) {
-    put(inout r#out, "copy enum Ordering { Less, Equal, Greater }\n");
-    put(inout r#out, "trait Eq { fn eq(in self, in other: Self) -> bool; }\n");
-    put(inout r#out, "trait Ord { fn cmp(in self, in other: Self) -> Ordering; }\n");
-    put(inout r#out, "trait Hash { fn hash(in self) -> u64; }\n");
-    put(inout r#out, "fn ");
-    put(inout r#out, HASH_MIX);
-    put(inout r#out, "(h: u64, v: u64) -> u64 { wrapping_mul(wrapping_add(h, v), ");
-    put(inout r#out, FNV_PRIME);
-    put(inout r#out, ") }\n");
-    put_bits_helper(inout r#out, "u8");
-    put_bits_helper(inout r#out, "u32");
-    put_bits_helper(inout r#out, "i64");
-    put(inout r#out, "fn ");
-    put(inout r#out, I64_WORD);
-    put(inout r#out, "(x: i64) -> u64 { if x < 0 { wrapping_add(");
-    put(inout r#out, HELPER);
-    put(
-        inout r#out,
-        "i64_bits(wrapping_add(wrapping_add(x, 9223372036854775807), 1), 0, 1), 9223372036854775808) } else { ",
-    );
-    put(inout r#out, HELPER);
-    put(inout r#out, "i64_bits(x, 0, 1) } }\n");
-    put_scalar(inout r#out, "u8");
-    put_scalar(inout r#out, "u32");
-    put_scalar(inout r#out, "u64");
-    put_scalar(inout r#out, "i64");
-    put_scalar(inout r#out, "bool");
-    put(inout r#out, "impl Eq for () { fn eq(in self, in other: ()) -> bool { true } }\n");
-    put(inout r#out, "impl Ord for () { fn cmp(in self, in other: ()) -> Ordering { Equal } }\n");
-    put(inout r#out, "impl Hash for () { fn hash(in self) -> u64 { ");
-    put(inout r#out, FNV_OFFSET);
-    put(inout r#out, " } }\n");
-    let mut parts = conformance_text();
-    for n in MIN_TUPLE..(MAX_TUPLE +% 1) {
-        parts.head.clear();
-        parts.ty.clear();
-        parts.lhs.clear();
-        parts.rhs.clear();
-        parts.head.push(B_L_BRACKET);
-        parts.ty.push(B_L_PAREN);
-        for i in 0..n {
-            if i > 0 {
-                put(inout parts.head, ", ");
-                put(inout parts.ty, ", ");
-                parts.lhs.push(B_SEP);
-                parts.rhs.push(B_SEP);
-            }
-            put(inout parts.head, "T");
-            put_digit(inout parts.head, i);
-            put(inout parts.head, ": mod copy");
-            put(inout parts.ty, "T");
-            put_digit(inout parts.ty, i);
-            put(inout parts.lhs, "a");
-            put_digit(inout parts.lhs, i);
-            put(inout parts.rhs, "b");
-            put_digit(inout parts.rhs, i);
-        }
-        parts.head.push(B_R_BRACKET);
-        parts.ty.push(B_R_PAREN);
-        for t in TRAIT_EQ..(TRAIT_HASH +% 1) {
-            parts.wheres.clear();
-            for i in 0..n {
-                if i > 0 {
-                    put(inout parts.wheres, ", ");
-                }
-                put(inout parts.wheres, "T");
-                put_digit(inout parts.wheres, i);
-                put(inout parts.wheres, ": ");
-                put_trait(inout parts.wheres, t);
-            }
-            conformance(
-                inout r#out,
-                t,
-                in parts.head,
-                in parts.wheres,
-                in parts.ty,
-                in parts.lhs,
-                in parts.rhs,
-                inout parts.body,
-                true,
-            );
-        }
-    }
+    put(inout r#out, in builtin_traits_source());
 }
 
 fn put_trait(inout r#out: ChunkSeq[u8], t: u64) {
@@ -599,7 +415,6 @@ fn conformance(
     inout body: ChunkSeq[u8],
     tuple: bool,
 ) {
-    body.clear();
     let n = part_count(in lhs);
     if t == TRAIT_EQ {
         for i in 0..n {
@@ -608,27 +423,26 @@ fn conformance(
             put(inout body, " { ");
         }
         put(inout body, "true");
-        for i in 0..n {
+        for _i in 0..n {
             put(inout body, " } else { false }");
         }
     } else if t == TRAIT_ORD {
         if n == 0 {
             put(inout body, "Equal");
-        }
-        for i in 0..n {
-            if i +% 1 < n {
+        } else {
+            let last = n -% 1;
+            for i in 0..last {
                 put(inout body, "match ");
-            }
-            put_pair_call(inout body, "Ord::cmp", in lhs, in rhs, i);
-            if i +% 1 < n {
+                put_pair_call(inout body, "Ord::cmp", in lhs, in rhs, i);
                 put(inout body, " { Equal => ");
             }
-        }
-        for i in 1..n {
-            put(inout body, ", unequal => unequal }");
+            put_pair_call(inout body, "Ord::cmp", in lhs, in rhs, last);
+            for _i in 0..last {
+                put(inout body, ", unequal => unequal }");
+            }
         }
     } else {
-        for i in 0..n {
+        for _i in 0..n {
             put(inout body, HASH_MIX);
             put(inout body, "(");
         }
@@ -812,13 +626,29 @@ fn u64_of(in s: Slice[u64], i: u64) -> u64 {
     }
 }
 
+struct DeriveBuffers {
+    head: ChunkSeq[u8],
+    wheres: ChunkSeq[u8],
+    ty: ChunkSeq[u8],
+    lhs: ChunkSeq[u8],
+    rhs: ChunkSeq[u8],
+    body: ChunkSeq[u8],
+}
+
 // Appends to `out` the conformance each empty builtin-trait impl of `src`
 // (`impl Ord for Point {}`, `impl[T] Eq for Pair[T] {}`) derives for a
 // struct `src` declares (`builtin_traits::items`, the derived part).
 pub fn append_derived(in src: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let mut buffers = DeriveBuffers {
+        head: ChunkSeq::new[u8](),
+        wheres: ChunkSeq::new[u8](),
+        ty: ChunkSeq::new[u8](),
+        lhs: ChunkSeq::new[u8](),
+        rhs: ChunkSeq::new[u8](),
+        body: ChunkSeq::new[u8](),
+    };
     let t = tokens(in src);
     let n = tok_len(in t);
-    let mut parts = conformance_text();
     for i in 0..n {
         if !tok_is(in src, in t, i, "impl") {
             continue;
@@ -841,9 +671,9 @@ pub fn append_derived(in src: Slice[u8], inout r#out: ChunkSeq[u8]) {
         {
             continue;
         }
-        emit_struct_derivation(in src, in t, name_i, tr, inout r#out, inout parts);
+        emit_struct_derivation(in src, in t, name_i, tr, inout buffers, inout r#out);
     }
-    append_attribute_derivations(in src, in t, inout r#out, inout parts);
+    append_attribute_derivations(in src, in t, inout buffers, inout r#out);
 }
 
 // The AST lowers each attribute request to an empty conformance whose
@@ -851,8 +681,8 @@ pub fn append_derived(in src: Slice[u8], inout r#out: ChunkSeq[u8]) {
 fn append_attribute_derivations(
     in src: Slice[u8],
     in t: Tokens,
-    inout r#out: ChunkSeq[u8],
-    inout parts: ConformanceText,
+    inout buffers: DeriveBuffers,
+    inout r#out: ChunkSeq[u8]
 ) {
     let n = tok_len(in t);
     let mut has_attribute = false;
@@ -904,7 +734,7 @@ fn append_attribute_derivations(
         for i in 0..n {
             let next = i +% 1;
             if tok_is(in src, in t, i, "struct") && tok_is(in src, in t, next, in name.as_str()) {
-                emit_struct_derivation(in src, in t, next, tr, inout r#out, inout parts);
+                emit_struct_derivation(in src, in t, next, tr, inout buffers, inout r#out);
                 break;
             }
         }
@@ -916,37 +746,40 @@ fn emit_struct_derivation(
     in t: Tokens,
     name_i: u64,
     tr: u64,
+    inout buffers: DeriveBuffers,
     inout r#out: ChunkSeq[u8],
-    inout parts: ConformanceText,
 ) {
     let d = find_struct(in src, in t, name_i);
     if !d.found {
         return;
     }
     let gens = generic_names(in src, in t, d.gen_lo, d.gen_hi);
-    parts.ty.clear();
-    tok_push(in src, in t, name_i, inout parts.ty);
-    parts.head.clear();
+    buffers.head.clear();
+    buffers.wheres.clear();
+    buffers.ty.clear();
+    buffers.lhs.clear();
+    buffers.rhs.clear();
+    buffers.body.clear();
+    tok_push(in src, in t, name_i, inout buffers.ty);
     if gens.len() > 0 {
-        parts.ty.push(B_L_BRACKET);
+        buffers.ty.push(B_L_BRACKET);
         for gi in 0..gens.len() {
             if gi > 0 {
-                put(inout parts.ty, ", ");
+                put(inout buffers.ty, ", ");
             }
-            tok_push(in src, in t, u64_of(in gens.as_slice(), gi), inout parts.ty);
+            tok_push(in src, in t, u64_of(in gens.as_slice(), gi), inout buffers.ty);
         }
-        parts.ty.push(B_R_BRACKET);
-        parts.head.push(B_L_BRACKET);
+        buffers.ty.push(B_R_BRACKET);
+        buffers.head.push(B_L_BRACKET);
         for g in d.gen_lo..d.gen_hi {
             let b = tok_byte(in src, in t, g);
             if g > d.gen_lo && b != B_COMMA && b != B_COLON {
-                parts.head.push(B_SPACE);
+                buffers.head.push(B_SPACE);
             }
-            tok_push(in src, in t, g, inout parts.head);
+            tok_push(in src, in t, g, inout buffers.head);
         }
-        parts.head.push(B_R_BRACKET);
+        buffers.head.push(B_R_BRACKET);
     }
-    parts.wheres.clear();
     for gi in 0..gens.len() {
         let g = u64_of(in gens.as_slice(), gi);
         let mut mentioned = false;
@@ -958,35 +791,33 @@ fn emit_struct_derivation(
             }
         }
         if mentioned {
-            if parts.wheres.len() > 0 {
-                put(inout parts.wheres, ", ");
+            if buffers.wheres.len() > 0 {
+                put(inout buffers.wheres, ", ");
             }
-            tok_push(in src, in t, g, inout parts.wheres);
-            put(inout parts.wheres, ": ");
-            put_trait(inout parts.wheres, tr);
+            tok_push(in src, in t, g, inout buffers.wheres);
+            put(inout buffers.wheres, ": ");
+            put_trait(inout buffers.wheres, tr);
         }
     }
-    parts.lhs.clear();
-    parts.rhs.clear();
     for f in 0..d.fields.len() {
         if f > 0 {
-            parts.lhs.push(B_SEP);
-            parts.rhs.push(B_SEP);
+            buffers.lhs.push(B_SEP);
+            buffers.rhs.push(B_SEP);
         }
-        put(inout parts.lhs, "self.");
-        tok_push(in src, in t, u64_of(in d.fields.as_slice(), f), inout parts.lhs);
-        put(inout parts.rhs, "other.");
-        tok_push(in src, in t, u64_of(in d.fields.as_slice(), f), inout parts.rhs);
+        put(inout buffers.lhs, "self.");
+        tok_push(in src, in t, u64_of(in d.fields.as_slice(), f), inout buffers.lhs);
+        put(inout buffers.rhs, "other.");
+        tok_push(in src, in t, u64_of(in d.fields.as_slice(), f), inout buffers.rhs);
     }
     conformance(
         inout r#out,
         tr,
-        in parts.head,
-        in parts.wheres,
-        in parts.ty,
-        in parts.lhs,
-        in parts.rhs,
-        inout parts.body,
-        false,
+        in buffers.head,
+        in buffers.wheres,
+        in buffers.ty,
+        in buffers.lhs,
+        in buffers.rhs,
+        inout buffers.body,
+        false
     );
 }

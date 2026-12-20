@@ -1,0 +1,347 @@
+//! Fixed-point LL(2) verifier for the Chapter 2 grammar.
+use self::surface::normative;
+
+const TERMINAL_MARKER: u8 = 39;
+const SPACE: u8 = 32;
+const BAD_RULE: u64 = 1;
+const UNREACHABLE: u64 = 2;
+const UNPRODUCTIVE: u64 = 3;
+const CONFLICT: u64 = 4;
+const WORD_BITS: u64 = 64;
+const EMPTY: u64 = 0;
+const EOF: u64 = 1;
+const TERMINAL: u64 = 0x8000000000000000;
+
+struct Names {
+    starts: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+}
+
+fn names() -> Names {
+    let mut starts = ChunkSeq::new[u64]();
+    starts.push(0);
+    Names { starts, bytes: ChunkSeq::new[u8]() }
+}
+
+fn get(in xs: Slice[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn intern(inout pool: Names, in s: Slice[u8], start: u64, end: u64) -> u64 {
+    let count = pool.starts.len() -% 1;
+    for i in 0..count {
+        let at = get(in pool.starts.as_slice(), i);
+        if get(in pool.starts.as_slice(), i +% 1) -% at != end -% start {
+            continue;
+        }
+        let mut same = true;
+        for j in start..end {
+            if pool.bytes.try_get(at +% (j -% start)) != s.try_get(j) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return i;
+        }
+    }
+    for j in start..end {
+        pool.bytes.push(byte(in s, j));
+    }
+    pool.starts.push(pool.bytes.len());
+    count
+}
+
+pub struct Grammar {
+    nt: Names,
+    terms: Names,
+    lhs: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    symbols: ChunkSeq[u64],
+    invalid: bool,
+}
+
+pub fn grammar(in start: Str) -> Grammar {
+    let mut nt = names();
+    let mut terms = names();
+    let root = intern(inout nt, in start.as_bytes(), 0, start.as_bytes().len());
+    let eof = intern(inout terms, in "$".as_bytes(), 0, 1);
+    let mut starts = ChunkSeq::new[u64]();
+    starts.push(0);
+    Grammar {
+        nt,
+        terms,
+        starts,
+        lhs: ChunkSeq::new[u64](),
+        symbols: ChunkSeq::new[u64](),
+        invalid: start.as_bytes().is_empty(),
+    }
+}
+
+pub fn rule(inout g: Grammar, in line: Str) {
+    let s = line.as_bytes();
+    let mut i: u64 = 0;
+    let mut first = true;
+    while i < s.len() {
+        if byte(in s, i) == SPACE {
+            i = i +% 1;
+            continue;
+        }
+        let term = byte(in s, i) == TERMINAL_MARKER;
+        if term {
+            i = i +% 1;
+        }
+        let start = i;
+        while i < s.len() && byte(in s, i) != SPACE {
+            i = i +% 1;
+        }
+        if i == start || (first && term) {
+            g.invalid = true;
+            return;
+        }
+        if first {
+            let lhs = intern(inout g.nt, in s, start, i);
+            g.lhs.push(lhs);
+            first = false;
+        } else if term {
+            let id = intern(inout g.terms, in s, start, i) +% 1;
+            if id == EOF {
+                g.invalid = true;
+            }
+            g.symbols.push(TERMINAL | id);
+        } else {
+            let id = intern(inout g.nt, in s, start, i);
+            g.symbols.push(id);
+        }
+    }
+    if first {
+        g.invalid = true;
+    }
+    g.starts.push(g.symbols.len());
+}
+
+// Each set has one row per leading terminal. Bit zero in that row
+// denotes a singleton, other bits the possible second tokens. Row zero
+// caches the first-token projection, with bit zero for epsilon.
+struct Sets {
+    bits: ChunkSeq[u64],
+    width: u64,
+    stride: u64,
+    alphabet: u64,
+}
+
+fn bit(i: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(i % WORD_BITS))
+}
+
+fn put(inout s.{bits}: Sets, at: u64, bits: u64) {
+    let ok = s.bits.try_set(at, bits);
+}
+
+fn clear(inout s.{bits, stride}: Sets, at: u64) {
+    for i in 0..s.stride {
+        put(inout s, at +% i, 0);
+    }
+}
+
+fn any(in s: Sets, at: u64) -> bool {
+    for i in 0..s.width {
+        if get(in s.bits.as_slice(), at +% i) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Union, or a disjoint union for PREDICT. Projection bits are metadata,
+// so two decisions may share a first terminal if their second bits differ.
+fn merge(inout s.{bits, stride, width}: Sets, dest: u64, src: u64, disjoint: bool) -> bool {
+    let mut changed = false;
+    for i in 0..s.stride {
+        let add = get(in s.bits.as_slice(), src +% i);
+        if add == 0 {
+            continue;
+        }
+        let old = get(in s.bits.as_slice(), dest +% i);
+        if disjoint && ((i >= s.width && (old & add) != 0) || (i == 0 && (old & add & 1) != 0)) {
+            return false;
+        }
+        if old != (old | add) {
+            put(inout s, dest +% i, old | add);
+            changed = true;
+        }
+    }
+    if disjoint { true } else { changed }
+}
+
+// FIRST(symbol) concatenated with suffix, truncated to two terminals.
+fn prepend(inout s: Sets, dest: u64, symbol: u64, suffix: u64) {
+    clear(inout s, dest);
+    if !any(in s, suffix) {
+        return;
+    }
+    if (symbol & TERMINAL) != 0 {
+        let token = symbol ^ TERMINAL;
+        let at = dest +% token *% s.width;
+        let block = token / WORD_BITS;
+        put(inout s, dest +% block, bit(token));
+        for j in 0..s.width {
+            let mask = get(in s.bits.as_slice(), suffix +% j);
+            put(inout s, at +% j, mask);
+        }
+        return;
+    }
+    let lhs = symbol *% s.stride;
+    let nullable = (get(in s.bits.as_slice(), lhs) & 1) != 0;
+    if nullable {
+        let copied = merge(inout s, dest, suffix, false);
+    }
+    for j in 0..s.width {
+        let mask = get(in s.bits.as_slice(), lhs +% j);
+        let tokens = if j == 0 && nullable { mask -% 1 } else { mask };
+        let old = get(in s.bits.as_slice(), dest +% j);
+        put(inout s, dest +% j, old | tokens);
+    }
+    for token in 1..s.alphabet {
+        if (get(in s.bits.as_slice(), lhs +% (token / WORD_BITS)) & bit(token)) == 0 {
+            continue;
+        }
+        let row = token *% s.width;
+        let single = (get(in s.bits.as_slice(), lhs +% row) & 1) != 0;
+        for j in 0..s.width {
+            let at = row +% j;
+            let mask = get(in s.bits.as_slice(), lhs +% at);
+            let pairs = if single && j == 0 { mask -% 1 } else { mask };
+            let more = if single {
+                get(in s.bits.as_slice(), suffix +% j)
+            } else {
+                0
+            };
+            let old = get(in s.bits.as_slice(), dest +% at);
+            put(inout s, dest +% at, old | pairs | more);
+        }
+    }
+}
+
+copy enum Phase {
+    First,
+    Follow,
+    Predict
+}
+
+// Visit each rule right-to-left, carrying the FIRST of the suffix in
+// alternating scratch sets. For FOLLOW the starting suffix is FOLLOW(lhs).
+fn pass(in g: Grammar, inout s: Sets, phase: Phase) -> bool {
+    let table = (g.nt.starts.len() -% 1) *% s.stride;
+    let follow = table;
+    let predict = follow +% table;
+    let scratch = predict +% table;
+    let mut changed = false;
+    for i in 0..g.lhs.len() {
+        let lhs = get(in g.lhs.as_slice(), i) *% s.stride;
+        let mut cur = scratch;
+        let mut next = scratch +% s.stride;
+        clear(inout s, cur);
+        if phase == Phase::First {
+            put(inout s, cur, bit(EMPTY));
+        } else {
+            let copied = merge(inout s, cur, follow +% lhs, false);
+        }
+        let begin = get(in g.starts.as_slice(), i);
+        let mut end = get(in g.starts.as_slice(), i +% 1);
+        while end > begin {
+            end = end -% 1;
+            let symbol = get(in g.symbols.as_slice(), end);
+            if phase == Phase::Follow && (symbol & TERMINAL) == 0 {
+                let dest = follow +% symbol *% s.stride;
+                if merge(inout s, dest, cur, false) {
+                    changed = true;
+                }
+            }
+            prepend(inout s, next, symbol, cur);
+            let old = cur;
+            cur = next;
+            next = old;
+        }
+        if phase == Phase::First && merge(inout s, lhs, cur, false) {
+            changed = true;
+        }
+        if phase == Phase::Predict && !merge(inout s, predict +% lhs, cur, true) {
+            return false;
+        }
+    }
+    phase == Phase::Predict || changed
+}
+
+pub fn verify_ll2(in g: Grammar) -> u64 {
+    if g.invalid {
+        return BAD_RULE;
+    }
+    let n = g.nt.starts.len() -% 1;
+    let alphabet = g.terms.starts.len();
+    let width = (alphabet +% (WORD_BITS -% 1)) / WORD_BITS;
+    let stride = width *% alphabet;
+    let matrices: u64 = 3;
+    let scratch: u64 = 2;
+    let mut bits = ChunkSeq::new[u64]();
+    bits.resize((matrices *% n +% scratch) *% stride, 0);
+    let mut s = Sets { bits, width, stride, alphabet };
+    while pass(in g, inout s, Phase::First) {}
+    for id in 0..n {
+        if !any(in s, id *% stride) {
+            return UNPRODUCTIVE;
+        }
+    }
+    let follow = n *% stride;
+    put(inout s, follow, bit(EOF));
+    put(inout s, follow +% EOF *% width, bit(EMPTY));
+    while pass(in g, inout s, Phase::Follow) {}
+    for id in 0..n {
+        if !any(in s, follow +% id *% stride) {
+            return UNREACHABLE;
+        }
+    }
+    if pass(in g, inout s, Phase::Predict) {
+        0
+    } else {
+        CONFLICT
+    }
+}
+
+pub fn main() -> u64 {
+    // Check both directions at the two-token boundary and through nullable
+    // productions. A verifier that accepts every table must fail this gate.
+    let mut ambiguous = grammar(in "S");
+    rule(inout ambiguous, in "S 'a 'b 'c");
+    rule(inout ambiguous, in "S 'a 'b 'd");
+    if verify_ll2(in ambiguous) != CONFLICT {
+        return CONFLICT;
+    }
+    let mut nullable = grammar(in "S");
+    rule(inout nullable, in "S A 'a 'b");
+    rule(inout nullable, in "A");
+    rule(inout nullable, in "A 'a");
+    if verify_ll2(in nullable) != 0 {
+        return CONFLICT;
+    }
+    rule(inout nullable, in "A 'a 'b");
+    if verify_ll2(in nullable) != CONFLICT {
+        return CONFLICT;
+    }
+    let mut missing = grammar(in "S");
+    rule(inout missing, in "S A");
+    if verify_ll2(in missing) != UNPRODUCTIVE {
+        return UNPRODUCTIVE;
+    }
+    rule(inout missing, in "A 'a");
+    rule(inout missing, in "B 'b");
+    if verify_ll2(in missing) != UNREACHABLE {
+        return UNREACHABLE;
+    }
+    let g = normative();
+    verify_ll2(in g)
+}

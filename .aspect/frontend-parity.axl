@@ -1,0 +1,185 @@
+"""Compare the Stage 1 checker adapter against Stage 2 on the same sources."""
+
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+
+_CHECKER = "tests/fixtures/self_host/checker_lending.ves"
+_AST = "tests/fixtures/self_host/ast_parity.ves"
+_PARSER = "tests/fixtures/self_host/parser_brackets.ves"
+_COMPILER = "packages/vesper-compiler/src"
+_GRAMMAR = "packages/vesper-grammar-check"
+_ORACLE = "crates/vesper-oracles/tests/ll2_grammar.rs"
+_MANIFEST = '[package]\nname = "@vesper-test/frontend-parity"\nversion = "0.1.0"\nedition = "2026"\n'
+_ENTRY = "vesper:program/entry@0.1.0#main"
+_SUITES = ["literal_typing", "two_phase_arguments", "two_phase_borrows"]
+_TEST_BLOCK = "\ntest {"
+_REFUSAL = "@test(expect_error = E"
+_RESULT = "main() == "
+_MAX_U64 = "18446744073709551615"
+_MAIN = "fn main()"
+_SET = "fn put(inout n: u64, v: u64) { n = v; } "
+_CASES = {
+    "receiver": ("fn f(inout s: ChunkSeq[u64]) { s.push(s.len()); }", 0),
+    "receiver_write": ("fn f(inout s: ChunkSeq[u64]) { s.push({ s.clear(); 1 }); }", 301),
+    "read": (_SET + "fn read(in n: u64) -> u64 { n } fn f(inout c: u64) { put(inout c, read(in c)); }", 0),
+    "scalar": (_SET + "fn f(inout c: u64) { put(inout c, c); }", 0),
+    "write": (_SET + "fn reset(inout c: u64) -> u64 { c = 0; 1 } fn f(inout c: u64) { put(inout c, reset(inout c)); }", 301),
+    "alias": ("fn two(inout a: u64, inout b: u64) {} fn f(inout c: u64) { two(inout c, inout c); }", 301),
+    "chain": ("fn take(n: u32) -> u32 { n } fn f() -> u32 { let x = 7; let y = x; take(y) }", 0),
+    "branch": ("fn f(c: bool) -> u64 { let x = if c { 1 } else { 2 }; x }", 0),
+    "wide": ("fn f() -> i128 { let x = 18446744073709551616; x }", 0),
+    "conflict": ("fn take(n: u32) {} fn f() -> u64 { let x = 7; let y = x; take(y); x }", 200),
+}
+
+def _compile(ctx, runtime, work, name, src):
+    fs = ctx.std.fs
+    fs.write(work + "/case/src/lib.ves", src)
+    out = name + ".wasm"
+    check(ctx, runtime, ["run", "--allow-precompiled", "--dir", work + "::/out", "--env", "VESPER_STAGE2_CORE=1", "stage.cwasm", "/out/case", "/out/" + out], work)
+    err = fs.try_read_to_string(work + "/" + out + ".err.txt") or ""
+    if not err and not fs.exists(work + "/" + out):
+        fail("no artifact or diagnostic for " + name)
+    return err
+
+def _run_adapter(ctx, runtime, work, name, src, expected):
+    err = _compile(ctx, runtime, work, name, src)
+    if err:
+        fail(name + " adapter failed: " + err)
+    result = capture(ctx, runtime, ["run", "--invoke", _ENTRY, name + ".wasm"], work).strip()
+    if result != str(expected):
+        fail("%s: Stage 1 returned %s, expected %s" % (name, result, expected))
+
+def _grammar(ctx, root, runtime, work):
+    """Check every production against Rust, without depending on its verifier."""
+    fs = ctx.std.fs
+    surface = fs.read_to_string(root + "/" + _GRAMMAR + "/src/surface.ves")
+    rust = fs.read_to_string(root + "/" + _ORACLE)
+    table = rust.split("let productions = vec![", 1)[1].split("];", 1)[0]
+    pass_mode = rust.split("const PASS_MODE: &str = ", 1)[1].split(";", 1)[0]
+    compact = "".join([line.split("//", 1)[0].replace(" ", "") for line in table.splitlines()]).replace("PASS_MODE", pass_mode)
+    rows = []
+    for part in surface.split("rule(")[1:]:
+        words = part.split('"', 2)[1].split(" ")
+        rhs = []
+        for item in words[1:]:
+            rhs.append('t("' + item[1:] + '")' if item.startswith("'") else 'n("' + item + '")')
+        rows.append('p("' + words[0] + '",vec![' + ",".join(rhs) + ']),')
+    if compact.replace(",]", "]").replace("],)", "])") != "".join(rows):
+        fail("Vesper surface productions differ from the Rust grammar")
+    out = "ll2.wasm"
+    check(ctx, runtime, ["run", "--allow-precompiled", "--dir", work + "::/out", "--dir", root + "::.", "--env", "VESPER_STAGE2_CORE=1", "stage.cwasm", _GRAMMAR, "/out/" + out], work)
+    error = fs.try_read_to_string(work + "/" + out + ".err.txt") or ""
+    if error:
+        fail(error)
+    result = capture(ctx, runtime, ["run", "--invoke", _ENTRY, out], work).strip()
+    if result != "0":
+        fail("LL(2) check failed with " + result)
+    ctx.std.io.stdout.write("%d productions match and their prediction sets are disjoint\n" % len(rows))
+
+def _fixture(name, text):
+    # Stage 2 omits test blocks in a normal build. Move only the rejected
+    # declaration into the module and retain the expected diagnostic.
+    body, marker, tests = text.partition(_TEST_BLOCK)
+    tests = tests.strip()
+    if not marker or not tests.endswith("}") or tests.count("@test") != 1 or text.count(_MAIN) != 1:
+        fail("Unexpected fixture structure in " + name)
+    annotation, _, declaration = tests[:-1].partition("\n")
+    if annotation.startswith(_REFUSAL):
+        code = annotation[len(_REFUSAL):].split(",")[0].removesuffix(")")
+        return (body + "\n" + declaration, "E" + code, None)
+    if annotation != "@test" or declaration.count(_RESULT) != 1:
+        fail("Missing fixture result in " + name)
+    result = declaration.split(_RESULT)[1].split("}")[0].strip()
+    # Wasmtime prints the core i64 register as a signed decimal.
+    return (body, None, "-1" if result == _MAX_U64 else result)
+
+def _tree(ctx, root, runtime, work, name, adapter, first):
+    # Enum constructors share a namespace across the linked packages.
+    for variant in ["ShapeBracket", "ArrayBracket", "ProjectionBracket"]:
+        adapter = adapter.replace(variant, "StageOne" + variant)
+    fs = ctx.std.fs
+    fs.create_dir_all(work + "/tree/src")
+    dependencies = "".join(['"@vesper/%s" = { version = "^0.1", path = "/repo/packages/vesper-%s" }\n' % (pkg, pkg) for pkg in ["front", "ast"]])
+    fs.write(work + "/tree/Loom.toml", _MANIFEST + "[dependencies]\n" + dependencies)
+    fs.write(work + "/tree/src/lib.ves", fs.read_to_string(root + "/" + _AST) + "\n" + adapter + first.partition("pub fn main()")[0])
+    out = name + "-tree.wasm"
+    check(ctx, runtime, ["run", "--allow-precompiled", "--dir", work + "::/out", "--dir", root + "::/repo", "--dir", root + "::.", "--env", "VESPER_STAGE2_CORE=1", "stage.cwasm", "/out/tree", "/out/" + out], work)
+    error = fs.try_read_to_string(work + "/" + out + ".err.txt") or ""
+    if error:
+        fail(name + ": " + error)
+    result = capture(ctx, runtime, ["run", "--invoke", _ENTRY, out], work).strip()
+    if result != "0":
+        fail("%s: tree mismatch %s" % (name, result))
+    ctx.std.io.stdout.write(name + ": events and AST words agree\n")
+
+def _converted(ctx, root, runtime, work, adapter, checker, original):
+    fs = ctx.std.fs
+    for suite in _SUITES:
+        folder = root + "/tests/vesper/" + suite
+        files = sorted([e.path.rsplit("/", 1)[-1] for e in fs.read_dir(folder) if e.path.endswith(".ves")])
+        manifest = json.decode(fs.read_to_string(folder + "/converted.json"))
+        if not files or len(files) != manifest["cases"]:
+            fail("Incomplete corpus in " + suite)
+        for filename in files:
+            name = suite + "-" + filename
+            source, code, result = _fixture(name, fs.read_to_string(folder + "/" + filename))
+            program = source.replace(_MAIN, "pub " + _MAIN)
+            target = name + "-stage2"
+            err = _compile(ctx, runtime, work, target, program)
+            if code:
+                if code not in err.split():
+                    fail("%s: expected %s from Stage 2, got %s" % (name, code, err or "success"))
+            else:
+                if err:
+                    fail(name + ": " + err)
+                actual = capture(ctx, runtime, ["run", "--invoke", _ENTRY, target + ".wasm"], work).strip()
+                if actual != result:
+                    fail("%s: expected %s, got %s" % (name, result, actual))
+            first = checker.replace(json.encode(original), json.encode(source))
+            _tree(ctx, root, runtime, work, name, adapter, first)
+            if first == checker:
+                fail("Stage 1 fixture substitution failed for " + name)
+            expected = int(code[1:]) if code else 0
+            _run_adapter(ctx, runtime, work, name, adapter + first, expected)
+            ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, expected))
+
+def _parity(ctx):
+    if len(ctx.args.tool_args) != 1:
+        fail("pass the Stage 2 compiler component")
+    root = ctx.std.env.current_dir()
+    fs = ctx.std.fs
+    runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    work = scratch_dir(ctx, "frontend-parity-")
+    fs.create_dir_all(work + "/case/src")
+    fs.write(work + "/case/Loom.toml", _MANIFEST)
+    stage = root_path(root, ctx.args.tool_args[0])
+    if stage.endswith(".cwasm"):
+        fs.copy(stage, work + "/stage.cwasm")
+    else:
+        check(ctx, runtime, ["compile", stage, "-o", "stage.cwasm"], work)
+    _grammar(ctx, root, runtime, work)
+    directory = root + "/" + _COMPILER
+    sources = sorted([directory + "/" + e.path.rsplit("/", 1)[-1] for e in fs.read_dir(directory) if e.path.endswith(".ves")])
+    adapter = "\n".join([fs.read_to_string(path) for path in sources]) + "\n"
+    _run_adapter(ctx, runtime, work, "brackets", adapter + fs.read_to_string(root + "/" + _PARSER), 0)
+    checker = fs.read_to_string(root + "/" + _CHECKER)
+    marker = "fn checker_source() -> Str {"
+    original = checker.split(marker, 1)[1].split('"', 2)[1]
+    if not original or checker.count(original) != 1:
+        fail("expected a unique checker_source fixture")
+    _converted(ctx, root, runtime, work, adapter, checker, original)
+    for name, (source, expected) in _CASES.items():
+        err = _compile(ctx, runtime, work, name + "-stage2", source + " pub fn main() -> u64 { 0 }")
+        if (not expected and err) or (expected and ("E0" + str(expected)) not in err):
+            fail("%s: expected %s from Stage 2, got %s" % (name, expected, err or "success"))
+        _tree(ctx, root, runtime, work, name, adapter, checker.replace(original, source))
+        _run_adapter(ctx, runtime, work, name, adapter + checker.replace(original, source), expected)
+        ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, expected))
+    return 0
+
+test_frontend_parity = task(
+    kind = "test-frontend-parity",
+    group = ["ci"],
+    summary = "Compare Stage 1 and Stage 2 literal and argument-loan diagnostics",
+    implementation = _parity,
+    args = {"tool_args": args.trailing_var_args(description = "Stage 2 compiler component")},
+)

@@ -18,6 +18,13 @@ theorem fill_slots (n : Nat) (body : Body) (b : SessionBuilder) :
     rw [fillBlocks,ih]
     rfl
 
+private theorem fill_frame (n : Nat) (body : Body) (b : SessionBuilder) :
+    let out := fillBlocks n body b
+    {body with blocks := out.1.blocks} = out.1 ∧ {b with raw := out.2.raw} = out.2 := by
+  induction n generalizing body b with
+  | zero => exact ⟨rfl,rfl⟩
+  | succ n ih => exact ih (appendBlock body b) (firstBlock b).2
+
 def blockStage (body : Body) (b : SessionBuilder) (count : UInt64) :=
   fillBlocks (count.toNat-1) (appendBlock body b) (branchEntry b)
 
@@ -110,8 +117,28 @@ theorem graph_prefix (base : GraphLoop) (blocks : Declare) (branch : BranchSeeds
   have h : «Body::graph_homes$fuel» (m := Option) j stage.1 next =
       some ((),p.fill stage.1,w) := (hh j (by omega)).2
   change «Body::graph_prefix$fuel» (m := Option) (j+1) body b ty_i64 start names = _
-  simp only [«Body::graph_prefix$fuel»,a,Option.bind_eq_bind,Option.bind_some,h]
-  rw [hl j (by omega)]
+  have frame : {body with blocks := stage.1.blocks} = stage.1 ∧ {b with raw := stage.2.raw} = stage.2 :=
+    fill_frame _ (appendBlock body b) (branchEntry b)
+  have homes := h
+  conv at homes => lhs; arg 2; rw [← frame.1]
+  simp only [«Body::graph_prefix$fuel»,a,Option.bind_eq_bind,Option.bind_some,homes]
+  have loc := hl j (by omega)
+  rw [← frame.2] at loc
+  have rebuilt := congrArg (fun z : Body => {z with
+    fhomes := (p.fill stage.1).fhomes
+    homes := (p.fill stage.1).homes
+    phomes := (p.fill stage.1).phomes}) frame.1
+  change {body with
+    blocks := stage.1.blocks
+    fhomes := (p.fill stage.1).fhomes
+    homes := (p.fill stage.1).homes
+    phomes := (p.fill stage.1).phomes} = p.fill stage.1 at rebuilt
+  change «Body::graph_locals$fuel» (m := Option) j (p.fill stage.1) _ _ _ _ = _ at loc
+  rw [← rebuilt] at loc
+  rw [loc]
+  have helpers := congrArg SessionBuilder.helpers frame.2
+  change b.helpers = stage.2.helpers at helpers
+  simp only [Option.bind_some, Option.pure_def, helpers]
   rfl
 
 end Resumption.Vesper.Session

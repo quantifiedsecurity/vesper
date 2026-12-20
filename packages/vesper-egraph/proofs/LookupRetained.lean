@@ -89,12 +89,17 @@ theorem saved_first {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostf
   unfold FirstOperand at first
   split at first
   · obtain ⟨cursor, value, body, walk, _, _, result, rfl, _⟩ := first
-    have kept := saved_wrap (key := .binary unaryPower false r.recursive) (saved_bump walk saved)
+    have read := saved_bump walk saved
+    have deferred : SavedIndex (deferOperand (afterBump cursor) (kind p)) entry t := by
+      unfold deferOperand
+      split <;> exact ⟨read.entry, read.tokens, read.count, read.ranks, read.rows⟩
+    have kept := saved_wrap (key := .binary unaryPower false r.recursive) deferred
       (calls.binary _ _ _) result
-    unfold afterWide
-    split
-    · exact saved_error labels skip calls.error wideMessage kept
-    · exact kept
+    have restored : SavedIndex (restoreOperand (afterBump cursor) body (kind p)) entry t := by
+      unfold restoreOperand
+      split <;> exact ⟨kept.entry, kept.tokens, kept.count, kept.ranks, kept.rows⟩
+    unfold unaryState afterWide
+    repeat' first | split | exact restored | exact saved_error labels skip calls.error _ restored
   · exact saved_wrap (key := .postfix pipe post) saved (suffixes _ pipe) first
 
 theorem saved_after_cast {p : P} {r : InfixInputs} {k : UInt8} {lhs : Ex} {out : Ex × P}

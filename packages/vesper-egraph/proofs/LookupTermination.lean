@@ -243,7 +243,7 @@ def InfixRuns (labels : LabelPass) (skip : Skipping) (base : Shifter)
     ∀ n ≥ bound, ∀ (seed : InfixLoop) (cp : UInt64),
       replayLoop labels skip base seed (plan n) lhs cp
         r.recursive r.consume r.error r.expr r.report min p r.op r.place = out ∧
-      «$block_parse_binary_inner_37$fuel» (m := Option) n lhs cp
+      «$block_parse_binary_inner_64$fuel» (m := Option) n lhs cp
         r.recursive r.consume r.error r.expr r.report min p r.op r.place = some out
 
 theorem trace_replay {labels : LabelPass} {skip : Skipping} {base : Shifter}

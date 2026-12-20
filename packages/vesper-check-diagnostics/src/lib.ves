@@ -143,7 +143,7 @@ use @vesper/check-core-typing::exprs::{
     answered_diagnostic,
     answered_function,
     check_exprs,
-    check_exprs_from,
+    check_exprs_with_budgets,
     ck_new,
     ex_site,
     first_span,
@@ -344,6 +344,8 @@ use self::linear::{
     SPAN_WIDTH,
 };
 use @vesper/ast::lower::{lower_source, source_may_name_upper};
+use @vesper/test-runner::attrs::extract_test_attrs;
+use @vesper/test-runner::discover::toks;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
     maybe_ownership_error,
@@ -2175,7 +2177,7 @@ fn constants_sound(in a: Ast) -> bool {
             return false;
         }
     }
-    !has_constant || !has_range_pattern(in a)
+    ! has_constant || !has_range_pattern(in a)
 }
 
 // Whether `a` matches on a range pattern. Its bounds may name constants,
@@ -2714,13 +2716,15 @@ fn seq_method_may_lend(inout ck: Ck, ex: Ex, callee: Ex) -> bool {
     if shared_builtin_read(inout ck, receiver, callee.y, ex) {
         return false;
     }
-    !(is_method(in ck, callee.y, "len")
-        || (is_method(in ck, callee.y, SEQUENCE_IS_EMPTY)
-            && inherent_index(in ck, receiver, callee.y) == NONE32)
-        || is_method(in ck, callee.y, "try_get")
-        || is_method(in ck, callee.y, "get")
-        || is_method(in ck, callee.y, "as_slice")
-        || is_method(in ck, callee.y, "last"))
+    !(
+        is_method(in ck, callee.y, "len")
+            || (is_method(in ck, callee.y, SEQUENCE_IS_EMPTY)
+                && inherent_index(in ck, receiver, callee.y) == NONE32)
+            || is_method(in ck, callee.y, "try_get")
+            || is_method(in ck, callee.y, "get")
+            || is_method(in ck, callee.y, "as_slice")
+            || is_method(in ck, callee.y, "last")
+    )
 }
 
 // Whether the method `callee` of a `String` receiver updates it in place.
@@ -3606,7 +3610,8 @@ fn assemble_rows(
         // The rows of a `let` annotation come where core typing checked it.
         for i in mark.at..(until +% 1) {
             for k in 0..d.annots.len() {
-                let site = d.annots.try_get(k)
+                let site = d.annots
+                    .try_get(k)
                     .unwrap_or(AnnotMark { start: 0, end: 0, at: 0, function: 0, closure: false });
                 if site.function != (m +% 1) || site.at != i {
                     continue;
@@ -4419,7 +4424,7 @@ fn push_pact_lines(in text: Slice[u8], inout d.{rels, rows, text}: Diags) -> boo
         d.rows.push(row);
         at = line_end +% 1;
     }
-    !text.is_empty()
+    ! text.is_empty()
 }
 
 fn report_function_bound(
@@ -5680,7 +5685,35 @@ fn typed_run(
     // The scout run of a module with element paths (`Ck::element_scout`).
     elements: bool,
 ) -> (Ck, u64) {
-    // What `check_exprs_from` still reads after it compacts the heap (the
+    let empty = ChunkSeq::new[u64]();
+    typed_run_with_budgets(in bytes, in answers, in texts, elements, in empty.as_slice())
+}
+
+const ZERO_ALLOC_ATTR: Str = "zero_alloc";
+
+fn zero_alloc_tests(in source: Str) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::new[u64]();
+    let src = source.as_bytes();
+    if contains_text(in src, in ZERO_ALLOC_ATTR) {
+        let tokens = toks(in src);
+        let attrs = extract_test_attrs(in src, in tokens.kind, in tokens.start, in tokens.end);
+        for row in attrs.fns.as_slice() {
+            if row.has_test && row.test.zero_alloc_has && row.test.zero_alloc {
+                starts.push(row.decl_start);
+            }
+        }
+    }
+    starts
+}
+
+fn typed_run_with_budgets(
+    in bytes: ChunkSeq[u8],
+    in answers: ChunkSeq[u64],
+    in texts: ChunkSeq[u8],
+    elements: bool,
+    in starts: Slice[u64],
+) -> (Ck, u64) {
+    // What `check_exprs_with_budgets` still reads after it compacts the heap (the
     // reader and the byte view) lies below the mark.
     let mut reader = Reader { pos: 0 };
     let view = bytes.as_slice();
@@ -5692,7 +5725,7 @@ fn typed_run(
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
     ck.element_scout = elements;
-    check_exprs_from(inout reader, in view, inout ck, base);
+    check_exprs_with_budgets(inout reader, in view, inout ck, base, in starts);
     (free_typing_garbage(base, sink ck), input_types)
 }
 
@@ -6028,9 +6061,9 @@ fn pact_failures(in source: Str, in a: Ast, inout d.{rels, rows, text}: Diags) -
             name.extend(in name_text(in a, f.name).as_bytes());
             let env = trait_scope(in a, in name);
             for i in 0..list_len(in a, f.params) {
-                let param = match a.params.get(
-                    idx_from_raw[ParamNode](list_at(in a, f.params, i))
-                ) {
+                let param = match a.params
+                    .get(idx_from_raw[ParamNode](list_at(in a, f.params, i)))
+                {
                     Option::Some(p) => p,
                     Option::None => return false,
                 };
@@ -6125,8 +6158,15 @@ fn typed_first(
     let mut answers = words;
     answers.clear();
     let mut texts = ChunkSeq::new[u8]();
+    let starts = zero_alloc_tests(in source);
     let base = stage2_heap_mark();
-    let (first, input_types) = typed_run(in bytes, in answers, in texts, elements);
+    let (first, input_types) = typed_run_with_budgets(
+        in bytes,
+        in answers,
+        in texts,
+        elements,
+        in starts.as_slice()
+    );
     let mut ck = first;
     if plain && !resolving {
         // Every conformance is an inherent method here, so a stream method
@@ -6136,7 +6176,13 @@ fn typed_first(
             if !silent_stream_answers(in ck, inout answers, in texts.as_slice()) {
                 break;
             }
-            let (next, _) = typed_run(in bytes, in answers, in texts, elements);
+            let (next, _) = typed_run_with_budgets(
+                in bytes,
+                in answers,
+                in texts,
+                elements,
+                in starts.as_slice()
+            );
             ck = next;
         }
     }
@@ -6151,7 +6197,13 @@ fn typed_first(
             // garbage once the answers are in: only they and the later runs
             // sit above `base`.
             free_superseded_run(base, inout answers, inout texts);
-            let (next, _) = typed_run(in bytes, in answers, in texts, elements);
+            let (next, _) = typed_run_with_budgets(
+                in bytes,
+                in answers,
+                in texts,
+                elements,
+                in starts.as_slice()
+            );
             ck = next;
         }
     }

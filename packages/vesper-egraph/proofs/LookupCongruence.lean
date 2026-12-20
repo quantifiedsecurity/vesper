@@ -112,12 +112,15 @@ theorem first_depth {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostf
     (first : FirstOperand p pipe r post x q) : q.depth = p.depth := by
   unfold FirstOperand at first
   split at first
-  · obtain ⟨_, _, body, path, _, _, result, rfl, _⟩ := first
-    have depth := (wrapper_depth result).1.trans (bump_depth path)
-    unfold afterWide
-    split
-    · exact (error_depth labels skip handler body wideMessage).trans depth
-    · exact depth
+  · obtain ⟨cursor, _, body, path, _, _, result, rfl, _⟩ := first
+    have deferred : (deferOperand (afterBump cursor) (kind p)).depth = p.depth := by
+      unfold deferOperand
+      split <;> exact bump_depth path
+    have depth : (restoreOperand (afterBump cursor) body (kind p)).depth = p.depth := by
+      unfold restoreOperand
+      split <;> exact (wrapper_depth result).1.trans deferred
+    unfold unaryState afterWide
+    repeat' first | split | exact depth | exact (error_depth labels skip handler _ _).trans depth
   · exact (wrapper_depth first).1
 
 theorem first_same {p q u : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostfix}
@@ -134,8 +137,14 @@ theorem first_same {p q u : P} {pipe : Bool} {r : InfixInputs} {post : InnerPost
     have bump := (Prod.mk.inj (settles_unique _ read scan)).2
     rw [← bump] at other ⊢
     have same := wrapper_same result other fun fit => by
-      refine agree (bodyState (afterBump i)) ?_ (room_skip path room) unaryPower.toUInt8
-      rw [← bump_depth path]
+      have ready : CoreRoom (deferOperand (afterBump i) (kind p)) := by
+        unfold deferOperand
+        split <;> exact room_skip path room
+      refine agree (bodyState (deferOperand (afterBump i) (kind p))) ?_ ready unaryPower.toUInt8
+      have depth : (deferOperand (afterBump i) (kind p)).depth = p.depth := by
+        unfold deferOperand
+        split <;> exact bump_depth path
+      rw [← depth]
       exact body_deeper fit
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj same
     rfl

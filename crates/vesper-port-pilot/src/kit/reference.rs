@@ -236,6 +236,25 @@ pub fn plan_sends(peers: u32, bytes: u64, pause: u64) -> Vec<Command> {
         .collect()
 }
 
+/// Count nested rows until completion, a stop, or an empty budget.
+pub fn nested_lengths(count: u64, stop_after: u64, early: bool) -> Result<u64, KitError> {
+    let mut total = 0;
+    for i in 0..count {
+        let rows = [squares(i + 1), squares(count)];
+        total += rows.len() as u64;
+        if stop_after == 0 {
+            return Err(KitError::Empty);
+        }
+        if i + 1 == stop_after {
+            if early {
+                return Ok(total);
+            }
+            break;
+        }
+    }
+    Ok(total)
+}
+
 /// The integer mean; fails on no values or a total over one million.
 pub fn mean(xs: &[u64]) -> Result<u64, KitError> {
     if xs.is_empty() {

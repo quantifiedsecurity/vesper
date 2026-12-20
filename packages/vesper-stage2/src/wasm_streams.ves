@@ -32,6 +32,7 @@ const NONE64: u64 = 18446744073709551615;
 const SYNTHETIC_BASE: u64 = 0xffff000000000000;
 const X_STRUCT: u8 = 4;
 const X_UNARY: u8 = 7;
+const X_ASSIGN: u8 = 9;
 const X_MATCH: u8 = 14;
 const X_FOR: u8 = 16;
 pub const PAYLOAD_FIELD: Str = "0";
@@ -223,6 +224,7 @@ fn add_dispatch(
     inout c.{names, types.unit, world.expr_types, types.empty_row, types.work.words}: Ctx,
     in layouts: StreamLayouts,
     s: StreamLayout,
+    verified: bool,
 ) {
     let recv = c.names.intern(in "$stream".as_bytes());
     let payload = c.names.intern(in "$payload".as_bytes());
@@ -260,12 +262,30 @@ fn add_dispatch(
         let polled = call(inout a, inout c, v.thunk, args, 1, s.result);
         let object = read(inout a, inout c, recv, s.storage);
         let updated = read(inout a, inout c, payload, v.concrete);
-        let args = a.xs.len();
-        a.xs.push(call_arg_mode_word(TyPass::In, true));
-        a.xs.push(object);
-        a.xs.push(call_arg_mode_word(TyPass::Sink, true));
-        a.xs.push(updated);
-        let write = call(inout a, inout c, update, args, 2, c.types.unit);
+        let write = if verified {
+            // Slot IR stores the tag and payload by value. Rebuild this exact
+            // variant after polling, including on the exhausted path.
+            let fields = a.xs.len();
+            a.xs.push(w(positional));
+            a.xs.push(updated);
+            let packed = typed_expr(
+                inout a,
+                inout c,
+                node(X_STRUCT, w(v.variant), fields, 1),
+                s.storage,
+            );
+            let assignment = c.names.intern(in "=".as_bytes());
+            let mut store = node(X_ASSIGN, w(assignment), object, 0);
+            store.c = packed;
+            typed_expr(inout a, inout c, store, c.types.unit)
+        } else {
+            let args = a.xs.len();
+            a.xs.push(call_arg_mode_word(TyPass::In, true));
+            a.xs.push(object);
+            a.xs.push(call_arg_mode_word(TyPass::Sink, true));
+            a.xs.push(updated);
+            call(inout a, inout c, update, args, 2, c.types.unit)
+        };
         let tail = read(inout a, inout c, yielded, s.result);
         let bind = binding(inout a, yielded);
         let statements = a.xs.len();
@@ -351,7 +371,12 @@ fn replace_ty(in layouts: StreamLayouts, inout c: Ctx, ty: u32) -> u32 {
     resolved
 }
 
-pub fn lower_wasm_streams(inout a: Ast, inout c: Ctx, in objects: DynOut) -> bool {
+pub fn lower_tagged_streams(
+    inout a: Ast,
+    inout c: Ctx,
+    in objects: DynOut,
+    verified: bool,
+) -> bool {
     let mut layouts = StreamLayouts {
         streams: ChunkSeq::new[StreamLayout](),
         cases: ChunkSeq::new[StreamCase](),
@@ -359,7 +384,7 @@ pub fn lower_wasm_streams(inout a: Ast, inout c: Ctx, in objects: DynOut) -> boo
     if !make_layouts(in a, inout c, in objects, inout layouts) {
         return false;
     }
-    if !lower_stream_arguments(inout a, inout c, in layouts) {
+    if !lower_stream_arguments(inout a, inout c, in layouts, verified) {
         return false;
     }
     for i in 0..a.exs.len() {
@@ -454,7 +479,7 @@ pub fn lower_wasm_streams(inout a: Ast, inout c: Ctx, in objects: DynOut) -> boo
     }
     for i in 0..layouts.streams.len() {
         if let Option::Some(s) = layouts.streams.try_get(i) {
-            add_dispatch(inout a, inout c, in layouts, s);
+            add_dispatch(inout a, inout c, in layouts, s, verified);
         }
     }
     true

@@ -366,6 +366,7 @@ unsafe extern "C" {
     fn vesper_kit_largest_i64(xs: *mut u64, init: i64) -> i64;
     fn vesper_kit_largest_u64(xs: *mut u64, init: i64) -> i64;
     fn vesper_kit_mean(xs: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_kit_nested_lengths(count: i64, stop_after: i64, early: i64, fail: *mut u64) -> i64;
     fn vesper_kit_note_adopt(result: *mut u64, text: *mut u64) -> i64;
     fn vesper_kit_note_append(n: *mut u64, more: *mut u64) -> i64;
     fn vesper_kit_note_clear(n: *mut u64) -> i64;
@@ -536,6 +537,20 @@ pub fn mean(xs: &[u64]) -> Result<u64, crate::kit::KitError> {
         0 => Ok(raw as u64),
         1 => Err(<crate::kit::KitError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_kit_mean"),
+    }
+}
+
+/// Calls `nested_lengths` of the Vesper library `kit` (`vesper_kit_nested_lengths`).
+pub fn nested_lengths(count: u64, stop_after: u64, early: bool) -> Result<u64, crate::kit::KitError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_kit_nested_lengths` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kit_nested_lengths(count as i64, stop_after as i64, early as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<crate::kit::KitError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kit_nested_lengths"),
     }
 }
 

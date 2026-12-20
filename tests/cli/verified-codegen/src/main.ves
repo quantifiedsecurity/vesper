@@ -1,0 +1,69 @@
+// The compiler and emulator run in one Anvil scratch directory. The build
+// row always checks the ELF header through e_machine, even without QEMU.
+use @vesper-std/env::{os, os_linux, var};
+use @vesper-std/fs::{arch, arch_x86_64};
+use @vesper-test/cli::{executable_on_path, replay_all};
+use self::native::check_both_modes;
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const QEMU: Str = "qemu-riscv64";
+const QEMU_STATIC: Str = "qemu-riscv64-static";
+const EXIT_MATCHED: u64 = 0;
+const EXIT_DIFFERED: u64 = 1;
+const BUILD_ROWS: u64 = 1;
+const TAGGED_STREAMS: Str = "/tests/fixtures/verified_streams/tagged.ves";
+// Each cursor yields once. Summing it again must observe exhaustion.
+const EXHAUSTED_SUM: i64 = 42;
+const TOKEN_RUNNER: Str = "/tests/fixtures/verified_codegen/runner";
+// The helper module returns a number, a flag and an end marker.
+const TOKEN_SUM: i64 = 42;
+
+// Step two runs qemu-riscv64[-static] $S/fib. The exit status is the low
+// byte of fib(20) = 6765, or 0x6d in calls v1.
+fn emulator_row() -> Option[Str] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    if os() == os_linux() {
+        if let Option::Some(_) = executable_on_path(in QEMU) {
+            return Option::Some(include_str("data/qemu.calls"));
+        }
+        if let Option::Some(_) = executable_on_path(in QEMU_STATIC) {
+            return Option::Some(include_str("data/qemu-static.calls"));
+        }
+    }
+    Option::None
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_DIFFERED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_DIFFERED,
+    };
+    if os() == os_linux() && arch() == arch_x86_64() {
+        if !check_both_modes(in compiler.as_str(), in repo.as_str(), in TOKEN_RUNNER, TOKEN_SUM)
+            || !check_both_modes(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in TAGGED_STREAMS,
+                EXHAUSTED_SUM
+            )
+        {
+            return EXIT_DIFFERED;
+        }
+    }
+    let mut rows = String::new();
+    rows.push_str(in include_str("data/cli.calls"));
+    let mut least = BUILD_ROWS;
+    if let Option::Some(emulator) = emulator_row() {
+        rows.push_str(in emulator);
+        least = least +% 1;
+    }
+    if replay_all(in compiler.as_str(), in repo.as_str(), in rows.as_bytes(), least) {
+        EXIT_MATCHED
+    } else {
+        EXIT_DIFFERED
+    }
+}

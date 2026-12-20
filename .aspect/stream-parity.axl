@@ -1,0 +1,137 @@
+"""Compare stream traces on the evaluator, native, Wasm and verified backends."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_FIXTURES = "tests/fixtures/verified_streams"
+_STREAM = "packages/vesper-std/stream/src/lib.ves"
+_MANIFEST = '[package]\nname = "@vesper-test/traces"\nedition = "2026"\nversion = "0.1.0"\n'
+_EXPECTED = 42
+_INLINE_CAPACITY = 8
+_OVERFLOW_EXIT = 101
+# The single-module evaluator needs the implementations without unrelated
+# effects. Take the declarations directly from the library, including impls.
+_SECTIONS = [
+    ("pub trait Stream[", "pub trait EffStream["),
+    ("pub struct Counter {", "pub affine struct SeqStream["),
+    ("pub affine struct Take[", "pub affine struct Skip["),
+    ("pub affine struct Zip[", "pub affine struct Peekable["),
+    ("pub affine struct Chunks[", "pub affine struct IntersperseSeq["),
+]
+
+def _library(text):
+    sections = []
+    for start, end in _SECTIONS:
+        if text.count(start) != 1 or text.count(end) != 1 or text.index(end) <= text.index(start):
+            fail("Cannot locate standard stream declaration " + start)
+        sections.append(text[text.index(start):text.index(end)])
+    return "\n".join(sections)
+
+def _native(ctx, cli, work, source, verified, component = None, expected = _EXPECTED):
+    output = work + ("/verified" if verified else "/native")
+    args = ["--codegen", "verified"] if verified else []
+    if component:
+        runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+        check(ctx, runtime, [
+            "run", "--allow-precompiled", "--dir", work + "::.", component, "build",
+            "--target", "x86_64-unknown-linux-gnu", "--codegen", "verified",
+            "case/src/lib.ves", "-o", "verified",
+        ], work)
+    else:
+        check(ctx, cli, ["build"] + args + [source, "-o", output], work)
+    check(ctx, "chmod", ["+x", output], work)
+    status = command(ctx, output, [], work).status()
+    if status.code != expected:
+        fail("%s returned %s, expected %s" % (output, status.code, expected))
+
+def _trace(count, width, right):
+    """Derive expected pairs independently from the two finite input lengths."""
+    lines = [
+        "pub fn main() -> u64 {",
+        "    let source = take[i64, Counter](counter(40), %d);" % count,
+        "    let grouped = chunks[i64, Take[i64, Counter]](sink source, %d);" % width,
+        "    let rhs = take[i64, Counter](counter(7), %d);" % right,
+        "    let mut pairs = zip[ChunkSeq[i64], i64, Chunks[i64, Take[i64, Counter]], Take[i64, Counter]](sink grouped, sink rhs);",
+    ]
+    batches = (count + width - 1) // width if width else 0
+    for i in range(min(batches, right)):
+        size = min(width, count - i * width)
+        checks = ["batch.len() != %d" % size, "other != %d" % (7 + i)]
+        checks.append("!batch.try_get(%d).is_none()" % size)
+        for j in range(size):
+            checks.append("batch.try_get(%d).unwrap_or(0) != %d" % (j, 40 + i * width + j))
+        lines.extend([
+            "    match pairs.next() {",
+            "        Option::Some((batch, other)) => { if %s { return 0; } }," % " || ".join(checks),
+            "        Option::None => return 0,",
+            "    }",
+        ])
+    lines.extend([
+        "    match pairs.next() { Option::Some(_) => return 0, Option::None => {} }",
+        "    match pairs.next() { Option::Some(_) => 0, Option::None => %d }" % _EXPECTED,
+        "}",
+    ])
+    return "\n".join(lines)
+
+def _parity(ctx):
+    if len(ctx.args.tool_args) not in (1, 2):
+        fail("Pass the shipped Linux CLI and optionally a rebuilt CLI component for verified builds")
+    root = ctx.std.env.current_dir()
+    fs = ctx.std.fs
+    cli = root_path(root, ctx.args.tool_args[0])
+    component = root_path(root, ctx.args.tool_args[1]) if len(ctx.args.tool_args) == 2 else None
+    runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    if component:
+        cache = scratch_dir(ctx, "stream-cli-")
+        check(ctx, runtime, ["compile", "-o", "cli.cwasm", component], cache)
+        component = cache + "/cli.cwasm"
+    cases = {
+        "delegation": None,
+        "nested": None,
+        "unsigned": None,
+        "empty": (0, 2, 3),
+        "zero-width": (4, 0, 3),
+        "exact": (6, 3, 3),
+        "right-first": (5, 1, 2),
+        "short": (2, 4, 1),
+        "full": (_INLINE_CAPACITY + 1, _INLINE_CAPACITY, 2),
+    }
+    for name, params in cases.items():
+        work = scratch_dir(ctx, "stream-" + name + "-")
+        package = work + "/case"
+        fs.create_dir_all(package + "/src")
+        fs.write(package + "/Loom.toml", _MANIFEST)
+        file = package + "/src/lib.ves"
+        body = _trace(*params) if params else fs.read_to_string(root + "/" + _FIXTURES + "/" + name + ".ves")
+        nested = name != "delegation"
+        if nested:
+            body = _library(fs.read_to_string(root + "/" + _STREAM)) + "\n" + body
+        fs.write(file, body)
+        value = capture(ctx, cli, ["run", package if nested else file], work).strip()
+        if value != str(_EXPECTED):
+            fail(name + ": evaluator returned " + value)
+        _native(ctx, cli, work, package, False)
+        wasm = work + "/case.wasm"
+        check(ctx, cli, ["build", "--target", "wasm32-wasip2", package, "-o", wasm], work)
+        actual = capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip()
+        if actual != value:
+            fail(name + ": Wasm returned " + actual)
+        ctx.std.io.stdout.write(name + ": evaluator, native and Wasm agree\n")
+        _native(ctx, cli, work, file, True, component)
+        ctx.std.io.stdout.write(name + ": verified executable agrees\n")
+    # This separate resource-limit check is outside the differential corpus.
+    work = scratch_dir(ctx, "stream-overflow-")
+    fs.create_dir_all(work + "/case/src")
+    file = work + "/case/src/lib.ves"
+    excess = _INLINE_CAPACITY + 1
+    fs.write(file, _library(fs.read_to_string(root + "/" + _STREAM)) + "\n" + _trace(excess, excess, 1))
+    _native(ctx, cli, work, file, True, component, _OVERFLOW_EXIT)
+    ctx.std.io.stdout.write("Verified sequence overflow traps at the inline capacity boundary\n")
+    return 0
+
+test_stream_parity = task(
+    kind = "test-stream-parity",
+    group = ["ci"],
+    summary = "Check stream order and repeated exhaustion on Linux",
+    implementation = _parity,
+    args = {"tool_args": args.trailing_var_args(description = "Shipped CLI executable")},
+)

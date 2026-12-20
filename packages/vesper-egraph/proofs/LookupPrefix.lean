@@ -6,8 +6,8 @@ abbrev PrefixArgs (α : Type) := InnerBinary → ConsumeFn → ReportError → I
   UInt64 → P → Bool → InnerPostfix → OperatorRead → PlaceRead → α
 abbrev WideArgs (α : Type) := InnerBinary → ConsumeFn → ReportError → InnerExpr → ReportLimit →
   UInt64 → WideRead → P → α
-abbrev Infix9 := UInt64 → UInt8 → WideArgs (Bool → InnerPostfix → OperatorRead → PlaceRead → Bool → Ex × P)
-abbrev Infix10 := UInt64 → UInt8 → WideArgs (OperatorRead → PlaceRead → Ex × P)
+abbrev Infix9 := UInt64 → UInt8 → WideArgs (Bool → InnerPostfix → ConsumeFn → FitsRead → OperatorRead → PlaceRead → Bool → Ex × P)
+abbrev Infix10 := UInt64 → UInt8 → WideArgs (ConsumeFn → FitsRead → OperatorRead → PlaceRead → Ex × P)
 abbrev Infix11 := UInt64 → PrefixArgs (Ex × P)
 
 def unaryPower : UInt64 := 24
@@ -21,13 +21,13 @@ theorem prefix_decision (next : Infix9) (n : Nat) (min : UInt64) (pipe : Bool)
     (r : InfixInputs) (post : InnerPostfix) (p : P) :
   let cp := p.ev.size.toUInt64
   let k := kind p
-  openz next p min pipe r.op r.place r.consume r.error r.wide r.recursive r.expr post r.report =
+  openz next p min pipe r.op r.place r.consume r.error r.wide r.fits r.rangeError r.recursive r.expr post r.report =
     next cp k
-      r.recursive r.consume r.error r.expr r.report min r.wide p pipe post r.op r.place (unaryFlag k) ∧
-  «parse_binary_inner$fuel» (m := Option) (n+unaryCheckCost) p min pipe r.op r.place r.consume r.error r.wide
+      r.recursive r.consume r.error r.expr r.report min r.wide p pipe post r.rangeError r.fits r.op r.place (unaryFlag k) ∧
+  «parse_binary_inner$fuel» (m := Option) (n+unaryCheckCost) p min pipe r.op r.place r.consume r.error r.wide r.fits r.rangeError
     r.recursive r.expr post r.report =
     «$block_parse_binary_inner_9$fuel» n cp k
-      r.recursive r.consume r.error r.expr r.report min r.wide p pipe post r.op r.place (unaryFlag k) := by
+      r.recursive r.consume r.error r.expr r.report min r.wide p pipe post r.rangeError r.fits r.op r.place (unaryFlag k) := by
   simp only [openz, unaryCheckCost, branchCost, Nat.reduceMul, «parse_binary_inner$fuel»,
     «$block_parse_binary_inner_0$fuel», «$block_parse_binary_inner_1$fuel»,
     «$block_parse_binary_inner_2$fuel», «$block_parse_binary_inner_3$fuel»,
@@ -40,14 +40,14 @@ theorem prefix_decision (next : Infix9) (n : Nat) (min : UInt64) (pipe : Bool)
 theorem prefix_split (unary : Infix10) (plain : Infix11) (n : Nat) (cp min : UInt64)
     (pipe : Bool) (r : InfixInputs) (post : InnerPostfix) (p : P) (k : UInt8) (flag : Bool) :
   openz9 unary plain cp k
-    r.recursive r.consume r.error r.expr r.report min r.wide p pipe post r.op r.place flag =
+    r.recursive r.consume r.error r.expr r.report min r.wide p pipe post r.rangeError r.fits r.op r.place flag =
     (if flag then unary cp k
-      r.recursive r.consume r.error r.expr r.report min r.wide p r.op r.place
+      r.recursive r.consume r.error r.expr r.report min r.wide p r.rangeError r.fits r.op r.place
      else plain cp r.recursive r.consume r.error r.expr r.report min p pipe post r.op r.place) ∧
   «$block_parse_binary_inner_9$fuel» (m := Option) (n+1) cp k
-    r.recursive r.consume r.error r.expr r.report min r.wide p pipe post r.op r.place flag =
+    r.recursive r.consume r.error r.expr r.report min r.wide p pipe post r.rangeError r.fits r.op r.place flag =
     (if flag then «$block_parse_binary_inner_10$fuel» n cp k
-      r.recursive r.consume r.error r.expr r.report min r.wide p r.op r.place
+      r.recursive r.consume r.error r.expr r.report min r.wide p r.rangeError r.fits r.op r.place
      else «$block_parse_binary_inner_11$fuel» n cp
        r.recursive r.consume r.error r.expr r.report min p pipe post r.op r.place) := by
   cases flag <;> simp only [openz9, «$block_parse_binary_inner_9$fuel», Bool.false_eq_true, ↓reduceIte,
@@ -68,7 +68,7 @@ theorem prefix_postfix (labels : LabelPass) (skip : Skipping) (n : Nat) (next : 
     next lhs cp r.recursive r.consume r.error r.expr r.report min q r.op r.place ∧
   «$block_parse_binary_inner_11$fuel» (m := Option) (n+branchCost) cp
     r.recursive r.consume r.error r.expr r.report min p pipe post r.op r.place =
-    «$block_parse_binary_inner_37$fuel» n lhs cp
+    «$block_parse_binary_inner_64$fuel» n lhs cp
       r.recursive r.consume r.error r.expr r.report min q r.op r.place := by
   simp only [exprCaller, exprFuel] at exec fuel
   simp only [postfixEntrance, openz11, openz12, branchCost, «$block_parse_binary_inner_11$fuel»,
@@ -85,12 +85,6 @@ def unaryValue (p q : P) (k : UInt8) (v : Ex) : Ex :=
 def unaryBuildCost (k : UInt8) :=
   if k != k_star then 4 * branchCost + 1 else 3 * branchCost + 1
 
--- Two short-circuit tests before the recursive call and two after it.
-def unaryDiagnosticCost := 2 * branchCost
-
-def unaryCallCost (k : UInt8) := unaryBuildCost k + unaryDiagnosticCost
-def unaryReadCost (k : UInt8) := unaryCallCost k + unaryDiagnosticCost
-
 def missingText : UInt64 := 18446744073709551615
 
 def wideEnd (r : InfixInputs) (u : P) (k : UInt8) : UInt64 :=
@@ -98,66 +92,148 @@ def wideEnd (r : InfixInputs) (u : P) (k : UInt8) : UInt64 :=
 
 def wideMessage := "integer literal exceeds i128 range when negated"
 
-def afterWide (r : InfixInputs) (q : P) (stop : UInt64) (v : Ex) : P :=
-  if stop != missingText && UInt64.ofInt (Int.ofNat v.end.toNat) == stop
-  then (r.error q wideMessage).2 else q
-
 private theorem unary_build (n : Nat) (next : InfixLoop) (cp min : UInt64)
     (r : InfixInputs) (p q : P) (k : UInt8) (v : Ex) :
   let lhs := unaryValue p q k v
-  openz24 (openz12 next) (parse_cur_start p) cp v k
+  openz33 (openz12 next) (parse_cur_start p) cp k v
     r.recursive r.consume r.error r.expr r.report min q r.op r.place =
     next lhs cp r.recursive r.consume r.error r.expr r.report min q r.op r.place ∧
-  «$block_parse_binary_inner_24$fuel» (m := Option) (n+unaryBuildCost k+1) (parse_cur_start p) cp v k
+  «$block_parse_binary_inner_33$fuel» (m := Option) (n+unaryBuildCost k+1) (parse_cur_start p) cp k v
     r.recursive r.consume r.error r.expr r.report min q r.op r.place =
-    «$block_parse_binary_inner_37$fuel» n lhs cp
+    «$block_parse_binary_inner_64$fuel» n lhs cp
       r.recursive r.consume r.error r.expr r.report min q r.op r.place := by
   cases star : k != k_star <;> cases minus : k == k_minus <;> cases int : v.k == x_int
   all_goals
-    simp only [unaryValue, unaryBuildCost, branchCost, Nat.reduceMul, openz24, openz12,
-      «$block_parse_binary_inner_24$fuel», «$block_parse_binary_inner_12$fuel»,
-      «$block_parse_binary_inner_25$fuel», «$block_parse_binary_inner_26$fuel»,
-      «$block_parse_binary_inner_27$fuel», «$block_parse_binary_inner_28$fuel»,
-      «$block_parse_binary_inner_29$fuel», «$block_parse_binary_inner_30$fuel»,
-      «$block_parse_binary_inner_31$fuel», «$block_parse_binary_inner_32$fuel»,
-      «$block_parse_binary_inner_33$fuel», «$block_parse_binary_inner_34$fuel»,
-      «$block_parse_binary_inner_35$fuel», «$block_parse_binary_inner_36$fuel», Id.run, pure,
+    simp only [unaryValue, unaryBuildCost, branchCost, Nat.reduceMul, openz33, openz12,
+      «$block_parse_binary_inner_33$fuel», «$block_parse_binary_inner_12$fuel»,
+      «$block_parse_binary_inner_52$fuel», «$block_parse_binary_inner_53$fuel»,
+      «$block_parse_binary_inner_54$fuel», «$block_parse_binary_inner_55$fuel»,
+      «$block_parse_binary_inner_56$fuel», «$block_parse_binary_inner_57$fuel»,
+      «$block_parse_binary_inner_58$fuel», «$block_parse_binary_inner_59$fuel»,
+      «$block_parse_binary_inner_60$fuel», «$block_parse_binary_inner_61$fuel»,
+      «$block_parse_binary_inner_62$fuel», «$block_parse_binary_inner_63$fuel», Id.run, pure,
       star, minus, int,
       Bool.false_and, Bool.true_and, Bool.false_or, Bool.true_or, Bool.false_eq_true, ↓reduceIte]
     exact ⟨True.intro, True.intro⟩
 
+def suffixFlag (u : P) (k : UInt8) :=
+  k == k_minus && tk u (idx u 0) == k_suffixed_int
+
+def deferOperand (u : P) (k : UInt8) :=
+  if suffixFlag u k then { u with deferred_int := inc (idx u 0), deferred_misfit := false } else u
+
+def restoreOperand (u q : P) (k : UInt8) :=
+  if suffixFlag u k then { q with deferred_int := u.deferred_int, deferred_misfit := u.deferred_misfit } else q
+
+def literalOnly (q : P) (v : Ex) (operand : UInt64) (suffix : Bool) :=
+  suffix && UInt64.ofInt (Int.ofNat v.end.toNat) == parse_tend q operand
+
+def afterWide (r : InfixInputs) (q : P) (operand stop : UInt64) (suffix misfit : Bool) (v : Ex) :=
+  if literalOnly q v operand suffix then
+    if stop != missingText then (r.error q wideMessage).2
+    else if !r.fits q operand true then (r.rangeError q operand).2 else q
+  else if suffix && misfit then (r.rangeError q operand).2
+  else if stop != missingText && UInt64.ofInt (Int.ofNat v.end.toNat) == stop
+  then (r.error q wideMessage).2 else q
+
+def diagnosticCost (alone suffix misfit : Bool) (stop : UInt64) :=
+  branchCost * (if alone then (if stop != missingText then 2 else 3)
+                else if suffix && misfit then 3 else 5)
+
+def unaryTail (next : InfixLoop) := openz30 (openz33 (openz12 next))
+
+private theorem unary_tail (n : Nat) (next : InfixLoop) (cp min operand stop : UInt64)
+    (r : InfixInputs) (p q : P) (k : UInt8) (v : Ex) (suffix misfit : Bool) :
+  let alone := literalOnly q v operand suffix
+  let state := afterWide r q operand stop suffix misfit v
+  let lhs := unaryValue p state k v
+  unaryTail next (parse_cur_start p) cp operand stop suffix k v misfit
+    r.recursive r.consume r.error r.expr r.report min q r.rangeError r.fits r.op r.place alone =
+    next lhs cp r.recursive r.consume r.error r.expr r.report min state r.op r.place ∧
+  «$block_parse_binary_inner_30$fuel» (m := Option)
+    (n+unaryBuildCost k+1+diagnosticCost alone suffix misfit stop)
+    (parse_cur_start p) cp operand stop suffix k v misfit
+    r.recursive r.consume r.error r.expr r.report min q r.rangeError r.fits r.op r.place alone =
+    «$block_parse_binary_inner_64$fuel» n lhs cp
+      r.recursive r.consume r.error r.expr r.report min state r.op r.place := by
+  have finish := unary_build n next cp min r p (afterWide r q operand stop suffix misfit v) k v
+  cases alone : literalOnly q v operand suffix
+  · cases s : suffix <;> cases m : misfit <;> cases away : stop != missingText <;>
+      cases matchesEnd : UInt64.ofInt (Int.ofNat v.end.toNat) == stop
+    all_goals
+      simp only [s] at alone
+      unfold missingText at away
+      simp only [unaryTail, openz30, diagnosticCost, branchCost, Nat.reduceMul,
+        «$block_parse_binary_inner_30$fuel», «$block_parse_binary_inner_32$fuel»,
+        «$block_parse_binary_inner_40$fuel», «$block_parse_binary_inner_41$fuel»,
+        «$block_parse_binary_inner_42$fuel», «$block_parse_binary_inner_43$fuel»,
+        «$block_parse_binary_inner_44$fuel», «$block_parse_binary_inner_45$fuel»,
+        «$block_parse_binary_inner_46$fuel», «$block_parse_binary_inner_47$fuel»,
+        «$block_parse_binary_inner_48$fuel», «$block_parse_binary_inner_49$fuel»,
+        «$block_parse_binary_inner_50$fuel», «$block_parse_binary_inner_51$fuel»,
+        invoke_err, «$block_invoke_err_0», invoke_range_err, «$block_invoke_range_err_0»,
+        Id.run, pure, afterWide, wideMessage, missingText, s, m, alone, away, matchesEnd,
+        Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte] at finish ⊢
+      exact finish
+  · cases away : stop != missingText <;> cases fits : r.fits q operand true
+    all_goals
+      unfold missingText at away
+      simp only [unaryTail, openz30, diagnosticCost, branchCost, Nat.reduceMul,
+        «$block_parse_binary_inner_30$fuel», «$block_parse_binary_inner_31$fuel»,
+        «$block_parse_binary_inner_34$fuel», «$block_parse_binary_inner_35$fuel»,
+        «$block_parse_binary_inner_36$fuel», «$block_parse_binary_inner_37$fuel»,
+        «$block_parse_binary_inner_38$fuel», «$block_parse_binary_inner_39$fuel»,
+        invoke_err, «$block_invoke_err_0», invoke_range_err, «$block_invoke_range_err_0»,
+        invoke_suffixed_int_fits, «$block_invoke_suffixed_int_fits_0»,
+        Id.run, pure, afterWide, wideMessage, missingText, alone, away, fits,
+        Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte] at finish ⊢
+      exact finish
+
 def unaryCall (labels : LabelPass) (skip : Skipping) (n : Nat) (next : InfixLoop) :=
   let halt := exhaustion labels skip n
-  openz18 (openy (openk (openn halt) (openp halt))) (openz24 (openz12 next))
+  openz18 (openz24 (openy (openk (openn halt) (openp halt))) (unaryTail next))
+
+def unaryState (r : InfixInputs) (u q : P) (k : UInt8) (v : Ex) :=
+  afterWide r (restoreOperand u q k) (idx u 0) (wideEnd r u k) (suffixFlag u k) q.deferred_misfit v
+
+def unaryCallCost (u q : P) (k : UInt8) (v : Ex) (stop : UInt64) :=
+  let suffix := suffixFlag u k
+  let alone := literalOnly (restoreOperand u q k) v (idx u 0) suffix
+  unaryBuildCost k + 1 + diagnosticCost alone suffix q.deferred_misfit stop + 3
+
+def unaryReadCost (u q : P) (k : UInt8) (v : Ex) (stop : UInt64) :=
+  unaryCallCost u q k v stop + 4 * branchCost
 
 private theorem unary_call (labels : LabelPass) (skip : Skipping) (n : Nat) (next : InfixLoop)
     (cp min stop : UInt64) (r : InfixInputs) (p u q : P) (k : UInt8) (v : Ex)
     (exec : let halt := exhaustion labels skip n
-      openy (openk (openn halt) (openp halt)) u unaryPower r.recursive r.report = (v, q))
-    (fuel : «parse_binary$fuel» (m := Option) (n+unaryCallCost k) u unaryPower
+      openy (openk (openn halt) (openp halt)) (deferOperand u k) unaryPower r.recursive r.report = (v, q))
+    (fuel : «parse_binary$fuel» (m := Option) (n+unaryCallCost u q k v stop) (deferOperand u k) unaryPower
       r.recursive r.report = some (v, q)) :
-  let state := afterWide r q stop v
+  let state := afterWide r (restoreOperand u q k) (idx u 0) stop (suffixFlag u k) q.deferred_misfit v
   let lhs := unaryValue p state k v
-  unaryCall labels skip n next (parse_cur_start p) cp k
-    r.recursive r.consume r.error r.expr r.report min u r.op r.place stop =
+  unaryCall labels skip n next (parse_cur_start p) cp (idx u 0) k
+    r.recursive r.consume r.error r.expr r.report min u r.rangeError r.fits r.op r.place stop =
     next lhs cp r.recursive r.consume r.error r.expr r.report min state r.op r.place ∧
-  «$block_parse_binary_inner_18$fuel» (m := Option) (n+unaryCallCost k+1) (parse_cur_start p) cp k
-    r.recursive r.consume r.error r.expr r.report min u r.op r.place stop =
-    «$block_parse_binary_inner_37$fuel» n lhs cp
+  «$block_parse_binary_inner_18$fuel» (m := Option) (n+unaryCallCost u q k v stop+5)
+    (parse_cur_start p) cp (idx u 0) k
+    r.recursive r.consume r.error r.expr r.report min u r.rangeError r.fits r.op r.place stop =
+    «$block_parse_binary_inner_64$fuel» n lhs cp
       r.recursive r.consume r.error r.expr r.report min state r.op r.place := by
-  have finish := unary_build n next cp min r p (afterWide r q stop v) k v
-  unfold unaryPower at exec fuel
-  simp only [unaryCallCost, ← Nat.add_assoc, unaryDiagnosticCost, branchCost, Nat.reduceMul] at fuel
-  cases away : stop != missingText <;> cases matchesEnd : UInt64.ofInt (Int.ofNat v.end.toNat) == stop
+  have finish := unary_tail n next cp min (idx u 0) stop r p (restoreOperand u q k) k v
+    (suffixFlag u k) q.deferred_misfit
+  cases minus : k == k_minus <;> cases suffix : tk u (idx u 0) == k_suffixed_int
   all_goals
-    unfold missingText at away
-    simp only [unaryCall, unaryCallCost, unaryDiagnosticCost, branchCost, Nat.reduceMul, ← Nat.add_assoc, openz18,
+    simp only [unaryCall, unaryPower, unaryCallCost, ← Nat.add_assoc, openz18, openz24,
       «$block_parse_binary_inner_18$fuel», «$block_parse_binary_inner_19$fuel»,
       «$block_parse_binary_inner_20$fuel», «$block_parse_binary_inner_21$fuel»,
       «$block_parse_binary_inner_22$fuel», «$block_parse_binary_inner_23$fuel»,
-      invoke_err, «$block_invoke_err_0», exec, fuel, Id.run, pure, Bind.bind, Option.bind,
-      afterWide, wideMessage, missingText, away, matchesEnd, Bool.false_and, Bool.true_and,
-      Bool.false_eq_true, ↓reduceIte] at finish ⊢
+      «$block_parse_binary_inner_24$fuel», «$block_parse_binary_inner_25$fuel»,
+      «$block_parse_binary_inner_26$fuel», «$block_parse_binary_inner_27$fuel»,
+      «$block_parse_binary_inner_28$fuel», «$block_parse_binary_inner_29$fuel»,
+      Id.run, pure, Bind.bind, Option.bind, suffixFlag, literalOnly, restoreOperand, deferOperand,
+      minus, suffix, Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte] at exec fuel finish ⊢
+    simp only [exec, fuel]
     exact finish
 
 def unaryEntrance (labels : LabelPass) (skip : Skipping) (n : Nat) (next : InfixLoop) :=
@@ -166,35 +242,32 @@ def unaryEntrance (labels : LabelPass) (skip : Skipping) (n : Nat) (next : Infix
 theorem prefix_unary (labels : LabelPass) (skip : Skipping) (n : Nat) (next : InfixLoop)
     (cp min i : UInt64) (r : InfixInputs) (p u q : P) (k : UInt8) (v : Ex)
     (read : openU (openV (skipLoop skip n)) p = (i, u))
-    (bump : «bump$fuel» (m := Option) (n+unaryReadCost k) p = some (i, u))
+    (bump : «bump$fuel» (m := Option) (n+unaryReadCost u q k v (wideEnd r u k)) p = some (i, u))
     (exec : let halt := exhaustion labels skip n
-      openy (openk (openn halt) (openp halt)) u unaryPower r.recursive r.report = (v, q))
-    (fuel : «parse_binary$fuel» (m := Option) (n+unaryCallCost k) u unaryPower
+      openy (openk (openn halt) (openp halt)) (deferOperand u k) unaryPower r.recursive r.report = (v, q))
+    (fuel : «parse_binary$fuel» (m := Option) (n+unaryCallCost u q k v (wideEnd r u k)) (deferOperand u k) unaryPower
       r.recursive r.report = some (v, q)) :
-  let state := afterWide r q (wideEnd r u k) v
+  let state := unaryState r u q k v
   let lhs := unaryValue p state k v
   unaryEntrance labels skip n next cp k
-    r.recursive r.consume r.error r.expr r.report min r.wide p r.op r.place =
+    r.recursive r.consume r.error r.expr r.report min r.wide p r.rangeError r.fits r.op r.place =
     next lhs cp r.recursive r.consume r.error r.expr r.report min state r.op r.place ∧
-  «$block_parse_binary_inner_10$fuel» (m := Option) (n+unaryReadCost k+1) cp k
-    r.recursive r.consume r.error r.expr r.report min r.wide p r.op r.place =
-    «$block_parse_binary_inner_37$fuel» n lhs cp
+  «$block_parse_binary_inner_10$fuel» (m := Option) (n+unaryReadCost u q k v (wideEnd r u k)+1) cp k
+    r.recursive r.consume r.error r.expr r.report min r.wide p r.rangeError r.fits r.op r.place =
+    «$block_parse_binary_inner_64$fuel» n lhs cp
       r.recursive r.consume r.error r.expr r.report min state r.op r.place := by
   have call := unary_call labels skip n next cp min (wideEnd r u k) r p u q k v exec fuel
-  simp only [unaryReadCost, ← Nat.add_assoc, unaryDiagnosticCost, branchCost, Nat.reduceMul] at bump
   cases neg : k == k_minus <;> cases wide : r.wide u (idx u 0)
   all_goals
-    simp only [unaryEntrance, unaryReadCost, unaryDiagnosticCost, branchCost, Nat.reduceMul, ← Nat.add_assoc, openz10,
+    simp only [unaryEntrance, unaryState, unaryReadCost, branchCost, Nat.reduceMul, ← Nat.add_assoc, openz10,
       «$block_parse_binary_inner_10$fuel», «$block_parse_binary_inner_13$fuel»,
       «$block_parse_binary_inner_14$fuel», «$block_parse_binary_inner_15$fuel»,
       «$block_parse_binary_inner_16$fuel», «$block_parse_binary_inner_17$fuel»,
       invoke_negated_int_exceeds_i128, «$block_invoke_negated_int_exceeds_i128_0»,
-      read, bump, Id.run, pure, Bind.bind, Option.bind, wideEnd, neg, wide, Bool.false_and,
-      Bool.true_and, Bool.false_eq_true, ↓reduceIte] at call ⊢
+      read, Id.run, pure, Bind.bind, Option.bind, wideEnd, neg, wide, Bool.false_and,
+      Bool.true_and, Bool.false_eq_true, ↓reduceIte] at bump call ⊢
+    simp only [bump, wide, Bool.false_eq_true, ↓reduceIte]
     exact call
-
-def prefixCost (k : UInt8) :=
-  (if unaryFlag k then unaryReadCost k + 1 else branchCost) + 1 + unaryCheckCost
 
 def initialParser (labels : LabelPass) (skip : Skipping) (n : Nat) (next : InfixLoop) :=
   openz (openz9 (unaryEntrance labels skip n next) (postfixEntrance labels skip n next))
@@ -202,8 +275,8 @@ def initialParser (labels : LabelPass) (skip : Skipping) (n : Nat) (next : Infix
 def UnaryPath (p : P) (r : InfixInputs) (lhs : Ex) (q : P) : Prop :=
   ∃ (cursor : P) (value : Ex) (body : P), ToOperator cursor.pos p cursor ∧ cursor.t = p.t ∧
     Settles (fun n => «bump$fuel» n p) (cursor.pos,afterBump cursor) ∧
-    WrapperResult (afterBump cursor) (.binary unaryPower false r.recursive) r.report (value, body) ∧
-    q = afterWide r body (wideEnd r (afterBump cursor) (kind p)) value ∧
+    WrapperResult (deferOperand (afterBump cursor) (kind p)) (.binary unaryPower false r.recursive) r.report (value, body) ∧
+    q = unaryState r (afterBump cursor) body (kind p) value ∧
     lhs = unaryValue p q (kind p) value
 
 def FirstOperand (p : P) (pipe : Bool) (r : InfixInputs) (post : InnerPostfix)
@@ -213,16 +286,16 @@ def FirstOperand (p : P) (pipe : Bool) (r : InfixInputs) (post : InnerPostfix)
 
 theorem prefix_exact (labels : LabelPass) (skip : Skipping) (p : P) (pipe : Bool)
     (r : InfixInputs) (post : InnerPostfix) :
-  ∃ (lhs : Ex) (q : P) (budget : Nat),
+  ∃ (lhs : Ex) (q : P) (budget cost : Nat),
     FirstOperand p pipe r post lhs q ∧
     ∀ n ≥ budget, ∀ (next : InfixLoop) (min : UInt64),
     let cp := p.ev.size.toUInt64
-    initialParser labels skip n next p min pipe r.op r.place r.consume r.error r.wide
+    initialParser labels skip n next p min pipe r.op r.place r.consume r.error r.wide r.fits r.rangeError
       r.recursive r.expr post r.report =
       next lhs cp r.recursive r.consume r.error r.expr r.report min q r.op r.place ∧
-    «parse_binary_inner$fuel» (m := Option) (n+prefixCost (kind p)) p min pipe r.op r.place r.consume r.error r.wide
+    «parse_binary_inner$fuel» (m := Option) (n+cost) p min pipe r.op r.place r.consume r.error r.wide r.fits r.rangeError
       r.recursive r.expr post r.report =
-      «$block_parse_binary_inner_37$fuel» n lhs cp
+      «$block_parse_binary_inner_64$fuel» n lhs cp
         r.recursive r.consume r.error r.expr r.report min q r.op r.place := by
   let cp := p.ev.size.toUInt64
   let k := kind p
@@ -234,7 +307,7 @@ theorem prefix_exact (labels : LabelPass) (skip : Skipping) (p : P) (pipe : Bool
       (n+extra) cp min pipe r post p k (unaryFlag k)
   cases flag : unaryFlag (kind p)
   · obtain ⟨⟨lhs, q⟩, ⟨⟨a, read⟩, ⟨b, exec⟩⟩, result⟩ := wrapper_total labels skip p (.postfix pipe post) r.report
-    refine ⟨lhs, q, max a b,?_,?_⟩
+    refine ⟨lhs, q, max a b, branchCost+1+unaryCheckCost,?_,?_⟩
     · simp only [FirstOperand, flag, Bool.false_eq_true,↓reduceIte]
       exact result
     intro n enough next min
@@ -244,24 +317,25 @@ theorem prefix_exact (labels : LabelPass) (skip : Skipping) (p : P) (pipe : Bool
     have fork := choose n branchCost next min
     unfold k at fork
     simp only [flag, Bool.false_eq_true,↓reduceIte] at fork head
-    simp only [prefixCost, flag, Bool.false_eq_true,↓reduceIte,← Nat.add_assoc]
+    simp only [← Nat.add_assoc]
     exact ⟨head.1.trans (fork.1.trans path.1), head.2.trans (fork.2.trans path.2)⟩
   · obtain ⟨cursor, walk, same, _, _, ⟨a, read⟩, ⟨b, bump⟩⟩ := bump_ready skip p
     obtain ⟨⟨v, q⟩, result, ⟨c, exec⟩, ⟨d, fuel⟩, _⟩ :=
-      binary_entry labels skip (afterBump cursor) unaryPower r.recursive r.report
-    let state := afterWide r q (wideEnd r (afterBump cursor) k) v
-    refine ⟨unaryValue p state k v, state, max (max a b) (max c d),?_,?_⟩
+      binary_entry labels skip (deferOperand (afterBump cursor) k) unaryPower r.recursive r.report
+    let state := unaryState r (afterBump cursor) q k v
+    let cost := unaryReadCost (afterBump cursor) q k v (wideEnd r (afterBump cursor) k)+1
+    refine ⟨unaryValue p state k v, state, max (max a b) (max c d), cost+1+unaryCheckCost,?_,?_⟩
     · simp only [FirstOperand, flag,↓reduceIte]
       exact ⟨cursor, v, q, walk, same, ⟨b, bump⟩, result, rfl, rfl⟩
     intro n enough next min
     have path := prefix_unary labels skip n next cp min cursor.pos r p (afterBump cursor) q k v
       (Option.some.inj (read n (by omega))) (bump _ (by omega))
       (Option.some.inj (exec n (by omega))) (fuel _ (by omega))
-    have head := select n (unaryReadCost k+1) next min
-    have fork := choose n (unaryReadCost k+1) next min
+    have head := select n cost next min
+    have fork := choose n cost next min
     unfold k at fork
     simp only [flag,↓reduceIte] at fork head
-    simp only [prefixCost, flag,↓reduceIte,← Nat.add_assoc]
+    simp only [← Nat.add_assoc]
     exact ⟨head.1.trans (fork.1.trans path.1), head.2.trans (fork.2.trans path.2)⟩
 
 def PostfixRoom (post : InnerPostfix) :=
@@ -273,13 +347,16 @@ theorem prefix_room {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostf
   unfold FirstOperand at path
   split at path
   · obtain ⟨cursor, v, body, walk, _, _, result, rfl, _⟩ := path
-    have ready := room_skip walk room
+    have ready : CoreRoom (deferOperand (afterBump cursor) (kind p)) := by
+      unfold deferOperand
+      split <;> exact room_skip walk room
     have valid := room_wrapper (key := .binary unaryPower false r.recursive) ready
-      (calls.binary (bodyState (afterBump cursor)) unaryPower false ready) result
-    unfold afterWide
-    split
-    · exact calls.error body wideMessage valid
-    · exact valid
+      (calls.binary (bodyState (deferOperand (afterBump cursor) (kind p))) unaryPower false ready) result
+    have restored : CoreRoom (restoreOperand (afterBump cursor) body (kind p)) := by
+      unfold restoreOperand
+      split <;> exact valid
+    unfold unaryState afterWide
+    repeat' first | split | exact restored | exact calls.error _ _ restored
   · exact room_wrapper (key := .postfix pipe post) room (suffixes (bodyState p) pipe room) path
 
 theorem trace_room {labels : LabelPass} {skip : Skipping} {base : Shifter}
@@ -315,17 +392,17 @@ def compiledInner (labels : LabelPass) (skip : Skipping) (base : Shifter)
     (r : InfixInputs) (post : InnerPostfix) (n : Nat) (plan : List LoopLayer) (seed : InfixLoop) :
     InnerBinary :=
   fun p min pipe =>
-    initialParser labels skip n (replayLoop labels skip base seed plan) p min pipe r.op r.place r.consume r.error r.wide
+    initialParser labels skip n (replayLoop labels skip base seed plan) p min pipe r.op r.place r.consume r.error r.wide r.fits r.rangeError
       r.recursive r.expr post r.report
 
 def CoreBinaryRuns (labels : LabelPass) (skip : Skipping) (base : Shifter)
     (p : P) (floor : UInt8) (pipe : Bool) (r : InfixInputs) (post : InnerPostfix)
     (out : Ex × P) : Prop :=
   let min := floor.toUInt64
-  ∃ (budget : Nat) (plan : Nat → List LoopLayer),
+  ∃ (budget cost : Nat) (plan : Nat → List LoopLayer),
     ∀ n ≥ budget, ∀ seed : InfixLoop,
       compiledInner labels skip base r post n (plan n) seed p min pipe = out ∧
-      «parse_binary_inner$fuel» (m := Option) (n+prefixCost (kind p)) p min pipe r.op r.place r.consume r.error r.wide
+      «parse_binary_inner$fuel» (m := Option) (n+cost) p min pipe r.op r.place r.consume r.error r.wide r.fits r.rangeError
         r.recursive r.expr post r.report = some out
 
 /-- From the actual opening token, including all unary and postfix paths, through the
@@ -335,10 +412,10 @@ theorem binary_inner_total (labels : LabelPass) (skip : Skipping) (base : Shifte
     (calls : PreservesRoom r) (suffixes : PostfixRoom post) (room : CoreRoom p) :
   ∃ out, CoreBinaryResult labels skip base p floor pipe r post out ∧ CoreRoom out.2 ∧
     CoreBinaryRuns labels skip base p floor pipe r post out := by
-  obtain ⟨lhs, q, a, first, head⟩ := prefix_exact labels skip p pipe r post
+  obtain ⟨lhs, q, a, cost, first, head⟩ := prefix_exact labels skip p pipe r post
   have ready := prefix_room calls suffixes room first
   obtain ⟨out, path, ⟨b, plan, tail⟩, _⟩ := loop_total labels skip base q lhs r floor calls ready
-  refine ⟨out, ⟨lhs, q, first, path⟩, trace_room calls ready path, max a b, plan,?_⟩
+  refine ⟨out, ⟨lhs, q, first, path⟩, trace_room calls ready path, max a b, cost, plan,?_⟩
   intro n enough seed
   have start := head n (by omega) (replayLoop labels skip base seed (plan n)) floor.toUInt64
   have endState := tail n (by omega) seed p.ev.size.toUInt64
@@ -380,7 +457,7 @@ theorem binary_operand_total (labels : LabelPass) (skip : Skipping) (base : Shif
     (p : P) (floor : UInt8) (pipe : Bool) (r : InfixInputs) (post : InnerPostfix)
     (calls : PreservesRoom r) (suffixes : PostfixRoom post) (room : CoreRoom p) :
   let min := floor.toUInt64
-  ∃ (stopped halted : P) (body : Ex × P) (budget : Nat) (plan : Nat → List LoopLayer),
+  ∃ (stopped halted : P) (body : Ex × P) (budget cost : Nat) (plan : Nat → List LoopLayer),
     let gate := enteredDepth p stopped
     let restored := restoreDepth p body
     let out := binaryReturn p gate body halted
@@ -393,8 +470,8 @@ theorem binary_operand_total (labels : LabelPass) (skip : Skipping) (base : Shif
       let halt := exhaustion labels skip n
       openk (openn halt) (openp halt) p min pipe inner r.report = out ∧
       «parse_binary_operand$fuel» (m := Option) (n+wrapperCost) p min pipe inner r.report = some out ∧
-      «parse_binary_inner$fuel» (m := Option) (n+prefixCost (kind gate.2))
-        gate.2 min pipe r.op r.place r.consume r.error r.wide
+      «parse_binary_inner$fuel» (m := Option) (n+cost)
+        gate.2 min pipe r.op r.place r.consume r.error r.wide r.fits r.rangeError
           r.recursive r.expr post r.report = some body := by
   intro min
   obtain ⟨stopped, start, ⟨a, enter⟩, ⟨b, enterFuel⟩, _⟩ :=
@@ -407,12 +484,12 @@ theorem binary_operand_total (labels : LabelPass) (skip : Skipping) (base : Shif
     split
     · exact room_halt start room
     · exact room
-  obtain ⟨body, path, _, ⟨c, plan, runs⟩⟩ :=
+  obtain ⟨body, path, _, ⟨c, cost, plan, runs⟩⟩ :=
     binary_inner_total labels skip base gate.2 floor pipe r post calls suffixes gateRoom
   let restored := restoreDepth p body
   obtain ⟨halted, finish, _, _, ⟨d, write⟩, ⟨e, writeFuel⟩⟩ :=
     depth_exact labels skip restored r.report body.1
-  refine ⟨stopped, halted, body, max (max a b) (max c (max d e)), plan, start, path, finish,
+  refine ⟨stopped, halted, body, max (max a b) (max c (max d e)), cost, plan, start, path, finish,
     binary_return_depth start finish,?_⟩
   intro n enough seed
   let inner := compiledInner labels skip base r post n (plan n) seed
@@ -455,10 +532,12 @@ theorem inner_unique {labels labels' : LabelPass} {skip skip' : Skipping}
     {post : InnerPostfix} {one two : Ex × P}
     (first : CoreBinaryRuns labels skip base p floor pipe r post one)
     (second : CoreBinaryRuns labels' skip' base' p floor pipe r post two) : one = two := by
-  obtain ⟨a, _, left⟩ := first
-  obtain ⟨b, _, right⟩ := second
+  obtain ⟨a, ca, _, left⟩ := first
+  obtain ⟨b, cb, _, right⟩ := second
   let seed : InfixLoop := fun e _ _ _ _ _ _ _ q _ _ => (e, q)
-  exact Option.some.inj ((left (max a b) (by omega) seed).2.symm.trans
-    (right (max a b) (by omega) seed).2)
+  have l := (left (max a b + cb) (by omega) seed).2
+  have h := (right (max a b + ca) (by omega) seed).2
+  rw [Nat.add_right_comm (max a b) cb ca] at l
+  exact Option.some.inj (l.symm.trans h)
 
 end Lookup.Vesper.InternerProof

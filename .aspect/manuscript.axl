@@ -1857,7 +1857,7 @@ def _argument_input(ctx, root, ast):
         body.replace("none()", "missing"),
         "    (self_arg, arg, p)\n}",
     ])
-    marked = _checker_piece(ghost, "pub fn marked(", "fn contains(")
+    marked = _checker_piece(ghost, "pub fn marked(", "pub fn erased(")
     marked = _arena_bind(marked, "in a: Ast, e: u32, in op: Str", "in read: fn(u32) -> ExprNode, e: u32, op: u32")
     marked = _arena_bind(marked, "expr_at(in a, e)", "read(e)")
     marked = _arena_bind(marked, "symbol(in a, op)", "op")
@@ -1986,6 +1986,7 @@ def _len_impl(source, header):
     return marker + start + body + "\n    }\n}"
 
 def _whole_ast(ctx, root):
+    check_util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
     intern = ctx.std.fs.read_to_string(root + "/" + _INTERNER)
     arena = ctx.std.fs.read_to_string(root + "/" + _INDEX_ARENA)
     ast = ctx.std.fs.read_to_string(root + "/" + _AST_ROWS)
@@ -1998,6 +1999,7 @@ def _whole_ast(ctx, root):
         _whole_ast_record(intern, "Interner"),
         _whole_ast_record(arena, "Arena[T]"),
         _len_impl(arena, "[T: mod affine] Arena[T]"),
+        _whole_ast_record(check_util, "WorkVectors"),
         _whole_ast_record(ast, "Ast"),
         _len_impl(intern, "Interner"),
     ]
@@ -4431,7 +4433,7 @@ def _expression_parts(ctx, root, ast, lower):
         _cursor_function(arena, "    pub fn get_or(") + "\n}",
         _checker_piece(ast, "pub const ABSENT_CHILD:", ""),
         _cursor_function(ast, "pub copy struct ExprNode {"),
-        _cursor_function(ast, "fn read_expr("),
+        _cursor_function(ast, "pub fn read_expr("),
         _cursor_function(lower, "pub fn n32("),
         _cursor_function(lower, "fn store_expr("),
     ]
@@ -4528,9 +4530,11 @@ def _expr_dispatch_parts(parse, words, kinds):
 
 _PARSER_INFIX = "parse_binary_inner"
 _NEGATED_WIDE = "negated_int_exceeds_i128"
-_NEGATED_WIDE_CALL = _NEGATED_WIDE + "(in p, idx(in p, 0))"
+_NEGATED_WIDE_CALL = _NEGATED_WIDE + "(in p, operand)"
+_PREFIX_END_READS = 2
 _INFIX_X = ["x_int", "x_unary", "x_binary", "x_assign", "x_match", "x_checked_index", "hmax", "at"]
 _INFIX_TOTAL = _INFIX_X + [
+    "invoke_suffixed_int_fits", "invoke_range_err",
     "parse_ex", "parse_tend", "last_end", "surface_operator", "is_cast_target_word",
     "invoke_err", "invoke_consume_sugar_operator", "invoke_" + _NEGATED_WIDE, "const$NO_TEXT",
     "const$PARSE_CAST_PRECEDENCE", "const$PARSE_OPTION_PRECEDENCE",
@@ -4588,13 +4592,16 @@ def _infix_parts(parse, words, diag):
     args = [sugar.binding]
     parts.append(_checker_piece(parse, "const NO_TEXT:", ""))
     _require(body.count(_NEGATED_WIDE_CALL) == 1, "Changed negation range reader")
-    body = _arena_bind(body, "tend(in p, idx(in p, 0))", "parse_tend(in p, idx(in p, 0))")
-    for name in [_WRAP_PLACE_ENTRY, "consume_sugar_operator", "err", _NEGATED_WIDE]:
+    _require(body.count("let operand = idx(in p, 0);") == 1, "Changed prefix operand")
+    _require(body.count("tend(in p, operand)") == _PREFIX_END_READS, "Changed prefix operand bounds")
+    body = body.replace("tend(in p, operand)", "parse_tend(in p, operand)")
+    for name in [_WRAP_PLACE_ENTRY, "consume_sugar_operator", "err", _NEGATED_WIDE, "suffixed_int_fits", "range_err"]:
         reader = _function_import(parse, name)
         args.append(reader.binding)
         if name != _WRAP_PLACE_ENTRY:
             parts.append(reader.wrapper)
-        body = body.replace(name + "(", "invoke_" + name + "(in " + name + ", ")
+        body = body.replace(" " + name + "(", " invoke_" + name + "(in " + name + ", ")
+        body = body.replace("!" + name + "(", "!invoke_" + name + "(in " + name + ", ")
     for name in [_PARSER_OPERAND, _PARSER_EXPR, _EXPR_WRAPPERS["m"]]:
         args.append(_function_import(parse, _PARSE_INNERS[name]).binding)
     args.append(_function_import(diag, _MESSAGE_CALLBACK).binding)
@@ -4697,15 +4704,29 @@ _INFIX_REGIONS = [
         ("z0", "z1 z2"), ("z", "z0"),
     ]),
     ("z9", "z10 z11", [("z9", "z10 z11")]),
-    ("z24", "z12", [
-        ("z33", "z12"), ("z36", "z33"), ("z34", "z36"), ("z35", "z36"),
-        ("z31", "z34 z35"), ("z32", "z33"), ("z30", "z31 z32"), ("z28", "z30"),
-        ("z29", "z30"), ("z27", "z28 z29"), ("z25", "z27"), ("z26", "z27"),
-        ("z24", "z25 z26"),
+    ("z33", "z12", [
+        ("Pfx60", "z12"), ("Pfx63", "Pfx60"), ("Pfx61", "Pfx63"), ("Pfx62", "Pfx63"),
+        ("Pfx58", "Pfx61 Pfx62"), ("Pfx59", "Pfx60"), ("Pfx57", "Pfx58 Pfx59"),
+        ("Pfx55", "Pfx57"), ("Pfx56", "Pfx57"), ("Pfx54", "Pfx55 Pfx56"),
+        ("Pfx52", "Pfx54"), ("Pfx53", "Pfx54"), ("z33", "Pfx52 Pfx53"),
     ]),
-    ("z18", "y z24", [
+    ("z30", "z33", [
+        ("z36", "z33"), ("z34", "z36"), ("Pfx39", "z36"), ("Pfx37", "Pfx39"),
+        ("Pfx38", "Pfx39"), ("z35", "Pfx37 Pfx38"), ("z31", "z34 z35"),
+        ("Pfx45", "z33"), ("Pfx51", "Pfx45"), ("Pfx49", "Pfx51"), ("Pfx50", "Pfx51"),
+        ("Pfx48", "Pfx49 Pfx50"), ("Pfx46", "Pfx48"), ("Pfx47", "Pfx48"),
+        ("Pfx44", "Pfx46 Pfx47"), ("Pfx43", "Pfx45"), ("Pfx42", "Pfx43 Pfx44"),
+        ("Pfx40", "Pfx42"), ("Pfx41", "Pfx42"), ("z32", "Pfx40 Pfx41"),
+        ("z30", "z31 z32"),
+    ]),
+    ("z24", "y z30", [
+        ("z28", "z30"),
+        ("z29", "z30"), ("z27", "z28 z29"), ("z25", "z27"), ("z26", "z27"),
+        ("z24", "y z25 z26"),
+    ]),
+    ("z18", "z24", [
         ("z22", "z24"), ("z23", "z24"), ("z21", "z22 z23"), ("z19", "z21"),
-        ("z20", "z21"), ("z18", "y z19 z20"),
+        ("z20", "z21"), ("z18", "z19 z20"),
     ]),
     ("z10", "U z18", [
         ("z16", "z18"), ("z17", "z18"),
@@ -4888,21 +4909,22 @@ _LOWER_REGIONS = [
 _LOWER_ENTRIES = {"Y": "sync", "Z": "ast_bump", "o": "index_events", "O": "index_ahead"}
 _BINARY_IMPORTS = [
     "negate", "lit_at", "postfix", "sugar_operator_at", _WRAP_PLACE_ENTRY, "intern_text",
-    "expr", "option_fallback", "wrapping_update", "assignment", "note_inline_reference", "cast_operand",
+    "expr", "option_fallback", "wrapping_update", "assignment", "note_inline_reference", "cast_operand", "lit_wide",
 ]
-_BINARY_RENAMES = {"kind": 3, "bump": 3, "idx": 4, "none": 6}
+_BINARY_RENAMES = {"kind": 4, "bump": 3, "idx": 4, "none": 8}
 _BINARY_ENTRY = "binary"
 _BINARY_PREFIX_BINDING_POWER = "24"
-_BINARY_NEGATE_CALLS = 2
+_BINARY_IMPORT_CALLS = {"negate": 2, "lit_at": 4, "lit_wide": 2}
 _BINARY_NAME_CALLS = 2
-_BINARY_NODE_CALLS = 5
+_BINARY_NODE_CALLS = 6
 _BINARY_NODE_CALL = "mk("
 _BINARY_TOTAL = [
+    "k_int", "const$EX_LITERAL", "const$EX_UNARY", "const$LIT_INT", "const$LIT_WIDE_INT",
     "ast_none", "const$EX_NAME", "const$HI_I128_MIN", "cur_start", "k_bang", "k_suffixed_int",
     "k_tilde", "mk", "negatable", "tok_name", "tstart",
 ] + ["invoke_" + name for name in _BINARY_IMPORTS if name != "note_inline_reference"]
 
-_BINARY_L_BORROWS = {"negate": "l.{ast}", "intern_text": "l.{ast.names, text}"}
+_BINARY_L_BORROWS = {"negate": "l.{ast}", "intern_text": "l.{ast.names, text}", "lit_wide": "l.{ast.lits}"}
 
 def _function_import(text, name):
     parts = text.split("fn " + name + "(")
@@ -4968,6 +4990,7 @@ _LEX_RAW = ["lex", "lex_raw"]
 _LEX_LIMITED = ["lex_with_limits", "lex_spec_with_limits", "lex_sugar_with_limits", "lex_sugar_raw_with_limits", _LEX_BOUNDED]
 _LEX_CONSTANTS = ["max_diagnostics", "hard_source_bytes", "hard_diagnostics"]
 _LEX_TOTAL = _LEX_CONSTANTS + _LEX_RAW + _LEX_LIMITED + [
+    "record_diag",
     _LEX_PREFLIGHT, "diag_push", "invoke_" + _LEX_CALLBACK, "invoke_" + _MESSAGE_CALLBACK,
 ]
 
@@ -4980,7 +5003,7 @@ def _lex_entries(lex, diag):
     _require(lex.count(original) == 1, "Changed lexical scanner borrow")
     scanner = _function_import(lex.replace(original, "fn " + _LEX_CALLBACK + "("), _LEX_CALLBACK)
     message = _function_import(diag, _MESSAGE_CALLBACK)
-    parts = [scanner.wrapper, message.wrapper, _cursor_function(diag, "pub fn diag_push(")]
+    parts = [scanner.wrapper, message.wrapper, _cursor_function(diag, "pub fn record_diag("), _cursor_function(diag, "pub fn diag_push(")]
     parts.extend([_cursor_function(lex, "pub fn " + key + "(") for key in _LEX_CONSTANTS])
     for key in _LEX_RAW + _LEX_LIMITED + [_LEX_PREFLIGHT]:
         head = "fn " if key == _LEX_BOUNDED else "pub fn "
@@ -5026,7 +5049,7 @@ def _binary_parts(lower, ast, parse, kinds):
         if key == "note_inline_reference":
             continue
         parts.append(desc.wrapper)
-        expected = _BINARY_NEGATE_CALLS if key == "negate" else 1
+        expected = _BINARY_IMPORT_CALLS.get(key, 1)
         _require(binary.count(key + "(") == expected, "Unexpected binary use of " + key)
         binary = binary.replace(key + "(", "invoke_" + key + "(in " + key + ", ")
     binary = _arena_bind(binary, "min: u8) -> u32", "min: u8, " + ", ".join(imports.values()) + ") -> u32")
@@ -5034,10 +5057,14 @@ def _binary_parts(lower, ast, parse, kinds):
     for threshold in [_BINARY_PREFIX_BINDING_POWER, "step.next_min"]:
         target = "binary(inout l, " + threshold
         binary = _arena_bind(binary, target + ")", target + ", " + actual + ")")
-    marker = "tok_name(inout l, oi)"
+    # Fuse the pure token read into the helper at both checked call sites.
+    # Its input index and both source fields are identical at each site.
+    marker = "tok_name(inout l, token_name(in l.p.t, in l.symmap, oi))"
     _require(binary.count(marker) == _BINARY_NAME_CALLS and binary.count(_BINARY_NODE_CALL) == _BINARY_NODE_CALLS,
              "Unexpected binary name or node calls")
     binary = binary.replace(marker, "tok_name(inout l, oi, in intern_text)")
+    numeric = _checker_piece(binary, "            let numeric = mk(", "            );")
+    binary = _arena_bind(binary, numeric + "\n            );", "            " + " ".join([line.strip() for line in numeric.splitlines()]).removesuffix(",") + ");")
     lines = []
     for line in binary.splitlines():
         if _BINARY_NODE_CALL in line:
@@ -5053,10 +5080,15 @@ def _binary_parts(lower, ast, parse, kinds):
     # The open callback type accepts a whole L. Check the production borrow
     # before abstracting the call. ReadsSource proves that the instantiated
     # reader updates only ast.names, which is within this projection.
-    token = _arena_bind(token, "inout l.{ast.names, text, p.t, symmap}: L", "inout l: L")
+    token = _arena_bind(token, "inout l.{ast.names, text}: L, token: TokenName", "inout l: L, i: u64")
+    token = _arena_bind(token, "match token {", "match token_name(in l.p.t, in l.symmap, i) {")
     make = _cursor_function(lower, "pub fn mk(")
     parts.extend([
         _checker_piece(ast, "pub const EX_NAME:", ""),
+        _checker_piece(ast, "pub const EX_LITERAL:", ""),
+        _checker_piece(ast, "pub const EX_UNARY:", ""),
+        _checker_piece(ast, "pub const LIT_INT:", ""),
+        _checker_piece(ast, "pub const LIT_WIDE_INT:", ""),
         _checker_piece(lower, "const HI_I128_MIN:", ""),
         _cursor_function(ast, "pub fn none(").replace("none(", "ast_none("),
         _cursor_function(lower, "fn negatable("),
@@ -5065,15 +5097,22 @@ def _binary_parts(lower, ast, parse, kinds):
         _arena_bind(token, "i: u64)", "i: u64, " + imports["intern_text"] + ")"),
         _arena_bind(make, "c: u32)", "c: u32, " + imports["note_inline_reference"] + ")"),
     ])
-    parts.extend([_cursor_function(kinds, "pub fn " + label + "(") for label in ["k_bang", "k_tilde", "k_suffixed_int"]])
+    parts.extend([_cursor_function(kinds, "pub fn " + label + "(") for label in ["k_bang", "k_tilde", "k_suffixed_int", "k_int"]])
     parts.append(binary)
     return parts
 
 _BINARY_REGIONS = [
     ("M", "M M37 Z", [
-        ("M12", "M37"), ("M27", "M12"), ("M25", "M27"), ("M36", "M27"), ("M34", "M36"), ("M35", "M36"),
-        ("M33", "M34 M35"), ("M31", "M33"), ("M32", "M33"), ("M30", "M31 M32"), ("M28", "M30"),
-        ("M29", "M30"), ("M26", "M28 M29"), ("M24", "M25 M26"), ("M22", "M24"), ("M23", "M24"),
+        ("M12", "M37"), ("M27", "M12"), ("AstPfx48", "M27"), ("AstPfx57", "AstPfx48"),
+        ("AstPfx55", "AstPfx57"), ("AstPfx56", "AstPfx57"), ("AstPfx54", "AstPfx55 AstPfx56"),
+        ("AstPfx52", "AstPfx54"), ("AstPfx53", "AstPfx54"), ("AstPfx51", "AstPfx52 AstPfx53"),
+        ("AstPfx49", "AstPfx51"), ("AstPfx50", "AstPfx51"), ("AstPfx47", "AstPfx49 AstPfx50"),
+        ("AstPfx46", "AstPfx48"), ("AstPfx45", "AstPfx46 AstPfx47"), ("AstPfx43", "AstPfx45"),
+        ("AstPfx44", "AstPfx45"), ("AstPfx42", "AstPfx43 AstPfx44"), ("AstPfx40", "AstPfx42"),
+        ("AstPfx41", "AstPfx42"), ("AstPfx39", "AstPfx40 AstPfx41"), ("AstPfx37", "AstPfx39"),
+        ("AstPfx38", "AstPfx39"), ("M36", "AstPfx37 AstPfx38"), ("M34", "M36"), ("M35", "M36"),
+        ("M33", "M27"), ("M31", "M33"), ("M32", "M33"), ("M30", "M31 M32"), ("M28", "M30"),
+        ("M29", "M30"), ("M25", "M28 M29"), ("M26", "M34 M35"), ("M24", "M25 M26"), ("M22", "M24"), ("M23", "M24"),
         ("M21", "M22 M23"), ("M19", "M21"), ("M20", "M21"), ("M18", "M19 M20"), ("M16", "M18"),
         ("M17", "M18"), ("M15", "M16 M17"), ("M13", "M15"), ("M14", "M15"), ("M10", "Z M M13 M14"),
         ("M11", "M12"), ("M9", "M10 M11"), ("M7", "M9"), ("M8", "M9"), ("M6", "M7 M8"), ("M4", "M6"),
@@ -5182,8 +5221,18 @@ _SYMBOL_REGIONS = [
 _ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS + _WORD_REGIONS + _CURSOR_REGIONS + _LOWER_REGIONS + _BINARY_REGIONS + _MESSAGE_REGIONS + _SYMBOL_REGIONS
 _ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY, "T": _TOKEN_REG, "R": "word_slow", "W": "word_at", "B": "shebang_offset"} | _CURSOR_ENTRIES | _LOWER_ENTRIES | {"M": _BINARY_ENTRY} | _MESSAGE_ENTRIES | _SYMBOL_ENTRIES
 
+# The proof regions number the infix loop independently of the prefix
+# branches. Prefix aliases address emitted blocks directly.
+_INFIX_START = 37
+_PREFIX_BLOCK_END = {"M": 58, "z": 64}
+_PREFIX_ALIASES = {"Pfx": "z", "AstPfx": "M"}
+
 def _lookup_label(key):
     name = key.rstrip(_DIGITS)
+    if name in _PREFIX_ALIASES:
+        return "$block_" + _ALL_INDEX_ENTRIES[_PREFIX_ALIASES[name]] + "_" + key[len(name):]
+    if name in _PREFIX_BLOCK_END and key != name and int(key[len(name):]) >= _INFIX_START:
+        key = name + str(int(key[len(name):]) - _INFIX_START + _PREFIX_BLOCK_END[name])
     entry = _ALL_INDEX_ENTRIES[name]
     return entry if name == key else "$block_" + entry + "_" + key[len(name):]
 
@@ -5257,7 +5306,7 @@ def _ordinary_path(binary):
         let op = if custom != 0 {"""
     ordinary = """        } else {
             let oi = bump(inout l);
-            tok_name(inout l, oi)
+            tok_name(inout l, token_name(in l.p.t, in l.symmap, oi))
         };
         let rhs = if step.right_expr {
             expr(inout l)
@@ -5371,12 +5420,13 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
         _require(error != None, "Accepted altered operator step " + old)
     for step in [
         "let step = binary_step(k, custom, min);", "if !step.enabled {",
-        "let oi = bump(inout l);\n            tok_name(inout l, oi)",
+        "let oi = bump(inout l);\n            tok_name(inout l, token_name(in l.p.t, in l.symmap, oi))",
         "binary(inout l, step.next_min)", "mk(inout l, step.node_kind, s, e, op, lhs, rhs)",
     ]:
         _require(len(binary.split(step)) == 2, "AST operator dispatch drift at " + step)
     parts = [
         _checker_piece(front, "// Diagnostics, in order.", "// The CST:"),
+        _cursor_function(front, "pub copy struct IfFrame {"),
         _checker_piece(front, "pub struct P {", "// What the parser keeps"),
     ]
     parts.extend([_cursor_function(kinds, "pub fn " + name + "(") for name in ["k_block_comment", "k_bom", "k_shebang"]])
@@ -6410,7 +6460,7 @@ def _loom_rows(solve):
     entry = "    l.clist.clear();\n    l.flist.clear();\n    " + _LOOM_ENTRIES["Z"] + "(inout l, np);"
     _require(solve.count(numbering + "    " + setup + "\n}") == 1 and solve.count(entry + "\n    // Roots.") == 1,
              "Changed Loom row initialization")
-    start = "fn " + _PROPAGATE + "(inout l: L) {"
+    start = "fn " + _PROPAGATE + "(inout l.{queue, queued, rrow, hasn, nc, np, plist, pstart}: L) {"
     proc = _checker_piece(solve, start, "// Ceilings,")
     calls = "    " + _INDEX + "(inout l);\n    " + _PROPAGATE + "(inout l);\n    final_checks(inout l);"
     calls += "\n    " + _LOOM_ENTRIES["z"] + "(inout l, diag_at);"
@@ -7172,7 +7222,8 @@ def _record_text(body, util, ir, codes):
         _require(error, "Accepted changed plan index wiring")
     return "\n".join([
         _resume_part(codes, "pub enum Op: _ {", "// Pattern kinds."),
-        _resume_part(ir, "pub copy struct FnRow {", "impl Program {"),
+        _resume_part(ir, "pub copy struct FnRow {", "pub copy enum PlaceElem {"),
+        _resume_part(ir, "pub copy struct PathRow {", "impl Program {"),
         "impl Program {",
         _resume_part(ir, "    pub fn block(in self,", "    pub fn inst(in self,"),
         "}",
@@ -10579,7 +10630,7 @@ def _frame_bounds(scalar, arm, x86):
         "    (callee_gp_bytes, callee_xmm_bytes)",
         "}",
         "pub fn x_spill(in frame: FrameLayout, inout spill_ends: ChunkSeq[u64], value: u64, end: u64) -> Option[u32] {",
-        _resume_part(scalar, "    let spill_base = frame.outgoing", "    let mut spill_ends ="),
+        _resume_part(scalar, "    let spill_base = frame.outgoing", "    spill_ends.clear();"),
         spills,
         "    Option::Some(wrapping_u32(offset))",
         "}",
@@ -10644,7 +10695,7 @@ def _frame_reservations(scalar, arm, x86):
         _frame_function(scalar, "callee_save_end"),
         "struct XUse { local_frame: u64, frame_size: u32 }",
         "pub fn x_use(in frame: FrameLayout, spills: u64, save_slots: u64, callee_gp_bytes: u64, callee_xmm_bytes: u64, has_calls: bool) -> Option[XUse] {",
-        _resume_part(scalar, "    let spill_base = frame.outgoing", "    let mut spill_ends ="),
+        _resume_part(scalar, "    let spill_base = frame.outgoing", "    spill_ends.clear();"),
         _arena_bind(_resume_part(scalar, "    let mut stack_end = spill_base", "    let xmm_saves ="), "spill_ends.len()", "spills"),
         shifted,
         "        }",
@@ -10671,7 +10722,7 @@ def _frame_reservations(scalar, arm, x86):
         "    Option::Some(ArmUse { outgoing: outgoing_bytes, bytes: frame_bytes })",
         "}",
         "pub fn arm_spills(frame_bytes: u64, spills: u64) -> u64 {",
-        _arena_bind(_resume_part(arm, "        let size = allocation_size(align_up(", "        let pages = size"), "spills.len()", "spills"),
+        _arena_bind(_resume_part(arm, "        let size = allocation_size(align_up(", "        let pages = size"), "work.spills.len()", "spills"),
         "    size",
         "}",
     ]
@@ -13198,7 +13249,7 @@ def _evidence_rows(source):
         _require(citation == (i % _EVIDENCE_COLUMNS == 0) and cell not in ["[]", "[],"],
                  "Missing citation or scope at evidence cell " + str(i + 1))
 
-def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
+def _publication_inputs(ctx, root, pdf, typst):
     audits, listings = {}, []
     source = ctx.std.fs.read_to_string(root + _CONTENT)
     _evidence_rows(source)
@@ -13213,12 +13264,24 @@ def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
     wal = _wal_listing(ctx.std.fs.read_to_string(root + "/" + _WAL_SOURCE))
     _require(wal in [block.strip() for block in blocks], "Published §1.4 listing differs from " + _WAL_SOURCE)
     matrix_count = _matrix_theorems(ctx, root, publication["matrix"], audits)
+    return struct(audits = audits, blocks = blocks, lean_blocks = len(listings), matrix_count = matrix_count)
+
+def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
+    inputs = _publication_inputs(ctx, root, pdf, typst)
+    audits = inputs.audits
     # Keep the full PDF object dump and extracted XML out of memory during
     # Lean compilation and kernel replay.
     if wasmtime:
         _standalone_audit(ctx, root, audits, lean, vesper, wasmtime)
     else:
         _audit_sources(ctx, root, audits, lean, vesper)
+    result = _pdf_layout(ctx, root, pdf, inputs)
+    result["audited_lean_modules"] = len(audits)
+    result["audited_matrix_theorems"] = inputs.matrix_count
+    return result
+
+def _pdf_layout(ctx, root, pdf, inputs):
+    blocks = inputs.blocks
     dump = capture(ctx, "qpdf", ["--json", "--json-key=pages", "--json-key=outlines", "--json-key=qpdf", "--json-stream-data=none", pdf], root)
     document = _document(json.decode(dump))
     xml = capture(ctx, "pdftohtml", ["-q", "-i", "-xml", "-noroundcoord", "-zoom", "1", "-nomerge", "-stdout", pdf], root)
@@ -13231,10 +13294,21 @@ def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
         "pages": len(document.sizes), "parts": len(_PARTS), "chapters": 44, "appendices": _APPENDICES,
         "bookmarks": document.bookmarks, "links": document.links, "code_blocks_preserved": len(blocks),
         "embedded_fonts": fonts, "layout_errors": errors,
-        "audited_lean_modules": len(audits),
-        "audited_matrix_theorems": matrix_count,
-        "lean_blocks": len(listings),
+        "lean_blocks": inputs.lean_blocks,
     }
+
+def _check_layout(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    pdf = root + "/website/vesper-specification.pdf"
+    inputs = _publication_inputs(ctx, root, pdf, "typst")
+    ctx.std.io.stdout.write(json.encode(_pdf_layout(ctx, root, pdf, inputs)) + "\n")
+    return 0
+
+check_layout = task(
+    kind = "check-layout", group = ["manuscript"],
+    summary = "Check published PDF layout and listings without certifying Lean proofs",
+    implementation = _check_layout,
+)
 
 def _run(ctx):
     root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
@@ -19006,7 +19080,7 @@ _LOOKUP_DEPS = {
         _LOOKUP_EMITTED + "invoke_" + _MESSAGE_CALLBACK,
     ],
     _INTER + "rejection_facts": [
-        _INTER + "rejection", _LOOKUP_EMITTED + "tokens_new", _LOOKUP_EMITTED + "diag_push",
+        _INTER + "rejection", _LOOKUP_EMITTED + "tokens_new", _LOOKUP_EMITTED + "record_diag",
     ],
     _INTER + "emitted_bounded": [
         _INTER + "emitted_preflight", _INTER + "rejection", _LOOKUP_EMITTED + _LEX_BOUNDED,
@@ -19359,6 +19433,8 @@ _LOOKUP_DEPS = {
     _INTER + "prefix_unary": [
         _INTER + "unaryEntrance", _INTER + "unaryValue", _OPEN_LOOKUP + "z10", _OPEN_LOOKUP + "z12",
         _INTER + "afterWide", _INTER + "wideEnd", _OPEN_LOOKUP + "z18", _OPEN_LOOKUP + "z24",
+        _OPEN_LOOKUP + "z30", _OPEN_LOOKUP + "z33", _LOOKUP_EMITTED + "invoke_range_err",
+        _LOOKUP_EMITTED + "invoke_suffixed_int_fits",
         _LOOKUP_EMITTED + "invoke_" + _NEGATED_WIDE, _LOOKUP_EMITTED + "invoke_err",
         _LOOKUP_EMITTED + _lookup_label("z18") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z24") + _ARENA_FUEL,
         _OPEN_LOOKUP + "U", _OPEN_LOOKUP + "y", _LOOKUP_EMITTED + _lookup_label("z10") + _ARENA_FUEL,

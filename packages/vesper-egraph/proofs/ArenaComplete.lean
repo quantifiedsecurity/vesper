@@ -43,12 +43,14 @@ theorem complete_path (k : Nat) (b : SessionBuilder) (ctx : Value) (scalar : Boo
     simp only [«session_complete$fuel»,«$block_session_complete_0$fuel»,«$block_session_complete_2$fuel»,
       «$block_session_complete_3$fuel»,«session_exit_v2$fuel»,«$block_session_exit_v2_0$fuel»,
       «session_violation_v2$fuel»,«$block_session_violation_v2_0$fuel»,Bool.false_eq_true,ite_false,
-      chosen,fst,exit,written,trap,last,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
+      chosen,fst,exit,written,trap,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
+    rw [raw_chain written last]
   · subst word
     simp only [«session_complete$fuel»,«$block_session_complete_0$fuel»,«$block_session_complete_1$fuel»,
       «$block_session_complete_3$fuel»,«session_exit_v2$fuel»,«$block_session_exit_v2_0$fuel»,
       «session_violation_v2$fuel»,«$block_session_violation_v2_0$fuel»,ite_true,
-      exit,mid,trap,last,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
+      exit,mid,trap,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
+    rw [raw_chain mid last]
 
 def selected (b : SessionBuilder) (scalar : Bool) (v : Value) : Binding :=
   if scalar then (v,b) else literal b 0

@@ -14,7 +14,7 @@ theorem publish_exact :
   | none => simp [publish_body, Id.run, pure, h]
   | some id =>
     cases hr : interner_request a k rows syn keys id <;>
-      simp [publish_body, Id.run, pure, h, hr]
+      simp [publish_body, Id.run, pure, h, hr, interner_install_exact]
 
 theorem publish_atomic (width : a.exprs.items.size < 2^64) (lit : a.lits.items.size < 2^64)
     (reject : (publish_body a k rows syn keys body b).1 = false) :

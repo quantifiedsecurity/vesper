@@ -185,10 +185,10 @@ theorem spells_transfer (extra n : Nat) : SpellsTransfer extra n := by
       apply ih.block18
     · intros
       simp only [«$block_Interner::spells_18$fuel», Lookup.Vesper.«$block_Interner::spells_18$fuel»]
-      split <;> first | apply ih.block21 | apply ih.block22
+      split <;> simp only [*] <;> first | apply ih.block21 | apply ih.block22
     · intros
       simp only [«$block_Interner::spells_20$fuel», Lookup.Vesper.«$block_Interner::spells_20$fuel»]
-      split <;> first | apply ih.block24 | apply ih.block25
+      split <;> simp only [*] <;> first | apply ih.block24 | apply ih.block25
     · intros
       simp only [«$block_Interner::spells_21$fuel», Lookup.Vesper.«$block_Interner::spells_21$fuel»]
       apply ih.block20
@@ -306,7 +306,7 @@ theorem probe_transfer (extra n : Nat) : ProbeTransfer extra n := by
       apply ih.block5
     · intros
       simp only [«$block_Interner::probe_5$fuel», Lookup.Vesper.«$block_Interner::probe_5$fuel», lookupTable]
-      split <;> first | apply ih.block8 | apply ih.block9
+      split <;> simp only [*] <;> first | apply ih.block8 | apply ih.block9
     · intros
       simp only [«$block_Interner::probe_7$fuel», Lookup.Vesper.«$block_Interner::probe_7$fuel»]
       split <;> first | apply ih.block10 | apply ih.block11

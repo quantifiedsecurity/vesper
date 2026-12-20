@@ -154,7 +154,7 @@ Describe 'link-vesper-exe.ps1' {
             '--target=x86_64-pc-windows-msvc', '-c', '-o', (Join-Path $work 'package-object-2.obj'), (Join-Path $script:Workspace 'packages/pkg/gas.s')
         )
         (Get-FakeCall (Get-MsvcTool 'link.exe')).Arguments | Should -Be @(
-            '/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/DEBUG:NONE', '/OPT:REF,ICF',
+            '/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/STACK:67108864', '/DEBUG:NONE', '/OPT:REF,ICF',
             "/OUT:$(Join-Path $TestDrive 'out/vesper.exe')",
             (Join-Path $TestDrive 'in/vesper.obj'),
             'foo.lib', 'bar.lib', 'C.lib',

@@ -122,9 +122,9 @@ theorem render_handler : LimitRenderer limitHandler := by
   obtain ⟨k, rfl⟩ : ∃ k, n = k+1 := ⟨n-1, by omega⟩
   exact (render_exact seed k (by omega) buf kind limit observed retained).2
 
-theorem parser_limit (p : P) (kind limit : UInt64) :
-    parserMessage p kind limit limitHandler =
-      renderedLimit #[] kind limit (limit+1) p.src.size.toUInt64 := by
+theorem parser_limit (p : P) (kind limit : UInt64) (buf : Array UInt8) :
+    parserMessage p kind limit limitHandler buf =
+      renderedLimit buf kind limit (limit+1) p.src.size.toUInt64 := by
   rfl
 
 theorem lexer_limit (buf : Array UInt8) (n bytes rows errors : UInt64) :
@@ -182,6 +182,11 @@ theorem decimal_read (v : Nat) :
         unfold radix asciiZero at *
         omega
 
+private theorem render_append (buf : Array UInt8) (kind limit observed retained : UInt64) :
+    renderedLimit (buf ++ #[]) kind limit observed retained =
+      buf ++ renderedLimit #[] kind limit observed retained := by
+  simp only [renderedLimit, Array.append_assoc, Array.empty_append]
+
 theorem emitted_diagnostic {p q : P} {kind limit : UInt64}
     (stop : Exhausted p kind limit limitHandler q) (live : p.halted = false) :
     ∃ u, RetainedDiagnostics p.d p.max_diag u ∧
@@ -191,11 +196,12 @@ theorem emitted_diagnostic {p q : P} {kind limit : UInt64}
       q.d.at = u.at.push (narrow u.text.size.toUInt64) ∧
       q.d.text = u.text ++ renderedLimit #[] kind limit (limit+1) p.src.size.toUInt64 ∧
       q.d.labels = u.labels ∧ q.d.label_text = u.label_text := by
-  simp only [Exhausted, live, Bool.false_eq_true, ite_false, parser_limit] at stop
+  simp only [Exhausted, live, Bool.false_eq_true, ite_false, reported, parser_limit] at stop
   obtain ⟨u, keep, path⟩ := stop
   refine ⟨u, keep, ?_⟩
   rw [drain_frame path]
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨rfl, rfl, rfl, rfl, ?_, rfl, rfl⟩
+  exact render_append u.text kind limit (limit+1) p.src.size.toUInt64
 
 /-- Supply both diagnostic callbacks to every iteration of the binary loop. -/
 theorem binary_diagnostics (labels : LabelPass) (skip : Skipping) (base : Shifter)

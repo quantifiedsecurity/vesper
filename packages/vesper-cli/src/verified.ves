@@ -1,9 +1,5 @@
-// `vesper build --codegen verified` of a source file: the
-// source checked and lowered in Vesper (@vesper/verified-input), then
-// @vesper/verified-codegen builds the executable. A
-// package, a non-Linux target, or a program the Vesper input does not
-// cover is left to the caller
-// (`None`).
+// `vesper build --codegen verified` lowers the checked source or the
+// package's merged module and requires a validated certificate.
 use @vesper/driver::{Options, eq, has, is, slot_codegen, slot_entry, slot_input, slot_output};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
 use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str};
@@ -18,15 +14,24 @@ use @vesper-std/fs::{
     write_path,
 };
 use @vesper/build-viz::Event;
+use @vesper/ast::{Ast, find_local_trait_node, none};
+use @vesper/ast::lower::lower_source;
+use @vesper/stage2::verified_stream_program;
+use @vesper/test-engine::evaluate::mentions_dyn;
 use @vesper/cli-platform::native_effect;
 use @vesper/driver::{slot_policy, slot_target};
-use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use @vesper/driver-front::{
+    CODEGEN_VERIFIED, error, error_word, io_error_text, print, stdout_stream, value
+};
+use @vesper/driver-front::host::{HostSession, dh_verified_package};
 use @vesper/verified-input::{
     INPUT_BUILT,
     INPUT_CODEGEN_ERROR,
     PROTOCOL_EXIT_STATUS,
     PROTOCOL_WORDS,
     verified_executable,
+    verified_source_module,
+    verified_stream_executable,
 };
 use @vesper/verified-input::target::{
     NO_TARGET,
@@ -37,6 +42,7 @@ use @vesper/verified-input::target::{
     VERIFIED_WINDOWS,
     VERIFIED_X86_64,
     arch_name,
+    contains,
     error_function,
     error_message,
     host_target,
@@ -50,7 +56,6 @@ native_effect NativeTerminal {
 }
 
 // The generator's name in `--codegen`.
-const CODEGEN_VERIFIED: Str = "verified";
 // The bootstrap's switch for how the executable returns its result
 // (Stage 1): `words` makes it write the result's eight bytes to
 // standard output, where the default is the exit status; any other
@@ -158,10 +163,27 @@ fn result_protocol() -> u64 eff [Ffi[StdEnv]] {
     }
 }
 
-// The exit code of `build --codegen verified` of the source file `source`,
-// or `None` when the caller answers it.
-pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) -> Option[i64]
-    eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv]] {
+const STREAM_TRAIT_NAME: Str = "Stream";
+
+// Generic adapter implementations need the checked Pact instances even
+// when the program contains no dynamic stream objects.
+fn needs_stream_front(in module: Ast) -> bool {
+    if mentions_dyn(in module) {
+        return true;
+    }
+    match module.names.lookup(in STREAM_TRAIT_NAME) {
+        Option::Some(name) => find_local_trait_node(in module, name.id()) != none(),
+        Option::None => false,
+    }
+}
+
+// The exit code of `build --codegen verified`, or `None` for a decline.
+pub fn build_verified(
+    in s: HostSession,
+    in o: Options,
+    in source: Slice[u8],
+    inout ui: BuildUi
+) -> Option[i64] eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv]] {
     if !is(in o, slot_codegen(), in CODEGEN_VERIFIED) {
         return Option::Some(error(in "--codegen accepts only 'verified'".as_bytes()));
     }
@@ -171,9 +193,6 @@ pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) ->
         ));
     }
     let input = value(in o, slot_input());
-    if is_dir_path(in input.as_slice()) {
-        return Option::None;
-    }
     let mut target_message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let target = target_of(in o, inout target_message);
     if target == NO_TARGET {
@@ -187,9 +206,26 @@ pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) ->
     if wrapping_u8(target_os) != VERIFIED_LINUX {
         return Option::None;
     }
-    let text = match String::from_utf8(in source) {
-        Option::Some(t) => t,
-        Option::None => return Option::None,
+    let package = is_dir_path(in input.as_slice());
+    let (text, module, lowered_generators) = if package {
+        let (text, module) = dh_verified_package(in s)?;
+        (text, module, false)
+    } else {
+        let original = String::from_utf8(in source)?;
+        // Dynamic source uses the Stage 2 checker and its own optimizer below.
+        let (parsed, lowered) = if contains(in source, in "dyn".as_bytes())
+            || contains(in source, in STREAM_TRAIT_NAME.as_bytes())
+        {
+            let raw = lower_source(in original.as_str()).ast;
+            if needs_stream_front(in raw) {
+                (raw, false)
+            } else {
+                verified_source_module(in original.as_str(), o.ast_optimize)?
+            }
+        } else {
+            verified_source_module(in original.as_str(), o.ast_optimize)?
+        };
+        (original, parsed, lowered)
     };
     let entry_bytes = value(in o, slot_entry());
     let entry = match String::from_utf8(in entry_bytes.as_slice()) {
@@ -200,26 +236,58 @@ pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) ->
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut code_size: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut declined: u64 = 0;
-    let status = verified_executable(
-        in text.as_str(),
-        in entry.as_str(),
-        (target_arch -% 1),
-        (target_os -% 1),
-        result_protocol(),
-        o.ast_optimize,
-        o.optimize,
-        inout summary,
-        inout object,
-        inout code_size,
-        inout declined,
-    );
+    let status = if !package && needs_stream_front(in module) {
+        let (program, why) = verified_stream_program(
+            in input.as_slice(),
+            in source,
+            o.ast_optimize
+        );
+        if !why.is_empty() {
+            return Option::Some(error(in why.as_slice()));
+        }
+        let (low, calls) = match program {
+            Option::Some(program) => program,
+            Option::None =>
+                return Option::Some(error(
+                    in "E0634: verified dispatch requires a closed set of pure Stream implementations"
+                        .as_bytes(),
+                )),
+        };
+        verified_stream_executable(
+            sink low,
+            in calls,
+            in entry.as_str(),
+            (target_arch -% 1),
+            (target_os -% 1),
+            result_protocol(),
+            o.optimize,
+            inout summary,
+            inout object,
+            inout code_size,
+        )
+    } else {
+        verified_executable(
+            in text.as_str(),
+            in module,
+            lowered_generators,
+            in entry.as_str(),
+            (target_arch -% 1),
+            (target_os -% 1),
+            result_protocol(),
+            o.optimize,
+            inout summary,
+            inout object,
+            inout code_size,
+            inout declined,
+        )
+    };
     if status == INPUT_CODEGEN_ERROR {
         let message = error_message(in summary.as_slice());
         let origin = error_function(in message.as_slice());
         if build_function_diagnostic(
             inout ui,
             in input.as_slice(),
-            in source,
+            in text.as_bytes(),
             in origin.as_slice(),
             in message.as_slice(),
         ) {

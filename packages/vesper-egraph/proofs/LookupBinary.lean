@@ -13,6 +13,7 @@ abbrev UpdateFn := L → UInt32 → UInt32 → UInt8 → Answer
 abbrev AssignFn := L → UInt32 → UInt32 → UInt32 → UInt64 → UInt64 → Answer
 abbrev NoteFn := L → UInt32 → Unit × L
 abbrev CastFn := L → UInt8 → UInt32 → Answer
+abbrev WideLiteralFn := L → UInt8 → Bool → UInt64 → UInt64 → Answer
 
 structure Imports where
   negate : PrefixFn
@@ -27,6 +28,7 @@ structure Imports where
   assign : AssignFn
   note : NoteFn
   cast : CastFn
+  wide : WideLiteralFn
 
 theorem forwarding (e : Imports) :
     invoke_negate e.negate = e.negate ∧ invoke_lit_at e.literal = e.literal ∧
@@ -34,13 +36,13 @@ theorem forwarding (e : Imports) :
     invoke_wrapping_place_at e.place = e.place ∧ invoke_intern_text e.text = e.text ∧
     invoke_expr e.expr = e.expr ∧ invoke_option_fallback e.fallback = e.fallback ∧
     invoke_wrapping_update e.update = e.update ∧ invoke_assignment e.assign = e.assign ∧
-    invoke_cast_operand e.cast = e.cast := by
+    invoke_cast_operand e.cast = e.cast ∧ invoke_lit_wide e.wide = e.wide := by
   repeat' first | constructor | rfl
 
 abbrev Entry := L → UInt8 → PrefixFn → LiteralFn → PrimaryFn → SugarFn → PlaceFn → TextFn →
-  PrimaryFn → FallbackFn → UpdateFn → AssignFn → NoteFn → CastFn → Answer
+  PrimaryFn → FallbackFn → UpdateFn → AssignFn → NoteFn → CastFn → WideLiteralFn → Answer
 
-abbrev Body (α : Type) := AssignFn → CastFn → PrimaryFn → TextFn → L → LiteralFn → UInt8 → PrefixFn →
+abbrev Body (α : Type) := AssignFn → CastFn → PrimaryFn → TextFn → L → LiteralFn → WideLiteralFn → UInt8 → PrefixFn →
   NoteFn → FallbackFn → PrimaryFn → SugarFn → PlaceFn → UpdateFn → α
 
 abbrev BinaryLoop := UInt32 → Body Answer
@@ -67,18 +69,18 @@ def binaryRun (b : Calls) : Nat → Calls
 
 def enter (e : Imports) (b : Calls) (l : L) (m : UInt8) : Answer :=
   b.entry l m e.negate e.literal e.primary e.sugar e.place e.text e.expr e.fallback
-    e.update e.assign e.note e.cast
+    e.update e.assign e.note e.cast e.wide
 
 def iterate (e : Imports) (b : Calls) (l : L) (m : UInt8) (lhs : UInt32) : Answer :=
-  b.body lhs e.assign e.cast e.expr e.text l e.literal m e.negate e.note e.fallback
+  b.body lhs e.assign e.cast e.expr e.text l e.literal e.wide m e.negate e.note e.fallback
     e.primary e.sugar e.place e.update
 
 noncomputable def entryFuel (e : Imports) (n : Nat) (l : L) (m : UInt8) : Option Answer :=
   «binary$fuel» n l m e.negate e.literal e.primary e.sugar e.place e.text e.expr e.fallback
-    e.update e.assign e.note e.cast
+    e.update e.assign e.note e.cast e.wide
 
 noncomputable def loopFuel (e : Imports) (n : Nat) (l : L) (m : UInt8) (lhs : UInt32) : Option Answer :=
-  «$block_binary_37$fuel» n lhs e.assign e.cast e.expr e.text l e.literal m e.negate e.note e.fallback
+  «$block_binary_58$fuel» n lhs e.assign e.cast e.expr e.text l e.literal e.wide m e.negate e.note e.fallback
     e.primary e.sugar e.place e.update
 
 def Unprefixed (l : L) :=
@@ -89,6 +91,7 @@ theorem unroll_sync (b : Calls) (n : Nat) : (binaryRun b n).sync = syncLoop b.sy
   | zero => rfl
   | succ n ih => exact congrArg openY1 ih
 
+set_option maxHeartbeats 2000000 in
 theorem plain_entry (e : Imports) (b : Calls) (n : Nat) (l : L) (m : UInt8)
     (plain : Unprefixed l) (id : UInt32) (u : L) (read : e.primary l = (id,u)) :
     enter e (unroll b) l m = iterate e b u m id ∧
@@ -115,8 +118,8 @@ theorem iteration_end (e : Imports) (b : Calls) (n : Nat) (l : L) (m : UInt8) (l
   constructor
   · simp only [iterate, unroll, openM37, core, done]
     rfl
-  · simp only [loopFuel, «$block_binary_37$fuel», «$block_binary_40$fuel», «$block_binary_41$fuel»,
-      «$block_binary_42$fuel», «$block_binary_38$fuel», core, done]
+  · simp only [loopFuel, «$block_binary_58$fuel», «$block_binary_61$fuel», «$block_binary_62$fuel»,
+      «$block_binary_63$fuel», «$block_binary_59$fuel», core, done]
     rfl
 
 
@@ -145,13 +148,13 @@ theorem iteration_take (e : Imports) (b : Calls) (n : Nat) (l : L) (m : UInt8) (
   · simp only [iterate, unroll, openM37, openM55, core, enabled, cast, wrap, bump, token, right,
       inner, option, assign, write]
     rfl
-  · simp only [loopFuel, «$block_binary_37$fuel», «$block_binary_40$fuel», «$block_binary_41$fuel»,
-      «$block_binary_43$fuel», «$block_binary_44$fuel», «$block_binary_47$fuel»,
-      «$block_binary_48$fuel», «$block_binary_51$fuel», «$block_binary_52$fuel»,
-      «$block_binary_54$fuel», «$block_binary_55$fuel», «$block_binary_63$fuel»,
-      «$block_binary_64$fuel», «$block_binary_66$fuel», «$block_binary_69$fuel»,
-      «$block_binary_72$fuel», «$block_binary_73$fuel», «$block_binary_70$fuel»,
-      «$block_binary_67$fuel», core, enabled, cast, wrap, fuelBump, bind, Option.bind, token, right, fuelInner,
+  · simp only [loopFuel, «$block_binary_58$fuel», «$block_binary_61$fuel», «$block_binary_62$fuel»,
+      «$block_binary_64$fuel», «$block_binary_65$fuel», «$block_binary_68$fuel»,
+      «$block_binary_69$fuel», «$block_binary_72$fuel», «$block_binary_73$fuel»,
+      «$block_binary_75$fuel», «$block_binary_76$fuel», «$block_binary_84$fuel»,
+      «$block_binary_85$fuel», «$block_binary_87$fuel», «$block_binary_90$fuel»,
+      «$block_binary_93$fuel», «$block_binary_94$fuel», «$block_binary_91$fuel»,
+      «$block_binary_88$fuel», core, enabled, cast, wrap, fuelBump, bind, Option.bind, token, right, fuelInner,
       option, assign, write]
     rfl
 
@@ -313,9 +316,9 @@ theorem binary_exact {e : Imports} {all xs ys : List (Site p)} {l r u : L}
 
 theorem binary_unique {e : Imports} {l u v : L} {m : UInt8} {i j : UInt32}
     (one : BinaryResult e l m i u) (two : BinaryResult e l m j v) : i = j ∧ u = v := by
-  let b : Calls := ⟨fun l _ _ _ _ _ _ _ _ _ _ _ _ _ => (0,l),
-    fun _ _ _ _ _ l _ _ _ _ _ _ _ _ _ => (0,l),
-    fun _ _ _ _ _ _ _ _ _ _ _ _ l _ _ _ _ _ _ _ _ _ => (0,l), fun _ l => ((),l)⟩
+  let b : Calls := ⟨fun l _ _ _ _ _ _ _ _ _ _ _ _ _ _ => (0,l),
+    fun _ _ _ _ _ l _ _ _ _ _ _ _ _ _ _ => (0,l),
+    fun _ _ _ _ _ _ _ _ _ _ _ _ l _ _ _ _ _ _ _ _ _ _ => (0,l), fun _ l => ((),l)⟩
   let base := _root_.Vesper.ArenaCorrespondence.emptyBase
   let g : Growth := ⟨fun _ _ _ x => ((),x), fun _ _ _ _ x => ((),x)⟩
   exact Prod.mk.inj (settles_unique _ (one b base g).2 (two b base g).2)
