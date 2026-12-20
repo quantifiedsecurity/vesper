@@ -4,8 +4,7 @@
 //! `XdpUmemAccounting`).
 //!
 //! What this crate is:
-//! * [`XdpDescWire`]: the 16-byte `struct xdp_desc`, declared through
-//!   `vesper-ffi`'s checked wire layouts.
+//! * [`XdpDesc`]: the decoded 16-byte `struct xdp_desc`.
 //! * [`UmemFrame`] typestate owners ([`RxHarvested`], [`TxStaged`],
 //!   [`Submitted`]) and [`InFlightQuicPkt`] leases: non-Clone, `#[must_use]`,
 //!   consumed only by [`XdpNic`] calls; dropped owners are detected, counted
@@ -13,34 +12,27 @@
 //! * [`Ring`]: an SPSC ring with libxdp's cached-index, wrapping-`u32`,
 //!   batch reserve/submit/peek/release semantics.
 //! * [`Xsk`]: the application-side driver implementing [`XdpNic`], over any
-//!   [`XskBackend`]: the [`SoftNic`] model or (feature `af-xdp`, Linux) a
-//!   real AF_XDP socket.
+//!   [`XskBackend`]: the [`SoftNic`] model.
 //! * [`XdpUmemAccounting`] and [`UmemAuditor`]: exact per-location
 //!   conservation, cross-checked chunk by chunk.
 //!
 //! What it is not: Rust ownership here is host-library discipline, not an
 //! implementation of the Vesper source typing rules for `linear`. The
 //! software NIC validates the modelled protocol only; it says nothing about
-//! NIC zero-copy, DMA isolation or line rate.
+//! NIC zero-copy, DMA isolation or line rate. The live Linux AF_XDP socket is
+//! the Vesper package `@vesper/warp-xdp`.
 
 //!
 //! # Two builds
 //!
 //! By default the Rust implementation runs. With the `vesper-port` feature, the rings, the
 //! software NIC, the driver and the auditor run in the Vesper build of
-//! `vesper/src/` through the generated `port/binding.rs`; the wrappers in
+//! `packages/vesper-warp-umem/src/` through the generated `port/binding.rs`; the wrappers in
 //! `src/port/` keep the UMEM bytes (lent to Vesper in place on every call
-//! that touches them) and the linear owners with their drop ledger. The
-//! AF_XDP backend has no Vesper build and is absent from that build.
+//! that touches them) and the linear owners with their drop ledger.
 
-#![cfg_attr(
-    not(any(all(feature = "af-xdp", target_os = "linux"), feature = "vesper-port")),
-    forbid(unsafe_code)
-)]
-#![cfg_attr(
-    any(all(feature = "af-xdp", target_os = "linux"), feature = "vesper-port"),
-    deny(unsafe_code)
-)]
+#![cfg_attr(not(feature = "vesper-port"), forbid(unsafe_code))]
+#![cfg_attr(feature = "vesper-port", deny(unsafe_code))]
 
 #[cfg_attr(feature = "vesper-port", path = "port/accounting.rs")]
 mod accounting;
@@ -91,9 +83,6 @@ pub const IMPLEMENTATION: &str = if cfg!(feature = "vesper-port") {
     "rust"
 };
 
-#[cfg(all(feature = "af-xdp", target_os = "linux", not(feature = "vesper-port")))]
-pub mod af_xdp;
-
 pub use accounting::{ConservationError, UmemAuditor, XdpUmemAccounting, audit_driver};
 pub use config::{
     MAX_FRAME_SIZE, MAX_FRAMES, MAX_RING_SIZE, MIN_FRAME_PAYLOAD, MIN_FRAME_SIZE, UmemConfig,
@@ -110,4 +99,4 @@ pub use soft::{
     SoftXsk,
 };
 pub use trace::{LOCATIONS, Location, Transition, TransitionKind};
-pub use wire::{XDP_DESC_BYTES, XDP_DESC_WIRE, XdpDesc, XdpDescBytes, XdpDescWire};
+pub use wire::XdpDesc;

@@ -7,14 +7,14 @@
 //! `u128` and saturate to `u64::MAX`; differences of counters saturate at 0.
 
 // Draft constants kept as the documented parameters; the Vesper package
-// (vesper/src/*.ves) reads its own copies.
+// (packages/vesper-warp-bbr/src/*.ves) reads its own copies.
 #![allow(dead_code)]
 
 use crate::events::{BbrError, CongestionEvent};
 use crate::filter::{CycleMax, WindowedMax};
 use crate::pacing::NANOS_PER_SEC;
 
-// `vesper/src/types.ves` declares the same constants under the same names;
+// `packages/vesper-warp-bbr/src/types.ves` declares the same constants under the same names;
 // the Vesper build does not read every one of them.
 
 /// The draft's "Infinity" for volumes and rates.

@@ -315,24 +315,41 @@ fn grant_ours(in a: BounceAperture, in g: HostBounceGrant) -> bool {
 }
 
 // Private (encrypted guest) memory: a fixed-capacity bump region, allocated
-// once and zeroized on reset.
+// once and zeroized on reset. `id` names the region (random, see module issuer)
+// and `epoch` counts its resets: a slice names both, so a slice of another
+// region, or one made before a reset, reads and writes nothing.
 pub struct PrivateRegion {
     pub bytes: ChunkSeq[u8],
     used: u64,
+    id: u64,
+    epoch: u64,
 }
 
-// A slice of private memory: where it starts and how long it is.
+// A slice of private memory: where it starts and how long it is. Only a region
+// makes one.
 pub copy struct PrivateSlice {
     pub start: u64,
     pub len: u64,
+    region: u64,
+    epoch: u64,
 }
 
-pub fn region_new(cap: u64) -> PrivateRegion {
+// A region of `cap` zeroed bytes (`None` when no id could be drawn).
+pub fn region_new(cap: u64) -> Option[PrivateRegion] eff [Ffi[Crypto]] {
+    let id = match fresh_issuer() {
+        Option::Some(id) => id,
+        Option::None => return Option::None,
+    };
     let mut bytes = ChunkSeq::new[u8]();
     for _ in 0..cap {
         bytes.push(0);
     }
-    PrivateRegion { bytes, used: 0 }
+    Option::Some(PrivateRegion { bytes, used: 0, id, epoch: 0 })
+}
+
+// Whether `s` was made by `r` since its last reset.
+pub fn region_owns(in r: PrivateRegion, s: PrivateSlice) -> bool {
+    s.region == r.id && s.epoch == r.epoch
 }
 
 pub fn region_alloc_slice(inout r: PrivateRegion, len: u64) -> Result[PrivateSlice, TeeError] {
@@ -347,12 +364,39 @@ pub fn region_alloc_slice(inout r: PrivateRegion, len: u64) -> Result[PrivateSli
     }
     let start = r.used;
     r.used = used;
-    Result::Ok[PrivateSlice, TeeError](PrivateSlice { start, len })
+    Result::Ok[PrivateSlice, TeeError](PrivateSlice {
+        start,
+        len,
+        region: r.id,
+        epoch: r.epoch,
+    })
 }
 
-// The bytes of a private slice.
+// The part of `s` that starts `offset` bytes in and is `len` long; `None` when
+// `s` is not of this region or the part reaches past `s`.
+pub fn region_subslice(
+    in r: PrivateRegion,
+    s: PrivateSlice,
+    offset: u64,
+    len: u64,
+) -> Option[PrivateSlice] {
+    if !region_owns(in r, s) || offset > s.len || len > s.len -% offset {
+        return Option::None;
+    }
+    Option::Some(PrivateSlice {
+        start: s.start +% offset,
+        len,
+        region: s.region,
+        epoch: s.epoch,
+    })
+}
+
+// The bytes of a private slice (none for a slice this region did not make).
 pub fn private_bytes(in r: PrivateRegion, s: PrivateSlice) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
+    if !region_owns(in r, s) {
+        return o;
+    }
     for i in 0..s.len {
         o.push(r.bytes.try_get(s.start +% i).unwrap_or(0));
     }
@@ -361,17 +405,18 @@ pub fn private_bytes(in r: PrivateRegion, s: PrivateSlice) -> ChunkSeq[u8] {
 
 // Writes `value` at `i` of a private slice (a slice never leaves its region).
 pub fn private_set(inout r: PrivateRegion, s: PrivateSlice, i: u64, value: u8) {
-    if i < s.len {
+    if i < s.len && region_owns(in r, s) {
         r.bytes.try_set(s.start +% i, value);
     }
 }
 
-// Zeroizes and reuses the region.
+// Zeroizes and reuses the region; every slice made before is stale.
 pub fn region_reset(inout r: PrivateRegion) {
     for i in 0..r.used {
         r.bytes.try_set(i, 0);
     }
     r.used = 0;
+    r.epoch = r.epoch +% 1;
 }
 
 pub fn region_used(in r: PrivateRegion) -> u64 {
@@ -492,10 +537,23 @@ pub fn abort_and_scrub_bounce(
 }
 
 // Gives up a grant without flushing or scrubbing it: the slot stays granted
-// and the aperture counts it as leaked.
-pub fn abandon_grant(inout a: BounceAperture, sink bounce: HostBounceGrant) {
+// and the aperture counts it as leaked. A grant of another aperture comes back
+// untouched, for its own aperture to abandon.
+pub fn abandon_grant(
+    inout a: BounceAperture,
+    sink bounce: HostBounceGrant,
+) -> Option[HostBounceGrant] {
+    if !grant_ours(in a, in bounce) {
+        return Option::Some(bounce);
+    }
     let HostBounceGrant { slot_idx, byte_cap, issuer } = bounce;
     a.leaked = a.leaked +% 1;
+    Option::None
+}
+
+// Ends a grant without counting it anywhere.
+pub fn forfeit_grant(sink bounce: HostBounceGrant) {
+    let HostBounceGrant { slot_idx, byte_cap, issuer } = bounce;
 }
 
 pub fn is_granted(in a: BounceAperture, slot_idx: u64) -> bool {

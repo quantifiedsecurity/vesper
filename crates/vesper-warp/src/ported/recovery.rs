@@ -1,4 +1,4 @@
-//! [`crate::recovery`] forwarded to `vesper/src/recovery.ves`. The wrapper
+//! [`crate::recovery`] forwarded to `packages/vesper-warp/src/recovery.ves`. The wrapper
 //! owns the buffers Vesper works in, all sized at construction: one
 //! `RecSpace` per packet-number space, each space's ring of sent-packet
 //! records, and the events of one call, which it replays to the caller's
@@ -13,7 +13,7 @@ use crate::recovery::{
 use crate::{PN_SPACES, PnSpace};
 use vesper_port_abi::Word;
 
-/// `RecEvent::kind` values written by vesper/src/recovery.ves.
+/// `RecEvent::kind` values written by packages/vesper-warp/src/recovery.ves.
 const EV_ACKED: u8 = 0;
 const EV_LOST: u8 = 1;
 const EV_ECN_CE: u8 = 2;

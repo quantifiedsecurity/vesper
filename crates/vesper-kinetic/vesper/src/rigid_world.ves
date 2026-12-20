@@ -27,6 +27,7 @@ use self::solve::{
     SCRATCH as SOLVE_SCRATCH_WORDS,
     V3,
     conj,
+    qmul,
     no_body,
     rotate,
     rotate_inv,
@@ -958,6 +959,7 @@ const F64_NEG_INF_BITS: u64 = 0xfff0000000000000;
 // The ground's normal.
 const GROUND_NORMAL_Y: f32 = 1.0;
 const HALF: f32 = 0.5;
+const HALF_F64: f64 = 0.5;
 // Bytes of the little-endian body index of a "frame" hash record.
 const INDEX_BYTES: u64 = 8;
 // Core points of a capsule (its two segment ends).
@@ -1525,4 +1527,179 @@ impl RigidWorld {
 fn round_out(x: f64, up: bool) -> f32 {
     let slack = BOX_ROUND_SLACK * (abs64(x) + 1.0);
     nearest_f32(if up { x + slack } else { x - slack })
+}
+
+// Words of a velocity change: the linear and the angular change.
+pub const VELOCITY_CHANGE_WORDS: u64 = 6;
+// Offsets of the linear and the angular change in a velocity change.
+const DV_LINEAR: u64 = 0;
+const DV_ANGULAR: u64 = 3;
+// Words of one manifold as `read_manifold` writes it: its bodies and point
+// count, the packed manifold record and the depth of each point.
+pub const MANIFOLD_READ_WORDS: u64 = MU_WORDS + MAN_WORDS + MAX_POINTS;
+
+// The orientation of a body's principal axes in the world: its orientation
+// turned by the inertia frame when it has one.
+fn principal(in bodies: Slice[f32], i: u64) -> Q4 {
+    let q = get_q(in bodies, i, BODY_Q);
+    if get_f(in bodies, (i *% BODY_WORDS) +% BODY_FRAME_FLAG) != 0.0 {
+        qmul(q, get_q(in bodies, i, BODY_FRAME))
+    } else {
+        q
+    }
+}
+
+impl RigidWorld {
+    // Adds the linear change `dv[0..3]` and the angular change `dv[3..6]`
+    // to a dynamic body (`apply_velocity_change`).
+    pub fn apply_velocity_change(
+        inout self,
+        body: u64,
+        in dv: Slice[u32]
+    ) eff [Fail[RigidFailure]] {
+        if body >= self.len() || dv.len() != VELOCITY_CHANGE_WORDS {
+            raise_rigid(RigidFailure::InvalidBody {
+                body: wrapping_usize(body),
+                field: FIELD_VELOCITY_CHANGE,
+            });
+        }
+        let at = body *% BODY_WORDS;
+        if get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS) == 0.0 {
+            raise_rigid(RigidFailure::InvalidBody {
+                body: wrapping_usize(body),
+                field: FIELD_VELOCITY_CHANGE_STATIC,
+            });
+        }
+        let v = get_v3(in self.bodies.as_slice(), body, BODY_V);
+        let w = get_v3(in self.bodies.as_slice(), body, BODY_W);
+        let dlin = dv_vector(in dv, DV_LINEAR);
+        let dang = dv_vector(in dv, DV_ANGULAR);
+        let nv = V3 { x: v.x + dlin.x, y: v.y + dlin.y, z: v.z + dlin.z };
+        let nw = V3 { x: w.x + dang.x, y: w.y + dang.y, z: w.z + dang.z };
+        if !(finite_v3(dlin) && finite_v3(dang) && finite_v3(nv) && finite_v3(nw)) {
+            raise_rigid(RigidFailure::InvalidBody {
+                body: wrapping_usize(body),
+                field: FIELD_VELOCITY_CHANGE,
+            });
+        }
+        self.bodies.try_set(at +% BODY_V, nv.x);
+        self.bodies.try_set((at +% BODY_V) +% 1, nv.y);
+        self.bodies.try_set((at +% BODY_V) +% 2, nv.z);
+        self.bodies.try_set(at +% BODY_W, nw.x);
+        self.bodies.try_set((at +% BODY_W) +% 1, nw.y);
+        self.bodies.try_set((at +% BODY_W) +% 2, nw.z);
+    }
+
+    // The kinetic energy of the dynamic bodies (binary64).
+    pub fn kinetic_energy(in self) -> f64 {
+        let mut e = 0.0;
+        for i in 0..self.len() {
+            let at = i *% BODY_WORDS;
+            let inv_mass = get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS);
+            if inv_mass == 0.0 {
+                continue;
+            }
+            let v = widen3(get_v3(in self.bodies.as_slice(), i, BODY_V));
+            e = e + (((HALF_F64 * dot64(v, v)) / widen_f64(inv_mass)));
+            let wl = widen3(rotate_inv(
+                principal(in self.bodies.as_slice(), i),
+                get_v3(in self.bodies.as_slice(), i, BODY_W)
+            ));
+            let inertia = get_v3(in self.bodies.as_slice(), i, BODY_INV_INERTIA);
+            if inertia.x > 0.0 {
+                e = e + (((HALF_F64 * wl.x) * wl.x) / widen_f64(inertia.x));
+            }
+            if inertia.y > 0.0 {
+                e = e + (((HALF_F64 * wl.y) * wl.y) / widen_f64(inertia.y));
+            }
+            if inertia.z > 0.0 {
+                e = e + (((HALF_F64 * wl.z) * wl.z) / widen_f64(inertia.z));
+            }
+        }
+        e
+    }
+
+    // The angular momentum of the dynamic bodies about the origin, into
+    // `dst[0..3]` (binary64); false when `dst` has another length.
+    pub fn angular_momentum_into(in self, inout dst: Slice[f64]) -> bool {
+        if dst.len() != POINT_COORDS {
+            return false;
+        }
+        let mut l = d3(0.0, 0.0, 0.0);
+        for i in 0..self.len() {
+            let at = i *% BODY_WORDS;
+            let inv_mass = get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS);
+            if inv_mass == 0.0 {
+                continue;
+            }
+            let m = 1.0 / widen_f64(inv_mass);
+            let lin = cross64(
+                widen3(get_v3(in self.bodies.as_slice(), i, BODY_X)),
+                widen3(get_v3(in self.bodies.as_slice(), i, BODY_V))
+            );
+            let q = principal(in self.bodies.as_slice(), i);
+            let wl = widen3(rotate_inv(q, get_v3(in self.bodies.as_slice(), i, BODY_W)));
+            let inertia = get_v3(in self.bodies.as_slice(), i, BODY_INV_INERTIA);
+            let il = d3(
+                if inertia.x > 0.0 {
+                    wl.x / widen_f64(inertia.x)
+                } else {
+                    0.0
+                },
+                if inertia.y > 0.0 {
+                    wl.y / widen_f64(inertia.y)
+                } else {
+                    0.0
+                },
+                if inertia.z > 0.0 {
+                    wl.z / widen_f64(inertia.z)
+                } else {
+                    0.0
+                }
+            );
+            let iw = rotate64(q, il);
+            l = d3(
+                l.x + ((m * lin.x) + iw.x),
+                l.y + ((m * lin.y) + iw.y),
+                l.z + ((m * lin.z) + iw.z)
+            );
+        }
+        put3(inout dst, 0, l);
+        true
+    }
+
+    // Manifold `m` of the last step into `dst`: its bodies and point count
+    // (MU_WORDS), the packed record (MAN_WORDS f32 bits) and the depth of
+    // each point (MAX_POINTS f32 bits); false past the last manifold or for
+    // another length.
+    pub fn read_manifold(in self, m: u64, inout dst: Slice[u32]) -> bool {
+        if m >= self.manifold_count() || dst.len() != MANIFOLD_READ_WORDS {
+            return false;
+        }
+        for k in 0..MU_WORDS {
+            dst.try_set(k, self.mu.try_get((m *% MU_WORDS) +% k).unwrap_or(0));
+        }
+        for k in 0..MAN_WORDS {
+            dst.try_set(
+                MU_WORDS +% k,
+                to_bits_f32(self.mf.try_get((m *% MAN_WORDS) +% k).unwrap_or(0.0))
+            );
+        }
+        for k in 0..MAX_POINTS {
+            dst.try_set(
+                (MU_WORDS +% MAN_WORDS) +% k,
+                to_bits_f32(self.depths.try_get((m *% MAX_POINTS) +% k).unwrap_or(0.0))
+            );
+        }
+        true
+    }
+}
+
+// The three f32 words of a velocity change from `at`.
+fn dv_vector(in dv: Slice[u32], at: u64) -> V3 {
+    V3 {
+        x: f(word(in dv, at)),
+        y: f(word(in dv, at +% 1)),
+        z: f(word(in dv, at +% 2)),
+    }
 }

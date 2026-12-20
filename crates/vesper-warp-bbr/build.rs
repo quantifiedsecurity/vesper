@@ -3,7 +3,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let port = vesper_port_harness::Port::new("bbr", "vesper")
+    let port = vesper_port_harness::Port::new("bbr", "../../packages/vesper-warp-bbr")
         .binding("port/binding.rs")
         .rust_types("crate::port_types");
     #[cfg(feature = "vesper-port-divergent")]

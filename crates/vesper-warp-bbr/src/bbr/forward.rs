@@ -1,5 +1,5 @@
 //! The Vesper build of the state machine (`vesper-port`): every method with
-//! logic forwards to `vesper/src/bbr.ves` through the generated binding.
+//! logic forwards to `packages/vesper-warp-bbr/src/bbr.ves` through the generated binding.
 //!
 //! The controller state is the binding's `#[repr(C)]` mirror of the Vesper
 //! `Bbrv3` (export ABI v3, #934): every call lends it to Vesper in place,
@@ -35,7 +35,7 @@ const NO_SNAPSHOT: PacketDeliveryState = PacketDeliveryState {
 
 /// The `BbrFault::InvalidConfig` code for `smss` out of `1..=MAX_SMSS`; any
 /// other code means `initial_cwnd` below `smss` (`config_fault` in
-/// `vesper/src/init.ves`).
+/// `packages/vesper-warp-bbr/src/init.ves`).
 const INVALID_CONFIG_SMSS: u64 = 0;
 
 /// The Vesper `ack_progress_new()`, computed once: every ACK starts from

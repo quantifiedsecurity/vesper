@@ -12,6 +12,7 @@ use @vesper/aegis::gpa_tracker::{
     SIM_PAGE_ALREADY_ACCEPTED,
     UnacceptedGpaRange,
     abandon,
+    forfeit_range,
     accept,
     accept_gpa_range,
     accepted_intervals,
@@ -102,6 +103,14 @@ fn verify_error_is(sink r: Result[Unit, AegisVerifyError], want: AegisVerifyErro
     }
 }
 
+// Gives up an owner on `t`; an owner of another tracker is forfeited.
+fn discard(inout t: GpaTracker, sink r: UnacceptedGpaRange) {
+    match abandon(inout t, sink r) {
+        Option::Some(foreign) => forfeit_range(sink foreign),
+        Option::None => (),
+    }
+}
+
 // Any owner, for a scenario whose own announcement failed (it has failed already).
 fn spare(inout t: GpaTracker) -> UnacceptedGpaRange {
     let mut k: u64 = 1;
@@ -128,7 +137,7 @@ fn must_announce(inout t: GpaTracker, base: u64, n: u64, inout ok: bool) -> Unac
 fn announce_error_is(inout t: GpaTracker, base: u64, n: u64, want: TeeError) -> bool {
     match announce(inout t, base, n) {
         Result::Ok(r) => {
-            abandon(inout t, sink r);
+            discard(inout t, sink r);
             false
         },
         Result::Err(e) => e == want,
@@ -139,7 +148,7 @@ fn relinquish_ok(inout t: GpaTracker, sink r: UnacceptedGpaRange) -> bool {
     match relinquish(inout t, sink r) {
         Option::None => true,
         Option::Some(f) => {
-            abandon(inout t, failure_range(sink f));
+            discard(inout t, failure_range(sink f));
             false
         },
     }
@@ -168,7 +177,7 @@ fn accept_slab(
     match accept(inout t, sink r, inout mem) {
         Result::Ok(s) => Option::Some(s),
         Result::Err(f) => {
-            abandon(inout t, failure_range(sink f));
+            discard(inout t, failure_range(sink f));
             Option::None
         },
     }
@@ -244,7 +253,7 @@ fn scenario_2() -> bool eff [Ffi[Crypto]] {
         Result::Ok(p) => {
             ok = false;
             let RangePair { head, tail } = p;
-            abandon(inout t, sink tail);
+            discard(inout t, sink tail);
             head
         },
         Result::Err(f) => {
@@ -260,7 +269,7 @@ fn scenario_2() -> bool eff [Ffi[Crypto]] {
         Result::Err(f) => {
             ok = false;
             let RangePairFailure { first, second, error } = f;
-            abandon(inout t, sink second);
+            discard(inout t, sink second);
             first
         },
     };
@@ -308,7 +317,7 @@ fn scenario_2() -> bool eff [Ffi[Crypto]] {
     match range_merge(sink x, sink y) {
         Result::Ok(m) => {
             ok = false;
-            abandon(inout t, sink m);
+            discard(inout t, sink m);
         },
         Result::Err(f) => {
             let RangePairFailure { first, second, error } = f;
@@ -362,7 +371,7 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
     let finished = match accept(inout t1, sink rest, inout mem) {
         Result::Ok(_) => true,
         Result::Err(f) => {
-            abandon(inout t1, failure_range(sink f));
+            discard(inout t1, failure_range(sink f));
             false
         },
     };
@@ -408,7 +417,7 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
     match range_merge(sink x, sink y) {
         Result::Ok(m) => {
             ok = false;
-            abandon(inout t1, sink m);
+            discard(inout t1, sink m);
         },
         Result::Err(f) => {
             let RangePairFailure { first, second, error } = f;
@@ -449,12 +458,35 @@ fn scenario_4() -> bool eff [Ffi[Crypto]] {
     };
     let mut ok = true;
     let lost = must_announce(inout t, 0, 1, inout ok);
-    abandon(inout t, sink lost);
+    discard(inout t, sink lost);
     let r = must_announce(inout t, P, 2, inout ok);
     let RangePair { head, tail } = split_or_spare(inout t, sink r, 1, inout ok);
-    abandon(inout t, sink head);
+    discard(inout t, sink head);
     ok = relinquish_ok(inout t, sink tail) && ok;
-    ok && leaked_ranges(in t) == 2
+    ok && leaked_ranges(in t) == 2 && foreign_abandon_is_returned()
+}
+
+// Abandoning an owner of another tracker counts it nowhere and gives it back to its own tracker.
+fn foreign_abandon_is_returned() -> bool eff [Ffi[Crypto]] {
+    let mut mine = match tracker_new() {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let mut theirs = match tracker_new() {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let mut ok = true;
+    let stray = must_announce(inout theirs, 0, 1, inout ok);
+    let returned = match abandon(inout mine, sink stray) {
+        Option::Some(r) => {
+            let kept = leaked_ranges(in mine) == 0;
+            discard(inout theirs, sink r);
+            kept
+        },
+        Option::None => false,
+    };
+    ok && returned && leaked_ranges(in theirs) == 1
 }
 
 fn scenario_5() -> bool eff [Ffi[Crypto]] {
@@ -687,7 +719,7 @@ fn step_held(
         return match accept(inout t, sink r, inout mem) {
             Result::Ok(_) => Step { ok: true, held: Option::None },
             Result::Err(f) => {
-                abandon(inout t, failure_range(sink f));
+                discard(inout t, failure_range(sink f));
                 Step { ok: false, held: Option::None }
             },
         };

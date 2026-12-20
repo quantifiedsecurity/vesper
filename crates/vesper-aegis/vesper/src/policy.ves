@@ -3,6 +3,7 @@
 // module claims) and the channel binding of an RA-TLS server key.
 use self::claim_types::{
     AttestationClaims,
+    DIGEST_32_LEN,
     SHA384_LEN,
     SnpTcbVersion,
     SupplyChainEvidence,
@@ -14,6 +15,7 @@ use self::claim_types::{
 };
 use self::PErr;
 use self::claims::check_policy;
+use @vesper/crypto::HashAlg;
 use self::sigs::digest;
 
 // The kinds `check_policy` fails with, in the order of the checks.
@@ -27,9 +29,6 @@ const KIND_OLEAN: u64 = 6;
 const KIND_CHANNEL: u64 = 7;
 const KIND_REGISTER_REPLAY: u64 = 8;
 const KIND_VMPL: u64 = 9;
-
-// The hash code of SHA-384 in module sigs.
-const HASH_SHA384: u32 = 2;
 
 // The domain separator of `tls_key_channel_binding`.
 const RA_TLS_KEY_DOMAIN: Str = "vesper-aegis/ra-tls-key/v1";
@@ -122,12 +121,17 @@ pub fn policy_new(
     in expected_loom_blake3: Slice[u8],
     in expected_olean_mif: Slice[u8],
     require_register_replay: bool,
-) -> RelyingPartyPolicy {
+) -> Option[RelyingPartyPolicy] {
+    // The checker reads the digests at fixed offsets: anything but two whole
+    // digests would shift every later value.
+    if expected_loom_blake3.len() != DIGEST_32_LEN || expected_olean_mif.len() != DIGEST_32_LEN {
+        return Option::None;
+    }
     let mut loom = ChunkSeq::new[u8]();
     loom.extend(in expected_loom_blake3);
     let mut olean = ChunkSeq::new[u8]();
     olean.extend(in expected_olean_mif);
-    RelyingPartyPolicy {
+    Option::Some(RelyingPartyPolicy {
         allowed_archs: ChunkSeq::new[TeeArch](),
         tcb_floors,
         snp_component_floors,
@@ -137,17 +141,27 @@ pub fn policy_new(
         expected_loom_blake3: loom,
         expected_olean_mif: olean,
         require_register_replay,
-    }
+    })
 }
 
 pub fn policy_allow_arch(inout p: RelyingPartyPolicy, arch: TeeArch) {
     p.allowed_archs.push(arch);
 }
 
-// Allows the normalized boot measurement `m` (48 bytes) for `arch`.
-pub fn policy_allow_measurement(inout p: RelyingPartyPolicy, arch: TeeArch, in m: Slice[u8]) {
+// Allows the normalized boot measurement `m` for `arch`; false (and nothing
+// added) unless `m` is exactly 48 bytes, since the checker walks the
+// measurements at a fixed stride.
+pub fn policy_allow_measurement(
+    inout p: RelyingPartyPolicy,
+    arch: TeeArch,
+    in m: Slice[u8]
+) -> bool {
+    if m.len() != SHA384_LEN {
+        return false;
+    }
     p.allowed_measurement_archs.push(arch);
     p.allowed_measurements.extend(in m);
+    true
 }
 
 fn flag(b: bool) -> u64 {
@@ -282,6 +296,6 @@ pub fn tls_key_channel_binding(in spki_der: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[
     for _ in 0..SHA384_LEN {
         bound.push(0);
     }
-    digest(HASH_SHA384, in msg.as_slice(), inout bound.as_slice_mut());
+    digest(HashAlg::Sha384, in msg.as_slice(), inout bound.as_slice_mut());
     bound
 }

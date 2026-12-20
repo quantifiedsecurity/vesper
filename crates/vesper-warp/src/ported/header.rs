@@ -1,5 +1,5 @@
 //! [`crate::header`]'s ported functions, forwarded to
-//! `vesper/src/header.ves`. The Vesper parser returns spans of the
+//! `packages/vesper-warp/src/header.ves`. The Vesper parser returns spans of the
 //! datagram, turned back into slices here.
 
 use super::binding::{self as b, repr};

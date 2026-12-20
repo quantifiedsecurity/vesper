@@ -164,7 +164,7 @@ pub(crate) mod abi {
         StreamAlreadyBlocked => StreamAlreadyBlocked(id: u64),
     });
 
-    /// What the stream router (`vesper/src/control.ves`) asks the driver to
+    /// What the stream router (`packages/vesper-prism-h3/src/control.ves`) asks the driver to
     /// do; bytes are the router's `out[at..at + len]`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum UniCmd {
@@ -433,7 +433,7 @@ impl Decoder {
         self.core.take_decoder_stream()
     }
 
-    /// Applies the records of the last call (see vesper/src/decoder.ves),
+    /// Applies the records of the last call (see packages/vesper-prism-h3/src/decoder.ves),
     /// returning the section `decode_section` produced, if any.
     fn read_out(&mut self) -> Option<FieldSection> {
         let core = self.core.as_ref();

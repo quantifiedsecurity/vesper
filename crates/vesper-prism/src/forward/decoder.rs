@@ -1,4 +1,4 @@
-//! Forwards [`crate::Decoder`] to the `vesper/decoder` package. The adapter keeps the
+//! Forwards [`crate::Decoder`] to the `packages/vesper-prism-decoder` package. The adapter keeps the
 //! queued bytes (lent to Vesper as the ring buffer's two slices) and copies
 //! out the head and body Vesper located.
 

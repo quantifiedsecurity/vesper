@@ -1,5 +1,5 @@
 //! The Vesper build: the ported modules forward to the Vesper package
-//! `@vesper/warp` (`vesper/src/*.ves`) through the generated binding
+//! `@vesper/warp` (`packages/vesper-warp/src/*.ves`) through the generated binding
 //! (`port/binding.rs`). Only the representation adapters live here:
 //! conversions between the crate's public types and the word types of the
 //! export ABI, and the slices a parsed span names.

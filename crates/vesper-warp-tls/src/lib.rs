@@ -1,9 +1,8 @@
 //! QUIC TLS 1.3 for Vesper Warp.
 //!
-//! The default `rustls-compat` feature keeps the installed rustls API.
-//! Enable `vesper-endpoint` to use the Vesper protocol implementation
-//! through the `endpoint` module. Disable default features to link only
-//! the Vesper implementation and its crypto provider.
+//! The default `vesper-endpoint` feature provides the Vesper protocol
+//! implementation through the `endpoint` module and links only its crypto
+//! provider. The `rustls-compat` feature adds the installed rustls API.
 
 #![deny(unsafe_code)]
 

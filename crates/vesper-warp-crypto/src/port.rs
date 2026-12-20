@@ -1,5 +1,5 @@
 //! The representation adapters between the crate's public types and the
-//! export ABI of the Vesper package (`vesper/src/lib.ves`): the generated
+//! export ABI of the Vesper package (`packages/vesper-warp-crypto/src/lib.ves`): the generated
 //! binding, error and cipher conversions, and the lending of the shim keys
 //! the crate holds inline.
 

@@ -1,4 +1,4 @@
-//! [`crate::frame`]'s ported functions, forwarded to `vesper/src/frame.ves`.
+//! [`crate::frame`]'s ported functions, forwarded to `packages/vesper-warp/src/frame.ves`.
 //! A parsed frame comes back with spans of the input, turned back into
 //! slices here; an encoded frame passes its byte fields beside its words.
 
@@ -349,7 +349,7 @@ fn advanced(buf: &[u8], pos: usize) -> Reader<'_> {
 }
 
 /// A frame's kind as the Vesper package numbers it (the `K_*` constants of
-/// vesper/src/frame.ves): the variant index of [`Frame`].
+/// packages/vesper-warp/src/frame.ves): the variant index of [`Frame`].
 #[derive(Clone, Copy)]
 #[repr(u64)]
 enum FrameKind {
@@ -381,7 +381,7 @@ fn bit(set: bool, flag: u64) -> u64 {
 }
 
 /// The frame's kind and the bits its wire type adds (see `fr_kind_type` in
-/// vesper/src/frame.ves).
+/// packages/vesper-warp/src/frame.ves).
 fn kind(f: &Frame<'_>) -> (u64, u64) {
     use FrameKind as K;
     let (k, bits) = match f {

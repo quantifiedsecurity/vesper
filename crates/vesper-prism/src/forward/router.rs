@@ -1,4 +1,4 @@
-//! Forwards [`crate::router::Router`] to the `vesper/router` package. Vesper holds the
+//! Forwards [`crate::router::Router`] to the `packages/vesper-prism-router` package. Vesper holds the
 //! trie and decides every match; the adapter keeps each route's payload `T`,
 //! method and parameter names, indexed by the route ids Vesper hands out.
 
@@ -54,7 +54,7 @@ thread_local! {
         const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
-/// What `Resolved::kind` means (see the `vesper/router` package).
+/// What `Resolved::kind` means (see the `packages/vesper-prism-router` package).
 const MATCHED: u64 = 0;
 const METHOD_NOT_ALLOWED: u64 = 1;
 /// The `allowed` entry for the HEAD that a GET route implies.

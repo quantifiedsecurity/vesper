@@ -196,7 +196,7 @@ pub fn stream_type(buf: &[u8]) -> Option<(u64, usize)> {
 
 // ---------------------------------------------------------------------
 // The Vesper build: the writers and the reader forward to
-// vesper/src/frame.ves through the binding.
+// packages/vesper-prism-h3/src/frame.ves through the binding.
 // ---------------------------------------------------------------------
 
 use crate::qpack::port::binding as port;

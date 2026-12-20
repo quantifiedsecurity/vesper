@@ -1,0 +1,225 @@
+// An XDP program that redirects the unfragmented, option-free IPv4/UDP
+// datagrams of one destination port into an AF_XDP socket; every other
+// packet, including IPv4 with options and any fragment, passes to the stack.
+// `xdp_redirect_udp` creates the XSKMAP, stores the socket in it, loads the
+// program and attaches it to the interface in generic (skb) mode through a BPF
+// link, so receive can be exercised on `lo`. The link detaches when the
+// `Redirect` is closed or the process exits. Only queue 0 is served: the
+// program redirects with the receive queue index as the key of a one-entry map.
+
+use @vesper/warp-xdp-codec::redirect::{PROGRAM_SLOTS, redirect_program};
+
+// `bpf(2)` commands.
+const BPF_MAP_CREATE: i64 = 0;
+const BPF_MAP_UPDATE_ELEM: i64 = 2;
+const BPF_PROG_LOAD: i64 = 5;
+const BPF_LINK_CREATE: i64 = 28;
+
+// The kernel's names for what the program is made of.
+const BPF_MAP_TYPE_XSKMAP: u64 = 17;
+const BPF_PROG_TYPE_XDP: u64 = 6;
+const BPF_XDP: u64 = 37;
+const XDP_FLAGS_SKB_MODE: u64 = 2;
+
+// The prefix of `union bpf_attr` that every command fills, and the fields of
+// each command.
+const ATTR_SIZE: u64 = 144;
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+const MAP_TYPE_AT: u64 = 0;
+const MAP_KEY_SIZE_AT: u64 = 4;
+const MAP_VALUE_SIZE_AT: u64 = 8;
+const MAP_MAX_ENTRIES_AT: u64 = 12;
+const MAP_FD_AT: u64 = 0;
+const UPDATE_KEY_AT: u64 = 8;
+const UPDATE_VALUE_AT: u64 = 16;
+const PROG_TYPE_AT: u64 = 0;
+const PROG_INSN_CNT_AT: u64 = 4;
+const PROG_INSNS_AT: u64 = 8;
+const PROG_LICENSE_AT: u64 = 16;
+const PROG_NAME_AT: u64 = 48;
+const PROG_EXPECTED_ATTACH_AT: u64 = 68;
+const LINK_PROG_FD_AT: u64 = 0;
+const LINK_IFINDEX_AT: u64 = 4;
+const LINK_ATTACH_TYPE_AT: u64 = 8;
+const LINK_FLAGS_AT: u64 = 12;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+// The XSKMAP: 4-byte keys and values, one entry.
+const MAP_KEY_BYTES: u64 = 4;
+const MAP_ENTRIES: u64 = 1;
+// The one queue (and map key) the program serves.
+pub const REDIRECT_QUEUE: u32 = 0;
+// The name the program is loaded under, and its license.
+const PROG_NAME: Str = "vesper_xsk";
+const PROG_LICENSE: Str = "GPL";
+const EINVAL: u32 = 22;
+
+// What failed, in the words of the call that failed.
+pub copy enum RedirectStep {
+    Queue,
+    MapCreate,
+    MapUpdate,
+    ProgLoad,
+    LinkCreate,
+}
+
+pub fn redirect_step_text(step: RedirectStep) -> Str {
+    match step {
+        RedirectStep::Queue => "XdpRedirect supports queue 0 only",
+        RedirectStep::MapCreate => "bpf(BPF_MAP_CREATE, XSKMAP)",
+        RedirectStep::MapUpdate => "bpf(BPF_MAP_UPDATE_ELEM)",
+        RedirectStep::ProgLoad => "bpf(BPF_PROG_LOAD, XDP)",
+        RedirectStep::LinkCreate => "bpf(BPF_LINK_CREATE, XDP generic)",
+    }
+}
+
+// A host refusal: the step and the kernel's errno.
+pub copy struct RedirectError {
+    step: RedirectStep,
+    errno: u32,
+}
+
+// The attached program with the descriptors it keeps alive: the link, the
+// program and the map, closed in that order.
+pub linear struct Redirect {
+    link: i32,
+    prog: i32,
+    map: i32,
+}
+
+fn attr_new() -> ChunkSeq[u8] {
+    let mut a: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ATTR_SIZE);
+    a.resize(ATTR_SIZE, 0);
+    a
+}
+
+// `v` as `width` little-endian bytes at `at`.
+fn put(inout a: ChunkSeq[u8], at: u64, width: u64, v: u64) {
+    for i in 0..width {
+        let b = wrapping_u8(wrapping_shr_u64(v, wrapping_u32(i *% BYTE_BITS)) & BYTE_MASK);
+        let _ok = a.try_set(at +% i, b);
+    }
+}
+
+fn put_name(inout a: ChunkSeq[u8], at: u64, in name: Slice[u8]) {
+    for i in 0..name.len() {
+        let _ok = a.try_set(at +% i, name.try_get(i).unwrap_or(0));
+    }
+}
+
+// `bpf(cmd, attr)` over the C library's `syscall`: a descriptor or result,
+// or `-errno`. The attribute block is pinned for the call, so the kernel gets
+// `(attr, size)`.
+fn bpf(cmd: i64, sink a: ChunkSeq[u8]) -> i64 eff [Ffi[XdpBpf]] {
+    let mut pinned = Pinned { data: a };
+    let (r, errno) = XdpBpf::syscall(XdpBpf::SYS_BPF, cmd, inout pinned);
+    let Pinned { data: _attr } = pinned;
+    if r < 0 { 0 -% widen_i64(errno) } else { r }
+}
+
+fn close_fd(fd: i64) eff [Ffi[XdpBpf]] {
+    let _closed = XdpBpf::close(wrapping_i32(fd));
+}
+
+fn failed(step: RedirectStep, r: i64) -> RedirectError {
+    RedirectError { step, errno: wrapping_u32(0 -% r) }
+}
+
+fn word(v: u64) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(U32_BYTES, 0);
+    put(inout bytes, 0, U32_BYTES, v);
+    bytes
+}
+
+// The socket `fd` bound to queue `queue` of interface `ifindex` into the
+// map's one entry.
+fn store_socket(map: i64, fd: i32) -> i64 eff [Ffi[XdpBpf]] {
+    let key = Pinned { data: word(widen_u64(REDIRECT_QUEUE)) };
+    let value = Pinned { data: word(wrapping_u64(widen_i64(fd))) };
+    let mut a = attr_new();
+    put(inout a, MAP_FD_AT, U32_BYTES, wrapping_u64(map));
+    put(inout a, UPDATE_KEY_AT, U64_BYTES, key.address());
+    put(inout a, UPDATE_VALUE_AT, U64_BYTES, value.address());
+    let r = bpf(BPF_MAP_UPDATE_ELEM, sink a);
+    let Pinned { data: _key } = key;
+    let Pinned { data: _value } = value;
+    r
+}
+
+fn load_program(map: i64, port: u16) -> i64 eff [Ffi[XdpBpf]] {
+    let insns = Pinned { data: redirect_program(port, wrapping_i32(map)) };
+    let mut license: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    license.extend(in PROG_LICENSE.as_bytes());
+    license.push(0);
+    let pinned_license = Pinned { data: license };
+    let mut a = attr_new();
+    put(inout a, PROG_TYPE_AT, U32_BYTES, BPF_PROG_TYPE_XDP);
+    put(inout a, PROG_INSN_CNT_AT, U32_BYTES, PROGRAM_SLOTS);
+    put(inout a, PROG_INSNS_AT, U64_BYTES, insns.address());
+    put(inout a, PROG_LICENSE_AT, U64_BYTES, pinned_license.address());
+    put_name(inout a, PROG_NAME_AT, in PROG_NAME.as_bytes());
+    put(inout a, PROG_EXPECTED_ATTACH_AT, U32_BYTES, BPF_XDP);
+    let r = bpf(BPF_PROG_LOAD, sink a);
+    let Pinned { data: _insns } = insns;
+    let Pinned { data: _license } = pinned_license;
+    r
+}
+
+// Attaches in generic (skb) mode to `ifindex`: unfragmented, option-free
+// IPv4 datagrams to `port` on `queue` 0 go to the socket `fd`.
+pub fn xdp_redirect_udp(
+    fd: i32,
+    ifindex: u32,
+    queue: u32,
+    port: u16,
+) -> Result[Redirect, RedirectError] eff [Ffi[XdpBpf]] {
+    if queue != REDIRECT_QUEUE {
+        return Result::Err(RedirectError { step: RedirectStep::Queue, errno: EINVAL });
+    }
+    let mut create = attr_new();
+    put(inout create, MAP_TYPE_AT, U32_BYTES, BPF_MAP_TYPE_XSKMAP);
+    put(inout create, MAP_KEY_SIZE_AT, U32_BYTES, MAP_KEY_BYTES);
+    put(inout create, MAP_VALUE_SIZE_AT, U32_BYTES, MAP_KEY_BYTES);
+    put(inout create, MAP_MAX_ENTRIES_AT, U32_BYTES, MAP_ENTRIES);
+    let map = bpf(BPF_MAP_CREATE, sink create);
+    if map < 0 {
+        return Result::Err(failed(RedirectStep::MapCreate, map));
+    }
+    let stored = store_socket(map, fd);
+    if stored < 0 {
+        close_fd(map);
+        return Result::Err(failed(RedirectStep::MapUpdate, stored));
+    }
+    let prog = load_program(map, port);
+    if prog < 0 {
+        close_fd(map);
+        return Result::Err(failed(RedirectStep::ProgLoad, prog));
+    }
+    let mut attach = attr_new();
+    put(inout attach, LINK_PROG_FD_AT, U32_BYTES, wrapping_u64(prog));
+    put(inout attach, LINK_IFINDEX_AT, U32_BYTES, widen_u64(ifindex));
+    put(inout attach, LINK_ATTACH_TYPE_AT, U32_BYTES, BPF_XDP);
+    put(inout attach, LINK_FLAGS_AT, U32_BYTES, XDP_FLAGS_SKB_MODE);
+    let link = bpf(BPF_LINK_CREATE, sink attach);
+    if link < 0 {
+        close_fd(prog);
+        close_fd(map);
+        return Result::Err(failed(RedirectStep::LinkCreate, link));
+    }
+    Result::Ok(Redirect {
+        link: wrapping_i32(link),
+        prog: wrapping_i32(prog),
+        map: wrapping_i32(map),
+    })
+}
+
+// Detaches the program and releases its descriptors.
+pub fn xdp_redirect_close(sink redirect: Redirect) eff [Ffi[XdpBpf]] {
+    let Redirect { link, prog, map } = redirect;
+    close_fd(widen_i64(link));
+    close_fd(widen_i64(prog));
+    close_fd(widen_i64(map));
+}

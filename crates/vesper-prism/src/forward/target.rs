@@ -1,4 +1,4 @@
-//! Forwards [`crate::target::Target::parse`] to the `vesper/target` package, then
+//! Forwards [`crate::target::Target::parse`] to the `packages/vesper-prism-target` package, then
 //! builds the public decoded-target types from the byte ranges it returns.
 
 use crate::target::{OriginTarget, Query, QueryEntry, Segment, Target, TargetError, TargetLimits};

@@ -51,7 +51,7 @@
 //!
 //! # The Vesper package
 //!
-//! Every rule above is Vesper (`vesper/src/lib.ves`, the Loom package
+//! Every rule above is Vesper (`packages/vesper-warp-crypto/src/lib.ves`, the Loom package
 //! `@vesper/warp-crypto`): the key schedule,
 //! the nonce, the bounds checks, the header-protection masks, the sealer,
 //! opener and key-update state machines and the Retry tag. The primitives

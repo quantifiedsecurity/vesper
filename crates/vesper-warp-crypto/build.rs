@@ -1,9 +1,10 @@
-//! Compile the Vesper library `warp_crypto` (the Loom package in vesper/,
+//! Compile the Vesper library `warp_crypto` (the Loom package in packages/vesper-warp-crypto,
 //! which depends on `@vesper/crypto`) into a static library and check the
 //! committed binding (see docs/maintenance/porting-a-crate.md).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let port = vesper_port_harness::Port::new("warp_crypto", "vesper").binding("port/binding.rs");
+    let port = vesper_port_harness::Port::new("warp_crypto", "../../packages/vesper-warp-crypto")
+        .binding("port/binding.rs");
     // The divergence check: one deliberate change per ported area, which
     // the differential tests must catch (port/check.sh asserts that they
     // fail). One at a time with `VESPER_WARP_CRYPTO_DIVERGE=<area>`.

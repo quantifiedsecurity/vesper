@@ -1,10 +1,10 @@
-//! Compile the Vesper library `h3` (the Loom package in vesper/) into a
-//! static library and check the committed binding (see
+//! Compile the Vesper library `h3` (the Loom package in
+//! packages/vesper-prism-h3) into a static library and check the committed binding (see
 //! docs/maintenance/porting-a-crate.md). Under Bazel the object is prebuilt
 //! (`VESPER_PORT_OBJECT_H3`).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let port = vesper_port_harness::Port::new("h3", "vesper")
+    let port = vesper_port_harness::Port::new("h3", "../../packages/vesper-prism-h3")
         .binding("port/binding.rs")
         .rust_types("crate::qpack::port::abi");
     #[cfg(feature = "vesper-port-divergent")]
@@ -19,7 +19,7 @@ fn main() {
     };
     port.build();
     #[cfg(feature = "vesper-endpoint")]
-    vesper_port_harness::Port::new("h3_endpoint", "vesper/warp/endpoint")
+    vesper_port_harness::Port::new("h3_endpoint", "../../packages/vesper-prism-h3-endpoint")
         .binding("port/endpoint_binding.rs")
         .build();
 }

@@ -1,0 +1,192 @@
+// The XDP program that steers one UDP destination port into an AF_XDP socket:
+// unfragmented, option-free IPv4/UDP datagrams to the port are redirected
+// through an XSKMAP, every other packet, including IPv4 with options and any
+// fragment, passes to the stack. This module builds the instructions; the
+// redirect package loads and attaches them.
+
+// The kernel's names for what the program calls.
+const BPF_FUNC_REDIRECT_MAP: u64 = 51;
+const XDP_PASS: u64 = 2;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+// `struct bpf_insn`: opcode, registers (source in the high nibble), offset
+// and immediate, eight bytes.
+const INSN_BYTES: u64 = 8;
+const REGS_SHIFT: u64 = 8;
+const SRC_REG_SHIFT: u64 = 4;
+const OFF_SHIFT: u64 = 16;
+const IMM_SHIFT: u64 = 32;
+const U16_MASK: u64 = 65535;
+const U32_MASK: u64 = 4294967295;
+
+// eBPF opcodes of the redirect program (`linux/bpf.h`).
+const LDX_MEM_W: u8 = 0x61;
+const LDX_MEM_H: u8 = 0x69;
+const LDX_MEM_B: u8 = 0x71;
+const LD_IMM_DW: u8 = 0x18;
+const ALU64_MOV_X: u8 = 0xbf;
+const ALU64_MOV_K: u8 = 0xb7;
+const ALU64_ADD_K: u8 = 0x07;
+const ALU64_AND_K: u8 = 0x57;
+const JMP_JGT_X: u8 = 0x2d;
+const JMP_JNE_K: u8 = 0x55;
+const JMP_CALL: u8 = 0x85;
+const JMP_EXIT: u8 = 0x95;
+
+// eBPF registers: r0 holds the return value, r1 the context on entry and
+// the first helper argument, r2 and r3 the next arguments.
+const REG_0: u64 = 0;
+const REG_1: u64 = 1;
+const REG_2: u64 = 2;
+const REG_3: u64 = 3;
+const REG_4: u64 = 4;
+const REG_5: u64 = 5;
+// `src` of a 64-bit immediate load whose immediate is a map descriptor.
+const PSEUDO_MAP_FD: u64 = 1;
+
+// Field offsets in `struct xdp_md`, the program's context.
+const XDP_MD_DATA: u64 = 0;
+const XDP_MD_DATA_END: u64 = 4;
+const XDP_MD_RX_QUEUE_INDEX: u64 = 16;
+
+// The packet layout the program matches: Ethernet, IPv4 without options, UDP.
+const ETHERTYPE_OFFSET: u64 = 12;
+const IPV4_OFFSET: u64 = 14;
+const IPV4_HEADER_LEN: u64 = 20;
+const IPV4_FRAG_OFF_FIELD: u64 = 6;
+const IPV4_PROTOCOL_FIELD: u64 = 9;
+const UDP_DEST_FIELD: u64 = 2;
+const UDP_DEST_OFFSET: u64 = IPV4_OFFSET + IPV4_HEADER_LEN + UDP_DEST_FIELD;
+const PORT_BYTES: u64 = 2;
+// Bytes the program reads: through the end of the UDP destination port.
+const MATCHED_HEADERS_LEN: u64 = UDP_DEST_OFFSET + PORT_BYTES;
+// The ethertype of IPv4, the version and header length of an option-free
+// header, the protocol of UDP, and the more-fragments flag with the
+// fragment-offset mask.
+const ETHERTYPE_IPV4: u64 = 0x0800;
+const IPV4_VERSION_IHL: u64 = 0x45;
+const IPPROTO_UDP: u64 = 17;
+const IP_FRAGMENT_BITS: u64 = 0x3fff;
+// The jump offsets that reach the instruction that passes the packet on.
+const TO_PASS_AFTER_BOUNDS: u64 = 17;
+const TO_PASS_AFTER_ETHERTYPE: u64 = 15;
+const TO_PASS_AFTER_VERSION: u64 = 13;
+const TO_PASS_AFTER_FRAGMENT: u64 = 10;
+const TO_PASS_AFTER_PROTOCOL: u64 = 8;
+const TO_PASS_AFTER_PORT: u64 = 6;
+// The program has 24 slots; the 64-bit map load takes two.
+pub const PROGRAM_SLOTS: u64 = 24;
+
+// Header fields are loaded in network byte order on a little-endian host, so
+// the constants compared with them are byte-swapped.
+fn swap16(v: u64) -> u64 {
+    ((v & BYTE_MASK) << BYTE_BITS) | ((v >> BYTE_BITS) & BYTE_MASK)
+}
+
+fn slot(code: u8, dst: u64, src: u64, off: u64, imm: u64) -> u64 {
+    widen_u64(code)
+        | (((src << SRC_REG_SHIFT) | dst) << REGS_SHIFT)
+        | ((off & U16_MASK) << OFF_SHIFT)
+        | ((imm & U32_MASK) << IMM_SHIFT)
+}
+
+fn emit(inout code: ChunkSeq[u8], word: u64) {
+    let at = code.len();
+    code.resize(at +% INSN_BYTES, 0);
+    let _ok = code.try_write_u64_le(at, word);
+}
+
+// The program's instructions, little-endian, for destination port `port`
+// (host order) and the descriptor `map_fd` of the XSKMAP.
+pub fn redirect_program(port: u16, map_fd: i32) -> ChunkSeq[u8] {
+    let mut code: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](PROGRAM_SLOTS *% INSN_BYTES);
+    // r2 = ctx->data, r3 = ctx->data_end
+    emit(inout code, slot(LDX_MEM_W, REG_2, REG_1, XDP_MD_DATA, 0));
+    emit(inout code, slot(LDX_MEM_W, REG_3, REG_1, XDP_MD_DATA_END, 0));
+    // r4 = r2 + the matched headers; if r4 > r3 goto pass
+    emit(inout code, slot(ALU64_MOV_X, REG_4, REG_2, 0, 0));
+    emit(inout code, slot(ALU64_ADD_K, REG_4, 0, 0, MATCHED_HEADERS_LEN));
+    emit(inout code, slot(JMP_JGT_X, REG_4, REG_3, TO_PASS_AFTER_BOUNDS, 0));
+    // if ethertype != htons(ETH_P_IP) goto pass
+    emit(inout code, slot(LDX_MEM_H, REG_5, REG_2, ETHERTYPE_OFFSET, 0));
+    emit(inout code, slot(JMP_JNE_K, REG_5, 0, TO_PASS_AFTER_ETHERTYPE, swap16(ETHERTYPE_IPV4)));
+    // if version/IHL != (4, 5) goto pass
+    emit(inout code, slot(LDX_MEM_B, REG_5, REG_2, IPV4_OFFSET, 0));
+    emit(inout code, slot(JMP_JNE_K, REG_5, 0, TO_PASS_AFTER_VERSION, IPV4_VERSION_IHL));
+    // r5 = flags/fragment offset & htons(MF | offset); if fragmented goto pass
+    emit(inout code, slot(LDX_MEM_H, REG_5, REG_2, IPV4_OFFSET +% IPV4_FRAG_OFF_FIELD, 0));
+    emit(inout code, slot(ALU64_AND_K, REG_5, 0, 0, swap16(IP_FRAGMENT_BITS)));
+    emit(inout code, slot(JMP_JNE_K, REG_5, 0, TO_PASS_AFTER_FRAGMENT, 0));
+    // if protocol != UDP goto pass
+    emit(inout code, slot(LDX_MEM_B, REG_5, REG_2, IPV4_OFFSET +% IPV4_PROTOCOL_FIELD, 0));
+    emit(inout code, slot(JMP_JNE_K, REG_5, 0, TO_PASS_AFTER_PROTOCOL, IPPROTO_UDP));
+    // if the destination port != port goto pass
+    emit(inout code, slot(LDX_MEM_H, REG_5, REG_2, UDP_DEST_OFFSET, 0));
+    emit(inout code, slot(JMP_JNE_K, REG_5, 0, TO_PASS_AFTER_PORT, swap16(widen_u64(port))));
+    // r2 = ctx->rx_queue_index; r1 = the map (low half, then high half);
+    // r3 = XDP_PASS on a miss; return bpf_redirect_map(map, queue, XDP_PASS)
+    emit(inout code, slot(LDX_MEM_W, REG_2, REG_1, XDP_MD_RX_QUEUE_INDEX, 0));
+    emit(inout code, slot(LD_IMM_DW, REG_1, PSEUDO_MAP_FD, 0, wrapping_u64(widen_i64(map_fd))));
+    emit(inout code, 0);
+    emit(inout code, slot(ALU64_MOV_K, REG_3, 0, 0, XDP_PASS));
+    emit(inout code, slot(JMP_CALL, 0, 0, 0, BPF_FUNC_REDIRECT_MAP));
+    emit(inout code, slot(JMP_EXIT, 0, 0, 0, 0));
+    // pass: r0 = XDP_PASS; exit
+    emit(inout code, slot(ALU64_MOV_K, REG_0, 0, 0, XDP_PASS));
+    emit(inout code, slot(JMP_EXIT, 0, 0, 0, 0));
+    code
+}
+
+// The program the Rust AF_XDP backend loaded, recorded for three ports and
+// map descriptors (instruction bytes, little-endian, in hex).
+const GOLDEN_40000_FD_7: Str = "61120000000000006113040000000000bf2400000000000007040000260000002d3411000000000069250c000000000055050f000800000071250e000000000055050d00450000006925140000000000570500003fff000055050a0000000000712517000000000055050800110000006925240000000000550506009c400000611210000000000018110000070000000000000000000000b70300000200000085000000330000009500000000000000b7000000020000009500000000000000";
+const GOLDEN_1_FD_3: Str = "61120000000000006113040000000000bf2400000000000007040000260000002d3411000000000069250c000000000055050f000800000071250e000000000055050d00450000006925140000000000570500003fff000055050a00000000007125170000000000550508001100000069252400000000005505060000010000611210000000000018110000030000000000000000000000b70300000200000085000000330000009500000000000000b7000000020000009500000000000000";
+const GOLDEN_65535_FD_100: Str = "61120000000000006113040000000000bf2400000000000007040000260000002d3411000000000069250c000000000055050f000800000071250e000000000055050d00450000006925140000000000570500003fff000055050a000000000071251700000000005505080011000000692524000000000055050600ffff0000611210000000000018110000640000000000000000000000b70300000200000085000000330000009500000000000000b7000000020000009500000000000000";
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+
+fn nibble(c: u8) -> u64 {
+    let digits = HEX_DIGITS.as_bytes();
+    let mut at: u64 = 0;
+    while at < digits.len() {
+        if digits.try_get(at).unwrap_or(0) == c {
+            return at;
+        }
+        at = at +% 1;
+    }
+    0
+}
+
+fn hex_matches(want: Str, got: ChunkSeq[u8]) -> bool {
+    let text = want.as_bytes();
+    if text.len() != got.len() *% 2 {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < got.len() {
+        let hi = nibble(text.try_get(at *% 2).unwrap_or(0));
+        let lo = nibble(text.try_get(at *% 2 +% 1).unwrap_or(0));
+        if wrapping_u8((hi << NIBBLE_BITS) | lo) != got.try_get(at).unwrap_or(0) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    true
+}
+
+test {
+    fn test_program_bytes_match_the_rust_backend() -> bool {
+        let high = redirect_program(40000, 7);
+        let low = redirect_program(1, 3);
+        let top = redirect_program(65535, 100);
+        hex_matches(GOLDEN_40000_FD_7, high)
+            && hex_matches(GOLDEN_1_FD_3, low)
+            && hex_matches(GOLDEN_65535_FD_100, top)
+    }
+
+    fn test_program_has_the_declared_slots() -> bool {
+        let code = redirect_program(53, 9);
+        code.len() == PROGRAM_SLOTS *% INSN_BYTES
+    }
+}

@@ -11,7 +11,7 @@
 pub const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 // The Vesper build (`vesper-port`): the same four functions, in
-// `vesper/src/bbr.ves`.
+// `packages/vesper-warp-bbr/src/bbr.ves`.
 
 /// Delay, in nanoseconds, that pacing `bytes` at `rate_bytes_per_sec`
 /// takes: `ceil(bytes * 10^9 / rate)`, `u64::MAX` for a zero rate.

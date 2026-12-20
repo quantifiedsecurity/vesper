@@ -23,7 +23,7 @@
 //! KEY_UPDATE_ERROR policy for consecutive updates are the connection's
 //! responsibility and are not modelled here.
 //!
-//! The state machine is Vesper (`vesper/src/lib.ves`, `onertt_*`): it
+//! The state machine is Vesper (`packages/vesper-warp-crypto/src/lib.ves`, `onertt_*`): it
 //! selects the key, counts failures and decides when keys rotate. This
 //! module holds the keys and secrets and performs the rotations.
 

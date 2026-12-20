@@ -1,5 +1,5 @@
 //! [`crate::packet_number`]'s ported functions, forwarded to
-//! `vesper/src/pn.ves`.
+//! `packages/vesper-warp/src/pn.ves`.
 
 use super::binding as b;
 use crate::packet_number::{PnError, PnLen, TruncatedPn};

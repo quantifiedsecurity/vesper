@@ -80,7 +80,7 @@ pub enum AuditError {
     },
 }
 
-// The refused-config message codes of `vesper/src/config.ves`; the last one,
+// The refused-config message codes of `packages/vesper-warp-umem/src/config.ves`; the last one,
 // 6 (backend geometry differs), is every other code.
 const CONFIG_FRAME_COUNT: u32 = 0;
 const CONFIG_FRAME_SIZE: u32 = 1;
@@ -90,7 +90,7 @@ const CONFIG_FILL_RING: u32 = 4;
 const CONFIG_UMEM_OVERFLOW: u32 = 5;
 
 /// The messages of `UmemConfig::validate` and `Xsk::new`, by the codes of
-/// `vesper/src/config.ves`.
+/// `packages/vesper-warp-umem/src/config.ves`.
 pub(crate) fn config_message(code: u32) -> &'static str {
     match code {
         CONFIG_FRAME_COUNT => FRAME_COUNT_MESSAGE,
@@ -128,7 +128,7 @@ impl From<PortError> for UmemError {
     }
 }
 
-// The `SideMismatch` side codes of `vesper/src/audit.ves`; the kernel
+// The `SideMismatch` side codes of `packages/vesper-warp-umem/src/audit.ves`; the kernel
 // transmit side, 2, is every other code.
 const SIDE_FREE_LIST: u32 = 0;
 const SIDE_KERNEL_RX: u32 = 1;

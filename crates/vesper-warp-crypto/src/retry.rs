@@ -1,6 +1,6 @@
 //! Retry packet integrity (RFC 9001 §5.8, QUIC v1), in Vesper
 //! (`retry_integrity_tag` and `verify_retry_integrity` in
-//! `vesper/src/lib.ves`). Retry handling is off the hot path, so the Retry
+//! `packages/vesper-warp-crypto/src/lib.ves`). Retry handling is off the hot path, so the Retry
 //! pseudo-packet is built in a fresh buffer there.
 
 use crate::port::{b, err};

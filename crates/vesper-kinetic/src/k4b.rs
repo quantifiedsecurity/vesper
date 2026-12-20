@@ -52,7 +52,7 @@ const COLLIDER_REASONS: [&str; 4] = [
     "box half extents must be positive",
     "capsule radius must be positive, half height >= 0",
 ];
-const BODY_FIELDS: [&str; 7] = [
+const BODY_FIELDS: [&str; 9] = [
     "position or velocity",
     "inv_mass",
     "inv_inertia",
@@ -60,6 +60,8 @@ const BODY_FIELDS: [&str; 7] = [
     "inertia_frame",
     "inertia_frame must be a unit quaternion",
     "orientation must be a unit quaternion",
+    "velocity change",
+    "velocity change on a static body",
 ];
 
 fn rigid_error(e: RigidFailure) -> RigidError {
@@ -187,6 +189,21 @@ fn assert_same(rust: &RigidWorld, vesper: &Vr, why: &str) {
             "{why}: body {i}"
         );
     }
+    assert_eq!(
+        port::rigid_world_kinetic_energy(vesper).to_bits(),
+        rust.kinetic_energy().to_bits(),
+        "{why}: kinetic energy"
+    );
+    let mut momentum = [0.0f64; MOMENTUM_WORDS];
+    assert!(port::rigid_world_angular_momentum_into(
+        vesper,
+        &mut momentum
+    ));
+    assert_eq!(
+        momentum.map(f64::to_bits),
+        rust.angular_momentum().map(f64::to_bits),
+        "{why}: angular momentum"
+    );
     let want = rust.hash();
     let (sha, b3) = vesper_hashes(vesper);
     assert_eq!(sha, want.sha256, "{why}: sha256");
@@ -491,6 +508,7 @@ fn run_both(
             rust.last_layer_count() as u64,
             "{label}: layers"
         );
+        assert_manifolds(&rust, &vesper, &label);
         assert_same(&rust, &vesper, &label);
     }
     (rust, None)
@@ -599,4 +617,101 @@ fn signed_zero_identity_frame_is_not_kept() {
     let (rust, vesper) = construct(base_config(), &bodies, &colliders()).unwrap();
     assert_same(&rust, &vesper, "signed zero frame");
     run_both(rust, vesper, STEP_TICKS, "signed zero frame");
+}
+
+/// Words of one manifold as `read_manifold` writes it (`MANIFOLD_READ_WORDS`
+/// in rigid_world.ves) and the offsets of its parts.
+const MANIFOLD_READ_WORDS: usize = MU_WORDS + MAN_WORDS + MAX_MANIFOLD_POINTS;
+const MAN_WORDS: usize = 41;
+const MU_WORDS: usize = 3;
+const MAN_HEADER: usize = 9;
+const POINT_WORDS: usize = 8;
+const MAX_MANIFOLD_POINTS: usize = 4;
+const MOMENTUM_WORDS: usize = 3;
+const NO_BODY: u32 = u32::MAX;
+
+/// Compares the public part of every manifold of the last step: bodies,
+/// normal, radii, point anchors and depths (the multipliers are compared
+/// through the bodies of the following steps).
+fn assert_manifolds(rust: &RigidWorld, vesper: &Vr, why: &str) {
+    let mut words = [0u32; MANIFOLD_READ_WORDS];
+    for (m, want) in rust.manifolds().iter().enumerate() {
+        assert!(port::rigid_world_read_manifold(
+            vesper, m as u64, &mut words
+        ));
+        assert_eq!(words[0], want.a, "{why}: manifold {m} a");
+        assert_eq!(words[1], want.b.unwrap_or(NO_BODY), "{why}: manifold {m} b");
+        assert_eq!(words[2], want.count as u32, "{why}: manifold {m} count");
+        let packed = &words[MU_WORDS..];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        assert_eq!(
+            packed[..3],
+            bits(&want.normal)[..],
+            "{why}: manifold {m} normal"
+        );
+        assert_eq!(
+            packed[3],
+            want.radius_a.to_bits(),
+            "{why}: manifold {m} radius a"
+        );
+        assert_eq!(
+            packed[4],
+            want.radius_b.to_bits(),
+            "{why}: manifold {m} radius b"
+        );
+        let depths = &words[MU_WORDS + MAN_WORDS..];
+        for (k, point) in want.points.iter().enumerate().take(want.count) {
+            let at = MAN_HEADER + k * POINT_WORDS;
+            assert_eq!(
+                packed[at..at + 3],
+                bits(&point.local_a)[..],
+                "{why}: manifold {m} point {k} a"
+            );
+            assert_eq!(
+                packed[at + 3..at + 6],
+                bits(&point.local_b)[..],
+                "{why}: manifold {m} point {k} b"
+            );
+            assert_eq!(
+                depths[k],
+                point.depth.to_bits(),
+                "{why}: manifold {m} point {k} depth"
+            );
+        }
+    }
+    assert!(!port::rigid_world_read_manifold(
+        vesper,
+        rust.manifolds().len() as u64,
+        &mut words
+    ));
+    assert!(!port::rigid_world_read_manifold(vesper, 0, &mut words[1..]));
+}
+
+#[test]
+fn velocity_changes_and_failures_agree() {
+    let mut rng = Rng(21);
+    let bodies = scene(&mut rng, 6);
+    let (mut rust, mut vesper) = construct(base_config(), &bodies, &colliders()).unwrap();
+    let cases: [(usize, [f32; 3], [f32; 3]); 7] = [
+        (0, [1.0, -0.5, 0.25], [0.0, 2.0, -1.0]),
+        (1, [0.0; 3], [0.5; 3]),
+        (4, [1.0; 3], [1.0; 3]),
+        (2, [f32::NAN, 0.0, 0.0], [0.0; 3]),
+        (3, [0.0; 3], [0.0, f32::INFINITY, 0.0]),
+        (5, [f32::MAX; 3], [0.0; 3]),
+        (bodies.len(), [1.0; 3], [1.0; 3]),
+    ];
+    for (body, dv, dw) in cases {
+        let r = rust.apply_velocity_change(body, dv, dw);
+        let words: Vec<u32> = dv.iter().chain(&dw).map(|x| x.to_bits()).collect();
+        let v = port::rigid_world_apply_velocity_change(&mut vesper, body as u64, &words);
+        match (r, v) {
+            (Ok(()), Ok(())) => {}
+            (Err(r), Err(v)) => assert_eq!(r, rigid_error(v), "body {body}"),
+            (r, v) => panic!("body {body}: {r:?} vs {v:?}"),
+        }
+        assert_same(&rust, &vesper, &format!("velocity change {body}"));
+    }
+    assert!(port::rigid_world_apply_velocity_change(&mut vesper, 0, &[0; 5]).is_err());
+    run_both(rust, vesper, STEP_TICKS, "after velocity changes");
 }

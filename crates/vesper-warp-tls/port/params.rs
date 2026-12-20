@@ -140,6 +140,7 @@ fn parameter_round_trip_abba() {
     use std::time::Instant;
     const PAIRS: usize = 100_000;
     const SAMPLES: usize = 7;
+    const NANOS_PER_SECOND: f64 = 1e9;
     let cases = [
         (
             common::client_params().encode(Side::Client).unwrap(),
@@ -170,13 +171,21 @@ fn parameter_round_trip_abba() {
         assert_eq!(rust(bytes, *side), vesper(bytes, *side));
     }
     let mut ratios = [0.0; SAMPLES];
+    let mut pairs = Vec::with_capacity(SAMPLES);
     for ratio in &mut ratios {
         let a = measure(rust);
         let b = measure(vesper);
         let b2 = measure(vesper);
         let a2 = measure(rust);
         *ratio = (b + b2) / (a + a2);
+        pairs.push(format!(
+            "{}:{}",
+            ((a + a2) * NANOS_PER_SECOND) as u64,
+            ((b + b2) * NANOS_PER_SECOND) as u64
+        ));
     }
+    // The line `aspect ci flip-gate` reads: Rust and Vesper totals in nanoseconds.
+    println!("flip-gate pairs parameters {}", pairs.join(" "));
     ratios.sort_by(f64::total_cmp);
     eprintln!(
         "transport parameters Vesper/Rust median {:.3}x, samples {ratios:?}",

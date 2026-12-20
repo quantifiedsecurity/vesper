@@ -1,5 +1,5 @@
 //! [`crate::stream`]'s byte buffers, §3 state machines and stream-layer
-//! checks forwarded to `vesper/src/stream.ves`. The wrapper owns each ring
+//! checks forwarded to `packages/vesper-warp/src/stream.ves`. The wrapper owns each ring
 //! and its bitmaps (one bit per ring byte) and lends them; the offsets are
 //! the Vesper `SendSt` / `RecvSt` mirrors.
 

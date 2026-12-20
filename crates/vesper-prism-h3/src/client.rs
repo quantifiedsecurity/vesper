@@ -1,7 +1,7 @@
 //! A small HTTP/3 client connection.
 //!
 //! All connection/client/session state lives in Vesper
-//! (`vesper/src/{core,client,session}.ves`). [`ClientConnection`] holds the
+//! (`packages/vesper-prism-h3/src/{core,client,session}.ves`). [`ClientConnection`] holds the
 //! Vesper handle alongside [`Encoder`]/[`Decoder`] and drives [`Transport`] I/O.
 
 use std::collections::VecDeque;

@@ -22,7 +22,7 @@ pub mod target;
 
 use std::fmt;
 
-// The implementation: the Vesper port (the packages in vesper/) behind thin
+// The implementation: the Vesper port (the packages/vesper-prism-* packages) behind thin
 // forwarding adapters.
 mod forward;
 pub use forward::decoder::Decoder;

@@ -137,6 +137,24 @@ The rows are the answers of the Rust standard library's `sin` and `cos`,
 recorded once from the Rust crate. A built-in call of the same functions is
 not replayed here (issue 8793).
 
+## Diagnostic replays
+
+`tests/replay/core-diagnostics` replays the JSON that `serde_json` wrote for the
+`Diagnostic` of `vesper-core`. A call is `diagnostics_json` of `@vesper/driver`
+on a record stream (the layout its source describes: count, then per
+diagnostic the code, the message, the span, the related labels and the help),
+and its result is the compact JSON bytes:
+
+```
+diagnostics_json s0000000000000000 -> ok s5b5d
+```
+
+The rows cover the legacy shape (no `related` or `help` key), related labels
+and help each on their own, an empty help, every control character, the
+escapes of quote and backslash, two-, three- and four-byte UTF-8, the largest
+span, and several diagnostics in one array. The decoding of JSON into a
+`Diagnostic` has no Vesper counterpart: the driver only writes diagnostics.
+
 ## Syntax replays
 
 The parser tests are replays of parse digests recorded from the Rust parser,

@@ -1,4 +1,4 @@
-//! Forwards [`crate::response::ResponseBuilder`] to the `vesper/response` package.
+//! Forwards [`crate::response::ResponseBuilder`] to the `packages/vesper-prism-response` package.
 
 use std::fmt;
 

@@ -24,7 +24,7 @@
 //! # Implementation
 //!
 //! The implementation is Vesper: every function with logic forwards to the
-//! Vesper source in `vesper/src/bbr.ves`, compiled by `vesper build --lib`, through
+//! Vesper source in `packages/vesper-warp-bbr/src/bbr.ves`, compiled by `vesper build --lib`, through
 //! the generated binding `port/binding.rs`. The `vesper-port` feature is a
 //! no-op kept for callers and port checks.
 

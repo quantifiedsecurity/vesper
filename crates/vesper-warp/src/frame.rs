@@ -12,7 +12,7 @@
 //! (RFC 9000 §12.4, Table 3) are [`FrameError::NotAllowed`].
 
 // Wire constants and layouts kept as the documented format; the Vesper
-// package (vesper/src/frame.ves) is the reader.
+// package (packages/vesper-warp/src/frame.ves) is the reader.
 #![allow(dead_code)]
 
 use crate::varint::Reader;

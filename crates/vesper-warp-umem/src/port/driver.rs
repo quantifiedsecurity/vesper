@@ -1,6 +1,6 @@
 //! The Vesper build of the driver: the location table, free list, census
 //! and statistics live in the device handle and every operation runs in
-//! `vesper/src/driver.ves`. This wrapper keeps the linear owners and their
+//! `packages/vesper-warp-umem/src/driver.ves`. This wrapper keeps the linear owners and their
 //! drop ledger (Rust ownership of Rust values), and reports dropped owners
 //! to Vesper before each operation.
 

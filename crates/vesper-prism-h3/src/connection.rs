@@ -2,7 +2,7 @@
 //!
 //! All shared connection state, control/QPACK unidirectional stream routing,
 //! outgoing flush scheduling, session/WebTransport/datagram machinery, and
-//! request-stream state live in Vesper (`vesper/src/{core,server,session}.ves`).
+//! request-stream state live in Vesper (`packages/vesper-prism-h3/src/{core,server,session}.ves`).
 //! [`ServerConnection`] holds the Vesper handle alongside [`Encoder`]/[`Decoder`]
 //! and drives [`Transport`] I/O through `port/binding.rs`.
 //!

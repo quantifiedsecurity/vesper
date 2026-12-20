@@ -75,6 +75,6 @@ fn ast_lowering() {
 fn ported_crate_packages() {
     run_suites(&[
         ("packages/vesper-semver", 83),
-        ("crates/vesper-prism-h3/vesper", 22),
+        ("packages/vesper-prism-h3", 22),
     ]);
 }

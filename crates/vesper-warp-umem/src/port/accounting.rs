@@ -1,5 +1,5 @@
 // The Vesper build of the accounting: every check runs in
-// `vesper/src/audit.ves`; this module converts the counts and errors.
+// `packages/vesper-warp-umem/src/audit.ves`; this module converts the counts and errors.
 //! `XdpUmemAccounting::check_conservation` (§35.5), generalised from
 //! fill + rx + tx to every location a frame can be, plus an auditor that
 //! cross-checks the driver's table against the device's rings chunk by chunk.

@@ -1,13 +1,17 @@
-//! Compile the five Vesper libraries of the port (the Loom packages under
-//! vesper/) into static libraries and check their committed bindings (see
+//! Compile the five Vesper libraries of the port (the Loom packages
+//! packages/vesper-prism-*) into static libraries and check their committed
+//! bindings (see
 //! docs/maintenance/porting-a-crate.md). Under Bazel each object is prebuilt
 //! (`VESPER_PORT_OBJECT_<LIBRARY>`).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     for (library, types) in LIBRARIES {
-        let port = vesper_port_harness::Port::new(library, format!("vesper/{library}"))
-            .binding(format!("port/{library}.rs"))
-            .rust_types(types);
+        let port = vesper_port_harness::Port::new(
+            library,
+            format!("../../packages/vesper-prism-{library}"),
+        )
+        .binding(format!("port/{library}.rs"))
+        .rust_types(types);
         // The divergence check: one deliberate change per library, which the
         // tests of that module must catch (CI asserts that they fail).
         #[cfg(feature = "vesper-port-divergent")]

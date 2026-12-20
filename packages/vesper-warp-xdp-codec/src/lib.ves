@@ -1,0 +1,180 @@
+// LP64 Linux xdp_desc and xdp_ring_offset, in the native little-endian
+// representation used by the supported Linux x86-64 and arm64 hosts.
+pub use self::datagram::{xdp_slot, xdp_receive, xdp_transmit};
+pub const DESCRIPTOR_BYTES: u64 = 16;
+pub const ADDRESS_STRIDE: u64 = 8;
+pub const LENGTH_OFFSET: u64 = 8;
+const OPTIONS_OFFSET: u64 = 12;
+const COUNTER_BYTES: u64 = 4;
+
+fn valid_counter(offset: u64, length: u64) -> bool {
+    (offset & (COUNTER_BYTES -% 1)) == 0
+        && length >= COUNTER_BYTES
+        && offset <= length -% COUNTER_BYTES
+}
+
+// A zero return rejects alignment errors and arithmetic overflow before mmap.
+pub fn ring_bytes(
+    desc: u64,
+    stride: u64,
+    entries: u32,
+    producer: u64,
+    consumer: u64,
+    flags: u64,
+) -> u64 {
+    if entries == 0
+        || (entries & (entries -% 1)) != 0
+        || (stride != DESCRIPTOR_BYTES && stride != ADDRESS_STRIDE)
+        || (desc & (ADDRESS_STRIDE -% 1)) != 0
+    {
+        return 0;
+    }
+    let length = desc +% (widen_u64(entries) *% stride);
+    if length <= desc
+        || !valid_counter(producer, length)
+        || !valid_counter(consumer, length)
+        || !valid_counter(flags, length)
+    {
+        return 0;
+    }
+    length
+}
+
+pub fn write_desc(inout data: Slice[u8], at: u64, address: u64, length: u32, options: u32) -> bool {
+    let end = at +% DESCRIPTOR_BYTES;
+    if end <= at || end > data.len() {
+        return false;
+    }
+    data.try_write_u64_le(at, address)
+        && data.try_write_u32_le(at +% LENGTH_OFFSET, length)
+        && data.try_write_u32_le(at +% OPTIONS_OFFSET, options)
+}
+
+pub fn read_desc(in data: Slice[u8], at: u64, inout fields: Slice[u64]) -> bool {
+    let end = at +% DESCRIPTOR_BYTES;
+    if end <= at || end > data.len() || fields.len() != 3 {
+        return false;
+    }
+    fields.try_set(0, data.try_read_u64_le(at).unwrap_or(0));
+    fields.try_set(1, widen_u64(data.try_read_u32_le(at +% LENGTH_OFFSET).unwrap_or(0)));
+    fields.try_set(2, widen_u64(data.try_read_u32_le(at +% OPTIONS_OFFSET).unwrap_or(0)));
+    true
+}
+
+// `struct xdp_desc` is a little-endian u64 address, u32 length and u32
+// options. The address sequence is the one the Rust wire codec was checked
+// with, and the last four vectors are its recorded encodings.
+const DESCRIPTOR_CASES: u64 = 256;
+const DESCRIPTOR_STEP: u64 = 0x9e3779b97f4a7c15;
+const DESCRIPTOR_OFFSET: u64 = 64;
+const DESCRIPTOR_FILL: u8 = 0xaa;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const WORD_BITS: u64 = 32;
+const WORD_MASK: u64 = 0xffffffff;
+const LENGTH_BYTES: u64 = 4;
+const ADDRESS_BYTES: u64 = 8;
+
+fn le_byte(value: u64, index: u64) -> u8 {
+    wrapping_u8(wrapping_shr_u64(value, wrapping_u32(index *% BYTE_BITS)) & BYTE_MASK)
+}
+
+// The bytes the descriptor must have, built one byte at a time.
+fn descriptor_byte(at: u64, address: u64, length: u64, options: u64) -> u8 {
+    if at < ADDRESS_BYTES {
+        le_byte(address, at)
+    } else if at < ADDRESS_BYTES +% LENGTH_BYTES {
+        le_byte(length, at -% ADDRESS_BYTES)
+    } else {
+        le_byte(options, at -% ADDRESS_BYTES -% LENGTH_BYTES)
+    }
+}
+
+fn descriptor_matches(address: u64) -> bool {
+    let length = address & WORD_MASK;
+    let options = address >> WORD_BITS;
+    let mut mapped = ChunkSeq::new[u8]();
+    mapped.resize(DESCRIPTOR_OFFSET +% DESCRIPTOR_BYTES, DESCRIPTOR_FILL);
+    if !write_desc(
+        inout mapped.as_slice_mut(),
+        DESCRIPTOR_OFFSET,
+        address,
+        wrapping_u32(length),
+        wrapping_u32(options),
+    ) {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < DESCRIPTOR_OFFSET {
+        if mapped.try_get(at) != Option::Some(DESCRIPTOR_FILL) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    while at < DESCRIPTOR_OFFSET +% DESCRIPTOR_BYTES {
+        let want = descriptor_byte(at -% DESCRIPTOR_OFFSET, address, length, options);
+        if mapped.try_get(at) != Option::Some(want) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    let mut fields = ChunkSeq::new[u64]();
+    fields.resize(3, 0);
+    read_desc(in mapped.as_slice(), DESCRIPTOR_OFFSET, inout fields.as_slice_mut())
+        && fields.try_get(0) == Option::Some(address)
+        && fields.try_get(1) == Option::Some(length)
+        && fields.try_get(2) == Option::Some(options)
+}
+
+fn recorded(address: u64, first: u64, second: u64) -> bool {
+    let mut data = ChunkSeq::new[u8]();
+    data.resize(DESCRIPTOR_BYTES, 0);
+    let length = address & WORD_MASK;
+    let options = address >> WORD_BITS;
+    write_desc(inout data.as_slice_mut(), 0, address, wrapping_u32(length), wrapping_u32(options))
+        && data.as_slice().try_read_u64_le(0) == Option::Some(first)
+        && data.as_slice().try_read_u64_le(ADDRESS_BYTES) == Option::Some(second)
+}
+
+test {
+    fn test_ring_extent_and_counters() -> bool {
+        ring_bytes(320, DESCRIPTOR_BYTES, 64, 0, 128, 196) == 1344
+            && ring_bytes(320, ADDRESS_STRIDE, 64, 0, 128, 196) == 832
+            && ring_bytes(320, ADDRESS_STRIDE, 63, 0, 128, 196) == 0
+            && ring_bytes(320, ADDRESS_STRIDE, 64, 0, 129, 196) == 0
+            && ring_bytes(320, ADDRESS_STRIDE, 64, 0, 128, 832) == 0
+            && ring_bytes(0xfffffffffffffff8, DESCRIPTOR_BYTES, 1, 0, 0, 0) == 0
+    }
+
+    fn test_descriptor_bounds() -> bool {
+        let mut data = ChunkSeq::new[u8]();
+        data.resize(DESCRIPTOR_BYTES, 0);
+        let mut fields = ChunkSeq::new[u64]();
+        fields.resize(3, 0);
+        write_desc(inout data.as_slice_mut(), 0, 0x1020304050607080, 0x1234, 1)
+            && !write_desc(inout data.as_slice_mut(), 1, 0, 0, 0)
+            && !read_desc(in data.as_slice(), 0xffffffffffffffff, inout fields.as_slice_mut())
+            && read_desc(in data.as_slice(), 0, inout fields.as_slice_mut())
+            && fields.try_get(0) == Option::Some(0x1020304050607080)
+            && fields.try_get(1) == Option::Some(0x1234)
+            && fields.try_get(2) == Option::Some(1)
+    }
+
+    fn test_descriptor_bytes_match_the_wire_layout() -> bool {
+        let mut i: u64 = 0;
+        while i < DESCRIPTOR_CASES {
+            if !descriptor_matches(DESCRIPTOR_STEP *% i) {
+                return false;
+            }
+            i = i +% 1;
+        }
+        true
+    }
+
+    fn test_descriptor_bytes_match_the_recorded_rust_encoding() -> bool {
+        recorded(0, 0, 0)
+            && recorded(0x9e3779b97f4a7c15, 0x9e3779b97f4a7c15, 0x9e3779b97f4a7c15)
+            && recorded(0x3c6ef372fe94f82a, 0x3c6ef372fe94f82a, 0x3c6ef372fe94f82a)
+            && recorded(0xd9641e3b2876d3eb, 0xd9641e3b2876d3eb, 0xd9641e3b2876d3eb)
+    }
+}

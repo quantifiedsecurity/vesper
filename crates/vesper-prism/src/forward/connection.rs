@@ -1,4 +1,4 @@
-//! Forwards [`crate::connection::Connection`] to the `vesper/connection` package.
+//! Forwards [`crate::connection::Connection`] to the `packages/vesper-prism-connection` package.
 //! Vesper decides validity, budgets, ordering, close policy and the write
 //! cursor; the adapter holds the bytes (decoder input, encoded responses by
 //! request sequence, the wire queue) and applies Vesper's action plans.

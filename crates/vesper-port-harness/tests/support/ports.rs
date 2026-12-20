@@ -116,42 +116,42 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-prism",
         "decoder",
-        Source::Path("vesper/decoder"),
+        Source::Path("../../packages/vesper-prism-decoder"),
         Some("crate::forward::decoder::abi"),
         "port/decoder.rs",
     ),
     (
         "vesper-prism",
         "response",
-        Source::Path("vesper/response"),
+        Source::Path("../../packages/vesper-prism-response"),
         Some("crate::forward::response::abi"),
         "port/response.rs",
     ),
     (
         "vesper-prism",
         "target",
-        Source::Path("vesper/target"),
+        Source::Path("../../packages/vesper-prism-target"),
         Some("crate::forward::target::abi"),
         "port/target.rs",
     ),
     (
         "vesper-prism",
         "router",
-        Source::Path("vesper/router"),
+        Source::Path("../../packages/vesper-prism-router"),
         Some("crate::forward::router::abi"),
         "port/router.rs",
     ),
     (
         "vesper-prism",
         "connection",
-        Source::Path("vesper/connection"),
+        Source::Path("../../packages/vesper-prism-connection"),
         Some("crate::forward::connection::abi"),
         "port/connection.rs",
     ),
     (
         "vesper-prism-h3",
         "h3",
-        VESPER,
+        Source::Path("../../packages/vesper-prism-h3"),
         Some("crate::qpack::port::abi"),
         B,
     ),
@@ -163,12 +163,7 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-warp-bbr",
         "bbr",
-        Source::Joined {
-            list: "PARTS",
-            dir: "vesper/src",
-            suffix: ".ves",
-            sep: "\n",
-        },
+        Source::Path("../../packages/vesper-warp-bbr"),
         Some("crate::port_types"),
         B,
     ),
@@ -196,7 +191,13 @@ pub const PORTS: &[Port] = &[
         Some("crate"),
         B,
     ),
-    ("vesper-warp", "warp", VESPER, None, B),
+    (
+        "vesper-warp",
+        "warp",
+        Source::Path("../../packages/vesper-warp"),
+        None,
+        B,
+    ),
 ];
 
 /// The string literals of `const <list>` in a build script.

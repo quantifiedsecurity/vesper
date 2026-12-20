@@ -1,4 +1,4 @@
-//! [`crate::varint`]'s ported functions, forwarded to `vesper/src/varint.ves`.
+//! [`crate::varint`]'s ported functions, forwarded to `packages/vesper-warp/src/varint.ves`.
 
 use super::binding as b;
 use crate::varint::VarIntError;

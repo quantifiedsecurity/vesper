@@ -2,7 +2,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "vesper-endpoint")]
-    vesper_port_harness::Port::new("warp_tls", "vesper")
+    vesper_port_harness::Port::new("warp_tls", "../../packages/vesper-warp-tls")
         .binding("port/binding.rs")
         .build();
 }

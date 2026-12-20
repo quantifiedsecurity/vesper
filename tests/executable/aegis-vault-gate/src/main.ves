@@ -52,7 +52,7 @@ use @vesper/vault::{
     sealer_seal_frame,
 };
 
-const SCENARIOS: u64 = 9;
+const SCENARIOS: u64 = 10;
 const EXIT_MISMATCH: u64 = 1;
 const FRAME_HEADER: u64 = 28;
 const KEY_BYTES: u64 = 32;
@@ -268,8 +268,21 @@ fn exchange(
     in frame: Slice[u8],
     reported: u64,
 ) -> Result[GateReply, VaultGateError] eff [Ffi[Crypto]] {
+    exchange_with(inout r, in frame, reported, score)
+}
+
+fn exchange_with(
+    inout r: Rig,
+    in frame: Slice[u8],
+    reported: u64,
+    evaluate: copy fn(in PrivateRegion, PrivateSlice, inout ChunkSeq[u8]),
+) -> Result[GateReply, VaultGateError] eff [Ffi[Crypto]] {
     host_write(in r.ap, 0, 0, in frame);
-    let mut scratch = region_new(SCRATCH);
+    let mut scratch = match region_new(SCRATCH) {
+        Option::Some(region) => region,
+        Option::None =>
+            return Result::Err[GateReply, VaultGateError](VaultGateError::VgReplyLength { len: 0 }),
+    };
     match aperture_grant(inout r.ap, 0) {
         Result::Ok(grant) => gate_process(
             inout r.gate,
@@ -277,7 +290,7 @@ fn exchange(
             inout scratch,
             sink grant,
             host_val(reported),
-            score,
+            evaluate,
         ),
         Result::Err(e) =>
             Result::Err[GateReply, VaultGateError](VaultGateError::VgHostIagoAttempt(e)),
@@ -570,6 +583,42 @@ fn scenario_9() -> bool eff [Ffi[Crypto]] {
     zero_size_refused() && ok
 }
 
+// An evaluator that leaves a reply one byte short of the sealed frame's.
+fn reply_short(in r: PrivateRegion, p: PrivateSlice, inout reply: ChunkSeq[u8]) {
+    reply.resize(REPLY_LEN -% 1, 0);
+}
+
+// An evaluator that leaves a reply one byte longer.
+fn reply_long(in r: PrivateRegion, p: PrivateSlice, inout reply: ChunkSeq[u8]) {
+    reply.resize(REPLY_LEN +% 1, 0);
+}
+
+fn scenario_10() -> bool eff [Ffi[Crypto]] {
+    let mut rig = match rig_new(AeadKind::ChaCha20Poly1305, BIG_LIMIT, SLOT) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let f = request_of(inout rig, 7, 4);
+    let mut ok = is_error(
+        exchange_with(inout rig, in f.as_slice(), f.len(), reply_short),
+        VaultGateError::VgReplyLength { len: REPLY_LEN -% 1 },
+    );
+    ok = !is_granted(in rig.ap, 0) && ok;
+    // Nothing of the failed reply reached the shared slot.
+    ok = all_zero_from(in shared(in rig, SLOT), 0) && ok;
+    let g = request_of(inout rig, 7, 4);
+    ok = is_error(
+        exchange_with(inout rig, in g.as_slice(), g.len(), reply_long),
+        VaultGateError::VgReplyLength { len: REPLY_LEN +% 1 },
+    )
+        && ok;
+    ok = !is_granted(in rig.ap, 0) && ok;
+    // The gate still serves the next request.
+    let h = request_of(inout rig, 7, 4);
+    ok = is_ok_with_len(exchange(inout rig, in h.as_slice(), h.len()), 7) && ok;
+    rig_retire(sink rig) && ok
+}
+
 fn scenario(n: u64) -> u64 eff [Ffi[Crypto]] {
     let passed = if n == 1 {
         scenario_1()
@@ -587,8 +636,10 @@ fn scenario(n: u64) -> u64 eff [Ffi[Crypto]] {
         scenario_7()
     } else if n == 8 {
         scenario_8()
-    } else {
+    } else if n == 9 {
         scenario_9()
+    } else {
+        scenario_10()
     };
     if passed { 1 } else { 0 }
 }

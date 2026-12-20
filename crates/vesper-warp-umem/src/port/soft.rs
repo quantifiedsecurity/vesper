@@ -1,4 +1,4 @@
-//! The Vesper build of [`SoftNic`]: the device runs in `vesper/src/soft.ves`
+//! The Vesper build of [`SoftNic`]: the device runs in `packages/vesper-warp-umem/src/soft.ves`
 //! (inside the `Device` handle); this wrapper keeps the UMEM bytes, lent to
 //! every Vesper call that touches them, the batch sizes and the decoded
 //! trace.
@@ -91,12 +91,12 @@ pub struct KernelCensus {
 }
 
 /// The device packs trace entries and kernel chunks as `tag << 32 | chunk`
-/// (`vesper/src/soft.ves`, `vesper/src/driver.ves`): the tag (a transition
+/// (`packages/vesper-warp-umem/src/soft.ves`, `packages/vesper-warp-umem/src/driver.ves`): the tag (a transition
 /// kind or a location index) sits above the `u32` chunk.
 const WORD_TAG_SHIFT: u32 = u32::BITS;
 
 /// `TransitionKind` by its declaration index (the trace codes of
-/// `vesper/src/soft.ves`).
+/// `packages/vesper-warp-umem/src/soft.ves`).
 const KINDS: [TransitionKind; 21] = [
     TransitionKind::NicPullFill,
     TransitionKind::NicDeliver,

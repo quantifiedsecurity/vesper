@@ -56,7 +56,7 @@ pub enum CapsuleError {
 }
 
 // ---------------------------------------------------------------------
-// The Vesper build: vesper/src/capsule.ves.
+// The Vesper build: packages/vesper-prism-h3/src/capsule.ves.
 // ---------------------------------------------------------------------
 
 use crate::qpack::port::binding as port;

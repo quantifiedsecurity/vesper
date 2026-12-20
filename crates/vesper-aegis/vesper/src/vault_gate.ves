@@ -30,11 +30,12 @@ use self::host_shell::{
     PrivateRegion,
     PrivateSlice,
     UntrustedHostVal,
-    abandon_grant,
+    forfeit_grant,
     abort_and_scrub_bounce,
     ciphertext_from_vault_sealed,
     flush_ciphertext_and_release,
     region_reset,
+    region_subslice,
     snapshot_from_host_bounce,
 };
 use self::secret_slot::{
@@ -79,6 +80,10 @@ pub copy enum VaultGateError {
     // Sealing failed.
     VgSealFailed(VaultErr),
     VgHostEgress(TeeError),
+    // The evaluator left a reply of another length than the sealed frame holds.
+    VgReplyLength {
+        len: u64
+    },
 }
 
 // Result of one gate run.
@@ -199,11 +204,11 @@ pub fn gate_retire(sink g: VaultGate) -> GateReceipts eff [Ffi[Crypto]] {
     GateReceipts { rx, tx: tx_receipt }
 }
 
-// Scrubs the grant on an error path; a grant of another aperture is counted
-// as abandoned.
+// Scrubs the grant on an error path; a grant of another aperture is forfeited
+// (its own aperture still shows the slot as granted).
 fn discharge(inout a: BounceAperture, sink bounce: HostBounceGrant) {
     match abort_and_scrub_bounce(inout a, sink bounce) {
-        Option::Some(foreign) => abandon_grant(inout a, sink foreign),
+        Option::Some(foreign) => forfeit_grant(sink foreign),
         Option::None => (),
     }
 }
@@ -352,11 +357,25 @@ fn run(
     // 3. Evaluate and seal the reply under a fresh nonce.
     let mut reply = ChunkSeq::new[u8]();
     reply.resize(REPLY_LEN, 0);
-    let plain_start = snap.start +% FRAME_HEADER_LEN;
     let plaintext_len = len -% FRAME_HEADER_LEN;
-    let plain = PrivateSlice { start: plain_start, len: plaintext_len };
+    let plain = match region_subslice(in scratch, snap, FRAME_HEADER_LEN, plaintext_len) {
+        Option::Some(p) => p,
+        Option::None => {
+            scrub_snapshot(inout scratch, snap);
+            discharge(inout a, sink bounce);
+            return Result::Err[GateReply, VaultGateError](VaultGateError::VgFrameTooShort { len });
+        },
+    };
     evaluate(in scratch, plain, inout reply);
     scrub_snapshot(inout scratch, snap);
+    if reply.len() != REPLY_LEN {
+        let bad_len = reply.len();
+        wipe(inout reply.as_slice_mut());
+        discharge(inout a, sink bounce);
+        return Result::Err[GateReply, VaultGateError](VaultGateError::VgReplyLength {
+            len: bad_len
+        });
+    }
     let mut wire = ChunkSeq::new[u8]();
     wire.resize(VAULT_REPLY_FRAME_LEN, 0);
     let _copied = wire.try_copy_from(FRAME_HEADER_LEN, in reply.as_slice());

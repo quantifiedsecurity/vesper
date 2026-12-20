@@ -2,7 +2,7 @@
 //! WebTransport over HTTP/3 (draft-ietf-webtrans-http3).
 //!
 //! All session state transitions, held-stream/datagram bounds, and capsule
-//! framing live in Vesper (`vesper/src/session.ves`) and are driven through
+//! framing live in Vesper (`packages/vesper-prism-h3/src/session.ves`) and are driven through
 //! [`crate::connection::ServerConnection`] and
 //! [`crate::client::ClientConnection`].
 

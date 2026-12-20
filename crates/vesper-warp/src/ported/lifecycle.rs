@@ -1,4 +1,4 @@
-//! [`crate::lifecycle`]'s keyed tokens forwarded to `vesper/src/lib.ves`.
+//! [`crate::lifecycle`]'s keyed tokens forwarded to `packages/vesper-warp/src/lib.ves`.
 //! The token layout, its checks (length, kind, lifetime, address, ODCID)
 //! and the constant-time reset-token comparison are Vesper; AES-256-GCM,
 //! HMAC-SHA-256 and the CSPRNG stay Rust behind the `.vsys` library
@@ -21,7 +21,7 @@ use crate::lifecycle::{
 /// AES-256-GCM token key and HMAC-SHA-256 reset key length, in bytes.
 const KEY_LEN: usize = 32;
 
-/// `TokenOpened::code` values from `token_open` in vesper/src/lib.ves
+/// `TokenOpened::code` values from `token_open` in packages/vesper-warp/src/lib.ves
 /// (anything else, 2 included, is an invalid token).
 const OPENED_RETRY: u64 = 0;
 const OPENED_NEW_TOKEN: u64 = 1;
@@ -146,7 +146,7 @@ pub(crate) fn token_eq(a: &[u8; RESET_TOKEN_LEN], b: &[u8]) -> bool {
     b::reset_token_eq(a, b)
 }
 
-/// The `.vsys` library `WarpKeys` that `vesper/src/lib.ves` imports. The
+/// The `.vsys` library `WarpKeys` that `packages/vesper-warp/src/lib.ves` imports. The
 /// token key is lent to the one synchronous call through a per-thread slot
 /// ([`with_key`]); the HMAC key and every buffer arrive as slices.
 pub(crate) mod keys {

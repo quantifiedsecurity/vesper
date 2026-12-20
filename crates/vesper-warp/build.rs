@@ -1,9 +1,10 @@
-//! Under `vesper-port`, compile the Vesper package in vesper/ (the
-//! `@vesper/warp` Loom package) into a static library and check the
+//! Under `vesper-port`, compile the Vesper package in
+//! packages/vesper-warp (the `@vesper/warp` Loom package) into a static library and check the
 //! committed binding (see docs/maintenance/porting-a-crate.md).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let port = vesper_port_harness::Port::new("warp", "vesper").binding("port/binding.rs");
+    let port = vesper_port_harness::Port::new("warp", "../../packages/vesper-warp")
+        .binding("port/binding.rs");
     #[cfg(feature = "vesper-port-divergent")]
     let port = {
         // One module at a time (`VESPER_WARP_DIVERGE=frame`), or all.

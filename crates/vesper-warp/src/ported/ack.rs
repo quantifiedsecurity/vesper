@@ -1,4 +1,4 @@
-//! [`crate::ack`] forwarded to `vesper/src/ack.ves`: the range array is
+//! [`crate::ack`] forwarded to `packages/vesper-warp/src/ack.ves`: the range array is
 //! lent in place and the rest of the state is the Vesper `RxState` mirror.
 
 use super::binding as b;

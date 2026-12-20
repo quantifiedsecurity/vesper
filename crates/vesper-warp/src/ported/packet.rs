@@ -1,5 +1,5 @@
 //! The endpoint's per-packet assembly forwarded to
-//! `vesper/src/packet.ves`; the endpoint's tables, keys and UMEM frames
+//! `packages/vesper-warp/src/packet.ves`; the endpoint's tables, keys and UMEM frames
 //! stay Rust.
 
 use super::binding::{self as b, PacketShortPlainError as E};

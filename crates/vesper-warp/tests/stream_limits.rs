@@ -1,6 +1,6 @@
 //! The stream layer's configuration and transport-parameter checks, and
 //! the receive-side final-size checks, which run in the Vesper port
-//! (`vesper/src/stream.ves`): every refusal reason, and the edges where a
+//! (`packages/vesper-warp/src/stream.ves`): every refusal reason, and the edges where a
 //! value is just accepted.
 
 use vesper_warp::frame::{Frame, MAX_STREAM_COUNT, StreamFrame};

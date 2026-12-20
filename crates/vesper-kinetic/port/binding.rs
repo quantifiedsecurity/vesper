@@ -1687,12 +1687,16 @@ unsafe extern "C" {
     fn vesper_kinetic_rigid_solve(dt: f32, substeps: i64, gx: f32, gy: f32, gz: f32, sleeping: i64, gyroscopic: i64, bodies: *mut u64, asleep: *mut u64, mf: *mut u64, mu: *mut u64, jf: *mut u64, ju: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, scratch: *mut u64) -> i64;
     fn vesper_kinetic_rigid_update_sleep_pass(is_dyn: *mut u64, quiet: *mut u64, edge_a: *mut u64, edge_b: *mut u64, ticks: i64, island: *mut u64, island_awake: *mut u64, asleep: *mut u64, sleep_ticks: *mut u64) -> i64;
     fn vesper_kinetic_rigid_wake_island_pass(is_dyn: *mut u64, edge_a: *mut u64, edge_b: *mut u64, island: *mut u64, island_awake: *mut u64, asleep: *mut u64, sleep_ticks: *mut u64) -> i64;
+    fn vesper_kinetic_rigid_world_angular_momentum_into(w: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_rigid_world_apply_velocity_change(w: *mut u64, body: i64, dv: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_hash_into(w: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_rigid_world_kinetic_energy(w: *mut u64) -> f64;
     fn vesper_kinetic_rigid_world_layer_count(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_len(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_manifold_count(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_new(result: *mut u64, cfg: *mut u64, max_manifolds: i64, colliders: *mut u64, bodies: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_read_body(w: *mut u64, i: i64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_rigid_world_read_manifold(w: *mut u64, m: i64, dst: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_set_gyroscopic(w: *mut u64, on: i64) -> i64;
     fn vesper_kinetic_rigid_world_step(w: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_tick(w: *mut u64) -> i64;
@@ -2441,6 +2445,30 @@ pub fn rigid_wake_island_pass(is_dyn: &[u8], edge_a: &[u32], edge_b: &[u32], isl
     raw != 0
 }
 
+/// Calls `rigid_world_angular_momentum_into` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_angular_momentum_into`).
+pub fn rigid_world_angular_momentum_into(w: &vesper__kinetic__rigid_1world__RigidWorld, dst: &mut [f64]) -> bool {
+    let mut arg_w = w.words;
+    // SAFETY: `vesper_kinetic_rigid_world_angular_momentum_into` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_rigid_world_angular_momentum_into(arg_w.as_mut_ptr(), view_dst) });
+    raw != 0
+}
+
+/// Calls `rigid_world_apply_velocity_change` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_apply_velocity_change`).
+pub fn rigid_world_apply_velocity_change(w: &mut vesper__kinetic__rigid_1world__RigidWorld, body: u64, dv: &[u32]) -> Result<(), crate::port::RigidFailure> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_kinetic_rigid_world_apply_velocity_change` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(dv, |view_dv| unsafe { vesper_kinetic_rigid_world_apply_velocity_change(w.words.as_mut_ptr(), body as i64, view_dv, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::RigidFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_rigid_world_apply_velocity_change"),
+    }
+}
+
 /// Calls `rigid_world_hash_into` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_hash_into`).
 pub fn rigid_world_hash_into(w: &vesper__kinetic__rigid_1world__RigidWorld, dst: &mut [u8]) -> bool {
     let mut arg_w = w.words;
@@ -2449,6 +2477,16 @@ pub fn rigid_world_hash_into(w: &vesper__kinetic__rigid_1world__RigidWorld, dst:
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_rigid_world_hash_into(arg_w.as_mut_ptr(), view_dst) });
     raw != 0
+}
+
+/// Calls `rigid_world_kinetic_energy` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_kinetic_energy`).
+pub fn rigid_world_kinetic_energy(w: &vesper__kinetic__rigid_1world__RigidWorld) -> f64 {
+    let mut arg_w = w.words;
+    // SAFETY: `vesper_kinetic_rigid_world_kinetic_energy` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_rigid_world_kinetic_energy(arg_w.as_mut_ptr()) };
+    raw
 }
 
 /// Calls `rigid_world_layer_count` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_layer_count`).
@@ -2503,6 +2541,16 @@ pub fn rigid_world_read_body(w: &vesper__kinetic__rigid_1world__RigidWorld, i: u
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_rigid_world_read_body(arg_w.as_mut_ptr(), i as i64, view_dst) });
+    raw != 0
+}
+
+/// Calls `rigid_world_read_manifold` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_read_manifold`).
+pub fn rigid_world_read_manifold(w: &vesper__kinetic__rigid_1world__RigidWorld, m: u64, dst: &mut [u32]) -> bool {
+    let mut arg_w = w.words;
+    // SAFETY: `vesper_kinetic_rigid_world_read_manifold` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_rigid_world_read_manifold(arg_w.as_mut_ptr(), m as i64, view_dst) });
     raw != 0
 }
 

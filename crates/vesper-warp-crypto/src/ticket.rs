@@ -1,6 +1,6 @@
 //! Linear nonce tickets, the per-key sealer that issues them, and the
 //! matching opener. The ticket rules and the limits are Vesper
-//! (`vesper/src/lib.ves`); this module keeps the owners.
+//! (`packages/vesper-warp-crypto/src/lib.ves`); this module keeps the owners.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,7 +13,7 @@ static NEXT_SEALER_ID: AtomicU64 = AtomicU64::new(1);
 static LEAKED_TICKETS: AtomicU64 = AtomicU64::new(0);
 
 /// The Vesper sealer's `key_phase` codes (`sealer_new` in
-/// `vesper/src/lib.ves`): Initial/Handshake/0-RTT keys have no key phase;
+/// `packages/vesper-warp-crypto/src/lib.ves`): Initial/Handshake/0-RTT keys have no key phase;
 /// 1-RTT keys carry key-phase bit 0 or 1.
 const SEALER_NO_KEY_PHASE: u8 = 0;
 const SEALER_KEY_PHASE_0: u8 = 1;

@@ -65,7 +65,7 @@ pub struct ResponseHead {
 }
 
 // ---------------------------------------------------------------------
-// The Vesper build: vesper/src/message.ves validates the flattened field
+// The Vesper build: packages/vesper-prism-h3/src/message.ves validates the flattened field
 // list and returns byte ranges.
 // ---------------------------------------------------------------------
 

@@ -34,12 +34,12 @@
 //!
 //! Vesper: [`varint`], [`packet_number`], [`header`],
 //! [`frame`], [`ack`], [`recovery`], [`stream`] and the keyed token part of
-//! [`lifecycle`] forward to the Vesper package in `vesper/` through the
+//! [`lifecycle`] forward to the Vesper package in `packages/vesper-warp` through the
 //! committed binding (`port/binding.rs`). The Vesper build is the only
 //! implementation; the `vesper-port` feature is a no-op kept for callers.
 #![deny(unsafe_code)]
 
-/// The wrappers over the Vesper package (`vesper/src/*.ves`).
+/// The wrappers over the Vesper package (`packages/vesper-warp/src/*.ves`).
 mod ported;
 use ported as imp;
 

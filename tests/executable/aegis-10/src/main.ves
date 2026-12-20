@@ -164,7 +164,7 @@ fn claims_of(in cw: Slice[u64], in cb: Slice[u8]) -> AttestationClaims {
     }
 }
 
-fn policy_of(in pw: Slice[u64], in pb: Slice[u8]) -> RelyingPartyPolicy {
+fn policy_of(in pw: Slice[u64], in pb: Slice[u8]) -> Option[RelyingPartyPolicy] {
     let floors = TcbFloors {
         tdx: word_at(in pw, PW_TDX_FLOOR),
         snp: word_at(in pw, PW_SNP_FLOOR),
@@ -172,14 +172,17 @@ fn policy_of(in pw: Slice[u64], in pb: Slice[u8]) -> RelyingPartyPolicy {
     };
     let loom = bytes_of(in pb, PB_LOOM_LOCK, DIGEST_LEN);
     let olean = bytes_of(in pb, PB_OLEAN_MIF, DIGEST_LEN);
-    let mut p = policy_new(
+    let mut p = match policy_new(
         floors,
         tcb_option(word_at(in pw, PW_HAS_COMPONENT_FLOORS), word_at(in pw, PW_COMPONENT_FLOORS)),
         word_at(in pw, PW_MAX_VMPL),
         in loom.as_slice(),
         in olean.as_slice(),
         word_at(in pw, PW_REQUIRE_REPLAY) == 1,
-    );
+    ) {
+        Option::Some(p) => p,
+        Option::None => return Option::None,
+    };
     let narchs = word_at(in pw, PW_NARCHS);
     for i in 0..narchs {
         policy_allow_arch(inout p, arch_at(word_at(in pw, PW_ARCHS +% i)));
@@ -188,13 +191,15 @@ fn policy_of(in pw: Slice[u64], in pb: Slice[u8]) -> RelyingPartyPolicy {
     let nmeas = pw.len() -% meas_words;
     for i in 0..nmeas {
         let m = bytes_of(in pb, PB_MEASUREMENTS +% (i *% MEASUREMENT_LEN), MEASUREMENT_LEN);
-        policy_allow_measurement(
+        if !policy_allow_measurement(
             inout p,
             arch_at(word_at(in pw, meas_words +% i)),
             in m.as_slice()
-        );
+        ) {
+            return Option::None;
+        }
     }
-    p
+    Option::Some(p)
 }
 
 fn push_error(inout w: ChunkSeq[u64], e: AegisVerifyError) {
@@ -258,7 +263,10 @@ fn check_verify_claims(in text: Slice[u8], in ix: Index, c: Call) -> bool {
     let pb = arg_bytes(in text, in ix, c, 3);
     let expected = arg_bytes(in text, in ix, c, 4);
     let claims = claims_of(in cw.as_slice(), in cb.as_slice());
-    let policy = policy_of(in pw.as_slice(), in pb.as_slice());
+    let policy = match policy_of(in pw.as_slice(), in pb.as_slice()) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
     let mut got = ChunkSeq::new[u8]();
     let did_return = match try_verify(in claims, in policy, in expected.as_slice()) {
         Result::Ok(_) => true,
@@ -367,6 +375,62 @@ fn replay_all() -> bool eff [Ffi[Crypto]] {
     all_match
 }
 
+fn zeros(len: u64) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    for _ in 0..len {
+        b.push(0);
+    }
+    b
+}
+
+fn floors_zero() -> TcbFloors {
+    TcbFloors { tdx: 0, snp: 0, cca: 0 }
+}
+
+fn policy_with(loom_len: u64, olean_len: u64) -> Option[RelyingPartyPolicy] {
+    let loom = zeros(loom_len);
+    let olean = zeros(olean_len);
+    policy_new(floors_zero(), Option::None, 0, in loom.as_slice(), in olean.as_slice(), false)
+}
+
+fn is_none(p: Option[RelyingPartyPolicy]) -> bool {
+    match p {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+// A policy is built from two whole digests and measurements of one whole digest each: any other
+// length is refused, and nothing is added to the policy.
+fn check_lengths() -> bool {
+    let two_whole = match policy_with(DIGEST_LEN, DIGEST_LEN) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let loom_short = is_none(policy_with(DIGEST_LEN -% 1, DIGEST_LEN));
+    let loom_long = is_none(policy_with(DIGEST_LEN +% 1, DIGEST_LEN));
+    let olean_short = is_none(policy_with(DIGEST_LEN, DIGEST_LEN -% 1));
+    let olean_long = is_none(policy_with(DIGEST_LEN, DIGEST_LEN +% 1));
+    let measurements = match policy_with(DIGEST_LEN, DIGEST_LEN) {
+        Option::Some(p) => {
+            let mut p = p;
+            let whole = zeros(MEASUREMENT_LEN);
+            let short = zeros(MEASUREMENT_LEN -% 1);
+            let long = zeros(MEASUREMENT_LEN +% 1);
+            let ok = policy_allow_measurement(inout p, arch_at(0), in whole.as_slice());
+            let refused_short = !policy_allow_measurement(inout p, arch_at(0), in short.as_slice());
+            let refused_long = !policy_allow_measurement(inout p, arch_at(0), in long.as_slice());
+            ok && refused_short && refused_long && p.allowed_measurements.len() == MEASUREMENT_LEN
+        },
+        Option::None => false,
+    };
+    two_whole && loom_short && loom_long && olean_short && olean_long && measurements
+}
+
 pub fn main() -> u64 eff [Ffi[Crypto]] {
-    if replay_all() { 0 } else { EXIT_MISMATCH }
+    if replay_all() && check_lengths() {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
 }

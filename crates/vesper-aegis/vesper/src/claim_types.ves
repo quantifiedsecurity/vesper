@@ -3,7 +3,18 @@
 // architecture, the report-data binding, the 128-byte wire claims, the SNP
 // TCB version and Intel's TCB status.
 use self::error::{AttestError, ParseError};
-use self::intel_policy::intel_tcb_converge;
+use self::what_tee::WT_BIND_RUNTIME_LENGTH;
+use @vesper/crypto::HashAlg;
+use self::intel_policy::{
+    TCB_CONFIGURATION_AND_SW_HARDENING_NEEDED,
+    TCB_CONFIGURATION_NEEDED,
+    TCB_OUT_OF_DATE,
+    TCB_OUT_OF_DATE_CONFIGURATION_NEEDED,
+    TCB_REVOKED,
+    TCB_SW_HARDENING_NEEDED,
+    TCB_UP_TO_DATE,
+    intel_tcb_converge,
+};
 use self::reader::byte;
 use self::sigs::digest;
 
@@ -21,11 +32,6 @@ pub const CHANNEL_BINDING_LEN: u64 = 48;
 pub const DIGEST_32_LEN: u64 = 32;
 pub const CHAN_BINDING_PREFIX_LEN: u64 = 8;
 
-// The hash codes of `digest` (module sigs).
-const HASH_SHA256: u32 = 1;
-const HASH_SHA384: u32 = 2;
-const HASH_SHA512: u32 = 3;
-
 // The report-data domain separator: `vesper-aegis/report-data/v1` and a zero.
 const REPORT_DATA_DOMAIN: Str = "vesper-aegis/report-data/v1";
 
@@ -34,9 +40,10 @@ const TAG_TDX: u64 = 1;
 const TAG_SNP: u64 = 2;
 const TAG_CCA: u64 = 3;
 
-// Byte offsets of the wire claims.
-const WIRE_TCB_SVN: u64 = 2;
-const WIRE_ENCLAVE_FLAGS: u64 = 4;
+// Widths in bytes of the leading wire fields.
+const WIRE_ARCH_TAG_LEN: u64 = 2;
+const WIRE_TCB_SVN_LEN: u64 = 2;
+const WIRE_ENCLAVE_FLAGS_LEN: u64 = 4;
 
 pub copy enum TeeArch {
     ArchTdx,
@@ -83,9 +90,9 @@ pub fn register_hash_len(h: RegisterHash) -> u64 {
 
 pub fn register_hash_code(h: RegisterHash) -> u32 {
     match h {
-        RegisterHash::RhSha256 => HASH_SHA256,
-        RegisterHash::RhSha384 => HASH_SHA384,
-        RegisterHash::RhSha512 => HASH_SHA512,
+        RegisterHash::RhSha256 => HashAlg::Sha256,
+        RegisterHash::RhSha384 => HashAlg::Sha384,
+        RegisterHash::RhSha512 => HashAlg::Sha512,
     }
 }
 
@@ -145,7 +152,7 @@ pub fn report_data(in c: GuestRuntimeClaims) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     for _ in 0..SHA384_LEN {
         data.push(0);
     }
-    digest(HASH_SHA384, in msg.as_slice(), inout data.as_slice_mut());
+    digest(HashAlg::Sha384, in msg.as_slice(), inout data.as_slice_mut());
     for _ in SHA384_LEN..REPORT_DATA_LEN {
         data.push(0);
     }
@@ -208,6 +215,16 @@ fn all_zero(in b: Slice[u8]) -> bool {
     true
 }
 
+// The runtime claims have the fixed widths of the wire record: a 48-byte
+// channel binding and two 32-byte digests.
+pub fn check_runtime_widths(in runtime: GuestRuntimeClaims) -> Unit eff [Fail[AttestError]] {
+    if runtime.channel_binding.len() != CHANNEL_BINDING_LEN
+        || runtime.loom_lock_blake3.len() != DIGEST_32_LEN
+        || runtime.olean_spec_mif.len() != DIGEST_32_LEN {
+        Fail::raise(AttestError::AeBindingMismatch(WT_BIND_RUNTIME_LENGTH));
+    }
+}
+
 // The claims of a verified evidence of `arch`: the Lean-verified flag is set
 // when the runtime carries a specification interface digest, and the
 // channel-binding prefix is the first eight bytes of the binding.
@@ -218,7 +235,8 @@ pub fn claims_from_runtime(
     in mr_enclave_sha384: Slice[u8],
     in runtime: GuestRuntimeClaims,
     evidence: SupplyChainEvidence,
-) -> AttestationClaims {
+) -> AttestationClaims eff [Fail[AttestError]] {
+    check_runtime_widths(in runtime);
     let mut flags = enclave_flags;
     if !all_zero(in runtime.olean_spec_mif.as_slice()) {
         flags = flags | ENCLAVE_FLAG_LEAN_VERIFIED;
@@ -260,9 +278,9 @@ fn push_le(inout o: ChunkSeq[u8], value: u64, width: u64) {
 // prefix.
 pub fn claims_to_wire(in c: AttestationClaims) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
-    push_le(inout o, arch_tag(c.arch), 2);
-    push_le(inout o, c.tcb_svn, 2);
-    push_le(inout o, c.enclave_flags, 4);
+    push_le(inout o, arch_tag(c.arch), WIRE_ARCH_TAG_LEN);
+    push_le(inout o, c.tcb_svn, WIRE_TCB_SVN_LEN);
+    push_le(inout o, c.enclave_flags, WIRE_ENCLAVE_FLAGS_LEN);
     o.extend(in c.mr_enclave_sha384.as_slice());
     o.extend(in c.loom_lock_blake3.as_slice());
     o.extend(in c.olean_spec_mif.as_slice());
@@ -283,26 +301,37 @@ pub copy enum TcbStatus {
 
 pub fn tcb_status_code(s: TcbStatus) -> u64 {
     match s {
-        TcbStatus::TcbUpToDate => 0,
-        TcbStatus::TcbSwHardeningNeeded => 1,
-        TcbStatus::TcbConfigurationNeeded => 2,
-        TcbStatus::TcbConfigurationAndSwHardeningNeeded => 3,
-        TcbStatus::TcbOutOfDate => 4,
-        TcbStatus::TcbOutOfDateConfigurationNeeded => 5,
-        TcbStatus::TcbRevoked => 6,
+        TcbStatus::TcbUpToDate => TCB_UP_TO_DATE,
+        TcbStatus::TcbSwHardeningNeeded => TCB_SW_HARDENING_NEEDED,
+        TcbStatus::TcbConfigurationNeeded => TCB_CONFIGURATION_NEEDED,
+        TcbStatus::TcbConfigurationAndSwHardeningNeeded => TCB_CONFIGURATION_AND_SW_HARDENING_NEEDED,
+        TcbStatus::TcbOutOfDate => TCB_OUT_OF_DATE,
+        TcbStatus::TcbOutOfDateConfigurationNeeded => TCB_OUT_OF_DATE_CONFIGURATION_NEEDED,
+        TcbStatus::TcbRevoked => TCB_REVOKED,
     }
 }
 
+// The status of `code`; an unknown code is the worst status.
 pub fn tcb_status_from_code(code: u64) -> TcbStatus {
-    match code {
-        0 => TcbStatus::TcbUpToDate,
-        1 => TcbStatus::TcbSwHardeningNeeded,
-        2 => TcbStatus::TcbConfigurationNeeded,
-        3 => TcbStatus::TcbConfigurationAndSwHardeningNeeded,
-        4 => TcbStatus::TcbOutOfDate,
-        5 => TcbStatus::TcbOutOfDateConfigurationNeeded,
-        _ => TcbStatus::TcbRevoked,
+    if code == TCB_UP_TO_DATE {
+        return TcbStatus::TcbUpToDate;
     }
+    if code == TCB_SW_HARDENING_NEEDED {
+        return TcbStatus::TcbSwHardeningNeeded;
+    }
+    if code == TCB_CONFIGURATION_NEEDED {
+        return TcbStatus::TcbConfigurationNeeded;
+    }
+    if code == TCB_CONFIGURATION_AND_SW_HARDENING_NEEDED {
+        return TcbStatus::TcbConfigurationAndSwHardeningNeeded;
+    }
+    if code == TCB_OUT_OF_DATE {
+        return TcbStatus::TcbOutOfDate;
+    }
+    if code == TCB_OUT_OF_DATE_CONFIGURATION_NEEDED {
+        return TcbStatus::TcbOutOfDateConfigurationNeeded;
+    }
+    TcbStatus::TcbRevoked
 }
 
 pub fn tcb_status_text(s: TcbStatus) -> Str {
@@ -319,7 +348,9 @@ pub fn tcb_status_text(s: TcbStatus) -> Str {
 
 // The status named by `text`, as Intel's collateral spells it.
 pub fn tcb_status_parse(in text: Slice[u8]) -> Option[TcbStatus] {
-    for code in 0..7 {
+    let first = TCB_UP_TO_DATE;
+    let end = TCB_REVOKED +% 1;
+    for code in first..end {
         let s = tcb_status_from_code(code);
         if text.eq(in tcb_status_text(s).as_bytes()) {
             return Option::Some(s);
@@ -350,7 +381,9 @@ test {
     }
 
     fn status_text_round_trips() -> bool {
-        for code in 0..7 {
+        let first = TCB_UP_TO_DATE;
+        let end = TCB_REVOKED +% 1;
+        for code in first..end {
             let s = tcb_status_from_code(code);
             match tcb_status_parse(tcb_status_text(s).as_bytes()) {
                 Option::Some(t) => {

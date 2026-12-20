@@ -6,8 +6,12 @@ use @vesper/aegis::host_shell::{
     HostBounceGrant,
     HostMappingTable,
     HostMmapReply,
+    PrivateRegion,
     PrivateSlice,
     abandon_grant,
+    forfeit_grant,
+    region_owns,
+    region_subslice,
     abort_and_scrub_bounce,
     accept_mmap,
     aperture_grant,
@@ -328,7 +332,7 @@ fn must_grant(inout a: BounceAperture, slot: u64, inout ok: bool) -> HostBounceG
 fn grant_error_is(inout a: BounceAperture, slot: u64, want: TeeError) -> bool {
     match aperture_grant(inout a, slot) {
         Result::Ok(g) => {
-            abandon_grant(inout a, sink g);
+            give_up(inout a, sink g);
             false
         },
         Result::Err(e) => e == want,
@@ -336,11 +340,19 @@ fn grant_error_is(inout a: BounceAperture, slot: u64, want: TeeError) -> bool {
 }
 
 // A scrub that must succeed.
+// Gives a grant up on `a`; a grant of another aperture is forfeited.
+fn give_up(inout a: BounceAperture, sink g: HostBounceGrant) {
+    match abandon_grant(inout a, sink g) {
+        Option::Some(foreign) => forfeit_grant(sink foreign),
+        Option::None => (),
+    }
+}
+
 fn scrub_ok(inout a: BounceAperture, sink g: HostBounceGrant) -> bool {
     match abort_and_scrub_bounce(inout a, sink g) {
         Option::None => true,
         Option::Some(back) => {
-            abandon_grant(inout a, sink back);
+            give_up(inout a, sink back);
             false
         },
     }
@@ -359,15 +371,18 @@ fn scenario_7() -> bool eff [Ffi[Crypto]] {
     ok = scrub_ok(inout ap, sink g) && ok;
     ok = !is_granted(in ap, 0) && ok;
     let dropped = must_grant(inout ap, 1, inout ok);
-    abandon_grant(inout ap, sink dropped);
+    give_up(inout ap, sink dropped);
     ok = leaked_grants(in ap) == 1 && ok;
     // A grant of another aperture is refused, not honoured.
     let mut other = match aperture_new(1, 64) {
         Option::Some(a) => a,
         Option::None => return false,
     };
+    let mut region = match region_new(64) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
     let foreign = must_grant(inout other, 0, inout ok);
-    let mut region = region_new(64);
     ok = slice_error_is(
         snapshot_from_host_bounce(in ap, in foreign, host_val(4), inout region),
         TeeError::TeForeignGrant
@@ -400,11 +415,18 @@ fn scenario_7() -> bool eff [Ffi[Crypto]] {
             },
         },
         Option::None => {
-            abandon_grant(inout other, sink foreign_flush);
+            give_up(inout other, sink foreign_flush);
             false
         },
     };
     ok = refused && ok;
+    // Abandoning another aperture's grant counts it nowhere and gives it back to its own.
+    let stray = must_grant(inout other, 0, inout ok);
+    let returned = match abandon_grant(inout ap, sink stray) {
+        Option::Some(g) => scrub_ok(inout other, sink g),
+        Option::None => false,
+    };
+    ok = returned && leaked_grants(in ap) == 1 && ok;
     ok && leaked_grants(in other) == 0
 }
 
@@ -422,8 +444,19 @@ fn scenario_8() -> bool eff [Ffi[Crypto]] {
     };
     let mut ok = true;
     host_write(in ap, 0, 0, in "hello, enclave".as_bytes());
+    let mut region = match region_new(16) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let mut big = match region_new(64) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let mut tiny = match region_new(4) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
     let g = must_grant(inout ap, 0, inout ok);
-    let mut region = region_new(16);
     let m11 = match snapshot_from_host_bounce(in ap, in g, host_val(5), inout region) {
         Result::Ok(s) => {
             let copied = private_bytes(in region, s);
@@ -433,14 +466,12 @@ fn scenario_8() -> bool eff [Ffi[Crypto]] {
     };
     ok = m11 && ok;
     // A host length beyond the slot.
-    let mut big = region_new(64);
     ok = slice_error_is(
         snapshot_from_host_bounce(in ap, in g, host_val(33), inout big),
         TeeError::TeHostLengthOutOfRange { reported: 33, cap: 32 },
     )
         && ok;
     // A private region that is too small.
-    let mut tiny = region_new(4);
     ok = slice_error_is(
         snapshot_from_host_bounce(in ap, in g, host_val(5), inout tiny),
         TeeError::TePrivateRegionExhausted { need: 5, free: 4 },
@@ -480,8 +511,11 @@ fn slice_len_is(sink r: Result[PrivateSlice, TeeError], want: u64) -> bool {
     }
 }
 
-fn scenario_9() -> bool {
-    let mut region = region_new(8);
+fn scenario_9() -> bool eff [Ffi[Crypto]] {
+    let mut region = match region_new(8) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
     let mut ok = slice_len_is(region_alloc_slice(inout region, 8), 8);
     ok = region_used(in region) == 8 && ok;
     ok = slice_error_is(
@@ -497,14 +531,14 @@ fn scenario_9() -> bool {
             private_set(inout region, sl, 1, 9);
             sl
         },
-        Result::Err(_) => PrivateSlice { start: 0, len: 0 },
+        Result::Err(_) => return false,
     };
     let written = private_bytes(in region, dirty);
     ok = written.try_get(1).unwrap_or(0) == 9 && ok;
     region_reset(inout region);
     let clean = match region_alloc_slice(inout region, 3) {
         Result::Ok(sl) => sl,
-        Result::Err(_) => PrivateSlice { start: 0, len: 0 },
+        Result::Err(_) => return false,
     };
     let zeros = private_bytes(in region, clean);
     ok = zeros.len() == 3 && all_zero(in zeros.as_slice()) && ok;
@@ -512,11 +546,11 @@ fn scenario_9() -> bool {
     // A write one past a slice's end never lands in the next slice.
     let first = match region_alloc_slice(inout region, 2) {
         Result::Ok(sl) => sl,
-        Result::Err(_) => PrivateSlice { start: 0, len: 0 },
+        Result::Err(_) => return false,
     };
     let second = match region_alloc_slice(inout region, 2) {
         Result::Ok(sl) => sl,
-        Result::Err(_) => PrivateSlice { start: 0, len: 0 },
+        Result::Err(_) => return false,
     };
     private_set(inout region, first, 2, 7);
     let next = private_bytes(in region, second);
@@ -530,6 +564,83 @@ fn scenario_9() -> bool {
         TeeError::TePrivateRegionExhausted { need: 18446744073709551615, free: 0 },
     )
         && ok;
+    // A slice of a reset region, or of another region, reads nothing and writes nothing.
+    ok = stale_slices_refused(inout region) && ok;
+    ok
+}
+
+fn no_part(o: Option[PrivateSlice]) -> bool {
+    match o {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+fn part_is(o: Option[PrivateSlice], start: u64, len: u64) -> bool {
+    match o {
+        Option::Some(part) => part.start == start && part.len == len,
+        Option::None => false,
+    }
+}
+
+fn byte_of(in region: PrivateRegion, s: PrivateSlice, i: u64) -> u8 {
+    let bytes = private_bytes(in region, s);
+    bytes.try_get(i).unwrap_or(0)
+}
+
+// Two regions of the same epoch: a slice of one reads and writes nothing in the other.
+fn foreign_region_refused() -> bool eff [Ffi[Crypto]] {
+    let mut mine = match region_new(8) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let mut other = match region_new(8) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let own = match region_alloc_slice(inout mine, 4) {
+        Result::Ok(sl) => sl,
+        Result::Err(_) => return false,
+    };
+    let foreign = match region_alloc_slice(inout other, 4) {
+        Result::Ok(sl) => sl,
+        Result::Err(_) => return false,
+    };
+    private_set(inout other, foreign, 0, 3);
+    let mut ok = region_owns(in mine, own) && !region_owns(in mine, foreign);
+    let foreign_read = private_bytes(in mine, foreign);
+    ok = foreign_read.len() == 0 && ok;
+    private_set(inout mine, foreign, 1, 8);
+    ok = byte_of(in mine, own, 1) == 0 && ok;
+    ok
+}
+
+fn stale_slices_refused(inout region: PrivateRegion) -> bool eff [Ffi[Crypto]] {
+    region_reset(inout region);
+    let old = match region_alloc_slice(inout region, 4) {
+        Result::Ok(sl) => sl,
+        Result::Err(_) => return false,
+    };
+    private_set(inout region, old, 0, 5);
+    let mut ok = region_owns(in region, old);
+    region_reset(inout region);
+    let fresh = match region_alloc_slice(inout region, 4) {
+        Result::Ok(sl) => sl,
+        Result::Err(_) => return false,
+    };
+    private_set(inout region, fresh, 0, 6);
+    // The stale slice names the same bytes as the fresh one, and neither reads nor writes them.
+    ok = !region_owns(in region, old) && region_owns(in region, fresh) && ok;
+    let stale_read = private_bytes(in region, old);
+    ok = stale_read.len() == 0 && ok;
+    private_set(inout region, old, 0, 9);
+    ok = byte_of(in region, fresh, 0) == 6 && ok;
+    ok = no_part(region_subslice(in region, old, 0, 2)) && ok;
+    ok = foreign_region_refused() && ok;
+    // A part of a slice stays inside it.
+    ok = part_is(region_subslice(in region, fresh, 1, 3), fresh.start +% 1, 3) && ok;
+    ok = no_part(region_subslice(in region, fresh, 1, 4)) && ok;
+    ok = no_part(region_subslice(in region, fresh, 5, 0)) && ok;
     ok
 }
 
@@ -561,12 +672,12 @@ fn scenario_10() -> bool eff [Ffi[Crypto]] {
             Option::None => true,
             Option::Some(f) => {
                 let GrantFailure { grant, error } = f;
-                abandon_grant(inout ap, sink grant);
+                give_up(inout ap, sink grant);
                 false
             },
         },
         Option::None => {
-            abandon_grant(inout ap, sink g);
+            give_up(inout ap, sink g);
             false
         },
     };
@@ -600,7 +711,7 @@ fn scenario_10() -> bool eff [Ffi[Crypto]] {
             },
         },
         Option::None => {
-            abandon_grant(inout ap, sink g);
+            give_up(inout ap, sink g);
             false
         },
     };
@@ -615,8 +726,11 @@ fn scenario_10() -> bool eff [Ffi[Crypto]] {
     ok
 }
 
-fn scenario_11() -> bool {
-    let mut region = region_new(16);
+fn scenario_11() -> bool eff [Ffi[Crypto]] {
+    let mut region = match region_new(16) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
     let before = region_used(in region);
     let transcript = bytes_of(48, 0);
     let unavailable = match attest_channel_binding(inout region, in transcript.as_slice()) {
@@ -626,8 +740,10 @@ fn scenario_11() -> bool {
             _ => false,
         },
     };
-    let contents = private_bytes(in region, PrivateSlice { start: 0, len: 16 });
-    unavailable && region_used(in region) == before && all_zero(in contents.as_slice())
+    unavailable
+        && region_used(in region) == before
+        && region.bytes.len() == 16
+        && all_zero(in region.bytes.as_slice())
 }
 
 fn scenario(n: u64) -> u64 eff [Ffi[Crypto]] {

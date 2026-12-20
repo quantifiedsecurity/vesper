@@ -1,4 +1,4 @@
-//! The Vesper build of [`Ring`]: the ring runs in `vesper/src/ring.ves`
+//! The Vesper build of [`Ring`]: the ring runs in `packages/vesper-warp-umem/src/ring.ves`
 //! (`RingCore`). The public software ring holds `u64` entries; the software
 //! NIC's descriptor rings live inside the Vesper device.
 

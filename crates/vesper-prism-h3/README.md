@@ -2,11 +2,11 @@
 
 QPACK (RFC 9204) and HTTP/3 (RFC 9114) for Vesper Prism over Vesper Warp.
 
-The protocol core and the connection, client and session state machines are the Vesper library in `vesper/`. The Rust in `src/` is the boundary to the crate's Rust users: the `Transport` trait and the loop that carries Vesper's commands out against it, the Warp adapter (`warp.rs`), the Prism bridge (`prism.rs`) and the public types.
+The protocol core and the connection, client and session state machines are the Vesper library in `packages/vesper-prism-h3`. The Rust in `src/` is the boundary to the crate's Rust users: the `Transport` trait and the loop that carries Vesper's commands out against it, the Warp adapter (`warp.rs`), the Prism bridge (`prism.rs`) and the public types.
 
 ## Vesper Warp adapter
 
-`vesper/warp` connects the Vesper role cores directly to Warp. Use
+`packages/vesper-prism-h3-warp` connects the Vesper role cores directly to Warp. Use
 `driver_attach` after the QUIC TLS handshake confirms ALPN `h3`, before
 opening any application streams. Supply the local transport parameters,
 a bounded stream slot count and the same H3 configuration as the role core.
@@ -352,7 +352,7 @@ Warp, then checks the HTTP/3 close code for a duplicate control stream.
 
 ### Protected stream timing
 
-The [transport comparison inventory](../vesper-warp-tls/vesper/TRANSPORT_TESTS.md)
+The [transport comparison inventory](../../packages/vesper-warp-tls/TRANSPORT_TESTS.md)
 maps the Rust transport suites to their Vesper coverage and lists open cases.
 To compare application round trips, set `VESPER_PORT_COMPILER` to the
 native Stage 2 compiler and run this command on an available Linux CPU.

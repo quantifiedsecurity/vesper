@@ -1,0 +1,428 @@
+// AF_XDP on `lo`: receive through the XDP redirect program, an in-place style
+// turn-around, a fresh transmit, and the layouts the filter has to pass on
+// (IPv4 with options, a non-initial fragment). Exit 0 when everything held,
+// 77 when the host refuses AF_XDP or BPF, 1 on a wrong result.
+//
+// The kernel drops packets with 127.0.0.0/8 addresses that arrive on `lo`
+// without a route attached, so transmitted frames are observed by redirecting
+// them straight back into the socket with the same XDP program, not by a
+// kernel UDP socket.
+use @vesper/warp-udp::{
+    DatagramError,
+    UdpPeer,
+    udp_bind,
+    udp_close,
+    udp_descriptor,
+    udp_local,
+    udp_peer,
+    udp_send_to,
+};
+use @vesper/warp-xdp::{
+    FrameCounts,
+    OpenError,
+    Socket,
+    Wake,
+    xdp_close,
+    xdp_complete,
+    xdp_counts,
+    xdp_fill,
+    xdp_open,
+    xdp_read,
+    xdp_rx_pending,
+    xdp_send,
+    xdp_send_frame,
+    xdp_wake,
+    xdp_wake_rx,
+};
+use @vesper/warp-xdp-redirect::{redirect_step_text, xdp_redirect_close, xdp_redirect_udp};
+
+const SKIP: i64 = 77;
+const FAILED: i64 = 1;
+const PASSED: Str = "AF_XDP live loopback passed\n";
+// The host refuses the XDP program: the live run does not apply, as in the
+// Rust backend's test, which reports the refusal and returns.
+const UNAVAILABLE: Str = "attach the redirect program";
+const STDOUT: i32 = 1;
+const STDERR: i32 = 2;
+const LOOPBACK: Str = "lo";
+const QUEUE: u32 = 0;
+const SOL_SOCKET: i32 = 1;
+const SO_NO_CHECK: i32 = 11;
+const NO_CHECK_ON: u32 = 1;
+const U32_BYTES: u32 = 4;
+
+// Frames offered to the kernel for receive, as in the Rust backend's test.
+const FILL_FRAMES: u64 = 32;
+// How often a step polls before it gives up. The kernel moves a generic-mode
+// frame within the call that sent it, so one poll normally succeeds.
+const POLLS: u64 = 100000;
+const PAYLOAD_BYTES: u64 = 64;
+
+// Address layout of the datagram codec: six MAC octets (zero on `lo`), the
+// UDP port in network order and an IPv4 address.
+const MAC_BYTES: u64 = 6;
+const IPV4_BYTES: u64 = 4;
+const ADDRESS_BYTES: u64 = 12;
+const LOOPBACK_IP: Str = "\x7f\x00\x00\x01";
+const FRESH_SOURCE_PORT: u16 = 40000;
+const OPTIONS_DESTINATION_PORT: u16 = 40001;
+const FRAGMENT_SOURCE_PORT: u16 = 40002;
+
+// An Ethernet + IPv4 + UDP frame as a kernel would build it on `lo`.
+const ETHERNET_BYTES: u64 = 14;
+const MAC_PAIR_BYTES: u64 = 12;
+const ETHERTYPE_IPV4: u16 = 0x0800;
+const IPV4_HEADER_BYTES: u64 = 20;
+const UDP_HEADER_BYTES: u64 = 8;
+const IPV4_VERSION: u64 = 4;
+const IPV4_VERSION_SHIFT: u64 = 4;
+const WORD_BYTES: u64 = 4;
+const IP_TOTAL_LENGTH_AT: u64 = 2;
+const IP_FLAGS_AT: u64 = 6;
+const IP_TTL_AT: u64 = 8;
+const IP_PROTOCOL_AT: u64 = 9;
+const IP_CHECKSUM_AT: u64 = 10;
+const IP_SOURCE_AT: u64 = 12;
+const IP_DESTINATION_AT: u64 = 16;
+const DONT_FRAGMENT: u16 = 0x4000;
+const MORE_FRAGMENTS_AT_OFFSET_8: u16 = 0x2001;
+const TTL: u8 = 64;
+const IPPROTO_UDP: u8 = 17;
+const NOP_OPTION: u8 = 1;
+const OPTION_BYTES: u64 = 4;
+const UDP_DESTINATION_AT: u64 = 2;
+const UDP_LENGTH_AT: u64 = 4;
+const ONES: u64 = 65535;
+const WORD_BITS: u64 = 16;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+fn put_bytes(inout buf: ChunkSeq[u8], in bytes: Slice[u8]) {
+    buf.extend(in bytes);
+}
+
+fn put_zeros(inout buf: ChunkSeq[u8], count: u64) {
+    for _ in 0..count {
+        buf.push(0);
+    }
+}
+
+fn put_u16(inout buf: ChunkSeq[u8], v: u64) {
+    buf.push(wrapping_u8((v >> BYTE_BITS) & BYTE_MASK));
+    buf.push(wrapping_u8(v & BYTE_MASK));
+}
+
+// The ones' complement sum RFC 1071 defines, over big-endian words.
+fn checksum(in bytes: Slice[u8]) -> u16 {
+    let mut total: u64 = 0;
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        let high = widen_u64(bytes.try_get(at).unwrap_or(0));
+        let low = widen_u64(bytes.try_get(at +% 1).unwrap_or(0));
+        total = total +% ((high << BYTE_BITS) | low);
+        at = at +% 2;
+    }
+    while total > ONES {
+        total = (total & ONES) +% (total >> WORD_BITS);
+    }
+    wrapping_u16(ONES -% total)
+}
+
+// Zero MACs, IPv4 127.0.0.1 to 127.0.0.1, UDP with no checksum (which IPv4
+// permits) and `payload`; `options` follow the fixed IPv4 header.
+fn udp_frame(
+    src_port: u16,
+    dst_port: u16,
+    in payload: Slice[u8],
+    in options: Slice[u8],
+    flags: u16,
+) -> ChunkSeq[u8] {
+    let header = IPV4_HEADER_BYTES +% options.len();
+    let total = header +% UDP_HEADER_BYTES +% payload.len();
+    let mut ip: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ip.push(wrapping_u8((IPV4_VERSION << IPV4_VERSION_SHIFT) | (header / WORD_BYTES)));
+    ip.push(0);
+    put_u16(inout ip, total);
+    put_u16(inout ip, 0);
+    put_u16(inout ip, widen_u64(flags));
+    ip.push(TTL);
+    ip.push(IPPROTO_UDP);
+    put_u16(inout ip, 0);
+    put_bytes(inout ip, in LOOPBACK_IP.as_bytes());
+    put_bytes(inout ip, in LOOPBACK_IP.as_bytes());
+    put_bytes(inout ip, in options);
+    let sum = checksum(in ip.as_slice());
+    let _ = ip.as_slice_mut().try_write_u16_be(IP_CHECKSUM_AT, sum);
+    let mut frame: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_zeros(inout frame, MAC_PAIR_BYTES);
+    put_u16(inout frame, widen_u64(ETHERTYPE_IPV4));
+    put_bytes(inout frame, in ip.as_slice());
+    put_u16(inout frame, widen_u64(src_port));
+    put_u16(inout frame, widen_u64(dst_port));
+    put_u16(inout frame, UDP_HEADER_BYTES +% payload.len());
+    put_u16(inout frame, 0);
+    put_bytes(inout frame, in payload);
+    frame
+}
+
+fn address(port: u16) -> ChunkSeq[u8] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ADDRESS_BYTES);
+    put_zeros(inout buf, MAC_BYTES);
+    put_u16(inout buf, widen_u64(port));
+    put_bytes(inout buf, in LOOPBACK_IP.as_bytes());
+    buf
+}
+
+fn loopback_peer(port: u16) -> UdpPeer eff [Fail[DatagramError]] {
+    udp_peer(in LOOPBACK_IP.as_bytes(), port, 0)
+}
+
+// The port of a fresh loopback UDP socket, after it is closed again, or 0.
+fn free_port() -> u16 eff [Ffi[WarpUdp]] {
+    handle Fail[DatagramError] in {
+        let socket = udp_bind(loopback_peer(0), false);
+        let port = udp_local(udp_descriptor(in socket)).port;
+        udp_close(sink socket);
+        port
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    }
+}
+
+// One datagram from a fresh loopback socket to `port`; its source port, or 0.
+fn kernel_send(port: u16, in data: Slice[u8]) -> u16 eff [Ffi[WarpUdp], Ffi[XdpSys]] {
+    let socket = handle Fail[DatagramError] in {
+        Option::Some(udp_bind(loopback_peer(0), false))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    };
+    match socket {
+        Option::None => 0,
+        Option::Some(bound) => {
+            let fd = udp_descriptor(in bound);
+            // Loopback leaves the UDP checksum for hardware to complete, so ask
+            // for none: IPv4 permits it and the datagram codec accepts it.
+            let on = NO_CHECK_ON;
+            let (set, _) = XdpSys::configure(fd, SOL_SOCKET, SO_NO_CHECK, in on, U32_BYTES);
+            if set != 0 {
+                udp_close(sink bound);
+                return 0;
+            }
+            let source = handle Fail[DatagramError] in {
+                let _ = udp_send_to(fd, loopback_peer(port), in data);
+                udp_local(fd).port
+            } with {
+                return value => value,
+                raise(_, _) => 0,
+            };
+            udp_close(sink bound);
+            source
+        },
+    }
+}
+
+fn report_to(fd: i32, in message: Slice[u8]) -> bool eff [Ffi[XdpSys]] {
+    let (written, _) = XdpSys::write(fd, in message);
+    written == wrapping_i64(message.len())
+}
+
+// Polls until a datagram for `local` arrives; its length, or 0.
+fn receive(
+    inout socket: Socket,
+    in local: Slice[u8],
+    inout remote: Slice[u8],
+    inout dst: Slice[u8],
+) -> u64 eff [Ffi[XdpSys], Ffi[Atomic]] {
+    for _ in 0..POLLS {
+        let _ = xdp_wake_rx(in socket);
+        let n = xdp_read(inout socket, in local, inout remote, inout dst);
+        if n != 0 {
+            return n;
+        }
+    }
+    0
+}
+
+// Drains the completion ring until a transmitted frame comes back.
+fn completed(inout socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    for _ in 0..POLLS {
+        if xdp_complete(inout socket) {
+            return true;
+        }
+        let _ = xdp_wake(in socket);
+    }
+    false
+}
+
+fn same(in got: Slice[u8], in want: Str) -> bool {
+    let bytes = want.as_bytes();
+    if got.len() != bytes.len() {
+        return false;
+    }
+    for i in 0..got.len() {
+        if got.try_get(i) != bytes.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The datagram `want` reaches `local` from `from`, byte for byte.
+fn expect(
+    inout socket: Socket,
+    in local: Slice[u8],
+    from: u16,
+    in want: Str,
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let mut remote = address(0);
+    let mut dst: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    dst.resize(PAYLOAD_BYTES, 0);
+    let n = receive(inout socket, in local, inout remote.as_slice_mut(), inout dst.as_slice_mut());
+    let peer_port = widen_u64(remote.as_slice().try_read_u16_be(MAC_BYTES).unwrap_or(0));
+    n == want.len()
+        && same(in dst.as_slice()[0..n], in want)
+        && (from == 0 || peer_port == widen_u64(from))
+}
+
+// Transmits `body` from `from` to `to` and waits for the completion.
+fn transmit(
+    inout socket: Socket,
+    from: u16,
+    to: u16,
+    in body: Str,
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let local = address(from);
+    let remote = address(to);
+    xdp_send(inout socket, in local.as_slice(), in remote.as_slice(), in body.as_bytes())
+        && xdp_wake(in socket)
+        && completed(inout socket)
+}
+
+// Layouts the filter must pass to the stack untouched: IPv4 with options
+// (whose UDP source port sits where an option-free header keeps the
+// destination port) and a non-initial fragment.
+fn passed_to_the_stack(inout socket: Socket, port: u16) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let mut options: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..OPTION_BYTES {
+        options.push(NOP_OPTION);
+    }
+    let with_options = udp_frame(
+        port,
+        OPTIONS_DESTINATION_PORT,
+        in "options".as_bytes(),
+        in options.as_slice(),
+        DONT_FRAGMENT,
+    );
+    let fragment = udp_frame(
+        FRAGMENT_SOURCE_PORT,
+        port,
+        in "fragment".as_bytes(),
+        in "".as_bytes(),
+        MORE_FRAGMENTS_AT_OFFSET_8,
+    );
+    if !xdp_send_frame(inout socket, in with_options.as_slice())
+        || !xdp_wake(in socket)
+        || !completed(inout socket)
+        || !xdp_send_frame(inout socket, in fragment.as_slice())
+        || !xdp_wake(in socket)
+        || !completed(inout socket)
+    {
+        return false;
+    }
+    for _ in 0..POLLS {
+        let _ = xdp_wake_rx(in socket);
+        if xdp_rx_pending(in socket) {
+            return false;
+        }
+    }
+    true
+}
+
+// The step that went wrong, or "" when every step held.
+fn scenario(
+    inout socket: Socket,
+    fd: i32,
+    ifindex: u32,
+) -> Str eff [Ffi[XdpSys], Ffi[Atomic], Ffi[XdpBpf], Ffi[WarpUdp]] {
+    for _ in 0..FILL_FRAMES {
+        if !xdp_fill(inout socket) {
+            return "fill the receive ring";
+        }
+    }
+    // An unused destination port: only the XDP program will see it.
+    let port = free_port();
+    if port == 0 {
+        return "reserve a UDP port";
+    }
+    let attached = xdp_redirect_udp(fd, ifindex, QUEUE, port);
+    match attached {
+        Result::Err(error) => {
+            let _ = report_to(STDERR, in redirect_step_text(error.step).as_bytes());
+            UNAVAILABLE
+        },
+        Result::Ok(redirect) => {
+            let local = address(port);
+            // 1. Kernel UDP socket -> lo -> generic XDP -> XSKMAP -> rx ring.
+            let peer = kernel_send(port, in "ping".as_bytes());
+            let mut failure = "";
+            if peer == 0 {
+                failure = "send from a kernel UDP socket";
+            } else if !expect(inout socket, in local.as_slice(), peer, in "ping") {
+                failure = "receive the kernel datagram";
+            } else if !transmit(inout socket, peer, port, in "pong") {
+                // 2. A turn-around: the payload goes back to `port` from the
+                //    sender's address, so the program redirects our own transmission.
+                failure = "transmit the turn-around";
+            } else if !expect(inout socket, in local.as_slice(), peer, in "pong") {
+                failure = "receive the turn-around";
+            } else if !transmit(inout socket, FRESH_SOURCE_PORT, port, in "fresh") {
+                // 3. A fresh transmit frame from the free list, same loop.
+                failure = "transmit a fresh frame";
+            } else if !expect(inout socket, in local.as_slice(), FRESH_SOURCE_PORT, in "fresh") {
+                failure = "receive the fresh frame";
+            } else if !passed_to_the_stack(inout socket, port) {
+                // 4. Frames the filter leaves to the stack.
+                failure = "pass IP options and fragments to the stack";
+            }
+            xdp_redirect_close(sink redirect);
+            let counts = xdp_counts(in socket);
+            if failure == ""
+                && counts.free +% counts.rx +% counts.tx +% counts.held
+                    != widen_u64(socket.config.frame_count)
+            {
+                failure = "conserve every frame";
+            }
+            failure
+        },
+    }
+}
+
+fn main() -> i64 eff [Ffi[XdpSys], Ffi[Atomic], Ffi[XdpBpf], Ffi[WarpUdp]] {
+    match xdp_open(in LOOPBACK.as_bytes(), QUEUE) {
+        Result::Err(_) => SKIP,
+        Result::Ok(socket) => {
+            let mut s = socket;
+            let failure = match s.binding {
+                Option::Some(b) => scenario(inout s, s.fd, b.ifindex),
+                Option::None => "bind the socket",
+            };
+            xdp_close(sink s);
+            if failure == UNAVAILABLE {
+                let _ = report_to(STDERR, in "\n".as_bytes());
+                SKIP
+            } else if failure == "" {
+                if report_to(STDOUT, in PASSED.as_bytes()) {
+                    0
+                } else {
+                    FAILED
+                }
+            } else {
+                let _ = report_to(STDERR, in failure.as_bytes());
+                let _ = report_to(STDERR, in "\n".as_bytes());
+                FAILED
+            }
+        },
+    }
+}

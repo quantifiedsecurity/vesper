@@ -2,7 +2,7 @@
 
 HTTP/1.1 framing, targets and routing for Vesper Prism. The decoder, response
 encoder, target parser, router and connection state machine are the Loom
-packages in `vesper/`. The Rust in `src/` is the public API, the thin adapters
+packages in `packages/vesper-prism-*`. The Rust in `src/` is the public API, the thin adapters
 in `src/forward/` that call the Vesper packages through the bindings in
 `port/`, and the middleware chain (`service.rs`). `aspect crate prism
 bench-abba` compares the Vesper build with a pinned Rust build on a pipelined

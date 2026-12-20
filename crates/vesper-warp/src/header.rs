@@ -30,7 +30,7 @@
 //! Version Negotiation (version 0) is parsed and serialized.
 
 // Wire constants and layouts kept as the documented format; the Vesper
-// package (vesper/src/header.ves) is the reader.
+// package (packages/vesper-warp/src/header.ves) is the reader.
 #![allow(dead_code)]
 use crate::packet_number::{PnLen, TruncatedPn};
 use crate::varint::VarIntError;

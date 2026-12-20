@@ -1,6 +1,6 @@
 //! RFC 9001 §5.1/§5.2 key schedule: HKDF-Expand-Label, Initial secrets and
 //! per-direction key material, and the §6.1 "quic ku" secret update. The
-//! derivations are Vesper (`vesper/src/lib.ves`); the secrets stay here.
+//! derivations are Vesper (`packages/vesper-warp-crypto/src/lib.ves`); the secrets stay here.
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
