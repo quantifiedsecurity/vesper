@@ -2013,12 +2013,18 @@ pub fn json_string_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
     json_write_escaped_range(in src, 0, src.len(), inout dst, 0)
 }
 
-pub fn html_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
-    let n = src.len();
-    let mut out_len: u64 = 0;
-    let mut i: u64 = 0;
+fn html_write_escaped_range(
+    in src: Slice[u8],
+    start: u64,
+    end: u64,
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    let limit = if end <= src.len() { end } else { src.len() };
+    let mut out_len = out_start;
+    let mut i = start;
     loop {
-        if i >= n {
+        if i >= limit {
             break;
         }
         let b = wire_g8(in src, i);
@@ -2063,6 +2069,10 @@ pub fn html_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
         }
     }
     out_len
+}
+
+pub fn html_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
+    html_write_escaped_range(in src, 0, src.len(), inout dst, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2911,4 +2921,1298 @@ pub fn brand_verify_prism_geometry(
         return BRAND_GEOM_EXCEEDS_V_CONE;
     }
     BRAND_GEOM_OK
+}
+
+// ---------------------------------------------------------------- html render
+
+const HTML_PRE_OPEN: Str = "<pre class=\"vc\"";
+const HTML_THEME_ATTR: Str = " data-vesper-theme=\"";
+const HTML_TIER_0_ATTR: Str = " data-vc-tier=\"0\"";
+const HTML_TIER_1_ATTR: Str = " data-vc-tier=\"1\"";
+const HTML_CODE_OPEN: Str = "><code>";
+const HTML_CODE_CLOSE: Str = "</code></pre>\n";
+const HTML_GUTTER_OPEN: Str = "<span class=\"vc-gutter\" aria-hidden=\"true\">";
+const HTML_GUTTER_CLOSE: Str = " </span>";
+const HTML_SPAN_OPEN: Str = "<span class=\"";
+const HTML_LIVE_LINEAR_CLASS: Str = " vc-lin-live";
+const HTML_TITLE_ATTR: Str = " title=\"";
+const HTML_SPAN_CLOSE: Str = "</span>";
+const HTML_CR_CRLF: Str = "<span class=\"vc-cr\">&#13;</span>";
+const HTML_CR_BR: Str = "<span class=\"vc-cr vc-cr-br\">&#13;</span>";
+const HTML_SPACE_BYTE: u8 = 32;
+const HTML_QUOTE_BYTE: u8 = 34;
+const HTML_GT_BYTE: u8 = 62;
+
+fn html_class_name(class_id: u16) -> Str {
+    if class_id == TC_KEYWORD_CONTROL {
+        return "vc-k";
+    }
+    if class_id == TC_MODAL_SPECIFIER {
+        return "vc-m";
+    }
+    if class_id == TC_PASS_MODE_IN {
+        return "vc-i";
+    }
+    if class_id == TC_PASS_MODE_INOUT {
+        return "vc-io";
+    }
+    if class_id == TC_PASS_MODE_SINK {
+        return "vc-s";
+    }
+    if class_id == TC_LINEAR_BINDING {
+        return "vc-l";
+    }
+    if class_id == TC_FIELD_LEAF_MUT {
+        return "vc-fm";
+    }
+    if class_id == TC_FIELD_LEAF_READ {
+        return "vc-fr";
+    }
+    if class_id == TC_EFFECT_LINEAR {
+        return "vc-el";
+    }
+    if class_id == TC_EFFECT_ABORTABLE {
+        return "vc-ea";
+    }
+    if class_id == TC_TYPE_NOMINAL {
+        return "vc-t";
+    }
+    if class_id == TC_WIRE_ENDIAN_SCALAR {
+        return "vc-w";
+    }
+    if class_id == TC_FUNCTION_IDENT {
+        return "vc-f";
+    }
+    if class_id == TC_LITERAL_SCALAR {
+        return "vc-n";
+    }
+    if class_id == TC_DOC_PROOF_ANCHOR {
+        return "vc-p";
+    }
+    if class_id == TC_PUNCT_LIGATURE {
+        return "vc-o";
+    }
+    if class_id == TC_COMMENT_TRIVIA {
+        return "vc-c";
+    }
+    ""
+}
+
+fn html_write_gutter(
+    line: u64,
+    width: u64,
+    line_numbers: bool,
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    if !line_numbers {
+        return out_start;
+    }
+    let mut out_len = json_write_str(in HTML_GUTTER_OPEN, inout dst, out_start);
+    let n_len = html_decimal_width(line);
+    let mut pad = n_len;
+    loop {
+        if pad >= width {
+            break;
+        }
+        dst.try_set(out_len, HTML_SPACE_BYTE);
+        out_len = out_len +% 1;
+        pad = pad +% 1;
+    }
+    out_len = json_write_u64_dec(line, inout dst, out_len);
+    json_write_str(in HTML_GUTTER_CLOSE, inout dst, out_len)
+}
+
+fn html_write_open_tag(
+    class_id: u16,
+    is_live_linear: bool,
+    hover_id: u32,
+    in hover_texts: Slice[u8],
+    in hover_text_starts: Slice[u32],
+    in hover_text_ends: Slice[u32],
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    let mut out_len = json_write_str(in HTML_SPAN_OPEN, inout dst, out_start);
+    out_len = json_write_str(in html_class_name(class_id), inout dst, out_len);
+    if is_live_linear {
+        out_len = json_write_str(in HTML_LIVE_LINEAR_CLASS, inout dst, out_len);
+    }
+    dst.try_set(out_len, HTML_QUOTE_BYTE);
+    out_len = out_len +% 1;
+    let hover_idx = widen_u64(hover_id);
+    if hover_id != JSON_NO_HOVER_U32
+        && hover_idx < hover_text_starts.len()
+        && hover_idx < hover_text_ends.len()
+    {
+        let h_start = widen_u64(facts_g32(in hover_text_starts, hover_idx));
+        let h_end = widen_u64(facts_g32(in hover_text_ends, hover_idx));
+        out_len = json_write_str(in HTML_TITLE_ATTR, inout dst, out_len);
+        out_len = html_write_escaped_range(in hover_texts, h_start, h_end, inout dst, out_len);
+        dst.try_set(out_len, HTML_QUOTE_BYTE);
+        out_len = out_len +% 1;
+    }
+    dst.try_set(out_len, HTML_GT_BYTE);
+    (out_len +% 1)
+}
+
+fn html_find_break_from(in src: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut i = start;
+    loop {
+        if i >= end {
+            return FACTS_NONE;
+        }
+        let b = wire_g8(in src, i);
+        if b == ESC_CR || b == ESC_LF {
+            return i;
+        }
+        i = i +% 1;
+    }
+    FACTS_NONE
+}
+
+fn html_write_segment(
+    in src: Slice[u8],
+    seg_start: u64,
+    seg_end: u64,
+    has_term: bool,
+    term: u8,
+    is_crlf: bool,
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    if has_term && term == ESC_CR {
+        let out_len = html_write_escaped_range(
+            in src,
+            seg_start,
+            seg_end -% 1,
+            inout dst,
+            out_start,
+        );
+        if is_crlf {
+            json_write_str(in HTML_CR_CRLF, inout dst, out_len)
+        } else {
+            json_write_str(in HTML_CR_BR, inout dst, out_len)
+        }
+    } else {
+        html_write_escaped_range(in src, seg_start, seg_end, inout dst, out_start)
+    }
+}
+
+pub fn html_render(
+    in src: Slice[u8],
+    has_theme: bool,
+    in theme: Slice[u8],
+    tier: u8,
+    line_numbers: bool,
+    in span_starts: Slice[u32],
+    in span_ends: Slice[u32],
+    in span_classes: Slice[u32],
+    in span_live_linear: Slice[u8],
+    in span_hovers: Slice[u32],
+    in hover_texts: Slice[u8],
+    in hover_text_starts: Slice[u32],
+    in hover_text_ends: Slice[u32],
+    inout dst: Slice[u8],
+) -> u64 {
+    let src_len = src.len();
+    let count = span_starts.len();
+    if span_ends.len() != count
+        || span_classes.len() != count
+        || span_live_linear.len() != count
+        || span_hovers.len() != count
+    {
+        return 0;
+    }
+    let lines = html_count_lines(in src);
+    let width = html_decimal_width(lines);
+    let mut out_len = json_write_str(in HTML_PRE_OPEN, inout dst, 0);
+    if has_theme {
+        out_len = json_write_str(in HTML_THEME_ATTR, inout dst, out_len);
+        out_len = html_write_escaped_range(in theme, 0, theme.len(), inout dst, out_len);
+        dst.try_set(out_len, HTML_QUOTE_BYTE);
+        out_len = out_len +% 1;
+    }
+    if tier == 0 {
+        out_len = json_write_str(in HTML_TIER_0_ATTR, inout dst, out_len);
+    } else {
+        out_len = json_write_str(in HTML_TIER_1_ATTR, inout dst, out_len);
+    }
+    out_len = json_write_str(in HTML_CODE_OPEN, inout dst, out_len);
+    let mut line: u64 = 1;
+    if src_len != 0 {
+        out_len = html_write_gutter(line, width, line_numbers, inout dst, out_len);
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let s_start = widen_u64(facts_g32(in span_starts, i));
+        let s_end = widen_u64(facts_g32(in span_ends, i));
+        let limit = if s_end <= src_len { s_end } else { src_len };
+        let class_id = wrapping_u16(widen_u64(facts_g32(in span_classes, i)));
+        let has_span_tag = class_id != TC_WHITESPACE && class_id <= TC_COMMENT_TRIVIA;
+        let is_live = wire_g8(in span_live_linear, i) != 0;
+        let hover_id = facts_g32(in span_hovers, i);
+        let mut pos = s_start;
+        loop {
+            if pos >= limit {
+                break;
+            }
+            let brk = html_find_break_from(in src, pos, limit);
+            let has_term = brk != FACTS_NONE;
+            let seg_end = if has_term { brk +% 1 } else { limit };
+            let term = if has_term { wire_g8(in src, brk) } else { 0 };
+            let has_next = seg_end < src_len;
+            let next_byte = if has_next {
+                wire_g8(in src, seg_end)
+            } else {
+                0
+            };
+            let is_crlf = html_is_crlf(has_term, term, has_next, next_byte);
+            if has_span_tag {
+                out_len = html_write_open_tag(
+                    class_id,
+                    is_live,
+                    hover_id,
+                    in hover_texts,
+                    in hover_text_starts,
+                    in hover_text_ends,
+                    inout dst,
+                    out_len,
+                );
+                out_len = html_write_segment(
+                    in src,
+                    pos,
+                    seg_end,
+                    has_term,
+                    term,
+                    is_crlf,
+                    inout dst,
+                    out_len,
+                );
+                out_len = json_write_str(in HTML_SPAN_CLOSE, inout dst, out_len);
+            } else {
+                out_len = html_write_segment(
+                    in src,
+                    pos,
+                    seg_end,
+                    has_term,
+                    term,
+                    is_crlf,
+                    inout dst,
+                    out_len,
+                );
+            }
+            pos = seg_end;
+            if html_is_line_end(has_term, term, is_crlf) {
+                line = line +% 1;
+                if pos < src_len {
+                    out_len = html_write_gutter(line, width, line_numbers, inout dst, out_len);
+                }
+            }
+        }
+        i = i +% 1;
+    }
+    json_write_str(in HTML_CODE_CLOSE, inout dst, out_len)
+}
+
+// ---------------------------------------------------------------- brand SVG emitters
+
+const BRAND_MODE_TRI_PILLAR: u8 = 0;
+const BRAND_MODE_SOLAR_AMBER: u8 = 1;
+const BRAND_MODE_MONOCHROME: u8 = 2;
+
+const BRAND_COORD_SCALE: u64 = 100;
+const BRAND_COORD_TEN: u64 = 10;
+const BRAND_COORD_QUARTER: u64 = 25;
+const BRAND_COORD_HALF: u64 = 50;
+const BRAND_COORD_THIRD_DEN: u64 = 3;
+const BRAND_Y_VALLEY: u64 = 75;
+const BRAND_Y_TOP: u64 = 34;
+const BRAND_X_ORIGIN: u64 = 30;
+const BRAND_Y_BOTTOM: u64 = 230;
+const BRAND_X_CENTER: u64 = 128;
+const BRAND_X_SHOULDER_L: u64 = 87;
+const BRAND_X_SHOULDER_R: u64 = 169;
+const BRAND_OUTER_Y_BASE: u64 = 38;
+const BRAND_OUTER_NUM: u64 = 2;
+const BRAND_WIDTH_U64: u64 = 256;
+const BRAND_OFFSET_26: u64 = 26;
+const BRAND_HEX_UPPER_A: u8 = 65;
+const BRAND_HEX_DIGIT_0: u8 = 48;
+const BRAND_HEX_TEN: u32 = 10;
+const BRAND_HEX_MASK: u32 = 15;
+const BRAND_HEX_NIBBLE_BITS: u32 = 4;
+const BRAND_DOT_BYTE: u8 = 46;
+const BRAND_COMMA_BYTE: u8 = 44;
+const BRAND_SPACE_BYTE: u8 = 32;
+const BRAND_MINUS_BYTE: u8 = 45;
+
+const BRAND_SVG_OPEN_256: Str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\" width=\"256\" height=\"256\" fill=\"none\">\n";
+const BRAND_SVG_OPEN_520: Str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 520 140\" width=\"520\" height=\"140\" fill=\"none\">\n";
+const BRAND_SVG_CLOSE: Str = "</svg>\n";
+const BRAND_GROUP_OPEN: Str = "  <g transform=\"translate(12, 12) scale(0.453125)\">\n";
+const BRAND_GROUP_CLOSE: Str = "  </g>\n";
+const BRAND_INDENT_2: Str = "  ";
+const BRAND_INDENT_4: Str = "    ";
+const BRAND_COMMENT_ROOT: Str = "<!-- Upper Aggregate Root Struct Chevron -->\n";
+const BRAND_COMMENT_LEFT: Str = "<!-- Port Blade: Mode::Linear & sink Ownership Transfer -->\n";
+const BRAND_COMMENT_CENTER: Str = "<!-- Center Apex Blade: Disjoint inout FieldTree Projection -->\n";
+const BRAND_COMMENT_RIGHT: Str = "<!-- Starboard Blade: Shared in Views & One-Shot eff [...] Capabilities -->\n";
+const BRAND_POLY_OPEN: Str = "<polygon points=\"";
+const BRAND_POLY_ROOT_PREFIX: Str = "30,34 ";
+const BRAND_POLY_ROOT_MID1: Str = ",34 128,";
+const BRAND_POLY_ROOT_MID2: Str = " ";
+const BRAND_POLY_ROOT_MID3: Str = ",34 226,34 ";
+const BRAND_POLY_CENTER_PREFIX: Str = "128,";
+const BRAND_POLY_CENTER_MID: Str = " 128,230 ";
+const BRAND_POLY_FILL: Str = "\" fill=\"#";
+const BRAND_POLY_CLOSE: Str = "\"/>\n";
+const BRAND_GLINT_PREFIX: Str = "<polygon points=\"128,26 131.5,34.5 140,38 131.5,41.5 128,50 124.5,41.5 116,38 124.5,34.5\" fill=\"#";
+const BRAND_WORDMARK_TEXT_PREFIX: Str = "  <text x=\"148\" y=\"95\" fill=\"#";
+const BRAND_WORDMARK_TEXT_SUFFIX: Str = "\" font-family=\"'Space Grotesk', 'Inter', system-ui, sans-serif\" font-size=\"84\" font-weight=\"700\" letter-spacing=\"-3\">vesper</text>\n";
+const BRAND_FAVICON_OPEN: Str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"none\">\n  <polygon points=\"1,1.5 5,1.5 8,4.5 11,1.5 15,1.5 13.6,4.3 8,7.1 2.4,4.3\" fill=\"#";
+const BRAND_FAVICON_P2: Str = "\"/>\n  <polygon points=\"3.1,5.7 6,7.1 6,11.5\" fill=\"#";
+const BRAND_FAVICON_P3: Str = "\"/>\n  <polygon points=\"8,8.1 9,7.6 9,13.5 8,15.5 7,13.5 7,7.6\" fill=\"#";
+const BRAND_FAVICON_P4: Str = "\"/>\n  <polygon points=\"12.9,5.7 10,7.1 10,11.5\" fill=\"#";
+const BRAND_FAVICON_CLOSE: Str = "\"/>\n</svg>\n";
+
+fn brand_hex_digit_upper(nibble: u32) -> u8 {
+    let d = nibble & BRAND_HEX_MASK;
+    if d < BRAND_HEX_TEN {
+        wrapping_u8(widen_u64(d) +% widen_u64(widen_u32(BRAND_HEX_DIGIT_0)))
+    } else {
+        wrapping_u8(
+            widen_u64(d) +% widen_u64(widen_u32(BRAND_HEX_UPPER_A)) -% widen_u64(BRAND_HEX_TEN)
+        )
+    }
+}
+
+fn brand_write_hex6_upper(hex: u32, inout dst: Slice[u8], out_start: u64) -> u64 {
+    let mut val = hex;
+    let mut i: u64 = 0;
+    loop {
+        if i >= CSS_HEX_DIGITS {
+            break;
+        }
+        let pos = out_start +% (CSS_HEX_DIGITS -% 1 -% i);
+        dst.try_set(pos, brand_hex_digit_upper(val & BRAND_HEX_MASK));
+        val = val >> BRAND_HEX_NIBBLE_BITS;
+        i = i +% 1;
+    }
+    out_start +% CSS_HEX_DIGITS
+}
+
+fn brand_round_div3_x100(num: u64) -> u64 {
+    ((num *% BRAND_COORD_SCALE) +% 1) / BRAND_COORD_THIRD_DEN
+}
+
+fn brand_write_coord_x100(x100: u64, inout dst: Slice[u8], out_start: u64) -> u64 {
+    let whole = x100 / BRAND_COORD_SCALE;
+    let frac = x100 % BRAND_COORD_SCALE;
+    let mut out_len = json_write_u64_dec(whole, inout dst, out_start);
+    if frac == 0 {
+        return out_len;
+    }
+    dst.try_set(out_len, BRAND_DOT_BYTE);
+    out_len = out_len +% 1;
+    let d1 = frac / BRAND_COORD_TEN;
+    let d2 = frac % BRAND_COORD_TEN;
+    dst.try_set(out_len, wrapping_u8(d1 +% widen_u64(widen_u32(BRAND_HEX_DIGIT_0))));
+    out_len = out_len +% 1;
+    if d2 != 0 {
+        dst.try_set(out_len, wrapping_u8(d2 +% widen_u64(widen_u32(BRAND_HEX_DIGIT_0))));
+        out_len = out_len +% 1;
+    }
+    out_len
+}
+
+fn brand_write_pair_x100(x: u64, y: u64, inout dst: Slice[u8], out_start: u64) -> u64 {
+    let mut out_len = brand_write_coord_x100(x, inout dst, out_start);
+    dst.try_set(out_len, BRAND_COMMA_BYTE);
+    brand_write_coord_x100(y, inout dst, out_len +% 1)
+}
+
+fn brand_write_indent(indent_four: bool, inout dst: Slice[u8], out_start: u64) -> u64 {
+    if indent_four {
+        json_write_str(in BRAND_INDENT_4, inout dst, out_start)
+    } else {
+        json_write_str(in BRAND_INDENT_2, inout dst, out_start)
+    }
+}
+
+fn brand_write_signed_coord_x100(
+    neg: bool,
+    mag_x100: u64,
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    let mut out_len = out_start;
+    if neg && mag_x100 != 0 {
+        dst.try_set(out_len, BRAND_MINUS_BYTE);
+        out_len = out_len +% 1;
+    }
+    brand_write_coord_x100(mag_x100, inout dst, out_len)
+}
+
+fn brand_write_y_from_x_third(num: u64, inout dst: Slice[u8], out_start: u64) -> u64 {
+    // 34 + (num / 3 - 30) * 2 = (2 * num - 78) / 3
+    let twice = BRAND_OUTER_NUM *% num;
+    let base = BRAND_OFFSET_26 *% BRAND_COORD_THIRD_DEN;
+    if twice >= base {
+        brand_write_coord_x100(brand_round_div3_x100(twice -% base), inout dst, out_start)
+    } else {
+        brand_write_signed_coord_x100(
+            true,
+            brand_round_div3_x100(base -% twice),
+            inout dst,
+            out_start,
+        )
+    }
+}
+
+fn brand_write_prism_polygons(
+    indent_four: bool,
+    include_comments: bool,
+    mode: u8,
+    fg_hex: u32,
+    amber_hex: u32,
+    cyan_hex: u32,
+    iris_hex: u32,
+    emerald_hex: u32,
+    slate_hex: u32,
+    channel_gap_px: u16,
+    center_width_px: u16,
+    root_weight_px: u16,
+    split_gap_px: u16,
+    evening_star_glint: bool,
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    let left_hex = if mode == BRAND_MODE_MONOCHROME {
+        fg_hex
+    } else {
+        amber_hex
+    };
+    let center_hex = if mode == BRAND_MODE_TRI_PILLAR {
+        cyan_hex
+    } else if mode == BRAND_MODE_SOLAR_AMBER {
+        amber_hex
+    } else {
+        fg_hex
+    };
+    let right_hex = if mode == BRAND_MODE_TRI_PILLAR {
+        iris_hex
+    } else if mode == BRAND_MODE_SOLAR_AMBER {
+        slate_hex
+    } else {
+        fg_hex
+    };
+    let glint_hex = if mode == BRAND_MODE_MONOCHROME {
+        fg_hex
+    } else {
+        emerald_hex
+    };
+
+    let w_center = widen_u64(widen_u32(center_width_px));
+    let g_chan = widen_u64(widen_u32(channel_gap_px));
+    let w_root = widen_u64(widen_u32(root_weight_px));
+    let g_split = widen_u64(widen_u32(split_gap_px));
+
+    let y_root_bot = BRAND_Y_VALLEY +% w_root;
+    let x_root_num = BRAND_OUTER_NUM *% (y_root_bot -% BRAND_OUTER_Y_BASE);
+    let x_root_l_x100 = brand_round_div3_x100(x_root_num);
+    let x_root_r_num = BRAND_WIDTH_U64 *% BRAND_COORD_THIRD_DEN -% x_root_num;
+    let x_root_r_x100 = brand_round_div3_x100(x_root_r_num);
+
+    let y_refract = y_root_bot +% g_split;
+    let x_center_l_x100 = BRAND_X_CENTER *% BRAND_COORD_SCALE -% w_center *% BRAND_COORD_HALF;
+    let x_center_r_x100 = BRAND_X_CENTER *% BRAND_COORD_SCALE +% w_center *% BRAND_COORD_HALF;
+    let y_center_top_x100 = y_refract *% BRAND_COORD_SCALE -% w_center *% BRAND_COORD_QUARTER;
+    let y_center_bot_x100 = (BRAND_Y_BOTTOM -% w_center) *% BRAND_COORD_SCALE;
+
+    let x_outer_num = BRAND_OUTER_NUM *% (y_refract -% BRAND_OUTER_Y_BASE);
+    let x_outer_l_x100 = brand_round_div3_x100(x_outer_num);
+    let x_outer_r_num = BRAND_WIDTH_U64 *% BRAND_COORD_THIRD_DEN -% x_outer_num;
+    let x_outer_r_x100 = brand_round_div3_x100(x_outer_r_num);
+
+    let inner_offset_x100 = w_center *% BRAND_COORD_HALF +% g_chan *% BRAND_COORD_SCALE;
+    let x_inner_l_x100 = BRAND_X_CENTER *% BRAND_COORD_SCALE -% inner_offset_x100;
+    let x_inner_r_x100 = BRAND_X_CENTER *% BRAND_COORD_SCALE +% inner_offset_x100;
+    let y_inner_top_x100 = y_refract *% BRAND_COORD_SCALE
+        -% (w_center +% BRAND_OUTER_NUM *% g_chan) *% BRAND_COORD_QUARTER;
+    let y_inner_bot_x100 = (BRAND_Y_BOTTOM -% w_center -% BRAND_OUTER_NUM *% g_chan)
+        *% BRAND_COORD_SCALE;
+
+    let mut out_len = out_start;
+    if include_comments {
+        out_len = brand_write_indent(indent_four, inout dst, out_len);
+        out_len = json_write_str(in BRAND_COMMENT_ROOT, inout dst, out_len);
+    }
+    out_len = brand_write_indent(indent_four, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_OPEN, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_ROOT_PREFIX, inout dst, out_len);
+    out_len = json_write_u64_dec(BRAND_X_SHOULDER_L, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_ROOT_MID1, inout dst, out_len);
+    out_len = json_write_u64_dec(BRAND_Y_VALLEY, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_ROOT_MID2, inout dst, out_len);
+    out_len = json_write_u64_dec(BRAND_X_SHOULDER_R, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_ROOT_MID3, inout dst, out_len);
+    out_len = brand_write_coord_x100(x_root_r_x100, inout dst, out_len);
+    dst.try_set(out_len, BRAND_COMMA_BYTE);
+    out_len = brand_write_y_from_x_third(x_root_num, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = json_write_u64_dec(BRAND_X_CENTER, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_COMMA_BYTE);
+    out_len = json_write_u64_dec(y_root_bot, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = brand_write_coord_x100(x_root_l_x100, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_COMMA_BYTE);
+    out_len = brand_write_y_from_x_third(x_root_num, inout dst, out_len +% 1);
+    out_len = json_write_str(in BRAND_POLY_FILL, inout dst, out_len);
+    out_len = brand_write_hex6_upper(fg_hex, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_CLOSE, inout dst, out_len);
+
+    if include_comments {
+        out_len = brand_write_indent(indent_four, inout dst, out_len);
+        out_len = json_write_str(in BRAND_COMMENT_LEFT, inout dst, out_len);
+    }
+    out_len = brand_write_indent(indent_four, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_OPEN, inout dst, out_len);
+    out_len = brand_write_coord_x100(x_outer_l_x100, inout dst, out_len);
+    dst.try_set(out_len, BRAND_COMMA_BYTE);
+    out_len = brand_write_y_from_x_third(x_outer_num, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = brand_write_pair_x100(x_inner_l_x100, y_inner_top_x100, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = brand_write_pair_x100(x_inner_l_x100, y_inner_bot_x100, inout dst, out_len +% 1);
+    out_len = json_write_str(in BRAND_POLY_FILL, inout dst, out_len);
+    out_len = brand_write_hex6_upper(left_hex, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_CLOSE, inout dst, out_len);
+
+    if include_comments {
+        out_len = brand_write_indent(indent_four, inout dst, out_len);
+        out_len = json_write_str(in BRAND_COMMENT_CENTER, inout dst, out_len);
+    }
+    out_len = brand_write_indent(indent_four, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_OPEN, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_CENTER_PREFIX, inout dst, out_len);
+    out_len = json_write_u64_dec(y_refract, inout dst, out_len);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = brand_write_pair_x100(x_center_r_x100, y_center_top_x100, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = brand_write_pair_x100(x_center_r_x100, y_center_bot_x100, inout dst, out_len +% 1);
+    out_len = json_write_str(in BRAND_POLY_CENTER_MID, inout dst, out_len);
+    out_len = brand_write_pair_x100(x_center_l_x100, y_center_bot_x100, inout dst, out_len);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = brand_write_pair_x100(x_center_l_x100, y_center_top_x100, inout dst, out_len +% 1);
+    out_len = json_write_str(in BRAND_POLY_FILL, inout dst, out_len);
+    out_len = brand_write_hex6_upper(center_hex, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_CLOSE, inout dst, out_len);
+
+    if include_comments {
+        out_len = brand_write_indent(indent_four, inout dst, out_len);
+        out_len = json_write_str(in BRAND_COMMENT_RIGHT, inout dst, out_len);
+    }
+    out_len = brand_write_indent(indent_four, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_OPEN, inout dst, out_len);
+    out_len = brand_write_coord_x100(x_outer_r_x100, inout dst, out_len);
+    dst.try_set(out_len, BRAND_COMMA_BYTE);
+    out_len = brand_write_y_from_x_third(x_outer_num, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = brand_write_pair_x100(x_inner_r_x100, y_inner_top_x100, inout dst, out_len +% 1);
+    dst.try_set(out_len, BRAND_SPACE_BYTE);
+    out_len = brand_write_pair_x100(x_inner_r_x100, y_inner_bot_x100, inout dst, out_len +% 1);
+    out_len = json_write_str(in BRAND_POLY_FILL, inout dst, out_len);
+    out_len = brand_write_hex6_upper(right_hex, inout dst, out_len);
+    out_len = json_write_str(in BRAND_POLY_CLOSE, inout dst, out_len);
+
+    if evening_star_glint {
+        out_len = brand_write_indent(indent_four, inout dst, out_len);
+        out_len = json_write_str(in BRAND_GLINT_PREFIX, inout dst, out_len);
+        out_len = brand_write_hex6_upper(glint_hex, inout dst, out_len);
+        out_len = json_write_str(in BRAND_POLY_CLOSE, inout dst, out_len);
+    }
+    out_len
+}
+
+pub fn brand_emit_prism_mark_svg(
+    mode: u8,
+    fg_hex: u32,
+    amber_hex: u32,
+    cyan_hex: u32,
+    iris_hex: u32,
+    emerald_hex: u32,
+    slate_hex: u32,
+    channel_gap_px: u16,
+    center_width_px: u16,
+    root_weight_px: u16,
+    split_gap_px: u16,
+    evening_star_glint: bool,
+    inout dst: Slice[u8],
+) -> u64 {
+    if brand_verify_prism_geometry(channel_gap_px, center_width_px, root_weight_px, split_gap_px)
+        != BRAND_GEOM_OK
+    {
+        return 0;
+    }
+    let mut out_len = json_write_str(in BRAND_SVG_OPEN_256, inout dst, 0);
+    out_len = brand_write_prism_polygons(
+        false,
+        true,
+        mode,
+        fg_hex,
+        amber_hex,
+        cyan_hex,
+        iris_hex,
+        emerald_hex,
+        slate_hex,
+        channel_gap_px,
+        center_width_px,
+        root_weight_px,
+        split_gap_px,
+        evening_star_glint,
+        inout dst,
+        out_len,
+    );
+    json_write_str(in BRAND_SVG_CLOSE, inout dst, out_len)
+}
+
+pub fn brand_emit_favicon_16_svg(
+    fg_hex: u32,
+    amber_hex: u32,
+    cyan_hex: u32,
+    iris_hex: u32,
+    inout dst: Slice[u8],
+) -> u64 {
+    let mut out_len = json_write_str(in BRAND_FAVICON_OPEN, inout dst, 0);
+    out_len = brand_write_hex6_upper(fg_hex, inout dst, out_len);
+    out_len = json_write_str(in BRAND_FAVICON_P2, inout dst, out_len);
+    out_len = brand_write_hex6_upper(amber_hex, inout dst, out_len);
+    out_len = json_write_str(in BRAND_FAVICON_P3, inout dst, out_len);
+    out_len = brand_write_hex6_upper(cyan_hex, inout dst, out_len);
+    out_len = json_write_str(in BRAND_FAVICON_P4, inout dst, out_len);
+    out_len = brand_write_hex6_upper(iris_hex, inout dst, out_len);
+    json_write_str(in BRAND_FAVICON_CLOSE, inout dst, out_len)
+}
+
+pub fn brand_emit_wordmark_svg(
+    mode: u8,
+    fg_hex: u32,
+    amber_hex: u32,
+    cyan_hex: u32,
+    iris_hex: u32,
+    emerald_hex: u32,
+    slate_hex: u32,
+    channel_gap_px: u16,
+    center_width_px: u16,
+    root_weight_px: u16,
+    split_gap_px: u16,
+    evening_star_glint: bool,
+    inout dst: Slice[u8],
+) -> u64 {
+    if brand_verify_prism_geometry(channel_gap_px, center_width_px, root_weight_px, split_gap_px)
+        != BRAND_GEOM_OK
+    {
+        return 0;
+    }
+    let mut out_len = json_write_str(in BRAND_SVG_OPEN_520, inout dst, 0);
+    out_len = json_write_str(in BRAND_GROUP_OPEN, inout dst, out_len);
+    out_len = brand_write_prism_polygons(
+        true,
+        false,
+        mode,
+        fg_hex,
+        amber_hex,
+        cyan_hex,
+        iris_hex,
+        emerald_hex,
+        slate_hex,
+        channel_gap_px,
+        center_width_px,
+        root_weight_px,
+        split_gap_px,
+        evening_star_glint,
+        inout dst,
+        out_len,
+    );
+    out_len = json_write_str(in BRAND_GROUP_CLOSE, inout dst, out_len);
+    out_len = json_write_str(in BRAND_WORDMARK_TEXT_PREFIX, inout dst, out_len);
+    out_len = brand_write_hex6_upper(fg_hex, inout dst, out_len);
+    out_len = json_write_str(in BRAND_WORDMARK_TEXT_SUFFIX, inout dst, out_len);
+    json_write_str(in BRAND_SVG_CLOSE, inout dst, out_len)
+}
+
+// ---------------------------------------------------------------- color math
+
+const COLOR_F64_SIGN_MASK: u64 = 9223372036854775807;
+const COLOR_F64_SIGN_BIT: u64 = 9223372036854775808;
+const COLOR_F64_INF_BITS: u64 = 9218868437227405312;
+const COLOR_F64_NEG_INF_BITS: u64 = 18442240474082181120;
+const COLOR_F64_NAN_BITS: u64 = 9221120237041090560;
+const COLOR_F64_MANT_MASK: u64 = 4503599627370495;
+const COLOR_F64_SUBNORM_LIMIT: u64 = 4503599627370496;
+const COLOR_F64_EXP_SHIFT: u64 = 52;
+const COLOR_F64_EXP_BIAS: i64 = 1023;
+const COLOR_F64_EXP_SUBNORM_BIAS: i64 = 1077;
+const COLOR_F64_ONE_EXP_BITS: u64 = 4607182418800017408;
+const COLOR_F64_CBRT_SEED_BIAS: u64 = 3071306338641608704;
+const COLOR_F64_TWO_POW_54: f64 = 18014398509481984.0;
+const COLOR_F64_SQRT2: f64 = 1.4142135623730951;
+const COLOR_F64_LN2_HI: f64 = 0.6931471803691238;
+const COLOR_F64_LN2_LO: f64 = 1.9082149292705877e-10;
+const COLOR_F64_INV_LN2: f64 = 1.4426950408889634;
+const COLOR_F64_PI: f64 = 3.141592653589793;
+const COLOR_F64_HALF_PI: f64 = 1.5707963267948966;
+const COLOR_F64_HALF_PI_HI: f64 = 1.5707963267948966;
+const COLOR_F64_HALF_PI_LO: f64 = 6.123233995736766e-17;
+const COLOR_F64_INV_HALF_PI: f64 = 0.6366197723675814;
+const COLOR_F64_SIXTH_PI: f64 = 0.5235987755982988;
+const COLOR_F64_SQRT3: f64 = 1.7320508075688772;
+const COLOR_F64_TAN_PI_12: f64 = 0.2679491924311227;
+const COLOR_F64_EXP_MAX: f64 = 709.782712893384;
+const COLOR_F64_EXP_MIN: f64 = -745.1332191019411;
+const COLOR_F64_EXP_SPLIT: i64 = 1023;
+const COLOR_F64_EXP_SUB_SHIFT: i64 = 1000;
+const COLOR_F64_POW_NEG_1000: u64 = 103582791429521408;
+const COLOR_F64_POW_1023: u64 = 9214364837600034816;
+const COLOR_SQRT_ITERS: u64 = 8;
+const COLOR_CBRT_ITERS: u64 = 6;
+const COLOR_CBRT_BITS_DIV: u64 = 3;
+const COLOR_F64_HALF: f64 = 0.5;
+const COLOR_F64_TWO: f64 = 2.0;
+const COLOR_F64_EXP_MIN_NORMAL: i64 = -1021;
+const COLOR_QUADRANT_MASK: u64 = 3;
+const COLOR_QUADRANT_2: u64 = 2;
+
+const COLOR_EXP_P1: f64 = 0.16666666666666602;
+const COLOR_EXP_P2: f64 = -0.0027777777777015593;
+const COLOR_EXP_P3: f64 = 0.00006613756321437934;
+const COLOR_EXP_P4: f64 = -0.0000016533902205465252;
+const COLOR_EXP_P5: f64 = 4.1381367970572385e-8;
+
+const COLOR_INV_3: f64 = 0.3333333333333333;
+const COLOR_INV_5: f64 = 0.2;
+const COLOR_INV_7: f64 = 0.14285714285714285;
+const COLOR_INV_9: f64 = 0.1111111111111111;
+const COLOR_INV_11: f64 = 0.09090909090909091;
+const COLOR_INV_13: f64 = 0.07692307692307693;
+const COLOR_INV_15: f64 = 0.06666666666666667;
+const COLOR_INV_17: f64 = 0.058823529411764705;
+const COLOR_INV_19: f64 = 0.05263157894736842;
+const COLOR_INV_21: f64 = 0.047619047619047616;
+
+const COLOR_SIN_C1: f64 = -0.16666666666666666;
+const COLOR_SIN_C2: f64 = 0.008333333333333333;
+const COLOR_SIN_C3: f64 = -0.0001984126984126984;
+const COLOR_SIN_C4: f64 = 2.7557319223985893e-6;
+const COLOR_SIN_C5: f64 = -2.505210838544172e-8;
+const COLOR_SIN_C6: f64 = 1.6059043836821613e-10;
+
+const COLOR_COS_C1: f64 = -0.5;
+const COLOR_COS_C2: f64 = 0.041666666666666664;
+const COLOR_COS_C3: f64 = -0.001388888888888889;
+const COLOR_COS_C4: f64 = 2.48015873015873e-5;
+const COLOR_COS_C5: f64 = -2.7557319223985893e-7;
+const COLOR_COS_C6: f64 = 2.08767569878681e-9;
+
+const COLOR_CHANNEL_MAX: f64 = 255.0;
+const COLOR_SRGB_TO_LIN_KNEE: f64 = 0.04045;
+const COLOR_LIN_TO_SRGB_KNEE: f64 = 0.0031308;
+const COLOR_SRGB_SLOPE: f64 = 12.92;
+const COLOR_SRGB_OFFSET: f64 = 0.055;
+const COLOR_SRGB_SCALE: f64 = 1.055;
+const COLOR_SRGB_GAMMA: f64 = 2.4;
+const COLOR_SRGB_INV_GAMMA: f64 = 0.4166666666666667;
+const COLOR_DEG_TO_RAD: f64 = 0.017453292519943295;
+const COLOR_RAD_TO_DEG: f64 = 57.29577951308232;
+const COLOR_HUE_FULL: f64 = 360.0;
+
+const COLOR_APCA_BLK_THRS: f64 = 0.022;
+const COLOR_APCA_BLK_CLMP: f64 = 1.414;
+const COLOR_APCA_DELTA_MIN: f64 = 0.0005;
+const COLOR_APCA_NORM_BG: f64 = 0.56;
+const COLOR_APCA_NORM_TXT: f64 = 0.57;
+const COLOR_APCA_REV_BG: f64 = 0.65;
+const COLOR_APCA_REV_TXT: f64 = 0.62;
+const COLOR_APCA_SCALE: f64 = 1.14;
+const COLOR_APCA_LO_CLIP: f64 = 0.1;
+const COLOR_APCA_LO_OFFSET: f64 = 0.027;
+const COLOR_APCA_OUT_SCALE: f64 = 100.0;
+const COLOR_APCA_WR: f64 = 0.2126729;
+const COLOR_APCA_WG: f64 = 0.7151522;
+const COLOR_APCA_WB: f64 = 0.072175;
+
+const COLOR_OKLCH_L_A: f64 = 0.3963377774;
+const COLOR_OKLCH_L_B: f64 = 0.2158037573;
+const COLOR_OKLCH_M_A: f64 = 0.1055613458;
+const COLOR_OKLCH_M_B: f64 = 0.0638541728;
+const COLOR_OKLCH_S_A: f64 = 0.0894841775;
+const COLOR_OKLCH_S_B: f64 = 1.2914855480;
+const COLOR_LMS_R_L: f64 = 4.0767416621;
+const COLOR_LMS_R_M: f64 = 3.3077115913;
+const COLOR_LMS_R_S: f64 = 0.2309699292;
+const COLOR_LMS_G_L: f64 = 1.2684380046;
+const COLOR_LMS_G_M: f64 = 2.6097574011;
+const COLOR_LMS_G_S: f64 = 0.3413193965;
+const COLOR_LMS_B_L: f64 = 0.0041960863;
+const COLOR_LMS_B_M: f64 = 0.7034186147;
+const COLOR_LMS_B_S: f64 = 1.7076127010;
+
+const COLOR_RGB_L_R: f64 = 0.4122214708;
+const COLOR_RGB_L_G: f64 = 0.5363325363;
+const COLOR_RGB_L_B: f64 = 0.0514459929;
+const COLOR_RGB_M_R: f64 = 0.2119034982;
+const COLOR_RGB_M_G: f64 = 0.6806995451;
+const COLOR_RGB_M_B: f64 = 0.1073969566;
+const COLOR_RGB_S_R: f64 = 0.0883024619;
+const COLOR_RGB_S_G: f64 = 0.2817188376;
+const COLOR_RGB_S_B: f64 = 0.6299787005;
+const COLOR_OK_L_L: f64 = 0.2104542553;
+const COLOR_OK_L_M: f64 = 0.7936177850;
+const COLOR_OK_L_S: f64 = 0.0040720468;
+const COLOR_OK_A_L: f64 = 1.9779984951;
+const COLOR_OK_A_M: f64 = 2.4285922050;
+const COLOR_OK_A_S: f64 = 0.4505937099;
+const COLOR_OK_B_L: f64 = 0.0259040371;
+const COLOR_OK_B_M: f64 = 0.7827717662;
+const COLOR_OK_B_S: f64 = 0.8086757660;
+
+fn color_abs(x: f64) -> f64 {
+    from_bits_f64(to_bits_f64(x) & COLOR_F64_SIGN_MASK)
+}
+
+fn color_is_zero(x: f64) -> bool {
+    (to_bits_f64(x) & COLOR_F64_SIGN_MASK) == 0
+}
+
+fn color_is_one(x: f64) -> bool {
+    to_bits_f64(x) == COLOR_F64_ONE_EXP_BITS
+}
+
+fn color_sqrt(x: f64) -> f64 {
+    if x != x || x < 0.0 {
+        return from_bits_f64(COLOR_F64_NAN_BITS);
+    }
+    if color_is_zero(x) {
+        return x;
+    }
+    let bits = to_bits_f64(x);
+    if bits >= COLOR_F64_INF_BITS {
+        return x;
+    }
+    let mut y = from_bits_f64((bits >> 1) +% (COLOR_F64_ONE_EXP_BITS >> 1));
+    let mut i: u64 = 0;
+    loop {
+        if i >= COLOR_SQRT_ITERS {
+            break;
+        }
+        y = COLOR_F64_HALF * (y + x / y);
+        i = i +% 1;
+    }
+    y
+}
+
+fn color_cbrt(x: f64) -> f64 {
+    if x != x || color_is_zero(x) {
+        return x;
+    }
+    let bits = to_bits_f64(x);
+    let neg = (bits & COLOR_F64_SIGN_BIT) != 0;
+    let abs_bits = bits & COLOR_F64_SIGN_MASK;
+    if abs_bits >= COLOR_F64_INF_BITS {
+        return x;
+    }
+    let ax = from_bits_f64(abs_bits);
+    let mut y = from_bits_f64((abs_bits / COLOR_CBRT_BITS_DIV) +% COLOR_F64_CBRT_SEED_BIAS);
+    let mut i: u64 = 0;
+    loop {
+        if i >= COLOR_CBRT_ITERS {
+            break;
+        }
+        let y3 = y * y * y;
+        y = y * (y3 + COLOR_F64_TWO * ax) / (COLOR_F64_TWO * y3 + ax);
+        i = i +% 1;
+    }
+    if neg { -y } else { y }
+}
+
+fn color_exp(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    if x > COLOR_F64_EXP_MAX {
+        return from_bits_f64(COLOR_F64_INF_BITS);
+    }
+    if x < COLOR_F64_EXP_MIN {
+        return 0.0;
+    }
+    let half = if x < 0.0 {
+        -COLOR_F64_HALF
+    } else {
+        COLOR_F64_HALF
+    };
+    let k = saturating_i64(COLOR_F64_INV_LN2 * x + half);
+    let kf = nearest_f64(k);
+    let hi = x - kf * COLOR_F64_LN2_HI;
+    let lo = kf * COLOR_F64_LN2_LO;
+    let r = hi - lo;
+    let t = r * r;
+    let c = r
+        - t
+            * (COLOR_EXP_P1
+                + t * (COLOR_EXP_P2 + t * (COLOR_EXP_P3 + t * (COLOR_EXP_P4 + t * COLOR_EXP_P5))));
+    let y = if k == 0 {
+        1.0 - ((r * c) / (c - COLOR_F64_TWO) - r)
+    } else {
+        1.0 - ((lo - (r * c) / (COLOR_F64_TWO - c)) - hi)
+    };
+    if k > COLOR_F64_EXP_SPLIT {
+        y * COLOR_F64_TWO * from_bits_f64(COLOR_F64_POW_1023)
+    } else if k >= COLOR_F64_EXP_MIN_NORMAL {
+        y * from_bits_f64(wrapping_u64(k +% COLOR_F64_EXP_BIAS) << COLOR_F64_EXP_SHIFT)
+    } else {
+        let shifted = (k +% COLOR_F64_EXP_BIAS) +% COLOR_F64_EXP_SUB_SHIFT;
+        y
+            * from_bits_f64(wrapping_u64(shifted) << COLOR_F64_EXP_SHIFT)
+            * from_bits_f64(COLOR_F64_POW_NEG_1000)
+    }
+}
+
+fn color_ln(x: f64) -> f64 {
+    let raw = to_bits_f64(x);
+    if x != x {
+        return x;
+    }
+    if (raw & COLOR_F64_SIGN_MASK) == 0 {
+        return from_bits_f64(COLOR_F64_NEG_INF_BITS);
+    }
+    if (raw & COLOR_F64_SIGN_BIT) != 0 {
+        return from_bits_f64(COLOR_F64_NAN_BITS);
+    }
+    if raw >= COLOR_F64_INF_BITS {
+        return x;
+    }
+    let subnormal = raw < COLOR_F64_SUBNORM_LIMIT;
+    let scaled = if subnormal {
+        x * COLOR_F64_TWO_POW_54
+    } else {
+        x
+    };
+    let bits = to_bits_f64(scaled);
+    let exp_raw = wrapping_i64(bits >> COLOR_F64_EXP_SHIFT);
+    let bias = if subnormal {
+        COLOR_F64_EXP_SUBNORM_BIAS
+    } else {
+        COLOR_F64_EXP_BIAS
+    };
+    let mut k = exp_raw -% bias;
+    let mut m = from_bits_f64((bits & COLOR_F64_MANT_MASK) | COLOR_F64_ONE_EXP_BITS);
+    if m > COLOR_F64_SQRT2 {
+        m = m * COLOR_F64_HALF;
+        k = k +% 1;
+    }
+    let s = (m - 1.0) / (m + 1.0);
+    let z = s * s;
+    let poly = 1.0
+        + z
+            * (COLOR_INV_3
+                + z
+                    * (COLOR_INV_5
+                        + z
+                            * (COLOR_INV_7
+                                + z
+                                    * (COLOR_INV_9
+                                        + z
+                                            * (COLOR_INV_11
+                                                + z
+                                                    * (COLOR_INV_13
+                                                        + z
+                                                            * (COLOR_INV_15
+                                                                + z
+                                                                    * (COLOR_INV_17
+                                                                        + z * COLOR_INV_19))))))));
+    let dk = nearest_f64(k);
+    dk * COLOR_F64_LN2_HI + (dk * COLOR_F64_LN2_LO + COLOR_F64_TWO * s * poly)
+}
+
+fn color_pow(x: f64, y: f64) -> f64 {
+    if color_is_one(x) || color_is_zero(y) {
+        return 1.0;
+    }
+    if color_is_zero(x) {
+        return if y > 0.0 {
+            0.0
+        } else {
+            from_bits_f64(COLOR_F64_INF_BITS)
+        };
+    }
+    color_exp(y * color_ln(x))
+}
+
+fn color_k_sin(r: f64) -> f64 {
+    let t = r * r;
+    r
+        * (1.0
+            + t
+                * (COLOR_SIN_C1
+                    + t
+                        * (COLOR_SIN_C2
+                            + t
+                                * (COLOR_SIN_C3
+                                    + t * (COLOR_SIN_C4 + t * (COLOR_SIN_C5 + t * COLOR_SIN_C6))))))
+}
+
+fn color_k_cos(r: f64) -> f64 {
+    let t = r * r;
+    1.0
+        + t
+            * (COLOR_COS_C1
+                + t
+                    * (COLOR_COS_C2
+                        + t
+                            * (COLOR_COS_C3
+                                + t * (COLOR_COS_C4 + t * (COLOR_COS_C5 + t * COLOR_COS_C6)))))
+}
+
+fn color_sin(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    let half = if x < 0.0 {
+        -COLOR_F64_HALF
+    } else {
+        COLOR_F64_HALF
+    };
+    let k = saturating_i64(x * COLOR_F64_INV_HALF_PI + half);
+    let kf = nearest_f64(k);
+    let r = (x - kf * COLOR_F64_HALF_PI_HI) - kf * COLOR_F64_HALF_PI_LO;
+    let q = wrapping_u64(k) & COLOR_QUADRANT_MASK;
+    if q == 0 {
+        color_k_sin(r)
+    } else if q == 1 {
+        color_k_cos(r)
+    } else if q == COLOR_QUADRANT_2 {
+        -color_k_sin(r)
+    } else {
+        -color_k_cos(r)
+    }
+}
+
+fn color_cos(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    let half = if x < 0.0 {
+        -COLOR_F64_HALF
+    } else {
+        COLOR_F64_HALF
+    };
+    let k = saturating_i64(x * COLOR_F64_INV_HALF_PI + half);
+    let kf = nearest_f64(k);
+    let r = (x - kf * COLOR_F64_HALF_PI_HI) - kf * COLOR_F64_HALF_PI_LO;
+    let q = wrapping_u64(k) & COLOR_QUADRANT_MASK;
+    if q == 0 {
+        color_k_cos(r)
+    } else if q == 1 {
+        -color_k_sin(r)
+    } else if q == COLOR_QUADRANT_2 {
+        -color_k_cos(r)
+    } else {
+        color_k_sin(r)
+    }
+}
+
+fn color_atan(x0: f64) -> f64 {
+    if x0 != x0 {
+        return x0;
+    }
+    let neg = x0 < 0.0;
+    let mut x = color_abs(x0);
+    let recip = x > 1.0;
+    if recip {
+        x = 1.0 / x;
+    }
+    let shifted = x > COLOR_F64_TAN_PI_12;
+    let u = if shifted {
+        (COLOR_F64_SQRT3 * x - 1.0) / (COLOR_F64_SQRT3 + x)
+    } else {
+        x
+    };
+    let t = u * u;
+    let a = u
+        * (1.0
+            + t
+                * (-COLOR_INV_3
+                    + t
+                        * (COLOR_INV_5
+                            + t
+                                * (-COLOR_INV_7
+                                    + t
+                                        * (COLOR_INV_9
+                                            + t
+                                                * (-COLOR_INV_11
+                                                    + t
+                                                        * (COLOR_INV_13
+                                                            + t
+                                                                * (-COLOR_INV_15
+                                                                    + t
+                                                                        * (COLOR_INV_17
+                                                                            + t
+                                                                                * (-COLOR_INV_19
+                                                                                    + t
+                                                                                        * COLOR_INV_21))))))))));
+    let r1 = if shifted { COLOR_F64_SIXTH_PI + a } else { a };
+    let r2 = if recip { COLOR_F64_HALF_PI - r1 } else { r1 };
+    if neg { -r2 } else { r2 }
+}
+
+fn color_atan2(y: f64, x: f64) -> f64 {
+    if x != x || y != y {
+        return from_bits_f64(COLOR_F64_NAN_BITS);
+    }
+    if x > 0.0 {
+        color_atan(y / x)
+    } else if x < 0.0 {
+        if y >= 0.0 {
+            color_atan(y / x) + COLOR_F64_PI
+        } else {
+            color_atan(y / x) - COLOR_F64_PI
+        }
+    } else if y > 0.0 {
+        COLOR_F64_HALF_PI
+    } else if y < 0.0 {
+        -COLOR_F64_HALF_PI
+    } else {
+        0.0
+    }
+}
+
+fn color_srgb_to_linear_val(c: f64) -> f64 {
+    if c <= COLOR_SRGB_TO_LIN_KNEE {
+        c / COLOR_SRGB_SLOPE
+    } else {
+        color_pow((c + COLOR_SRGB_OFFSET) / COLOR_SRGB_SCALE, COLOR_SRGB_GAMMA)
+    }
+}
+
+fn color_linear_to_srgb_val(x: f64) -> f64 {
+    if x <= COLOR_LIN_TO_SRGB_KNEE {
+        COLOR_SRGB_SLOPE * x
+    } else {
+        COLOR_SRGB_SCALE * color_pow(x, COLOR_SRGB_INV_GAMMA) - COLOR_SRGB_OFFSET
+    }
+}
+
+const COLOR_TRIPLE_LEN: u64 = 3;
+
+fn color_byte_to_norm(byte_val: u32) -> f64 {
+    nearest_f64(wrapping_i64(widen_u64(byte_val & CHANNEL_MASK))) / COLOR_CHANNEL_MAX
+}
+
+fn color_apca_y(hex: u32) -> f64 {
+    let r = color_pow(color_byte_to_norm(hex >> CHANNEL_RED_SHIFT), COLOR_SRGB_GAMMA);
+    let g = color_pow(color_byte_to_norm(hex >> CHANNEL_GREEN_SHIFT), COLOR_SRGB_GAMMA);
+    let b = color_pow(color_byte_to_norm(hex), COLOR_SRGB_GAMMA);
+    let y = COLOR_APCA_WR * r + COLOR_APCA_WG * g + COLOR_APCA_WB * b;
+    if y < COLOR_APCA_BLK_THRS {
+        y + color_pow(COLOR_APCA_BLK_THRS - y, COLOR_APCA_BLK_CLMP)
+    } else {
+        y
+    }
+}
+
+pub fn color_srgb_to_linear(c_bits: u64) -> u64 {
+    to_bits_f64(color_srgb_to_linear_val(from_bits_f64(c_bits)))
+}
+
+pub fn color_linear_to_srgb(x_bits: u64) -> u64 {
+    to_bits_f64(color_linear_to_srgb_val(from_bits_f64(x_bits)))
+}
+
+pub fn color_oklch_to_srgb(
+    l_bits: u64,
+    c_bits: u64,
+    hue_bits: u64,
+    inout out_rgb: Slice[u64],
+) -> bool {
+    if out_rgb.len() < COLOR_TRIPLE_LEN {
+        return false;
+    }
+    let l = from_bits_f64(l_bits);
+    let c = from_bits_f64(c_bits);
+    let rad = from_bits_f64(hue_bits) * COLOR_DEG_TO_RAD;
+    let a = c * color_cos(rad);
+    let b = c * color_sin(rad);
+    let l_ = l + COLOR_OKLCH_L_A * a + COLOR_OKLCH_L_B * b;
+    let m_ = l - COLOR_OKLCH_M_A * a - COLOR_OKLCH_M_B * b;
+    let s_ = l - COLOR_OKLCH_S_A * a - COLOR_OKLCH_S_B * b;
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+    let r = COLOR_LMS_R_L * l3 - COLOR_LMS_R_M * m3 + COLOR_LMS_R_S * s3;
+    let g = -COLOR_LMS_G_L * l3 + COLOR_LMS_G_M * m3 - COLOR_LMS_G_S * s3;
+    let bl = -COLOR_LMS_B_L * l3 - COLOR_LMS_B_M * m3 + COLOR_LMS_B_S * s3;
+    out_rgb.try_set(0, to_bits_f64(color_linear_to_srgb_val(r) * COLOR_CHANNEL_MAX));
+    out_rgb.try_set(1, to_bits_f64(color_linear_to_srgb_val(g) * COLOR_CHANNEL_MAX));
+    out_rgb.try_set(2, to_bits_f64(color_linear_to_srgb_val(bl) * COLOR_CHANNEL_MAX));
+    true
+}
+
+pub fn color_srgb_to_oklch(hex: u32, inout out_lch: Slice[u64]) -> bool {
+    if out_lch.len() < COLOR_TRIPLE_LEN {
+        return false;
+    }
+    let r = color_srgb_to_linear_val(color_byte_to_norm(hex >> CHANNEL_RED_SHIFT));
+    let g = color_srgb_to_linear_val(color_byte_to_norm(hex >> CHANNEL_GREEN_SHIFT));
+    let b = color_srgb_to_linear_val(color_byte_to_norm(hex));
+    let l = COLOR_RGB_L_R * r + COLOR_RGB_L_G * g + COLOR_RGB_L_B * b;
+    let m = COLOR_RGB_M_R * r + COLOR_RGB_M_G * g + COLOR_RGB_M_B * b;
+    let s = COLOR_RGB_S_R * r + COLOR_RGB_S_G * g + COLOR_RGB_S_B * b;
+    let l_ = color_cbrt(l);
+    let m_ = color_cbrt(m);
+    let s_ = color_cbrt(s);
+    let ll = COLOR_OK_L_L * l_ + COLOR_OK_L_M * m_ - COLOR_OK_L_S * s_;
+    let a = COLOR_OK_A_L * l_ - COLOR_OK_A_M * m_ + COLOR_OK_A_S * s_;
+    let bb = COLOR_OK_B_L * l_ + COLOR_OK_B_M * m_ - COLOR_OK_B_S * s_;
+    let mut hue = color_atan2(bb, a) * COLOR_RAD_TO_DEG;
+    if hue < 0.0 {
+        hue = hue + COLOR_HUE_FULL;
+    }
+    if hue >= COLOR_HUE_FULL {
+        hue = hue - COLOR_HUE_FULL;
+    }
+    let chroma = color_sqrt(a * a + bb * bb);
+    out_lch.try_set(0, to_bits_f64(ll));
+    out_lch.try_set(1, to_bits_f64(chroma));
+    out_lch.try_set(2, to_bits_f64(hue));
+    true
+}
+
+pub fn color_apca_lc(text: u32, background: u32) -> u64 {
+    let yt = color_apca_y(text);
+    let yb = color_apca_y(background);
+    if color_abs(yb - yt) < COLOR_APCA_DELTA_MIN {
+        return to_bits_f64(0.0);
+    }
+    let lc = if yb > yt {
+        let sapc = (color_pow(yb, COLOR_APCA_NORM_BG) - color_pow(yt, COLOR_APCA_NORM_TXT))
+            * COLOR_APCA_SCALE;
+        if sapc < COLOR_APCA_LO_CLIP {
+            0.0
+        } else {
+            sapc - COLOR_APCA_LO_OFFSET
+        }
+    } else {
+        let sapc = (color_pow(yb, COLOR_APCA_REV_BG) - color_pow(yt, COLOR_APCA_REV_TXT))
+            * COLOR_APCA_SCALE;
+        if sapc > -COLOR_APCA_LO_CLIP {
+            0.0
+        } else {
+            sapc + COLOR_APCA_LO_OFFSET
+        }
+    };
+    to_bits_f64(lc * COLOR_APCA_OUT_SCALE)
 }

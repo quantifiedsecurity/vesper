@@ -5,6 +5,7 @@
 //! [`ChromaPalette`] tokens without external asset files.
 
 use crate::ChromaPalette;
+#[cfg(any(not(vesper_port), test))]
 use core::fmt::Write;
 
 /// Color rendering mode for the Disjoint Field-Tree Prism mark (`website/brand/BRAND.md`).
@@ -119,6 +120,7 @@ fn verify_prism_geometry_reference(p: PrismProportions) -> Result<(), BrandGeome
     Ok(())
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn format_coord(value: f64) -> String {
     let rounded = (value * 100.0).round() / 100.0;
     let s = format!("{rounded:.2}");
@@ -131,6 +133,7 @@ fn format_coord(value: f64) -> String {
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn mode_colors(palette: &ChromaPalette, mode: BrandColorMode) -> (u32, u32, u32, u32) {
     match mode {
         BrandColorMode::TriPillarOklch => (
@@ -154,6 +157,7 @@ fn mode_colors(palette: &ChromaPalette, mode: BrandColorMode) -> (u32, u32, u32,
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn push_prism_polygons(
     out: &mut String,
     indent: &str,
@@ -266,8 +270,52 @@ fn push_prism_polygons(
     }
 }
 
+#[cfg(vesper_port)]
+fn mode_code(mode: BrandColorMode) -> u8 {
+    match mode {
+        BrandColorMode::TriPillarOklch => 0,
+        BrandColorMode::SolarAmberAccent => 1,
+        BrandColorMode::MonochromeStencil => 2,
+    }
+}
+
 /// Deterministically emits the `256x256` Disjoint Field-Tree Prism SVG mark from [`ChromaPalette`].
 pub fn emit_prism_mark_svg(
+    palette: &ChromaPalette,
+    mode: BrandColorMode,
+    prop: PrismProportions,
+) -> Result<String, BrandGeometryError> {
+    #[cfg(vesper_port)]
+    {
+        const PRISM_SVG_BUF_LEN: usize = 1536;
+        verify_prism_geometry(prop)?;
+        let mut dst = vec![0u8; PRISM_SVG_BUF_LEN];
+        let n = crate::port::brand_emit_prism_mark_svg(
+            mode_code(mode),
+            palette.fg_default.srgb_hex,
+            palette.linear_amber.srgb_hex,
+            palette.inout_cyan.srgb_hex,
+            palette.effect_iris.srgb_hex,
+            palette.wire_emerald.srgb_hex,
+            palette.comment_slate.srgb_hex,
+            prop.channel_gap_px,
+            prop.center_width_px,
+            prop.root_weight_px,
+            prop.split_gap_px,
+            prop.evening_star_glint,
+            &mut dst,
+        ) as usize;
+        dst.truncate(n);
+        Ok(String::from_utf8(dst).expect("valid utf-8 prism mark SVG"))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        emit_prism_mark_svg_reference(palette, mode, prop)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn emit_prism_mark_svg_reference(
     palette: &ChromaPalette,
     mode: BrandColorMode,
     prop: PrismProportions,
@@ -284,6 +332,28 @@ pub fn emit_prism_mark_svg(
 
 /// Emits the `16x16` micro icon for `.ves` IDE file trees and browser favicons.
 pub fn emit_favicon_16_svg(palette: &ChromaPalette) -> String {
+    #[cfg(vesper_port)]
+    {
+        const FAVICON_SVG_BUF_LEN: usize = 512;
+        let mut dst = vec![0u8; FAVICON_SVG_BUF_LEN];
+        let n = crate::port::brand_emit_favicon_16_svg(
+            palette.fg_default.srgb_hex,
+            palette.linear_amber.srgb_hex,
+            palette.inout_cyan.srgb_hex,
+            palette.effect_iris.srgb_hex,
+            &mut dst,
+        ) as usize;
+        dst.truncate(n);
+        String::from_utf8(dst).expect("valid utf-8 favicon SVG")
+    }
+    #[cfg(not(vesper_port))]
+    {
+        emit_favicon_16_svg_reference(palette)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn emit_favicon_16_svg_reference(palette: &ChromaPalette) -> String {
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"none\">\n\
          \x20 <polygon points=\"1,1.5 5,1.5 8,4.5 11,1.5 15,1.5 13.6,4.3 8,7.1 2.4,4.3\" fill=\"#{:06X}\"/>\n\
@@ -300,6 +370,41 @@ pub fn emit_favicon_16_svg(palette: &ChromaPalette) -> String {
 
 /// Emits the `520x140` horizontal wordmark lockup (`website/brand/BRAND.md`) from [`ChromaPalette`].
 pub fn emit_wordmark_svg(
+    palette: &ChromaPalette,
+    mode: BrandColorMode,
+    prop: PrismProportions,
+) -> Result<String, BrandGeometryError> {
+    #[cfg(vesper_port)]
+    {
+        const WORDMARK_SVG_BUF_LEN: usize = 2048;
+        verify_prism_geometry(prop)?;
+        let mut dst = vec![0u8; WORDMARK_SVG_BUF_LEN];
+        let n = crate::port::brand_emit_wordmark_svg(
+            mode_code(mode),
+            palette.fg_default.srgb_hex,
+            palette.linear_amber.srgb_hex,
+            palette.inout_cyan.srgb_hex,
+            palette.effect_iris.srgb_hex,
+            palette.wire_emerald.srgb_hex,
+            palette.comment_slate.srgb_hex,
+            prop.channel_gap_px,
+            prop.center_width_px,
+            prop.root_weight_px,
+            prop.split_gap_px,
+            prop.evening_star_glint,
+            &mut dst,
+        ) as usize;
+        dst.truncate(n);
+        Ok(String::from_utf8(dst).expect("valid utf-8 wordmark SVG"))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        emit_wordmark_svg_reference(palette, mode, prop)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn emit_wordmark_svg_reference(
     palette: &ChromaPalette,
     mode: BrandColorMode,
     prop: PrismProportions,
@@ -484,6 +589,54 @@ mod tests {
                 verify_prism_geometry_reference(p),
                 "mismatch for {p:?}"
             );
+        }
+    }
+
+    #[test]
+    fn svg_emitters_match_reference() {
+        let props = [
+            PrismProportions::CANONICAL_MASTER,
+            PrismProportions::BOLD_APP_TILE,
+            PrismProportions::RELEASE_STAR_SEAL,
+            PrismProportions {
+                channel_gap_px: 13,
+                center_width_px: 31,
+                root_weight_px: 39,
+                split_gap_px: 15,
+                evening_star_glint: true,
+            },
+            PrismProportions {
+                channel_gap_px: 0,
+                center_width_px: 30,
+                root_weight_px: 38,
+                split_gap_px: 14,
+                evening_star_glint: false,
+            },
+        ];
+        let modes = [
+            BrandColorMode::TriPillarOklch,
+            BrandColorMode::SolarAmberAccent,
+            BrandColorMode::MonochromeStencil,
+        ];
+        for palette in [ChromaPalette::vesper_dusk(), ChromaPalette::vesper_dawn()] {
+            assert_eq!(
+                emit_favicon_16_svg(&palette),
+                emit_favicon_16_svg_reference(&palette)
+            );
+            for mode in modes {
+                for prop in props {
+                    assert_eq!(
+                        emit_prism_mark_svg(&palette, mode, prop),
+                        emit_prism_mark_svg_reference(&palette, mode, prop),
+                        "prism mismatch for {mode:?} {prop:?}"
+                    );
+                    assert_eq!(
+                        emit_wordmark_svg(&palette, mode, prop),
+                        emit_wordmark_svg_reference(&palette, mode, prop),
+                        "wordmark mismatch for {mode:?} {prop:?}"
+                    );
+                }
+            }
         }
     }
 }

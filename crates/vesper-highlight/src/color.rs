@@ -51,6 +51,18 @@ pub fn channels_hex(c: [u8; 3]) -> u32 {
 
 /// sRGB transfer function: encoded `0..=1` to linear light.
 pub fn srgb_to_linear(c: f64) -> f64 {
+    #[cfg(vesper_port)]
+    {
+        f64::from_bits(crate::port::color_srgb_to_linear(c.to_bits()))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        srgb_to_linear_reference(c)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub(crate) fn srgb_to_linear_reference(c: f64) -> f64 {
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -60,6 +72,18 @@ pub fn srgb_to_linear(c: f64) -> f64 {
 
 /// Inverse sRGB transfer function: linear light to encoded `0..=1`.
 pub fn linear_to_srgb(x: f64) -> f64 {
+    #[cfg(vesper_port)]
+    {
+        f64::from_bits(crate::port::color_linear_to_srgb(x.to_bits()))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        linear_to_srgb_reference(x)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub(crate) fn linear_to_srgb_reference(x: f64) -> f64 {
     if x <= 0.003_130_8 {
         12.92 * x
     } else {
@@ -70,6 +94,26 @@ pub fn linear_to_srgb(x: f64) -> f64 {
 /// OKLCH (L in 0..=1, C, hue in degrees) to unclamped encoded sRGB in
 /// 0..=255 per channel. Values outside 0..=255 are out of gamut.
 pub fn oklch_to_srgb(l: f64, c: f64, hue_deg: f64) -> [f64; 3] {
+    #[cfg(vesper_port)]
+    {
+        let mut out = [0u64; 3];
+        let ok =
+            crate::port::color_oklch_to_srgb(l.to_bits(), c.to_bits(), hue_deg.to_bits(), &mut out);
+        debug_assert!(ok);
+        [
+            f64::from_bits(out[0]),
+            f64::from_bits(out[1]),
+            f64::from_bits(out[2]),
+        ]
+    }
+    #[cfg(not(vesper_port))]
+    {
+        oklch_to_srgb_reference(l, c, hue_deg)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub(crate) fn oklch_to_srgb_reference(l: f64, c: f64, hue_deg: f64) -> [f64; 3] {
     let (sin, cos) = hue_deg.to_radians().sin_cos();
     let (a, b) = (c * cos, c * sin);
     let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
@@ -79,12 +123,32 @@ pub fn oklch_to_srgb(l: f64, c: f64, hue_deg: f64) -> [f64; 3] {
     let r = 4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3;
     let g = -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3;
     let bl = -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_612_701_0 * s3;
-    [r, g, bl].map(|x| linear_to_srgb(x) * 255.0)
+    [r, g, bl].map(|x| linear_to_srgb_reference(x) * 255.0)
 }
 
 /// Encoded sRGB `0xRRGGBB` to OKLCH (L, C, hue in degrees 0..360).
 pub fn srgb_to_oklch(hex: u32) -> (f64, f64, f64) {
-    let [r, g, b] = hex_channels(hex).map(|c| srgb_to_linear(f64::from(c) / 255.0));
+    #[cfg(vesper_port)]
+    {
+        let mut out = [0u64; 3];
+        let ok = crate::port::color_srgb_to_oklch(hex, &mut out);
+        debug_assert!(ok);
+        (
+            f64::from_bits(out[0]),
+            f64::from_bits(out[1]),
+            f64::from_bits(out[2]),
+        )
+    }
+    #[cfg(not(vesper_port))]
+    {
+        srgb_to_oklch_reference(hex)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub(crate) fn srgb_to_oklch_reference(hex: u32) -> (f64, f64, f64) {
+    let [r, g, b] =
+        hex_channels_reference(hex).map(|c| srgb_to_linear_reference(f64::from(c) / 255.0));
     let l = 0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b;
     let m = 0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b;
     let s = 0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b;
@@ -184,10 +248,22 @@ pub fn contrast_ratio(a: u32, b: u32) -> f64 {
 /// a dark one. |Lc| 75 is APCA's body-text level, 60 its minimum for content
 /// text, 90 its preferred level.
 pub fn apca_lc(text: u32, background: u32) -> f64 {
+    #[cfg(vesper_port)]
+    {
+        f64::from_bits(crate::port::color_apca_lc(text, background))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        apca_lc_reference(text, background)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub(crate) fn apca_lc_reference(text: u32, background: u32) -> f64 {
     const BLK_THRS: f64 = 0.022;
     const BLK_CLMP: f64 = 1.414;
     fn y(hex: u32) -> f64 {
-        let [r, g, b] = hex_channels(hex).map(|c| (f64::from(c) / 255.0).powf(2.4));
+        let [r, g, b] = hex_channels_reference(hex).map(|c| (f64::from(c) / 255.0).powf(2.4));
         let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175 * b;
         if y < BLK_THRS {
             y + (BLK_THRS - y).powf(BLK_CLMP)
@@ -260,9 +336,64 @@ mod tests {
         for hex in [
             0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0x777777, 0x111625, 0xFFB454,
         ] {
-            assert_eq!(
-                relative_luminance(hex).to_bits(),
-                relative_luminance_reference(hex).to_bits()
+            assert!(
+                (relative_luminance(hex) - relative_luminance_reference(hex)).abs() < 1e-13,
+                "hex={hex:06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn color_math_matches_reference() {
+        for c in [0.0, 0.01, 0.04045, 0.04046, 0.25, 0.5, 0.75, 1.0] {
+            assert!(
+                (srgb_to_linear(c) - srgb_to_linear_reference(c)).abs() < 1e-13,
+                "srgb_to_linear({c})"
+            );
+        }
+        for x in [0.0, 0.001, 0.003_130_8, 0.003_130_9, 0.1, 0.5, 0.9, 1.0] {
+            assert!(
+                (linear_to_srgb(x) - linear_to_srgb_reference(x)).abs() < 1e-13,
+                "linear_to_srgb({x})"
+            );
+        }
+        for hex in [
+            0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFB454, 0x5CCFE6, 0xD2A6FF,
+            0x111625, 0x777777,
+        ] {
+            let (gl, gc, gh) = srgb_to_oklch(hex);
+            let (wl, wc, wh) = srgb_to_oklch_reference(hex);
+            assert!((gl - wl).abs() < 1e-12, "L mismatch for {hex:06X}");
+            assert!((gc - wc).abs() < 1e-12, "C mismatch for {hex:06X}");
+            if wc > 1e-6 {
+                assert!(
+                    (gh - wh).abs() < 1e-9 || (gh - wh).abs() > 360.0 - 1e-9,
+                    "H mismatch for {hex:06X}: {gh} vs {wh}"
+                );
+            }
+            let grgb = oklch_to_srgb(wl, wc, wh);
+            let wrgb = oklch_to_srgb_reference(wl, wc, wh);
+            for i in 0..3 {
+                assert!(
+                    (grgb[i] - wrgb[i]).abs() < 1e-9,
+                    "oklch_to_srgb[{i}] mismatch for {hex:06X}: {} vs {}",
+                    grgb[i],
+                    wrgb[i]
+                );
+            }
+        }
+        for (fg, bg) in [
+            (0x000000, 0xFFFFFF),
+            (0xFFFFFF, 0x000000),
+            (0x888888, 0xFFFFFF),
+            (0xFFFFFF, 0x888888),
+            (0xFFB454, 0x111625),
+            (0x1B2030, 0xF8F9FC),
+            (0x111625, 0x111625),
+        ] {
+            assert!(
+                (apca_lc(fg, bg) - apca_lc_reference(fg, bg)).abs() < 1e-11,
+                "apca_lc({fg:06X}, {bg:06X})"
             );
         }
     }

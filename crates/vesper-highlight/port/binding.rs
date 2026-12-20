@@ -28,12 +28,20 @@ unsafe extern "C" {
     fn vesper_highlight_live_allocations() -> i64;
     fn vesper_highlight_ansi_render(src: *mut u64, starts: *mut u64, ends: *mut u64, classes: *mut u64, live_linear: *mut u64, rgb_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_ansi_strip(src: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_highlight_brand_emit_favicon_16_svg(fg_hex: i64, amber_hex: i64, cyan_hex: i64, iris_hex: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_brand_emit_prism_mark_svg(mode: i64, fg_hex: i64, amber_hex: i64, cyan_hex: i64, iris_hex: i64, emerald_hex: i64, slate_hex: i64, channel_gap_px: i64, center_width_px: i64, root_weight_px: i64, split_gap_px: i64, evening_star_glint: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_brand_emit_wordmark_svg(mode: i64, fg_hex: i64, amber_hex: i64, cyan_hex: i64, iris_hex: i64, emerald_hex: i64, slate_hex: i64, channel_gap_px: i64, center_width_px: i64, root_weight_px: i64, split_gap_px: i64, evening_star_glint: i64, dst: *mut u64) -> i64;
     fn vesper_highlight_brand_verify_prism_geometry(channel_gap_px: i64, center_width_px: i64, root_weight_px: i64, split_gap_px: i64) -> i64;
+    fn vesper_highlight_color_apca_lc(text: i64, background: i64) -> i64;
     fn vesper_highlight_color_channels_hex(r: i64, g: i64, b: i64) -> i64;
     fn vesper_highlight_color_contrast_ratio_from_lums(la_bits: i64, lb_bits: i64) -> i64;
     fn vesper_highlight_color_hex_channels(hex: i64) -> i64;
+    fn vesper_highlight_color_linear_to_srgb(x_bits: i64) -> i64;
+    fn vesper_highlight_color_oklch_to_srgb(l_bits: i64, c_bits: i64, hue_bits: i64, out_rgb: *mut u64) -> i64;
     fn vesper_highlight_color_quantize(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_color_relative_luminance_from_lin(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
+    fn vesper_highlight_color_srgb_to_linear(c_bits: i64) -> i64;
+    fn vesper_highlight_color_srgb_to_oklch(hex: i64, out_lch: *mut u64) -> i64;
     fn vesper_highlight_css_hex6(hex: i64, dst: *mut u64) -> i64;
     fn vesper_highlight_css_stylesheet(dusk_hexes: *mut u64, dawn_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_css_vars(hexes: *mut u64, dst: *mut u64) -> i64;
@@ -52,6 +60,7 @@ unsafe extern "C" {
     fn vesper_highlight_html_find_line_break(src: *mut u64) -> i64;
     fn vesper_highlight_html_is_crlf(has_term: i64, term: i64, has_next: i64, next_byte: i64) -> i64;
     fn vesper_highlight_html_is_line_end(has_term: i64, term: i64, is_crlf: i64) -> i64;
+    fn vesper_highlight_html_render(src: *mut u64, has_theme: i64, theme: *mut u64, tier: i64, line_numbers: i64, span_starts: *mut u64, span_ends: *mut u64, span_classes: *mut u64, span_live_linear: *mut u64, span_hovers: *mut u64, hover_texts: *mut u64, hover_text_starts: *mut u64, hover_text_ends: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_hex_bytes(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_render(theme: *mut u64, tier: i64, has_fallback: i64, fb_kind: *mut u64, fb_code: *mut u64, fb_has_msg: i64, fb_msg: *mut u64, fb_has_span: i64, fb_start: i64, fb_end: i64, span_starts: *mut u64, span_lens: *mut u64, span_meta: *mut u64, span_hovers: *mut u64, hover_starts: *mut u64, hover_ends: *mut u64, hover_texts: *mut u64, hover_text_starts: *mut u64, hover_text_ends: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_string_escape(src: *mut u64, dst: *mut u64) -> i64;
@@ -107,6 +116,33 @@ pub fn ansi_strip(src: &[u8], dst: &mut [u8]) -> u64 {
     raw as u64
 }
 
+/// Calls `brand_emit_favicon_16_svg` of the Vesper library `highlight` (`vesper_highlight_brand_emit_favicon_16_svg`).
+pub fn brand_emit_favicon_16_svg(fg_hex: u32, amber_hex: u32, cyan_hex: u32, iris_hex: u32, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_brand_emit_favicon_16_svg` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_brand_emit_favicon_16_svg(fg_hex as i64, amber_hex as i64, cyan_hex as i64, iris_hex as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `brand_emit_prism_mark_svg` of the Vesper library `highlight` (`vesper_highlight_brand_emit_prism_mark_svg`).
+pub fn brand_emit_prism_mark_svg(mode: u8, fg_hex: u32, amber_hex: u32, cyan_hex: u32, iris_hex: u32, emerald_hex: u32, slate_hex: u32, channel_gap_px: u16, center_width_px: u16, root_weight_px: u16, split_gap_px: u16, evening_star_glint: bool, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_brand_emit_prism_mark_svg` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_brand_emit_prism_mark_svg(mode as i64, fg_hex as i64, amber_hex as i64, cyan_hex as i64, iris_hex as i64, emerald_hex as i64, slate_hex as i64, channel_gap_px as i64, center_width_px as i64, root_weight_px as i64, split_gap_px as i64, evening_star_glint as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `brand_emit_wordmark_svg` of the Vesper library `highlight` (`vesper_highlight_brand_emit_wordmark_svg`).
+pub fn brand_emit_wordmark_svg(mode: u8, fg_hex: u32, amber_hex: u32, cyan_hex: u32, iris_hex: u32, emerald_hex: u32, slate_hex: u32, channel_gap_px: u16, center_width_px: u16, root_weight_px: u16, split_gap_px: u16, evening_star_glint: bool, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_brand_emit_wordmark_svg` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_brand_emit_wordmark_svg(mode as i64, fg_hex as i64, amber_hex as i64, cyan_hex as i64, iris_hex as i64, emerald_hex as i64, slate_hex as i64, channel_gap_px as i64, center_width_px as i64, root_weight_px as i64, split_gap_px as i64, evening_star_glint as i64, view_dst) });
+    raw as u64
+}
+
 /// Calls `brand_verify_prism_geometry` of the Vesper library `highlight` (`vesper_highlight_brand_verify_prism_geometry`).
 pub fn brand_verify_prism_geometry(channel_gap_px: u16, center_width_px: u16, root_weight_px: u16, split_gap_px: u16) -> u8 {
     // SAFETY: `vesper_highlight_brand_verify_prism_geometry` has exactly this signature in the export ABI; every
@@ -114,6 +150,15 @@ pub fn brand_verify_prism_geometry(channel_gap_px: u16, center_width_px: u16, ro
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_brand_verify_prism_geometry(channel_gap_px as i64, center_width_px as i64, root_weight_px as i64, split_gap_px as i64) };
     raw as u8
+}
+
+/// Calls `color_apca_lc` of the Vesper library `highlight` (`vesper_highlight_color_apca_lc`).
+pub fn color_apca_lc(text: u32, background: u32) -> u64 {
+    // SAFETY: `vesper_highlight_color_apca_lc` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_color_apca_lc(text as i64, background as i64) };
+    raw as u64
 }
 
 /// Calls `color_channels_hex` of the Vesper library `highlight` (`vesper_highlight_color_channels_hex`).
@@ -143,6 +188,24 @@ pub fn color_hex_channels(hex: u32) -> u32 {
     raw as u32
 }
 
+/// Calls `color_linear_to_srgb` of the Vesper library `highlight` (`vesper_highlight_color_linear_to_srgb`).
+pub fn color_linear_to_srgb(x_bits: u64) -> u64 {
+    // SAFETY: `vesper_highlight_color_linear_to_srgb` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_color_linear_to_srgb(x_bits as i64) };
+    raw as u64
+}
+
+/// Calls `color_oklch_to_srgb` of the Vesper library `highlight` (`vesper_highlight_color_oklch_to_srgb`).
+pub fn color_oklch_to_srgb(l_bits: u64, c_bits: u64, hue_bits: u64, out_rgb: &mut [u64]) -> bool {
+    // SAFETY: `vesper_highlight_color_oklch_to_srgb` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_rgb, |view_out_rgb| unsafe { vesper_highlight_color_oklch_to_srgb(l_bits as i64, c_bits as i64, hue_bits as i64, view_out_rgb) });
+    raw != 0
+}
+
 /// Calls `color_quantize` of the Vesper library `highlight` (`vesper_highlight_color_quantize`).
 pub fn color_quantize(r_bits: u64, g_bits: u64, b_bits: u64) -> u32 {
     // SAFETY: `vesper_highlight_color_quantize` has exactly this signature in the export ABI; every
@@ -159,6 +222,24 @@ pub fn color_relative_luminance_from_lin(r_bits: u64, g_bits: u64, b_bits: u64) 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_color_relative_luminance_from_lin(r_bits as i64, g_bits as i64, b_bits as i64) };
     raw as u64
+}
+
+/// Calls `color_srgb_to_linear` of the Vesper library `highlight` (`vesper_highlight_color_srgb_to_linear`).
+pub fn color_srgb_to_linear(c_bits: u64) -> u64 {
+    // SAFETY: `vesper_highlight_color_srgb_to_linear` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_color_srgb_to_linear(c_bits as i64) };
+    raw as u64
+}
+
+/// Calls `color_srgb_to_oklch` of the Vesper library `highlight` (`vesper_highlight_color_srgb_to_oklch`).
+pub fn color_srgb_to_oklch(hex: u32, out_lch: &mut [u64]) -> bool {
+    // SAFETY: `vesper_highlight_color_srgb_to_oklch` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_lch, |view_out_lch| unsafe { vesper_highlight_color_srgb_to_oklch(hex as i64, view_out_lch) });
+    raw != 0
 }
 
 /// Calls `css_hex6` of the Vesper library `highlight` (`vesper_highlight_css_hex6`).
@@ -321,6 +402,15 @@ pub fn html_is_line_end(has_term: bool, term: u8, is_crlf: bool) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_html_is_line_end(has_term as i64, term as i64, is_crlf as i64) };
     raw != 0
+}
+
+/// Calls `html_render` of the Vesper library `highlight` (`vesper_highlight_html_render`).
+pub fn html_render(src: &[u8], has_theme: bool, theme: &[u8], tier: u8, line_numbers: bool, span_starts: &[u32], span_ends: &[u32], span_classes: &[u32], span_live_linear: &[u8], span_hovers: &[u32], hover_texts: &[u8], hover_text_starts: &[u32], hover_text_ends: &[u32], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_html_render` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice(theme, |view_theme| vesper_port_abi::with_slice(span_starts, |view_span_starts| vesper_port_abi::with_slice(span_ends, |view_span_ends| vesper_port_abi::with_slice(span_classes, |view_span_classes| vesper_port_abi::with_slice(span_live_linear, |view_span_live_linear| vesper_port_abi::with_slice(span_hovers, |view_span_hovers| vesper_port_abi::with_slice(hover_texts, |view_hover_texts| vesper_port_abi::with_slice(hover_text_starts, |view_hover_text_starts| vesper_port_abi::with_slice(hover_text_ends, |view_hover_text_ends| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_html_render(view_src, has_theme as i64, view_theme, tier as i64, line_numbers as i64, view_span_starts, view_span_ends, view_span_classes, view_span_live_linear, view_span_hovers, view_hover_texts, view_hover_text_starts, view_hover_text_ends, view_dst) })))))))))));
+    raw as u64
 }
 
 /// Calls `json_hex_bytes` of the Vesper library `highlight` (`vesper_highlight_json_hex_bytes`).
